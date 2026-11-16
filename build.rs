@@ -1,0 +1,107 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+fn main() {
+    println!("cargo:rerun-if-changed=native");
+    println!("cargo:rerun-if-env-changed=MLX_ROOT");
+    assert_eq!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos"),
+        "Apple MLX requires macOS"
+    );
+    assert_eq!(
+        env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("aarch64"),
+        "Apple MLX requires Apple silicon"
+    );
+
+    let mlx = env::var_os("MLX_ROOT")
+        .map(PathBuf::from)
+        .or_else(installed_mlx)
+        .expect(
+            "Apple MLX not found: set MLX_ROOT to the directory containing \
+             include/mlx/mlx.h and lib/libmlx.dylib (for example the oMLX app's \
+             site-packages/mlx)",
+        );
+    assert!(usable(&mlx), "invalid MLX_ROOT: {}", mlx.display());
+    let mlx = mlx.canonicalize().expect("resolve MLX_ROOT");
+    let lib = mlx.join("lib");
+    let include = mlx.join("include");
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++20")
+        .flag("-isystem")
+        .flag(include.as_os_str())
+        .flag("-isystem")
+        .flag(include.join("metal_cpp").as_os_str())
+        .files([
+            "native/text.cpp",
+            "native/vision.cpp",
+            "native/mlx_ffi.cpp",
+            "native/moss.cpp",
+            "native/moss_text.cpp",
+            "native/moss_dit.cpp",
+            "native/moss_vae.cpp",
+        ]);
+    if env::var_os("CARGO_FEATURE_FLASH_DECODE_EVAL").is_some() {
+        build.define("VESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL", None);
+    }
+    build.compile("vesperforge_native");
+
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-lib=dylib=mlx");
+    println!("cargo:rustc-link-lib=dylib=objc");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+
+    // These entry points remain available to callers of the legacy C ABI.
+    for (binary, symbol) in [
+        ("vesperforge", "_vf_glm_wired_limits"),
+        ("vesperforge", "_vf_vision_encode"),
+        ("vesperforge-bench", "_vf_bench_memory"),
+        ("vesperforge-check", "_vf_vision_encode"),
+    ] {
+        println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
+    }
+    for binary in ["vesperforge", "vesperforge-bench", "vesperforge-check", "vesperforge-quality"] {
+        for symbol in ["_vf_text_decode", "_vf_text_forward", "_vf_text_session_new"] {
+            println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
+        }
+    }
+    for framework in [
+        "Foundation",
+        "CoreFoundation",
+        "CoreGraphics",
+        "ImageIO",
+        "Metal",
+        "Accelerate",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+}
+
+fn usable(path: &Path) -> bool {
+    path.join("include/mlx/mlx.h").is_file() && path.join("lib/libmlx.dylib").is_file()
+}
+
+/// Finds the MLX bundled with an installed oMLX app when `MLX_ROOT` is unset.
+fn installed_mlx() -> Option<PathBuf> {
+    const BUNDLE: &str = "oMLX.app/Contents/Resources/Python/framework-mlx-base/lib";
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let apps = [
+        home.as_ref()
+            .map(|home| home.join("Source/oMLX").join(BUNDLE)),
+        Some(PathBuf::from("/Applications").join(BUNDLE)),
+        home.map(|home| home.join("Applications").join(BUNDLE)),
+    ];
+    apps.into_iter().flatten().find_map(|lib| {
+        let mut pythons: Vec<_> = fs::read_dir(lib).ok()?.filter_map(Result::ok).collect();
+        pythons.sort_by_key(|entry| entry.file_name());
+        pythons
+            .into_iter()
+            .map(|entry| entry.path().join("site-packages/mlx"))
+            .find(|path| usable(path))
+    })
+}

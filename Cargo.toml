@@ -1,0 +1,25 @@
+[package]
+name = "vesperforge"
+version = "0.1.0"
+edition = "2024"
+description = "Long-context multimodal and multi-stream LLM inference engine for Apple silicon"
+license = "AGPL-3.0-only"
+repository = "https://github.com/darkskygit/Vesperforge"
+readme = "README.md"
+publish = false
+
+[features]
+default = ["flash-decode-eval"]
+flash-decode-eval = []
+
+[dependencies]
+libc = "0.2"
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+
+[build-dependencies]
+cc = "1"
