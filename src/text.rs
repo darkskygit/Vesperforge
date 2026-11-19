@@ -1,0 +1,2789 @@
+//! In-process Qwen text inference with MLX.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{CString, OsStr, c_char, c_int, c_void},
+    fmt, fs,
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path},
+    ptr::NonNull,
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    glm_embed,
+    ple,
+    precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
+    vision::ImageEmbedding,
+};
+
+const PREFILL_CHUNK: usize = 256;
+// Bound wide chunks when the prompt exceeds the release test range.
+const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
+const FLASH_FULL_PREFILL_LIMIT: usize = 256 * 1024;
+// Keep the grouped default within the qualified input range.
+const FLASH_GROUPED_PREFILL_MIN: usize = 1024;
+const FLASH_GROUPED_PREFILL_LIMIT: usize = 16 * 1024;
+const FLASH_EXTENDED_GROUPED_PREFILL_LIMIT: usize = FLASH_FULL_PREFILL_LIMIT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefillChunks {
+    Bounded(usize),
+    Full(usize),
+}
+
+impl PrefillChunks {
+    fn forward_mode(self, prompt_tokens: usize, flash_text: bool) -> ForwardMode {
+        let setting = if prompt_tokens > FLASH_GROUPED_PREFILL_LIMIT {
+            env::var_os("VESPERFORGE_FLASH_PREFILL_GROUP8_LONG")
+        } else {
+            None
+        };
+        self.forward_mode_with_long_group8(prompt_tokens, flash_text, setting.as_deref())
+    }
+
+    fn forward_mode_with_long_group8(
+        self, prompt_tokens: usize, flash_text: bool, setting: Option<&OsStr>,
+    ) -> ForwardMode {
+        let limit = if setting.is_none_or(|value| value != "0") {
+            FLASH_EXTENDED_GROUPED_PREFILL_LIMIT
+        } else {
+            FLASH_GROUPED_PREFILL_LIMIT
+        };
+        if flash_text
+            && self == Self::Full(1024)
+            && (FLASH_GROUPED_PREFILL_MIN..=limit).contains(&prompt_tokens)
+        {
+            ForwardMode::GroupedPrefill
+        } else {
+            ForwardMode::Prefill
+        }
+    }
+
+    fn end(self, start: usize, len: usize) -> usize {
+        match self {
+            Self::Bounded(width) if start < FLASH_WIDE_PREFILL_PREFIX => {
+                (start + width).min(FLASH_WIDE_PREFILL_PREFIX)
+            }
+            Self::Bounded(_) => start + PREFILL_CHUNK,
+            Self::Full(width) => start + width,
+        }
+        .min(len)
+    }
+}
+
+fn qwen4_prefill_chunk(setting: Option<&OsStr>, prompt_tokens: usize) -> PrefillChunks {
+    match setting {
+        None if prompt_tokens <= FLASH_FULL_PREFILL_LIMIT => PrefillChunks::Full(2048),
+        _ => flash_prefill_chunk(setting, prompt_tokens),
+    }
+}
+
+fn flash_prefill_chunk(setting: Option<&OsStr>, prompt_tokens: usize) -> PrefillChunks {
+    match setting {
+        None if prompt_tokens <= FLASH_FULL_PREFILL_LIMIT => PrefillChunks::Full(1024),
+        None => PrefillChunks::Bounded(1024),
+        Some(value) if value == "512" => PrefillChunks::Bounded(512),
+        Some(value) if value == "1024" => PrefillChunks::Bounded(1024),
+        Some(value) if value == "512-full" => PrefillChunks::Full(512),
+        Some(value) if value == "1024-full" => PrefillChunks::Full(1024),
+        Some(value) if value == "2048" => PrefillChunks::Full(2048),
+        Some(value) if value == "4096" => PrefillChunks::Full(4096),
+        _ => PrefillChunks::Full(PREFILL_CHUNK),
+    }
+}
+
+/// Rows per cohort prefill step. Flash keeps 2048 (two 1024-row lanes per step; a
+/// 4096-row step costs 22-24% more per row on M5). Dense Qwen keeps one 1024-row lane
+/// (at 200K W=4 on M5 Ultra, r1024 achieves 806.7 tok/s vs r2048 749.1 and r4096 698.2
+/// due to 200K SDPA + 17408-wide MLP working-set pressure). Explicit environment
+/// overrides serve discrimination runs.
+fn cohort_rows(setting: Option<&OsStr>, default: usize) -> usize {
+    setting
+        .and_then(OsStr::to_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (64..=4096).contains(rows) && rows % 64 == 0)
+        .unwrap_or(default)
+}
+
+fn qwen_default_cohort_rows(_streams: usize, _mode: PrecisionMode) -> usize {
+    1024
+}
+
+fn qwen_cohort_rows(setting: Option<&OsStr>, streams: usize, mode: PrecisionMode) -> usize {
+    cohort_rows(setting, qwen_default_cohort_rows(streams, mode))
+}
+
+fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
+    if setting.is_none_or(|value| value != "256") {
+        PrefillChunks::Full(1024)
+    } else {
+        PrefillChunks::Full(PREFILL_CHUNK)
+    }
+}
+
+#[derive(Debug)]
+pub struct TextError(pub(crate) String);
+
+impl fmt::Display for TextError {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TextError {}
+
+#[derive(Debug)]
+pub struct TextOutput {
+    pub token_id: u32,
+    pub logits: Vec<f32>,
+}
+
+/// Result of one MTP verification step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MtpStep {
+    /// Committed tokens in output order. Only the first `count` are valid.
+    pub tokens: [u32; 2],
+    pub count: usize,
+    /// Head proposal for the token after the last committed one.
+    pub draft: u32,
+}
+
+impl MtpStep {
+    pub fn committed(&self) -> &[u32] {
+        &self.tokens[..self.count]
+    }
+
+    pub fn proposal(&self) -> Option<u32> {
+        (self.draft != u32::MAX).then_some(self.draft)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MtpStats {
+    pub drafts: u64,
+    pub verify_steps: u64,
+    pub accepted: u64,
+    pub committed: u64,
+    pub folded_rows: u64,
+    pub draft_rows: u64,
+    pub valid: bool,
+    pub norm_repairs: u64,
+}
+
+#[repr(C)]
+struct NativeMtpStep {
+    tokens: [u32; 2],
+    count: u32,
+    draft: u32,
+}
+
+pub struct VisionSpan<'a> {
+    /// Index of the first image placeholder in the expanded token sequence.
+    pub offset: usize,
+    pub embedding: &'a ImageEmbedding,
+}
+
+pub struct TextModel {
+    native: NonNull<c_void>,
+    routing: KernelRouting,
+    vocab_size: usize,
+    max_context: usize,
+    spatial_merge_size: usize,
+    kind: ModelKind,
+    ple_tables: Option<Box<ple::Tables>>,
+    glm_embedding: Option<glm_embed::Table>,
+    glm_prefill_width: Option<usize>,
+    mtp: bool,
+}
+
+/// Checkpoint spellings of the Flash head root (oMLX normalizes all of them to `mtp.`).
+const FLASH_MTP_ROOTS: [&str; 4] =
+    ["mtp.", "language_model.mtp.", "model.mtp.", "model.language_model.mtp."];
+
+/// Which families load their MTP head whenever the checkpoint ships one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AutoMtp {
+    dense: bool,
+    flash: bool,
+}
+
+impl AutoMtp {
+    const OFF: Self = Self { dense: false, flash: false };
+}
+
+#[derive(Clone, Copy)]
+enum LoadMode {
+    Any,
+    Batch,
+    FlashBatch,
+    GlmSparseNax,
+}
+
+impl TextModel {
+    /// Load the indexed MLX safetensors checkpoint and its affine quantization settings.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Any, false, AutoMtp::OFF, |_| Ok(()))
+    }
+
+    /// Load a Qwen3.8-27B (`language_model.mtp.*`) or Flash-Next (`mtp.*`) checkpoint
+    /// with its draft head.
+    pub fn load_mtp(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Any, true, AutoMtp::OFF, |_| Ok(()))
+    }
+
+    /// Whether sessions can draft with the native MTP head.
+    pub fn mtp_loaded(&self) -> bool {
+        self.mtp
+    }
+
+    /// Group the prefill segments available to the scheduler.
+    pub fn prefill_batch_enabled(&self) -> bool {
+        self.kind != ModelKind::Qwen27
+            || env::var_os("VESPERFORGE_QWEN27_PREFILL_BATCH").is_none_or(|v| v != "0")
+    }
+
+    /// Run one ordered cohort and report each session's chunks and optional seed.
+    pub fn prefill_cohort(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+    ) -> Result<Vec<CohortPrefill>, TextError> {
+        let plan = sessions.first().ok_or_else(|| TextError("empty prefill cohort".into()))?.plan;
+        if sessions.len() > 4 || sessions.iter().any(|s| {
+            !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
+        }) {
+            return Err(TextError("cohort prefill needs up to four pending sessions with one plan".into()));
+        }
+        let (rounds, rows, max_segment) = match self.kind() {
+            ModelKind::Glm53 => {
+                let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
+                ((4096 / seg).max(1), 4096, seg)
+            }
+            ModelKind::FlashNext => {
+                let rows = cohort_rows(
+                    env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
+                    2048,
+                );
+                (rows.div_ceil(1024).clamp(1, 4), rows, 1024)
+            }
+            ModelKind::Qwen4Moe35B => {
+                let rows = cohort_rows(
+                    env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
+                    2048,
+                );
+                let seg = rows.min(2048);
+                (rows.div_ceil(seg).clamp(1, 4), rows, seg)
+            }
+            ModelKind::Qwen27 => {
+                let mode = if sessions.iter().any(|s| s.precision_mode == PrecisionMode::Exact) {
+                    PrecisionMode::Exact
+                } else {
+                    PrecisionMode::Auto
+                };
+                let rows = qwen_cohort_rows(
+                    env::var_os("VESPERFORGE_QWEN_COHORT_ROWS").as_deref(),
+                    sessions.len(),
+                    mode,
+                );
+                (1, rows, 1024)
+            }
+            ModelKind::Moss => unreachable!("MOSS has no text sessions"),
+        };
+        let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
+        let layout = cohort_layout_with_max(&pending, rounds, rows, max_segment);
+        let segments: Vec<_> = layout.iter().map(|(lane, range)| {
+            let p = pending[*lane];
+            NativeCohortSegment {
+                session: sessions[*lane].native.as_ptr(),
+                tokens: p.tokens[range.start..].as_ptr(),
+                positions: p.positions[range.start..].as_ptr().cast(),
+                rows: range.len() as u32,
+                flags: u32::from(range.end == p.tokens.len()),
+            }
+        }).collect();
+        let mut seeds = vec![0; segments.len()];
+        let result = native_call(|error, capacity| unsafe {
+            vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
+                                    plan.for_prefill().bits(), error, capacity)
+        });
+        if let Err(error) = result {
+            // A failed native step may have advanced some caches. Require a new prefill.
+            for session in sessions {
+                session.pending_prefill = None;
+            }
+            return Err(error);
+        }
+        let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
+        for ((lane, range), seed) in layout.into_iter().zip(seeds) {
+            let session = &mut sessions[lane];
+            let pending = session.pending_prefill.as_mut().expect("validated prefill");
+            pending.cursor = range.end;
+            outcomes[lane].chunks.push(range.len());
+            if range.end == pending.tokens.len() {
+                let pending = session.pending_prefill.take().expect("complete prefill");
+                session.complete_prefill(range.end, pending.next_position);
+                outcomes[lane].seed = Some(seed);
+            }
+        }
+        Ok(outcomes)
+    }
+
+    pub fn prefill_batch_greedy(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+    ) -> Result<Option<Vec<u32>>, TextError> {
+        let Some((rows, complete)) = sessions.first().and_then(|s| s.next_prefill_chunk()) else {
+            return Err(TextError("no batch prefill chunk is available".into()));
+        };
+        let plan = sessions[0].plan;
+        if self.kind != ModelKind::Qwen27 || !(2..=4).contains(&sessions.len()) || !(2..=1024).contains(&rows)
+            || sessions.iter().any(|s| {
+                !std::ptr::eq(s.model, self) || s.next_prefill_chunk() != Some((rows, complete))
+                    || s.plan != plan
+            })
+        {
+            return Err(TextError("batch prefill needs equal Dense Qwen chunks".into()));
+        }
+        let lanes: Vec<_> = sessions.iter().map(|s| {
+            let p = s.pending_prefill.as_ref().expect("validated prefill");
+            NativePrefillLane {
+                session: s.native.as_ptr(),
+                tokens: p.tokens[p.cursor..].as_ptr(),
+                positions: p.positions[p.cursor..].as_ptr().cast(),
+            }
+        }).collect();
+        let mut next = vec![0; lanes.len()];
+        let next_ptr = if complete { next.as_mut_ptr() } else { std::ptr::null_mut() };
+        let result = native_call(|error, capacity| unsafe {
+            vf_qwen27_prefill_batch_p(lanes.as_ptr(), lanes.len(), rows as i32, next_ptr,
+                                      plan.for_prefill().bits(), error, capacity)
+        });
+        for session in sessions {
+            let mut p = session.pending_prefill.take().expect("validated prefill");
+            if result.is_ok() {
+                p.cursor += rows;
+                if complete {
+                    session.complete_prefill(p.cursor, p.next_position);
+                } else {
+                    session.pending_prefill = Some(p);
+                }
+            }
+        }
+        result.map(|()| complete.then_some(next))
+    }
+
+    /// Load a model for the shared text batch entry point.
+    pub fn load_batch(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_batch_with(path, |_| Ok(()))
+    }
+
+    /// Configure the model-family allocator after validation and before loading weights.
+    pub fn load_batch_with(
+        path: impl AsRef<Path>,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false, AutoMtp::OFF, before_weights)
+    }
+
+    /// Load a batch checkpoint, opportunistic native MTP for Dense Qwen when available.
+    pub fn load_batch_auto_mtp(
+        path: impl AsRef<Path>,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false,
+                             AutoMtp { dense: true, flash: false }, before_weights)
+    }
+
+    /// Load a batch checkpoint with opportunistic native MTP: Dense Qwen when `dense` and
+    /// Flash-Next when `flash` is set, whenever the checkpoint ships the head.
+    pub fn load_batch_auto_mtp_with(
+        path: impl AsRef<Path>,
+        dense: bool,
+        flash: bool,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false, AutoMtp { dense, flash },
+                              before_weights)
+    }
+
+    /// Load a batch checkpoint with its MTP head (Dense Qwen or Flash-Next).
+    pub fn load_batch_mtp(
+        path: impl AsRef<Path>,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, true, AutoMtp::OFF, before_weights)
+    }
+
+    /// Load a Flash-Next checkpoint for existing batch callers.
+    pub fn load_flash_batch(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::FlashBatch, false, AutoMtp::OFF, |_| Ok(()))
+    }
+
+    fn load_checkpoint(
+        path: &Path, mode: LoadMode, mtp: bool, auto_mtp: AutoMtp,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        let raw: serde_json::Value = read_json(&path.join("config.json"))?;
+        let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
+        if is_glm {
+            if matches!(mode, LoadMode::FlashBatch) {
+                return Err(TextError("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
+            }
+            before_weights(false).map_err(|err| TextError(err.to_string()))?;
+            return Self::load_glm(path, raw, matches!(mode, LoadMode::GlmSparseNax), mtp);
+        }
+        if matches!(mode, LoadMode::GlmSparseNax) {
+            return Err(TextError("--glm-sparse-nax requires a GLM checkpoint".into()));
+        }
+        let cfg: Config = serde_json::from_value(raw)
+            .map_err(|err| file_error(&path.join("config.json"), err))?;
+        let family = cfg.family()?;
+        let flash_next = family != ModelFamily::Dense27B;
+        let auto = if flash_next { auto_mtp.flash } else { auto_mtp.dense };
+        let mtp = mtp || (auto && {
+            std::fs::read_to_string(path.join("model.safetensors.index.json")).is_ok_and(|index| {
+                if flash_next {
+                    FLASH_MTP_ROOTS
+                        .iter()
+                        .any(|root| index.contains(&format!("\"{root}fc_embedding.")))
+                } else {
+                    index.contains("\"language_model.mtp.")
+                }
+            })
+        });
+        if matches!(mode, LoadMode::FlashBatch) && !flash_next {
+            return Err(TextError("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
+        }
+        let eos = cfg.primary_eos()?;
+        let plan = cfg.layer_plan(family)?;
+        let text = &cfg.text_config;
+        let flash = &text.flash;
+        let quant = &cfg.quantization;
+        check_quantization(quant.group_size, quant.bits, &quant.mode)?;
+        before_weights(flash_next).map_err(|err| TextError(err.to_string()))?;
+
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_model_new(
+                plan.as_ptr(),
+                plan.len(),
+                eos,
+                flash.num_experts_per_tok,
+                text.norm_topk_prob,
+                quant.group_size,
+                quant.bits,
+                text.rope_parameters.yarn_4x(text.max_position_embeddings),
+                !flash_next,
+                &mut native,
+                err,
+                cap,
+            )
+        })?;
+        let model = Self {
+            native: NonNull::new(native).expect("successful native model creation"),
+            routing: KernelRouting::from_env(),
+            vocab_size: text.vocab_size,
+            max_context: text.max_position_embeddings,
+            kind: family.kind(),
+            ple_tables: None,
+            glm_embedding: None,
+            glm_prefill_width: None,
+            mtp,
+            spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
+        };
+        if flash_next {
+            native_call(|err, cap| unsafe {
+                vf_flash_geometry_config(
+                    model.native.as_ptr(),
+                    text.hidden_size as i32,
+                    flash.hc_lowrank as i32,
+                    text.num_attention_heads as i32,
+                    text.num_key_value_heads as i32,
+                    text.linear_num_key_heads as i32,
+                    text.linear_num_value_heads as i32,
+                    flash.num_experts as i32,
+                    flash.moe_intermediate_size.unwrap_or(640) as i32,
+                    flash.shared_expert_intermediate_size.unwrap_or(640) as i32,
+                    flash.ple_head_width() as i32,
+                    err,
+                    cap,
+                )
+            })?;
+        }
+
+        let ple_prefix = plan
+            .iter()
+            .position(|flags| flags & 2 != 0)
+            .map(ple::prefix);
+        if mtp {
+            native_call(|err, cap| unsafe { vf_text_mtp_request(model.native.as_ptr(), err, cap) })?;
+            if flash_next {
+                native_call(|err, cap| unsafe {
+                    vf_flash_mtp_config(
+                        model.native.as_ptr(),
+                        flash.mtp_num_experts.unwrap_or(0),
+                        flash.mtp_num_experts_per_tok.unwrap_or(0),
+                        err,
+                        cap,
+                    )
+                })?;
+            }
+        }
+        let accepts = move |name: &str| {
+            is_text_tensor(name)
+                || (mtp && name.starts_with("language_model.mtp."))
+                || (mtp && flash_next && FLASH_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
+        };
+        model.finish_load(
+            path, quant, accepts, false, ple_prefix.as_deref().map(|prefix| (prefix, flash.ple_head_width())),
+        )
+    }
+
+    /// Load a GLM checkpoint with long indexed NAX prefill enabled.
+    pub fn load_glm_sparse_nax(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_glm_sparse_nax_with(path, |_| Ok(()))
+    }
+
+    /// Load a GLM checkpoint with long indexed NAX prefill and its NextN MTP head.
+    pub fn load_glm_sparse_nax_mtp(path: impl AsRef<Path>) -> Result<Self, TextError> {
+        Self::load_glm_sparse_nax_mtp_with(path, |_| Ok(()))
+    }
+
+    /// Set the allocator before loading GLM weights with the long NAX route enabled.
+    pub fn load_glm_sparse_nax_with(
+        path: impl AsRef<Path>,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::GlmSparseNax, false, AutoMtp::OFF, before_weights)
+    }
+
+    /// Set the allocator before loading GLM weights with long NAX prefill and NextN MTP.
+    pub fn load_glm_sparse_nax_mtp_with(
+        path: impl AsRef<Path>,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(path.as_ref(), LoadMode::GlmSparseNax, true, AutoMtp::OFF, before_weights)
+    }
+
+    fn load_glm(
+        path: &Path,
+        raw: serde_json::Value,
+        sparse_nax: bool,
+        mtp: bool,
+    ) -> Result<Self, TextError> {
+        let cfg: crate::glm53::Config = Deserialize::deserialize(&raw)
+            .map_err(|err| file_error(&path.join("config.json"), err))?;
+        cfg.text_config.check()?;
+        let quant = &cfg.quantization;
+        check_quantization(quant.group_size, quant.bits, &quant.mode)?;
+        let width = env::var("VESPERFORGE_GLM_PREFILL_CHUNK").ok();
+        let width = crate::glm53::prefill_width(width.as_deref());
+        if sparse_nax && width != 1024 && width != 2048 {
+            return Err(TextError(
+                "--glm-sparse-nax requires a GLM prefill chunk of 1024 or 2048".into(),
+            ));
+        }
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_glm_model_new(quant.group_size, quant.bits, &mut native, err, cap)
+        })?;
+        let model = Self {
+            native: NonNull::new(native).expect("successful GLM model creation"),
+            routing: KernelRouting::from_env(),
+            vocab_size: cfg.text_config.vocab_size,
+            max_context: cfg.text_config.max_position_embeddings,
+            spatial_merge_size: 2,
+            kind: ModelKind::Glm53,
+            ple_tables: None,
+            glm_embedding: None,
+            mtp,
+            glm_prefill_width: Some(width),
+        };
+        let sort_prefill = crate::glm53::sort_prefill(width);
+        let own_conv_tail = crate::glm53::own_conv_tail(width);
+        let verify_conv_tail = crate::glm53::verify_conv_tail();
+        let sparse_prefill_tiles = crate::glm53::sparse_prefill_tiles(width);
+        let indexed_prefill = sparse_nax || crate::glm53::indexed_prefill(width);
+        let long_indexed_prefill =
+            sparse_nax || (indexed_prefill && crate::glm53::long_indexed_prefill());
+        let kda_prefill_prework = crate::glm53::kda_prefill_prework(width);
+        let pair_prefill_layers = crate::glm53::pair_prefill_layers(width);
+        if sort_prefill || own_conv_tail || sparse_prefill_tiles > 1
+            || indexed_prefill || kda_prefill_prework || pair_prefill_layers
+        {
+            native_call(|err, cap| unsafe {
+                vf_glm_model_prefill_options(
+                    model.native.as_ptr(), sort_prefill, own_conv_tail, verify_conv_tail,
+                    sparse_prefill_tiles, indexed_prefill, kda_prefill_prework, pair_prefill_layers,
+                    long_indexed_prefill, err, cap,
+                )
+            })?;
+        }
+        if mtp {
+            let eos = crate::glm53::mtp_eos(path, &raw, cfg.text_config.vocab_size)?;
+            native_call(|err, cap| unsafe {
+                vf_text_mtp_request(model.native.as_ptr(), err, cap)
+            })?;
+            native_call(|err, cap| unsafe {
+                vf_glm_mtp_set_eos(model.native.as_ptr(), eos.as_ptr(), eos.len(), err, cap)
+            })?;
+            model.finish_load(path, quant, |name| crate::glm53::text_tensor_with_mtp(name, true), true, None)
+        } else {
+            model.finish_load(path, quant, crate::glm53::text_tensor, true, None)
+        }
+    }
+
+    fn finish_load(
+        self,
+        path: &Path,
+        quant: &Quantization,
+        accepts: impl Fn(&str) -> bool,
+        needs_index: bool,
+        ple: Option<(&str, usize)>,
+    ) -> Result<Self, TextError> {
+        let mut model = self;
+        // Native kernels read exact-preserving routes from the model, never from getenv.
+        unsafe { vf_text_model_set_routing(model.native.as_ptr(), &model.routing) };
+        let mapped_ple = ple.and_then(|(prefix, head_width)| {
+            let ple_mmap_setting = env::var_os("VESPERFORGE_FLASH_PLE_MMAP");
+            let enabled = match ple_mmap_setting.as_deref() {
+                Some(value) => value == "1",
+                None => model.kind == ModelKind::Qwen4Moe35B,
+            };
+            if !enabled {
+                return None;
+            }
+            let shard_quant = |shard| {
+                quant.overrides.get(&format!("{prefix}{shard}")).map_or(
+                    (quant.group_size, quant.bits),
+                    |spec| (spec.group_size, spec.bits),
+                )
+            };
+            let (group_size, bits) = shard_quant(0);
+            let layout = ple::Layout::for_geometry(head_width, group_size, bits)?;
+            // MappedSource supports 160-wide and 128-wide Q4/g32 output rows.
+            (matches!(layout, ple::Layout::Q4G32Width160 | ple::Layout::Q4G32Width128)
+                && (1..ple::SHARDS).all(|shard| shard_quant(shard) == (group_size, bits)))
+                .then_some((prefix, layout))
+        });
+        for (prefix, spec) in &quant.overrides {
+            if !accepts(prefix) {
+                continue;
+            }
+            spec.validate()?;
+            let prefix = cstring(prefix.as_bytes())?;
+            native_call(|err, cap| unsafe {
+                vf_text_quantization(
+                    model.native.as_ptr(),
+                    prefix.as_ptr(),
+                    spec.group_size,
+                    spec.bits,
+                    err,
+                    cap,
+                )
+            })?;
+        }
+
+        let index_path = path.join("model.safetensors.index.json");
+        if index_path
+            .try_exists()
+            .map_err(|err| file_error(&index_path, err))?
+        {
+            let index: Index = read_json(&index_path)?;
+            let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (name, shard) in index.weight_map {
+                if accepts(&name) {
+                    shards.entry(shard).or_default().push(name);
+                }
+            }
+            let mut shards = shards
+                .into_iter()
+                .map(|(filename, names)| Ok((path.join(checkpoint_shard(&filename)?), names)))
+                .collect::<Result<Vec<_>, TextError>>()?;
+            let (group_size, bits) = quant.overrides.get(glm_embed::PREFIX).map_or(
+                (quant.group_size, quant.bits), |spec| (spec.group_size, spec.bits),
+            );
+            if model.glm_prefill_width.is_some()
+                && (group_size, bits) == (64, 8)
+                && env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref() != Some(OsStr::new("0"))
+            {
+                let mut loader = glm_embed::Loader::default();
+                let mut compatible = true;
+                for (shard, names) in &shards {
+                    if !loader.add(shard, names).map_err(|err| file_error(shard, err))? {
+                        compatible = false;
+                        break;
+                    }
+                }
+                if compatible && let Some(table) = loader.finish() {
+                    let [weight, scales, biases] = table.pointers();
+                    // The view borrows the mappings until the native model is destroyed.
+                    unsafe {
+                        vf_glm_set_mmap_embedding(model.native.as_ptr(), weight, scales, biases);
+                    }
+                    model.glm_embedding = Some(table);
+                    for (_, names) in &mut shards {
+                        names.retain(|name| !glm_embed::NAMES.contains(&name.as_str()));
+                    }
+                }
+            }
+            if let Some((prefix, layout)) = mapped_ple {
+                let mut loader = ple::Loader::new(layout);
+                let mut compatible = true;
+                for (shard, names) in &shards {
+                    let candidates = ple::indexed_names(prefix, names);
+                    if !loader
+                        .indexed(shard, candidates)
+                        .map_err(|err| file_error(shard, err))?
+                    {
+                        compatible = false;
+                        break;
+                    }
+                }
+                if compatible && let Some(tables) = loader.finish() {
+                    model.set_ple_tables(tables);
+                    for (_, names) in &mut shards {
+                        names.retain(|name| !ple::is_tensor(prefix, name));
+                    }
+                }
+            }
+            for (shard, names) in shards {
+                if !names.is_empty() {
+                    model.load_shard(&shard, &names)?;
+                }
+            }
+        } else if needs_index {
+            return Err(TextError(
+                "GLM checkpoint requires a SafeTensors shard index".into(),
+            ));
+        } else {
+            let shard = path.join("model.safetensors");
+            let mut names = Vec::new();
+            if let Some((prefix, layout)) = mapped_ple {
+                let mut loader = ple::Loader::new(layout);
+                if let Some(keys) = loader
+                    .single(&shard, prefix)
+                    .map_err(|err| file_error(&shard, err))?
+                    && let Some(tables) = loader.finish()
+                {
+                    names.extend(keys.into_iter().filter(|name| {
+                        accepts(name)
+                            && name != "language_model.lm_head"
+                            && !ple::is_tensor(prefix, name)
+                    }));
+                    if names.is_empty() {
+                        return Err(file_error(&shard, "missing text tensors"));
+                    }
+                    model.set_ple_tables(tables);
+                }
+            }
+            model.load_shard(&shard, &names)?;
+        }
+        native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
+        Ok(model)
+    }
+
+    fn set_ple_tables(&mut self, tables: ple::Tables) {
+        let tables = Box::new(tables);
+        // SAFETY: The allocation remains stable until native model destruction.
+        unsafe {
+            vf_text_set_ple_source(
+                self.native.as_ptr(),
+                (&*tables as *const ple::Tables).cast(),
+                tables.rows(),
+                tables.pack_rows(),
+            );
+        }
+        self.ple_tables = Some(tables);
+    }
+
+    fn load_shard(&self, shard: &Path, names: &[String]) -> Result<(), TextError> {
+        let filename = cstring(shard.as_os_str().as_bytes())?;
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| cstring(name.as_bytes()))
+            .collect::<Result<_, _>>()?;
+        let ptrs: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        native_call(|err, cap| unsafe {
+            vf_text_load_shard(
+                self.native.as_ptr(),
+                filename.as_ptr(),
+                ptrs.as_ptr(),
+                ptrs.len(),
+                err,
+                cap,
+            )
+        })
+    }
+
+    /// Return whether this checkpoint uses the GLM execution path.
+    pub fn is_glm(&self) -> bool {
+        self.glm_prefill_width.is_some()
+    }
+
+    /// Model family for precision certification lookups.
+    pub fn kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    /// Return whether this checkpoint uses the Flash batch and cohort paths.
+    pub fn is_flash_next(&self) -> bool {
+        matches!(self.kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
+    }
+
+    /// Exact-preserving kernel routes parsed from the environment at load.
+    pub fn routing(&self) -> KernelRouting {
+        self.routing
+    }
+
+    /// Enable the Flash JSONL compute profile after acquiring a scoped allocator.
+    pub fn enable_flash_batch_defaults(&mut self) -> Result<(), TextError> {
+        if !self.is_flash_next() {
+            return Err(TextError(
+                "Flash batch defaults require a Flash-Next checkpoint".into(),
+            ));
+        }
+        unsafe { vf_text_flash_batch_defaults(self.native.as_ptr()) };
+        Ok(())
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Advance independent, prefilled text sessions by one greedy token each.
+    /// Each lane owns its cache and context budget. The caller retires lanes at EOS.
+    pub fn decode_batch_greedy(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+    ) -> Result<Vec<u32>, TextError> {
+        self.decode_batch_readout(lanes, None, None)
+    }
+
+    /// Decode one tick and report a device-side health record per lane. A lane with
+    /// non-finite logits reports `finite == 0` instead of failing the tick. All lanes must
+    /// share one precision plan.
+    pub fn decode_batch_observed(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+        margins: Option<&mut [f32]>,
+        health: &mut [VfHealth],
+    ) -> Result<Vec<u32>, TextError> {
+        if health.len() != lanes.len() {
+            return Err(TextError("one health record per lane is required".into()));
+        }
+        self.decode_batch_readout(lanes, margins, Some(health))
+    }
+
+    /// Return one top-two margin per lane for exactness diagnostics.
+    pub fn decode_batch_greedy_with_margins(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+    ) -> Result<(Vec<u32>, Vec<f32>), TextError> {
+        let mut margins = vec![0.0; lanes.len()];
+        let tokens = self.decode_batch_readout(lanes, Some(&mut margins), None)?;
+        Ok((tokens, margins))
+    }
+
+    fn decode_batch_readout(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32)],
+        margins: Option<&mut [f32]>,
+        health: Option<&mut [VfHealth]>,
+    ) -> Result<Vec<u32>, TextError> {
+        if !(self.is_flash_next() || self.kind == ModelKind::Qwen27 || self.is_glm()) || !(1..=4).contains(&lanes.len()) {
+            return Err(TextError(
+                "batch decode needs 1 to 4 Flash-Next, Qwen 27B or GLM sessions".into(),
+            ));
+        }
+        let glm_schedule = lanes[0].0.glm_decode_schedule;
+        let plan = lanes[0].0.plan;
+        let mut inputs = Vec::with_capacity(lanes.len());
+        for (session, token) in lanes.iter() {
+            if !std::ptr::eq(session.model, self) || !session.ready {
+                return Err(TextError("decode lanes must be ready sessions of one model".into()));
+            }
+            if session.plan != plan {
+                return Err(TextError("decode lanes must share one precision plan".into()));
+            }
+            if session.glm_decode_schedule != glm_schedule {
+                return Err(TextError("GLM decode lanes must use one schedule".into()));
+            }
+            session.check_ids(&[*token], session.consumed)?;
+            session.next_position.checked_add(1)
+                .ok_or_else(|| TextError("text position overflow".into()))?;
+            inputs.push(NativeDecodeLane {
+                session: session.native.as_ptr(),
+                token: *token,
+                position: session.next_position,
+            });
+        }
+        if let [(session, token)] = lanes {
+            let health = health.map(|records| &mut records[0]);
+            return if let Some(margins) = margins {
+                let mut result = session.output();
+                session.decode_with_readout(*token, Readout::Logits(&mut result), health)?;
+                margins[0] = top_two_margin(&result.logits);
+                Ok(vec![result.token_id])
+            } else {
+                session.decode_greedy_observed(*token, health).map(|id| vec![id])
+            };
+        }
+        let mut output = vec![0; lanes.len()];
+        for (session, _) in lanes.iter_mut() {
+            session.ready = false;
+        }
+        let margins = margins.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr);
+        let health = health.map_or(std::ptr::null_mut(), <[VfHealth]>::as_mut_ptr);
+        native_call(|err, cap| unsafe {
+            if let Some(schedule) = glm_schedule {
+                vf_glm_decode_batch_p(
+                    inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins,
+                    schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
+                )
+            } else {
+                let decode = if self.kind == ModelKind::Qwen27 { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
+                       health, err, cap)
+            }
+        })?;
+        for (session, _) in lanes.iter_mut() {
+            session.consumed += 1;
+            session.next_position += 1;
+            session.ready = true;
+        }
+        Ok(output)
+    }
+
+    pub fn session(&self, context_len: usize) -> Result<TextSession<'_>, TextError> {
+        if !(1..=self.max_context).contains(&context_len) {
+            return Err(TextError(format!(
+                "context length must be within 1..={}",
+                self.max_context
+            )));
+        }
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_session_new_bounded(self.native.as_ptr(), context_len, &mut native, err, cap)
+        })?;
+        Ok(TextSession {
+            model: self,
+            native: NonNull::new(native).expect("successful native session creation"),
+            context_len,
+            consumed: 0,
+            next_position: 0,
+            ready: false,
+            pending_prefill: None,
+            plan: Plan::EXACT,
+            precision_mode: PrecisionMode::Auto,
+            savepoints: Vec::new(),
+            glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
+            device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
+        })
+    }
+}
+
+impl Drop for TextModel {
+    fn drop(&mut self) {
+        unsafe { vf_text_model_free(self.native.as_ptr()) }
+    }
+}
+
+pub struct TextSession<'a> {
+    model: &'a TextModel,
+    native: NonNull<c_void>,
+    context_len: usize,
+    consumed: usize,
+    next_position: i32,
+    ready: bool,
+    pending_prefill: Option<TextPrefill>,
+    device_argmax: bool,
+    glm_decode_schedule: Option<u32>,
+    plan: Plan,
+    precision_mode: PrecisionMode,
+    savepoints: Vec<Savepoint>,
+}
+
+/// Opaque handle of a session savepoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SavepointId(u64);
+
+/// Rust-side half of a savepoint. The native half keeps the cache marks.
+#[derive(Clone, Copy, Debug)]
+struct Savepoint {
+    id: SavepointId,
+    consumed: usize,
+    next_position: i32,
+}
+
+/// Session transactions nest at most two levels: the prompt frontier and one step.
+pub const MAX_SAVEPOINT_DEPTH: usize = 2;
+
+/// Device-side comparison of the exact and a candidate readout of one position.
+/// Mirrors `vf::plan_compare::DualStats`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct DualStats {
+    /// KL(exact || candidate) over the full vocabulary, in nats.
+    pub kl_full: f32,
+    /// KL over the exact top 128 tokens plus one tail bucket.
+    pub kl_top128: f32,
+    pub exact_margin: f32,
+    pub cand_margin: f32,
+    /// Negative log-likelihood of the target token (NaN, serialized as null, without one).
+    pub nll_exact: f32,
+    pub nll_cand: f32,
+    pub exact_top1: u32,
+    pub cand_top1: u32,
+    pub finite: u8,
+    #[serde(skip)]
+    reserved: [u8; 3],
+}
+
+struct TextPrefill {
+    tokens: Vec<u32>,
+    positions: Vec<[i32; 3]>,
+    next_position: i32,
+    schedule: PrefillChunks,
+    cursor: usize,
+}
+
+#[derive(Clone, Default)]
+pub struct CohortPrefill {
+    pub chunks: Vec<usize>,
+    pub seed: Option<u32>,
+}
+
+#[cfg(test)]
+fn cohort_layout(
+    pending: &[&TextPrefill],
+    rounds: usize,
+    budget: usize,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    cohort_layout_with_max(pending, rounds, budget, 1024)
+}
+
+fn cohort_layout_with_max(
+    pending: &[&TextPrefill],
+    rounds: usize,
+    mut budget: usize,
+    max_segment: usize,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut cursors: Vec<_> = pending.iter().map(|p| p.cursor).collect();
+    let mut layout = Vec::new();
+    for _ in 0..rounds {
+        let before = layout.len();
+        for (lane, (p, cursor)) in pending.iter().zip(&mut cursors).enumerate() {
+            if *cursor == p.tokens.len() {
+                continue;
+            }
+            let step = (p.schedule.end(*cursor, p.tokens.len()) - *cursor).min(max_segment);
+            let unaligned_tail = *cursor + step == p.tokens.len() && step % 64 != 0;
+            if unaligned_tail {
+                if layout.is_empty() && step <= budget {
+                    layout.push((lane, *cursor..*cursor + step));
+                    return layout;
+                }
+                continue;
+            }
+            if step > budget {
+                continue;
+            }
+            let end = *cursor + step;
+            layout.push((lane, *cursor..end));
+            *cursor = end;
+            budget -= step;
+            if budget == 0 {
+                return layout;
+            }
+        }
+        if layout.len() == before {
+            break;
+        }
+    }
+    if layout.is_empty()
+        && let Some((lane, p)) = pending.iter().enumerate().find(|(_, p)| p.cursor < p.tokens.len())
+    {
+        let rows = (p.schedule.end(p.cursor, p.tokens.len()) - p.cursor)
+            .min(max_segment)
+            .min(budget.max(1));
+        layout.push((lane, p.cursor..p.cursor + rows));
+    }
+    layout
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardMode {
+    Prefill,
+    GroupedPrefill,
+    Decode,
+}
+
+enum Readout<'a> {
+    None,
+    Logits(&'a mut TextOutput),
+    Token(&'a mut u32),
+}
+
+impl TextSession<'_> {
+    /// Precision plan of every later forward call of this session.
+    pub fn plan(&self) -> Plan {
+        self.plan
+    }
+
+    /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
+    pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
+        self.plan = plan.validate().map_err(TextError)?;
+        Ok(())
+    }
+
+    /// Precision mode governing adaptive cohort scheduling defaults.
+    pub fn precision_mode(&self) -> PrecisionMode {
+        self.precision_mode
+    }
+
+    /// Record the requested/admitted precision mode for this session.
+    pub fn set_precision_mode(&mut self, mode: PrecisionMode) {
+        self.precision_mode = mode;
+    }
+
+    pub fn prefill(&mut self, token_ids: &[u32]) -> Result<TextOutput, TextError> {
+        self.prefill_with_vision(token_ids, &[])
+    }
+
+    /// Record a savepoint of a ready session. Append-only caches record lengths only and
+    /// overwritten states keep their current handles, so no cache bytes are copied.
+    pub fn savepoint(&mut self) -> Result<SavepointId, TextError> {
+        if !self.ready || self.pending_prefill.is_some() {
+            return Err(TextError("a savepoint needs a ready session".into()));
+        }
+        if self.savepoints.len() >= MAX_SAVEPOINT_DEPTH {
+            return Err(TextError("session transactions nest at most two levels".into()));
+        }
+        let mut id = 0;
+        native_call(|err, cap| unsafe {
+            vf_text_session_savepoint(self.native.as_ptr(), &mut id, err, cap)
+        })?;
+        let id = SavepointId(id);
+        self.savepoints.push(Savepoint { id, consumed: self.consumed, next_position: self.next_position });
+        Ok(id)
+    }
+
+    /// Restore the session to `id`. The savepoint stays active; newer ones are released.
+    /// A rollback also recovers a session whose last forward call failed.
+    pub fn rollback(&mut self, id: SavepointId) -> Result<(), TextError> {
+        let index = self.savepoint_index(id)?;
+        native_call(|err, cap| unsafe {
+            vf_text_session_rollback(self.native.as_ptr(), id.0, err, cap)
+        })?;
+        let mark = self.savepoints[index];
+        self.savepoints.truncate(index + 1);
+        self.consumed = mark.consumed;
+        self.next_position = mark.next_position;
+        self.pending_prefill = None;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Keep the current state and release `id` and every newer savepoint.
+    pub fn commit(&mut self, id: SavepointId) -> Result<(), TextError> {
+        let index = self.savepoint_index(id)?;
+        native_call(|err, cap| unsafe {
+            vf_text_session_commit(self.native.as_ptr(), id.0, err, cap)
+        })?;
+        self.savepoints.truncate(index);
+        Ok(())
+    }
+
+    /// Number of active savepoints.
+    pub fn savepoint_depth(&self) -> usize {
+        self.savepoints.len()
+    }
+
+    /// Tokens consumed so far (prompt and decoded inputs).
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+
+    /// Decode `token` once with `candidate` and once with the exact plan from the same state,
+    /// compare both readouts on the device and keep the exact state. Returns the exact greedy
+    /// token. `target`, when given, scores the next token's likelihood under both plans.
+    pub fn dual_decode(
+        &mut self, token: u32, candidate: Plan, target: Option<u32>,
+    ) -> Result<(u32, DualStats), TextError> {
+        let previous = self.plan;
+        let step = self.savepoint()?;
+        let result = (|| {
+            self.set_plan(candidate)?;
+            self.capture_scores(1)?;
+            self.decode_greedy(token)?;
+            self.rollback(step)?;
+            self.set_plan(Plan::EXACT)?;
+            self.capture_scores(0)?;
+            let next = self.decode_greedy(token)?;
+            self.capture_scores(-1)?;
+            self.commit(step)?;
+            let mut stats = DualStats::default();
+            native_call(|err, cap| unsafe {
+                vf_text_session_compare(self.native.as_ptr(), target.unwrap_or(u32::MAX), &mut stats, err, cap)
+            })?;
+            Ok((next, stats))
+        })();
+        if result.is_err() {
+            // Leave a usable session: drop captures and return to the state before the call.
+            let _ = self.capture_scores(-1);
+            if self.savepoint_index(step).is_ok() {
+                let _ = self.rollback(step);
+                let _ = self.commit(step);
+            }
+        }
+        self.plan = previous;
+        result
+    }
+
+    /// Feed more tokens into a ready session (a follow-up turn or a probe question) in
+    /// prefill chunks and return the greedy next token. Prefill drops decode-only knobs.
+    pub fn extend_greedy(&mut self, tokens: &[u32]) -> Result<u32, TextError> {
+        if !self.ready || self.pending_prefill.is_some() {
+            return Err(TextError("extending needs a ready session".into()));
+        }
+        self.check_ids(tokens, self.consumed)?;
+        let first = self.next_position;
+        let positions: Vec<[i32; 3]> = (0..tokens.len())
+            .map(|offset| i32::try_from(offset).ok().and_then(|offset| first.checked_add(offset)).map(|p| [p; 3]))
+            .collect::<Option<_>>()
+            .ok_or_else(|| TextError("text position overflow".into()))?;
+        let schedule = self.prefill_schedule(tokens.len());
+        self.ready = false;
+        let mut token = 0;
+        let mut start = 0;
+        while start < tokens.len() {
+            let end = schedule.end(start, tokens.len());
+            let readout = if end == tokens.len() { Readout::Token(&mut token) } else { Readout::None };
+            self.forward(&tokens[start..end], &positions[start..end], &[], ForwardMode::Prefill, readout)?;
+            start = end;
+        }
+        self.consumed += tokens.len();
+        self.next_position = first + tokens.len() as i32;
+        self.ready = true;
+        Ok(token)
+    }
+
+    /// Keep the current recurrent states in probe `slot` (handles only).
+    pub fn state_probe_capture(&mut self, slot: u32) -> Result<(), TextError> {
+        let mut unused = 0.0;
+        native_call(|err, cap| unsafe {
+            vf_text_session_state_probe(self.native.as_ptr(), 0, slot, &mut unused, err, cap)
+        })
+    }
+
+    /// Relative Frobenius distance between probe `slot` and the current recurrent states.
+    pub fn state_probe_distance(&mut self, slot: u32) -> Result<f32, TextError> {
+        let mut distance = 0.0;
+        native_call(|err, cap| unsafe {
+            vf_text_session_state_probe(self.native.as_ptr(), 1, slot, &mut distance, err, cap)
+        })?;
+        Ok(distance)
+    }
+
+    pub fn state_probe_clear(&mut self) -> Result<(), TextError> {
+        let mut unused = 0.0;
+        native_call(|err, cap| unsafe {
+            vf_text_session_state_probe(self.native.as_ptr(), 2, 0, &mut unused, err, cap)
+        })
+    }
+
+    fn capture_scores(&mut self, slot: i32) -> Result<(), TextError> {
+        native_call(|err, cap| unsafe { vf_text_session_capture(self.native.as_ptr(), slot, err, cap) })
+    }
+
+    fn savepoint_index(&self, id: SavepointId) -> Result<usize, TextError> {
+        self.savepoints
+            .iter()
+            .position(|mark| mark.id == id)
+            .ok_or_else(|| TextError("unknown or released session savepoint".into()))
+    }
+
+    pub fn prefill_with_vision(
+        &mut self,
+        token_ids: &[u32],
+        vision: &[VisionSpan<'_>],
+    ) -> Result<TextOutput, TextError> {
+        self.prefill_observed(token_ids, vision, |_| {})
+    }
+
+    /// Report the number of completed input tokens after each evaluated chunk.
+    pub fn prefill_with_progress(
+        &mut self,
+        token_ids: &[u32],
+        progress: impl FnMut(usize),
+    ) -> Result<TextOutput, TextError> {
+        self.prefill_observed(token_ids, &[], progress)
+    }
+
+    /// Start a text-only prefill that advances one normal model chunk at a time.
+    pub fn start_text_prefill(&mut self, tokens: Vec<u32>) -> Result<(), TextError> {
+        self.check_ids(&tokens, 0)?;
+        let (positions, next_position, _) =
+            prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
+        self.reset_prefill()?;
+        self.pending_prefill = Some(TextPrefill {
+            schedule: self.prefill_schedule(tokens.len()),
+            tokens,
+            positions,
+            next_position,
+            cursor: 0,
+        });
+        Ok(())
+    }
+
+    /// Return the size of the next scheduled text prefill chunk.
+    pub fn next_prefill_chunk_tokens(&self) -> Option<usize> {
+        self.next_prefill_chunk().map(|(rows, _)| rows)
+    }
+
+    pub fn next_prefill_chunk(&self) -> Option<(usize, bool)> {
+        self.pending_prefill.as_ref().map(|p| {
+            let end = p.schedule.end(p.cursor, p.tokens.len());
+            (end - p.cursor, end == p.tokens.len())
+        })
+    }
+
+    /// Evaluate one chunk. The last chunk returns the greedy seed.
+    pub fn prefill_step_greedy(&mut self) -> Result<Option<u32>, TextError> {
+        self.prefill_step_readout(None)
+    }
+
+    /// Read the seed's top-two margin when the last scheduled chunk finishes.
+    pub fn prefill_step_greedy_with_margin(&mut self) -> Result<Option<(u32, f32)>, TextError> {
+        let mut margin = 0.0;
+        Ok(self.prefill_step_readout(Some(&mut margin))?.map(|id| (id, margin)))
+    }
+
+    fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
+        let mut p = self.pending_prefill.take()
+            .ok_or_else(|| TextError("no text prefill is in progress".into()))?;
+        let end = p.schedule.end(p.cursor, p.tokens.len());
+        let complete = end == p.tokens.len();
+        let tokens = &p.tokens[p.cursor..end];
+        let positions = &p.positions[p.cursor..end];
+        let mode = if self.model.kind == ModelKind::Qwen4Moe35B
+            && matches!(p.schedule, PrefillChunks::Full(2048))
+        {
+            PrefillChunks::Full(1024).forward_mode(p.tokens.len(), true)
+        } else {
+            p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next())
+        };
+        let mut token = 0;
+        match (complete, margin) {
+            (true, Some(margin)) => {
+                let mut out = self.output();
+                self.forward(tokens, positions, &[], mode, Readout::Logits(&mut out))?;
+                token = out.token_id;
+                *margin = top_two_margin(&out.logits);
+            }
+            (true, None) => self.forward(tokens, positions, &[], mode, Readout::Token(&mut token))?,
+            (false, _) => self.forward(tokens, positions, &[], mode, Readout::None)?,
+        }
+        if complete {
+            self.complete_prefill(end, p.next_position);
+            Ok(Some(token))
+        } else {
+            p.cursor = end;
+            self.pending_prefill = Some(p);
+            Ok(None)
+        }
+    }
+
+    fn reset_prefill(&mut self) -> Result<(), TextError> {
+        self.ready = false;
+        self.pending_prefill = None;
+        self.savepoints.clear();
+        native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })
+    }
+
+    fn prefill_schedule(&self, prompt_tokens: usize) -> PrefillChunks {
+        if self.model.kind == ModelKind::Qwen4Moe35B {
+            qwen4_prefill_chunk(
+                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
+                prompt_tokens,
+            )
+        } else if self.model.is_flash_next() {
+            flash_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(), prompt_tokens)
+        } else if self.model.kind == ModelKind::Qwen27 {
+            qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
+        } else if let Some(width) = self.model.glm_prefill_width {
+            PrefillChunks::Full(width)
+        } else {
+            PrefillChunks::Full(PREFILL_CHUNK)
+        }
+    }
+
+    fn complete_prefill(&mut self, consumed: usize, next_position: i32) {
+        self.consumed = consumed;
+        self.next_position = next_position;
+        self.ready = true;
+    }
+
+    fn prefill_observed(
+        &mut self,
+        token_ids: &[u32],
+        vision: &[VisionSpan<'_>],
+        mut progress: impl FnMut(usize),
+    ) -> Result<TextOutput, TextError> {
+        self.check_ids(token_ids, 0)?;
+        let (positions, next_position, spans) =
+            prompt_positions(token_ids.len(), vision, self.model.spatial_merge_size)?;
+
+        self.reset_prefill()?;
+        let mut output = self.output();
+        let schedule = self.prefill_schedule(token_ids.len());
+        let mode = if self.model.kind == ModelKind::Qwen4Moe35B
+            && vision.is_empty()
+            && matches!(schedule, PrefillChunks::Full(2048))
+        {
+            PrefillChunks::Full(1024).forward_mode(token_ids.len(), true)
+        } else {
+            schedule.forward_mode(token_ids.len(), self.model.is_flash_next() && vision.is_empty())
+        };
+        let mut start = 0;
+        while start < token_ids.len() {
+            let end = schedule.end(start, token_ids.len());
+            let chunk = &token_ids[start..end];
+            let native_spans: Vec<_> = spans
+                .iter()
+                .filter_map(|span| span.intersect(start, end))
+                .collect();
+            self.forward(
+                chunk,
+                &positions[start..end],
+                &native_spans,
+                mode,
+                if end == token_ids.len() {
+                    Readout::Logits(&mut output)
+                } else {
+                    Readout::None
+                },
+            )?;
+            progress(end);
+            start = end;
+        }
+        self.complete_prefill(token_ids.len(), next_position);
+        Ok(output)
+    }
+
+    /// Decode one token and return the full logits for sampling or inspection.
+    pub fn decode(&mut self, token_id: u32) -> Result<TextOutput, TextError> {
+        let mut output = self.output();
+        self.decode_with_readout(token_id, Readout::Logits(&mut output), None)?;
+        Ok(output)
+    }
+
+    /// Decode one token and return the highest-scoring token ID.
+    /// The argmax and finite check run on the device and only the token ID returns;
+    /// set VESPERFORGE_DECODE_DEVICE_ARGMAX=0 before creating the session to read the
+    /// full logits back and pick on the host. Both reject non-finite logits and break
+    /// ties toward the lower token ID.
+    pub fn decode_greedy(&mut self, token_id: u32) -> Result<u32, TextError> {
+        self.decode_greedy_observed(token_id, None)
+    }
+
+    /// Decode one greedy token and fill a device-side health record when one is given.
+    pub fn decode_greedy_observed(
+        &mut self, token_id: u32, health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError> {
+        if !self.device_argmax {
+            let mut output = self.output();
+            self.decode_with_readout(token_id, Readout::Logits(&mut output), health)?;
+            return Ok(output.token_id);
+        }
+        let mut next_token = 0;
+        self.decode_with_readout(token_id, Readout::Token(&mut next_token), health)?;
+        Ok(next_token)
+    }
+
+    fn decode_with_readout(
+        &mut self, token_id: u32, output: Readout<'_>, health: Option<&mut VfHealth>,
+    ) -> Result<(), TextError> {
+        if !self.ready {
+            return Err(TextError("prefill is required before decode".into()));
+        }
+        self.check_ids(&[token_id], self.consumed)?;
+        self.ready = false;
+        self.forward_observed(
+            &[token_id],
+            &[[self.next_position; 3]],
+            &[],
+            ForwardMode::Decode,
+            output,
+            health,
+        )?;
+        self.consumed += 1;
+        self.next_position += 1;
+        self.ready = true;
+        Ok(())
+    }
+
+    /// Start an MTP head timeline. Call before prefill on a model from
+    /// [`TextModel::load_mtp`]. The head folds every committed trunk row.
+    pub fn enable_mtp(&mut self) -> Result<(), TextError> {
+        if !self.model.mtp {
+            return Err(TextError("the model was loaded without its MTP head".into()));
+        }
+        if self.glm_decode_schedule.is_some() && !self.plan.is_exact() {
+            return Err(TextError("GLM NextN requires an exact precision plan".into()));
+        }
+        native_call(|err, cap| unsafe { vf_text_mtp_enable(self.native.as_ptr(), err, cap) })
+    }
+
+    /// Whether the session has at least two context slots left for a two-row MTP verify.
+    pub fn can_verify_mtp_pair(&self) -> bool {
+        self.context_len - self.consumed >= 2
+    }
+
+    /// Propose the token that follows `token`, the next trunk input.
+    pub fn mtp_draft(&mut self, token: u32) -> Result<u32, TextError> {
+        if !self.ready {
+            return Err(TextError("prefill is required before an MTP draft".into()));
+        }
+        self.check_ids(&[token], self.consumed)?;
+        let mut draft = 0;
+        if let Some(flags) = self.glm_decode_schedule {
+            if !self.plan.is_exact() {
+                return Err(TextError("GLM NextN requires an exact precision plan".into()));
+            }
+            native_call(|err, cap| unsafe {
+                vf_glm_mtp_draft_p(
+                    self.native.as_ptr(),
+                    token,
+                    &mut draft,
+                    flags,
+                    crate::glm53::decode_async_interval(),
+                    err,
+                    cap,
+                )
+            })?;
+            return Ok(draft);
+        }
+        native_call(|err, cap| unsafe {
+            vf_text_mtp_draft(self.native.as_ptr(), token, &mut draft, err, cap)
+        })?;
+        Ok(draft)
+    }
+
+    /// Verify `[token, draft]` in one trunk step. Returns the committed greedy
+    /// tokens, which equal those of one or two plain decode steps, and the
+    /// head's next proposal.
+    pub fn mtp_verify(&mut self, token: u32, draft: u32) -> Result<MtpStep, TextError> {
+        if !self.ready {
+            return Err(TextError("prefill is required before MTP verification".into()));
+        }
+        self.check_ids(&[token, draft], self.consumed)?;
+        let mut step = NativeMtpStep { tokens: [0; 2], count: 0, draft: 0 };
+        if let Some(flags) = self.glm_decode_schedule {
+            if !self.plan.is_exact() {
+                return Err(TextError("GLM NextN requires an exact precision plan".into()));
+            }
+            self.ready = false;
+            native_call(|err, cap| unsafe {
+                vf_glm_verify_mtp2_p(
+                    self.native.as_ptr(),
+                    token,
+                    draft,
+                    self.consumed as i32,
+                    &mut step,
+                    flags,
+                    crate::glm53::decode_async_interval(),
+                    err,
+                    cap,
+                )
+            })?;
+        } else {
+            self.ready = false;
+            native_call(|err, cap| unsafe {
+                vf_text_verify_mtp2(
+                    self.native.as_ptr(),
+                    token,
+                    draft,
+                    self.next_position,
+                    &mut step,
+                    std::ptr::null_mut(),
+                    0,
+                    err,
+                    cap,
+                )
+            })?;
+        }
+        let count = step.count as usize;
+        self.consumed += count;
+        self.next_position += count as i32;
+        self.ready = true;
+        Ok(MtpStep { tokens: step.tokens, count, draft: step.draft })
+    }
+
+    /// Whether the next decode step can draft: the session's MTP timeline follows the
+    /// trunk. A rollback or a plain batch step ends the timeline; such lanes decode plainly.
+    pub fn mtp_ready(&self) -> bool {
+        self.ready && unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
+    }
+
+    /// Head counters of this session.
+    pub fn mtp_stats(&self) -> MtpStats {
+        let mut out = [0u64; 8];
+        unsafe { vf_text_mtp_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        MtpStats {
+            drafts: out[0],
+            verify_steps: out[1],
+            accepted: out[2],
+            committed: out[3],
+            folded_rows: out[4],
+            draft_rows: out[5],
+            valid: out[6] != 0,
+            norm_repairs: out[7],
+        }
+    }
+
+    fn output(&self) -> TextOutput {
+        TextOutput {
+            token_id: 0,
+            logits: vec![0.0; self.model.vocab_size],
+        }
+    }
+
+    fn check_ids(&self, ids: &[u32], consumed: usize) -> Result<(), TextError> {
+        if ids.is_empty() {
+            return Err(TextError(
+                "text input must contain at least one token".into(),
+            ));
+        }
+        if ids.len() > self.context_len - consumed {
+            return Err(TextError(format!(
+                "text input exceeds session context length {}",
+                self.context_len
+            )));
+        }
+        if let Some(id) = ids.iter().find(|&&id| id as usize >= self.model.vocab_size) {
+            return Err(TextError(format!(
+                "token ID {id} exceeds checkpoint vocabulary"
+            )));
+        }
+        Ok(())
+    }
+
+    fn forward(
+        &mut self,
+        token_ids: &[u32],
+        positions: &[[i32; 3]],
+        spans: &[NativeSpan],
+        mode: ForwardMode,
+        output: Readout<'_>,
+    ) -> Result<(), TextError> {
+        self.forward_observed(token_ids, positions, spans, mode, output, None)
+    }
+
+    fn forward_observed(
+        &mut self,
+        token_ids: &[u32],
+        positions: &[[i32; 3]],
+        spans: &[NativeSpan],
+        mode: ForwardMode,
+        output: Readout<'_>,
+        health: Option<&mut VfHealth>,
+    ) -> Result<(), TextError> {
+        let decoding = matches!(mode, ForwardMode::Decode);
+        // Prefill keeps a clean exact frontier for decode-only knobs.
+        let plan = if decoding { self.plan } else { self.plan.for_prefill() }.bits();
+        let health = health.map_or(std::ptr::null_mut(), |record| record as *mut VfHealth);
+        let (logits, count, token): (*mut f32, usize, *mut u32) = match output {
+            Readout::None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
+            Readout::Logits(out) => (out.logits.as_mut_ptr(), out.logits.len(), &mut out.token_id),
+            Readout::Token(token) => (std::ptr::null_mut(), self.model.vocab_size, token),
+        };
+        if matches!(mode, ForwardMode::Decode) && let Some(schedule) = self.glm_decode_schedule {
+            return native_call(|err, cap| unsafe {
+                vf_glm_decode_p(
+                    self.native.as_ptr(),
+                    token_ids[0],
+                    logits,
+                    count,
+                    token,
+                    schedule,
+                    crate::glm53::decode_async_interval(),
+                    plan,
+                    health,
+                    err,
+                    cap,
+                )
+            });
+        }
+        let (ids, rows, span_ptr, span_count) =
+            (token_ids.as_ptr(), token_ids.len(), spans.as_ptr(), spans.len());
+        let positions = positions.as_ptr().cast();
+        let session = self.native.as_ptr();
+        native_call(|err, cap| unsafe {
+            match mode {
+                ForwardMode::GroupedPrefill => vf_flash_text_prefill_grouped_p(
+                    session, ids, positions, rows, span_ptr, span_count, logits, count, token,
+                    plan, health, err, cap,
+                ),
+                ForwardMode::Decode
+                    if self.model.kind == ModelKind::Qwen27
+                        || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
+                {
+                    vf_text_decode_p(
+                        session, ids, positions, rows, span_ptr, span_count, logits, count, token,
+                        plan, health, err, cap,
+                    )
+                }
+                _ => vf_text_forward_p(
+                    session, ids, positions, rows, span_ptr, span_count, logits, count, token,
+                    plan, u32::from(decoding), health, err, cap,
+                ),
+            }
+        })
+    }
+}
+
+impl<'a> TextSession<'a> {
+    /// The model this session belongs to.
+    pub fn model(&self) -> &'a TextModel {
+        self.model
+    }
+}
+
+impl Drop for TextSession<'_> {
+    fn drop(&mut self) {
+        unsafe { vf_text_session_free(self.native.as_ptr()) }
+    }
+}
+
+#[repr(C)]
+struct NativeSpan {
+    embedding: *const c_void,
+    offset: usize,
+    first_row: usize,
+    rows: usize,
+}
+
+impl NativeSpan {
+    fn intersect(&self, start: usize, end: usize) -> Option<Self> {
+        let lo = self.offset.max(start);
+        let hi = (self.offset + self.rows).min(end);
+        (lo < hi).then(|| Self {
+            embedding: self.embedding,
+            offset: lo - start,
+            first_row: lo - self.offset,
+            rows: hi - lo,
+        })
+    }
+}
+
+fn prompt_positions(
+    len: usize,
+    spans: &[VisionSpan<'_>],
+    merge: usize,
+) -> Result<(Vec<[i32; 3]>, i32, Vec<NativeSpan>), TextError> {
+    let mut positions = Vec::with_capacity(len);
+    let mut native = Vec::with_capacity(spans.len());
+    let mut next = 0;
+    for span in spans {
+        let [t, h, w] = span.embedding.grid_thw();
+        let rows = span.embedding.rows();
+        if t != 1 || h == 0 || w == 0 || h % merge != 0 || w % merge != 0 {
+            return Err(TextError("invalid merged vision grid".into()));
+        }
+        let (h, w) = (h / merge, w / merge);
+        if h.checked_mul(w) != Some(rows)
+            || span.offset < positions.len()
+            || span.offset.checked_add(rows).is_none_or(|end| end > len)
+        {
+            return Err(TextError(
+                "vision spans must be ordered, disjoint and inside the prompt".into(),
+            ));
+        }
+        while positions.len() < span.offset {
+            positions.push([next; 3]);
+            next += 1;
+        }
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                positions.push([next, next + y, next + x]);
+            }
+        }
+        next += h.max(w) as i32;
+        native.push(NativeSpan {
+            embedding: span.embedding.as_raw(),
+            offset: span.offset,
+            first_row: 0,
+            rows,
+        });
+    }
+    while positions.len() < len {
+        positions.push([next; 3]);
+        next += 1;
+    }
+    Ok((positions, next, native))
+}
+
+#[derive(Deserialize)]
+struct Config {
+    model_type: String,
+    text_config: TextConfig,
+    vision_config: Option<VisionConfig>,
+    #[serde(default)]
+    quantization: Quantization,
+    eos_token_id: Option<EosIds>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelFamily {
+    FlashNext,
+    Qwen4Moe35B,
+    Dense27B,
+}
+
+impl ModelFamily {
+    fn kind(self) -> ModelKind {
+        match self {
+            Self::FlashNext => ModelKind::FlashNext,
+            Self::Qwen4Moe35B => ModelKind::Qwen4Moe35B,
+            Self::Dense27B => ModelKind::Qwen27,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EosIds {
+    Single(u32),
+    Multiple(Vec<u32>),
+}
+
+impl EosIds {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Single(id) => std::slice::from_ref(id),
+            Self::Multiple(ids) => ids,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TextConfig {
+    model_type: String,
+    hidden_size: usize,
+    num_hidden_layers: usize,
+    num_attention_heads: usize,
+    num_key_value_heads: usize,
+    head_dim: usize,
+    linear_num_key_heads: usize,
+    linear_num_value_heads: usize,
+    linear_key_head_dim: usize,
+    linear_value_head_dim: usize,
+    linear_conv_kernel_dim: usize,
+    #[serde(default = "default_norm_topk_prob")]
+    norm_topk_prob: bool,
+    vocab_size: usize,
+    eos_token_id: Option<EosIds>,
+    max_position_embeddings: usize,
+    layer_types: Vec<String>,
+    rms_norm_eps: f64,
+    tie_word_embeddings: bool,
+    rope_parameters: Rope,
+    intermediate_size: Option<usize>,
+    full_attention_interval: Option<usize>,
+    attn_output_gate: Option<bool>,
+    output_gate_type: Option<String>,
+    #[serde(flatten)]
+    flash: FlashConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct FlashConfig {
+    hc_count: usize,
+    hc_lowrank: usize,
+    num_experts: usize,
+    num_experts_per_tok: usize,
+    moe_intermediate_size: Option<usize>,
+    shared_expert_intermediate_size: Option<usize>,
+    ple_layer_ids: Vec<usize>,
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    ngram_vocab_size_base: usize,
+    ple_embed_dim: usize,
+    ple_conv_kernel_size: usize,
+    split_ngram_parts: usize,
+    make_ngram_vocab_size_divisible_by: usize,
+    indexer_budget: usize,
+    indexer_compress_ratio: usize,
+    indexer_head_dim: usize,
+    indexer_kv_heads: usize,
+    indexer_n_heads: usize,
+    /// Head MoE geometry; the head falls back to the trunk's experts and top-k.
+    mtp_num_experts: Option<usize>,
+    mtp_num_experts_per_tok: Option<usize>,
+}
+
+impl FlashConfig {
+    fn ple_head_width(&self) -> usize {
+        self.ple_embed_dim.checked_div(self.heads_per_ngram).unwrap_or(0) / 2
+    }
+}
+
+fn default_norm_topk_prob() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rope {
+    rope_theta: f64,
+    partial_rotary_factor: f64,
+    mrope_interleaved: bool,
+    mrope_section: [usize; 3],
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    rope_type: Option<String>,
+    factor: Option<f64>,
+    original_max_position_embeddings: Option<usize>,
+}
+
+impl Rope {
+    fn kind(&self) -> Option<&str> {
+        self.kind.as_deref().or(self.rope_type.as_deref())
+    }
+
+    fn yarn_4x(&self, context: usize) -> bool {
+        context == 1_000_000 || self.kind() == Some("yarn")
+    }
+
+    fn supports_context(&self, context: usize) -> bool {
+        if self
+            .kind
+            .as_deref()
+            .zip(self.rope_type.as_deref())
+            .is_some_and(|(kind, rope_type)| kind != rope_type)
+        {
+            return false;
+        }
+        match self.kind() {
+            None | Some("default") => {
+                matches!(context, 262_144 | 1_000_000 | 1_048_576)
+                    && self.factor.is_none() && self.original_max_position_embeddings.is_none()
+            }
+            Some("yarn") => {
+                self.factor == Some(4.0) && self.original_max_position_embeddings == Some(262_144)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VisionConfig {
+    spatial_merge_size: usize,
+}
+
+impl Config {
+    fn family(&self) -> Result<ModelFamily, TextError> {
+        match (
+            self.model_type.as_str(),
+            self.text_config.model_type.as_str(),
+        ) {
+            ("qwen4_exp", "qwen4_exp_text") => Ok(ModelFamily::FlashNext),
+            ("qwen4_moe", "qwen4_moe_text") => Ok(ModelFamily::Qwen4Moe35B),
+            ("qwen3_5", "qwen3_5_text") => Ok(ModelFamily::Dense27B),
+            (_, actual) => Err(TextError(format!("unsupported text architecture {actual}"))),
+        }
+    }
+
+    fn primary_eos(&self) -> Result<u32, TextError> {
+        let text = self.text_config.eos_token_id.as_ref().map_or(&[][..], EosIds::as_slice);
+        let root = self.eos_token_id.as_ref().map_or(&[][..], EosIds::as_slice);
+        if text.iter().chain(root).any(|&id| id as usize >= self.text_config.vocab_size) {
+            return Err(TextError("checkpoint EOS token is outside the vocabulary".into()));
+        }
+        text.first()
+            .or_else(|| root.first())
+            .copied()
+            .ok_or_else(|| TextError("checkpoint has no EOS token ID".into()))
+    }
+
+    fn layer_plan(&self, family: ModelFamily) -> Result<Vec<u8>, TextError> {
+        let cfg = &self.text_config;
+        let rope = &cfg.rope_parameters;
+        let flash = &cfg.flash;
+        let a3b = family == ModelFamily::Qwen4Moe35B;
+        let common = [
+            (cfg.num_attention_heads, if a3b { 16 } else { 24 }),
+            (cfg.head_dim, 256),
+            (cfg.linear_num_key_heads, 16),
+            (cfg.linear_num_value_heads, if a3b { 32 } else { 48 }),
+            (cfg.linear_key_head_dim, 128),
+            (cfg.linear_value_head_dim, 128),
+            (cfg.linear_conv_kernel_dim, 4),
+            (cfg.vocab_size, 248320),
+        ];
+        let common_ok = common.iter().all(|(got, expected)| got == expected)
+            && cfg.layer_types.len() == cfg.num_hidden_layers
+            && cfg.rms_norm_eps == 1e-6
+            && !cfg.tie_word_embeddings
+            && rope.rope_theta == 1e7
+            && rope.partial_rotary_factor == 0.25
+            && rope.mrope_interleaved
+            && rope.mrope_section == [11, 11, 10]
+            && self
+                .vision_config
+                .as_ref()
+                .is_none_or(|v| v.spatial_merge_size == 2);
+        let supported = match family {
+            ModelFamily::FlashNext | ModelFamily::Qwen4Moe35B => {
+                let geometry = [
+                    (cfg.hidden_size, if a3b { 2048 } else { 2560 }),
+                    (cfg.num_hidden_layers, if a3b { 40 } else { 48 }),
+                    (cfg.num_key_value_heads, 2),
+                    (flash.hc_count, 4),
+                    (flash.hc_lowrank, if a3b { 256 } else { 320 }),
+                    (flash.num_experts, if a3b { 256 } else { 512 }),
+                    (flash.ngram_size, 3),
+                    (flash.heads_per_ngram, 8),
+                    (flash.ngram_vocab_size_base, if a3b { 10_000_000 } else { 20_000_000 }),
+                    (flash.ple_embed_dim, cfg.hidden_size),
+                    (flash.ple_conv_kernel_size, 4),
+                    (flash.split_ngram_parts, 128),
+                    (flash.make_ngram_vocab_size_divisible_by, if a3b { 512 } else { 128 }),
+                    (flash.indexer_budget, 2048),
+                    (flash.indexer_compress_ratio, 4),
+                    (flash.indexer_head_dim, 128),
+                    (flash.indexer_kv_heads, 1),
+                    (flash.indexer_n_heads, 4),
+                ];
+                geometry.iter().all(|(got, expected)| got == expected)
+                    && flash.ple_layer_ids == [2]
+                    && rope.supports_context(cfg.max_position_embeddings)
+                    && if a3b {
+                        flash.num_experts_per_tok == 8
+                            && flash.moe_intermediate_size == Some(512)
+                            && flash.shared_expert_intermediate_size == Some(512)
+                    } else {
+                        matches!(flash.num_experts_per_tok, 5 | 10)
+                            && flash.moe_intermediate_size.unwrap_or(640) == 640
+                            && (1..=i32::MAX as usize)
+                                .contains(&flash.shared_expert_intermediate_size.unwrap_or(640))
+                            && cfg.max_position_embeddings != 1_048_576
+                    }
+            }
+            ModelFamily::Dense27B => {
+                cfg.hidden_size == 5120
+                    && cfg.num_hidden_layers == 64
+                    && cfg.num_key_value_heads == 4
+                    && cfg.intermediate_size == Some(17408)
+                    && cfg.full_attention_interval == Some(4)
+                    && cfg.attn_output_gate == Some(true)
+                    && cfg.output_gate_type.as_deref() == Some("swish")
+                    && cfg.max_position_embeddings == 262_144
+                    && !rope.yarn_4x(cfg.max_position_embeddings)
+                    && rope.supports_context(cfg.max_position_embeddings)
+                    && cfg.layer_types.iter().enumerate().all(|(index, layer)| {
+                        layer
+                            == if (index + 1) % 4 == 0 {
+                                "full_attention"
+                            } else {
+                                "linear_attention"
+                            }
+                    })
+            }
+        };
+        if !common_ok || !supported {
+            let name = match family {
+                ModelFamily::FlashNext => "Flash-Next",
+                ModelFamily::Qwen4Moe35B => "Qwen4-35B-A3B",
+                ModelFamily::Dense27B => "Qwen3.8-27B",
+            };
+            return Err(TextError(format!("unsupported {name} checkpoint geometry")));
+        }
+        cfg.layer_types
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| {
+                let attention = match layer.as_str() {
+                    "full_attention" => 0,
+                    "linear_attention" => 1,
+                    other => return Err(TextError(format!("unsupported attention type {other}"))),
+                };
+                let has_ple =
+                    family != ModelFamily::Dense27B && flash.ple_layer_ids.contains(&(index + 1));
+                Ok(attention | (u8::from(has_ple) << 1))
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Quantization {
+    group_size: i32,
+    bits: i32,
+    #[serde(default = "affine")]
+    mode: String,
+    #[serde(flatten)]
+    overrides: BTreeMap<String, QuantSpec>,
+}
+
+impl Default for Quantization {
+    fn default() -> Self {
+        Self {
+            group_size: 64,
+            bits: 16,
+            mode: "bf16".into(),
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct QuantSpec {
+    group_size: i32,
+    bits: i32,
+    #[serde(default = "affine")]
+    mode: String,
+}
+
+fn affine() -> String {
+    "affine".into()
+}
+
+fn check_quantization(group_size: i32, bits: i32, mode: &str) -> Result<(), TextError> {
+    if (mode, bits, group_size) == ("bf16", 16, 64) {
+        return Ok(());
+    }
+    if mode != "affine"
+        || !matches!(group_size, 32 | 64 | 128)
+        || !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8)
+    {
+        return Err(TextError(format!(
+            "unsupported MLX quantization {mode}/{bits}/{group_size}"
+        )));
+    }
+    Ok(())
+}
+
+impl QuantSpec {
+    fn validate(&self) -> Result<(), TextError> {
+        check_quantization(self.group_size, self.bits, &self.mode)
+    }
+}
+
+#[derive(Deserialize)]
+struct Index {
+    weight_map: BTreeMap<String, String>,
+}
+
+fn is_text_tensor(name: &str) -> bool {
+    name.starts_with("language_model.model.")
+        || name.starts_with("language_model.lm_head.")
+        || name == "language_model.lm_head"
+}
+
+fn checkpoint_shard(filename: &str) -> Result<&Path, TextError> {
+    let shard = Path::new(filename);
+    if !matches!(
+        shard.components().collect::<Vec<_>>().as_slice(),
+        [Component::Normal(_)]
+    ) || shard.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
+    {
+        return Err(TextError(format!("invalid checkpoint shard name {filename:?}")));
+    }
+    Ok(shard)
+}
+
+/// Check the GLM family and count the bytes in the unique indexed shards.
+pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
+    let cfg: serde_json::Value = read_json(&path.join("config.json"))?;
+    if cfg.get("model_type").and_then(serde_json::Value::as_str) != Some("glm5_next") {
+        return Err(TextError("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
+    }
+    let index: Index = read_json(&path.join("model.safetensors.index.json"))?;
+    let names = index.weight_map.values().collect::<std::collections::BTreeSet<_>>();
+    if names.is_empty() {
+        return Err(TextError("The GLM checkpoint index has no shards".into()));
+    }
+    names.into_iter().try_fold(0_u64, |bytes, filename| {
+        let shard = path.join(checkpoint_shard(filename)?);
+        let size = fs::metadata(&shard).map_err(|err| file_error(&shard, err))?.len();
+        bytes.checked_add(size).ok_or_else(|| TextError("The GLM checkpoint is too large".into()))
+    })
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, TextError> {
+    let file = fs::File::open(path).map_err(|err| file_error(path, err))?;
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|err| file_error(path, err))
+}
+
+fn file_error(path: &Path, err: impl fmt::Display) -> TextError {
+    TextError(format!("{}: {err}", path.display()))
+}
+
+fn cstring(bytes: &[u8]) -> Result<CString, TextError> {
+    CString::new(bytes)
+        .map_err(|_| TextError("checkpoint path or tensor name contains a NUL byte".into()))
+}
+
+fn native_call(call: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), TextError> {
+    let mut error = [0u8; 2048];
+    if call(error.as_mut_ptr().cast(), error.len()) == 0 {
+        return Ok(());
+    }
+    let end = error
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(error.len());
+    Err(TextError(
+        String::from_utf8_lossy(&error[..end]).into_owned(),
+    ))
+}
+
+/// Greedy decode reads only the device argmax unless the setting is `0`. Paths that
+/// return logits or margins (`decode`, teacher, lossy gate) always read the full row.
+fn device_argmax(setting: Option<&OsStr>) -> bool {
+    setting.is_none_or(|value| value != "0")
+}
+
+fn top_two_margin(scores: &[f32]) -> f32 {
+    let (mut first, mut second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &score in scores {
+        if score > first {
+            (first, second) = (score, first);
+        } else if score > second {
+            second = score;
+        }
+    }
+    first - second
+}
+
+#[repr(C)]
+struct NativeCohortSegment {
+    session: *mut c_void,
+    tokens: *const u32,
+    positions: *const i32,
+    rows: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+struct NativePrefillLane {
+    session: *mut c_void,
+    tokens: *const u32,
+    positions: *const i32,
+}
+
+#[repr(C)]
+struct NativeDecodeLane {
+    session: *mut c_void,
+    token: u32,
+    position: i32,
+}
+
+unsafe extern "C" {
+    fn vf_text_mtp_request(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_mtp_enable(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_mtp_draft(
+        session: *mut c_void,
+        token: u32,
+        draft: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_verify_mtp2(
+        session: *mut c_void,
+        token: u32,
+        draft: u32,
+        position: i32,
+        step: *mut NativeMtpStep,
+        logits: *mut f32,
+        vocab: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_mtp_stats(session: *const c_void, out: *mut u64);
+    fn vf_text_mtp_ready(session: *const c_void) -> bool;
+    fn vf_flash_geometry_config(
+        model: *mut c_void,
+        hidden_size: c_int,
+        hc_lowrank: c_int,
+        q_heads: c_int,
+        kv_heads: c_int,
+        linear_k_heads: c_int,
+        linear_v_heads: c_int,
+        experts: c_int,
+        moe_intermediate: c_int,
+        shared_intermediate: c_int,
+        ple_head_width: c_int,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
+    fn vf_flash_mtp_config(
+        model: *mut c_void,
+        experts: usize,
+        top_k: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_mtp_set_eos(
+        model: *mut c_void,
+        ids: *const u32,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_mtp_draft_p(
+        session: *mut c_void,
+        token: u32,
+        output: *mut u32,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_verify_mtp2_p(
+        session: *mut c_void,
+        token: u32,
+        draft: u32,
+        consumed: i32,
+        step: *mut NativeMtpStep,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_model_new(
+        group_size: i32,
+        bits: i32,
+        output: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_model_prefill_options(
+        handle: *mut c_void,
+        sort_experts: bool,
+        own_conv_tail: bool,
+        verify_conv_tail: bool,
+        sparse_prefill_tiles: i32,
+        indexed_prefill: bool,
+        kda_prefill_prework: bool,
+        pair_prefill_layers: bool,
+        long_indexed_prefill: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_model_new(
+        plan: *const u8,
+        layers: usize,
+        eos: u32,
+        top_k: usize,
+        normalize_top_k: bool,
+        group_size: i32,
+        bits: i32,
+        yarn_4x: bool,
+        dense_27b: bool,
+        output: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_flash_batch_defaults(model: *mut c_void);
+    fn vf_text_model_set_routing(model: *mut c_void, routing: *const KernelRouting);
+    fn vf_text_forward_p(
+        session: *mut c_void, ids: *const u32, positions: *const i32, len: usize,
+        spans: *const NativeSpan, span_count: usize, logits: *mut f32, vocab_size: usize,
+        token_id: *mut u32, plan: u32, phase: u32, health: *mut VfHealth,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_decode_p(
+        session: *mut c_void, ids: *const u32, positions: *const i32, len: usize,
+        spans: *const NativeSpan, span_count: usize, logits: *mut f32, vocab_size: usize,
+        token_id: *mut u32, plan: u32, health: *mut VfHealth, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_flash_text_prefill_grouped_p(
+        session: *mut c_void, ids: *const u32, positions: *const i32, len: usize,
+        spans: *const NativeSpan, span_count: usize, logits: *mut f32, vocab_size: usize,
+        token_id: *mut u32, plan: u32, health: *mut VfHealth, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_decode_batch_p(
+        lanes: *const NativeDecodeLane, count: usize, next: *mut u32, margins: *mut f32,
+        plan: u32, health: *mut VfHealth, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_flash_decode_batch_p(
+        lanes: *const NativeDecodeLane, count: usize, next: *mut u32, margins: *mut f32,
+        plan: u32, health: *mut VfHealth, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_glm_decode_batch_p(
+        lanes: *const NativeDecodeLane, count: usize, next: *mut u32, margins: *mut f32,
+        schedule: u32, async_interval: u32, plan: u32, health: *mut VfHealth,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_glm_decode_p(
+        session: *mut c_void, input: u32, logits: *mut f32, vocab_size: usize, next: *mut u32,
+        schedule: u32, async_interval: u32, plan: u32, health: *mut VfHealth,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_cohort_prefill_p(
+        segments: *const NativeCohortSegment, count: usize, seeds: *mut u32, plan: u32,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_qwen27_prefill_batch_p(
+        lanes: *const NativePrefillLane, count: usize, rows: i32, next: *mut u32, plan: u32,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_model_free(model: *mut c_void);
+    fn vf_glm_set_mmap_embedding(
+        model: *mut c_void,
+        weight: *const u8,
+        scales: *const u8,
+        biases: *const u8,
+    );
+    fn vf_text_set_ple_source(
+        model: *mut c_void,
+        tables: *const c_void,
+        shard_rows: usize,
+        pack: ple::PackRows,
+    );
+    fn vf_text_quantization(
+        model: *mut c_void,
+        name: *const c_char,
+        group_size: i32,
+        bits: i32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_load_shard(
+        model: *mut c_void,
+        filename: *const c_char,
+        names: *const *const c_char,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_new_bounded(
+        model: *const c_void,
+        context_len: usize,
+        output: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_session_free(session: *mut c_void);
+    fn vf_text_session_reset(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_savepoint(
+        session: *mut c_void, id: *mut u64, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_rollback(session: *mut c_void, id: u64, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_commit(session: *mut c_void, id: u64, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_capture(session: *mut c_void, slot: i32, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_compare(
+        session: *mut c_void, target: u32, out: *mut DualStats, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_session_state_probe(
+        session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
+    ) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Geometry and representative affine overrides from mlx-community's oQ4e-mtp
+    // config at 1818a053e7a73515b84be7661dd628c4db7e375f.
+    const QWEN4_CONFIG: &str = r#"{
+            "model_type":"qwen4_moe",
+            "eos_token_id":[248046,248044],
+            "vision_config":{"spatial_merge_size":2,"out_hidden_size":2048},
+            "text_config":{
+                "eos_token_id":248044,
+                "hc_count":4,
+                "hc_lowrank":256,
+                "head_dim":256,
+                "heads_per_ngram":8,
+                "hidden_size":2048,
+                "indexer_budget":2048,
+                "indexer_compress_ratio":4,
+                "indexer_head_dim":128,
+                "indexer_kv_heads":1,
+                "indexer_n_heads":4,
+                "linear_conv_kernel_dim":4,
+                "linear_key_head_dim":128,
+                "linear_num_key_heads":16,
+                "linear_num_value_heads":32,
+                "linear_value_head_dim":128,
+                "make_ngram_vocab_size_divisible_by":512,
+                "max_position_embeddings":1048576,
+                "model_type":"qwen4_moe_text",
+                "moe_intermediate_size":512,
+                "ngram_size":3,
+                "ngram_vocab_size_base":10000000,
+                "num_attention_heads":16,
+                "num_experts":256,
+                "num_experts_per_tok":8,
+                "num_hidden_layers":40,
+                "num_key_value_heads":2,
+                "ple_conv_kernel_size":4,
+                "ple_embed_dim":2048,
+                "ple_layer_ids":[2],
+                "rms_norm_eps":1e-06,
+                "rope_parameters":{"mrope_interleaved":true,"mrope_section":[11,11,10],"partial_rotary_factor":0.25,"rope_theta":10000000,"type":"default"},
+                "shared_expert_intermediate_size":512,
+                "split_ngram_parts":128,
+                "tie_word_embeddings":false,
+                "vocab_size":248320,
+                "layer_types":[
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention",
+                    "linear_attention","linear_attention","linear_attention","full_attention"
+                ]
+            },
+            "quantization":{
+                "group_size":64,
+                "bits":4,
+                "mode":"affine",
+                "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards.0":{"bits":4,"group_size":32,"mode":"affine"},
+                "language_model.lm_head":{"bits":6,"group_size":64,"mode":"affine"},
+                "mtp.layers.0.mlp.shared_expert.up_proj":{"bits":8,"group_size":128,"mode":"affine"},
+                "mtp.layers.0.self_attn.o_proj":{"bits":8,"group_size":64,"mode":"affine"}
+            }
+        }"#;
+
+    fn check_qwen4_config(cfg: &Config) {
+        let family = cfg.family().unwrap();
+        assert_eq!(family.kind(), ModelKind::Qwen4Moe35B);
+        let plan = cfg.layer_plan(family).unwrap();
+        assert_eq!(plan.len(), 40);
+        assert_eq!(&plan[..4], [1, 3, 1, 0]);
+        assert_eq!(plan.iter().filter(|&&flags| flags & 2 != 0).count(), 1);
+        assert_eq!(plan.iter().filter(|&&flags| flags & 1 == 0).count(), 10);
+        assert_eq!(cfg.primary_eos().unwrap(), 248044);
+        let text = &cfg.text_config;
+        assert_eq!(text.max_position_embeddings, 1_048_576);
+        assert!(text.norm_topk_prob);
+        assert!(!text.rope_parameters.yarn_4x(text.max_position_embeddings));
+        assert_eq!(text.flash.ple_head_width(), 128);
+    }
+
+    #[test]
+    fn qwen4_checkpoint_geometry_and_mixed_quantization() {
+        let fixture = env::var_os("VESPERFORGE_TEST_QWEN4_CONFIG");
+        let raw = fixture.as_ref().map_or_else(
+            || QWEN4_CONFIG.to_owned(),
+            |path| fs::read_to_string(path).unwrap(),
+        );
+        let cfg: Config = serde_json::from_str(&raw).unwrap();
+        check_qwen4_config(&cfg);
+        assert_eq!(cfg.eos_token_id.as_ref().unwrap().as_slice(), [248046, 248044]);
+
+        let quant = &cfg.quantization;
+        assert_eq!((quant.group_size, quant.bits), (64, 4));
+        check_quantization(quant.group_size, quant.bits, &quant.mode).unwrap();
+        if fixture.is_some() {
+            assert_eq!(quant.overrides.len(), 753);
+        }
+        for spec in quant.overrides.values() {
+            spec.validate().unwrap();
+        }
+        let ple = format!("{}0", ple::prefix(1));
+        for (name, group_size, bits) in [
+            (ple.as_str(), 32, 4),
+            ("language_model.lm_head", 64, 6),
+            ("mtp.layers.0.self_attn.o_proj", 64, 8),
+            ("mtp.layers.0.mlp.shared_expert.up_proj", 128, 8),
+        ] {
+            let spec = &quant.overrides[name];
+            assert_eq!((spec.group_size, spec.bits), (group_size, bits));
+        }
+    }
+
+    #[test]
+    fn qwen4_bf16_without_quantization_and_rope_type_alias() {
+        let mut raw: serde_json::Value = serde_json::from_str(QWEN4_CONFIG).unwrap();
+        raw.as_object_mut().unwrap().remove("quantization");
+        raw["eos_token_id"] = 248046.into();
+        raw["text_config"]["eos_token_id"] = serde_json::json!([248044, 248046]);
+        let rope = raw["text_config"]["rope_parameters"].as_object_mut().unwrap();
+        let kind = rope.remove("type").unwrap();
+        rope.insert("rope_type".into(), kind);
+        let cfg: Config = serde_json::from_value(raw.clone()).unwrap();
+        check_qwen4_config(&cfg);
+        let quant = cfg.quantization;
+        assert_eq!((quant.mode.as_str(), quant.bits, quant.group_size), ("bf16", 16, 64));
+        check_quantization(quant.group_size, quant.bits, &quant.mode).unwrap();
+        assert!(quant.overrides.is_empty());
+
+        raw["text_config"]["max_position_embeddings"] = 1_000_000.into();
+        let cfg: Config = serde_json::from_value(raw).unwrap();
+        assert!(cfg.layer_plan(cfg.family().unwrap()).is_ok());
+        assert!(cfg.text_config.rope_parameters.yarn_4x(1_000_000));
+    }
+
+
+    #[test]
+    fn device_argmax_defaults_on_and_only_zero_disables_it() {
+        assert!(device_argmax(None));
+        assert!(device_argmax(Some(OsStr::new("1"))));
+        assert!(device_argmax(Some(OsStr::new(""))));
+        assert!(!device_argmax(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn dual_stats_layout_matches_native() {
+        assert_eq!(std::mem::size_of::<DualStats>(), 36);
+        let json = serde_json::to_value(DualStats { nll_exact: f32::NAN, ..DualStats::default() }).unwrap();
+        assert!(json["nll_exact"].is_null());
+        assert!(json.get("reserved").is_none());
+    }
+
+    #[test]
+    fn cohort_layout_preserves_tile_alignment_and_schedule_boundaries() {
+        let prompt = |len, cursor, width| TextPrefill {
+            schedule: PrefillChunks::Full(width),
+            tokens: vec![0; len],
+            positions: vec![[0; 3]; len],
+            cursor,
+            next_position: len as i32,
+        };
+        let long = prompt(6_000, 1024, 4096);
+        let unaligned_tail = prompt(1200, 1024, 1024);
+        let aligned_tail = prompt(1216, 1024, 1024);
+        // Unaligned final tails run alone at the head of rotation instead of breaking 64-row tiles.
+        assert_eq!(cohort_layout(&[&long, &unaligned_tail], 1, 4096), [(0, 1024..2048)]);
+        assert_eq!(cohort_layout(&[&unaligned_tail, &long], 2, 2048), [(0, 1024..1200)]);
+        // 64-row-aligned tails join the cohort without splitting `long` off its 1024 boundary.
+        assert_eq!(cohort_layout(&[&long, &aligned_tail], 2, 2048),
+                   [(0, 1024..2048), (1, 1024..1216)]);
+        assert_eq!(cohort_layout(&[&long], 4, 4096),
+                   [(0, 1024..2048), (0, 2048..3072), (0, 3072..4096), (0, 4096..5120)]);
+    }
+
+    #[test]
+    fn dense_qwen_prefill_defaults_to_1024_and_can_narrow() {
+        assert_eq!(qwen27_prefill_chunk(None).end(0, 4096), 1024);
+        assert_eq!(qwen27_prefill_chunk(Some(OsStr::new("256"))).end(0, 4096), 256);
+        let wide = qwen27_prefill_chunk(Some(OsStr::new("1024")));
+        assert_eq!(wide.end(1024, 4096), 2048);
+        assert_eq!(wide.end(1024, 1200), 1200);
+    }
+
+    #[test]
+    fn dense_qwen_cohort_rows_default_to_1024_with_env_override() {
+        for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
+            for streams in 0..=4 {
+                assert_eq!(qwen_cohort_rows(None, streams, mode), 1024);
+            }
+        }
+
+        // Explicit VESPERFORGE_QWEN_COHORT_ROWS overrides the 1024 default.
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1024")), 4, PrecisionMode::Auto), 1024);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("2048")), 4, PrecisionMode::Auto), 2048);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("4096")), 4, PrecisionMode::Exact), 4096);
+        // Invalid values fall back to 1024.
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1000")), 4, PrecisionMode::Auto), 1024);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("8192")), 4, PrecisionMode::Auto), 1024);
+    }
+
+    #[test]
+    fn flash_prefill_limits() {
+        use PrefillChunks::{Bounded, Full};
+
+        for (setting, expected) in [
+            (None, Full(1024)),
+            (Some("0"), Full(256)),
+            (Some("256"), Full(256)),
+            (Some("512"), Bounded(512)),
+            (Some("1024"), Bounded(1024)),
+            (Some("512-full"), Full(512)),
+            (Some("1024-full"), Full(1024)),
+            (Some("2048"), Full(2048)),
+            (Some("4096"), Full(4096)),
+            (Some("8192"), Full(256)),
+        ] {
+            assert_eq!(flash_prefill_chunk(setting.map(OsStr::new), 262_144), expected);
+        }
+        assert_eq!(flash_prefill_chunk(None, 262_145), Bounded(1024));
+
+        assert_eq!(Bounded(1024).end(7168, 9000), 8192);
+        assert_eq!(Bounded(1024).end(8192, 9000), 8448);
+        assert_eq!(Bounded(1024).end(8448, 8449), 8449);
+        assert_eq!(Full(512).end(8192, 31886), 8704);
+        assert_eq!(Full(1024).end(8192, 31886), 9216);
+        assert_eq!(Full(2048).end(8192, 31886), 10240);
+        assert_eq!(Full(4096).end(8192, 31886), 12288);
+        assert_eq!(Full(4096).end(28672, 31886), 31886);
+        assert_eq!(Full(4096).end(61440, 65536), 65536);
+    }
+
+    #[test]
+    fn grouped_prefill_keeps_the_qualified_short_schedule_with_long_group8_disabled() {
+        use ForwardMode::{GroupedPrefill, Prefill};
+        use PrefillChunks::{Bounded, Full};
+
+        let off = Some(OsStr::new("0"));
+        for len in [1024, 1025, 7544, 15_968, 16_384] {
+            assert_eq!(Full(1024).forward_mode_with_long_group8(len, true, off), GroupedPrefill);
+            assert_eq!(Full(1024).forward_mode_with_long_group8(len, false, off), Prefill);
+        }
+        for len in [1023, 16_385, 32_768, 65_536] {
+            assert_eq!(Full(1024).forward_mode_with_long_group8(len, true, off), Prefill);
+        }
+        for schedule in [Bounded(1024), Full(256), Full(512), Full(2048), Full(4096)] {
+            assert_eq!(schedule.forward_mode_with_long_group8(7544, true, off), Prefill);
+        }
+    }
+
+    #[test]
+    fn extended_group8_defaults_on_and_keeps_its_schedule_guards() {
+        use ForwardMode::{GroupedPrefill, Prefill};
+        use PrefillChunks::{Bounded, Full};
+
+        for setting in [None, Some(OsStr::new("1")), Some(OsStr::new("enabled"))] {
+            for len in [16_385, 32_768, 65_536, 200_000, 262_144] {
+                assert_eq!(Full(1024).forward_mode_with_long_group8(len, true, setting), GroupedPrefill);
+                assert_eq!(Full(1024).forward_mode_with_long_group8(len, false, setting), Prefill);
+                assert_eq!(Bounded(1024).forward_mode_with_long_group8(len, true, setting), Prefill);
+                assert_eq!(Full(2048).forward_mode_with_long_group8(len, true, setting), Prefill);
+                assert_eq!(Full(4096).forward_mode_with_long_group8(len, true, setting), Prefill);
+            }
+            assert_eq!(Full(1024).forward_mode_with_long_group8(262_145, true, setting), Prefill);
+        }
+    }
+
+    #[test]
+    fn vision_rows_are_partitioned_at_wide_chunk_seams() {
+        let span = NativeSpan {
+            embedding: std::ptr::null(),
+            offset: 1900,
+            first_row: 0,
+            rows: 2700,
+        };
+        for width in [256, 512, 1024, 2048, 4096] {
+            let mut start = 0;
+            let mut next_row = 0;
+            while start < 5000 {
+                let end = PrefillChunks::Full(width).end(start, 5000);
+                if let Some(part) = span.intersect(start, end) {
+                    assert_eq!(part.first_row, next_row);
+                    assert_eq!(start + part.offset, span.offset + next_row);
+                    assert!(part.offset + part.rows <= end - start);
+                    next_row += part.rows;
+                }
+                start = end;
+            }
+            assert_eq!(next_row, span.rows);
+        }
+    }
+}

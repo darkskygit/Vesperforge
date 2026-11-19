@@ -1,0 +1,444 @@
+#pragma once
+
+#include "precision.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <cstdlib>
+#include <string_view>
+
+#include <mlx/mlx.h>
+
+namespace vf {
+inline float top_two_margin(std::span<const float> scores) {
+    float first = -std::numeric_limits<float>::infinity();
+    float second = first;
+    for (const float score : scores) {
+        if (score > first) {
+            second = first;
+            first = score;
+        } else if (score > second) {
+            second = score;
+        }
+    }
+    return first - second;
+}
+
+// One reduction per lane on the device: top-1 logit, top-1 minus top-2, FP32 log-sum-exp,
+// a per-lane finite flag and the lowest-index argmax. Only `5 * lanes` scalars return.
+struct HealthArrays {
+    mlx::core::array top1;
+    mlx::core::array margin;
+    mlx::core::array lse;
+    mlx::core::array finite;
+    mlx::core::array argmax;
+};
+
+inline HealthArrays health_arrays(const mlx::core::array& scores) {
+    namespace mx = mlx::core;
+    const int vocab = scores.shape(-1);
+    const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
+    if (mx::default_device() == mx::Device::gpu && lanes >= 1 && vocab >= 2 &&
+        (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 || scores.dtype() == mx::float16)) {
+        constexpr int chunks = 32;
+        static const auto part_kernel = mx::fast::metal_kernel(
+            "vf_health_readout_part", {"inp"},
+            {"p_m1", "p_m2", "p_lmax", "p_lsum", "p_ok", "p_idx"},
+            R"metal(
+            const uint chunk = threadgroup_position_in_grid.x;
+            const uint lane = threadgroup_position_in_grid.y;
+            const uint tid = thread_position_in_threadgroup.x;
+            const size_t base = size_t(lane) * size_t(V);
+
+            float m1 = -3.402823466e+38f;
+            float m2 = -3.402823466e+38f;
+            float lmax = -3.402823466e+38f;
+            float lsum = 0.0f;
+            uchar ok = 1;
+            uint best = 0xffffffffu;
+
+            for (uint col = chunk * 256u + tid; col < uint(V); col += uint(CHUNKS * 256u)) {
+                const float v = float(inp[base + col]);
+                const bool v_ok = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+                ok = ok & uchar(v_ok);
+                if (v_ok) {
+                    if (best == 0xffffffffu || v > m1) {
+                        m2 = m1;
+                        m1 = v;
+                        best = col;
+                    } else if (v > m2) {
+                        m2 = v;
+                    }
+                    if (lsum == 0.0f) {
+                        lmax = v;
+                        lsum = 1.0f;
+                    } else if (v > lmax) {
+                        lsum = lsum * metal::exp(lmax - v) + 1.0f;
+                        lmax = v;
+                    } else {
+                        lsum += metal::exp(v - lmax);
+                    }
+                }
+            }
+
+            threadgroup float sm1[256];
+            threadgroup float sm2[256];
+            threadgroup float slmax[256];
+            threadgroup float slsum[256];
+            threadgroup uchar sok[256];
+            threadgroup uint sidx[256];
+            sm1[tid] = m1;
+            sm2[tid] = m2;
+            slmax[tid] = lmax;
+            slsum[tid] = lsum;
+            sok[tid] = ok;
+            sidx[tid] = best;
+
+            for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < stride) {
+                    sok[tid] = sok[tid] & sok[tid + stride];
+                    float a1 = sm1[tid], a2 = sm2[tid];
+                    uint a_idx = sidx[tid];
+                    const float b1 = sm1[tid + stride], b2 = sm2[tid + stride];
+                    const uint b_idx = sidx[tid + stride];
+                    if (b_idx != 0xffffffffu) {
+                        if (a_idx == 0xffffffffu || b1 > a1 || (b1 == a1 && b_idx < a_idx)) {
+                            a2 = (a_idx == 0xffffffffu) ? b2 : metal::max(a1, b2);
+                            a1 = b1;
+                            a_idx = b_idx;
+                        } else {
+                            a2 = metal::max(a2, b1);
+                        }
+                    }
+                    sm1[tid] = a1;
+                    sm2[tid] = a2;
+                    sidx[tid] = a_idx;
+
+                    float am = slmax[tid], as = slsum[tid];
+                    const float bm = slmax[tid + stride], bs = slsum[tid + stride];
+                    if (bs > 0.0f) {
+                        if (as == 0.0f) {
+                            am = bm;
+                            as = bs;
+                        } else if (bm > am) {
+                            as = as * metal::exp(am - bm) + bs;
+                            am = bm;
+                        } else {
+                            as += bs * metal::exp(bm - am);
+                        }
+                    }
+                    slmax[tid] = am;
+                    slsum[tid] = as;
+                }
+            }
+            if (tid == 0u) {
+                const uint dst = lane * uint(CHUNKS) + chunk;
+                p_m1[dst] = sm1[0];
+                p_m2[dst] = sm2[0];
+                p_lmax[dst] = slmax[0];
+                p_lsum[dst] = slsum[0];
+                p_ok[dst] = sok[0];
+                p_idx[dst] = sidx[0];
+            }
+            )metal");
+
+        static const auto final_kernel = mx::fast::metal_kernel(
+            "vf_health_readout_final",
+            {"p_m1", "p_m2", "p_lmax", "p_lsum", "p_ok", "p_idx"},
+            {"out_top1", "out_margin", "out_lse", "out_finite", "out_argmax"},
+            R"metal(
+            const uint lane = threadgroup_position_in_grid.y;
+            const uint tid = thread_position_in_threadgroup.x;
+            const uint src = lane * uint(CHUNKS) + tid;
+
+            threadgroup float sm1[CHUNKS];
+            threadgroup float sm2[CHUNKS];
+            threadgroup float slmax[CHUNKS];
+            threadgroup float slsum[CHUNKS];
+            threadgroup uchar sok[CHUNKS];
+            threadgroup uint sidx[CHUNKS];
+            sm1[tid] = p_m1[src];
+            sm2[tid] = p_m2[src];
+            slmax[tid] = p_lmax[src];
+            slsum[tid] = p_lsum[src];
+            sok[tid] = p_ok[src];
+            sidx[tid] = p_idx[src];
+
+            for (uint stride = uint(CHUNKS) / 2u; stride > 0u; stride >>= 1u) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid < stride) {
+                    sok[tid] = sok[tid] & sok[tid + stride];
+                    float a1 = sm1[tid], a2 = sm2[tid];
+                    uint a_idx = sidx[tid];
+                    const float b1 = sm1[tid + stride], b2 = sm2[tid + stride];
+                    const uint b_idx = sidx[tid + stride];
+                    if (b_idx != 0xffffffffu) {
+                        if (a_idx == 0xffffffffu || b1 > a1 || (b1 == a1 && b_idx < a_idx)) {
+                            a2 = (a_idx == 0xffffffffu) ? b2 : metal::max(a1, b2);
+                            a1 = b1;
+                            a_idx = b_idx;
+                        } else {
+                            a2 = metal::max(a2, b1);
+                        }
+                    }
+                    sm1[tid] = a1;
+                    sm2[tid] = a2;
+                    sidx[tid] = a_idx;
+
+                    float am = slmax[tid], as = slsum[tid];
+                    const float bm = slmax[tid + stride], bs = slsum[tid + stride];
+                    if (bs > 0.0f) {
+                        if (as == 0.0f) {
+                            am = bm;
+                            as = bs;
+                        } else if (bm > am) {
+                            as = as * metal::exp(am - bm) + bs;
+                            am = bm;
+                        } else {
+                            as += bs * metal::exp(bm - am);
+                        }
+                    }
+                    slmax[tid] = am;
+                    slsum[tid] = as;
+                }
+            }
+            if (tid == 0u) {
+                out_top1[lane] = sm1[0];
+                out_margin[lane] = sm1[0] - sm2[0];
+                out_lse[lane] = slsum[0] > 0.0f ? (slmax[0] + metal::log(slsum[0])) : -INFINITY;
+                out_finite[lane] = sok[0] != 0;
+                out_argmax[lane] = sidx[0] == 0xffffffffu ? 0u : sidx[0];
+            }
+            )metal");
+
+        auto reshaped = mx::reshape(scores, {lanes, vocab});
+        auto flat = reshaped.flags().row_contiguous ? reshaped : mx::contiguous(reshaped);
+        auto parts = part_kernel(
+            {flat},
+            {{lanes, chunks}, {lanes, chunks}, {lanes, chunks},
+             {lanes, chunks}, {lanes, chunks}, {lanes, chunks}},
+            {mx::float32, mx::float32, mx::float32, mx::float32, mx::uint8, mx::uint32},
+            {chunks * 256, lanes, 1},
+            {256, 1, 1},
+            {{"V", vocab}, {"CHUNKS", chunks}},
+            std::nullopt,
+            false,
+            {});
+        auto outs = final_kernel(
+            parts,
+            {{lanes}, {lanes}, {lanes}, {lanes}, {lanes}},
+            {mx::float32, mx::float32, mx::float32, mx::bool_, mx::uint32},
+            {chunks, lanes, 1},
+            {chunks, 1, 1},
+            {{"CHUNKS", chunks}},
+            std::nullopt,
+            false,
+            {});
+        if (scores.ndim() == 1) {
+            return {mx::squeeze(outs[0]), mx::squeeze(outs[1]), mx::squeeze(outs[2]),
+                    mx::squeeze(outs[3]), mx::squeeze(outs[4])};
+        }
+        return {outs[0], outs[1], outs[2], outs[3], outs[4]};
+    }
+    auto values = mx::astype(scores, mx::float32);
+    auto top = mx::topk(values, 2, -1);
+    auto first = mx::max(top, -1);
+    auto second = mx::min(top, -1);
+    return {first, first - second, mx::logsumexp(values, -1), mx::all(mx::isfinite(scores), -1),
+            mx::argmax(scores, -1)};
+}
+
+// Verify readout without a host copy of the logits: per lane an all-finite flag and the
+// lowest-index maximum, the same token std::max_element picks over the FP32 copy of a
+// finite row (+0 and -0 compare equal; any NaN or Inf clears the flag). Two reduction
+// levels; the result is [lanes, 2] uint32 {finite, argmax}: 8 bytes per lane.
+inline mlx::core::array verify_readout(const mlx::core::array& scores) {
+    namespace mx = mlx::core;
+    const int vocab = scores.shape(-1);
+    const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
+    if (mx::default_device() != mx::Device::gpu || lanes < 1 || vocab < 1 ||
+        !(scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 ||
+          scores.dtype() == mx::float16)) {
+        auto finite = mx::astype(mx::all(mx::isfinite(mx::reshape(scores, {lanes, vocab})), -1), mx::uint32);
+        auto best = mx::astype(mx::argmax(mx::reshape(scores, {lanes, vocab}), -1), mx::uint32);
+        return mx::stack({finite, best}, 1);
+    }
+    constexpr int chunks = 64;
+    constexpr int threads = 256;
+    static const auto part_kernel = mx::fast::metal_kernel(
+        "vf_verify_readout_part", {"inp"}, {"p_max", "p_idx", "p_ok"},
+        R"metal(
+        const uint chunk = threadgroup_position_in_grid.x;
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint sl = thread_index_in_simdgroup;
+        const size_t base = size_t(lane) * size_t(V);
+        // Chunk c holds a contiguous column range, scanned in ascending order per thread.
+        const uint span = (uint(V) + CHUNKS - 1) / CHUNKS;
+        const uint begin = chunk * span;
+        const uint end = metal::min(uint(V), begin + span);
+        float m = 0.0f;
+        uint best = 0xffffffffu;
+        uint ok = 1;
+        for (uint col = begin + tid; col < end; col += TPG) {
+            const float v = float(inp[base + col]);
+            const bool finite = (as_type<uint>(v) & 0x7f800000u) != 0x7f800000u;
+            ok &= uint(finite);
+            if (finite && (best == 0xffffffffu || v > m)) {
+                m = v;
+                best = col;
+            }
+        }
+        // Combine: larger value wins, equal values keep the lower column.
+        for (uint offset = 16; offset > 0; offset >>= 1) {
+            const float om = simd_shuffle_down(m, offset);
+            const uint ob = simd_shuffle_down(best, offset);
+            if (ob != 0xffffffffu && (best == 0xffffffffu || om > m || (om == m && ob < best))) {
+                m = om;
+                best = ob;
+            }
+        }
+        ok = simd_min(ok);
+        threadgroup float sm[TPG / 32];
+        threadgroup uint sb[TPG / 32];
+        threadgroup uint so[TPG / 32];
+        if (sl == 0) {
+            sm[sg] = m;
+            sb[sg] = best;
+            so[sg] = ok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float am = sm[0];
+            uint ab = sb[0];
+            uint aok = so[0];
+            for (uint i = 1; i < TPG / 32; ++i) {
+                aok &= so[i];
+                if (sb[i] != 0xffffffffu && (ab == 0xffffffffu || sm[i] > am || (sm[i] == am && sb[i] < ab))) {
+                    am = sm[i];
+                    ab = sb[i];
+                }
+            }
+            const uint dst = lane * CHUNKS + chunk;
+            p_max[dst] = am;
+            p_idx[dst] = ab;
+            p_ok[dst] = aok;
+        }
+        )metal");
+    static const auto final_kernel = mx::fast::metal_kernel(
+        "vf_verify_readout_final", {"p_max", "p_idx", "p_ok"}, {"out"},
+        R"metal(
+        const uint lane = threadgroup_position_in_grid.y;
+        const uint tid = thread_position_in_threadgroup.x;
+        float m = 0.0f;
+        uint best = 0xffffffffu;
+        uint ok = 1;
+        for (uint i = tid; i < CHUNKS; i += 32) {
+            const uint src = lane * CHUNKS + i;
+            ok &= p_ok[src];
+            const float v = p_max[src];
+            const uint b = p_idx[src];
+            if (b != 0xffffffffu && (best == 0xffffffffu || v > m || (v == m && b < best))) {
+                m = v;
+                best = b;
+            }
+        }
+        for (uint offset = 16; offset > 0; offset >>= 1) {
+            const float om = simd_shuffle_down(m, offset);
+            const uint ob = simd_shuffle_down(best, offset);
+            if (ob != 0xffffffffu && (best == 0xffffffffu || om > m || (om == m && ob < best))) {
+                m = om;
+                best = ob;
+            }
+        }
+        ok = simd_min(ok);
+        if (tid == 0) {
+            out[2 * lane] = ok;
+            out[2 * lane + 1] = best == 0xffffffffu ? 0u : best;
+        }
+        )metal");
+    auto reshaped = mx::reshape(scores, {lanes, vocab});
+    auto flat = reshaped.flags().row_contiguous ? reshaped : mx::contiguous(reshaped);
+    auto parts = part_kernel({flat}, {{lanes, chunks}, {lanes, chunks}, {lanes, chunks}},
+                             {mx::float32, mx::uint32, mx::uint32}, {chunks * threads, lanes, 1},
+                             {threads, 1, 1}, {{"V", vocab}, {"CHUNKS", chunks}, {"TPG", threads}},
+                             std::nullopt, false, {});
+    return final_kernel(parts, {{lanes, 2}}, {mx::uint32}, {32, lanes, 1}, {32, 1, 1},
+                        {{"CHUNKS", chunks}}, std::nullopt, false, {})[0];
+}
+
+// Host verify readout unless VESPERFORGE_HOST_VERIFY_READOUT=1 asks for the FP32 copy.
+inline bool host_verify_readout() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("VESPERFORGE_HOST_VERIFY_READOUT");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}
+
+inline void store_health(const HealthArrays& arrays, precision::Health* out, size_t lanes) {
+    if (static_cast<size_t>(arrays.top1.size()) != lanes) {
+        throw std::runtime_error("readout health lane count mismatch");
+    }
+    const auto* top1 = arrays.top1.data<float>();
+    const auto* margin = arrays.margin.data<float>();
+    const auto* lse = arrays.lse.data<float>();
+    const auto* finite = arrays.finite.data<bool>();
+    for (size_t lane = 0; lane < lanes; ++lane) {
+        out[lane] = {top1[lane], margin[lane], lse[lane], static_cast<uint8_t>(finite[lane] ? 1 : 0), {}};
+    }
+}
+
+template<class Eval>
+inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float> logits,
+                                 Eval&& eval) {
+    namespace mx = mlx::core;
+    const auto& context = precision::current();
+    if (context.scores) {
+        *context.scores = scores;
+    }
+    // With a health buffer, a non-finite lane reports finite = 0 instead of failing the call.
+    const bool observe = context.health != nullptr;
+    if (logits.empty()) {
+        if (observe) {
+            auto health = health_arrays(scores);
+            eval(health.argmax, health.top1, health.margin, health.lse, health.finite);
+            store_health(health, context.health, context.health_lanes);
+            return health.argmax.item<uint32_t>();
+        }
+        auto best = mx::argmax(scores);
+        auto finite = mx::all(mx::isfinite(scores));
+        eval(best, finite);
+        if (!finite.item<bool>()) {
+            throw std::runtime_error("non-finite text logits");
+        }
+        return best.item<uint32_t>();
+    }
+
+    auto host_scores = mx::astype(scores, mx::float32);
+    if (observe) {
+        auto health = health_arrays(scores);
+        eval(host_scores, health.top1, health.margin, health.lse, health.finite);
+        store_health(health, context.health, context.health_lanes);
+    } else {
+        eval(host_scores);
+    }
+    std::copy_n(host_scores.data<float>(), logits.size(), logits.data());
+    if (!observe &&
+        !std::all_of(logits.begin(), logits.end(), [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("non-finite text logits");
+    }
+    return static_cast<uint32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+}
+inline uint32_t read_text_scores(const mlx::core::array& scores, std::span<float> logits) {
+    return read_text_scores(scores, logits, [](const auto&... outputs) {
+        mlx::core::eval(outputs...);
+    });
+}
+} // namespace vf
