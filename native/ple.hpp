@@ -1,0 +1,582 @@
+#pragma once
+
+#include "text_weights.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <limits>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace vf {
+namespace ple_detail {
+
+inline constexpr int heads_per_order = 8;
+inline constexpr int heads = 2 * heads_per_order;
+// Flash-Next 80B: 16 heads x 160 = 2560. Qwen4-35B-A3B: 16 heads x 128 = 2048. The
+// embedding width equals the hidden size; the running geometry is read from the tensors.
+inline constexpr int head_width = 160;
+inline constexpr int shards = 128;
+inline constexpr int hidden_size = 2560;
+inline constexpr int streams = 4;
+inline constexpr int channels = hidden_size * streams;
+
+inline constexpr bool supported_head_width(int width) { return width == 160 || width == 128; }
+inline constexpr int dilation = 3;
+inline constexpr int conv_history = (4 - 1) * dilation;
+inline constexpr float norm_eps = 1e-6f;
+
+template <std::size_t N>
+inline std::array<int64_t, N> read_ints(const Array& data) {
+    if (data.ndim() != 1 || data.size() != N || data.dtype() != mx::int64) {
+        throw std::runtime_error("invalid PLE hash tensor shape or dtype");
+    }
+    auto values = mx::contiguous(data);
+    values.eval();
+    std::array<int64_t, N> result;
+    std::copy_n(values.data<int64_t>(), N, result.begin());
+    return result;
+}
+
+struct Hash {
+    std::array<int64_t, 3> multipliers;
+    std::array<int64_t, heads> sizes;
+    std::array<int64_t, heads> offsets;
+};
+static_assert(sizeof(Hash) == (3 + 2 * heads) * sizeof(int64_t));
+static_assert(offsetof(Hash, sizes) == 3 * sizeof(int64_t));
+static_assert(offsetof(Hash, offsets) == (3 + heads) * sizeof(int64_t));
+
+struct HashTables : Hash {
+    int shard_rows;
+};
+
+inline HashTables read_hash_tables(const Weights& weights, const std::string& prefix,
+                                   size_t mapped_shard_rows = 0) {
+    HashTables tables{
+        {
+            read_ints<3>(weights.get(prefix + ".layer_multipliers")),
+            read_ints<heads>(weights.get(prefix + ".ngram_heads_vocab_sizes")),
+            read_ints<heads>(weights.get(prefix + ".ngram_heads_offsets")),
+        },
+        0,
+    };
+    int64_t rows = 0;
+    for (int head = 0; head < heads; ++head) {
+        const auto size = tables.sizes[head];
+        if (size <= 0 || size > std::numeric_limits<int32_t>::max() - rows ||
+            tables.offsets[head] != rows) {
+            throw std::runtime_error("invalid PLE n-gram vocabulary");
+        }
+        rows += size;
+    }
+    // Checkpoints pad the combined vocabulary to `make_ngram_vocab_size_divisible_by`
+    // (128 or 512) before splitting it evenly across the 128 shards.
+    const auto min_shard_rows = (rows + shards - 1) / shards;
+    const auto max_shard_rows = ((rows + 511) / 512 * 512 + shards - 1) / shards;
+    const auto shard0_key = prefix + ".ngram_embedding.shards.0.weight";
+    int64_t actual = min_shard_rows;
+    if (mapped_shard_rows > 0) {
+        actual = static_cast<int64_t>(mapped_shard_rows);
+    } else if (weights.has(shard0_key)) {
+        const auto& w0 = weights.get(shard0_key);
+        if (w0.ndim() == 2) {
+            actual = w0.shape(0);
+        }
+    }
+    if (actual < min_shard_rows || actual > max_shard_rows ||
+        actual > std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("invalid PLE shard row count");
+    }
+    tables.shard_rows = static_cast<int>(actual);
+    return tables;
+}
+
+inline thread_local uint64_t packed_decode_calls = 0;
+inline thread_local uint64_t host_packed_decode_calls = 0;
+
+struct ShardRow {
+    int32_t row;
+    int32_t position;
+};
+
+struct HostShardEntry {
+    const uint8_t* weight = nullptr;
+    const uint8_t* scales = nullptr;
+    const uint8_t* biases = nullptr;
+    size_t weight_row_bytes = 0;
+    size_t scale_row_bytes = 0;
+    size_t bias_row_bytes = 0;
+    int32_t rows = 0;
+};
+
+struct HostShardCache {
+    const Weights* owner = nullptr;
+    std::string prefix;
+    bool valid = false;
+    int head_width = ple_detail::head_width;
+    int bits = 0;
+    int group_size = 0;
+    int packed_cols = 0;
+    int group_cols = 0;
+    mx::Dtype scales_dtype = mx::bfloat16;
+    mx::Dtype biases_dtype = mx::bfloat16;
+    std::array<HostShardEntry, shards> entries{};
+};
+
+template<class Emit>
+inline void hash_token(uint32_t token, uint32_t eos, const HashTables& tables,
+                       std::array<uint32_t, 2>& history, Emit&& emit) {
+    const auto previous = history[1];
+    const auto older = previous == eos ? eos : history[0];
+    // Unsigned multiplication preserves the two's-complement MLX hash bits.
+    const uint64_t bigram = (token * static_cast<uint64_t>(tables.multipliers[0])) ^
+                            (previous * static_cast<uint64_t>(tables.multipliers[1]));
+    const uint64_t trigram = bigram ^
+                             (older * static_cast<uint64_t>(tables.multipliers[2]));
+    for (int head = 0; head < heads; ++head) {
+        const auto mixed = std::bit_cast<int64_t>(head < heads_per_order ? bigram : trigram);
+        const auto size = tables.sizes[head];
+        const auto remainder = mixed % size;
+        const auto index = tables.offsets[head] + remainder + (remainder < 0 ? size : 0);
+        emit(static_cast<int32_t>(index / tables.shard_rows),
+             static_cast<int32_t>(index % tables.shard_rows));
+    }
+    history = {previous, token};
+}
+
+inline bool packed_row_enabled() {
+    static const bool enabled = [] {
+        const auto* flag = std::getenv("VESPERFORGE_PLE_PACKED_ROW");
+        return !flag || std::string_view(flag) != "0";
+    }();
+    return enabled;
+}
+
+inline const HostShardCache* ensure_host_shards(const Weights& weights,
+                                                const std::string& shard_prefix,
+                                                std::optional<HostShardCache>& slot) {
+    if (slot && slot->owner == &weights && slot->prefix == shard_prefix) {
+        return slot->valid ? &*slot : nullptr;
+    }
+
+    HostShardCache cache;
+    cache.owner = &weights;
+    cache.prefix = shard_prefix;
+
+    std::array<const Array*, shards> w_ptrs{};
+    std::array<const Array*, shards> s_ptrs{};
+    std::array<const Array*, shards> b_ptrs{};
+    std::vector<Array> pending_eval;
+
+    for (int shard = 0; shard < shards; ++shard) {
+        const auto key = shard_prefix + std::to_string(shard);
+        if (!weights.has(key + ".weight") || !weights.has(key + ".scales") ||
+            !weights.has(key + ".biases")) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+        const auto& w = weights.get(key + ".weight");
+        const auto& s = weights.get(key + ".scales");
+        const auto& b = weights.get(key + ".biases");
+        const auto q = weights.quant(key);
+
+        if (w.ndim() != 2 || w.dtype() != mx::uint32 ||
+            s.ndim() != 2 || b.ndim() != 2 ||
+            (s.dtype() != mx::bfloat16 && s.dtype() != mx::float16) ||
+            b.dtype() != s.dtype() ||
+            w.shape(0) <= 0 || s.shape(0) != w.shape(0) || b.shape(0) != w.shape(0) ||
+            w.shape(1) <= 0 || s.shape(1) <= 0 || b.shape(1) != s.shape(1) ||
+            q.bits <= 0 || q.group_size <= 0 ||
+            int64_t(w.shape(1)) * 32 % q.bits != 0 ||
+            !supported_head_width(static_cast<int>(int64_t(w.shape(1)) * 32 / q.bits)) ||
+            int64_t(s.shape(1)) * q.group_size != int64_t(w.shape(1)) * 32 / q.bits) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+
+        if (shard == 0) {
+            cache.head_width = static_cast<int>(int64_t(w.shape(1)) * 32 / q.bits);
+            cache.bits = q.bits;
+            cache.group_size = q.group_size;
+            cache.packed_cols = w.shape(1);
+            cache.group_cols = s.shape(1);
+            cache.scales_dtype = s.dtype();
+            cache.biases_dtype = b.dtype();
+        } else if (q.bits != cache.bits || q.group_size != cache.group_size ||
+                   s.dtype() != cache.scales_dtype || b.dtype() != cache.biases_dtype ||
+                   w.shape(1) != cache.packed_cols || s.shape(1) != cache.group_cols) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+
+        for (const Array* arr : {&w, &s, &b}) {
+            if (!arr->is_available() || arr->has_primitive()) {
+                pending_eval.push_back(*arr);
+            }
+        }
+        w_ptrs[shard] = &w;
+        s_ptrs[shard] = &s;
+        b_ptrs[shard] = &b;
+    }
+
+    if (!pending_eval.empty()) {
+        mx::eval(std::move(pending_eval));
+    }
+
+    auto extract = [](const Array& arr, size_t& row_bytes) -> const uint8_t* {
+        if (!arr.is_available() || arr.has_primitive() || !arr.flags().row_contiguous ||
+            (arr.shape(1) > 1 && arr.strides(1) != 1)) {
+            return nullptr;
+        }
+        const size_t stride = arr.shape(0) == 1
+            ? static_cast<size_t>(arr.shape(1))
+            : static_cast<size_t>(arr.strides(0));
+        if (stride < static_cast<size_t>(arr.shape(1))) {
+            return nullptr;
+        }
+        row_bytes = stride * arr.dtype().size();
+        return arr.data<uint8_t>();
+    };
+
+    for (int shard = 0; shard < shards; ++shard) {
+        auto& entry = cache.entries[shard];
+        entry.rows = w_ptrs[shard]->shape(0);
+        entry.weight = extract(*w_ptrs[shard], entry.weight_row_bytes);
+        entry.scales = extract(*s_ptrs[shard], entry.scale_row_bytes);
+        entry.biases = extract(*b_ptrs[shard], entry.bias_row_bytes);
+        if (!entry.weight || !entry.scales || !entry.biases) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+    }
+
+    cache.valid = true;
+    slot = std::move(cache);
+    return &*slot;
+}
+
+inline std::optional<Array> host_packed_rows(const Weights& weights, const std::string& shard_prefix,
+                                             std::span<const uint32_t> tokens, uint32_t eos,
+                                             const HashTables& tables,
+                                             std::array<uint32_t, 2>& history,
+                                             std::optional<HostShardCache>& host_cache_slot) {
+    if (tokens.size() != 1 && tokens.size() != 2) {
+        return std::nullopt;
+    }
+    const auto* cache = ensure_host_shards(weights, shard_prefix, host_cache_slot);
+    if (!cache) {
+        return std::nullopt;
+    }
+
+    struct Loc {
+        int32_t shard;
+        int32_t row;
+    };
+    std::array<Loc, 2 * heads> locs{};
+    auto next_history = history;
+    int pos = 0;
+    bool in_bounds = true;
+    for (auto token : tokens) {
+        hash_token(token, eos, tables, next_history, [&](int32_t shard, int32_t row) {
+            if (shard < 0 || shard >= shards || row < 0 || row >= cache->entries[shard].rows) {
+                in_bounds = false;
+                return;
+            }
+            locs[pos++] = {shard, row};
+        });
+    }
+    if (!in_bounds) {
+        return std::nullopt;
+    }
+
+    const int count = pos;
+    const size_t packed_row_bytes = static_cast<size_t>(cache->packed_cols) * sizeof(uint32_t);
+    const size_t group_row_bytes = static_cast<size_t>(cache->group_cols) * cache->scales_dtype.size();
+
+    Array packed(mx::allocator::malloc(static_cast<size_t>(count) * packed_row_bytes),
+                 {count, cache->packed_cols}, mx::uint32);
+    Array scales(mx::allocator::malloc(static_cast<size_t>(count) * group_row_bytes),
+                 {count, cache->group_cols}, cache->scales_dtype);
+    Array biases(mx::allocator::malloc(static_cast<size_t>(count) * group_row_bytes),
+                 {count, cache->group_cols}, cache->biases_dtype);
+
+    auto* packed_dst = packed.data<uint8_t>();
+    auto* scales_dst = scales.data<uint8_t>();
+    auto* biases_dst = biases.data<uint8_t>();
+
+    for (int i = 0; i < count; ++i) {
+        const auto& entry = cache->entries[locs[i].shard];
+        const size_t row = static_cast<size_t>(locs[i].row);
+        std::memcpy(packed_dst + static_cast<size_t>(i) * packed_row_bytes,
+                    entry.weight + row * entry.weight_row_bytes, packed_row_bytes);
+        std::memcpy(scales_dst + static_cast<size_t>(i) * group_row_bytes,
+                    entry.scales + row * entry.scale_row_bytes, group_row_bytes);
+        std::memcpy(biases_dst + static_cast<size_t>(i) * group_row_bytes,
+                    entry.biases + row * entry.bias_row_bytes, group_row_bytes);
+    }
+
+    history = next_history;
+    auto values = mx::dequantize(std::move(packed), std::move(scales), std::move(biases),
+                                 cache->group_size, cache->bits);
+    return mx::reshape(std::move(values), {static_cast<int>(tokens.size()), heads * cache->head_width});
+}
+
+// Each head owns a disjoint interval. For a single token the global rows
+// increase with head index, so shard traversal already gives head order.
+inline std::optional<Array> packed_singleton(const Weights& weights, const std::string& prefix,
+        const std::array<std::vector<ShardRow>, shards>& buckets) {
+    std::vector<Array> packed, scales, biases;
+    Quant common{};
+    for (int shard = 0; shard < shards; ++shard) {
+        if (buckets[shard].empty()) continue;
+        const auto key = prefix + std::to_string(shard);
+        if (!weights.has(key + ".scales")) return std::nullopt;
+        const auto quant = weights.quant(key);
+        const auto& w = weights.get(key + ".weight");
+        const auto& s = weights.get(key + ".scales");
+        const auto& b = weights.get(key + ".biases");
+        if (packed.empty()) common = quant;
+        if (quant.bits != common.bits || quant.group_size != common.group_size ||
+            (!scales.empty() && (scales.front().dtype() != s.dtype() || biases.front().dtype() != b.dtype()))) {
+            return std::nullopt;
+        }
+        for (const auto& entry : buckets[shard]) {
+            auto row = [&](const Array& a) {
+                return mx::slice(a, {entry.row, 0}, {entry.row + 1, a.shape(1)});
+            };
+            packed.push_back(row(w));
+            scales.push_back(row(s));
+            biases.push_back(row(b));
+        }
+    }
+    auto values = mx::dequantize(mx::concatenate(std::move(packed), 0),
+                                 mx::concatenate(std::move(scales), 0),
+                                 mx::concatenate(std::move(biases), 0),
+                                 common.group_size, common.bits);
+    return mx::reshape(values, {1, -1});
+}
+
+inline Array embeddings(const Weights& weights, const std::string& prefix,
+                        std::span<const uint32_t> tokens, uint32_t eos,
+                        const HashTables& tables, std::array<uint32_t, 2>& history,
+                        bool decoding = false,
+                        std::optional<HostShardCache>* host_shards = nullptr) {
+    const bool use_packed_row = packed_row_enabled();
+    if (decoding && use_packed_row && (tokens.size() == 1 || tokens.size() == 2)) {
+        std::optional<HostShardCache> local_shards;
+        auto& slot = host_shards ? *host_shards : local_shards;
+        if (auto result = host_packed_rows(weights, prefix, tokens, eos, tables, history, slot)) {
+            ++packed_decode_calls;
+            ++host_packed_decode_calls;
+            return *result;
+        }
+    }
+
+    std::array<std::vector<ShardRow>, shards> buckets;
+    int32_t position = 0;
+    for (auto token : tokens) {
+        hash_token(token, eos, tables, history, [&](int32_t shard, int32_t row) {
+            buckets[shard].push_back({row, position++});
+        });
+    }
+
+    if (decoding && use_packed_row && tokens.size() == 1) {
+        if (auto result = packed_singleton(weights, prefix, buckets)) {
+            ++packed_decode_calls;
+            return *result;
+        }
+    }
+
+    std::vector<int32_t> order(position);
+    std::vector<Array> gathered;
+    int32_t shard_position = 0;
+    for (int shard = 0; shard < shards; ++shard) {
+        const auto& bucket = buckets[shard];
+        if (bucket.empty()) {
+            continue;
+        }
+        std::vector<int32_t> rows;
+        rows.reserve(bucket.size());
+        for (const auto& entry : bucket) {
+            rows.push_back(entry.row);
+            order[entry.position] = shard_position++;
+        }
+        auto ids = Array(rows.begin(), {static_cast<int>(rows.size())}, mx::int32);
+        gathered.push_back(weights.embedding(ids, prefix + std::to_string(shard)));
+    }
+
+    // Gather each touched shard once, then restore token-major, head-major order.
+    auto flat = mx::concatenate(std::move(gathered), 0);
+    auto permutation = Array(order.begin(), {position}, mx::int32);
+    return mx::reshape(mx::take(flat, permutation, 0), {static_cast<int>(tokens.size()), -1});
+}
+
+}  // namespace ple_detail
+}  // namespace vf
+
+extern "C" {
+typedef bool (*VfPlePackRows)(const void* tables, const vf::ple_detail::Hash* hash,
+                              const uint32_t* tokens, size_t count, uint32_t eos,
+                              uint32_t* history_two, uint8_t* weight, uint8_t* scales,
+                              uint8_t* biases);
+}
+
+namespace vf {
+namespace ple_detail {
+
+using PackRows = VfPlePackRows;
+
+struct MappedSource {
+    const void* tables = nullptr;
+    size_t shard_rows = 0;
+    PackRows pack = nullptr;
+    // Row width the packer emits: 160 (Flash-Next 80B) or 128 (Qwen4-35B-A3B), Q4_g32.
+    int head_width = ple_detail::head_width;
+
+    explicit operator bool() const { return pack != nullptr; }
+};
+
+inline thread_local uint64_t mapped_calls = 0;
+
+inline Array mapped_embeddings(const MappedSource& source, std::span<const uint32_t> tokens,
+                               uint32_t eos, const Hash& hash, std::array<uint32_t, 2>& history) {
+    constexpr int bits = 4;
+    constexpr int group_size = 32;
+    const int head_width = source.head_width;
+    if (!supported_head_width(head_width)) {
+        throw std::runtime_error("unsupported mapped PLE row width");
+    }
+    const int packed_width = head_width * bits / 32;
+    const int groups = head_width / group_size;
+    const int positions = static_cast<int>(tokens.size()) * heads;
+
+    Array packed(mx::allocator::malloc(size_t(positions) * packed_width * sizeof(uint32_t)),
+                 {positions, packed_width}, mx::uint32);
+    Array scales(mx::allocator::malloc(size_t(positions) * groups * sizeof(uint16_t)),
+                 {positions, groups}, mx::bfloat16);
+    Array biases(mx::allocator::malloc(size_t(positions) * groups * sizeof(uint16_t)),
+                 {positions, groups}, mx::bfloat16);
+    uint32_t boundary[2]{history[0], history[1]};
+    if (!source.pack(source.tables, &hash, tokens.data(), tokens.size(), eos, boundary,
+                     packed.data<uint8_t>(), scales.data<uint8_t>(), biases.data<uint8_t>())) {
+        throw std::runtime_error("could not gather mapped PLE rows");
+    }
+    history = {boundary[0], boundary[1]};
+    ++mapped_calls;
+    return mx::reshape(mx::dequantize(packed, scales, biases, group_size, bits),
+                       {static_cast<int>(tokens.size()), heads * head_width});
+}
+
+inline Array grouped_rms(const Array& x, const Array& weight) {
+    const int hidden_size = x.shape(-1) / streams;
+    auto y = mx::reshape(mx::astype(x, mx::float32), {-1, streams, hidden_size});
+    y = y * mx::rsqrt(mx::mean(mx::square(y), -1, true) + norm_eps);
+    auto scale = 1.0f + mx::reshape(mx::astype(weight, mx::float32), {streams, hidden_size});
+    return mx::astype(mx::reshape(y * scale, x.shape()), x.dtype());
+}
+
+}  // namespace ple_detail
+
+// One cache per PLE layer and unpadded request.
+struct PleCache {
+    std::optional<ple_detail::HashTables> hash_tables;
+    std::array<uint32_t, 2> token_history{};
+    std::optional<Array> conv_tail;
+    std::optional<ple_detail::HostShardCache> host_shards;
+};
+
+namespace ple_detail {
+
+inline bool can_pack_pair(const Weights& weights, const std::string& embedding_prefix,
+                          PleCache& cache) {
+    return packed_row_enabled() &&
+           ensure_host_shards(weights, embedding_prefix + ".ngram_embedding.shards.",
+                              cache.host_shards) != nullptr;
+}
+
+struct Step {
+    Array embedded;
+    std::array<uint32_t, 2> token_history;
+};
+
+inline Step prepare(const Weights& weights, const std::string& prefix,
+                    std::span<const uint32_t> token_ids, uint32_t eos_id, PleCache& cache,
+                    const MappedSource& source, bool decoding) {
+    const auto embedding_prefix = prefix + "ple_embedding";
+    if (!cache.hash_tables) {
+        cache.hash_tables = read_hash_tables(weights, embedding_prefix, source.shard_rows);
+        cache.token_history = {eos_id, eos_id};
+    }
+    auto token_history = cache.token_history;
+    auto embedded = source
+        ? mapped_embeddings(source, token_ids, eos_id, *cache.hash_tables, token_history)
+        : embeddings(weights, embedding_prefix + ".ngram_embedding.shards.",
+                     token_ids, eos_id, *cache.hash_tables, token_history, decoding,
+                     &cache.host_shards);
+    return {std::move(embedded), token_history};
+}
+
+inline Array apply(const Weights& weights, const std::string& prefix, const Array& hidden,
+                   const Array& key_proj, const Array& values, PleCache& cache,
+                   const std::array<uint32_t, 2>& token_history) {
+    const int tokens = hidden.shape(0);
+    const int channels = hidden.shape(1);
+    const int hidden_size = channels / streams;
+    auto keys = grouped_rms(key_proj, weights.get(prefix + "norm_key.weight"));
+    auto queries = grouped_rms(hidden, weights.get(prefix + "norm_query.weight"));
+    auto similarity = mx::reshape(keys * queries, {tokens, streams, hidden_size});
+    auto gate = mx::sum(similarity, -1, true);
+    // Keep the gate scalars in the activation dtype, as in the MLX reference.
+    gate = gate / Array(std::sqrt(static_cast<float>(hidden_size)), gate.dtype());
+    gate = mx::sign(gate) * mx::sqrt(mx::maximum(mx::abs(gate), Array(1e-6f, gate.dtype())));
+    auto gated = mx::reshape(mx::sigmoid(gate) * mx::expand_dims(values, 1), hidden.shape());
+
+    auto normed = grouped_rms(gated, weights.get(prefix + "norm_conv.weight"));
+    auto history = cache.conv_tail ? *cache.conv_tail
+                                   : mx::zeros({conv_history, channels}, normed.dtype());
+    auto window = mx::concatenate({history, normed}, 0);
+    auto convolved = mx::conv1d(mx::expand_dims(window, 0),
+                                weights.get(prefix + "conv1d.weight"),
+                                1, 0, dilation, channels);
+    convolved = mx::reshape(convolved, hidden.shape());
+    auto result = gated + convolved * mx::sigmoid(convolved);
+    cache.conv_tail = mx::contiguous(
+        mx::slice(window, {tokens, 0}, {tokens + conv_history, channels}));
+    cache.token_history = token_history;
+    return result;
+}
+
+}  // namespace ple_detail
+
+inline Array ple(const Weights& weights, const std::string& layer_prefix,
+                 const Array& hidden, std::span<const uint32_t> token_ids,
+                 uint32_t eos_id, PleCache& cache,
+                 const ple_detail::MappedSource& source, bool decoding) {
+    using namespace ple_detail;
+    if (hidden.ndim() != 2 ||
+        (hidden.shape(1) != channels && hidden.shape(1) != 2048 * streams) ||
+        static_cast<std::size_t>(hidden.shape(0)) != token_ids.size() ||
+        token_ids.size() > std::numeric_limits<int32_t>::max() / heads) {
+        throw std::invalid_argument("invalid PLE input shape or token count");
+    }
+    if (token_ids.empty()) {
+        return hidden;
+    }
+
+    const auto prefix = layer_prefix + ".ple.";
+    auto step = prepare(weights, prefix, token_ids, eos_id, cache, source, decoding);
+    auto keys = weights.linear(step.embedded, prefix + "key_proj");
+    auto values = weights.linear(step.embedded, prefix + "value_proj");
+    return apply(weights, prefix, hidden, keys, values, cache, step.token_history);
+}
+
+}  // namespace vf

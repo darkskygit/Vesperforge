@@ -1,0 +1,73 @@
+#pragma once
+
+#include "text_weights.hpp"
+
+#include <cstdlib>
+#include <string_view>
+#include <vector>
+
+namespace vf::flash_prefill_pipeline {
+
+inline constexpr size_t layers_per_group = 8;
+inline constexpr int max_chunk_rows = 4096;
+
+struct Counts {
+    uint64_t submissions = 0;
+    uint64_t fences = 0;
+    uint64_t roots = 0;
+};
+
+inline thread_local Counts counts;
+
+inline bool enabled() {
+    static const bool requested = [] {
+        const auto* value = std::getenv("VESPERFORGE_FLASH_PREFILL_GROUP8");
+        if (value) {
+            return std::string_view(value) == "1";
+        }
+        return std::getenv("VESPERFORGE_FLASH_PREFILL_PAIR") == nullptr;
+    }();
+    return requested && mx::default_device() == mx::Device::gpu;
+}
+
+class Pipeline {
+public:
+    Pipeline() {
+        ready_.reserve(layers_per_group * 8 + 1);
+        in_flight_.reserve(layers_per_group * 8 + 1);
+    }
+
+    void keep(const std::optional<Array>& root) {
+        if (root) {
+            ready_.push_back(*root);
+        }
+    }
+
+    bool fence() {
+        if (in_flight_.empty()) {
+            return false;
+        }
+        mx::eval(in_flight_);
+        in_flight_.clear();
+        ++counts.fences;
+        return true;
+    }
+
+    bool submit(const Array& hidden) {
+        // Build this group's lazy graph while its predecessor executes.
+        // Fence the predecessor before submitting this group.
+        const bool fenced = fence();
+        counts.roots += ready_.size();
+        ready_.push_back(hidden);
+        mx::async_eval(ready_);
+        in_flight_.swap(ready_);
+        ++counts.submissions;
+        return fenced;
+    }
+
+private:
+    std::vector<Array> ready_;
+    std::vector<Array> in_flight_;
+};
+
+} // namespace vf::flash_prefill_pipeline
