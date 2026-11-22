@@ -1,0 +1,1993 @@
+#pragma once
+
+#include "glm_decode_moe.hpp"
+#include "glm_prefill_moe.hpp"
+#include "glm_g6.hpp"
+#include "glm_hc_decode.hpp"
+#include "glm_hc_mix.hpp"
+#include "glm_kda_decode.hpp"
+#include "glm_hc_prefill.hpp"
+#include "glm_kda_prefill.hpp"
+#include "glm_mla_decode_sdpa.hpp"
+#include "glm_prefill_select.hpp"
+#include "glm_schedule.hpp"
+#include "glm_sparse_nax.hpp"
+#include "glm_mla_proj.hpp"
+#include "glm_router.hpp"
+#include "kv_capacity.hpp"
+#include "precision.hpp"
+#include "text_weights.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace vf::glm53 {
+
+inline constexpr int hidden = 4096;
+inline constexpr int streams = 4;
+inline constexpr int vocabulary = 154880;
+inline constexpr int layers = 45;
+inline constexpr int routed = 288;
+inline constexpr int active_experts = 8;
+inline constexpr int heads = 64;
+inline constexpr int kda_dim = 128;
+inline constexpr int q_dim = 256;
+inline constexpr int rank = 512;
+inline constexpr int index_heads = 32;
+inline constexpr int index_dim = 128;
+inline constexpr int pool_width = 4;
+inline constexpr int pool_budget = 512;
+inline constexpr float eps = 1e-5f;
+
+inline constexpr auto trunk = "model.language_model.";
+inline std::string layer_name(int layer) {
+    return std::string(trunk) + "layers." + std::to_string(layer);
+}
+inline bool sparse(int layer) { return layer % 4 == 3; }
+
+class Rows {
+public:
+    explicit Rows(int max_capacity = 0) : max_capacity(max_capacity) {}
+
+    int size() const { return length; }
+
+    void append(const Array& input) {
+        const auto rows = promoted ? mx::astype(input, mx::float32) : input;
+        const int end = length + rows.shape(0);
+        auto shape = rows.shape();
+        shape[0] = end;
+        if (!data || data->shape(0) < end) {
+            auto capacity = rows.shape();
+            capacity[0] = kv_capacity(end, max_capacity);
+            auto next = mx::zeros(capacity, rows.dtype());
+            if (data) {
+                auto prefix = stored();
+                next = mx::slice_update(next, prefix, {0, 0}, prefix.shape());
+            }
+            data = mx::slice_update(next, rows, {length, 0}, shape);
+        } else {
+            data = mx::slice_update(*data, rows, {length, 0}, shape);
+        }
+        length = end;
+    }
+
+    Array active() const {
+        return promoted ? mx::astype(stored(), mx::bfloat16) : stored();
+    }
+
+    Array float32_active(bool persist) {
+        if (persist && data->dtype() == mx::bfloat16) {
+            // Change the backing type once, without keeping a BF16 mirror.
+            // Future writes convert only newly completed BF16 pool rows.
+            data = mx::astype(*data, mx::float32);
+            promoted = true;
+        }
+        return mx::astype(stored(), mx::float32);
+    }
+
+    bool retain(std::vector<Array>& values) const {
+        if (!data) {
+            return false;
+        }
+        values.push_back(*data);
+        return true;
+    }
+
+    // Session rollback: lower the logical length only. Rows past it stay in the buffer and
+    // are overwritten by the next append. The buffer object is never replaced or copied.
+    void truncate(int rows) {
+        if (rows < 0 || rows > length) {
+            throw std::logic_error("GLM rows rollback beyond the current length");
+        }
+        length = rows;
+    }
+
+    const std::optional<Array>& storage() const { return data; }
+
+    bool float32_backing() const { return promoted; }
+
+private:
+    Array stored() const {
+        return mx::slice(*data, {0, 0}, {length, data->shape(1)});
+    }
+
+    std::optional<Array> data;
+    int length = 0;
+    int max_capacity;
+    bool promoted = false;
+};
+
+struct Cache {
+    explicit Cache(int context = 0)
+        : latent(context), pools(context / pool_width + (context % pool_width != 0)) {}
+
+    std::optional<Array> conv, recurrent;
+    Rows latent, pools;
+    std::optional<Array> keys_tail, gate_tail;
+    glm_decode_moe::State decode_moe;
+};
+
+struct Parameters {
+    std::array<std::optional<Array>, layers> conv, absorb_key, absorb_value;
+    std::array<bool, layers> experts_ready{};
+    bool sort_prefill = false;
+    bool own_conv_tail = false;
+    bool verify_conv_tail = false;
+    int sparse_prefill_tiles = 1;
+    bool indexed_prefill = false;
+    bool long_indexed_prefill = false;
+    bool kda_prefill_prework = false;
+    bool pair_prefill_layers = false;
+};
+
+struct ConvTailCounts {
+    uint64_t copies = 0;
+    uint64_t checked = 0;
+    uint64_t copied_bytes = 0;
+    uint64_t verified_backing_bytes = 0;
+};
+
+inline thread_local ConvTailCounts conv_tail_counts;
+
+struct MoeCounts {
+    uint64_t sorted_layers = 0;
+    uint64_t sorted_routes = 0;
+};
+
+inline thread_local MoeCounts moe_counts;
+
+struct SparsePrefillCounts {
+    uint64_t groups = 0;
+    uint64_t tiles = 0;
+    uint64_t max_pending = 0;
+};
+inline thread_local SparsePrefillCounts sparse_prefill_counts;
+inline thread_local std::array<uint64_t,2> kda_prefill_counts{};
+
+struct IndexedPrefillCounts {
+    uint64_t layers = 0;
+    uint64_t rows = 0;
+    uint64_t selector_tiles = 0;
+};
+inline thread_local IndexedPrefillCounts indexed_prefill_counts;
+struct LongIndexedPrefillCounts {
+    uint64_t layers = 0;
+    uint64_t rows = 0;
+    uint64_t max_pools = 0;
+    uint64_t max_score_bytes = 0;
+};
+inline thread_local LongIndexedPrefillCounts long_indexed_prefill_counts;
+// MLA head contraction pairs that ran on the checkpoint's packed kv_b_proj.
+inline thread_local uint64_t native_kvb_calls = 0;
+
+inline Array row_slice(const Array& x, int start, int end) {
+    return mx::slice(x, {start, 0}, {end, x.shape(1)});
+}
+inline Array columns(const Array& x, int start, int end) {
+    return mx::slice(x, {0, start}, {x.shape(0), end});
+}
+inline Array fp32(const Array& x) { return mx::astype(x, mx::float32); }
+
+// FP32 copies of small decode weights (hyper-connection scale/base), converted once per
+// tensor instead of adding an astype node at every site of every token. The entry holds
+// the source array, so its id stays unique while cached.
+inline const Array& fp32_weight(const Array& x) {
+    if (x.dtype() == mx::float32) {
+        return x;
+    }
+    static thread_local std::unordered_map<std::uintptr_t, std::pair<Array, Array>> cache;
+    auto it = cache.find(x.id());
+    if (it == cache.end()) {
+        it = cache.emplace(x.id(), std::pair{x, fp32(x)}).first;
+    }
+    return it->second.second;
+}
+
+inline std::array<Array, 3> mixing(const Array& mixes, const Array& scale, const Array& base) {
+    // One thread handles the 4 by 4 Sinkhorn matrix of one token.
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_sinkhorn", {"mixes", "scale", "base"}, {"pre", "post", "comb"},
+        R"metal(
+        const uint row = thread_position_in_grid.x;
+        if (row >= mixes_shape[0]) return;
+        const uint offset = row * 24;
+        float values[4][4];
+        for (uint i = 0; i < 4; ++i) {
+            pre[row * 4 + i] = 1.f / (1.f + exp(-(mixes[offset + i] * scale[0] + base[i]))) + 1e-6f;
+            post[row * 4 + i] = 2.f / (1.f + exp(-(mixes[offset + 4 + i] * scale[1] + base[4 + i])));
+            float maximum = -1.0e30f;
+            for (uint j = 0; j < 4; ++j) {
+                const uint at = 8 + i * 4 + j;
+                values[i][j] = mixes[offset + at] * scale[2] + base[at];
+                maximum = max(maximum, values[i][j]);
+            }
+            float sum = 0.f;
+            for (uint j = 0; j < 4; ++j) {
+                values[i][j] = exp(values[i][j] - maximum);
+                sum += values[i][j];
+            }
+            for (uint j = 0; j < 4; ++j) {
+                values[i][j] = values[i][j] / sum + 1e-6f;
+            }
+        }
+        for (uint step = 0; step < 20; ++step) {
+            for (uint j = 0; j < 4; ++j) {
+                float sum = 1e-6f;
+                for (uint i = 0; i < 4; ++i) sum += values[i][j];
+                for (uint i = 0; i < 4; ++i) values[i][j] /= sum;
+            }
+            if (step + 1 == 20) break;
+            for (uint i = 0; i < 4; ++i) {
+                float sum = 1e-6f;
+                for (uint j = 0; j < 4; ++j) sum += values[i][j];
+                for (uint j = 0; j < 4; ++j) values[i][j] /= sum;
+            }
+        }
+        for (uint i = 0; i < 4; ++i)
+            for (uint j = 0; j < 4; ++j)
+                comb[row * 16 + i * 4 + j] = values[i][j];
+        )metal");
+    const int rows = mixes.shape(0);
+    auto out = kernel({mixes, scale, base}, {{rows,4},{rows,4},{rows,4,4}},
+                      {mx::float32,mx::float32,mx::float32}, {rows,1,1},
+                      {std::min(rows, 64),1,1}, {}, std::nullopt, false, {});
+    return {out[0], out[1], out[2]};
+}
+
+struct HyperInput {
+    Array residual;
+    Array pre;
+    Array post;
+    Array comb;
+    Array branch;
+    mx::Dtype dtype;
+    bool fused;
+};
+
+inline Array collapse(const Array& pre, const Array& residual, mx::Dtype dtype) {
+    return mx::astype(mx::sum(mx::expand_dims(pre, -1) * residual, 1), dtype);
+}
+
+inline HyperInput prepare_hyper(const Weights& w, const std::string& prefix,
+                                 const Array& residual, const Array& norm_weight,
+                                 const glm_schedule::Decode* decode,
+                                 const Array* shared_scores = nullptr) {
+    const int rows = residual.shape(0);
+    const bool fused = decode && decode->fused_hc() && rows == 1 &&
+        residual.dtype() == mx::bfloat16 && norm_weight.dtype() == residual.dtype();
+    auto fp = fp32(residual);
+    const auto scores = [&] {
+        if (shared_scores) {
+            return *shared_scores;
+        }
+        const auto& fn = w.get(prefix + "fn");
+        if (decode && rows == 1 && glm_hc_mix::enabled() &&
+            glm_hc_mix::supports_residual(residual) && glm_hc_mix::supports_weight(fn)) {
+            return glm_hc_mix::project(residual, fn, eps);
+        }
+        auto flat = mx::reshape(fp, {rows, streams * hidden});
+        auto normalized = mx::fast::rms_norm(flat, std::nullopt, eps);
+        return mx::matmul(normalized, mx::transpose(fp32(fn)));
+    }();
+    auto [pre, post, comb] = mixing(scores, fp32_weight(w.get(prefix + "scale")),
+                                    fp32_weight(w.get(prefix + "base")));
+    auto mixed = fused ? glm_g6::hc_collapse(pre, fp, residual.dtype())
+                       : collapse(pre, fp, residual.dtype());
+    return {fp, pre, post, comb, mx::fast::rms_norm(mixed, norm_weight, eps), residual.dtype(), fused};
+}
+
+inline Array finish_hyper(const HyperInput& input, const Array& out, const Array& norm_weight,
+                          const glm_schedule::Decode* decode) {
+    auto carried = mx::matmul(mx::swapaxes(input.comb, -1, -2), input.residual);
+    auto stock_write = [&] {
+        auto injected = mx::expand_dims(input.post, -1) * mx::expand_dims(fp32(out), 1);
+        return mx::astype(carried + injected, out.dtype());
+    };
+    if (!input.fused || out.dtype() != input.dtype) {
+        return stock_write();
+    }
+    auto result = glm_g6::hc_write(carried, out, input.post);
+    ++glm_g6::counts[glm_g6::hc_calls];
+    if (decode->verify_g6()) {
+        ++glm_g6::counts[glm_g6::hc_checks];
+        auto stock_input = mx::fast::rms_norm(collapse(input.pre, input.residual, input.dtype),
+                                             norm_weight, eps);
+        glm_g6::counts[glm_g6::hc_pre_diff] += !glm_g6::same_bits(input.branch, stock_input);
+        glm_g6::counts[glm_g6::hc_post_diff] += !glm_g6::same_bits(result, stock_write());
+    }
+    return result;
+}
+
+// Prefill rows >= 64: every component that passed glm_hc_prefill's bit-exact
+// probe runs fused; the others keep the stock operators above.
+template<class Branch>
+Array hyper_prefill(const Weights& w, const std::string& prefix, const Array& residual,
+                    const Array& norm_weight, const glm_hc_prefill::Status& on, Branch&& branch) {
+    const int rows = residual.shape(0);
+    const auto& fn = w.get(prefix + "fn");
+    ++glm_hc_prefill::counts.calls;
+    glm_hc_prefill::counts.rows += rows;
+    std::optional<Array> scores;
+    if (on.invariant) {
+        scores = glm_hc_prefill::invariant_scores(residual, fn, eps);
+    } else if (on.normalize) {
+        scores = mx::matmul(glm_hc_prefill::normalize(residual, eps), mx::transpose(fp32(fn)));
+    } else if (on.collapse) {
+        auto flat = mx::reshape(fp32(residual), {rows, streams * hidden});
+        scores = mx::matmul(mx::fast::rms_norm(flat, std::nullopt, eps), mx::transpose(fp32(fn)));
+    }
+    auto input = [&] {
+        if (on.collapse) {
+            auto pre = glm_hc_prefill::collapse(*scores, residual, fp32(w.get(prefix + "scale")),
+                                                fp32(w.get(prefix + "base")), norm_weight, eps,
+                                                on.collapse_order);
+            // The FP32 residual stays an unevaluated node unless the stock write needs it.
+            return HyperInput{fp32(residual), pre.pre, pre.post, pre.comb, pre.branch,
+                              residual.dtype(), false};
+        }
+        return prepare_hyper(w, prefix, residual, norm_weight, nullptr,
+                             scores ? &*scores : nullptr);
+    }();
+    auto out = branch(input.branch);
+    if (on.expand && out.dtype() == residual.dtype() && out.shape() == mx::Shape{rows, hidden}) {
+        return glm_hc_prefill::expand(residual, out, input.post, input.comb, on.expand_mode);
+    }
+    return finish_hyper(input, out, norm_weight, nullptr);
+}
+
+template<class Branch>
+Array hyper(const Weights& w, const std::string& prefix, const Array& residual,
+            const Array& norm_weight, const glm_schedule::Decode* decode, Branch&& branch) {
+    if (!decode && glm_hc_prefill::eligible(residual, norm_weight)) {
+        const auto& on = glm_hc_prefill::status(
+            w.get(prefix + "fn"), w.get(prefix + "scale"), w.get(prefix + "base"), norm_weight, eps,
+            [&](const Array& x) { return prepare_hyper(w, prefix, x, norm_weight, nullptr); },
+            [&](const HyperInput& input, const Array& out) {
+                return finish_hyper(input, out, norm_weight, nullptr);
+            });
+        if (on.any()) {
+            return hyper_prefill(w, prefix, residual, norm_weight, on, branch);
+        }
+    }
+    auto input = prepare_hyper(w, prefix, residual, norm_weight, decode);
+    return finish_hyper(input, branch(input.branch), norm_weight, decode);
+}
+
+// Decode hidden state between hyper-connection sites. With the HC path the
+// last site's write stays pending until the next site folds it into its mix.
+struct Hidden {
+    Array x;
+    std::optional<glm_hc_decode::Pending> pending{};
+    const glm_hc_decode::Status* status = nullptr;
+
+    // The materialized [rows, 4, 4096] hidden state.
+    const Array& value() {
+        if (pending) {
+            x = glm_hc_decode::flush(*pending, *status);
+            pending.reset();
+        }
+        return x;
+    }
+
+    // An array whose evaluation completes every site so far.
+    const Array& handle() const { return pending ? pending->y : x; }
+};
+
+// The decode HC status for this site, or null for the stock path. Stock decode
+// fuses hyper connections one lane row at a time, so `rows` counts independent lanes.
+inline const glm_hc_decode::Status* hc_decode_v2(const Weights& w, const std::string& prefix,
+                                                 const Hidden& carry, const Array& norm_weight,
+                                                 const glm_schedule::Decode* decode) {
+    const auto& residual = carry.pending ? carry.pending->residual : carry.x;
+    const int rows = residual.ndim() == 3 ? residual.shape(0) : 0;
+    if (!decode || !decode->fused_hc() || decode->verify_g6() ||
+        mx::default_device() != mx::Device::gpu ||
+        !glm_decode_profile::allows(glm_decode_profile::hc_v2_widths(), rows)) {
+        return nullptr;
+    }
+    const auto& fn = w.get(prefix + "fn");
+    const auto& scale = w.get(prefix + "scale");
+    const auto& base = w.get(prefix + "base");
+    if (!glm_hc_decode::supports(residual, fn, scale, base, norm_weight)) {
+        return nullptr;
+    }
+    const glm_hc_decode::Weights4 weights{fn, fp32_weight(scale), fp32_weight(base), norm_weight};
+    const auto& on = glm_hc_decode::status(weights, eps,
+        [&](const Array& row) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return prepare_hyper(w, prefix, row, norm_weight, &stock);
+        },
+        [&](const HyperInput& input, const Array& out) {
+            glm_schedule::Decode stock(32, 1);
+            --glm_schedule::counts.decode_steps;
+            return finish_hyper(input, out, norm_weight, &stock);
+        });
+    return on.enabled ? &on : nullptr;
+}
+
+template<class Branch>
+void hyper_decode(const Weights& w, const std::string& prefix, Hidden& carry,
+                  const Array& norm_weight, const glm_schedule::Decode* decode, Branch&& branch) {
+    if (const auto* on = hc_decode_v2(w, prefix, carry, norm_weight, decode)) {
+        const glm_hc_decode::Weights4 weights{w.get(prefix + "fn"),
+                                              fp32_weight(w.get(prefix + "scale")),
+                                              fp32_weight(w.get(prefix + "base")), norm_weight};
+        auto site = glm_hc_decode::pre(weights, carry.x,
+                                       carry.pending ? &*carry.pending : nullptr, eps, *on);
+        auto out = branch(site.branch);
+        if (out.dtype() != site.residual.dtype() ||
+            out.shape() != mx::Shape{site.residual.shape(0), hidden}) {
+            throw std::logic_error("GLM decode branch returned an unexpected shape");
+        }
+        carry.pending = glm_hc_decode::Pending{std::move(out), std::move(site.residual),
+                                                std::move(site.post), std::move(site.comb)};
+        carry.status = on;
+        return;
+    }
+    carry.x = hyper(w, prefix, carry.value(), norm_weight, decode, branch);
+}
+
+inline Array swiglu(const Array& gate, const Array& up) {
+    return glm_prefill_moe::clamped_swiglu(gate, up);
+}
+
+// gate_proj, up_proj and the clamped SwiGLU of one decode row in one
+// dispatch, probed bitwise against the stock QMVs and swiglu(). Stock MLX takes another
+// kernel for 2..4 rows (and the fused grid is slower there), so those stay stock.
+inline std::optional<Array> mlp_gate_up_fused(const Weights& w, const std::string& name,
+                                            const Array& x) {
+    const int k = x.ndim() == 2 ? x.shape(1) : 0;
+    if (!glm_proj::gate_up_enabled() || !glm_proj::input_ok(x, k) || x.shape(0) != 1) {
+        return std::nullopt;
+    }
+    const auto gate = glm_proj::bind(w, name + ".gate_proj", k);
+    const auto up = glm_proj::bind(w, name + ".up_proj", k);
+    if (!gate || !up || !glm_proj::gate_up_ready(*gate, *up, k, x.shape(0), [&](const Array& probe) {
+            return swiglu(w.linear(probe, name + ".gate_proj"), w.linear(probe, name + ".up_proj"));
+        })) {
+        return std::nullopt;
+    }
+    return glm_proj::gate_up(x, *gate, *up);
+}
+
+inline Array mlp(const Weights& w, const std::string& name, const Array& x) {
+    if (auto activated = mlp_gate_up_fused(w, name, x)) {
+        return w.linear(*activated, name + ".down_proj");
+    }
+    return w.linear(swiglu(w.linear(x, name + ".gate_proj"), w.linear(x, name + ".up_proj")),
+                    name + ".down_proj");
+}
+
+inline void stack_experts(Weights& w, int layer) {
+    const auto prefix = layer_name(layer) + ".mlp.";
+    for (const auto* projection : {"gate_proj", "up_proj", "down_proj"}) {
+        for (const auto* part : {".weight", ".scales", ".biases"}) {
+            const auto packed_key = prefix + "switch_mlp." + projection + part;
+            if (w.has(packed_key)) {
+                continue;
+            }
+            std::vector<std::string> keys;
+            std::vector<Array> arrays;
+            keys.reserve(routed);
+            arrays.reserve(routed);
+            for (int expert = 0; expert < routed; ++expert) {
+                keys.push_back(prefix + "experts." + std::to_string(expert) + "." + projection + part);
+                arrays.push_back(w.get(keys.back()));
+            }
+            auto packed = mx::stack(arrays, 0);
+            arrays.clear();
+            mx::eval(packed);
+            w.tensors.emplace(packed_key, std::move(packed));
+            for (const auto& key : keys) {
+                w.tensors.erase(key);
+            }
+        }
+    }
+}
+
+inline std::optional<glm_router::Selection> decode_router(const Weights& w, const std::string& name,
+                                                           const Array& x, int layer) {
+    if (!glm_router::enabled(x.shape(0))) {
+        return std::nullopt;
+    }
+    return glm_router::candidate(x, w.get(name + ".gate.weight"),
+                                 w.get(name + ".gate.e_score_correction_bias"), layer);
+}
+
+// Decode expert routes for `lanes` independent rows with a bound fused plan:
+// rows per simdgroup from the MoE v2 probe and, where the two-launch router applies,
+// route selection inside the gate/up kernel. Null keeps the baseline kernels.
+inline const glm_decode_moe::V2Status* moe_decode_v2(const Weights& w, const std::string& name,
+                                                     const glm_decode_moe::Plan& plan, int lanes,
+                                                     const glm_schedule::Decode& decode) {
+    if (decode.verify_moe() || !glm_decode_profile::allows(glm_decode_profile::moe_v2_widths(), lanes)) {
+        return nullptr;
+    }
+    const auto& gate = w.get(name + ".gate.weight");
+    const auto& bias = w.get(name + ".gate.e_score_correction_bias");
+    return &glm_decode_moe::v2_status(plan,
+        [&](const Array& x) {
+            if (glm_router::supports(x, gate, bias)) {
+                auto scores = glm_router::score(x, gate, bias, false);
+                return std::pair{scores[0], scores[1]};
+            }
+            auto stock = glm_router::stock(x, gate, bias);
+            return std::pair{stock.sigmoid, stock.biased};
+        },
+        [&](const Array& sigmoid, const Array& biased) {
+            auto selected = glm_router::select(sigmoid, biased);
+            return std::pair{selected.ids, selected.weights};
+        });
+}
+
+// Routed (+ fused shared) experts of `lanes` rows through the v2 kernels.
+inline Array moe_decode_v2_apply(const Weights& w, const std::string& name, const Array& x,
+                                 int layer, const glm_decode_moe::Plan& plan,
+                                 const glm_decode_moe::V2Status& on, bool fuse_shared,
+                                 std::optional<glm_router::Selection> routes) {
+    const int lanes = x.shape(0);
+    const auto& gate = w.get(name + ".gate.weight");
+    const auto& bias = w.get(name + ".gate.e_score_correction_bias");
+    glm_decode_moe::Activated active{x, std::nullopt, std::nullopt};
+    if (!routes && on.select && lanes <= glm_decode_moe::select_max_lanes &&
+        glm_router::enabled(lanes) && glm_router::supports(x, gate, bias) &&
+        !glm_router::verify_enabled()) {
+        auto scores = glm_router::score(x, gate, bias, false);
+        active = glm_decode_moe::activate_rows(plan, x, nullptr, fuse_shared, on.gate_rows,
+                                               &scores[0], &scores[1]);
+        routes.emplace(glm_router::Selection{*active.ids, *active.weights});
+        auto& row = glm_router::counters[lanes];
+        ++row[glm_router::calls];
+        row[glm_router::layer_mask] |= uint64_t{1} << layer;
+        ++glm_decode_moe::v2_counts.selected[lanes];
+    } else {
+        if (!routes) {
+            routes = decode_router(w, name, x, layer);
+        }
+        if (!routes) {
+            std::vector<Array> ids, weights;
+            for (int r = 0; r < lanes; ++r) {
+                auto selected = glm_router::stock(row_slice(x, r, r + 1), gate, bias).selected;
+                ids.push_back(std::move(selected.ids));
+                weights.push_back(std::move(selected.weights));
+            }
+            routes.emplace(glm_router::Selection{mx::concatenate(ids, 0), mx::concatenate(weights, 0)});
+        }
+        active = glm_decode_moe::activate_rows(plan, x, &routes->ids, fuse_shared, on.gate_rows);
+    }
+    ++glm_decode_moe::v2_counts.layers[lanes];
+    return glm_decode_moe::combine_rows(plan, active.out, routes->ids, routes->weights, fuse_shared,
+                                        on.down_rows);
+}
+
+inline Array moe(const Weights& w, const std::string& name, const Array& x, int layer,
+                 bool sort_prefill, glm_decode_moe::State& state, const glm_schedule::Decode* decode,
+                 bool routed_only = false, std::optional<glm_router::Selection> routes = std::nullopt) {
+    const int rows = x.shape(0);
+    if (decode && !routed_only && rows == 1 && decode->fused_moe() && x.dtype() == mx::bfloat16) {
+        const auto& bound = state.plans.get(precision::current().effective(), [&] {
+            return glm_decode_moe::make_plan(w, name);
+        });
+        if (bound) {
+            if (const auto* on = moe_decode_v2(w, name, *bound, 1, *decode)) {
+                const bool fuse_shared = !w.has_fast_mlp(name + ".shared_experts");
+                auto out = moe_decode_v2_apply(w, name, x, layer, *bound, *on, fuse_shared,
+                                               std::move(routes));
+                ++glm_decode_moe::counts.layers;
+                return fuse_shared ? out : out + mlp(w, name + ".shared_experts", x);
+            }
+        }
+    }
+    if (!routes && decode && !routed_only) {
+        routes = decode_router(w, name, x, layer);
+    }
+    auto [ids, weights] = routes ? std::move(*routes) :
+        glm_router::stock(x, w.get(name + ".gate.weight"),
+                          w.get(name + ".gate.e_score_correction_bias")).selected;
+    const auto shared = name + ".shared_experts";
+    const bool fuse_shared = !routed_only && !w.has_fast_mlp(shared);
+    const auto add_shared = [&](const Array& mixed) {
+        return routed_only ? mixed : mixed + mlp(w, shared, x);
+    };
+    std::optional<Array> fused;
+    if (decode && decode->fused_moe() && rows == 1 && x.dtype() == mx::bfloat16 &&
+        weights.dtype() == mx::float32) {
+        const auto& bound = state.plans.get(precision::current().effective(), [&] {
+            return glm_decode_moe::make_plan(w, name);
+        });
+        if (bound) {
+            const auto& plan = *bound;
+            auto active = glm_decode_moe::activate(plan, x, ids, fuse_shared);
+            fused = glm_decode_moe::combine(plan, active, ids, weights, fuse_shared);
+            ++glm_decode_moe::counts.layers;
+            if (!decode->verify_moe()) {
+                return fuse_shared ? *fused : add_shared(*fused);
+            }
+        }
+    }
+
+    const auto experts = name + ".switch_mlp.";
+    const bool sort = sort_prefill && rows >= 64;
+    const bool compiled_act = glm_prefill_moe::compiled_act_enabled();
+    auto act_fn = [&](const Array& gate, const Array& up) {
+        if (compiled_act) {
+            ++glm_prefill_moe::usage.compiled_act_calls;
+            return glm_prefill_moe::clamped_swiglu_compiled(gate, up);
+        }
+        return swiglu(gate, up);
+    };
+
+    std::optional<Array> inverse;
+    std::optional<Array> activated;
+    if (sort) {
+        auto flat = mx::reshape(ids, {-1});
+        auto order = mx::argsort(flat);
+        ids = mx::take(flat, order, 0);
+        const bool use_lhs_indices = glm_prefill_moe::lhs_indices_enabled();
+        const bool use_fused_ws = glm_prefill_moe::weighted_sum_enabled() &&
+            (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16);
+        std::optional<Array> row_map;
+        if (use_fused_ws && mx::default_device() == mx::Device::gpu) {
+            auto maps = glm_prefill_moe::invert_order_and_row_map(order, active_experts);
+            row_map = std::move(maps.first);
+            inverse = std::move(maps.second);
+        } else {
+            inverse = mx::argsort(order);
+            row_map = mx::floor_divide(order, Array(active_experts, mx::uint32));
+        }
+        ++moe_counts.sorted_layers;
+        moe_counts.sorted_routes += rows * active_experts;
+
+        if (use_lhs_indices) {
+            if (glm_prefill_moe::available()) {
+                activated = glm_prefill_moe::activate(w, experts, x, ids, *row_map);
+            }
+            // MLX 0.32.5 NAX sorted gather_qmm mis-indexes non-null lhs_indices; fall back to mx::take on NAX.
+            if (!activated && !(mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available())) {
+                auto mapped_x = mx::expand_dims(x, 1);
+                auto up = w.expert_mapped(mapped_x, *row_map, ids, experts + "up_proj", true);
+                auto gate = w.expert_mapped(mapped_x, *row_map, ids, experts + "gate_proj", true);
+                ++glm_prefill_moe::usage.lhs_indices_calls;
+                activated = act_fn(gate, up);
+            }
+        }
+        if (!activated) {
+            auto input = mx::expand_dims(mx::take(x, *row_map, 0), 1);
+            auto up = w.expert(input, ids, experts + "up_proj", true);
+            auto gate = w.expert(input, ids, experts + "gate_proj", true);
+            activated = act_fn(gate, up);
+        }
+    } else {
+        auto input = mx::expand_dims(x, std::vector<int>{1, 2});
+        auto up = w.expert(input, ids, experts + "up_proj", false);
+        auto gate = w.expert(input, ids, experts + "gate_proj", false);
+        activated = act_fn(gate, up);
+    }
+
+    auto down = w.expert(*activated, ids, experts + "down_proj", sort);
+    Array mixed = [&] {
+        if (inverse && glm_prefill_moe::weighted_sum_enabled() &&
+            (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
+            mx::default_device() == mx::Device::gpu) {
+            ++glm_prefill_moe::usage.weighted_sum_calls;
+            return glm_prefill_moe::weighted_sum(down, *inverse, weights);
+        }
+        if (inverse) {
+            down = mx::take(down, *inverse, 0);
+        }
+        auto routed_rows = mx::reshape(down, {rows, active_experts, hidden});
+        return mx::astype(mx::sum(fp32(routed_rows) * mx::expand_dims(weights, -1), 1),
+                          x.dtype());
+    }();
+    auto result = !fused || fuse_shared ? add_shared(mixed) : mixed;
+    if (fused) {
+        if (!mx::array_equal(mx::view(*fused, mx::uint16), mx::view(result, mx::uint16)).item<bool>()) {
+            throw std::runtime_error("GLM fused decode MoE differs from stock MLX");
+        }
+        ++glm_decode_moe::counts.verified;
+        return fuse_shared ? *fused : add_shared(*fused);
+    }
+    return result;
+}
+
+inline std::vector<Array> scan(const Array& q, const Array& k, const Array& v,
+                               const Array& decay, const Array& beta,
+                               const std::optional<Array>& previous) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_kda", {"q","k","v","decay","beta","initial","steps"}, {"output","next"},
+        R"metal(
+        const uint h = thread_position_in_grid.z;
+        const uint channel = thread_position_in_grid.y;
+        const uint key = thread_position_in_threadgroup.x * 4;
+        const uint base = (h * 128 + channel) * 128 + key;
+        float state[4];
+        for (uint i = 0; i < 4; ++i) state[i] = initial[base + i];
+        for (int t = 0; t < steps; ++t) {
+            const uint head = t * 64 + h;
+            const uint off = head * 128;
+            float prediction = 0.f;
+            for (uint i = 0; i < 4; ++i) {
+                state[i] *= decay[off + key + i];
+                prediction += state[i] * float(k[off + key + i]);
+            }
+            const float delta = (float(v[off + channel]) - simd_sum(prediction)) * float(beta[head]);
+            float result = 0.f;
+            for (uint i = 0; i < 4; ++i) {
+                state[i] += float(k[off + key + i]) * delta;
+                result += state[i] * float(q[off + key + i]);
+            }
+            result = simd_sum(result);
+            if (thread_index_in_simdgroup == 0) output[off + channel] = static_cast<InType>(result);
+        }
+        for (uint i = 0; i < 4; ++i) next[base + i] = state[i];
+        )metal");
+    auto initial = previous ? *previous : mx::zeros({heads,kda_dim,kda_dim}, mx::float32);
+    return kernel({q,k,v,decay,beta,initial,Array(q.shape(0))}, {v.shape(),initial.shape()},
+                  {q.dtype(),mx::float32}, {32,kda_dim,heads}, {32,4,1},
+                  {{"InType",q.dtype()}}, std::nullopt, false, {});
+}
+
+inline Array own_conv_tail(const Array& view, const Array& window, bool verify) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_kda_conv_tail_copy", {"tail"}, {"out"},
+        R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i < N) {
+            reinterpret_cast<device uint*>(out)[i] = reinterpret_cast<const device uint*>(tail)[i];
+        }
+        )metal");
+    const int size = static_cast<int>(view.nbytes() / sizeof(uint32_t));
+    auto copied = kernel({view}, {view.shape()}, {view.dtype()}, {size, 1, 1}, {256, 1, 1},
+                         {{"N", size}}, std::nullopt, false, {})[0];
+    ++conv_tail_counts.copies;
+    conv_tail_counts.copied_bytes += copied.nbytes();
+    if (verify) {
+        mx::eval(copied, window);
+        if (copied.buffer().raw_ptr() == window.buffer().raw_ptr() ||
+            copied.data_size() != copied.size() || copied.buffer_size() > 2 * copied.nbytes()) {
+            throw std::runtime_error("GLM convolution tail does not own a bounded buffer");
+        }
+        const auto bits = copied.itemsize() == 2 ? mx::uint16 : mx::uint32;
+        if (!mx::array_equal(mx::view(copied, bits), mx::view(view, bits)).item<bool>()) {
+            throw std::runtime_error("GLM convolution tail copy changed its bits");
+        }
+        ++conv_tail_counts.checked;
+        conv_tail_counts.verified_backing_bytes += copied.buffer_size();
+    }
+    return copied;
+}
+
+struct KdaInput {
+    Array combined;
+    Array forget;
+    Array beta;
+    Array gate;
+};
+
+template<class Linear>
+KdaInput project_kda(const std::string& prefix, const Array& x, Linear&& linear) {
+    auto combined = mx::concatenate({linear(x,prefix+"q_proj"), linear(x,prefix+"k_proj"),
+                                     linear(x,prefix+"v_proj")}, 1);
+    auto forget = linear(linear(x,prefix+"f_a_proj"),prefix+"f_b_proj");
+    auto beta = linear(x,prefix+"b_proj");
+    auto gate = linear(linear(x,prefix+"g_a_proj"),prefix+"g_b_proj");
+    return {combined, forget, beta, gate};
+}
+
+inline const Array& kda_conv_weight(const Weights& w, Parameters& params, int layer,
+                                    const std::string& p) {
+    auto& weight = params.conv[layer];
+    if (!weight) {
+        weight = mx::concatenate({mx::swapaxes(w.get(p+"q_conv1d.weight"),1,2),
+                                  mx::swapaxes(w.get(p+"k_conv1d.weight"),1,2),
+                                  mx::swapaxes(w.get(p+"v_conv1d.weight"),1,2)}, 0);
+    }
+    return *weight;
+}
+
+// Master's prefill/decode KDA operators for one segment: {mixed, conv tail, state}.
+inline std::vector<Array> kda_stock(const Parameters& params, const KdaInput& input,
+                                    const Array& history, const Array& weight,
+                                    const Array& a_log, const Array& dt_bias,
+                                    const Array& norm_weight,
+                                    const std::optional<Array>& recurrent, mx::Dtype dtype,
+                                    const glm_schedule::Decode* decode) {
+    constexpr int width = heads * kda_dim;
+    const auto& [combined, forget, beta, gate] = input;
+    const int rows = combined.shape(0);
+    auto window = mx::concatenate({history, combined}, 0);
+    auto tail = row_slice(window, rows, rows + 3);
+    // A contiguous slice can keep the entire multi-row window resident.
+    auto conv_next = params.own_conv_tail && rows > 1
+        ? own_conv_tail(tail, window, params.verify_conv_tail) : tail;
+    const bool prework = !decode && params.kda_prefill_prework &&
+        glm_kda_prefill::eligible(combined,history,weight);
+    auto qkv = prework ? glm_kda_prefill::prepare(combined,history,weight)
+                       : glm_kda_prefill::stock(window,weight,rows);
+    if (prework) {
+        ++kda_prefill_counts[0];
+        kda_prefill_counts[1] += rows;
+    }
+    auto a = mx::reshape(fp32(forget) + fp32(dt_bias), {rows,heads,kda_dim});
+    auto rate = mx::reshape(mx::exp(fp32(a_log)),{heads,1});
+    auto decay = mx::exp(-5.f*mx::sigmoid(a*rate));
+    auto state = scan(qkv[0],qkv[1],qkv[2],decay,mx::sigmoid(beta),recurrent);
+    auto y = mx::fast::rms_norm(fp32(state.front()),fp32(norm_weight),eps);
+    y = y * mx::sigmoid(mx::reshape(fp32(gate),{rows,heads,kda_dim}));
+    return std::vector<Array>{mx::astype(mx::reshape(y,{rows,width}),dtype),
+                              conv_next, state[1]};
+}
+
+// The fused prefill KDA plan (glm_kda_prefill::advance), probed once against
+// kda_stock on this layer's weights; disabled plans keep kda_stock.
+inline const glm_kda_prefill::Plan& kda_fused_plan(const Parameters& params, const Array& weight,
+                                                   const Array& a_log, const Array& dt_bias,
+                                                   const Array& norm_weight, mx::Dtype dtype) {
+    return glm_kda_prefill::plan(weight, a_log, dt_bias, norm_weight,
+        [&](const Array& combined, const Array& forget, const Array& beta, const Array& gate,
+            const Array& history, const std::optional<Array>& recurrent) {
+            return kda_stock(params, KdaInput{combined, forget, beta, gate}, history, weight,
+                             a_log, dt_bias, norm_weight, recurrent, dtype, nullptr);
+        });
+}
+
+inline Array advance_kda(const Weights& w, Parameters& params, int layer, const std::string& p,
+                         const KdaInput& input, mx::Dtype dtype, Cache& cache,
+                         const glm_schedule::Decode* decode) {
+    constexpr int width = heads * kda_dim;
+    constexpr int channels = width * 3;
+    const auto& [combined, forget, beta, gate] = input;
+    const int rows = combined.shape(0);
+    auto history = cache.conv ? *cache.conv : mx::zeros({3,channels}, dtype);
+    const auto& weight = kda_conv_weight(w, params, layer, p);
+    const auto& a_log = w.get(p+"A_log");
+    const auto& dt_bias = w.get(p+"dt_bias");
+    const auto& norm_weight = w.get(p+"o_norm.weight");
+    if (!decode && params.kda_prefill_prework && dtype == mx::bfloat16 &&
+        glm_kda_prefill::supports(combined, forget, beta, gate, weight)) {
+        const glm_kda_prefill::Lane lane{cache.conv, cache.recurrent, 0, rows};
+        if (glm_kda_prefill::lane_supported(lane, dtype)) {
+            const auto& plan = kda_fused_plan(params, weight, a_log, dt_bias, norm_weight, dtype);
+            if (plan.enabled) {
+                auto fused = glm_kda_prefill::advance(combined, forget, beta, gate, weight, a_log,
+                                                      dt_bias, norm_weight, {&lane, 1},
+                                                      plan);
+                ++kda_prefill_counts[0];
+                kda_prefill_counts[1] += rows;
+                cache.conv = std::move(fused.conv.front());
+                cache.recurrent = std::move(fused.recurrent.front());
+                return fused.mixed;
+            }
+        }
+    }
+    auto stock = [&] {
+        return kda_stock(params, input, history, weight, a_log, dt_bias, norm_weight,
+                         cache.recurrent, dtype, decode);
+    };
+    const bool fused = decode && decode->fused_kda() && rows == 1 &&
+        dtype == mx::bfloat16 && combined.dtype() == dtype &&
+        cache.conv && cache.recurrent && history.shape() == mx::Shape{3,channels} &&
+        history.dtype() == dtype && weight.dtype() == dtype &&
+        cache.recurrent->shape() == mx::Shape{heads,kda_dim,kda_dim} &&
+        cache.recurrent->dtype() == mx::float32 && forget.dtype() == dtype &&
+        beta.dtype() == dtype && gate.dtype() == dtype;
+    auto result = fused
+        ? glm_g6::kda(combined,history,weight,*cache.recurrent,forget,gate,beta,a_log,dt_bias,norm_weight)
+        : stock();
+    if (fused) {
+        ++glm_g6::counts[glm_g6::kda_calls];
+        if (decode->verify_g6()) {
+            auto reference = stock();
+            ++glm_g6::counts[glm_g6::kda_checks];
+            glm_g6::counts[glm_g6::kda_output_diff] += !glm_g6::same_bits(result[0], reference[0]);
+            glm_g6::counts[glm_g6::kda_conv_diff] += !glm_g6::same_bits(result[1], reference[1]);
+            glm_g6::counts[glm_g6::kda_state_diff] += !glm_g6::same_bits(result[2], reference[2]);
+        }
+    }
+    cache.conv = std::move(result[1]);
+    cache.recurrent = std::move(result[2]);
+    return std::move(result[0]);
+}
+
+// KDA decode (glm_kda_decode) for one row per independent lane. Returns the
+// mixed [lanes, 8192] activation before o_proj, or nullopt for the stock path.
+inline std::optional<Array> kda_decode_v2(const Weights& w, Parameters& params, int layer,
+                                          const std::string& p, const Array& x,
+                                          std::span<Cache* const> caches,
+                                          const glm_schedule::Decode* decode) {
+    const int rows = x.ndim() == 2 ? x.shape(0) : 0;
+    if (!decode || !decode->fused_kda() || decode->verify_g6() ||
+        mx::default_device() != mx::Device::gpu || x.dtype() != mx::bfloat16 ||
+        rows != static_cast<int>(caches.size()) || x.shape(1) != hidden ||
+        !glm_decode_profile::allows(glm_decode_profile::kda_v2_widths(), rows)) {
+        return std::nullopt;
+    }
+    const auto projection = [&](const char* suffix) -> std::optional<glm_kda_decode::Projection> {
+        const auto name = p + suffix;
+        if (w.has_fast(name) || !w.has(name + ".scales") || !w.has(name + ".biases")) {
+            return std::nullopt;
+        }
+        return glm_kda_decode::Projection{w.get(name + ".weight"), w.get(name + ".scales"),
+                                          w.get(name + ".biases"), w.quant(name)};
+    };
+    const std::array names{"q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj", "b_proj"};
+    std::vector<glm_kda_decode::Projection> found;
+    for (const auto* name : names) {
+        auto bound = projection(name);
+        if (!bound) {
+            return std::nullopt;
+        }
+        found.push_back(*bound);
+    }
+    const std::array<glm_kda_decode::Projection, 6> inputs{found[0], found[1], found[2],
+                                                          found[3], found[4], found[5]};
+    const auto fb = projection("f_b_proj");
+    const auto gb = projection("g_b_proj");
+    if (!fb || !gb || !glm_kda_decode::inputs_supported(inputs) ||
+        !glm_kda_decode::gates_supported(*fb, *gb)) {
+        return std::nullopt;
+    }
+    const auto& weight = kda_conv_weight(w, params, layer, p);
+    const glm_kda_decode::Layer desc{weight, w.get(p + "A_log"), w.get(p + "dt_bias"),
+                                     w.get(p + "o_norm.weight"), *fb, *gb};
+    if (weight.dtype() != x.dtype() || weight.size() != 4 * glm_kda_decode::channels) {
+        return std::nullopt;
+    }
+    std::vector<glm_kda_decode::Lane> lanes;
+    for (auto* cache : caches) {
+        if (!cache->conv || !cache->recurrent) {
+            return std::nullopt;
+        }
+        lanes.push_back({*cache->conv, *cache->recurrent});
+        if (!glm_kda_decode::lane_supported(lanes.back(), x.dtype())) {
+            return std::nullopt;
+        }
+    }
+    const auto& on = glm_kda_decode::status(inputs, desc,
+        [&](const Array& xs, std::span<const glm_kda_decode::Lane> probe_lanes) {
+            // The stock decode operators: singleton QMVs, row-exact shared QMVs at
+            // rows >= 2 where they apply, and the G6 recurrent kernel per lane.
+            auto linear = [&](const Array& value, const std::string& name) -> Array {
+                if (value.shape(0) == 1) {
+                    return w.linear(value, name);
+                }
+                const auto quant = w.quant(name);
+                if (auto out = row_exact_qmv::project(
+                        mx::contiguous(value), w.get(name + ".weight"), w.get(name + ".scales"),
+                        w.get(name + ".biases"), quant.group_size, quant.bits)) {
+                    return *out;
+                }
+                std::vector<Array> parts;
+                for (int r = 0; r < value.shape(0); ++r) {
+                    parts.push_back(w.linear(row_slice(value, r, r + 1), name));
+                }
+                return mx::concatenate(parts, 0);
+            };
+            const auto saved_rows = row_exact_qmv::calls;
+            auto input = project_kda(p, xs, linear);
+            row_exact_qmv::calls = saved_rows;
+            std::vector<Array> mixed, conv, state;
+            for (int r = 0; r < xs.shape(0); ++r) {
+                auto out = glm_g6::kda(row_slice(input.combined, r, r + 1), probe_lanes[r].conv,
+                                       weight, probe_lanes[r].state,
+                                       row_slice(input.forget, r, r + 1),
+                                       row_slice(input.gate, r, r + 1),
+                                       row_slice(input.beta, r, r + 1),
+                                       desc.a_log, desc.dt_bias, desc.norm);
+                mixed.push_back(out[0]);
+                conv.push_back(out[1]);
+                state.push_back(out[2]);
+            }
+            return std::tuple{mx::concatenate(mixed, 0), conv, state};
+        });
+    if (!on.enabled) {
+        return std::nullopt;
+    }
+    auto out = glm_kda_decode::step(glm_kda_decode::project(x, inputs), lanes, desc, on.fb_mode);
+    for (int r = 0; r < rows; ++r) {
+        caches[r]->conv = std::move(out.conv[r]);
+        caches[r]->recurrent = std::move(out.state[r]);
+    }
+    glm_g6::counts[glm_g6::kda_calls] += rows;
+    return std::move(out.mixed);
+}
+
+inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x, Cache& cache,
+                 const glm_schedule::Decode* decode) {
+    const auto p = layer_name(layer) + ".self_attn.";
+    if (decode && x.ndim() == 2 && x.shape(0) == 1) {
+        Cache* lane = &cache;
+        if (auto mixed = kda_decode_v2(w, params, layer, p, x, {&lane, 1}, decode)) {
+            return w.linear(*mixed, p + "o_proj");
+        }
+    }
+    auto input = project_kda(p, x, [&](const Array& value, const std::string& name) {
+        return w.linear(value, name);
+    });
+    return w.linear(advance_kda(w, params, layer, p, input, x.dtype(), cache, decode), p+"o_proj");
+}
+
+inline void append_pools(const Weights& w, const std::string& name, const Array& raw,
+                         Array gate, Cache& cache) {
+    auto keys = mx::fast::layer_norm(raw, w.get(name + ".k_norm.weight"), w.get(name + ".k_norm.bias"), 1e-6f);
+    if (cache.keys_tail) {
+        keys = mx::concatenate({*cache.keys_tail, keys},0);
+        gate = mx::concatenate({*cache.gate_tail, gate},0);
+    }
+    const int n = keys.shape(0);
+    const int complete = n / pool_width * pool_width;
+    if (complete > 0) {
+        auto logits = mx::reshape(row_slice(gate,0,complete),{-1,pool_width,index_dim});
+        logits = logits + w.get(name + ".index_kpool_compress_ape");
+        auto packed = mx::reshape(row_slice(keys,0,complete),{-1,pool_width,index_dim});
+        auto prob = mx::softmax(logits, 1, true);
+        cache.pools.append(mx::sum(prob * packed,1));
+    }
+    if (n > complete) {
+        cache.keys_tail = row_slice(keys,complete,n);
+        cache.gate_tail = row_slice(gate,complete,n);
+    } else {
+        cache.keys_tail.reset();
+        cache.gate_tail.reset();
+    }
+}
+
+inline Array expand_pool_indices(Array chosen, const Array& valid, const Array& end,
+                                 const Array& complete, int pools, int top, int rows, int context) {
+    chosen = mx::sort(mx::where(valid,mx::astype(chosen,mx::int32),Array(pools)),1);
+    auto ids = mx::expand_dims(chosen,-1) * pool_width + mx::arange(pool_width,mx::int32);
+    ids = mx::where((ids < context) & mx::expand_dims(chosen < pools, -1),ids,Array(-1));
+    ids = mx::reshape(ids,{rows,top*pool_width});
+    auto tail = mx::expand_dims(complete * pool_width,1) + mx::arange(pool_width-1,mx::int32);
+    tail = mx::where(tail < mx::expand_dims(end,1),tail,Array(-1));
+    return mx::concatenate({ids,tail},-1);
+}
+
+inline bool persist_decode_pool_scores() {
+    const auto* flag = std::getenv("VESPERFORGE_GLM_FUSED_POOL_SCORE");
+    return !flag || std::string_view(flag) != "0";
+}
+
+inline Array pool_scores(const Array& q, const Array& weights, const Array& bank) {
+    auto dots = mx::matmul(mx::transpose(fp32(q),{1,0,2}), mx::transpose(bank));
+    auto weight = mx::expand_dims(mx::transpose(fp32(weights)), -1);
+    return mx::sum(mx::maximum(dots,Array(0.0f)) * weight,0);
+}
+
+inline Array select(const Array& q, const Array& weights, const Array& bank,
+                    int past, int rows, int context) {
+    const int pools = bank.shape(0);
+    const int top = std::min(pools, pool_budget);
+    auto end = mx::arange(past+1, past+rows+1, mx::int32);
+    auto complete = mx::floor_divide(end, Array(pool_width));
+    auto range = mx::arange(pools, mx::int32);
+    auto visible = range < mx::expand_dims(complete,1);
+    // Serving accumulates the dots and head scores in FP32, then rounds each pool score once.
+    auto scores = mx::astype(pool_scores(q, weights, bank), q.dtype());
+    scores = mx::where(visible,scores,Array(-std::numeric_limits<float>::infinity(),scores.dtype()));
+    auto chosen = columns(mx::argpartition(-scores,top-1,-1),0,top);
+    auto valid = mx::take_along_axis(visible,chosen,1);
+    return expand_pool_indices(std::move(chosen),valid,end,complete,pools,top,rows,context);
+}
+
+// Short-query scoring uses the oMLX GLM5-Next 8x8 FP32 SIMD-group tiling
+// (Apache-2.0, native/vendor/omlx_glm/LICENSE). Keep the per-head scores in
+// threadgroup memory and round the reduced score only once, like select().
+// The bank may be BF16 or FP32: each key converts to FP32 before the first product,
+// so a BF16 bank scores bitwise like its FP32 promotion while reading half the bytes.
+inline Array decode_pool_scores(const Array& q, const Array& weights, const Array& bank) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_decode_pool_scores", {"query", "weights", "bank"}, {"scores"}, R"metal(
+        #pragma clang fp contract(off)
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+        const int first = int(threadgroup_position_in_grid.x) * 8;
+        const int pools = int(bank_shape[0]);
+        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
+        threadgroup float dots[32][8][8];
+
+        simdgroup_matrix<float, 8, 8> keys[16];
+        for (int tile = 0; tile < 16; ++tile) {
+            float2 values(0);
+            for (int col = 0; col < 2; ++col) {
+                const int pool = first + int(fragment_col) + col;
+                if (pool < pools) {
+                    values[col] = float(bank[pool * 128 + tile * 8 + fragment_row]);
+                }
+            }
+            reinterpret_cast<thread float2&>(keys[tile].thread_elements()) = values;
+        }
+        for (int head = int(group); head < 32; head += 8) {
+            simdgroup_matrix<float, 8, 8> acc(0.0f);
+            for (int tile = 0; tile < 16; ++tile) {
+                float2 values(0);
+                if (fragment_row < ROWS) {
+                    const device T* input = query + (fragment_row * 32 + head) * 128
+                        + tile * 8 + fragment_col;
+                    values = float2(float(input[0]), float(input[1]));
+                }
+                simdgroup_matrix<float, 8, 8> queries;
+                reinterpret_cast<thread float2&>(queries.thread_elements()) = values;
+                simdgroup_multiply_accumulate(acc, queries, keys[tile], acc);
+            }
+            const float2 values = reinterpret_cast<thread float2&>(acc.thread_elements());
+            dots[head][fragment_row][fragment_col] = values[0];
+            dots[head][fragment_row][fragment_col + 1] = values[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int row = int(tid) / 8;
+        const int col = int(tid) % 8;
+        if (row < ROWS && first + col < pools) {
+            float sum = 0.0f;
+            for (int head = 0; head < 32; ++head) {
+                const float dot = dots[head][row][col];
+                const float positive = isnan(dot) ? dot : max(dot, 0.0f);
+                sum += positive * float(weights[row * 32 + head]);
+            }
+            scores[row * pools + first + col] = T(sum);
+        }
+        )metal", "#include <metal_simdgroup_matrix>\n");
+    const int rows = q.shape(0), pools = bank.shape(0);
+    return kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
+                  {((pools + 7) / 8) * 256, 1, 1}, {256, 1, 1},
+                  {{"T", q.dtype()}, {"B", bank.dtype()}, {"ROWS", rows}},
+                  std::nullopt, false, {})[0];
+}
+
+// M5 Max, L = 200,000, one row, BF16 bank (tests/native_glm_longctx.cpp --sweep):
+// row-tiled 300-302 us per layer; direct keys 81-99 us at 8..64 pools per group;
+// staged keys 61-64 us at 16 pools, 68-70 at 8 and 78-81 at 32.
+inline constexpr bool decode_head_tiles_stage = true;
+inline constexpr int decode_head_tiles_pools = 16;
+
+// Same dots and head reduction as decode_pool_scores, with the 8x8 SIMD-group tiles
+// laid out as [8 heads x 8 dims] x [8 dims x 8 pools] instead of [8 query rows x 8 dims]:
+// at one to four decode rows the row layout leaves 4..7 of 8 fragment rows empty, so the
+// head layout issues 8 / ROWS times fewer multiplies. Each dot still accumulates the
+// sixteen 8-dim tiles in order from zero, and the per-pool sum walks heads 0..31 as
+// before. A threadgroup of 4 * ROWS SIMD-groups (row, 8-head block) covers P pools.
+// stage: copy each threadgroup's keys to threadgroup memory first (in the bank's own
+// type) instead of reading the fragments from device memory; pools: pools per
+// threadgroup (0 picks the measured default).
+inline Array decode_pool_scores_heads(const Array& q, const Array& weights, const Array& bank,
+                                      int stage = -1, int pools_per_group = 0) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_decode_pool_scores_heads", {"query", "weights", "bank"}, {"scores"}, R"metal(
+        #pragma clang fp contract(off)
+        constexpr int D = 128, PAD = D + 1;
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const uint tid = thread_position_in_threadgroup.x;
+        constexpr uint threads = 4 * ROWS * 32;
+        const int first = int(threadgroup_position_in_grid.x) * P;
+        const int pools = int(bank_shape[0]);
+        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
+        threadgroup B keys[STAGE ? P * PAD : 1];
+        threadgroup float dots[ROWS * 32][P];
+
+        if (STAGE) {
+            for (uint i = tid; i < uint(P * D); i += threads) {
+                const int pool = first + int(i / D);
+                keys[(i / D) * PAD + i % D] = pool < pools ? bank[size_t(pool) * D + i % D] : B(0);
+            }
+        }
+        // SIMD-group (row, head block): its query fragments stay in registers.
+        const uint row = group / 4;
+        const uint heads = (group % 4) * 8;
+        simdgroup_matrix<float, 8, 8> queries[16];
+        for (int tile = 0; tile < 16; ++tile) {
+            const device T* input = query + (row * 32 + heads + fragment_row) * D
+                + tile * 8 + fragment_col;
+            const float2 values = float2(float(input[0]), float(input[1]));
+            reinterpret_cast<thread float2&>(queries[tile].thread_elements()) = values;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int block = 0; block < P / 8; ++block) {
+            simdgroup_matrix<float, 8, 8> acc(0.0f);
+            for (int tile = 0; tile < 16; ++tile) {
+                float2 values(0.0f);
+                if (STAGE) {
+                    const threadgroup B* key = keys + (block * 8 + fragment_col) * PAD
+                        + tile * 8 + fragment_row;
+                    values = float2(float(key[0]), float(key[PAD]));
+                } else {
+                    for (int c = 0; c < 2; ++c) {
+                        const int pool = first + block * 8 + int(fragment_col) + c;
+                        if (pool < pools) {
+                            values[c] = float(bank[size_t(pool) * D + tile * 8 + fragment_row]);
+                        }
+                    }
+                }
+                simdgroup_matrix<float, 8, 8> k;
+                reinterpret_cast<thread float2&>(k.thread_elements()) = values;
+                simdgroup_multiply_accumulate(acc, queries[tile], k, acc);
+            }
+            const float2 values = reinterpret_cast<thread float2&>(acc.thread_elements());
+            dots[row * 32 + heads + fragment_row][block * 8 + fragment_col] = values[0];
+            dots[row * 32 + heads + fragment_row][block * 8 + fragment_col + 1] = values[1];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(ROWS * P)) {
+            const uint r = tid / P;
+            const uint col = tid % P;
+            if (first + int(col) < pools) {
+                float sum = 0.0f;
+                for (int head = 0; head < 32; ++head) {
+                    const float dot = dots[r * 32 + head][col];
+                    const float positive = isnan(dot) ? dot : max(dot, 0.0f);
+                    sum += positive * float(weights[r * 32 + head]);
+                }
+                scores[r * pools + first + col] = T(sum);
+            }
+        }
+        )metal", "#include <metal_simdgroup_matrix>\n");
+    const int rows = q.shape(0), pools = bank.shape(0);
+    const bool staged = stage < 0 ? decode_head_tiles_stage : stage != 0;
+    // Threadgroup memory: dots take ROWS * 32 * P floats, staged keys P * 129 elements.
+    const int limit = (staged ? 32 : 64) / (rows <= 2 ? rows : 4);
+    const int per_group = std::min(pools_per_group > 0 ? pools_per_group
+                                                       : decode_head_tiles_pools, limit);
+    return kernel({q, weights, bank}, {{rows, pools}}, {q.dtype()},
+                  {((pools + per_group - 1) / per_group) * 128 * rows, 1, 1}, {128 * rows, 1, 1},
+                  {{"T", q.dtype()}, {"B", bank.dtype()}, {"ROWS", rows}, {"P", per_group},
+                   {"STAGE", staged}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array decode_pool_indices(const Array& scores, int past, int context) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_decode_pool_indices", {"scores", "bounds"}, {"ids"}, R"metal(
+        constexpr int threads = 1024;
+        const int tid = int(thread_position_in_threadgroup.x);
+        const uint lane = thread_index_in_simdgroup;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int row = int(threadgroup_position_in_grid.y);
+        const int end = bounds[0] + row + 1;
+        const int pools = min(end / 4, int(scores_shape[1]));
+        const device T* score = scores + row * int(scores_shape[1]);
+        device int* out = ids + row * 2051;
+        threadgroup atomic_uint histogram[256];
+        threadgroup uint cutoff, remaining;
+        threadgroup uint tie_offsets[32], hit_offsets[32];
+
+        // Assign contiguous segments so prefix scans also order the selected IDs.
+        const int width = (pools + threads - 1) / threads;
+        const int start = tid * width;
+        const int stop = min(start + width, pools);
+        const auto order_key = [](T value) {
+            const ushort bits = as_type<ushort>(value);
+            if ((bits & 0x7fffu) == 0u) return 0x8000u;
+            if (isnan(float(value))) return 0u;
+            return (bits & 0x8000u) ? ((~uint(bits)) & 0xffffu) : (uint(bits) | 0x8000u);
+        };
+
+        uint prefix = 0;
+        uint need = 512;
+        for (int shift = 8; shift >= 0; shift -= 8) {
+            if (tid < 256) {
+                atomic_store_explicit(&histogram[tid], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int i = start; i < stop; ++i) {
+                const uint key = order_key(score[i]);
+                if (shift == 8 || (key >> 8) == (prefix >> 8)) {
+                    atomic_fetch_add_explicit(&histogram[(key >> shift) & 255u],
+                                              1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (group == 0) {
+                // Each lane owns eight consecutive buckets, highest first.
+                uint bins[8];
+                uint total = 0;
+                for (uint j = 0; j < 8; ++j) {
+                    bins[j] = atomic_load_explicit(&histogram[255 - lane * 8 - j],
+                                                   memory_order_relaxed);
+                    total += bins[j];
+                }
+                uint higher = simd_prefix_exclusive_sum(total);
+                if (higher < need && need <= higher + total) {
+                    for (uint j = 0; j < 8; ++j) {
+                        if (need <= higher + bins[j]) {
+                            cutoff = prefix | ((255u - lane * 8 - j) << shift);
+                            remaining = need - higher;
+                            break;
+                        }
+                        higher += bins[j];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            prefix = cutoff;
+            need = remaining;
+        }
+
+        uint ties = 0, higher = 0;
+        for (int i = start; i < stop; ++i) {
+            const uint key = order_key(score[i]);
+            ties += uint(key == prefix);
+            higher += uint(key > prefix);
+        }
+        uint tie_rank = simd_prefix_exclusive_sum(ties);
+        if (lane == 31) tie_offsets[group] = tie_rank + ties;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const uint before = simd_prefix_exclusive_sum(tie_offsets[lane]);
+            tie_offsets[lane] = before;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tie_rank += tie_offsets[group];
+        // Stock sorts negative scores ascending, retaining lower IDs at ties.
+        const uint hits = higher + min(ties, need - min(need, tie_rank));
+        uint slot = simd_prefix_exclusive_sum(hits);
+        if (lane == 31) hit_offsets[group] = slot + hits;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (group == 0) {
+            const uint before = simd_prefix_exclusive_sum(hit_offsets[lane]);
+            hit_offsets[lane] = before;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        slot += hit_offsets[group];
+
+        for (int i = start; i < stop; ++i) {
+            const uint key = order_key(score[i]);
+            if (key > prefix || (key == prefix && tie_rank++ < need)) {
+                for (int j = 0; j < 4; ++j) out[slot * 4 + j] = i * 4 + j;
+                ++slot;
+            }
+        }
+        if (tid < 3) {
+            const int tail = (end / 4) * 4 + tid;
+            out[2048 + tid] = tail < end && tail < bounds[1] ? tail : -1;
+        }
+        )metal");
+    const int rows = scores.shape(0);
+    return kernel({scores, Array({past, context})}, {{rows, pool_budget * pool_width + 3}},
+                  {mx::int32}, {1024, rows, 1}, {1024, 1, 1},
+                  {{"T", scores.dtype()}}, std::nullopt, false, {})[0];
+}
+
+// Decode top-512 selection; heads scores with decode_pool_scores_heads instead of the
+// row-tiled kernel (bitwise equal scores).
+inline Array fast_decode_select(const Array& q, const Array& weights, const Array& bank,
+                                int past, int context, bool heads) {
+    return decode_pool_indices(heads ? decode_pool_scores_heads(q, weights, bank)
+                                     : decode_pool_scores(q, weights, bank),
+                               past, context);
+}
+
+// Score decode pools straight from the BF16 rows instead of promoting the bank to FP32.
+inline bool decode_bf16_bank() {
+    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_DECODE_BF16_BANK", true);
+}
+
+inline bool decode_head_tiles() {
+    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_DECODE_HEAD_TILES", true);
+}
+
+inline bool probe_decode_pool_selection(const Array& q, const Array& weights, const Array& bank,
+                                        int past, int context, bool heads) {
+    try {
+        // Finish submitted inputs before handing them to the isolated probe stream.
+        mx::eval(q, weights, bank);
+        static thread_local const auto stream = mx::new_stream(mx::default_device());
+        const mx::StreamContext scope(stream);
+        const int rows = q.shape(0);
+        auto candidate = fast_decode_select(q, weights, bank, past, context, heads);
+        auto stock = select(q, weights, fp32(bank), past, rows, context);
+        if (!mx::array_equal(candidate, stock).item<bool>()) {
+            return false;
+        }
+        if (heads) {
+            // The head-tiled scores must keep the row-tiled kernel's raw bits.
+            auto tiled = mx::view(decode_pool_scores_heads(q, weights, bank), mx::uint16);
+            auto rows_tiled = mx::view(decode_pool_scores(q, weights, fp32(bank)), mx::uint16);
+            if (!mx::array_equal(tiled, rows_tiled).item<bool>()) {
+                return false;
+            }
+        }
+        // Force a cutoff tie that extends across multiple MLX sort blocks.
+        const int pools = bank.shape(0);
+        auto ties = mx::zeros({rows, pools}, q.dtype());
+        auto tied_ids = decode_pool_indices(ties, past, context);
+        auto chosen = columns(mx::argpartition(ties, pool_budget - 1, -1), 0, pool_budget);
+        auto end = mx::arange(past + 1, past + rows + 1, mx::int32);
+        auto complete = mx::floor_divide(end, Array(pool_width));
+        auto expected = expand_pool_indices(chosen, chosen < mx::expand_dims(complete, 1),
+                                            end, complete, pools, pool_budget, rows, context);
+        return mx::array_equal(tied_ids, expected).item<bool>();
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+struct FastSelectCounts {
+    uint64_t probes = 0;
+    uint64_t disabled = 0;
+    uint64_t calls = 0;
+};
+inline thread_local FastSelectCounts fast_select_counts;
+
+// Probed once per row count against stock select() + multi-block tie parity before activation.
+inline Array select_decode(const Array& q, const Array& weights, const Array& bank,
+                           int past, int rows, int context) {
+    const int pools = bank.shape(0);
+    if (glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_FAST_SELECT", true) &&
+        mx::default_device() == mx::Device::gpu && rows <= 4 &&
+        q.dtype() == mx::bfloat16 && weights.dtype() == q.dtype() &&
+        (bank.dtype() == mx::float32 || bank.dtype() == mx::bfloat16) &&
+        pools >= pool_budget && pools <= 65536 &&
+        (past + 1) / pool_width >= pool_budget && past + rows <= context) {
+        // One qualification per row count, bank type and scoring kernel.
+        static thread_local std::array<std::optional<bool>, 16> qualified;
+        const bool heads = decode_head_tiles();
+        auto& available = qualified[(rows - 1) * 4 + (bank.dtype() == mx::bfloat16) * 2 + heads];
+        if (!available) {
+            ++fast_select_counts.probes;
+            available = probe_decode_pool_selection(q, weights, bank, past, context, heads);
+            fast_select_counts.disabled += !*available;
+        }
+        if (*available) {
+            ++fast_select_counts.calls;
+            auto fast = fast_decode_select(q, weights, bank, past, context, heads);
+            if (!glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_VERIFY_FAST_SELECT", false)) {
+                return fast;
+            }
+            auto stock = select(q, weights, fp32(bank), past, rows, context);
+            if (mx::array_equal(fast, stock).item<bool>()) {
+                return fast;
+            }
+            available = false;
+            ++fast_select_counts.disabled;
+            return stock;
+        }
+    }
+    return select(q, weights, fp32(bank), past, rows, context);
+}
+
+inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
+                             int past, int context) {
+    const int rows = q.shape(0), pools = bank.shape(0);
+    auto scores = glm_sparse_nax::long_negative_scores(q,weights,bank,past,pool_width);
+    if (auto fast = glm_prefill_select::try_select(scores, past, rows, pools, pool_width, pool_budget, context)) {
+        return *fast;
+    }
+    auto chosen = mx::astype(columns(mx::argpartition(scores,pool_budget-1,-1),0,pool_budget),mx::int32);
+    auto end = mx::arange(past+1,past+rows+1,mx::int32);
+    auto complete = mx::floor_divide(end,Array(pool_width));
+    auto valid = chosen < mx::expand_dims(complete,1);
+    return expand_pool_indices(std::move(chosen),valid,end,complete,pools,pool_budget,rows,context);
+}
+
+inline Array attend_sparse(const Array& q, const Array& latent, const Array& index_q,
+                           const Array& index_weights, Rows& pools, int past, bool defer_sync,
+                           int prefill_tiles, bool decode) {
+    const int rows = q.shape(0);
+    const int total = latent.shape(0);
+    const bool decode_rows = decode && rows <= 4;
+    const auto bank = decode_rows && decode_bf16_bank() && !pools.float32_backing()
+        ? pools.active()
+        : pools.float32_active(decode_rows && persist_decode_pool_scores());
+    std::vector<Array> output;
+    constexpr int query_tile = 8;
+    std::vector<Array> pending;
+    if (prefill_tiles > 1) {
+        pending.reserve(prefill_tiles);
+    }
+    for (int start = 0; start < rows; start += query_tile) {
+        const int end = std::min(rows,start+query_tile);
+        const int count = end - start;
+        auto query = mx::slice(q,{start,0,0},{end,heads,rank});
+        auto idx_query = mx::slice(index_q,{start,0,0},{end,index_heads,index_dim});
+        auto weights = row_slice(index_weights, start, end);
+        auto ids = decode ? select_decode(idx_query, weights, bank, past + start, count, total)
+                          : select(idx_query, weights, bank, past + start, count, total);
+        // Decode reads the selected latent rows in place (no [count, 2051, 512] gather).
+        auto out = decode ? glm_mla_decode_sdpa::run(query, latent, ids)
+                          : glm_mla_decode_sdpa::stock(query, latent, ids);
+        if (defer_sync) {
+            ++glm_schedule::counts.sparse_deferred;
+        } else if (prefill_tiles == 1) {
+            mx::eval(out);
+            ++glm_schedule::counts.sparse_sync;
+        } else {
+            pending.push_back(out);
+            if (pending.size() == static_cast<size_t>(prefill_tiles) || end == rows) {
+                // Evaluation releases each tile graph before creating the next group.
+                mx::eval(pending);
+                ++glm_schedule::counts.sparse_sync;
+                ++sparse_prefill_counts.groups;
+                sparse_prefill_counts.tiles += pending.size();
+                sparse_prefill_counts.max_pending =
+                    std::max<uint64_t>(sparse_prefill_counts.max_pending, pending.size());
+                pending.clear();
+            }
+        }
+        output.push_back(std::move(out));
+    }
+    return mx::concatenate(output,0);
+}
+
+inline Array indexed_prefill(const Array& embedded, const Array& latent, const Array& index_q,
+                             const Array& weights, const Array& pool_bank, int past,
+                             bool compact_selector) {
+    constexpr int selector_tile = 8;
+    const int rows = index_q.shape(0);
+    ++indexed_prefill_counts.layers;
+    indexed_prefill_counts.rows += rows;
+    if (compact_selector) {
+        auto& counts = long_indexed_prefill_counts;
+        ++counts.layers;
+        counts.rows += rows;
+        const auto pools = static_cast<uint64_t>(pool_bank.shape(0));
+        counts.max_pools = std::max(counts.max_pools,pools);
+        counts.max_score_bytes = std::max(counts.max_score_bytes,2 * rows * pools);
+        auto ids = select_long_nax(index_q,weights,pool_bank,past,latent.shape(0));
+        return glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
+    }
+    auto bank = fp32(pool_bank);
+    std::vector<Array> indices;
+    indices.reserve((rows+selector_tile-1)/selector_tile);
+    for (int start=0; start<rows; start+=selector_tile) {
+        const int end = std::min(rows, start + selector_tile);
+        auto query = mx::slice(index_q,{start,0,0},{end,index_heads,index_dim});
+        indices.push_back(select(query,row_slice(weights,start,end),bank,past+start,end-start,latent.shape(0)));
+    }
+    indexed_prefill_counts.selector_tiles += indices.size();
+    // Keep the stock indexer tile shape. One device-side attention consumes all selected rows.
+    return glm_sparse_nax::attention(embedded,latent,mx::concatenate(indices,0),past,0.0625f);
+}
+
+inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weight,
+                                std::optional<Array>& value_weight, const std::string& p) {
+    if (!key_weight) {
+        const auto kv = p + "kv_b_proj";
+        const auto quant = w.quant(kv);
+        auto dense = mx::dequantize(w.get(kv+".weight"),w.get(kv+".scales"),w.get(kv+".biases"),
+                                    quant.group_size,quant.bits);
+        dense = mx::reshape(dense,{heads,2*q_dim,rank});
+        key_weight = mx::contiguous(mx::slice(dense,{0,0,0},{heads,q_dim,rank}));
+        value_weight = mx::contiguous(mx::slice(dense,{0,q_dim,0},{heads,2*q_dim,rank}));
+        mx::eval(*key_weight,*value_weight);
+    }
+}
+
+inline Array mla_index_weights(const Array& weights) {
+    return weights * Array(1.0f/std::sqrt(static_cast<float>(index_heads*index_dim)), weights.dtype());
+}
+
+// The packed affine kv_b_proj the MLA head contractions use instead of the BF16
+// absorb copies: the decode hot overlay, or with C_GLM_NATIVE_KVB the checkpoint's
+// own weights (which skips the 352 MiB dequantized copy and changes MLA rounding).
+inline std::optional<AffineProjection> packed_kv_b(const Weights& w, const std::string& p,
+                                                   bool count = true) {
+    const auto kv = p + "kv_b_proj";
+    if (w.has_fast(kv)) {
+        return w.fast_projection(kv);
+    }
+    if (precision::current().glm_native_kvb() && w.has(kv + ".scales") && w.has(kv + ".biases")) {
+        native_kvb_calls += count;
+        return AffineProjection{w.get(kv + ".weight"), w.get(kv + ".scales"),
+                                w.get(kv + ".biases"), w.quant(kv)};
+    }
+    return std::nullopt;
+}
+
+// embed_q (value == false) or unembed_out (value == true) for [heads, rows, *] inputs.
+inline Array mla_head_projection(const std::optional<AffineProjection>& packed,
+                                 const std::optional<Array>& key_weight,
+                                 const std::optional<Array>& value_weight,
+                                 const Array& input, bool value) {
+    if (!packed) {
+        return value ? mx::matmul(input, mx::swapaxes(*value_weight, -1, -2))
+                     : mx::matmul(input, *key_weight);
+    }
+    // Slice the packed heads along the unquantized output axis. Both
+    // contractions keep the G64 companion packed, including key absorption.
+    const auto stock = [&](const Array& x, bool v) {
+        const auto slice_half = [v](const Array& array) {
+            const int columns = array.shape(-1);
+            return mx::slice(mx::reshape(array, {heads, 2 * q_dim, columns}),
+                             {0, v ? q_dim : 0, 0},
+                             {heads, v ? 2 * q_dim : q_dim, columns});
+        };
+        return mx::quantized_matmul(x, slice_half(packed->weight), slice_half(packed->scales),
+                                    slice_half(packed->biases), v, packed->params.group_size,
+                                    packed->params.bits);
+    };
+    // One row per head (singleton decode and each batch lane) reads the
+    // packed heads in place. Multi-row inputs arrive strided ([rows, 64, *] transposed),
+    // where stock MLX takes another kernel, so they keep the stock contraction.
+    const int rows = input.ndim() == 3 ? input.shape(1) : 0;
+    if (rows == 1 && input.shape(0) == heads &&
+        input.shape(2) == (value ? rank : q_dim) && input.dtype() == mx::bfloat16 &&
+        (packed->params.bits == 4 || packed->params.bits == 8) &&
+        packed->weight.dtype() == mx::uint32 && packed->scales.dtype() == mx::bfloat16 &&
+        packed->biases.dtype() == mx::bfloat16 && glm_proj::usable(packed->weight) &&
+        glm_proj::usable(packed->scales) && glm_proj::usable(packed->biases)) {
+        const glm_proj::Projection p{packed->weight, packed->scales, packed->biases, packed->params};
+        if (glm_proj::head_ready(p, value, heads, rows, q_dim, rank, stock)) {
+            return value ? glm_proj::unembed(input, p, q_dim) : glm_proj::embed(input, p, rank);
+        }
+    }
+    return stock(input, value);
+}
+
+// Cache appends and attention for embedded [heads, rows, rank] queries; returns the
+// attention output [heads, rows, rank] before unembed_out.
+template<class Indices>
+Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::string& p,
+                    const Array& embedded, const Array& latent_rows, const Array& pool_keys,
+                    const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
+                    bool indexed, bool decode, Indices&& indices) {
+    const int rows = latent_rows.shape(0);
+    const int past = cache.latent.size();
+    cache.latent.append(latent_rows);
+    auto latent = cache.latent.active();
+    append_pools(w,p+"indexer",pool_keys,pool_gate,cache);
+    if (past + rows <= 2048) {
+        auto kv = mx::reshape(latent,{1,1,past+rows,rank});
+        return mx::squeeze(mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(embedded,0),kv,kv,0.0625f,-1,rows == 1 ? "" : "causal"),0);
+    }
+    auto [index_q, weights] = indices();
+    const bool plan_nax_long = !decode && precision::current().has(precision::c_glm_indexed_nax_long);
+    if ((indexed || plan_nax_long) && glm_sparse_nax::supported(embedded,latent)) {
+        if (cache.pools.size() <= glm_sparse_nax::max_pools) {
+            return indexed_prefill(embedded,latent,index_q,weights,cache.pools.active(),past,false);
+        }
+        if ((long_indexed_prefill || plan_nax_long) && cache.pools.size() <= glm_sparse_nax::max_long_pools) {
+            auto bank = cache.pools.active();
+            if (glm_sparse_nax::supports_long_selector(index_q,weights,bank)) {
+                return indexed_prefill(embedded,latent,index_q,weights,bank,past,true);
+            }
+        }
+    }
+    auto out = attend_sparse(mx::transpose(embedded,{1,0,2}), latent, index_q,
+                             weights, cache.pools, past, defer_sync, prefill_tiles, decode);
+    return mx::transpose(out,{1,0,2});
+}
+
+template<class Indices>
+Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weight,
+                  std::optional<Array>& value_weight, bool long_indexed_prefill,
+                  const std::string& p, const Array& q, const Array& latent_rows, const Array& pool_keys,
+                  const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
+                  bool indexed, bool decode, Indices&& indices) {
+    const auto packed = packed_kv_b(w, p);
+    if (!packed) {
+        prepare_mla_weights(w, key_weight, value_weight, p);
+    }
+    const int rows = latent_rows.shape(0);
+    auto embedded = mla_head_projection(packed, key_weight, value_weight, q, false);
+    auto output = mla_attention(w, long_indexed_prefill, p, embedded, latent_rows, pool_keys,
+                                pool_gate, cache, defer_sync, prefill_tiles, indexed, decode,
+                                std::forward<Indices>(indices));
+    auto projected = mla_head_projection(packed, key_weight, value_weight, output, true);
+    return mx::reshape(mx::transpose(projected,{1,0,2}),{rows,heads*q_dim});
+}
+
+template<class Indices>
+Array advance_mla(const Weights& w, Parameters& params, int layer, const std::string& p,
+                  const Array& q, const Array& latent_rows, const Array& pool_keys,
+                  const Array& pool_gate, Cache& cache, bool defer_sync, int prefill_tiles,
+                  bool indexed, bool decode, Indices&& indices) {
+    return advance_mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
+        params.long_indexed_prefill, p, q, latent_rows, pool_keys, pool_gate, cache,
+        defer_sync, prefill_tiles, indexed, decode, std::forward<Indices>(indices));
+}
+
+// The outputs of `names` (one input, same K and quantization) from one
+// multi-QMV dispatch over the first `active` of them, or nullopt for stock QMVs. One
+// decode row only: for 2..4 rows stock MLX uses another kernel whose rounding a random
+// probe cannot certify for every input.
+inline std::optional<std::vector<Array>> mla_projections_fused(const Weights& w, const Array& x,
+                                                             std::vector<std::string> names,
+                                                             int active, bool input_side) {
+    const int k = x.ndim() == 2 ? x.shape(1) : 0;
+    if (!glm_proj::multi_enabled(input_side) || !glm_proj::input_ok(x, k) || x.shape(0) != 1) {
+        return std::nullopt;
+    }
+    std::vector<glm_proj::Projection> ps;
+    ps.reserve(names.size());
+    for (const auto& name : names) {
+        auto bound = glm_proj::bind(w, name, k);
+        if (!bound) {
+            return std::nullopt;
+        }
+        ps.push_back(std::move(*bound));
+    }
+    if (!glm_proj::multi_ready(ps, k, x.shape(0), [&](const Array& probe, int i) {
+            return w.linear(probe, names[i]);
+        })) {
+        return std::nullopt;
+    }
+    return glm_proj::multi_qmv(x, ps, active);
+}
+
+inline Array mla_with_weights(const Weights& w, std::optional<Array>& key_weight,
+                 std::optional<Array>& value_weight, bool long_indexed_prefill,
+                 const std::string& p, const Array& x, Cache& cache,
+                 bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
+    const auto name = p + "indexer";
+    const int rows = x.shape(0);
+    // Decode binds the projections that share an input in one dispatch.
+    // The indexer outputs join the grid only when this step attends sparsely.
+    const bool sparse_step = cache.latent.size() + rows > 2048;
+    const auto inputs = decode ? mla_projections_fused(w, x,
+        {p + "q_a_proj", p + "kv_a_proj_with_mqa", name + ".wk", name + ".weights_proj"},
+        sparse_step ? 4 : 3, true) : std::nullopt;
+    auto q_resid = mx::fast::rms_norm(inputs ? (*inputs)[0] : w.linear(x,p+"q_a_proj"),
+                                      w.get(p+"q_a_layernorm.weight"),eps);
+    const auto resid = decode ? mla_projections_fused(w, q_resid,
+        {p + "q_b_proj", name + ".wq_b"}, sparse_step ? 2 : 1, false) : std::nullopt;
+    auto q = mx::transpose(mx::reshape(resid ? (*resid)[0] : w.linear(q_resid,p+"q_b_proj"),
+                                       {rows,heads,q_dim}),{1,0,2});
+    auto latent_rows = mx::fast::rms_norm(inputs ? (*inputs)[1] : w.linear(x,p+"kv_a_proj_with_mqa"),
+                                         w.get(p+"kv_a_layernorm.weight"),eps);
+    auto pool_keys = inputs ? (*inputs)[2] : w.linear(x, name + ".wk");
+    auto pool_gate = mx::matmul(x, mx::transpose(w.get(name + ".index_kpool_compress_gate")));
+    auto out = advance_mla_with_weights(w, key_weight, value_weight, long_indexed_prefill,
+        p, q, latent_rows, pool_keys, pool_gate, cache, defer_sync, prefill_tiles, indexed, decode, [&] {
+            auto index_q = mx::reshape(sparse_step && resid ? (*resid)[1]
+                                                            : w.linear(q_resid,name+".wq_b"),
+                                       {rows,index_heads,index_dim});
+            return std::pair{index_q, mla_index_weights(sparse_step && inputs ? (*inputs)[3]
+                                                              : w.linear(x,name+".weights_proj"))};
+        });
+    return w.linear(out,p+"o_proj");
+}
+
+inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x, Cache& cache,
+                 bool defer_sync, int prefill_tiles, bool indexed, bool decode) {
+    return mla_with_weights(w, params.absorb_key[layer], params.absorb_value[layer],
+        params.long_indexed_prefill, layer_name(layer) + ".self_attn.", x, cache,
+        defer_sync, prefill_tiles, indexed, decode);
+}
+
+inline void retain_cache(const Cache& cache, std::vector<Array>& roots, glm_schedule::Decode* decode) {
+    using glm_schedule::Root;
+    if (cache.latent.retain(roots) && decode) {
+        decode->remember(Root::latent);
+    }
+    if (cache.pools.retain(roots) && decode) {
+        decode->remember(Root::pools, cache.latent.size() <= 2048);
+    }
+    const std::array parts{
+        std::pair{Root::conv, &cache.conv}, std::pair{Root::recurrent, &cache.recurrent},
+        std::pair{Root::keys_tail, &cache.keys_tail}, std::pair{Root::gate_tail, &cache.gate_tail},
+    };
+    for (const auto& [kind, entry] : parts) {
+        if (*entry) {
+            roots.push_back(**entry);
+            if (decode) {
+                decode->remember(kind);
+            }
+        }
+    }
+}
+
+// Compile and probe the decode-only pipelines once per thread before the
+// first token, instead of inside the first sparse decode step (the 1,025-token warmup
+// stays on dense MLA, so the first long-context token used to pay for them). Uses tiny
+// random tensors and the real layer weights; counters are restored afterwards.
+// VESPERFORGE_GLM_DECODE_PREWARM=0 disables it.
+struct PrewarmCounts {
+    uint64_t runs = 0;
+    uint64_t failures = 0;
+    double ms = 0;
+};
+inline thread_local PrewarmCounts prewarm_counts;
+
+inline void prewarm_decode(const Weights& w) {
+    static thread_local bool done = false;
+    if (done || mx::default_device() != mx::Device::gpu ||
+        !glm_proj::env_flag("VESPERFORGE_GLM_DECODE_PREWARM")) {
+        return;
+    }
+    done = true;
+    const auto start = std::chrono::steady_clock::now();
+    const auto saved_select = fast_select_counts;
+    const auto saved_sdpa = glm_mla_decode_sdpa::counts;
+    const auto saved_proj = glm_proj::counts;
+    const auto saved_kvb = native_kvb_calls;
+    const auto saved_rows = row_exact_qmv::calls;
+    const auto saved_dense = dense_stock_m4_projection_calls;
+    try {
+        std::vector<Array> outputs;
+        // Sparse selector: 512 complete pools at the first sparse position (row count 1).
+        const int past = pool_budget * pool_width - 1;
+        const auto q = glm_proj::random_rows({1, index_heads, index_dim}, 0x70726531u);
+        const auto weights = glm_proj::random_rows({1, index_heads}, 0x70726532u);
+        // BF16 pool rows (the default decode bank) and the FP32 promoted bank.
+        const auto bank = mx::random::normal({pool_budget, index_dim}, mx::float32, 0.f, 1.f,
+                                             mx::random::key(0x70726533u));
+        const auto bank16 = mx::astype(bank, mx::bfloat16);
+        mx::eval(q, weights, bank, bank16);
+        outputs.push_back(select_decode(q, weights, bank16, past, 1, past + 1));
+        outputs.push_back(select_decode(q, weights, bank, past, 1, past + 1));
+        // Sparse MLA attention partials and reduce.
+        const auto query = glm_proj::random_rows({1, heads, rank}, 0x70726534u);
+        const auto latent = glm_proj::random_rows({64, rank}, 0x70726535u);
+        const auto ids = mx::reshape(mx::where(mx::arange(2051, mx::int32) < 2048,
+                                               mx::remainder(mx::arange(2051, mx::int32), Array(64)),
+                                               Array(-1)), {1, 2051});
+        outputs.push_back(glm_mla_decode_sdpa::run(query, latent, ids));
+        // Projection routes on the first dense and MLA layers.
+        const auto x = glm_proj::random_rows({1, hidden}, 0x70726536u);
+        if (w.has(layer_name(0) + ".mlp.gate_proj.weight")) {
+            if (auto out = mlp_gate_up_fused(w, layer_name(0) + ".mlp", x)) {
+                outputs.push_back(*out);
+            }
+        }
+        const auto p = layer_name(3) + ".self_attn.";
+        if (w.has(p + "q_a_proj.weight")) {
+            const auto name = p + "indexer";
+            if (auto out = mla_projections_fused(w, x, {p + "q_a_proj", p + "kv_a_proj_with_mqa",
+                                                      name + ".wk", name + ".weights_proj"}, 4, true)) {
+                outputs.insert(outputs.end(), out->begin(), out->end());
+            }
+            const auto q_resid = glm_proj::random_rows({1, 1536}, 0x70726539u);
+            if (w.has(p + "q_b_proj.weight") && w.get(p + "q_b_proj.scales").ndim() == 2 &&
+                w.get(p + "q_b_proj.scales").shape(1) * w.quant(p + "q_b_proj").group_size == 1536) {
+                if (auto resid = mla_projections_fused(w, q_resid, {p + "q_b_proj", name + ".wq_b"}, 2,
+                                                     false)) {
+                    outputs.insert(outputs.end(), resid->begin(), resid->end());
+                }
+            }
+            if (const auto packed = packed_kv_b(w, p, false)) {
+                const std::optional<Array> none;
+                outputs.push_back(mla_head_projection(
+                    packed, none, none, glm_proj::random_rows({heads, 1, q_dim}, 0x70726537u), false));
+                outputs.push_back(mla_head_projection(
+                    packed, none, none, glm_proj::random_rows({heads, 1, rank}, 0x70726538u), true));
+            }
+        }
+        mx::eval(outputs);
+        ++prewarm_counts.runs;
+    } catch (const std::exception& error) {
+        ++prewarm_counts.failures;
+        std::fprintf(stderr, "vesperforge: GLM decode prewarm skipped: %s\n", error.what());
+    }
+    fast_select_counts.calls = saved_select.calls;
+    glm_mla_decode_sdpa::counts = saved_sdpa;
+    const auto probes = glm_proj::counts.probes, failures = glm_proj::counts.probe_failures;
+    glm_proj::counts = saved_proj;
+    glm_proj::counts.probes = probes;
+    glm_proj::counts.probe_failures = failures;
+    native_kvb_calls = saved_kvb;
+    row_exact_qmv::calls = saved_rows;
+    dense_stock_m4_projection_calls = saved_dense;
+    prewarm_counts.ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
+                     const Array& embedded, glm_schedule::Decode* decode = nullptr,
+                     bool decoding = false,
+                     std::optional<Array>* raw_hidden = nullptr) {
+    prewarm_decode(w);
+    const int rows = embedded.shape(0);
+    const bool is_decode = decoding || decode != nullptr;
+    const bool sparse_lazy = decode && decode->defer_sparse() && rows <= 32;
+    const int prefill_tiles = decode ? 1 : params.sparse_prefill_tiles;
+    const bool grouped = decode && decode->grouped();
+    const bool paired_prefill = !decode && params.pair_prefill_layers &&
+        mx::default_device() == mx::Device::gpu;
+    std::vector<Array> prefill_pending;
+    if (paired_prefill) {
+        prefill_pending.reserve(12);
+    }
+    if (grouped) {
+        decode->roots().reserve(layers * 4 + 2);
+    }
+    Hidden state{mx::broadcast_to(mx::expand_dims(embedded,1),{rows,streams,hidden})};
+    // Stock decode fuses hyper connections for one row only.
+    const bool hc_lanes = decode && rows == 1;
+    const auto site = [&](const std::string& prefix, const Array& norm_weight, auto&& branch) {
+        if (hc_lanes) {
+            hyper_decode(w, prefix, state, norm_weight, decode, branch);
+        } else {
+            state.x = hyper(w, prefix, state.x, norm_weight, decode, branch);
+        }
+    };
+    for (int i=0; i<layers; ++i) {
+        const auto prefix = layer_name(i);
+        auto& cache = states[i];
+        site(prefix+".hc_attn_",w.get(prefix+".input_layernorm.weight"),
+            [&](const Array& h) {
+                return sparse(i) ? mla(w, params, i, h, cache, sparse_lazy, prefill_tiles,
+                                         !decode && params.indexed_prefill, is_decode)
+                                 : kda(w, params, i, h, cache, decode);
+            });
+        if (i >= 3 && !params.experts_ready[i]) {
+            mx::eval(state.value());
+            stack_experts(w,i);
+            params.experts_ready[i] = true;
+        }
+        site(prefix+".hc_ffn_",w.get(prefix+".post_attention_layernorm.weight"),
+            [&](const Array& h) {
+                return i < 3 ? mlp(w, prefix + ".mlp", h) : moe(
+                    w, prefix + ".mlp", h, i, !decode && params.sort_prefill, cache.decode_moe, decode);
+            });
+        if (decode) {
+            decode->start_layer(i, layers);
+        }
+        if (grouped) {
+            auto& roots = decode->roots();
+            const auto before = roots.size();
+            retain_cache(cache, roots, decode);
+            glm_schedule::counts.cache_roots += roots.size() - before;
+            // The next token needs cache roots that do not feed the hidden state.
+            // Submit each group early and retain every root for the final readout.
+            decode->submit(i + 1, layers, state.handle());
+        } else if (paired_prefill) {
+            const auto before = prefill_pending.size();
+            retain_cache(cache, prefill_pending, nullptr);
+            glm_schedule::counts.cache_roots += prefill_pending.size() - before;
+            prefill_pending.push_back(state.value());
+            if (i % 2 == 0 && i + 1 < layers) {
+                mx::async_eval(prefill_pending);
+                ++glm_schedule::counts.layer_async;
+            } else {
+                // Drain both layers before retaining roots from the next pair.
+                mx::eval(prefill_pending);
+                prefill_pending.clear();
+                ++glm_schedule::counts.layer_sync;
+            }
+        } else {
+            std::vector<Array> ready{state.handle()};
+            retain_cache(cache, ready, decode);
+            glm_schedule::counts.cache_roots += ready.size() - 1;
+            if (decode && decode->verify()) {
+                mx::eval(ready);
+                decode->check_cache(ready, 1, ready.size());
+            } else {
+                mx::eval(std::move(ready));
+            }
+            ++glm_schedule::counts.layer_sync;
+        }
+    }
+    const auto& x = state.value();
+    if (raw_hidden) {
+        raw_hidden->emplace(mx::mean(x, 1));
+    }
+    auto last = mx::mean(mx::slice(x,{rows-1,0,0},{rows,streams,hidden}),1);
+    return mx::fast::rms_norm(last,w.get(std::string(trunk)+"norm.weight"),eps);
+}
+
+}  // namespace vf::glm53
