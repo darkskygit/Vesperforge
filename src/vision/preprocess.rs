@@ -1,0 +1,400 @@
+use std::borrow::Cow;
+
+use super::{Flavor, MERGE_SIZE, Processor};
+
+const CHANNELS: usize = 3;
+const TEMPORAL_PATCH_SIZE: usize = 2;
+const RESIZE_BITS: u32 = 22;
+
+pub(super) struct PreparedImage {
+    pub(super) patches: Vec<f32>,
+    pub(super) grid: [usize; 2],
+    pub(super) y: Vec<i32>,
+    pub(super) x: Vec<i32>,
+    pub(super) patch_size: usize,
+}
+
+struct RgbImage<'a> {
+    width: usize,
+    height: usize,
+    pixels: Cow<'a, [u8]>,
+}
+
+impl RgbImage<'_> {
+    fn resize(mut self, width: usize, height: usize) -> Self {
+        if self.width != width {
+            self = self.resize_axis(width, Axis::Horizontal);
+        }
+        if self.height != height {
+            self = self.resize_axis(height, Axis::Vertical);
+        }
+        self
+    }
+
+    fn resize_axis(&self, size: usize, axis: Axis) -> Self {
+        let (width, height, source, x_step, y_step) = match axis {
+            Axis::Horizontal => (size, self.height, self.width, 1, 0),
+            Axis::Vertical => (self.width, size, self.height, 0, 1),
+        };
+        let stride = self.width * CHANNELS;
+        let step = x_step * CHANNELS + y_step * stride;
+        let filters = filters_for(source, size);
+        let mut pixels = vec![0; width * height * CHANNELS];
+        for (y, row) in pixels.chunks_exact_mut(width * CHANNELS).enumerate() {
+            for (x, pixel) in row.chunks_exact_mut(CHANNELS).enumerate() {
+                let filter = &filters[x * x_step + y * y_step];
+                let input = (y * x_step + filter.first * y_step) * stride
+                    + (x * y_step + filter.first * x_step) * CHANNELS;
+                for (channel, output) in pixel.iter_mut().enumerate() {
+                    let mut value = 1 << (RESIZE_BITS - 1);
+                    for (tap, &coefficient) in filter.coefficients.iter().enumerate() {
+                        value += coefficient * i32::from(self.pixels[input + tap * step + channel]);
+                    }
+                    *output = (value >> RESIZE_BITS).clamp(0, 255) as u8;
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels: Cow::Owned(pixels),
+        }
+    }
+
+    fn pad(self, width: usize, height: usize) -> Self {
+        if self.width == width && self.height == height {
+            return self;
+        }
+        let mut pixels = vec![0; width * height * CHANNELS];
+        for (output, input) in pixels
+            .chunks_exact_mut(width * CHANNELS)
+            .zip(self.pixels.chunks_exact(self.width * CHANNELS))
+        {
+            output[..input.len()].copy_from_slice(input);
+        }
+        Self {
+            width,
+            height,
+            pixels: Cow::Owned(pixels),
+        }
+    }
+}
+
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+struct ResizeFilter {
+    first: usize,
+    coefficients: Vec<i32>,
+}
+
+fn bicubic(x: f64) -> f64 {
+    let x = x.abs();
+    // Match contraction of the original polynomial on Apple silicon.
+    if x < 1.0 {
+        (x.mul_add(1.5, -2.5) * x).mul_add(x, 1.0)
+    } else if x < 2.0 {
+        x.mul_add(-0.5, 2.5).mul_add(x, -4.0).mul_add(x, 2.0)
+    } else {
+        0.0
+    }
+}
+
+fn filters_for(source: usize, destination: usize) -> Vec<ResizeFilter> {
+    let scale = source as f64 / destination as f64;
+    let filter_scale = scale.max(1.0);
+    let radius = 2.0 * filter_scale;
+    (0..destination)
+        .map(|index| {
+            let center = (index as f64 + 0.5) * scale;
+            let first = (center - radius + 0.5).max(0.0) as usize;
+            let last = (center + radius + 0.5).min(source as f64) as usize;
+            let weights: Vec<_> = (first..last)
+                .map(|tap| bicubic((tap as f64 - center + 0.5) / filter_scale))
+                .collect();
+            let sum = weights.iter().sum::<f64>();
+            // Quantize each pass like the 8-bit bicubic reference.
+            let coefficients = weights
+                .iter()
+                .map(|weight| (weight * f64::from(1 << RESIZE_BITS) / sum).round() as i32)
+                .collect();
+            ResizeFilter {
+                first,
+                coefficients,
+            }
+        })
+        .collect()
+}
+
+fn qwen_dimensions(
+    width: usize,
+    height: usize,
+    processor: &Processor,
+    factor: usize,
+) -> Result<(usize, usize), String> {
+    if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
+        return Err("Image aspect ratio exceeds 200:1".into());
+    }
+    let factor_float = factor as f64;
+    let min_pixels = processor.min_pixels as f64;
+    let max_pixels = processor.max_pixels as f64;
+    let area = width as f64 * height as f64;
+    let mut w = (width as f64 / factor_float).round_ties_even();
+    let mut h = (height as f64 / factor_float).round_ties_even();
+    let rounded = w * h * factor_float * factor_float;
+    if rounded > max_pixels {
+        let scale = (max_pixels / area).sqrt() / factor_float;
+        w = (width as f64 * scale).floor().max(1.0);
+        h = (height as f64 * scale).floor().max(1.0);
+    } else if rounded < min_pixels {
+        let scale = (min_pixels / area).sqrt() / factor_float;
+        w = (width as f64 * scale).ceil();
+        h = (height as f64 * scale).ceil();
+    }
+    Ok((w as usize * factor, h as usize * factor))
+}
+
+fn glm_dimensions(
+    width: usize,
+    height: usize,
+    processor: &Processor,
+    alignment: usize,
+) -> ((usize, usize), (usize, usize)) {
+    let area = height as f64 * width as f64;
+    let min_pixels = processor.min_pixels as usize;
+    let max_pixels = processor.max_pixels as usize;
+    let align = |size: usize| size.div_ceil(alignment) * alignment;
+    let (mut target_w, mut target_h) = (align(width), align(height));
+    if target_w * target_h < min_pixels {
+        let scale = (min_pixels as f64 / area).sqrt();
+        target_w = align(((width as f64 * scale).ceil() as usize).max(1));
+        target_h = align(((height as f64 * scale).ceil() as usize).max(1));
+    }
+    if target_w * target_h > max_pixels {
+        let (mut low, mut high) = (1, height);
+        (target_w, target_h) = (alignment, alignment);
+        while low <= high {
+            let h = (low + high) / 2;
+            let w = (width * h / height).max(1);
+            if align(h) * align(w) <= max_pixels {
+                (target_w, target_h) = (align(w), align(h));
+                low = h + 1;
+            } else {
+                high = h - 1;
+            }
+        }
+    }
+    let mut scale = (target_h as f64 / height as f64).min(target_w as f64 / width as f64);
+    if area >= min_pixels as f64 {
+        scale = scale.min(1.0);
+    }
+    let content_w = ((width as f64 * scale).floor() as usize).clamp(1, target_w);
+    let content_h = ((height as f64 * scale).floor() as usize).clamp(1, target_h);
+    ((content_w, content_h), (target_w, target_h))
+}
+
+fn fill_patch_coordinates(grid_h: usize, grid_w: usize, rows: &mut [i32], columns: &mut [i32]) {
+    let mut index = 0;
+    for block_y in (0..grid_h).step_by(MERGE_SIZE) {
+        for block_x in (0..grid_w).step_by(MERGE_SIZE) {
+            for dy in 0..MERGE_SIZE {
+                for dx in 0..MERGE_SIZE {
+                    rows[index] = (block_y + dy) as i32;
+                    columns[index] = (block_x + dx) as i32;
+                    index += 1;
+                }
+            }
+        }
+    }
+}
+
+/// C-ABI helper used by legacy 7-argument `vf_vision_encode` callers so
+/// 2x2 merged patch coordinates have a single Rust implementation.
+///
+/// # Safety
+/// When `patch_count > 0`, `patch_y` and `patch_x` must each point to
+/// writable storage for `patch_count` `i32` elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vf_vision_patch_coordinates(
+    grid_h: u32,
+    grid_w: u32,
+    patch_y: *mut i32,
+    patch_x: *mut i32,
+    patch_count: usize,
+) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let h = grid_h as usize;
+        let w = grid_w as usize;
+        if h == 0
+            || w == 0
+            || h % MERGE_SIZE != 0
+            || w % MERGE_SIZE != 0
+            || h > i32::MAX as usize
+            || w > i32::MAX as usize
+            || h.checked_mul(w) != Some(patch_count)
+            || patch_y.is_null()
+            || patch_x.is_null()
+        {
+            return false;
+        }
+        // SAFETY: Validated non-null writable buffers of length patch_count.
+        let (rows, columns) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(patch_y, patch_count),
+                std::slice::from_raw_parts_mut(patch_x, patch_count),
+            )
+        };
+        fill_patch_coordinates(h, w, rows, columns);
+        true
+    }))
+    .unwrap_or(false)
+}
+
+fn pack(image: &RgbImage<'_>, patch_size: usize, processor: &Processor) -> PreparedImage {
+    let grid = [image.height / patch_size, image.width / patch_size];
+    let patch_count = grid[0] * grid[1];
+    let mut patches = Vec::with_capacity(image.pixels.len() * TEMPORAL_PATCH_SIZE);
+    let mut rows = vec![0; patch_count];
+    let mut columns = vec![0; patch_count];
+    fill_patch_coordinates(grid[0], grid[1], &mut rows, &mut columns);
+    // Visit merged blocks in text-token order, then patches in row-major order.
+    for block_y in (0..grid[0]).step_by(MERGE_SIZE) {
+        for block_x in (0..grid[1]).step_by(MERGE_SIZE) {
+            for dy in 0..MERGE_SIZE {
+                for dx in 0..MERGE_SIZE {
+                    let x = (block_x + dx) * patch_size;
+                    let y = (block_y + dy) * patch_size;
+                    for _ in 0..TEMPORAL_PATCH_SIZE {
+                        for row in y..y + patch_size {
+                            let start = (row * image.width + x) * CHANNELS;
+                            let end = start + patch_size * CHANNELS;
+                            for pixel in image.pixels[start..end].chunks_exact(CHANNELS) {
+                                for (channel, &sample) in pixel.iter().enumerate() {
+                                    let value = f32::from(sample) * (1.0 / 255.0);
+                                    patches.push(
+                                        (value - processor.mean[channel])
+                                            / processor.stddev[channel],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PreparedImage {
+        patches,
+        grid,
+        y: rows,
+        x: columns,
+        patch_size,
+    }
+}
+
+pub(super) fn prepare(
+    flavor: Flavor,
+    processor: &Processor,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> Result<PreparedImage, String> {
+    let image = RgbImage {
+        width,
+        height,
+        pixels: Cow::Borrowed(pixels),
+    };
+    let (resized, patch_size) = match flavor {
+        Flavor::Qwen => {
+            let patch_size = 16;
+            let (w, h) = qwen_dimensions(width, height, processor, patch_size * MERGE_SIZE)?;
+            (image.resize(w, h), patch_size)
+        }
+        Flavor::Glm => {
+            let patch_size = 14;
+            let ((w, h), (target_w, target_h)) =
+                glm_dimensions(width, height, processor, patch_size * MERGE_SIZE);
+            (image.resize(w, h).pad(target_w, target_h), patch_size)
+        }
+    };
+    Ok(pack(&resized, patch_size, processor))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn processor(min_pixels: u64, max_pixels: u64) -> Processor {
+        Processor {
+            min_pixels,
+            max_pixels,
+            mean: [0.0, 0.5, 1.0],
+            stddev: [1.0, 0.5, 0.25],
+        }
+    }
+
+    #[test]
+    fn qwen_uses_ties_to_even_and_enforces_aspect_ratio() {
+        let processor = processor(1024, 65_536);
+        assert_eq!(qwen_dimensions(80, 112, &processor, 32), Ok((64, 128)),);
+        assert!(qwen_dimensions(201, 1, &processor, 32).is_err());
+    }
+
+    #[test]
+    fn bicubic_matches_the_reference_for_both_axes() {
+        let image = RgbImage {
+            width: 2,
+            height: 2,
+            pixels: Cow::Borrowed(&[0, 9, 170, 255, 37, 64, 128, 49, 255, 0, 0, 10]),
+        };
+        let resized = image.resize(4, 3);
+        assert_eq!(
+            resized.pixels.as_ref(),
+            &[
+                0, 4, 174, 50, 13, 144, 214, 32, 88, 255, 42, 59, 70, 30, 217, 77, 27, 176, 115,
+                21, 74, 128, 20, 28, 148, 56, 255, 104, 41, 208, 15, 9, 59, 0, 0, 0,
+            ],
+        );
+    }
+
+    #[test]
+    fn glm_pads_bottom_and_right_with_zero_rgb() {
+        let processor = processor(28 * 28, 4 * 28 * 28);
+        let mut rgb = vec![255; 29 * 29 * CHANNELS];
+        rgb[..3].copy_from_slice(&[0, 0, 0]);
+        let image = prepare(Flavor::Glm, &processor, 29, 29, &rgb).unwrap();
+        let patch = 14 * 14 * CHANNELS * TEMPORAL_PATCH_SIZE;
+        assert_eq!(image.grid, [4, 4]);
+        assert_eq!(image.y, [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]);
+        assert_eq!(image.x, [0, 1, 0, 1, 2, 3, 2, 3, 0, 1, 0, 1, 2, 3, 2, 3]);
+        let mut c_y = [0_i32; 16];
+        let mut c_x = [0_i32; 16];
+        assert!(unsafe {
+            vf_vision_patch_coordinates(4, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 16)
+        });
+        assert_eq!(c_y.as_slice(), image.y.as_slice());
+        assert_eq!(c_x.as_slice(), image.x.as_slice());
+        assert!(!unsafe {
+            vf_vision_patch_coordinates(3, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 12)
+        });
+        assert!(!unsafe {
+            vf_vision_patch_coordinates(4, 4, c_y.as_mut_ptr(), c_x.as_mut_ptr(), 15)
+        });
+        assert_eq!(&image.patches[..6], &[0.0, -1.0, -4.0, 1.0, 1.0, 0.0]);
+        // The third patch in the first merged block starts the next patch row.
+        assert_eq!(&image.patches[2 * patch..2 * patch + 3], &[1.0, 1.0, 0.0]);
+        // The next merged block starts at column 28, then reaches right padding.
+        assert_eq!(
+            &image.patches[4 * patch..4 * patch + 6],
+            &[1.0, 1.0, 0.0, 0.0, -1.0, -4.0]
+        );
+        assert_eq!(
+            &image.patches[4 * patch..4 * patch + patch / 2],
+            &image.patches[4 * patch + patch / 2..5 * patch]
+        );
+        // The last patch contains only bottom and right padding.
+        assert_eq!(&image.patches[16 * patch - 3..], &[0.0, -1.0, -4.0]);
+    }
+}
