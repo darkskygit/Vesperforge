@@ -1,0 +1,89 @@
+#pragma once
+
+#include "text_weights.hpp"
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace vf::moss {
+
+inline Array silu(const Array& x) {
+    return x * mx::sigmoid(x);
+}
+
+inline Array linear(const Weights& w, const Array& x, const std::string& prefix) {
+    auto y = w.linear(x, prefix);
+    return w.has(prefix + ".bias") ? y + w.get(prefix + ".bias") : y;
+}
+
+inline Array rms(const Weights& w, const Array& x, const std::string& prefix) {
+    return mx::fast::rms_norm(x, w.get(prefix + ".weight"), 1e-6f);
+}
+
+inline Array attention_heads(const Array& q, const Array& k, const Array& v, float scale,
+                             const std::string& mask = "") {
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+    const auto y = mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale, -1, mask);
+    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * v.shape(-1)});
+}
+
+Array encode(const Weights& w, std::span<const uint32_t> ids);
+Array decode_image(const Weights& w, const Array& latent);
+
+struct DenoiseStats {
+    size_t fp32_inputs = 0;
+    size_t bf16_inputs = 0;
+    size_t compiled_gpu_outputs = 0;
+    size_t shared_steps = 0;
+    size_t shared_blocks = 0;
+    size_t isolated_attentions = 0;
+    size_t block_syncs = 0;
+    size_t async_evals = 0;
+    size_t flow_syncs = 0;
+    size_t bf16_projections = 0;
+    size_t nax_f32_projections = 0;
+};
+
+struct DenoiseOptions {
+    bool compiled_situ;
+    bool compiled_residual;
+    bool async_blocks;
+    bool bf16_trunk;
+    bool nax_keep_o_fp32;
+};
+
+enum class ProjectionMode {
+    fp32,
+    bf16_d1c,
+    nax_f32,
+};
+
+// A retained sample contains only stack output minus stack input on image
+// rows. Text rows participate in full steps and are discarded at readout.
+struct StackResidual {
+    const Array* predicted = nullptr;
+    std::optional<Array>* measured = nullptr;
+};
+
+class Denoiser {
+public:
+    Denoiser(const Weights& weights, const Array& encoded, int height, int width, DenoiseOptions options);
+    Array forward(const Array& latent, float sigma, int skip_layer, DenoiseStats* stats,
+                  ProjectionMode projection_mode, StackResidual residual) const;
+    std::pair<Array, Array> forward_pair(const Denoiser& negative, const Array& latent,
+                                        float sigma, int skip_negative, DenoiseStats* stats,
+                                        ProjectionMode projection_mode, StackResidual residual) const;
+
+private:
+    const Weights& w_;
+    int pixels_;
+    DenoiseOptions options_;
+    Array cos_;
+    Array sin_;
+    Array text_;
+};
+
+} // namespace vf::moss
