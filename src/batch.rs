@@ -1,0 +1,1660 @@
+use std::{
+    collections::{HashSet, VecDeque},
+    ffi::OsStr,
+    fs::File,
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use vesperforge::{
+    precision::{self, Plan, PrecisionMode, VfHealth},
+    scheduler::{self, Rotation},
+    sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
+    text::{SavepointId, TextModel, TextSession},
+};
+
+use crate::{
+    chat::{Chat, CliResult},
+    glm_wired, private_pipe,
+};
+
+pub struct Options {
+    pub model: Option<PathBuf>,
+    pub requests: PathBuf,
+    pub streams: usize,
+    pub max_tokens: usize,
+    pub glm_wired_gib: Option<u64>,
+    pub glm_sparse_nax: bool,
+    pub mtp: bool,
+    pub precision: PrecisionMode,
+    pub sentinel: SentinelMode,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    id: String,
+    prompt: Option<String>,
+    prompt_ids: Option<Vec<u32>>,
+    system: Option<String>,
+    #[serde(default)]
+    thinking: bool,
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    ignore_eos: bool,
+    /// Optional per-request precision. The CLI `--precision` applies when absent.
+    #[serde(default)]
+    precision: Option<PrecisionMode>,
+    /// Optional output contract (`"json"` or `{"json_schema": {...}}`) checked at EOS.
+    #[serde(default)]
+    contract: Option<ContractSpec>,
+}
+
+impl Request {
+    fn valid(&self) -> bool {
+        let input = match (&self.prompt, &self.prompt_ids) {
+            (Some(text), None) => !text.trim().is_empty(),
+            (None, Some(ids)) => !ids.is_empty() && self.system.is_none() && !self.thinking,
+            _ => false,
+        };
+        input && !self.id.trim().is_empty() && self.max_tokens != Some(0)
+    }
+}
+
+enum Arrival {
+    Line(io::Result<String>),
+    Pending,
+    End,
+}
+
+enum Input {
+    File(io::Lines<BufReader<File>>),
+    Pipe(Receiver<io::Result<String>>),
+}
+
+impl Input {
+    fn open(path: &Path, depth: usize) -> io::Result<Self> {
+        if path == Path::new("-") {
+            return Ok(Self::pipe(depth, || io::stdin().lock()));
+        }
+        let file = File::open(path)?;
+        if file.metadata()?.is_file() {
+            Ok(Self::File(BufReader::new(file).lines()))
+        } else {
+            Ok(Self::pipe(depth, move || BufReader::new(file)))
+        }
+    }
+
+    fn pipe<R: BufRead>(depth: usize, reader: impl FnOnce() -> R + Send + 'static) -> Self {
+        let (send, receive) = mpsc::sync_channel(depth);
+        thread::spawn(move || {
+            for line in reader().lines() {
+                let failed = line.is_err();
+                if send.send(line).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self::Pipe(receive)
+    }
+
+    fn next(&mut self, can_wait: bool) -> Arrival {
+        match self {
+            Self::File(lines) => lines.next().map_or(Arrival::End, Arrival::Line),
+            Self::Pipe(lines) if can_wait => lines.recv().map_or(Arrival::End, Arrival::Line),
+            Self::Pipe(lines) => match lines.try_recv() {
+                Ok(line) => Arrival::Line(line),
+                Err(TryRecvError::Empty) => Arrival::Pending,
+                Err(TryRecvError::Disconnected) => Arrival::End,
+            },
+        }
+    }
+}
+
+fn batch_context(input: usize, limit: usize) -> Option<usize> {
+    input.checked_add(limit.checked_sub(1)?)
+}
+
+struct Generation {
+    ids: Vec<u32>,
+    first_eos: Option<usize>,
+    limit: usize,
+    ignore_eos: bool,
+    margins: Vec<f32>,
+}
+
+impl Generation {
+    fn accept(&mut self, token: u32, eos: &[u32], margin: Option<f32>) -> Option<&'static str> {
+        if eos.contains(&token) {
+            self.first_eos.get_or_insert(self.ids.len());
+            if !self.ignore_eos {
+                return Some("eos");
+            }
+        }
+        self.ids.push(token);
+        self.margins.extend(margin);
+        (self.ids.len() == self.limit).then_some("length")
+    }
+}
+
+/// Exact frontier of a lossy lane: the session savepoint right after the prefill seed and the
+/// lane state that goes with it.
+struct Frontier {
+    savepoint: SavepointId,
+    ids: usize,
+    margins: usize,
+    first_eos: Option<usize>,
+    visibility: Visibility,
+}
+
+/// Sentinel state of one request.
+struct Guard {
+    contract: Option<ContractSpec>,
+    visibility: Visibility,
+    frontier: Option<Frontier>,
+    /// The trigger that rewound this lane to an exact rerun (one attempt per request).
+    rewound_for: Option<Trigger>,
+    /// The rerun hit the detector that rewound it.
+    rerun_triggered: bool,
+    repetition_seen: bool,
+    triggers: Vec<Trigger>,
+    fallback_recommended: bool,
+    fallback_suppressed: bool,
+}
+
+impl Guard {
+    fn record(&mut self, trigger: Trigger) {
+        if !self.triggers.contains(&trigger) {
+            self.triggers.push(trigger);
+        }
+        if self.rewound_for == Some(trigger) {
+            self.rerun_triggered = true;
+        }
+    }
+}
+
+struct Lane<'model> {
+    id: String,
+    /// Mode the request asked for (or the CLI default).
+    requested: PrecisionMode,
+    /// Mode it runs with after the admission merge.
+    mode: PrecisionMode,
+    plan: Plan,
+    guard: Guard,
+    session: TextSession<'model>,
+    input_tokens: usize,
+    admitted_at: Duration,
+    generation: Generation,
+    prefill_seconds: f64,
+    prefill_chunks: Vec<usize>,
+    decode_seconds: f64,
+    mtp_draft: Option<u32>,
+    token_window: Option<(Duration, Duration)>,
+}
+
+fn admit<'model>(
+    model: &'model TextModel,
+    chat: &Chat,
+    request: Request,
+    default_limit: usize,
+    admitted_at: Duration,
+    (requested, mode): (PrecisionMode, PrecisionMode),
+    max_width: usize,
+    think: (Option<u32>, Option<u32>),
+) -> Result<Lane<'model>, &'static str> {
+    let tokens = match request.prompt_ids {
+        Some(ids) => ids,
+        None => {
+            let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
+            chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
+                .map_err(|_| "prompt_render")?
+                .1
+        }
+    };
+    let input_tokens = tokens.len();
+    // The prompt can end inside a think block that the model closes.
+    let last = |token: Option<u32>| token.and_then(|token| tokens.iter().rposition(|&id| id == token));
+    let prompt_opens_think = last(think.0) > last(think.1);
+    let limit = request.max_tokens.unwrap_or(default_limit);
+    let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
+    let mut session = model.session(context).map_err(|_| "context_limit")?;
+    let plan = precision::resolve(mode, model.kind(), context, max_width);
+    session.set_precision_mode(mode);
+    session.set_plan(plan).map_err(|_| "precision_plan")?;
+    if model.mtp_loaded() && plan.is_exact() {
+        session.enable_mtp().map_err(|_| "mtp")?;
+    }
+    session
+        .start_text_prefill(tokens)
+        .map_err(|_| "prompt_tokens")?;
+    Ok(Lane {
+        id: request.id,
+        requested,
+        mode,
+        plan,
+        guard: Guard {
+            contract: request.contract,
+            visibility: Visibility::new(think.0, think.1, prompt_opens_think),
+            frontier: None,
+            rewound_for: None,
+            rerun_triggered: false,
+            repetition_seen: false,
+            triggers: Vec::new(),
+            fallback_recommended: false,
+            fallback_suppressed: false,
+        },
+        session,
+        input_tokens,
+        admitted_at,
+        generation: Generation {
+            ids: Vec::new(),
+            first_eos: None,
+            margins: Vec::new(),
+            limit,
+            ignore_eos: request.ignore_eos,
+        },
+        prefill_seconds: 0.0,
+        prefill_chunks: Vec::new(),
+        decode_seconds: 0.0,
+        mtp_draft: None,
+        token_window: None,
+    })
+}
+
+#[derive(Default)]
+struct Stats {
+    completed: usize,
+    failed: usize,
+    admissions: [usize; 4],
+    ticks: [usize; 5],
+    decode_seconds_by_width: [f64; 5],
+    max_active_sessions: usize,
+    decoded: usize,
+    decode_seconds: f64,
+    cohort_prefill_seconds: f64,
+    cohort_prefill_steps: usize,
+    glm_hc_mix_prefill_calls: u64,
+    mtp_drafts: u64,
+    mtp_verify_steps: u64,
+    mtp_accepted: u64,
+    mtp_committed: u64,
+    mtp_folded_rows: u64,
+    mtp_draft_rows: u64,
+}
+
+impl Stats {
+    fn record_decode(&mut self, width: usize, elapsed: f64) {
+        self.ticks[width] += 1;
+        self.decode_seconds += elapsed;
+        self.decode_seconds_by_width[width] += elapsed;
+    }
+}
+
+fn token_rate(tokens: usize, seconds: f64) -> Option<f64> {
+    (seconds > 0.0).then(|| tokens as f64 / seconds)
+}
+
+unsafe extern "C" {
+    fn vf_bench_set_cache_limit(bytes: u64) -> bool;
+    fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
+    fn vf_bench_switch_cache_limit(bytes: u64) -> bool;
+    fn vf_flash_singleton_counts(out: *mut u64);
+    fn vf_flash_mtp_counts(out: *mut u64);
+    fn vf_flash_qk_prep_count() -> u64;
+    fn vf_flash_ple_packed_count() -> u64;
+    fn vf_flash_kv_reuse_count() -> u64;
+    fn vf_flash_prefill_layer_eval_count() -> u64;
+    fn vf_flash_prefill_pipeline_counts(out: *mut u64);
+    fn vf_flash_gdn_tb12_counts(out: *mut u64);
+    fn vf_flash_gdn_prefill_prework_count() -> u64;
+    fn vf_flash_qsa_indexed_decode_count() -> u64;
+    fn vf_flash_prefill_gate_up_usage(out: *mut u64);
+    fn vf_flash_qsa_counts(out: *mut u64);
+    fn vf_bench_memory(out: *mut u64);
+    fn vf_glm_hc_mix_dispatches(out: *mut u64);
+    fn vf_flash_batch_counts(out: *mut u64);
+    fn vf_flash_batch_hc_v2_counts(out: *mut u64);
+    fn vf_flash_batch_shared_projection_counts(out: *mut u64);
+    fn vf_flash_router_counts(out: *mut u64);
+    fn vf_flash_batch_qsa_counts(out: *mut u64);
+    fn vf_flash_batch_row_exact_qmv_counts(out: *mut u64);
+    fn vf_qwen27_shared_attention_counts(out: *mut u64);
+    fn vf_qwen27_row_exact_counts(out: *mut u64);
+    fn vf_qwen27_batch_modes(out: *mut u64);
+    fn vf_qwen27_prefill_timing(out: *mut u64);
+    fn vf_glm_batch_counts(out: *mut u64);
+    fn vf_glm_decode_route_policy(out: *mut u64);
+    fn vf_glm_hc_mix_count() -> u64;
+    fn vf_glm_router_counts(out: *mut u64);
+    fn vf_glm_batched_routed_counts(out: *mut u64);
+    fn vf_glm_batched_shared_moe_counts(out: *mut u64);
+    fn vf_glm_batch_shared_moe_width_mask() -> u64;
+    fn vf_glm_sparse_prefill_counts(out: *mut u64);
+    fn vf_glm_indexed_prefill_counts(out: *mut u64);
+    fn vf_glm_long_indexed_prefill_counts(out: *mut u64);
+    fn vf_glm_kda_prefill_counts(out: *mut u64);
+    fn vf_glm_moe_counts(out: *mut u64);
+    fn vf_flash_hc_bulk_counts(out: *mut u64);
+    fn vf_glm_conv_tail_counts(out: *mut u64);
+    fn vf_batch_kernel_counts(out: *mut u64);
+    fn vf_fused_kernel_counts(out: *mut u64);
+}
+
+fn memory() -> [u64; 16] {
+    let mut m = [0; 16];
+    unsafe { vf_bench_memory(m.as_mut_ptr()) };
+    m
+}
+
+struct Run<'a> {
+    chat: &'a Chat,
+    output: &'a mut dyn Write,
+    comparison: Option<File>,
+    token_sink: Option<File>,
+    observe_margins: bool,
+    observe_seeds: bool,
+    glm_terminal_requires_eos: bool,
+    started: Instant,
+    stats: Stats,
+    sentinel: Sentinel,
+    rotation: Rotation,
+}
+
+impl Run<'_> {
+    fn emit(&mut self, row: Value) -> CliResult<()> {
+        writeln!(self.output, "{row}")?;
+        self.output.flush()?;
+        Ok(())
+    }
+
+    fn token_event(&mut self, row: impl FnOnce() -> Value) -> CliResult<()> {
+        if let Some(pipe) = &mut self.token_sink {
+            let mut frame = serde_json::to_vec(&row())?;
+            frame.push(b'\n');
+            pipe.write_all(&frame)?;
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, id: Option<&str>, reason: &'static str) -> CliResult<()> {
+        self.stats.failed += 1;
+        self.emit(json!({"type":"request","id":id,"status":"error","stop_reason":reason}))
+    }
+
+    fn finish(
+        &mut self,
+        slot: usize,
+        lane: Lane<'_>,
+        reason: &'static str,
+        ready_at: Duration,
+    ) -> CliResult<()> {
+        let Lane {
+            id,
+            requested,
+            mode,
+            plan,
+            guard,
+            session,
+            input_tokens,
+            admitted_at,
+            generation,
+            prefill_seconds,
+            prefill_chunks,
+            decode_seconds,
+            mtp_draft: _,
+            token_window,
+        } = lane;
+        if session.model().mtp_loaded() {
+            let mtp = session.mtp_stats();
+            self.stats.mtp_drafts += mtp.drafts;
+            self.stats.mtp_verify_steps += mtp.verify_steps;
+            self.stats.mtp_accepted += mtp.accepted;
+            self.stats.mtp_committed += mtp.committed;
+            self.stats.mtp_folded_rows += mtp.folded_rows;
+            self.stats.mtp_draft_rows += mtp.draft_rows;
+        }
+        drop(session);
+        let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
+            (Some(first.as_secs_f64()), Some(last.as_secs_f64()))
+        } else {
+            (None, None)
+        };
+        let mut row = json!({
+            "type":"request", "id":id, "slot":slot, "status":"completed", "stop_reason":reason,
+            "input_tokens":input_tokens, "output_tokens":generation.ids.len(),
+            "first_eos_index":generation.first_eos,
+            "prefill_seconds":prefill_seconds, "decode_seconds":decode_seconds,
+            "prefill_chunks":prefill_chunks,
+            "first_token_s":first_token_s, "last_token_s":last_token_s,
+            "admitted_s":admitted_at.as_secs_f64(),
+        });
+        // Default auto/exact rows keep their qualified receipt shape.
+        if requested != PrecisionMode::Auto {
+            row["precision"] = json!(requested);
+        }
+        if mode != requested {
+            row["admitted_precision"] = json!(mode);
+        }
+        if !plan.is_exact() {
+            row["plan"] = json!(plan);
+            row["plan_knobs"] = json!(plan.names());
+        }
+        // Sentinel fields appear only when something happened, so clean receipts keep their shape.
+        if !guard.triggers.is_empty() {
+            row["sentinel_triggers"] = json!(guard.triggers);
+        }
+        if let Some(trigger) = guard.rewound_for {
+            row["fallback"] = json!({"trigger": trigger, "rerun_plan": Plan::EXACT});
+            self.sentinel.rerun_outcome(trigger, guard.rerun_triggered);
+        }
+        if guard.fallback_recommended {
+            row["fallback_recommended"] = json!(true);
+        }
+        if guard.fallback_suppressed {
+            row["fallback_suppressed"] = json!(true);
+        }
+        if self.sentinel.enabled() {
+            self.sentinel.observe_finish(guard.visibility.thinking());
+        }
+        let terminal_ready_s =
+            (!self.glm_terminal_requires_eos || reason == "eos").then(|| ready_at.as_secs_f64());
+        if let Some(seconds) = terminal_ready_s {
+            row["terminal_ready_s"] = json!(seconds);
+        }
+        if let Some(pipe) = &mut self.comparison {
+            let mut trace = json!({"id":id,"ids":generation.ids});
+            if self.observe_margins {
+                trace["margins"] = json!(generation.margins);
+            }
+            serde_json::to_writer(&mut *pipe, &trace)?;
+            pipe.write_all(b"\n")?;
+        } else {
+            row["text"] = json!(self.chat.tokenizer.decode(&generation.ids, true)?);
+        }
+        self.stats.completed += 1;
+        self.emit(row)?;
+        self.token_event(|| {
+            let mut complete = json!({"event":"complete", "id":id});
+            if let Some(seconds) = terminal_ready_s {
+                complete["terminal_ready_s"] = json!(seconds);
+            }
+            complete
+        })
+    }
+
+    fn accept(
+        &mut self,
+        slots: &mut [Option<Lane<'_>>],
+        slot: usize,
+        token: u32,
+        margin: Option<f32>,
+        ready_at: Duration,
+    ) -> CliResult<()> {
+        let lane = slots[slot].as_mut().expect("active slot");
+        if lane.generation.ids.is_empty()
+            && self.observe_seeds
+            && let Some(pipe) = &mut self.comparison
+        {
+            serde_json::to_writer(&mut *pipe, &json!({"event":"seed", "id":lane.id}))?;
+            pipe.write_all(b"\n")?;
+        }
+        let previous = lane.generation.ids.len();
+        let stop = lane.generation.accept(token, &self.chat.eos_token_ids, margin);
+        let pushed = lane.generation.ids.len() != previous;
+        if pushed {
+            lane.guard.visibility.accept(token);
+            let window = lane.token_window.get_or_insert((ready_at, ready_at));
+            window.1 = ready_at;
+            self.token_event(|| json!({
+                "event":"token", "id":lane.id, "index":previous, "token":token,
+                "ready_s":ready_at.as_secs_f64()
+            }))?;
+        }
+        if self.sentinel.enabled() {
+            // Once visible tokens have been emitted, streaming contract forbids rewinding, so
+            // release any held prefill frontier immediately instead of pinning recurrent handles.
+            if lane.guard.visibility.visible() {
+                if let Some(frontier) = lane.guard.frontier.take() {
+                    let _ = lane.session.commit(frontier.savepoint);
+                }
+            } else if previous == 0 && stop.is_none() && self.sentinel.mode == SentinelMode::Active
+                && !lane.plan.is_exact() && lane.guard.frontier.is_none()
+                && lane.guard.rewound_for.is_none()
+            {
+                // Without a frontier a trigger only marks `fallback_recommended`.
+                if let Ok(savepoint) = lane.session.savepoint() {
+                    lane.guard.frontier = Some(Frontier {
+                        savepoint,
+                        ids: lane.generation.ids.len(),
+                        margins: lane.generation.margins.len(),
+                        first_eos: lane.generation.first_eos,
+                        visibility: lane.guard.visibility,
+                    });
+                }
+            }
+            if pushed && !lane.guard.repetition_seen
+                && sentinel::repetition(&lane.generation.ids).is_some()
+            {
+                lane.guard.repetition_seen = true;
+                if self.trigger(slots, slot, Trigger::Repetition, ready_at)? {
+                    return Ok(());
+                }
+            }
+            let lane = slots[slot].as_mut().expect("active slot");
+            if stop == Some("eos")
+                && let Some(contract) = &lane.guard.contract
+            {
+                let text = self.chat.tokenizer.decode(&lane.generation.ids, false)?;
+                if !sentinel::contract_holds(contract, &text)
+                    && self.trigger(slots, slot, Trigger::Contract, ready_at)?
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(reason) = stop {
+            self.finish(slot, slots[slot].take().expect("terminal slot"), reason, ready_at)?;
+        }
+        Ok(())
+    }
+
+    /// Apply the sentinel's decision. Returns true when the lane was rewound and the caller
+    /// must stop handling the current token.
+    fn trigger(
+        &mut self,
+        slots: &mut [Option<Lane<'_>>],
+        slot: usize,
+        trigger: Trigger,
+        ready_at: Duration,
+    ) -> CliResult<bool> {
+        let lane = slots[slot].as_mut().expect("active slot");
+        lane.guard.record(trigger);
+        let facts = LaneFacts {
+            lossy: !lane.plan.is_exact(),
+            rerun: lane.guard.rewound_for.is_some(),
+            visible: lane.guard.visibility.visible(),
+            rerun_cost: lane.decode_seconds,
+        };
+        match self.sentinel.decide(trigger, facts, ready_at.as_secs_f64()) {
+            Action::Record => Ok(false),
+            Action::Recommend => {
+                lane.guard.fallback_recommended = true;
+                Ok(false)
+            }
+            Action::Suppress => {
+                lane.guard.fallback_suppressed = true;
+                Ok(false)
+            }
+            Action::Rewind if lane.guard.frontier.is_none() => {
+                // No exact frontier to return to: keep the output and say so.
+                lane.guard.fallback_recommended = true;
+                Ok(false)
+            }
+            Action::Rewind => {
+                self.rewind(slots, slot, trigger)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Roll a lossy lane back to its exact frontier and rerun it with `Plan::EXACT`. Only
+    /// think tokens can have been streamed since the frontier.
+    fn rewind(&mut self, slots: &mut [Option<Lane<'_>>], slot: usize, trigger: Trigger) -> CliResult<()> {
+        let lane = slots[slot].as_mut().expect("active slot");
+        let frontier = lane.guard.frontier.take().expect("rewind needs a frontier");
+        let restored = lane.session.rollback(frontier.savepoint)
+            .and_then(|()| lane.session.commit(frontier.savepoint))
+            .and_then(|()| lane.session.set_plan(Plan::EXACT));
+        if restored.is_err() {
+            let lane = slots[slot].take().expect("active slot");
+            return self.fail(Some(&lane.id), "rewind");
+        }
+        lane.plan = Plan::EXACT;
+        lane.generation.ids.truncate(frontier.ids);
+        lane.generation.margins.truncate(frontier.margins);
+        lane.generation.first_eos = frontier.first_eos;
+        lane.guard.visibility = frontier.visibility;
+        lane.guard.rewound_for = Some(trigger);
+        lane.guard.repetition_seen = false;
+        let (id, index) = (lane.id.clone(), frontier.ids);
+        self.token_event(|| json!({"event":"rewind", "id":id, "index":index, "trigger":trigger}))
+    }
+}
+
+enum Read {
+    Request(Request),
+    Pending,
+    End,
+}
+
+/// Read the next valid request. Malformed, invalid and duplicate lines fail on the spot.
+fn read_request(
+    input: &mut Input,
+    can_wait: bool,
+    run: &mut Run<'_>,
+    seen: &mut HashSet<String>,
+) -> CliResult<Read> {
+    loop {
+        let line = match input.next(can_wait) {
+            Arrival::Line(line) => line?,
+            Arrival::Pending => return Ok(Read::Pending),
+            Arrival::End => return Ok(Read::End),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<Request>(&line) else {
+            run.fail(None, "request_json")?;
+            continue;
+        };
+        if !request.valid() || !seen.insert(request.id.clone()) {
+            run.fail(Some(&request.id), "invalid_or_duplicate_request")?;
+            continue;
+        }
+        return Ok(Read::Request(request));
+    }
+}
+
+fn decode_tick(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'_>>],
+    run: &mut Run<'_>,
+) -> CliResult<bool> {
+    // Lanes with different plans decode in plan groups that alternate 1:1 per tick.
+    let plans: Vec<Plan> = slots.iter().flatten()
+        .filter(|lane| !lane.generation.ids.is_empty())
+        .map(|lane| lane.plan)
+        .collect();
+    let Some(plan) = run.rotation.choose(&plans) else {
+        return Ok(false);
+    };
+    let mut ready = Vec::with_capacity(slots.len());
+    for (slot, lane) in slots.iter().enumerate() {
+        let Some(lane) = lane else { continue };
+        if lane.plan == plan && !lane.generation.ids.is_empty() {
+            ready.push(slot);
+        }
+    }
+    if model.mtp_loaded() && plan.is_exact() && !run.observe_margins {
+        // Each MTP lane verifies its own two rows; lanes off their head timeline
+        // (rollback, plain batch step) and final tokens decode plainly.
+        let mut plain = Vec::new();
+        for slot in ready {
+            let lane = slots[slot].as_mut().expect("ready slot");
+            let generation = &lane.generation;
+            if generation.limit - generation.ids.len() >= 2
+                && lane.session.can_verify_mtp_pair()
+                && lane.session.mtp_ready()
+            {
+                decode_mtp_greedy(slots, slot, run)?;
+            } else {
+                lane.mtp_draft = None;
+                plain.push(slot);
+            }
+        }
+        ready = plain;
+    }
+    let mut ready = ready.as_slice();
+    for width in decode_widths(ready.len()) {
+        let (group, rest) = ready.split_at(width);
+        decode_group(model, slots, group, run)?;
+        ready = rest;
+    }
+    Ok(true)
+}
+
+fn decode_widths(width: usize) -> impl Iterator<Item = usize> {
+    let widths: &[usize] = match width {
+        0 => &[],
+        1 => &[1],
+        2 => &[2],
+        3 => &[2, 1],
+        4 => &[4],
+        _ => unreachable!("batch width exceeds four"),
+    };
+    widths.iter().copied()
+}
+
+fn decode_mtp_greedy(
+    slots: &mut [Option<Lane<'_>>],
+    slot: usize,
+    run: &mut Run<'_>,
+) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let start = Instant::now();
+    let draft = lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok);
+    let result = draft.and_then(|draft| lane.session.mtp_verify(token, draft));
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(step) => {
+            lane.mtp_draft = step.proposal();
+            lane.decode_seconds += elapsed;
+            run.stats.record_decode(1, elapsed);
+            for &token in step.committed() {
+                run.stats.decoded += 1;
+                run.accept(slots, slot, token, None, finished - run.started)?;
+                if slots[slot].is_none() {
+                    break;
+                }
+            }
+        }
+        Err(_) => {
+            let lane = slots[slot].take().expect("ready slot");
+            run.fail(Some(&lane.id), "decode")?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_group(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'_>>],
+    ready: &[usize],
+    run: &mut Run<'_>,
+) -> CliResult<()> {
+    let mut inputs: Vec<_> = slots.iter_mut().enumerate()
+        .filter(|(slot, _)| ready.contains(slot))
+        .map(|(_, lane)| {
+            let lane = lane.as_mut().expect("ready slot");
+            (&mut lane.session, *lane.generation.ids.last().expect("decode input token"))
+        })
+        .collect();
+    let observe = run.sentinel.enabled() && inputs.iter().any(|(session, _)| !session.plan().is_exact());
+    let mut health = vec![VfHealth::default(); inputs.len()];
+    let start = Instant::now();
+    let result = if observe {
+        let mut margins = run.observe_margins.then(|| vec![0.0; inputs.len()]);
+        model
+            .decode_batch_observed(&mut inputs, margins.as_deref_mut(), &mut health)
+            .map(|ids| (ids, margins))
+    } else if run.observe_margins {
+        model
+            .decode_batch_greedy_with_margins(&mut inputs)
+            .map(|(ids, margins)| (ids, Some(margins)))
+    } else {
+        model
+            .decode_batch_greedy(&mut inputs)
+            .map(|ids| (ids, None))
+    };
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    let ready_at = finished - run.started;
+    let width = inputs.len();
+    drop(inputs);
+    match result {
+        Ok((tokens, margins)) => {
+            run.stats.record_decode(width, elapsed);
+            run.stats.decoded += width;
+            for (i, (slot, token)) in ready.iter().copied().zip(tokens).enumerate() {
+                slots[slot].as_mut().expect("active slot").decode_seconds += elapsed;
+                if observe {
+                    // One bad lane no longer fails the whole tick.
+                    if !health[i].is_finite() {
+                        if !run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
+                            let lane = slots[slot].take().expect("active slot");
+                            run.fail(Some(&lane.id), "non_finite")?;
+                        }
+                        continue;
+                    }
+                    run.sentinel.observe_step(health[i].top1_probability());
+                }
+                run.accept(slots, slot, token, margins.as_ref().map(|values| values[i]), ready_at)?;
+            }
+        }
+        Err(_) => {
+            for &slot in ready {
+                let lane = slots[slot].take().expect("active slot");
+                run.fail(Some(&lane.id), "decode")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prefill_tick(
+    slots: &mut [Option<Lane<'_>>],
+    cursor: &mut usize,
+    run: &mut Run<'_>,
+    observe_glm_hc: bool,
+) -> CliResult<bool> {
+    let width = slots.len();
+    let selected = (0..width)
+        .map(|offset| (*cursor + offset) % width)
+        .find(|&slot| {
+            slots[slot]
+                .as_ref()
+                .is_some_and(|lane| lane.generation.ids.is_empty())
+        });
+    let Some(slot) = selected else {
+        return Ok(false);
+    };
+    *cursor = (slot + 1) % width;
+    let lane = slots[slot].as_mut().expect("prefilling slot");
+    let chunk = lane.session.next_prefill_chunk_tokens().expect("pending prefill");
+    let hc_before = observe_glm_hc.then(|| unsafe { vf_glm_hc_mix_count() });
+    let start = Instant::now();
+    let result = if run.observe_margins {
+        lane.session
+            .prefill_step_greedy_with_margin()
+            .map(|item| item.map(|(id, m)| (id, Some(m))))
+    } else {
+        lane.session
+            .prefill_step_greedy()
+            .map(|item| item.map(|id| (id, None)))
+    };
+    let finished = Instant::now();
+    if let Some(before) = hc_before {
+        run.stats.glm_hc_mix_prefill_calls += unsafe { vf_glm_hc_mix_count() } - before;
+    }
+    lane.prefill_seconds += (finished - start).as_secs_f64();
+    match result {
+        Ok(seed) => {
+            lane.prefill_chunks.push(chunk);
+            if let Some((token, margin)) = seed {
+                run.accept(slots, slot, token, margin, finished - run.started)?;
+            }
+        }
+        Err(_) => {
+            let lane = slots[slot].take().expect("prefilling slot");
+            run.fail(Some(&lane.id), "prefill")?;
+        }
+    }
+    Ok(true)
+}
+
+fn prefill_cohort(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'_>>],
+    cursor: &mut usize,
+    run: &mut Run<'_>,
+) -> CliResult<bool> {
+    let width = slots.len();
+    let mut selected = Vec::with_capacity(width);
+    let mut inputs = Vec::with_capacity(width);
+    let mut plan = None;
+    let (before, after) = slots.split_at_mut(*cursor);
+    for (i, slot) in after.iter_mut().chain(before).enumerate() {
+        if let Some(lane) = slot
+            && lane.generation.ids.is_empty()
+            && *plan.get_or_insert(lane.plan.for_prefill()) == lane.plan.for_prefill()
+        {
+            inputs.push(&mut lane.session);
+            selected.push((*cursor + i) % width);
+        }
+    }
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    let hc_before = model.is_glm().then(|| unsafe { vf_glm_hc_mix_count() });
+    let start = Instant::now();
+    let result = model.prefill_cohort(&mut inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    drop(inputs);
+    if let Some(before) = hc_before {
+        run.stats.glm_hc_mix_prefill_calls += unsafe { vf_glm_hc_mix_count() } - before;
+    }
+    // Advance past the first lane so an interleaved plan gets a turn next.
+    *cursor = (selected[0] + 1) % width;
+    let ready_at = finished - run.started;
+    match result {
+        Ok(outcomes) => {
+            for (slot, outcome) in selected.into_iter().zip(outcomes) {
+                if !outcome.chunks.is_empty() {
+                    let lane = slots[slot].as_mut().expect("prefilling slot");
+                    lane.prefill_chunks.extend(outcome.chunks);
+                    lane.prefill_seconds += elapsed;
+                }
+                if let Some(token) = outcome.seed {
+                    run.accept(slots, slot, token, None, ready_at)?;
+                }
+            }
+        }
+        Err(_) => {
+            for slot in selected {
+                let lane = slots[slot].take().expect("prefilling slot");
+                run.fail(Some(&lane.id), "prefill")?;
+            }
+        }
+    }
+    run.stats.cohort_prefill_seconds += elapsed;
+    run.stats.cohort_prefill_steps += 1;
+    Ok(true)
+}
+
+const DEFAULT_DECODE_SLICE_MAX: usize = 256;
+const SHORT_TAIL_REMAINING_MAX: usize = 128;
+const SHORT_TAIL_PREFILL_MIN_S: f64 = 0.5;
+const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
+
+fn decode_slice_max(setting: Option<&OsStr>) -> usize {
+    setting
+        .and_then(OsStr::to_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&limit| (1..=4096).contains(&limit))
+        .unwrap_or(DEFAULT_DECODE_SLICE_MAX)
+}
+
+fn decode_slice_with_max(prefill_seconds: f64, decode_seconds: f64, slice_max: usize) -> usize {
+    if decode_seconds <= 0.0 {
+        return 1;
+    }
+    ((prefill_seconds * 0.5 / decode_seconds).ceil() as usize).clamp(1, slice_max.max(1))
+}
+
+fn decode_slice(prefill_seconds: f64, decode_seconds: f64) -> usize {
+    decode_slice_with_max(
+        prefill_seconds,
+        decode_seconds,
+        decode_slice_max(std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX").as_deref()),
+    )
+}
+
+fn decode_budget_with_min_prefill(
+    last_prefill_step_s: f64,
+    last_decode_tick_s: f64,
+    remaining_tokens: impl IntoIterator<Item = usize>,
+    slice_max: usize,
+    min_prefill_s: f64,
+) -> usize {
+    let base = decode_slice_with_max(last_prefill_step_s, last_decode_tick_s, slice_max);
+    if last_prefill_step_s < min_prefill_s {
+        return base;
+    }
+    let short_tail = remaining_tokens
+        .into_iter()
+        .filter(|&remaining| (1..=SHORT_TAIL_REMAINING_MAX).contains(&remaining))
+        .max()
+        .unwrap_or(0);
+    base.max(short_tail).min(slice_max.max(1))
+}
+
+fn decode_budget(
+    last_prefill_step_s: f64,
+    last_decode_tick_s: f64,
+    remaining_tokens: impl IntoIterator<Item = usize>,
+    slice_max: usize,
+) -> usize {
+    decode_budget_with_min_prefill(
+        last_prefill_step_s,
+        last_decode_tick_s,
+        remaining_tokens,
+        slice_max,
+        SHORT_TAIL_PREFILL_MIN_S,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn decode_groups_and_time_slices_cover_mixed_load() {
+    assert_eq!(decode_widths(0).count(), 0);
+    assert_eq!(decode_widths(1).collect::<Vec<_>>(), [1]);
+    assert_eq!(decode_widths(2).collect::<Vec<_>>(), [2]);
+    assert_eq!(decode_widths(3).collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(decode_widths(4).collect::<Vec<_>>(), [4]);
+    assert_eq!(decode_slice_with_max(100.0, 0.0, 128), 1);
+    assert_eq!(decode_slice_with_max(0.1, 1.0, 128), 1);
+    assert_eq!(decode_slice_with_max(5.0, 1.0, 128), 3);
+    assert_eq!(decode_slice_with_max(100.0, 1.0, 32), 32);
+    assert_eq!(decode_slice_with_max(100.0, 1.0, 128), 50);
+    assert_eq!(decode_slice_with_max(300.0, 1.0, 128), 128);
+    assert_eq!(decode_slice(5.0, 1.0), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn decode_budget_drains_short_tails_and_respects_slice_max() {
+    assert_eq!(decode_slice_max(None), 256);
+    assert_eq!(decode_slice_max(Some(OsStr::new("32"))), 32);
+    assert_eq!(decode_slice_max(Some(OsStr::new("0"))), 256);
+    assert_eq!(decode_slice_max(Some(OsStr::new("bad"))), 256);
+
+    // GLM 200K W=4: 2.66s prefill step, 0.0244s decode tick, 127 tokens remaining after seed.
+    assert_eq!(decode_budget(2.66, 0.0, [127], 128), 127);
+    assert_eq!(decode_budget(2.66, 0.0244, [127], 128), 127);
+    assert_eq!(decode_budget(2.66, 0.0244, [42, 127], 128), 127);
+    // Long generation (>128 remaining) uses base decode_slice_with_max without draining.
+    assert_eq!(decode_budget(2.66, 0.0244, [511], 128), 55);
+    assert_eq!(decode_budget(2.66, 0.0244, [129], 128), 55);
+    // Mixed short tail + long lane still drains the short tail up to 128.
+    assert_eq!(decode_budget(2.66, 0.0244, [100, 511], 128), 100);
+    // Sub-0.5s GLM tails wait so sibling lanes join W=2 decode, while A3B 200K tail
+    // chunks (~0.18-0.42s) drain <=128-token ready lanes under QWEN4_SHORT_TAIL_PREFILL_MIN_S.
+    assert_eq!(decode_budget(0.45, 0.0244, [127], 128), 10);
+    assert_eq!(decode_budget_with_min_prefill(0.14, 0.0244, [127], 128, QWEN4_SHORT_TAIL_PREFILL_MIN_S), 3);
+    assert_eq!(decode_budget_with_min_prefill(0.20, 0.0045, [127], 256, QWEN4_SHORT_TAIL_PREFILL_MIN_S), 127);
+    // Setting VESPERFORGE_DECODE_SLICE_MAX=32 restores legacy <=32 cap.
+    assert_eq!(decode_budget(2.66, 0.0244, [127], 32), 32);
+}
+
+#[cfg(test)]
+#[test]
+fn fast_decode_keeps_its_half_prefill_time_budget() {
+    let default = decode_slice_max(None);
+    for (prefill, decode, steps) in [(0.5, 0.0035, 72), (0.8, 0.0025, 160)] {
+        assert_eq!(decode_budget(prefill, decode, [511], default), steps);
+        let decode_time = steps as f64 * decode;
+        assert!(decode_time >= 0.5 * prefill);
+        assert!(decode_time < 0.5 * prefill + decode);
+    }
+    assert_eq!(decode_budget(0.8, 0.0025, [511], 128), 128);
+}
+
+const GIB: u64 = 1 << 30;
+
+/// MLX buffer-cache limit during Flash prefill: 8 GiB by default (paired with 2,048-row
+/// cohort rotation across 1-4 streams), or `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` (1-64).
+fn flash_prefill_cache_bytes(streams: usize) -> u64 {
+    let default_gib = if streams <= 1 { 4 } else { 8 };
+    std::env::var("VESPERFORGE_FLASH_PREFILL_CACHE_GIB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|gib| (1..=64).contains(gib))
+        .unwrap_or(default_gib)
+        * GIB
+}
+
+#[derive(Default)]
+struct FlashBatchCache {
+    streams: usize,
+    previous_limit: Option<u64>,
+    decoding: bool,
+    decode_transitions: u64,
+    prefill_restores: u64,
+}
+
+impl FlashBatchCache {
+    fn new(streams: usize) -> Self {
+        Self { streams, ..Self::default() }
+    }
+
+    fn enter(&mut self) -> io::Result<()> {
+        let mut previous = 0;
+        if !unsafe { vf_bench_exchange_cache_limit(flash_prefill_cache_bytes(self.streams), &mut previous) } {
+            return Err(io::Error::other("Could not set the Flash prefill cache limit"));
+        }
+        self.previous_limit = Some(previous);
+        Ok(())
+    }
+
+    fn prefill(&mut self) -> io::Result<()> {
+        if self.decoding {
+            if !unsafe { vf_bench_set_cache_limit(flash_prefill_cache_bytes(self.streams)) } {
+                return Err(io::Error::other("Could not restore the Flash prefill cache limit"));
+            }
+            self.decoding = false;
+            self.prefill_restores += 1;
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self) -> io::Result<()> {
+        if self.previous_limit.is_some() && !self.decoding {
+            if !unsafe { vf_bench_switch_cache_limit(GIB / 2) } {
+                return Err(io::Error::other("Could not set the Flash decode cache limit"));
+            }
+            self.decoding = true;
+            self.decode_transitions += 1;
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> io::Result<Option<u64>> {
+        if let Some(limit) = self.previous_limit {
+            if !unsafe { vf_bench_set_cache_limit(limit) } {
+                return Err(io::Error::other("Could not restore the previous MLX cache limit"));
+            }
+            self.previous_limit = None;
+            return Ok(Some(limit));
+        }
+        Ok(None)
+    }
+}
+
+impl Drop for FlashBatchCache {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
+    let path = crate::model_path(options.model)?;
+    let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
+    let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
+    let mut input = Input::open(&options.requests, options.streams)?;
+    let chat = Chat::load(&path)?;
+    let swap_before = memory()[13];
+    let wired = options.glm_wired_gib
+        .map(|gib| {
+            glm_wired::Budget::for_checkpoint(gib, &path)?.enter_observed(|admission| {
+                eprintln!("glm_wired_limits {}", json!(admission));
+            })
+        })
+        .transpose()?;
+    let m1_requested =
+        std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
+    let mut cache = FlashBatchCache::new(options.streams);
+    let configure_cache = |is_flash| {
+        if is_flash && m1_requested {
+            cache.enter()?;
+        } else if !unsafe { vf_bench_set_cache_limit(4 * GIB) } {
+            return Err(io::Error::other("Could not set the batch cache limit"));
+        }
+        Ok(())
+    };
+    let auto_mtp = options.precision == PrecisionMode::Auto
+        && comparison.is_none()
+        && std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_none()
+        && std::env::var_os("VESPERFORGE_MTP").as_deref() != Some(std::ffi::OsStr::new("0"));
+    // Flash lossless MTP: on by default for one stream, where a two-row verification
+    // beats one-row decode. Four streams keep the batched `row_exact_qmv` decode unless
+    // `--mtp` or VESPERFORGE_FLASH_MTP=1 asks for MTP; VESPERFORGE_FLASH_MTP=0 turns it off.
+    let flash_mtp = match std::env::var_os("VESPERFORGE_FLASH_MTP").as_deref() {
+        Some(value) if value == "1" => true,
+        Some(value) if value == "0" => false,
+        _ => auto_mtp && options.streams == 1,
+    };
+    let glm_mtp = match std::env::var_os("VESPERFORGE_GLM_MTP").as_deref() {
+        Some(value) if value == "1" => true,
+        Some(value) if value == "0" => false,
+        _ => false,
+    };
+    let mut model = if options.glm_sparse_nax && (options.mtp || glm_mtp) {
+        TextModel::load_glm_sparse_nax_mtp_with(&path, configure_cache)?
+    } else if options.glm_sparse_nax {
+        TextModel::load_glm_sparse_nax_with(&path, configure_cache)?
+    } else if options.mtp || glm_mtp {
+        TextModel::load_batch_mtp(&path, configure_cache)?
+    } else if auto_mtp || flash_mtp {
+        TextModel::load_batch_auto_mtp_with(&path, auto_mtp, flash_mtp, configure_cache)?
+    } else {
+        TextModel::load_batch_with(&path, configure_cache)?
+    };
+    if model.is_flash_next() {
+        model.enable_flash_batch_defaults()?;
+    }
+    let glm_post_load_memory = model.is_glm().then(vesperforge::bench_memory::Memory::sample);
+    let started = Instant::now();
+    let observe_margins = comparison.is_some()
+        && std::env::var_os("VESPERFORGE_BATCH_COMPARE_MARGINS").is_some_and(|v| v == "1");
+    let observe_seeds = comparison.is_some()
+        && std::env::var_os("VESPERFORGE_BATCH_COMPARE_SEEDS").is_some_and(|v| v == "1");
+    let mut run = Run {
+        observe_margins,
+        observe_seeds,
+        glm_terminal_requires_eos: model.is_glm(),
+        chat: &chat,
+        output,
+        comparison,
+        token_sink,
+        started,
+        stats: Stats::default(),
+        sentinel: Sentinel::new(options.sentinel),
+        rotation: Rotation::default(),
+    };
+    let think = (chat.tokenizer.token_to_id("<think>"), chat.tokenizer.token_to_id("</think>"));
+    let mut pending = VecDeque::new();
+    let batch_prefill = model.prefill_batch_enabled() && !observe_margins;
+    let mut seen = HashSet::new();
+    let mut slots: Vec<Option<Lane<'_>>> = (0..options.streams).map(|_| None).collect();
+    let mut cursor = 0;
+    let mut exhausted = false;
+    let mut last_prefill_step_s = 0.0;
+    let mut last_decode_tick_s = 0.0;
+    let glm_hc_mix_origin = model.is_glm().then(|| {
+        let mut dispatches = [0; 5];
+        unsafe {
+            vf_glm_hc_mix_dispatches(dispatches.as_mut_ptr());
+            (vf_glm_hc_mix_count(), dispatches)
+        }
+    });
+    loop {
+        let mut live = slots.iter().flatten().count();
+        if live == 0 {
+            cache.prefill()?;
+        }
+        let mode_of = |request: &Request| request.precision.unwrap_or(options.precision);
+        'fill: for slot in 0..slots.len() {
+            while slots[slot].is_none() {
+                // Requests are read only when a slot is free, as before. A queue forms only
+                // to look past a fast request for a waiting exact one.
+                if pending.is_empty() {
+                    if exhausted {
+                        break 'fill;
+                    }
+                    match read_request(&mut input, live == 0, &mut run, &mut seen)? {
+                        Read::Request(request) => pending.push_back(request),
+                        Read::Pending => break 'fill,
+                        Read::End => {
+                            exhausted = true;
+                            break 'fill;
+                        }
+                    }
+                }
+                if !exhausted && scheduler::should_look_ahead(pending.front().map(mode_of)) {
+                    while pending.len() <= options.streams
+                        && !pending.iter().any(|request| mode_of(request) == PrecisionMode::Exact)
+                    {
+                        match read_request(&mut input, false, &mut run, &mut seen)? {
+                            Read::Request(request) => pending.push_back(request),
+                            Read::Pending => break,
+                            Read::End => {
+                                exhausted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let modes: Vec<_> = pending.iter().map(mode_of).collect();
+                let index = scheduler::next_admission(&modes).expect("a waiting request");
+                let request = pending.remove(index).expect("a waiting request");
+                cache.prefill()?;
+                let id = request.id.clone();
+                let admitted_at = run.started.elapsed();
+                // An auto request joins the exact plan of an active exact lane.
+                let requested = mode_of(&request);
+                let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
+                match admit(&model, &chat, request, options.max_tokens, admitted_at, (requested, mode),
+                            options.streams, think) {
+                    Ok(lane) => {
+                        run.sentinel.count_request();
+                        slots[slot] = Some(lane);
+                        live += 1;
+                        run.stats.admissions[slot] += 1;
+                        let admitted_s = run.started.elapsed().as_secs_f64();
+                        run.token_event(|| json!({"event":"admit", "id":id, "admitted_s":admitted_s}))?;
+                    }
+                    Err(reason) => run.fail(Some(&id), reason)?,
+                }
+            }
+        }
+
+        if live == 0 {
+            break;
+        }
+        run.stats.max_active_sessions = run.stats.max_active_sessions.max(live);
+        let has_prefill = slots.iter().flatten().any(|lane| lane.generation.ids.is_empty());
+        if !has_prefill {
+            cache.decode()?;
+        }
+        // Return to admission after each decode-only tick so freed slots can be reused.
+        let budget = if has_prefill {
+            let slice_max =
+                decode_slice_max(std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX").as_deref());
+            let min_prefill_s = if model.kind() == precision::ModelKind::Qwen4Moe35B {
+                QWEN4_SHORT_TAIL_PREFILL_MIN_S
+            } else {
+                SHORT_TAIL_PREFILL_MIN_S
+            };
+            decode_budget_with_min_prefill(
+                last_prefill_step_s,
+                last_decode_tick_s,
+                slots.iter().flatten().filter_map(|lane| {
+                    (!lane.generation.ids.is_empty())
+                        .then(|| lane.generation.limit.saturating_sub(lane.generation.ids.len()))
+                }),
+                slice_max,
+                min_prefill_s,
+            )
+        } else {
+            1
+        };
+        for _ in 0..budget {
+            let start = Instant::now();
+            if !decode_tick(&model, &mut slots, &mut run)? {
+                break;
+            }
+            last_decode_tick_s = start.elapsed().as_secs_f64();
+        }
+        if has_prefill {
+            let start = Instant::now();
+            if !batch_prefill || !prefill_cohort(&model, &mut slots, &mut cursor, &mut run)? {
+                prefill_tick(&mut slots, &mut cursor, &mut run, glm_hc_mix_origin.is_some())?;
+            }
+            last_prefill_step_s = start.elapsed().as_secs_f64();
+        }
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let m = memory();
+    let m1_cache_restored = cache.restore()?;
+    let mut native = [0u64; 15];
+    unsafe { vf_flash_batch_counts(native.as_mut_ptr()) };
+    let mut hc = [0u64; 10];
+    unsafe { vf_flash_batch_hc_v2_counts(hc.as_mut_ptr()) };
+    let mut projections = [0u64; 20];
+    unsafe { vf_flash_batch_shared_projection_counts(projections.as_mut_ptr()) };
+    let mut router = [0u64; 15];
+    unsafe { vf_flash_router_counts(router.as_mut_ptr()) };
+    let mut batch_qsa = [0u64; 10];
+    unsafe { vf_flash_batch_qsa_counts(batch_qsa.as_mut_ptr()) };
+    let mut row_qmv = [0u64; 5];
+    unsafe { vf_flash_batch_row_exact_qmv_counts(row_qmv.as_mut_ptr()) };
+    let mut singleton = [0u64; 5];
+    unsafe { vf_flash_singleton_counts(singleton.as_mut_ptr()) };
+    let mut gate_up = [0u64; 3];
+    unsafe { vf_flash_prefill_gate_up_usage(gate_up.as_mut_ptr()) };
+    let mut qsa = [0u64; 4];
+    unsafe { vf_flash_qsa_counts(qsa.as_mut_ptr()) };
+    let mut pipeline = [0u64; 3];
+    unsafe { vf_flash_prefill_pipeline_counts(pipeline.as_mut_ptr()) };
+    let mut tb12 = [0u64; 6];
+    unsafe { vf_flash_gdn_tb12_counts(tb12.as_mut_ptr()) };
+    let mut qwen_attention = [0u64; 2];
+    unsafe { vf_qwen27_shared_attention_counts(qwen_attention.as_mut_ptr()) };
+    let mut row_exact = [0u64; 5];
+    unsafe { vf_qwen27_row_exact_counts(row_exact.as_mut_ptr()) };
+    let mut qwen_modes = [0u64; 3];
+    unsafe { vf_qwen27_batch_modes(qwen_modes.as_mut_ptr()) };
+    let mut prefill = [0u64; 8];
+    unsafe { vf_qwen27_prefill_timing(prefill.as_mut_ptr()) };
+    let stats = &run.stats;
+    let failed = stats.failed;
+    let completed = stats.completed;
+    let mut summary = json!({
+        "type":"summary", "completed":completed, "failed":failed,
+        "max_active_sessions":stats.max_active_sessions, "slot_admissions":stats.admissions,
+        "decode_ticks_by_width":stats.ticks,
+        "native_batch_ticks_by_width":&native[..5],
+        "shared_layers_by_width":&native[5..10],
+        "fused_moe_layers_by_width":&native[10..],
+        "router_gemv_calls_by_width":&router[..5],
+        "router_select_calls_by_width":&router[5..10],
+        "router_softmax_calls_by_width":&router[10..],
+        "hc_v2_groups_by_width":&hc[..5],
+        "hc_v2_write_groups_by_width":&hc[5..],
+        "shared_gdn_projection_layers_by_width": &projections[..5],
+        "shared_full_projection_layers_by_width": &projections[5..10],
+        "shared_ple_projection_layers_by_width": &projections[10..15],
+        "wide_attention_projection_layers_by_width": &projections[15..],
+        "row_exact_qmv_groups_by_width": row_qmv,
+        "m1_cache_enabled":m1_cache_restored.is_some(),
+        "m1_decode_transitions":cache.decode_transitions,
+        "m1_prefill_restores":cache.prefill_restores,
+        "qsa_selector_calls":singleton[0], "qsa_bank_updates":singleton[1], "qsa_bank_grows":singleton[2],
+        "hc_cross_writes":singleton[3], "hc_cross_flushes":singleton[4],
+        "prep_qk_calls":unsafe { vf_flash_qk_prep_count() },
+        "ple_packed_decode_calls":unsafe { vf_flash_ple_packed_count() },
+        "kv_reuse_calls":unsafe { vf_flash_kv_reuse_count() },
+        "prefill_layer_evals":unsafe { vf_flash_prefill_layer_eval_count() },
+        "prefill_gate_up_probe":gate_up, "qsa_rows":qsa,
+        "decode_steps":stats.decoded, "decode_seconds":stats.decode_seconds,
+        "tg_active_seconds":stats.decode_seconds,
+        "native_tg_active":token_rate(stats.decoded, stats.decode_seconds),
+        "wall_seconds":wall, "physical_peak_bytes":m[3], "mlx_peak_bytes":m[6],
+        "swap_increase_bytes":m[13].saturating_sub(swap_before),
+    });
+    summary["decode_seconds_by_width"] = json!(stats.decode_seconds_by_width);
+    let mut bulk_hc = [0_u64; 2];
+    unsafe { vf_flash_hc_bulk_counts(bulk_hc.as_mut_ptr()) };
+    summary["flash_bulk_hc_calls"] = json!(bulk_hc);
+    if let Some(limit) = m1_cache_restored {
+        summary["m1_cache_restored_bytes"] = json!(limit);
+    }
+    summary["prefill_pipeline"] = json!(pipeline);
+    summary["gdn_tb12"] = json!(tb12);
+    summary["gdn_prefill_prework_calls"] = json!(unsafe { vf_flash_gdn_prefill_prework_count() });
+    summary["qsa_indexed_decode_calls"] = json!(unsafe { vf_flash_qsa_indexed_decode_count() });
+    let mut flash_mtp = [0u64; 10];
+    unsafe { vf_flash_mtp_counts(flash_mtp.as_mut_ptr()) };
+    summary["flash_mtp"] = json!({
+        "enabled": model.is_flash_next() && model.mtp_loaded(),
+        "drafts": flash_mtp[0], "verify_steps": flash_mtp[1], "accepted": flash_mtp[2],
+        "committed": flash_mtp[3], "folded_rows": flash_mtp[4], "draft_rows": flash_mtp[5],
+        "checked_steps": flash_mtp[6],
+        "acceptance": (flash_mtp[1] > 0).then(|| flash_mtp[2] as f64 / flash_mtp[1] as f64),
+    });
+    summary["qsa_decode_topk_rows"] = json!(flash_mtp[7]);
+    summary["qsa_index_f32_mirror"] = json!({"builds": flash_mtp[8], "rows_converted": flash_mtp[9]});
+    if model.mtp_loaded() {
+        summary["mtp"] = json!({
+            "enabled": true,
+            "drafts": stats.mtp_drafts,
+            "verify_steps": stats.mtp_verify_steps,
+            "accepted": stats.mtp_accepted,
+            "committed": stats.mtp_committed,
+            "folded_rows": stats.mtp_folded_rows,
+            "draft_rows": stats.mtp_draft_rows,
+            "acceptance": (stats.mtp_verify_steps > 0)
+                .then(|| stats.mtp_accepted as f64 / stats.mtp_verify_steps as f64),
+        });
+    }
+    let mut batch_kernels = [0u64; 18];
+    unsafe { vf_batch_kernel_counts(batch_kernels.as_mut_ptr()) };
+    summary["batch_kernels"] = json!({
+        "glm_hc_prefill": {
+            "calls": batch_kernels[0], "rows": batch_kernels[1], "normalize": batch_kernels[2],
+            "collapse": batch_kernels[3], "expand": batch_kernels[4], "invariant": batch_kernels[5],
+        },
+        "glm_kda_prefill": {
+            "launches": batch_kernels[6], "lanes": batch_kernels[7], "rows": batch_kernels[8],
+            "merged_segments": batch_kernels[9], "fallback_lanes": batch_kernels[10],
+        },
+        "glm_fast_select": {
+            "probes": batch_kernels[11], "disabled": batch_kernels[12], "calls": batch_kernels[13],
+        },
+        "flash_moe_epilogue": {
+            "probe_passed": batch_kernels[14], "route_map_calls": batch_kernels[15],
+            "combine_calls": batch_kernels[16], "routed_rows": batch_kernels[17],
+        },
+    });
+    let mut fused_kernels = [0u64; 12];
+    unsafe { vf_fused_kernel_counts(fused_kernels.as_mut_ptr()) };
+    summary["fused_kernels"] = json!({
+        "glm_prefill_radix_select_calls": fused_kernels[0],
+        "glm_hc_prefill_stock_tree_calls": fused_kernels[11],
+        "glm_hc_decode": {
+            "sites": fused_kernels[1], "deferred": fused_kernels[2], "flushes": fused_kernels[3],
+        },
+        "glm_kda_decode_layers": fused_kernels[4],
+        "glm_moe_decode_v2": {
+            "layers": fused_kernels[5], "in_kernel_selected": fused_kernels[6],
+        },
+        "glm_mla_hoisted_layers": fused_kernels[7],
+        "flash_qsa_pair_rows": fused_kernels[8],
+        "flash_ple_pair_gathers": fused_kernels[9],
+        "verify_device_readouts": fused_kernels[10],
+    });
+    summary["qsa_indexed_batch_lane_calls_by_width"] = json!(&batch_qsa[..5]);
+    summary["qk_prep_batch_dispatches_by_width"] = json!(&batch_qsa[5..]);
+    summary["qwen27_shared_delta_layers"] = json!(qwen_attention[0]);
+    summary["qwen27_shared_full_layers"] = json!(qwen_attention[1]);
+    summary["row_exact_projection_calls_by_width"] = json!(row_exact);
+    summary["qwen27_paired_four_projections"] = json!(qwen_modes[0]);
+    summary["qwen27_stock_m4_layers"] = json!(qwen_modes[1]);
+    summary["qwen27_stock_m4_projections"] = json!(qwen_modes[2]);
+    summary["qwen27_prefill_single_seed_calls"] = json!(prefill[0]);
+    summary["qwen27_prefill_single_seed_trunk_ns"] = json!(prefill[1]);
+    summary["qwen27_prefill_single_seed_readout_ns"] = json!(prefill[2]);
+    summary["qwen27_prefill_native_cohort_calls"] = json!(prefill[3]);
+    summary["qwen27_prefill_cohort_seed_calls"] = json!(prefill[4]);
+    summary["qwen27_prefill_cohort_trunk_ns"] = json!(prefill[5]);
+    summary["qwen27_prefill_cohort_readout_ns"] = json!(prefill[6]);
+    summary["qwen27_prefill_async_submissions"] = json!(prefill[7]);
+    summary["precision"] = json!({
+        "default": options.precision,
+        "certification_version": precision::CERTIFICATION_VERSION,
+    });
+    if run.sentinel.enabled() {
+        summary["sentinel"] = run.sentinel.summary(wall, None);
+    }
+    summary["cohort_prefill_steps"] = json!(stats.cohort_prefill_steps);
+    summary["cohort_prefill_seconds"] = json!(stats.cohort_prefill_seconds);
+    if let Some((hc_origin, dispatch_origin)) = glm_hc_mix_origin {
+        summary["glm_hc_mix_calls"] = json!(unsafe { vf_glm_hc_mix_count() } - hc_origin);
+        summary["glm_hc_mix_prefill_calls"] = json!(stats.glm_hc_mix_prefill_calls);
+        let mut dispatches = [0; 5];
+        unsafe { vf_glm_hc_mix_dispatches(dispatches.as_mut_ptr()) };
+        for (count, origin) in dispatches.iter_mut().zip(dispatch_origin) {
+            *count -= origin;
+        }
+        summary["glm_hc_mix_dispatches_by_width"] = json!(dispatches);
+        let mut routes = [0u64; 65];
+        unsafe { vf_glm_batch_counts(routes.as_mut_ptr()) };
+        let fields = ["kda", "mla", "dense", "head", "shared_expert"];
+        let counts = |start: usize| -> serde_json::Map<String, Value> {
+            fields.iter().enumerate().map(|(index, name)| {
+                let offset = start + index * 5;
+                (name.to_string(), json!(&routes[offset..offset + 5]))
+            }).collect()
+        };
+        let (mut sparse, mut indexed, mut long, mut kda, mut moe, mut convolution) =
+            ([0; 3], [0; 3], [0; 4], [0; 2], [0; 4], [0; 4]);
+        unsafe {
+            vf_glm_sparse_prefill_counts(sparse.as_mut_ptr());
+            vf_glm_indexed_prefill_counts(indexed.as_mut_ptr());
+            vf_glm_long_indexed_prefill_counts(long.as_mut_ptr());
+            vf_glm_kda_prefill_counts(kda.as_mut_ptr());
+            vf_glm_moe_counts(moe.as_mut_ptr());
+            vf_glm_conv_tail_counts(convolution.as_mut_ptr());
+        }
+        summary["glm_prefill"] = json!({
+            "sparse":sparse, "indexed":indexed, "long_indexed":long, "kda_prework":kda,
+            "sorted_moe_layers":moe[0], "sorted_moe_routes":moe[1],
+            "owned_convolution_tails":convolution[0],
+        });
+        let mut route_policy = [0_u64; 4];
+        unsafe { vf_glm_decode_route_policy(route_policy.as_mut_ptr()) };
+        summary["glm_decode_route_policy"] = json!({
+            "router_width_mask": route_policy[0], "routed_moe_width_mask": route_policy[1],
+            "hc_mix_width_mask": route_policy[2],
+            "hc_mix_batch_width_mask": route_policy[3],
+        });
+        let mut router = [[0_u64; 8]; 5];
+        unsafe { vf_glm_router_counts(router.as_mut_ptr().cast()) };
+        if router.iter().flatten().any(|count| *count != 0) {
+            summary["glm_router_by_width"] = json!(router);
+        }
+        let mut shared_moe = [0_u64; 10];
+        unsafe { vf_glm_batched_shared_moe_counts(shared_moe.as_mut_ptr()) };
+        summary["glm_batched_shared_moe"] = json!({
+            "width_mask": unsafe { vf_glm_batch_shared_moe_width_mask() },
+            "layers_by_width": &shared_moe[..5],
+            "verified_by_width": &shared_moe[5..],
+        });
+        let mut routed_batch = [0_u64; 10];
+        unsafe { vf_glm_batched_routed_counts(routed_batch.as_mut_ptr()) };
+        if routed_batch.iter().any(|count| *count != 0) {
+            summary["glm_batched_routed"] = json!({
+                "layers_by_width":routed_batch[..5],
+                "verified_by_width":routed_batch[5..],
+            });
+        }
+        summary["glm_batch"] = json!({
+            "shared_projections_by_width":counts(0),
+            "fallback_projections_by_width":counts(25),
+            "kda_lanes_by_width":&routes[50..55],
+            "mla_lanes_by_width":&routes[55..60],
+            "routed_singleton_layers_by_width":&routes[60..65],
+        });
+    }
+    if let Some(memory) = glm_post_load_memory {
+        summary["glm_post_load_memory"] = json!(memory);
+    }
+    if let Some(scope) = wired {
+        drop(slots);
+        drop(model);
+        let restored = scope.finish();
+        match &restored {
+            Ok(receipt) => summary["glm_wired"] = json!(receipt),
+            Err(_) => summary["glm_wired_restore_failed"] = json!(true),
+        }
+        run.emit(summary)?;
+        restored?;
+    } else {
+        run.emit(summary)?;
+    }
+    if failed != 0 || completed == 0 {
+        return Err("Batch ended with no requests or with request errors".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_pipe_delivers_one_request_then_a_second_without_eof() {
+        use std::{os::unix::net::UnixStream, time::Duration};
+        let (read, mut write) = UnixStream::pair().unwrap();
+        let (replies, response) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut input = Input::pipe(4, || BufReader::new(read));
+            for expected in ["first", "second"] {
+                let Arrival::Line(Ok(line)) = input.next(true) else {
+                    panic!("expected a complete line");
+                };
+                assert_eq!(line, expected);
+                assert!(matches!(input.next(false), Arrival::Pending));
+                replies.send(line).unwrap();
+            }
+            assert!(matches!(input.next(true), Arrival::End));
+        });
+        write.write_all(b"first\nsec").unwrap();
+        assert_eq!(
+            response.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "first"
+        );
+        write.write_all(b"ond\n").unwrap();
+        assert_eq!(
+            response.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "second"
+        );
+        drop(write);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn requests_accept_precision_and_contract_but_no_unknown_fields() {
+        let request: Request = serde_json::from_str(
+            r#"{"id":"a","prompt":"hi","precision":"exact","contract":{"json_schema":{"type":"object"}}}"#,
+        ).unwrap();
+        assert_eq!(request.precision, Some(PrecisionMode::Exact));
+        assert!(matches!(request.contract, Some(ContractSpec::Schema { .. })));
+        let plain: Request = serde_json::from_str(r#"{"id":"b","prompt":"hi"}"#).unwrap();
+        assert!(plain.precision.is_none() && plain.contract.is_none());
+        assert!(serde_json::from_str::<Request>(r#"{"id":"c","prompt":"hi","precision":"lossy"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"hi","plan":3}"#).is_err());
+    }
+
+    #[test]
+    fn caps_count_the_prefill_seed_and_reject_overflow() {
+        assert_eq!(batch_context(8192, 1), Some(8192));
+        assert_eq!(batch_context(8192, 256), Some(8447));
+        assert_eq!(batch_context(8192, 0), None);
+        assert_eq!(batch_context(usize::MAX, 2), None);
+    }
+
+    #[test]
+    fn lanes_track_eos_and_limits_independently() {
+        let mut normal = Generation {
+            ids: vec![],
+            margins: vec![],
+            first_eos: None,
+            limit: 4,
+            ignore_eos: false,
+        };
+        let mut fixed = Generation {
+            ids: vec![],
+            margins: vec![],
+            first_eos: None,
+            limit: 2,
+            ignore_eos: true,
+        };
+        for token in [248046, 248044] {
+            assert_eq!(normal.accept(token, &[248046, 248044], None), Some("eos"));
+        }
+        assert!(normal.ids.is_empty());
+        assert_eq!(fixed.accept(248044, &[248046, 248044], None), None);
+        assert_eq!(fixed.accept(3, &[248046, 248044], None), Some("length"));
+        assert_eq!(fixed.first_eos, Some(0));
+        assert_eq!(fixed.ids, [248044, 3]);
+    }
+}
