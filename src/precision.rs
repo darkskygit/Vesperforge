@@ -1,0 +1,565 @@
+//! Precision plans and exact kernel routing.
+//!
+//! A [`Plan`] is the single source of truth for every lossy knob. `Plan::EXACT` (zero) must
+//! reproduce the qualified exact trajectories bit for bit. Each nonzero bit is an orthogonal
+//! knob that a certification table may enable per model, context bucket and batch width.
+//!
+//! [`KernelRouting`] carries the exact-preserving kernel switches that the native library
+//! used to latch from the process environment. Rust parses the environment once per model
+//! and passes the result through the FFI, so native code never calls `getenv` for them.
+
+use std::{fmt, str::FromStr};
+
+use serde::{Deserialize, Serialize};
+
+/// Requested precision of one request or of the whole CLI run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrecisionMode {
+    /// Use the certified plan for this model, context bucket and width.
+    #[default]
+    Auto,
+    /// Always run `Plan::EXACT`.
+    Exact,
+    /// Allow explicit acceleration knobs that change the sampling schedule or skip fallback.
+    Fast,
+}
+
+impl PrecisionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Exact => "exact",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+impl FromStr for PrecisionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "exact" => Ok(Self::Exact),
+            "fast" => Ok(Self::Fast),
+            _ => Err(format!("--precision must be auto, exact or fast, not {value:?}")),
+        }
+    }
+}
+
+impl fmt::Display for PrecisionMode {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output.write_str(self.as_str())
+    }
+}
+
+/// Bit set of lossy knobs. Keep in sync with `native/precision.hpp`.
+///
+/// Bit ranges:
+/// - `0..8`   C class, compute precision (may act in prefill and decode).
+/// - `8..12`  K class, cache shadows (decode only).
+/// - `12..20` W class, hot weight overlays (decode only).
+/// - `24..31` explicit `fast` knobs (never enabled by `auto`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Plan(pub u32);
+
+impl Plan {
+    pub const EXACT: Self = Self(0);
+
+    // C class.
+    pub const C_TF32_PREFILL: Self = Self(1 << 0);
+    pub const C_QWEN_WIDE_M4: Self = Self(1 << 1);
+    pub const C_FLASH_WIDE_QMV: Self = Self(1 << 2);
+    pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
+    pub const C_MOSS_D1C: Self = Self(1 << 4);
+    /// GLM MLA `kv_b_proj` on the packed checkpoint weights. Experimental, never in auto.
+    pub const C_GLM_NATIVE_KVB: Self = Self(1 << 5);
+    // K class.
+    pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
+    // W class.
+    pub const W_HOT_HI6: Self = Self(1 << 12);
+    pub const W_HOT_HI4: Self = Self(1 << 13);
+    pub const W_HOT_HI5: Self = Self(1 << 14);
+    // Fast class.
+    pub const FAST_MOSS_NEWTON_SKIP: Self = Self(1 << 24);
+
+    pub const C_MASK: Self = Self(0x0000_00ff);
+    pub const K_MASK: Self = Self(0x0000_0f00);
+    pub const W_MASK: Self = Self(0x000f_f000);
+    pub const FAST_MASK: Self = Self(0x7f00_0000);
+    /// Knobs that may only act in decode. Prefill always keeps a clean exact frontier.
+    pub const DECODE_ONLY: Self = Self(Self::K_MASK.0 | Self::W_MASK.0);
+
+    /// Every knob this build defines, with its stable receipt name.
+    pub const KNOWN: [(Self, &'static str); 11] = [
+        (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
+        (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
+        (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
+        (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
+        (Self::C_MOSS_D1C, "C_MOSS_D1C"),
+        (Self::C_GLM_NATIVE_KVB, "C_GLM_NATIVE_KVB"),
+        (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
+        (Self::W_HOT_HI6, "W_HOT_HI6"),
+        (Self::W_HOT_HI5, "W_HOT_HI5"),
+        (Self::W_HOT_HI4, "W_HOT_HI4"),
+        (Self::FAST_MOSS_NEWTON_SKIP, "FAST_MOSS_NEWTON_SKIP"),
+    ];
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn is_exact(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    fn known_mask() -> u32 {
+        Self::KNOWN.iter().fold(0, |mask, (bit, _)| mask | bit.0)
+    }
+
+    /// Reject unknown bits and contradictory weight overlays.
+    pub fn validate(self) -> Result<Self, String> {
+        let unknown = self.0 & !Self::known_mask();
+        if unknown != 0 {
+            return Err(format!("plan {:#x} has unknown bits {unknown:#x}", self.0));
+        }
+        if (self.0 & (Self::W_HOT_HI6.0 | Self::W_HOT_HI5.0 | Self::W_HOT_HI4.0)).count_ones() > 1 {
+            return Err("plan selects multiple W_HOT_HI* overlays".into());
+        }
+        Ok(self)
+    }
+
+    /// Strip decode-only knobs for a prefill call.
+    pub const fn for_prefill(self) -> Self {
+        self.without(Self::DECODE_ONLY)
+    }
+
+    /// Return the stable names of the set bits.
+    pub fn names(self) -> Vec<&'static str> {
+        Self::KNOWN.iter().filter(|(bit, _)| self.contains(*bit)).map(|(_, name)| *name).collect()
+    }
+}
+
+impl std::ops::BitOr for Plan {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        self.union(other)
+    }
+}
+
+impl fmt::Debug for Plan {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_exact() {
+            return output.write_str("Plan::EXACT");
+        }
+        write!(output, "Plan({:#x}:{})", self.0, self.names().join("|"))
+    }
+}
+
+/// Model families the certification table distinguishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    Qwen27,
+    FlashNext,
+    Qwen4Moe35B,
+    Glm53,
+    Moss,
+}
+
+/// Context buckets of the certification table. A request belongs to the smallest bucket
+/// that holds its full context (prompt plus generation budget).
+pub const CONTEXT_BUCKETS: [usize; 5] = [8 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, usize::MAX];
+
+pub fn context_bucket(context_len: usize) -> usize {
+    CONTEXT_BUCKETS.iter().position(|&limit| context_len <= limit).unwrap_or(CONTEXT_BUCKETS.len() - 1)
+}
+
+/// One certified promotion. Each entry names the receipt that qualified it.
+#[derive(Clone, Copy, Debug)]
+pub struct Certification {
+    pub model: ModelKind,
+    /// Inclusive range of [`CONTEXT_BUCKETS`] indices.
+    pub buckets: (usize, usize),
+    /// Inclusive range of batch widths.
+    pub widths: (usize, usize),
+    pub plan: Plan,
+    /// SHA-256 of the all-green gate receipt that promoted this entry.
+    pub receipt_sha256: &'static str,
+}
+
+/// Version of the certification table. Bump it with every promotion.
+pub const CERTIFICATION_VERSION: u32 = 2;
+
+/// Certified `auto` promotions. Every entry passed both offline lossy-gate and un-truncated paired
+/// session-benchmark blind-holdout gates (`target/validation/unified/certification_final.json`).
+pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
+    model: ModelKind::Qwen27,
+    buckets: (0, 2),
+    widths: (4, 4),
+    plan: Plan::C_QWEN_WIDE_M4,
+    receipt_sha256: "03dbc2051bfc2275dfb124013792c9471e52674a570c870ca80119a9eb2f6241",
+}];
+
+/// Knobs `fast` may add on top of `auto` once Stage-2 passes.
+pub const FAST_CERTIFIED: &[Certification] = &[];
+
+fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize) -> Plan {
+    let bucket = context_bucket(context_len);
+    table
+        .iter()
+        .filter(|entry| {
+            entry.model == model
+                && (entry.buckets.0..=entry.buckets.1).contains(&bucket)
+                && (entry.widths.0..=entry.widths.1).contains(&max_width)
+        })
+        .fold(Plan::EXACT, |plan, entry| plan | entry.plan)
+}
+
+/// Look up the certified `auto` plan.
+pub fn auto_plan_for(model: ModelKind, context_len: usize, max_width: usize) -> Plan {
+    lookup(AUTO_CERTIFIED, model, context_len, max_width)
+}
+
+fn candidate_plan_override() -> Option<Plan> {
+    let raw = std::env::var("VESPERFORGE_CANDIDATE_PLAN").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bits = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => trimmed.parse::<u32>(),
+    }
+    .unwrap_or_else(|e| panic!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}"));
+    Some(Plan(bits).validate().unwrap_or_else(|e| panic!("invalid VESPERFORGE_CANDIDATE_PLAN={trimmed:?}: {e}")))
+}
+
+/// Resolve a request's mode to a plan.
+pub fn resolve(mode: PrecisionMode, model: ModelKind, context_len: usize, max_width: usize) -> Plan {
+    match mode {
+        PrecisionMode::Exact => Plan::EXACT,
+        PrecisionMode::Auto => candidate_plan_override()
+            .unwrap_or_else(|| auto_plan_for(model, context_len, max_width)),
+        PrecisionMode::Fast => candidate_plan_override().unwrap_or_else(|| {
+            auto_plan_for(model, context_len, max_width)
+                | lookup(FAST_CERTIFIED, model, context_len, max_width)
+        }),
+    }
+}
+
+/// Tri-state override of an exact-preserving kernel route.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Override {
+    /// Variable unset or not recognized: use the qualified default.
+    #[default]
+    Automatic = 0,
+    Disabled = 1,
+    Enabled = 2,
+}
+
+/// Exact-preserving kernel routes. Mirrors `vf::precision::Routing`.
+///
+/// Every field keeps the parse rule of the environment variable it replaces, so a process
+/// started with the same environment takes the same routes as before.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelRouting {
+    /// `VESPERFORGE_BATCH_ROW_EXACT_QMV`: only "0" disables.
+    pub row_exact_qmv: Override,
+    /// `VESPERFORGE_GDN_DECODE_FUSED`: off only for a value other than "1".
+    pub gdn_decode_fused: Override,
+    /// `VESPERFORGE_FLASH_GDN_PREFILL_PREWORK`: off only for "0".
+    pub gdn_prefill_prework: Override,
+    /// `VESPERFORGE_FLASH_GDN_TB12`: off only for "0".
+    pub gdn_tb12: Override,
+    /// `VESPERFORGE_FLASH_GDN_TB12_VERIFY`: on only for "1".
+    pub gdn_tb12_verify: Override,
+    /// `VESPERFORGE_GLM_DECODE_ROUTER`: "0" disables, "1" enables every width.
+    pub glm_decode_router: Override,
+    /// `VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE`.
+    pub glm_batch_routed_moe: Override,
+    /// `VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE`.
+    pub glm_batch_shared_moe: Override,
+    /// `VESPERFORGE_GLM_HC_MIX`.
+    pub glm_hc_mix: Override,
+    /// `VESPERFORGE_GLM_HC_MIX_BATCH`.
+    pub glm_hc_mix_batch: Override,
+    /// `MLX_ENABLE_TF32`: unset forces exact FP32 for GLM, "0" keeps FP32 through MLX,
+    /// and any other value leaves TF32 to MLX.
+    pub tf32: Override,
+    /// `VESPERFORGE_GLM_DECODE_HC_V2`: only "0" disables.
+    pub glm_decode_hc_v2: Override,
+    /// `VESPERFORGE_GLM_DECODE_KDA_V2`: only "0" disables.
+    pub glm_decode_kda_v2: Override,
+    /// `VESPERFORGE_GLM_DECODE_MOE_V2`: only "0" disables.
+    pub glm_decode_moe_v2: Override,
+    /// `VESPERFORGE_GLM_NATIVE_KVB`: only "1" enables (same as plan `C_GLM_NATIVE_KVB`).
+    pub glm_native_kvb: Override,
+    pub reserved: [u8; 1],
+}
+
+impl KernelRouting {
+    /// Parse the process environment.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    /// Parse variables through `lookup`, which returns a variable's value when it is set.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        use Override::{Automatic, Disabled, Enabled};
+        // Only "1" turns the route on. Unset keeps the default (off).
+        let on_if_one = |name: &str| match lookup(name).as_deref() {
+            None => Automatic,
+            Some("1") => Enabled,
+            Some(_) => Disabled,
+        };
+        // Only "0" turns the route off. Unset keeps the default (on).
+        let off_if_zero = |name: &str| match lookup(name).as_deref() {
+            None => Automatic,
+            Some("0") => Disabled,
+            Some(_) => Enabled,
+        };
+        // "0" and "1" override, anything else keeps the default mask.
+        let tristate = |name: &str| match lookup(name).as_deref() {
+            Some("0") => Disabled,
+            Some("1") => Enabled,
+            _ => Automatic,
+        };
+        Self {
+            row_exact_qmv: off_if_zero("VESPERFORGE_BATCH_ROW_EXACT_QMV"),
+            // Unset or "1" is on. Any other value is off.
+            gdn_decode_fused: match lookup("VESPERFORGE_GDN_DECODE_FUSED").as_deref() {
+                None => Automatic,
+                Some("1") => Enabled,
+                Some(_) => Disabled,
+            },
+            gdn_prefill_prework: off_if_zero("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK"),
+            gdn_tb12: off_if_zero("VESPERFORGE_FLASH_GDN_TB12"),
+            gdn_tb12_verify: on_if_one("VESPERFORGE_FLASH_GDN_TB12_VERIFY"),
+            glm_decode_router: tristate("VESPERFORGE_GLM_DECODE_ROUTER"),
+            glm_batch_routed_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_ROUTED_MOE"),
+            glm_batch_shared_moe: tristate("VESPERFORGE_GLM_DECODE_BATCH_SHARED_MOE"),
+            glm_hc_mix: tristate("VESPERFORGE_GLM_HC_MIX"),
+            glm_hc_mix_batch: tristate("VESPERFORGE_GLM_HC_MIX_BATCH"),
+            tf32: match lookup("MLX_ENABLE_TF32").as_deref() {
+                None => Automatic,
+                Some("0") => Disabled,
+                Some(_) => Enabled,
+            },
+            glm_decode_hc_v2: off_if_zero("VESPERFORGE_GLM_DECODE_HC_V2"),
+            glm_decode_kda_v2: off_if_zero("VESPERFORGE_GLM_DECODE_KDA_V2"),
+            glm_decode_moe_v2: off_if_zero("VESPERFORGE_GLM_DECODE_MOE_V2"),
+            glm_native_kvb: on_if_one("VESPERFORGE_GLM_NATIVE_KVB"),
+            reserved: [0; 1],
+        }
+    }
+}
+
+/// Device-side readout summary of one lane. Mirrors `vf::precision::Health`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VfHealth {
+    pub top1_logit: f32,
+    /// Top-1 minus top-2 logit.
+    pub margin: f32,
+    /// Log-sum-exp of the lane's logits in FP32.
+    pub lse: f32,
+    /// One when every logit of the lane is finite.
+    pub finite: u8,
+    pub reserved: [u8; 3],
+}
+
+impl VfHealth {
+    pub fn is_finite(&self) -> bool {
+        self.finite != 0
+    }
+
+    /// Probability of the top token.
+    pub fn top1_probability(&self) -> f32 {
+        (self.top1_logit - self.lse).exp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn exact_is_zero_and_every_knob_is_orthogonal() {
+        assert_eq!(Plan::EXACT.bits(), 0);
+        assert!(Plan::EXACT.is_exact());
+        let mut seen = 0u32;
+        for (bit, name) in Plan::KNOWN {
+            assert_eq!(bit.bits().count_ones(), 1, "{name}");
+            assert_eq!(seen & bit.bits(), 0, "{name} overlaps");
+            seen |= bit.bits();
+            let classes = [Plan::C_MASK, Plan::K_MASK, Plan::W_MASK, Plan::FAST_MASK];
+            assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
+        }
+        assert_eq!(Plan::C_MASK.0 & Plan::K_MASK.0, 0);
+        assert_eq!(Plan::K_MASK.0 & Plan::W_MASK.0, 0);
+        assert_eq!(Plan::W_MASK.0 & Plan::FAST_MASK.0, 0);
+    }
+
+    #[test]
+    fn validation_rejects_unknown_and_contradictory_bits() {
+        assert!(Plan::EXACT.validate().is_ok());
+        assert!((Plan::C_TF32_PREFILL | Plan::W_HOT_HI6).validate().is_ok());
+        assert!(Plan(1 << 30).validate().is_err());
+        assert!((Plan::W_HOT_HI6 | Plan::W_HOT_HI4).validate().is_err());
+    }
+
+    #[test]
+    fn prefill_keeps_only_compute_and_fast_knobs() {
+        let plan = Plan::C_TF32_PREFILL | Plan::K_QWEN_KV_Q8 | Plan::W_HOT_HI6 | Plan::FAST_MOSS_NEWTON_SKIP;
+        assert_eq!(plan.for_prefill(), Plan::C_TF32_PREFILL | Plan::FAST_MOSS_NEWTON_SKIP);
+        assert_eq!(Plan::EXACT.for_prefill(), Plan::EXACT);
+    }
+
+    #[test]
+    fn certified_tables_match_gate_receipts() {
+        assert_eq!(CERTIFICATION_VERSION, 2);
+        assert_eq!(AUTO_CERTIFIED.len(), 1);
+        assert!(FAST_CERTIFIED.is_empty());
+        for entry in AUTO_CERTIFIED.iter().chain(FAST_CERTIFIED.iter()) {
+            assert!(entry.plan.validate().is_ok());
+            assert!(!entry.plan.is_exact());
+            assert!(entry.buckets.0 <= entry.buckets.1 && entry.buckets.1 < CONTEXT_BUCKETS.len());
+            assert!(entry.widths.0 >= 1 && entry.widths.0 <= entry.widths.1);
+            assert_eq!(entry.receipt_sha256.len(), 64);
+            assert!(entry.receipt_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        for model in [ModelKind::Qwen27, ModelKind::FlashNext, ModelKind::Qwen4Moe35B, ModelKind::Glm53, ModelKind::Moss] {
+            for context in [1, 8192, 8193, 65_536, 65_537, 204_800, 1_000_000] {
+                for width in 1..=4 {
+                    assert_eq!(resolve(PrecisionMode::Exact, model, context, width), Plan::EXACT);
+                    let expected = if model == ModelKind::Qwen27 && context <= 65_536 && width == 4 {
+                        Plan::C_QWEN_WIDE_M4
+                    } else {
+                        Plan::EXACT
+                    };
+                    assert_eq!(auto_plan_for(model, context, width), expected);
+                    assert_eq!(resolve(PrecisionMode::Auto, model, context, width), expected);
+                    assert_eq!(resolve(PrecisionMode::Fast, model, context, width), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_honours_buckets_and_widths() {
+        let table = [Certification {
+            model: ModelKind::Qwen27,
+            buckets: (1, 2),
+            widths: (2, 4),
+            plan: Plan::K_QWEN_KV_Q8,
+            receipt_sha256: "test",
+        }];
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 8192, 4), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 8193, 4), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_536, 2), Plan::K_QWEN_KV_Q8);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 65_537, 2), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::Qwen27, 16_384, 1), Plan::EXACT);
+        assert_eq!(lookup(&table, ModelKind::FlashNext, 16_384, 2), Plan::EXACT);
+    }
+
+    #[test]
+    fn context_buckets_are_inclusive() {
+        assert_eq!(context_bucket(8192), 0);
+        assert_eq!(context_bucket(8193), 1);
+        assert_eq!(context_bucket(204_800), 3);
+        assert_eq!(context_bucket(204_801), 3);
+        assert_eq!(context_bucket(262_144), 3);
+        assert_eq!(context_bucket(262_145), 4);
+    }
+
+    #[test]
+    fn modes_parse_from_cli_and_json() {
+        assert_eq!("auto".parse::<PrecisionMode>(), Ok(PrecisionMode::Auto));
+        assert_eq!("exact".parse::<PrecisionMode>(), Ok(PrecisionMode::Exact));
+        assert_eq!("fast".parse::<PrecisionMode>(), Ok(PrecisionMode::Fast));
+        assert!("Exact".parse::<PrecisionMode>().is_err());
+        let mode: PrecisionMode = serde_json::from_str("\"fast\"").unwrap();
+        assert_eq!(mode, PrecisionMode::Fast);
+        assert!(serde_json::from_str::<PrecisionMode>("\"lossy\"").is_err());
+        assert_eq!(PrecisionMode::default(), PrecisionMode::Auto);
+    }
+
+    #[test]
+    fn routing_keeps_each_variables_parse_rule() {
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            KernelRouting::from_lookup(move |name| map.get(name).cloned())
+        };
+        assert_eq!(env(&[]), KernelRouting::default());
+        use Override::*;
+        let r = env(&[("VESPERFORGE_BATCH_ROW_EXACT_QMV", "1")]);
+        assert_eq!(r.row_exact_qmv, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_BATCH_ROW_EXACT_QMV", "yes")]).row_exact_qmv, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_BATCH_ROW_EXACT_QMV", "0")]).row_exact_qmv, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GDN_DECODE_FUSED", "0")]).gdn_decode_fused, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GDN_DECODE_FUSED", "true")]).gdn_decode_fused, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12", "0")]).gdn_tb12, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12", "2")]).gdn_tb12, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_PREFILL_PREWORK", "0")]).gdn_prefill_prework, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_FLASH_GDN_TB12_VERIFY", "1")]).gdn_tb12_verify, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_HC_MIX", "maybe")]).glm_hc_mix, Automatic);
+        assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_ROUTER", "0")]).glm_decode_router, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_HC_MIX_BATCH", "1")]).glm_hc_mix_batch, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_HC_V2", "0")]).glm_decode_hc_v2, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_KDA_V2", "0")]).glm_decode_kda_v2, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_MOE_V2", "0")]).glm_decode_moe_v2, Disabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_HC_V2", "1")]).glm_decode_hc_v2, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_NATIVE_KVB", "1")]).glm_native_kvb, Enabled);
+        assert_eq!(env(&[("VESPERFORGE_GLM_NATIVE_KVB", "yes")]).glm_native_kvb, Disabled);
+        assert_eq!(env(&[("MLX_ENABLE_TF32", "0")]).tf32, Disabled);
+        assert_eq!(env(&[("MLX_ENABLE_TF32", "1")]).tf32, Enabled);
+    }
+
+    #[test]
+    fn ffi_layouts_match_the_native_headers() {
+        assert_eq!(std::mem::size_of::<KernelRouting>(), 16);
+        assert_eq!(std::mem::align_of::<KernelRouting>(), 1);
+        assert_eq!(std::mem::size_of::<VfHealth>(), 16);
+        assert_eq!(std::mem::align_of::<VfHealth>(), 4);
+        assert_eq!(std::mem::size_of::<Plan>(), 4);
+    }
+
+    #[test]
+    fn plan_names_and_debug_are_stable() {
+        let plan = Plan::C_TF32_PREFILL | Plan::W_HOT_HI6;
+        assert_eq!(plan.names(), ["C_TF32_PREFILL", "W_HOT_HI6"]);
+        assert_eq!(format!("{:?}", Plan::EXACT), "Plan::EXACT");
+        assert_eq!(serde_json::to_string(&plan).unwrap(), "4097");
+    }
+
+    #[test]
+    fn health_probability_uses_lse() {
+        let health = VfHealth { top1_logit: 2.0, margin: 1.0, lse: 2.0, finite: 1, reserved: [0; 3] };
+        assert!((health.top1_probability() - 1.0).abs() < 1e-6);
+        assert!(health.is_finite());
+    }
+}

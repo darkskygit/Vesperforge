@@ -1,0 +1,77 @@
+#pragma once
+
+// Same-process comparison of an exact and a candidate readout of one position, computed on
+// the device. Used by the lossy quality gate (tools/lossy_gate.py).
+
+#include <mlx/mlx.h>
+
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace vf::plan_compare {
+namespace mx = mlx::core;
+using Array = mx::array;
+
+// Same-process comparison of an exact and a candidate readout of one position.
+struct DualStats {
+    float kl_full;      // KL(exact || candidate) over the full vocabulary, nats
+    float kl_top128;    // KL over the exact top 128 tokens plus one tail bucket
+    float exact_margin; // exact top-1 minus top-2 logit
+    float cand_margin;
+    float nll_exact;    // -log p(target), NaN without a target
+    float nll_cand;
+    uint32_t exact_top1;
+    uint32_t cand_top1;
+    uint8_t finite;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(DualStats) == 36);
+
+inline DualStats compare(const Array& exact_scores, const Array& candidate_scores, uint32_t target) {
+    constexpr int top = 128;
+    if (exact_scores.size() != candidate_scores.size() || exact_scores.size() <= top) {
+        throw std::invalid_argument("compared readouts need one equal vocabulary");
+    }
+    const int vocab = static_cast<int>(exact_scores.size());
+    const auto e = mx::reshape(mx::astype(exact_scores, mx::float32), {vocab});
+    const auto c = mx::reshape(mx::astype(candidate_scores, mx::float32), {vocab});
+    const auto log_p = e - mx::logsumexp(e, 0, true);
+    const auto log_q = c - mx::logsumexp(c, 0, true);
+    const auto p = mx::exp(log_p);
+    const auto kl_full = mx::sum(p * (log_p - log_q));
+    const auto ids = mx::slice(mx::argpartition(e, vocab - top), {vocab - top}, {vocab});
+    const auto top_p = mx::take(p, ids, 0);
+    const auto top_q = mx::exp(mx::take(log_q, ids, 0));
+    const auto tiny = Array(1e-30f);
+    const auto tail_p = mx::maximum(Array(1.0f) - mx::sum(top_p), tiny);
+    const auto tail_q = mx::maximum(Array(1.0f) - mx::sum(top_q), tiny);
+    const auto kl_top = mx::sum(top_p * (mx::take(log_p, ids, 0) - mx::take(log_q, ids, 0))) +
+                        tail_p * (mx::log(tail_p) - mx::log(tail_q));
+    const auto margin = [](const Array& x) {
+        const auto pair = mx::topk(x, 2, 0);
+        return mx::max(pair, 0) - mx::min(pair, 0);
+    };
+    const auto exact_margin = margin(e);
+    const auto cand_margin = margin(c);
+    const auto exact_top1 = mx::argmax(e);
+    const auto cand_top1 = mx::argmax(c);
+    const auto finite = mx::all(mx::isfinite(e)) && mx::all(mx::isfinite(c));
+    std::vector<Array> outputs{kl_full, kl_top, exact_margin, cand_margin, exact_top1, cand_top1, finite};
+    const bool scored = target < static_cast<uint32_t>(vocab);
+    if (scored) {
+        const auto index = Array(static_cast<int>(target));
+        outputs.push_back(-mx::take(log_p, index, 0));
+        outputs.push_back(-mx::take(log_q, index, 0));
+    }
+    mx::eval(outputs);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    return {outputs[0].item<float>(), mx::reshape(outputs[1], {}).item<float>(),
+            outputs[2].item<float>(), outputs[3].item<float>(),
+            scored ? outputs[7].item<float>() : nan, scored ? outputs[8].item<float>() : nan,
+            outputs[4].item<uint32_t>(), outputs[5].item<uint32_t>(),
+            static_cast<uint8_t>(outputs[6].item<bool>() ? 1 : 0), {}};
+}
+
+}  // namespace vf::plan_compare

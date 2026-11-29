@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""Stage-0 / Stage-1 / Stage-1.5 quality gate for one candidate precision plan.
+
+The gate drives `vesperforge-lossy-gate`, which runs `Plan::EXACT` and the candidate plan in
+one process on the same prefixes, and turns its records into a pass/fail receipt:
+
+- Stage-0: savepoint rollback replays are bit-identical (`rollback`).
+- Stage-1: full-vocabulary mean KL, depth-bucket p99 KL, high-margin (>= 2.0) argmax flips
+  and relative delta NLL under teacher forcing (`teacher`); FR-256 same-policy KL ratio of the
+  last to the first 64 steps and the recurrent-state error slope (`fr256`); W=1 vs W=2 batch
+  width invariance in both slot orders (`width`).
+- Stage-1.5: 64 needle questions answered from one prefill through transaction rollback
+  (`needles`).
+
+Thresholds follow the unified precision certification plan, per lossy class:
+C (compute), K (cache shadow), W (hot weights).
+
+usage:
+  lossy_gate.py run --binary PATH --model PATH --plan BITS --suite SUITE.json [--class C|K|W]
+                    [--out RECEIPT.json] [--records RECORDS.jsonl]
+  lossy_gate.py evaluate --plan BITS --records RECORDS.jsonl [--class C|K|W] [--out RECEIPT.json]
+"""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+
+# Bit ranges of Plan(u32), kept in sync with src/precision.rs.
+C_MASK = 0x0000_00FF
+K_MASK = 0x0000_0F00
+W_MASK = 0x000F_F000
+FAST_MASK = 0x7F00_0000
+
+THRESHOLDS = {
+    "C": {"mean_kl": 1e-4, "p99_kl": 2e-3, "flip_rate": 0.0, "delta_nll": 0.001},
+    "K": {"mean_kl": 1e-3, "p99_kl": 1e-2, "flip_rate": 0.0, "delta_nll": 0.003},
+    "W": {"mean_kl": 1e-2, "p99_kl": 0.10, "flip_rate": 0.0005, "delta_nll": 0.01},
+}
+HIGH_MARGIN = 2.0
+FR_RATIO_MAX = 2.0
+FR_WINDOW = 64
+SLOPE_T_SIGNIFICANT = 2.0
+DEPTH_BUCKETS = (4096, 16384, 65536)
+NEEDLES_REQUIRED = 64
+STAGES = ("rollback", "teacher", "fr256", "width", "needles")
+
+
+def parse_plan(value):
+    plan = int(value, 16) if str(value).lower().startswith("0x") else int(value)
+    if not 0 <= plan < 2**32:
+        raise ValueError(f"plan {value} is not a u32")
+    return plan
+
+
+def plan_class(plan):
+    """The loosest class present decides the thresholds: W, then K, then C."""
+    if plan & W_MASK:
+        return "W"
+    if plan & K_MASK:
+        return "K"
+    if plan & C_MASK:
+        return "C"
+    raise ValueError("the exact plan or a fast-only plan has no lossy class to gate")
+
+
+def percentile(values, q):
+    """Nearest-rank percentile, q in [0, 100]."""
+    if not values:
+        return math.nan
+    ordered = sorted(values)
+    rank = max(1, math.ceil(q / 100 * len(ordered)))
+    return ordered[rank - 1]
+
+
+def depth_bucket(depth):
+    for limit in DEPTH_BUCKETS:
+        if depth < limit:
+            return f"<{limit}"
+    return f">={DEPTH_BUCKETS[-1]}"
+
+
+def finite(value):
+    return value is not None and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def summarize_teacher(records):
+    kls, buckets = [], {}
+    high, flips, nonfinite = 0, 0, 0
+    nll_exact = nll_cand = 0.0
+    steps = 0
+    for record in records:
+        for step in record["steps"]:
+            stats = step["stats"]
+            steps += 1
+            if not stats.get("finite", 1) or not finite(stats.get("kl_full")):
+                nonfinite += 1
+                continue
+            kl = max(0.0, float(stats["kl_full"]))
+            kls.append(kl)
+            buckets.setdefault(depth_bucket(step["depth"]), []).append(kl)
+            if stats["exact_margin"] >= HIGH_MARGIN:
+                high += 1
+                flips += stats["exact_top1"] != stats["cand_top1"]
+            if finite(stats.get("nll_exact")) and finite(stats.get("nll_cand")):
+                nll_exact += stats["nll_exact"]
+                nll_cand += stats["nll_cand"]
+    p99 = {bucket: percentile(values, 99) for bucket, values in sorted(buckets.items())}
+    return {
+        "steps": steps,
+        "nonfinite": nonfinite,
+        "mean_kl": sum(kls) / len(kls) if kls else math.nan,
+        "p99_kl_by_depth": p99,
+        "max_p99_kl": max(p99.values()) if p99 else math.nan,
+        "high_margin_steps": high,
+        "high_margin_flips": flips,
+        "flip_rate": flips / high if high else 0.0,
+        "delta_nll": (nll_cand - nll_exact) / nll_exact if nll_exact > 0 else 0.0,
+    }
+
+
+def linear_slope(xs, ys):
+    """Least-squares slope, its standard error and t statistic."""
+    n = len(xs)
+    if n < 3:
+        return 0.0, math.inf, 0.0
+    mean_x, mean_y = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx == 0:
+        return 0.0, math.inf, 0.0
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / sxx
+    intercept = mean_y - slope * mean_x
+    residual = sum((y - intercept - slope * x) ** 2 for x, y in zip(xs, ys))
+    stderr = math.sqrt(residual / (n - 2) / sxx)
+    if stderr == 0:
+        return slope, 0.0, math.inf if slope > 0 else (-math.inf if slope < 0 else 0.0)
+    return slope, stderr, slope / stderr
+
+
+def summarize_fr256(record):
+    kls = [max(0.0, float(step["kl_full"])) for step in record["steps"] if finite(step.get("kl_full"))]
+    window = min(FR_WINDOW, len(kls) // 2)
+    head = sum(kls[:window]) / window if window else math.nan
+    tail = sum(kls[-window:]) / window if window else math.nan
+    if window and head > 0:
+        ratio = tail / head
+    elif window and tail == 0:
+        ratio = 1.0  # identical readouts on both ends
+    else:
+        ratio = math.inf
+    states = record.get("states", [])
+    slope, stderr, t = linear_slope([s["step"] for s in states], [s["relative_frobenius"] for s in states])
+    return {
+        "id": record.get("id"),
+        "kl_head": head,
+        "kl_tail": tail,
+        "kl_ratio": ratio,
+        "state_slope": slope,
+        "state_slope_t": t,
+        "state_growth_significant": slope > 0 and t > SLOPE_T_SIGNIFICANT,
+        "final_state_error": states[-1]["relative_frobenius"] if states else math.nan,
+    }
+
+
+def summarize_width(records):
+    divergent = [r["id"] for r in records
+                 if not r["seeds_equal"] or any(d is not None for d in r["first_divergence"])]
+    return {"probes": len(records), "divergent": divergent}
+
+
+def summarize_needles(records):
+    hits = [hit for record in records for hit in record["hits"]]
+    return {"questions": len(hits), "hits": sum(bool(hit) for hit in hits)}
+
+
+def summarize_rollback(records):
+    return {"probes": len(records), "bit_mismatches": sum(r["bit_mismatches"] for r in records)}
+
+
+def summarize(records):
+    errors = [r for r in records if "error" in r]
+    by_op = {stage: [r for r in records if r.get("op") == stage] for stage in STAGES}
+    summary = {"errors": [r.get("id") or r["error"] for r in errors]}
+    if by_op["rollback"]:
+        summary["rollback"] = summarize_rollback(by_op["rollback"])
+    if by_op["teacher"]:
+        summary["teacher"] = summarize_teacher(by_op["teacher"])
+    if by_op["fr256"]:
+        summary["fr256"] = [summarize_fr256(r) for r in by_op["fr256"]]
+    if by_op["width"]:
+        summary["width"] = summarize_width(by_op["width"])
+    if by_op["needles"]:
+        summary["needles"] = summarize_needles(by_op["needles"])
+    return summary
+
+
+def check(name, value, limit, passed):
+    return {"name": name, "value": value, "limit": limit, "pass": bool(passed)}
+
+
+def verdict(lossy_class, summary, required=STAGES):
+    """Every required stage must be present and pass. Missing stages fail."""
+    limits = THRESHOLDS[lossy_class]
+    checks = [check("probe_errors", len(summary["errors"]), 0, not summary["errors"])]
+    if "rollback" in required:
+        rollback = summary.get("rollback")
+        checks.append(check("stage0_rollback_bit_mismatches",
+                            rollback and rollback["bit_mismatches"], 0,
+                            rollback is not None and rollback["bit_mismatches"] == 0))
+    if "teacher" in required:
+        teacher = summary.get("teacher")
+        present = teacher is not None and teacher["steps"] > 0
+        get = (lambda key: teacher[key]) if present else (lambda key: None)
+        checks += [
+            check("nonfinite_steps", get("nonfinite"), 0, present and teacher["nonfinite"] == 0),
+            check("mean_kl", get("mean_kl"), limits["mean_kl"],
+                  present and teacher["mean_kl"] <= limits["mean_kl"]),
+            check("depth_p99_kl", get("max_p99_kl"), limits["p99_kl"],
+                  present and teacher["max_p99_kl"] <= limits["p99_kl"]),
+            check("high_margin_flip_rate", get("flip_rate"), limits["flip_rate"],
+                  present and teacher["flip_rate"] <= limits["flip_rate"]),
+            check("delta_nll", get("delta_nll"), limits["delta_nll"],
+                  present and teacher["delta_nll"] <= limits["delta_nll"]),
+        ]
+    if "fr256" in required:
+        runs = summary.get("fr256") or []
+        worst = max((r["kl_ratio"] for r in runs), default=None)
+        checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, runs and worst <= FR_RATIO_MAX))
+        growing = [r["id"] for r in runs if r["state_growth_significant"]]
+        checks.append(check("fr256_state_growth", growing, [], runs and not growing))
+    if "width" in required:
+        width = summary.get("width")
+        checks.append(check("width_invariance_divergent", width and width["divergent"], [],
+                            width is not None and width["probes"] > 0 and not width["divergent"]))
+    if "needles" in required:
+        needles = summary.get("needles")
+        checks.append(check("needle_hits", needles and f'{needles["hits"]}/{needles["questions"]}',
+                            f"{NEEDLES_REQUIRED}/{NEEDLES_REQUIRED}",
+                            needles is not None and needles["questions"] >= NEEDLES_REQUIRED
+                            and needles["hits"] == needles["questions"]))
+    return checks, all(c["pass"] for c in checks)
+
+
+def probes_from_suite(suite):
+    """Turn a suite {stage: [probe, ...]} into probe lines with stable ids."""
+    unknown = set(suite) - set(STAGES)
+    if unknown:
+        raise ValueError(f"unknown suite stages {sorted(unknown)}")
+    lines = []
+    for stage in STAGES:
+        for index, probe in enumerate(suite.get(stage, [])):
+            lines.append({"op": stage, "id": probe.get("id", f"{stage}-{index}"),
+                          **{k: v for k, v in probe.items() if k != "id"}})
+    return lines
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES):
+    summary = summarize(records)
+    checks, passed = verdict(lossy_class, summary, required)
+    records_bytes = "\n".join(json.dumps(r, sort_keys=True) for r in records).encode()
+    return {
+        "plan": plan,
+        "class": lossy_class,
+        "suite_sha256": suite_bytes and sha256(suite_bytes),
+        "records_sha256": sha256(records_bytes),
+        "summary": summary,
+        "checks": checks,
+        "pass": passed,
+    }
+
+
+def run_probes(binary, model, plan, probes, extra=()):
+    command = [str(binary), "--model", str(model), "--plan", str(plan), *extra]
+    payload = "".join(json.dumps(p) + "\n" for p in probes)
+    done = subprocess.run(command, input=payload, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise RuntimeError(f"{binary} failed with {done.returncode}: {done.stderr.strip()[-2000:]}")
+    return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+
+
+def write_json(path, value):
+    text = json.dumps(value, indent=2, sort_keys=True, allow_nan=True)
+    if path:
+        Path(path).write_text(text + "\n")
+    else:
+        print(text)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--binary", required=True)
+    run.add_argument("--model", required=True)
+    run.add_argument("--suite", required=True)
+    run.add_argument("--records")
+    evaluate = sub.add_parser("evaluate")
+    evaluate.add_argument("--records", required=True)
+    for command in (run, evaluate):
+        command.add_argument("--plan", required=True)
+        command.add_argument("--class", dest="lossy_class", choices=sorted(THRESHOLDS))
+        command.add_argument("--stages", default=",".join(STAGES),
+                             help="comma-separated required stages (default: all)")
+        command.add_argument("--out")
+    run.add_argument("--glm-sparse-nax", action="store_true")
+    run.add_argument("--glm-wired-gib", type=int)
+    run.add_argument("--mlx-cache-gib", type=int)
+    args = parser.parse_args(argv)
+
+    plan = parse_plan(args.plan)
+    lossy_class = args.lossy_class or plan_class(plan)
+    required = tuple(s for s in args.stages.split(",") if s)
+    if set(required) - set(STAGES):
+        parser.error(f"--stages accepts {','.join(STAGES)}")
+    suite_bytes = None
+    if args.command == "run":
+        suite_bytes = Path(args.suite).read_bytes()
+        probes = probes_from_suite(json.loads(suite_bytes))
+        extra = ["--glm-sparse-nax"] if args.glm_sparse_nax else []
+        if args.glm_wired_gib is not None:
+            extra.extend(["--glm-wired-gib", str(args.glm_wired_gib)])
+        if args.mlx_cache_gib is not None:
+            extra.extend(["--mlx-cache-gib", str(args.mlx_cache_gib)])
+        records = run_probes(args.binary, args.model, plan, probes, extra)
+        if args.records:
+            Path(args.records).write_text("".join(json.dumps(r) + "\n" for r in records))
+    else:
+        records = [json.loads(line) for line in Path(args.records).read_text().splitlines() if line.strip()]
+    result = receipt(plan, lossy_class, records, suite_bytes, required)
+    write_json(args.out, result)
+    return 0 if result["pass"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
