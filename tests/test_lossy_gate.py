@@ -1,0 +1,210 @@
+import json
+import math
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+from tools import lossy_gate as gate
+
+
+def stats(kl=0.0, margin=3.0, exact_top1=7, cand_top1=7, nll_exact=2.0, nll_cand=2.0, finite=1):
+    return {
+        "kl_full": kl, "kl_top128": kl, "exact_margin": margin, "cand_margin": margin,
+        "nll_exact": nll_exact, "nll_cand": nll_cand,
+        "exact_top1": exact_top1, "cand_top1": cand_top1, "finite": finite,
+    }
+
+
+def teacher(kls, depth=1000, **overrides):
+    return {"id": "t", "op": "teacher",
+            "steps": [{"depth": depth + i, "stats": stats(kl=kl, **overrides)} for i, kl in enumerate(kls)]}
+
+
+def fr256(kls, errors, every=16):
+    return {"id": "f", "op": "fr256", "steps": [stats(kl=kl) for kl in kls],
+            "states": [{"step": every * (i + 1), "relative_frobenius": e} for i, e in enumerate(errors)]}
+
+
+def suite_records(kl=0.0, needle_hits=64, divergence=None, mismatches=0, fr_kls=None, fr_errors=None):
+    """A full record set. The defaults describe a lossless candidate."""
+    return [
+        {"id": "r", "op": "rollback", "steps": 256, "bit_mismatches": mismatches},
+        teacher([kl] * 512),
+        fr256(fr_kls if fr_kls is not None else [kl] * 256,
+              fr_errors if fr_errors is not None else [1e-4] * 16),
+        {"id": "w", "op": "width", "steps": 256, "seeds_equal": True, "first_divergence": [divergence, None]},
+        {"id": "n", "op": "needles", "hits": [True] * needle_hits + [False] * (64 - needle_hits)},
+    ]
+
+
+class PlanClassTest(unittest.TestCase):
+    def test_loosest_class_decides(self):
+        self.assertEqual(gate.plan_class(0x1), "C")
+        self.assertEqual(gate.plan_class(0x100), "K")
+        self.assertEqual(gate.plan_class(0x1000 | 0x1), "W")
+        self.assertEqual(gate.plan_class(0x101), "K")
+        with self.assertRaises(ValueError):
+            gate.plan_class(0)
+        with self.assertRaises(ValueError):
+            gate.plan_class(1 << 24)
+        self.assertEqual(gate.parse_plan("0x1000"), 4096)
+        self.assertEqual(gate.parse_plan("4096"), 4096)
+
+
+class SummaryTest(unittest.TestCase):
+    def test_teacher_metrics(self):
+        record = teacher([0.0, 0.01, 0.02, 0.03])
+        record["steps"][1]["stats"].update(exact_top1=1, cand_top1=2)            # high-margin flip
+        record["steps"][2]["stats"].update(exact_margin=0.5, exact_top1=1, cand_top1=2)  # low margin
+        record["steps"][3]["stats"].update(nll_cand=2.2)
+        summary = gate.summarize_teacher([record])
+        self.assertAlmostEqual(summary["mean_kl"], 0.015)
+        self.assertEqual(summary["high_margin_steps"], 3)
+        self.assertEqual(summary["high_margin_flips"], 1)
+        self.assertAlmostEqual(summary["flip_rate"], 1 / 3)
+        self.assertAlmostEqual(summary["delta_nll"], 0.2 / 8.0)
+
+    def test_depth_buckets_take_their_own_p99(self):
+        shallow = teacher([1e-5] * 100, depth=100)
+        deep = teacher([1e-5] * 99 + [0.5], depth=70_000)
+        summary = gate.summarize_teacher([shallow, deep])
+        self.assertEqual(summary["p99_kl_by_depth"]["<4096"], 1e-5)
+        self.assertEqual(summary["p99_kl_by_depth"][">=65536"], 1e-5)
+        deep["steps"][-2]["stats"]["kl_full"] = 0.5
+        self.assertEqual(gate.summarize_teacher([deep])["max_p99_kl"], 0.5)
+
+    def test_nonfinite_steps_are_counted_not_averaged(self):
+        record = teacher([0.0, 0.0])
+        record["steps"][0]["stats"]["finite"] = 0
+        record["steps"][1]["stats"]["kl_full"] = None
+        summary = gate.summarize_teacher([record])
+        self.assertEqual(summary["nonfinite"], 2)
+        self.assertTrue(math.isnan(summary["mean_kl"]))
+
+    def test_fr256_ratio_and_state_slope(self):
+        flat = gate.summarize_fr256(fr256([1e-3] * 256, [1e-3 + 1e-6 * (i % 2) for i in range(16)]))
+        self.assertAlmostEqual(flat["kl_ratio"], 1.0)
+        self.assertFalse(flat["state_growth_significant"])
+        drifting = gate.summarize_fr256(fr256([1e-3] * 128 + [3e-3] * 128, [1e-3 * (i + 1) for i in range(16)]))
+        self.assertAlmostEqual(drifting["kl_ratio"], 3.0)
+        self.assertTrue(drifting["state_growth_significant"])
+        exact = gate.summarize_fr256(fr256([0.0] * 256, [0.0] * 16))
+        self.assertEqual(exact["kl_ratio"], 1.0)
+        self.assertFalse(exact["state_growth_significant"])
+
+    def test_linear_slope(self):
+        slope, stderr, t = gate.linear_slope([1, 2, 3, 4], [2, 4, 6, 8])
+        self.assertAlmostEqual(slope, 2.0)
+        self.assertEqual(stderr, 0.0)
+        self.assertEqual(t, math.inf)
+        self.assertEqual(gate.linear_slope([1, 2], [1, 2])[0], 0.0)
+
+
+class VerdictTest(unittest.TestCase):
+    def verdict(self, records, lossy_class):
+        return gate.verdict(lossy_class, gate.summarize(records))
+
+    def test_lossless_candidate_passes_every_class(self):
+        for lossy_class in "CKW":
+            checks, passed = self.verdict(suite_records(), lossy_class)
+            self.assertTrue(passed, [c for c in checks if not c["pass"]])
+
+    def test_thresholds_differ_by_class(self):
+        records = suite_records(kl=3e-3)
+        self.assertTrue(self.verdict(records, "W")[1])
+        self.assertFalse(self.verdict(records, "K")[1])
+        self.assertFalse(self.verdict(records, "C")[1])
+        self.assertTrue(self.verdict(suite_records(kl=5e-5), "C")[1])
+
+    def test_known_bad_examples_are_rejected(self):
+        # Reverse calibration: compact BF16 selector at 65K lost needles and drifted.
+        selector = suite_records(kl=4e-3, needle_hits=61, fr_kls=[2e-3] * 128 + [9e-3] * 128,
+                                 fr_errors=[2e-3 * (i + 1) for i in range(16)])
+        checks, passed = self.verdict(selector, "W")
+        self.assertFalse(passed)
+        failed = {c["name"] for c in checks if not c["pass"]}
+        self.assertEqual(failed, {"needle_hits", "fr256_kl_ratio", "fr256_state_growth"})
+        # Native multi-row QMM forks lanes at W=2.
+        self.assertFalse(self.verdict(suite_records(divergence=37), "W")[1])
+        # A rollback that is not bit exact fails Stage-0 for every class.
+        self.assertFalse(self.verdict(suite_records(mismatches=1), "W")[1])
+
+    def test_high_margin_flips(self):
+        records = suite_records()
+        records[1]["steps"][0]["stats"].update(exact_top1=1, cand_top1=2)
+        self.assertFalse(self.verdict(records, "K")[1])
+        # One flip in 512 high-margin steps (0.20%) is above W's 0.05%.
+        self.assertFalse(self.verdict(records, "W")[1])
+        # One flip in 2560 steps (0.04%) is within it.
+        records[1] = teacher([0.0] * 2560)
+        records[1]["steps"][0]["stats"].update(exact_top1=1, cand_top1=2)
+        self.assertTrue(self.verdict(records, "W")[1])
+        self.assertFalse(self.verdict(records, "C")[1])
+
+    def test_missing_stages_and_errors_fail(self):
+        records = suite_records()
+        self.assertFalse(self.verdict(records[1:], "W")[1])
+        self.assertFalse(self.verdict(records + [{"id": "x", "error": "boom"}], "W")[1])
+        summary = gate.summarize(records[1:2])
+        _, passed = gate.verdict("W", summary, required=("teacher",))
+        self.assertTrue(passed)
+
+    def test_fewer_than_64_needles_fail(self):
+        records = suite_records()
+        records[-1]["hits"] = [True] * 63
+        self.assertFalse(self.verdict(records, "W")[1])
+
+
+class SuiteAndCliTest(unittest.TestCase):
+    def test_probes_from_suite_assign_ids_in_stage_order(self):
+        probes = gate.probes_from_suite({
+            "needles": [{"prompt_ids": [1], "questions": []}],
+            "rollback": [{"prompt_ids": [1, 2], "steps": 4}, {"id": "named", "prompt_ids": [3]}],
+        })
+        self.assertEqual([p["id"] for p in probes], ["rollback-0", "named", "needles-0"])
+        self.assertEqual(probes[0], {"op": "rollback", "id": "rollback-0", "prompt_ids": [1, 2], "steps": 4})
+        with self.assertRaises(ValueError):
+            gate.probes_from_suite({"stage2": []})
+
+    def test_evaluate_and_run_with_a_fake_binary(self):
+        records = suite_records()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            path = tmp / "records.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in records))
+            out = tmp / "receipt.json"
+            self.assertEqual(gate.main(["evaluate", "--plan", "0x1000", "--records", str(path),
+                                        "--out", str(out)]), 0)
+            receipt = json.loads(out.read_text())
+            self.assertTrue(receipt["pass"])
+            self.assertEqual(receipt["class"], "W")
+            self.assertEqual(len(receipt["records_sha256"]), 64)
+
+            # A fake probe binary answers every probe from the canned records by op.
+            canned = tmp / "canned.json"
+            canned.write_text(json.dumps({r["op"]: r for r in records}))
+            fake = tmp / "fake-gate"
+            fake.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"canned = json.load(open({str(canned)!r}))\n"
+                "assert sys.argv[1:5] == ['--model', 'M', '--plan', '256'], sys.argv\n"
+                "for line in sys.stdin:\n"
+                "    probe = json.loads(line)\n"
+                "    print(json.dumps(dict(canned[probe['op']], id=probe['id'])))\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+            suite = tmp / "suite.json"
+            suite.write_text(json.dumps({stage: [{"prompt_ids": [1]}] for stage in gate.STAGES}))
+            code = gate.main(["run", "--binary", str(fake), "--model", "M", "--plan", "0x100",
+                              "--suite", str(suite), "--out", str(out), "--records", str(tmp / "r.jsonl")])
+            self.assertEqual(code, 0)
+            receipt = json.loads(out.read_text())
+            self.assertEqual(receipt["class"], "K")
+            self.assertEqual(len(receipt["suite_sha256"]), 64)
+            self.assertEqual(len((tmp / "r.jsonl").read_text().splitlines()), len(gate.STAGES))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,1003 @@
+// Qwen4-35B-A3B (`qwen4_moe`, oQ4e-mtp layout) on the Flash-Next native
+// path, on synthetic tensors at the real widths (GPU).
+//
+// Component checks (in process, each fused route against its stock MLX control, bit for bit):
+//   K1  router: BF16 GEMV [256, 2048], fused softmax + top-8 and top-8 of probabilities (ties)
+//   K2  decode MoE (E 256, K 8, H 2048, I 512): routed Q4_g64, shared Q8_g128 / g64 / g32,
+//       widths 1, 2, 4, with and without the fused shared expert (VESPERFORGE_FLASH_DECODE_MOE_VERIFY)
+//   K3  prefill MoE gate/up and sorted epilogue at (H 2048, I 512, top-8); HC bulk norm at 2048
+//   K4  GDN with 16 key / 32 value heads: prefill prework, TB12 recurrence, fused decode
+//   K5  QSA with 16 query heads: Q/K preparation (1, 2, 4 rows), indexed decode (GQA 8) against
+//       the gathered SDPA control, NAX prefill against the 24-head kernel on the same rows
+//   K6  PLE with 128-wide Q4_g32 rows: resident packed rows (1 and 2 tokens) against the gather
+//   K7  HC-v2 at (H 2048, rank 256): every lane of a 2- or 4-row call equals its one-row call
+//
+// End to end (`e2e`): a 4-layer [GDN, GDN, GDN, QSA] trunk at full widths with the PLE layer,
+// the native MTP head, a Q6_g64 head and Q8 projections. Each mode runs in its own process
+// (route switches are read once per process) and writes every readout; the parent compares
+// stock and fused runs bit for bit. Inside each run:
+//   - a 2,300-token prompt (EOS inside) in 1,024-row chunks, sparse QSA decode past 2,051 keys
+//   - MTP verification with forced accept and reject, then plain decodes that must equal a
+//     session without MTP (rollback leaves exactly one plain decode's state)
+//   - a ragged four-lane cohort prefill and width-4 / width-2 batch decode that must equal the
+//     single-session prefill and decode of each lane
+//
+// c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//   tests/native_qwen4_a3b.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//   -framework Foundation -framework Metal -o target/native_qwen4_a3b
+// target/native_qwen4_a3b [components|e2e|all] [--geometry a3b|80b]
+
+#include "text.cpp"
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <random>
+#include <string>
+#include <sys/wait.h>
+#include <vector>
+
+// text.cpp reads image rows through the vision library; this test feeds text only.
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("no vision embeddings in this test");
+}
+
+namespace {
+namespace mx = mlx::core;
+using vf::Array;
+using vf::Quant;
+using vf::Weights;
+
+int failures = 0;
+
+#define CHECK(cond, ...)                                                     \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            ++failures;                                                      \
+            std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                 \
+            std::printf(__VA_ARGS__);                                        \
+            std::printf("\n");                                               \
+        }                                                                    \
+    } while (0)
+
+uint64_t mismatches(const Array& actual, const Array& expected) {
+    if (actual.shape() != expected.shape() || actual.dtype() != expected.dtype()) {
+        return ~uint64_t{0};
+    }
+    auto a = mx::contiguous(actual);
+    auto b = mx::contiguous(expected);
+    mx::eval(a, b);
+    const auto item = a.itemsize();
+    const auto* ap = a.data<uint8_t>();
+    const auto* bp = b.data<uint8_t>();
+    if (std::memcmp(ap, bp, a.nbytes()) == 0) {
+        return 0;
+    }
+    uint64_t count = 0;
+    for (size_t offset = 0; offset < a.nbytes(); offset += item) {
+        count += std::memcmp(ap + offset, bp + offset, item) != 0;
+    }
+    return count;
+}
+
+float max_abs_diff(const Array& a, const Array& b) {
+    auto d = mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32)));
+    mx::eval(d);
+    return d.item<float>();
+}
+
+Array normal(const mx::Shape& shape, uint64_t seed, float scale, mx::Dtype dtype = mx::bfloat16) {
+    auto x = mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed));
+    x = mx::astype(x, dtype);
+    mx::eval(x);
+    return x;
+}
+
+void affine(Weights& w, const std::string& name, const mx::Shape& shape, int group, int bits,
+            uint64_t seed, float scale = 0.02f) {
+    auto dense = mx::random::normal(shape, mx::bfloat16, 0.0f, scale, mx::random::key(seed));
+    auto packed = mx::quantize(dense, group, bits);
+    mx::eval(packed);
+    w.overrides.insert_or_assign(name, Quant{group, bits});
+    w.tensors.insert_or_assign(name + ".weight", packed[0]);
+    w.tensors.insert_or_assign(name + ".scales", packed[1]);
+    w.tensors.insert_or_assign(name + ".biases", packed[2]);
+}
+
+void dense(Weights& w, const std::string& name, Array value) {
+    w.tensors.insert_or_assign(name, std::move(value));
+}
+
+struct Geo {
+    int hidden, rank, q_heads, value_heads, experts, top_k, inner, ple_width;
+    bool a3b;
+};
+
+Geo geometry(const std::string& name) {
+    if (name == "80b") {
+        return {2560, 320, 24, 48, 512, 10, 640, 160, false};
+    }
+    return {2048, 256, 16, 32, 256, 8, 512, 128, true};
+}
+
+// ----------------------------------------------------------------------------------------
+// Tensors of one Flash layer, the mixer and the MTP head (oQ4e-mtp precision layout).
+
+void hyper_connection(Weights& w, const std::string& prefix, const Geo& g, bool inject, uint64_t seed) {
+    const int width = 4 * g.hidden;
+    dense(w, prefix + ".hc_norm.weight", normal({width}, seed, 0.1f));
+    affine(w, prefix + ".input_mix_weight_down", {g.rank, width}, 64, 8, seed + 1, 0.02f);
+    affine(w, prefix + ".input_mix_weight_up", {width, g.rank}, 64, 8, seed + 2, 0.05f);
+    if (inject) {
+        affine(w, prefix + ".block_inject_weight", {4, width}, 64, 8, seed + 3, 0.02f);
+    }
+}
+
+void moe_layer(Weights& w, const std::string& prefix, const Geo& g, int shared_group, uint64_t seed) {
+    const auto mlp = prefix + ".mlp";
+    dense(w, mlp + ".gate.weight", normal({g.experts, g.hidden}, seed, 0.03f));
+    affine(w, mlp + ".switch_mlp.gate_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 1);
+    affine(w, mlp + ".switch_mlp.up_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 2);
+    affine(w, mlp + ".switch_mlp.down_proj", {g.experts, g.hidden, g.inner}, 64, 4, seed + 3);
+    affine(w, mlp + ".shared_expert.gate_proj", {g.inner, g.hidden}, shared_group, 8, seed + 4);
+    affine(w, mlp + ".shared_expert.up_proj", {g.inner, g.hidden}, shared_group, 8, seed + 5);
+    affine(w, mlp + ".shared_expert.down_proj", {g.hidden, g.inner}, shared_group, 8, seed + 6);
+    affine(w, mlp + ".shared_expert_gate", {1, g.hidden}, 64, 8, seed + 7, 0.05f);
+}
+
+void gdn_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".linear_attn";
+    const int value_width = g.value_heads * 128;
+    const int channels = 2 * 16 * 128 + value_width;
+    affine(w, name + ".in_proj_qkv", {channels, g.hidden}, 64, 8, seed);
+    affine(w, name + ".in_proj_z", {value_width, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".in_proj_a", {g.value_heads, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".in_proj_b", {g.value_heads, g.hidden}, 64, 8, seed + 3);
+    affine(w, name + ".out_proj", {g.hidden, value_width}, 64, 8, seed + 4);
+    dense(w, name + ".conv1d.weight", normal({channels, 4, 1}, seed + 5, 0.3f));
+    dense(w, name + ".A_log", normal({g.value_heads}, seed + 6, 0.5f, mx::float32));
+    dense(w, name + ".dt_bias", normal({g.value_heads}, seed + 7, 0.5f));
+    dense(w, name + ".norm.weight", mx::astype(mx::add(normal({128}, seed + 8, 0.1f), Array(1.0f)),
+                                               mx::bfloat16));
+}
+
+void qsa_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".self_attn";
+    affine(w, name + ".q_proj", {2 * g.q_heads * 256, g.hidden}, 64, 8, seed);
+    affine(w, name + ".k_proj", {512, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".v_proj", {512, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".o_proj", {g.hidden, g.q_heads * 256}, 64, 8, seed + 3);
+    dense(w, name + ".q_norm.weight", normal({256}, seed + 4, 0.1f));
+    dense(w, name + ".k_norm.weight", normal({256}, seed + 5, 0.1f));
+    affine(w, name + ".indexer.index_qk_proj", {640, g.hidden}, 64, 8, seed + 6, 0.03f);
+    dense(w, name + ".indexer.q_layernorm.weight", normal({128}, seed + 7, 0.1f));
+    dense(w, name + ".indexer.k_layernorm.weight", normal({128}, seed + 8, 0.1f));
+}
+
+// PLE n-gram tables: 16 heads with small vocabularies (the shard layout of the checkpoint,
+// [rows, head_width] Q4_g32 per shard, with fewer rows).
+void ple_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto ple = prefix + ".ple.";
+    const int width = 4 * g.hidden;
+    affine(w, ple + "key_proj", {width, g.hidden}, 64, 8, seed);
+    affine(w, ple + "value_proj", {g.hidden, g.hidden}, 64, 8, seed + 1);
+    for (const auto* leaf : {"norm_key.weight", "norm_query.weight", "norm_conv.weight"}) {
+        dense(w, ple + leaf, normal({width}, seed + 2, 0.1f));
+        ++seed;
+    }
+    dense(w, ple + "conv1d.weight", normal({width, 4, 1}, seed + 5, 0.3f));
+    const auto embedding = ple + "ple_embedding";
+    const int64_t multipliers[] = {1000003, 2000029, 3000017};
+    std::vector<int64_t> sizes, offsets;
+    int64_t rows = 0;
+    for (int head = 0; head < 16; ++head) {
+        sizes.push_back(997 + 13 * head);
+        offsets.push_back(rows);
+        rows += sizes.back();
+    }
+    dense(w, embedding + ".layer_multipliers", Array(multipliers, {3}, mx::int64));
+    dense(w, embedding + ".ngram_heads_vocab_sizes", Array(sizes.data(), {16}, mx::int64));
+    dense(w, embedding + ".ngram_heads_offsets", Array(offsets.data(), {16}, mx::int64));
+    dense(w, embedding + ".weight_scale", Array(1.0f, mx::bfloat16));
+    const int64_t div = g.ple_width == 128 ? 512 : 128;
+    const int shard_rows = static_cast<int>(((rows + div - 1) / div * div) / 128);
+    for (int shard = 0; shard < 128; ++shard) {
+        affine(w, embedding + ".ngram_embedding.shards." + std::to_string(shard),
+               {shard_rows, g.ple_width}, 32, 4, seed + 100 + shard, 0.5f);
+    }
+}
+
+void mtp_head(Weights& w, const Geo& g, uint64_t seed) {
+    affine(w, "mtp.fc_embedding", {g.hidden, g.hidden}, 64, 8, seed);
+    affine(w, "mtp.fc_hidden", {g.hidden, g.hidden}, 64, 8, seed + 1);
+    dense(w, "mtp.pre_fc_norm_embedding.weight", normal({g.hidden}, seed + 2, 0.1f));
+    dense(w, "mtp.pre_fc_norm_hidden.weight", normal({4 * g.hidden}, seed + 3, 0.1f));
+    hyper_connection(w, "mtp.hyper_connection_mixer", g, false, seed + 10);
+    hyper_connection(w, "mtp.layers.0.attn_hyper_connection", g, true, seed + 20);
+    hyper_connection(w, "mtp.layers.0.mlp_hyper_connection", g, true, seed + 30);
+    qsa_layer(w, "mtp.layers.0", g, seed + 40);
+    moe_layer(w, "mtp.layers.0", g, 128, seed + 60);
+}
+
+constexpr int trunk_layers = 4;
+constexpr uint32_t eos_token = 248046;
+
+void build_model(vf::Model& model, const Geo& g) {
+    auto& w = model.weights;
+    affine(w, vf::embedding_name, {vf::vocabulary, g.hidden}, 64, 8, 11, 1.0f);
+    affine(w, vf::head_name, {vf::vocabulary, g.hidden}, 64, 6, 12, 0.03f);
+    hyper_connection(w, vf::mixer_name, g, false, 20);
+    for (int i = 0; i < trunk_layers; ++i) {
+        const auto prefix = "language_model.model.layers." + std::to_string(i);
+        const uint64_t seed = 1000 + 100 * i;
+        hyper_connection(w, prefix + ".attn_hyper_connection", g, true, seed);
+        hyper_connection(w, prefix + ".mlp_hyper_connection", g, true, seed + 10);
+        if (i % 4 == 3) {
+            qsa_layer(w, prefix, g, seed + 20);
+        } else {
+            gdn_layer(w, prefix, g, seed + 20);
+        }
+        if (i == 1) {
+            ple_layer(w, prefix, g, seed + 40);
+        }
+        moe_layer(w, prefix, g, 128, seed + 60);
+    }
+    mtp_head(w, g, 9000);
+}
+
+// ----------------------------------------------------------------------------------------
+// Component checks.
+
+void k1_router(const Geo& g) {
+    std::printf("== K1 router (E %d, top-%d)\n", g.experts, g.top_k);
+    for (int rows : {1, 2, 4}) {
+        auto x = normal({rows, g.hidden}, 100 + rows, 1.0f);
+        auto weight = normal({g.experts, g.hidden}, 200 + rows, 0.03f);
+        Weights w;
+        w.tensors.emplace("gate.weight", weight);
+        const auto stock = w.linear(x, "gate", rows > 1);
+        const auto fused = vf::flash_decode_moe::router_logits(x, weight);
+        CHECK(mismatches(fused, stock) == 0, "router GEMV rows %d differs from stock", rows);
+
+        // Coarse logits put many equal BF16 probabilities across the top-k boundary.
+        auto logits = mx::astype(mx::round(mx::multiply(normal({rows, g.experts}, 300 + rows, 1.0f),
+                                                        Array(4.0f))) / Array(4.0f), mx::bfloat16);
+        const auto probabilities = mx::softmax(logits, -1, true);
+        auto candidates = mx::argpartition(probabilities, g.experts - g.top_k, -1);
+        auto ids = mx::slice(candidates, {0, g.experts - g.top_k}, {rows, g.experts});
+        auto scores = mx::take_along_axis(probabilities, ids, -1);
+        const auto [fid, fscore] = vf::flash_decode_moe::select_top_k(logits, g.top_k, true);
+        const auto [pid, pscore] = vf::flash_decode_moe::select_top_k(probabilities, g.top_k);
+        CHECK(mismatches(mx::astype(fid, mx::uint32), mx::astype(ids, mx::uint32)) == 0 &&
+              mismatches(fscore, scores) == 0, "fused softmax top-k rows %d differs", rows);
+        CHECK(mismatches(mx::astype(pid, mx::uint32), mx::astype(ids, mx::uint32)) == 0 &&
+              mismatches(pscore, scores) == 0, "top-k of probabilities rows %d differs", rows);
+    }
+}
+
+void k2_decode_moe(const Geo& g) {
+    std::printf("== K2 decode MoE (H %d, I %d, E %d, K %d)\n", g.hidden, g.inner, g.experts, g.top_k);
+    setenv("VESPERFORGE_FLASH_DECODE_MOE_VERIFY", "1", 1);
+    for (int shared_group : {128, 64, 32}) {
+        vf::Model model(false, false);
+        model.top_k = g.top_k;
+        model.normalize_top_k = true;
+        moe_layer(model.weights, "layer", g, shared_group, 4000 + shared_group);
+        auto plan = vf::flash_decode_moe::make_plan(model.weights, "layer.mlp", true);
+        CHECK(plan.has_value(), "no fused plan for shared Q8_g%d", shared_group);
+        if (plan) {
+            CHECK(plan->hidden == g.hidden && plan->experts == g.experts &&
+                  plan->shared_group == shared_group, "plan geometry");
+        }
+        for (int rows : {1, 2, 4}) {
+            for (bool exact : {false, true}) {
+                if (rows > 1 && !exact) {
+                    continue;
+                }
+                vf::flash_decode_moe::State state;
+                const auto before = vf::flash_decode_moe::counts.verified_layers;
+                auto x = normal({rows, g.hidden}, 5000 + rows, 1.0f);
+                try {
+                    auto out = vf::moe(model, "layer.mlp", x, &state, exact);
+                    mx::eval(out);
+                } catch (const std::exception& e) {
+                    CHECK(false, "shared g%d rows %d: %s", shared_group, rows, e.what());
+                }
+                CHECK(vf::flash_decode_moe::counts.verified_layers == before + 1,
+                      "shared g%d rows %d: fused MoE not verified against stock", shared_group, rows);
+            }
+        }
+    }
+    unsetenv("VESPERFORGE_FLASH_DECODE_MOE_VERIFY");
+}
+
+void k3_prefill(const Geo& g) {
+    std::printf("== K3 prefill MoE, epilogue, HC bulk (H %d)\n", g.hidden);
+    CHECK(vf::flash_prefill_moe::requested() ? vf::flash_prefill_moe::qualified(g.hidden, g.inner) : true,
+          "prefill gate/up probe failed at (%d, %d)", g.hidden, g.inner);
+    CHECK(vf::flash_moe_epilogue::qualified(g.hidden, g.top_k), "epilogue probe failed at (%d, %d)",
+          g.hidden, g.top_k);
+    CHECK(vf::flash_hc_bulk::qualified(g.hidden), "HC bulk probe failed at %d", g.hidden);
+
+    vf::Model model(false, false);
+    model.top_k = g.top_k;
+    model.normalize_top_k = true;
+    moe_layer(model.weights, "layer", g, 128, 6100);
+    auto x = normal({1024, g.hidden}, 6200, 1.0f);
+    model.prefill_gate_up = false;
+    setenv("VESPERFORGE_FLASH_MOE_EPILOGUE", "0", 1);
+    auto stock = vf::moe(model, "layer.mlp", x, nullptr);
+    mx::eval(stock);
+    unsetenv("VESPERFORGE_FLASH_MOE_EPILOGUE");
+    model.prefill_gate_up = vf::flash_prefill_moe::available(g.hidden, g.inner);
+    const auto calls = vf::flash_prefill_moe::usage.calls;
+    const auto combines = vf::flash_moe_epilogue::usage.combine_calls;
+    auto fused = vf::moe(model, "layer.mlp", x, nullptr);
+    mx::eval(fused);
+    std::printf("   prefill gate/up %s, epilogue calls %" PRIu64 "\n",
+                model.prefill_gate_up ? "on" : "unavailable (no NAX)",
+                vf::flash_moe_epilogue::usage.combine_calls - combines);
+    CHECK(!model.prefill_gate_up || vf::flash_prefill_moe::usage.calls == calls + 1, "gate/up not used");
+    CHECK(vf::flash_moe_epilogue::usage.combine_calls == combines + 1, "epilogue not used");
+    CHECK(mismatches(fused, stock) == 0, "prefill MoE differs from stock (max %g)", max_abs_diff(fused, stock));
+
+    auto xs = normal({256, 4 * g.hidden}, 6300, 1.0f);
+    auto weight = normal({4 * g.hidden}, 6301, 0.1f);
+    CHECK(mismatches(vf::flash_hc_bulk::normalize(xs, weight), vf::flash_hc_bulk::reference_norm(xs, weight)) == 0,
+          "HC bulk norm differs");
+}
+
+void k4_gdn(const Geo& g) {
+    std::printf("== K4 GDN (16 key / %d value heads)\n", g.value_heads);
+    using namespace vf::attention_detail;
+    Weights w;
+    gdn_layer(w, "layer", g, 7000);
+    const auto name = std::string("layer.linear_attn");
+    // Prefill: prework and TB12 (rows 64..4096) against the stock graph.
+    for (int rows : {64, 300, 2048}) {
+        auto x = normal({rows, g.hidden}, 7100 + rows, 1.0f);
+        const auto inputs = delta_inputs(w, name, x);
+        const int channels = inputs.qkv.shape(1);
+        auto history = normal({3, channels}, 7200 + rows, 1.0f);
+        const auto& conv = w.get(name + ".conv1d.weight");
+        CHECK(vf::gdn::prefill_prework_eligible(inputs.qkv, history, conv), "prework not eligible rows %d", rows);
+        auto fast = vf::gdn::prefill_prework<false>(inputs.qkv, history, conv, eps);
+        auto stock = delta_prework_stock(inputs.qkv, history, conv, DeltaVariant::FlashNext, true);
+        CHECK(mismatches(fast.q, stock.q) == 0 && mismatches(fast.k, stock.k) == 0 &&
+              mismatches(fast.v, stock.v) == 0 && mismatches(fast.tail, stock.tail) == 0,
+              "prework rows %d differs from stock", rows);
+        auto step = inputs.a + w.get(name + ".dt_bias");
+        auto rate = mx::exp(mx::astype(w.get(name + ".A_log"), mx::float32));
+        auto decay = mx::expand_dims(mx::exp(-rate * mx::logaddexp(step, Array(0, step.dtype()))), 0);
+        auto beta = mx::expand_dims(mx::sigmoid(inputs.b), 0);
+        auto state = normal({1, g.value_heads, 128, 128}, 7300 + rows, 0.1f, mx::float32);
+        auto reference = delta_scan(stock.q, stock.k, stock.v, decay, beta, state, false);
+        CHECK(vf::gdn::tb12_eligible(stock.q, stock.k, stock.v, decay, beta, state), "TB12 not eligible");
+        auto tb12 = vf::gdn::tb12(stock.q, stock.k, stock.v, decay, beta, state);
+        CHECK(mismatches(tb12[0], reference[0]) == 0 && mismatches(tb12[1], reference[1]) == 0,
+              "TB12 rows %d differs from the reference scan", rows);
+    }
+    // Decode: fused single-row update against the stock route on the same state.
+    for (int step = 0; step < 3; ++step) {
+        auto x = normal({1, g.hidden}, 7400 + step, 1.0f);
+        const auto inputs = delta_inputs(w, name, x);
+        vf::AttentionCache base;
+        base.conv_tail = normal({3, inputs.qkv.shape(1)}, 7500 + step, 1.0f);
+        base.recurrent = normal({1, g.value_heads, 128, 128}, 7600 + step, 0.1f, mx::float32);
+        auto stock_cache = base;
+        auto fused_cache = base;
+        const auto before = vf::gdn::decode_calls;
+        auto stock = delta_state(w, name, inputs, stock_cache, DeltaVariant::FlashNext, false);
+        auto fused = delta_state(w, name, inputs, fused_cache, DeltaVariant::FlashNext, true);
+        CHECK(vf::gdn::decode_calls == before + 1, "fused GDN decode not taken");
+        CHECK(mismatches(fused, stock) == 0 && mismatches(*fused_cache.recurrent, *stock_cache.recurrent) == 0 &&
+              mismatches(*fused_cache.conv_tail, *stock_cache.conv_tail) == 0,
+              "fused GDN decode step %d differs (out %g)", step, max_abs_diff(fused, stock));
+    }
+}
+
+void k5_qsa(const Geo& g) {
+    std::printf("== K5 QSA (%d query heads)\n", g.q_heads);
+    using namespace vf::attention_detail;
+    const RotaryEmbedding rotary(false);
+    auto qw = normal({256}, 8000, 0.1f), kw = normal({256}, 8001, 0.1f), iw = normal({128}, 8002, 0.1f);
+    for (int width : {1, 2, 4}) {
+        auto q_proj = normal({width, g.q_heads, 512}, 8100 + width, 1.0f);
+        auto k_proj = normal({width, 2, 256}, 8200 + width, 1.0f);
+        auto index_proj = normal({width, 5, 128}, 8300 + width, 1.0f);
+        std::vector<int32_t> pos;
+        for (int r = 0; r < width; ++r) {
+            pos.insert(pos.end(), 3, 4000 + 7 * r);
+        }
+        Array positions(pos.data(), {width, 3}, mx::int32);
+        std::optional<vf::flash_qk_prep::Scales> scales;
+        auto prep = width == 1
+            ? vf::flash_qk_prep::run(q_proj, k_proj, index_proj, positions, rotary.axes, rotary.inv_freq,
+                                     false, 1.0f, qw, kw, iw, scales)
+            : vf::flash_batch_qk_prep::run(q_proj, k_proj, index_proj, positions, rotary.axes,
+                                           rotary.inv_freq, false, 1.0f, qw, kw, iw, scales);
+        CHECK(prep.has_value(), "Q/K preparation declined width %d", width);
+        if (!prep) {
+            continue;
+        }
+        auto q = rope(centered_norm(mx::slice(q_proj, {0, 0, 0}, {width, g.q_heads, 256}), qw), positions, rotary);
+        auto k = rope(centered_norm(k_proj, kw), positions, rotary);
+        auto iq = rope(centered_norm(mx::slice(index_proj, {0, 0, 0}, {width, 4, 128}), iw), positions, rotary);
+        auto kp = width == 1 ? mx::transpose((*prep)[1], {1, 0, 2}) : (*prep)[1];
+        CHECK(mismatches((*prep)[0], q) == 0 && mismatches(kp, k) == 0 && mismatches((*prep)[2], iq) == 0,
+              "Q/K preparation width %d differs from stock", width);
+    }
+
+    // Indexed decode against the gathered SDPA control (2,048 selected rows + tail).
+    if (vf::qsa_indexed_decode::matches_stock_plan()) {
+        for (int tail : {0, 3}) {
+            const int context = 9000 + tail;
+            auto q = normal({1, g.q_heads, 256}, 8400 + tail, 1.0f);
+            auto k = mx::slice(normal({2, context + 17, 256}, 8401, 1.0f), {0, 0, 0}, {2, context, 256});
+            auto v = mx::slice(normal({2, context + 17, 256}, 8402, 1.0f), {0, 0, 0}, {2, context, 256});
+            std::vector<int32_t> ids;
+            for (int block = 0; block < 512; ++block) {
+                const int row = 4 * (block * ((context - tail) / 4) / 512);
+                for (int c = 0; c < 4; ++c) ids.push_back(row + c);
+            }
+            for (int r = context - tail; r < context; ++r) ids.push_back(r);
+            Array selected(ids.data(), {1, static_cast<int>(ids.size())}, mx::int32);
+            auto fused = vf::qsa_indexed_decode::attention(q, k, v, selected);
+            CHECK(fused.has_value(), "indexed decode declined %d heads", g.q_heads);
+            auto gather = [&](const Array& x) { return mx::transpose(mx::take(x, selected, 1), {1, 0, 2, 3}); };
+            auto stock = mx::squeeze(mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(q, 2), gather(k), gather(v), 1.0f / 16.0f), 2);
+            if (fused) {
+                CHECK(mismatches(*fused, stock) == 0, "indexed decode tail %d differs from SDPA (max %g)",
+                      tail, max_abs_diff(*fused, stock));
+            }
+        }
+    } else {
+        std::printf("   indexed decode: device does not use 128 SDPA partitions; skipped\n");
+    }
+
+    // NAX prefill: 16 heads (GQA 8) equal the 24-head kernel when each K/V head's rows hold
+    // the same queries (fragment rows are independent).
+    if (mx::metal::is_nax_available() && g.q_heads == 16) {
+        const int rows = 64, past = 6000, keys = past + rows;
+        auto q16 = normal({1, 16, rows, 256}, 8500, 1.0f);
+        auto pad = normal({1, 4, rows, 256}, 8501, 1.0f);
+        std::vector<Array> parts;
+        for (int h = 0; h < 2; ++h) {
+            parts.push_back(mx::slice(q16, {0, 8 * h, 0, 0}, {1, 8 * h + 8, rows, 256}));
+            parts.push_back(mx::slice(pad, {0, 2 * h, 0, 0}, {1, 2 * h + 2, rows, 256}));
+            parts.push_back(mx::slice(pad, {0, 2 * h, 0, 0}, {1, 2 * h + 2, rows, 256}));
+        }
+        auto q24 = mx::concatenate(parts, 1);
+        auto kv = normal({1, 2, keys, 256}, 8502, 1.0f);
+        auto vv = normal({1, 2, keys, 256}, 8503, 1.0f);
+        std::vector<int32_t> sel;
+        std::mt19937 rng(17);
+        for (int r = 0; r < rows; ++r) {
+            const int complete = (past + r + 1) / 4;
+            std::vector<int32_t> picks(complete);
+            std::iota(picks.begin(), picks.end(), 0);
+            std::shuffle(picks.begin(), picks.end(), rng);
+            picks.resize(512);
+            std::sort(picks.begin(), picks.end());
+            sel.insert(sel.end(), picks.begin(), picks.end());
+        }
+        Array indices(sel.data(), {rows, 512}, mx::int32);
+        auto out16 = vf::qsa_native::nax_attention(q16, kv, vv, indices, past);
+        auto out24 = vf::qsa_native::nax_attention(q24, kv, vv, indices, past);
+        std::vector<Array> pick;
+        for (int h = 0; h < 2; ++h) {
+            pick.push_back(mx::slice(out24, {0, 0, 12 * h, 0}, {1, rows, 12 * h + 8, 256}));
+        }
+        CHECK(mismatches(out16, mx::concatenate(pick, 2)) == 0, "NAX 16 heads differ from the 24-head kernel");
+        // The NAX route also needs oMLX's indexer metallibs beside libmlx; 16 heads qualify
+        // exactly when 24 heads do.
+        const bool nax24 = vf::qsa_native::native_available(mx::Device::gpu, vf::qsa_native::Route::nax,
+                                                            mx::bfloat16, mx::bfloat16, 24);
+        const bool nax16 = vf::qsa_native::native_available(mx::Device::gpu, vf::qsa_native::Route::nax,
+                                                            mx::bfloat16, mx::bfloat16, 16);
+        std::printf("   NAX QSA route: 24 heads %s, 16 heads %s (indexer metallibs %s)\n",
+                    nax24 ? "on" : "off", nax16 ? "on" : "off",
+                    vf::omlx_qsa::kernel_root().empty() ? "not installed" : "installed");
+        CHECK(nax16 == nax24, "NAX probe differs between 16 and 24 heads");
+    }
+}
+
+void k6_ple(const Geo& g) {
+    std::printf("== K6 PLE (%d-wide rows)\n", g.ple_width);
+    Weights w;
+    ple_layer(w, "layer", g, 9100);
+    const auto prefix = std::string("layer.ple.ple_embedding");
+    const auto tables = vf::ple_detail::read_hash_tables(w, prefix);
+    const auto shards = prefix + ".ngram_embedding.shards.";
+    for (const auto& tokens : std::vector<std::vector<uint32_t>>{{17}, {eos_token}, {5, 123456}, {eos_token, 9}}) {
+        std::array<uint32_t, 2> h_fast{77, eos_token}, h_stock{77, eos_token};
+        std::optional<vf::ple_detail::HostShardCache> slot;
+        const auto before = vf::ple_detail::host_packed_decode_calls;
+        auto fast = vf::ple_detail::embeddings(w, shards, tokens, eos_token, tables, h_fast, true, &slot);
+        auto stock = vf::ple_detail::embeddings(w, shards, tokens, eos_token, tables, h_stock, false);
+        CHECK(vf::ple_detail::host_packed_decode_calls == before + 1, "packed PLE rows not used");
+        CHECK(slot && slot->valid && slot->head_width == g.ple_width, "host shards width");
+        CHECK((fast.shape() == mx::Shape{static_cast<int>(tokens.size()), g.hidden}), "PLE embedding width");
+        CHECK(mismatches(fast, stock) == 0 && h_fast == h_stock, "packed PLE rows differ (%zu tokens)", tokens.size());
+    }
+}
+
+void k7_hc_v2(const Geo& g) {
+    std::printf("== K7 HC-v2 (H %d, rank %d)\n", g.hidden, g.rank);
+    Weights w;
+    hyper_connection(w, "hc", g, true, 9500);
+    for (int rows : {2, 4}) {
+        auto x = normal({rows, 4 * g.hidden}, 9600 + rows, 1.0f);
+        auto branch = normal({rows, g.hidden}, 9700 + rows, 1.0f);
+        auto gate = normal({rows, 4}, 9800 + rows, 1.0f);
+        const vf::flash_hc_v2::ResidualWrite write{branch, gate};
+        auto batch = vf::flash_hc_v2::project(w, "hc", x, true, &write);
+        CHECK(batch.has_value(), "HC-v2 declined rows %d", rows);
+        if (!batch) {
+            continue;
+        }
+        for (int i = 0; i < rows; ++i) {
+            auto row = [&](const Array& a) { return mx::slice(a, {i, 0}, {i + 1, a.shape(1)}); };
+            auto b1 = row(branch);
+            auto g1 = row(gate);
+            const vf::flash_hc_v2::ResidualWrite one_write{b1, g1};
+            auto one = vf::flash_hc_v2::project(w, "hc", row(x), true, &one_write);
+            CHECK(one && mismatches(row(batch->mixed), one->mixed) == 0 &&
+                  mismatches(row(batch->residual), one->residual) == 0 &&
+                  mismatches(row(batch->injection), one->injection) == 0, "HC-v2 lane %d of %d", i, rows);
+        }
+        // The fused projection follows oMLX's rounding; report its distance from the stock graph.
+        auto residual = vf::hc_write(x, branch, gate);
+        auto normed = vf::hc_norm(residual, w.get("hc.hc_norm.weight"));
+        auto mixed = vf::hc_mix(w, "hc", normed);
+        std::printf("   rows %d: HC-v2 residual %s stock, mixed max |diff| %g\n", rows,
+                    mismatches(batch->residual, residual) == 0 ? "==" : "!=", max_abs_diff(batch->mixed, mixed));
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// End to end.
+
+std::vector<uint32_t> prompt(int length, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> ids(length);
+    for (auto& id : ids) {
+        id = rng() % 248000;
+    }
+    ids[length / 3] = eos_token;  // PLE history resets inside the prompt.
+    return ids;
+}
+
+std::vector<int32_t> positions(int first, int count) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < count; ++i) {
+        p.insert(p.end(), 3, first + i);
+    }
+    return p;
+}
+
+struct Recorder {
+    std::vector<std::string> names;
+    std::vector<std::vector<float>> rows;
+
+    void logits(const std::string& name, const std::vector<float>& values) {
+        names.push_back(name);
+        rows.push_back(values);
+    }
+    void tokens(const std::string& name, const std::vector<uint32_t>& ids) {
+        std::vector<float> values;
+        for (auto id : ids) {
+            float f;
+            std::memcpy(&f, &id, 4);
+            values.push_back(f);
+        }
+        logits(name, values);
+    }
+    void floats(const std::string& name, const std::vector<float>& values) { logits(name, values); }
+
+    void save(const std::string& path) const {
+        std::ofstream out(path, std::ios::binary);
+        const uint64_t count = names.size();
+        out.write(reinterpret_cast<const char*>(&count), 8);
+        for (size_t i = 0; i < names.size(); ++i) {
+            const uint64_t n = names[i].size(), m = rows[i].size();
+            out.write(reinterpret_cast<const char*>(&n), 8);
+            out.write(names[i].data(), n);
+            out.write(reinterpret_cast<const char*>(&m), 8);
+            out.write(reinterpret_cast<const char*>(rows[i].data()), 4 * m);
+        }
+    }
+    static Recorder load(const std::string& path) {
+        Recorder r;
+        std::ifstream in(path, std::ios::binary);
+        uint64_t count = 0;
+        in.read(reinterpret_cast<char*>(&count), 8);
+        for (uint64_t i = 0; i < count && in; ++i) {
+            uint64_t n = 0, m = 0;
+            in.read(reinterpret_cast<char*>(&n), 8);
+            std::string name(n, '\0');
+            in.read(name.data(), n);
+            in.read(reinterpret_cast<char*>(&m), 8);
+            std::vector<float> values(m);
+            in.read(reinterpret_cast<char*>(values.data()), 4 * m);
+            r.names.push_back(name);
+            r.rows.push_back(std::move(values));
+        }
+        return r;
+    }
+};
+
+char error_buffer[1024];
+
+void ok(int status, const char* what) {
+    if (status != 0) {
+        throw std::runtime_error(std::string(what) + ": " + error_buffer);
+    }
+}
+
+// Prefill `ids` in 1,024-row chunks; returns the seed token and its logits.
+uint32_t prefill(void* session, const std::vector<uint32_t>& ids, std::vector<float>& logits) {
+    uint32_t seed = 0;
+    for (size_t start = 0; start < ids.size(); start += 1024) {
+        const size_t count = std::min<size_t>(1024, ids.size() - start);
+        const auto pos = positions(static_cast<int>(start), static_cast<int>(count));
+        const bool last = start + count == ids.size();
+        ok(vf_text_forward(session, ids.data() + start, pos.data(), count, nullptr, 0,
+                           last ? logits.data() : nullptr, logits.size(), last ? &seed : nullptr,
+                           error_buffer, sizeof(error_buffer)), "prefill");
+    }
+    return seed;
+}
+
+uint32_t decode(void* session, uint32_t token, int position, std::vector<float>& logits) {
+    uint32_t next = 0;
+    const auto pos = positions(position, 1);
+    ok(vf_text_decode(session, &token, pos.data(), 1, nullptr, 0, logits.data(), logits.size(), &next,
+                      error_buffer, sizeof(error_buffer)), "decode");
+    return next;
+}
+
+int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
+    mx::set_default_device(mx::Device::gpu);
+    std::vector<uint8_t> plan;
+    for (int i = 0; i < trunk_layers; ++i) {
+        plan.push_back(static_cast<uint8_t>((i % 4 != 3 ? 1 : 0) | (i == 1 ? 2 : 0)));
+    }
+    void* handle = nullptr;
+    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, g.top_k, true, 64, 8, false, false, &handle,
+                         error_buffer, sizeof(error_buffer)), "model");
+    auto& model = *static_cast<vf::Model*>(handle);
+    if (fused) {
+        vf_text_flash_batch_defaults(handle);
+    } else {
+        vf::precision::Routing routing{};
+        routing.row_exact_qmv = vf::precision::Override::disabled;
+        routing.gdn_decode_fused = vf::precision::Override::disabled;
+        routing.gdn_prefill_prework = vf::precision::Override::disabled;
+        routing.gdn_tb12 = vf::precision::Override::disabled;
+        vf_text_model_set_routing(handle, &routing);
+    }
+    build_model(model, g);
+    ok(vf_text_mtp_request(handle, error_buffer, sizeof(error_buffer)), "mtp request");
+    ok(vf_text_model_check(handle, error_buffer, sizeof(error_buffer)), "model check");
+    std::printf("   geometry: hidden %d, q heads %d, GDN value heads %d, experts %d, PLE width %d (%s)\n",
+                model.flash_geom.hidden_size, model.flash_geom.q_heads, model.flash_geom.linear_v_heads,
+                model.flash_geom.experts, model.flash_geom.ple_head_width,
+                model.flash_geom.is_a3b() ? "Qwen4-35B-A3B" : "Flash-Next 80B");
+    CHECK(model.flash_geom.is_a3b() == g.a3b, "geometry detection");
+
+    Recorder rec;
+    const int vocab = vf::vocabulary;
+    std::vector<float> logits(vocab);
+    const auto ids = prompt(2300, 1);
+    const int P = static_cast<int>(ids.size());
+
+    // B: plain greedy reference.
+    void* b = nullptr;
+    ok(vf_text_session_new_bounded(handle, 4096, &b, error_buffer, sizeof(error_buffer)), "session");
+    std::vector<uint32_t> greedy{prefill(b, ids, logits)};
+    rec.logits("B.seed", logits);
+    std::vector<std::vector<float>> plain;
+    for (int i = 0; i < 14; ++i) {
+        greedy.push_back(decode(b, greedy.back(), P + i, logits));
+        plain.push_back(logits);
+        rec.logits("B.step" + std::to_string(i), logits);
+    }
+    rec.tokens("B.tokens", greedy);
+
+    // A: the same prompt with the MTP head; verify with forced accept / reject.
+    void* a = nullptr;
+    ok(vf_text_session_new_bounded(handle, 4096, &a, error_buffer, sizeof(error_buffer)), "session");
+    ok(vf_text_mtp_enable(a, error_buffer, sizeof(error_buffer)), "mtp enable");
+    const uint32_t seed = prefill(a, ids, logits);
+    CHECK(seed == greedy[0], "MTP session seed differs from the plain session");
+    uint32_t draft = 0;
+    ok(vf_text_mtp_draft(a, seed, &draft, error_buffer, sizeof(error_buffer)), "draft");
+    std::vector<uint32_t> verify_log{draft};
+    int index = 0;  // greedy[index] is the next trunk input, at position P + index.
+    const bool pattern[] = {true, false, true, true, false, false, true};
+    for (bool accept : pattern) {
+        const uint32_t tok0 = greedy[index];
+        const uint32_t draft1 = accept ? greedy[index + 1] : (greedy[index + 1] + 1) % vocab;
+        vf::MtpStep step{};
+        ok(vf_text_verify_mtp2(a, tok0, draft1, P + index, &step, nullptr, vocab, error_buffer,
+                               sizeof(error_buffer)), "verify");
+        CHECK(step.count == (accept ? 2u : 1u), "verify count %u (accept %d)", step.count, accept);
+        CHECK(step.tokens[0] == greedy[index + 1], "verify token 0");
+        if (accept) {
+            CHECK(step.tokens[1] == greedy[index + 2], "verify token 1");
+        }
+        verify_log.insert(verify_log.end(), {step.tokens[0], step.tokens[1], step.count, step.draft});
+        index += static_cast<int>(step.count);
+    }
+    rec.tokens("A.verify", verify_log);
+    // Plain decodes after the verifications equal the plain session at the same positions.
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t next = decode(a, greedy[index], P + index, logits);
+        CHECK(next == greedy[index + 1], "post-verify token %d", i);
+        CHECK(logits == plain[index], "post-verify logits %d differ from plain decode", i);
+        rec.logits("A.post" + std::to_string(i), logits);
+        ++index;
+    }
+    uint64_t mtp_stats[8];
+    vf_text_mtp_stats(a, mtp_stats);
+    std::printf("   MTP: verify steps %" PRIu64 ", accepted %" PRIu64 ", committed %" PRIu64 "\n",
+                mtp_stats[1], mtp_stats[2], mtp_stats[3]);
+
+    // Four ragged lanes: cohort prefill + batch decode vs singles.
+    const int lengths[] = {2300, 2100, 2236, 2060};
+    std::vector<std::vector<uint32_t>> lane_ids;
+    // Batch lanes start from single prefills (bit-identical caches); the cohort prefill
+    // shares projections across lanes (other matmul tiling) and is checked by its seeds.
+    std::vector<void*> singles, batch, cohort;
+    std::vector<uint32_t> single_seeds;
+    std::vector<std::vector<float>> single_logits;
+    for (int lane = 0; lane < 4; ++lane) {
+        lane_ids.push_back(prompt(lengths[lane], 10 + lane));
+        void* s = nullptr;
+        ok(vf_text_session_new_bounded(handle, 4096, &s, error_buffer, sizeof(error_buffer)), "session");
+        single_seeds.push_back(prefill(s, lane_ids[lane], logits));
+        singles.push_back(s);
+        void* d = nullptr;
+        ok(vf_text_session_new_bounded(handle, 4096, &d, error_buffer, sizeof(error_buffer)), "session");
+        CHECK(prefill(d, lane_ids[lane], logits) == single_seeds.back(), "repeated prefill seed");
+        batch.push_back(d);
+        void* c = nullptr;
+        ok(vf_text_session_new_bounded(handle, 4096, &c, error_buffer, sizeof(error_buffer)), "session");
+        cohort.push_back(c);
+    }
+    rec.tokens("single.seeds", single_seeds);
+    std::vector<uint32_t> cohort_seeds(4);
+    {
+        std::vector<std::vector<int32_t>> pos(4);
+        for (int lane = 0; lane < 4; ++lane) {
+            pos[lane] = positions(0, lengths[lane]);
+        }
+        for (int start = 0; start < 2300; start += 1024) {
+            std::vector<VfCohortSegment> segments;
+            std::vector<int> order;
+            for (int lane = 0; lane < 4; ++lane) {
+                if (start >= lengths[lane]) {
+                    continue;
+                }
+                const int count = std::min(1024, lengths[lane] - start);
+                const bool last = start + count == lengths[lane];
+                segments.push_back({cohort[lane], lane_ids[lane].data() + start, pos[lane].data() + 3 * start,
+                                    static_cast<uint32_t>(count), last ? vf_cohort_emit_seed : 0u});
+                order.push_back(lane);
+            }
+            std::vector<uint32_t> seeds(segments.size());
+            ok(vf_text_cohort_prefill_p(segments.data(), segments.size(), seeds.data(), vf::precision::exact,
+                                        error_buffer, sizeof(error_buffer)), "cohort prefill");
+            for (size_t i = 0; i < segments.size(); ++i) {
+                if (segments[i].flags & vf_cohort_emit_seed) {
+                    cohort_seeds[order[i]] = seeds[i];
+                }
+            }
+        }
+    }
+    rec.tokens("cohort.seeds", cohort_seeds);
+    CHECK(cohort_seeds == single_seeds, "cohort prefill seeds differ from single prefills");
+
+    std::vector<uint32_t> tokens = single_seeds;
+    std::vector<int> at(lengths, lengths + 4);
+    for (int step = 0; step < 5; ++step) {
+        const std::vector<int> active = step < 3 ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{0, 2};
+        std::vector<vf::DecodeLane> lanes;
+        for (int lane : active) {
+            lanes.push_back({static_cast<vf::Session*>(batch[lane]), tokens[lane], at[lane]});
+        }
+        std::vector<uint32_t> next(lanes.size());
+        std::vector<float> margins(lanes.size());
+        ok(vf_flash_decode_batch(lanes.data(), lanes.size(), next.data(), margins.data(), error_buffer,
+                                 sizeof(error_buffer)), "batch decode");
+        for (size_t i = 0; i < active.size(); ++i) {
+            const int lane = active[i];
+            const uint32_t expect = decode(singles[lane], tokens[lane], at[lane], logits);
+            const float margin = vf::top_two_margin(logits);
+            CHECK(next[i] == expect, "batch width %zu lane %d step %d token", active.size(), lane, step);
+            CHECK(std::memcmp(&margin, &margins[i], 4) == 0,
+                  "batch width %zu lane %d step %d margin %.9g vs single %.9g", active.size(), lane, step,
+                  margins[i], margin);
+            tokens[lane] = expect;
+            ++at[lane];
+        }
+        rec.tokens("batch.next" + std::to_string(step), next);
+        rec.floats("batch.margins" + std::to_string(step), margins);
+    }
+
+    uint64_t moe[3], qsa[4], singleton[5], hc[2];
+    vf_flash_decode_moe_counts(moe);
+    vf_flash_qsa_counts(qsa);
+    vf_flash_singleton_counts(singleton);
+    vf_flash_hc_v2_counts(hc);
+    std::printf("   routes: fused MoE layers %" PRIu64 ", GDN decode %" PRIu64 ", prework %" PRIu64
+                ", TB12 %" PRIu64 ", Q/K prep %" PRIu64 ", indexed QSA %" PRIu64 ", singleton rows %" PRIu64
+                ", NAX rows %" PRIu64 ", portable rows %" PRIu64 ", HC-v2 %" PRIu64 ", PLE packed %" PRIu64
+                ", gate/up %" PRIu64 ", epilogue %" PRIu64 ", HC bulk %" PRIu64 "\n",
+                moe[0], vf_flash_gdn_decode_count(), vf_flash_gdn_prefill_prework_count(),
+                vf::gdn::tb12_counts.calls, vf_flash_qk_prep_count(), vf_flash_qsa_indexed_decode_count(),
+                singleton[0], qsa[2], qsa[1], hc[0], vf_flash_ple_packed_count(),
+                vf::flash_prefill_moe::usage.calls, vf::flash_moe_epilogue::usage.combine_calls,
+                vf::flash_hc_bulk::norm_calls);
+    if (fused) {
+        CHECK(moe[0] > 0 && vf_flash_gdn_decode_count() > 0 && vf_flash_gdn_prefill_prework_count() > 0 &&
+              vf::gdn::tb12_counts.calls > 0 && vf_flash_qk_prep_count() > 0 && singleton[0] > 0 &&
+              vf_flash_ple_packed_count() > 0 && vf::flash_moe_epilogue::usage.combine_calls > 0,
+              "a fused route was not taken");
+    } else {
+        // The MTP head binds its fused expert kernels in every mode (one layer per draft);
+        // trunk MoE layers stay on the stock gathered QMM here.
+        CHECK(moe[0] <= mtp_stats[1] + 1 && vf_flash_gdn_decode_count() == 0 && vf_flash_gdn_prefill_prework_count() == 0 &&
+              vf::gdn::tb12_counts.calls == 0 && vf_flash_qk_prep_count() == 0 && singleton[0] == 0 &&
+              vf_flash_qsa_indexed_decode_count() == 0 && hc[0] == 0 && qsa[2] == 0 &&
+              vf::flash_prefill_moe::usage.calls == 0 && vf::flash_moe_epilogue::usage.combine_calls == 0,
+              "the stock control took a fused route");
+    }
+
+    for (auto* s : singles) vf_text_session_free(s);
+    for (auto* s : cohort) vf_text_session_free(s);
+    for (auto* s : batch) vf_text_session_free(s);
+    vf_text_session_free(a);
+    vf_text_session_free(b);
+    vf_text_model_free(handle);
+    rec.save(out_path);
+    std::printf("   e2e %s: %d failure(s)\n", fused ? "fused" : "stock", failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// Route switches per mode. Fused modes start from the scoped Flash JSONL defaults.
+const std::map<std::string, std::vector<std::pair<const char*, const char*>>>& modes() {
+    static const std::map<std::string, std::vector<std::pair<const char*, const char*>>> table{
+        {"stock", {{"VESPERFORGE_FLASH_DECODE_MOE", "0"}, {"VESPERFORGE_FLASH_PREFILL_GATE_UP", "0"},
+                   {"VESPERFORGE_FLASH_MOE_EPILOGUE", "0"}, {"VESPERFORGE_FLASH_QSA_INDEXED_DECODE", "0"},
+                   {"VESPERFORGE_FLASH_BATCH_INDEXED_QSA", "0"}, {"VESPERFORGE_FLASH_PREP_QK", "0"},
+                   {"VESPERFORGE_FLASH_BATCH_QK_PREP", "0"}, {"VESPERFORGE_FLASH_QSA_INDEX_BANK", "0"},
+                   {"VESPERFORGE_FLASH_QSA_F32_BANK", "0"}, {"VESPERFORGE_PLE_PACKED_ROW", "0"},
+                   {"VESPERFORGE_FLASH_QSA_SINGLETON", "0"}, {"VESPERFORGE_FLASH_QSA_TOPK", "0"},
+                   {"VESPERFORGE_FLASH_QSA_PAIR", "0"}, {"VESPERFORGE_QSA_NATIVE", "0"},
+                   {"VESPERFORGE_FLASH_HC_V2", "0"}, {"VESPERFORGE_FLASH_HC_CROSS_WRITE", "0"},
+                   {"VESPERFORGE_FLASH_PREFILL_HC_BULK", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "0"},
+                   {"VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX", "0"},
+                   {"VESPERFORGE_FLASH_EXACT_ROUTER_SELECT", "0"}, {"VESPERFORGE_FLASH_BATCH_HOIST", "0"}}},
+        // Every exact-preserving fused route, the NAX QSA prefill kept on the portable control.
+        {"fused", {{"VESPERFORGE_FLASH_HC_V2", "0"}, {"VESPERFORGE_FLASH_HC_CROSS_WRITE", "0"},
+                   {"VESPERFORGE_QSA_NATIVE", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "1"},
+                   {"VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX", "1"}}},
+        // Production Flash JSONL routes, including HC-v2 / cross-write and NAX QSA prefill.
+        {"fused-all", {{"VESPERFORGE_FLASH_ROUTER_GEMV", "1"}, {"VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX", "1"}}},
+    };
+    return table;
+}
+
+int spawn(const std::string& self, const std::string& mode, const std::string& geo, const std::string& out) {
+    std::string command;
+    for (const auto& [key, value] : modes().at(mode)) {
+        command += std::string(key) + "=" + value + " ";
+    }
+    command += "'" + self + "' e2e-run " + mode + " " + geo + " '" + out + "'";
+    std::printf("-- %s\n", command.c_str());
+    std::fflush(stdout);
+    const int status = std::system(command.c_str());
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+bool compare(const std::string& lhs_path, const std::string& rhs_path, const char* label) {
+    const auto lhs = Recorder::load(lhs_path);
+    const auto rhs = Recorder::load(rhs_path);
+    bool same = lhs.names == rhs.names && !lhs.names.empty();
+    size_t first = 0;
+    float worst = 0;
+    int different = 0;
+    for (size_t i = 0; i < std::min(lhs.rows.size(), rhs.rows.size()); ++i) {
+        const auto& a = lhs.rows[i];
+        const auto& b = rhs.rows[i];
+        if (a.size() != b.size() || std::memcmp(a.data(), b.data(), 4 * a.size()) != 0) {
+            if (different++ == 0) {
+                first = i;
+            }
+            same = false;
+            if (a.size() == b.size() && lhs.names[i].find("tokens") == std::string::npos &&
+                lhs.names[i].find("verify") == std::string::npos && lhs.names[i].find("next") == std::string::npos) {
+                for (size_t j = 0; j < a.size(); ++j) {
+                    worst = std::max(worst, std::abs(a[j] - b[j]));
+                }
+            }
+        }
+    }
+    std::printf("== %s: %zu readouts, %s", label, lhs.rows.size(), same ? "bit-identical (0 ULP)" : "DIFFER");
+    if (!same && different > 0) {
+        std::printf(" (%d differ, first %s, max |diff| %g)", different, lhs.names[first].c_str(), worst);
+    }
+    std::printf("\n");
+    return same;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const std::string command = argc > 1 ? argv[1] : "all";
+    if (command == "e2e-run") {
+        const std::string mode = argv[2];
+        const auto g = geometry(argv[3]);
+        try {
+            return run_e2e(g, mode != "stock", argv[4]);
+        } catch (const std::exception& e) {
+            std::printf("FAIL e2e %s: %s\n", mode.c_str(), e.what());
+            return 1;
+        }
+    }
+    std::string geo = "a3b";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--geometry") {
+            geo = argv[i + 1];
+        }
+    }
+    const auto g = geometry(geo);
+    mx::set_default_device(mx::Device::gpu);
+    const auto& info = mx::device_info();
+    if (auto it = info.find("architecture"); it != info.end()) {
+        if (const auto* arch = std::get_if<std::string>(&it->second)) {
+            std::printf("device %s, geometry %s\n", arch->c_str(), geo.c_str());
+        }
+    }
+    if (command == "components" || command == "all") {
+        try {
+            k1_router(g);
+            k2_decode_moe(g);
+            k3_prefill(g);
+            k4_gdn(g);
+            k5_qsa(g);
+            k6_ple(g);
+            k7_hc_v2(g);
+        } catch (const std::exception& e) {
+            CHECK(false, "component exception: %s", e.what());
+        }
+        std::printf("components: %d failure(s)\n", failures);
+    }
+    if (command == "e2e" || command == "all") {
+        const std::string self = argv[0];
+        const std::string dir = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp";
+        std::map<std::string, std::string> outputs;
+        std::map<std::string, int> status;
+        for (const auto* mode : {"stock", "fused", "fused-all"}) {
+            outputs[mode] = dir + "/e2e_" + geo + "_" + mode + ".bin";
+            status[mode] = spawn(self, mode, geo, outputs[mode]);
+            CHECK(status[mode] == 0, "e2e %s run failed", mode);
+        }
+        if (status["stock"] == 0 && status["fused"] == 0) {
+            CHECK(compare(outputs["stock"], outputs["fused"], "stock vs fused (exact routes)"),
+                  "fused routes differ from the stock control");
+        }
+        if (status["stock"] == 0 && status["fused-all"] == 0) {
+            // HC-v2 and NAX QSA prefill follow oMLX rounding: reported, not asserted.
+            compare(outputs["stock"], outputs["fused-all"], "stock vs fused-all (HC-v2, NAX prefill)");
+        }
+    }
+    std::printf("%s: %d failure(s)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures == 0 ? 0 : 1;
+}
