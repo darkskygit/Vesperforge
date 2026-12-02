@@ -1,0 +1,123 @@
+# Third-party notices
+
+Vesperforge is licensed under `AGPL-3.0-only` (see [LICENSE](LICENSE)). The
+components below keep their own licenses and copyright notices. Apache-2.0 and
+MIT code may be combined into an AGPL-3.0 work; the combined binaries are
+distributed under `AGPL-3.0-only`, and the original notices travel with the
+source.
+
+## License boundary
+
+| Path | License | What |
+| --- | --- | --- |
+| everything not listed below | AGPL-3.0-only | Rust runtime, C++20/Metal operators, tests and tools |
+| `native/vendor/omlx_glm/` | Apache-2.0 | GLM KDA prework, NAX indexer, sparse MLA, router and HC mix kernels from oMLX |
+| `native/vendor/omlx_qsa/` | Apache-2.0; parts MIT | QSA dispatch, NAX, decode-select and indexed-decode kernels from oMLX; indexed reduction adapts Apple MLX `sdpa_vector.h` (MIT, `MLX_LICENSE.txt`); MLX-Serve notice in `MLX_SERVE_LICENSE.txt` |
+| `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
+| `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
+| `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
+| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile; license text in `native/vendor/omlx_qsa/` |
+| `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
+
+Every file under `native/vendor/` starts with `SPDX-License-Identifier:
+Apache-2.0` and records the SHA-256 of the upstream source it was taken from.
+Files outside `native/vendor/` that adapt an upstream algorithm say so in a
+header comment and are listed under [Numerical references](#numerical-references).
+
+## Linked libraries
+
+| Component | Version | License | Use |
+| --- | --- | --- | --- |
+| [Apple MLX](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) | `0.32.5` | [MIT](https://github.com/ml-explore/mlx/blob/v0.32.5/LICENSE) | Arrays, quantized matmul, SDPA and Metal kernel JIT; `libmlx.dylib` and its `libjaccl.dylib` are linked from `MLX_ROOT` |
+| macOS frameworks | system | Apple SDK | Foundation, CoreFoundation, CoreGraphics, ImageIO, Metal, Accelerate |
+
+## Cargo dependencies
+
+| Crate | Locked version | License | Use |
+| --- | --- | --- | --- |
+| `minijinja`, `minijinja-contrib` | `2.24.0` | Apache-2.0 | Chat template rendering with Python compatibility helpers |
+| `tokenizers` | `0.22.2` | Apache-2.0 | Checkpoint tokenizer (`onig` feature) |
+| `serde`, `serde_json` | `1.0.229`, `1.0.154` | MIT OR Apache-2.0 | Config, request and report serialization |
+| `rayon` | `1.12.0` | MIT OR Apache-2.0 | Host-side parallel weight packing |
+| `libc` | `0.2.191` | MIT OR Apache-2.0 | Mach memory statistics and private pipes |
+| `cc` | `1.12.0` | MIT OR Apache-2.0 | Build-time C++ driver |
+
+`Cargo.lock` records the full graph, including the transitive `onig` and
+`onig_sys` crates.
+
+## Numerical references
+
+The native ports were checked against these Python implementations. None of
+them is linked; the hashes identify the exact files the parity probes used.
+
+oMLX `0.8.4` (app build `3980`, commit
+[`bc55984a`](https://github.com/jundot/omlx/tree/bc55984ab090682c2ea90876f5e64afe5cfd67a4),
+[Apache-2.0](https://github.com/jundot/omlx/blob/v0.8.4/LICENSE)) bundles
+[MLX-VLM `0.8.1`](https://github.com/Neywa-Labs/mlx-vlm/releases/tag/v0.8.1)
+([MIT](https://github.com/Neywa-Labs/mlx-vlm/blob/v0.8.1/LICENSE)) and
+[MLX-LM `0.32.3.dev8+g0d4d3d04f`](https://github.com/ml-explore/mlx-lm/commit/0d4d3d04f)
+([MIT](https://github.com/ml-explore/mlx-lm/blob/0d4d3d04f/LICENSE)). oMLX
+`0.8.4` also served the end-to-end reference responses.
+
+| Native port | Reference |
+| --- | --- |
+| Vision tower and preprocessing, `native/vision.cpp`, `src/vision.rs` | `qwen4_exp/vision.py`, `qwen3_vl/vision.py`; preprocessing follows `Qwen3VLImageProcessor` and Qwen2-VL smart resize from Hugging Face Transformers ([processor](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen3_vl/processing_qwen3_vl.py), [resize](https://github.com/huggingface/transformers/blob/v5.22.2/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py)); Pillow `13.0.0` bicubic |
+| Gated DeltaNet and QSA, `native/attention.hpp` | oMLX `mlx_vlm_qwen4_exp_compat` `language.py`, `attn_fused.py`, `qsa_fast.py`; scan follows `qwen3_5/gated_delta.py` (credits MLX-LM `0.31.3`) |
+| Per-layer embeddings, `native/ple.hpp` | `qwen4_exp/language.py`: `Qwen4ExpNGramEmbedding`, `ShardedEmbedding`, `Qwen4ExpPLELayer` |
+| Hyper-connections and MoE, `native/text.cpp`, `native/text_weights.hpp` | `qwen4_exp/language.py`, `qwen3_5_moe/language.py`, MLX-LM `switch_layers.py` |
+| Q/K preparation, `native/flash_qk_prep.hpp` | oMLX `attn_fused.py` (Apache-2.0) |
+| MOSS-Image, `native/moss*.cpp` | ComfyUI `comfy/ldm/moss_image/model.py`, `comfy/text_encoders/moss_image.py`, `comfy/text_encoders/qwen35.py`, FLUX.2 latent unpacking in `comfy/ldm/models/autoencoder.py`; SGM Uniform Euler schedule with flow shift 5. Model and training configuration by [OpenMOSS](https://github.com/OpenMOSS/MOSS-Image) |
+
+### Source hashes
+
+Paths are relative to `Contents/Resources/Python/framework-mlx-base/lib/python3.11/site-packages/`
+inside the oMLX `0.8.4` app bundle.
+
+| Path | SHA-256 |
+| --- | --- |
+| `mlx/include/mlx/mlx.h` | `aa56f7087ad501c5575081752b0da4b7494df0cdc485c5a28bcf57dd870184a2` |
+| `mlx/lib/libmlx.dylib` | `19abd11f9eeed70931098cb2eec5c62517a7131f0bba4c29f91c07af512ece71` |
+| `mlx_vlm/models/qwen4_exp/language.py` | `ecfb59d24d7b40ed4b2e16f16a20a92752859ef99d1cfaf79539eb3ad6f57f88` |
+| `mlx_vlm/models/qwen4_exp/config.py` | `50db0f30861901e7a49883feda9bf3eb1b528149216fae80c56f2f8719b41867` |
+| `mlx_vlm/models/qwen4_exp/vision.py` | `a1db23800b564caaedcc79d6a27d76e3186b9315cb68b612d61afbfa69487600` |
+| `mlx_vlm/models/qwen3_vl/vision.py` | `9885d83cf85e037a88f8364817007094a82b5941d49e909d2d9fe11b5e03bf6c` |
+| `mlx_vlm/models/qwen3_vl/processing_qwen3_vl.py` | `bbd3c89872bef5741865ba8397aad184466cdf5a36d84c0b0a48cc5bb5f5fb5d` |
+| `mlx_vlm/models/qwen3_5/language.py` | `2e45aedaa9a85755c7072f9e40e7376810a2309484f1dbe0e5fe7603b19e42c1` |
+| `mlx_vlm/models/qwen3_5/gated_delta.py` | `71da97ef25a013e185c4d19168b39c452b90f40d5462f4d08ff084a82e922d2f` |
+| `mlx_vlm/models/qwen3_5_moe/language.py` | `863d237b23a7178a978a7fcada8bdde8a743e26c47a2da01d671796324b9ae9a` |
+| `mlx_lm/models/switch_layers.py` | `438e000aa28c69f1ec9b0862e015355c36ef033d7f4bbabada577792b4217673` |
+
+Paths relative to oMLX
+[`omlx/patches/mlx_vlm_qwen4_exp_compat/`](https://github.com/jundot/omlx/tree/v0.8.4/omlx/patches/mlx_vlm_qwen4_exp_compat):
+
+| Path | SHA-256 |
+| --- | --- |
+| `__init__.py` | `d2d163805cef11cec869cbbe281fb51bd2dc93603b79f0424e50744e7b7b175c` |
+| `vendor/mlx_vlm/models/qwen4_exp/language.py` | `b981f8bdd2c6dff6981150089095e35f4ff711d34cd38351e5997bba9d903bf0` |
+| `vendor/mlx_vlm/models/qwen4_exp/config.py` | `e388b50803d06ec368a328fd77113d7a6e5c4f2bb71f8554d161521c075df412` |
+| `vendor/mlx_vlm/models/qwen4_exp/attn_fused.py` | `6ff5d5c5246c945df74a6f7fc04e8c309652848af9632e3b4148149faea3c893` |
+| `vendor/mlx_vlm/models/qwen4_exp/qsa_fast.py` | `72e5dba28c36cd6a4d25682cbb96acd3097111465e7d4c797be0a28fabbc96e3` |
+| `vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py` | `a9329b45bcff249297c902b83c919488aeda4a820125ce983bae99d1373b8857` |
+
+### Vendored kernels
+
+| Header | Upstream source (oMLX `0.8.4`) | Upstream SHA-256 |
+| --- | --- | --- |
+| `omlx_qsa/dispatch.hpp` | [`sparse_index/csrc/dsa_indexer.cpp`](https://github.com/jundot/omlx/blob/bc55984ab090682c2ea90876f5e64afe5cfd67a4/omlx/custom_kernels/sparse_index/csrc/dsa_indexer.cpp), [`attention/csrc/sparse_gqa_attention.cpp`](https://github.com/jundot/omlx/blob/bc55984ab090682c2ea90876f5e64afe5cfd67a4/omlx/custom_kernels/attention/csrc/sparse_gqa_attention.cpp); resolves oMLX metallibs next to the loaded `libmlx.dylib` | — |
+| `omlx_qsa/nax_source.hpp` | `qwen4_exp/qsa_nax.py`, compiled unmodified on NAX GPUs | `a9329b45…8857` |
+| `omlx_qsa/decode_select_source.hpp`, `omlx_qsa/indexed_decode_source.hpp` | `qwen4_exp/qsa_fast.py` | `72e5dba2…96e3` |
+| `omlx_gdn/decode_source.hpp` | `omlx/patches/qwen35_gdn_prework.py` | `60062ff1…298ef9d` |
+| `omlx_gdn/tb12_source.hpp` | `custom_kernels/attention/gated_delta.py` | `ed383cc5…62a6c` |
+| `omlx_moe/split_gate_up.hpp` | `omlx/patches/m5_gather_qmm_nax.py` | `a5ca8e9f…b557` |
+| `omlx_hc/v2_source.hpp` | `hc_fused.py`, `hc_projection.py` | in header |
+| `omlx_row_exact_qmv/source.hpp` | `omlx/patches/row_exact_qmv.py`, `omlx/patches/moe_verify_gather.py` | in header |
+| `omlx_router/*.hpp` | `omlx/patches/qwen35_moe_router.py` | `7ae83d75…9d72` |
+| `omlx_glm/kda_prework.hpp` | `omlx/patches/glm53_kda_prework.py` | in header |
+| `omlx_glm/indexer_nax.hpp` | `omlx/patches/glm_moe_dsa/indexer_nax.py` | in header |
+| `omlx_glm/sparse_mla_nax.hpp` | `omlx/patches/glm_moe_dsa/sparse_mla_nax.py` | in header |
+| `omlx_glm/router_source.hpp`, `omlx_glm/hc_mix_source.hpp` | `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py` | in header |
+
+The adaptations keep upstream arithmetic and reduction order unless the header
+says otherwise (for example the double-buffered tile and plain SwiGLU in
+`split_gate_up.hpp`). Keep the `LICENSE`, `MLX_LICENSE.txt` and
+`MLX_SERVE_LICENSE.txt` files and the header notices when editing these files.
