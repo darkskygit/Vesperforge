@@ -29,7 +29,14 @@ header comment and are listed under [Numerical references](#numerical-references
 | Component | Version | License | Use |
 | --- | --- | --- | --- |
 | [Apple MLX](https://github.com/ml-explore/mlx/releases/tag/v0.32.5) | `0.32.5` | [MIT](https://github.com/ml-explore/mlx/blob/v0.32.5/LICENSE) | Arrays, quantized matmul, SDPA and Metal kernel JIT; `libmlx.dylib` and its `libjaccl.dylib` are linked from `MLX_ROOT` |
+| [metal-cpp](https://developer.apple.com/metal/cpp/) | bundled with MLX `0.32.5` | Apache-2.0 | Header-only C++ Metal bindings compiled into the native layer |
 | macOS frameworks | system | Apple SDK | Foundation, CoreFoundation, CoreGraphics, ImageIO, Metal, Accelerate |
+
+Release archives redistribute the unmodified `libmlx.dylib`, `libjaccl.dylib`
+and `mlx.metallib` from the `mlx-metal` `0.32.5` wheel
+(`macosx_26_0_arm64`) in `lib/`, with the MLX MIT license as
+`lib/MLX-LICENSE` and the metal-cpp Apache-2.0 license as
+`lib/METAL-CPP-LICENSE`.
 
 ## Cargo dependencies
 

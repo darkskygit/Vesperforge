@@ -6,6 +6,7 @@ use std::{
 fn main() {
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-env-changed=MLX_ROOT");
+    println!("cargo:rerun-if-env-changed=VESPERFORGE_PORTABLE_RELEASE");
     assert_eq!(
         env::var("CARGO_CFG_TARGET_OS").as_deref(),
         Ok("macos"),
@@ -55,7 +56,12 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=dylib=mlx");
     println!("cargo:rustc-link-lib=dylib=objc");
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    // Release archives ship `libmlx.dylib` and `mlx.metallib` in `../lib`
+    // next to `bin/`; portable builds record only that relative path.
+    if env::var_os("VESPERFORGE_PORTABLE_RELEASE").is_none_or(|value| value != "1") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
+    }
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../lib");
 
     // These entry points remain available to callers of the legacy C ABI.
     for (binary, symbol) in [

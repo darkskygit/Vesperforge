@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (leave empty for dry run)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: aarch64-apple-darwin
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      VESPERFORGE_PORTABLE_RELEASE: "1"
+      RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Resolve version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          serve=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/vf-serve/Cargo.toml | head -1)
+          [[ "$version" == "$serve" ]] || { echo "::error::Cargo.toml $version != vf-serve $serve"; exit 1; }
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$RELEASE_TAG" == "v$version" ]] || {
+              echo "::error::tag $RELEASE_TAG does not match Cargo.toml version $version"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=vesperforge-$version-aarch64-apple-darwin" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Apple MLX
+        run: |
+          tools/release.sh mlx "$RUNNER_TEMP/mlx-sdk"
+          echo "MLX_ROOT=$RUNNER_TEMP/mlx-sdk/mlx" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-D warnings --remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=." >> "$GITHUB_ENV"
+          echo "CXXFLAGS=-ffile-prefix-map=$GITHUB_WORKSPACE=. -ffile-prefix-map=$RUNNER_TEMP=/tmp -ffile-prefix-map=$HOME=~" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: cargo build --workspace --bins --release --locked
+
+      - name: Test
+        run: DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace --lib --bins --tests --release --locked
+
+      - name: Package
+        run: tools/release.sh package "${{ steps.version.outputs.version }}" "$MLX_ROOT" dist
+
+      - name: Relocated smoke test
+        run: |
+          rm -rf "$RUNNER_TEMP/mlx-sdk"
+          tools/release.sh smoke "dist/${{ steps.version.outputs.name }}"
+          otool -L "dist/${{ steps.version.outputs.name }}/bin/vesperforge"
+          otool -l "dist/${{ steps.version.outputs.name }}/bin/vesperforge" | grep -A2 LC_RPATH
+
+      - name: Archive
+        run: tools/release.sh archive "dist/${{ steps.version.outputs.name }}"
+
+      # Branch dry runs keep the archive as a run artifact; tagged runs attach
+      # it to the release instead.
+      - uses: actions/upload-artifact@v4
+        if: env.RELEASE_TAG == ''
+        continue-on-error: true
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: |
+            dist/${{ steps.version.outputs.name }}.tar.gz
+            dist/${{ steps.version.outputs.name }}.tar.gz.sha256
+
+      - name: Publish release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.version.outputs.name }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          Prebuilt Vesperforge for Apple silicon (macOS 26.2 or newer), bundling Apple MLX 0.32.5 (\`libmlx.dylib\`, \`mlx.metallib\`).
+
+          \`\`\`sh
+          brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
+          brew install vesperforge
+          \`\`\`
+
+          SHA-256: \`$(cut -d' ' -f1 "dist/$NAME.tar.gz.sha256")\`
+          EOF
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256" \
+            --verify-tag --title "Vesperforge $RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md"

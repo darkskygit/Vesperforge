@@ -128,7 +128,23 @@ either upstream runtime on Apple silicon):
 All rows run the release binaries with default flags (`--precision auto`)
 and no environment overrides.
 
-## Building
+## Install
+
+Prebuilt releases target Apple silicon on macOS 26.2 or newer and bundle Apple
+MLX `0.32.5` (`libmlx.dylib`, `mlx.metallib`); no Python or MLX install is
+needed.
+
+```sh
+brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
+brew install vesperforge
+```
+
+The archives are also attached to each
+[GitHub release](https://github.com/darkskygit/Vesperforge/releases):
+`bin/` holds the binaries and `lib/` the bundled MLX they load through
+`@executable_path/../lib`, so the unpacked directory can live anywhere.
+
+### From source
 
 Requirements: macOS on Apple silicon, Rust 1.85 or newer, and Apple MLX
 `0.32.5` headers and `libmlx.dylib`. NAX kernels need an M5-class GPU; other
@@ -140,10 +156,14 @@ cargo build --workspace --bins --release --locked
 cargo test --workspace --release --locked
 ```
 
-Without `MLX_ROOT`, `build.rs` also checks for the MLX framework bundled with an
-installed [oMLX](https://github.com/jundot/omlx) app; all sparse-attention,
-sampling, diffusion and super-resolution Metal kernels compile inline and run on
-any standard MLX `0.32.5` installation without external `.metallib` files.
+`tools/release.sh mlx <dir>` fetches the pinned MLX `0.32.5` headers and
+libraries from the `mlx-metal` wheel into `<dir>/mlx`. Without `MLX_ROOT`,
+`build.rs` also checks for the MLX framework bundled with an installed
+[oMLX](https://github.com/jundot/omlx) app; all sparse-attention, sampling,
+diffusion and super-resolution Metal kernels compile inline and run on any
+standard MLX `0.32.5` installation without external `.metallib` files.
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which builds, tests,
+packages and publishes the release archive.
 
 ## Usage
 
@@ -268,7 +288,9 @@ configuration.
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
 | `docs/` | Subsystem architecture and protocol specifications (`architecture.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
 | `tests/` | Native operator parity suites, Rust integration tests and Python harness tests |
-| `tools/` | Validation, quality and benchmark harnesses |
+| `tools/` | Validation, quality and benchmark harnesses; `release.sh` release packaging |
+| `Formula/` | Homebrew formula for the prebuilt release |
+| `site/` | `vesperforge.dev` landing page and Cloudflare Worker |
 
 ## License
 
