@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // vesperforge.dev: static pages built by Vite (dist). The Worker sends www to the apex, answers
+  // /healthz and adds security and cache headers; everything else is the assets.
+  "name": "vesperforge-site",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-11-01",
+  "routes": [
+    { "pattern": "vesperforge.dev", "custom_domain": true },
+    { "pattern": "www.vesperforge.dev", "custom_domain": true }
+  ],
+  "workers_dev": false,
+  "assets": {
+    "directory": "dist",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  },
+  "observability": { "enabled": true }
+}

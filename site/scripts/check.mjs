@@ -1,0 +1,146 @@
+// Static gates for the built site and its sources. Run after `npm run build`:
+//   node scripts/check.mjs
+// Each failure prints what broke and where; the exit code is the number of failures.
+import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import worker, { CSP } from "../worker/index.js";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const failures = [];
+const fail = (what) => failures.push(what);
+const read = (p) => readFileSync(join(root, p), "utf8");
+
+/** Every file under `dir` (relative to the site), skipping dependencies and output. */
+function files(dir, skip = ["node_modules", "dist", ".wrangler", "shots"]) {
+  const out = [];
+  const walk = (d) => {
+    for (const name of readdirSync(join(root, d))) {
+      if (skip.includes(name)) continue;
+      const p = join(d, name);
+      if (statSync(join(root, p)).isDirectory()) walk(p);
+      else out.push(p);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+// ---------------------------------------------------------------- the built pages
+const pages = ["dist/index.html", "dist/404.html"];
+for (const p of pages) if (!existsSync(join(root, p))) fail(`${p} is missing: run npm run build first`);
+if (failures.length) finish();
+
+const html = Object.fromEntries(pages.map((p) => [p, read(p)]));
+const css = readdirSync(join(root, "dist/assets")).filter((f) => f.endsWith(".css")).map((f) => read(join("dist/assets", f))).join("\n");
+
+for (const [p, h] of Object.entries(html)) {
+  // The CSP allows no inline styles or scripts.
+  if (/\sstyle\s*=/i.test(h)) fail(`${p}: a style= attribute (the CSP blocks inline styles)`);
+  if (/<style[\s>]/i.test(h)) fail(`${p}: a <style> element (the CSP blocks inline styles)`);
+  for (const m of h.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if (!/\ssrc=/.test(m[1]) || m[2].trim()) fail(`${p}: an inline <script> (the CSP allows only script files)`);
+  }
+  // Metadata is laid out, not joined with middle dots.
+  if (/[\u00b7\u2022\u22c5]/.test(h)) fail(`${p}: a middle dot or bullet joining text`);
+  // Everything loads from the site itself; links leave only for the repository.
+  for (const m of h.matchAll(/\s(src|href)="(https?:[^"]*)"/g)) {
+    const url = m[2];
+    const ok = m[1] === "href" && (url.startsWith("https://github.com/darkskygit/Vesperforge") || url.startsWith("https://vesperforge.dev/"));
+    if (!ok) fail(`${p}: ${m[1]}="${url}" (only the repository and vesperforge.dev may be linked; nothing external may load)`);
+  }
+  if (!/<html lang="en-US"/.test(h)) fail(`${p}: <html> without lang`);
+  if (!/<script src="\/theme\.js"><\/script>/.test(h)) fail(`${p}: theme.js must load in <head> before paint`);
+}
+
+const index = html["dist/index.html"];
+
+// The commands copy without a prompt: no "$ " inside a copied <code>, and every copy button has its code.
+const codes = new Map([...index.matchAll(/<code id="([\w-]+)">([\s\S]*?)<\/code>/g)].map((m) => [m[1], m[2]]));
+const copies = [...index.matchAll(/data-copy="([\w-]+)"/g)].map((m) => m[1]);
+if (!copies.length) fail("index.html: no copy buttons");
+for (const id of copies) {
+  const code = codes.get(id);
+  if (code === undefined) fail(`index.html: data-copy="${id}" has no <code id="${id}">`);
+  else {
+    if (/^\s*\$/m.test(code)) fail(`index.html: <code id="${id}"> has a $ prompt inside what gets copied`);
+    if (/</.test(code)) fail(`index.html: <code id="${id}"> has markup inside what gets copied`);
+  }
+}
+
+// Installation is Homebrew only: no build-from-source steps anywhere on the page.
+for (const term of ["cargo build", "cargo install", "target/release", "git clone", "MLX_ROOT", "rustup"]) {
+  if (index.includes(term)) fail(`index.html: "${term}" (the page installs with Homebrew only)`);
+}
+const install = codes.get("cmd-install") ?? "";
+if (!/^brew tap darkskygit\/vesperforge https:\/\/github\.com\/darkskygit\/Vesperforge\nbrew install vesperforge$/.test(install)) fail("index.html: <code id=\"cmd-install\"> is not the brew tap and install");
+
+// The page speaks to people, not to kernel authors: no internal implementation names in what it says.
+const text = index
+  .replace(/<head>[\s\S]*?<\/head>/, " ")
+  .replace(/<(script|svg)\b[\s\S]*?<\/\1>/g, " ")
+  .replace(/<[^>]+>/g, " ");
+const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja"];
+for (const term of JARGON) if (new RegExp(`(^|[^\\w-])${term}([^\\w-]|$)`).test(text)) fail(`index.html: internal term "${term}" in the page copy`);
+
+// ---------------------------------------------------------------- styles
+const siteCss = read("src/site.css").replace(/\/\*[\s\S]*?\*\//g, "");
+// Colors live only in src/tokens.css.
+const COLOR = /#[0-9a-f]{3,8}\b|\b(rgba?|hsla?|oklch|oklab|lab|lch|color)\(|\b(white|black|red|green|blue|gray|grey|orange|yellow|purple)\b(?!-)/gi;
+for (const m of siteCss.matchAll(COLOR)) fail(`src/site.css: color literal "${m[0]}" (colors belong in src/tokens.css)`);
+// Two weights: 400 and 500.
+for (const m of [...siteCss.matchAll(/font-weight:\s*([^;]+);/g)]) {
+  if (!/^var\(--w-(regular|medium)\)$/.test(m[1].trim())) fail(`src/site.css: font-weight ${m[1]} (use var(--w-regular) or var(--w-medium))`);
+}
+for (const m of read("src/tokens.css").matchAll(/--w-\w+:\s*(\d+)/g)) if (!["400", "500"].includes(m[1])) fail(`src/tokens.css: weight ${m[1]}`);
+// The first paint never moves: no keyframe animations, and transitions only after data-ready with motion allowed.
+if (/@keyframes|animation\s*:/.test(siteCss)) fail("src/site.css: an animation (the page must paint still)");
+const gated = siteCss.match(/@media \(prefers-reduced-motion: no-preference\) \{\s*:root\[data-ready\][\s\S]*?\n\}/);
+const ungated = gated ? siteCss.replace(gated[0], "") : siteCss;
+if (/transition(-property|-duration)?\s*:/.test(ungated)) fail("src/site.css: a transition outside the reduced-motion and data-ready gate");
+if (/style-src[^;]*unsafe-inline/.test(CSP)) fail("worker: the CSP allows unsafe-inline styles");
+if (/\sstyle\s*=/.test(css)) fail("dist css: unexpected");
+
+// ---------------------------------------------------------------- open-source hygiene
+// Nothing local leaks into what ships: no home directories, private addresses or email addresses.
+// Maintainers can add their own patterns without committing them: SITE_DENY="one,two" (regexes).
+const LEAKS = [/\/(Users|home)\/[\w.-]+/, /\b(10\.\d+|192\.168)\.\d+\.\d+\b/, /[\w.+-]+@[\w-]+\.[a-z]{2,}\b/i];
+for (const extra of (process.env.SITE_DENY ?? "").split(",").filter(Boolean)) LEAKS.push(new RegExp(extra, "i"));
+for (const p of files(".")) {
+  if (/\.(woff2?|png|webp|ico)$/.test(p) || p === "package-lock.json") continue;
+  const body = read(p).replace(/127\.0\.0\.1(:\d+)?/g, "loopback");
+  for (const re of LEAKS) {
+    const m = body.match(re);
+    if (m && p !== "scripts/check.mjs") fail(`${p}: "${m[0]}" should not ship`);
+  }
+  if (/[\u00b7]/.test(body) && !p.endsWith(".md")) fail(`${p}: a middle dot`);
+}
+
+// ---------------------------------------------------------------- the Worker
+const assets = (status, type, body = "x") => ({ ASSETS: { fetch: async () => new Response(body, { status, headers: { "content-type": type } }) } });
+const res = await worker.fetch(new Request("https://vesperforge.dev/"), assets(200, "text/html; charset=utf-8"));
+const csp = res.headers.get("content-security-policy") ?? "";
+if (!/(^|; )style-src 'self'(;|$)/.test(csp)) fail(`worker: HTML CSP lacks style-src 'self': ${csp}`);
+if (!/(^|; )default-src 'self'(;|$)/.test(csp)) fail("worker: HTML CSP lacks default-src 'self'");
+if (/unsafe-/.test(csp)) fail("worker: HTML CSP has an unsafe- source");
+for (const h of ["x-content-type-options", "x-frame-options", "strict-transport-security", "referrer-policy"]) if (!res.headers.get(h)) fail(`worker: no ${h}`);
+const hz = await worker.fetch(new Request("https://vesperforge.dev/healthz"), assets(404, "text/html"));
+if (hz.status !== 200 || (await hz.text()) !== "ok" || !hz.headers.get("content-type")?.startsWith("text/plain")) fail("worker: /healthz is not a plain-text ok");
+const www = await worker.fetch(new Request("https://www.vesperforge.dev/a?b=1"), assets(200, "text/html"));
+if (www.status !== 301 || www.headers.get("location") !== "https://vesperforge.dev/a?b=1") fail("worker: www does not redirect to the apex");
+const nf = await worker.fetch(new Request("https://vesperforge.dev/nope"), assets(404, "text/html; charset=utf-8"));
+if (nf.status !== 404 || !nf.headers.get("content-security-policy")) fail("worker: a miss is not a 404 with the CSP");
+
+const wrangler = read("wrangler.jsonc");
+if (!/"pattern":\s*"vesperforge\.dev",\s*"custom_domain":\s*true/.test(wrangler)) fail("wrangler.jsonc: vesperforge.dev is not a custom domain");
+if (!/"not_found_handling":\s*"404-page"/.test(wrangler)) fail("wrangler.jsonc: no 404 page handling");
+
+finish();
+
+function finish() {
+  if (failures.length) {
+    console.error(failures.map((f) => `FAIL ${f}`).join("\n"));
+    console.error(`\n${failures.length} check(s) failed`);
+  } else console.log("check.mjs: all static gates pass");
+  process.exit(failures.length);
+}

@@ -1,0 +1,134 @@
+/*
+ * Vesperforge's tokens: every color of the site, and the type, spacing and corner steps.
+ * Only this file holds color values (scripts/check.mjs fails a color literal anywhere else).
+ *
+ * Palette, in OKLCH: a cool neutral graphite (hue 250, chroma at most 0.004) for ground, panels,
+ * lines and ink, like machined titanium; one cobalt blue (hue 254) only where it marks Vesperforge
+ * in the data. Buttons are plain black and white. Dark is the default (theme.js).
+ */
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --ground: oklch(0.142 0.003 250);
+  --ground-sunk: oklch(0.124 0.003 250);
+  --panel: oklch(0.174 0.003 250);
+  --panel-raise: oklch(0.204 0.004 250);
+  --hover: oklch(0.232 0.004 250);
+  --line: oklch(0.275 0.004 250);
+  --line-soft: oklch(0.222 0.004 250);
+  --guide: oklch(0.255 0.004 250);
+  --dot: oklch(0.330 0.004 250);
+  --sheen: oklch(1 0 0 / 0.04);
+  --shadow: oklch(0.04 0.003 250 / 0.6);
+
+  --ink: oklch(0.975 0.002 250);
+  --ink-2: oklch(0.845 0.003 250);
+  --ink-3: oklch(0.695 0.004 250);
+  --ink-4: oklch(0.560 0.004 250);
+
+  --accent: oklch(0.665 0.165 254);
+  --accent-text: oklch(0.760 0.130 252);
+  --accent-soft: oklch(0.665 0.165 254 / 0.14);
+  --accent-line: oklch(0.665 0.165 254 / 0.45);
+  --glow: oklch(0.665 0.165 254 / 0.045);
+
+  --btn-bg: oklch(0.965 0.002 250);
+  --btn-bg-hover: oklch(0.885 0.003 250);
+  --btn-ink: oklch(0.142 0.003 250);
+
+  --bar-track: oklch(0.215 0.004 250);
+  --bar-other: oklch(0.480 0.005 250);
+  --hatch-ground: oklch(0.215 0.004 250);
+  --hatch-line: oklch(0.440 0.005 250);
+
+  --code-bg: oklch(0.118 0.003 250);
+  --focus: oklch(0.760 0.130 252);
+  --selection: oklch(0.665 0.165 254 / 0.35);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --ground: oklch(0.985 0.002 250);
+  --ground-sunk: oklch(0.964 0.003 250);
+  --panel: oklch(1 0 0);
+  --panel-raise: oklch(0.966 0.003 250);
+  --hover: oklch(0.948 0.003 250);
+  --line: oklch(0.885 0.004 250);
+  --line-soft: oklch(0.925 0.003 250);
+  --guide: oklch(0.875 0.003 250);
+  --dot: oklch(0.835 0.003 250);
+  --sheen: oklch(1 0 0 / 0.8);
+  --shadow: oklch(0.20 0.008 250 / 0.08);
+
+  --ink: oklch(0.160 0.004 250);
+  --ink-2: oklch(0.300 0.004 250);
+  --ink-3: oklch(0.440 0.005 250);
+  --ink-4: oklch(0.540 0.005 250);
+
+  --accent: oklch(0.535 0.185 254);
+  --accent-text: oklch(0.465 0.175 254);
+  --accent-soft: oklch(0.535 0.185 254 / 0.08);
+  --accent-line: oklch(0.535 0.185 254 / 0.35);
+  --glow: oklch(0.535 0.185 254 / 0.04);
+
+  --btn-bg: oklch(0.165 0.004 250);
+  --btn-bg-hover: oklch(0.285 0.004 250);
+  --btn-ink: oklch(0.985 0.002 250);
+
+  --bar-track: oklch(0.940 0.003 250);
+  --bar-other: oklch(0.700 0.005 250);
+  --hatch-ground: oklch(0.950 0.003 250);
+  --hatch-line: oklch(0.720 0.005 250);
+
+  --code-bg: oklch(0.972 0.003 250);
+  --focus: oklch(0.465 0.175 254);
+  --selection: oklch(0.535 0.185 254 / 0.18);
+}
+
+:root {
+  /* Type: Newsreader for display, Geist for reading, Geist Mono for numbers, labels and code. */
+  --serif: "Newsreader Variable", "Newsreader", "Iowan Old Style", Georgia, serif;
+  --sans: "Geist Variable", "Geist", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Geist Mono Variable", "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* Two weights only. */
+  --w-regular: 400;
+  --w-medium: 500;
+
+  /* Spacing steps inside components; gutters between them. */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
+
+  /* Corners: an outer frame and what nests in it (inner = outer minus the padding between). */
+  --r-panel: 14px;
+  --r-control: 8px;
+  --r-chip: 4px;
+  --r-bar: 2px;
+
+  /* Opaque for masks; its color never shows. */
+  --mask-solid: oklch(0 0 0);
+
+  --wrap: 1200px;
+  --gutter: 24px;
+  --bar-h: 60px;
+
+  --ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --t-fast: 140ms;
+}
+
+@media (max-width: 639.98px) {
+  :root {
+    --gutter: 16px;
+    --bar-h: 56px;
+  }
+}

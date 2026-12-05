@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en-US" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#0b0c0e" />
+    <meta name="color-scheme" content="dark light" />
+    <title>Vesperforge: native inference for Apple silicon</title>
+    <meta name="description" content="Vesperforge runs million-token language models, image generation and upscaling natively on Apple silicon, in Rust and Metal, with an OpenAI-compatible server. No Python." />
+    <meta property="og:title" content="Vesperforge" />
+    <meta property="og:description" content="Frontier models at full speed, on the Mac on your desk." />
+    <meta property="og:url" content="https://vesperforge.dev/" />
+    <meta property="og:type" content="website" />
+    <link rel="canonical" href="https://vesperforge.dev/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/src/site.css" />
+  </head>
+  <body>
+    <a href="#main" class="skip">Skip to content</a>
+
+    <!-- Hatch for runs that stopped: referenced by the bars' class (.bar-stopped). -->
+    <svg class="defs" aria-hidden="true" focusable="false">
+      <defs>
+        <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect class="hatch-ground" width="6" height="6" />
+          <line class="hatch-line" x1="0" y1="0" x2="0" y2="6" />
+        </pattern>
+      </defs>
+    </svg>
+
+    <!-- The bar: the mark, the sections (from 960px), the theme (from 640px) and the repository. -->
+    <header class="topbar">
+      <div class="wrap topbar-in">
+        <a href="/" class="brand" aria-label="Vesperforge, home">
+          <svg viewBox="0 0 32 32" class="brand-mark" aria-hidden="true"><path d="M16 4.5c.95 7.9 3.6 10.55 11.5 11.5-7.9.95-10.55 3.6-11.5 11.5-.95-7.9-3.6-10.55-11.5-11.5 7.9-.95 10.55-3.6 11.5-11.5Z" /></svg>
+          <span class="brand-name">Vesperforge</span>
+        </a>
+        <nav aria-label="Sections" class="topnav">
+          <a href="#why" data-nav="why">Why</a>
+          <a href="#apple-silicon" data-nav="apple-silicon">Apple silicon</a>
+          <a href="#benchmarks" data-nav="benchmarks">Benchmarks</a>
+          <a href="#models" data-nav="models">Models</a>
+          <a href="#quickstart" data-nav="quickstart">Quickstart</a>
+        </nav>
+        <div class="topbar-end">
+          <div role="radiogroup" aria-label="Theme" class="theme-switch theme-switch-top">
+            <button type="button" role="radio" aria-checked="true" aria-label="Dark theme" title="Dark" data-theme-choice="dark"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></svg></button>
+            <button type="button" role="radio" aria-checked="false" aria-label="Light theme" title="Light" data-theme-choice="light"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg></button>
+            <button type="button" role="radio" aria-checked="false" aria-label="System theme" title="System" data-theme-choice="system"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2" /><path d="M8 21h8M12 17v4" /></svg></button>
+          </div>
+          <a href="https://github.com/darkskygit/Vesperforge" class="btn btn-quiet btn-sm">
+            <svg viewBox="0 0 16 16" class="icon-fill" aria-hidden="true"><path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" /></svg>
+            GitHub
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- The hero: what it is on the left, the lead measurement on the right (rendered from src/data). -->
+      <section class="section hero">
+        <div class="hero-field" aria-hidden="true"></div>
+        <div class="wrap hero-in">
+          <div class="hero-copy">
+            <p class="eyebrow">Native inference for Apple silicon</p>
+            <h1 class="display">
+              <span class="display-strong">Frontier models at full speed,</span>
+              <span class="display-soft">on the Mac on your desk.</span>
+            </h1>
+            <p class="lead hero-lead">Vesperforge runs million-token language models, image generation and upscaling natively, in Rust and Metal. One brew install, no Python, and an OpenAI-compatible server for your tools.</p>
+            <div class="actions">
+              <a href="#quickstart" class="btn btn-primary">
+                Get started
+                <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 12h14M12 5l7 7-7 7" /></svg>
+              </a>
+              <a href="https://github.com/darkskygit/Vesperforge" class="btn btn-quiet">View the source</a>
+            </div>
+            <ul class="facts" aria-label="At a glance">
+              <li>AGPL-3.0-only</li>
+              <li>macOS 26.2+ on Apple silicon</li>
+              <li>OpenAI-compatible API</li>
+            </ul>
+          </div>
+          <aside class="readout" aria-label="Lead measurement">
+            <!-- render:hero-readout -->
+          </aside>
+        </div>
+      </section>
+
+      <!-- What it runs, in one line. -->
+      <section class="section strip" aria-label="Runs these models">
+        <div class="wrap strip-in">
+          <span class="eyebrow strip-label">Runs</span>
+          <ul class="strip-list">
+            <!-- render:model-strip -->
+          </ul>
+        </div>
+      </section>
+
+      <!-- [01] Why: one binary, and the server that comes with it. -->
+      <section id="why" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">01</span>Why Vesperforge</p>
+              <h2 class="headline">Native binary. No Python.</h2>
+            </div>
+            <p class="lead section-lead">One brew install puts native Apple silicon binaries on your PATH. No interpreter, no Conda environment and no wheels to match to your macOS version.</p>
+          </div>
+
+          <div class="why-grid">
+            <div class="panel serve">
+              <div class="serve-head">
+                <span class="mono-label">vesperforge-serve</span>
+                <h3 class="title">A production server that speaks the OpenAI API.</h3>
+                <p class="body">Point your SDK, agent or editor at it. Streams, tools and structured output work as they do in the cloud, on your machine.</p>
+              </div>
+              <dl class="spec-list">
+                <div class="spec-row"><dt>Responses API</dt><dd><code class="inline">POST /v1/responses</code></dd></div>
+                <div class="spec-row"><dt>Chat Completions</dt><dd><code class="inline">POST /v1/chat/completions</code></dd></div>
+                <div class="spec-row"><dt>Live streaming</dt><dd>HTTP with SSE, or WebSocket</dd></div>
+                <div class="spec-row"><dt>Structured output</dt><dd>Constrained to your JSON Schema</dd></div>
+                <div class="spec-row"><dt>Tool calls</dt><dd>Parallel, streamed as they form</dd></div>
+                <div class="spec-row"><dt>Context cache</dt><dd>Multi-turn, kept on disk</dd></div>
+                <div class="spec-row"><dt>Images</dt><dd>Generate and upscale, same server</dd></div>
+              </dl>
+            </div>
+
+            <ul class="points">
+              <li class="point">
+                <h3 class="title">Nothing to install around it</h3>
+                <p class="body">No Python, no virtual environments, no dependency drift. Self-contained native binaries with bundled Metal libraries are the whole runtime.</p>
+              </li>
+              <li class="point">
+                <h3 class="title">Verified precision</h3>
+                <p class="body">Exact arithmetic by default, with blind-tested fast plans only where certified — pass <code class="inline">--precision exact</code> to lock pure reference execution everywhere.</p>
+              </li>
+              <li class="point">
+                <h3 class="title">Open source</h3>
+                <p class="body">Licensed AGPL-3.0-only. Read it, change it and run it on your own hardware.</p>
+                <a href="https://github.com/darkskygit/Vesperforge" class="text-link">darkskygit/Vesperforge</a>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- [02] Apple silicon: what unified memory makes possible, and the memory it takes. -->
+      <section id="apple-silicon" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">02</span>Built for Apple silicon</p>
+              <h2 class="headline">Made for unified memory.</h2>
+            </div>
+            <p class="lead section-lead">On Apple silicon the GPU works in the same memory as the CPU. Vesperforge is built around it: one copy of the weights serves every session, and a million-token context fits on a desk instead of a rack of GPUs.</p>
+          </div>
+
+          <dl class="stats">
+            <div class="stat"><dt class="stat-label">Context per session</dt><dd class="stat-num">1M<span class="stat-unit">tokens</span></dd><dd class="stat-body">The full window the model was trained for, not a trimmed one.</dd></div>
+            <div class="stat"><dt class="stat-label">Sessions at once</dt><dd class="stat-num">4</dd><dd class="stat-body">Agents share one copy of the weights, each with its own context.</dd></div>
+            <div class="stat"><dt class="stat-label">Unified memory</dt><dd class="stat-num">64<span class="stat-range">to</span>512<span class="stat-unit">GB</span></dd><dd class="stat-body">From a MacBook Pro to a Mac Studio. Quiet, on your desk.</dd></div>
+          </dl>
+
+          <figure class="panel memory-map">
+            <figcaption class="map-head">
+              <h3 class="title">Four 1M-token sessions, one Mac</h3>
+              <p class="body">Peak memory of each runtime, drawn against the machine's 256 GB.</p>
+            </figcaption>
+            <!-- render:memory-map -->
+          </figure>
+        </div>
+      </section>
+
+      <!-- [03] Benchmarks: one model at a time, every number from src/data/benchmarks.js. -->
+      <section id="benchmarks" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">03</span>Benchmarks</p>
+              <h2 class="headline">Measured on the same Mac.</h2>
+            </div>
+            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings. Real multi-turn engineering sessions at full length, not short synthetic prompts.</p>
+          </div>
+
+          <div class="panel bench" data-tabs>
+            <!-- render:benchmarks -->
+          </div>
+          <p class="fine bench-note"><!-- render:bench-note --></p>
+
+          <details class="all-results">
+            <summary>
+              <span>All measurements, prefill included</span>
+              <svg viewBox="0 0 24 24" class="icon summary-icon" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+            </summary>
+            <div class="table-scroll">
+              <!-- render:full-table -->
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- [04] Models. -->
+      <section id="models" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">04</span>Models</p>
+              <h2 class="headline">Open models, ready to run.</h2>
+            </div>
+            <p class="lead section-lead">Language models load MLX-format quantized checkpoints; images load ComfyUI weights, with LoRA adapters. Upscalers take the standard Real-ESRGAN and Real-CUGAN files, no conversion.</p>
+          </div>
+          <div class="models">
+            <!-- render:models -->
+          </div>
+        </div>
+      </section>
+
+      <!-- [05] Quickstart. The prompts sit outside the copied <code>. -->
+      <section id="quickstart" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">05</span>Quickstart</p>
+              <h2 class="headline">Install with Homebrew. Run from the shell or over HTTP.</h2>
+            </div>
+            <p class="lead section-lead">Homebrew installs prebuilt native binaries for Apple silicon (macOS 26.2+). No Rust toolchain, no compiling, nothing else to set up.</p>
+          </div>
+
+          <ol class="steps">
+            <li class="step">
+              <div class="step-text">
+                <span class="step-num">01</span>
+                <h3 class="title">Install</h3>
+                <p class="body">Puts <code class="inline">vesperforge</code> and <code class="inline">vesperforge-serve</code> on your PATH.</p>
+              </div>
+              <div class="code">
+                <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-install" aria-label="Copy the install commands"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
+                <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
+$</pre><pre class="code-pre"><code id="cmd-install">brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
+brew install vesperforge</code></pre></div>
+              </div>
+            </li>
+            <li class="step">
+              <div class="step-text">
+                <span class="step-num">02</span>
+                <h3 class="title">Ask a model</h3>
+                <p class="body">Point <code class="inline">--model</code> at a checkpoint folder. Add <code class="inline">--image</code> to attach pictures.</p>
+              </div>
+              <div class="code">
+                <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-run" aria-label="Copy the run command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
+                <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
+</pre><pre class="code-pre"><code id="cmd-run">vesperforge --model ~/models/Qwen4-35B-A3B \
+  --prompt 'Explain unified memory in two sentences.'</code></pre></div>
+              </div>
+            </li>
+            <li class="step">
+              <div class="step-text">
+                <span class="step-num">03</span>
+                <h3 class="title">Start the server</h3>
+                <p class="body">Listens on <code class="inline">127.0.0.1:8080</code> with the models set in its config. See the <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/operations.md" class="text-link">operations guide</a>.</p>
+              </div>
+              <div class="code">
+                <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-serve" aria-label="Copy the server command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
+                <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
+
+$</pre><pre class="code-pre"><code id="cmd-serve">printf '%s\n' '[text_model]' 'id = "qwen4"' 'checkpoint = "./Qwen4-35B-A3B"' \
+  'lane_base_bytes = 21474836480' 'lane_bytes_per_token = 139264' > serve.toml
+vesperforge-serve --config serve.toml</code></pre></div>
+              </div>
+            </li>
+            <li class="step">
+              <div class="step-text">
+                <span class="step-num">04</span>
+                <h3 class="title">Call it</h3>
+                <p class="body">Or use any OpenAI client with its base URL set to <code class="inline">http://127.0.0.1:8080/v1</code>.</p>
+              </div>
+              <div class="code">
+                <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-call" aria-label="Copy the request"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
+                <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
+
+</pre><pre class="code-pre"><code id="cmd-call">curl http://127.0.0.1:8080/v1/responses \
+  -H 'content-type: application/json' \
+  -d '{"model": "qwen4", "stream": true, "input": "Hello"}'</code></pre></div>
+              </div>
+            </li>
+          </ol>
+
+          <div class="closing">
+            <p class="closing-text">Read the source, file an issue, or send a change.</p>
+            <div class="actions">
+              <a href="https://github.com/darkskygit/Vesperforge" class="btn btn-primary">
+                Open on GitHub
+                <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10" /></svg>
+              </a>
+              <a href="https://github.com/darkskygit/Vesperforge/tree/main/docs" class="btn btn-quiet">Read the docs</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-in">
+        <span class="footer-brand">
+          <svg viewBox="0 0 32 32" class="brand-mark brand-mark-sm" aria-hidden="true"><path d="M16 4.5c.95 7.9 3.6 10.55 11.5 11.5-7.9.95-10.55 3.6-11.5 11.5-.95-7.9-3.6-10.55-11.5-11.5 7.9-.95 10.55-3.6 11.5-11.5Z" /></svg>
+          <span>Vesperforge</span>
+          <span class="footer-license">AGPL-3.0-only</span>
+        </span>
+        <div class="footer-end">
+          <nav aria-label="Footer" class="footer-nav">
+            <a href="https://github.com/darkskygit/Vesperforge">GitHub</a>
+            <a href="https://github.com/darkskygit/Vesperforge/tree/main/docs">Docs</a>
+            <a href="https://github.com/darkskygit/Vesperforge/blob/main/LICENSE">License</a>
+          </nav>
+          <div role="radiogroup" aria-label="Theme" class="theme-switch theme-switch-foot">
+            <button type="button" role="radio" aria-checked="true" aria-label="Dark theme" title="Dark" data-theme-choice="dark"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401" /></svg></button>
+            <button type="button" role="radio" aria-checked="false" aria-label="Light theme" title="Light" data-theme-choice="light"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" /></svg></button>
+            <button type="button" role="radio" aria-checked="false" aria-label="System theme" title="System" data-theme-choice="system"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2" /><path d="M8 21h8M12 17v4" /></svg></button>
+          </div>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/site.js"></script>
+  </body>
+</html>

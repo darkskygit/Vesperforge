@@ -1,0 +1,27 @@
+{
+  "name": "vesperforge-site",
+  "private": true,
+  "type": "module",
+  "description": "vesperforge.dev: the Vesperforge landing page and its Cloudflare Worker.",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "node --test worker/index.test.mjs",
+    "check": "node scripts/check.mjs",
+    "serve": "node scripts/serve.mjs",
+    "preview": "npm run build && wrangler dev",
+    "deploy": "npm run build && npm test && node scripts/check.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "5.3.0",
+    "@fontsource-variable/geist-mono": "5.3.0",
+    "@fontsource-variable/newsreader": "5.3.0",
+    "vite": "8.3.8",
+    "wrangler": "4.160.1"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261110.1": true
+  }
+}

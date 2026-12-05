@@ -1,0 +1,131 @@
+// The Worker's redirects and headers, the numbers the page derives, and the built pages the strict
+// CSP serves (run after `npm run build`).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import worker from "./index.js";
+import { gain, num } from "../src/render.js";
+import { models, hero } from "../src/data/benchmarks.js";
+
+/** An ASSETS binding that answers every request with one status and content type. */
+function assets(status, type) {
+  return { ASSETS: { fetch: async () => new Response(status === 404 ? "not found" : "ok", { status, headers: { "content-type": type } }) } };
+}
+const get = (url, env, init) => worker.fetch(new Request(url, init), env);
+
+test("www redirects to the apex, keeping the path and query", async () => {
+  const res = await get("https://www.vesperforge.dev/path?q=1", assets(200, "text/html"));
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get("location"), "https://vesperforge.dev/path?q=1");
+});
+
+test("/healthz answers a plain-text ok without touching the assets", async () => {
+  const env = { ASSETS: { fetch: async () => assert.fail("assets fetched") } };
+  const res = await get("https://vesperforge.dev/healthz", env);
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), "ok");
+  assert.match(res.headers.get("content-type"), /^text\/plain/);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const head = await get("https://vesperforge.dev/healthz", env, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+});
+
+test("HTML has the strict CSP and security headers", async () => {
+  const res = await get("https://vesperforge.dev/", assets(200, "text/html; charset=utf-8"));
+  const csp = res.headers.get("content-security-policy");
+  assert.ok(csp);
+  assert.match(csp, /(^|; )default-src 'self'(;|$)/);
+  assert.match(csp, /(^|; )style-src 'self'(;|$)/);
+  assert.match(csp, /(^|; )script-src 'self'(;|$)/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.doesNotMatch(csp, /unsafe-/);
+  assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(res.headers.get("x-frame-options"), "DENY");
+  assert.match(res.headers.get("strict-transport-security") ?? "", /max-age=\d+/);
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+});
+
+test("a miss keeps its 404 status and the CSP", async () => {
+  const res = await get("https://vesperforge.dev/nope", assets(404, "text/html; charset=utf-8"));
+  assert.equal(res.status, 404);
+  assert.ok(res.headers.get("content-security-policy"));
+});
+
+test("hashed assets are immutable only when found", async () => {
+  const ok = await get("https://vesperforge.dev/assets/site-abc.js", assets(200, "text/javascript"));
+  assert.match(ok.headers.get("cache-control") ?? "", /immutable/);
+  const missing = await get("https://vesperforge.dev/assets/site-abc.js", assets(404, "text/plain"));
+  assert.doesNotMatch(missing.headers.get("cache-control") ?? "", /immutable/);
+});
+
+test("public files are cached for an hour", async () => {
+  const res = await get("https://vesperforge.dev/favicon.svg", assets(200, "image/svg+xml"));
+  assert.equal(res.headers.get("cache-control"), "public, max-age=3600");
+});
+
+test("leads are computed, not typed", () => {
+  assert.equal(gain(128.8, 90.6), "+42%");
+  assert.equal(gain(68.6, 23.7), "2.9×");
+  assert.equal(gain(63.9, 96.5, true), "−34%");
+  assert.equal(num(5361.4), "5,361.4");
+  assert.equal(num(90), "90.0");
+});
+
+test("every model has one- and four-session runs led by Vesperforge", () => {
+  assert.ok(models.find((m) => m.id === hero.model));
+  for (const m of models) {
+    for (const w of ["1", "4"]) {
+      const run = m.runs[w];
+      assert.ok(run, `${m.name} W=${w}`);
+      assert.equal(Object.keys(run)[0], "vf", `${m.name} W=${w}: Vesperforge first`);
+      assert.ok(!run.vf.aborted);
+    }
+  }
+});
+
+const dist = new URL("../dist/", import.meta.url);
+for (const page of ["index.html", "404.html"]) {
+  test(`dist/${page} exists, with no style attributes or inline scripts`, () => {
+    const file = new URL(page, dist);
+    assert.ok(existsSync(file), `missing ${file.pathname}: run npm run build first`);
+    const html = readFileSync(file, "utf8");
+    assert.doesNotMatch(html, /\sstyle=/);
+    assert.doesNotMatch(html, /<style[\s>]/);
+    for (const m of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/g)) assert.ok(/\ssrc=/.test(m[1]) && !m[2].trim(), m[0]);
+  });
+}
+
+test("the page shows the numbers from the data file", () => {
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  for (const m of models) {
+    assert.ok(html.includes(`id="panel-${m.id}"`), m.id);
+    for (const run of Object.values(m.runs)) for (const r of Object.values(run)) {
+      for (const v of [r.decode, r.memory, r.seconds, r.prefill]) if (typeof v === "number") assert.ok(html.includes(`>${num(v)}<`), `${m.name}: ${num(v)}`);
+    }
+  }
+  assert.equal((html.match(/role="tabpanel"/g) ?? []).length, models.length);
+  assert.equal((html.match(/role="tabpanel"[^>]*hidden/g) ?? []).length, models.length - 1);
+});
+
+test("the commands copy without a prompt", () => {
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  const ids = [...html.matchAll(/data-copy="([\w-]+)"/g)].map((m) => m[1]);
+  assert.equal(ids.length, 4);
+  for (const id of ids) {
+    const m = html.match(new RegExp(`<code id="${id}">([\\s\\S]*?)</code>`));
+    assert.ok(m, id);
+    assert.ok(!m[1].includes("$"), id);
+    assert.ok(!m[1].includes("<"), id);
+  }
+});
+
+test("the page installs with Homebrew only", () => {
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  const install = html.match(/<code id="cmd-install">([\s\S]*?)<\/code>/);
+  assert.ok(install, "no install command");
+  assert.deepEqual(install[1].split("\n"), ["brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge", "brew install vesperforge"]);
+  for (const term of ["cargo build", "target/release", "git clone", "MLX_ROOT"]) assert.ok(!html.includes(term), term);
+  assert.match(html, /<code id="cmd-run">vesperforge --model/);
+  assert.match(html, /<code id="cmd-serve">[\s\S]*vesperforge-serve --config serve\.toml<\/code>/);
+});
