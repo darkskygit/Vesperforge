@@ -1,0 +1,1545 @@
+//! Native execution adapters binding text dialects/sampling/streaming, dual-track
+//! `F_NOCACHE` context caches, MOSS-Image block-yielding diffusion with FP32 LoRA
+//! fusion, and GPU-resident super-resolution pipelines into `vf-serve`.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+    path::{Component, Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokenizers::Tokenizer;
+use vesperforge::{
+    context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
+    dialect::{
+        self, AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
+        ToolCallItem, ToolDef,
+    },
+    grammar::{Constraint, Grammar, GrammarSpec, TokenMask, Vocabulary},
+    image_job::{
+        CapabilityError, ControlInput, ControlKind, EncodeFormat, ImageFrame, ImageInput,
+        ImageJobSpec, ImagePipeline, MaskInput, ModelCapabilities, ProcessorSpec, ReferenceImage,
+        ReferenceRole, UpscaleSpec, UpscalerRegistry,
+    },
+    moss::{
+        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossModel,
+        MossRunRequest, OwnedMossRun,
+    },
+    moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
+    protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
+    sampling::{Stop, StopRules},
+    stream_parser::{ParserConfig, Step, StreamParser},
+    text::{SavepointId, TextModel, TextSession},
+    upscale::{self, RunOptions, Tiling},
+};
+
+use crate::{
+    backend::{
+        Asset, ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, ImageJob, ImageRun,
+        Memory, Model, NoContextStore, Prepared, Result, TextEngineBackend, TextRequest, TextRun,
+        TextStep, Turn,
+    },
+    config::{ImageModelConfig, TextModelConfig},
+};
+
+#[allow(dead_code)]
+mod tokenizer {
+    include!("../../../src/chat.rs");
+
+    impl Chat {
+        pub(super) fn transcript(&self, messages: &[Value]) -> CliResult<Vec<u32>> {
+            if let ChatTemplate::Qwen4 = self.template {
+                let mut ids = Vec::new();
+                let mut append = |text: &str, special| -> CliResult<()> {
+                    ids.extend_from_slice(self.tokenizer.encode(text, special)?.get_ids());
+                    Ok(())
+                };
+                append(
+                    "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+                    true,
+                )?;
+                for msg in messages {
+                    let role = msg["role"].as_str().unwrap();
+                    append(&format!("<|im_start|>{role}\n"), true)?;
+                    if role == "assistant" {
+                        append("<think></think>", true)?;
+                    }
+                    append(msg["content"].as_str().unwrap(), false)?;
+                    append("<|im_end|>\n", true)?;
+                }
+                append("<|im_start|>assistant\n<think></think>", true)?;
+                return Ok(ids);
+            }
+            let ChatTemplate::Jinja(template, path) = &self.template else {
+                unreachable!()
+            };
+            let mut env = Environment::new();
+            env.set_auto_escape_callback(|_| AutoEscape::None);
+            env.set_trim_blocks(true);
+            env.set_lstrip_blocks(true);
+            env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+            env.add_function("raise_exception", |message: String| {
+                Err::<String, _>(minijinja::Error::new(ErrorKind::InvalidOperation, message))
+            });
+            let name = path.to_string_lossy();
+            env.add_template(&name, template)?;
+            let rendered = env.get_template(&name)?.render(context! {
+                messages => messages, add_generation_prompt => true,
+                add_vision_id => false, enable_thinking => false,
+            })?;
+            let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
+            Ok(self
+                .tokenizer
+                .encode(&rendered, recognize_special)?
+                .get_ids()
+                .to_vec())
+        }
+    }
+}
+
+struct ChatCodec<'a>(&'a tokenizer::Chat);
+
+impl Codec for ChatCodec<'_> {
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.0
+            .tokenizer
+            .encode(text, false)
+            .map(|ids| ids.get_ids().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.tokenizer.decode(ids, false).unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dual-track F_NOCACHE context cache adapter.
+
+pub struct NativeContextStore {
+    durable: ContextStore,
+    policy: EphemeralColdPolicy,
+    ephemeral: Mutex<HashMap<String, Arc<EphemeralStore>>>,
+}
+
+impl NativeContextStore {
+    pub fn open(dir: &Path, encrypted_ephemeral: bool) -> Result<Self> {
+        let policy = if encrypted_ephemeral {
+            EphemeralColdPolicy::Encrypted
+        } else {
+            EphemeralColdPolicy::MemoryOnly
+        };
+        let durable = ContextStore::open(dir).map_err(|error| {
+            Fault::new(
+                "storage_unavailable",
+                format!("Context store initialization failed: {error}"),
+            )
+        })?;
+        Ok(Self {
+            durable,
+            policy,
+            ephemeral: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn durable(&self) -> &ContextStore {
+        &self.durable
+    }
+
+    pub fn scope_ephemeral(&self, id: &str) -> Result<Arc<EphemeralStore>> {
+        let mut guard = self.ephemeral.lock().unwrap();
+        if let Some(existing) = guard.get(id) {
+            return Ok(existing.clone());
+        }
+        let created = Arc::new(self.durable.ephemeral(self.policy).map_err(|error| {
+            Fault::new(
+                "storage_unavailable",
+                format!("Ephemeral context store failed: {error}"),
+            )
+        })?);
+        guard.insert(id.to_owned(), created.clone());
+        Ok(created)
+    }
+}
+
+impl ContextStoreBackend for NativeContextStore {
+    fn contains_tip(&self, scope: &ContextScope, key: &[u8; 32]) -> bool {
+        let block = BlockKey(*key);
+        match scope {
+            ContextScope::Durable => self.durable.lease(block).is_some(),
+            ContextScope::Ephemeral(id) => {
+                let store = self.ephemeral.lock().unwrap().get(id).cloned();
+                store.is_some_and(|store| store.restore(block).ok().flatten().is_some())
+            }
+        }
+    }
+
+    fn release_scope(&self, scope: &ContextScope) {
+        if let ContextScope::Ephemeral(id) = scope
+            && let Some(store) = self.ephemeral.lock().unwrap().remove(id)
+        {
+            std::thread::spawn(move || {
+                let _ = store.disconnect();
+            });
+        }
+    }
+}
+
+pub fn open_context_store(
+    dir: Option<&Path>,
+    encrypted_ephemeral: bool,
+) -> Result<Arc<dyn ContextStoreBackend>> {
+    match dir {
+        Some(path) => Ok(Arc::new(NativeContextStore::open(
+            path,
+            encrypted_ephemeral,
+        )?)),
+        None => Ok(Arc::new(NoContextStore)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text engine adapter (Dialect + ReplaySeg + StreamParser + Grammar + Gumbel).
+
+pub struct NativeText {
+    checkpoint: PathBuf,
+    model: Model,
+    chat: Arc<tokenizer::Chat>,
+    dialect: Option<Dialect>,
+    vocab: OnceLock<Arc<Vocabulary>>,
+    vocab_size: usize,
+    lane_base_bytes: u64,
+    lane_bytes_per_token: u64,
+    checkpoint_bytes: u64,
+}
+
+pub struct NoText;
+pub struct NoImages;
+
+impl TextEngineBackend for NoText {
+    fn models(&self) -> Vec<Model> {
+        Vec::new()
+    }
+    fn prepare(&self, _: TextRequest) -> Result<Prepared<dyn TextRun>> {
+        Err(unavailable())
+    }
+}
+
+impl ImageEngineBackend for NoImages {
+    fn available(&self) -> bool {
+        false
+    }
+    fn prepare(&self, _: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+        Err(Fault::new(
+            "unsupported_backend",
+            "No fence-capable image backend is configured",
+        ))
+    }
+}
+
+fn unavailable() -> Fault {
+    Fault::new(
+        "device_unavailable",
+        "The checkpoint could not be initialized or evaluated",
+    )
+}
+
+fn unsupported(message: &str) -> Fault {
+    Fault::new("unsupported_backend", message)
+}
+
+impl NativeText {
+    pub fn load(config: TextModelConfig) -> Result<Self> {
+        if config.id.is_empty() || config.lane_base_bytes == 0 || config.lane_bytes_per_token == 0 {
+            return Err(Fault::new(
+                "invalid_config",
+                "A model ID and nonzero lane estimates are required",
+            ));
+        }
+        let checkpoint = config
+            .checkpoint
+            .canonicalize()
+            .map_err(|_| unavailable())?;
+        let raw: Value = std::fs::read(checkpoint.join("config.json"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .ok_or_else(unavailable)?;
+        let max_position_embeddings = raw["text_config"]["max_position_embeddings"]
+            .as_u64()
+            .or_else(|| raw["max_position_embeddings"].as_u64())
+            .filter(|&n| n > 0)
+            .ok_or_else(unavailable)?;
+        let vocab_size = raw["text_config"]["vocab_size"]
+            .as_u64()
+            .or_else(|| raw["vocab_size"].as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(262_144) as usize;
+        let chat = Arc::new(tokenizer::Chat::load(&checkpoint).map_err(|error| {
+            eprintln!("Tokenizer initialization failed: {error}");
+            unavailable()
+        })?);
+        let model_type = raw["text_config"]["model_type"]
+            .as_str()
+            .or_else(|| raw["model_type"].as_str());
+        let dialect = model_type
+            .and_then(DialectKind::from_model_type)
+            .and_then(|kind| {
+                let ids = ControlIds::resolve(
+                    kind,
+                    |token| chat.tokenizer.token_to_id(token),
+                    &chat.eos_token_ids,
+                )
+                .ok()?;
+                Dialect::new(kind, ids).ok()
+            });
+        let checkpoint_bytes = std::fs::read_dir(&checkpoint)
+            .map_err(|_| unavailable())?
+            .try_fold(0_u64, |total, entry| {
+                let entry = entry.map_err(|_| unavailable())?;
+                if entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext == "safetensors")
+                {
+                    let size = entry.path().metadata().map_err(|_| unavailable())?.len();
+                    return total.checked_add(size).ok_or_else(unavailable);
+                }
+                Ok(total)
+            })?;
+        if checkpoint_bytes == 0 {
+            return Err(unavailable());
+        }
+        Ok(Self {
+            checkpoint,
+            model: Model {
+                id: config.id,
+                max_position_embeddings,
+            },
+            chat,
+            dialect,
+            vocab: OnceLock::new(),
+            vocab_size,
+            lane_base_bytes: config.lane_base_bytes,
+            lane_bytes_per_token: config.lane_bytes_per_token,
+            checkpoint_bytes,
+        })
+    }
+
+    pub fn resident_memory(&self) -> Memory {
+        Memory {
+            wired: self.checkpoint_bytes,
+            peak: self.checkpoint_bytes,
+        }
+    }
+
+    fn vocabulary(&self) -> Arc<Vocabulary> {
+        self.vocab
+            .get_or_init(|| {
+                let bytes = (0..self.vocab_size as u32)
+                    .map(|id| self.chat.tokenizer.raw_token_bytes(id))
+                    .collect();
+                Arc::new(Vocabulary::new(bytes))
+            })
+            .clone()
+    }
+
+    /// Called on the device owner before any session is created.
+    pub fn start_device(&self, wired_limit: Option<u64>, cache_limit: Option<u64>) -> Result<()> {
+        unsafe extern "C" {
+            fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
+            fn vf_bench_exchange_cache_limit(requested: u64, previous: *mut u64) -> bool;
+        }
+        let mut previous = 0;
+        if wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) })
+            || cache_limit.is_some_and(|limit| !unsafe {
+                vf_bench_exchange_cache_limit(limit, &mut previous)
+            })
+        {
+            return Err(Fault::new(
+                "invalid_config",
+                "MLX rejected an allocator limit",
+            ));
+        }
+        let model = TextModel::load_mtp(&self.checkpoint)
+            .or_else(|_| TextModel::load(&self.checkpoint))
+            .map_err(|error| {
+                eprintln!("Checkpoint initialization failed: {error}");
+                unavailable()
+            })?;
+        MODELS.with(|slot| *slot.borrow_mut() = Some((self.checkpoint.clone(), Rc::new(model))));
+        Ok(())
+    }
+}
+
+fn text_parts(value: &Value) -> Result<String> {
+    if let Some(text) = value.as_str() {
+        return Ok(text.into());
+    }
+    let parts = value
+        .as_array()
+        .ok_or_else(|| crate::text_api::invalid("A message requires content"))?;
+    let mut text = String::new();
+    for part in parts {
+        match part["type"].as_str() {
+            Some("input_text" | "output_text" | "text" | "reasoning_text" | "summary_text") => {
+                text.push_str(
+                    part["text"]
+                        .as_str()
+                        .ok_or_else(|| crate::text_api::invalid("A text part requires text"))?,
+                );
+            }
+            Some("input_image") => {
+                return Err(unsupported(
+                    "The checkpoint adapter has no multimodal execution binding",
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    "The input part is unavailable in the checkpoint adapter",
+                ));
+            }
+        }
+    }
+    Ok(text)
+}
+
+fn messages(input: &Value, out: &mut Vec<Value>) -> Result<()> {
+    if let Some(text) = input.as_str() {
+        out.push(json!({"role":"user","content":text}));
+        return Ok(());
+    }
+    for item in input
+        .as_array()
+        .ok_or_else(|| crate::text_api::invalid("Invalid input items"))?
+    {
+        if item["type"].as_str().is_some_and(|kind| kind != "message") {
+            return Err(unsupported(
+                "The input item is unavailable in the checkpoint adapter",
+            ));
+        }
+        let role = match item["role"].as_str() {
+            Some("developer" | "system") => "system",
+            Some("assistant") => "assistant",
+            Some("user") => "user",
+            _ => return Err(crate::text_api::invalid("Unsupported input role")),
+        };
+        out.push(json!({"role":role,"content":text_parts(&item["content"])?}));
+    }
+    Ok(())
+}
+
+fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()> {
+    if let Some(text) = input.as_str() {
+        out.push(HistoryItem::User(text.into()));
+        return Ok(());
+    }
+    let items = input
+        .as_array()
+        .ok_or_else(|| crate::text_api::invalid("Invalid input items"))?;
+    let mut pending_assistant: Option<AssistantTurn> = None;
+    let flush_assistant = |pending: &mut Option<AssistantTurn>, out: &mut Vec<HistoryItem>| {
+        if let Some(turn) = pending.take() {
+            out.push(HistoryItem::Assistant(turn));
+        }
+    };
+    for item in items {
+        match item["type"].as_str() {
+            None | Some("message") => {
+                let role = item["role"].as_str().unwrap_or("user");
+                let text = text_parts(&item["content"])?;
+                match role {
+                    "developer" | "system" => {
+                        flush_assistant(&mut pending_assistant, out);
+                        out.push(HistoryItem::System(text));
+                    }
+                    "user" => {
+                        flush_assistant(&mut pending_assistant, out);
+                        out.push(HistoryItem::User(text));
+                    }
+                    "assistant" => {
+                        let turn = pending_assistant.get_or_insert_with(AssistantTurn::default);
+                        turn.content.push_str(&text);
+                    }
+                    _ => return Err(crate::text_api::invalid("Unsupported input role")),
+                }
+            }
+            Some("reasoning") => {
+                let turn = pending_assistant.get_or_insert_with(AssistantTurn::default);
+                let text = if item["content"].is_array() {
+                    text_parts(&item["content"])?
+                } else if item["summary"].is_array() {
+                    text_parts(&item["summary"])?
+                } else {
+                    String::new()
+                };
+                if !text.is_empty() {
+                    turn.reasoning
+                        .get_or_insert_with(String::new)
+                        .push_str(&text);
+                }
+            }
+            Some("function_call") => {
+                let call_id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| crate::text_api::invalid("function_call requires call_id"))?;
+                let name = item["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| crate::text_api::invalid("function_call requires name"))?;
+                let arguments_json = item["arguments"]
+                    .as_str()
+                    .ok_or_else(|| crate::text_api::invalid("function_call requires arguments"))?;
+                let turn = pending_assistant.get_or_insert_with(AssistantTurn::default);
+                turn.tool_calls.push(ToolCallItem {
+                    call_id: call_id.into(),
+                    name: name.into(),
+                    arguments_json: arguments_json.into(),
+                });
+            }
+            Some("function_call_output") => {
+                flush_assistant(&mut pending_assistant, out);
+                let call_id = item["call_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        crate::text_api::invalid("function_call_output requires call_id")
+                    })?;
+                let output = match &item["output"] {
+                    Value::String(s) => s.clone(),
+                    other if !other.is_null() => other.to_string(),
+                    _ => {
+                        return Err(crate::text_api::invalid(
+                            "function_call_output requires output",
+                        ));
+                    }
+                };
+                out.push(HistoryItem::ToolResult {
+                    call_id: call_id.into(),
+                    output,
+                });
+            }
+            _ => {
+                return Err(unsupported(
+                    "The input item is unavailable in the checkpoint adapter",
+                ));
+            }
+        }
+    }
+    flush_assistant(&mut pending_assistant, out);
+    Ok(())
+}
+
+fn stored_turn_assistant(turn: &Turn) -> Result<AssistantTurn> {
+    let mut items = Vec::new();
+    append_history_items(&Value::Array(turn.output.clone()), &mut items)?;
+    let mut out = AssistantTurn {
+        replay: turn.replay.clone(),
+        ..AssistantTurn::default()
+    };
+    for item in items {
+        if let HistoryItem::Assistant(part) = item {
+            if let Some(r) = part.reasoning {
+                out.reasoning.get_or_insert_with(String::new).push_str(&r);
+            }
+            out.content.push_str(&part.content);
+            out.tool_calls.extend(part.tool_calls);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_tool_choice(
+    mut tools: Vec<ToolDef>,
+    choice: &Value,
+) -> Result<(Vec<ToolDef>, bool, bool)> {
+    if let Some(mode) = choice.as_str() {
+        return match mode {
+            "none" => Ok((Vec::new(), false, false)),
+            "auto" => {
+                let enabled = !tools.is_empty();
+                Ok((tools, enabled, false))
+            }
+            "required" => {
+                if tools.is_empty() {
+                    return Err(crate::text_api::invalid(
+                        "tool_choice=required needs at least one declared tool",
+                    ));
+                }
+                Ok((tools, true, true))
+            }
+            _ => Err(crate::text_api::invalid("Unsupported tool_choice")),
+        };
+    }
+    if let Some(kind) = choice["type"].as_str() {
+        return match kind {
+            "none" => Ok((Vec::new(), false, false)),
+            "auto" => {
+                let enabled = !tools.is_empty();
+                Ok((tools, enabled, false))
+            }
+            "required" => {
+                if tools.is_empty() {
+                    return Err(crate::text_api::invalid(
+                        "tool_choice=required needs at least one declared tool",
+                    ));
+                }
+                Ok((tools, true, true))
+            }
+            "function" => {
+                let name = choice["name"]
+                    .as_str()
+                    .or_else(|| choice["function"]["name"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        crate::text_api::invalid("function tool_choice requires a name")
+                    })?;
+                tools.retain(|t| t.name == name);
+                if tools.is_empty() {
+                    return Err(crate::text_api::invalid(format!(
+                        "tool_choice names undeclared function `{name}`"
+                    )));
+                }
+                Ok((tools, true, true))
+            }
+            _ => Err(crate::text_api::invalid("Unsupported tool_choice.type")),
+        };
+    }
+    Err(crate::text_api::invalid("Invalid tool_choice"))
+}
+
+fn reasoning_enabled(reasoning: &Value) -> bool {
+    if let Some(flag) = reasoning.as_bool() {
+        return flag;
+    }
+    if let Some(effort) = reasoning["effort"].as_str() {
+        return !matches!(effort, "none" | "off");
+    }
+    reasoning["summary"].is_string()
+}
+
+impl TextEngineBackend for NativeText {
+    fn models(&self) -> Vec<Model> {
+        vec![self.model.clone()]
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>> {
+        let parsed_tools = dialect::canonical_tools(&request.tools)
+            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+        let (tools, tools_enabled, strict_tools) =
+            resolve_tool_choice(parsed_tools, &request.tool_choice)?;
+        let thinking = reasoning_enabled(&request.reasoning);
+        let tip_hit = request
+            .history
+            .last()
+            .and_then(|last| last.tip.as_ref())
+            .is_some_and(|tip| request.context_store.contains_tip(&request.scope, tip));
+
+        let (ids, starts_in_reasoning, reasoning_prefix, cached_tokens) =
+            if let Some(dialect) = &self.dialect {
+                let mut items = Vec::new();
+                if let Some(instructions) = &request.instructions {
+                    items.push(HistoryItem::System(instructions.clone()));
+                }
+                for turn in &request.history {
+                    append_history_items(&turn.input, &mut items)?;
+                    items.push(HistoryItem::Assistant(stored_turn_assistant(turn)?));
+                }
+                append_history_items(&request.input, &mut items)?;
+                let options = RenderOptions {
+                    tools: tools.clone(),
+                    thinking,
+                    ..RenderOptions::default()
+                };
+                let plan = dialect
+                    .assemble(&items, &options, &ChatCodec(&self.chat))
+                    .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+                let prefix = if plan.starts_in_reasoning {
+                    plan.ids
+                        .iter()
+                        .rposition(|&id| id == dialect.ids.think_open)
+                        .map(|at| plan.ids[at..].to_vec())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let cached = if tip_hit {
+                    plan.turn_start as u64
+                } else {
+                    plan.replayed_tokens as u64
+                };
+                (plan.ids, plan.starts_in_reasoning, prefix, cached)
+            } else {
+                if tools_enabled {
+                    return Err(unsupported(
+                        "The checkpoint has no tool-calling dialect binding",
+                    ));
+                }
+                let mut transcript = Vec::new();
+                if let Some(instructions) = &request.instructions {
+                    transcript.push(json!({"role":"system","content":instructions}));
+                }
+                for turn in &request.history {
+                    messages(&turn.input, &mut transcript)?;
+                    messages(&json!(turn.output), &mut transcript)?;
+                }
+                messages(&request.input, &mut transcript)?;
+                let ids = self.chat.transcript(&transcript).map_err(|_| {
+                    crate::text_api::invalid("The checkpoint could not render the input")
+                })?;
+                (ids, false, Vec::new(), 0)
+            };
+
+        let count = ids.len() as u64;
+        let context = request.model.max_position_embeddings;
+        let limit = if request.generate {
+            request
+                .sampling
+                .max_output_tokens
+                .unwrap_or_else(|| context.saturating_sub(count))
+        } else {
+            0
+        };
+        let size = count
+            .checked_add(limit)
+            .filter(|&n| n <= context && n != 0)
+            .ok_or_else(context_error)?;
+        if count == 0 || request.generate && limit == 0 {
+            return Err(context_error());
+        }
+
+        let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
+        let terminal = stop_rules.terminal_ids();
+        let grammar_spec = match &request.sampling.contract {
+            OutputContract::Unconstrained if strict_tools => Some(GrammarSpec::ToolCalls {
+                tools: tools.clone(),
+                parallel: request.parallel_tool_calls,
+                starts_in_reasoning,
+            }),
+            OutputContract::Unconstrained => None,
+            _ if starts_in_reasoning => {
+                return Err(crate::text_api::invalid(
+                    "Structured JSON output requires reasoning effort set to none",
+                ));
+            }
+            OutputContract::JsonObject => Some(GrammarSpec::Json {
+                schema: None,
+                strict: true,
+            }),
+            OutputContract::JsonSchema {
+                canonical_schema_json,
+                ..
+            } => Some(GrammarSpec::Json {
+                schema: Some(
+                    serde_json::from_str(canonical_schema_json)
+                        .map_err(|_| crate::text_api::invalid("Invalid JSON Schema"))?,
+                ),
+                strict: true,
+            }),
+        };
+        let grammar = grammar_spec
+            .map(|spec| {
+                Grammar::compile(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal)
+                    .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+        let special = !request.sampling.is_greedy_unconstrained() || grammar.is_some();
+        let parser = self.dialect.as_ref().map(|dialect| {
+            StreamParser::new(ParserConfig {
+                dialect: dialect.clone(),
+                tools,
+                starts_in_reasoning,
+                reasoning_prefix,
+                parallel_tool_calls: request.parallel_tool_calls,
+                tools_enabled,
+                call_id_prefix: format!("call_{}", request.id),
+            })
+        });
+
+        let memory = self
+            .lane_bytes_per_token
+            .checked_mul(size)
+            .and_then(|v| v.checked_add(self.lane_base_bytes))
+            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+        let checkpoint = self.checkpoint.clone();
+        let chat = self.chat.clone();
+        let sampling = request.sampling;
+        Ok(Prepared {
+            memory: Memory {
+                wired: memory,
+                peak: memory,
+            },
+            start: Box::new(move || {
+                let model = MODELS.with(|cache| {
+                    cache
+                        .borrow()
+                        .as_ref()
+                        .filter(|(path, _)| *path == checkpoint)
+                        .map(|(_, model)| model.clone())
+                        .ok_or_else(unavailable)
+                })?;
+                let session = OwnedSession::try_new(model, |model| {
+                    let mut session = model.session(size as usize)?;
+                    session.set_stop_ids(&terminal);
+                    if model.mtp_loaded() && !special {
+                        let _ = session.enable_mtp();
+                    }
+                    session.start_text_prefill(ids)?;
+                    Ok::<_, vesperforge::text::TextError>(session)
+                })
+                .map_err(|_| unavailable())?;
+                let decoder = Decoder::new(chat.clone(), |chat| {
+                    let mut decoder = chat.tokenizer.decode_stream(true);
+                    Box::new(move |id| decoder.step(id))
+                });
+                Ok(Box::new(NativeRun {
+                    session,
+                    chat,
+                    decoder,
+                    parser,
+                    constraint: grammar.map(Constraint::new),
+                    sampling,
+                    stop_rules,
+                    id: request.id,
+                    input_tokens: count,
+                    cached_tokens,
+                    limit,
+                    next: None,
+                    anchor: None,
+                    tokens: Vec::new(),
+                    text: String::new(),
+                }))
+            }),
+        })
+    }
+}
+
+fn context_error() -> Fault {
+    Fault::new(
+        "invalid_request",
+        "Input and generation exceed the checkpoint context window",
+    )
+}
+
+thread_local! {
+    static MODELS: RefCell<Option<(PathBuf, Rc<TextModel>)>> = const { RefCell::new(None) };
+}
+
+self_cell::self_cell! {
+    struct OwnedSession {
+        owner: Rc<TextModel>,
+        #[not_covariant]
+        dependent: TextSession,
+    }
+}
+
+type Decode<'a> = Box<dyn FnMut(u32) -> tokenizer::CliResult<Option<String>> + 'a>;
+
+self_cell::self_cell! {
+    struct Decoder {
+        owner: Arc<tokenizer::Chat>,
+        #[not_covariant]
+        dependent: Decode,
+    }
+}
+
+struct NativeRun {
+    session: OwnedSession,
+    chat: Arc<tokenizer::Chat>,
+    decoder: Decoder,
+    parser: Option<StreamParser>,
+    constraint: Option<Constraint>,
+    sampling: crate::protocol::SamplingSpec,
+    stop_rules: StopRules,
+    id: String,
+    input_tokens: u64,
+    cached_tokens: u64,
+    limit: u64,
+    next: Option<u32>,
+    anchor: Option<SavepointId>,
+    tokens: Vec<u32>,
+    text: String,
+}
+
+impl NativeRun {
+    fn current_mask(&self) -> Option<Arc<TokenMask>> {
+        self.constraint.as_ref().map(Constraint::mask)
+    }
+
+    fn finish(
+        &mut self,
+        stop_token: Option<u32>,
+        reason: StopReason,
+        mut events: Vec<SemanticEvent>,
+    ) -> Result<TextStep> {
+        let output_tokens = self.tokens.len() as u64;
+        let (stop_reason, replay) = if let Some(parser) = self.parser.as_mut() {
+            let outcome = parser.finish(stop_token, reason);
+            events.extend(parser.take_events());
+            (outcome.stop_reason, outcome.replay)
+        } else {
+            let replay = if self.tokens.is_empty() {
+                Vec::new()
+            } else {
+                vec![ReplaySeg {
+                    kind: ReplaySegKind::Content,
+                    token_ids: std::mem::take(&mut self.tokens),
+                    item_hash: Sha256::digest(self.text.as_bytes()).into(),
+                }]
+            };
+            (reason, replay)
+        };
+        Ok(TextStep::Finished {
+            events,
+            terminal: SemanticEvent::Completed {
+                output_tokens,
+                stop_reason,
+                replay_segments: replay,
+                tip_block_key: None,
+            },
+        })
+    }
+}
+
+impl TextRun for NativeRun {
+    fn advance(&mut self) -> Result<TextStep> {
+        if self.next.is_none() {
+            let mask = self.current_mask();
+            let sampling = self.sampling.clone();
+            self.next = self
+                .session
+                .with_dependent_mut(|_, session| {
+                    session.prefill_step_sampled(&sampling, mask.as_ref().map(|m| m.words.as_slice()))
+                })
+                .map_err(|_| unavailable())?;
+            if self.next.is_none() {
+                return Ok(TextStep::Prefill);
+            }
+            let event = SemanticEvent::ResponseStarted {
+                response_id: self.id.clone(),
+                input_tokens: self.input_tokens,
+                cached_tokens: self.cached_tokens,
+            };
+            if self.limit == 0 {
+                return self.finish(None, StopReason::EndTurn, vec![event]);
+            }
+            self.anchor = Some(
+                self.session
+                    .with_dependent_mut(|_, session| session.savepoint())
+                    .map_err(|_| unavailable())?,
+            );
+            return Ok(TextStep::Decode(vec![event]));
+        }
+        let token = self.next.unwrap();
+        let produced = self.tokens.len() as u64;
+        if let Some(Stop::Token(stop_id)) = self.stop_rules.check(token, produced) {
+            let reason = if self.chat.is_eos(stop_id) {
+                StopReason::EndTurn
+            } else {
+                StopReason::StopSequence
+            };
+            return self.finish(Some(stop_id), reason, Vec::new());
+        }
+
+        if let Some(constraint) = self.constraint.as_mut() {
+            constraint
+                .advance(token)
+                .map_err(|e| Fault::new("grammar_violation", e.to_string()))?;
+        }
+        self.tokens.push(token);
+
+        let mut events = Vec::new();
+        let mut stop_after_call = false;
+        if let Some(parser) = self.parser.as_mut() {
+            let raw = self.chat.tokenizer.raw_token_bytes(token).unwrap_or_default();
+            if parser.push(token, &raw) == Step::StopAfterFirstCall {
+                stop_after_call = true;
+            }
+            events.extend(parser.take_events());
+        } else {
+            let delta = self
+                .decoder
+                .with_dependent_mut(|_, decode| decode(token))
+                .map_err(|_| unavailable())?;
+            if let Some(text) = delta {
+                self.text.push_str(&text);
+                events.push(SemanticEvent::OutputTextDelta {
+                    item_index: 0,
+                    text,
+                });
+            }
+        }
+
+        if stop_after_call {
+            return self.finish(None, StopReason::ToolCalls, events);
+        }
+        if self.tokens.len() as u64 >= self.limit {
+            return self.finish(None, StopReason::MaxOutputTokens, events);
+        }
+
+        let mask = self.current_mask();
+        let sampling = self.sampling.clone();
+        let next = self
+            .session
+            .with_dependent_mut(|_, session| {
+                session.decode_sampled(
+                    token,
+                    &sampling,
+                    mask.as_ref().map(|m| m.words.as_slice()),
+                    None,
+                )
+            })
+            .map_err(|_| unavailable())?;
+        self.next = Some(next);
+        Ok(TextStep::Decode(events))
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        if let Some(anchor) = self.anchor.take() {
+            self.session
+                .with_dependent_mut(|_, session| session.commit(anchor))
+                .map_err(|_| unavailable())?;
+        }
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> SemanticEvent {
+        let restored = self.anchor.take().is_none_or(|anchor| {
+            self.session
+                .with_dependent_mut(|_, session| session.rollback(anchor))
+                .is_ok()
+        });
+        SemanticEvent::Interrupted {
+            output_tokens: self.tokens.len() as u64,
+            rolled_back_to_turn_start: restored,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image & Super-Resolution engine adapter (MOSS block-yield + ImagePipeline).
+
+struct ConfiguredMoss {
+    config: ImageModelConfig,
+    tokenizer: Arc<Tokenizer>,
+}
+
+pub struct NativeImages {
+    moss: Option<Arc<ConfiguredMoss>>,
+    upscale_models: BTreeMap<String, PathBuf>,
+    registry: Arc<UpscalerRegistry>,
+}
+
+impl NativeImages {
+    pub fn load(
+        image_model: Option<ImageModelConfig>,
+        upscale_models: BTreeMap<String, PathBuf>,
+    ) -> Result<Self> {
+        let moss = match image_model {
+            Some(mut config) => {
+                if config.id.is_empty() || config.lane_wired_bytes == 0 || config.lane_peak_bytes == 0
+                {
+                    return Err(Fault::new(
+                        "invalid_config",
+                        "An image model ID and nonzero memory estimates are required",
+                    ));
+                }
+                config.transformer = config.transformer.canonicalize().map_err(|_| unavailable())?;
+                config.text_encoder =
+                    config.text_encoder.canonicalize().map_err(|_| unavailable())?;
+                config.vae = config.vae.canonicalize().map_err(|_| unavailable())?;
+                config.tokenizer = config.tokenizer.canonicalize().map_err(|_| unavailable())?;
+                if let Some(dir) = &config.lora_dir {
+                    config.lora_dir = Some(dir.canonicalize().map_err(|_| unavailable())?);
+                }
+                let tokenizer =
+                    Tokenizer::from_file(&config.tokenizer).map_err(|_| unavailable())?;
+                Some(Arc::new(ConfiguredMoss {
+                    config,
+                    tokenizer: Arc::new(tokenizer),
+                }))
+            }
+            None => None,
+        };
+        let mut normalized_upscale = BTreeMap::new();
+        for (name, path) in upscale_models {
+            let canonical = path.canonicalize().map_err(|_| unavailable())?;
+            normalized_upscale.insert(upscale_key(&name), canonical);
+        }
+        Ok(Self {
+            moss,
+            upscale_models: normalized_upscale,
+            registry: Arc::new(UpscalerRegistry::default()),
+        })
+    }
+
+    fn resolve_upscale(&self, model: &str) -> Result<(Option<crate::protocol::UpscaleModelKind>, PathBuf)> {
+        let key = upscale_key(model);
+        let kind = upscale::parse_kind(model);
+        if let Some(path) = self.upscale_models.get(&key) {
+            return Ok((kind, path.clone()));
+        }
+        if let Some(parsed) = kind {
+            let canonical = serde_json::to_value(parsed)
+                .ok()
+                .and_then(|v| v.as_str().map(upscale_key));
+            if let Some(canon_key) = canonical
+                && let Some(path) = self.upscale_models.get(&canon_key)
+            {
+                return Ok((Some(parsed), path.clone()));
+            }
+        }
+        Err(Fault::new(
+            "model_not_found",
+            format!("Upscale model `{model}` is not configured"),
+        ))
+    }
+
+    fn resolve_processors(&self, specs: &[ProcessorSpec]) -> Result<Vec<ProcessorSpec>> {
+        let mut out = Vec::with_capacity(specs.len());
+        for spec in specs {
+            match spec {
+                ProcessorSpec::Upscale(u) => {
+                    let weights = if u.weights.as_os_str().is_empty() {
+                        let Some(kind) = u.model else {
+                            return Err(crate::text_api::invalid(
+                                "upscale post-processor requires a configured model",
+                            ));
+                        };
+                        let name = serde_json::to_value(kind)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        self.resolve_upscale(&name)?.1
+                    } else if let Some(name) = u.weights.to_str()
+                        && let Ok((_, path)) = self.resolve_upscale(name)
+                    {
+                        path
+                    } else if !self.upscale_models.values().any(|p| p == &u.weights) {
+                        return Err(crate::text_api::invalid(
+                            "upscale post-processor weights must match a configured upscale_models entry",
+                        ));
+                    } else {
+                        u.weights.clone()
+                    };
+                    out.push(ProcessorSpec::Upscale(UpscaleSpec {
+                        weights,
+                        ..u.clone()
+                    }));
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn upscale_key(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn decode_image_data(encoded: &str) -> Result<Vec<u8>> {
+    let payload = match encoded.split_once(";base64,") {
+        Some((prefix, rest)) if prefix.starts_with("data:") => rest,
+        _ => encoded,
+    };
+    STANDARD
+        .decode(payload.trim())
+        .map_err(|_| crate::text_api::invalid("Invalid base64 image payload"))
+}
+
+fn moss_prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
+    let formatted = if text.starts_with("<|im_start|>") {
+        text.to_owned()
+    } else {
+        format!(
+            "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            text.trim()
+        )
+    };
+    let ids = tokenizer
+        .encode(formatted, false)
+        .map_err(|_| crate::text_api::invalid("Failed to tokenize image prompt"))?
+        .get_ids()
+        .to_vec();
+    if ids.is_empty() || ids.len() > 4096 {
+        return Err(crate::text_api::invalid(
+            "Image prompt token count must be in 1..=4096",
+        ));
+    }
+    Ok(ids)
+}
+
+fn resolve_lora_layers(
+    loras: &[MossLoraLayer],
+    lora_dir: Option<&Path>,
+) -> Result<Vec<MossLoraLayer>> {
+    let mut resolved = Vec::with_capacity(loras.len());
+    for layer in loras {
+        let raw = Path::new(&layer.path);
+        if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(crate::text_api::invalid(
+                "LoRA path must not contain parent directory traversal",
+            ));
+        }
+        let full = match lora_dir {
+            Some(root) if raw.is_relative() => root.join(raw),
+            Some(root) => {
+                let canon = raw
+                    .canonicalize()
+                    .map_err(|_| crate::text_api::invalid("LoRA file not found"))?;
+                if !canon.starts_with(root) {
+                    return Err(crate::text_api::invalid(
+                        "LoRA path is outside the configured lora_dir",
+                    ));
+                }
+                canon
+            }
+            None => raw
+                .canonicalize()
+                .map_err(|_| crate::text_api::invalid("LoRA file not found"))?,
+        };
+        resolved.push(MossLoraLayer {
+            path: full.to_string_lossy().into_owned(),
+            scale: layer.scale,
+        });
+    }
+    Ok(resolved)
+}
+
+fn capability_fault(error: CapabilityError) -> Fault {
+    match error {
+        CapabilityError::UnsupportedSlot { message, .. }
+        | CapabilityError::UnsupportedControl { message, .. } => unsupported(&message),
+        CapabilityError::InvalidField { message, .. } => crate::text_api::invalid(message),
+    }
+}
+
+impl ImageEngineBackend for NativeImages {
+    fn available(&self) -> bool {
+        self.moss.is_some() || !self.upscale_models.is_empty()
+    }
+
+    fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+        match request {
+            ImageJob::Upscale {
+                model,
+                input,
+                scale,
+                tile_size,
+            } => {
+                let (kind, weights) = self.resolve_upscale(&model)?;
+                let bytes = decode_image_data(&input)?;
+                let frame = ImageFrame::decode(&bytes)
+                    .map_err(|e| crate::text_api::invalid(format!("Invalid input image: {e}")))?;
+                let spec = UpscaleSpec {
+                    model: kind,
+                    weights,
+                    tile_size: tile_size.unwrap_or(512).max(16),
+                    halo: None,
+                    whole: false,
+                    fp32: false,
+                };
+                let registry = self.registry.clone();
+                // Estimate memory conservatively at 1 GiB wired / 2.5 GiB peak for FP16 tiled SR.
+                Ok(Prepared {
+                    memory: Memory {
+                        wired: 1 << 30,
+                        peak: 5 << 29,
+                    },
+                    start: Box::new(move || {
+                        let upscaler = registry.get(&spec).map_err(|e| {
+                            Fault::new("device_unavailable", format!("Upscaler load failed: {e}"))
+                        })?;
+                        if let Some(want) = scale
+                            && want != upscaler.scale()
+                        {
+                            return Err(crate::text_api::invalid(format!(
+                                "Model `{model}` has native scale {}x, not {want}x",
+                                upscaler.scale()
+                            )));
+                        }
+                        let options = RunOptions {
+                            tiling: Tiling::Exact,
+                            tile: spec.tile_size,
+                            clamp: true,
+                        };
+                        Ok(Box::new(UpscaleRun {
+                            upscaler,
+                            frame: Some(frame),
+                            options,
+                        }))
+                    }),
+                })
+            }
+            ImageJob::Generate {
+                model,
+                prompt,
+                negative_prompt,
+                size,
+                base,
+                mask,
+                controls,
+                references,
+                strength,
+                loras,
+                post_processors,
+                seed,
+            } => {
+                let Some(moss) = self.moss.clone() else {
+                    return Err(unsupported("No synthesis model is configured"));
+                };
+                if model != moss.config.id && model != "moss-image" {
+                    return Err(Fault::new(
+                        "model_not_found",
+                        format!("Image model `{model}` is unavailable"),
+                    ));
+                }
+                let post_processors = self.resolve_processors(&post_processors)?;
+                let loras = resolve_lora_layers(&loras, moss.config.lora_dir.as_deref())?;
+                let spec = ImageJobSpec {
+                    model: "moss-image".into(),
+                    prompt: prompt.clone(),
+                    negative_prompt: negative_prompt.clone(),
+                    base: base.map(|id| ImageInput::Asset { id }),
+                    mask: mask.map(|id| MaskInput {
+                        image: ImageInput::Asset { id },
+                        invert: false,
+                    }),
+                    references: references
+                        .into_iter()
+                        .map(|id| ReferenceImage {
+                            image: ImageInput::Asset { id },
+                            role: ReferenceRole::Style,
+                            weight: 1.0,
+                        })
+                        .collect(),
+                    controls: controls
+                        .iter()
+                        .map(|c| {
+                            let kind = c["kind"]
+                                .as_str()
+                                .and_then(|k| serde_json::from_value(json!(k)).ok())
+                                .unwrap_or(ControlKind::Canny);
+                            ControlInput {
+                                kind,
+                                image: ImageInput::Asset { id: "ctrl".into() },
+                                strength: 1.0,
+                            }
+                        })
+                        .collect(),
+                    strength,
+                    size,
+                    loras: loras.clone(),
+                    seed,
+                    count: 1,
+                    pre_processors: Vec::new(),
+                    post_processors: post_processors.clone(),
+                };
+                let caps = ModelCapabilities::moss_image();
+                caps.validate(&spec).map_err(capability_fault)?;
+                let (width, height) = spec.pixels(&caps).map_err(capability_fault)?;
+
+                if !loras.is_empty() {
+                    let pristine = PristineSource::open(&moss.config.transformer)
+                        .map_err(|_| unavailable())?;
+                    let target =
+                        TargetModel::from_header(pristine.header()).map_err(|_| unavailable())?;
+                    normalize_lora_layers(&loras, &target)
+                        .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+                }
+                let positive = moss_prompt_ids(&moss.tokenizer, &prompt)?;
+                let negative =
+                    moss_prompt_ids(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))?;
+                let registry = self.registry.clone();
+                let memory = Memory {
+                    wired: moss.config.lane_wired_bytes,
+                    peak: moss.config.lane_peak_bytes,
+                };
+                Ok(Prepared {
+                    memory,
+                    start: Box::new(move || {
+                        let pipeline = ImagePipeline::from_specs(&post_processors, &registry)
+                            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+                        let model = MOSS_MODELS.with(|slot| -> Result<Rc<RefCell<MossModel>>> {
+                            let mut borrow = slot.borrow_mut();
+                            if let Some((path, handle)) = borrow.as_ref()
+                                && *path == moss.config.transformer
+                            {
+                                return Ok(handle.clone());
+                            }
+                            let loaded = MossModel::open(
+                                &moss.config.transformer,
+                                Some(&moss.config.vae),
+                                DenoiseOptions {
+                                    route: DenoiseRoute::Environment,
+                                    precision: DenoisePrecision::Exact,
+                                    ..DenoiseOptions::default()
+                                },
+                            )
+                            .map_err(|e| {
+                                eprintln!("MOSS model initialization failed: {e}");
+                                unavailable()
+                            })?;
+                            let rc = Rc::new(RefCell::new(loaded));
+                            *borrow = Some((moss.config.transformer.clone(), rc.clone()));
+                            Ok(rc)
+                        })?;
+                        let cond = model
+                            .borrow()
+                            .encode_text(&moss.config.text_encoder, &positive, &negative, 3.0)
+                            .map_err(|e| {
+                                Fault::new(
+                                    "device_unavailable",
+                                    format!("MOSS conditioning failed: {e}"),
+                                )
+                            })?;
+                        let run_req = MossRunRequest {
+                            sigmas: None,
+                            seed: seed.unwrap_or(42),
+                            width: width as i32,
+                            height: height as i32,
+                            guidance: 3.0,
+                            skip_unconditional: None,
+                            noise: None,
+                            dump: None,
+                            loras: &loras,
+                        };
+                        let run =
+                            MossModel::start_owned_run(model, &run_req, &cond).map_err(|e| {
+                                Fault::new("device_unavailable", format!("MOSS run start failed: {e}"))
+                            })?;
+                        Ok(Box::new(MossImageRun {
+                            run: Some(run),
+                            pipeline,
+                        }))
+                    }),
+                })
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MOSS_MODELS: RefCell<Option<(PathBuf, Rc<RefCell<MossModel>>)>> = const { RefCell::new(None) };
+}
+
+struct UpscaleRun {
+    upscaler: Arc<upscale::Upscaler>,
+    frame: Option<ImageFrame>,
+    options: RunOptions,
+}
+
+impl ImageRun for UpscaleRun {
+    fn advance(&mut self) -> Result<Option<Asset>> {
+        let frame = self.frame.take().ok_or_else(Fault::internal)?;
+        let (out, _) = self
+            .upscaler
+            .run(frame, &self.options, &mut || {})
+            .map_err(|e| Fault::new("device_unavailable", format!("Upscale failed: {e}")))?;
+        let bytes = out
+            .encode(EncodeFormat::Png, 1.0)
+            .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
+        Ok(Some(Asset {
+            media_type: "image/png",
+            bytes,
+        }))
+    }
+}
+
+struct MossImageRun {
+    run: Option<OwnedMossRun>,
+    pipeline: ImagePipeline,
+}
+
+impl ImageRun for MossImageRun {
+    fn advance(&mut self) -> Result<Option<Asset>> {
+        let run = self.run.as_mut().ok_or_else(Fault::internal)?;
+        let progress = run
+            .advance(DEFAULT_MOSS_MAX_BLOCKS)
+            .map_err(|e| Fault::new("device_unavailable", format!("MOSS step failed: {e}")))?;
+        if !progress.done {
+            return Ok(None);
+        }
+        let finished = self.run.take().unwrap();
+        let (w, h, rgb_f32) = finished
+            .take_rgb_f32()
+            .map_err(|e| Fault::new("device_unavailable", format!("MOSS frame readout failed: {e}")))?;
+        let frame = ImageFrame::from_f32_rgb(w, h, &rgb_f32)
+            .map_err(|e| Fault::new("invalid_asset", format!("Frame upload failed: {e}")))?;
+        let frame = self
+            .pipeline
+            .run(frame, &mut || {})
+            .map_err(|e| Fault::new("device_unavailable", format!("Post-processor failed: {e}")))?;
+        let bytes = frame
+            .encode(EncodeFormat::Png, 1.0)
+            .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
+        Ok(Some(Asset {
+            media_type: "image/png",
+            bytes,
+        }))
+    }
+
+    fn cancel(&mut self) {
+        self.run.take();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn host_total_bytes() -> std::io::Result<u64> {
+    let mut bytes = 0_u64;
+    let mut size = std::mem::size_of_val(&bytes);
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 && size == std::mem::size_of_val(&bytes) {
+        Ok(bytes)
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+pub fn host_available_bytes() -> u64 {
+    unsafe extern "C" {
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+    unsafe {
+        let host = libc::mach_host_self();
+        let mut info: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        let status = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut info as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        );
+        mach_port_deallocate(libc::mach_task_self(), host);
+        if status == 0 && count == libc::HOST_VM_INFO64_COUNT {
+            let pages = u64::from(info.free_count.saturating_sub(info.speculative_count))
+                + u64::from(info.external_page_count.min(info.inactive_count));
+            pages * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64
+        } else {
+            0
+        }
+    }
+}

@@ -1,5 +1,6 @@
 #include "moss.hpp"
 #include "moss_cache.hpp"
+#include "moss_dit.hpp"
 #include "moss_nax_proj.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -13,8 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -82,8 +83,36 @@ struct Request {
     bool experimental_d1c;
 };
 
+struct EncodedConditioning {
+    Array positive;
+    std::optional<Array> negative;
+
+    EncodedConditioning() : positive(0.0f) {}
+};
+
+struct NativeMossModelHandle {
+    MossModel model;
+    bool paired;
+    bool use_d1c;
+    bool use_nax_f32_out;
+    size_t fp32_edge_steps;
+    float cache_delta;
+    bool timing;
+};
+
+struct NativeMossRunHandle {
+    MossRun run;
+    Array noise;
+    Array positive_encoded;
+    std::optional<Array> negative_encoded;
+    std::chrono::steady_clock::time_point started;
+    Precision requested_precision;
+    bool use_nax_f32_out;
+};
+
 Weights load(const char* path, std::string_view prefix = {}) {
     auto [tensors, metadata] = mx::load_safetensors(path);
+    (void)metadata;
     Weights weights;
     for (auto& [name, tensor] : tensors) {
         if (name.starts_with(prefix)) {
@@ -91,56 +120,6 @@ Weights load(const char* path, std::string_view prefix = {}) {
         }
     }
     return weights;
-}
-
-bool is_block_weight(std::string_view name) {
-    return name.starts_with("layers.")
-        && (name.ends_with(".proj.qkv.weight") || name.ends_with(".proj.o.weight")
-            || name.ends_with(".proj.ffn_up_gate.weight") || name.ends_with(".proj.ffn_down.weight"));
-}
-
-bool supports_bf16_projections(const Weights& weights) {
-    size_t count = 0;
-    for (const auto& [name, weight] : weights.tensors) {
-        if (is_block_weight(name)) {
-            if (weight.dtype() != mx::bfloat16 || weight.ndim() != 2
-                || weights.has(name.substr(0, name.size() - 7) + ".scales")) {
-                return false;
-            }
-            ++count;
-        }
-    }
-    return count == 42 * 4;
-}
-
-void materialize_dit_weights(Weights& weights, bool timing) {
-    size_t count = 0;
-    size_t original_bytes = 0;
-    size_t resident_bytes = 0;
-    for (auto& [name, weight] : weights.tensors) {
-        if (!is_block_weight(name)) {
-            continue;
-        }
-        if (weight.dtype() != mx::bfloat16 || weight.ndim() != 2) {
-            throw std::runtime_error("FP32 residency expects dense BF16 MOSS block weights");
-        }
-        original_bytes += weight.size() * weight.itemsize();
-        auto converted = mx::astype(weight, mx::float32);
-        mx::eval(converted);
-        if (converted.buffer().raw_ptr() == weight.buffer().raw_ptr() || !converted.inputs().empty()) {
-            throw std::runtime_error("FP32 MOSS weight did not acquire independent storage");
-        }
-        resident_bytes += converted.size() * converted.itemsize();
-        weight = std::move(converted);
-        ++count;
-    }
-    if (count != 42 * 4) {
-        throw std::runtime_error("FP32 residency expects 168 MOSS block weights");
-    }
-    if (timing) {
-        std::fprintf(stderr, "moss_fp32_weights count=%zu source_bytes=%zu resident_bytes=%zu\n",
-                     count, original_bytes, resident_bytes);
-    }
 }
 
 uint64_t host_memory_bytes() {
@@ -160,6 +139,16 @@ std::vector<uint8_t> extract_rgb_u8(const Array& image, int& h, int& w) {
     const auto* data = rgb.data<uint8_t>();
     const size_t nbytes = static_cast<size_t>(w) * h * 3;
     return std::vector<uint8_t>(data, data + nbytes);
+}
+
+std::vector<float> extract_rgb_f32(const Array& image, int& h, int& w) {
+    h = image.shape(1);
+    w = image.shape(2);
+    const auto rgb = mx::contiguous(mx::astype(image, mx::float32));
+    mx::eval(rgb);
+    const auto* data = rgb.data<float>();
+    const size_t count = static_cast<size_t>(w) * h * 3;
+    return std::vector<float>(data, data + count);
 }
 
 void write_png_rgb(const std::string& path, const std::vector<uint8_t>& rgb, int h, int w) {
@@ -232,15 +221,16 @@ private:
     std::exception_ptr error_;
 };
 
-Array initial_noise(const Output& r, int h, int w) {
-    const mx::Shape expected{1, 128, h, w};
-    if (!r.noise) {
-        return mx::random::normal(expected, mx::float32, mx::random::key(r.seed));
+Array initial_noise(const char* noise_path, uint64_t seed, int latent_channels, int h, int w) {
+    const mx::Shape expected{1, latent_channels, h, w};
+    if (!noise_path) {
+        return mx::random::normal(expected, mx::float32, mx::random::key(seed));
     }
-    auto [tensors, metadata] = mx::load_safetensors(r.noise);
+    auto [tensors, metadata] = mx::load_safetensors(noise_path);
+    (void)metadata;
     auto it = tensors.find("noise");
     if (it == tensors.end() || it->second.shape() != expected || it->second.dtype() != mx::float32) {
-        throw std::runtime_error("noise must be a float32 tensor of shape [1, 128, height/16, width/16]");
+        throw std::runtime_error("noise must be a float32 tensor of shape [1, C, height/16, width/16]");
     }
     return it->second;
 }
@@ -250,81 +240,33 @@ bool enabled(const char* name, bool default_value = false) {
     return value ? std::string_view(value) == "1" : default_value;
 }
 
-struct Residuals {
-    std::optional<Array> positive;
-    std::optional<Array> negative;
-};
-
-class ResidualHistory {
-public:
-    void record(size_t step, Residuals residuals, const Array& latent) {
-        if (samples_.size() == cache_samples) {
-            samples_.pop_back();
-        }
-        if (residuals.negative) {
-            mx::eval(latent, *residuals.positive, *residuals.negative);
-        } else {
-            mx::eval(latent, *residuals.positive);
-        }
-        samples_.push_front({step, std::move(residuals)});
+void write_error(char* error, size_t capacity, const char* msg) {
+    if (error && capacity) {
+        std::snprintf(error, capacity, "%s", msg ? msg : "Unknown MOSS inference error");
     }
-
-    bool ready(size_t step, size_t steps) const {
-        return !samples_.empty() && may_predict(step, steps, samples_.size(), samples_.front().step);
-    }
-
-    Residuals predict(size_t step) const {
-        const auto& [t0, f0] = samples_[0];
-        const auto& [t1, f1] = samples_[1];
-        const auto& [t2, f2] = samples_[2];
-        Residuals predicted;
-        predicted.positive = extrapolate(*f0.positive, *f1.positive, *f2.positive, t0, t1, t2, step);
-        if (f0.negative) {
-            predicted.negative = extrapolate(*f0.negative, *f1.negative, *f2.negative, t0, t1, t2, step);
-        }
-        return predicted;
-    }
-
-    bool within_delta(const Residuals& predicted, float limit, bool paired) const {
-        const auto& last = samples_.front().residuals;
-        const auto within = [limit](const Array& forecast, const Array& reference, int branches) {
-            const auto delta = mx::reshape(forecast - reference, {branches, -1});
-            const auto base = mx::reshape(reference, {branches, -1});
-            const auto relative = mx::sqrt(mx::mean(mx::square(delta), 1))
-                / mx::maximum(mx::sqrt(mx::mean(mx::square(base), 1)), Array(1e-6f));
-            return mx::all(relative <= limit).item<bool>();
-        };
-        return within(*predicted.positive, *last.positive, paired ? 2 : 1)
-            && (!predicted.negative || within(*predicted.negative, *last.negative, 1));
-    }
-
-private:
-    struct Sample {
-        size_t step;
-        Residuals residuals;
-    };
-    std::deque<Sample> samples_;
-};
-
-double percentile(std::span<const double> sorted, double fraction) {
-    if (sorted.empty()) {
-        return 0.0;
-    }
-    const double index = fraction * (sorted.size() - 1);
-    const size_t low = static_cast<size_t>(index);
-    return std::lerp(sorted[low], sorted[std::min(low + 1, sorted.size() - 1)], index - low);
 }
 
-void generate(const Request& r) {
-    mx::set_default_device(mx::Device::gpu);
-    mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
-    using Clock = std::chrono::steady_clock;
-    const bool timing = enabled("VESPERFORGE_MOSS_TIMING");
-    const auto steps = r.sigma_count - 1;
+struct ResolvedRouteConfig {
+    DenoiseOptions options;
+    bool paired = false;
+    bool precast_f32 = false;
+    bool use_d1c = false;
+    bool use_nax_f32_out = false;
+    bool timing = false;
+};
+
+ResolvedRouteConfig resolve_route_config(
+    DenoiseRoute route,
+    Precision precision,
+    bool experimental_d1c,
+    size_t fp32_edge_steps,
+    size_t steps) {
+    ResolvedRouteConfig res;
+    res.timing = enabled("VESPERFORGE_MOSS_TIMING");
     const bool env_sequential = enabled("VESPERFORGE_MOSS_SEQUENTIAL", false);
-    const bool env_bf16_trunk = r.route == DenoiseRoute::environment
+    const bool env_bf16_trunk = route == DenoiseRoute::environment
         && enabled("VESPERFORGE_MOSS_BF16_TRUNK", false);
-    const DenoiseOptions options{
+    res.options = DenoiseOptions{
         enabled("VESPERFORGE_MOSS_COMPILED_SITU", true),
         enabled("VESPERFORGE_MOSS_COMPILED_RESIDUAL", true),
         enabled("VESPERFORGE_MOSS_ASYNC_BLOCKS", true),
@@ -332,38 +274,70 @@ void generate(const Request& r) {
         enabled("VESPERFORGE_MOSS_NAX_KEEP_O_FP32", true),
     };
     const bool enough_mem_for_precast = host_memory_bytes() >= (64ULL * 1024 * 1024 * 1024);
-    bool paired = false;
-    bool precast_f32 = false;
-    if (r.route == DenoiseRoute::environment) {
+    if (route == DenoiseRoute::environment) {
         if (env_sequential || env_bf16_trunk) {
-            paired = false;
-            precast_f32 = false;
+            res.paired = false;
+            res.precast_f32 = false;
         } else {
-            paired = enabled("VESPERFORGE_MOSS_PAIRED_CFG", true);
-            precast_f32 = enabled("VESPERFORGE_MOSS_PRECAST_FP32", enough_mem_for_precast && paired);
-            if (precast_f32) {
-                paired = true;
+            res.paired = enabled("VESPERFORGE_MOSS_PAIRED_CFG", true);
+            res.precast_f32 = enabled("VESPERFORGE_MOSS_PRECAST_FP32", enough_mem_for_precast && res.paired);
+            if (res.precast_f32) {
+                res.paired = true;
             }
         }
     } else {
-        paired = r.route != DenoiseRoute::sequential;
-        precast_f32 = r.route == DenoiseRoute::paired_precast;
+        res.paired = route != DenoiseRoute::sequential;
+        res.precast_f32 = route == DenoiseRoute::paired_precast;
     }
-    if ((paired || precast_f32) && options.bf16_trunk) {
+    if ((res.paired || res.precast_f32) && res.options.bf16_trunk) {
         throw std::runtime_error("MOSS bf16_trunk cannot be combined with paired or precast routes");
     }
-    const auto report_seconds = [timing](const char* stage, Clock::time_point start) {
+    const bool explicit_precast = route == DenoiseRoute::paired_precast;
+    const size_t max_edge = steps > 0 ? (steps - 1) / 2 : 0;
+    res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast
+        && !res.options.bf16_trunk && (steps == 0 || fp32_edge_steps <= max_edge);
+    res.use_nax_f32_out = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", precision == Precision::fast)
+        && !res.use_d1c && !res.options.bf16_trunk && (steps == 0 || fp32_edge_steps <= max_edge);
+    return res;
+}
+
+Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, double total_seconds) {
+    Receipt receipt{};
+    receipt.seconds = total_seconds;
+    receipt.first_step_seconds = run.first_step_seconds();
+    receipt.steady_p50_seconds = run.steady_percentile(0.50);
+    receipt.steady_p90_seconds = run.steady_percentile(0.90);
+    receipt.steady_p95_seconds = run.steady_percentile(0.95);
+    receipt.steady_p99_seconds = run.steady_percentile(0.99);
+    receipt.full_steps = run.full_steps();
+    receipt.cached_steps = run.cached_steps();
+    receipt.probe_fallbacks = run.probe_fallbacks();
+    receipt.bf16_steps = run.bf16_steps();
+    receipt.precision_used = (receipt.cached_steps || (use_nax_f32_out && receipt.bf16_steps))
+        ? Precision::fast
+        : receipt.bf16_steps ? Precision::auto_ : Precision::exact;
+    return receipt;
+}
+
+void generate(const Request& r) {
+    mx::set_default_device(mx::Device::gpu);
+    mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
+    using Clock = std::chrono::steady_clock;
+    const auto steps = r.sigma_count - 1;
+    auto cfg = resolve_route_config(r.route, r.precision, r.experimental_d1c, r.fp32_edge_steps, steps);
+    const auto report_seconds = [timing = cfg.timing](const char* stage, Clock::time_point start) {
         if (timing) {
             const std::chrono::duration<double> elapsed = Clock::now() - start;
             std::fprintf(stderr, "moss_timing %s %.9f\n", stage, elapsed.count());
         }
     };
-    if (timing) {
+    if (cfg.timing) {
         std::fprintf(stderr, "moss_config compiled_situ=%d compiled_residual=%d\n",
-                     options.compiled_situ, options.compiled_residual);
+                     cfg.options.compiled_situ, cfg.options.compiled_residual);
         std::fprintf(stderr, "moss_routes paired_cfg=%d precast_f32=%d async_blocks=%d bf16_trunk=%d nax_keep_o_fp32=%d\n",
-                     paired, precast_f32, options.async_blocks, options.bf16_trunk, options.nax_keep_o_fp32);
+                     cfg.paired, cfg.precast_f32, cfg.options.async_blocks, cfg.options.bf16_trunk, cfg.options.nax_keep_o_fp32);
     }
+
     const auto text_start = Clock::now();
     const int h = r.height / 16, width = r.width / 16;
     Array positive(0.0f), negative(0.0f);
@@ -385,189 +359,86 @@ void generate(const Request& r) {
             mx::eval(positive);
         }
     }
-
     report_seconds("text_encoder", text_start);
-    if (timing) {
+    if (cfg.timing) {
         std::fprintf(stderr, "moss_model_load text_encoder\n");
     }
 
-    std::optional<Weights> dit_weights, vae_weights;
-    std::optional<Denoiser> cond, uncond;
-    // Uncertified legacy D1c (BF16 output) stays behind explicit --experimental-d1c-bf16.
-    // Single-rounding Metal 4 NAX BF16xBF16->FP32 fast track activates on --precision fast
-    // or VESPERFORGE_MOSS_NAX_F32_OUT=1 when NAX is available.
-    const bool explicit_precast = r.route == DenoiseRoute::paired_precast;
-    bool use_d1c = r.experimental_d1c && r.precision != Precision::exact && !explicit_precast
-        && !options.bf16_trunk && r.fp32_edge_steps <= (steps - 1) / 2;
-    bool use_nax_f32_out = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", r.precision == Precision::fast)
-        && !use_d1c && !options.bf16_trunk && r.fp32_edge_steps <= (steps - 1) / 2;
+    std::optional<MossModel> model;
     AsyncPngWriter png_writer;
+    const std::vector<float> sigmas(r.sigmas, r.sigmas + r.sigma_count);
+
     for (size_t index = 0; index < r.output_count; ++index) {
         const Output& output = r.outputs[index];
         const auto image_start = index == 0 ? text_start : Clock::now();
         const auto denoise_start = Clock::now();
-        const auto noise = initial_noise(output, h, width);
-        auto latent = mx::transpose(noise, {0, 2, 3, 1});
-        std::unordered_map<std::string, Array> dump;
-        if (output.dump) {
-            dump.emplace("noise", noise);
-            dump.emplace("positive", positive);
-            if (r.guidance != 1.0f) {
-                dump.emplace("negative", negative);
-            }
-        }
-        DenoiseStats situ_stats;
-        auto* stats = timing ? &situ_stats : nullptr;
         std::fprintf(stderr, "MOSS denoise %zu steps\n", steps);
-        if (!dit_weights) {
-            dit_weights.emplace(load(r.transformer));
-            const bool supports_bf16 = supports_bf16_projections(*dit_weights);
-            use_d1c = use_d1c && supports_bf16;
-            use_nax_f32_out = use_nax_f32_out && supports_bf16
+        if (!model) {
+            auto dit_weights = load(r.transformer);
+            const auto dit_cfg = DitConfig::from_weights(dit_weights);
+            const bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
+            cfg.use_d1c = cfg.use_d1c && supports_bf16;
+            cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
                 && nax_proj::available(mx::default_device());
-            if (timing) {
+            if (cfg.timing) {
                 std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d\n",
-                             use_nax_f32_out, options.nax_keep_o_fp32);
+                             cfg.use_nax_f32_out, cfg.options.nax_keep_o_fp32);
             }
-            if (precast_f32 && !use_d1c && !use_nax_f32_out && supports_bf16) {
+            if (cfg.precast_f32 && !cfg.use_d1c && !cfg.use_nax_f32_out && supports_bf16) {
                 const auto started = Clock::now();
-                materialize_dit_weights(*dit_weights, timing);
+                materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
                 report_seconds("dit_weight_materialization", started);
             }
-            cond.emplace(*dit_weights, positive, h, width, options);
-            if (r.guidance != 1.0f) {
-                uncond.emplace(*dit_weights, negative, h, width, options);
-            }
-            if (timing) {
+            model.emplace(
+                std::move(dit_weights),
+                std::nullopt,
+                std::string(r.vae),
+                cfg.options,
+                cfg.precast_f32,
+                supports_bf16);
+            if (cfg.timing) {
                 std::fprintf(stderr, "moss_model_load dit\n");
             }
         }
+        const auto noise = initial_noise(output.noise, output.seed, model->config().latent_channels, h, width);
+        MossRun run(
+            *model,
+            positive,
+            r.guidance != 1.0f ? &negative : nullptr,
+            noise,
+            sigmas,
+            h,
+            width,
+            r.guidance,
+            r.skip_unconditional,
+            cfg.paired,
+            cfg.use_d1c,
+            cfg.use_nax_f32_out,
+            r.fp32_edge_steps,
+            r.cache_delta,
+            output.dump != nullptr,
+            r.output_count == 1,
+            cfg.timing);
         report_seconds("denoise_setup", denoise_start);
 
-        const bool paired_cfg = paired && uncond.has_value();
-        const bool cache_enabled = use_d1c && r.precision == Precision::fast && r.cache_delta >= 0.0f
-            && steps > cache_warmup_steps + cache_cooldown_steps;
-        ResidualHistory history;
-        std::vector<double> step_seconds;
-        step_seconds.reserve(steps);
-        auto& receipt = r.receipts[index];
-        for (size_t i = 0; i < steps; ++i) {
-            const auto step_start = Clock::now();
-            const float sigma = r.sigmas[i];
-            const bool edge_ok = i >= r.fp32_edge_steps && steps - i > r.fp32_edge_steps;
-            const bool d1c = use_d1c && edge_ok;
-            const bool nax_step = use_nax_f32_out && edge_ok;
-            const ProjectionMode proj_mode = nax_step ? ProjectionMode::nax_f32
-                : d1c ? ProjectionMode::bf16_d1c : ProjectionMode::fp32;
-            const bool collect = cache_enabled && d1c && i >= cache_warmup_steps - cache_samples
-                && steps - i > cache_cooldown_steps;
-            const auto advance = [&](const Residuals* prediction, Residuals* sample) {
-                const StackResidual positive{
-                    prediction ? &*prediction->positive : nullptr,
-                    sample ? &sample->positive : nullptr};
-                auto pair = paired_cfg
-                    ? cond->forward_pair(*uncond, latent, sigma, r.skip_unconditional, stats, proj_mode, positive)
-                    : std::pair{cond->forward(latent, sigma, -1, stats, proj_mode, positive), Array(0.0f)};
-                const auto flow_cond = mx::astype(pair.first, mx::float32);
-                if (!paired_cfg && !options.async_blocks) {
-                    mx::eval(flow_cond);
-                    if (stats) {
-                        ++stats->flow_syncs;
-                    }
-                }
-                auto flow = flow_cond;
-                if (uncond) {
-                    const StackResidual negative{
-                        prediction && !paired_cfg ? &*prediction->negative : nullptr,
-                        sample ? &sample->negative : nullptr};
-                    const auto flow_uncond = mx::astype(
-                        paired_cfg ? pair.second
-                            : uncond->forward(latent, sigma, r.skip_unconditional, stats, proj_mode, negative),
-                        mx::float32);
-                    flow = flow_uncond + r.guidance * (flow_cond - flow_uncond);
-                    if (output.dump && i == 0) {
-                        dump.emplace("flow_uncond_0", mx::transpose(flow_uncond, {0, 3, 1, 2}));
-                    }
-                }
-                if (output.dump && i == 0) {
-                    dump.emplace("flow_cond_0", mx::transpose(flow_cond, {0, 3, 1, 2}));
-                }
-                return latent + (r.sigmas[i + 1] - sigma) * flow;
-            };
-
-            bool accepted = false;
-            if (collect && history.ready(i, steps)) {
-                const auto prediction = history.predict(i);
-                if (r.cache_delta < 0.0f || history.within_delta(prediction, r.cache_delta, paired_cfg)) {
-                    auto next = advance(&prediction, nullptr);
-                    if (mx::all(mx::isfinite(next)).item<bool>()) {
-                        latent = std::move(next);
-                        ++receipt.cached_steps;
-                        accepted = true;
-                    }
-                }
-                receipt.probe_fallbacks += !accepted;
-            }
-            if (!accepted) {
-                Residuals sample;
-                latent = advance(nullptr, collect ? &sample : nullptr);
-                if (collect) {
-                    history.record(i, std::move(sample), latent);
-                } else {
-                    mx::eval(latent);
-                }
-                ++receipt.full_steps;
-                receipt.bf16_steps += (d1c || nax_step);
-            }
-            const auto seconds = std::chrono::duration<double>(Clock::now() - step_start).count();
-            step_seconds.push_back(seconds);
-            if (timing) {
-                std::fprintf(stderr, "moss_timing denoise_step %.9f\n", seconds);
-            }
-            std::fprintf(stderr, "MOSS step %zu/%zu\n", i + 1, steps);
-        }
-        receipt.precision_used = (receipt.cached_steps || (use_nax_f32_out && receipt.bf16_steps))
-            ? Precision::fast
-            : receipt.bf16_steps ? Precision::auto_ : Precision::exact;
-        receipt.first_step_seconds = step_seconds.front();
-        const auto steady = std::span(step_seconds).subspan(1);
-        std::ranges::sort(steady);
-        receipt.steady_p50_seconds = percentile(steady, 0.50);
-        receipt.steady_p90_seconds = percentile(steady, 0.90);
-        receipt.steady_p95_seconds = percentile(steady, 0.95);
-        receipt.steady_p99_seconds = percentile(steady, 0.99);
-        if (r.output_count == 1) {
-            uncond.reset();
-            cond.reset();
-            dit_weights.reset();
-        }
-
+        const auto progress = run.advance(std::numeric_limits<size_t>::max());
+        (void)progress;
         report_seconds("denoise_total", denoise_start);
-        if (stats) {
+        if (cfg.timing) {
+            const auto& stats = run.stats();
             std::fprintf(stderr, "moss_situ_counts fp32_inputs=%zu bf16_inputs=%zu compiled_gpu_outputs=%zu\n",
-                         stats->fp32_inputs, stats->bf16_inputs, stats->compiled_gpu_outputs);
+                         stats.fp32_inputs, stats.bf16_inputs, stats.compiled_gpu_outputs);
             std::fprintf(stderr, "moss_route_counts shared_steps=%zu shared_blocks=%zu isolated_attentions=%zu "
                          "block_syncs=%zu async_evals=%zu flow_syncs=%zu\n",
-                         stats->shared_steps, stats->shared_blocks, stats->isolated_attentions,
-                         stats->block_syncs, stats->async_evals, stats->flow_syncs);
+                         stats.shared_steps, stats.shared_blocks, stats.isolated_attentions,
+                         stats.block_syncs, stats.async_evals, stats.flow_syncs);
             std::fprintf(stderr, "moss_mixed_projection_counts bf16_projections=%zu nax_f32_projections=%zu\n",
-                         stats->bf16_projections, stats->nax_f32_projections);
+                         stats.bf16_projections, stats.nax_f32_projections);
         }
 
-        const auto vae_start = Clock::now();
-        std::fprintf(stderr, "MOSS VAE decoder\n");
-        if (!vae_weights) {
-            vae_weights.emplace(load(r.vae));
-            if (timing) {
-                std::fprintf(stderr, "moss_model_load vae\n");
-            }
-        }
-        const auto image = decode_image(*vae_weights, latent);
-        mx::eval(image);
-        report_seconds("vae_decoder", vae_start);
         const auto png_start = Clock::now();
         int img_h = 0, img_w = 0;
-        auto rgb = extract_rgb_u8(image, img_h, img_w);
+        auto rgb = extract_rgb_u8(run.image(), img_h, img_w);
         if (r.output_count > 1 && index + 1 < r.output_count) {
             png_writer.submit(output.output, std::move(rgb), img_h, img_w);
         } else {
@@ -577,13 +448,25 @@ void generate(const Request& r) {
         report_seconds("write_png", png_start);
         if (output.dump) {
             const auto dump_start = Clock::now();
-            dump.emplace("latent", mx::transpose(latent, {0, 3, 1, 2}));
-            dump.emplace("image", image);
+            std::unordered_map<std::string, Array> dump;
+            dump.emplace("noise", noise);
+            dump.emplace("positive", positive);
+            if (r.guidance != 1.0f) {
+                dump.emplace("negative", negative);
+            }
+            if (run.flow_cond_0()) {
+                dump.emplace("flow_cond_0", *run.flow_cond_0());
+            }
+            if (run.flow_uncond_0()) {
+                dump.emplace("flow_uncond_0", *run.flow_uncond_0());
+            }
+            dump.emplace("latent", mx::transpose(run.latent(), {0, 3, 1, 2}));
+            dump.emplace("image", run.image());
             mx::save_safetensors(output.dump, dump);
             report_seconds("write_dump", dump_start);
         }
         const std::chrono::duration<double> elapsed = Clock::now() - image_start;
-        receipt.seconds = elapsed.count();
+        r.receipts[index] = build_receipt(run, cfg.use_nax_f32_out, elapsed.count());
     }
     png_writer.finish();
 }
@@ -596,13 +479,586 @@ extern "C" int vf_moss_generate(const vf::moss::Request* request, char* error, s
         vf::moss::generate(*request);
         return 0;
     } catch (const std::exception& exception) {
-        if (capacity) {
-            std::snprintf(error, capacity, "%s", exception.what());
-        }
+        vf::moss::write_error(error, capacity, exception.what());
     } catch (...) {
-        if (capacity) {
-            std::snprintf(error, capacity, "%s", "Unknown MOSS inference error");
+        vf::moss::write_error(error, capacity, "Unknown MOSS inference error");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_create_empty(
+    const char* vae_path,
+    int32_t route_raw,
+    int32_t precision_raw,
+    bool experimental_d1c,
+    size_t fp32_edge_steps,
+    float cache_delta,
+    void** out_model,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
+        const auto route = static_cast<DenoiseRoute>(route_raw);
+        const auto precision = static_cast<Precision>(precision_raw);
+        auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
+        std::optional<vf::Weights> vae_weights;
+        std::string vae_str = vae_path ? std::string(vae_path) : std::string{};
+        auto* handle = new NativeMossModelHandle{
+            MossModel(std::move(vae_weights), std::move(vae_str), cfg.options, cfg.precast_f32),
+            cfg.paired,
+            cfg.use_d1c,
+            cfg.use_nax_f32_out,
+            fp32_edge_steps,
+            cache_delta,
+            cfg.timing,
+        };
+        *out_model = handle;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating empty MOSS model");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_insert_pristine_tensor(
+    void* model,
+    const char* name,
+    const vf::moss::NativeTensorBytes* bytes,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        h->model.insert_pristine_tensor(name, *bytes);
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error inserting pristine tensor");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_finalize(
+    void* model,
+    bool* out_precast_f32,
+    bool* out_supports_bf16,
+    bool* out_use_d1c,
+    bool* out_use_nax,
+    bool* out_paired,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        auto* h = static_cast<NativeMossModelHandle*>(model);
+        h->model.compute_config();
+        const bool supports_bf16 = h->model.supports_bf16();
+        h->use_d1c = h->use_d1c && supports_bf16;
+        h->use_nax_f32_out = h->use_nax_f32_out && supports_bf16
+            && nax_proj::available(mx::default_device());
+        h->model.finalize_dit_weights(h->use_d1c, h->use_nax_f32_out, h->timing);
+        if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
+        if (out_supports_bf16) *out_supports_bf16 = supports_bf16;
+        if (out_use_d1c) *out_use_d1c = h->use_d1c;
+        if (out_use_nax) *out_use_nax = h->use_nax_f32_out;
+        if (out_paired) *out_paired = h->paired;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error finalizing MOSS model");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_create(
+    const char* transformer_path,
+    const char* vae_path,
+    int32_t route_raw,
+    int32_t precision_raw,
+    bool experimental_d1c,
+    size_t fp32_edge_steps,
+    float cache_delta,
+    void** out_model,
+    bool* out_precast_f32,
+    bool* out_supports_bf16,
+    bool* out_use_d1c,
+    bool* out_use_nax,
+    bool* out_paired,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
+        const auto route = static_cast<DenoiseRoute>(route_raw);
+        const auto precision = static_cast<Precision>(precision_raw);
+        auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
+        auto dit_weights = load(transformer_path);
+        const auto dit_cfg = DitConfig::from_weights(dit_weights);
+        const bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
+        cfg.use_d1c = cfg.use_d1c && supports_bf16;
+        cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
+            && nax_proj::available(mx::default_device());
+        if (cfg.precast_f32 && !cfg.use_d1c && !cfg.use_nax_f32_out && supports_bf16) {
+            materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
         }
+        std::optional<vf::Weights> vae_weights;
+        std::string vae_str = vae_path ? std::string(vae_path) : std::string{};
+        auto* handle = new NativeMossModelHandle{
+            MossModel(
+                std::move(dit_weights),
+                std::move(vae_weights),
+                std::move(vae_str),
+                cfg.options,
+                cfg.precast_f32,
+                supports_bf16),
+            cfg.paired,
+            cfg.use_d1c,
+            cfg.use_nax_f32_out,
+            fp32_edge_steps,
+            cache_delta,
+            cfg.timing,
+        };
+        *out_model = handle;
+        if (out_precast_f32) *out_precast_f32 = cfg.precast_f32;
+        if (out_supports_bf16) *out_supports_bf16 = supports_bf16;
+        if (out_use_d1c) *out_use_d1c = cfg.use_d1c;
+        if (out_use_nax) *out_use_nax = cfg.use_nax_f32_out;
+        if (out_paired) *out_paired = cfg.paired;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating MOSS model");
+    }
+    return 1;
+}
+
+extern "C" void vf_moss_model_destroy(void* model) noexcept {
+    delete static_cast<vf::moss::NativeMossModelHandle*>(model);
+}
+
+extern "C" void vf_moss_model_gpu_fence(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.gpu_fence();
+    }
+}
+
+extern "C" int vf_moss_model_restore_tensor(
+    void* model,
+    const char* name,
+    const vf::moss::NativeTensorBytes* bytes,
+    bool is_block,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        h->model.restore_pristine_tensor(name, *bytes, is_block);
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error restoring tensor");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_apply_lora_tensor(
+    void* model,
+    const char* name,
+    const vf::moss::NativeTensorBytes* pristine_bytes,
+    const vf::moss::NativeLoraTensorOp* ops,
+    size_t op_count,
+    bool is_block,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        h->model.apply_lora_to_tensor(name, *pristine_bytes, ops, op_count, is_block);
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error fusing LoRA tensor");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_model_weight_dtype(
+    void* model,
+    const char* name,
+    int32_t* out_dtype,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        auto* h = static_cast<NativeMossModelHandle*>(model);
+        const auto& w = h->model.dit_weights().get(name);
+        if (out_dtype) {
+            if (w.dtype() == mx::float32) {
+                *out_dtype = static_cast<int32_t>(NativeDType::f32);
+            } else if (w.dtype() == mx::bfloat16) {
+                *out_dtype = static_cast<int32_t>(NativeDType::bf16);
+            } else if (w.dtype() == mx::float16) {
+                *out_dtype = static_cast<int32_t>(NativeDType::f16);
+            } else {
+                throw std::runtime_error("unexpected resident tensor dtype");
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error querying weight dtype");
+    }
+    return 1;
+}
+
+extern "C" float* vf_moss_model_read_weight_f32(
+    void* model,
+    const char* name,
+    int32_t* out_shape,
+    size_t max_dims,
+    size_t* out_ndim,
+    size_t* out_len,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        const auto& w = h->model.dit_weights().get(name);
+        auto f32 = vf::mx::contiguous(vf::mx::astype(w, vf::mx::float32));
+        vf::mx::eval(f32);
+        const size_t ndim = static_cast<size_t>(f32.ndim());
+        if (out_ndim) *out_ndim = ndim;
+        if (out_shape) {
+            for (size_t i = 0; i < std::min(ndim, max_dims); ++i) {
+                out_shape[i] = f32.shape(static_cast<int>(i));
+            }
+        }
+        const size_t n = f32.size();
+        if (out_len) *out_len = n;
+        auto* buf = new float[n];
+        std::memcpy(buf, f32.data<float>(), n * sizeof(float));
+        return buf;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error reading weight");
+    }
+    return nullptr;
+}
+
+extern "C" void vf_moss_free_f32_buf(float* ptr) noexcept {
+    delete[] ptr;
+}
+
+extern "C" int vf_moss_encode_text(
+    const char* text_encoder_path,
+    const uint32_t* positive_ids,
+    size_t positive_length,
+    const uint32_t* negative_ids,
+    size_t negative_length,
+    float guidance,
+    void** out_cond,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        mx::set_default_device(mx::Device::gpu);
+        const auto w = load(text_encoder_path, "model.language_model.");
+        auto pos = encode(w, {positive_ids, positive_length});
+        std::optional<Array> neg;
+        if (guidance != 1.0f) {
+            const bool identical = positive_length == negative_length
+                && std::equal(positive_ids, positive_ids + positive_length, negative_ids);
+            if (identical) {
+                neg.emplace(pos);
+                mx::eval(pos);
+            } else {
+                neg.emplace(encode(w, {negative_ids, negative_length}));
+                mx::eval(pos, *neg);
+            }
+        } else {
+            mx::eval(pos);
+        }
+        auto* cond = new EncodedConditioning();
+        cond->positive = std::move(pos);
+        cond->negative = std::move(neg);
+        *out_cond = cond;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error encoding MOSS prompt");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_cond_synthetic(
+    const float* pos_f32,
+    int32_t pos_rows,
+    int32_t pos_cols,
+    const float* neg_f32,
+    int32_t neg_rows,
+    int32_t neg_cols,
+    void** out_cond,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        mx::set_default_device(mx::Device::gpu);
+        auto pos = Array(pos_f32, {pos_rows, pos_cols}, mx::float32);
+        mx::eval(pos);
+        std::optional<Array> neg;
+        if (neg_f32 && neg_rows > 0 && neg_cols > 0) {
+            neg.emplace(Array(neg_f32, {neg_rows, neg_cols}, mx::float32));
+            mx::eval(*neg);
+        }
+        auto* cond = new EncodedConditioning();
+        cond->positive = std::move(pos);
+        cond->negative = std::move(neg);
+        *out_cond = cond;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating synthetic conditioning");
+    }
+    return 1;
+}
+
+extern "C" int vf_moss_cond_synthetic_bf16(
+    const float* pos_f32,
+    int32_t pos_rows,
+    int32_t pos_cols,
+    const float* neg_f32,
+    int32_t neg_rows,
+    int32_t neg_cols,
+    void** out_cond,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        mx::set_default_device(mx::Device::gpu);
+        auto pos = mx::astype(Array(pos_f32, {pos_rows, pos_cols}, mx::float32), mx::bfloat16);
+        mx::eval(pos);
+        std::optional<Array> neg;
+        if (neg_f32 && neg_rows > 0 && neg_cols > 0) {
+            neg.emplace(mx::astype(Array(neg_f32, {neg_rows, neg_cols}, mx::float32), mx::bfloat16));
+            mx::eval(*neg);
+        }
+        auto* cond = new EncodedConditioning();
+        cond->positive = std::move(pos);
+        cond->negative = std::move(neg);
+        *out_cond = cond;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating synthetic BF16 conditioning");
+    }
+    return 1;
+}
+
+extern "C" void vf_moss_cond_destroy(void* cond) noexcept {
+    delete static_cast<vf::moss::EncodedConditioning*>(cond);
+}
+
+extern "C" int vf_moss_run_create(
+    void* model,
+    void* cond,
+    const char* noise_path,
+    uint64_t seed,
+    const float* sigmas,
+    size_t sigma_count,
+    int32_t width,
+    int32_t height,
+    float guidance,
+    int32_t skip_unconditional,
+    int32_t requested_precision,
+    size_t fp32_edge_steps,
+    float cache_delta,
+    bool record_dump,
+    bool release_dit_on_finish,
+    void** out_run,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        using namespace vf;
+        using namespace vf::moss;
+        auto* mh = static_cast<NativeMossModelHandle*>(model);
+        auto* ch = static_cast<EncodedConditioning*>(cond);
+        const int h = height / 16;
+        const int w = width / 16;
+        auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
+        std::vector<float> sigma_vec(sigmas, sigmas + sigma_count);
+        const Array* neg_ptr = (guidance != 1.0f && ch->negative) ? &*ch->negative : nullptr;
+        auto* rh = new NativeMossRunHandle{
+            MossRun(
+                mh->model,
+                ch->positive,
+                neg_ptr,
+                noise,
+                std::move(sigma_vec),
+                h,
+                w,
+                guidance,
+                skip_unconditional,
+                mh->paired,
+                mh->use_d1c,
+                mh->use_nax_f32_out,
+                fp32_edge_steps,
+                cache_delta,
+                record_dump,
+                release_dit_on_finish,
+                mh->timing),
+            std::move(noise),
+            ch->positive,
+            ch->negative,
+            std::chrono::steady_clock::now(),
+            static_cast<Precision>(requested_precision),
+            mh->use_nax_f32_out,
+        };
+        *out_run = rh;
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error creating MOSS run");
+    }
+    return 1;
+}
+
+extern "C" void vf_moss_run_destroy(void* run) noexcept {
+    delete static_cast<vf::moss::NativeMossRunHandle*>(run);
+}
+
+extern "C" int vf_moss_run_advance(
+    void* run,
+    size_t max_blocks,
+    vf::moss::MossRunStepProgress* out_progress,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* rh = static_cast<vf::moss::NativeMossRunHandle*>(run);
+        const auto p = rh->run.advance(max_blocks);
+        if (out_progress) {
+            *out_progress = p;
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error advancing MOSS run");
+    }
+    return 1;
+}
+
+extern "C" uint8_t* vf_moss_run_take_frame_u8(
+    void* run,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    size_t* out_len,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* rh = static_cast<vf::moss::NativeMossRunHandle*>(run);
+        int h = 0, w = 0;
+        auto rgb = vf::moss::extract_rgb_u8(rh->run.image(), h, w);
+        if (out_width) *out_width = static_cast<uint32_t>(w);
+        if (out_height) *out_height = static_cast<uint32_t>(h);
+        if (out_len) *out_len = rgb.size();
+        auto* buf = new uint8_t[rgb.size()];
+        std::memcpy(buf, rgb.data(), rgb.size());
+        return buf;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error extracting MOSS RGB frame");
+    }
+    return nullptr;
+}
+
+extern "C" void vf_moss_free_u8_buf(uint8_t* ptr) noexcept {
+    delete[] ptr;
+}
+
+extern "C" float* vf_moss_run_take_frame_f32(
+    void* run,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    size_t* out_len,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* rh = static_cast<vf::moss::NativeMossRunHandle*>(run);
+        int h = 0, w = 0;
+        auto rgb = vf::moss::extract_rgb_f32(rh->run.image(), h, w);
+        if (out_width) *out_width = static_cast<uint32_t>(w);
+        if (out_height) *out_height = static_cast<uint32_t>(h);
+        if (out_len) *out_len = rgb.size();
+        auto* buf = new float[rgb.size()];
+        std::memcpy(buf, rgb.data(), rgb.size() * sizeof(float));
+        return buf;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error extracting MOSS FP32 frame");
+    }
+    return nullptr;
+}
+
+extern "C" int vf_moss_run_write_outputs(
+    void* run,
+    const char* output_png,
+    const char* dump_path,
+    vf::moss::Receipt* out_receipt,
+    char* error,
+    size_t capacity) noexcept {
+    try {
+        auto* rh = static_cast<vf::moss::NativeMossRunHandle*>(run);
+        int h = 0, w = 0;
+        auto rgb = vf::moss::extract_rgb_u8(rh->run.image(), h, w);
+        if (output_png) {
+            vf::moss::write_png_rgb(output_png, rgb, h, w);
+        }
+        if (dump_path) {
+            std::unordered_map<std::string, vf::Array> dump;
+            dump.emplace("noise", rh->noise);
+            dump.emplace("positive", rh->positive_encoded);
+            if (rh->negative_encoded) {
+                dump.emplace("negative", *rh->negative_encoded);
+            }
+            if (rh->run.flow_cond_0()) {
+                dump.emplace("flow_cond_0", *rh->run.flow_cond_0());
+            }
+            if (rh->run.flow_uncond_0()) {
+                dump.emplace("flow_uncond_0", *rh->run.flow_uncond_0());
+            }
+            dump.emplace("latent", vf::mx::transpose(rh->run.latent(), {0, 3, 1, 2}));
+            dump.emplace("image", rh->run.image());
+            vf::mx::save_safetensors(dump_path, dump);
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - rh->started;
+        if (out_receipt) {
+            *out_receipt = vf::moss::build_receipt(rh->run, rh->use_nax_f32_out, elapsed.count());
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        vf::moss::write_error(error, capacity, e.what());
+    } catch (...) {
+        vf::moss::write_error(error, capacity, "Unknown error writing MOSS outputs");
     }
     return 1;
 }

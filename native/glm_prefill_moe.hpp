@@ -1,10 +1,13 @@
 #pragma once
 
 #include "flash_prefill_moe.hpp"
+#include "vendor/omlx_moe/seg_nax.hpp"
 
 #include <mlx/compile.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <tuple>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -34,6 +37,10 @@ struct Usage {
     uint64_t compiled_act_calls = 0;
     uint64_t weighted_sum_calls = 0;
     uint64_t routed_rows = 0;
+    uint64_t seg_probe_passed = 0;
+    uint64_t seg_calls = 0;     // gate/up + down on one shared 128-row tile list
+    uint64_t seg_fallbacks = 0; // eligible calls left on the 64-row path
+    uint64_t route_sort_calls = 0;
 };
 
 inline thread_local Usage usage;
@@ -130,6 +137,165 @@ inline std::pair<Array, Array> invert_order_and_row_map(const Array& order, int 
     return {std::move(out[0]), std::move(out[1])};
 }
 
+// Counting sort of the flat top-k routes by expert: the stable argsort the
+// sorted MoE takes (equal experts keep route order), as sorted ids, the
+// sorted row -> token map and the route -> sorted row inverse, from three
+// small kernels (per-block expert histograms, bucket bases, in-block ranks)
+// instead of a 32,768-key merge sort, a gather and an inversion pass.
+struct RouteMaps {
+    Array sorted_ids;
+    Array row_map;
+    Array inverse;
+};
+
+inline bool route_sort_requested() {
+    return env_flag("VESPERFORGE_GLM_MOE_ROUTE_SORT", true) &&
+           mx::default_device() == mx::Device::gpu;
+}
+
+inline constexpr int route_block = 256;
+
+inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int experts,
+                                                    mx::StreamOrDevice stream = {}) {
+    if (ids.ndim() != 2 || ids.shape(1) <= 0 || experts <= 0 || experts > 1024 ||
+        (ids.dtype() != mx::uint32 && ids.dtype() != mx::int32)) {
+        return std::nullopt;
+    }
+    static const auto histogram = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_route_hist", {"idx", "n_routes"}, {"counts"},
+        R"metal(
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint block = threadgroup_position_in_grid.x;
+        const uint i = block * uint(B) + lid;
+        threadgroup atomic_uint hist[E];
+        for (uint e = lid; e < uint(E); e += uint(B)) {
+            atomic_store_explicit(&hist[e], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < uint(n_routes)) {
+            atomic_fetch_add_explicit(&hist[uint(idx[i])], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = lid; e < uint(E); e += uint(B)) {
+            counts[block * uint(E) + e] = atomic_load_explicit(&hist[e], memory_order_relaxed);
+        }
+        )metal");
+    static const auto bases = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_route_bases", {"counts", "n_blocks"}, {"base"},
+        R"metal(
+        const uint e = thread_position_in_threadgroup.x;
+        const uint blocks = uint(n_blocks);
+        threadgroup uint totals[E];
+        threadgroup uint starts[E];
+        if (e < uint(E)) {
+            uint total = 0;
+            for (uint b = 0; b < blocks; ++b) total += counts[b * uint(E) + e];
+            totals[e] = total;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (e == 0) {
+            uint running = 0;
+            for (uint k = 0; k < uint(E); ++k) {
+                starts[k] = running;
+                running += totals[k];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (e < uint(E)) {
+            uint running = starts[e];
+            for (uint b = 0; b < blocks; ++b) {
+                base[b * uint(E) + e] = running;
+                running += counts[b * uint(E) + e];
+            }
+        }
+        )metal");
+    static const auto place = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_route_place", {"idx", "base", "n_routes"},
+        {"sorted_ids", "row_map", "inv"},
+        R"metal(
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint block = threadgroup_position_in_grid.x;
+        const uint i = block * uint(B) + lid;
+        const uint n = uint(n_routes);
+        threadgroup uint keys[B];
+        keys[lid] = i < n ? uint(idx[i]) : 0xffffffffu;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < n) {
+            const uint e = keys[lid];
+            uint rank = 0;
+            for (uint j = 0; j < lid; ++j) rank += keys[j] == e;
+            const uint pos = base[block * uint(E) + e] + rank;
+            sorted_ids[pos] = e;
+            row_map[pos] = i / uint(K);
+            inv[i] = pos;
+        }
+        )metal");
+    const int top_k = ids.shape(1);
+    const int routes = ids.shape(0) * top_k;
+    const int blocks = (routes + route_block - 1) / route_block;
+    auto flat = mx::reshape(mx::contiguous(ids, false, stream), {routes}, stream);
+    auto counts = histogram({flat, Array(routes)}, {{blocks, experts}}, {mx::uint32},
+                            {route_block * blocks, 1, 1}, {route_block, 1, 1},
+                            {{"E", experts}, {"B", route_block}}, std::nullopt, false, stream)[0];
+    auto base = bases({counts, Array(blocks)}, {{blocks, experts}}, {mx::uint32},
+                      {1024, 1, 1}, {1024, 1, 1}, {{"E", experts}}, std::nullopt, false, stream)[0];
+    auto out = place({flat, base, Array(routes)}, {{routes}, {routes}, {routes}},
+                     {mx::uint32, mx::uint32, mx::uint32}, {route_block * blocks, 1, 1},
+                     {route_block, 1, 1}, {{"E", experts}, {"K", top_k}, {"B", route_block}}, std::nullopt, false,
+                     stream);
+    return RouteMaps{std::move(out[0]), std::move(out[1]), std::move(out[2])};
+}
+
+// The stock maps (argsort, gather, inversion) the counting sort must equal.
+inline RouteMaps stock_route_maps(const Array& ids, mx::StreamOrDevice stream = {}) {
+    const int top_k = ids.shape(1);
+    auto flat = mx::reshape(ids, {-1}, stream);
+    auto order = mx::argsort(flat, stream);
+    return {mx::take(flat, order, 0, stream),
+            mx::floor_divide(order, Array(top_k, mx::uint32), stream),
+            mx::argsort(order, stream)};
+}
+
+inline bool route_sort_probe(mx::Stream stream) {
+    // Ties everywhere (repeated experts within and across 1,024-route blocks),
+    // an unused expert and a ragged last block.
+    constexpr int rows = 389;
+    constexpr int experts = 37;
+    std::vector<uint32_t> raw(rows * active_experts);
+    for (int i = 0; i < rows * active_experts; ++i) {
+        raw[i] = static_cast<uint32_t>((i * 7 + (i / 13) * 5) % (experts - 1));
+    }
+    const Array ids(raw.data(), {rows, active_experts}, mx::uint32);
+    auto fast = counting_route_maps(ids, experts, stream);
+    auto ref = stock_route_maps(ids, stream);
+    auto same = [&](const Array& a, const Array& b) {
+        return mx::array_equal(mx::astype(a, mx::uint32, stream), mx::astype(b, mx::uint32, stream),
+                               false, stream).item<bool>();
+    };
+    return fast && same(fast->sorted_ids, ref.sorted_ids) && same(fast->row_map, ref.row_map) &&
+        same(fast->inverse, ref.inverse);
+}
+
+inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
+    if (!route_sort_requested()) {
+        return std::nullopt;
+    }
+    static const bool passed = [] {
+        try {
+            return route_sort_probe(mx::new_stream(mx::default_device()));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: GLM prefill route sort probe failed: %s\n",
+                         error.what());
+            return false;
+        }
+    }();
+    if (!passed) {
+        return std::nullopt;
+    }
+    ++usage.route_sort_calls;
+    return counting_route_maps(ids, experts);
+}
+
 inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
                             const Array& ids, const Array& row_map,
                             float limit = clamped_limit, mx::StreamOrDevice stream = {}) {
@@ -166,6 +332,152 @@ inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packe
         {{routes, 1, n}}, {x.dtype()},
         {n * 2 / 64 * 32, max_tiles * 2, 2}, {32, 2, 2},
         {{"T", x.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+// Sorted NAX gather schedules (oMLX m5_gather_qmm_nax): mean rows per expert
+// and K pick the schedule, tile height, K step, grid layout and threadgroup
+// padding. GLM-5.3 at 4,096 cohort rows routes 32,768 rows over 288 experts
+// (113.8 per expert), which takes 128-row segmented tiles with 128-deep K steps.
+struct Plan {
+    int sched; // 0: segmented (seg), 1: double-buffered 64-deep (db)
+    int bm;
+    int bk;
+    int gx;
+    int pad;
+    bool operator==(const Plan&) const = default;
+};
+
+inline constexpr int seg_gx = 32;
+inline constexpr Plan seg128{0, 128, 128, seg_gx, 8192};
+
+inline Plan plan_for(int routes, int experts, int k, int n) {
+    if (k % 64 || n % 64) {
+        return {0, 64, 64, 0, 0};
+    }
+    const double per_expert = static_cast<double>(routes) / std::max(1, experts);
+    if (per_expert < 36 || (k < 1024 && per_expert < 120)) {
+        return {1, 64, 64, 0, 0};
+    }
+    if (k < 1024) {
+        return {0, 96, 128, seg_gx, 0};
+    }
+    if (per_expert < 48) {
+        return {1, 64, 64, seg_gx, 0};
+    }
+    if (per_expert < 96) {
+        return {1, 96, 64, seg_gx, 0};
+    }
+    return seg128;
+}
+
+inline bool seg_requested() {
+    return env_flag("VESPERFORGE_GLM_PREFILL_MOE_SEG", true);
+}
+
+inline const std::string& seg_header() {
+    static const std::string header = [] {
+        Dl_info info{};
+        if (!dladdr(reinterpret_cast<const void*>(&mx::default_device), &info)) {
+            throw std::runtime_error("Cannot locate linked MLX Metal headers");
+        }
+        const auto include =
+            std::filesystem::path(info.dli_fname).parent_path().parent_path() / "include";
+        std::unordered_set<std::string> seen{
+            "mlx/backend/metal/kernels/utils.h", "mlx/backend/metal/kernels/bf16.h",
+            "mlx/backend/metal/kernels/bf16_math.h", "mlx/backend/metal/kernels/complex.h",
+            "mlx/backend/metal/kernels/defines.h", "mlx/backend/metal/kernels/logging.h",
+        };
+        std::string source;
+        for (const auto* name : {"mlx/backend/metal/kernels/steel/gemm/nax.h",
+                                 "mlx/backend/metal/kernels/unary_ops.h",
+                                 "mlx/backend/metal/kernels/binary_ops.h"}) {
+            flash_prefill_moe::append_mlx_header(source, include, name, seen);
+        }
+        return source + omlx_moe::seg::header;
+    }();
+    return header;
+}
+
+// Expert-major (row_start, expert, rows, 0) tiles of at most plan.bm sorted
+// rows of one expert. One list serves gate/up and down: both read the same
+// sorted routes.
+struct Tiles {
+    Array tiles;
+    Array count;
+    int max_tiles;
+    Plan plan;
+};
+
+inline Tiles scan_tiles(const Array& sorted_ids, int experts, Plan plan,
+                        mx::StreamOrDevice stream = {}) {
+    static const auto scan = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_tiles", {"idx", "params"}, {"tiles", "tile_count"},
+        omlx_moe::scan_source, omlx_moe::scan_header);
+    const int routes = sorted_ids.shape(0);
+    const int max_tiles = (routes + plan.bm - 1) / plan.bm + std::min(experts, routes);
+    auto out = scan(
+        {sorted_ids, Array({routes, experts, max_tiles})},
+        {{max_tiles * 4}, {1}}, {mx::uint32, mx::uint32}, {1024, 1, 1}, {1024, 1, 1},
+        {{"BM", plan.bm}, {"MAXE", experts}}, std::nullopt, false, stream);
+    return {std::move(out[0]), std::move(out[1]), max_tiles, plan};
+}
+
+inline std::tuple<int, int, int> seg_grid(const Tiles& tiles, int n) {
+    const int n_cols = (n + 63) / 64;
+    const auto& plan = tiles.plan;
+    if (plan.gx) {
+        const int groups = (tiles.max_tiles + plan.gx - 1) / plan.gx;
+        return {plan.gx * 32, groups * n_cols * 2, plan.bm / 32};
+    }
+    return {n_cols * 32, tiles.max_tiles * 2, plan.bm / 32};
+}
+
+// Clamped SwiGLU of the split gate/up projections, sorted rows read through
+// row_map, on tiles.plan's schedule.
+inline Array seg_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
+                         const Array& row_map, const Tiles& tiles, int routes, int group_size,
+                         int bits, float limit = clamped_limit, mx::StreamOrDevice stream = {}) {
+    static const auto project = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_seg_gate_up",
+        {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
+         "lim", "rmap"},
+        {"y"}, omlx_moe::seg::split_act_source, seg_header());
+    const auto& plan = tiles.plan;
+    const int half_n = gate.weight.shape(1);
+    const int n = half_n * 2;
+    const int k = tokens.shape(-1);
+    const auto [gx, gy, gz] = seg_grid(tiles, n);
+    return project(
+        {tokens, gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases,
+         tiles.tiles, tiles.count, Array({n, k}), mx::reshape(Array(limit, tokens.dtype()), {1}, stream),
+         row_map},
+        {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
+        {{"T", tokens.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
+         {"EPI", 2}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
+         {"GX", plan.gx}, {"PAD", plan.pad}},
+        std::nullopt, false, stream)[0];
+}
+
+// Sorted down projection [routes, 1, K] x expert [N, K]^T on tiles.plan's schedule.
+inline Array seg_down(const Array& activated, const Packed& down, const Tiles& tiles,
+                      int group_size, int bits, mx::StreamOrDevice stream = {}) {
+    static const auto project = mx::fast::metal_kernel(
+        "vf_glm_prefill_moe_seg_down",
+        {"x", "w", "scales", "biases", "tiles", "tile_count", "params"},
+        {"y"}, omlx_moe::seg::plain_source, seg_header());
+    const auto& plan = tiles.plan;
+    const int routes = activated.shape(0);
+    const int n = down.weight.shape(1);
+    const int k = activated.shape(-1);
+    const auto [gx, gy, gz] = seg_grid(tiles, n);
+    return project(
+        {mx::contiguous(activated, false, stream), down.weight, down.scales, down.biases,
+         tiles.tiles, tiles.count, Array({n, k})},
+        {{routes, 1, n}}, {activated.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
+        {{"T", activated.dtype()}, {"GS", group_size}, {"BITS", bits}, {"SCHED", plan.sched},
+         {"ALIGN_N", n % 64 == 0}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm},
+         {"BK", plan.bk}, {"GX", plan.gx}, {"PAD", plan.pad}},
+        std::nullopt, false, stream)[0];
 }
 
 inline Array weighted_sum(const Array& down, const Array& inverse, const Array& weights,
@@ -339,6 +651,153 @@ inline bool available() {
     }();
     usage.probe_passed = passed;
     return passed;
+}
+
+// Bitwise probe of the shared-tile schedule against the stock operators: the
+// split clamped SwiGLU against reference_gate_up and the down projection
+// against stock sorted gather_qmm, on expert runs that cover an empty expert,
+// runs longer than one 128-row tile, partial tiles and scrambled token rows.
+inline bool seg_probe(Plan plan, mx::Stream stream) {
+    constexpr int probe_k = 512;
+    constexpr int probe_n = 128;
+    constexpr int token_rows = 211;
+    constexpr std::array counts{70, 0, 5, 33, 64, 17, 140, 11, 129, 3};
+    constexpr int experts = counts.size();
+    auto pack = [&](int n, int k, uint32_t basis) {
+        auto words = mx::arange(experts * n * (k / 8), mx::uint32, stream);
+        words = mx::add(mx::multiply(words, Array(1664525u), stream), Array(basis), stream);
+        auto groups = mx::arange(experts * n * (k / 64), mx::int32, stream);
+        groups = mx::astype(mx::remainder(groups, Array(29), stream), mx::float32, stream);
+        auto scale = mx::multiply(mx::add(groups, Array(1.0f), stream), Array(0.006f), stream);
+        auto bias = mx::multiply(scale, Array(-7.25f), stream);
+        return std::array{
+            mx::reshape(words, {experts, n, k / 8}, stream),
+            mx::reshape(mx::astype(scale, mx::bfloat16, stream), {experts, n, k / 64}, stream),
+            mx::reshape(mx::astype(bias, mx::bfloat16, stream), {experts, n, k / 64}, stream)};
+    };
+    const auto gate = pack(probe_n, probe_k, 33253u);
+    const auto up = pack(probe_n, probe_k, 1013904223u);
+    const auto down = pack(probe_n * 2, probe_n, 2654435761u);
+    auto sequence = mx::arange(token_rows * probe_k, mx::float32, stream);
+    auto x = mx::reshape(
+        mx::astype(mx::multiply(mx::sin(mx::multiply(sequence, Array(0.0731f), stream), stream),
+                                Array(2.5f), stream),
+                   mx::bfloat16, stream),
+        {token_rows, probe_k}, stream);
+    std::vector<uint32_t> route;
+    std::vector<uint32_t> rows;
+    for (uint32_t expert = 0; expert < counts.size(); ++expert) {
+        for (int n = 0; n < counts[expert]; ++n) {
+            route.push_back(expert);
+            rows.push_back((route.size() * 53 + 11) % token_rows);
+        }
+    }
+    const mx::Shape shape{static_cast<int>(route.size())};
+    const Array ids(route.data(), shape, mx::uint32);
+    const Array row_map(rows.data(), shape, mx::uint32);
+    const Packed g{gate[0], gate[1], gate[2]};
+    const Packed u{up[0], up[1], up[2]};
+    const Packed d{down[0], down[1], down[2]};
+    const auto tiles = scan_tiles(ids, experts, plan, stream);
+    auto activated = seg_gate_up(x, g, u, row_map, tiles, shape[0], 64, 4, clamped_limit, stream);
+    auto expected = reference_gate_up(x, g, u, ids, row_map, clamped_limit, stream);
+    auto projected = seg_down(expected, d, tiles, 64, 4, stream);
+    auto stock = mx::gather_qmm(expected, d.weight, d.scales, d.biases, std::nullopt, ids, true,
+                                64, 4, "affine", std::nullopt, true, stream);
+    auto same = [&](const Array& a, const Array& b) {
+        return a.shape() == b.shape() &&
+            mx::array_equal(mx::view(a, mx::uint16, stream), mx::view(b, mx::uint16, stream),
+                            false, stream).item<bool>();
+    };
+    return same(activated, expected) && same(projected, stock);
+}
+
+inline bool seg_available(Plan plan) {
+    if (!seg_requested() || !available()) {
+        return false;
+    }
+    static std::vector<std::pair<Plan, bool>> verdicts;
+    for (const auto& [seen, passed] : verdicts) {
+        if (seen == plan) {
+            return passed;
+        }
+    }
+    bool passed = false;
+    try {
+        passed = seg_probe(plan, mx::new_stream(mx::default_device()));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
+    }
+    verdicts.emplace_back(plan, passed);
+    usage.seg_probe_passed = passed;
+    return passed;
+}
+
+// Routed experts of the sorted prefill MoE (gate/up, clamped SwiGLU and
+// down) on one tile list when the mean rows per expert reach the 128-row
+// segmented schedule. Returns the sorted down rows [routes, 1, hidden], or
+// nullopt to keep the 64-row gate/up kernel and stock down projection.
+inline std::optional<Array> routed(const Weights& weights, const std::string& prefix,
+                                   const Array& tokens, const Array& ids, const Array& row_map) {
+    if (tokens.ndim() != 2 || tokens.shape(0) <= 0 || !seg_requested()) {
+        return std::nullopt;
+    }
+    const auto gate = prefix + "gate_proj";
+    const auto up = prefix + "up_proj";
+    const auto down = prefix + "down_proj";
+    for (const auto* name : {&gate, &up, &down}) {
+        if (!weights.has(*name + ".scales") || !weights.has(*name + ".biases")) {
+            return std::nullopt;
+        }
+    }
+    const auto gq = weights.quant(gate);
+    const auto uq = weights.quant(up);
+    const auto dq = weights.quant(down);
+    if (gq.bits != 4 || gq.group_size != 64 || uq.bits != 4 || uq.group_size != 64 ||
+        (dq.bits != 4 && dq.bits != 8) || (dq.group_size != 32 && dq.group_size != 64 &&
+                                           dq.group_size != 128)) {
+        return std::nullopt;
+    }
+    const Packed g{weights.get(gate + ".weight"), weights.get(gate + ".scales"),
+                   weights.get(gate + ".biases")};
+    const Packed u{weights.get(up + ".weight"), weights.get(up + ".scales"),
+                   weights.get(up + ".biases")};
+    const Packed d{weights.get(down + ".weight"), weights.get(down + ".scales"),
+                   weights.get(down + ".biases")};
+    const int experts = g.weight.shape(0);
+    const int n = g.weight.shape(1);
+    const int k = tokens.shape(1);
+    const int routes = ids.shape(0);
+    if (u.weight.shape(0) != experts || u.weight.shape(1) != n || routes < 8 ||
+        static_cast<uint64_t>(tokens.shape(0)) * k >= (uint64_t{1} << 32) ||
+        !matches(g, experts, n, k, tokens.dtype()) || !matches(u, experts, n, k, tokens.dtype()) ||
+        d.weight.ndim() != 3 || d.weight.shape(0) != experts || d.weight.dtype() != mx::uint32 ||
+        d.weight.shape(2) * 32 != n * dq.bits || d.weight.shape(1) % 64 != 0 ||
+        d.scales.dtype() != tokens.dtype() || d.biases.dtype() != tokens.dtype() ||
+        d.scales.shape() != mx::Shape{experts, d.weight.shape(1), n / dq.group_size} ||
+        d.biases.shape() != d.scales.shape()) {
+        return std::nullopt;
+    }
+    // Both products must land on the 128-row schedule to share its tile list.
+    const auto plan = plan_for(routes, experts, k, n * 2);
+    if (plan != seg128 || plan_for(routes, experts, n, d.weight.shape(1)) != seg128) {
+        return std::nullopt;
+    }
+    if (!seg_available(plan)) {
+        ++usage.seg_fallbacks;
+        return std::nullopt;
+    }
+    auto sorted_ids = mx::contiguous(
+        ids.dtype() == mx::uint32 ? ids : mx::astype(ids, mx::uint32), false);
+    auto mapped_rows = mx::contiguous(
+        row_map.dtype() == mx::uint32 ? row_map : mx::astype(row_map, mx::uint32), false);
+    const auto tiles = scan_tiles(sorted_ids, experts, plan);
+    auto activated = seg_gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, tiles, routes,
+                                 64, 4);
+    ++usage.seg_calls;
+    ++usage.gate_up_calls;
+    usage.routed_rows += routes;
+    return seg_down(activated, d, tiles, dq.group_size, dq.bits);
 }
 
 inline std::optional<Array> activate(const Weights& weights, const std::string& prefix,

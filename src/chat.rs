@@ -62,6 +62,28 @@ impl ChatTokenizer {
         }
     }
 
+    /// Exact raw bytes of an ordinary (non-special) token ID, including incomplete UTF-8 byte
+    /// pieces in byte-level BPE / Tiktoken vocabularies; returns `None` for special or out-of-range IDs.
+    #[allow(dead_code)]
+    pub fn raw_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        match self {
+            Self::Hf(tokenizer) => {
+                let token = tokenizer.id_to_token(id)?;
+                if tokenizer.get_added_vocabulary().is_special_token(&token) {
+                    return None;
+                }
+                vesperforge::grammar::byte_level_decode(&token).or_else(|| {
+                    let text = tokenizer.decode(&[id], false).ok()?;
+                    (!text.contains('\u{FFFD}')).then(|| text.into_bytes())
+                })
+            }
+            Self::Tiktoken(tokenizer) => {
+                let bytes = tokenizer.token_bytes(id, true).ok()?;
+                (!bytes.is_empty()).then(|| bytes.to_vec())
+            }
+        }
+    }
+
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> CliResult<String> {
         match self {
             Self::Hf(tokenizer) => tokenizer.decode(ids, skip_special_tokens),
@@ -75,6 +97,7 @@ impl ChatTokenizer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn decode_stream(
         &self,
         skip_special_tokens: bool,
@@ -116,9 +139,11 @@ impl ChatTokenizer {
     }
 }
 
+#[allow(dead_code)]
 pub struct ChatDecodeStream<F>(F);
 
 impl<F: FnMut(u32) -> CliResult<Option<String>>> ChatDecodeStream<F> {
+    #[allow(dead_code)]
     pub fn step(&mut self, token: u32) -> CliResult<Option<String>> {
         (self.0)(token)
     }
@@ -411,6 +436,7 @@ impl Chat {
         })
     }
 
+    #[allow(dead_code)]
     pub fn is_eos(&self, token: u32) -> bool {
         self.eos_token_ids.contains(&token)
     }

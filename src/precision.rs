@@ -493,6 +493,9 @@ mod tests {
         assert_eq!(context_bucket(204_801), 3);
         assert_eq!(context_bucket(262_144), 3);
         assert_eq!(context_bucket(262_145), 4);
+        assert_eq!(context_bucket(1_000_000), 4);
+        assert_eq!(context_bucket(1_048_576), 4);
+        assert_eq!(context_bucket(usize::MAX), 4);
     }
 
     #[test]

@@ -14,7 +14,7 @@ inline float qsa_decode_block_score(
     const device float* head_scores, uint stride, uint e, uint heads, float divisor) {
     float total = 0.0f;
     for (uint h = 0; h < heads; ++h) {
-        const float v = head_scores[h * stride + e];
+        const float v = head_scores[size_t(h) * stride + e];
         total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
     }
     return metal::precise::divide(total, divisor);
@@ -40,18 +40,22 @@ inline constexpr auto decode_select_source = R"metal(
     device int* out = tokens;
     const uint tail = uint(tail_buf[0]);
     constexpr uint TG = 1024;
-    // Up to 32 blocks per thread fit one 32-bit mask; 64 take a 64-bit one.
+    // Keep the original scalar mask layout for PER <= 64.
     typedef metal::conditional_t<(PER > 32), ulong, uint> mask_t;
+    constexpr uint WORDS = (PER + 63) / 64;
+    constexpr uint WORD_BITS = sizeof(mask_t) * 8;
     const float div = divisor[0];
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     threadgroup atomic_uint hist[256];
     threadgroup uint decided[2];
-    threadgroup uint sg_counts[PER][TG / 32];
+    // Each entry counts at most one SIMD-group (32 lanes).
+    typedef metal::conditional_t<(PER > 64), uchar, uint> count_t;
+    threadgroup count_t sg_counts[PER][TG / 32];
 
     // Thread tid owns blocks tid, tid + TG, ... (slots past n are never read).
-    // The first KEEP keys live in registers. Beyond them (PER = 64) a key is
+    // The first KEEP keys live in registers. Beyond them a key is
     // recomputed from the score rows on every read: 64 live keys would halve
     // the threadgroup limit below TG, and the rows stay resident in cache.
     uint keys[KEEP > 0 ? KEEP : 1];
@@ -120,18 +124,18 @@ inline constexpr auto decode_select_source = R"metal(
     // Bit j of `hits`: block j * TG + tid is selected. Ties rank by block
     // index: chunk j holds blocks [j * TG, (j + 1) * TG), and the simdgroups'
     // tie counts of every chunk meet in threadgroup memory at once.
-    mask_t hits = 0;
+    mask_t hits[WORDS] = {};
     if (skip == 0) {
         for (uint j = 0; j < PER; ++j) {
             const uint e = j * TG + tid;
-            hits |= mask_t(e < n && QSA_KEY(j) >= threshold) << j;
+            hits[j / WORD_BITS] |= mask_t(e < n && QSA_KEY(j) >= threshold) << (j % WORD_BITS);
         }
     } else {
-        mask_t ties = 0;
+        mask_t ties[WORDS] = {};
         for (uint j = 0; j < PER; ++j) {
             const uint e = j * TG + tid;
             const uint tie = uint(e < n && QSA_KEY(j) == threshold);
-            ties |= mask_t(tie) << j;
+            ties[j / WORD_BITS] |= mask_t(tie) << (j % WORD_BITS);
             const uint simd_ties = simd_sum(tie);
             if (lane == 0) {
                 sg_counts[j][sg] = simd_ties;
@@ -143,9 +147,9 @@ inline constexpr auto decode_select_source = R"metal(
             const uint e = j * TG + tid;
             const uint v = sg_counts[j][lane];
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-            const uint tie = uint((ties >> j) & mask_t(1));
+            const uint tie = uint((ties[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1));
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= mask_t(e < n && (tie ? rank >= skip : QSA_KEY(j) > threshold)) << j;
+            hits[j / WORD_BITS] |= mask_t(e < n && (tie ? rank >= skip : QSA_KEY(j) > threshold)) << (j % WORD_BITS);
             carry += simd_sum(v);
         }
     }
@@ -157,7 +161,7 @@ inline constexpr auto decode_select_source = R"metal(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint j = 0; j < PER; ++j) {
-        const uint simd_hits = simd_sum(uint((hits >> j) & mask_t(1)));
+        const uint simd_hits = simd_sum(uint((hits[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1)));
         if (lane == 0) {
             sg_counts[j][sg] = simd_hits;
         }
@@ -167,7 +171,7 @@ inline constexpr auto decode_select_source = R"metal(
     for (uint j = 0; j < PER; ++j) {
         const uint v = sg_counts[j][lane];
         const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-        const uint hit = uint((hits >> j) & mask_t(1));
+        const uint hit = uint((hits[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1));
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
         if (hit) {
             const uint e = j * TG + tid;
@@ -195,18 +199,22 @@ inline constexpr auto decode_select_pair_source = R"metal(
     device int* out = row == 0 ? tokens0 : tokens1;
     const uint tail = uint(counts[2 + row]);
     constexpr uint TG = 1024;
-    // Up to 32 blocks per thread fit one 32-bit mask; 64 take a 64-bit one.
+    // Keep the original scalar mask layout for PER <= 64.
     typedef metal::conditional_t<(PER > 32), ulong, uint> mask_t;
+    constexpr uint WORDS = (PER + 63) / 64;
+    constexpr uint WORD_BITS = sizeof(mask_t) * 8;
     const float div = divisor[0];
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     threadgroup atomic_uint hist[256];
     threadgroup uint decided[2];
-    threadgroup uint sg_counts[PER][TG / 32];
+    // Each entry counts at most one SIMD-group (32 lanes).
+    typedef metal::conditional_t<(PER > 64), uchar, uint> count_t;
+    threadgroup count_t sg_counts[PER][TG / 32];
 
     // Thread tid owns blocks tid, tid + TG, ... (slots past n are never read).
-    // The first KEEP keys live in registers. Beyond them (PER = 64) a key is
+    // The first KEEP keys live in registers. Beyond them a key is
     // recomputed from the score rows on every read: 64 live keys would halve
     // the threadgroup limit below TG, and the rows stay resident in cache.
     uint keys[KEEP > 0 ? KEEP : 1];
@@ -275,18 +283,18 @@ inline constexpr auto decode_select_pair_source = R"metal(
     // Bit j of `hits`: block j * TG + tid is selected. Ties rank by block
     // index: chunk j holds blocks [j * TG, (j + 1) * TG), and the simdgroups'
     // tie counts of every chunk meet in threadgroup memory at once.
-    mask_t hits = 0;
+    mask_t hits[WORDS] = {};
     if (skip == 0) {
         for (uint j = 0; j < PER; ++j) {
             const uint e = j * TG + tid;
-            hits |= mask_t(e < n && QSA_KEY(j) >= threshold) << j;
+            hits[j / WORD_BITS] |= mask_t(e < n && QSA_KEY(j) >= threshold) << (j % WORD_BITS);
         }
     } else {
-        mask_t ties = 0;
+        mask_t ties[WORDS] = {};
         for (uint j = 0; j < PER; ++j) {
             const uint e = j * TG + tid;
             const uint tie = uint(e < n && QSA_KEY(j) == threshold);
-            ties |= mask_t(tie) << j;
+            ties[j / WORD_BITS] |= mask_t(tie) << (j % WORD_BITS);
             const uint simd_ties = simd_sum(tie);
             if (lane == 0) {
                 sg_counts[j][sg] = simd_ties;
@@ -298,9 +306,9 @@ inline constexpr auto decode_select_pair_source = R"metal(
             const uint e = j * TG + tid;
             const uint v = sg_counts[j][lane];
             const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-            const uint tie = uint((ties >> j) & mask_t(1));
+            const uint tie = uint((ties[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1));
             const uint rank = carry + before + simd_prefix_exclusive_sum(tie);
-            hits |= mask_t(e < n && (tie ? rank >= skip : QSA_KEY(j) > threshold)) << j;
+            hits[j / WORD_BITS] |= mask_t(e < n && (tie ? rank >= skip : QSA_KEY(j) > threshold)) << (j % WORD_BITS);
             carry += simd_sum(v);
         }
     }
@@ -312,7 +320,7 @@ inline constexpr auto decode_select_pair_source = R"metal(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint j = 0; j < PER; ++j) {
-        const uint simd_hits = simd_sum(uint((hits >> j) & mask_t(1)));
+        const uint simd_hits = simd_sum(uint((hits[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1)));
         if (lane == 0) {
             sg_counts[j][sg] = simd_hits;
         }
@@ -322,7 +330,7 @@ inline constexpr auto decode_select_pair_source = R"metal(
     for (uint j = 0; j < PER; ++j) {
         const uint v = sg_counts[j][lane];
         const uint before = simd_shuffle(simd_prefix_exclusive_sum(v), sg);
-        const uint hit = uint((hits >> j) & mask_t(1));
+        const uint hit = uint((hits[j / WORD_BITS] >> (j % WORD_BITS)) & mask_t(1));
         const uint rank = carry + before + simd_prefix_exclusive_sum(hit);
         if (hit) {
             const uint e = j * TG + tid;

@@ -328,19 +328,24 @@ void k3_prefill(const Geo& g) {
     moe_layer(model.weights, "layer", g, 128, 6100);
     auto x = normal({1024, g.hidden}, 6200, 1.0f);
     model.prefill_gate_up = false;
+    setenv("VESPERFORGE_FLASH_PREFILL_SEG", "0", 1);
     setenv("VESPERFORGE_FLASH_MOE_EPILOGUE", "0", 1);
     auto stock = vf::moe(model, "layer.mlp", x, nullptr);
     mx::eval(stock);
     unsetenv("VESPERFORGE_FLASH_MOE_EPILOGUE");
+    unsetenv("VESPERFORGE_FLASH_PREFILL_SEG");
     model.prefill_gate_up = vf::flash_prefill_moe::available(g.hidden, g.inner);
     const auto calls = vf::flash_prefill_moe::usage.calls;
+    const auto seg_calls = vf::flash_prefill_seg::usage.calls;
     const auto combines = vf::flash_moe_epilogue::usage.combine_calls;
     auto fused = vf::moe(model, "layer.mlp", x, nullptr);
     mx::eval(fused);
-    std::printf("   prefill gate/up %s, epilogue calls %" PRIu64 "\n",
+    std::printf("   prefill gate/up %s, seg calls %" PRIu64 ", epilogue calls %" PRIu64 "\n",
                 model.prefill_gate_up ? "on" : "unavailable (no NAX)",
+                vf::flash_prefill_seg::usage.calls - seg_calls,
                 vf::flash_moe_epilogue::usage.combine_calls - combines);
-    CHECK(!model.prefill_gate_up || vf::flash_prefill_moe::usage.calls == calls + 1, "gate/up not used");
+    CHECK(!model.prefill_gate_up || vf::flash_prefill_moe::usage.calls == calls + 1 ||
+          vf::flash_prefill_seg::usage.calls == seg_calls + 1, "gate/up or seg_nax not used");
     CHECK(vf::flash_moe_epilogue::usage.combine_calls == combines + 1, "epilogue not used");
     CHECK(mismatches(fused, stock) == 0, "prefill MoE differs from stock (max %g)", max_abs_diff(fused, stock));
 
@@ -855,7 +860,8 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         CHECK(moe[0] <= mtp_stats[1] + 1 && vf_flash_gdn_decode_count() == 0 && vf_flash_gdn_prefill_prework_count() == 0 &&
               vf::gdn::tb12_counts.calls == 0 && vf_flash_qk_prep_count() == 0 && singleton[0] == 0 &&
               vf_flash_qsa_indexed_decode_count() == 0 && hc[0] == 0 && qsa[2] == 0 &&
-              vf::flash_prefill_moe::usage.calls == 0 && vf::flash_moe_epilogue::usage.combine_calls == 0,
+              vf::flash_prefill_moe::usage.calls == 0 && vf::flash_prefill_seg::usage.calls == 0 &&
+              vf::flash_moe_epilogue::usage.combine_calls == 0,
               "the stock control took a fused route");
     }
 
@@ -874,6 +880,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
 const std::map<std::string, std::vector<std::pair<const char*, const char*>>>& modes() {
     static const std::map<std::string, std::vector<std::pair<const char*, const char*>>> table{
         {"stock", {{"VESPERFORGE_FLASH_DECODE_MOE", "0"}, {"VESPERFORGE_FLASH_PREFILL_GATE_UP", "0"},
+                   {"VESPERFORGE_FLASH_PREFILL_SEG", "0"}, {"VESPERFORGE_FLASH_BATCH_QSA", "0"},
                    {"VESPERFORGE_FLASH_MOE_EPILOGUE", "0"}, {"VESPERFORGE_FLASH_QSA_INDEXED_DECODE", "0"},
                    {"VESPERFORGE_FLASH_BATCH_INDEXED_QSA", "0"}, {"VESPERFORGE_FLASH_PREP_QK", "0"},
                    {"VESPERFORGE_FLASH_BATCH_QK_PREP", "0"}, {"VESPERFORGE_FLASH_QSA_INDEX_BANK", "0"},

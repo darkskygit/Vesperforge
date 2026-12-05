@@ -46,6 +46,7 @@ Options:
   --json             Write one JSON result to stdout
   --dry-run          Render and tokenize the prompt without loading weights or images
   --requests PATH    Run text JSONL requests, or use - for stdin
+  --stream           Emit JSONL semantic events for every batch request (or VESPERFORGE_BATCH_STREAM=1)
   --streams N        Active batch slots (1, 2 or 4, default: 2)
   -h, --help         Show help
   -V, --version      Show version
@@ -197,6 +198,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     let mut json = false;
     let mut dry_run = false;
     let mut requests = None;
+    let mut stream = false;
     let mut streams = None;
     let mut precision = PrecisionMode::default();
     let mut sentinel = None;
@@ -228,6 +230,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
                     .ok_or("--max-tokens requires a positive integer")?;
             }
             "--requests" => requests = Some(PathBuf::from(value()?)),
+            "--stream" => stream = true,
             "--streams" => {
                 streams = Some(text()?.parse::<usize>().ok()
                     .filter(|n| matches!(*n, 1 | 2 | 4))
@@ -271,9 +274,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             glm_wired_gib,
             glm_sparse_nax,
             mtp: mtp == Some(MtpMode::Draft),
+            stream,
             precision,
             sentinel: sentinel.unwrap_or_default(),
         }));
+    }
+    if stream {
+        return Err("--stream requires --requests".into());
     }
     if streams.is_some() {
         return Err("--streams requires --requests".into());
@@ -541,6 +548,12 @@ mod batch_cli_tests {
         };
         assert_eq!(active.sentinel, SentinelMode::Active);
         assert!(parse(&["--prompt", "hi", "--sentinel", "off"]).is_err());
+        let Command::Batch(streamed) = parse(&["--requests", "-", "--stream"]).unwrap() else {
+            panic!("expected batch mode");
+        };
+        assert!(streamed.stream);
+        assert!(!options.stream);
+        assert!(parse(&["--prompt", "hi", "--stream"]).is_err());
     }
 
     #[test]

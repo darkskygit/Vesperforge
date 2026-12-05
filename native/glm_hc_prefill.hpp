@@ -75,6 +75,7 @@ struct Status {
     bool fixed_tree = false;
     int collapse_order = 0; // 0: sequential four-stream sum, 1: pairwise (two y lanes)
     int expand_mode = 0;    // 0: 8x8 simdgroup product, 1: sequential scalar sum
+    bool chain = false;     // expand + next site's scores + collapse in one kernel
     bool any() const { return normalize || collapse || expand || invariant; }
 };
 
@@ -86,6 +87,7 @@ struct Counts {
     uint64_t expand = 0;
     uint64_t invariant = 0;
     uint64_t stock_tree = 0;
+    uint64_t chain = 0;
 };
 inline thread_local Counts counts;
 
@@ -105,6 +107,7 @@ inline bool env_flag(const char* name, bool default_value) {
 }
 
 inline bool requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL", true); }
+inline bool chain_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_CHAIN", true); }
 inline bool invariant_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_INVARIANT", false); }
 
 inline bool eligible(const Array& residual, const Array& norm_weight) {
@@ -475,6 +478,413 @@ inline Array mix_scores(const Array& residual, const Array& fn, float eps,
                   std::nullopt, false, {})[0];
 }
 
+// Three sites' worth of streaming in one pass over 8-row tiles: the previous
+// site's write (expand), this site's FP32 mix scores (the stock-tree or fixed
+// K partitions of mix_scores) and its Sinkhorn + collapse + BF16 rms_norm.
+// The new residual is written once and read back by the same threadgroup
+// while it is still cached, instead of three full DRAM sweeps by three
+// kernels. Every element follows the arithmetic of expand(), mix_scores() and
+// collapse() op for op, so the outputs are bit-identical to running them in
+// sequence (the probe checks it).
+struct Chain {
+    Array residual; // [rows, 4, 4096] BF16, the previous site's write
+    Pre pre;
+};
+
+inline int chain_tile_rows = [] {
+    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_ROWS");
+    return value && std::string_view(value) == "8" ? 8 : 16;
+}();
+
+inline int chain_threads = [] {
+    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_THREADS");
+    return value && std::string_view(value) == "512" ? 512 : 256;
+}();
+
+inline bool chain_fused_squares = [] {
+    const auto* value = std::getenv("VESPERFORGE_GLM_HC_PREFILL_CHAIN_FUSED_SQ");
+    return !(value && std::string_view(value) == "0");
+}();
+
+inline Chain chain(const Array& residual, const Array& out, const Array& post, const Array& comb,
+                   const Array& fn, const Array& scale, const Array& base,
+                   const Array& norm_weight, float eps, int partitions, bool stock_tree,
+                   int expand_mode, int collapse_order) {
+    // 256 (or 512) threads per 8-row tile, so several tiles in different
+    // phases share a GPU core. The reductions that ran over 1,024 lanes run
+    // here over 1,024 / THREADS virtual lanes per thread (virtual lane
+    // v = tid + THREADS * i, simdgroup sg + THREADS / 32 * i), feeding
+    // simd_sum the same values in the same lanes.
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_hc_prefill_chain",
+        {"x", "out", "post_in", "comb_in", "fn", "scale", "base", "norm", "eps", "n_rows"},
+        {"y", "branch", "pre", "post", "comb"},
+        R"metal(
+        constexpr uint D = 4096;
+        constexpr uint K = 16384;
+        constexpr uint MIX = 24;
+        constexpr uint RT = RM / 8; // 8-row simdgroup-matrix tiles sharing each weight load
+        constexpr uint NSG = THREADS / 32;
+        constexpr uint V = 1024 / THREADS; // virtual 1,024-lane threadgroup
+        constexpr uint SLICE = K / PARTS;
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint row0 = threadgroup_position_in_grid.x * RM;
+        const uint nrows = uint(n_rows);
+        const uint rows_here = min(uint(RM), nrows - row0);
+        threadgroup float lsum[RM][32];
+        threadgroup float inv_s[RM];
+        // The expand chunk (FUSED) and the K partials are live in turn.
+        constexpr uint CHUNK = THREADS * 4;
+        constexpr uint PART_FLOATS = PARTS * RM * MIX;
+        constexpr uint CHUNK_FLOATS = FUSED ? CHUNK * 4 * sizeof(T) / 4 : 0;
+        threadgroup float scratch[PART_FLOATS > CHUNK_FLOATS ? PART_FLOATS : CHUNK_FLOATS];
+        threadgroup float (*part)[RM][MIX] = reinterpret_cast<threadgroup float (*)[RM][MIX]>(scratch);
+        threadgroup T* ychunk = reinterpret_cast<threadgroup T*>(scratch);
+        threadgroup float mixes[RM * MIX];
+        threadgroup float pre_s[RM][4];
+        threadgroup float sums[RM][32];
+        threadgroup float rinv_s[RM];
+        // FUSED: the expand pass also keeps one THREADS * 4-column chunk of the
+        // row (4 streams) in `ychunk` and sums its squares as rms_looped does,
+        // so the separate sum-of-squares sweep over y is skipped.
+
+        // 1. expand (the previous site's write), row by row, as expand().
+        {
+            const uint qid = lane / 4;
+            const uint fm = (qid & 4) + (lane / 2) % 4;
+            const uint fcol = (qid & 2) * 2 + (lane % 2) * 2;
+            for (uint m = 0; m < rows_here; ++m) {
+                const uint row = row0 + m;
+                const device float* c = comb_in + size_t(row) * 16;
+                const device T* xr = x + size_t(row) * 4 * D;
+                const device T* br = out + size_t(row) * D;
+                device T* yr = y + size_t(row) * 4 * D;
+                if (MODE == 0 && FUSED) {
+                    float2 a_values = 0.0f;
+                    if (fm < 4) {
+                        for (uint e = 0; e < 2; ++e) {
+                            if (fcol + e < 4) a_values[e] = c[(fcol + e) * 4 + fm];
+                        }
+                    }
+                    simdgroup_matrix<float, 8, 8> a_matrix;
+                    reinterpret_cast<thread float2&>(a_matrix.thread_elements()) = a_values;
+                    const float p = fm < 4 ? post_in[size_t(row) * 4 + fm] : 0.0f;
+                    constexpr uint U = 4;
+                    constexpr uint TILES = CHUNK / 8;
+                    for (uint v = 0; v < V; ++v) {
+                        for (uint tile0 = v * TILES + sg; tile0 < (v + 1) * TILES; tile0 += NSG * U) {
+                            float2 b_values[U];
+                            float2 o_values[U];
+                            for (uint u = 0; u < U; ++u) {
+                                const uint c0 = (tile0 + NSG * u) * 8 + fcol;
+                                b_values[u] = 0.0f;
+                                o_values[u] = 0.0f;
+                                if (fm < 4) {
+                                    b_values[u] = float2(xr[fm * D + c0], xr[fm * D + c0 + 1]);
+                                    o_values[u] = float2(br[c0], br[c0 + 1]);
+                                }
+                            }
+                            for (uint u = 0; u < U; ++u) {
+                                const uint c0 = (tile0 + NSG * u) * 8 + fcol;
+                                simdgroup_matrix<float, 8, 8> b_matrix;
+                                simdgroup_matrix<float, 8, 8> d_matrix;
+                                reinterpret_cast<thread float2&>(b_matrix.thread_elements()) = b_values[u];
+                                simdgroup_multiply_accumulate(d_matrix, a_matrix, b_matrix,
+                                                              simdgroup_matrix<float, 8, 8>(0.0f));
+                                const float2 carried = reinterpret_cast<thread float2&>(d_matrix.thread_elements());
+                                if (fm < 4) {
+                                    #pragma clang fp contract(off)
+                                    const float injected0 = p * o_values[u].x;
+                                    const float injected1 = p * o_values[u].y;
+                                    const T value0 = static_cast<T>(carried.x + injected0);
+                                    const T value1 = static_cast<T>(carried.y + injected1);
+                                    yr[fm * D + c0] = value0;
+                                    yr[fm * D + c0 + 1] = value1;
+                                    ychunk[fm * CHUNK + c0 - v * CHUNK] = value0;
+                                    ychunk[fm * CHUNK + c0 - v * CHUNK + 1] = value1;
+                                }
+                            }
+                        }
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                        float acc = 0;
+                        for (uint r = 0; r < 4; ++r) {
+                            for (int i = 0; i < 4; i++) {
+                                float xi = ychunk[r * CHUNK + tid * 4 + i];
+                                acc += xi * xi;
+                            }
+                        }
+                        acc = simd_sum(acc);
+                        if (lane == 0) lsum[m][sg + NSG * v] = acc;
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                } else if (MODE == 0) {
+                    float2 a_values = 0.0f;
+                    if (fm < 4) {
+                        for (uint e = 0; e < 2; ++e) {
+                            if (fcol + e < 4) a_values[e] = c[(fcol + e) * 4 + fm];
+                        }
+                    }
+                    simdgroup_matrix<float, 8, 8> a_matrix;
+                    reinterpret_cast<thread float2&>(a_matrix.thread_elements()) = a_values;
+                    const float p = fm < 4 ? post_in[size_t(row) * 4 + fm] : 0.0f;
+                    constexpr uint U = 4;
+                    for (uint tile0 = sg; tile0 < D / 8; tile0 += NSG * U) {
+                        float2 b_values[U];
+                        float2 o_values[U];
+                        for (uint u = 0; u < U; ++u) {
+                            const uint c0 = (tile0 + NSG * u) * 8 + fcol;
+                            b_values[u] = 0.0f;
+                            o_values[u] = 0.0f;
+                            if (fm < 4) {
+                                b_values[u] = float2(xr[fm * D + c0], xr[fm * D + c0 + 1]);
+                                o_values[u] = float2(br[c0], br[c0 + 1]);
+                            }
+                        }
+                        for (uint u = 0; u < U; ++u) {
+                            const uint c0 = (tile0 + NSG * u) * 8 + fcol;
+                            simdgroup_matrix<float, 8, 8> b_matrix;
+                            simdgroup_matrix<float, 8, 8> d_matrix;
+                            reinterpret_cast<thread float2&>(b_matrix.thread_elements()) = b_values[u];
+                            simdgroup_multiply_accumulate(d_matrix, a_matrix, b_matrix,
+                                                          simdgroup_matrix<float, 8, 8>(0.0f));
+                            const float2 carried = reinterpret_cast<thread float2&>(d_matrix.thread_elements());
+                            if (fm < 4) {
+                                #pragma clang fp contract(off)
+                                const float injected0 = p * o_values[u].x;
+                                const float injected1 = p * o_values[u].y;
+                                const float value0 = carried.x + injected0;
+                                const float value1 = carried.y + injected1;
+                                yr[fm * D + c0] = static_cast<T>(value0);
+                                yr[fm * D + c0 + 1] = static_cast<T>(value1);
+                            }
+                        }
+                    }
+                } else {
+                    #pragma clang fp contract(off)
+                    for (uint i = tid; i < 4 * D; i += THREADS) {
+                        const uint s = i / D;
+                        const uint d = i % D;
+                        float carried = 0.0f;
+                        for (uint t = 0; t < 4; ++t) {
+                            const float product = c[t * 4 + s] * static_cast<float>(xr[t * D + d]);
+                            carried = carried + product;
+                        }
+                        const float injected = post_in[size_t(row) * 4 + s] * static_cast<float>(br[d]);
+                        const float value = carried + injected;
+                        yr[i] = static_cast<T>(value);
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+
+        // 2. FP32 mix scores of the new residual (mix_scores' arithmetic).
+        for (uint m = 0; m < (FUSED && MODE == 0 ? 0u : rows_here); ++m) {
+            for (uint v = 0; v < V; ++v) {
+                const device T* xr = y + size_t(row0 + m) * K + (tid + THREADS * v) * 4;
+                float acc = 0;
+                for (uint r = 0; r < K; r += 4096) {
+                    for (int i = 0; i < 4; i++) {
+                        float xi = xr[i + r];
+                        acc += xi * xi;
+                    }
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) lsum[m][sg + NSG * v] = acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = sg; r < rows_here; r += NSG) {
+            const float acc = simd_sum(lsum[r][lane]);
+            if (lane == 0) inv_s[r] = metal::precise::rsqrt(acc / K + eps[0]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // One simdgroup per (K partition, 8-column block): each output keeps
+        // its own sequential accumulation over the partition.
+        for (uint task = sg; task < PARTS * 3; task += NSG) {
+            const uint q = task / 3;
+            const uint j = task % 3;
+            const uint qid = lane / 4;
+            const uint fm = (qid & 4) + (lane / 2) % 4;
+            const uint fn_ = (qid & 2) * 2 + (lane % 2) * 2;
+            bool ok[RT];
+            float inv[RT];
+            const device T* xa[RT];
+            for (uint t = 0; t < RT; ++t) {
+                ok[t] = t * 8 + fm < rows_here;
+                inv[t] = ok[t] ? inv_s[t * 8 + fm] : 0.0f;
+                xa[t] = y + size_t(ok[t] ? row0 + t * 8 + fm : row0 + t * 8) * K;
+            }
+            const uint col = j * 8 + fn_;
+            const device auto* f0 = fn + size_t(col) * K + fm;
+            const device auto* f1 = fn + size_t(col + 1) * K + fm;
+            simdgroup_matrix<float, 8, 8> a_matrix;
+            simdgroup_matrix<float, 8, 8> b_matrix;
+            simdgroup_matrix<float, 8, 8> c_matrix[RT];
+            for (uint t = 0; t < RT; ++t) c_matrix[t] = simdgroup_matrix<float, 8, 8>(0.0f);
+            const uint kbeg = q * SLICE;
+            // Operands of U steps are loaded ahead of their (in-order) products.
+            constexpr uint U = 8 / RT;
+            for (uint k0 = kbeg; k0 < kbeg + SLICE; k0 += 8 * U) {
+                float2 a_values[U][RT];
+                float2 b_values[U];
+                for (uint u = 0; u < U; ++u) {
+                    const uint k = k0 + 8 * u;
+                    for (uint t = 0; t < RT; ++t) {
+                        a_values[u][t] = 0.0f;
+                        if (ok[t]) {
+                            float x0 = xa[t][k + fn_];
+                            float x1 = xa[t][k + fn_ + 1];
+                            a_values[u][t] = float2(x0 * inv[t], x1 * inv[t]);
+                        }
+                    }
+                    b_values[u] = float2(static_cast<float>(f0[k]), static_cast<float>(f1[k]));
+                }
+                for (uint u = 0; u < U; ++u) {
+                    reinterpret_cast<thread float2&>(b_matrix.thread_elements()) = b_values[u];
+                    for (uint t = 0; t < RT; ++t) {
+                        reinterpret_cast<thread float2&>(a_matrix.thread_elements()) = a_values[u][t];
+                        simdgroup_multiply_accumulate(c_matrix[t], a_matrix, b_matrix, c_matrix[t]);
+                    }
+                }
+            }
+            for (uint t = 0; t < RT; ++t) {
+                simdgroup_store(c_matrix[t], &part[q][t * 8][j * 8], MIX);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < RM * MIX; e += THREADS) {
+            const uint m = e / MIX;
+            const uint j = e % MIX;
+            if (m < rows_here) {
+                float total = STOCK ? 0.0f : part[0][m][j];
+                for (uint q = STOCK ? 0u : 1u; q < PARTS; ++q) total += part[q][m][j];
+                mixes[m * MIX + j] = total;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Sinkhorn of each row (vf_glm53_sinkhorn, unchanged), one thread per row.
+        if (tid < rows_here) {
+            const uint row = row0 + tid;
+            const uint offset = tid * 24;
+            float values[4][4];
+            for (uint i = 0; i < 4; ++i) {
+                const float p = 1.f / (1.f + exp(-(mixes[offset + i] * scale[0] + base[i]))) + 1e-6f;
+                pre[row * 4 + i] = p;
+                pre_s[tid][i] = p;
+                post[row * 4 + i] = 2.f / (1.f + exp(-(mixes[offset + 4 + i] * scale[1] + base[4 + i])));
+                float maximum = -1.0e30f;
+                for (uint j = 0; j < 4; ++j) {
+                    const uint at = 8 + i * 4 + j;
+                    values[i][j] = mixes[offset + at] * scale[2] + base[at];
+                    maximum = max(maximum, values[i][j]);
+                }
+                float sum = 0.f;
+                for (uint j = 0; j < 4; ++j) {
+                    values[i][j] = exp(values[i][j] - maximum);
+                    sum += values[i][j];
+                }
+                for (uint j = 0; j < 4; ++j) {
+                    values[i][j] = values[i][j] / sum + 1e-6f;
+                }
+            }
+            for (uint step = 0; step < 20; ++step) {
+                for (uint j = 0; j < 4; ++j) {
+                    float sum = 1e-6f;
+                    for (uint i = 0; i < 4; ++i) sum += values[i][j];
+                    for (uint i = 0; i < 4; ++i) values[i][j] /= sum;
+                }
+                if (step + 1 == 20) break;
+                for (uint i = 0; i < 4; ++i) {
+                    float sum = 1e-6f;
+                    for (uint j = 0; j < 4; ++j) sum += values[i][j];
+                    for (uint j = 0; j < 4; ++j) values[i][j] /= sum;
+                }
+            }
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    comb[row * 16 + i * 4 + j] = values[i][j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4. Pre-weighted collapse + BF16 rms_norm (collapse's arithmetic), row by row.
+        for (uint m = 0; m < rows_here; ++m) {
+            T mixed[V][4];
+            for (uint v = 0; v < V; ++v) {
+                const uint lid = tid + THREADS * v;
+                const device T* xr = y + size_t(row0 + m) * 4 * D + lid * 4;
+                {
+                    #pragma clang fp contract(off)
+                    for (int i = 0; i < 4; ++i) {
+                        float product[4];
+                        for (int j = 0; j < 4; ++j) {
+                            product[j] = pre_s[m][j] * static_cast<float>(xr[j * D + i]);
+                        }
+                        float total;
+                        if (ORDER == 0) {
+                            total = 0.0f;
+                            for (int j = 0; j < 4; ++j) total = product[j] + total;
+                        } else {
+                            float even = 0.0f, odd = 0.0f;
+                            even = product[0] + even;
+                            odd = product[1] + odd;
+                            even = product[2] + even;
+                            odd = product[3] + odd;
+                            total = odd + even;
+                        }
+                        mixed[v][i] = static_cast<T>(total);
+                    }
+                }
+                float acc = 0;
+                for (int i = 0; i < 4; i++) {
+                    float xi = mixed[v][i];
+                    acc += xi * xi;
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) sums[m][sg + NSG * v] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                const float acc = simd_sum(sums[m][lane]);
+                if (lane == 0) rinv_s[m] = metal::precise::rsqrt(acc / D + eps[0]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float inv = rinv_s[m];
+            for (uint v = 0; v < V; ++v) {
+                const uint lid = tid + THREADS * v;
+                device T* o = branch + size_t(row0 + m) * D + lid * 4;
+                const device T* w = norm + lid * 4;
+                for (int i = 0; i < 4; i++) {
+                    o[i] = w[i] * static_cast<T>(mixed[v][i] * inv);
+                }
+            }
+        }
+        )metal",
+        R"metal(
+        #include <metal_simdgroup>
+        #include <metal_simdgroup_matrix>
+        )metal");
+    const int rows = residual.shape(0);
+    // 16-row tiles halve the reads of the [24, 16384] mix weight while the
+    // partials fit threadgroup memory (at most 16 K partitions).
+    const int tile_rows = partitions <= 16 ? chain_tile_rows : invariant_rows;
+    const int groups = (rows + tile_rows - 1) / tile_rows;
+    ++counts.chain;
+    auto out_arrays = kernel(
+        {residual, out, post, comb, fn, scale, base, norm_weight, scalar(eps), Array(rows)},
+        {residual.shape(), {rows, hidden}, {rows, streams}, {rows, streams}, {rows, streams, streams}},
+        {residual.dtype(), residual.dtype(), mx::float32, mx::float32, mx::float32},
+        {chain_threads * groups, 1, 1}, {chain_threads, 1, 1},
+        {{"T", residual.dtype()}, {"PARTS", partitions}, {"STOCK", stock_tree},
+         {"MODE", expand_mode}, {"ORDER", collapse_order}, {"THREADS", chain_threads}, {"RM", tile_rows},
+         {"FUSED", chain_fused_squares}},
+        std::nullopt, false, {});
+    return {out_arrays[0], {out_arrays[1], out_arrays[2], out_arrays[3], out_arrays[4]}};
+}
+
 inline Array fixed_tree_scores(const Array& residual, const Array& fn, float eps) {
     return mix_scores(residual, fn, eps, 32, false);
 }
@@ -531,6 +941,32 @@ inline Array invariant_scores(const Array& residual, const Array& fn, float eps)
         : mx::fast::rms_norm(mx::reshape(mx::astype(residual, mx::float32), {rows, width}),
                              std::nullopt, eps);
     return mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
+}
+
+// The K partitions the chained scores must use to equal invariant_scores(),
+// or nullopt when that route is a stock matmul (nothing to chain).
+struct ChainScores {
+    int partitions;
+    bool stock_tree;
+};
+
+// Below this the 8-row tiles leave the GPU underfilled and the separate
+// kernels are faster (the chain pays off at full cohorts).
+inline constexpr int chain_min_rows = 2048;
+
+inline std::optional<ChainScores> chain_scores(int rows) {
+    const auto& status = status_slot();
+    if (!status.chain || !chain_requested() || rows < chain_min_rows) {
+        return std::nullopt;
+    }
+    if (status.fixed_tree && invariant_requested()) {
+        return ChainScores{32, false};
+    }
+    if (status.stock_tree && stock_tree_requested() && rows <= 4096 &&
+        mx::config::get("MLX_ENABLE_TF32", 1) == 0) {
+        return ChainScores{stock_tree_partitions(rows), true};
+    }
+    return std::nullopt;
 }
 
 inline std::mutex& probe_mutex() {
@@ -633,15 +1069,46 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         }
     }
     status.invariant = status.stock_tree || status.fixed_tree;
+    if (chain_requested() && status.collapse && status.expand && status.invariant) {
+        // The chained kernel against expand -> scores -> collapse, for each score
+        // tree the caller may select, on the stock site's post/comb as the
+        // previous site's write.
+        try {
+            bool same = true;
+            for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
+                                                   std::pair{32, false}}) {
+                if ((stock_order && !status.stock_tree) || (!stock_order && !status.fixed_tree)) {
+                    continue;
+                }
+                auto written = expand(residual, out, stock.post, stock.comb, status.expand_mode);
+                auto scores = mix_scores(written, fn, eps, partitions, stock_order);
+                auto reference = collapse(scores, written, scale32, base32, norm_weight, eps,
+                                          status.collapse_order);
+                auto fused = chain(residual, out, stock.post, stock.comb, fn, scale32, base32,
+                                   norm_weight, eps, partitions, stock_order, status.expand_mode,
+                                   status.collapse_order);
+                same = same && same_bits(fused.residual, written) &&
+                    same_bits(fused.pre.branch, reference.branch) &&
+                    same_bits(fused.pre.pre, reference.pre) &&
+                    same_bits(fused.pre.post, reference.post) &&
+                    same_bits(fused.pre.comb, reference.comb);
+            }
+            status.chain = same;
+        } catch (const std::exception& error) {
+            failed += std::string(" chain: ") + error.what();
+        }
+    }
     counts = {};
     if (!status.normalize || !status.collapse || !status.expand ||
         (stock_tree_requested() && stock_tree_version() && !status.stock_tree) ||
-        (invariant_requested() && !status.fixed_tree)) {
+        (invariant_requested() && !status.fixed_tree) ||
+        (chain_requested() && status.collapse && status.expand && status.invariant &&
+         !status.chain)) {
         std::fprintf(stderr,
                      "vesperforge: GLM HC prefill probe normalize=%d collapse=%d expand=%d "
-                     "stock_tree=%d invariant=%d; failed components keep stock MLX.%s\n",
+                     "stock_tree=%d invariant=%d chain=%d; failed components keep stock MLX.%s\n",
                      status.normalize, status.collapse, status.expand, status.stock_tree,
-                     status.fixed_tree,
+                     status.fixed_tree, status.chain,
                      failed.c_str());
     }
     return status;

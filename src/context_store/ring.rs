@@ -1,0 +1,456 @@
+use super::crypto::EphemeralColdPolicy;
+use super::key::RecordId;
+use super::segment::{
+    ContextStore, EphemeralStore, EphemeralTarget, MAX_BATCH_RECORDS, MAX_PAYLOAD_BYTES,
+    PAGE_BYTES, WriteRecord, capture_ephemeral, padded,
+};
+use std::cell::UnsafeCell;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, TryLockError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const RING_BYTES: u64 = 512 * 1024 * 1024;
+const BATCH_BYTES: usize = 4 * 1024 * 1024;
+// Bound the wait for a 4 MiB batch under light or mixed-session traffic.
+const COALESCE: Duration = Duration::from_millis(2);
+
+#[repr(C, align(16384))]
+struct Slot {
+    _data: UnsafeCell<[u8; PAGE_BYTES]>,
+}
+
+struct Arena(Box<[Slot]>);
+
+// SAFETY: the queue mutex assigns disjoint page ranges to producers and
+// retains every reader's range until the writer has finished consuming it.
+unsafe impl Sync for Arena {}
+
+impl Arena {
+    fn new(bytes: usize) -> Self {
+        // SAFETY: a Slot contains only bytes and has a valid zero representation.
+        Self(unsafe { Box::<[Slot]>::new_zeroed_slice(bytes / PAGE_BYTES).assume_init() })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.0.len() as u64 * PAGE_BYTES as u64
+    }
+
+    // SAFETY: the caller owns this reservation exclusively.
+    unsafe fn publish(&self, start: usize, bytes: &[u8]) {
+        let ptr = unsafe { self.0.as_ptr().cast::<u8>().add(start).cast_mut() };
+        // SAFETY: the reserved ranges are contiguous, disjoint from bytes, and
+        // include the entire final page.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            std::ptr::write_bytes(ptr.add(bytes.len()), 0, padded(bytes.len()) - bytes.len());
+        }
+    }
+
+    // SAFETY: the reservation is committed and the consumer has not freed it.
+    unsafe fn read(&self, start: usize, len: usize) -> &[u8] {
+        let ptr = unsafe { self.0.as_ptr().cast::<u8>().add(start).cast_mut() };
+        // SAFETY: only this consumer may release the range for reuse.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+
+    // SAFETY: the caller still owns this reservation and all reads have ended.
+    unsafe fn clear(&self, start: usize, len: usize) {
+        let ptr = unsafe { self.0.as_ptr().cast::<u8>().add(start).cast_mut() };
+        // SAFETY: the reservation is contiguous and exclusively held.
+        unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    }
+}
+
+#[derive(Clone)]
+enum Target {
+    Persistent,
+    Ephemeral(EphemeralTarget),
+}
+
+impl Target {
+    fn same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Persistent, Self::Persistent) => true,
+            (Self::Ephemeral(a), Self::Ephemeral(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+struct Pending {
+    id: RecordId,
+    target: Target,
+    start: u64,
+    reserved: u64,
+    len: usize,
+    ticket: CaptureTicket,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum CaptureStatus {
+    Ready,
+    Pending,
+    Durable,
+    Failed,
+}
+
+/// Allocate when preparing a capture, before entering the GPU fence.
+#[derive(Clone, Debug, Default)]
+pub struct CaptureTicket(Arc<AtomicU8>);
+
+impl CaptureTicket {
+    pub fn status(&self) -> CaptureStatus {
+        match self.0.load(Ordering::Acquire) {
+            0 => CaptureStatus::Ready,
+            1 => CaptureStatus::Pending,
+            2 => CaptureStatus::Durable,
+            _ => CaptureStatus::Failed,
+        }
+    }
+
+    pub fn durable(&self) -> bool {
+        self.status() == CaptureStatus::Durable
+    }
+}
+
+#[derive(Debug)]
+pub enum Enqueue {
+    Queued,
+    SkippedRingFull,
+    SkippedBusy,
+    SkippedMemoryOnly,
+    InvalidSize,
+    TicketUsed,
+    Closed,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: VecDeque<Pending>,
+    cursor: u64,
+    closed: bool,
+}
+
+struct Shared {
+    arena: Arena,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    /// Mutated only under the queue lock; includes reservations held by the writer.
+    used: AtomicU64,
+    skipped_full: AtomicU64,
+    skipped_busy: AtomicU64,
+}
+
+pub struct WriteBehindRing {
+    shared: Arc<Shared>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl WriteBehindRing {
+    pub fn new(store: ContextStore) -> io::Result<Self> {
+        Self::with_capacity(store, RING_BYTES)
+    }
+
+    /// Use a smaller ring when a caller's memory budget requires it.
+    pub fn with_capacity(store: ContextStore, bytes: u64) -> io::Result<Self> {
+        if !(PAGE_BYTES as u64..=RING_BYTES).contains(&bytes)
+            || !bytes.is_multiple_of(PAGE_BYTES as u64)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid write-behind capacity",
+            ));
+        }
+        let bytes = bytes as usize;
+        let shared = Arc::new(Shared {
+            arena: Arena::new(bytes),
+            queue: Mutex::new(Queue {
+                pending: VecDeque::with_capacity(bytes / PAGE_BYTES),
+                ..Queue::default()
+            }),
+            ready: Condvar::new(),
+            used: AtomicU64::new(0),
+            skipped_full: AtomicU64::new(0),
+            skipped_busy: AtomicU64::new(0),
+        });
+        let worker = Arc::clone(&shared);
+        let writer = thread::Builder::new()
+            .name("context-write-behind".into())
+            .spawn(move || {
+                drain(&worker, &store);
+            })?;
+        Ok(Self {
+            shared,
+            writer: Some(writer),
+        })
+    }
+
+    /// Copy fence-committed bytes into the ring. Ticket allocation and
+    /// reservation setup occur before this call; the writer owns disk I/O.
+    pub fn try_enqueue(&self, id: RecordId, bytes: &[u8], ticket: &CaptureTicket) -> Enqueue {
+        self.enqueue(Target::Persistent, id, bytes, ticket)
+    }
+
+    pub fn try_enqueue_ephemeral(
+        &self,
+        store: &EphemeralStore,
+        id: RecordId,
+        bytes: &[u8],
+        ticket: &CaptureTicket,
+    ) -> Enqueue {
+        if store.policy == EphemeralColdPolicy::MemoryOnly {
+            return Enqueue::SkippedMemoryOnly;
+        }
+        let Some(target) = store.capture_target() else {
+            return Enqueue::Closed;
+        };
+        self.enqueue(Target::Ephemeral(target), id, bytes, ticket)
+    }
+
+    fn enqueue(
+        &self,
+        target: Target,
+        id: RecordId,
+        bytes: &[u8],
+        ticket: &CaptureTicket,
+    ) -> Enqueue {
+        if bytes.is_empty() || bytes.len() > MAX_PAYLOAD_BYTES {
+            return Enqueue::InvalidSize;
+        }
+        let capacity = self.capacity_bytes();
+        let size = padded(bytes.len()) as u64;
+        if size > capacity - self.shared.used.load(Ordering::Relaxed) {
+            return self.skip_full();
+        }
+        let mut queue = match self.shared.queue.try_lock() {
+            Ok(queue) => queue,
+            Err(TryLockError::WouldBlock) => {
+                self.shared.skipped_busy.fetch_add(1, Ordering::Relaxed);
+                return Enqueue::SkippedBusy;
+            }
+            Err(TryLockError::Poisoned(_)) => return Enqueue::Closed,
+        };
+        if queue.closed {
+            return Enqueue::Closed;
+        }
+        let used = self.shared.used.load(Ordering::Relaxed);
+        if used == 0 {
+            queue.cursor = 0;
+        }
+        let (start, skip) = if queue.cursor + size > capacity {
+            (0, capacity - queue.cursor)
+        } else {
+            (queue.cursor, 0)
+        };
+        let reserved = size + skip;
+        if reserved > capacity - used {
+            return self.skip_full();
+        }
+        if ticket
+            .0
+            .compare_exchange(
+                CaptureStatus::Ready as u8,
+                CaptureStatus::Pending as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return Enqueue::TicketUsed;
+        }
+        // SAFETY: used includes all earlier reservations and the capacity
+        // check covers the wrap gap as well as the payload.
+        unsafe { self.shared.arena.publish(start as usize, bytes) };
+        queue.pending.push_back(Pending {
+            id,
+            target,
+            start,
+            reserved,
+            len: bytes.len(),
+            ticket: ticket.clone(),
+        });
+        queue.cursor = (start + size) % capacity;
+        self.shared.used.store(used + reserved, Ordering::Relaxed);
+        drop(queue);
+        self.shared.ready.notify_one();
+        Enqueue::Queued
+    }
+
+    pub fn capacity_bytes(&self) -> u64 {
+        self.shared.arena.bytes()
+    }
+
+    fn skip_full(&self) -> Enqueue {
+        self.shared.skipped_full.fetch_add(1, Ordering::Relaxed);
+        Enqueue::SkippedRingFull
+    }
+
+    pub fn skipped_ring_full(&self) -> u64 {
+        self.shared.skipped_full.load(Ordering::Relaxed)
+    }
+
+    pub fn skipped_busy(&self) -> u64 {
+        self.shared.skipped_busy.load(Ordering::Relaxed)
+    }
+
+    /// Close and drain the writer off the inference thread.
+    pub fn finish(mut self) -> thread::Result<()> {
+        self.join()
+    }
+
+    fn join(&mut self) -> thread::Result<()> {
+        if let Some(writer) = self.writer.take() {
+            self.shared.queue.lock().unwrap().closed = true;
+            self.shared.ready.notify_one();
+            writer.join()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for WriteBehindRing {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+fn drain(shared: &Shared, store: &ContextStore) {
+    let mut batch = Vec::with_capacity(MAX_BATCH_RECORDS);
+    loop {
+        let mut queue = shared.queue.lock().unwrap();
+        while queue.pending.is_empty() && !queue.closed {
+            queue = shared.ready.wait(queue).unwrap();
+        }
+        if queue.pending.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + COALESCE;
+        let mut size = 0;
+        let mut reserved = 0;
+        loop {
+            while let Some(pending) = queue.pending.front() {
+                if batch.len() == MAX_BATCH_RECORDS
+                    || batch
+                        .first()
+                        .is_some_and(|first: &Pending| !first.target.same_as(&pending.target))
+                {
+                    break;
+                }
+                let pending = queue.pending.pop_front().unwrap();
+                size += padded(pending.len) + 2 * PAGE_BYTES;
+                reserved += pending.reserved;
+                batch.push(pending);
+            }
+            if size >= BATCH_BYTES || !queue.pending.is_empty() || queue.closed {
+                break;
+            }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                break;
+            }
+            queue = shared.ready.wait_timeout(queue, wait).unwrap().0;
+        }
+        drop(queue);
+
+        let result = {
+            let records: Vec<_> = batch
+                .iter()
+                .map(|entry| WriteRecord {
+                    id: entry.id,
+                    length: entry.len,
+                    // SAFETY: this writer alone frees reservations, after capture.
+                    pages: unsafe { shared.arena.read(entry.start as usize, padded(entry.len)) },
+                })
+                .collect();
+            match &batch[0].target {
+                Target::Persistent => store.capture(&records),
+                Target::Ephemeral(target) => capture_ephemeral(target, &records),
+            }
+        };
+        let status = if result.is_ok() {
+            CaptureStatus::Durable
+        } else {
+            CaptureStatus::Failed
+        };
+        for entry in batch.drain(..) {
+            if matches!(entry.target, Target::Ephemeral(_)) {
+                // SAFETY: capture has returned and the pages are still reserved.
+                unsafe { shared.arena.clear(entry.start as usize, padded(entry.len)) };
+            }
+            entry.ticket.0.store(status as u8, Ordering::Release);
+        }
+        let _queue = shared.queue.lock().unwrap();
+        shared.used.fetch_sub(reserved, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context_store::{BlockKey, PayloadKind};
+    use std::sync::mpsc;
+
+    #[test]
+    fn full_ring_rejects_four_producers_while_disk_writer_is_blocked() {
+        let nonce = super::super::crypto::random::<8>().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("context-ring-{:016x}", u64::from_ne_bytes(nonce)));
+        let store = ContextStore::open(&root).unwrap();
+        let ring = WriteBehindRing::with_capacity(store.clone(), PAGE_BYTES as u64).unwrap();
+        let id = RecordId {
+            key: BlockKey([7; 32]),
+            kind: PayloadKind::Anchor,
+            end: 1_048_577,
+        };
+        let hold_disk = store.set.lock().unwrap();
+        let ticket = CaptureTicket::default();
+        loop {
+            match ring.try_enqueue(id, &[17; PAGE_BYTES], &ticket) {
+                Enqueue::Queued => break,
+                Enqueue::SkippedBusy => thread::yield_now(),
+                other => panic!("{other:?}"),
+            }
+        }
+        let rejected = thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            for _ in 0..4 {
+                let send = send.clone();
+                let ring = &ring;
+                scope.spawn(move || {
+                    let unused = CaptureTicket::default();
+                    loop {
+                        match ring.try_enqueue(id, &[13], &unused) {
+                            Enqueue::SkippedBusy => thread::yield_now(),
+                            result => {
+                                send.send(result).unwrap();
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(send);
+            let outcomes = (0..4)
+                .map(|_| receive.recv_timeout(Duration::from_secs(5)))
+                .collect::<Vec<_>>();
+            let pending = ticket.status();
+            drop(hold_disk);
+            assert_eq!(pending, CaptureStatus::Pending);
+            outcomes
+        });
+        assert!(
+            rejected
+                .into_iter()
+                .all(|outcome| matches!(outcome, Ok(Enqueue::SkippedRingFull)))
+        );
+        assert_eq!(ring.skipped_ring_full(), 4);
+        ring.finish().unwrap();
+        assert!(ticket.durable());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

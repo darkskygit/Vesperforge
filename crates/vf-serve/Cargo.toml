@@ -1,0 +1,37 @@
+[package]
+name = "vf-serve"
+version = "0.1.0"
+edition = "2024"
+description = "HTTP/SSE, WebSocket Responses API, and SQLite state daemon for Vesperforge"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+vesperforge = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-stream = "0.3"
+axum = { version = "0.8", features = ["multipart", "ws"] }
+base64 = "0.22"
+futures-util = "0.3"
+libc = "0.2"
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+self_cell = "1"
+sha2 = "0.10"
+subtle = "2"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream"] }
+tempfile = "3"
+tokio-tungstenite = "0.29"
+
+[[bin]]
+name = "vesperforge-serve"
+path = "src/main.rs"

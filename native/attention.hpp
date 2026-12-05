@@ -451,11 +451,17 @@ inline void append_index_keys(const Weights& weights, const std::string& prefix,
     }
 }
 
-// Return the winning complete blocks in cache order. Only blocks complete at
-// the current query enter top-k, even if later queries complete more blocks.
+// Sparse batch decode accepts either the FP32 dots or one order key per block.
 inline Array index_head_scores(const Array& queries, const Array& keys) {
-    return mx::matmul(mx::astype(mx::transpose(queries, {1, 0, 2}), mx::float32),
-                             mx::transpose(mx::astype(keys, mx::float32)));
+    const int blocks = keys.shape(0);
+    if (queries.shape(0) == 1 && qsa_singleton::supported(blocks, 0) &&
+        qsa_block_keys::usable(queries, keys) &&
+        qsa_block_keys::qualified_keep(qsa_block_keys::blocks_per_thread(blocks)) >= 0) {
+        const std::array<Array, 1> bank{keys};
+        const std::array<int, 1> count{blocks};
+        return qsa_block_keys::launch(queries, bank, count, 1, 0);
+    }
+    return qsa_singleton::row_head_scores(queries, keys);
 }
 
 inline bool index_f32_enabled() {
@@ -470,7 +476,8 @@ inline thread_local uint64_t index_f32_builds = 0;
 inline thread_local uint64_t index_f32_rows_converted = 0;
 
 // Index keys for decode scoring: the first `rows` bank rows (all active rows when
-// negative). Decode keeps an FP32 mirror of the padded bank and converts only the
+// negative). A BF16 bank is read in place by the fused scorer (no mirror). Otherwise
+// decode keeps an FP32 mirror of the padded bank and converts only the
 // rows appended since the last read, instead of casting the whole bank per token.
 // The mirror is a pure function of the bank rows, so scores stay bit identical.
 // Append-only rules match the bank: rollback only lowers `index_bank_rows`, every
@@ -479,7 +486,15 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
     const auto bank = index_prefix(cache);
     const int active = bank.shape(0);
     rows = rows < 0 ? active : rows;
-    if (!cache.index_bank_rows || rows > active || !index_f32_enabled()) {
+    const bool fused = bank.dtype() == mx::bfloat16 && qsa_singleton::selector_enabled() &&
+                       qsa_singleton::supported(rows, 0) && qsa_block_keys::enabled() &&
+                       qsa_block_keys::qualified() &&
+                       qsa_block_keys::qualified_keep(qsa_block_keys::blocks_per_thread(rows)) >= 0;
+    if (!cache.index_bank_rows || rows > active || !index_f32_enabled() || fused) {
+        if (fused) {
+            cache.index_keys_f32.reset();
+            cache.index_f32_rows = 0;
+        }
         return rows == active ? bank : mx::slice(bank, {0, 0}, {rows, index_head_dim});
     }
     const int capacity = cache.index_keys->shape(0);
@@ -501,7 +516,7 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
 }
 
 inline Array select_blocks(const Array& queries, const Array& keys, const Array& ends) {
-    auto scores = index_head_scores(queries, keys);
+    auto scores = qsa_singleton::row_head_scores(queries, keys);
     auto score = mx::sum(mx::maximum(scores, Array(0.0f)), 0) / std::sqrt(index_head_dim);
     if (queries.shape(0) == 1) {
         // One query sees every complete block it is given, so no visibility mask applies.
@@ -602,7 +617,19 @@ inline Array selected_attention(const Array& q, const Array& k, const Array& v, 
 inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, const Array& v,
                                               const Array& index_q, const Array& index_k, int end,
                                               int indexed_batch_width) {
-    auto selected = qsa_singleton::tokens(index_head_scores(index_q, index_k), end);
+    std::optional<Array> selected;
+    if (index_k.dtype() == mx::bfloat16 && index_q.shape(0) == 1) {
+        // Fused keys: the same token list as the head-score selector below.
+        const int blocks = index_k.shape(0);
+        const std::array<Array, 1> bank{index_k};
+        const std::array<int, 1> count{blocks}, tail{end - block_size * blocks};
+        if (auto fused = qsa_block_keys::tokens(index_q, bank, count, tail, 1)) {
+            selected = std::move(fused->rows[0]);
+        }
+    }
+    if (!selected) {
+        selected = qsa_singleton::tokens(qsa_singleton::row_head_scores(index_q, index_k), end);
+    }
     if (!selected) {
         return std::nullopt;
     }
@@ -617,11 +644,9 @@ inline bool flash_kv_reuse_enabled() {
     return enabled && mx::default_device() == mx::Device::gpu;
 }
 
-constexpr int flash_kv_reuse_limit = 65536;
 inline thread_local std::uint64_t flash_kv_reuse_calls = 0;
 inline bool can_reuse_kv(const AttentionCache& cache, const Array& k, const Array& v) {
-    const int limit = cache.max_capacity ? cache.max_capacity : flash_kv_reuse_limit;
-    return k.shape(1) <= limit - cache.kv_length &&
+    return (!cache.max_capacity || k.shape(1) <= cache.max_capacity - cache.kv_length) &&
            k.dtype() == mx::bfloat16 && v.dtype() == mx::bfloat16 &&
            (!cache.keys || (cache.keys->dtype() == k.dtype() && cache.values->dtype() == v.dtype()));
 }
@@ -763,7 +788,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
         auto sparse_q = mx::slice(q, {dense_rows, 0, 0}, {rows, q_heads, full_head_dim});
         const int offset = past + dense_rows;
         const auto bank = attention_detail::index_prefix(updated);
-        // One decode row scores against the FP32 mirror (same values as casting the bank).
+        // Decode scores against the BF16 bank when fused scoring qualifies.
         const auto score_bank = decoding && rows == 1 ? index_score_keys(updated) : bank;
         auto singleton = (singleton_selector || indexed_batch_width != 0) &&
                 qsa_singleton::selector_enabled()

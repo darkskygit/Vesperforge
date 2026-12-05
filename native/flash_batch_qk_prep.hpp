@@ -28,7 +28,7 @@ inline std::optional<std::vector<Array>> run(
     std::optional<flash_qk_prep::Scales>& scales) {
     const int width = q_proj.shape(0);
     const int heads = q_proj.ndim() == 3 ? q_proj.shape(1) : 0;
-    if ((width != 2 && width != 4) || !flash_qk_prep::supported_query_heads(heads) ||
+    if ((width < 2 || width > 4) || !flash_qk_prep::supported_query_heads(heads) ||
         q_proj.shape() != mx::Shape{width, heads, 512}
         || k_proj.shape() != mx::Shape{width, 2, 256}
         || index_proj.shape() != mx::Shape{width, 5, 128}

@@ -30,8 +30,8 @@ inline constexpr auto indexed_decode_partials = R"metal(
         T v_reg[prefetch][components];
         for (int t = 0; t < prefetch; ++t) {
             const int key = indices[(slot + t * BLOCKS) * indices_strides[1]];
-            const device T* kp = keys + kv_head * keys_strides[0] + key * keys_strides[1] + col * keys_strides[2];
-            const device T* vp = values + kv_head * values_strides[0] + key * values_strides[1] + col * values_strides[2];
+            const device T* kp = keys + kv_head * keys_strides[0] + size_t(key) * keys_strides[1] + col * keys_strides[2];
+            const device T* vp = values + kv_head * values_strides[0] + size_t(key) * values_strides[1] + col * values_strides[2];
             for (int j = 0; j < components; ++j) {
                 k_reg[t][j] = kp[j * keys_strides[2]];
                 v_reg[t][j] = vp[j * values_strides[2]];
@@ -55,8 +55,8 @@ inline constexpr auto indexed_decode_partials = R"metal(
     }
     for (; slot < count; slot += BLOCKS) {
         const int key = indices[slot * indices_strides[1]];
-        const device T* kp = keys + kv_head * keys_strides[0] + key * keys_strides[1] + col * keys_strides[2];
-        const device T* vp = values + kv_head * values_strides[0] + key * values_strides[1] + col * values_strides[2];
+        const device T* kp = keys + kv_head * keys_strides[0] + size_t(key) * keys_strides[1] + col * keys_strides[2];
+        const device T* vp = values + kv_head * values_strides[0] + size_t(key) * values_strides[1] + col * values_strides[2];
         float score = 0;
         for (int j = 0; j < components; ++j) {
             score += q[j] * kp[j * keys_strides[2]];

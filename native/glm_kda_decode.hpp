@@ -70,6 +70,7 @@ struct Counts {
     std::array<uint64_t, 5> layers_by_width{};
     uint64_t probes = 0;
     uint64_t probe_failures = 0;
+    uint64_t temporal_pairs = 0;
 };
 inline thread_local Counts counts;
 
@@ -275,147 +276,171 @@ inline T vf_kda_gate_qmv(const device uint32_t* w, const device T* scales,
 )metal";
 
 // The vf_glm53_kda_decode body with f_b / g_b inside and one grid row per lane.
-inline std::string step_source(int lanes) {
+inline std::string step_source(int lanes, bool pair = false) {
     std::string select;
     for (int lane = 0; lane < lanes; ++lane) {
         const auto l = std::to_string(lane);
         select += (lane == 0 ? "        if" : "        else if");
-        select += " (row == " + l + ") { conv = conv" + l + "; state = state" + l +
+        select += " (sequence == " + l + ") { conv = conv" + l + "; state = state" + l +
             "; conv_next = conv_next" + l + "; state_next = state_next" + l + "; }\n";
     }
+    const auto second = pair
+        ? "device T* conv_second = conv_next1; device float* state_second = state_next1;"
+        : "device T* conv_second = conv_next; device float* state_second = state_next;";
     return R"metal(
         constexpr uint width = 8192, channels = 24576;
         const uint tid = thread_position_in_threadgroup.x;
         const uint lane = thread_index_in_simdgroup;
         const uint sg = simdgroup_index_in_threadgroup;
         const uint head = threadgroup_position_in_grid.x;
-        const uint row = threadgroup_position_in_grid.y;
+        const uint sequence = threadgroup_position_in_grid.y;
         const device T* conv = conv0;
         const device float* state = state0;
         device T* conv_next = conv_next0;
         device float* state_next = state_next0;
-)metal" + select + R"metal(
-        const device T* qkv = qkv_all + row * channels;
-        const device T* fa_row = fa + row * 128;
-        const device T* ga_row = ga + row * 128;
-
+)metal" + select + second + R"metal(
         threadgroup T forget[128];
         threadgroup T gate[128];
-        if constexpr (FB == 0 && BITS != 6) {
-          const uint quad = tid / 4;
-          const uint quad_lid = tid % 4;
-          const T f = vf_kda_gate_qmv<T, BITS, true>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
-          const T g = vf_kda_gate_qmv<T, BITS, true>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
-          if (quad_lid == 0) {
-            forget[quad] = f;
-            gate[quad] = g;
-          }
-        } else {
-          for (uint r = sg; r < 128; r += 16) {
-            const T f = vf_kda_gate_qmv<T, BITS, false>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
-            const T g = vf_kda_gate_qmv<T, BITS, false>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
-            if (lane == 0) {
-              forget[r] = f;
-              gate[r] = g;
-            }
-          }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         threadgroup T signal[3][128];
         threadgroup T output[128];
         threadgroup float decay[128];
-        if (tid < 384) {
-            const uint part = tid / 128;
-            const uint d = tid % 128;
-            const uint c = part * width + head * 128 + d;
-            const T input0 = conv[c];
-            const T input1 = conv[channels + c];
-            const T input2 = conv[2 * channels + c];
-            const T input3 = qkv[c];
-            const T input[4] = {input0, input1, input2, input3};
-            float value = 0.0f;
-            for (uint t = 0; t < 4; ++t) {
-                value += float(input[t]) * float(conv_weight[c * 4 + t]);
-            }
-            const T cval = static_cast<T>(value);
-            signal[part][d] = cval * vf_glm_sigmoid<T>(cval);
-            conv_next[c] = input1;
-            conv_next[channels + c] = input2;
-            conv_next[2 * channels + c] = input3;
-        }
-        if (tid < 128) {
-            const uint c = head * 128 + tid;
-            const float rate = metal::precise::exp(float(a_log[head]));
-            const float offset = float(forget[tid]) + float(dt_bias[c]);
-            decay[tid] = metal::precise::exp(-5.0f * vf_glm_sigmoid<float>(offset * rate));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg < 2) {
-            float v[4];
-            float sum = 0.0f;
-            for (uint t = 0; t < 4; ++t) {
-                v[t] = float(signal[sg][4 * lane + t]);
-                sum += v[t] * v[t];
-            }
-            const float inv = metal::precise::rsqrt(simd_sum(sum) + 1e-6f);
-            for (uint t = 0; t < 4; ++t) {
-                const float normalized = v[t] * inv;
-                signal[sg][4 * lane + t] = static_cast<T>(
-                    normalized * (sg == 0 ? 0.0883883461356163f : 1.0f));
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float b = float(vf_glm_sigmoid<T>(beta[row * 64 + head]));
-        for (uint c = sg; c < 128; c += 16) {
-            const uint key = 4 * lane;
-            const uint base = (head * 128 + c) * 128 + key;
-            float memory[4];
-            float prediction = 0.0f;
-            for (uint t = 0; t < 4; ++t) {
-                memory[t] = state[base + t] * decay[key + t];
-                prediction += memory[t] * float(signal[1][key + t]);
+        // Each simdgroup owns the same value rows in both token steps.
+        // Keep the first state in registers and also write the rollback copy.
+        float previous[8][4];
+        for (uint token = 0; token < TOKENS; ++token) {
+            const uint row = TOKENS == 2 ? token : sequence;
+            const device T* qkv = qkv_all + row * channels;
+            const device T* fa_row = fa + row * 128;
+            const device T* ga_row = ga + row * 128;
+            if constexpr (FB == 0 && BITS != 6) {
+              const uint quad = tid / 4;
+              const uint quad_lid = tid % 4;
+              const T f = vf_kda_gate_qmv<T, BITS, true>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
+              const T g = vf_kda_gate_qmv<T, BITS, true>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
+              if (quad_lid == 0) {
+                forget[quad] = f;
+                gate[quad] = g;
+              }
+            } else {
+              for (uint r = sg; r < 128; r += 16) {
+                const T f = vf_kda_gate_qmv<T, BITS, false>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
+                const T g = vf_kda_gate_qmv<T, BITS, false>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
+                if (lane == 0) {
+                  forget[r] = f;
+                  gate[r] = g;
+                }
+              }
             }
-            const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
-            float value = 0.0f;
-            for (uint t = 0; t < 4; ++t) {
-                memory[t] += float(signal[1][key + t]) * delta;
-                value += memory[t] * float(signal[0][key + t]);
-                state_next[base + t] = memory[t];
-            }
-            value = simd_sum(value);
-            if (lane == 0) {
-                output[c] = static_cast<T>(value);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (sg == 0) {
-            float v[4];
-            float sum = 0.0f;
-            for (uint t = 0; t < 4; ++t) {
-                v[t] = float(output[4 * lane + t]);
-                sum += v[t] * v[t];
+            if (tid < 384) {
+                const uint part = tid / 128;
+                const uint d = tid % 128;
+                const uint c = part * width + head * 128 + d;
+                const T input0 = conv[token * channels + c];
+                const T input1 = conv[(token + 1) * channels + c];
+                const T input2 = token == 0 ? conv[2 * channels + c] : qkv_all[c];
+                const T input3 = qkv[c];
+                const T input[4] = {input0, input1, input2, input3};
+                float value = 0.0f;
+                for (uint t = 0; t < 4; ++t) {
+                    value += float(input[t]) * float(conv_weight[c * 4 + t]);
+                }
+                const T cval = static_cast<T>(value);
+                signal[part][d] = cval * vf_glm_sigmoid<T>(cval);
+                device T* tail = token == 0 ? conv_next : conv_second;
+                tail[c] = input1;
+                tail[channels + c] = input2;
+                tail[2 * channels + c] = input3;
             }
-            const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1e-5f);
-            for (uint t = 0; t < 4; ++t) {
-                const uint c = 4 * lane + t;
-                const float normalized = v[t] * inv;
-                const float weighted = float(norm[c]) * normalized;
-                const float gated = weighted * vf_glm_sigmoid<float>(float(gate[c]));
-                mixed[row * width + head * 128 + c] = static_cast<T>(gated);
+            if (tid < 128) {
+                const uint c = head * 128 + tid;
+                const float rate = metal::precise::exp(float(a_log[head]));
+                const float offset = float(forget[tid]) + float(dt_bias[c]);
+                decay[tid] = metal::precise::exp(-5.0f * vf_glm_sigmoid<float>(offset * rate));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg < 2) {
+                float v[4];
+                float sum = 0.0f;
+                for (uint t = 0; t < 4; ++t) {
+                    v[t] = float(signal[sg][4 * lane + t]);
+                    sum += v[t] * v[t];
+                }
+                const float inv = metal::precise::rsqrt(simd_sum(sum) + 1e-6f);
+                for (uint t = 0; t < 4; ++t) {
+                    const float normalized = v[t] * inv;
+                    signal[sg][4 * lane + t] = static_cast<T>(
+                        normalized * (sg == 0 ? 0.0883883461356163f : 1.0f));
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float b = float(vf_glm_sigmoid<T>(beta[row * 64 + head]));
+            for (uint c = sg; c < 128; c += 16) {
+                const uint key = 4 * lane;
+                const uint base = (head * 128 + c) * 128 + key;
+                float memory[4];
+                float prediction = 0.0f;
+                for (uint t = 0; t < 4; ++t) {
+                    const float stored = token == 0 ? state[base + t] : previous[c / 16][t];
+                    memory[t] = stored * decay[key + t];
+                    prediction += memory[t] * float(signal[1][key + t]);
+                }
+                const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
+                float value = 0.0f;
+                for (uint t = 0; t < 4; ++t) {
+                    memory[t] += float(signal[1][key + t]) * delta;
+                    value += memory[t] * float(signal[0][key + t]);
+                    if (token == 0) {
+                        state_next[base + t] = memory[t];
+                        if constexpr (TOKENS == 2) {
+                            previous[c / 16][t] = memory[t];
+                        }
+                    } else {
+                        state_second[base + t] = memory[t];
+                    }
+                }
+                value = simd_sum(value);
+                if (lane == 0) {
+                    output[c] = static_cast<T>(value);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg == 0) {
+                float v[4];
+                float sum = 0.0f;
+                for (uint t = 0; t < 4; ++t) {
+                    v[t] = float(output[4 * lane + t]);
+                    sum += v[t] * v[t];
+                }
+                const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1e-5f);
+                for (uint t = 0; t < 4; ++t) {
+                    const uint c = 4 * lane + t;
+                    const float normalized = v[t] * inv;
+                    const float weighted = float(norm[c]) * normalized;
+                    const float gated = weighted * vf_glm_sigmoid<float>(float(gate[c]));
+                    mixed[row * width + head * 128 + c] = static_cast<T>(gated);
+                }
+            }
+            if constexpr (TOKENS == 2) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
 )metal";
 }
 
-inline const KernelFunction& step_kernel(int lanes) {
+inline const KernelFunction& step_kernel(int lanes, bool pair) {
     static const auto kernels = [] {
         const auto header = std::string("#define ROW_EXACT_UNROLL\n") +
             row_exact_header(4, false) + row_exact_header(6, false) + row_exact_header(8, false) + step_header;
         std::vector<KernelFunction> all;
-        for (int lanes = 1; lanes <= max_lanes; ++lanes) {
+        for (int variant = 1; variant <= max_lanes + 1; ++variant) {
+            const bool pair = variant > max_lanes;
+            const int lanes = pair ? 1 : variant;
+            const int outputs_per_cache = pair ? 2 : lanes;
             std::vector<std::string> inputs{"qkv_all", "fa", "ga", "beta", "fbw", "fbs", "fbb",
                                             "gbw", "gbs", "gbb", "conv_weight", "a_log",
                                             "dt_bias", "norm"};
@@ -426,19 +451,19 @@ inline const KernelFunction& step_kernel(int lanes) {
             for (int lane = 0; lane < lanes; ++lane) {
                 inputs.push_back("state" + std::to_string(lane));
             }
-            for (int lane = 0; lane < lanes; ++lane) {
+            for (int lane = 0; lane < outputs_per_cache; ++lane) {
                 outputs.push_back("conv_next" + std::to_string(lane));
             }
-            for (int lane = 0; lane < lanes; ++lane) {
+            for (int lane = 0; lane < outputs_per_cache; ++lane) {
                 outputs.push_back("state_next" + std::to_string(lane));
             }
             all.push_back(mx::fast::metal_kernel(
-                "vf_glm_kda_decode_step_w" + std::to_string(lanes), inputs, outputs,
-                step_source(lanes), header));
+                pair ? "vf_glm_kda_decode_step_pair" : "vf_glm_kda_decode_step_w" + std::to_string(lanes),
+                inputs, outputs, step_source(lanes, pair), header));
         }
         return all;
     }();
-    return kernels.at(lanes - 1);
+    return kernels.at(pair ? max_lanes : lanes - 1);
 }
 
 struct Lane {
@@ -466,8 +491,10 @@ inline bool lane_supported(const Lane& lane, mx::Dtype dtype) {
         lane.state.shape() == mx::Shape{heads, dim, dim} && lane.state.dtype() == mx::float32;
 }
 
-inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& layer, int fb_mode) {
-    const int rows = static_cast<int>(lanes.size());
+inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& layer, int fb_mode,
+                   bool pair = false) {
+    const int sequences = static_cast<int>(lanes.size());
+    const int rows = pair ? 2 : sequences;
     std::vector<Array> inputs{in.combined, in.fa, in.ga, in.beta,
                               layer.fb.weight, layer.fb.scales, layer.fb.biases,
                               layer.gb.weight, layer.gb.scales, layer.gb.biases,
@@ -476,25 +503,48 @@ inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& l
     std::vector<mx::Dtype> dtypes{in.combined.dtype()};
     for (const auto& lane : lanes) {
         inputs.push_back(lane.conv);
-        shapes.push_back(lane.conv.shape());
-        dtypes.push_back(lane.conv.dtype());
     }
     for (const auto& lane : lanes) {
         inputs.push_back(lane.state);
+    }
+    for (int row = 0; row < rows; ++row) {
+        const auto& lane = lanes[pair ? 0 : row];
+        shapes.push_back(lane.conv.shape());
+        dtypes.push_back(lane.conv.dtype());
+    }
+    for (int row = 0; row < rows; ++row) {
+        const auto& lane = lanes[pair ? 0 : row];
         shapes.push_back(lane.state.shape());
         dtypes.push_back(mx::float32);
     }
-    auto out = step_kernel(rows)(inputs, shapes, dtypes, {512 * heads, rows, 1}, {512, 1, 1},
-                                 {{"T", in.combined.dtype()}, {"FB", fb_mode}, {"BITS", layer.fb.quant.bits}},
+    auto out = step_kernel(sequences, pair)(inputs, shapes, dtypes, {512 * heads, sequences, 1},
+                                 {512, 1, 1}, {{"T", in.combined.dtype()}, {"FB", fb_mode},
+                                 {"BITS", layer.fb.quant.bits}, {"TOKENS", pair ? 2 : 1}},
                                  std::nullopt, false, {});
     Result result{out[0], {}, {}};
-    for (int lane = 0; lane < rows; ++lane) {
-        result.conv.push_back(out[1 + lane]);
-        result.state.push_back(out[1 + rows + lane]);
+    for (int row = 0; row < rows; ++row) {
+        result.conv.push_back(out[1 + row]);
+        result.state.push_back(out[1 + rows + row]);
     }
     ++counts.layers;
     ++counts.layers_by_width.at(rows);
+    counts.temporal_pairs += pair;
     return result;
+}
+
+// Advance the same cache twice using the qualified singleton step.
+inline Result step_sequential(const Inputs& in, const Lane& lane, const Layer& layer, int mode) {
+    const auto input = [&](int row) {
+        const auto slice = [row](const Array& x) {
+            return mx::slice(x, {row, 0}, {row + 1, x.shape(1)});
+        };
+        return Inputs{slice(in.combined), slice(in.fa), slice(in.ga), slice(in.beta)};
+    };
+    auto first = step(input(0), {&lane, 1}, layer, mode);
+    const Lane next{first.conv[0], first.state[0]};
+    auto second = step(input(1), {&next, 1}, layer, mode);
+    return {mx::concatenate({first.mixed, second.mixed}, 0),
+            {first.conv[0], second.conv[0]}, {first.state[0], second.state[0]}};
 }
 
 inline bool same_bits(const Array& lhs, const Array& rhs) {
@@ -519,6 +569,8 @@ inline Status& status_slot() {
 struct Probe {
     std::once_flag once;
     Status result;
+    std::once_flag pair_once;
+    bool pair_enabled = false;
 };
 
 inline Probe& probe_for(const std::array<Projection, 6>& p, const Layer& layer) {
@@ -630,6 +682,41 @@ const Status& status(const std::array<Projection, 6>& p, const Layer& layer, Sto
     std::call_once(probe.once, [&] { probe_status(p, layer, stock, probe.result); });
     last_status() = &probe.result;
     return probe.result;
+}
+
+inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, int mode) {
+    auto& probe = probe_for(p, layer);
+    std::call_once(probe.pair_once, [&] {
+        const auto saved = counts;
+        try {
+            const auto stream = mx::new_stream(mx::Device::gpu);
+            mx::StreamContext context(stream);
+            const auto normal = [](mx::Shape shape, uint64_t seed, float scale, mx::Dtype dtype) {
+                return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
+                                                      mx::random::key(seed)), dtype);
+            };
+            const auto x = normal({2, hidden}, 0x6b646400u, 1.f, mx::bfloat16);
+            const auto conv = normal({3, channels}, 0x6b646401u, 1.f, mx::bfloat16);
+            const auto recurrent = normal({heads, dim, dim}, 0x6b646402u, 0.05f, mx::float32);
+            const Lane lane{conv, recurrent};
+            const auto projected = project(x, p);
+            const auto expected = step_sequential(projected, lane, layer, mode);
+            const auto candidate = step(projected, {&lane, 1}, layer, mode, true);
+            probe.pair_enabled = same_bits(candidate.mixed, expected.mixed);
+            for (int row = 0; row < 2; ++row) {
+                probe.pair_enabled = probe.pair_enabled &&
+                    same_bits(candidate.conv[row], expected.conv[row]) &&
+                    same_bits(candidate.state[row], expected.state[row]);
+            }
+        } catch (const std::exception&) {
+            probe.pair_enabled = false;
+        }
+        counts = saved;
+        if (!probe.pair_enabled) {
+            std::fprintf(stderr, "vesperforge: GLM KDA pair probe failed; using two singleton steps.\n");
+        }
+    });
+    return probe.pair_enabled;
 }
 
 } // namespace vf::glm_kda_decode

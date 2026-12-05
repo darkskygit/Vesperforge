@@ -6,6 +6,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace vf::glm_prefill_select {
 
@@ -28,6 +29,20 @@ inline Array stock(const Array& scores, int past, int context) {
     auto tail = mx::expand_dims(complete * width, 1) + mx::arange(width - 1, mx::int32);
     tail = mx::where(tail < mx::expand_dims(end, 1), tail, Array(-1));
     return mx::concatenate({mx::reshape(ids, {rows, budget * width}), tail}, -1);
+}
+
+// One 64-bit word per 65,536 pools (each of the 1,024 threads keeps one bit
+// per pool it owns), rounded up to a power of two so few variants compile:
+// W = 1 up to 65,536 pools (256K tokens), 4 up to 262,144 (1M tokens).
+inline constexpr int max_words = 16;
+inline constexpr int max_radix_pools = max_words * 64 * 1024;
+
+inline int words_for(int pools) {
+    int words = 1;
+    while (words * 64 * 1024 < pools) {
+        words *= 2;
+    }
+    return words;
 }
 
 inline Array radix(const Array& scores, int past, int context) {
@@ -126,17 +141,25 @@ inline Array radix(const Array& scores, int past, int context) {
 
         // Contiguous segments make both exclusive scans follow ascending IDs.
         // At 65,536 pools each thread owns at most 64 bits per mask.
+        // Each thread owns `span` consecutive pools (at most 64 * W), one bit
+        // each in W 64-bit words.
         const uint span = (visible + TG - 1) / TG;
         const uint start = tid * span;
         const uint stop = min(start + span, visible);
-        ulong hits = 0, ties = 0;
+        ulong hits[W], ties[W];
+        for (uint w = 0; w < W; ++w) {
+            hits[w] = 0;
+            ties[w] = 0;
+        }
         for (uint i = start; i < stop; ++i) {
             const uint key = order_key(input[i]);
-            const ulong bit = 1ul << (i - start);
-            if (visible == top || key < prefix) hits |= bit;
-            else if (key == prefix) ties |= bit;
+            const uint at = i - start;
+            const ulong bit = 1ul << (at % 64);
+            if (visible == top || key < prefix) hits[at / 64] |= bit;
+            else if (key == prefix) ties[at / 64] |= bit;
         }
-        const uint tie_count = count_bits(ties);
+        uint tie_count = 0;
+        for (uint w = 0; w < W; ++w) tie_count += count_bits(ties[w]);
         uint tie_rank = simd_prefix_exclusive_sum(tie_count);
         if (lane == 31) ties_before[group] = tie_rank + tie_count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -148,18 +171,20 @@ inline Array radix(const Array& scores, int past, int context) {
         tie_rank += ties_before[group];
         const uint take = min(tie_count, need - min(need, tie_rank));
         // Drop high tie bits to keep the lowest pool IDs at the cutoff.
-        if (take == 0u) {
-            ties = 0;
-        } else {
-            for (uint drop = tie_count - take; drop != 0; --drop) {
-                const uint hi = uint(ties >> 32);
-                const uint bit = hi ? 63u - clz(hi) : 31u - clz(uint(ties));
-                ties ^= 1ul << bit;
+        uint drop = tie_count - take;
+        for (int w = int(W) - 1; w >= 0 && drop != 0; --w) {
+            while (drop != 0 && ties[w] != 0) {
+                const uint hi = uint(ties[w] >> 32);
+                const uint bit = hi ? 63u - clz(hi) : 31u - clz(uint(ties[w]));
+                ties[w] ^= 1ul << bit;
+                --drop;
             }
         }
-        hits |= ties;
-
-        const uint hit_count = count_bits(hits);
+        uint hit_count = 0;
+        for (uint w = 0; w < W; ++w) {
+            hits[w] |= ties[w];
+            hit_count += count_bits(hits[w]);
+        }
         uint slot = simd_prefix_exclusive_sum(hit_count);
         if (lane == 31) hits_before[group] = slot + hit_count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -169,30 +194,36 @@ inline Array radix(const Array& scores, int past, int context) {
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         slot += hits_before[group];
-        while (hits != 0) {
-            const uint lo = uint(hits);
-            const uint bit = lo ? ctz(lo) : 32u + ctz(uint(hits >> 32));
-            const int pool = int(start + bit);
-            for (int j = 0; j < 4; ++j) {
-                const int index = pool * 4 + j;
-                out[slot * 4 + j] = index < bounds[1] ? index : -1;
+        for (uint w = 0; w < W; ++w) {
+            ulong bits = hits[w];
+            while (bits != 0) {
+                const uint lo = uint(bits);
+                const uint bit = lo ? ctz(lo) : 32u + ctz(uint(bits >> 32));
+                const int pool = int(start + w * 64 + bit);
+                for (int j = 0; j < 4; ++j) {
+                    const int index = pool * 4 + j;
+                    out[slot * 4 + j] = index < bounds[1] ? index : -1;
+                }
+                bits &= bits - 1ul;
+                ++slot;
             }
-            hits &= hits - 1ul;
-            ++slot;
         }
         )metal");
     const int rows = scores.shape(0);
     return kernel({scores, Array({past, context})}, {{rows, output_width}}, {mx::int32},
-                  {1024, rows, 1}, {1024, 1, 1}, {}, std::nullopt, false, {})[0];
+                  {1024, rows, 1}, {1024, 1, 1}, {{"W", words_for(scores.shape(1))}},
+                  std::nullopt, false, {})[0];
 }
 
 inline bool probe() {
     try {
         const auto stream = mx::new_stream(mx::default_device());
         const mx::StreamContext scope(stream);
-        constexpr int rows = 8, pools = 40000;
-        const auto ids = mx::arange(pools, mx::int32);
-        for (int past : {2037, 158799}) {
+        constexpr int rows = 8;
+        // One case per selector width: 1, 2 and 4 words (up to 1M tokens).
+        for (const auto [pools, past] : {std::pair{40000, 2037}, std::pair{40000, 158799},
+                                         std::pair{100000, 399990}, std::pair{262144, 1048568}}) {
+            const auto ids = mx::arange(pools, mx::int32);
             auto end = mx::arange(past + 1, past + rows + 1, mx::int32);
             auto mixed = mx::astype(mx::remainder(ids, Array(37)) - 18, mx::bfloat16);
             auto tied = mx::zeros({pools}, mx::bfloat16);
@@ -218,7 +249,7 @@ inline std::optional<Array> try_select(
     const auto* flag = std::getenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
     if ((flag && std::string_view(flag) == "0") || mx::default_device() != mx::Device::gpu ||
         pool_width != width || pool_budget != budget || rows < 1 || rows > 2048 ||
-        pools < budget || pools > 65536 || scores.shape() != mx::Shape{rows, pools} ||
+        pools < budget || pools > max_radix_pools || scores.shape() != mx::Shape{rows, pools} ||
         scores.dtype() != mx::bfloat16 || past < 0 ||
         past >= std::numeric_limits<int>::max() - rows) {
         return std::nullopt;

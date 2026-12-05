@@ -2,14 +2,17 @@
 
 Native long-context, multimodal and multi-stream inference for Apple silicon.
 
-Vesperforge runs hybrid-attention MoE language models and a diffusion image
-model directly on Apple's unified memory, from 200K-token prompts to
-1024×1024 images, with one to four concurrent streams sharing the same
-weights. Rust owns request admission, tokenization and chat templates,
-continuous batching and transactional rollback. C++20 and Metal own the
-numerics: fused quantized projections, sparse attention, linear-attention
-recurrences and DiT denoising, built on Apple MLX and Metal 4 NAX tensor
-operations.
+Vesperforge runs hybrid-attention MoE language models, a diffusion image
+model and native super-resolution networks directly on Apple's unified memory,
+from 1M-token prompts to 1024×1024+ images, with one to four concurrent
+streams sharing the same weights. Rust owns request admission, tokenization,
+multi-dialect tool templates, grammar-constrained streaming, `F_NOCACHE` disk
+context caching, continuous batching, transactional rollback and the
+`vesperforge-serve` HTTP/SSE + WebSocket daemon. C++20 and Metal own the
+numerics: fused quantized projections, zero-mirror BF16 sparse attention,
+linear-attention recurrences, Gumbel-max masked readout, FP32 LoRA DiT
+denoising and tiled super-resolution, built on Apple MLX and Metal 4 NAX
+tensor operations.
 
 The default precision is exact: every fused kernel is checked against the
 stock MLX operator it replaces and only activates when it matches bit for bit.
@@ -42,18 +45,24 @@ Lossy plans exist, but are opt-in or individually certified.
   across ready lanes while keeping each lane's KV cache, convolution tail and
   recurrent state independent. Lanes that finish early drain without blocking
   the cohort; outputs stream back over a private pipe as they are produced.
-- **Native MTP.** Checkpoints with a multi-token-prediction head draft one
-  token and verify two rows per trunk step. The output is the greedy sequence
-  of plain decoding; rejected drafts roll back through `SessionTransaction`
-  marks, which swap state handles in O(1) instead of copying caches.
-- **Sparse and linear attention.** Qwen Sparse Attention selects KV blocks
-  with a 64-bit low-register top-k that covers 262K tokens; Gated DeltaNet and
-  Kimi Delta Attention keep their FP32 recurrent state register-resident
-  through 12-token staged scans. GLM's sparse MLA selects its top-512 blocks
-  with a 16-bit radix select.
-- **Unified-memory residency.** Per-layer embedding tables are packed on the
-  host and stay resident (or are mapped read-only from the checkpoint);
-  hot-weight overlays and wired-memory budgets are explicit, and process
+- **Native 2W-row MTP.** Checkpoints with a multi-token-prediction head draft
+  one token per active lane and verify `2W` rows in a single trunk step (`W = 1..4`).
+  The output is the greedy sequence of plain decoding; rejected drafts and
+  mid-pair stop tokens roll back through `SessionTransaction` marks in O(1)
+  without copying caches.
+- **Full 1M sparse and linear attention.** Qwen Sparse Attention scores the
+  resident BF16 index bank directly into `uint32` rank keys with multi-word
+  selection masks supporting full `1,000,000–1,048,576` `max_position_embeddings`
+  without FP32 index mirrors; Gated DeltaNet and Kimi Delta Attention keep
+  FP32 recurrent state register-resident through staged scans, and GLM's
+  sparse MLA scales across 262,144+ pools.
+- **Dual-track `F_NOCACHE` context cache.** Content-addressed attention blocks
+  and recurrent anchors spill and restore via 16 KiB page-aligned vectored I/O
+  (`F_NOCACHE`, zero UBC double-residency), with AES-256-CTR ephemeral segments
+  for `store: false` sessions unlinked on disconnect.
+- **Unified-memory residency.** Per-layer embedding tables stay resident or map
+  read-only from the checkpoint according to host memory and stream count;
+  large checkpoints negotiate Metal wired budgets automatically, and process
   footprint is measured with Mach `task_info`.
 - **Precision plans.** A request carries a `Plan(u32)` of opt-in lossy
   transforms. `auto` only admits plans certified by the offline gates (see
@@ -74,6 +83,51 @@ Language models load MLX-format affine-quantized SafeTensors checkpoints
 (`config.json`, `model.safetensors.index.json`, tokenizer and chat template).
 MOSS-Image loads the BF16 ComfyUI weights.
 
+## Performance
+
+Apple M5 Ultra, 256 GiB. Fast-prefill models (`Qwen4-35B-A3B` and
+`Qwen3.8-Flash-Next`) are measured at their full 1M-token context window on
+real multi-turn engineering sessions (`1,040,000` and `998,000` tokens per
+stream); `GLM-5.3-Flash` and `Qwen3.8-27B` are measured on 200K-token real
+engineering sessions; `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
+is the number of concurrent streams; decode (`TG`) at `W=4` is total tokens
+over the union of decode windows, with the active-step rate in parentheses.
+Memory is peak process physical footprint. Same checkpoints, prompts and greedy
+settings for every runtime; oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
+`vllm-metal` (`0.34.0`), `SGLang-MLX` and ComfyUI are the external baselines.
+
+| Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
+| --- | --- | --: | --: | --: | --: | --: | --: | --: |
+| Qwen4-35B-A3B | 1M | 1 | 4,334.3 | 120.06 | 62.19 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 4 | 4,685.1 | 263.94 (254.60) | 134.48 | — | — | >218.23 (OOM) |
+| Qwen3.8-Flash-Next | 1M | 1 | 2,571.1 | 95.35 | 130.89 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 4 | 2,891.3 | 113.32 (115.37) | 181.61 | — | — | >218.17 (OOM) |
+| GLM-5.3-Flash | 200K | 1 | 1,830.4 | 55.33 | 179.76 | 1,936.5 | 55.20 | 180.10 |
+| GLM-5.3-Flash | 200K | 4 | 1,854.1 | 52.29 (53.57) | 182.76 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| Qwen3.8-27B | 200K | 1 | 847.1 | 35.07 | 32.95 | 862.0 | 26.62 | 33.95 |
+| Qwen3.8-27B | 200K | 4 | 808.0 | 35.13 (35.03) | 75.15 | 833.1 | 5.21 (21.90) | 105.61 |
+
+Same-machine `vllm-metal` and `SGLang-MLX` comparison on Qwen3.8-27B at 200K
+(Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash are not supported by
+either upstream runtime on Apple silicon):
+
+| Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
+| --- | --- | --: | --: | --: | --: |
+| Vesperforge | 200K | 1 | 847.1 | 35.07 | 32.95 |
+| `vllm-metal` `0.34.0` | 200K | 1 | 646.5 | 27.41 | 71.74 |
+| `SGLang-MLX` | 200K | 1 | 815.5 | 29.41 | 58.12 |
+| Vesperforge | 200K | 4 | 808.0 | 35.13 (35.03) | 75.15 |
+| `vllm-metal` `0.34.0` | 200K | 4 | 548.1 | 0.44 (1.60) | 97.82 |
+| `SGLang-MLX` | 200K | 4 | — | — | >218 (aborted) |
+
+| Model | Size | W | Vesperforge s/image | Memory GiB | ComfyUI s/image | ComfyUI memory GiB |
+| --- | --- | --: | --: | --: | --: | --: |
+| MOSS-Image, 50 steps | 1024×1024 | 1 | 83.72 | 32.56 | 90.09 | 33.04 |
+| MOSS-Image, 50 steps | 1024×1024 | 4 | 83.88 | 32.56 | 90.20 | 34.81 |
+
+All rows run the release binaries with default flags (`--precision auto`)
+and no environment overrides.
+
 ## Building
 
 Requirements: macOS on Apple silicon, Rust 1.85 or newer, and Apple MLX
@@ -82,13 +136,14 @@ GPUs take the portable paths.
 
 ```sh
 export MLX_ROOT=/path/to/mlx   # contains include/mlx/mlx.h and lib/libmlx.dylib
-cargo build --release --locked
-cargo test --release --locked
+cargo build --workspace --bins --release --locked
+cargo test --workspace --release --locked
 ```
 
-Without `MLX_ROOT`, `build.rs` looks for the MLX bundled with an installed
-[oMLX](https://github.com/jundot/omlx) app, which also provides the
-precompiled QSA metallibs used by the native sparse-attention path.
+Without `MLX_ROOT`, `build.rs` also checks for the MLX framework bundled with an
+installed [oMLX](https://github.com/jundot/omlx) app; all sparse-attention,
+sampling, diffusion and super-resolution Metal kernels compile inline and run on
+any standard MLX `0.32.5` installation without external `.metallib` files.
 
 ## Usage
 
@@ -155,52 +210,38 @@ The model root holds `DiffusionModels/moss_image_sft_bf16.safetensors`,
 `TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`;
 `--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override single
 files. `--queue jobs.json` renders a list of `{output, seed, noise?}` jobs
-with one shared prompt and schedule. `--noise` takes the float32 initial
-noise of a ComfyUI run for pixel-matched comparisons, and `--dry-run` prints
-token IDs and the sigma schedule.
+with one shared prompt and schedule. `--lora path[:scale]` fuses one or more
+`.safetensors` LoRA adapters in FP32 (`0 ULP` pristine restoration between
+variant swaps). `--noise` takes the float32 initial noise of a ComfyUI run for
+pixel-matched comparisons, and `--dry-run` prints token IDs and the sigma
+schedule.
 
-## Performance
+### Super-resolution (`vesperforge-upscale`)
 
-Apple M5 Ultra, 256 GiB. 200K-token real engineering-session prompts and
-1024×1024 images; `W` is the number of concurrent streams. Decode (TG) at
-`W=4` is total tokens over the union of decode windows, with the active-step
-rate in parentheses. Memory is peak process physical footprint. Same
-checkpoints, prompts and greedy settings for every runtime; oMLX (`0.8.5` for
-Qwen4-35B-A3B, `0.8.4` for the other language models; oMLX runs Qwen4-35B-A3B
-without the 41st MTP layer), `vllm-metal` (`0.34.0`), `SGLang-MLX` and ComfyUI
-are the external baselines.
+```sh
+./target/release/vesperforge-upscale --weights /path/to/RealESRGAN_x4plus.safetensors \
+  --input input.png --output output_4x.png --tile 512
+./target/release/vesperforge-upscale --self-test
+```
 
-| Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
-| --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 200K | 1 | 7,065.8 | 160.94 | 29.35 | 7,985.6 | 115.56 | 43.19 |
-| Qwen4-35B-A3B | 200K | 4 | 6,939.8 | 125.40 (126.48) | 45.63 | 8,119.4 | 35.43 (127.35) | 63.58 |
-| Qwen3.8-Flash-Next | 200K | 1 | 3,385.6 | 97.68 | 107.56 | 3,487.9 | 93.95 | 115.13 |
-| Qwen3.8-Flash-Next | 200K | 4 | 3,449.7 | 77.51 (88.74) | 126.62 | 3,412.8 | 26.41 (87.91) | 164.10 |
-| GLM-5.3-Flash | 200K | 1 | 1,714.5 | 45.38 | 175.34 | 1,936.5 | 55.20 | 180.10 |
-| GLM-5.3-Flash | 200K | 4 | 1,707.0 | 52.30 (53.62) | 182.04 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| Qwen3.8-27B | 200K | 1 | 841.7 | 34.93 | 32.86 | 862.0 | 26.62 | 33.95 |
-| Qwen3.8-27B | 200K | 4 | 798.5 | 35.23 (35.31) | 75.10 | 833.1 | 5.21 (21.90) | 105.61 |
+Loads `.safetensors`, PyTorch ZIP `.pth` and legacy `.pth` checkpoints directly
+in Rust without Python (`Real-ESRGAN` `x4plus` / `x2plus` / `anime_6B` /
+`realesr-general-x4v3` and `Real-CUGAN` `2x` / `3x` / `4x` standard and `pro`),
+preserving exact receptive-field halos and global SE statistics across tiles.
 
-Same-machine `vllm-metal` and `SGLang-MLX` comparison on Qwen3.8-27B at 200K
-(Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash are not supported by
-either upstream runtime on Apple silicon):
+### Production serving daemon (`vesperforge-serve`)
 
-| Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
-| --- | --- | --: | --: | --: | --: |
-| Vesperforge | 200K | 1 | 841.7 | 34.93 | 32.86 |
-| `vllm-metal` `0.34.0` | 200K | 1 | 646.5 | 27.41 | 71.74 |
-| `SGLang-MLX` | 200K | 1 | 815.5 | 29.41 | 58.12 |
-| Vesperforge | 200K | 4 | 798.5 | 35.23 (35.31) | 75.10 |
-| `vllm-metal` `0.34.0` | 200K | 4 | 548.1 | 0.44 (1.60) | 97.82 |
-| `SGLang-MLX` | 200K | 4 | — | — | >218 (aborted) |
+```sh
+./target/release/vesperforge-serve --config serve.toml
+```
 
-| Model | Size | W | Vesperforge s/image | Memory GiB | ComfyUI s/image | ComfyUI memory GiB |
-| --- | --- | --: | --: | --: | --: | --: |
-| MOSS-Image, 50 steps | 1024×1024 | 1 | 89.13 | 32.08 | 90.09 | 33.04 |
-| MOSS-Image, 50 steps | 1024×1024 | 4 | 89.44 | 32.08 | 90.20 | 34.81 |
-
-All rows run the release binaries with default flags (`--precision auto`)
-and no environment overrides.
+Exposes OpenAI-compatible `POST /v1/responses` (SSE), `GET /v1/responses`
+(WebSocket mode with `generate: false` prewarm, `store: false` encrypted
+ephemeral state and `response.interrupt`), `POST /v1/chat/completions`,
+streaming parallel tool calls across all four text dialects, JSON Schema
+constrained decoding, `POST /v1/images/generations`,
+`POST /vf/v1/images/upscale` and asynchronous `/vf/v1/image-jobs`. See
+[`docs/serving-protocol.md`](docs/serving-protocol.md) for the wire contract.
 
 ## Verification
 
@@ -218,11 +259,13 @@ and no environment overrides.
 
 | Path | Contents |
 | --- | --- |
-| `src/` | Rust runtime: CLI, scheduler and batching, precision plans, sentinel, model loaders, vision preprocessing |
-| `src/bin/` | `vesperforge-moss`, benchmark, quality, lossy-gate and checkpoint tools |
+| `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline |
+| `src/bin/` | `vesperforge-moss`, `vesperforge-upscale`, benchmark, quality, lossy-gate and checkpoint tools |
+| `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
-| `tests/` | Native operator parity suites and Python harness tests |
+| `docs/` | Subsystem architecture and protocol specifications (`architecture.md`, `serving-protocol.md`, `context-store.md`, `text-streaming-toolcall.md`, `image-pipeline-upscale.md`, `moss-lora.md`) |
+| `tests/` | Native operator parity suites, Rust integration tests and Python harness tests |
 | `tools/` | Validation, quality and benchmark harnesses |
 
 ## License

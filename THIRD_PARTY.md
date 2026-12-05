@@ -16,7 +16,7 @@ source.
 | `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
 | `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
-| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile; license text in `native/vendor/omlx_qsa/` |
+| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile, and the segmented / double-buffered sorted NAX gather schedules (64/96/128-row tiles, 128-deep K steps, tile-on-x layout) for the GLM-5.3 prefill gate/up and down projections; license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
 
 Every file under `native/vendor/` starts with `SPDX-License-Identifier:

@@ -11,7 +11,10 @@ use serde_json::{Value, json};
 use tokenizers::Tokenizer;
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
-    generate_with_options,
+    generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
+};
+use vesperforge::moss_lora::{
+    MossLoraLayer, SafetensorsHeader, TargetModel, normalize_lora_layers,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -41,6 +44,9 @@ const HELP: &str =
   --cfg N              Classifier-free guidance (default: 3)
   --shift N            Flow shift (default: 5)
   --seed N             Native noise seed (default: 42)
+  --sigmas LIST        Custom comma-separated sigma schedule from 1.0 to 0.0
+  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter in FP32 (repeatable, default scale 1.0)
+  --lora-strict        Fail on any unknown or unsupported LoRA tensor key (default)
   --skip-uncond-layer N  Skip one zero-based denoiser block in the negative pass
   --noise FILE         Use a float32 noise tensor from a SafeTensors file
   --dump FILE          Save noise, conditioning, first flow, final latent and RGB
@@ -74,6 +80,45 @@ struct Options {
     cache_delta: Option<f32>,
     experimental_d1c: bool,
     dry_run: bool,
+    sigmas_override: Option<Vec<f32>>,
+    loras: Vec<MossLoraLayer>,
+    lora_strict: bool,
+}
+
+fn parse_lora_arg(raw: &str) -> Result<MossLoraLayer> {
+    if let Some((path, scale_str)) = raw.rsplit_once(':') {
+        if !path.is_empty() && !scale_str.is_empty() {
+            if let Ok(scale) = scale_str.parse::<f32>() {
+                if !scale.is_finite() {
+                    return Err(format!("--lora scale must be finite, got `{scale_str}`").into());
+                }
+                return Ok(MossLoraLayer {
+                    path: path.to_owned(),
+                    scale,
+                });
+            }
+        }
+    }
+    if raw.is_empty() {
+        return Err("--lora requires a non-empty path".into());
+    }
+    Ok(MossLoraLayer {
+        path: raw.to_owned(),
+        scale: 1.0,
+    })
+}
+
+fn parse_sigmas_arg(raw: &str) -> Result<Vec<f32>> {
+    let values: Vec<f32> = raw
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<f32>()
+                .map_err(|e| format!("Invalid sigma `{part}`: {e}"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    validate_sigmas(&values)?;
+    Ok(values)
 }
 
 fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
@@ -133,6 +178,9 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             "--d1c-fp32-edge-steps" => options.fp32_edge_steps = text()?.parse()?,
             "--fast-cache-delta" => options.cache_delta = Some(text()?.parse()?),
             "--experimental-d1c-bf16" => options.experimental_d1c = true,
+            "--sigmas" => options.sigmas_override = Some(parse_sigmas_arg(&text()?)?),
+            "--lora" => options.loras.push(parse_lora_arg(&text()?)?),
+            "--lora-strict" => options.lora_strict = true,
             "--dry-run" => options.dry_run = true,
             _ => return Err(format!("Unknown option {flag}. See --help.").into()),
         }
@@ -160,14 +208,7 @@ fn prompt_ids(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>> {
 }
 
 fn sigmas(steps: usize, shift: f32) -> Vec<f32> {
-    let shifted = |t: f32| shift * t / (1.0 + (shift - 1.0) * t);
-    let minimum = shifted(0.001);
-    let mut values = (0..steps)
-        .map(|step| shifted(1.0 - (1.0 - minimum) * step as f32 / steps as f32))
-        .collect::<Vec<_>>();
-    values[0] = 1.0;
-    values.push(0.0);
-    values
+    sgm_uniform_sigmas(steps, shift)
 }
 
 #[derive(Deserialize)]
@@ -290,7 +331,11 @@ fn run(options: Options) -> Result<()> {
     } else {
         Vec::new()
     };
-    let sigma_schedule = sigmas(steps, shift);
+    let sigma_schedule = match &options.sigmas_override {
+        Some(custom) => custom.clone(),
+        None => sigmas(steps, shift),
+    };
+    let effective_steps = sigma_schedule.len() - 1;
     let queue = options.queue.as_deref().map(read_queue).transpose()?;
     if queue.is_some()
         && (options.output.is_some()
@@ -300,6 +345,7 @@ fn run(options: Options) -> Result<()> {
     {
         return Err("Set each queue output, seed and noise in the queue file. The queue does not support --dump.".into());
     }
+    let _ = options.lora_strict;
     if options.dry_run {
         let mut result = json!({
             "positive_ids": positive, "negative_ids": negative, "sigmas": sigma_schedule,
@@ -308,6 +354,15 @@ fn run(options: Options) -> Result<()> {
             "precision": {"requested": denoise.precision.as_str()},
             "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
         });
+        if !options.loras.is_empty() {
+            let target = match options.transformer.as_deref().filter(|p| p.is_file()) {
+                Some(path) => TargetModel::from_header(&SafetensorsHeader::read(path)?)?,
+                None => TargetModel::moss_default(),
+            };
+            let plan = normalize_lora_layers(&options.loras, &target)?;
+            result["variant_key"] = json!(plan.variant_key.to_hex());
+            result["loras"] = json!(plan.files);
+        }
         if let Some(images) = &queue {
             result["queue_images"] = json!(images.len());
         }
@@ -364,7 +419,8 @@ fn run(options: Options) -> Result<()> {
                 seed: image.seed,
             })
             .collect();
-        let receipts = generate_with_options(&input, &followups, denoise)?;
+        let receipts =
+            generate_with_options_and_loras(&input, &followups, denoise, &options.loras)?;
         let first_used = receipts[0].precision_used;
         let used = if receipts.iter().all(|row| row.precision_used == first_used) {
             first_used.as_str()
@@ -382,27 +438,37 @@ fn run(options: Options) -> Result<()> {
                 row
             })
             .collect();
-        println!(
-            "{}",
-            json!({
-                "mode": "serial_model_reuse", "batch_size": 1, "images": images,
-                "seconds": started.elapsed().as_secs_f64(), "width": width, "height": height,
-                "steps": steps, "cfg": guidance, "shift": shift,
-                "precision": {"requested": denoise.precision.as_str(), "used": used},
-                "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
-            })
-        );
+        let mut out = json!({
+            "mode": "serial_model_reuse", "batch_size": 1, "images": images,
+            "seconds": started.elapsed().as_secs_f64(), "width": width, "height": height,
+            "steps": effective_steps, "cfg": guidance, "shift": shift,
+            "precision": {"requested": denoise.precision.as_str(), "used": used},
+            "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
+        });
+        if !options.loras.is_empty() {
+            let target = TargetModel::from_header(&SafetensorsHeader::read(&transformer)?)?;
+            let plan = normalize_lora_layers(&options.loras, &target)?;
+            out["variant_key"] = json!(plan.variant_key.to_hex());
+            out["loras"] = json!(plan.files);
+        }
+        println!("{out}");
         return Ok(());
     }
 
-    let receipts = generate_with_options(&input, &[], denoise)?;
+    let receipts = generate_with_options_and_loras(&input, &[], denoise, &options.loras)?;
     let metrics = denoise_receipt(&receipts[0], denoise.precision);
     let mut result = json!({
         "output": output, "seconds": started.elapsed().as_secs_f64(), "seed": seed,
-        "width": width, "height": height, "steps": steps, "cfg": guidance,
+        "width": width, "height": height, "steps": effective_steps, "cfg": guidance,
         "shift": shift, "noise": options.noise, "dump": options.dump,
         "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
     });
+    if !options.loras.is_empty() {
+        let target = TargetModel::from_header(&SafetensorsHeader::read(&transformer)?)?;
+        let plan = normalize_lora_layers(&options.loras, &target)?;
+        result["variant_key"] = json!(plan.variant_key.to_hex());
+        result["loras"] = json!(plan.files);
+    }
     for (key, value) in metrics.as_object().unwrap() {
         result[key] = value.clone();
     }
@@ -473,5 +539,41 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(exp_opts.experimental_d1c);
+    }
+
+    #[test]
+    fn parses_repeatable_lora_and_custom_sigmas() {
+        let opts = parse(
+            [
+                "--prompt",
+                "test",
+                "--output",
+                "out.png",
+                "--lora",
+                "distill.safetensors",
+                "--lora",
+                "style.safetensors:0.75",
+                "--lora",
+                "slider.safetensors:-0.5",
+                "--lora-strict",
+                "--sigmas",
+                "1.0,0.91,0.717,0.024,0.0",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.loras.len(), 3);
+        assert_eq!(opts.loras[0].path, "distill.safetensors");
+        assert_eq!(opts.loras[0].scale, 1.0);
+        assert_eq!(opts.loras[1].path, "style.safetensors");
+        assert_eq!(opts.loras[1].scale, 0.75);
+        assert_eq!(opts.loras[2].path, "slider.safetensors");
+        assert_eq!(opts.loras[2].scale, -0.5);
+        assert!(opts.lora_strict);
+        assert_eq!(
+            opts.sigmas_override.as_deref(),
+            Some(&[1.0, 0.91, 0.717, 0.024, 0.0][..])
+        );
     }
 }

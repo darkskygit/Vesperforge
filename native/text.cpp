@@ -7,8 +7,10 @@
 #include "text_weights.hpp"
 #include "flash_decode_moe.hpp"
 #include "text_readout.hpp"
+#include "sampling_readout.hpp"
 #include "attention.hpp"
 #include "flash_prefill_moe.hpp"
+#include "flash_prefill_seg.hpp"
 #include "ple.hpp"
 #include "qwen35_decode_eval.hpp"
 #include "qwen27_mtp.hpp"
@@ -168,6 +170,14 @@ struct Session {
     std::optional<glm_mtp::State> glm_mtp_state;
     // Set while a verification check replays plain decodes that must not fold the head.
     bool fold_suppressed = false;
+    // Terminal tokens of the running request (EOS unless ignored, stop_token_ids). An MTP
+    // verification whose row 0 yields one keeps only row 0 (the S1 frontier), so the trunk
+    // never holds the terminal input a plain decode would not have fed.
+    std::vector<uint32_t> stop_ids;
+
+    bool stops(uint32_t token) const {
+        return std::find(stop_ids.begin(), stop_ids.end(), token) != stop_ids.end();
+    }
 
     // A trunk step outside the single-session MTP timeline ends drafting.
     void leave_mtp() {
@@ -408,7 +418,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     const auto gate_prefix = prefix + ".gate";
     const auto logits = [&] {
         const bool router_gemv_width = rows == 1 ||
-            (decode && exact_lanes && (rows == 2 || rows == 4) &&
+            (decode && exact_lanes && rows <= 8 && rows % 2 == 0 &&
              flash_decode_moe::flag("VESPERFORGE_FLASH_ROUTER_GEMV_BATCH", model.scoped_batch_defaults));
         if (router_gemv_width && decode && x.dtype() == mx::bfloat16 &&
             mx::default_device() == mx::Device::gpu &&
@@ -424,7 +434,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         return w.linear(x, gate_prefix, exact_lanes);
     }();
     const int experts = logits.shape(-1);  // 512 or 256
-    const bool eligible = decode && rows <= 4 && flash_decode_moe::supported_router(experts, k) &&
+    const bool eligible = decode && rows <= 8 && flash_decode_moe::supported_router(experts, k) &&
         logits.dtype() == mx::bfloat16 && mx::default_device() == mx::Device::gpu;
     auto [selected, scores] = [&] {
         if (eligible && flash_decode_moe::flag("VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX",
@@ -485,6 +495,7 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         flash_moe_epilogue::available(hidden, k);
     std::optional<Array> inverse;
     std::optional<Array> activated;
+    std::optional<Array> routed_down;
     if (sort) {
         auto flat = mx::reshape(selected, {-1});
         auto order = mx::argsort(flat);
@@ -495,18 +506,23 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         inverse = inv;
         if (model.prefill_gate_up && flash_prefill_moe::supports_rows(rows) &&
             x.dtype() == mx::bfloat16) {
-            activated = flash_prefill_moe::activate(w, routed, x, ids, row_map);
+            // NAX shared-tile gate/up + down (64/96/128-row schedules), then the 64-row
+            // gate/up kernel with the stock down projection.
+            routed_down = flash_prefill_seg::routed(w, routed, x, ids, row_map);
+            if (!routed_down) {
+                activated = flash_prefill_moe::activate(w, routed, x, ids, row_map);
+            }
         }
-        if (!activated) {
+        if (!activated && !routed_down) {
             input = mx::expand_dims(mx::take(x, row_map, 0), 1);
         }
     }
-    if (!activated) {
+    if (!activated && !routed_down) {
         auto up = w.expert(input, ids, routed + ".up_proj", sort);
         auto gate = w.expert(input, ids, routed + ".gate_proj", sort);
         activated = silu(gate) * up;
     }
-    auto down = w.expert(*activated, ids, routed + ".down_proj", sort);
+    auto down = routed_down ? *routed_down : w.expert(*activated, ids, routed + ".down_proj", sort);
     auto mixed = [&] {
         if (inverse && use_epilogue && down.dtype() == mx::bfloat16 &&
             down.shape(-1) == hidden) {
@@ -638,6 +654,27 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
     }
 }
 
+// Sampled single-lane readout, set for one decode call by vf_text_decode_sampled. Without it
+// every single-lane readout is the greedy device argmax of read_text_scores.
+struct SampledReadout {
+    sampling::Params params;
+    std::span<const uint32_t> mask;
+};
+thread_local const SampledReadout* sampled_readout = nullptr;
+
+template <class Eval>
+uint32_t read_scores(const Array& scores, std::span<float> logits, Eval&& eval) {
+    if (sampled_readout) {
+        return sampling::read_sampled(scores, sampled_readout->params, sampled_readout->mask, logits,
+                                      std::forward<Eval>(eval));
+    }
+    return read_text_scores(scores, logits, std::forward<Eval>(eval));
+}
+
+inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
+    return read_scores(scores, logits, [](const auto&... outputs) { mx::eval(outputs...); });
+}
+
 void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* position_ids,
              std::span<const VisionSpan> vision, std::span<float> logits, size_t vocab_size,
              uint32_t* token_id, bool decoding = false,
@@ -667,11 +704,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
             }
             ++glm_schedule::counts.readout_sync;
             if (glm_decode && glm_decode->grouped()) {
-                *token_id = read_text_scores(scores, logits, [&](const auto&... outputs) {
+                *token_id = read_scores(scores, logits, [&](const auto&... outputs) {
                     glm_decode->readout(outputs...);
                 });
             } else {
-                *token_id = read_text_scores(scores, logits);
+                *token_id = read_scores(scores, logits);
             }
         }
         if (head && raw) {
@@ -954,7 +991,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         ++flash_decode_eval::counts.readout_barriers;
     }
     if (pending) {
-        *token_id = read_text_scores(scores, logits, [&](const auto&... outputs) {
+        *token_id = read_scores(scores, logits, [&](const auto&... outputs) {
             pending->eval(outputs...);
         });
         fold_flash_head();
@@ -962,11 +999,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     }
 #endif
     if (qwen_eval) {
-        *token_id = read_text_scores(scores, logits, [&](const auto&... outputs) {
+        *token_id = read_scores(scores, logits, [&](const auto&... outputs) {
             qwen_eval->finish(outputs...);
         });
     } else {
-        *token_id = read_text_scores(scores, logits);
+        *token_id = read_scores(scores, logits);
     }
     if (measure_seed) {
         qwen27_prefill_phases[2] += elapsed_ns(phase);
@@ -1581,7 +1618,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         verified1 = host_argmax(row_scores + vocab, vocab);
     }
 
-    const bool accepted = verified0 == draft1;
+    const bool accepted = verified0 == draft1 && !session.stops(verified0);
     for (int i = 0; i < layers; ++i) {
         auto& cache = session.layers[i].dense;
         if (model.layers[i].linear) {
@@ -1689,6 +1726,62 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
     ++flash_mtp::totals.draft_rows;
     ++flash_mtp::totals.drafts;
     return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+}
+
+// Head drafts for W lanes in one head-layer pass: per lane the fused input and the history
+// fold are exactly those of `flash_mtp_draft_token`; the last row of every lane then runs
+// the head layer together (exact-lane projections, router and fused MoE, row-independent
+// HC-v2, one attention call per lane) and one W-row output head. Each lane's draft equals
+// its one-lane draft bit for bit. Returns [W] uint32.
+Array flash_mtp_draft_tokens(const Model& model, std::span<flash_mtp::State* const> heads,
+                             std::span<const Array> hidden, std::span<const Array> tokens) {
+    const auto& w = model.weights;
+    const auto& layout = *model.flash_mtp;
+    const int width = static_cast<int>(heads.size());
+    const auto attn_hc = layout.layer + ".attn_hyper_connection";
+    std::vector<Array> last_rows;
+    std::vector<int32_t> position_rows;
+    for (int n = 0; n < width; ++n) {
+        auto& head = *heads[n];
+        if (!head.valid) {
+            throw std::logic_error("Flash MTP head timeline is invalid");
+        }
+        const int count = hidden[n].shape(0);
+        auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden[n], tokens[n]);
+        if (count > 1) {
+            auto history = flash_mtp::rows(fused, 0, count - 1);
+            auto mixed = hc_mix(w, attn_hc, hc_norm(history, w.get(attn_hc + ".hc_norm.weight")));
+            flash_mtp::append_cache(w, layout, model.rotary, head,
+                                    flash_mtp::cache_inputs(w, layout, mixed), 0, count - 1);
+        }
+        position_rows.insert(position_rows.end(), 3, head.offset());
+        last_rows.push_back(flash_mtp::rows(fused, count - 1, count));
+    }
+    auto x = mx::concatenate(std::move(last_rows), 0);
+    const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
+    auto& expert_plan = heads[0]->decode_moe;
+    x = hc_layer(w, layout.layer, x, [&](const Array& mixed) {
+        std::vector<Array> outs;
+        for (int n = 0; n < width; ++n) {
+            const Array position(position_rows.data() + 3 * n, {1, 3}, mx::int32);
+            outs.push_back(attention(w, layout.layer, false, mx::slice(mixed, {n, 0}, {n + 1, mixed.shape(1)}),
+                                     position, heads[n]->attention, model.rotary, true));
+        }
+        return mx::concatenate(std::move(outs), 0);
+    }, [&](const Array& mixed) {
+        return moe(model, layout.layer + ".mlp", mixed, &expert_plan, true, layout.top_k);
+    }, hc_v2, true, true);
+    const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
+    auto mixed = readout ? readout->mixed
+                         : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")), true);
+    auto scores = w.linear(mixed, head_name, true);
+    for (int n = 0; n < width; ++n) {
+        ++heads[n]->stats.draft_rows;
+        ++heads[n]->stats.drafts;
+        ++flash_mtp::totals.draft_rows;
+        ++flash_mtp::totals.drafts;
+    }
+    return mx::astype(mx::argmax(scores, 1), mx::uint32);
 }
 
 uint32_t flash_mtp_draft(Session& session, uint32_t token) {
@@ -1918,7 +2011,7 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
         verified0 = host_argmax(row_scores, vocabulary);
         verified1 = host_argmax(row_scores + vocabulary, vocabulary);
     }
-    const bool accepted = verified0 == draft1;
+    const bool accepted = verified0 == draft1 && !session.stops(verified0);
 
     if (check) {
         // Replay the committed rows as plain one-token decodes from the same state.
@@ -1990,6 +2083,302 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     flash_mtp::retain(roots, head);
     mx::eval(std::move(roots));
     result.draft = draft->item<uint32_t>();
+}
+
+// One verification lane: a drafted Flash session and its pair [tok0, draft1] at
+// positions [position, position + 1].
+struct MtpLane {
+    Session* session;
+    uint32_t tok0;
+    uint32_t draft1;
+    int32_t position;
+};
+
+thread_local std::array<uint64_t, 5> mtp_batch_steps_by_width{};
+
+// Width-W Flash MTP verification: 2W trunk rows [lane0 tok0, lane0 draft1, lane1 tok0, ...]
+// in one pass. Every lane commits exactly what `verify_flash_mtp2` commits for it alone,
+// bit for bit: shared projections, the router and the fused MoE use the exact-lane routes
+// (row-exact QMV over 2W rows, the per-row router GEMV and `flash_decode_moe` with 2W
+// requests), HC-v2 is row independent, and each lane's GDN rows, paired QSA attention and
+// PLE history advance through its own caches exactly as the one-lane verification does.
+// A lane whose draft is rejected restores its row-0 marks (one plain decode of tok0); a
+// lane that accepts keeps both rows. The head then drafts one token per lane.
+void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results) {
+    constexpr size_t max_lanes = 4;
+    const size_t width = lanes.size();
+    if (width < 1 || width > max_lanes || results.size() != width || !lanes.front().session) {
+        throw std::invalid_argument("Flash MTP batch needs 1 to 4 drafted sessions");
+    }
+    const auto& model = lanes.front().session->model;
+    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("Flash MTP verification requires Flash-Next with its head on GPU");
+    }
+    std::array<uint32_t, 2 * max_lanes> ids{};
+    std::vector<int32_t> position_rows;
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (!lane.session || &lane.session->model != &model ||
+            std::any_of(lanes.begin(), lanes.begin() + n,
+                        [&](const auto& earlier) { return earlier.session == lane.session; })) {
+            throw std::invalid_argument("invalid or repeated Flash MTP batch session");
+        }
+        const auto& head = lane.session->flash_mtp;
+        if (!head || !head->valid || !head->pending || !head->consumed) {
+            throw std::logic_error("Flash MTP verification needs a drafted session");
+        }
+        if (head->pending_position + 1 != lane.position) {
+            throw std::invalid_argument("MTP verification position does not follow the head");
+        }
+        if (lane.tok0 >= static_cast<uint32_t>(vocabulary) ||
+            lane.draft1 >= static_cast<uint32_t>(vocabulary)) {
+            throw std::invalid_argument("MTP verification token exceeds the vocabulary");
+        }
+        ids[2 * n] = lane.tok0;
+        ids[2 * n + 1] = lane.draft1;
+        position_rows.insert(position_rows.end(), 3, lane.position);
+        position_rows.insert(position_rows.end(), 3, lane.position + 1);
+    }
+    const int rows = static_cast<int>(2 * width);
+
+    const auto& w = model.weights;
+    // More than four rows always take the original weights (the hot overlay serves 1-4 rows).
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, true);
+    auto x = embedding(w, {ids.data(), static_cast<size_t>(rows)}, {}, embedding_name, streams);
+    if (x.dtype() != mx::bfloat16) {
+        throw std::runtime_error("Flash MTP verification requires BF16 activations");
+    }
+    const auto* moe_setting = std::getenv("VESPERFORGE_FLASH_DECODE_MOE");
+    const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
+    const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
+    const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
+    const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
+    const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    HcResidual hc_residual;
+    const int layers = static_cast<int>(model.layers.size());
+    flash_decode_eval::Pending pending(layers, false);
+    // Row-0 marks per (layer, lane).
+    std::vector<std::optional<transaction::AttentionMark>> after_first(layers * width);
+    std::vector<std::optional<transaction::PleMark>> ple_after_first(layers * width);
+    using attention_detail::projection_row;
+    const auto pair_rows = [](const Array& a, int n) {
+        return mx::slice(a, {2 * n, 0}, {2 * n + 2, a.shape(1)});
+    };
+
+    for (int i = 0; i < layers; ++i) {
+        const auto& layer = model.layers[i];
+        const auto& prefix = layer.prefix;
+        if (layer.has_ple) {
+            flush_hc_residual(x, hc_residual);
+            const auto ple_prefix = prefix + ".ple.";
+            const auto embedding_prefix = ple_prefix + "ple_embedding";
+            std::vector<ple_detail::Step> firsts, seconds;
+            std::vector<Array> embedded;
+            for (size_t n = 0; n < width; ++n) {
+                auto& state = lanes[n].session->layers[i];
+                const uint32_t* pair = ids.data() + 2 * n;
+                if (!state.ple.hash_tables) {
+                    state.ple.hash_tables =
+                        ple_detail::read_hash_tables(w, embedding_prefix, model.ple.shard_rows);
+                    state.ple.token_history = {model.eos, model.eos};
+                }
+                const auto history = state.ple.token_history;
+                ple_detail::Step first{Array(0.0f), history};
+                ple_detail::Step second{Array(0.0f), history};
+                if (model.ple || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
+                    auto both = ple_detail::prepare(w, ple_prefix, {pair, 2}, model.eos, state.ple,
+                                                    model.ple, true);
+                    first.token_history = {history[1], pair[0]};
+                    second.token_history = both.token_history;
+                    embedded.push_back(std::move(both.embedded));
+                    ++ple_pair_gathers;
+                } else {
+                    first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, model.ple, true);
+                    state.ple.token_history = first.token_history;
+                    second = ple_detail::prepare(w, ple_prefix, {pair + 1, 1}, model.eos, state.ple,
+                                                 model.ple, true);
+                    embedded.push_back(mx::concatenate({first.embedded, second.embedded}, 0));
+                }
+                state.ple.token_history = history;
+                firsts.push_back(std::move(first));
+                seconds.push_back(std::move(second));
+            }
+            auto all = mx::concatenate(std::move(embedded), 0);
+            const auto keys = w.linear(all, ple_prefix + "key_proj", true);
+            const auto values = w.linear(all, ple_prefix + "value_proj", true);
+            std::vector<Array> outs;
+            for (size_t n = 0; n < width; ++n) {
+                auto& state = lanes[n].session->layers[i];
+                const int r = static_cast<int>(2 * n);
+                outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                                 projection_row(values, r), state.ple, firsts[n].token_history));
+                ple_after_first[i * width + n] = transaction::capture(state.ple);
+                outs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r + 1),
+                                                 projection_row(keys, r + 1), projection_row(values, r + 1),
+                                                 state.ple, seconds[n].token_history));
+            }
+            x = x + mx::concatenate(std::move(outs), 0);
+        }
+        const auto attn = [&](const Array& mixed) {
+            std::vector<Array> outs;
+            if (layer.linear) {
+                const auto name = prefix + ".linear_attn";
+                const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
+                const bool fused = gdn::decode_enabled();
+                for (size_t n = 0; n < width; ++n) {
+                    auto& state = lanes[n].session->layers[i];
+                    const int r = static_cast<int>(2 * n);
+                    outs.push_back(attention_detail::delta_state(
+                        w, name, projected.lane(r), state.attention,
+                        attention_detail::DeltaVariant::FlashNext, fused));
+                    after_first[i * width + n] = transaction::capture(state.attention);
+                    outs.push_back(attention_detail::delta_state(
+                        w, name, projected.lane(r + 1), state.attention,
+                        attention_detail::DeltaVariant::FlashNext, fused));
+                }
+                return w.linear(mx::concatenate(std::move(outs), 0), name + ".out_proj", true);
+            }
+            const auto name = prefix + ".self_attn";
+            const auto inputs = attention_detail::full_inputs(w, name, mixed, true);
+            const Array positions(position_rows.data(), {rows, 3}, mx::int32);
+            if (width > 1) {
+                std::array<AttentionCache*, max_lanes> caches{};
+                for (size_t n = 0; n < width; ++n) {
+                    caches[n] = &lanes[n].session->layers[i].attention;
+                }
+                if (auto out = flash_mtp::full_attention_pair_lanes(
+                        w, name, inputs, positions, std::span<AttentionCache* const>(caches.data(), width),
+                        model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                        [&](int n, const AttentionCache& cache) {
+                            after_first[i * width + n] = transaction::capture(cache);
+                        })) {
+                    return w.linear(*out, name + ".o_proj", true);
+                }
+            }
+            for (size_t n = 0; n < width; ++n) {
+                auto& state = lanes[n].session->layers[i];
+                const int r = static_cast<int>(2 * n);
+                outs.push_back(flash_mtp::full_attention_pair(
+                    w, name, inputs.segment(r, 2), pair_rows(positions, static_cast<int>(n)),
+                    state.attention, model.rotary, attention_detail::flash_kv_reuse_enabled(),
+                    [&](const AttentionCache& cache) {
+                        after_first[i * width + n] = transaction::capture(cache);
+                    }));
+            }
+            return w.linear(mx::concatenate(std::move(outs), 0), name + ".o_proj", true);
+        };
+        // Every lane binds the same fused plan; the first lane's cache holds it.
+        auto& expert_plan = lanes.front().session->layers[i].decode_moe;
+        const auto mlp = [&](const Array& mixed) {
+            return moe(model, prefix + ".mlp", mixed, fuse_moe ? &expert_plan : nullptr, true);
+        };
+        x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
+        for (const auto& lane : lanes) {
+            keep_cache_roots(pending, lane.session->layers[i]);
+        }
+        if (eager && flash_decode_eval::eager_boundary(i, layers)) {
+            if (hc_residual) {
+                mx::async_eval(x, hc_residual->first, hc_residual->second);
+            } else {
+                mx::async_eval(x);
+            }
+        }
+    }
+
+    const auto head_rows = hc_residual ? hc_write(x, hc_residual->first, hc_residual->second) : x;
+    auto fused_readout = [&]() -> std::optional<flash_hc_v2::Result> {
+        if (!hc_v2) {
+            return std::nullopt;
+        }
+        if (!hc_residual) {
+            return flash_hc_v2::project(w, mixer_name, x, false);
+        }
+        const flash_hc_v2::ResidualWrite write{hc_residual->first, hc_residual->second};
+        auto output = flash_hc_v2::project(w, mixer_name, x, false, &write);
+        if (output) {
+            ++hc_cross_writes;
+        } else {
+            flush_hc_residual(x, hc_residual);
+        }
+        return output;
+    }();
+    auto mixed = fused_readout ? fused_readout->mixed
+        : hc_mix(w, mixer_name, hc_norm(x, w.get(std::string(mixer_name) + ".hc_norm.weight")), true);
+    auto scores = w.linear(mixed, head_name, true);
+    if (scores.shape() != mx::Shape{rows, vocabulary}) {
+        throw std::runtime_error("invalid Flash MTP verification logits shape");
+    }
+    auto readout = verify_readout(scores);
+    pending.eval(readout, head_rows);
+    hot.reset();
+    ++verify_device_readouts;
+    const auto* words = readout.data<uint32_t>();
+
+    std::vector<flash_mtp::State*> heads;
+    std::vector<Array> draft_hidden, draft_tokens;
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        auto& session = *lane.session;
+        auto& head = *session.flash_mtp;
+        auto& result = results[n];
+        const auto* lane_words = words + 4 * n;
+        if (!lane_words[0] || !lane_words[2]) {
+            throw std::runtime_error("non-finite Flash MTP verification logits");
+        }
+        const uint32_t verified0 = lane_words[1];
+        const uint32_t verified1 = lane_words[3];
+        const bool accepted = verified0 == lane.draft1 && !session.stops(verified0);
+        if (!accepted) {
+            for (int i = 0; i < layers; ++i) {
+                if (after_first[i * width + n]) {
+                    transaction::restore(session.layers[i].attention, *after_first[i * width + n]);
+                }
+                if (ple_after_first[i * width + n]) {
+                    transaction::restore(session.layers[i].ple, *ple_after_first[i * width + n]);
+                }
+            }
+        }
+        ++head.stats.verify_steps;
+        ++flash_mtp::totals.verify_steps;
+        const auto lane_rows = pair_rows(head_rows, static_cast<int>(n));
+        if (accepted) {
+            ++head.stats.accepted;
+            ++flash_mtp::totals.accepted;
+            result.tokens[0] = lane.draft1;
+            result.tokens[1] = verified1;
+            result.count = 2;
+            const uint32_t next_ids[] = {lane.draft1, verified1};
+            draft_hidden.push_back(lane_rows);
+            draft_tokens.push_back(Array(next_ids, {2}, mx::uint32));
+        } else {
+            result.tokens[0] = verified0;
+            result.tokens[1] = verified0;
+            result.count = 1;
+            draft_hidden.push_back(flash_mtp::rows(lane_rows, 0, 1));
+            draft_tokens.push_back(Array(&verified0, {1}, mx::uint32));
+        }
+        heads.push_back(&head);
+        head.stats.committed += result.count;
+        flash_mtp::totals.committed += result.count;
+        const int last = static_cast<int>(result.count) - 1;
+        head.pending = flash_mtp::own_row(lane_rows, last);
+        head.pending_position = lane.position + last;
+        head.consumed = true;
+    }
+    after_first.clear();
+    ple_after_first.clear();
+    // Pending rows were taken above from the verified trunk rows; the drafts read them too.
+    auto drafts = flash_mtp_draft_tokens(model, heads, draft_hidden, draft_tokens);
+    std::vector<Array> roots{drafts};
+    for (auto* head : heads) {
+        flash_mtp::retain(roots, *head);
+    }
+    mx::eval(std::move(roots));
+    const auto* draft_ids = drafts.data<uint32_t>();
+    for (size_t n = 0; n < width; ++n) {
+        results[n].draft = draft_ids[n];
+    }
+    ++mtp_batch_steps_by_width[width];
 }
 
 void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -2593,6 +2982,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         model.prefill_gate_up = vf::flash_prefill_moe::available(geom.hidden_size, geom.moe_intermediate);
         vf::qsa_singleton::prewarm(model.mtp_requested);
         vf::qsa_indexed_decode::prewarm(geom.q_heads);
+        vf::flash_batch_qsa::prewarm(model.mtp_requested);
     });
 }
 
@@ -2795,6 +3185,50 @@ extern "C" int vf_text_decode(void* session, const uint32_t* ids, const int32_t*
                             token_id, vf::precision::exact, nullptr, error, capacity);
 }
 
+// Route the single-lane readouts of this thread's next forward calls through the stateless
+// sampling readout (params: one vf::sampling::Params; mask: `words` = ceil(vocab / 32) words
+// when params->flags has the mask bit). A null `params` restores the greedy readout. The
+// decode path itself is unchanged, so a sampled lane runs the same trunk as a greedy one.
+extern "C" void vf_text_sampled_readout(const vf::sampling::Params* params, const uint32_t* mask,
+                                        size_t words) noexcept {
+    static thread_local vf::SampledReadout readout{};
+    static thread_local std::vector<uint32_t> mask_copy;
+    if (!params) {
+        vf::sampled_readout = nullptr;
+        return;
+    }
+    mask_copy.assign(mask, mask + (mask ? words : 0));
+    readout = {*params, {mask_copy.data(), mask_copy.size()}};
+    vf::sampled_readout = &readout;
+}
+
+// Terminal tokens of the request running on `session` (see Session::stop_ids).
+extern "C" void vf_text_session_set_stops(void* session, const uint32_t* ids, size_t count) noexcept {
+    auto& state = *static_cast<vf::Session*>(session);
+    state.stop_ids.assign(ids, ids + (ids ? count : 0));
+}
+
+// Host FP32 row through the device readout (tests and host-logit callers).
+extern "C" int vf_sample_scores_f32(const float* scores, size_t vocab, const vf::sampling::Params* params,
+                                    const uint32_t* mask, size_t words, uint32_t* token, char* error,
+                                    size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        namespace mx = vf::mx;
+        if (!scores || !params || !token || vocab == 0 || vocab > size_t{std::numeric_limits<int>::max()}) {
+            throw std::invalid_argument("invalid sampling readout input");
+        }
+        mx::set_default_device(mx::Device::gpu);
+        const mx::array row(scores, {1, static_cast<int>(vocab)}, mx::float32);
+        auto readout = vf::sampling::sample_readout(row, {params, 1}, {mask, mask ? words : 0});
+        mx::eval(readout);
+        const auto* out = readout.data<uint32_t>();
+        if (!out[0]) {
+            throw std::runtime_error("sampling found no finite allowed token");
+        }
+        *token = out[1];
+    });
+}
+
 extern "C" uint64_t vf_fast_hot_weight_calls() noexcept {
     return vf::fast_hot_weight_calls;
 }
@@ -2896,8 +3330,8 @@ extern "C" void vf_qwen27_batch_modes(uint64_t* out) noexcept {
 }
 
 extern "C" void vf_qwen27_row_exact_counts(uint64_t* out) noexcept {
-    const auto& counts = vf::row_exact_qmv::calls;
-    std::copy(counts.begin(), counts.end(), out);
+    // Widths 0..4: the C ABI buffer holds five counts.
+    std::copy_n(vf::row_exact_qmv::calls.begin(), 5, out);
 }
 
 extern "C" void vf_qwen27_shared_attention_counts(uint64_t* out) noexcept {
@@ -3353,6 +3787,29 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
     });
 }
 
+// Width-W Flash MTP verification (`lanes` drafted sessions, W = 1..4), one MtpStep per lane.
+extern "C" int vf_flash_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
+                                          char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
+        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::verify_flash_mtp_lanes({lanes, count}, {steps, count});
+    });
+}
+
+// {calls, routed rows, probe failures, gate/up tiles 64/96/128, down tiles 64/96/128}
+extern "C" void vf_flash_prefill_seg_counts(uint64_t* out) noexcept {
+    const auto& u = vf::flash_prefill_seg::usage;
+    const uint64_t values[] = {u.calls, u.routed_rows, u.probe_failures, u.gate_up_bm[0], u.gate_up_bm[1],
+                               u.gate_up_bm[2], u.down_bm[0], u.down_bm[1], u.down_bm[2]};
+    std::copy(std::begin(values), std::end(values), out);
+}
+
+extern "C" void vf_flash_mtp_batch_counts(uint64_t* out) noexcept {
+    std::copy_n(vf::mtp_batch_steps_by_width.begin(), 5, out);
+}
+
 extern "C" int vf_glm_mtp_draft_p(void* handle, uint32_t token, uint32_t* output,
                                   uint32_t flags, uint32_t interval,
                                   char* error, size_t capacity) noexcept {
@@ -3393,9 +3850,11 @@ extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1
         const vf::DecodeHotWeightsScope hot(model.weights, true, 2,
             std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
         vf::glm_schedule::Decode schedule(flags, interval);
+        std::vector<uint32_t> stops = model.glm_mtp_eos;
+        stops.insert(stops.end(), session.stop_ids.begin(), session.stop_ids.end());
         const auto step = vf::glm_mtp::verify_mtp2(model.weights, *model.glm, *model.glm_nextn,
             session.glm, *session.glm_mtp_state, tok0, draft1, consumed, session.context_len,
-            model.glm_mtp_eos, schedule, [&](std::span<const uint32_t> ids) {
+            stops, schedule, [&](std::span<const uint32_t> ids) {
                 return vf::glm_embedding(model, ids);
             });
         *output = {{step.tokens[0], step.tokens[1]}, step.count, step.next_draft};

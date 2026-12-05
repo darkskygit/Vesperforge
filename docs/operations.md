@@ -1,0 +1,60 @@
+# Operations
+
+Build on Apple silicon with MLX headers and its dynamic library. Use
+`cargo build --release -p vf-serve` and run `vesperforge-serve --config
+vesperforge.toml`. Set `MLX_ROOT` to the MLX distribution. The build adds its library directory to the daemon’s loader search path.
+
+## Configuration
+
+```toml
+listen = "127.0.0.1:8080"
+database = "vesperforge.sqlite"
+websocket = true
+max_active_lanes = 16
+device_max_wait_ms = 1000
+response_ttl_seconds = 86400
+image_ttl_seconds = 3600
+drain_seconds = 30
+```
+
+Set `bearer_token_env` to the name of an environment variable containing the
+API token. A listener exposed beyond loopback requires a token. For remote
+access, terminate TLS before forwarding to the listener. A deployment shares
+one API namespace and should use one database per trust boundary.
+
+To serve native greedy text, configure `[text_model]` with `id`, `checkpoint`,
+`lane_base_bytes` and `lane_bytes_per_token`. Size the lane estimates for the
+selected model and plan, including transient buffers. The adapter reserves
+checkpoint shard bytes once and loads the checkpoint on the device thread.
+Measure lane costs through prefill and decode at the deployment’s context sizes.
+
+Transport limits include `max_request_bytes`, `max_history_bytes`,
+`max_asset_bytes`, `max_event_count`, `max_event_bytes`, `max_preparations`
+and `max_connections`. These control bytes, buffered events, host preparation
+and WebSocket sockets. The checkpoint advertises its own token limit.
+
+## Admission
+
+The device gate compares projected wired usage with `metal_cap_bytes`.
+The host gate takes the smaller margin between `policy_cap_bytes` minus
+projected peak and OS available memory minus `os_reserve_bytes` and pending
+allocations. Configured caps override host-derived defaults. An explicit Metal cap for
+the native adapter also sets the MLX wired limit at device startup.
+`mlx_cache_limit_bytes` optionally sets the MLX allocator cache limit on
+the same thread. Set any process-wide TF32 environment choice before launch.
+Saturated lanes return 429. Memory pressure returns 503. Both carry
+`Retry-After`. A request admitted at one fence can still fail if native
+execution returns an allocation or model error.
+
+## Probes and shutdown
+
+- `GET /healthz` reports HTTP process liveness.
+- `GET /readyz` checks configured backends, the device worker, metadata and
+  shutdown state.
+- `GET /metrics` reports Prometheus execution-lane and fence counters.
+
+SIGTERM and SIGINT stop admission and close upgraded connections. Active
+work receives cancellation and unwinds at a device fence. The process waits
+up to `drain_seconds` for the HTTP server and tracked jobs. Keep the database,
+WAL and shared-memory files together and use SQLite's backup API for a live
+backup.

@@ -1,0 +1,335 @@
+#pragma once
+
+#include "moss.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vf::moss {
+
+struct DitConfig {
+    int num_layers = 42;
+    int hidden = 3072;
+    int heads = 24;
+    int head_dim = 128;
+    int ffn = 8192;
+    int latent_channels = 128;
+    int time_in_dim = 256;
+
+    static DitConfig from_weights(const Weights& w);
+    bool is_stock_layout() const;
+};
+
+struct DenoiserContext {
+    Array cos;
+    Array sin;
+    Array text;
+
+    DenoiserContext() : cos(0.0f), sin(0.0f), text(0.0f) {}
+};
+
+DenoiserContext build_denoiser_context(
+    const Weights& w,
+    const DitConfig& cfg,
+    const Array& encoded,
+    int height,
+    int width);
+
+struct Modulation {
+    Array time;
+    Array shift1;
+    Array scale1;
+    Array gate1;
+    Array shift2;
+    Array scale2;
+    Array gate2;
+};
+
+struct DitStepCursor {
+    bool active = false;
+    bool paired = false;
+    int next_block = 0;
+    int num_layers = 0;
+    int split = 0;
+    int total = 0;
+    int skip_layer = -1;
+    int pending_async = 0;
+    ProjectionMode projection_mode = ProjectionMode::fp32;
+    Array latent;
+    Array image;
+    Array x;
+    std::optional<Array> pre_norm1;
+    std::optional<Modulation> mod;
+    bool record_residual = false;
+    bool dump_step0 = false;
+    float sigma = 0.0f;
+    float next_sigma = 0.0f;
+    float guidance = 1.0f;
+
+    DitStepCursor() : latent(0.0f), image(0.0f), x(0.0f) {}
+};
+
+struct DitStepOutput {
+    Array next_latent;
+    std::optional<Array> measured_residual;
+    std::optional<Array> flow_cond_0;
+    std::optional<Array> flow_uncond_0;
+
+    DitStepOutput() : next_latent(0.0f) {}
+};
+
+DitStepCursor begin_dit_step(
+    const Weights& w,
+    const DitConfig& cfg,
+    const Array& text_pos,
+    const Array* text_neg,
+    int pixels,
+    const DenoiseOptions& options,
+    const Array& latent,
+    float sigma,
+    float next_sigma,
+    float guidance,
+    int skip_layer,
+    ProjectionMode proj_mode,
+    bool paired,
+    bool record_residual,
+    bool dump_step0);
+
+bool advance_dit_blocks(
+    const Weights& w,
+    const DitConfig& cfg,
+    const Array& cos_pos,
+    const Array& sin_pos,
+    const Array* cos_neg,
+    const Array* sin_neg,
+    int pixels,
+    const DenoiseOptions& options,
+    DenoiseStats* stats,
+    DitStepCursor& cursor,
+    int max_blocks,
+    int& executed_blocks);
+
+DitStepOutput finish_dit_step(
+    const Weights& w,
+    const DitConfig& cfg,
+    int pixels,
+    const DenoiseOptions& options,
+    DenoiseStats* stats,
+    DitStepCursor& cursor);
+
+Array run_predicted_residual_step(
+    const Weights& w,
+    const DitConfig& cfg,
+    int pixels,
+    const DenoiseOptions& options,
+    const Array& latent,
+    float sigma,
+    float next_sigma,
+    float guidance,
+    bool paired,
+    const Array& predicted_pos,
+    const Array* predicted_neg,
+    bool dump_step0,
+    std::optional<Array>* flow_cond_0,
+    std::optional<Array>* flow_uncond_0);
+
+enum class NativeDType : int32_t {
+    f32 = 0,
+    bf16 = 1,
+    f16 = 2,
+};
+
+enum class NativeLoraOpKind : int32_t {
+    low_rank = 0,
+    full_weight = 1,
+    full_bias = 2,
+};
+
+struct NativeTensorBytes {
+    const uint8_t* ptr = nullptr;
+    size_t byte_len = 0;
+    NativeDType dtype = NativeDType::bf16;
+    const int* shape = nullptr;
+    size_t ndim = 0;
+};
+
+struct NativeLoraTensorOp {
+    uint32_t target_row_begin = 0;
+    uint32_t target_row_end = 0;
+    uint32_t lora_row_offset = 0;
+    NativeLoraOpKind kind = NativeLoraOpKind::low_rank;
+    float effective_scale = 1.0f;
+    NativeTensorBytes down;
+    NativeTensorBytes up;
+    NativeTensorBytes diff;
+};
+
+Array array_from_bytes_on_gpu(const NativeTensorBytes& bytes);
+
+Array fuse_tensor_fp32_on_gpu(
+    const Array& pristine_base,
+    const NativeLoraTensorOp* ops,
+    size_t op_count,
+    std::optional<mx::Dtype> output_dtype = std::nullopt);
+
+bool is_block_weight_name(std::string_view name);
+bool supports_bf16_projections_for_config(const Weights& weights, const DitConfig& cfg);
+void materialize_dit_weights_for_config(Weights& weights, const DitConfig& cfg, bool timing);
+
+struct MossRunStepProgress {
+    bool done = false;
+    bool vae_decoded = false;
+    size_t current_step = 0;
+    size_t total_steps = 0;
+    size_t current_block = 0;
+    size_t blocks_per_step = 0;
+    size_t blocks_executed_in_call = 0;
+};
+
+class MossModel {
+public:
+    MossModel(
+        Weights dit_weights,
+        std::optional<Weights> vae_weights,
+        std::string vae_path,
+        DenoiseOptions options,
+        bool precast_f32,
+        bool supports_bf16);
+
+    // Construct an empty shell to be populated tensor-by-tensor via `insert_pristine_tensor`
+    // and `finalize_dit_weights` (e.g. from `F_NOCACHE` `PristineSource`).
+    MossModel(
+        std::optional<Weights> vae_weights,
+        std::string vae_path,
+        DenoiseOptions options,
+        bool precast_f32);
+
+    const Weights& dit_weights() const { return dit_weights_; }
+    Weights& dit_weights_mut() { return dit_weights_; }
+    const Weights& vae_weights() const;
+    const DitConfig& config() const { return cfg_; }
+    const DenoiseOptions& options() const { return options_; }
+    bool precast_f32() const { return precast_f32_; }
+    bool resident_block_fp32() const { return resident_block_fp32_; }
+    bool supports_bf16() const { return supports_bf16_; }
+    bool has_vae_loaded() const { return vae_weights_.has_value(); }
+
+    void set_vae_weights(Weights vae_weights);
+    void release_dit_weights();
+    void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
+    void compute_config();
+    void finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing);
+
+    void gpu_fence() const;
+    void restore_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes, bool is_block);
+    void apply_lora_to_tensor(
+        const std::string& name,
+        const NativeTensorBytes& pristine_bytes,
+        const NativeLoraTensorOp* ops,
+        size_t op_count,
+        bool is_block);
+
+private:
+    Weights dit_weights_;
+    mutable std::optional<Weights> vae_weights_;
+    std::string vae_path_;
+    DitConfig cfg_;
+    DenoiseOptions options_;
+    bool precast_f32_;
+    bool resident_block_fp32_;
+    bool supports_bf16_;
+};
+
+class MossRun {
+public:
+    MossRun(
+        MossModel& model,
+        const Array& positive_encoded,
+        const Array* negative_encoded,
+        const Array& initial_noise_nchw,
+        std::vector<float> sigmas,
+        int height_lat,
+        int width_lat,
+        float guidance,
+        int skip_unconditional,
+        bool paired,
+        bool use_d1c,
+        bool use_nax_f32_out,
+        size_t fp32_edge_steps,
+        float cache_delta,
+        bool record_dump,
+        bool release_dit_on_finish,
+        bool timing);
+
+    MossRunStepProgress advance(size_t max_blocks);
+    MossRunStepProgress progress() const;
+
+    const Array& latent() const { return latent_; }
+    const Array& image() const;
+    bool is_done() const { return done_; }
+
+    double first_step_seconds() const;
+    double steady_percentile(double fraction) const;
+    size_t full_steps() const { return full_steps_; }
+    size_t cached_steps() const { return cached_steps_; }
+    size_t probe_fallbacks() const { return probe_fallbacks_; }
+    size_t bf16_steps() const { return bf16_steps_; }
+    const DenoiseStats& stats() const { return stats_; }
+    const std::optional<Array>& flow_cond_0() const { return flow_cond_0_; }
+    const std::optional<Array>& flow_uncond_0() const { return flow_uncond_0_; }
+
+private:
+    MossModel& model_;
+    int pixels_;
+    std::vector<float> sigmas_;
+    size_t total_steps_;
+    float guidance_;
+    int skip_unconditional_;
+    bool paired_cfg_;
+    bool use_d1c_;
+    bool use_nax_f32_out_;
+    size_t fp32_edge_steps_;
+    float cache_delta_;
+    bool cache_enabled_;
+    bool record_dump_;
+    bool release_dit_on_finish_;
+    bool timing_;
+
+    DenoiserContext pos_ctx_;
+    std::optional<DenoiserContext> neg_ctx_;
+
+    Array latent_;
+    std::optional<Array> image_;
+    DitStepCursor cursor_;
+    std::optional<DitStepCursor> neg_cursor_;
+    size_t step_index_ = 0;
+    bool done_ = false;
+
+    std::vector<double> step_seconds_;
+    double current_step_accum_seconds_ = 0.0;
+    size_t full_steps_ = 0;
+    size_t cached_steps_ = 0;
+    size_t probe_fallbacks_ = 0;
+    size_t bf16_steps_ = 0;
+    DenoiseStats stats_;
+    std::optional<Array> flow_cond_0_;
+    std::optional<Array> flow_uncond_0_;
+
+    struct ResidualSample {
+        size_t step;
+        std::optional<Array> pos;
+        std::optional<Array> neg;
+    };
+    std::vector<ResidualSample> residual_samples_;
+
+    bool residual_ready(size_t step) const;
+    std::pair<Array, std::optional<Array>> predict_residual(size_t step) const;
+    bool residual_within_delta(const Array& pred_pos, const std::optional<Array>& pred_neg) const;
+    void record_residual(size_t step, Array pos, std::optional<Array> neg);
+};
+
+} // namespace vf::moss

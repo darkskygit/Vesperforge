@@ -16,6 +16,29 @@ pub(crate) const NAMES: [&str; 3] = [
 const ROWS: usize = 154_880;
 const LAYOUT: [(&str, usize, usize); 3] = [("U32", 1024, 4), ("BF16", 64, 2), ("BF16", 64, 2)];
 
+pub(crate) fn mmap_enabled(mtp: bool) -> bool {
+    if let Some(value) = std::env::var_os("VESPERFORGE_GLM_MMAP_EMBED") {
+        return value != "0";
+    }
+    if !mtp {
+        return true;
+    }
+
+    let mut bytes = 0_u64;
+    let mut length = std::mem::size_of_val(&bytes);
+    // SAFETY: hw.memsize writes at most length bytes into the provided u64.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    status != 0 || length != std::mem::size_of_val(&bytes) || bytes < 192 * (1 << 30)
+}
+
 pub(crate) struct Table([Tensor; 3]);
 
 impl Table {

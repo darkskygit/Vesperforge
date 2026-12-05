@@ -1,0 +1,915 @@
+//! Dialect tool-call XML and ReplaySeg retention rules.
+//!
+//! One [`Dialect`] per checkpoint family owns three things that must agree bit for bit
+//! between turns:
+//!
+//! * the control-token IDs that delimit reasoning, tool calls and turn ends (resolved from
+//!   the tokenizer, never from rendered text);
+//! * the deterministic rendering of tools, tool calls, tool results and history turns;
+//! * the replay rule for assistant turns: a turn whose content and tool calls are
+//!   structurally equal (`item_hash`) to what this server generated is spliced back as the
+//!   exact generated token IDs ([`ReplaySeg`]), so the next request shares the full prefix
+//!   with the cached state instead of diverging at a re-serialized JSON key order.
+//!
+//! Families:
+//!
+//! | `model_type` | checkpoint | dialect |
+//! |---|---|---|
+//! | `qwen4_moe` | Qwen4-35B-A3B | [`DialectKind::Qwen4`] |
+//! | `qwen4_exp` | Qwen3.8-Flash-Next | [`DialectKind::Qwen38`] |
+//! | `qwen3_5` | Qwen3.8-27B | [`DialectKind::Qwen38`] |
+//! | `glm5_next` | GLM-5.3-Flash | [`DialectKind::Glm53`] |
+//!
+//! Nothing here limits context length: every position and length is a `usize`.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::protocol::{ReplaySeg, ReplaySegKind, ThinkingRetention};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialectError(pub String);
+
+impl fmt::Display for DialectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DialectError {}
+
+fn error(message: impl Into<String>) -> DialectError {
+    DialectError(message.into())
+}
+
+/// Wire family of a checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialectKind {
+    /// Qwen4 root encoder: no separators around think or between tool calls; tool results
+    /// are one `tool` turn each, restored to call order.
+    Qwen4,
+    /// Qwen3.8 Flash-Next and 27B templates: newline-framed think, `\n` between calls and
+    /// tool results grouped in one `user` turn in the order given.
+    Qwen38,
+    /// GLM-5.3: `<arg_key>/<arg_value>` control tokens, no turn-end token after assistant
+    /// turns, observations restored to call order, generation starts inside think.
+    Glm53,
+}
+
+impl DialectKind {
+    /// Map a checkpoint `config.json` `model_type` (top level or `text_config`).
+    pub fn from_model_type(model_type: &str) -> Option<Self> {
+        match model_type {
+            "qwen4_moe" | "qwen4_moe_text" => Some(Self::Qwen4),
+            "qwen4_exp" | "qwen4_exp_text" | "qwen3_5" | "qwen3_5_text" => Some(Self::Qwen38),
+            "glm5_next" => Some(Self::Glm53),
+            _ => None,
+        }
+    }
+}
+
+/// Dedicated control-token IDs of one tokenizer. Ordinary BPE pieces that spell the same
+/// text never match these IDs, which is what keeps code samples such as a literal
+/// `<tool_call>` in a reply from opening a call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlIds {
+    pub think_open: u32,
+    pub think_close: u32,
+    pub tool_open: u32,
+    pub tool_close: u32,
+    /// GLM only: `<arg_key>`, `</arg_key>`, `<arg_value>`, `</arg_value>`.
+    pub arg_key_open: Option<u32>,
+    pub arg_key_close: Option<u32>,
+    pub arg_value_open: Option<u32>,
+    pub arg_value_close: Option<u32>,
+    /// Qwen `<|im_start|>` / GLM role markers.
+    pub turn_start: Option<u32>,
+    /// Qwen `<|im_end|>`.
+    pub turn_end: Option<u32>,
+    pub role_system: Option<u32>,
+    pub role_user: Option<u32>,
+    pub role_assistant: Option<u32>,
+    pub role_observation: Option<u32>,
+    /// GLM `[gMASK]<sop>` prompt prefix.
+    pub prompt_prefix: Vec<u32>,
+    /// IDs that end generation (EOS and generation-config stops).
+    pub stop: Vec<u32>,
+}
+
+impl ControlIds {
+    /// Resolve every control token through the tokenizer's special-token table.
+    pub fn resolve(
+        kind: DialectKind,
+        lookup: impl Fn(&str) -> Option<u32>,
+        stop: &[u32],
+    ) -> Result<Self, DialectError> {
+        let need = |token: &str| lookup(token).ok_or_else(|| error(format!("tokenizer lacks control token {token}")));
+        let mut ids = Self {
+            think_open: need("<think>")?,
+            think_close: need("</think>")?,
+            tool_open: need("<tool_call>")?,
+            tool_close: need("</tool_call>")?,
+            arg_key_open: None,
+            arg_key_close: None,
+            arg_value_open: None,
+            arg_value_close: None,
+            turn_start: None,
+            turn_end: None,
+            role_system: None,
+            role_user: None,
+            role_assistant: None,
+            role_observation: None,
+            prompt_prefix: Vec::new(),
+            stop: stop.to_vec(),
+        };
+        match kind {
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                ids.turn_start = Some(need("<|im_start|>")?);
+                ids.turn_end = Some(need("<|im_end|>")?);
+            }
+            DialectKind::Glm53 => {
+                ids.arg_key_open = Some(need("<arg_key>")?);
+                ids.arg_key_close = Some(need("</arg_key>")?);
+                ids.arg_value_open = Some(need("<arg_value>")?);
+                ids.arg_value_close = Some(need("</arg_value>")?);
+                ids.role_system = Some(need("<|system|>")?);
+                ids.role_user = Some(need("<|user|>")?);
+                ids.role_assistant = Some(need("<|assistant|>")?);
+                ids.role_observation = Some(need("<|observation|>")?);
+                ids.prompt_prefix = vec![need("[gMASK]")?, need("<sop>")?];
+            }
+        }
+        if ids.stop.is_empty() {
+            return Err(error("a dialect needs at least one stop token"));
+        }
+        Ok(ids)
+    }
+
+    /// Whether `id` is any structural control token of this dialect.
+    pub fn is_control(&self, id: u32) -> bool {
+        [self.think_open, self.think_close, self.tool_open, self.tool_close].contains(&id)
+            || [
+                self.arg_key_open, self.arg_key_close, self.arg_value_open, self.arg_value_close,
+                self.turn_start, self.turn_end, self.role_system, self.role_user,
+                self.role_assistant, self.role_observation,
+            ]
+            .contains(&Some(id))
+            || self.stop.contains(&id)
+    }
+}
+
+/// Text encoder used for rendered (non-replayed) pieces.
+///
+/// `encode_text` must encode control-token spellings inside `text` as ordinary text: the
+/// renderer inserts every structural control token as an ID itself.
+pub trait Codec {
+    fn encode_text(&self, text: &str) -> Vec<u32>;
+    fn decode(&self, ids: &[u32]) -> String;
+}
+
+// ---------------------------------------------------------------------------------------
+// Canonical JSON and hashing.
+
+/// Compact JSON with object keys sorted (by UTF-8 bytes) at every depth.
+pub fn canonical_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_json(&mut out, value, JsonStyle::Canonical);
+    out
+}
+
+/// `json.dumps(value, ensure_ascii=False)` spelling (`", "` and `": "` separators) with
+/// sorted keys: the form templates render for non-string tool arguments and tool schemas.
+pub fn template_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_json(&mut out, value, JsonStyle::Template);
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonStyle {
+    Canonical,
+    Template,
+}
+
+fn write_json(out: &mut String, value: &Value, style: JsonStyle) {
+    let (comma, colon) = match style {
+        JsonStyle::Canonical => (",", ":"),
+        JsonStyle::Template => (", ", ": "),
+    };
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(comma);
+                }
+                out.push_str(&Value::String((*key).clone()).to_string());
+                out.push_str(colon);
+                write_json(out, &map[key.as_str()], style);
+            }
+            out.push('}');
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(comma);
+                }
+                write_json(out, item, style);
+            }
+            out.push(']');
+        }
+        other => out.push_str(&other.to_string()),
+    }
+}
+
+/// Parse tool arguments and return their canonical form. Arguments must be a JSON object.
+pub fn canonical_arguments(arguments_json: &str) -> Result<String, DialectError> {
+    let value: Value = serde_json::from_str(arguments_json)
+        .map_err(|e| error(format!("tool arguments are not JSON: {e}")))?;
+    if !value.is_object() {
+        return Err(error("tool arguments must be a JSON object"));
+    }
+    Ok(canonical_json(&value))
+}
+
+pub fn canonical_args_sha256(arguments_json: &str) -> Result<[u8; 32], DialectError> {
+    Ok(sha256(canonical_arguments(arguments_json)?.as_bytes()))
+}
+
+fn tagged_hash(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut bytes = Vec::with_capacity(tag.len() + 1 + parts.iter().map(|p| p.len() + 1).sum::<usize>());
+    bytes.extend_from_slice(tag.as_bytes());
+    for part in parts {
+        bytes.push(0);
+        bytes.extend_from_slice(part);
+    }
+    sha256(&bytes)
+}
+
+pub fn reasoning_item_hash(text: &str) -> [u8; 32] {
+    tagged_hash("reasoning", &[text.trim().as_bytes()])
+}
+
+/// Hash of an assistant turn's whole visible text (every content segment of the turn
+/// carries the same hash, so the client may return the text as one message).
+pub fn content_item_hash(text: &str) -> [u8; 32] {
+    tagged_hash("content", &[text.trim().as_bytes()])
+}
+
+/// Hash of a tool call: name plus canonical argument digest. The call ID is not rendered
+/// into prompts, so it does not take part in structural equality.
+pub fn tool_call_item_hash(name: &str, canonical_args_sha256: &[u8; 32]) -> [u8; 32] {
+    tagged_hash("tool_call", &[name.as_bytes(), canonical_args_sha256])
+}
+
+pub fn end_item_hash() -> [u8; 32] {
+    tagged_hash("end", &[])
+}
+
+/// SHA-256 (FIPS 180-4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut message = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for block in message.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.chunks_exact_mut(4).zip(h) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// History model.
+
+/// A function tool as declared by the request (`{"type":"function","name",...}` or the Chat
+/// `{"type":"function","function":{...}}` form; both normalize to the same value).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolDef {
+    pub name: String,
+    /// Canonical tool object (`name`, optional `description`, `parameters`).
+    pub canonical: Value,
+}
+
+impl ToolDef {
+    pub fn from_value(tool: &Value) -> Result<Self, DialectError> {
+        let function = tool.get("function").unwrap_or(tool);
+        let name = function.get("name").and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| error("a tool needs a non-empty name"))?;
+        let mut object = Map::new();
+        object.insert("name".into(), Value::String(name.into()));
+        if let Some(description) = function.get("description") {
+            object.insert("description".into(), description.clone());
+        }
+        object.insert(
+            "parameters".into(),
+            function.get("parameters").cloned().unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
+        );
+        // Round-trip through the canonical string so every nested map is sorted the same.
+        let canonical = serde_json::from_str(&canonical_json(&Value::Object(object)))
+            .map_err(|e| error(e.to_string()))?;
+        Ok(Self { name: name.into(), canonical })
+    }
+
+    /// JSON Schema of the named parameter, if declared.
+    pub fn parameter_schema(&self, key: &str) -> Option<&Value> {
+        self.canonical.get("parameters")?.get("properties")?.get(key)
+    }
+}
+
+/// Canonicalize a request's tool list. Tool order is kept (it is part of the prompt);
+/// key order inside every tool is not.
+pub fn canonical_tools(tools: &[Value]) -> Result<Vec<ToolDef>, DialectError> {
+    let defs: Vec<ToolDef> = tools.iter().map(ToolDef::from_value).collect::<Result<_, _>>()?;
+    for (i, def) in defs.iter().enumerate() {
+        if defs[..i].iter().any(|earlier| earlier.name == def.name) {
+            return Err(error(format!("duplicate tool name {}", def.name)));
+        }
+    }
+    Ok(defs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallItem {
+    pub call_id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+/// One assistant turn as the client returns it, plus the segments this server recorded
+/// when it generated the turn (empty when the turn came from elsewhere).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssistantTurn {
+    pub reasoning: Option<String>,
+    pub content: String,
+    pub tool_calls: Vec<ToolCallItem>,
+    pub replay: Vec<ReplaySeg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryItem {
+    System(String),
+    User(String),
+    Assistant(AssistantTurn),
+    ToolResult { call_id: String, output: String },
+}
+
+/// What happens to reasoning of turns before the last real user query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryReasoning {
+    /// Keep every recorded reasoning segment (template default for all four families).
+    #[default]
+    Preserve,
+    /// Qwen `preserve_thinking=false` / GLM `clear_thinking=true`.
+    ClearBeforeLastUser,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RenderOptions {
+    pub tools: Vec<ToolDef>,
+    pub history_reasoning: HistoryReasoning,
+    /// Open a think block in the generation prefix.
+    pub thinking: bool,
+}
+
+/// Rendered prompt and its provenance.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptPlan {
+    pub ids: Vec<u32>,
+    /// Tokens spliced from recorded generation segments.
+    pub replayed_tokens: usize,
+    /// Turns that replayed verbatim / were re-rendered.
+    pub replayed_turns: usize,
+    pub rendered_turns: usize,
+    /// Index where the generation prefix (turn-start anchor) begins.
+    pub turn_start: usize,
+    /// The generation prefix leaves the model inside an open think block.
+    pub starts_in_reasoning: bool,
+    /// Retention applied to each assistant turn, in order.
+    pub retention: Vec<ThinkingRetention>,
+}
+
+/// Token builder: text is buffered and encoded only at control-token or replay seams, so
+/// the encoder sees exactly the text runs between dedicated IDs.
+struct Pieces<'a> {
+    codec: &'a dyn Codec,
+    ids: Vec<u32>,
+    text: String,
+    replayed: usize,
+}
+
+impl<'a> Pieces<'a> {
+    fn new(codec: &'a dyn Codec) -> Self {
+        Self { codec, ids: Vec::new(), text: String::new(), replayed: 0 }
+    }
+
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            let text = std::mem::take(&mut self.text);
+            self.ids.extend(self.codec.encode_text(&text));
+        }
+    }
+
+    fn ctrl(&mut self, id: u32) {
+        self.flush();
+        self.ids.push(id);
+    }
+
+    fn text(&mut self, text: &str) {
+        self.text.push_str(text);
+    }
+
+    fn replay(&mut self, ids: &[u32]) {
+        self.flush();
+        self.ids.extend_from_slice(ids);
+        self.replayed += ids.len();
+    }
+
+    fn len(&mut self) -> usize {
+        self.flush();
+        self.ids.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dialect {
+    pub kind: DialectKind,
+    pub ids: ControlIds,
+}
+
+impl Dialect {
+    pub fn new(kind: DialectKind, ids: ControlIds) -> Result<Self, DialectError> {
+        if kind == DialectKind::Glm53
+            && (ids.arg_key_open.is_none() || ids.arg_value_open.is_none() || ids.role_assistant.is_none())
+        {
+            return Err(error("GLM dialect needs arg_key/arg_value and role control tokens"));
+        }
+        if kind != DialectKind::Glm53 && (ids.turn_start.is_none() || ids.turn_end.is_none()) {
+            return Err(error("Qwen dialects need <|im_start|> and <|im_end|>"));
+        }
+        Ok(Self { kind, ids })
+    }
+
+    /// Reasoning retention of an assistant turn.
+    pub fn retention(&self, policy: HistoryReasoning, after_last_user: bool) -> ThinkingRetention {
+        match (policy, after_last_user) {
+            (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
+            (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
+                DialectKind::Glm53 => ThinkingRetention::EmptyPair,
+                DialectKind::Qwen4 | DialectKind::Qwen38 => ThinkingRetention::Drop,
+            },
+        }
+    }
+
+    /// Tool declaration block (system prompt text plus control IDs where the official
+    /// template spells a control token).
+    fn tools_block(&self, out: &mut Pieces<'_>, tools: &[ToolDef]) {
+        match self.kind {
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                out.text("# Tools\n\nYou have access to the following functions:\n\n<tools>");
+                for tool in tools {
+                    out.text("\n");
+                    out.text(&template_json(&serde_json::json!({"type":"function","function":tool.canonical})));
+                }
+                out.text("\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n");
+                out.ctrl(self.ids.tool_open);
+                out.text("\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n");
+                out.ctrl(self.ids.tool_close);
+                out.text("\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ");
+                out.ctrl(self.ids.tool_open);
+                out.ctrl(self.ids.tool_close);
+                out.text(" XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>");
+            }
+            DialectKind::Glm53 => {
+                out.text("\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+                for tool in tools {
+                    out.text("\n");
+                    out.text(&template_json(&tool.canonical));
+                }
+                out.text("\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n");
+                out.ctrl(self.ids.tool_open);
+                out.text("{function-name}");
+                out.ctrl(self.ids.arg_key_open.expect("GLM ids"));
+                out.text("{arg-key-1}");
+                out.ctrl(self.ids.arg_key_close.expect("GLM ids"));
+                out.ctrl(self.ids.arg_value_open.expect("GLM ids"));
+                out.text("{arg-value-1}");
+                out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
+                out.text("...");
+                out.ctrl(self.ids.tool_close);
+            }
+        }
+    }
+
+    /// Render one tool call in its canonical wire form (control IDs plus text).
+    fn tool_call(&self, out: &mut Pieces<'_>, call: &ToolCallItem) -> Result<(), DialectError> {
+        let value: Value = serde_json::from_str(&call.arguments_json)
+            .map_err(|e| error(format!("tool call {} arguments: {e}", call.call_id)))?;
+        let args = value.as_object().ok_or_else(|| error("tool arguments must be a JSON object"))?;
+        let mut keys: Vec<&String> = args.keys().collect();
+        keys.sort();
+        let render = |value: &Value| match value {
+            Value::String(text) => text.clone(),
+            other => template_json(other),
+        };
+        out.ctrl(self.ids.tool_open);
+        match self.kind {
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                out.text(&format!("\n<function={}>\n", call.name));
+                for key in keys {
+                    out.text(&format!("<parameter={key}>\n{}\n</parameter>\n", render(&args[key.as_str()])));
+                }
+                out.text("</function>\n");
+            }
+            DialectKind::Glm53 => {
+                out.text(&call.name);
+                for key in keys {
+                    out.ctrl(self.ids.arg_key_open.expect("GLM ids"));
+                    out.text(key);
+                    out.ctrl(self.ids.arg_key_close.expect("GLM ids"));
+                    out.ctrl(self.ids.arg_value_open.expect("GLM ids"));
+                    out.text(&render(&args[key.as_str()]));
+                    out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
+                }
+            }
+        }
+        out.ctrl(self.ids.tool_close);
+        Ok(())
+    }
+
+    /// Canonical wire IDs of a single tool call (used by tests and the grammar).
+    pub fn render_tool_call(&self, codec: &dyn Codec, call: &ToolCallItem) -> Result<Vec<u32>, DialectError> {
+        let mut out = Pieces::new(codec);
+        self.tool_call(&mut out, call)?;
+        out.flush();
+        Ok(out.ids)
+    }
+
+    fn role(&self, out: &mut Pieces<'_>, role: &str) {
+        match self.kind {
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                out.ctrl(self.ids.turn_start.expect("Qwen ids"));
+                out.text(role);
+                out.text("\n");
+            }
+            DialectKind::Glm53 => {
+                let id = match role {
+                    "system" => self.ids.role_system,
+                    "user" => self.ids.role_user,
+                    "assistant" => self.ids.role_assistant,
+                    _ => self.ids.role_observation,
+                };
+                out.ctrl(id.expect("GLM ids"));
+                if role != "assistant" && role != "observation" {
+                    out.text("\n");
+                }
+            }
+        }
+    }
+
+    fn end_turn(&self, out: &mut Pieces<'_>) {
+        if let Some(end) = self.ids.turn_end {
+            out.ctrl(end);
+            out.text("\n");
+        }
+    }
+
+    /// Render the prompt for the next generation from a full history.
+    pub fn assemble(
+        &self,
+        history: &[HistoryItem],
+        options: &RenderOptions,
+        codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
+        let mut out = Pieces::new(codec);
+        let mut plan = PromptPlan::default();
+        out.ids.extend_from_slice(&self.ids.prompt_prefix);
+
+        // System turn (the first system item, if any) with the tool block.
+        let system = history.iter().find_map(|item| match item {
+            HistoryItem::System(text) => Some(text.as_str()),
+            _ => None,
+        });
+        if system.is_some() || !options.tools.is_empty() {
+            self.role(&mut out, "system");
+            match self.kind {
+                DialectKind::Glm53 => {
+                    if !options.tools.is_empty() {
+                        self.tools_block(&mut out, &options.tools);
+                    }
+                    if let Some(system) = system {
+                        out.text(system);
+                    }
+                }
+                _ => {
+                    if let Some(system) = system {
+                        out.text(system.trim());
+                        if !options.tools.is_empty() {
+                            out.text("\n\n");
+                        }
+                    }
+                    if !options.tools.is_empty() {
+                        self.tools_block(&mut out, &options.tools);
+                    }
+                    self.end_turn(&mut out);
+                }
+            }
+        }
+
+        let last_user = history.iter().rposition(|item| matches!(item, HistoryItem::User(_)));
+        // Call order of the assistant turn that tool results answer, for reordering.
+        let mut pending_calls: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i < history.len() {
+            match &history[i] {
+                HistoryItem::System(_) => {}
+                HistoryItem::User(text) => {
+                    self.role(&mut out, "user");
+                    out.text(text);
+                    self.end_turn(&mut out);
+                }
+                HistoryItem::Assistant(turn) => {
+                    let after_last_user = last_user.is_none_or(|user| i > user);
+                    let retention = self.retention(options.history_reasoning, after_last_user);
+                    plan.retention.push(retention);
+                    if self.assistant(&mut out, turn, retention)? {
+                        plan.replayed_turns += 1;
+                    } else {
+                        plan.rendered_turns += 1;
+                    }
+                    pending_calls = turn.tool_calls.iter().map(|call| call.call_id.clone()).collect();
+                }
+                HistoryItem::ToolResult { .. } => {
+                    let start = i;
+                    while i + 1 < history.len() && matches!(history[i + 1], HistoryItem::ToolResult { .. }) {
+                        i += 1;
+                    }
+                    let mut results: Vec<(&str, &str)> = history[start..=i].iter().map(|item| match item {
+                        HistoryItem::ToolResult { call_id, output } => (call_id.as_str(), output.as_str()),
+                        _ => unreachable!(),
+                    }).collect();
+                    for (call_id, _) in &results {
+                        if !pending_calls.iter().any(|id| id == call_id) {
+                            return Err(error(format!("tool result {call_id} answers no preceding call")));
+                        }
+                    }
+                    if self.kind != DialectKind::Qwen38 {
+                        results.sort_by_key(|(call_id, _)| pending_calls.iter().position(|id| id == call_id));
+                    }
+                    self.tool_results(&mut out, &results);
+                }
+            }
+            i += 1;
+        }
+
+        plan.turn_start = out.len();
+        self.role(&mut out, "assistant");
+        if options.thinking || self.kind == DialectKind::Glm53 {
+            out.ctrl(self.ids.think_open);
+            if self.kind == DialectKind::Qwen38 {
+                out.text("\n");
+            }
+            plan.starts_in_reasoning = true;
+        }
+        out.flush();
+        plan.replayed_tokens = out.replayed;
+        plan.ids = out.ids;
+        Ok(plan)
+    }
+
+    fn tool_results(&self, out: &mut Pieces<'_>, results: &[(&str, &str)]) {
+        match self.kind {
+            DialectKind::Qwen4 => {
+                for (_, output) in results {
+                    self.role(out, "tool");
+                    out.text(output);
+                    out.text("\n");
+                    self.end_turn(out);
+                }
+            }
+            DialectKind::Qwen38 => {
+                self.role(out, "user");
+                for (i, (_, output)) in results.iter().enumerate() {
+                    if i > 0 {
+                        out.text("\n");
+                    }
+                    out.text("<tool_response>\n");
+                    out.text(output);
+                    out.text("\n</tool_response>");
+                }
+                self.end_turn(out);
+            }
+            DialectKind::Glm53 => {
+                self.role(out, "observation");
+                for (_, output) in results {
+                    out.text("<tool_response>");
+                    out.text(output);
+                    out.text("</tool_response>");
+                }
+            }
+        }
+    }
+
+    /// Render one assistant turn. Returns true when content and tool calls replayed the
+    /// recorded token IDs verbatim.
+    fn assistant(
+        &self,
+        out: &mut Pieces<'_>,
+        turn: &AssistantTurn,
+        retention: ThinkingRetention,
+    ) -> Result<bool, DialectError> {
+        self.role(out, "assistant");
+        let reasoning_seg = turn.replay.iter().find(|seg| seg.kind == ReplaySegKind::Reasoning);
+        let reasoning_text = turn.reasoning.as_deref().unwrap_or("");
+        let has_reasoning = turn.reasoning.as_deref().is_some_and(|text| !text.trim().is_empty())
+            || reasoning_seg.is_some();
+        match retention {
+            ThinkingRetention::Keep if has_reasoning => {
+                match reasoning_seg {
+                    Some(seg) if seg.item_hash == reasoning_item_hash(reasoning_text) => out.replay(&seg.token_ids),
+                    _ => self.render_reasoning(out, reasoning_text),
+                }
+            }
+            ThinkingRetention::Keep | ThinkingRetention::Drop => {}
+            ThinkingRetention::EmptyPair => {
+                out.ctrl(self.ids.think_open);
+                out.ctrl(self.ids.think_close);
+            }
+        }
+        let kept = retention == ThinkingRetention::Keep && has_reasoning;
+        if self.replayable(turn) && !(self.kind == DialectKind::Qwen38 && !kept && has_reasoning) {
+            for seg in &turn.replay {
+                match &seg.kind {
+                    ReplaySegKind::Reasoning => {}
+                    ReplaySegKind::Content | ReplaySegKind::ToolCall { .. } => out.replay(&seg.token_ids),
+                    ReplaySegKind::End if self.ids.turn_end.is_some() => {
+                        out.replay(&seg.token_ids);
+                        out.text("\n");
+                    }
+                    ReplaySegKind::End => {}
+                }
+            }
+            if !turn.replay.iter().any(|seg| seg.kind == ReplaySegKind::End) {
+                self.end_turn(out);
+            }
+            return Ok(true);
+        }
+        // Canonical re-render.
+        let content = if self.kind == DialectKind::Qwen38 {
+            turn.content.trim_start_matches('\n')
+        } else {
+            turn.content.as_str()
+        };
+        if self.kind == DialectKind::Qwen38 && kept {
+            out.text("\n\n");
+        }
+        out.text(content);
+        for (i, call) in turn.tool_calls.iter().enumerate() {
+            if self.kind == DialectKind::Qwen38 {
+                if i > 0 {
+                    out.text("\n");
+                } else if !content.trim().is_empty() {
+                    out.text("\n\n");
+                }
+            }
+            self.tool_call(out, call)?;
+        }
+        self.end_turn(out);
+        Ok(false)
+    }
+
+    fn render_reasoning(&self, out: &mut Pieces<'_>, text: &str) {
+        out.ctrl(self.ids.think_open);
+        if self.kind == DialectKind::Qwen38 {
+            out.text("\n");
+            out.text(text.trim_matches('\n'));
+            out.text("\n");
+        } else {
+            out.text(text);
+        }
+        out.ctrl(self.ids.think_close);
+    }
+
+    /// Every content and tool-call segment is structurally equal to the client's items.
+    fn replayable(&self, turn: &AssistantTurn) -> bool {
+        let mut calls = turn.tool_calls.iter();
+        let mut saw_content = false;
+        let content_hash = content_item_hash(&turn.content);
+        for seg in &turn.replay {
+            match &seg.kind {
+                ReplaySegKind::Reasoning | ReplaySegKind::End => {}
+                ReplaySegKind::Content => {
+                    if seg.item_hash != content_hash {
+                        return false;
+                    }
+                    saw_content = true;
+                }
+                ReplaySegKind::ToolCall { name, .. } => {
+                    let Some(call) = calls.next() else { return false };
+                    let Ok(digest) = canonical_args_sha256(&call.arguments_json) else { return false };
+                    if call.name != *name || seg.item_hash != tool_call_item_hash(&call.name, &digest) {
+                        return false;
+                    }
+                }
+            }
+        }
+        !turn.replay.is_empty()
+            && calls.next().is_none()
+            && (saw_content || turn.content.trim().is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn sha256_known_answers() {
+        assert_eq!(hex(&sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(&sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let million = vec![b'a'; 1_000_000];
+        assert_eq!(hex(&sha256(&million)), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    }
+
+    #[test]
+    fn canonical_json_sorts_keys_at_every_depth() {
+        let a = canonical_arguments(r#"{"b":1,"a":{"y":[{"q":1,"p":2}],"x":"007"}}"#).unwrap();
+        let b = canonical_arguments(r#"{ "a" : {"x":"007","y":[{"p":2,"q":1}]}, "b" : 1 }"#).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, r#"{"a":{"x":"007","y":[{"p":2,"q":1}]},"b":1}"#);
+        assert_eq!(template_json(&serde_json::json!({"unit":"℃"})), "{\"unit\": \"℃\"}");
+        assert!(canonical_arguments("[1]").is_err());
+    }
+
+    #[test]
+    fn model_types_map_to_four_dialects() {
+        assert_eq!(DialectKind::from_model_type("qwen4_moe"), Some(DialectKind::Qwen4));
+        assert_eq!(DialectKind::from_model_type("qwen4_exp"), Some(DialectKind::Qwen38));
+        assert_eq!(DialectKind::from_model_type("qwen3_5"), Some(DialectKind::Qwen38));
+        assert_eq!(DialectKind::from_model_type("glm5_next"), Some(DialectKind::Glm53));
+        assert_eq!(DialectKind::from_model_type("llama"), None);
+    }
+}

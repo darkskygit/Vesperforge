@@ -1,0 +1,1382 @@
+//! Grammar mask generation and caching for structured JSON and strict tool schemas.
+//!
+//! A grammar is a byte-level pushdown automaton plus transitions on dedicated control-token
+//! IDs. For a state, the allowed vocabulary is a bitmap of `ceil(vocab_size / 32)` `u32`
+//! words (about 31 KB for a 248K vocabulary), computed on the host in parallel and cached
+//! per state:
+//!
+//! * structural states walk a byte trie of the vocabulary and prune at the first rejected
+//!   byte;
+//! * free-text states (inside a JSON string, a raw tool-argument string, open reasoning)
+//!   admit every token of a precomputed safe class directly and simulate only the rest.
+//!
+//! Two grammars:
+//!
+//! * [`GrammarSpec::Json`]: `text.format` `json_object` or a JSON Schema subset (objects with
+//!   `properties`/`required`/`additionalProperties`, arrays, strings with `enum`, numbers,
+//!   integers, booleans, null, `enum`/`const` literals and `type` unions). Stop tokens are
+//!   allowed only once the top-level value is complete.
+//! * [`GrammarSpec::ToolCalls`]: strict function calling in a dialect's wire format (Qwen
+//!   `<function=...>`/`<parameter=...>` text framing or GLM `<arg_key>/<arg_value>` IDs).
+//!   Optional reasoning stays free until `</think>`, then only whitespace and calls follow;
+//!   argument names, required arguments and typed values follow each tool's schema.
+//!
+//! Whitespace runs between JSON tokens are bounded so a constrained lane cannot loop on
+//! whitespace forever.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    hash::Hash,
+    sync::{Arc, Mutex},
+};
+
+use rayon::prelude::*;
+use serde_json::Value;
+
+use crate::dialect::{Dialect, DialectKind, ToolDef};
+
+const MAX_WS: u8 = 16;
+const MAX_DEPTH: usize = 32;
+const MAX_INT_DIGITS: u8 = 64;
+const MAX_EXP_DIGITS: u8 = 2;
+const MAX_TOOL_ARGS: usize = 64;
+const MASK_CACHE_ENTRIES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrammarError(pub String);
+
+impl fmt::Display for GrammarError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GrammarError {}
+
+fn error(message: impl Into<String>) -> GrammarError {
+    GrammarError(message.into())
+}
+
+// ---------------------------------------------------------------------------------------
+// Vocabulary.
+
+/// Decode a byte-level BPE token spelling (GPT-2 `bytes_to_unicode` alphabet).
+pub fn byte_level_decode(token: &str) -> Option<Vec<u8>> {
+    let mut table = [0u16; 512];
+    let mut next = 256u32;
+    for byte in 0u32..256 {
+        let printable = (33..=126).contains(&byte) || (161..=172).contains(&byte) || (174..=255).contains(&byte);
+        let code = if printable {
+            byte
+        } else {
+            next += 1;
+            next - 1
+        };
+        if (code as usize) < table.len() {
+            table[code as usize] = byte as u16 + 1;
+        }
+    }
+    token.chars().map(|c| {
+        let code = c as usize;
+        (code < table.len() && table[code] != 0).then(|| (table[code] - 1) as u8)
+    }).collect()
+}
+
+const FLAG_NO_NEWLINE: u8 = 1;
+const FLAG_JSON_STRING_SAFE: u8 = 2;
+/// The token's bytes are complete, valid UTF-8.
+const FLAG_UTF8: u8 = 4;
+
+/// Strict UTF-8 decoding state in one byte: the low two bits count the continuation bytes
+/// still due, the rest names the range the next one must fall in (`0`: `80..BF`, `1`:
+/// `A0..BF`, `2`: `80..9F`, `3`: `90..BF`, `4`: `80..8F`). This rejects overlong forms,
+/// surrogates and code points above U+10FFFF, exactly like `str::from_utf8`.
+fn utf8_start(b: u8) -> Option<u8> {
+    Some(match b {
+        0xC2..=0xDF => 1,
+        0xE0 => 2 | 1 << 2,
+        0xE1..=0xEC | 0xEE..=0xEF => 2,
+        0xED => 2 | 2 << 2,
+        0xF0 => 3 | 3 << 2,
+        0xF1..=0xF3 => 3,
+        0xF4 => 3 | 4 << 2,
+        _ => return None,
+    })
+}
+
+fn utf8_next(state: u8, b: u8) -> Option<u8> {
+    let (lo, hi) = match state >> 2 {
+        0 => (0x80, 0xBF),
+        1 => (0xA0, 0xBF),
+        2 => (0x80, 0x9F),
+        3 => (0x90, 0xBF),
+        _ => (0x80, 0x8F),
+    };
+    (lo..=hi).contains(&b).then(|| (state & 3) - 1)
+}
+
+/// Text state after byte `b` (`utf8` as above; `0` between code points).
+fn utf8_step(utf8: u8, b: u8) -> Option<u8> {
+    if utf8 != 0 {
+        utf8_next(utf8, b)
+    } else if b >= 0x80 {
+        utf8_start(b)
+    } else {
+        Some(0)
+    }
+}
+
+/// `bytes` is valid UTF-8 or a valid prefix of it.
+fn utf8_prefix(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+#[derive(Default)]
+struct TrieNode {
+    children: Vec<(u8, u32)>,
+    tokens: Vec<u32>,
+}
+
+/// Byte spellings of ordinary tokens (`None` for control/special/unused IDs) and their trie.
+pub struct Vocabulary {
+    size: usize,
+    bytes: Vec<Option<Box<[u8]>>>,
+    flags: Vec<u8>,
+    ordinary: Vec<u32>,
+    trie: Vec<TrieNode>,
+}
+
+impl fmt::Debug for Vocabulary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Vocabulary").field("size", &self.size).field("ordinary", &self.ordinary.len()).finish()
+    }
+}
+
+impl Vocabulary {
+    pub fn new(bytes: Vec<Option<Vec<u8>>>) -> Self {
+        let size = bytes.len();
+        let bytes: Vec<Option<Box<[u8]>>> = bytes.into_iter()
+            .map(|token| token.filter(|b| !b.is_empty()).map(Vec::into_boxed_slice))
+            .collect();
+        let mut trie = vec![TrieNode::default()];
+        let mut flags = vec![0u8; size];
+        let mut ordinary = Vec::new();
+        for (id, token) in bytes.iter().enumerate() {
+            let Some(token) = token else { continue };
+            ordinary.push(id as u32);
+            let mut flag = 0;
+            if !token.contains(&b'\n') {
+                flag |= FLAG_NO_NEWLINE;
+            }
+            if std::str::from_utf8(token).is_ok() {
+                flag |= FLAG_UTF8;
+                if token.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                    flag |= FLAG_JSON_STRING_SAFE;
+                }
+            }
+            flags[id] = flag;
+            let mut node = 0usize;
+            for &b in token.iter() {
+                node = match trie[node].children.binary_search_by_key(&b, |&(c, _)| c) {
+                    Ok(at) => trie[node].children[at].1 as usize,
+                    Err(at) => {
+                        let index = trie.len() as u32;
+                        trie[node].children.insert(at, (b, index));
+                        trie.push(TrieNode::default());
+                        index as usize
+                    }
+                };
+            }
+            trie[node].tokens.push(id as u32);
+        }
+        Self { size, bytes, flags, ordinary, trie }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    pub fn token_bytes(&self, id: u32) -> Option<&[u8]> {
+        self.bytes.get(id as usize)?.as_deref()
+    }
+}
+
+/// Allowed-token bitmap: bit `id % 32` of word `id / 32`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenMask {
+    pub words: Vec<u32>,
+}
+
+impl TokenMask {
+    pub fn empty(vocab: usize) -> Self {
+        Self { words: vec![0; vocab.div_ceil(32)] }
+    }
+
+    pub fn allows(&self, id: u32) -> bool {
+        self.words.get(id as usize / 32).is_some_and(|word| word >> (id % 32) & 1 == 1)
+    }
+
+    pub fn set(&mut self, id: u32) {
+        self.words[id as usize / 32] |= 1 << (id % 32);
+    }
+
+    pub fn count(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON Schema subset.
+
+#[derive(Clone, Debug, PartialEq)]
+enum Node {
+    Any,
+    Object { props: Vec<(Vec<u8>, u32)>, required: u64, additional: Option<u32> },
+    Array { items: u32 },
+    Str { enums: Option<Vec<Vec<u8>>> },
+    Number { integer: bool },
+    Lits(Vec<Vec<u8>>),
+    Union(Vec<u32>),
+}
+
+const ANY: u32 = 0;
+const ANY_OBJECT: u32 = 1;
+const ANY_ARRAY: u32 = 2;
+const ANY_STRING: u32 = 3;
+const NUMBER: u32 = 4;
+const BOOLEAN: u32 = 5;
+const NULL: u32 = 6;
+
+#[derive(Clone, Debug)]
+struct Schemas {
+    nodes: Vec<Node>,
+}
+
+/// JSON string body (escaped, without quotes) of a property name or enum value.
+fn json_body(text: &str) -> Vec<u8> {
+    let quoted = Value::String(text.into()).to_string();
+    quoted.as_bytes()[1..quoted.len() - 1].to_vec()
+}
+
+impl Schemas {
+    fn new() -> Self {
+        Self {
+            nodes: vec![
+                Node::Any,
+                Node::Object { props: Vec::new(), required: 0, additional: Some(ANY) },
+                Node::Array { items: ANY },
+                Node::Str { enums: None },
+                Node::Number { integer: false },
+                Node::Lits(vec![b"true".to_vec(), b"false".to_vec()]),
+                Node::Lits(vec![b"null".to_vec()]),
+            ],
+        }
+    }
+
+    fn push(&mut self, node: Node) -> u32 {
+        self.nodes.push(node);
+        (self.nodes.len() - 1) as u32
+    }
+
+    /// Compile a schema. `strict` follows the Responses strict contract: every object
+    /// property is required and no additional properties are allowed.
+    fn compile(&mut self, schema: &Value, strict: bool, depth: usize) -> Result<u32, GrammarError> {
+        if depth > MAX_DEPTH {
+            return Err(error("schema nests too deeply"));
+        }
+        let Some(object) = schema.as_object() else {
+            return match schema {
+                Value::Bool(true) => Ok(ANY),
+                _ => Err(error("schema must be an object")),
+            };
+        };
+        if let Some(value) = object.get("const") {
+            return Ok(self.literals(std::slice::from_ref(value)));
+        }
+        if let Some(Value::Array(values)) = object.get("enum") {
+            if values.is_empty() {
+                return Err(error("empty enum"));
+            }
+            return Ok(self.literals(values));
+        }
+        if let Some(Value::Array(branches)) = object.get("anyOf").or_else(|| object.get("oneOf")) {
+            let nodes = branches.iter().map(|b| self.compile(b, strict, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+            return self.union(nodes);
+        }
+        let types: Vec<&str> = match object.get("type") {
+            Some(Value::String(t)) => vec![t.as_str()],
+            Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
+            None if object.contains_key("properties") => vec!["object"],
+            None if object.contains_key("items") => vec!["array"],
+            None => return Ok(ANY),
+            _ => return Err(error("invalid schema type")),
+        };
+        let mut nodes = Vec::new();
+        for kind in types {
+            nodes.push(match kind {
+                "object" => {
+                    let mut props = Vec::new();
+                    let mut required = 0u64;
+                    let required_names: Vec<&str> = object.get("required").and_then(Value::as_array)
+                        .map(|names| names.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    if let Some(Value::Object(properties)) = object.get("properties") {
+                        let mut names: Vec<&String> = properties.keys().collect();
+                        names.sort();
+                        if names.len() > MAX_TOOL_ARGS {
+                            return Err(error("too many object properties"));
+                        }
+                        for (i, name) in names.iter().enumerate() {
+                            let node = self.compile(&properties[name.as_str()], strict, depth + 1)?;
+                            if strict || required_names.contains(&name.as_str()) {
+                                required |= 1 << i;
+                            }
+                            props.push((json_body(name), node));
+                        }
+                    }
+                    let additional = match object.get("additionalProperties") {
+                        _ if strict => None,
+                        Some(Value::Bool(false)) => None,
+                        Some(Value::Object(_)) => Some(self.compile(&object["additionalProperties"], strict, depth + 1)?),
+                        _ => Some(ANY),
+                    };
+                    self.push(Node::Object { props, required, additional })
+                }
+                "array" => {
+                    let items = match object.get("items") {
+                        Some(items) => self.compile(items, strict, depth + 1)?,
+                        None => ANY,
+                    };
+                    self.push(Node::Array { items })
+                }
+                "string" => ANY_STRING,
+                "number" => NUMBER,
+                "integer" => self.push(Node::Number { integer: true }),
+                "boolean" => BOOLEAN,
+                "null" => NULL,
+                other => return Err(error(format!("unsupported schema type {other}"))),
+            });
+        }
+        self.union(nodes)
+    }
+
+    fn literals(&mut self, values: &[Value]) -> u32 {
+        if values.iter().all(Value::is_string) {
+            let enums = values.iter().map(|v| json_body(v.as_str().expect("string"))).collect();
+            return self.push(Node::Str { enums: Some(enums) });
+        }
+        let lits = values.iter().map(|v| crate::dialect::canonical_json(v).into_bytes()).collect();
+        self.push(Node::Lits(lits))
+    }
+
+    fn union(&mut self, nodes: Vec<u32>) -> Result<u32, GrammarError> {
+        match nodes.len() {
+            0 => Err(error("empty schema union")),
+            1 => Ok(nodes[0]),
+            _ => {
+                // Branches must be distinguishable by their first byte.
+                let mut starts = [false; 256];
+                for &node in &nodes {
+                    for b in 0..=255u8 {
+                        if self.starts(node, b) {
+                            if starts[b as usize] {
+                                return Err(error("schema union branches overlap on their first byte"));
+                            }
+                            starts[b as usize] = true;
+                        }
+                    }
+                }
+                Ok(self.push(Node::Union(nodes)))
+            }
+        }
+    }
+
+    fn starts(&self, node: u32, b: u8) -> bool {
+        match &self.nodes[node as usize] {
+            Node::Any => matches!(b, b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'),
+            Node::Object { .. } => b == b'{',
+            Node::Array { .. } => b == b'[',
+            Node::Str { .. } => b == b'"',
+            Node::Number { .. } => b == b'-' || b.is_ascii_digit(),
+            Node::Lits(lits) => lits.iter().any(|lit| lit.first() == Some(&b)),
+            Node::Union(nodes) => nodes.iter().any(|&n| self.starts(n, b)),
+        }
+    }
+
+    fn is_string(&self, node: u32) -> bool {
+        matches!(self.nodes[node as usize], Node::Str { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// JSON pushdown automaton.
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NumPhase {
+    Start,
+    Minus,
+    Zero,
+    Int,
+    Dot,
+    Frac,
+    Exp,
+    ExpSign,
+    ExpDigits,
+}
+
+impl NumPhase {
+    fn accepting(self) -> bool {
+        matches!(self, Self::Zero | Self::Int | Self::Frac | Self::ExpDigits)
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Esc {
+    None,
+    Backslash,
+    Hex(u8),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjPhase {
+    Start,
+    Key,
+    Colon,
+    AfterValue,
+    AfterComma,
+}
+
+/// One open JSON value of a [`GrammarState`] stack (opaque outside this module).
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Frame {
+    Value { node: u32, ws: u8 },
+    Obj { node: u32, phase: ObjPhase, seen: u64, key: Vec<u8>, ws: u8 },
+    Arr { node: u32, items: u8, after_value: bool, ws: u8 },
+    Str { node: u32, buf: Option<Vec<u8>>, esc: Esc, utf8: u8 },
+    /// `digits` counts the digits of the integer part, then of the exponent.
+    Num { integer: bool, phase: NumPhase, digits: u8 },
+    Lit { node: u32, buf: Vec<u8> },
+}
+
+enum Fed {
+    Ok,
+    /// The top value completed before this byte; feed the byte to the parent.
+    Replay,
+    Reject,
+}
+
+fn ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+impl Schemas {
+    /// Feed one byte to a JSON stack.
+    fn feed(&self, stack: &mut Vec<Frame>, b: u8) -> Fed {
+        loop {
+            let depth = stack.len();
+            let Some(top) = stack.last_mut() else { return Fed::Replay };
+            match self.step(top, b, depth) {
+                Step::Stay => return Fed::Ok,
+                Step::Pop => {
+                    stack.pop();
+                    return Fed::Ok;
+                }
+                Step::PopReplay => {
+                    stack.pop();
+                    continue;
+                }
+                Step::Push(frame, replay) => {
+                    stack.push(frame);
+                    if !replay {
+                        return Fed::Ok;
+                    }
+                    // The pushed frame consumes `b` itself.
+                    continue;
+                }
+                Step::Replace(frame, replay) => {
+                    *stack.last_mut().expect("top") = frame;
+                    if !replay {
+                        return Fed::Ok;
+                    }
+                    continue;
+                }
+                Step::Reject => return Fed::Reject,
+            }
+        }
+    }
+
+    fn open(&self, node: u32, b: u8, depth: usize) -> Option<(Frame, bool)> {
+        match &self.nodes[node as usize] {
+            Node::Any => {
+                let target = match b {
+                    b'{' => ANY_OBJECT,
+                    b'[' => ANY_ARRAY,
+                    b'"' => ANY_STRING,
+                    b'-' | b'0'..=b'9' => NUMBER,
+                    b't' | b'f' => BOOLEAN,
+                    b'n' => NULL,
+                    _ => return None,
+                };
+                self.open(target, b, depth)
+            }
+            Node::Object { .. } if b == b'{' && depth <= MAX_DEPTH => {
+                Some((Frame::Obj { node, phase: ObjPhase::Start, seen: 0, key: Vec::new(), ws: 0 }, false))
+            }
+            Node::Array { .. } if b == b'[' && depth <= MAX_DEPTH => {
+                Some((Frame::Arr { node, items: 0, after_value: false, ws: 0 }, false))
+            }
+            Node::Str { enums } if b == b'"' => {
+                Some((Frame::Str { node, buf: enums.as_ref().map(|_| Vec::new()), esc: Esc::None, utf8: 0 }, false))
+            }
+            Node::Number { integer } if b == b'-' || b.is_ascii_digit() => {
+                Some((Frame::Num { integer: *integer, phase: NumPhase::Start, digits: 0 }, true))
+            }
+            Node::Lits(lits) if lits.iter().any(|lit| lit.first() == Some(&b)) => {
+                Some((Frame::Lit { node, buf: Vec::new() }, true))
+            }
+            Node::Union(nodes) => nodes.iter().find_map(|&n| self.open(n, b, depth)),
+            _ => None,
+        }
+    }
+
+    fn step(&self, top: &mut Frame, b: u8, depth: usize) -> Step {
+        match top {
+            Frame::Value { node, ws: count } => {
+                if ws(b) {
+                    if *count >= MAX_WS {
+                        return Step::Reject;
+                    }
+                    *count += 1;
+                    return Step::Stay;
+                }
+                match self.open(*node, b, depth) {
+                    Some((frame, replay)) => Step::Replace(frame, replay),
+                    None => Step::Reject,
+                }
+            }
+            Frame::Obj { node, phase, seen, key, ws: count } => {
+                let Node::Object { props, required, additional } = &self.nodes[*node as usize] else {
+                    unreachable!("object frame")
+                };
+                let unseen = |seen: u64| props.iter().enumerate().filter(move |(i, _)| seen >> i & 1 == 0);
+                let can_add_key = additional.is_some() || unseen(*seen).next().is_some();
+                if *phase != ObjPhase::Key && ws(b) {
+                    if *count >= MAX_WS {
+                        return Step::Reject;
+                    }
+                    *count += 1;
+                    return Step::Stay;
+                }
+                *count = 0;
+                match phase {
+                    ObjPhase::Start | ObjPhase::AfterComma => match b {
+                        b'"' if can_add_key => {
+                            *phase = ObjPhase::Key;
+                            key.clear();
+                            Step::Stay
+                        }
+                        b'}' if *phase == ObjPhase::Start && required & !*seen == 0 => Step::Pop,
+                        _ => Step::Reject,
+                    },
+                    ObjPhase::Key => {
+                        if b == b'"' {
+                            if std::str::from_utf8(key).is_err() {
+                                return Step::Reject;
+                            }
+                            let declared = props.iter().position(|(name, _)| name == key);
+                            match declared {
+                                Some(i) if *seen >> i & 1 == 1 => Step::Reject,
+                                Some(_) => {
+                                    *phase = ObjPhase::Colon;
+                                    Step::Stay
+                                }
+                                None if additional.is_some() => {
+                                    *phase = ObjPhase::Colon;
+                                    Step::Stay
+                                }
+                                None => Step::Reject,
+                            }
+                        } else if b < 0x20 || b == b'\\' {
+                            Step::Reject
+                        } else {
+                            key.push(b);
+                            if !utf8_prefix(key) {
+                                return Step::Reject;
+                            }
+                            if additional.is_none() && !unseen(*seen).any(|(_, (name, _))| name.starts_with(key)) {
+                                return Step::Reject;
+                            }
+                            Step::Stay
+                        }
+                    }
+                    ObjPhase::Colon => {
+                        if b != b':' {
+                            return Step::Reject;
+                        }
+                        let value = match props.iter().position(|(name, _)| name == key) {
+                            Some(i) => {
+                                *seen |= 1 << i;
+                                props[i].1
+                            }
+                            None => additional.expect("checked at the key"),
+                        };
+                        key.clear();
+                        *phase = ObjPhase::AfterValue;
+                        Step::Push(Frame::Value { node: value, ws: 0 }, false)
+                    }
+                    ObjPhase::AfterValue => match b {
+                        b',' if can_add_key => {
+                            *phase = ObjPhase::AfterComma;
+                            Step::Stay
+                        }
+                        b'}' if required & !*seen == 0 => Step::Pop,
+                        _ => Step::Reject,
+                    },
+                }
+            }
+            Frame::Arr { node, items, after_value, ws: count } => {
+                let Node::Array { items: item_node } = self.nodes[*node as usize] else { unreachable!("array frame") };
+                if ws(b) {
+                    if *count >= MAX_WS {
+                        return Step::Reject;
+                    }
+                    *count += 1;
+                    return Step::Stay;
+                }
+                *count = 0;
+                if *after_value {
+                    return match b {
+                        b',' => {
+                            *after_value = false;
+                            Step::Stay
+                        }
+                        b']' => Step::Pop,
+                        _ => Step::Reject,
+                    };
+                }
+                if b == b']' && *items == 0 {
+                    return Step::Pop;
+                }
+                *items = items.saturating_add(1);
+                *after_value = true;
+                Step::Push(Frame::Value { node: item_node, ws: 0 }, true)
+            }
+            Frame::Str { node, buf, esc, utf8 } => {
+                if *utf8 > 0 {
+                    let Some(next) = utf8_next(*utf8, b) else { return Step::Reject };
+                    *utf8 = next;
+                    return self.str_push(*node, buf, b);
+                }
+                match *esc {
+                    Esc::Backslash => {
+                        *esc = match b {
+                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => Esc::None,
+                            b'u' => Esc::Hex(4),
+                            _ => return Step::Reject,
+                        };
+                        return Step::Stay;
+                    }
+                    Esc::Hex(left) => {
+                        if !b.is_ascii_hexdigit() {
+                            return Step::Reject;
+                        }
+                        *esc = if left == 1 { Esc::None } else { Esc::Hex(left - 1) };
+                        return Step::Stay;
+                    }
+                    Esc::None => {}
+                }
+                match b {
+                    b'"' => match buf {
+                        Some(buf) => {
+                            let Node::Str { enums: Some(enums) } = &self.nodes[*node as usize] else { unreachable!() };
+                            if enums.iter().any(|e| e == buf) { Step::Pop } else { Step::Reject }
+                        }
+                        None => Step::Pop,
+                    },
+                    b'\\' if buf.is_none() => {
+                        *esc = Esc::Backslash;
+                        Step::Stay
+                    }
+                    b'\\' => Step::Reject,
+                    0..=0x1F => Step::Reject,
+                    0x80.. => {
+                        let Some(state) = utf8_start(b) else { return Step::Reject };
+                        *utf8 = state;
+                        self.str_push(*node, buf, b)
+                    }
+                    _ => self.str_push(*node, buf, b),
+                }
+            }
+            Frame::Num { integer, phase, digits } => {
+                use NumPhase::*;
+                // Every number stays a finite IEEE double (below 1e64 * 10^99): at most
+                // MAX_INT_DIGITS integer digits and MAX_EXP_DIGITS exponent digits.
+                let digit = b.is_ascii_digit();
+                if digit && matches!(*phase, Int) && *digits >= MAX_INT_DIGITS
+                    || digit && matches!(*phase, ExpDigits) && *digits >= MAX_EXP_DIGITS
+                {
+                    return Step::Reject;
+                }
+                let next = match (*phase, b) {
+                    (Start, b'-') => Some(Minus),
+                    (Start | Minus, b'0') => Some(Zero),
+                    (Start | Minus, b'1'..=b'9') => Some(Int),
+                    (Int, b'0'..=b'9') => Some(Int),
+                    (Zero | Int, b'.') if !*integer => Some(Dot),
+                    (Dot | Frac, b'0'..=b'9') => Some(Frac),
+                    (Zero | Int | Frac, b'e' | b'E') if !*integer => Some(Exp),
+                    (Exp, b'+' | b'-') => Some(ExpSign),
+                    (Exp | ExpSign | ExpDigits, b'0'..=b'9') => Some(ExpDigits),
+                    _ => None,
+                };
+                match next {
+                    Some(next) => {
+                        *digits = match (next, *phase) {
+                            (Int, Int) | (ExpDigits, ExpDigits) => *digits + 1,
+                            (Int | ExpDigits, _) => 1,
+                            _ => *digits,
+                        };
+                        *phase = next;
+                        Step::Stay
+                    }
+                    None if phase.accepting() => Step::PopReplay,
+                    None => Step::Reject,
+                }
+            }
+            Frame::Lit { node, buf } => {
+                let Node::Lits(lits) = &self.nodes[*node as usize] else { unreachable!("literal frame") };
+                buf.push(b);
+                if lits.iter().any(|lit| lit.starts_with(buf)) {
+                    return Step::Stay;
+                }
+                buf.pop();
+                if lits.iter().any(|lit| lit == buf) { Step::PopReplay } else { Step::Reject }
+            }
+        }
+    }
+
+    fn str_push(&self, node: u32, buf: &mut Option<Vec<u8>>, b: u8) -> Step {
+        if let Some(buf) = buf {
+            buf.push(b);
+            let Node::Str { enums: Some(enums) } = &self.nodes[node as usize] else { unreachable!() };
+            if !enums.iter().any(|e| e.starts_with(buf)) {
+                return Step::Reject;
+            }
+        }
+        Step::Stay
+    }
+
+    /// The stack can end here (a following terminator closes a pending number/literal).
+    fn can_end(&self, stack: &[Frame]) -> bool {
+        match stack {
+            [] => true,
+            [Frame::Num { phase, .. }] => phase.accepting(),
+            [Frame::Lit { node, buf }] => {
+                matches!(&self.nodes[*node as usize], Node::Lits(lits) if lits.iter().any(|lit| lit == buf))
+            }
+            _ => false,
+        }
+    }
+
+    fn plain_string_top(stack: &[Frame]) -> bool {
+        matches!(stack.last(), Some(Frame::Str { buf: None, esc: Esc::None, utf8: 0, .. }))
+    }
+}
+
+enum Step {
+    Stay,
+    Pop,
+    PopReplay,
+    Push(Frame, bool),
+    Replace(Frame, bool),
+    Reject,
+}
+
+// ---------------------------------------------------------------------------------------
+// Grammars.
+
+/// What a request constrains.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GrammarSpec {
+    /// Visible output is one JSON value matching `schema` (`None`: any JSON object).
+    Json { schema: Option<Value>, strict: bool },
+    /// Output is optional reasoning followed by one or more strict tool calls.
+    ToolCalls { tools: Vec<ToolDef>, parallel: bool, starts_in_reasoning: bool },
+}
+
+#[derive(Clone, Debug)]
+struct WireTool {
+    name: Vec<u8>,
+    params: Vec<(Vec<u8>, u32, bool)>,
+    required: u64,
+}
+
+const QWEN_HEAD: &[u8] = b"\n<function=";
+const QWEN_PARAM: &[u8] = b"<parameter=";
+const QWEN_FUNC_END: &[u8] = b"</function>";
+const QWEN_VALUE_END: &[u8] = b"\n</parameter>";
+
+/// Automaton state; equal states share one cached mask.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GrammarState {
+    Json { stack: Vec<Frame>, trailing: u8 },
+    Reasoning,
+    Before { ws: u8 },
+    QHead { pos: u8 },
+    QName { buf: Vec<u8> },
+    QNameNl { tool: u16 },
+    QTag { tool: u16, seen: u64, buf: Vec<u8> },
+    QKey { tool: u16, seen: u64, buf: Vec<u8> },
+    QKeyNl { tool: u16, seen: u64, param: u16 },
+    QStr { tool: u16, seen: u64, k: u8, utf8: u8 },
+    QJson { tool: u16, seen: u64, stack: Vec<Frame> },
+    QEnd { tool: u16, seen: u64, pos: u8 },
+    QParamNl { tool: u16, seen: u64 },
+    QFuncNl,
+    AwaitClose,
+    GName { buf: Vec<u8> },
+    GKey { tool: u16, seen: u64, buf: Vec<u8> },
+    GAwait { tool: u16, seen: u64, param: u16 },
+    GStr { tool: u16, seen: u64, param: u16, utf8: u8 },
+    GJson { tool: u16, seen: u64, stack: Vec<Frame> },
+    GBetween { tool: u16, seen: u64 },
+    After { ws: u8 },
+    Dead,
+}
+
+/// Compiled grammar shared by every lane that uses the same spec and vocabulary.
+pub struct Grammar {
+    schemas: Schemas,
+    root: u32,
+    tool_mode: Option<(Dialect, Vec<WireTool>, bool)>,
+    starts_in_reasoning: bool,
+    vocab: Arc<Vocabulary>,
+    stop: Vec<u32>,
+    cache: Mutex<HashMap<GrammarState, Arc<TokenMask>>>,
+}
+
+impl fmt::Debug for Grammar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Grammar").field("root", &self.root).field("vocab", &self.vocab).finish()
+    }
+}
+
+impl Grammar {
+    /// Compile `spec`. `stop` are the IDs that end generation (EOS); for tool calls the
+    /// dialect provides the control IDs.
+    pub fn compile(
+        spec: &GrammarSpec,
+        dialect: Option<&Dialect>,
+        vocab: Arc<Vocabulary>,
+        stop: &[u32],
+    ) -> Result<Self, GrammarError> {
+        let mut schemas = Schemas::new();
+        let mut grammar = Self {
+            schemas: Schemas::new(),
+            root: ANY_OBJECT,
+            tool_mode: None,
+            starts_in_reasoning: false,
+            vocab,
+            stop: stop.to_vec(),
+            cache: Mutex::new(HashMap::new()),
+        };
+        if grammar.stop.is_empty() {
+            return Err(error("a grammar needs a stop token"));
+        }
+        match spec {
+            GrammarSpec::Json { schema, strict } => {
+                grammar.root = match schema {
+                    Some(schema) => schemas.compile(schema, *strict, 0)?,
+                    None => ANY_OBJECT,
+                };
+            }
+            GrammarSpec::ToolCalls { tools, parallel, starts_in_reasoning } => {
+                let dialect = dialect.ok_or_else(|| error("tool grammars need a dialect"))?.clone();
+                if tools.is_empty() {
+                    return Err(error("strict tool calling needs at least one tool"));
+                }
+                let mut wire = Vec::new();
+                for tool in tools {
+                    let parameters = tool.canonical.get("parameters").cloned().unwrap_or(Value::Null);
+                    let props = parameters.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+                    if props.len() > MAX_TOOL_ARGS {
+                        return Err(error(format!("tool {} has too many parameters", tool.name)));
+                    }
+                    let required: Vec<&str> = parameters.get("required").and_then(Value::as_array)
+                        .map(|names| names.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let mut names: Vec<&String> = props.keys().collect();
+                    names.sort();
+                    let mut params = Vec::new();
+                    let mut mask = 0u64;
+                    for (i, name) in names.iter().enumerate() {
+                        let node = schemas.compile(&props[name.as_str()], true, 1)?;
+                        if required.contains(&name.as_str()) {
+                            mask |= 1 << i;
+                        }
+                        params.push((name.as_bytes().to_vec(), node, schemas.is_string(node)));
+                    }
+                    wire.push(WireTool { name: tool.name.as_bytes().to_vec(), params, required: mask });
+                }
+                grammar.tool_mode = Some((dialect, wire, *parallel));
+                grammar.starts_in_reasoning = *starts_in_reasoning;
+            }
+        }
+        grammar.schemas = schemas;
+        Ok(grammar)
+    }
+
+    pub fn vocab(&self) -> &Arc<Vocabulary> {
+        &self.vocab
+    }
+
+    pub fn start(&self) -> GrammarState {
+        match &self.tool_mode {
+            None => GrammarState::Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], trailing: 0 },
+            Some(_) if self.starts_in_reasoning => GrammarState::Reasoning,
+            Some(_) => GrammarState::Before { ws: 0 },
+        }
+    }
+
+    pub fn accepting(&self, state: &GrammarState) -> bool {
+        match state {
+            GrammarState::Json { stack, .. } => stack.is_empty(),
+            GrammarState::After { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn tools(&self) -> &[WireTool] {
+        &self.tool_mode.as_ref().expect("tool grammar").1
+    }
+
+    fn dialect(&self) -> &Dialect {
+        &self.tool_mode.as_ref().expect("tool grammar").0
+    }
+
+    fn open_call(&self) -> GrammarState {
+        match self.dialect().kind {
+            DialectKind::Glm53 => GrammarState::GName { buf: Vec::new() },
+            _ => GrammarState::QHead { pos: 0 },
+        }
+    }
+
+    fn value_state(&self, tool: u16, seen: u64, param: u16, glm: bool) -> GrammarState {
+        let (_, node, string) = self.tools()[tool as usize].params[param as usize];
+        let seen = seen | 1 << param;
+        match (glm, string) {
+            (false, true) => GrammarState::QStr { tool, seen, k: 0, utf8: 0 },
+            (false, false) => GrammarState::QJson { tool, seen, stack: vec![Frame::Value { node, ws: 0 }] },
+            (true, true) => GrammarState::GStr { tool, seen, param, utf8: 0 },
+            (true, false) => GrammarState::GJson { tool, seen, stack: vec![Frame::Value { node, ws: 0 }] },
+        }
+    }
+
+    /// Transition on a control-token or stop ID.
+    pub fn step_special(&self, state: &GrammarState, id: u32) -> Option<GrammarState> {
+        let is_stop = self.stop.contains(&id);
+        let Some((dialect, tools, parallel)) = &self.tool_mode else {
+            return match state {
+                GrammarState::Json { stack, .. } if is_stop && stack.is_empty() => Some(GrammarState::Dead),
+                _ => None,
+            };
+        };
+        let ids = &dialect.ids;
+        let unseen = |tool: u16, seen: u64| {
+            tools[tool as usize].params.iter().enumerate().any(|(i, _)| seen >> i & 1 == 0)
+        };
+        let satisfied = |tool: u16, seen: u64| tools[tool as usize].required & !seen == 0;
+        match state {
+            GrammarState::Reasoning if id == ids.think_close => Some(GrammarState::Before { ws: 0 }),
+            GrammarState::Before { .. } if id == ids.tool_open => Some(self.open_call()),
+            GrammarState::After { .. } if id == ids.tool_open && *parallel => Some(self.open_call()),
+            GrammarState::After { .. } if is_stop => Some(GrammarState::Dead),
+            GrammarState::AwaitClose if id == ids.tool_close => Some(GrammarState::After { ws: 0 }),
+            GrammarState::GName { buf } => {
+                let tool = tools.iter().position(|t| t.name == *buf)? as u16;
+                if Some(id) == ids.arg_key_open && unseen(tool, 0) {
+                    Some(GrammarState::GKey { tool, seen: 0, buf: Vec::new() })
+                } else if id == ids.tool_close && satisfied(tool, 0) {
+                    Some(GrammarState::After { ws: 0 })
+                } else {
+                    None
+                }
+            }
+            GrammarState::GKey { tool, seen, buf } if Some(id) == ids.arg_key_close => {
+                let param = tools[*tool as usize].params.iter().enumerate()
+                    .position(|(i, (name, _, _))| name == buf && seen >> i & 1 == 0)? as u16;
+                Some(GrammarState::GAwait { tool: *tool, seen: *seen, param })
+            }
+            GrammarState::GAwait { tool, seen, param } if Some(id) == ids.arg_value_open => {
+                Some(self.value_state(*tool, *seen, *param, true))
+            }
+            GrammarState::GStr { tool, seen, utf8: 0, .. } if Some(id) == ids.arg_value_close => {
+                Some(GrammarState::GBetween { tool: *tool, seen: *seen })
+            }
+            GrammarState::GJson { tool, seen, stack } if Some(id) == ids.arg_value_close && self.schemas.can_end(stack) => {
+                Some(GrammarState::GBetween { tool: *tool, seen: *seen })
+            }
+            GrammarState::GBetween { tool, seen } => {
+                if Some(id) == ids.arg_key_open && unseen(*tool, *seen) {
+                    Some(GrammarState::GKey { tool: *tool, seen: *seen, buf: Vec::new() })
+                } else if id == ids.tool_close && satisfied(*tool, *seen) {
+                    Some(GrammarState::After { ws: 0 })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Transition on one byte of an ordinary token.
+    pub fn step_byte(&self, state: &GrammarState, b: u8) -> Option<GrammarState> {
+        use GrammarState as S;
+        match state {
+            S::Dead => None,
+            S::Json { stack, trailing } => {
+                let mut stack = stack.clone();
+                if stack.is_empty() {
+                    return (ws(b) && *trailing < MAX_WS).then(|| S::Json { stack, trailing: trailing + 1 });
+                }
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok => Some(S::Json { stack, trailing: 0 }),
+                    Fed::Replay => (ws(b) && *trailing < MAX_WS).then(|| S::Json { stack, trailing: 1 }),
+                    Fed::Reject => None,
+                }
+            }
+            S::Reasoning => Some(S::Reasoning),
+            S::Before { ws: count } | S::After { ws: count } => {
+                if !ws(b) || *count >= MAX_WS {
+                    return None;
+                }
+                Some(match state {
+                    S::Before { .. } => S::Before { ws: count + 1 },
+                    _ => S::After { ws: count + 1 },
+                })
+            }
+            S::QHead { pos } => {
+                (QWEN_HEAD[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == QWEN_HEAD.len() { S::QName { buf: Vec::new() } } else { S::QHead { pos: pos + 1 } }
+                })
+            }
+            S::QName { buf } => {
+                let tools = self.tools();
+                if b == b'>' {
+                    let tool = tools.iter().position(|t| t.name == *buf)? as u16;
+                    return Some(S::QNameNl { tool });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                tools.iter().any(|t| t.name.starts_with(&next)).then_some(S::QName { buf: next })
+            }
+            S::QNameNl { tool } => (b == b'\n').then(|| S::QTag { tool: *tool, seen: 0, buf: Vec::new() }),
+            S::QTag { tool, seen, buf } => {
+                let wire = &self.tools()[*tool as usize];
+                let mut next = buf.clone();
+                next.push(b);
+                let can_param = wire.params.iter().enumerate().any(|(i, _)| seen >> i & 1 == 0);
+                let can_end = wire.required & !seen == 0;
+                if can_param && QWEN_PARAM.starts_with(&next) {
+                    return Some(if next == QWEN_PARAM {
+                        S::QKey { tool: *tool, seen: *seen, buf: Vec::new() }
+                    } else {
+                        S::QTag { tool: *tool, seen: *seen, buf: next }
+                    });
+                }
+                if can_end && QWEN_FUNC_END.starts_with(&next) {
+                    return Some(if next == QWEN_FUNC_END { S::QFuncNl } else { S::QTag { tool: *tool, seen: *seen, buf: next } });
+                }
+                None
+            }
+            S::QKey { tool, seen, buf } => {
+                let wire = &self.tools()[*tool as usize];
+                if b == b'>' {
+                    let param = wire.params.iter().enumerate()
+                        .position(|(i, (name, _, _))| name == buf && seen >> i & 1 == 0)? as u16;
+                    return Some(S::QKeyNl { tool: *tool, seen: *seen, param });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                wire.params.iter().enumerate()
+                    .any(|(i, (name, _, _))| seen >> i & 1 == 0 && name.starts_with(&next))
+                    .then_some(S::QKey { tool: *tool, seen: *seen, buf: next })
+            }
+            S::QKeyNl { tool, seen, param } => (b == b'\n').then(|| self.value_state(*tool, *seen, *param, false)),
+            S::QStr { tool, seen, k, utf8 } => {
+                let k = *k as usize;
+                if *utf8 == 0 && QWEN_VALUE_END[k] == b {
+                    return Some(if k + 1 == QWEN_VALUE_END.len() {
+                        S::QParamNl { tool: *tool, seen: *seen }
+                    } else {
+                        S::QStr { tool: *tool, seen: *seen, k: k as u8 + 1, utf8: 0 }
+                    });
+                }
+                let utf8 = utf8_step(*utf8, b)?;
+                Some(S::QStr { tool: *tool, seen: *seen, k: u8::from(b == b'\n'), utf8 })
+            }
+            S::QJson { tool, seen, stack } => {
+                let mut stack = stack.clone();
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok if stack.is_empty() => Some(S::QEnd { tool: *tool, seen: *seen, pos: 0 }),
+                    Fed::Ok => Some(S::QJson { tool: *tool, seen: *seen, stack }),
+                    Fed::Replay => self.step_byte(&S::QEnd { tool: *tool, seen: *seen, pos: 0 }, b),
+                    Fed::Reject => None,
+                }
+            }
+            S::QEnd { tool, seen, pos } => {
+                (QWEN_VALUE_END[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == QWEN_VALUE_END.len() {
+                        S::QParamNl { tool: *tool, seen: *seen }
+                    } else {
+                        S::QEnd { tool: *tool, seen: *seen, pos: pos + 1 }
+                    }
+                })
+            }
+            S::QParamNl { tool, seen } => (b == b'\n').then(|| S::QTag { tool: *tool, seen: *seen, buf: Vec::new() }),
+            S::QFuncNl => (b == b'\n').then_some(S::AwaitClose),
+            S::AwaitClose => None,
+            S::GName { buf } => {
+                let mut next = buf.clone();
+                next.push(b);
+                self.tools().iter().any(|t| t.name.starts_with(&next)).then_some(S::GName { buf: next })
+            }
+            S::GKey { tool, seen, buf } => {
+                let mut next = buf.clone();
+                next.push(b);
+                self.tools()[*tool as usize].params.iter().enumerate()
+                    .any(|(i, (name, _, _))| seen >> i & 1 == 0 && name.starts_with(&next))
+                    .then_some(S::GKey { tool: *tool, seen: *seen, buf: next })
+            }
+            S::GAwait { .. } | S::GBetween { .. } => None,
+            S::GStr { tool, seen, param, utf8 } => {
+                Some(S::GStr { tool: *tool, seen: *seen, param: *param, utf8: utf8_step(*utf8, b)? })
+            }
+            S::GJson { tool, seen, stack } => {
+                let mut stack = stack.clone();
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok => Some(S::GJson { tool: *tool, seen: *seen, stack }),
+                    Fed::Replay | Fed::Reject => None,
+                }
+            }
+        }
+    }
+
+    /// Advance by one generated token.
+    pub fn advance(&self, state: &GrammarState, id: u32) -> Option<GrammarState> {
+        if let Some(bytes) = self.vocab.token_bytes(id) {
+            let mut state = state.clone();
+            for &b in bytes {
+                state = self.step_byte(&state, b)?;
+            }
+            Some(state)
+        } else {
+            self.step_special(state, id)
+        }
+    }
+
+    /// Free-text class of a state: tokens of this class are allowed without simulation.
+    fn fast_class(&self, state: &GrammarState) -> Option<u8> {
+        match state {
+            GrammarState::Reasoning => Some(0),
+            GrammarState::GStr { utf8: 0, .. } => Some(FLAG_UTF8),
+            GrammarState::QStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_NEWLINE | FLAG_UTF8),
+            GrammarState::Json { stack, .. } | GrammarState::QJson { stack, .. } | GrammarState::GJson { stack, .. }
+                if Schemas::plain_string_top(stack) => Some(FLAG_JSON_STRING_SAFE),
+            _ => None,
+        }
+    }
+
+    /// Allowed-token bitmap of `state` (cached).
+    pub fn mask(&self, state: &GrammarState) -> Arc<TokenMask> {
+        if let Some(mask) = self.cache.lock().expect("mask cache").get(state) {
+            return mask.clone();
+        }
+        let mask = Arc::new(self.compute_mask(state));
+        let mut cache = self.cache.lock().expect("mask cache");
+        if cache.len() >= MASK_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(state.clone(), mask.clone());
+        mask
+    }
+
+    fn compute_mask(&self, state: &GrammarState) -> TokenMask {
+        let vocab = &self.vocab;
+        let words = vocab.size.div_ceil(32);
+        let allowed: Vec<u32> = if let Some(class) = self.fast_class(state) {
+            vocab.ordinary.par_iter().copied().filter(|&id| {
+                (class == 0 || vocab.flags[id as usize] & class == class) || self.advance(state, id).is_some()
+            }).collect()
+        } else {
+            vocab.trie[0].children.par_iter().flat_map_iter(|&(b, child)| {
+                let mut out = Vec::new();
+                if let Some(next) = self.step_byte(state, b) {
+                    self.walk(child, &next, &mut out);
+                }
+                out
+            }).collect()
+        };
+        let mut mask = TokenMask { words: vec![0; words] };
+        for id in allowed {
+            mask.set(id);
+        }
+        for id in (0..vocab.size as u32).filter(|&id| vocab.token_bytes(id).is_none()) {
+            if self.step_special(state, id).is_some() {
+                mask.set(id);
+            }
+        }
+        mask
+    }
+
+    fn walk(&self, node: u32, state: &GrammarState, out: &mut Vec<u32>) {
+        let node = &self.vocab.trie[node as usize];
+        out.extend_from_slice(&node.tokens);
+        for &(b, child) in &node.children {
+            if let Some(next) = self.step_byte(state, b) {
+                self.walk(child, &next, out);
+            }
+        }
+    }
+}
+
+/// Per-lane cursor over a shared [`Grammar`].
+#[derive(Clone, Debug)]
+pub struct Constraint {
+    grammar: Arc<Grammar>,
+    state: GrammarState,
+}
+
+impl Constraint {
+    pub fn new(grammar: Arc<Grammar>) -> Self {
+        let state = grammar.start();
+        Self { grammar, state }
+    }
+
+    pub fn mask(&self) -> Arc<TokenMask> {
+        self.grammar.mask(&self.state)
+    }
+
+    pub fn advance(&mut self, id: u32) -> Result<(), GrammarError> {
+        self.state = self.grammar.advance(&self.state, id)
+            .ok_or_else(|| error(format!("token {id} violates the output grammar")))?;
+        Ok(())
+    }
+
+    pub fn accepting(&self) -> bool {
+        self.grammar.accepting(&self.state) || self.state == GrammarState::Dead
+    }
+
+    pub fn finished(&self) -> bool {
+        self.state == GrammarState::Dead
+    }
+
+    pub fn state(&self) -> &GrammarState {
+        &self.state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_vocab() -> Arc<Vocabulary> {
+        // 256 single bytes, a few multi-byte pieces and two specials (EOS 300, spare 301).
+        let mut bytes: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
+        for piece in ["{\"", "\":", "true", "null", "\"}", "  ", "12", "abc", "\n</parameter>\n"] {
+            bytes.push(Some(piece.as_bytes().to_vec()));
+        }
+        bytes.resize(300, None);
+        bytes.push(None);
+        bytes.push(None);
+        Arc::new(Vocabulary::new(bytes))
+    }
+
+    fn accepts(grammar: &Grammar, text: &str) -> bool {
+        let mut state = grammar.start();
+        for &b in text.as_bytes() {
+            match grammar.step_byte(&state, b) {
+                Some(next) => state = next,
+                None => return false,
+            }
+        }
+        grammar.step_special(&state, 300).is_some()
+    }
+
+    #[test]
+    fn json_object_accepts_objects_only() {
+        let g = Grammar::compile(&GrammarSpec::Json { schema: None, strict: false }, None, byte_vocab(), &[300]).unwrap();
+        assert!(accepts(&g, r#"{"a":[1,2.5e-3,{"b":null}],"c":"x\"\u00e9"}"#));
+        assert!(accepts(&g, "{ }"));
+        assert!(!accepts(&g, "[1]"));
+        assert!(!accepts(&g, r#"{"a":01}"#));
+        assert!(!accepts(&g, r#"{"a":1,}"#));
+        assert!(!accepts(&g, r#"{"a":1"#));
+    }
+
+    #[test]
+    fn schema_enforces_required_types_and_enums() {
+        let schema = serde_json::json!({
+            "type":"object",
+            "properties":{"n":{"type":"integer"},"kind":{"enum":["a","bc"]},"ok":{"type":"boolean"},
+                          "tags":{"type":"array","items":{"type":"string"}}},
+            "required":["n","kind"],
+            "additionalProperties": false
+        });
+        let g = Grammar::compile(&GrammarSpec::Json { schema: Some(schema), strict: false }, None, byte_vocab(), &[300]).unwrap();
+        assert!(accepts(&g, r#"{"n":12,"kind":"bc"}"#));
+        assert!(accepts(&g, r#"{"kind":"a","n":-3,"ok":true,"tags":["x",""]}"#));
+        assert!(!accepts(&g, r#"{"n":1.5,"kind":"a"}"#));
+        assert!(!accepts(&g, r#"{"n":1,"kind":"b"}"#));
+        assert!(!accepts(&g, r#"{"n":1}"#));
+        assert!(!accepts(&g, r#"{"n":1,"kind":"a","extra":1}"#));
+        assert!(!accepts(&g, r#"{"n":1,"n":2,"kind":"a"}"#));
+    }
+
+    #[test]
+    fn masks_match_byte_simulation() {
+        let g = Grammar::compile(&GrammarSpec::Json { schema: None, strict: false }, None, byte_vocab(), &[300]).unwrap();
+        let mut state = g.start();
+        for &b in br#"{"key":"va"# {
+            state = g.step_byte(&state, b).unwrap();
+        }
+        let mask = g.mask(&state);
+        for id in 0..302u32 {
+            assert_eq!(mask.allows(id), g.advance(&state, id).is_some(), "token {id}");
+        }
+        assert!(!mask.allows(300));
+        let start_mask = g.mask(&g.start());
+        for id in 0..302u32 {
+            assert_eq!(start_mask.allows(id), g.advance(&g.start(), id).is_some(), "token {id}");
+        }
+    }
+
+    #[test]
+    fn strings_and_keys_admit_only_valid_utf8() {
+        let g = Grammar::compile(&GrammarSpec::Json { schema: None, strict: false }, None, byte_vocab(), &[300]).unwrap();
+        assert!(accepts(&g, "{\"cl\u{e9}\":\"\u{65e5}\u{1f680}\"}"));
+        for bad in [&b"{\"a\":\"\xfd\"}"[..], b"{\"\xc3\":1}", b"{\"a\":\"\xe0\x80\x80\"}",
+                    b"{\"a\":\"\xed\xa0\x80\"}", b"{\"a\":\"\xf4\x90\x80\x80\"}", b"{\"\x80\":1}"] {
+            let mut state = Some(g.start());
+            for &b in bad {
+                state = state.and_then(|s| g.step_byte(&s, b));
+            }
+            assert!(state.is_none_or(|s| g.step_special(&s, 300).is_none()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn byte_level_alphabet_round_trips() {
+        assert_eq!(byte_level_decode("Ġhello").unwrap(), b" hello");
+        assert_eq!(byte_level_decode("Ċ").unwrap(), b"\n");
+        assert_eq!(byte_level_decode("ä½ł").unwrap(), "你".as_bytes());
+    }
+}

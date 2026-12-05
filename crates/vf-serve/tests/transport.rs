@@ -1,0 +1,1023 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use vf_serve::{
+    App,
+    backend::{
+        Asset, ContextScope, ContextStoreBackend, ImageEngineBackend, ImageJob, ImageRun, Memory,
+        Model, Prepared, Result, TextEngineBackend, TextRequest, TextRun, TextStep,
+    },
+    config::Config,
+    coordinator::Coordinator,
+    governor::DualGateBudget,
+    protocol::{OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent as E, StopReason},
+};
+
+#[derive(Default)]
+struct Mock {
+    rolled_back: AtomicUsize,
+    cancelled: AtomicUsize,
+    image_groups: AtomicUsize,
+    preheated: AtomicUsize,
+    sampled: AtomicUsize,
+    captured_schema: Mutex<Option<String>>,
+    trace: Mutex<Vec<&'static str>>,
+    scopes: Mutex<Vec<ContextScope>>,
+}
+
+struct Backend(Arc<Mock>);
+
+impl ContextStoreBackend for Backend {
+    fn contains_tip(&self, _: &ContextScope, _: &[u8; 32]) -> bool {
+        true
+    }
+    fn release_scope(&self, scope: &ContextScope) {
+        self.0.scopes.lock().unwrap().push(scope.clone());
+    }
+}
+
+impl TextEngineBackend for Backend {
+    fn models(&self) -> Vec<Model> {
+        vec![Model {
+            id: "fixture".into(),
+            max_position_embeddings: 1_048_576,
+        }]
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>> {
+        let array = request.input.as_array();
+        let input = request.input.as_str().unwrap_or_default().to_owned();
+        let has_image = array.is_some_and(|items| {
+            items.iter().any(|item| {
+                item["content"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|p| p["type"] == "input_image"))
+            })
+        });
+        let history = request.history.len();
+        if let Some(last) = request.history.last() {
+            assert_eq!(last.tip, Some([4; 32]));
+            assert_eq!(last.replay.first().unwrap().token_ids, [11, 45]);
+        }
+        let schema = match request.sampling.contract {
+            OutputContract::JsonSchema {
+                canonical_schema_json,
+                ..
+            } => {
+                *self.0.captured_schema.lock().unwrap() = Some(canonical_schema_json);
+                true
+            }
+            _ => false,
+        };
+        let mock = self.0.clone();
+        Ok(Prepared {
+            memory: Memory { wired: 2, peak: 5 },
+            start: Box::new(move || {
+                Ok(Box::new(TextFixture {
+                    mock,
+                    id: request.id,
+                    input,
+                    step: 0,
+                    history,
+                    has_image,
+                    schema,
+                    generate: request.generate,
+                    calls: if request.parallel_tool_calls {
+                        request.tools.len().min(2)
+                    } else {
+                        request.tools.len().min(1)
+                    },
+                }))
+            }),
+        })
+    }
+}
+
+struct TextFixture {
+    mock: Arc<Mock>,
+    id: String,
+    input: String,
+    step: usize,
+    history: usize,
+    calls: usize,
+    generate: bool,
+    schema: bool,
+    has_image: bool,
+}
+
+fn end(output_tokens: u64) -> E {
+    E::Completed {
+        output_tokens,
+        stop_reason: StopReason::EndTurn,
+        replay_segments: vec![ReplaySeg {
+            kind: ReplaySegKind::Content,
+            token_ids: vec![11, 45],
+            item_hash: [2; 32],
+        }],
+        tip_block_key: Some([4; 32]),
+    }
+}
+
+impl TextRun for TextFixture {
+    fn advance(&mut self) -> Result<TextStep> {
+        self.step += 1;
+        if self.step == 1 {
+            self.mock.trace.lock().unwrap().push("prefill");
+            let event = E::ResponseStarted {
+                response_id: self.id.clone(),
+                input_tokens: 10,
+                cached_tokens: (self.history * 5) as u64,
+            };
+            if !self.generate {
+                self.mock.preheated.fetch_add(1, Ordering::Relaxed);
+                return Ok(TextStep::Finished {
+                    events: vec![event],
+                    terminal: end(0),
+                });
+            }
+            return Ok(TextStep::Decode(vec![event]));
+        }
+        self.mock.trace.lock().unwrap().push("decode");
+        self.mock.sampled.fetch_add(1, Ordering::Relaxed);
+        if self.input == "slow" && self.step < 300 {
+            std::thread::sleep(Duration::from_millis(4));
+            return Ok(TextStep::Decode(vec![E::OutputTextDelta {
+                item_index: 0,
+                text: ".".into(),
+            }]));
+        }
+        if self.calls != 0 {
+            return match self.step {
+                2 => Ok(TextStep::Decode(
+                    std::iter::once(E::ReasoningDelta {
+                        item_index: 0,
+                        text: "consider".into(),
+                    })
+                    .chain((1..=self.calls).map(|i| E::ToolCallAdded {
+                        item_index: i as u32,
+                        call_id: format!("call_{i}"),
+                        name: format!("fn_{i}"),
+                    }))
+                    .collect(),
+                )),
+                3 => Ok(TextStep::Decode(
+                    (1..=self.calls)
+                        .map(|i| E::ToolCallArgsDelta {
+                            item_index: i as u32,
+                            call_id: format!("call_{i}"),
+                            delta: "{\"x\":".into(),
+                        })
+                        .collect(),
+                )),
+                4 => Ok(TextStep::Decode(
+                    (1..=self.calls)
+                        .rev()
+                        .map(|i| E::ToolCallArgsDelta {
+                            item_index: i as u32,
+                            call_id: format!("call_{i}"),
+                            delta: format!("{i}}}"),
+                        })
+                        .collect(),
+                )),
+                _ => Ok(TextStep::Finished {
+                    events: (1..=self.calls)
+                        .map(|i| E::ToolCallDone {
+                            item_index: i as u32,
+                            call_id: format!("call_{i}"),
+                            name: format!("fn_{i}"),
+                            arguments_json: format!("{{\"x\":{i}}}"),
+                        })
+                        .collect(),
+                    terminal: end(12),
+                }),
+            };
+        }
+        let text = if self.schema {
+            r#"{"ok":true}"#.into()
+        } else if self.has_image {
+            "image received".into()
+        } else {
+            format!("history={}", self.history)
+        };
+        Ok(TextStep::Finished {
+            events: vec![E::OutputTextDelta {
+                item_index: 0,
+                text,
+            }],
+            terminal: end(2),
+        })
+    }
+
+    fn interrupt(&mut self) -> E {
+        self.mock.rolled_back.fetch_add(1, Ordering::Relaxed);
+        E::Interrupted {
+            output_tokens: 0,
+            rolled_back_to_turn_start: true,
+        }
+    }
+}
+
+impl ImageEngineBackend for Backend {
+    fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+        let groups = match request {
+            ImageJob::Generate {
+                prompt, base, mask, ..
+            } => {
+                if prompt == "edit" {
+                    assert_eq!(base.as_deref(), Some("data:image/png;base64,AAEC"));
+                    assert_eq!(mask.as_deref(), Some("data:image/png;base64,AwQF"));
+                }
+                if prompt == "slow" { 180 } else { 3 }
+            }
+            ImageJob::Upscale { input, scale, .. } => {
+                assert!(input.starts_with("data:image/png;base64,"));
+                assert_eq!(scale, Some(2));
+                2
+            }
+        };
+        let mock = self.0.clone();
+        Ok(Prepared {
+            memory: Memory { wired: 3, peak: 7 },
+            start: Box::new(move || Ok(Box::new(ImageFixture { mock, groups }))),
+        })
+    }
+}
+
+struct ImageFixture {
+    mock: Arc<Mock>,
+    groups: usize,
+}
+
+impl ImageRun for ImageFixture {
+    fn advance(&mut self) -> Result<Option<Asset>> {
+        self.mock.trace.lock().unwrap().push("image");
+        self.mock.image_groups.fetch_add(1, Ordering::Relaxed);
+        self.groups -= 1;
+        if self.groups == 0 {
+            self.mock.trace.lock().unwrap().push("image_done");
+            return Ok(Some(Asset {
+                media_type: "image/png",
+                bytes: vec![137, 80, 78, 71],
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(7));
+        Ok(None)
+    }
+    fn cancel(&mut self) {
+        self.mock.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Harness {
+    app: Arc<App>,
+    mock: Arc<Mock>,
+    base: String,
+    client: Client,
+    server: JoinHandle<()>,
+    dir: tempfile::TempDir,
+}
+
+impl Harness {
+    async fn start(websocket: bool, available: u64) -> Self {
+        let budget = DualGateBudget {
+            metal_cap_bytes: 64,
+            policy_cap_bytes: 100,
+            os_reserve_bytes: 10,
+            max_active_lanes: 16,
+        };
+        Self::start_budget(websocket, available, budget).await
+    }
+
+    async fn start_budget(websocket: bool, available: u64, budget: DualGateBudget) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            database: dir.path().join("test.db"),
+            websocket,
+            ..Config::default()
+        };
+        let mock = Arc::new(Mock::default());
+        let device =
+            Coordinator::new(budget, Duration::from_millis(150), move || available).unwrap();
+        let backend = Arc::new(Backend(mock.clone()));
+        let app = App::with_context(
+            config,
+            Some("fixture-token"),
+            backend.clone(),
+            backend.clone(),
+            device,
+            backend,
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = app.router();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build()
+            .unwrap();
+        Self {
+            app,
+            mock,
+            base,
+            client,
+            server,
+            dir,
+        }
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}{path}", self.base))
+            .bearer_auth("fixture-token")
+    }
+
+    fn get(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(format!("{}{path}", self.base))
+            .bearer_auth("fixture-token")
+    }
+
+    async fn ws(&self) -> Socket {
+        let mut req = format!("ws{}/v1/responses", &self.base[4..])
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Authorization", "Bearer fixture-token".parse().unwrap());
+        connect_async(req).await.unwrap().0
+    }
+
+    async fn value(&self, path: &str, request: Value) -> Value {
+        self.post(path)
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    fn sql(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join("test.db")).unwrap()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.app.begin_shutdown();
+        self.server.abort();
+    }
+}
+
+async fn until(pred: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !pred() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the expected condition was not reached");
+}
+
+fn data_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn responses_sse_history_parallel_tools_schema_and_chat() {
+    let h = Harness::start(true, 1000).await;
+    let parent = h
+        .value("/v1/responses", json!({"model":"fixture","input":"first"}))
+        .await;
+    assert_eq!(parent["status"], "completed");
+    let chained = h.value("/v1/responses", json!({
+        "model":"fixture","input":"second","previous_response_id":parent["id"],"store":false,
+        "max_output_tokens":1_048_576,
+    })).await;
+    assert_eq!(chained["usage"]["input_tokens_details"]["cached_tokens"], 5);
+    assert_eq!(chained["output"][0]["content"][0]["text"], "history=1");
+    let tools = json!([{"type":"function","name":"fn_1"},{"type":"function","name":"fn_2"}]);
+    let response = h
+        .post("/v1/responses")
+        .json(&json!({
+            "model":"fixture","input":"tools","tools":tools,"stream":true,
+            "reasoning":{"summary":"auto"},"store":false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    let events = data_events(&response.text().await.unwrap());
+    let kinds: Vec<_> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(&kinds[..2], &["response.created", "response.in_progress"]);
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|&&k| k == "response.function_call_arguments.delta")
+            .count(),
+        4
+    );
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|&&k| k == "response.function_call_arguments.done")
+            .count(),
+        2
+    );
+    assert!(kinds.contains(&"response.reasoning_summary_text.delta"));
+    assert_eq!(kinds.last(), Some(&"response.completed"));
+    for (i, event) in events.iter().enumerate() {
+        assert_eq!(event["sequence_number"], i);
+    }
+    for index in [1, 2] {
+        let item: Vec<_> = events
+            .iter()
+            .filter(|e| e["output_index"] == index)
+            .map(|e| e["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            item,
+            [
+                "response.output_item.added",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+                "response.output_item.done"
+            ]
+        );
+    }
+    let structured = h
+        .value(
+            "/v1/responses",
+            json!({
+                "model":"fixture","input":"structure","store":false,
+                "text":{"format":{"type":"json_schema","name":"status","schema":{
+                    "type":"object","required":["ok"],"properties":{"ok":{"type":"boolean"}}
+                }}}
+            }),
+        )
+        .await;
+    assert_eq!(
+        structured["output"][0]["content"][0]["text"],
+        r#"{"ok":true}"#
+    );
+    assert_eq!(
+        *h.mock.captured_schema.lock().unwrap(),
+        Some(
+            r#"{"properties":{"ok":{"type":"boolean"}},"required":["ok"],"type":"object"}"#.into()
+        )
+    );
+    let vision = h.value("/v1/responses", json!({"model":"fixture","store":false,"input":[
+        {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAEC"}]}
+    ]})).await;
+    assert_eq!(vision["output"][0]["content"][0]["text"], "image received");
+    let chat_tools = json!([{"type":"function","function":{"name":"fn_1"}},
+        {"type":"function","function":{"name":"fn_2"}}]);
+    let chat = h
+        .post("/v1/chat/completions")
+        .json(&json!({
+            "model":"fixture","stream":true,"stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":"Call tools"}],"tools":chat_tools,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(chat.contains("data: [DONE]"));
+    let chunks = data_events(&chat);
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["reasoning_content"] == "consider")
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["tool_calls"][0]["id"] == "call_2")
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "tool_calls")
+    );
+    assert!(chunks.iter().any(|c| c["usage"]["total_tokens"] == 22));
+    let sql = h.sql();
+    assert_eq!(
+        sql.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(
+        sql.query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        1
+    );
+    eprintln!(
+        "Responses: {kinds:?}; Chat chunks: {}; SQLite: WAL, one durable turn",
+        chunks.len()
+    );
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn ws_send(ws: &mut Socket, value: Value) {
+    ws.send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn ws_next(ws: &mut Socket) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = ws.next().await.expect("socket closed").unwrap();
+            if let Message::Text(text) = frame {
+                return serde_json::from_str(&text).unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn ws_terminal(ws: &mut Socket) -> Value {
+    loop {
+        let frame = ws_next(ws).await;
+        if matches!(
+            frame["type"].as_str(),
+            Some("response.completed" | "response.incomplete" | "response.failed" | "error")
+        ) {
+            return frame;
+        }
+    }
+}
+
+#[tokio::test]
+async fn websocket_is_idle_free_and_supports_private_prewarm_and_rollback() {
+    let h = Harness::start(true, 1000).await;
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(h.ws().await);
+    }
+    assert_eq!(h.app.device.active_lanes(), 0);
+    assert_eq!(h.app.device.ticks(), [0, 0, 0]);
+    let mut ws = h.ws().await;
+    ws_send(&mut ws, json!({"type":"response.create","model":"fixture","store":false,"generate":false,"input":"warm"})).await;
+    let preheat = ws_terminal(&mut ws).await;
+    assert_eq!(preheat["type"], "response.completed");
+    assert_eq!(h.mock.preheated.load(Ordering::Relaxed), 1);
+    assert_eq!(h.mock.sampled.load(Ordering::Relaxed), 0);
+    let parent = preheat["response"]["id"].clone();
+    ws_send(
+        &mut ws,
+        json!({"type":"response.create","model":"fixture","store":false,
+        "previous_response_id":parent,"input":[]}),
+    )
+    .await;
+    let continuation = ws_terminal(&mut ws).await;
+    assert_eq!(
+        continuation["response"]["output"][0]["content"][0]["text"],
+        "history=1"
+    );
+
+    ws_send(
+        &mut ws,
+        json!({"type":"response.create","model":"fixture","store":false,"input":"slow"}),
+    )
+    .await;
+    let id = ws_next(&mut ws).await["response"]["id"].clone();
+    loop {
+        if ws_next(&mut ws).await["type"] == "response.output_text.delta" {
+            break;
+        }
+    }
+    for kind in ["response.interrupt", "response.cancel"] {
+        ws_send(
+            &mut ws,
+            json!({"type":kind,"response_id":id,"mode":"discard_partial_items"}),
+        )
+        .await;
+        loop {
+            let frame = ws_next(&mut ws).await;
+            if frame["type"] == "response.interrupt.accepted" {
+                assert_eq!(frame["response_id"], id);
+                break;
+            }
+            assert_ne!(frame["type"], "response.interrupt.failed");
+        }
+        if kind == "response.interrupt" {
+            let terminal = ws_terminal(&mut ws).await;
+            assert_eq!(
+                terminal["response"]["incomplete_details"]["reason"],
+                "cancelled"
+            );
+            assert_eq!(terminal["response"]["output"], json!([]));
+        }
+    }
+    assert_eq!(h.mock.rolled_back.load(Ordering::Relaxed), 1);
+    ws_send(
+        &mut ws,
+        json!({"type":"response.create","model":"fixture","stream_id":"named"}),
+    )
+    .await;
+    assert_eq!(
+        ws_next(&mut ws).await["error"]["code"],
+        "unsupported_named_stream"
+    );
+    ws_send(&mut ws, json!({"type":"response.steer"})).await;
+    assert_eq!(ws_next(&mut ws).await["error"]["code"], "unsupported_steer");
+    drop(ws);
+    until(|| !h.mock.scopes.lock().unwrap().is_empty() && h.app.device.active_lanes() == 0).await;
+    let mut another = h.ws().await;
+    ws_send(&mut another, json!({"type":"response.create","model":"fixture","store":false,"previous_response_id":parent})).await;
+    assert_eq!(
+        ws_terminal(&mut another).await["error"]["code"],
+        "previous_response_not_found"
+    );
+    assert_eq!(
+        h.sql()
+            .query_row("SELECT count(*) FROM responses", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        h.get("/v1/realtime").send().await.unwrap().status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    eprintln!(
+        "32 idle sockets: 0 lanes, 0 ticks; prewarm: 0 samples; disconnect: 0 response rows; rollback: 1"
+    );
+}
+
+#[tokio::test]
+async fn websocket_switch_and_admission_status() {
+    let h = Harness::start(false, 12).await;
+    let unauthenticated = h
+        .client
+        .get(format!("{}/v1/responses", h.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.get("/v1/responses").send().await.unwrap().status(),
+        StatusCode::UPGRADE_REQUIRED
+    );
+    let response = h
+        .post("/v1/responses")
+        .json(&json!({"model":"fixture","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "1");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "memory_pressure"
+    );
+    assert_eq!(h.app.device.active_lanes(), 0);
+}
+
+#[tokio::test]
+async fn image_jobs_edits_upscale_and_text_priority() {
+    let h = Harness::start(true, 1000).await;
+    let response = h
+        .post("/vf/v1/image-jobs")
+        .json(&json!({"prompt":"slow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    until(|| h.mock.image_groups.load(Ordering::Relaxed) >= 2).await;
+    let text = h
+        .value(
+            "/v1/responses",
+            json!({"model":"fixture","input":"foreground"}),
+        )
+        .await;
+    assert_eq!(text["status"], "completed");
+    {
+        let trace = h.mock.trace.lock().unwrap();
+        let prefill = trace.iter().position(|x| *x == "prefill").unwrap();
+        assert_eq!(
+            trace[prefill - 1..=prefill + 1],
+            ["image", "prefill", "decode"]
+        );
+        assert!(!trace.contains(&"image_done"));
+        eprintln!("Fence order: {:?}", &trace[prefill - 1..=prefill + 1]);
+    }
+    let poll: Value = h.get(&location).send().await.unwrap().json().await.unwrap();
+    assert_eq!(poll["status"], "running");
+    let cancelled: Value = h
+        .client
+        .delete(format!("{}{location}", h.base))
+        .bearer_auth("fixture-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    until(|| h.mock.cancelled.load(Ordering::Relaxed) == 1).await;
+
+    let upload = |bytes| {
+        reqwest::multipart::Part::bytes(bytes)
+            .file_name("test.png")
+            .mime_str("image/png")
+            .unwrap()
+    };
+    let form = reqwest::multipart::Form::new()
+        .text("prompt", "edit")
+        .part("image", upload(vec![0, 1, 2]))
+        .part("mask", upload(vec![3, 4, 5]));
+    let edit: Value = h
+        .post("/v1/images/edits")
+        .multipart(form)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edit["data"][0]["b64_json"], "iVBORw==");
+    let asset = h
+        .value(
+            "/vf/v1/images/upscale",
+            json!({"input":"data:image/png;base64,AAEC",
+        "scale":2,"response_format":"url"}),
+        )
+        .await;
+    let file = h
+        .get(asset["data"][0]["url"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(file.headers()["content-type"], "image/png");
+    assert_eq!(file.bytes().await.unwrap().as_ref(), [137, 80, 78, 71]);
+}
+
+#[tokio::test]
+async fn dropping_clients_cancels_running_http_work() {
+    let h = Harness::start(true, 1000).await;
+    let response = h
+        .post("/v1/responses")
+        .json(&json!({
+            "model":"fixture","input":"slow","stream":true,"store":false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut stream = response.bytes_stream();
+    let _ = stream.next().await.unwrap().unwrap();
+    until(|| h.mock.sampled.load(Ordering::Relaxed) > 0).await;
+    drop(stream);
+    until(|| h.mock.rolled_back.load(Ordering::Relaxed) == 1 && h.app.device.active_lanes() == 0)
+        .await;
+
+    for (i, route) in ["/v1/images/generations", "/v1/images/edits"]
+        .into_iter()
+        .enumerate()
+    {
+        let input = r#"{"prompt":"slow","base":"data:image/png;base64,AAEC"}"#;
+        let mut stream = TcpStream::connect(&h.base[7..]).await.unwrap();
+        stream.write_all(format!("POST {route} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{input}", input.len()).as_bytes()).await.unwrap();
+        let groups = h.mock.image_groups.load(Ordering::Relaxed);
+        until(|| h.mock.image_groups.load(Ordering::Relaxed) > groups).await;
+        drop(stream);
+        until(|| {
+            h.mock.cancelled.load(Ordering::Relaxed) == i + 1 && h.app.device.active_lanes() == 0
+        })
+        .await;
+    }
+    eprintln!("HTTP disconnect: 1 text rollback, 2 image cancellations, 0 active lanes");
+}
+
+#[tokio::test]
+async fn websocket_queue_is_bounded_and_drains_fifo() {
+    let h = Harness::start(true, 1000).await;
+    let mut socket = h.ws().await;
+    ws_send(
+        &mut socket,
+        json!({"type":"response.create","model":"fixture","store":false,"input":"slow"}),
+    )
+    .await;
+    let id = ws_next(&mut socket).await["response"]["id"].clone();
+    for i in 0..5 {
+        ws_send(
+            &mut socket,
+            json!({"type":"response.create","model":"fixture","store":false,
+            "generate":false,"instructions":i.to_string(),"input":"warm"}),
+        )
+        .await;
+    }
+    loop {
+        let frame = ws_next(&mut socket).await;
+        if frame["type"] == "error" {
+            assert_eq!(frame["error"]["code"], "queue_full");
+            break;
+        }
+    }
+    assert_eq!(h.app.device.active_lanes(), 1);
+    ws_send(
+        &mut socket,
+        json!({"type":"response.cancel","response_id":id}),
+    )
+    .await;
+    assert_eq!(
+        ws_terminal(&mut socket).await["type"],
+        "response.incomplete"
+    );
+    for i in 0..4 {
+        let done = ws_terminal(&mut socket).await;
+        assert_eq!(done["type"], "response.completed");
+        assert_eq!(done["response"]["instructions"], i.to_string());
+    }
+    assert_eq!(h.mock.preheated.load(Ordering::Relaxed), 4);
+    eprintln!("WebSocket FIFO: 4 admitted, 1 rejected with queue_full");
+}
+
+#[tokio::test]
+async fn durable_metadata_owns_the_database_exclusively() {
+    let h = Harness::start(true, 1000).await;
+    let another = vf_serve::store::Store::open(h.dir.path().join("test.db")).await;
+    assert_eq!(another.err().unwrap().code, "storage_unavailable");
+    let response = h
+        .value("/v1/responses", json!({"model":"fixture","input":"hello"}))
+        .await;
+    assert_eq!(response["status"], "completed");
+}
+
+#[tokio::test]
+async fn image_job_completes_and_publishes_its_asset_atomically() {
+    let h = Harness::start(true, 1000).await;
+    let response = h
+        .post("/vf/v1/image-jobs")
+        .json(&json!({"prompt":"complete"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    let complete = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let status: Value = h.get(&location).send().await.unwrap().json().await.unwrap();
+            if status["status"] == "completed" {
+                break status;
+            }
+            assert!(matches!(
+                status["status"].as_str(),
+                Some("running" | "queued")
+            ));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let asset = format!("/vf/v1/assets/{}", complete["asset_id"].as_str().unwrap());
+    assert_eq!(
+        h.get(&asset)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        [137, 80, 78, 71]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_reaches_the_device_while_metadata_is_busy() {
+    let h = Harness::start(true, 1000).await;
+    let accepted = h
+        .post("/vf/v1/image-jobs")
+        .json(&json!({"prompt":"slow"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+    let path = accepted.headers()["location"].to_str().unwrap();
+    until(|| h.mock.image_groups.load(Ordering::Relaxed) > 0).await;
+
+    let db = h.sql();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut client = TcpStream::connect(&h.base[7..]).await.unwrap();
+    client.write_all(format!("DELETE {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer fixture-token\r\n\r\n").as_bytes())
+        .await.unwrap();
+    until(|| h.mock.cancelled.load(Ordering::Relaxed) == 1).await;
+    drop(client);
+    db.execute_batch("ROLLBACK").unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let row: Value = h.get(path).send().await.unwrap().json().await.unwrap();
+            if row["status"] == "cancelled" {
+                assert_eq!(row["asset_id"], Value::Null);
+                break;
+            }
+            assert_eq!(row["status"], "running");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn admission_checks_wired_and_process_caps_and_releases_saturated_lanes() {
+    let budget = DualGateBudget {
+        metal_cap_bytes: 64,
+        policy_cap_bytes: 100,
+        os_reserve_bytes: 10,
+        max_active_lanes: 1,
+    };
+    for budget in [
+        DualGateBudget {
+            metal_cap_bytes: 1,
+            ..budget
+        },
+        DualGateBudget {
+            policy_cap_bytes: 4,
+            ..budget
+        },
+    ] {
+        let h = Harness::start_budget(true, 1000, budget).await;
+        let denied = h
+            .post("/v1/responses")
+            .json(&json!({"model":"fixture","input":"test"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(denied.headers()["retry-after"], "1");
+        assert_eq!(
+            denied.json::<Value>().await.unwrap()["error"]["code"],
+            "memory_pressure"
+        );
+        assert_eq!(h.app.device.active_lanes(), 0);
+    }
+    let h = Harness::start_budget(true, 1000, budget).await;
+    let occupied = h
+        .post("/v1/responses")
+        .json(&json!({"model":"fixture","input":"slow","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(occupied.status(), StatusCode::OK);
+    let denied = h
+        .post("/v1/responses")
+        .json(&json!({"model":"fixture","input":"second"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(denied.headers()["retry-after"], "1");
+    drop(occupied);
+    until(|| h.app.device.active_lanes() == 0).await;
+    assert_eq!(
+        h.value("/v1/responses", json!({"model":"fixture","input":"retry"}))
+            .await["status"],
+        "completed"
+    );
+}

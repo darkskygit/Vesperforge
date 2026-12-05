@@ -1,0 +1,365 @@
+//! `vesperforge-upscale`: standalone super-resolution of image files.
+//!
+//! ```text
+//! vesperforge-upscale -w RealESRGAN_x4plus.pth -i in.jpg -o out.png
+//! vesperforge-upscale --inspect up2x-latest-no-denoise.pth
+//! vesperforge-upscale --convert pro-conservative-up3x.pth pro3x.safetensors
+//! vesperforge-upscale --self-test
+//! ```
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use super::{
+    Arch, Precision, RunOptions, Tiling, Upscaler, arch_of, gpu_memory, parse_kind, prepare, pth, reset_peak_memory,
+    synthetic_checkpoint,
+};
+use crate::image_job::{EncodeFormat, ImageFrame};
+use crate::protocol::UpscaleModelKind;
+
+pub const USAGE: &str = "\
+vesperforge-upscale: native Apple MLX Real-ESRGAN / Real-CUGAN super-resolution
+
+USAGE:
+  vesperforge-upscale -w <weights> -i <input> -o <output> [options]
+  vesperforge-upscale --inspect <weights>
+  vesperforge-upscale --convert <weights> <out.safetensors>
+  vesperforge-upscale --self-test [--size N] [--tile N]
+
+WEIGHTS:
+  .safetensors, PyTorch ZIP .pth (params_ema/params wrappers) or legacy .pth
+  (Real-CUGAN). The architecture is detected from the tensors:
+  RealESRGAN_x4plus, RealESRGAN_x2plus, RealESRGAN_x4plus_anime_6B,
+  realesr-general-x4v3, Real-CUGAN up2x/up3x/up4x and Pro up2x/up3x.
+
+OPTIONS:
+  -w, --weights <path>   checkpoint
+  -i, --input <path>     PNG / JPEG / WebP / HEIC / TIFF input
+  -o, --output <path>    output; the format follows the extension
+  -m, --model <name>     expected product (e.g. realesr-general-x4v3,
+                         real_cugan_pro3x); rejects mismatching weights
+      --tile <px>        core tile size in input pixels (default 512)
+      --whole            one pass over the whole image (no tiling)
+      --halo <px>        independent tiles with this halo (approximate below
+                         the receptive field; default is exact tiling)
+      --fp32             FP32 execution (default FP16)
+      --no-clamp         keep values outside [0, 1] before 8-bit encoding
+      --format <f>       png | jpeg | webp | tiff (overrides the extension)
+      --quality <q>      lossy quality 0..1 (default 0.92)
+      --json             print the receipt as one JSON object
+  -h, --help             this help
+";
+
+#[derive(Debug, Default)]
+struct Args {
+    weights: Option<PathBuf>,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    model: Option<UpscaleModelKind>,
+    tile: u32,
+    whole: bool,
+    halo: Option<u32>,
+    fp32: bool,
+    no_clamp: bool,
+    format: Option<EncodeFormat>,
+    quality: f32,
+    json: bool,
+    inspect: Option<PathBuf>,
+    convert: Option<(PathBuf, PathBuf)>,
+    self_test: bool,
+    size: u32,
+    help: bool,
+}
+
+fn parse(argv: &[String]) -> Result<Args, String> {
+    let mut a = Args { tile: 512, quality: 0.92, size: 96, ..Args::default() };
+    let mut it = argv.iter();
+    let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| {
+        it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => a.help = true,
+            "-w" | "--weights" => a.weights = Some(value(&mut it, arg)?.into()),
+            "-i" | "--input" => a.input = Some(value(&mut it, arg)?.into()),
+            "-o" | "--output" => a.output = Some(value(&mut it, arg)?.into()),
+            "-m" | "--model" => {
+                let v = value(&mut it, arg)?;
+                a.model = Some(parse_kind(&v).ok_or_else(|| format!("unknown model {v}"))?);
+            }
+            "--tile" => a.tile = number(&value(&mut it, arg)?, arg)?,
+            "--size" => a.size = number(&value(&mut it, arg)?, arg)?,
+            "--halo" => a.halo = Some(number(&value(&mut it, arg)?, arg)?),
+            "--whole" => a.whole = true,
+            "--fp32" => a.fp32 = true,
+            "--no-clamp" => a.no_clamp = true,
+            "--json" => a.json = true,
+            "--format" => {
+                let v = value(&mut it, arg)?;
+                a.format = Some(
+                    EncodeFormat::from_extension(std::path::Path::new(&format!("x.{v}")))
+                        .ok_or_else(|| format!("unknown format {v}"))?,
+                );
+            }
+            "--quality" => {
+                let v = value(&mut it, arg)?;
+                a.quality = v.parse().map_err(|_| format!("invalid --quality {v}"))?;
+            }
+            "--inspect" => a.inspect = Some(value(&mut it, arg)?.into()),
+            "--convert" => {
+                let src = value(&mut it, arg)?;
+                let dst = value(&mut it, arg)?;
+                a.convert = Some((src.into(), dst.into()));
+            }
+            "--self-test" => a.self_test = true,
+            other => return Err(format!("unknown argument {other} (see --help)")),
+        }
+    }
+    if a.tile == 0 {
+        return Err("--tile must be positive".into());
+    }
+    Ok(a)
+}
+
+fn number(v: &str, flag: &str) -> Result<u32, String> {
+    v.parse().map_err(|_| format!("invalid {flag} {v}"))
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn mib(bytes: usize) -> f64 {
+    bytes as f64 / (1u64 << 20) as f64
+}
+
+/// Peak resident set size of this process in bytes.
+pub fn peak_rss() -> usize {
+    // SAFETY: getrusage fills a zeroed struct.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return 0;
+    }
+    // macOS reports bytes.
+    usage.ru_maxrss as usize
+}
+
+fn options(a: &Args) -> RunOptions {
+    let tiling = match (a.whole, a.halo) {
+        (true, _) => Tiling::Whole,
+        (false, Some(h)) => Tiling::Halo(h),
+        (false, None) => Tiling::Exact,
+    };
+    RunOptions { tiling, tile: a.tile, clamp: !a.no_clamp }
+}
+
+/// Runs the CLI with arguments after the program name.
+pub fn run(argv: &[String]) -> Result<(), String> {
+    let a = parse(argv)?;
+    if a.help || argv.is_empty() {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    if let Some(path) = &a.inspect {
+        return inspect(path);
+    }
+    if let Some((src, dst)) = &a.convert {
+        return convert(src, dst);
+    }
+    if a.self_test {
+        return self_test(&a);
+    }
+    let weights = a.weights.as_ref().ok_or("missing --weights")?;
+    let input = a.input.as_ref().ok_or("missing --input")?;
+    let output = a.output.as_ref().ok_or("missing --output")?;
+    let precision = if a.fp32 { Precision::Fp32 } else { Precision::Fp16 };
+
+    let t0 = Instant::now();
+    let upscaler = Upscaler::load(weights, a.model, precision).map_err(|e| e.to_string())?;
+    let t_load = t0.elapsed();
+    let t1 = Instant::now();
+    let frame = ImageFrame::read(input).map_err(|e| e.to_string())?;
+    let (iw, ih, alpha) = (frame.width(), frame.height(), frame.has_alpha());
+    let t_decode = t1.elapsed();
+    reset_peak_memory();
+    let mut yields = 0u64;
+    let t2 = Instant::now();
+    let (out, stats) = upscaler.run(frame, &options(&a), &mut || yields += 1).map_err(|e| e.to_string())?;
+    let t_run = t2.elapsed();
+    let (_, gpu_peak, _) = gpu_memory();
+    let t3 = Instant::now();
+    out.write(output, a.format, a.quality).map_err(|e| e.to_string())?;
+    let t_encode = t3.elapsed();
+    let receipt = serde_json::json!({
+        "model": upscaler.arch().family(),
+        "kind": upscaler.arch().kind(),
+        "arch": format!("{:?}", upscaler.arch()),
+        "precision": format!("{precision:?}"),
+        "tiling": format!("{:?}", options(&a).tiling),
+        "tile": a.tile,
+        "input": [iw, ih],
+        "alpha": alpha,
+        "output": [out.width(), out.height()],
+        "tiles": stats.tiles,
+        "yields": yields,
+        "se_barriers": stats.se_barriers,
+        "halo_px": stats.halo,
+        "load_ms": ms(t_load),
+        "decode_ms": ms(t_decode),
+        "upscale_ms": ms(t_run),
+        "encode_write_ms": ms(t_encode),
+        "gpu_peak_mib": mib(gpu_peak),
+        "rss_peak_mib": mib(peak_rss()),
+    });
+    if a.json {
+        println!("{receipt}");
+    } else {
+        println!(
+            "{} {}x{} -> {}x{} ({:?}, {:?}, tile {}): load {:.1} ms, decode {:.1} ms, upscale {:.1} ms, \
+             encode+write {:.1} ms; {} tiles, {} yields, {} SE barriers; GPU peak {:.1} MiB, RSS peak {:.1} MiB",
+            upscaler.arch().family(),
+            iw,
+            ih,
+            out.width(),
+            out.height(),
+            precision,
+            options(&a).tiling,
+            a.tile,
+            ms(t_load),
+            ms(t_decode),
+            ms(t_run),
+            ms(t_encode),
+            stats.tiles,
+            yields,
+            stats.se_barriers,
+            mib(gpu_peak),
+            mib(peak_rss()),
+        );
+    }
+    Ok(())
+}
+
+fn inspect(path: &std::path::Path) -> Result<(), String> {
+    let checkpoint = pth::load(path).map_err(|e| e.to_string())?;
+    let prepared = prepare(&checkpoint, None).map_err(|e| e.to_string())?;
+    let params: usize = prepared.tensors.iter().map(|t| t.data.len()).sum();
+    println!(
+        "{}",
+        serde_json::json!({
+            "container": format!("{:?}", checkpoint.container),
+            "wrapper": checkpoint.wrapper,
+            "scalars": checkpoint.scalars,
+            "metadata": checkpoint.metadata,
+            "family": prepared.arch.family(),
+            "arch": format!("{:?}", prepared.arch),
+            "kind": prepared.arch.kind(),
+            "scale": prepared.arch.scale(),
+            "exact_halo_px": prepared.arch.exact_halo(),
+            "tensors": prepared.tensors.len(),
+            "parameters": params,
+        })
+    );
+    Ok(())
+}
+
+fn convert(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    let checkpoint = pth::load(src).map_err(|e| e.to_string())?;
+    let prepared = prepare(&checkpoint, None).map_err(|e| e.to_string())?;
+    let mut out = pth::Checkpoint::default();
+    for t in &prepared.tensors {
+        let data = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        out.tensors.insert(t.name.clone(), pth::Tensor { dtype: pth::DType::F32, shape: t.shape.clone(), data });
+    }
+    let mut meta = BTreeMap::from([("vf.upscale.arch".to_owned(), format!("{:?}", prepared.arch))]);
+    if let Arch::Cugan { pro: true, .. } = prepared.arch {
+        meta.insert("vf.cugan.pro".into(), "true".into());
+    }
+    fs::write(dst, pth::write_safetensors(&out, &meta)).map_err(|e| e.to_string())?;
+    println!("{} -> {} ({})", src.display(), dst.display(), prepared.arch.family());
+    Ok(())
+}
+
+/// Synthetic weights for every registered topology, written to and read back
+/// from all three containers, then tiled vs whole parity on the GPU.
+fn self_test(a: &Args) -> Result<(), String> {
+    use UpscaleModelKind as K;
+    let size = a.size.max(8);
+    let (w, h) = (size + 7, size - 3);
+    let pixels: Vec<u8> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let r = 127.5 + 100.0 * (x * 0.21).sin() * (y * 0.13).cos();
+            let g = 127.5 + 90.0 * ((x + y) * 0.07).sin();
+            let b = ((x as u32 * 37 + y as u32 * 11) % 256) as f32;
+            [r as u8, g as u8, b as u8]
+        })
+        .collect();
+    let mut failed = 0;
+    for kind in [
+        K::RealEsrganX4Plus,
+        K::RealEsrganX2Plus,
+        K::RealEsrganAnime6B,
+        K::RealEsrganGeneralX4V3,
+        K::RealCugan2x,
+        K::RealCugan3x,
+        K::RealCugan4x,
+        K::RealCuganPro2x,
+        K::RealCuganPro3x,
+    ] {
+        let arch = arch_of(kind);
+        let checkpoint = synthetic_checkpoint(arch, 7, pth::DType::F16);
+        let specs = pth::synth::specs_of(&checkpoint);
+        let pro = matches!(arch, Arch::Cugan { pro: true, .. });
+        let bytes = match arch {
+            Arch::Cugan { pro: false, .. } => pth::synth::torch_legacy(&specs, false),
+            Arch::Cugan { .. } => pth::synth::torch_zip(&specs, None, pro, true),
+            _ => pth::synth::torch_zip(&specs, Some("params_ema"), false, false),
+        };
+        let upscaler = Upscaler::from_bytes(&bytes, Some(kind), Precision::Fp16).map_err(|e| e.to_string())?;
+        let frame = || ImageFrame::from_rgb8(w, h, pixels.clone()).map_err(|e| e.to_string());
+        let run = |tiling| {
+            let options = RunOptions { tiling, tile: a.tile.min(size / 2).max(8), clamp: true };
+            let t = Instant::now();
+            let (out, stats) = upscaler.run(frame()?, &options, &mut || {}).map_err(|e| e.to_string())?;
+            Ok::<_, String>((out.to_f32().map_err(|e| e.to_string())?, stats, t.elapsed()))
+        };
+        let (whole, _, tw) = run(Tiling::Whole)?;
+        let (tiled, stats, tt) = run(Tiling::Exact)?;
+        let (psnr, max) = compare(&whole, &tiled);
+        let ok = psnr > 115.0 && max <= 1.0 / 255.0;
+        failed += usize::from(!ok);
+        println!(
+            "{:<24} whole {:>7.1} ms | exact tiles {:>3} ({} SE barriers) {:>7.1} ms | PSNR {} dB, max |d| {:.2e} {}",
+            format!("{kind:?}"),
+            ms(tw),
+            stats.tiles,
+            stats.se_barriers,
+            ms(tt),
+            if psnr.is_infinite() { "inf".to_owned() } else { format!("{psnr:.1}") },
+            max,
+            if ok { "ok" } else { "FAIL" }
+        );
+    }
+    if failed > 0 {
+        return Err(format!("{failed} topologies failed tiled-vs-whole parity"));
+    }
+    Ok(())
+}
+
+/// PSNR (peak 1.0) and max absolute difference of two images.
+pub fn compare(a: &[f32], b: &[f32]) -> (f64, f64) {
+    assert_eq!(a.len(), b.len(), "compared images differ in size");
+    let mut sse = 0.0f64;
+    let mut max = 0.0f64;
+    for (&x, &y) in a.iter().zip(b) {
+        let d = f64::from(x) - f64::from(y);
+        sse += d * d;
+        max = max.max(d.abs());
+    }
+    let mse = sse / a.len().max(1) as f64;
+    (if mse == 0.0 { f64::INFINITY } else { -10.0 * mse.log10() }, max)
+}

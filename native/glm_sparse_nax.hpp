@@ -10,7 +10,10 @@ inline constexpr int latent_width = 512;
 inline constexpr int q_heads = 64;
 inline constexpr int max_queries = 2048;
 inline constexpr int max_pools = 2048;
-inline constexpr int max_long_pools = 65'536;
+// Bound of the long (compact) prefill selector: the radix pool selector's
+// 1,048,576 pools (4M tokens), past the model's 1M-token context. Larger
+// banks take the stock selector.
+inline constexpr int max_long_pools = 1 << 20;
 inline constexpr int index_heads = 32;
 inline constexpr int index_dim = 128;
 

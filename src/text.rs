@@ -16,17 +16,17 @@ use crate::{
     glm_embed,
     ple,
     precision::{KernelRouting, ModelKind, Plan, PrecisionMode, VfHealth},
+    protocol::SamplingSpec,
+    sampling::{FLAG_MASK, SampleParams},
     vision::ImageEmbedding,
 };
 
 const PREFILL_CHUNK: usize = 256;
-// Bound wide chunks when the prompt exceeds the release test range.
+// An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
-const FLASH_FULL_PREFILL_LIMIT: usize = 256 * 1024;
-// Keep the grouped default within the qualified input range.
 const FLASH_GROUPED_PREFILL_MIN: usize = 1024;
+// `VESPERFORGE_FLASH_PREFILL_GROUP8_LONG=0` restores the original grouped range.
 const FLASH_GROUPED_PREFILL_LIMIT: usize = 16 * 1024;
-const FLASH_EXTENDED_GROUPED_PREFILL_LIMIT: usize = FLASH_FULL_PREFILL_LIMIT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrefillChunks {
@@ -47,8 +47,10 @@ impl PrefillChunks {
     fn forward_mode_with_long_group8(
         self, prompt_tokens: usize, flash_text: bool, setting: Option<&OsStr>,
     ) -> ForwardMode {
+        // Full chunks keep the grouped schedule at every prompt length up to the model's
+        // whole context (no length cliff); only the explicit off switch restores 16K.
         let limit = if setting.is_none_or(|value| value != "0") {
-            FLASH_EXTENDED_GROUPED_PREFILL_LIMIT
+            usize::MAX
         } else {
             FLASH_GROUPED_PREFILL_LIMIT
         };
@@ -60,6 +62,12 @@ impl PrefillChunks {
         } else {
             ForwardMode::Prefill
         }
+    }
+
+    /// Qwen4-35B-A3B runs its full 2048- and 4096-row chunks on the grouped schedule
+    /// (the layer-group pipeline takes up to 4096 rows per chunk).
+    fn qwen4_grouped(self) -> bool {
+        matches!(self, Self::Full(2048) | Self::Full(4096))
     }
 
     fn end(self, start: usize, len: usize) -> usize {
@@ -74,17 +82,20 @@ impl PrefillChunks {
     }
 }
 
-fn qwen4_prefill_chunk(setting: Option<&OsStr>, prompt_tokens: usize) -> PrefillChunks {
+/// Qwen4-35B-A3B keeps full 4096-row chunks through its whole 1,048,576-token context:
+/// 4096 rows give its 256-expert top-8 MoE 128 routes per expert, the full NAX seg tiles
+/// (M5 Ultra, 200K W=1: 8,969 tok/s vs 8,163 at 2048 rows).
+fn qwen4_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     match setting {
-        None if prompt_tokens <= FLASH_FULL_PREFILL_LIMIT => PrefillChunks::Full(2048),
-        _ => flash_prefill_chunk(setting, prompt_tokens),
+        None => PrefillChunks::Full(4096),
+        _ => flash_prefill_chunk(setting),
     }
 }
 
-fn flash_prefill_chunk(setting: Option<&OsStr>, prompt_tokens: usize) -> PrefillChunks {
+/// Flash-Next keeps full 1024-row chunks through its whole context.
+fn flash_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     match setting {
-        None if prompt_tokens <= FLASH_FULL_PREFILL_LIMIT => PrefillChunks::Full(1024),
-        None => PrefillChunks::Bounded(1024),
+        None => PrefillChunks::Full(1024),
         Some(value) if value == "512" => PrefillChunks::Bounded(512),
         Some(value) if value == "1024" => PrefillChunks::Bounded(1024),
         Some(value) if value == "512-full" => PrefillChunks::Full(512),
@@ -122,6 +133,54 @@ fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     } else {
         PrefillChunks::Full(PREFILL_CHUNK)
     }
+}
+
+/// Hosts with at least this much memory keep the Qwen4-35B-A3B PLE tables resident.
+const RESIDENT_PLE_HOST_MEMORY: u64 = 128 << 30;
+/// Multi-stream Flash-Next (`29.0 GiB` PLE + up to `92 GiB` 4x1M KV) maps PLE read-only below 384 GiB
+/// so Metal GPU allocations stay inside macOS `recommendedMaxWorkingSetSize` (`~196 GiB` on 256 GiB).
+const RESIDENT_MULTI_STREAM_FLASH_NEXT_HOST_MEMORY: u64 = 384 << 30;
+
+/// Whether Flash PLE tables are mapped from the checkpoint instead of loaded resident.
+/// `VESPERFORGE_FLASH_PLE_MMAP=1|0` decides explicitly; by default Qwen4-35B-A3B maps below
+/// 128 GiB, and multi-stream Flash-Next (`streams >= 2`) maps below 384 GiB to keep GPU working
+/// sets within Metal's hardware residency budget while single-stream Flash-Next stays resident.
+fn flash_ple_mmap(
+    setting: Option<&OsStr>,
+    kind: ModelKind,
+    streams: usize,
+    host_memory: Option<u64>,
+) -> bool {
+    match setting {
+        Some(value) => value == "1",
+        None => match kind {
+            ModelKind::Qwen4Moe35B => {
+                host_memory.is_none_or(|bytes| bytes < RESIDENT_PLE_HOST_MEMORY)
+            }
+            ModelKind::FlashNext => {
+                streams >= 2
+                    && host_memory
+                        .is_none_or(|bytes| bytes < RESIDENT_MULTI_STREAM_FLASH_NEXT_HOST_MEMORY)
+            }
+            _ => false,
+        },
+    }
+}
+
+fn host_memory_bytes() -> Option<u64> {
+    let mut bytes = 0_u64;
+    let mut length = std::mem::size_of_val(&bytes);
+    // SAFETY: hw.memsize writes at most `length` bytes into the provided u64.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut bytes as *mut u64).cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && length == std::mem::size_of_val(&bytes)).then_some(bytes)
 }
 
 #[derive(Debug)]
@@ -174,6 +233,7 @@ pub struct MtpStats {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct NativeMtpStep {
     tokens: [u32; 2],
     count: u32,
@@ -217,9 +277,19 @@ impl AutoMtp {
 #[derive(Clone, Copy)]
 enum LoadMode {
     Any,
-    Batch,
+    Batch(usize),
     FlashBatch,
     GlmSparseNax,
+}
+
+impl LoadMode {
+    fn streams(self) -> usize {
+        match self {
+            Self::Batch(n) => n.max(1),
+            Self::FlashBatch => 2,
+            Self::Any | Self::GlmSparseNax => 1,
+        }
+    }
 }
 
 impl TextModel {
@@ -269,11 +339,12 @@ impl TextModel {
                 (rows.div_ceil(1024).clamp(1, 4), rows, 1024)
             }
             ModelKind::Qwen4Moe35B => {
+                // One 4096-row segment per step by default, as its one-request prefill chunk.
                 let rows = cohort_rows(
                     env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
-                    2048,
+                    4096,
                 );
-                let seg = rows.min(2048);
+                let seg = rows.min(4096);
                 (rows.div_ceil(seg).clamp(1, 4), rows, seg)
             }
             ModelKind::Qwen27 => {
@@ -292,7 +363,15 @@ impl TextModel {
             ModelKind::Moss => unreachable!("MOSS has no text sessions"),
         };
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
-        let layout = cohort_layout_with_max(&pending, rounds, rows, max_segment);
+        let layout = if matches!(self.kind(), ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
+            && pending.len() >= 2
+            && env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").is_none()
+        {
+            flash_cohort_tail_layout(&pending, self.kind() == ModelKind::Qwen4Moe35B)
+                .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, max_segment))
+        } else {
+            cohort_layout_with_max(&pending, rounds, rows, max_segment)
+        };
         let segments: Vec<_> = layout.iter().map(|(lane, range)| {
             let p = pending[*lane];
             NativeCohortSegment {
@@ -384,7 +463,22 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false, AutoMtp::OFF, before_weights)
+        Self::load_batch_streams_with(path, 1, before_weights)
+    }
+
+    /// Configure the model-family allocator for `streams` concurrent batch lanes.
+    pub fn load_batch_streams_with(
+        path: impl AsRef<Path>,
+        streams: usize,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(
+            path.as_ref(),
+            LoadMode::Batch(streams),
+            false,
+            AutoMtp::OFF,
+            before_weights,
+        )
     }
 
     /// Load a batch checkpoint, opportunistic native MTP for Dense Qwen when available.
@@ -392,7 +486,7 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false,
+        Self::load_checkpoint(path.as_ref(), LoadMode::Batch(1), false,
                              AutoMtp { dense: true, flash: false }, before_weights)
     }
 
@@ -404,8 +498,24 @@ impl TextModel {
         flash: bool,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, false, AutoMtp { dense, flash },
-                              before_weights)
+        Self::load_batch_streams_auto_mtp_with(path, 1, dense, flash, before_weights)
+    }
+
+    /// Stream-aware variant of [`Self::load_batch_auto_mtp_with`].
+    pub fn load_batch_streams_auto_mtp_with(
+        path: impl AsRef<Path>,
+        streams: usize,
+        dense: bool,
+        flash: bool,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(
+            path.as_ref(),
+            LoadMode::Batch(streams),
+            false,
+            AutoMtp { dense, flash },
+            before_weights,
+        )
     }
 
     /// Load a batch checkpoint with its MTP head (Dense Qwen or Flash-Next).
@@ -413,7 +523,22 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::Batch, true, AutoMtp::OFF, before_weights)
+        Self::load_batch_streams_mtp(path, 1, before_weights)
+    }
+
+    /// Stream-aware variant of [`Self::load_batch_mtp`].
+    pub fn load_batch_streams_mtp(
+        path: impl AsRef<Path>,
+        streams: usize,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint(
+            path.as_ref(),
+            LoadMode::Batch(streams),
+            true,
+            AutoMtp::OFF,
+            before_weights,
+        )
     }
 
     /// Load a Flash-Next checkpoint for existing batch callers.
@@ -537,7 +662,13 @@ impl TextModel {
                 || (mtp && flash_next && FLASH_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
         };
         model.finish_load(
-            path, quant, accepts, false, ple_prefix.as_deref().map(|prefix| (prefix, flash.ple_head_width())),
+            path,
+            quant,
+            accepts,
+            false,
+            ple_prefix
+                .as_deref()
+                .map(|prefix| (prefix, flash.ple_head_width(), mode.streams())),
         )
     }
 
@@ -641,17 +772,18 @@ impl TextModel {
         quant: &Quantization,
         accepts: impl Fn(&str) -> bool,
         needs_index: bool,
-        ple: Option<(&str, usize)>,
+        ple: Option<(&str, usize, usize)>,
     ) -> Result<Self, TextError> {
         let mut model = self;
         // Native kernels read exact-preserving routes from the model, never from getenv.
         unsafe { vf_text_model_set_routing(model.native.as_ptr(), &model.routing) };
-        let mapped_ple = ple.and_then(|(prefix, head_width)| {
-            let ple_mmap_setting = env::var_os("VESPERFORGE_FLASH_PLE_MMAP");
-            let enabled = match ple_mmap_setting.as_deref() {
-                Some(value) => value == "1",
-                None => model.kind == ModelKind::Qwen4Moe35B,
-            };
+        let mapped_ple = ple.and_then(|(prefix, head_width, streams)| {
+            let enabled = flash_ple_mmap(
+                env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref(),
+                model.kind,
+                streams,
+                host_memory_bytes(),
+            );
             if !enabled {
                 return None;
             }
@@ -707,7 +839,7 @@ impl TextModel {
             );
             if model.glm_prefill_width.is_some()
                 && (group_size, bits) == (64, 8)
-                && env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref() != Some(OsStr::new("0"))
+                && glm_embed::mmap_enabled(model.mtp)
             {
                 let mut loader = glm_embed::Loader::default();
                 let mut compatible = true;
@@ -957,6 +1089,46 @@ impl TextModel {
         Ok(output)
     }
 
+    /// Verify one drafted pair `(token, draft)` per Flash lane in one trunk pass of two rows
+    /// per lane. Each lane commits exactly what `TextSession::mtp_verify` commits for it alone.
+    pub fn mtp_verify_batch(
+        &self,
+        lanes: &mut [(&mut TextSession<'_>, u32, u32)],
+    ) -> Result<Vec<MtpStep>, TextError> {
+        if !self.is_flash_next() || !(1..=4).contains(&lanes.len()) {
+            return Err(TextError("batched MTP verification needs 1 to 4 Flash-Next sessions".into()));
+        }
+        let mut inputs = Vec::with_capacity(lanes.len());
+        for (session, token, draft) in lanes.iter() {
+            if !std::ptr::eq(session.model, self) || !session.ready || !session.plan.is_exact() {
+                return Err(TextError("MTP lanes must be ready exact sessions of one model".into()));
+            }
+            session.check_ids(&[*token, *draft], session.consumed)?;
+            session.next_position.checked_add(2)
+                .ok_or_else(|| TextError("text position overflow".into()))?;
+            inputs.push(NativeMtpLane {
+                session: session.native.as_ptr(),
+                tok0: *token,
+                draft1: *draft,
+                position: session.next_position,
+            });
+        }
+        let mut steps = vec![NativeMtpStep { tokens: [0; 2], count: 0, draft: 0 }; lanes.len()];
+        for (session, _, _) in lanes.iter_mut() {
+            session.ready = false;
+        }
+        native_call(|err, cap| unsafe {
+            vf_flash_verify_mtp2_batch(inputs.as_ptr(), inputs.len(), steps.as_mut_ptr(), err, cap)
+        })?;
+        Ok(lanes.iter_mut().zip(steps).map(|((session, _, _), step)| {
+            let count = step.count as usize;
+            session.consumed += count;
+            session.next_position += count as i32;
+            session.ready = true;
+            MtpStep { tokens: step.tokens, count, draft: step.draft }
+        }).collect())
+    }
+
     pub fn session(&self, context_len: usize) -> Result<TextSession<'_>, TextError> {
         if !(1..=self.max_context).contains(&context_len) {
             return Err(TextError(format!(
@@ -1063,6 +1235,38 @@ fn cohort_layout(
     budget: usize,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
     cohort_layout_with_max(pending, rounds, budget, 1024)
+}
+
+fn flash_cohort_tail_layout(
+    pending: &[&TextPrefill],
+    hold_penultimate: bool,
+) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+    if pending.len() < 2 {
+        return None;
+    }
+    let rems: Vec<usize> = pending
+        .iter()
+        .map(|p| p.tokens.len().saturating_sub(p.cursor))
+        .collect();
+    if rems.iter().all(|&rem| (1..=1024).contains(&rem)) && rems.iter().sum::<usize>() <= 4096 {
+        return Some(
+            pending
+                .iter()
+                .enumerate()
+                .map(|(lane, p)| (lane, p.cursor..p.tokens.len()))
+                .collect(),
+        );
+    }
+    if hold_penultimate {
+        let head = rems[0];
+        if (1025..=4096).contains(&head) && rems[1..].iter().any(|&rem| (1..=8192).contains(&rem)) {
+            let step = ((head - 512) & !63).max(64);
+            if step < head {
+                return Some(vec![(0, pending[0].cursor..pending[0].cursor + step)]);
+            }
+        }
+    }
+    None
 }
 
 fn cohort_layout_with_max(
@@ -1256,7 +1460,7 @@ impl TextSession<'_> {
             .map(|offset| i32::try_from(offset).ok().and_then(|offset| first.checked_add(offset)).map(|p| [p; 3]))
             .collect::<Option<_>>()
             .ok_or_else(|| TextError("text position overflow".into()))?;
-        let schedule = self.prefill_schedule(tokens.len());
+        let schedule = self.prefill_schedule();
         self.ready = false;
         let mut token = 0;
         let mut start = 0;
@@ -1331,7 +1535,7 @@ impl TextSession<'_> {
             prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
         self.reset_prefill()?;
         self.pending_prefill = Some(TextPrefill {
-            schedule: self.prefill_schedule(tokens.len()),
+            schedule: self.prefill_schedule(),
             tokens,
             positions,
             next_position,
@@ -1343,6 +1547,13 @@ impl TextSession<'_> {
     /// Return the size of the next scheduled text prefill chunk.
     pub fn next_prefill_chunk_tokens(&self) -> Option<usize> {
         self.next_prefill_chunk().map(|(rows, _)| rows)
+    }
+
+    /// Remaining prompt tokens before this session completes prefill (`0` once ready).
+    pub fn remaining_prefill_tokens(&self) -> usize {
+        self.pending_prefill
+            .as_ref()
+            .map_or(0, |p| p.tokens.len().saturating_sub(p.cursor))
     }
 
     pub fn next_prefill_chunk(&self) -> Option<(usize, bool)> {
@@ -1370,9 +1581,7 @@ impl TextSession<'_> {
         let complete = end == p.tokens.len();
         let tokens = &p.tokens[p.cursor..end];
         let positions = &p.positions[p.cursor..end];
-        let mode = if self.model.kind == ModelKind::Qwen4Moe35B
-            && matches!(p.schedule, PrefillChunks::Full(2048))
-        {
+        let mode = if self.model.kind == ModelKind::Qwen4Moe35B && p.schedule.qwen4_grouped() {
             PrefillChunks::Full(1024).forward_mode(p.tokens.len(), true)
         } else {
             p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next())
@@ -1405,14 +1614,11 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe { vf_text_session_reset(self.native.as_ptr(), err, cap) })
     }
 
-    fn prefill_schedule(&self, prompt_tokens: usize) -> PrefillChunks {
+    fn prefill_schedule(&self) -> PrefillChunks {
         if self.model.kind == ModelKind::Qwen4Moe35B {
-            qwen4_prefill_chunk(
-                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
-                prompt_tokens,
-            )
+            qwen4_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref())
         } else if self.model.is_flash_next() {
-            flash_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(), prompt_tokens)
+            flash_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref())
         } else if self.model.kind == ModelKind::Qwen27 {
             qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
         } else if let Some(width) = self.model.glm_prefill_width {
@@ -1440,10 +1646,10 @@ impl TextSession<'_> {
 
         self.reset_prefill()?;
         let mut output = self.output();
-        let schedule = self.prefill_schedule(token_ids.len());
+        let schedule = self.prefill_schedule();
         let mode = if self.model.kind == ModelKind::Qwen4Moe35B
             && vision.is_empty()
-            && matches!(schedule, PrefillChunks::Full(2048))
+            && schedule.qwen4_grouped()
         {
             PrefillChunks::Full(1024).forward_mode(token_ids.len(), true)
         } else {
@@ -1503,6 +1709,73 @@ impl TextSession<'_> {
         let mut next_token = 0;
         self.decode_with_readout(token_id, Readout::Token(&mut next_token), health)?;
         Ok(next_token)
+    }
+
+    /// Decode `token_id` and draw the next token with the stateless sampling readout:
+    /// `Philox4x32-10(seed, abs_pos, vocab_idx)` Gumbel-max over the `mask`-allowed tokens
+    /// after temperature, top-k and top-p, reduced on the device (8 bytes return). `abs_pos`
+    /// is the drawn token's absolute index (`consumed() + 1`), so a rollback, a replay or a
+    /// continuation draws the same token. `mask` holds `ceil(vocab_size / 32)` words. A greedy
+    /// spec without a mask takes the plain greedy path.
+    pub fn decode_sampled(
+        &mut self, token_id: u32, spec: &SamplingSpec, mask: Option<&[u32]>, health: Option<&mut VfHealth>,
+    ) -> Result<u32, TextError> {
+        if spec.temperature <= 0.0 && mask.is_none() {
+            return self.decode_greedy_observed(token_id, health);
+        }
+        let abs_pos = self.consumed as u64 + 1;
+        self.with_sampling(spec, abs_pos, mask, |session| {
+            let mut next_token = 0;
+            session.decode_with_readout(token_id, Readout::Token(&mut next_token), health)?;
+            Ok(next_token)
+        })
+    }
+
+    /// [`Self::prefill_step_greedy`] with the seed drawn like [`Self::decode_sampled`]
+    /// (`abs_pos` = prompt length).
+    pub fn prefill_step_sampled(
+        &mut self, spec: &SamplingSpec, mask: Option<&[u32]>,
+    ) -> Result<Option<u32>, TextError> {
+        if spec.temperature <= 0.0 && mask.is_none() {
+            return self.prefill_step_greedy();
+        }
+        let abs_pos = self.pending_prefill.as_ref()
+            .ok_or_else(|| TextError("no text prefill is in progress".into()))?
+            .tokens.len() as u64;
+        self.with_sampling(spec, abs_pos, mask, |session| session.prefill_step_readout(None))
+    }
+
+    /// Run `step` with this thread's single-lane readouts routed through the sampling readout.
+    fn with_sampling<T>(
+        &mut self, spec: &SamplingSpec, abs_pos: u64, mask: Option<&[u32]>,
+        step: impl FnOnce(&mut Self) -> Result<T, TextError>,
+    ) -> Result<T, TextError> {
+        let mut params = SampleParams::new(spec, abs_pos);
+        if let Some(mask) = mask {
+            let words = self.model.vocab_size.div_ceil(32);
+            if mask.len() != words {
+                return Err(TextError(format!("sampling mask has {} words, expected {words}", mask.len())));
+            }
+            params.flags |= FLAG_MASK;
+        }
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                unsafe { vf_text_sampled_readout(std::ptr::null(), std::ptr::null(), 0) };
+            }
+        }
+        let (mask_ptr, words) = mask.map_or((std::ptr::null(), 0), |m| (m.as_ptr(), m.len()));
+        unsafe { vf_text_sampled_readout(&params, mask_ptr, words) };
+        let _scope = Scope;
+        step(self)
+    }
+
+    /// Terminal tokens of the running request (EOS unless ignored, `stop_token_ids`). An
+    /// MTP verification whose row 0 yields one of them commits only row 0 and rolls the
+    /// trunk (KV, GDN / KDA recurrent state, PLE history) back to that `S1` frontier, so a
+    /// continuation of the turn sees exactly the cache a plain decode leaves.
+    pub fn set_stop_ids(&mut self, ids: &[u32]) {
+        unsafe { vf_text_session_set_stops(self.native.as_ptr(), ids.as_ptr(), ids.len()) };
     }
 
     fn decode_with_readout(
@@ -2085,8 +2358,6 @@ impl Config {
                     && cfg.full_attention_interval == Some(4)
                     && cfg.attn_output_gate == Some(true)
                     && cfg.output_gate_type.as_deref() == Some("swish")
-                    && cfg.max_position_embeddings == 262_144
-                    && !rope.yarn_4x(cfg.max_position_embeddings)
                     && rope.supports_context(cfg.max_position_embeddings)
                     && cfg.layer_types.iter().enumerate().all(|(index, layer)| {
                         layer
@@ -2201,21 +2472,35 @@ fn checkpoint_shard(filename: &str) -> Result<&Path, TextError> {
 }
 
 /// Check the GLM family and count the bytes in the unique indexed shards.
+pub fn indexed_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
+    let index_path = path.join("model.safetensors.index.json");
+    if index_path
+        .try_exists()
+        .map_err(|err| file_error(&index_path, err))?
+    {
+        let index: Index = read_json(&index_path)?;
+        let names = index.weight_map.values().collect::<std::collections::BTreeSet<_>>();
+        if names.is_empty() {
+            return Err(TextError("The checkpoint index has no shards".into()));
+        }
+        return names.into_iter().try_fold(0_u64, |bytes, filename| {
+            let shard = path.join(checkpoint_shard(filename)?);
+            let size = fs::metadata(&shard).map_err(|err| file_error(&shard, err))?.len();
+            bytes.checked_add(size).ok_or_else(|| TextError("The checkpoint is too large".into()))
+        });
+    }
+    let single = path.join("model.safetensors");
+    fs::metadata(&single)
+        .map(|m| m.len())
+        .map_err(|err| file_error(&single, err))
+}
+
 pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
     let cfg: serde_json::Value = read_json(&path.join("config.json"))?;
     if cfg.get("model_type").and_then(serde_json::Value::as_str) != Some("glm5_next") {
         return Err(TextError("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
     }
-    let index: Index = read_json(&path.join("model.safetensors.index.json"))?;
-    let names = index.weight_map.values().collect::<std::collections::BTreeSet<_>>();
-    if names.is_empty() {
-        return Err(TextError("The GLM checkpoint index has no shards".into()));
-    }
-    names.into_iter().try_fold(0_u64, |bytes, filename| {
-        let shard = path.join(checkpoint_shard(filename)?);
-        let size = fs::metadata(&shard).map_err(|err| file_error(&shard, err))?.len();
-        bytes.checked_add(size).ok_or_else(|| TextError("The GLM checkpoint is too large".into()))
-    })
+    indexed_checkpoint_bytes(path)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, TextError> {
@@ -2287,7 +2572,17 @@ struct NativeDecodeLane {
     position: i32,
 }
 
+#[repr(C)]
+struct NativeMtpLane {
+    session: *mut c_void,
+    tok0: u32,
+    draft1: u32,
+    position: i32,
+}
+
 unsafe extern "C" {
+    fn vf_text_sampled_readout(params: *const SampleParams, mask: *const u32, words: usize);
+    fn vf_text_session_set_stops(session: *mut c_void, ids: *const u32, count: usize);
     fn vf_text_mtp_request(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_mtp_enable(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_mtp_draft(
@@ -2309,6 +2604,13 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_text_mtp_stats(session: *const c_void, out: *mut u64);
+    fn vf_flash_verify_mtp2_batch(
+        lanes: *const NativeMtpLane,
+        count: usize,
+        steps: *mut NativeMtpStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_text_mtp_ready(session: *const c_void) -> bool;
     fn vf_flash_geometry_config(
         model: *mut c_void,
@@ -2631,6 +2933,76 @@ mod tests {
         assert!(cfg.text_config.rope_parameters.yarn_4x(1_000_000));
     }
 
+    fn dense27_config(context: usize, rope: serde_json::Value) -> Config {
+        let mut raw: serde_json::Value = serde_json::from_str(QWEN4_CONFIG).unwrap();
+        raw["model_type"] = "qwen3_5".into();
+        let text = &mut raw["text_config"];
+        text["model_type"] = "qwen3_5_text".into();
+        text["hidden_size"] = 5120.into();
+        text["num_hidden_layers"] = 64.into();
+        text["num_attention_heads"] = 24.into();
+        text["num_key_value_heads"] = 4.into();
+        text["linear_num_value_heads"] = 48.into();
+        text["intermediate_size"] = 17408.into();
+        text["full_attention_interval"] = 4.into();
+        text["attn_output_gate"] = true.into();
+        text["output_gate_type"] = "swish".into();
+        text["max_position_embeddings"] = context.into();
+        text["rope_parameters"] = rope;
+        text["layer_types"] = (0..64)
+            .map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" })
+            .collect::<Vec<_>>()
+            .into();
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[test]
+    fn dense27_accepts_default_262k_and_yarn_4x_1m() {
+        let base = serde_json::json!({"mrope_interleaved":true,"mrope_section":[11,11,10],
+            "partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"});
+        let cfg = dense27_config(262_144, base.clone());
+        let family = cfg.family().unwrap();
+        assert_eq!(family.kind(), ModelKind::Qwen27);
+        assert_eq!(cfg.layer_plan(family).unwrap().len(), 64);
+        assert!(!cfg.text_config.rope_parameters.yarn_4x(262_144));
+
+        // million-models/qwen27-mlx: 1,000,000 positions with YaRN x4 over the 262,144 base.
+        let mut yarn = base.clone();
+        yarn["rope_type"] = "yarn".into();
+        yarn["factor"] = 4.0.into();
+        yarn["original_max_position_embeddings"] = 262_144.into();
+        let cfg = dense27_config(1_000_000, yarn.clone());
+        assert_eq!(cfg.layer_plan(cfg.family().unwrap()).unwrap().len(), 64);
+        // The native model receives `yarn_4x` exactly as Flash-Next 1M does.
+        assert!(cfg.text_config.rope_parameters.yarn_4x(1_000_000));
+
+        // Mismatched YaRN parameters stay rejected.
+        let mut wrong = yarn;
+        wrong["factor"] = 2.0.into();
+        let cfg = dense27_config(1_000_000, wrong);
+        assert!(cfg.layer_plan(cfg.family().unwrap()).is_err());
+    }
+
+
+    #[test]
+    fn qwen4_ple_stays_resident_on_large_hosts() {
+        let qwen4 = ModelKind::Qwen4Moe35B;
+        let flash = ModelKind::FlashNext;
+        let gib = |n: u64| Some(n << 30);
+        assert!(!flash_ple_mmap(None, qwen4, 1, gib(256)));
+        assert!(!flash_ple_mmap(None, qwen4, 4, gib(128)));
+        assert!(flash_ple_mmap(None, qwen4, 1, gib(96)));
+        assert!(flash_ple_mmap(None, qwen4, 1, None));
+        assert!(flash_ple_mmap(Some(OsStr::new("1")), qwen4, 1, gib(256)));
+        assert!(!flash_ple_mmap(Some(OsStr::new("0")), qwen4, 4, gib(64)));
+        assert!(!flash_ple_mmap(None, flash, 1, gib(64)));
+        assert!(!flash_ple_mmap(None, flash, 1, gib(256)));
+        assert!(flash_ple_mmap(None, flash, 2, gib(256)));
+        assert!(flash_ple_mmap(None, flash, 4, gib(256)));
+        assert!(!flash_ple_mmap(None, flash, 4, gib(512)));
+        assert!(!flash_ple_mmap(Some(OsStr::new("0")), flash, 4, gib(256)));
+        assert!(flash_ple_mmap(Some(OsStr::new("1")), flash, 1, gib(256)));
+    }
 
     #[test]
     fn device_argmax_defaults_on_and_only_zero_disables_it() {
@@ -2668,6 +3040,20 @@ mod tests {
                    [(0, 1024..2048), (1, 1024..1216)]);
         assert_eq!(cohort_layout(&[&long], 4, 4096),
                    [(0, 1024..2048), (0, 2048..3072), (0, 3072..4096), (0, 4096..5120)]);
+
+        // Terminal Flash/Qwen4 multi-lane tails converge into a single cohort step.
+        let q4_a = prompt(1_040_000, 1_036_288, 4096);
+        let q4_b = prompt(1_040_000, 1_036_288, 4096);
+        assert_eq!(
+            flash_cohort_tail_layout(&[&q4_a, &q4_b], true),
+            Some(vec![(0, 1_036_288..1_039_488)]),
+        );
+        let tail_a = prompt(998_000, 997_376, 1024);
+        let tail_b = prompt(998_000, 997_376, 1024);
+        assert_eq!(
+            flash_cohort_tail_layout(&[&tail_a, &tail_b], false),
+            Some(vec![(0, 997_376..998_000), (1, 997_376..998_000)]),
+        );
     }
 
     #[test]
@@ -2712,9 +3098,16 @@ mod tests {
             (Some("4096"), Full(4096)),
             (Some("8192"), Full(256)),
         ] {
-            assert_eq!(flash_prefill_chunk(setting.map(OsStr::new), 262_144), expected);
+            assert_eq!(flash_prefill_chunk(setting.map(OsStr::new)), expected);
         }
-        assert_eq!(flash_prefill_chunk(None, 262_145), Bounded(1024));
+        // No length cliff: the default stays on full chunks through 1M-token contexts.
+        assert_eq!(flash_prefill_chunk(None), Full(1024));
+        assert_eq!(qwen4_prefill_chunk(None), Full(4096));
+        assert!(Full(4096).qwen4_grouped() && Full(2048).qwen4_grouped() && !Full(1024).qwen4_grouped());
+        assert_eq!(qwen4_prefill_chunk(Some(OsStr::new("4096"))), Full(4096));
+        assert_eq!(qwen4_prefill_chunk(Some(OsStr::new("1024"))), Bounded(1024));
+        assert_eq!(Full(2048).end(1_046_528, 1_048_576), 1_048_576);
+        assert_eq!(Full(1024).end(262_144, 1_000_000), 263_168);
 
         assert_eq!(Bounded(1024).end(7168, 9000), 8192);
         assert_eq!(Bounded(1024).end(8192, 9000), 8448);
@@ -2751,14 +3144,13 @@ mod tests {
         use PrefillChunks::{Bounded, Full};
 
         for setting in [None, Some(OsStr::new("1")), Some(OsStr::new("enabled"))] {
-            for len in [16_385, 32_768, 65_536, 200_000, 262_144] {
+            for len in [16_385, 32_768, 65_536, 200_000, 262_144, 262_145, 1_000_000, 1_048_576] {
                 assert_eq!(Full(1024).forward_mode_with_long_group8(len, true, setting), GroupedPrefill);
                 assert_eq!(Full(1024).forward_mode_with_long_group8(len, false, setting), Prefill);
                 assert_eq!(Bounded(1024).forward_mode_with_long_group8(len, true, setting), Prefill);
                 assert_eq!(Full(2048).forward_mode_with_long_group8(len, true, setting), Prefill);
                 assert_eq!(Full(4096).forward_mode_with_long_group8(len, true, setting), Prefill);
             }
-            assert_eq!(Full(1024).forward_mode_with_long_group8(262_145, true, setting), Prefill);
         }
     }
 

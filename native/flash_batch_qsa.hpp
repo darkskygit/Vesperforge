@@ -1,0 +1,411 @@
+#pragma once
+
+// Cross-lane sparse QSA decode for W = 2..4 independent requests: one selector dispatch
+// with one 1,024-thread threadgroup per lane (instead of W single-threadgroup dispatches)
+// and one two-pass indexed attention over all lanes' query heads (instead of W pairs).
+// Each lane reads its own block keys or FP32 head scores, K/V cache and token list through its own
+// buffer; per-lane arithmetic is the one-lane kernels' (the two-row selector body and the
+// indexed decode partial/reduce passes), so every lane's tokens and output equal its
+// one-lane `qsa_singleton::tokens` and `qsa_indexed_decode::attention` bit for bit.
+
+#include "qsa_indexed_decode.hpp"
+#include "qsa_singleton.hpp"
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace vf::flash_batch_qsa {
+namespace mx = mlx::core;
+using mx::array;
+
+inline constexpr int max_lanes = 4;
+inline constexpr int token_slots = 2048 + 3;  // 512 blocks of 4 tokens and a tail of up to 3
+
+inline thread_local std::array<uint64_t, max_lanes + 1> select_calls{};
+inline thread_local std::array<uint64_t, max_lanes + 1> attention_calls{};
+
+inline bool enabled() {
+    static const bool requested = [] {
+        const auto* flag = std::getenv("VESPERFORGE_FLASH_BATCH_QSA");
+        return !flag || std::string_view(flag) != "0";
+    }();
+    return requested && mx::default_device() == mx::Device::gpu;
+}
+
+inline void replace_once(std::string& text, std::string_view from, std::string_view to) {
+    const auto at = text.find(from);
+    if (at == std::string::npos || text.find(from, at + 1) != std::string::npos) {
+        throw std::logic_error("unexpected QSA kernel source near: " + std::string(from));
+    }
+    text.replace(at, from.size(), to);
+}
+
+inline std::string select_source(bool block_keys) {
+    std::string text(omlx_qsa::decode_select_pair_source);
+    // Row `row` of the grid is row `row % RPL` of lane `row / RPL`: one decode row per lane
+    // (RPL 1, scores [4, 1, blocks]) or both verify rows of an MTP pair (RPL 2, scores
+    // [2 * 4, 1, stride] as `qsa_singleton::pair_head_scores` returns them).
+    replace_once(text, "const uint stride = uint(head_scores_shape[head_scores_ndim - 1]);",
+                 "const uint score_lane = row / RPL;\n"
+                 "    const uint stride = score_lane == 0 ? uint(scores0_shape[scores0_ndim - 1])\n"
+                 "        : score_lane == 1 ? uint(scores1_shape[scores1_ndim - 1])\n"
+                 "        : score_lane == 2 ? uint(scores2_shape[scores2_ndim - 1])\n"
+                 "                    : uint(scores3_shape[scores3_ndim - 1]);");
+    replace_once(text, "const uint n = uint(counts[row]);",
+                 "const uint n = uint(counts[1 + 2 * row]);");
+    const std::string row_base =
+        "(score_lane == 0 ? scores0 : score_lane == 1 ? scores1 : score_lane == 2 ? scores2 : scores3)";
+    replace_once(text, "const device float* hs = head_scores + size_t(row) * H * stride;",
+                 block_keys ? "const device uint* hs = " + row_base + " + size_t(row % RPL) * stride;"
+                            : "const device float* hs = " + row_base + " + size_t(row % RPL) * H * stride;");
+    if (block_keys) {
+        replace_once(text, "const float div = divisor[0];", "");
+        replace_once(text, "qsa_block_key(hs, stride, e, H, div)", "hs[e]");
+        replace_once(text, "qsa_block_key(hs, stride, (j) * TG + tid, H, div)", "hs[(j) * TG + tid]");
+    }
+    replace_once(text, "device int* out = row == 0 ? tokens0 : tokens1;",
+                 "device int* out = tokens + size_t(row) * uint(counts[0]);");
+    replace_once(text, "const uint tail = uint(counts[2 + row]);",
+                 "const uint tail = uint(counts[2 + 2 * row]);");
+    return text;
+}
+
+// Probes run on their own stream: a variant that cannot launch must not fail work that
+// is already queued on the decode stream.
+inline mx::Stream probe_stream() {
+    static thread_local std::map<mx::Device, mx::Stream> streams;
+    const auto device = mx::default_device();
+    auto it = streams.find(device);
+    if (it == streams.end()) {
+        it = streams.emplace(device, mx::new_stream(device)).first;
+    }
+    return it->second;
+}
+
+// Token lists [rows, 2051] over W inputs of the same format: FP32 dots or uint32 keys.
+// Each lane owns `rpl` rows. Row r ranks its first blocks[r] blocks and outputs
+// 2048 + tails[r] tokens.
+inline array select(std::span<const array> scores, std::span<const int> blocks, std::span<const int> tails,
+                    int rpl, int per, int keep, mx::StreamOrDevice stream = {}) {
+    static const auto head_kernel = mx::fast::metal_kernel(
+        "vf_flash_batch_qsa_select", {"scores0", "scores1", "scores2", "scores3", "divisor", "counts"},
+        {"tokens"}, select_source(false), omlx_qsa::decode_select_header, true);
+    static const auto key_kernel = mx::fast::metal_kernel(
+        "vf_flash_batch_qsa_select_keys", {"scores0", "scores1", "scores2", "scores3", "divisor", "counts"},
+        {"tokens"}, select_source(true), omlx_qsa::decode_select_header, true);
+    const auto& kernel = scores.front().dtype() == mx::uint32 ? key_kernel : head_kernel;
+    const int lanes = static_cast<int>(scores.size());
+    const int rows = static_cast<int>(blocks.size());
+    std::vector<int32_t> meta(1 + 2 * rows);
+    meta[0] = token_slots;
+    std::vector<array> inputs;
+    for (int r = 0; r < max_lanes; ++r) {
+        inputs.push_back(scores[r < lanes ? r : 0]);
+    }
+    for (int r = 0; r < rows; ++r) {
+        meta[1 + 2 * r] = blocks[r];
+        meta[2 + 2 * r] = tails[r];
+    }
+    inputs.push_back(qsa_singleton::divisor());
+    inputs.push_back(array(meta.data(), {1 + 2 * rows}, mx::int32));
+    return kernel(inputs, {{rows, token_slots}}, {mx::int32}, {qsa_singleton::threads, rows, 1},
+                  {qsa_singleton::threads, 1, 1},
+                  {{"H", 4}, {"K", 512}, {"R", 4}, {"PER", per}, {"KEEP", keep}, {"RPL", rpl}},
+                  std::nullopt, false, stream)[0];
+}
+
+// Register budget of the W-lane selector with `rpl` rows per lane for PER, or -1: it must
+// launch and rank an all-equal probe exactly on rows of different lengths and tails
+// (with two rows per lane, row 0 one block shorter, as a verify pair reads its bank).
+inline int qualified_keep(int per, int rpl = 1, bool block_keys = false) {
+    using Key = std::tuple<mx::Device, int, int, bool>;
+    static thread_local std::map<Key, int> qualified;
+    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), per, rpl, block_keys}, -1);
+    if (fresh) {
+        const auto stream = probe_stream();
+        const int probe_blocks = std::max(518, (per / 2) * qsa_singleton::threads + 4);
+        constexpr std::array<int, max_lanes> shorter{3, 0, 1, 2};
+        constexpr std::array<int, 2 * max_lanes> tail_cycle{1, 3, 0, 2, 2, 0, 3, 1};
+        std::vector<array> scores;
+        std::vector<int> blocks, tails;
+        for (int n = 0; n < max_lanes; ++n) {
+            const int stride = probe_blocks - shorter[n];
+            scores.push_back(block_keys ? mx::zeros({rpl, stride}, mx::uint32, stream)
+                                        : mx::zeros({4 * rpl, 1, stride}, mx::float32, stream));
+            for (int j = 0; j < rpl; ++j) {
+                blocks.push_back(stride - (rpl - 1 - j));
+                tails.push_back(tail_cycle[blocks.size() - 1]);
+            }
+        }
+        for (const int keep : qsa_singleton::keep_candidates(per)) {
+            try {
+                auto probe = select(scores, blocks, tails, rpl, per, keep, stream);
+                mx::eval(probe);
+                bool exact = true;
+                for (int r = 0; r < static_cast<int>(blocks.size()); ++r) {
+                    auto row = mx::contiguous(mx::slice(probe, {r, 0}, {r + 1, 2048 + tails[r]}, stream), false,
+                                              stream);
+                    mx::eval(row);
+                    exact &= qsa_singleton::probe_exact(row, blocks[r], tails[r]);
+                }
+                if (exact) {
+                    entry->second = keep;
+                    break;
+                }
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    return entry->second;
+}
+
+// Pre-qualify both selector variants at model load (Metal JIT and the probe stay out of
+// the first long-context decode window).
+inline void prewarm(bool mtp) {
+    if (!enabled() || !qsa_singleton::selector_enabled()) {
+        return;
+    }
+    for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
+        (void)qualified_keep(per, 1);
+        if (qsa_block_keys::enabled() && qsa_block_keys::qualified()) {
+            (void)qualified_keep(per, 1, true);
+            if (mtp && qsa_singleton::pair_enabled()) {
+                (void)qualified_keep(per, 2, true);
+            }
+        }
+        if (mtp && qsa_singleton::pair_enabled()) {
+            (void)qualified_keep(per, 2);
+        }
+    }
+}
+
+// Row token lists; `packed` is the selector's [rows, 2051] output they are rows of, which
+// the batched attention reads in place.
+struct Tokens : std::vector<array> {
+    std::optional<array> packed;
+};
+
+inline std::optional<Tokens> select_rows(std::span<const array> scores, std::span<const int> blocks,
+                                                     std::span<const int> tails, int rpl) {
+    int widest = 0;
+    for (int r = 0; r < static_cast<int>(blocks.size()); ++r) {
+        if (!qsa_singleton::supported(blocks[r], tails[r])) {
+            return std::nullopt;
+        }
+        widest = std::max(widest, blocks[r]);
+    }
+    const int keep = qualified_keep(qsa_singleton::blocks_per_thread(widest), rpl,
+                                    scores.front().dtype() == mx::uint32);
+    if (keep < 0) {
+        return std::nullopt;
+    }
+    auto all = select(scores, blocks, tails, rpl, qsa_singleton::blocks_per_thread(widest), keep);
+    ++select_calls[scores.size()];
+    Tokens out;
+    for (int r = 0; r < static_cast<int>(blocks.size()); ++r) {
+        out.push_back(mx::slice(all, {r, 0}, {r + 1, 2048 + tails[r]}));
+    }
+    out.packed = std::move(all);
+    return out;
+}
+
+// Lane token lists of the singleton selector, or nullopt when any lane is out of its range.
+inline std::optional<Tokens> tokens(std::span<const array> head_scores,
+                                                std::span<const int> key_tokens) {
+    const int lanes = static_cast<int>(head_scores.size());
+    if (!enabled() || !qsa_singleton::selector_enabled() || lanes < 2 || lanes > max_lanes ||
+        key_tokens.size() != head_scores.size()) {
+        return std::nullopt;
+    }
+    const bool block_keys = head_scores.front().dtype() == mx::uint32;
+    std::vector<int> blocks(lanes), tails(lanes);
+    for (int r = 0; r < lanes; ++r) {
+        const auto& s = head_scores[r];
+        const bool valid = block_keys
+            ? s.dtype() == mx::uint32 && s.ndim() == 2 && s.shape(0) == 1
+            : s.dtype() == mx::float32 && s.ndim() == 3 && s.shape(0) == 4 && s.shape(1) == 1;
+        if (!valid) {
+            return std::nullopt;
+        }
+        blocks[r] = s.shape(-1);
+        tails[r] = key_tokens[r] - 4 * blocks[r];
+    }
+    return select_rows(head_scores, blocks, tails, 1);
+}
+
+// Token lists of W verify pairs (2W rows): lane n's FP32 head scores [8, 1, stride]
+// (`qsa_singleton::pair_head_scores`), its rows' visible blocks and key counts. Row
+// 2n + j equals `qsa_singleton::pair_tokens` row j of lane n bit for bit.
+inline std::optional<Tokens> pair_tokens(std::span<const array> head_scores,
+                                                     std::span<const int> blocks,
+                                                     std::span<const int> key_tokens) {
+    const int lanes = static_cast<int>(head_scores.size());
+    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() || lanes < 2 ||
+        lanes > max_lanes || static_cast<int>(blocks.size()) != 2 * lanes || key_tokens.size() != blocks.size()) {
+        return std::nullopt;
+    }
+    std::vector<int> tails(2 * lanes);
+    for (int n = 0; n < lanes; ++n) {
+        const auto& s = head_scores[n];
+        if (s.ndim() != 3 || s.shape(0) != 8 || s.shape(1) != 1 || s.dtype() != mx::float32 ||
+            s.shape(2) != std::max(blocks[2 * n], blocks[2 * n + 1])) {
+            return std::nullopt;
+        }
+    }
+    for (int r = 0; r < 2 * lanes; ++r) {
+        tails[r] = key_tokens[r] - 4 * blocks[r];
+    }
+    auto out = select_rows(head_scores, blocks, tails, 2);
+    if (out) {
+        qsa_singleton::pair_rows += 2 * lanes;
+    }
+    return out;
+}
+
+// BF16 scoring for W verify pairs in one launch. Each pair shares its lane's bank.
+inline std::optional<Tokens> pair_tokens(const array& queries, std::span<const array> banks,
+                                         std::span<const int> blocks, std::span<const int> key_tokens) {
+    const int lanes = static_cast<int>(banks.size());
+    if (!enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() ||
+        lanes < 2 || lanes > max_lanes || blocks.size() != 2 * banks.size() ||
+        key_tokens.size() != blocks.size()) {
+        return std::nullopt;
+    }
+    std::vector<int> tails;
+    for (size_t r = 0; r < blocks.size(); ++r) {
+        tails.push_back(key_tokens[r] - 4 * blocks[r]);
+    }
+    auto fused = qsa_block_keys::tokens(queries, banks, blocks, tails, 2);
+    if (!fused) {
+        return std::nullopt;
+    }
+    ++select_calls[lanes];
+    qsa_singleton::pair_rows += 2 * lanes;
+    return Tokens{std::move(fused->rows), std::move(fused->packed)};
+}
+
+inline const std::string& partials_source() {
+    static const std::string source = [] {
+        std::string text(qsa_indexed_decode::partials_source());
+        // Queries [W, heads, 256] and token lists [W, SLOTS] arrive packed; each lane's K/V
+        // cache keeps its own buffer and strides.
+        replace_once(text, "const int block = threadgroup_position_in_grid.z;",
+                     "const int lane_id = int(threadgroup_position_in_grid.z) / BLOCKS;\n"
+                     "    const int kv_lane = lane_id / RPL;\n"
+                     "    const int block = int(threadgroup_position_in_grid.z) % BLOCKS;\n"
+                     "    const device T* queries = queries_all + size_t(lane_id) * (2 * GQA) * 256;\n"
+                     "    const int queries_strides[3] = {0, 256, 1};\n"
+                     "    const device int* indices = indices_all + size_t(lane_id) * SLOTS;\n"
+                     "    const int indices_strides[2] = {0, 1};\n"
+                     "    const device T* keys = kv_lane == 0 ? keys0 : kv_lane == 1 ? keys1\n"
+                     "        : kv_lane == 2 ? keys2 : keys3;\n"
+                     "    const device T* values = kv_lane == 0 ? values0 : kv_lane == 1 ? values1\n"
+                     "        : kv_lane == 2 ? values2 : values3;\n"
+                     "    auto keys_strides = kv_lane == 0 ? keys0_strides : kv_lane == 1\n"
+                     "        ? keys1_strides : kv_lane == 2 ? keys2_strides : keys3_strides;\n"
+                     "    auto values_strides = kv_lane == 0 ? values0_strides : kv_lane == 1\n"
+                     "        ? values1_strides : kv_lane == 2 ? values2_strides : values3_strides;");
+        replace_once(text, "const int count = int(indices_shape[1]);",
+                     "const int count = counts[lane_id];");
+        replace_once(text, "const int partial = head * BLOCKS + block;",
+                     "const int partial = (lane_id * 2 * GQA + head) * BLOCKS + block;");
+        return text;
+    }();
+    return source;
+}
+
+// Indexed decode attention of W lanes without the device plan check (the caller checks it):
+// q [1, heads, 256], k/v [2, keys, 256] (strided), indices [1, 2048..2051] int32 per lane.
+// Returns [W, heads, 256].
+inline array launch(std::span<const array> q, std::span<const array> k, std::span<const array> v,
+                    std::span<const array> indices, int rpl = 1, const array* packed = nullptr) {
+    namespace qid = qsa_indexed_decode;
+    static const auto first = mx::fast::metal_kernel(
+        "vf_flash_batch_qsa_indexed_1",
+        {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
+         "values0", "values1", "values2", "values3"},
+        {"partials", "sums", "maxs"}, partials_source(), "", false);
+    static const auto second = mx::fast::metal_kernel(
+        "vf_flash_batch_qsa_indexed_2", {"partials", "sums", "maxs"}, {"out"},
+        omlx_qsa::indexed_decode_reduce, "", true);
+    // `lanes` counts query rows here; row r reads the K/V cache of lane r / rpl.
+    const int lanes = static_cast<int>(q.size());
+    const int kv_lanes = static_cast<int>(k.size());
+    const int heads = q[0].shape(1);
+    const int gqa = heads / qid::kv_heads;
+    const bool in_place = packed && packed->shape() == mx::Shape{lanes, token_slots} &&
+                          packed->dtype() == mx::int32;
+    std::vector<int32_t> counts(lanes);
+    std::vector<array> padded;
+    for (int r = 0; r < lanes; ++r) {
+        const int count = indices[r].shape(1);
+        counts[r] = count;
+        auto row = mx::reshape(indices[r], {1, count});
+        if (in_place) {
+            continue;
+        }
+        padded.push_back(count == token_slots ? row
+            : mx::concatenate({row, mx::zeros({1, token_slots - count}, mx::int32)}, 1));
+    }
+    std::vector<array> inputs{mx::contiguous(mx::concatenate(std::vector<array>(q.begin(), q.end()), 0)),
+                              in_place ? *packed : mx::contiguous(mx::concatenate(padded, 0)),
+                              array(counts.data(), {lanes}, mx::int32)};
+    for (const auto* group : {&k, &v}) {
+        for (int r = 0; r < max_lanes; ++r) {
+            inputs.push_back((*group)[r < kv_lanes ? r : 0]);
+        }
+    }
+    const mx::Shape sums_shape{lanes * heads, qid::blocks};
+    const auto partial = first(
+        inputs, {{lanes * heads, qid::blocks, qid::head_dim}, sums_shape, sums_shape},
+        {q[0].dtype(), mx::float32, mx::float32}, {32 * qid::kv_heads, gqa, qid::blocks * lanes},
+        {32, gqa, 1}, {{"BLOCKS", qid::blocks}, {"T", q[0].dtype()}, {"GQA", gqa}, {"SLOTS", token_slots},
+         {"RPL", rpl}},
+        std::nullopt, false, {});
+    auto out = second(partial, {{1, lanes * heads, qid::head_dim}}, {q[0].dtype()},
+                      {1024 * lanes * heads, 1, 1}, {1024, 1, 1},
+                      {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q[0].dtype()}},
+                      std::nullopt, false, {})[0];
+    return mx::reshape(out, {lanes, heads, qid::head_dim});
+}
+
+// Per-lane outputs [1, heads, 256] of the batched indexed attention, or nullopt where the
+// one-lane kernel would not run (then each lane takes `qsa_singleton`'s gathered control).
+// With `rpl` 2, q and indices hold both rows of each verify pair (2W rows) and k/v the W
+// lanes' caches; a pair's rows share the buffer and read different key prefixes.
+inline std::optional<std::vector<array>> attention(std::span<const array> q, std::span<const array> k,
+                                                   std::span<const array> v,
+                                                   std::span<const array> indices, int rpl = 1,
+                                                   const array* packed = nullptr) {
+    const int lanes = static_cast<int>(q.size());
+    const int kv_lanes = static_cast<int>(k.size());
+    if (!enabled() || kv_lanes < 2 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
+        static_cast<int>(v.size()) != kv_lanes || static_cast<int>(indices.size()) != lanes ||
+        !(qsa_indexed_decode::enabled() || qsa_indexed_decode::batch_enabled()) ||
+        !qsa_indexed_decode::matches_stock_plan()) {
+        return std::nullopt;
+    }
+    for (int r = 0; r < lanes; ++r) {
+        if (!qsa_indexed_decode::supports(q[r], k[r / rpl], v[r / rpl], indices[r]) ||
+            q[r].shape(1) != q[0].shape(1)) {
+            return std::nullopt;
+        }
+    }
+    auto all = launch(q, k, v, indices, rpl, packed);
+    ++attention_calls[kv_lanes];
+    std::vector<array> out;
+    for (int r = 0; r < lanes; ++r) {
+        out.push_back(mx::slice(all, {r, 0, 0}, {r + 1, all.shape(1), all.shape(2)}));
+    }
+    return out;
+}
+
+} // namespace vf::flash_batch_qsa

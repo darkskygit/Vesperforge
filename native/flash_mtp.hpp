@@ -27,12 +27,14 @@
 
 #include "attention.hpp"
 #include "flash_batch_qk_prep.hpp"
+#include "flash_batch_qsa.hpp"
 #include "flash_decode_moe.hpp"
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -242,15 +244,29 @@ inline RowQueries row_queries(const Weights& weights, const std::string& prefix,
 // slice_update; the index bank takes at most one block. `after_first` sees the cache
 // exactly as one decode of row 0 leaves it, so a savepoint captured there restores a
 // rejected row 1 in O(1).
+// The cache updates and query preparation of one verify pair, before its attention.
+struct PairStage {
+    AttentionCache updated;
+    std::array<std::optional<RowQueries>, 2> prepared;
+    Array k, v, gate;
+    int past = 0;
+    int q_heads = 0;
+    int first_blocks = 0;
+    std::optional<Array> score_bank;
+};
+
+inline constexpr int pair_dense_limit = (attention_detail::block_budget + 1) * attention_detail::block_size - 1;
+
+// Stage of `full_attention_pair`: takes the cache (returned with `pair_finish` /
+// `pair_gate`), prepares both rows' queries, appends both K/V rows and the index rows,
+// and calls `after_first` with the cache exactly as one decode of row 0 leaves it.
 template<class AfterFirst>
-Array full_attention_pair(const Weights& weights, const std::string& prefix,
-                          const attention_detail::FullInputs& input, const Array& positions,
-                          AttentionCache& cache, const attention_detail::RotaryEmbedding& rotary,
-                          bool reuse_kv, AfterFirst&& after_first) {
+PairStage pair_stage(const Weights& weights, const std::string& prefix,
+                     const attention_detail::FullInputs& input, const Array& positions,
+                     AttentionCache& cache, const attention_detail::RotaryEmbedding& rotary,
+                     bool reuse_kv, AfterFirst&& after_first) {
     using namespace attention_detail;
-    constexpr float scale = 1.0f / 16.0f;
     constexpr int rows = 2;
-    constexpr int dense_limit = (block_budget + 1) * block_size - 1;
     if (input.q.shape(0) != rows || positions.shape() != mx::Shape{rows, 3}) {
         throw std::invalid_argument("paired attention needs two query rows");
     }
@@ -268,7 +284,7 @@ Array full_attention_pair(const Weights& weights, const std::string& prefix,
     const auto position = [&](int r) { return mx::slice(positions, {r, 0}, {r + 1, 3}); };
 
     std::array<std::optional<RowQueries>, rows> prepared;
-    const bool paired_prep = past + 1 >= dense_limit + 1 && flash_qk_prep::enabled() &&
+    const bool paired_prep = past + 1 >= pair_dense_limit + 1 && flash_qk_prep::enabled() &&
                              flash_batch_qk_prep::enabled();
     if (paired_prep) {
         // The paired kernel matches the per-row preparation bit for bit.
@@ -309,20 +325,42 @@ Array full_attention_pair(const Weights& weights, const std::string& prefix,
     after_first(static_cast<const AttentionCache&>(updated));
     append_index_keys(weights, prefix + ".indexer", raw_row(1), position(1), updated, rotary, bank);
     updated.kv_length = past + rows;
+    return PairStage{std::move(updated), std::move(prepared), std::move(k), std::move(v), std::move(gate),
+                     past, q_heads, first_blocks, std::nullopt};
+}
 
+// Gated pair output [2, heads * 256]; returns the cache to `cache`.
+inline Array pair_gate(PairStage& stage, AttentionCache& cache, const Array& out0, const Array& out1) {
+    cache = std::move(stage.updated);
+    auto out = mx::concatenate({out0, out1}, 0);
+    return mx::reshape(out * mx::sigmoid(stage.gate), {2, stage.q_heads * attention_detail::full_head_dim});
+}
+
+// Attention of one staged pair: the pair selector when both rows are sparse, else each
+// row's own dense or sparse decode route.
+inline Array pair_finish(PairStage& stage, AttentionCache& cache) {
+    using namespace attention_detail;
+    constexpr float scale = 1.0f / 16.0f;
+    constexpr int rows = 2;
+    const int past = stage.past;
+    auto& updated = stage.updated;
+    const auto& k = stage.k;
+    const auto& v = stage.v;
+    auto& score_bank = stage.score_bank;
     std::array<Array, rows> outputs{Array(0.0f), Array(0.0f)};
-    std::optional<Array> score_bank;
     std::array<bool, rows> done{false, false};
-    if (past + 1 > dense_limit && qsa_singleton::selector_enabled()) {
+    if (past + 1 > pair_dense_limit && qsa_singleton::selector_enabled()) {
         // Both rows sparse: score both queries in one pass over the FP32 index bank and
         // select both rows in one dispatch (row 0 reads its own block prefix).
-        score_bank = index_score_keys(updated);
+        if (!score_bank) {
+            score_bank = index_score_keys(updated);
+        }
         const int last_blocks = score_bank->shape(0);
-        auto queries = mx::concatenate({*prepared[0]->index_q, *prepared[1]->index_q}, 0);
-        if (auto selected = qsa_singleton::pair_tokens(queries, *score_bank, {first_blocks, last_blocks},
+        auto queries = mx::concatenate({*stage.prepared[0]->index_q, *stage.prepared[1]->index_q}, 0);
+        if (auto selected = qsa_singleton::pair_tokens(queries, *score_bank, {stage.first_blocks, last_blocks},
                                                        {past + 1, past + 2})) {
             for (int r = 0; r < rows; ++r) {
-                outputs[r] = selected_attention(prepared[r]->q, kv_prefix(k, past + r + 1),
+                outputs[r] = selected_attention(stage.prepared[r]->q, kv_prefix(k, past + r + 1),
                                                 kv_prefix(v, past + r + 1), (*selected)[r]);
                 done[r] = true;
             }
@@ -333,10 +371,10 @@ Array full_attention_pair(const Weights& weights, const std::string& prefix,
             continue;
         }
         const int end = past + r + 1;
-        const auto& row = *prepared[r];
+        const auto& row = *stage.prepared[r];
         auto keys = kv_prefix(k, end);
         auto values = kv_prefix(v, end);
-        if (end <= dense_limit) {
+        if (end <= pair_dense_limit) {
             qsa_native::counts.dense_rows += 1;
             auto out = mx::fast::scaled_dot_product_attention(
                 mx::expand_dims(mx::transpose(row.q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
@@ -348,7 +386,7 @@ Array full_attention_pair(const Weights& weights, const std::string& prefix,
             // One mirror update covers both rows; row 0 reads its own block prefix.
             score_bank = index_score_keys(updated);
         }
-        const int blocks = r == 0 ? first_blocks : score_bank->shape(0);
+        const int blocks = r == 0 ? stage.first_blocks : score_bank->shape(0);
         const auto index_keys = blocks == score_bank->shape(0)
             ? *score_bank : mx::slice(*score_bank, {0, 0}, {blocks, index_head_dim});
         auto singleton = qsa_singleton::selector_enabled()
@@ -361,9 +399,106 @@ Array full_attention_pair(const Weights& weights, const std::string& prefix,
             outputs[r] = sparse_rows(row.q, keys, values, *row.index_q, index_keys, end - 1, true, 0);
         }
     }
-    cache = std::move(updated);
-    auto out = mx::concatenate({outputs[0], outputs[1]}, 0);
-    return mx::reshape(out * mx::sigmoid(gate), {rows, q_heads * full_head_dim});
+    return pair_gate(stage, cache, outputs[0], outputs[1]);
+}
+
+// Verify two consecutive rows of one sequence (positions p, p + 1) in one QSA layer.
+// Row r reproduces the one-token decode of `full_attention_state` at K/V length
+// past + r: the same query preparation, the same dense or sparse route and the same
+// index rows (blocks complete at its own end). Both K/V rows land with one in-place
+// slice_update; the index bank takes at most one block. `after_first` sees the cache
+// exactly as one decode of row 0 leaves it, so a savepoint captured there restores a
+// rejected row 1 in O(1).
+template<class AfterFirst>
+Array full_attention_pair(const Weights& weights, const std::string& prefix,
+                          const attention_detail::FullInputs& input, const Array& positions,
+                          AttentionCache& cache, const attention_detail::RotaryEmbedding& rotary,
+                          bool reuse_kv, AfterFirst&& after_first) {
+    auto stage = pair_stage(weights, prefix, input, positions, cache, rotary, reuse_kv,
+                            std::forward<AfterFirst>(after_first));
+    return pair_finish(stage, cache);
+}
+
+inline thread_local std::array<uint64_t, 5> pair_lane_layers{};
+
+// W verify pairs (2W rows, lane n at rows 2n, 2n + 1) in one QSA layer: every lane stages
+// exactly as `full_attention_pair`, then one 2W-row selector and one 2W-row indexed
+// attention serve all lanes (each row bit-identical to its one-lane pair route). Returns
+// [2W, heads * 256], or nullopt before touching any cache when a lane is not sparse in
+// both rows. A lane the batched kernels decline finishes on its own pair route.
+template<class AfterFirst>
+std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std::string& prefix,
+                                               const attention_detail::FullInputs& input,
+                                               const Array& positions, std::span<AttentionCache* const> caches,
+                                               const attention_detail::RotaryEmbedding& rotary, bool reuse_kv,
+                                               AfterFirst&& after_first) {
+    using namespace attention_detail;
+    const int width = static_cast<int>(caches.size());
+    if (!flash_batch_qsa::enabled() || !qsa_singleton::selector_enabled() || !qsa_singleton::pair_enabled() ||
+        width < 2 || width > flash_batch_qsa::max_lanes || input.q.shape(0) != 2 * width) {
+        return std::nullopt;
+    }
+    for (const auto* cache : caches) {
+        if (cache->kv_length + 1 <= pair_dense_limit) {
+            return std::nullopt;
+        }
+    }
+    std::vector<PairStage> stages;
+    stages.reserve(width);
+    for (int n = 0; n < width; ++n) {
+        stages.push_back(pair_stage(weights, prefix, input.segment(2 * n, 2),
+                                    mx::slice(positions, {2 * n, 0}, {2 * n + 2, 3}), *caches[n], rotary,
+                                    reuse_kv, [&](const AttentionCache& cache) { after_first(n, cache); }));
+    }
+    std::vector<Array> index_queries, banks;
+    std::vector<int> blocks, key_tokens;
+    for (auto& stage : stages) {
+        stage.score_bank = index_score_keys(stage.updated);
+        index_queries.push_back(mx::concatenate({*stage.prepared[0]->index_q, *stage.prepared[1]->index_q}, 0));
+        banks.push_back(*stage.score_bank);
+        blocks.insert(blocks.end(), {stage.first_blocks, stage.score_bank->shape(0)});
+        key_tokens.insert(key_tokens.end(), {stage.past + 1, stage.past + 2});
+    }
+    auto selected = flash_batch_qsa::pair_tokens(mx::concatenate(index_queries, 0), banks, blocks, key_tokens);
+    if (!selected && qsa_singleton::pair_scores_qualified()) {
+        std::vector<Array> scores;
+        for (int n = 0; n < width; ++n) {
+            scores.push_back(qsa_singleton::pair_head_scores(index_queries[n], banks[n]));
+        }
+        selected = flash_batch_qsa::pair_tokens(scores, blocks, key_tokens);
+    }
+    std::vector<Array> outputs;
+    if (!selected) {
+        for (int n = 0; n < width; ++n) {
+            outputs.push_back(pair_finish(stages[n], *caches[n]));
+        }
+        return mx::concatenate(std::move(outputs), 0);
+    }
+    std::vector<Array> queries, keys, values, row_keys, row_values;
+    for (auto& stage : stages) {
+        keys.push_back(stage.k);
+        values.push_back(stage.v);
+        for (int r = 0; r < 2; ++r) {
+            queries.push_back(stage.prepared[r]->q);
+            row_keys.push_back(kv_prefix(stage.k, stage.past + r + 1));
+            row_values.push_back(kv_prefix(stage.v, stage.past + r + 1));
+        }
+    }
+    auto rows = flash_batch_qsa::attention(queries, keys, values, *selected, 2,
+                                           selected->packed ? &*selected->packed : nullptr);
+    if (rows) {
+        qsa_singleton::selected_rows += 2 * width;
+    } else {
+        rows.emplace();
+        for (int r = 0; r < 2 * width; ++r) {
+            rows->push_back(selected_attention(queries[r], row_keys[r], row_values[r], (*selected)[r]));
+        }
+    }
+    for (int n = 0; n < width; ++n) {
+        outputs.push_back(pair_gate(stages[n], *caches[n], (*rows)[2 * n], (*rows)[2 * n + 1]));
+    }
+    ++pair_lane_layers[width];
+    return mx::concatenate(std::move(outputs), 0);
 }
 
 }  // namespace vf::flash_mtp

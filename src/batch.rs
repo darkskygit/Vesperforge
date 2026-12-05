@@ -1,10 +1,14 @@
 use std::{
+    cell::OnceCell,
     collections::{HashSet, VecDeque},
     ffi::OsStr,
     fs::File,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -12,9 +16,14 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
+    dialect::{self, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions},
+    grammar::{self, Constraint, Grammar, GrammarSpec, Vocabulary},
     precision::{self, Plan, PrecisionMode, VfHealth},
+    protocol::{EventCreditBudget, OutputContract, SamplingSpec, SemanticEvent, StopReason},
     scheduler::{self, Rotation},
     sentinel::{self, Action, ContractSpec, LaneFacts, Sentinel, SentinelMode, Trigger, Visibility},
+    sampling::StopRules,
+    stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
     text::{SavepointId, TextModel, TextSession},
 };
 
@@ -31,6 +40,7 @@ pub struct Options {
     pub glm_wired_gib: Option<u64>,
     pub glm_sparse_nax: bool,
     pub mtp: bool,
+    pub stream: bool,
     pub precision: PrecisionMode,
     pub sentinel: SentinelMode,
 }
@@ -53,16 +63,60 @@ struct Request {
     /// Optional output contract (`"json"` or `{"json_schema": {...}}`) checked at EOS.
     #[serde(default)]
     contract: Option<ContractSpec>,
+    /// Stream semantic events (`{"type":"event",...}` rows) as tokens commit. The
+    /// `VESPERFORGE_BATCH_STREAM=1` environment turns it on for every request.
+    #[serde(default)]
+    stream: bool,
+    /// Stateless position-keyed sampling. Greedy when absent or at temperature 0.
+    #[serde(default)]
+    sampling: Option<SamplingInput>,
+    /// Constrained decoding: `{"type":"json_object"}` or
+    /// `{"type":"json_schema","name":...,"canonical_schema_json":...}`.
+    #[serde(default)]
+    output: Option<OutputContract>,
+    /// Function tools (Responses or Chat form), rendered through the checkpoint's dialect.
+    #[serde(default)]
+    tools: Vec<Value>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
+    /// Constrain generation to the tools' wire format and argument schemas.
+    #[serde(default)]
+    strict_tools: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SamplingInput {
+    #[serde(default)]
+    temperature: f32,
+    #[serde(default = "full_top_p")]
+    top_p: f32,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stop_token_ids: Vec<u32>,
+}
+
+fn full_top_p() -> f32 {
+    1.0
 }
 
 impl Request {
     fn valid(&self) -> bool {
         let input = match (&self.prompt, &self.prompt_ids) {
             (Some(text), None) => !text.trim().is_empty(),
-            (None, Some(ids)) => !ids.is_empty() && self.system.is_none() && !self.thinking,
+            (None, Some(ids)) => {
+                !ids.is_empty() && self.system.is_none() && !self.thinking && self.tools.is_empty()
+            }
             _ => false,
         };
-        input && !self.id.trim().is_empty() && self.max_tokens != Some(0)
+        let sampling = self.sampling.as_ref().is_none_or(|s| {
+            s.temperature.is_finite() && s.temperature >= 0.0 && s.top_p > 0.0 && s.top_p <= 1.0
+        });
+        input && sampling && !self.id.trim().is_empty() && self.max_tokens != Some(0)
+            && (!self.strict_tools || !self.tools.is_empty())
     }
 }
 
@@ -126,10 +180,15 @@ struct Generation {
     limit: usize,
     ignore_eos: bool,
     margins: Vec<f32>,
+    /// Request `stop_token_ids` (not part of the output).
+    stops: Vec<u32>,
 }
 
 impl Generation {
     fn accept(&mut self, token: u32, eos: &[u32], margin: Option<f32>) -> Option<&'static str> {
+        if self.stops.contains(&token) {
+            return Some("stop");
+        }
         if eos.contains(&token) {
             self.first_eos.get_or_insert(self.ids.len());
             if !self.ignore_eos {
@@ -178,6 +237,140 @@ impl Guard {
     }
 }
 
+/// Incremental detokenizer over a short ID window (the same contract as a tokenizer decode
+/// stream, without borrowing the tokenizer): text is released once it no longer ends in an
+/// incomplete code point.
+#[derive(Clone, Debug, Default)]
+struct Detok {
+    ids: Vec<u32>,
+    prefix: usize,
+}
+
+impl Detok {
+    const MAX_HELD: usize = 16;
+
+    fn step(&mut self, chat: &Chat, id: u32) -> CliResult<String> {
+        self.ids.push(id);
+        let before = chat.tokenizer.decode(&self.ids[..self.prefix], false)?;
+        let text = chat.tokenizer.decode(&self.ids, false)?;
+        let held = self.ids.len() - self.prefix;
+        if (text.ends_with('\u{FFFD}') && held < Self::MAX_HELD) || !text.starts_with(&before) {
+            return Ok(String::new());
+        }
+        let fresh = text[before.len()..].to_string();
+        self.ids.drain(..self.prefix);
+        self.prefix = self.ids.len();
+        Ok(fresh)
+    }
+}
+
+/// Tokenizer bridge for [`Dialect::assemble`].
+struct ChatCodec<'a>(&'a Chat);
+
+impl Codec for ChatCodec<'_> {
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.0.tokenizer.encode(text, false).map(|ids| ids.get_ids().to_vec()).unwrap_or_default()
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.tokenizer.decode(ids, false).unwrap_or_default()
+    }
+}
+
+/// Run-wide text core: the checkpoint's dialect and the grammar vocabulary (built on the
+/// first constrained request).
+struct TextCore {
+    dialect: Option<Dialect>,
+    vocab: OnceCell<Arc<Vocabulary>>,
+    vocab_size: usize,
+    stream_all: bool,
+}
+
+impl TextCore {
+    fn load(path: &Path, chat: &Chat, vocab_size: usize, stream_flag: bool) -> Self {
+        let model_type = std::fs::read_to_string(path.join("config.json")).ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|config| {
+                config["text_config"]["model_type"]
+                    .as_str()
+                    .or_else(|| config["model_type"].as_str())
+                    .map(str::to_owned)
+            });
+        let dialect = model_type.as_deref().and_then(DialectKind::from_model_type).and_then(|kind| {
+            let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), &chat.eos_token_ids).ok()?;
+            Dialect::new(kind, ids).ok()
+        });
+        Self {
+            dialect,
+            vocab: OnceCell::new(),
+            vocab_size,
+            stream_all: stream_flag || std::env::var_os("VESPERFORGE_BATCH_STREAM").is_some_and(|v| v == "1"),
+        }
+    }
+
+    /// Byte spelling of every ID below the model's vocabulary size. Byte-level BPE and Tiktoken
+    /// pieces preserve exact raw bytes (including split UTF-8); special tokens are excluded.
+    fn vocabulary(&self, chat: &Chat) -> Arc<Vocabulary> {
+        self.vocab.get_or_init(|| {
+            let bytes = (0..self.vocab_size as u32)
+                .map(|id| chat.tokenizer.raw_token_bytes(id))
+                .collect();
+            Arc::new(Vocabulary::new(bytes))
+        }).clone()
+    }
+}
+
+/// Sampling, constrained decoding, tool-call parsing and event streaming of one request.
+struct LaneCore {
+    spec: SamplingSpec,
+    /// Sampled or constrained: the lane decodes alone through the sampling readout (no MTP
+    /// pair, no shared batch row). Greedy unconstrained lanes keep every fast path.
+    special: bool,
+    grammar: Option<Arc<Grammar>>,
+    constraint: Option<Constraint>,
+    parser_cfg: Option<ParserConfig>,
+    parser: Option<StreamParser>,
+    detok: Detok,
+    stream: bool,
+    emitter: EventEmitter,
+    /// The first observable event left: the sentinel frontier is sealed from here on.
+    sealed: bool,
+    /// Events of committed tokens waiting for the sentinel check of the same token.
+    outbox: Vec<SemanticEvent>,
+    stop_token: Option<u32>,
+}
+
+impl LaneCore {
+    /// Restart the per-token state and replay `ids` through it without emitting.
+    fn restart(&mut self, chat: &Chat, ids: &[u32]) -> Result<(), &'static str> {
+        self.constraint = self.grammar.clone().map(Constraint::new);
+        self.parser = self.parser_cfg.clone().map(StreamParser::new);
+        self.detok = Detok::default();
+        for &id in ids {
+            self.observe(chat, id)?;
+        }
+        if let Some(parser) = &mut self.parser {
+            parser.take_events();
+        }
+        self.outbox.clear();
+        Ok(())
+    }
+
+    /// Advance the grammar and the parser by one output token.
+    fn observe(&mut self, chat: &Chat, id: u32) -> Result<Step, &'static str> {
+        if let Some(constraint) = &mut self.constraint {
+            constraint.advance(id).map_err(|_| "grammar")?;
+        }
+        let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
+        let text = self.detok.step(chat, id).map_err(|_| "detokenize")?;
+        Ok(parser.push(id, text.as_bytes()))
+    }
+
+    fn mask(&self) -> Option<Arc<grammar::TokenMask>> {
+        self.constraint.as_ref().map(Constraint::mask)
+    }
+}
+
 struct Lane<'model> {
     id: String,
     /// Mode the request asked for (or the CLI default).
@@ -195,11 +388,13 @@ struct Lane<'model> {
     decode_seconds: f64,
     mtp_draft: Option<u32>,
     token_window: Option<(Duration, Duration)>,
+    core: LaneCore,
 }
 
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
+    core: &TextCore,
     request: Request,
     default_limit: usize,
     admitted_at: Duration,
@@ -207,8 +402,20 @@ fn admit<'model>(
     max_width: usize,
     think: (Option<u32>, Option<u32>),
 ) -> Result<Lane<'model>, &'static str> {
+    let tools = dialect::canonical_tools(&request.tools).map_err(|_| "tools")?;
     let tokens = match request.prompt_ids {
         Some(ids) => ids,
+        // Tools go through the dialect so the declaration block is byte-identical every turn.
+        None if !tools.is_empty() => {
+            let dialect = core.dialect.as_ref().ok_or("tools_unsupported")?;
+            let mut history = Vec::new();
+            if let Some(system) = &request.system {
+                history.push(HistoryItem::System(system.clone()));
+            }
+            history.push(HistoryItem::User(request.prompt.clone().ok_or("invalid_request")?));
+            let options = RenderOptions { tools: tools.clone(), thinking: request.thinking, ..Default::default() };
+            dialect.assemble(&history, &options, &ChatCodec(chat)).map_err(|_| "prompt_render")?.ids
+        }
         None => {
             let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
             chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
@@ -220,13 +427,84 @@ fn admit<'model>(
     // The prompt can end inside a think block that the model closes.
     let last = |token: Option<u32>| token.and_then(|token| tokens.iter().rposition(|&id| id == token));
     let prompt_opens_think = last(think.0) > last(think.1);
+    let reasoning_prefix = if prompt_opens_think {
+        last(think.0).map(|at| tokens[at..].to_vec()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let limit = request.max_tokens.unwrap_or(default_limit);
+
+    let sampling = request.sampling.as_ref();
+    let spec = SamplingSpec {
+        temperature: sampling.map_or(0.0, |s| s.temperature),
+        top_p: sampling.map_or(1.0, |s| s.top_p),
+        top_k: sampling.and_then(|s| s.top_k).filter(|&k| k > 0),
+        seed: sampling.and_then(|s| s.seed).unwrap_or(SamplingSpec::default().seed),
+        max_output_tokens: Some(limit as u64),
+        ignore_eos: request.ignore_eos,
+        stop_token_ids: sampling.map(|s| s.stop_token_ids.clone()).unwrap_or_default(),
+        contract: request.output.clone().unwrap_or_default(),
+    };
+    let terminal = StopRules::from_spec(&spec, &chat.eos_token_ids).terminal_ids();
+    let parallel = request.parallel_tool_calls.unwrap_or(true);
+    let grammar_spec = match &spec.contract {
+        OutputContract::Unconstrained if request.strict_tools => Some(GrammarSpec::ToolCalls {
+            tools: tools.clone(),
+            parallel,
+            starts_in_reasoning: prompt_opens_think,
+        }),
+        OutputContract::Unconstrained => None,
+        // A JSON contract constrains the answer, so the prompt must not leave a think block open.
+        _ if prompt_opens_think => return Err("output_contract_in_reasoning"),
+        OutputContract::JsonObject => Some(GrammarSpec::Json { schema: None, strict: true }),
+        OutputContract::JsonSchema { canonical_schema_json, .. } => Some(GrammarSpec::Json {
+            schema: Some(serde_json::from_str(canonical_schema_json).map_err(|_| "output_schema")?),
+            strict: true,
+        }),
+    };
+    let grammar = grammar_spec
+        .map(|spec| Grammar::compile(&spec, core.dialect.as_ref(), core.vocabulary(chat), &terminal).map(Arc::new))
+        .transpose()
+        .map_err(|_| "output_grammar")?;
+    let special = !spec.is_greedy_unconstrained() || grammar.is_some();
+    let stream = request.stream || core.stream_all;
+    let parser_cfg = (stream || !tools.is_empty())
+        .then(|| -> Result<ParserConfig, &'static str> {
+            Ok(ParserConfig {
+                dialect: core.dialect.clone().ok_or("stream_unsupported")?,
+                tools: tools.clone(),
+                starts_in_reasoning: prompt_opens_think,
+                reasoning_prefix,
+                parallel_tool_calls: parallel,
+                tools_enabled: !tools.is_empty(),
+                call_id_prefix: format!("call_{}", request.id),
+            })
+        })
+        .transpose()?;
+    let mut lane_core = LaneCore {
+        spec,
+        special,
+        grammar,
+        constraint: None,
+        parser_cfg,
+        parser: None,
+        detok: Detok::default(),
+        stream,
+        emitter: EventEmitter::new(EventCreditBudget::default()),
+        sealed: false,
+        outbox: Vec::new(),
+        stop_token: None,
+    };
+    lane_core.restart(chat, &[])?;
+
     let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
     let mut session = model.session(context).map_err(|_| "context_limit")?;
     let plan = precision::resolve(mode, model.kind(), context, max_width);
     session.set_precision_mode(mode);
     session.set_plan(plan).map_err(|_| "precision_plan")?;
-    if model.mtp_loaded() && plan.is_exact() {
+    // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
+    session.set_stop_ids(&terminal);
+    if model.mtp_loaded() && plan.is_exact() && !special {
         session.enable_mtp().map_err(|_| "mtp")?;
     }
     session
@@ -257,12 +535,14 @@ fn admit<'model>(
             margins: Vec::new(),
             limit,
             ignore_eos: request.ignore_eos,
+            stops: lane_core.spec.stop_token_ids.clone(),
         },
         prefill_seconds: 0.0,
         prefill_chunks: Vec::new(),
         decode_seconds: 0.0,
         mtp_draft: None,
         token_window: None,
+        core: lane_core,
     })
 }
 
@@ -353,6 +633,7 @@ fn memory() -> [u64; 16] {
 
 struct Run<'a> {
     chat: &'a Chat,
+    core: TextCore,
     output: &'a mut dyn Write,
     comparison: Option<File>,
     token_sink: Option<File>,
@@ -408,6 +689,7 @@ impl Run<'_> {
             decode_seconds,
             mtp_draft: _,
             token_window,
+            mut core,
         } = lane;
         if session.model().mtp_loaded() {
             let mtp = session.mtp_stats();
@@ -466,6 +748,33 @@ impl Run<'_> {
         if let Some(seconds) = terminal_ready_s {
             row["terminal_ready_s"] = json!(seconds);
         }
+        if let Some(mut parser) = core.parser.take() {
+            let stop = match reason {
+                "eos" => StopReason::EndTurn,
+                "stop" => StopReason::StopSequence,
+                "tool_calls" => StopReason::ToolCalls,
+                _ => StopReason::MaxOutputTokens,
+            };
+            let outcome = parser.finish(core.stop_token, stop);
+            row["output"] = json!({
+                "reasoning": outcome.reasoning, "content": outcome.content,
+                "tool_calls": outcome.tool_calls, "stop_reason": outcome.stop_reason,
+                "replay_segments": outcome.replay, "parse_errors": outcome.errors,
+            });
+            if core.stream {
+                let mut events = parser.take_events();
+                events.push(SemanticEvent::Completed {
+                    output_tokens: generation.ids.len() as u64,
+                    stop_reason: outcome.stop_reason,
+                    replay_segments: outcome.replay,
+                    tip_block_key: None,
+                });
+                self.send_events(&id, &mut core, events)?;
+            }
+        }
+        if let Some(constraint) = &core.constraint {
+            row["output_complete"] = json!(constraint.accepting());
+        }
         if let Some(pipe) = &mut self.comparison {
             let mut trace = json!({"id":id,"ids":generation.ids});
             if self.observe_margins {
@@ -504,8 +813,31 @@ impl Run<'_> {
             pipe.write_all(b"\n")?;
         }
         let previous = lane.generation.ids.len();
-        let stop = lane.generation.accept(token, &self.chat.eos_token_ids, margin);
+        let mut stop = lane.generation.accept(token, &self.chat.eos_token_ids, margin);
         let pushed = lane.generation.ids.len() != previous;
+        if pushed {
+            // Grammar and parser follow every output token.
+            match lane.core.observe(self.chat, token) {
+                Ok(Step::StopAfterFirstCall) => {
+                    stop.get_or_insert("tool_calls");
+                }
+                Ok(Step::Continue) => {}
+                Err(reason) => {
+                    let lane = slots[slot].take().expect("active slot");
+                    return self.fail(Some(&lane.id), reason);
+                }
+            }
+            if let Some(parser) = &mut lane.core.parser {
+                // Non-streamed lanes only keep the final outcome.
+                let events = parser.take_events();
+                if lane.core.stream {
+                    lane.core.outbox.extend(events);
+                }
+            }
+        } else if stop.is_some() {
+            lane.core.stop_token = Some(token);
+        }
+        let observable = lane.core.sealed || !lane.core.outbox.is_empty();
         if pushed {
             lane.guard.visibility.accept(token);
             let window = lane.token_window.get_or_insert((ready_at, ready_at));
@@ -518,7 +850,8 @@ impl Run<'_> {
         if self.sentinel.enabled() {
             // Once visible tokens have been emitted, streaming contract forbids rewinding, so
             // release any held prefill frontier immediately instead of pinning recurrent handles.
-            if lane.guard.visibility.visible() {
+            // A streamed lane seals before its first semantic event (reasoning included) leaves.
+            if lane.guard.visibility.visible() || observable {
                 if let Some(frontier) = lane.guard.frontier.take() {
                     let _ = lane.session.commit(frontier.savepoint);
                 }
@@ -557,8 +890,35 @@ impl Run<'_> {
                 }
             }
         }
+        let lane = slots[slot].as_mut().expect("active slot");
+        if !lane.core.outbox.is_empty() {
+            lane.core.sealed = true;
+            let events = std::mem::take(&mut lane.core.outbox);
+            self.send_events(&lane.id, &mut lane.core, events)?;
+        }
         if let Some(reason) = stop {
             self.finish(slot, slots[slot].take().expect("terminal slot"), reason, ready_at)?;
+        }
+        Ok(())
+    }
+
+    /// Queue `events` through the lane's credit-bounded emitter and drain it to the output
+    /// (`{"type":"event","id":...,"event":{...}}` rows).
+    fn send_events(&mut self, id: &str, core: &mut LaneCore, events: Vec<SemanticEvent>) -> CliResult<()> {
+        for event in events {
+            if let Err(event) = core.emitter.try_push(event) {
+                // Out of credits: the consumer (this writer) catches up, then the event fits
+                // (an empty queue admits any single event).
+                self.drain_events(id, core)?;
+                core.emitter.try_push(event).map_err(|_| io::Error::other("event queue refused an event"))?;
+            }
+        }
+        self.drain_events(id, core)
+    }
+
+    fn drain_events(&mut self, id: &str, core: &mut LaneCore) -> CliResult<()> {
+        while let Some(event) = core.emitter.pop() {
+            self.emit(json!({"type":"event", "id":id, "event":event}))?;
         }
         Ok(())
     }
@@ -591,8 +951,20 @@ impl Run<'_> {
                 Ok(false)
             }
             Action::Rewind if lane.guard.frontier.is_none() => {
-                // No exact frontier to return to: keep the output and say so.
+                // No exact frontier to return to: keep the output and say so. A streamed lane
+                // that already sent events gets an advisory; the sent stream is never altered.
                 lane.guard.fallback_recommended = true;
+                if lane.core.stream && lane.core.sealed {
+                    let event = SemanticEvent::SentinelRewind {
+                        from_position: (lane.input_tokens + lane.generation.ids.len()) as u64,
+                        to_position: lane.input_tokens as u64,
+                        reason: serde_json::to_value(trigger).ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| format!("{trigger:?}")),
+                    };
+                    let lane = slots[slot].as_mut().expect("active slot");
+                    self.send_events(&lane.id, &mut lane.core, vec![event])?;
+                }
                 Ok(false)
             }
             Action::Rewind => {
@@ -621,6 +993,12 @@ impl Run<'_> {
         lane.guard.visibility = frontier.visibility;
         lane.guard.rewound_for = Some(trigger);
         lane.guard.repetition_seen = false;
+        // Nothing was streamed since the frontier (a sent event seals it): replay the kept
+        // tokens through fresh grammar and parser state.
+        if let Err(reason) = lane.core.restart(self.chat, &lane.generation.ids) {
+            let lane = slots[slot].take().expect("active slot");
+            return self.fail(Some(&lane.id), reason);
+        }
         let (id, index) = (lane.id.clone(), frontier.ids);
         self.token_event(|| json!({"event":"rewind", "id":id, "index":index, "trigger":trigger}))
     }
@@ -674,16 +1052,26 @@ fn decode_tick(
         return Ok(false);
     };
     let mut ready = Vec::with_capacity(slots.len());
+    let mut sampled = Vec::new();
     for (slot, lane) in slots.iter().enumerate() {
         let Some(lane) = lane else { continue };
         if lane.plan == plan && !lane.generation.ids.is_empty() {
-            ready.push(slot);
+            if lane.core.special {
+                sampled.push(slot);
+            } else {
+                ready.push(slot);
+            }
         }
+    }
+    // Sampled and constrained lanes read one row each through the sampling readout.
+    for slot in sampled {
+        decode_sampled(slots, slot, run)?;
     }
     if model.mtp_loaded() && plan.is_exact() && !run.observe_margins {
         // Each MTP lane verifies its own two rows; lanes off their head timeline
         // (rollback, plain batch step) and final tokens decode plainly.
         let mut plain = Vec::new();
+        let mut verify = Vec::new();
         for slot in ready {
             let lane = slots[slot].as_mut().expect("ready slot");
             let generation = &lane.generation;
@@ -691,10 +1079,18 @@ fn decode_tick(
                 && lane.session.can_verify_mtp_pair()
                 && lane.session.mtp_ready()
             {
-                decode_mtp_greedy(slots, slot, run)?;
+                verify.push(slot);
             } else {
                 lane.mtp_draft = None;
                 plain.push(slot);
+            }
+        }
+        if model.is_flash_next() && verify.len() >= 2 {
+            // Flash lanes verify their pairs together: 2W trunk rows in one pass.
+            decode_mtp_batch(model, slots, &verify, run)?;
+        } else {
+            for slot in verify {
+                decode_mtp_greedy(slots, slot, run)?;
             }
         }
         ready = plain;
@@ -718,6 +1114,67 @@ fn decode_widths(width: usize) -> impl Iterator<Item = usize> {
         _ => unreachable!("batch width exceeds four"),
     };
     widths.iter().copied()
+}
+
+fn decode_mtp_batch(
+    model: &TextModel,
+    slots: &mut [Option<Lane<'_>>],
+    verify: &[usize],
+    run: &mut Run<'_>,
+) -> CliResult<()> {
+    let start = Instant::now();
+    // A lane drafts on its own only on its first step; later drafts come from verification.
+    let mut ready = Vec::with_capacity(verify.len());
+    for &slot in verify {
+        let lane = slots[slot].as_mut().expect("ready slot");
+        let token = *lane.generation.ids.last().expect("decode input token");
+        match lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok) {
+            Ok(draft) => ready.push((slot, token, draft)),
+            Err(_) => {
+                let lane = slots[slot].take().expect("ready slot");
+                run.fail(Some(&lane.id), "decode")?;
+            }
+        }
+    }
+    let mut inputs: Vec<_> = slots.iter_mut().enumerate()
+        .filter_map(|(slot, lane)| {
+            let &(_, token, draft) = ready.iter().find(|(s, _, _)| *s == slot)?;
+            Some((&mut lane.as_mut().expect("ready slot").session, token, draft))
+        })
+        .collect();
+    let width = inputs.len();
+    if width == 0 {
+        return Ok(());
+    }
+    let result = model.mtp_verify_batch(&mut inputs);
+    drop(inputs);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    // `inputs` followed slot order; `ready` is in slot order too.
+    match result {
+        Ok(steps) => {
+            run.stats.record_decode(width, elapsed);
+            for ((slot, _, _), step) in ready.iter().copied().zip(steps) {
+                let lane = slots[slot].as_mut().expect("ready slot");
+                lane.mtp_draft = step.proposal();
+                lane.decode_seconds += elapsed;
+                for &token in step.committed() {
+                    run.stats.decoded += 1;
+                    run.accept(slots, slot, token, None, finished - run.started)?;
+                    if slots[slot].is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            for (slot, _, _) in ready {
+                let lane = slots[slot].take().expect("ready slot");
+                run.fail(Some(&lane.id), "decode")?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn decode_mtp_greedy(
@@ -751,6 +1208,28 @@ fn decode_mtp_greedy(
         }
     }
     Ok(())
+}
+
+fn decode_sampled(slots: &mut [Option<Lane<'_>>], slot: usize, run: &mut Run<'_>) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let mask = lane.core.mask();
+    let start = Instant::now();
+    let result = lane.session.decode_sampled(token, &lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()), None);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(next) => {
+            lane.decode_seconds += elapsed;
+            run.stats.record_decode(1, elapsed);
+            run.stats.decoded += 1;
+            run.accept(slots, slot, next, None, finished - run.started)
+        }
+        Err(_) => {
+            let lane = slots[slot].take().expect("ready slot");
+            run.fail(Some(&lane.id), "decode")
+        }
+    }
 }
 
 fn decode_group(
@@ -840,7 +1319,12 @@ fn prefill_tick(
     let chunk = lane.session.next_prefill_chunk_tokens().expect("pending prefill");
     let hc_before = observe_glm_hc.then(|| unsafe { vf_glm_hc_mix_count() });
     let start = Instant::now();
-    let result = if run.observe_margins {
+    let result = if lane.core.special {
+        let mask = lane.core.mask();
+        lane.session
+            .prefill_step_sampled(&lane.core.spec, mask.as_ref().map(|m| m.words.as_slice()))
+            .map(|item| item.map(|id| (id, None)))
+    } else if run.observe_margins {
         lane.session
             .prefill_step_greedy_with_margin()
             .map(|item| item.map(|(id, m)| (id, Some(m))))
@@ -881,8 +1365,10 @@ fn prefill_cohort(
     let mut plan = None;
     let (before, after) = slots.split_at_mut(*cursor);
     for (i, slot) in after.iter_mut().chain(before).enumerate() {
+        // Sampled seeds come from the one-lane sampling readout (prefill_tick).
         if let Some(lane) = slot
             && lane.generation.ids.is_empty()
+            && !lane.core.special
             && *plan.get_or_insert(lane.plan.for_prefill()) == lane.plan.for_prefill()
         {
             inputs.push(&mut lane.session);
@@ -933,6 +1419,24 @@ const DEFAULT_DECODE_SLICE_MAX: usize = 256;
 const SHORT_TAIL_REMAINING_MAX: usize = 128;
 const SHORT_TAIL_PREFILL_MIN_S: f64 = 0.5;
 const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
+const FLASH_MTP_CONVERGE_PREFILL_TOKENS: usize = 8192;
+
+fn flash_mtp_decode_budget(
+    min_pending_prefill_tokens: Option<usize>,
+    remaining_decode_tokens: impl IntoIterator<Item = usize>,
+    slice_max: usize,
+) -> Option<usize> {
+    let pending = min_pending_prefill_tokens?;
+    if pending <= FLASH_MTP_CONVERGE_PREFILL_TOKENS {
+        return Some(0);
+    }
+    let tail = remaining_decode_tokens
+        .into_iter()
+        .filter(|&remaining| (1..=SHORT_TAIL_REMAINING_MAX).contains(&remaining))
+        .max()
+        .unwrap_or(0);
+    (tail > 0).then(|| tail.min(slice_max.max(1)))
+}
 
 fn decode_slice_max(setting: Option<&OsStr>) -> usize {
     setting
@@ -949,6 +1453,7 @@ fn decode_slice_with_max(prefill_seconds: f64, decode_seconds: f64, slice_max: u
     ((prefill_seconds * 0.5 / decode_seconds).ceil() as usize).clamp(1, slice_max.max(1))
 }
 
+#[cfg(test)]
 fn decode_slice(prefill_seconds: f64, decode_seconds: f64) -> usize {
     decode_slice_with_max(
         prefill_seconds,
@@ -976,6 +1481,7 @@ fn decode_budget_with_min_prefill(
     base.max(short_tail).min(slice_max.max(1))
 }
 
+#[cfg(test)]
 fn decode_budget(
     last_prefill_step_s: f64,
     last_decode_tick_s: f64,
@@ -1032,6 +1538,11 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     assert_eq!(decode_budget_with_min_prefill(0.20, 0.0045, [127], 256, QWEN4_SHORT_TAIL_PREFILL_MIN_S), 127);
     // Setting VESPERFORGE_DECODE_SLICE_MAX=32 restores legacy <=32 cap.
     assert_eq!(decode_budget(2.66, 0.0244, [127], 32), 32);
+    // Batched Flash MTP holds ready lanes briefly when a sibling has <=8192 prefill tokens left,
+    // and drains converged ready pairs together when remaining prefill lanes are still far away.
+    assert_eq!(flash_mtp_decode_budget(Some(3_712), [127], 256), Some(0));
+    assert_eq!(flash_mtp_decode_budget(Some(20_000), [127, 127], 256), Some(127));
+    assert_eq!(flash_mtp_decode_budget(Some(20_000), [512], 256), None);
 }
 
 #[cfg(test)]
@@ -1124,6 +1635,38 @@ impl Drop for FlashBatchCache {
     }
 }
 
+fn is_glm5_checkpoint(path: &Path) -> bool {
+    File::open(path.join("config.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file)).ok())
+        .is_some_and(|config| config["model_type"] == "glm5_next")
+}
+
+fn is_flash_next_checkpoint(path: &Path) -> bool {
+    File::open(path.join("config.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file)).ok())
+        .is_some_and(|config| config["model_type"] == "qwen4_exp")
+}
+
+fn glm_nextn_available(path: &Path) -> bool {
+    let read = |name| -> Option<Value> {
+        serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
+    };
+    if !is_glm5_checkpoint(path) {
+        return false;
+    }
+    read("model.safetensors.index.json").is_some_and(|index| {
+        [
+            "model.language_model.layers.45.eh_proj.weight",
+            "language_model.model.layers.45.eh_proj.weight",
+            "model.layers.45.eh_proj.weight",
+        ]
+        .iter()
+        .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
+    })
+}
+
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let path = crate::model_path(options.model)?;
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
@@ -1131,13 +1674,6 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let mut input = Input::open(&options.requests, options.streams)?;
     let chat = Chat::load(&path)?;
     let swap_before = memory()[13];
-    let wired = options.glm_wired_gib
-        .map(|gib| {
-            glm_wired::Budget::for_checkpoint(gib, &path)?.enter_observed(|admission| {
-                eprintln!("glm_wired_limits {}", json!(admission));
-            })
-        })
-        .transpose()?;
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let mut cache = FlashBatchCache::new(options.streams);
@@ -1153,29 +1689,59 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         && comparison.is_none()
         && std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_none()
         && std::env::var_os("VESPERFORGE_MTP").as_deref() != Some(std::ffi::OsStr::new("0"));
-    // Flash lossless MTP: on by default for one stream, where a two-row verification
-    // beats one-row decode. Four streams keep the batched `row_exact_qmv` decode unless
-    // `--mtp` or VESPERFORGE_FLASH_MTP=1 asks for MTP; VESPERFORGE_FLASH_MTP=0 turns it off.
+    // Flash lossless MTP: on by default for one to four streams. W lanes verify their pairs
+    // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
+    // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
     let flash_mtp = match std::env::var_os("VESPERFORGE_FLASH_MTP").as_deref() {
         Some(value) if value == "1" => true,
         Some(value) if value == "0" => false,
-        _ => auto_mtp && options.streams == 1,
+        _ => auto_mtp && (1..=4).contains(&options.streams),
     };
+    let glm_has_nextn = std::cell::OnceCell::new();
+    let has_nextn = || *glm_has_nextn.get_or_init(|| glm_nextn_available(&path));
     let glm_mtp = match std::env::var_os("VESPERFORGE_GLM_MTP").as_deref() {
         Some(value) if value == "1" => true,
         Some(value) if value == "0" => false,
-        _ => false,
+        _ => auto_mtp && options.streams == 1 && has_nextn(),
     };
+    let wired_budget = match options.glm_wired_gib {
+        Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
+        None if is_glm5_checkpoint(&path) => {
+            let candidates: &[u64] = if (options.mtp || glm_mtp) && has_nextn() {
+                &[192, 188, 184]
+            } else {
+                &[188, 184]
+            };
+            glm_wired::Budget::default_for_indexed_checkpoint(&path, candidates)?
+        }
+        None if is_flash_next_checkpoint(&path) => {
+            glm_wired::Budget::default_for_indexed_checkpoint(&path, &[188, 184, 176])?
+        }
+        None => None,
+    };
+    let wired = wired_budget
+        .map(|budget| {
+            budget.enter_observed(|admission| {
+                eprintln!("glm_wired_limits {}", json!(admission));
+            })
+        })
+        .transpose()?;
     let mut model = if options.glm_sparse_nax && (options.mtp || glm_mtp) {
         TextModel::load_glm_sparse_nax_mtp_with(&path, configure_cache)?
     } else if options.glm_sparse_nax {
         TextModel::load_glm_sparse_nax_with(&path, configure_cache)?
     } else if options.mtp || glm_mtp {
-        TextModel::load_batch_mtp(&path, configure_cache)?
+        TextModel::load_batch_streams_mtp(&path, options.streams, configure_cache)?
     } else if auto_mtp || flash_mtp {
-        TextModel::load_batch_auto_mtp_with(&path, auto_mtp, flash_mtp, configure_cache)?
+        TextModel::load_batch_streams_auto_mtp_with(
+            &path,
+            options.streams,
+            auto_mtp,
+            flash_mtp,
+            configure_cache,
+        )?
     } else {
-        TextModel::load_batch_with(&path, configure_cache)?
+        TextModel::load_batch_streams_with(&path, options.streams, configure_cache)?
     };
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
@@ -1190,6 +1756,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         observe_margins,
         observe_seeds,
         glm_terminal_requires_eos: model.is_glm(),
+        core: TextCore::load(&path, &chat, model.vocab_size(), options.stream),
         chat: &chat,
         output,
         comparison,
@@ -1261,8 +1828,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 // An auto request joins the exact plan of an active exact lane.
                 let requested = mode_of(&request);
                 let mode = scheduler::admitted_mode(requested, slots.iter().flatten().map(|lane| lane.mode));
-                match admit(&model, &chat, request, options.max_tokens, admitted_at, (requested, mode),
-                            options.streams, think) {
+                match admit(&model, &chat, &run.core, request, options.max_tokens, admitted_at,
+                            (requested, mode), options.streams, think) {
                     Ok(lane) => {
                         run.sentinel.count_request();
                         slots[slot] = Some(lane);
@@ -1288,21 +1855,38 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         let budget = if has_prefill {
             let slice_max =
                 decode_slice_max(std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX").as_deref());
-            let min_prefill_s = if model.kind() == precision::ModelKind::Qwen4Moe35B {
-                QWEN4_SHORT_TAIL_PREFILL_MIN_S
-            } else {
-                SHORT_TAIL_PREFILL_MIN_S
-            };
-            decode_budget_with_min_prefill(
-                last_prefill_step_s,
-                last_decode_tick_s,
+            let ready_remaining = || {
                 slots.iter().flatten().filter_map(|lane| {
                     (!lane.generation.ids.is_empty())
                         .then(|| lane.generation.limit.saturating_sub(lane.generation.ids.len()))
-                }),
-                slice_max,
-                min_prefill_s,
-            )
+                })
+            };
+            let min_pending_prefill = slots
+                .iter()
+                .flatten()
+                .filter(|lane| lane.generation.ids.is_empty())
+                .map(|lane| lane.session.remaining_prefill_tokens())
+                .min();
+            let mtp_converge = (flash_mtp && model.is_flash_next() && std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX").is_none())
+                .then(|| flash_mtp_decode_budget(min_pending_prefill, ready_remaining(), slice_max))
+                .flatten();
+            if let Some(mtp_budget) = mtp_converge {
+                mtp_budget
+            } else {
+                let min_prefill_s =
+                    if model.kind() == precision::ModelKind::Qwen4Moe35B && !flash_mtp {
+                        QWEN4_SHORT_TAIL_PREFILL_MIN_S
+                    } else {
+                        SHORT_TAIL_PREFILL_MIN_S
+                    };
+                decode_budget_with_min_prefill(
+                    last_prefill_step_s,
+                    last_decode_tick_s,
+                    ready_remaining(),
+                    slice_max,
+                    min_prefill_s,
+                )
+            }
         } else {
             1
         };
@@ -1640,6 +2224,7 @@ mod tests {
             first_eos: None,
             limit: 4,
             ignore_eos: false,
+            stops: vec![],
         };
         let mut fixed = Generation {
             ids: vec![],
@@ -1647,6 +2232,7 @@ mod tests {
             first_eos: None,
             limit: 2,
             ignore_eos: true,
+            stops: vec![],
         };
         for token in [248046, 248044] {
             assert_eq!(normal.accept(token, &[248046, 248044], None), Some("eos"));
@@ -1656,5 +2242,41 @@ mod tests {
         assert_eq!(fixed.accept(3, &[248046, 248044], None), Some("length"));
         assert_eq!(fixed.first_eos, Some(0));
         assert_eq!(fixed.ids, [248044, 3]);
+    }
+
+    #[test]
+    fn stop_token_ids_end_a_lane_before_eos_rules() {
+        let mut lane = Generation {
+            ids: vec![],
+            margins: vec![],
+            first_eos: None,
+            limit: 8,
+            ignore_eos: true,
+            stops: vec![77],
+        };
+        assert_eq!(lane.accept(5, &[2], None), None);
+        assert_eq!(lane.accept(2, &[2], None), None);
+        assert_eq!(lane.accept(77, &[2], None), Some("stop"));
+        assert_eq!(lane.ids, [5, 2]);
+    }
+
+    #[test]
+    fn requests_take_sampling_tools_and_contracts() {
+        let request: Request = serde_json::from_str(
+            r#"{"id":"a","prompt":"hi","stream":true,
+                "sampling":{"temperature":0.7,"top_p":0.9,"top_k":40,"seed":7,"stop_token_ids":[9]},
+                "output":{"type":"json_object"},
+                "tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{}}}],
+                "parallel_tool_calls":false,"strict_tools":true}"#,
+        ).unwrap();
+        assert!(request.valid() && request.stream && request.strict_tools);
+        assert_eq!(request.output, Some(OutputContract::JsonObject));
+        let bad: Request = serde_json::from_str(r#"{"id":"b","prompt":"hi","sampling":{"temperature":-1}}"#).unwrap();
+        assert!(!bad.valid());
+        let ids_with_tools: Request = serde_json::from_str(
+            r#"{"id":"c","prompt_ids":[1],"tools":[{"type":"function","name":"f"}]}"#,
+        ).unwrap();
+        assert!(!ids_with_tools.valid());
+        assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"x","sampling":{"temp":1}}"#).is_err());
     }
 }

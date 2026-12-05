@@ -35,9 +35,9 @@ struct Counts {
 };
 
 inline thread_local Counts counts;
-inline thread_local std::array<uint64_t, 5> router_gemv_calls{};
-inline thread_local std::array<uint64_t, 5> router_select_calls{};
-inline thread_local std::array<uint64_t, 5> router_softmax_calls{};
+inline thread_local std::array<uint64_t, 9> router_gemv_calls{};
+inline thread_local std::array<uint64_t, 9> router_select_calls{};
+inline thread_local std::array<uint64_t, 9> router_softmax_calls{};
 
 inline bool flag(const char* name, bool default_on = false) {
     const auto* value = std::getenv(name);

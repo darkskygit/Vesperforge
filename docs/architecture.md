@@ -1,0 +1,61 @@
+# Vesperforge System Architecture and Numerical Invariants
+
+## 1. Execution Split and FFI Boundary
+
+Rust owns request admission, tokenization, chat templates, multimodal patch coordinates, precision plan selection, memory budgets, continuous-batch scheduling, transactional savepoints, and online sentinel checks. C++20 and Metal own numerical execution on Apple MLX and Metal 4 NAX tensor operations.
+
+The runtime crosses the FFI boundary once per prefill cohort step, decode tick, or diffusion step group:
+
+- Stateless point-wise projections, RMSNorm, hyper-connections (HC), and sorted MoE projections run once across all active rows in a ragged cohort (`[sum(rows_i), D]`) without padding.
+- Stateful sequence operators (GDN, KDA, QSA, sparse MLA, full SDPA, and per-layer embeddings) step per request segment while preserving independent KV caches, unfinished sparse-index blocks, convolution tails, and FP32 recurrent state.
+- Every fused Metal operator is gated by a synthetic `0-ULP` parity suite against the stock MLX reference graph before entering the default `exact` / `auto` path.
+
+## 2. Full `max_position_embeddings` Context Support (1M+ Tokens)
+
+No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in either the scheduler or Metal kernels:
+
+- **Prefill chunking**: Full chunks (`4,096` tokens on `Qwen4-35B-A3B`, `1,024` tokens on `Qwen3.8-Flash-Next`, `GLM-5.3-Flash`, and `Qwen3.8-27B`) and 8-layer grouped evaluation remain active across the model's full `config.json` `max_position_embeddings` (`1,000,000` to `1,048,576+` tokens).
+- **Sparse block selection and zero-mirror BF16 QSA scoring**:
+  - Both `qsa_singleton` / `flash_batch_qsa` (4-token QSA blocks) and `glm53` / `glm_sparse_nax` (sparse MLA pools) generalize beyond single 64-bit bitmasks to multi-word selection masks (`262,144+` blocks/pools, `>= 1,048,576` tokens) while keeping single-word fast paths when `blocks <= 65,536`.
+  - `qsa_block_keys` reads the resident `BF16` index bank directly in a single pass (matching MLX's TF32 NAX / Steel FP32 dot products at `0 ULP`) and emits one ordered `uint32` rank key per block across `W = 1..4` (`1` or `2` rows/lane), eliminating `1.34–6.44 GiB` of `FP32` index mirrors and 4-head score sheets.
+  - Long-context QSA prefill sizes `FP32` score sheets up to `1024M` entries (`4 GiB`) on `>= 128 GiB` hosts (`0` intra-layer synchronous flushes) and provides standalone inline Metal scoring, top-512 selection, and NAX sparse attention without external `.metallib` dependencies.
+- **Bounded KV allocation**: `kv_capacity(end, limit)` bounds KV and index buffers to each session's exact `prompt_len + max_tokens` ceiling when approaching `limit`, avoiding power-of-two overallocation at million-token depths.
+- **Slice ownership**: Short tails (`conv_tail`, unfinished index blocks) are materialized into owning buffers before evaluation fences so views never pin transient multi-megabyte prefill buffers.
+
+## 3. Ragged Cohort Prefill and Multi-Stream Batched MTP Decode
+
+### Ragged Cohort Prefill (`vf_text_cohort_prefill_p`)
+- **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=128, BK=128`) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`.
+- **Fused HC and Routers**: Multi-stream hyper-connections fold pre/post mixing across adjacent sites in register-resident chains; MoE routers fuse `logits + top-k + normalization` and counting-sort dispatch maps.
+
+### Concurrent Decode and `2W`-Row Batched MTP
+- **Cross-lane weight sharing (`row_exact_qmv`)**: Ready lanes (`W = 1..4`) evaluate dense, shared-expert, GDN/KDA, QSA/MLA, and readout projections in one weight pass while preserving per-row reduction order (`0 ULP` vs single-lane decode).
+- **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass:
+  - `flash_batch_qsa` batches both 1-row (`W` rows) and 2-row verify-pair (`2W` rows) sparse block selection (`pair_tokens`) and strided indexed attention (`grid.z = heads * rows`, reading packed selector rows in place without padding or slicing).
+  - `GLM-5.3-Flash` `W=1` MTP fuses 2-row `hc_decode_v2`, 2-row `kda_decode_v2`, and batched `absorb_key` / `absorb_value` inside `trunk_pair`.
+  - Rejected drafts roll back in $O(1)$ via `SessionTransaction` without copying KV caches.
+
+## 4. Transactional State, Precision Plans, and Memory Residency
+
+- **`SessionTransaction`**: Maintains two zero-copy savepoint levels (`turn` and `step`) over logical cache lengths, `conv_tail` arrays, and `FP32` recurrent states. In-place mutations check `array::is_donatable()` first so retained snapshots remain bitwise immutable.
+- **`Plan(u32)` and `VfHealth` Sentinel**: Every lossy approximation is an explicit bit in `Plan(u32)` stripped during prefill (`Plan::for_prefill`). `VfHealth` computes `top1_logit`, `margin`, `lse`, `finite`, and lowest-index `argmax` on GPU in one 32-threadgroup two-stage reduction; only plans passing both offline `lossy_gate.py` and paired real-session `session_bench_eval.py` non-inferiority gates enter `AUTO_CERTIFIED`.
+- **Unified Memory Residency**:
+  - `Qwen4-35B-A3B` keeps Q4 PLE tables (`~10.8 GiB`) resident on hosts with `>= 128 GiB` unified memory; `Qwen3.8-Flash-Next` keeps PLE tables (`~29.0 GiB`) resident in single-stream runs and maps them read-only (`mmap`) on `< 384 GiB` hosts when `streams >= 2` so multi-stream `1M` KV caches stay inside Metal's hardware working-set limit (`VESPERFORGE_FLASH_PLE_MMAP=0|1` overrides).
+  - Large indexed checkpoints (`GLM-5.3-Flash` and `Qwen3.8-Flash-Next`) automatically negotiate `192 / 188 / 184 / 176 GiB` Metal wired budgets on `>= 256 GiB` hosts (waiting up to `15s` for XNU `IOGPU` asynchronous unpinning after prior heavy processes) so active weights and KV caches remain wired without triggering macOS swap.
+
+## 5. Apple M5 Roofline Reference
+
+| Chip | CPU / GPU Cores | Rated Bandwidth | Sustained MLX `1R+1W` | BF16 / Q4 NAX Peak | FP32 (TF32) NAX Peak | Sync Fence Penalty |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Apple M5 Max | 18C / 40C | 614 GB/s | 526 GB/s | 62.9 TFLOP/s | 48.4 TFLOP/s | ~128 µs |
+| Apple M5 Ultra | 30C / 64C | 1.2 TB/s | 980 GB/s | 98.8–99.5 TFLOP/s | 74.0 TFLOP/s | ~172 µs |
+
+## 6. Production Daemon and Subsystem Specifications
+
+Detailed contracts and wire invariants for the serving daemon and media/context pipelines live alongside this overview:
+
+- [`serving-protocol.md`](./serving-protocol.md) — `vesperforge-serve` (`crates/vf-serve`) HTTP/SSE + WebSocket `Responses API`, `/v1/chat/completions`, image job routes, SQLite WAL state, and single-owner GPU coordinator.
+- [`text-streaming-toolcall.md`](./text-streaming-toolcall.md) — Native multi-dialect tool injection, byte-level streaming parser, parallel tool calls, JSON Schema bitmask constraints, and stateless Philox Gumbel-max sampling readout.
+- [`context-store.md`](./context-store.md) — Dual-track `F_NOCACHE` page-aligned disk context cache (`context-*.seg` and AES-256-CTR `ephemeral-*.seg`), non-blocking write-behind ring, and `Singleflight` restore.
+- [`image-pipeline-upscale.md`](./image-pipeline-upscale.md) — GPU-resident `ImageFrame`, composable `ImageProcessor` pipeline, and Python-free native `Real-ESRGAN` / `Real-CUGAN` super-resolution with exact halo/SE-barrier tiling.
+- [`moss-lora.md`](./moss-lora.md) — Multi-dialect `MOSS-Image` `.safetensors` LoRA normalization, zero-UBC `FP32` static fusion and `0-ULP` pristine restoration, and block-group cooperative GPU yielding.

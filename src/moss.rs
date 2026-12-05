@@ -1,12 +1,25 @@
-//! Native MLX text-to-image inference for the MOSS-Image-SFT checkpoint.
+//! Native MLX text-to-image inference, F_NOCACHE static FP32 LoRA fusion,
+//! and block-group yielding (`MossRun::advance`) for `MOSS-Image`.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
-use std::ptr;
+use std::path::{Path, PathBuf};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+use std::time::Instant;
+
+use crate::moss_lora::{
+    AdapterOpKind, LoraOp, LoraPlan, MossLoraLayer, PristineSource, SafetensorsDType,
+    TargetModel, VariantKey, VariantLease, VariantLeaseManager, normalize_lora_layers,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+
+/// Default number of DiT blocks executed per `MossRun::advance` slice (`~250 ms` on Apple Silicon).
+pub const DEFAULT_MOSS_MAX_BLOCKS: usize = 6;
 
 pub struct ImageRequest<'a> {
     pub transformer: &'a Path,
@@ -104,12 +117,92 @@ impl Default for ImageReceipt {
     }
 }
 
+/// Progress snapshot returned after each `MossRun::advance(max_blocks)` yield.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct MossStepProgress {
+    pub done: bool,
+    pub vae_decoded: bool,
+    pub current_step: usize,
+    pub total_steps: usize,
+    pub current_block: usize,
+    pub blocks_per_step: usize,
+    pub blocks_executed_in_call: usize,
+}
+
+/// In-memory decoded RGB frame for zero-PNG-roundtrip handoff to post-processing upscalers.
+#[derive(Clone, Debug)]
+pub struct MossImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb_u8: Vec<u8>,
+    pub rgb_f32: Vec<f32>,
+}
+
+/// Request parameters for stateful `MossRun` execution.
+pub struct MossRunRequest<'a> {
+    pub sigmas: Option<&'a [f32]>,
+    pub seed: u64,
+    pub width: i32,
+    pub height: i32,
+    pub guidance: f32,
+    pub skip_unconditional: Option<i32>,
+    pub noise: Option<&'a Path>,
+    pub dump: Option<&'a Path>,
+    pub loras: &'a [MossLoraLayer],
+}
+
+/// Default SGM Uniform Euler schedule with flow shift.
+pub fn sgm_uniform_sigmas(steps: usize, shift: f32) -> Vec<f32> {
+    let shifted = |t: f32| shift * t / (1.0 + (shift - 1.0) * t);
+    let minimum = shifted(0.001);
+    let mut values = (0..steps)
+        .map(|step| shifted(1.0 - (1.0 - minimum) * step as f32 / steps as f32))
+        .collect::<Vec<_>>();
+    values[0] = 1.0;
+    values.push(0.0);
+    values
+}
+
+pub fn validate_sigmas(sigmas: &[f32]) -> Result<()> {
+    if sigmas.len() < 2
+        || sigmas.first() != Some(&1.0)
+        || sigmas.last() != Some(&0.0)
+        || sigmas
+            .windows(2)
+            .any(|pair| !pair[0].is_finite() || !pair[1].is_finite() || pair[0] <= pair[1])
+    {
+        return Err("Invalid MOSS sigma schedule (expected finite decreasing values from 1.0 to 0.0)".into());
+    }
+    Ok(())
+}
+
 fn path_arg(path: &Path) -> Result<CString> {
     Ok(CString::new(path.as_os_str().as_bytes())?)
 }
 
+fn str_arg(s: &str) -> Result<CString> {
+    Ok(CString::new(s)?)
+}
+
 fn optional_ptr(path: Option<&CString>) -> *const c_char {
     path.map_or(ptr::null(), |path| path.as_ptr())
+}
+
+fn c_error_string(error: &[u8]) -> String {
+    let end = error
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(error.len());
+    String::from_utf8_lossy(&error[..end]).into_owned()
+}
+
+fn is_block_weight_name(name: &str) -> bool {
+    name.starts_with("layers.")
+        && (name.ends_with(".proj.qkv.weight")
+            || name.ends_with(".proj.o.weight")
+            || name.ends_with(".proj.ffn_up_gate.weight")
+            || name.ends_with(".proj.ffn_down.weight"))
 }
 
 #[repr(C)]
@@ -145,8 +238,1014 @@ struct Request {
     experimental_d1c: bool,
 }
 
+#[repr(i32)]
+#[derive(Clone, Copy)]
+enum NativeDType {
+    F32 = 0,
+    BF16 = 1,
+    F16 = 2,
+}
+
+impl NativeDType {
+    fn from_safetensors(dtype: SafetensorsDType) -> Result<Self> {
+        match dtype {
+            SafetensorsDType::F32 => Ok(Self::F32),
+            SafetensorsDType::BF16 => Ok(Self::BF16),
+            SafetensorsDType::F16 => Ok(Self::F16),
+            other => Err(format!("unsupported GPU tensor dtype {}", other.as_str()).into()),
+        }
+    }
+}
+
+#[repr(i32)]
+#[derive(Clone, Copy)]
+enum NativeLoraOpKind {
+    LowRank = 0,
+    FullWeight = 1,
+    FullBias = 2,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeTensorBytes {
+    ptr: *const u8,
+    byte_len: usize,
+    dtype: NativeDType,
+    shape: *const i32,
+    ndim: usize,
+}
+
+#[repr(C)]
+struct NativeLoraTensorOp {
+    target_row_begin: u32,
+    target_row_end: u32,
+    lora_row_offset: u32,
+    kind: NativeLoraOpKind,
+    effective_scale: f32,
+    down: NativeTensorBytes,
+    up: NativeTensorBytes,
+    diff: NativeTensorBytes,
+}
+
 unsafe extern "C" {
     fn vf_moss_generate(request: *const Request, error: *mut c_char, capacity: usize) -> i32;
+
+    fn vf_moss_model_create_empty(
+        vae_path: *const c_char,
+        route: i32,
+        precision: i32,
+        experimental_d1c: bool,
+        fp32_edge_steps: usize,
+        cache_delta: f32,
+        out_model: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_insert_pristine_tensor(
+        model: *mut c_void,
+        name: *const c_char,
+        bytes: *const NativeTensorBytes,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_finalize(
+        model: *mut c_void,
+        out_precast_f32: *mut bool,
+        out_supports_bf16: *mut bool,
+        out_use_d1c: *mut bool,
+        out_use_nax: *mut bool,
+        out_paired: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_destroy(model: *mut c_void);
+    fn vf_moss_model_gpu_fence(model: *mut c_void);
+    fn vf_moss_model_restore_tensor(
+        model: *mut c_void,
+        name: *const c_char,
+        bytes: *const NativeTensorBytes,
+        is_block: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_apply_lora_tensor(
+        model: *mut c_void,
+        name: *const c_char,
+        pristine_bytes: *const NativeTensorBytes,
+        ops: *const NativeLoraTensorOp,
+        op_count: usize,
+        is_block: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_weight_dtype(
+        model: *mut c_void,
+        name: *const c_char,
+        out_dtype: *mut i32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_model_read_weight_f32(
+        model: *mut c_void,
+        name: *const c_char,
+        out_shape: *mut i32,
+        max_dims: usize,
+        out_ndim: *mut usize,
+        out_len: *mut usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut f32;
+    fn vf_moss_free_f32_buf(ptr: *mut f32);
+
+    fn vf_moss_encode_text(
+        text_encoder_path: *const c_char,
+        positive_ids: *const u32,
+        positive_length: usize,
+        negative_ids: *const u32,
+        negative_length: usize,
+        guidance: f32,
+        out_cond: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_cond_synthetic(
+        pos_f32: *const f32,
+        pos_rows: i32,
+        pos_cols: i32,
+        neg_f32: *const f32,
+        neg_rows: i32,
+        neg_cols: i32,
+        out_cond: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_cond_synthetic_bf16(
+        pos_f32: *const f32,
+        pos_rows: i32,
+        pos_cols: i32,
+        neg_f32: *const f32,
+        neg_rows: i32,
+        neg_cols: i32,
+        out_cond: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_cond_destroy(cond: *mut c_void);
+
+    fn vf_moss_run_create(
+        model: *mut c_void,
+        cond: *mut c_void,
+        noise_path: *const c_char,
+        seed: u64,
+        sigmas: *const f32,
+        sigma_count: usize,
+        width: i32,
+        height: i32,
+        guidance: f32,
+        skip_unconditional: i32,
+        requested_precision: i32,
+        fp32_edge_steps: usize,
+        cache_delta: f32,
+        record_dump: bool,
+        release_dit_on_finish: bool,
+        out_run: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_run_destroy(run: *mut c_void);
+    fn vf_moss_run_advance(
+        run: *mut c_void,
+        max_blocks: usize,
+        out_progress: *mut MossStepProgress,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_moss_run_take_frame_u8(
+        run: *mut c_void,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_len: *mut usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut u8;
+    fn vf_moss_free_u8_buf(ptr: *mut u8);
+    fn vf_moss_run_take_frame_f32(
+        run: *mut c_void,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_len: *mut usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> *mut f32;
+    fn vf_moss_run_write_outputs(
+        run: *mut c_void,
+        output_png: *const c_char,
+        dump_path: *const c_char,
+        out_receipt: *mut ImageReceipt,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+}
+
+/// Encoded prompt conditioning held on GPU for one or more `MossRun` executions.
+pub struct MossConditioning {
+    ptr: NonNull<c_void>,
+}
+
+impl MossConditioning {
+    pub fn from_synthetic_f32(
+        positive: &[f32],
+        pos_rows: i32,
+        pos_cols: i32,
+        negative: Option<(&[f32], i32, i32)>,
+    ) -> Result<Self> {
+        Self::from_synthetic_impl(positive, pos_rows, pos_cols, negative, false)
+    }
+
+    pub fn from_synthetic_bf16(
+        positive: &[f32],
+        pos_rows: i32,
+        pos_cols: i32,
+        negative: Option<(&[f32], i32, i32)>,
+    ) -> Result<Self> {
+        Self::from_synthetic_impl(positive, pos_rows, pos_cols, negative, true)
+    }
+
+    fn from_synthetic_impl(
+        positive: &[f32],
+        pos_rows: i32,
+        pos_cols: i32,
+        negative: Option<(&[f32], i32, i32)>,
+        bf16: bool,
+    ) -> Result<Self> {
+        if pos_rows <= 0 || pos_cols <= 0 || positive.len() != (pos_rows as usize) * (pos_cols as usize)
+        {
+            return Err("invalid positive synthetic conditioning shape".into());
+        }
+        let (neg_ptr, neg_rows, neg_cols) = if let Some((neg, r, c)) = negative {
+            if r <= 0 || c <= 0 || neg.len() != (r as usize) * (c as usize) {
+                return Err("invalid negative synthetic conditioning shape".into());
+            }
+            (neg.as_ptr(), r, c)
+        } else {
+            (ptr::null(), 0, 0)
+        };
+        let mut raw = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            if bf16 {
+                vf_moss_cond_synthetic_bf16(
+                    positive.as_ptr(),
+                    pos_rows,
+                    pos_cols,
+                    neg_ptr,
+                    neg_rows,
+                    neg_cols,
+                    &mut raw,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            } else {
+                vf_moss_cond_synthetic(
+                    positive.as_ptr(),
+                    pos_rows,
+                    pos_cols,
+                    neg_ptr,
+                    neg_rows,
+                    neg_cols,
+                    &mut raw,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            }
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let ptr = NonNull::new(raw).ok_or("null synthetic conditioning handle")?;
+        Ok(Self { ptr })
+    }
+}
+
+impl Drop for MossConditioning {
+    fn drop(&mut self) {
+        unsafe { vf_moss_cond_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+/// Resident MOSS DiT model with `F_NOCACHE` `PristineSource` and `VariantKey` lease management.
+pub struct MossModel {
+    ptr: NonNull<c_void>,
+    pristine: PristineSource,
+    target: TargetModel,
+    leases: VariantLeaseManager,
+    active_plan: LoraPlan,
+    options: DenoiseOptions,
+    precast_f32: bool,
+    supports_bf16: bool,
+    paired: bool,
+    dit_released: bool,
+}
+
+impl Drop for MossModel {
+    fn drop(&mut self) {
+        unsafe { vf_moss_model_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+impl MossModel {
+    pub fn open(transformer: &Path, vae: Option<&Path>, options: DenoiseOptions) -> Result<Self> {
+        if options.cache_delta.is_some_and(|delta| {
+            !delta.is_finite() || delta < 0.0 || options.precision != DenoisePrecision::Fast
+        }) {
+            return Err(
+                "MOSS cache delta requires fast precision and a finite nonnegative value".into(),
+            );
+        }
+        let pristine = PristineSource::open(transformer)?;
+        let target = TargetModel::from_header(pristine.header())?;
+        let c_vae = vae.map(path_arg).transpose()?;
+        let mut raw = ptr::null_mut();
+        let mut precast_f32 = false;
+        let mut supports_bf16 = false;
+        let mut use_d1c = false;
+        let mut use_nax_f32_out = false;
+        let mut paired = false;
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_model_create_empty(
+                optional_ptr(c_vae.as_ref()),
+                options.route as i32,
+                options.precision as i32,
+                options.experimental_d1c,
+                options.fp32_edge_steps,
+                options.cache_delta.unwrap_or(-1.0),
+                &mut raw,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let ptr = NonNull::new(raw).ok_or("null MOSS model handle")?;
+        let mut model = Self {
+            ptr,
+            pristine,
+            target,
+            leases: VariantLeaseManager::default(),
+            active_plan: LoraPlan::empty(),
+            options,
+            precast_f32: false,
+            supports_bf16: false,
+            paired: false,
+            dit_released: false,
+        };
+        let tensor_names: Vec<String> = model
+            .pristine
+            .header()
+            .tensors
+            .iter()
+            .filter(|(_, meta)| meta.dtype.is_lora_float())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in tensor_names {
+            let t = model.pristine.read_tensor(&name)?;
+            let shape: Vec<i32> = t.shape.iter().map(|&d| d as i32).collect();
+            let desc = NativeTensorBytes {
+                ptr: t.data.as_ptr(),
+                byte_len: t.data.len(),
+                dtype: NativeDType::from_safetensors(t.dtype)?,
+                shape: shape.as_ptr(),
+                ndim: shape.len(),
+            };
+            let c_name = str_arg(&name)?;
+            let ins_rc = unsafe {
+                vf_moss_model_insert_pristine_tensor(
+                    model.ptr.as_ptr(),
+                    c_name.as_ptr(),
+                    &desc,
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if ins_rc != 0 {
+                return Err(c_error_string(&error).into());
+            }
+        }
+        let fin_rc = unsafe {
+            vf_moss_model_finalize(
+                model.ptr.as_ptr(),
+                &mut precast_f32,
+                &mut supports_bf16,
+                &mut use_d1c,
+                &mut use_nax_f32_out,
+                &mut paired,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if fin_rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let _ = (use_d1c, use_nax_f32_out);
+        model.precast_f32 = precast_f32;
+        model.supports_bf16 = supports_bf16;
+        model.paired = paired;
+        Ok(model)
+    }
+
+    pub fn encode_text(
+        &self,
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+    ) -> Result<MossConditioning> {
+        if positive.is_empty()
+            || positive.len() > 4096
+            || !guidance.is_finite()
+            || guidance < 0.0
+            || (guidance != 1.0 && (negative.is_empty() || negative.len() > 4096))
+        {
+            return Err("Invalid MOSS text conditioning inputs".into());
+        }
+        let c_te = path_arg(text_encoder)?;
+        let mut raw = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_encode_text(
+                c_te.as_ptr(),
+                positive.as_ptr(),
+                positive.len(),
+                negative.as_ptr(),
+                negative.len(),
+                guidance,
+                &mut raw,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let ptr = NonNull::new(raw).ok_or("null text conditioning handle")?;
+        Ok(MossConditioning { ptr })
+    }
+
+    pub fn pristine_source(&self) -> &PristineSource {
+        &self.pristine
+    }
+
+    pub fn target_model(&self) -> &TargetModel {
+        &self.target
+    }
+
+    pub fn leases(&self) -> &VariantLeaseManager {
+        &self.leases
+    }
+
+    pub fn current_variant(&self) -> Option<VariantKey> {
+        self.leases.current_variant()
+    }
+
+    pub fn active_plan(&self) -> &LoraPlan {
+        &self.active_plan
+    }
+
+    pub fn precast_f32(&self) -> bool {
+        self.precast_f32
+    }
+
+    pub fn supports_bf16(&self) -> bool {
+        self.supports_bf16
+    }
+
+    /// Normalize `layers`, check `VariantKey` lease cache, and on swap fence GPU,
+    /// reload affected tensors via `F_NOCACHE` `PristineSource`, and fuse on GPU in `FP32`
+    /// (retaining `FP32` for precast block weights or rounding back to `base.dtype()` symmetrically).
+    pub fn set_loras(&mut self, layers: &[MossLoraLayer]) -> Result<VariantLease> {
+        if self.dit_released {
+            return Err("MOSS DiT weights were already released by a single-shot run".into());
+        }
+        let plan = normalize_lora_layers(layers, &self.target)?;
+        match self.leases.begin_acquire(plan.variant_key)? {
+            crate::moss_lora::AcquireOutcome::Hit(lease) => {
+                self.active_plan = plan;
+                Ok(lease)
+            }
+            crate::moss_lora::AcquireOutcome::NeedsSwap(pending) => {
+                unsafe { vf_moss_model_gpu_fence(self.ptr.as_ptr()) };
+                let refresh = pending.tensors_to_restore(&plan.touched_tensors);
+                let mut ops_by_target: BTreeMap<&str, Vec<&LoraOp>> = BTreeMap::new();
+                for op in &plan.ops {
+                    ops_by_target
+                        .entry(op.target_tensor.as_str())
+                        .or_default()
+                        .push(op);
+                }
+
+                let mut lora_sources: HashMap<PathBuf, PristineSource> = HashMap::new();
+                for op in &plan.ops {
+                    if !lora_sources.contains_key(&op.source_path) {
+                        lora_sources.insert(
+                            op.source_path.clone(),
+                            PristineSource::open(&op.source_path)?,
+                        );
+                    }
+                }
+
+                for tensor_name in &refresh {
+                    let pristine = self.pristine.read_tensor(tensor_name)?;
+                    let p_shape: Vec<i32> = pristine.shape.iter().map(|&d| d as i32).collect();
+                    let p_desc = NativeTensorBytes {
+                        ptr: pristine.data.as_ptr(),
+                        byte_len: pristine.data.len(),
+                        dtype: NativeDType::from_safetensors(pristine.dtype)?,
+                        shape: p_shape.as_ptr(),
+                        ndim: p_shape.len(),
+                    };
+                    let c_name = str_arg(tensor_name)?;
+                    let mut error = [0u8; 2048];
+                    let target_ops = ops_by_target
+                        .get(tensor_name.as_str())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if target_ops.is_empty() {
+                        let rc = unsafe {
+                            vf_moss_model_restore_tensor(
+                                self.ptr.as_ptr(),
+                                c_name.as_ptr(),
+                                &p_desc,
+                                is_block_weight_name(tensor_name),
+                                error.as_mut_ptr().cast(),
+                                error.len(),
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(c_error_string(&error).into());
+                        }
+                    } else {
+                        struct OwnedTensor {
+                            data: Vec<u8>,
+                            shape: Vec<i32>,
+                            dtype: NativeDType,
+                        }
+                        let mut owned_buffers: Vec<OwnedTensor> =
+                            Vec::with_capacity(target_ops.len() * 2);
+                        let mut op_descs: Vec<NativeLoraTensorOp> =
+                            Vec::with_capacity(target_ops.len());
+                        // Load all factor buffers first so `Vec` never reallocates while pointers are taken.
+                        struct OpBufferIndices {
+                            down_idx: Option<usize>,
+                            up_idx: Option<usize>,
+                            diff_idx: Option<usize>,
+                        }
+                        let mut indices = Vec::with_capacity(target_ops.len());
+                        for op in target_ops {
+                            let src = &lora_sources[&op.source_path];
+                            let mut idx = OpBufferIndices {
+                                down_idx: None,
+                                up_idx: None,
+                                diff_idx: None,
+                            };
+                            if let Some(k) = &op.down_tensor {
+                                let t = src.read_tensor(k)?;
+                                idx.down_idx = Some(owned_buffers.len());
+                                owned_buffers.push(OwnedTensor {
+                                    dtype: NativeDType::from_safetensors(t.dtype)?,
+                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
+                                    data: t.data,
+                                });
+                            }
+                            if let Some(k) = &op.up_tensor {
+                                let t = src.read_tensor(k)?;
+                                idx.up_idx = Some(owned_buffers.len());
+                                owned_buffers.push(OwnedTensor {
+                                    dtype: NativeDType::from_safetensors(t.dtype)?,
+                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
+                                    data: t.data,
+                                });
+                            }
+                            if let Some(k) = &op.diff_tensor {
+                                let t = src.read_tensor(k)?;
+                                idx.diff_idx = Some(owned_buffers.len());
+                                owned_buffers.push(OwnedTensor {
+                                    dtype: NativeDType::from_safetensors(t.dtype)?,
+                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
+                                    data: t.data,
+                                });
+                            }
+                            indices.push(idx);
+                        }
+                        let empty_desc = NativeTensorBytes {
+                            ptr: ptr::null(),
+                            byte_len: 0,
+                            dtype: NativeDType::F32,
+                            shape: ptr::null(),
+                            ndim: 0,
+                        };
+                        let make_desc = |idx: Option<usize>| -> NativeTensorBytes {
+                            match idx {
+                                Some(i) => {
+                                    let b = &owned_buffers[i];
+                                    NativeTensorBytes {
+                                        ptr: b.data.as_ptr(),
+                                        byte_len: b.data.len(),
+                                        dtype: b.dtype,
+                                        shape: b.shape.as_ptr(),
+                                        ndim: b.shape.len(),
+                                    }
+                                }
+                                None => empty_desc,
+                            }
+                        };
+                        for (op, idx) in target_ops.iter().zip(indices.iter()) {
+                            op_descs.push(NativeLoraTensorOp {
+                                target_row_begin: op.target_rows.start,
+                                target_row_end: op.target_rows.end,
+                                lora_row_offset: op.lora_row_offset,
+                                kind: match op.kind {
+                                    AdapterOpKind::LowRank { .. } => NativeLoraOpKind::LowRank,
+                                    AdapterOpKind::FullWeight => NativeLoraOpKind::FullWeight,
+                                    AdapterOpKind::FullBias => NativeLoraOpKind::FullBias,
+                                },
+                                effective_scale: op.effective_scale,
+                                down: make_desc(idx.down_idx),
+                                up: make_desc(idx.up_idx),
+                                diff: make_desc(idx.diff_idx),
+                            });
+                        }
+                        let rc = unsafe {
+                            vf_moss_model_apply_lora_tensor(
+                                self.ptr.as_ptr(),
+                                c_name.as_ptr(),
+                                &p_desc,
+                                op_descs.as_ptr(),
+                                op_descs.len(),
+                                is_block_weight_name(tensor_name),
+                                error.as_mut_ptr().cast(),
+                                error.len(),
+                            )
+                        };
+                        if rc != 0 {
+                            return Err(c_error_string(&error).into());
+                        }
+                    }
+                }
+
+                let new_touched = plan.touched_tensors.clone();
+                self.active_plan = plan;
+                Ok(pending.commit(new_touched))
+            }
+        }
+    }
+
+    /// Query the resident GPU `SafetensorsDType` of a loaded DiT tensor.
+    pub fn weight_dtype(&self, tensor_name: &str) -> Result<SafetensorsDType> {
+        let c_name = str_arg(tensor_name)?;
+        let mut raw_dtype = -1i32;
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_model_weight_dtype(
+                self.ptr.as_ptr(),
+                c_name.as_ptr(),
+                &mut raw_dtype,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        match raw_dtype {
+            0 => Ok(SafetensorsDType::F32),
+            1 => Ok(SafetensorsDType::BF16),
+            2 => Ok(SafetensorsDType::F16),
+            other => Err(format!("unexpected native dtype code {other}").into()),
+        }
+    }
+
+    /// Read any DiT weight from GPU memory as `f32` (for bit-exact / reference parity checks).
+    pub fn read_weight_f32(&self, tensor_name: &str) -> Result<(Vec<usize>, Vec<f32>)> {
+        let c_name = str_arg(tensor_name)?;
+        let mut shape = [0i32; 8];
+        let mut ndim = 0usize;
+        let mut len = 0usize;
+        let mut error = [0u8; 2048];
+        let raw = unsafe {
+            vf_moss_model_read_weight_f32(
+                self.ptr.as_ptr(),
+                c_name.as_ptr(),
+                shape.as_mut_ptr(),
+                shape.len(),
+                &mut ndim,
+                &mut len,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(c_error_string(&error).into());
+        }
+        let values = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
+        unsafe { vf_moss_free_f32_buf(raw) };
+        let dims = shape[..ndim.min(shape.len())]
+            .iter()
+            .map(|&d| d as usize)
+            .collect();
+        Ok((dims, values))
+    }
+
+    pub fn start_run<'m>(
+        &'m mut self,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+    ) -> Result<MossRun<'m>> {
+        self.start_run_inner(request, conditioning, false)
+    }
+
+    pub fn start_owned_run(
+        model: Rc<RefCell<Self>>,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+    ) -> Result<OwnedMossRun> {
+        let (ptr, lease, last_progress) = {
+            let mut guard = model.borrow_mut();
+            let run = guard.start_run_inner(request, conditioning, false)?;
+            let ptr = run.ptr;
+            let progress = run.last_progress;
+            // Transfer ownership of `ptr` and `_lease` out without running `MossRun::drop`.
+            let lease = unsafe { ptr::read(&run._lease) };
+            std::mem::forget(run);
+            (ptr, lease, progress)
+        };
+        Ok(OwnedMossRun {
+            ptr,
+            _model: model,
+            _lease: lease,
+            last_progress,
+        })
+    }
+
+    fn start_run_inner<'m>(
+        &'m mut self,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+        release_dit_on_finish: bool,
+    ) -> Result<MossRun<'m>> {
+        if [request.width, request.height]
+            .into_iter()
+            .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
+            || !request.guidance.is_finite()
+            || request.guidance < 0.0
+            || request
+                .skip_unconditional
+                .is_some_and(|index| !(0..42).contains(&index))
+        {
+            return Err("Invalid MOSS image dimensions, guidance, or skip layer".into());
+        }
+        let default_schedule;
+        let sigmas = match request.sigmas {
+            Some(s) => s,
+            None => {
+                default_schedule = sgm_uniform_sigmas(50, 5.0);
+                &default_schedule
+            }
+        };
+        validate_sigmas(sigmas)?;
+
+        let lease = self.set_loras(request.loras)?;
+        let c_noise = request.noise.map(path_arg).transpose()?;
+        let mut raw_run = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_run_create(
+                self.ptr.as_ptr(),
+                conditioning.ptr.as_ptr(),
+                optional_ptr(c_noise.as_ref()),
+                request.seed,
+                sigmas.as_ptr(),
+                sigmas.len(),
+                request.width,
+                request.height,
+                request.guidance,
+                request.skip_unconditional.unwrap_or(-1),
+                self.options.precision as i32,
+                self.options.fp32_edge_steps,
+                self.options.cache_delta.unwrap_or(-1.0),
+                request.dump.is_some(),
+                release_dit_on_finish,
+                &mut raw_run,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        if release_dit_on_finish {
+            self.dit_released = true;
+        }
+        let run_ptr = NonNull::new(raw_run).ok_or("null MOSS run handle")?;
+        let steps = sigmas.len() - 1;
+        let _ = self.paired;
+        Ok(MossRun {
+            ptr: run_ptr,
+            _model: self,
+            _lease: lease,
+            last_progress: MossStepProgress {
+                done: false,
+                vae_decoded: false,
+                current_step: 0,
+                total_steps: steps,
+                current_block: 0,
+                blocks_per_step: 0,
+                blocks_executed_in_call: 0,
+            },
+        })
+    }
+}
+
+/// Stateful diffusion session yielding every `max_blocks` DiT blocks with GPU `eval` sync.
+pub struct MossRun<'m> {
+    ptr: NonNull<c_void>,
+    _model: &'m MossModel,
+    _lease: VariantLease,
+    last_progress: MossStepProgress,
+}
+
+impl Drop for MossRun<'_> {
+    fn drop(&mut self) {
+        unsafe { vf_moss_run_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+/// Device-thread-owned diffusion session keeping its [`MossModel`] and [`VariantLease`] alive.
+pub struct OwnedMossRun {
+    ptr: NonNull<c_void>,
+    _model: Rc<RefCell<MossModel>>,
+    _lease: VariantLease,
+    last_progress: MossStepProgress,
+}
+
+impl Drop for OwnedMossRun {
+    fn drop(&mut self) {
+        unsafe { vf_moss_run_destroy(self.ptr.as_ptr()) };
+    }
+}
+
+impl OwnedMossRun {
+    pub fn advance(&mut self, max_blocks: usize) -> Result<MossStepProgress> {
+        if max_blocks == 0 {
+            return Err("OwnedMossRun::advance requires max_blocks >= 1".into());
+        }
+        let mut progress = self.last_progress;
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_run_advance(
+                self.ptr.as_ptr(),
+                max_blocks,
+                &mut progress,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        self.last_progress = progress;
+        Ok(progress)
+    }
+
+    pub fn take_rgb_f32(&self) -> Result<(u32, u32, Vec<f32>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut len = 0usize;
+        let mut error = [0u8; 2048];
+        let raw = unsafe {
+            vf_moss_run_take_frame_f32(
+                self.ptr.as_ptr(),
+                &mut w,
+                &mut h,
+                &mut len,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(c_error_string(&error).into());
+        }
+        let data = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
+        unsafe { vf_moss_free_f32_buf(raw) };
+        Ok((w, h, data))
+    }
+}
+
+impl MossRun<'_> {
+    pub fn advance(&mut self, max_blocks: usize) -> Result<MossStepProgress> {
+        if max_blocks == 0 {
+            return Err("MossRun::advance requires max_blocks >= 1".into());
+        }
+        let mut progress = self.last_progress;
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_run_advance(
+                self.ptr.as_ptr(),
+                max_blocks,
+                &mut progress,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        self.last_progress = progress;
+        Ok(progress)
+    }
+
+    pub fn progress(&self) -> MossStepProgress {
+        self.last_progress
+    }
+
+    pub fn take_rgb_u8(&self) -> Result<(u32, u32, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut len = 0usize;
+        let mut error = [0u8; 2048];
+        let raw = unsafe {
+            vf_moss_run_take_frame_u8(
+                self.ptr.as_ptr(),
+                &mut w,
+                &mut h,
+                &mut len,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(c_error_string(&error).into());
+        }
+        let data = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
+        unsafe { vf_moss_free_u8_buf(raw) };
+        Ok((w, h, data))
+    }
+
+    pub fn take_rgb_f32(&self) -> Result<(u32, u32, Vec<f32>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut len = 0usize;
+        let mut error = [0u8; 2048];
+        let raw = unsafe {
+            vf_moss_run_take_frame_f32(
+                self.ptr.as_ptr(),
+                &mut w,
+                &mut h,
+                &mut len,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(c_error_string(&error).into());
+        }
+        let data = unsafe { std::slice::from_raw_parts(raw, len) }.to_vec();
+        unsafe { vf_moss_free_f32_buf(raw) };
+        Ok((w, h, data))
+    }
+
+    pub fn take_image_frame(&self) -> Result<MossImageFrame> {
+        let (width, height, rgb_u8) = self.take_rgb_u8()?;
+        let (_, _, rgb_f32) = self.take_rgb_f32()?;
+        Ok(MossImageFrame {
+            width,
+            height,
+            rgb_u8,
+            rgb_f32,
+        })
+    }
+
+    pub fn write_outputs(&self, output: &Path, dump: Option<&Path>) -> Result<ImageReceipt> {
+        let c_out = path_arg(output)?;
+        let c_dump = dump.map(path_arg).transpose()?;
+        let mut receipt = ImageReceipt::default();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_run_write_outputs(
+                self.ptr.as_ptr(),
+                c_out.as_ptr(),
+                optional_ptr(c_dump.as_ref()),
+                &mut receipt,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        Ok(receipt)
+    }
 }
 
 pub fn generate(input: &ImageRequest<'_>) -> Result<()> {
@@ -167,11 +1266,7 @@ pub fn generate_with_followups(
         .map(|rows| rows.into_iter().map(|row| row.seconds).collect())
 }
 
-pub fn generate_with_options(
-    input: &ImageRequest<'_>,
-    followups: &[ImageOutput<'_>],
-    options: DenoiseOptions,
-) -> Result<Vec<ImageReceipt>> {
+fn validate_request(input: &ImageRequest<'_>, options: DenoiseOptions) -> Result<()> {
     if options.cache_delta.is_some_and(|delta| {
         !delta.is_finite() || delta < 0.0 || options.precision != DenoisePrecision::Fast
     }) {
@@ -190,16 +1285,19 @@ pub fn generate_with_options(
         || input
             .skip_unconditional
             .is_some_and(|index| !(0..42).contains(&index))
-        || input.sigmas.len() < 2
-        || input.sigmas.first() != Some(&1.0)
-        || input.sigmas.last() != Some(&0.0)
-        || input
-            .sigmas
-            .windows(2)
-            .any(|pair| !pair[1].is_finite() || pair[0] <= pair[1])
     {
-        return Err("Invalid MOSS image dimensions, conditioning or sigma schedule".into());
+        return Err("Invalid MOSS image dimensions, conditioning or skip layer".into());
     }
+    validate_sigmas(input.sigmas)?;
+    Ok(())
+}
+
+pub fn generate_with_options(
+    input: &ImageRequest<'_>,
+    followups: &[ImageOutput<'_>],
+    options: DenoiseOptions,
+) -> Result<Vec<ImageReceipt>> {
+    validate_request(input, options)?;
 
     let transformer = path_arg(input.transformer)?;
     let text_encoder = path_arg(input.text_encoder)?;
@@ -256,11 +1354,74 @@ pub fn generate_with_options(
     };
     let mut error = [0u8; 2048];
     if unsafe { vf_moss_generate(&request, error.as_mut_ptr().cast(), error.len()) } != 0 {
-        let end = error
-            .iter()
-            .position(|&byte| byte == 0)
-            .unwrap_or(error.len());
-        return Err(String::from_utf8_lossy(&error[..end]).into_owned().into());
+        return Err(c_error_string(&error).into());
+    }
+    Ok(receipts)
+}
+
+/// Generate one or more images with static FP32 (`D1a`) LoRA fusion via `MossModel` + `MossRun::advance`.
+pub fn generate_with_options_and_loras(
+    input: &ImageRequest<'_>,
+    followups: &[ImageOutput<'_>],
+    options: DenoiseOptions,
+    loras: &[MossLoraLayer],
+) -> Result<Vec<ImageReceipt>> {
+    if loras.is_empty() {
+        return generate_with_options(input, followups, options);
+    }
+    validate_request(input, options)?;
+    // Validate LoRA files fail-closed before loading the large text encoder or transformer.
+    let pristine = PristineSource::open(input.transformer)?;
+    let target = TargetModel::from_header(pristine.header())?;
+    let _ = normalize_lora_layers(loras, &target)?;
+
+    let started_all = Instant::now();
+    let mut model = MossModel::open(input.transformer, Some(input.vae), options)?;
+    let cond = model.encode_text(
+        input.text_encoder,
+        input.positive,
+        input.negative,
+        input.guidance,
+    )?;
+
+    let first = ImageOutput {
+        output: input.output,
+        noise: input.noise,
+        dump: input.dump,
+        seed: input.seed,
+    };
+    let all_outputs: Vec<&ImageOutput<'_>> =
+        std::iter::once(&first).chain(followups.iter()).collect();
+    let single_shot = all_outputs.len() == 1;
+    let mut receipts = Vec::with_capacity(all_outputs.len());
+
+    for (idx, item) in all_outputs.iter().enumerate() {
+        let img_started = Instant::now();
+        let req = MossRunRequest {
+            sigmas: Some(input.sigmas),
+            seed: item.seed,
+            width: input.width,
+            height: input.height,
+            guidance: input.guidance,
+            skip_unconditional: input.skip_unconditional,
+            noise: item.noise,
+            dump: item.dump,
+            loras,
+        };
+        let mut run = model.start_run_inner(&req, &cond, single_shot)?;
+        loop {
+            let progress = run.advance(usize::MAX)?;
+            if progress.done {
+                break;
+            }
+        }
+        let mut receipt = run.write_outputs(item.output, item.dump)?;
+        receipt.seconds = if idx == 0 {
+            started_all.elapsed().as_secs_f64()
+        } else {
+            img_started.elapsed().as_secs_f64()
+        };
+        receipts.push(receipt);
     }
     Ok(receipts)
 }

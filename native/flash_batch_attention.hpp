@@ -2,6 +2,7 @@
 
 #include "attention.hpp"
 #include "flash_batch_qk_prep.hpp"
+#include "flash_batch_qsa.hpp"
 #include "ple.hpp"
 
 #include <span>
@@ -24,6 +25,118 @@ Array concat_lanes(std::span<const Lane> lanes, Apply&& apply) {
     return mx::concatenate(std::move(results), 0);
 }
 
+inline thread_local std::array<uint64_t, 5> sparse_lane_layers{};
+
+// Sparse decode of W lanes whose queries all read the singleton selector: per lane the
+// cache updates of `full_attention_state` (K/V append, index-key pooling, FP32 mirror)
+// in the same order, then one W-lane selector and one W-lane indexed attention.
+// Returns the gated outputs [W, heads * 256], or nullopt before touching any cache when a
+// lane is outside the batched route (the caller then runs each lane alone).
+inline std::optional<Array> sparse_lanes(const Weights& weights, const std::string& name,
+                                         const attention_detail::FullInputs& projections,
+                                         std::span<const Lane> lanes,
+                                         const attention_detail::RotaryEmbedding& rotary, bool reuse,
+                                         const std::vector<Array>& prep, int q_heads, int indexed_width) {
+    using namespace attention_detail;
+    const int width = static_cast<int>(lanes.size());
+    // The per-lane route this replaces reads the singleton selector only with indexed lanes.
+    if (!flash_batch_qsa::enabled() || !qsa_singleton::selector_enabled() || indexed_width == 0 ||
+        width < 2 || width > flash_batch_qsa::max_lanes) {
+        return std::nullopt;
+    }
+    for (const auto& lane : lanes) {
+        const int end = lane.attention->kv_length + 1;
+        const int blocks = end / block_size;
+        // Sparse rows only: the query follows block 513's completion and every complete block
+        // is in the bank (no unfinished raw tail beyond the current block).
+        if (end <= (block_budget + 1) * block_size - 1 ||
+            !qsa_singleton::supported(blocks, end - block_size * blocks) ||
+            qsa_singleton::qualified_keep(qsa_singleton::blocks_per_thread(blocks), 3) < 0) {
+            return std::nullopt;
+        }
+    }
+    const auto index_prefix = name + ".indexer";
+    std::vector<Array> queries, keys, values, banks, gates;
+    std::vector<int> blocks, tails, key_tokens;
+    std::vector<AttentionCache*> caches;
+    for (int n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        auto& cache = *lane.attention;
+        const int past = cache.kv_length;
+        auto input = projections.lane(n);
+        const int32_t position_row[] = {lane.position, lane.position, lane.position};
+        const Array positions(position_row, {1, 3}, mx::int32);
+        auto q_proj = mx::reshape(input.q, {1, q_heads, 2 * full_head_dim});
+        gates.push_back(mx::slice(q_proj, {0, 0, full_head_dim}, {1, q_heads, 2 * full_head_dim}));
+        auto v = mx::transpose(mx::reshape(input.v, {1, kv_heads, full_head_dim}), {1, 0, 2});
+        auto index_proj = mx::reshape(input.index, {1, index_heads + 1, index_head_dim});
+        auto q = mx::slice(prep[0], {n, 0, 0}, {n + 1, q_heads, full_head_dim});
+        auto k = mx::transpose(mx::slice(prep[1], {n, 0, 0}, {n + 1, kv_heads, full_head_dim}), {1, 0, 2});
+        const bool lane_reuse = reuse && can_reuse_kv(cache, k, v);
+        if (lane_reuse) {
+            ++flash_kv_reuse_calls;
+        }
+        k = append_kv(cache.keys, k, past, lane_reuse, cache.max_capacity);
+        v = append_kv(cache.values, v, past, lane_reuse, cache.max_capacity);
+        auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
+                                              {1, index_heads + 1, index_head_dim}), 1);
+        append_index_keys(weights, index_prefix, raw_keys, positions, cache, rotary,
+                          qsa_singleton::bank_enabled());
+        banks.push_back(index_score_keys(cache));
+        const int end = past + 1;
+        const int lane_blocks = end / block_size;
+        blocks.push_back(lane_blocks);
+        tails.push_back(end - block_size * lane_blocks);
+        key_tokens.push_back(end);
+        queries.push_back(q);
+        keys.push_back(k);
+        values.push_back(v);
+        cache.kv_length = end;
+        caches.push_back(&cache);
+    }
+    // Score all W lanes in one fused BF16 pass when qualified; otherwise fall back to per-lane
+    // head-score dispatches and the batched selector.
+    std::optional<flash_batch_qsa::Tokens> selected;
+    auto all_index_q = mx::slice(prep[2], {0, 0, 0}, {width, index_heads, index_head_dim});
+    if (auto fused = qsa_block_keys::tokens(all_index_q, banks, blocks, tails, 1)) {
+        ++flash_batch_qsa::select_calls[width];
+        selected = flash_batch_qsa::Tokens{std::move(fused->rows), std::move(fused->packed)};
+    } else {
+        std::vector<Array> scores;
+        scores.reserve(width);
+        for (int n = 0; n < width; ++n) {
+            auto index_q = mx::slice(prep[2], {n, 0, 0}, {n + 1, index_heads, index_head_dim});
+            scores.push_back(index_head_scores(index_q, banks[n]));
+        }
+        selected = flash_batch_qsa::tokens(scores, key_tokens);
+        if (!selected) {
+            selected.emplace();
+            for (int n = 0; n < width; ++n) {
+                auto picks = qsa_singleton::tokens(scores[n], key_tokens[n]);
+                if (!picks) {
+                    throw std::runtime_error("Flash batch QSA selector declined a qualified lane");
+                }
+                selected->push_back(std::move(*picks));
+            }
+        }
+    }
+    std::vector<Array> outs;
+    if (auto batched = flash_batch_qsa::attention(queries, keys, values, *selected, 1,
+                                                  selected->packed ? &*selected->packed : nullptr)) {
+        outs = std::move(*batched);
+        qsa_singleton::selected_rows += width;
+    } else {
+        for (int n = 0; n < width; ++n) {
+            outs.push_back(selected_attention(queries[n], keys[n], values[n], (*selected)[n], indexed_width));
+        }
+    }
+    for (int n = 0; n < width; ++n) {
+        outs[n] = mx::reshape(outs[n] * mx::sigmoid(gates[n]), {1, q_heads * full_head_dim});
+    }
+    ++sparse_lane_layers[width];
+    return mx::concatenate(std::move(outs), 0);
+}
+
 inline Array project(const Weights& weights, const std::string& prefix, bool linear, const Array& x,
                      std::span<const Lane> lanes, const attention_detail::RotaryEmbedding& rotary,
                      bool exact) {
@@ -43,7 +156,7 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
     const bool reuse = flash_kv_reuse_enabled();
     const int width = static_cast<int>(lanes.size());
     const int q_heads = query_heads_of(projections.q);  // 24 (80B) or 16 (35B-A3B)
-    const bool qualified_width = exact && (width == 2 || width == 4);
+    const bool qualified_width = exact && width >= 2 && width <= 4;
     const int indexed_width = qualified_width && qsa_indexed_decode::batch_enabled() ? width : 0;
     std::optional<std::vector<Array>> prep;
     if (qualified_width && flash_batch_qk_prep::enabled()
@@ -62,6 +175,12 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
             rotary.yarn, rotary.attention_scale, weights.get(name + ".q_norm.weight"),
             weights.get(name + ".k_norm.weight"), weights.get(name + ".indexer.q_layernorm.weight"),
             lanes.front().attention->qk_scales);
+    }
+    if (prep) {
+        if (auto outputs = sparse_lanes(weights, name, projections, lanes, rotary, reuse, *prep, q_heads,
+                                        indexed_width)) {
+            return weights.linear(*outputs, name + ".o_proj", exact);
+        }
     }
     auto outputs = concat_lanes(lanes, [&](int n, const Lane& lane) {
         const int32_t positions[] = {lane.position, lane.position, lane.position};

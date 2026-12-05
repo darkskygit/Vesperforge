@@ -1,0 +1,1231 @@
+#include "upscale.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <unordered_set>
+
+namespace vf::upscale {
+namespace {
+
+constexpr int kWhole = std::numeric_limits<int>::max() / 4;
+
+Array scalar(float v, mx::Dtype dtype) {
+    return Array(v, dtype);
+}
+
+Array lrelu(const Array& x, float slope) {
+    return mx::maximum(x, mx::multiply(x, scalar(slope, x.dtype())));
+}
+
+int rows(const Array& x) {
+    return x.shape(x.ndim() - 3);
+}
+
+int cols(const Array& x) {
+    return x.shape(x.ndim() - 2);
+}
+
+int chans(const Array& x) {
+    return x.shape(x.ndim() - 1);
+}
+
+// Slices rows [y0, y1) and cols [x0, x1) of a [1, H, W, C] map.
+Array window(const Array& x, int y0, int y1, int x0, int x1) {
+    return mx::slice(x, {0, y0, x0, 0}, {1, y1, x1, chans(x)});
+}
+
+Array crop(const Array& x, int k) {
+    return window(x, k, rows(x) - k, k, cols(x) - k);
+}
+
+// Correlation with the kernels pre-flipped at load (see `load`). Going through
+// the flipped convolution keeps MLX off its Winograd route (taken for 3x3,
+// stride 1, C + O >= 256 on inputs of >= 4096 pixels): on MLX 0.32.5 / M5 that
+// route is off by up to ~0.15 absolute (FP32 and FP16) against the CPU
+// reference, and since it depends on the spatial extent it would also make
+// tiled and whole-image runs disagree. The flipped implicit-GEMM route is
+// within FP rounding of the CPU result and independent of the tile shape.
+// Likewise, input channel counts other than 1..4 that are not a multiple of 16
+// (the 12-channel `conv_first` after pixel_unshuffle) take a reduced-precision
+// route (~1.6e-3 off in FP32) on inputs below ~16x16 pixels, i.e. on edge
+// tiles only; such kernels are zero-padded to a multiple of 16 at load and the
+// input gets matching zero channels, which leaves the result exact.
+Array conv(const Model& m, const Array& x, const std::string& p, int pad, int stride = 1) {
+    const auto& w = m.get(p + ".weight");
+    auto in = x;
+    if (chans(x) < w.shape(3)) {
+        in = mx::pad(x, {{0, 0}, {0, 0}, {0, 0}, {0, w.shape(3) - chans(x)}});
+    }
+    auto y = mx::conv_general(in, w, {stride, stride}, {pad, pad}, {pad, pad}, {1, 1}, {1, 1}, 1,
+                              /*flip=*/true);
+    return mx::add(y, m.get(p + ".bias"));
+}
+
+Array conv_t(const Model& m, const Array& x, const std::string& p, int stride, int pad) {
+    return mx::add(conv_transpose_torch(x, m.get(p + ".weight"), stride, pad), m.get(p + ".bias"));
+}
+
+Array nearest(const Array& x, int s) {
+    return mx::repeat(mx::repeat(x, s, x.ndim() - 3), s, x.ndim() - 2);
+}
+
+// Total reflect index (period 2N-2) defined for any non-empty axis.
+std::vector<int32_t> reflect_index(int n, int before, int after) {
+    std::vector<int32_t> out;
+    out.reserve(static_cast<size_t>(n + before + after));
+    for (int i = -before; i < n + after; ++i) {
+        if (n == 1) {
+            out.push_back(0);
+            continue;
+        }
+        const int p = 2 * n - 2;
+        const int t = ((i % p) + p) % p;
+        out.push_back(std::min(t, p - t));
+    }
+    return out;
+}
+
+Array index_array(const std::vector<int32_t>& v) {
+    return Array(v.begin(), {static_cast<int>(v.size())}, mx::int32);
+}
+
+struct Runner {
+    const Yield& yield;
+    RunStats stats;
+
+    void tile_done() {
+        ++stats.tiles;
+        if (yield) {
+            yield();
+            ++stats.yields;
+        }
+    }
+};
+
+std::vector<int> starts(int n, int tile) {
+    std::vector<int> out;
+    for (int s = 0; s < n; s += tile) {
+        out.push_back(s);
+    }
+    return out;
+}
+
+// Applies `fn` tile by tile over a [1, H, W, C] map. `fn(crop, y0, x0)` gets
+// the core tile grown by `halo` (clamped at the image border, where the
+// network's own zero padding applies) and returns its output at `scale`; only
+// the core of that output is kept. Exact whenever halo >= receptive radius.
+template <class F>
+Array tiled(Runner& run, const Array& in, int halo, int scale, int tile, F&& fn) {
+    const int h = rows(in);
+    const int w = cols(in);
+    tile = std::max(1, tile);
+    std::vector<Array> out_rows;
+    for (int y0 : starts(h, tile)) {
+        const int y1 = std::min(h, y0 + tile);
+        const int ey0 = std::max(0, y0 - halo);
+        const int ey1 = std::min(h, y1 + halo);
+        std::vector<Array> out_cols;
+        for (int x0 : starts(w, tile)) {
+            const int x1 = std::min(w, x0 + tile);
+            const int ex0 = std::max(0, x0 - halo);
+            const int ex1 = std::min(w, x1 + halo);
+            auto out = fn(window(in, ey0, ey1, ex0, ex1), ey0, ex0);
+            if (rows(out) != scale * (ey1 - ey0) || cols(out) != scale * (ex1 - ex0)) {
+                throw std::runtime_error("upscale tile produced an unexpected shape");
+            }
+            auto core = mx::contiguous(window(out, scale * (y0 - ey0), scale * (y1 - ey0),
+                                              scale * (x0 - ex0), scale * (x1 - ex0)));
+            mx::eval(core);
+            out_cols.push_back(std::move(core));
+            run.tile_done();
+        }
+        out_rows.push_back(out_cols.size() == 1 ? out_cols[0] : mx::concatenate(out_cols, 2));
+    }
+    auto out = out_rows.size() == 1 ? out_rows[0] : mx::concatenate(out_rows, 1);
+    mx::eval(out);
+    return out;
+}
+
+Array finite_guard(const Array& x) {
+    // FP16 activations: keep residual sums finite instead of overflowing to inf.
+    if (x.dtype() != mx::float16) {
+        return x;
+    }
+    return mx::clip(x, scalar(-65000.0f, x.dtype()), scalar(65000.0f, x.dtype()));
+}
+
+// ------------------------------------------------------------------ RRDBNet
+
+Array rdb(const Model& m, const Array& x, const std::string& p) {
+    std::vector<Array> v{x};
+    for (int j = 1; j <= 4; ++j) {
+        v.push_back(lrelu(conv(m, mx::concatenate(v, 3), p + ".conv" + std::to_string(j), 1), 0.2f));
+    }
+    auto c5 = conv(m, mx::concatenate(v, 3), p + ".conv5", 1);
+    return mx::add(x, mx::multiply(c5, scalar(0.2f, c5.dtype())));
+}
+
+Array rrdb(const Model& m, const Array& x, int b) {
+    const auto p = "body." + std::to_string(b);
+    auto y = rdb(m, rdb(m, rdb(m, x, p + ".rdb1"), p + ".rdb2"), p + ".rdb3");
+    return finite_guard(mx::add(x, mx::multiply(y, scalar(0.2f, y.dtype()))));
+}
+
+Array rrdb_head(const Model& m, const Array& trunk) {
+    auto y = lrelu(conv(m, nearest(trunk, 2), "conv_up1", 1), 0.2f);
+    y = lrelu(conv(m, nearest(y, 2), "conv_up2", 1), 0.2f);
+    return conv(m, lrelu(conv(m, y, "conv_hr", 1), 0.2f), "conv_last", 1);
+}
+
+Array rrdb_full(const Model& m, const Array& x) {
+    auto feat = conv(m, x, "conv_first", 1);
+    auto body = feat;
+    for (int b = 0; b < m.desc.blocks; ++b) {
+        body = rrdb(m, body, b);
+        mx::eval(body);
+    }
+    auto trunk = finite_guard(mx::add(feat, conv(m, body, "conv_body", 1)));
+    return rrdb_head(m, trunk);
+}
+
+// Receptive radius on the RRDB feature grid: conv_first (1) + 15 per block +
+// conv_body (1) + head (2 feature pixels covers nearest/conv chains at 2x, 4x).
+int rrdb_feature_halo(int blocks) {
+    return 15 * blocks + 4;
+}
+
+Array run_rrdb(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+    const int u = m.desc.unshuffle;
+    const int h = rows(image);
+    const int w = cols(image);
+    auto x = mx::astype(image, m.dtype);
+    if (u > 1) {
+        x = reflect_pad(x, 0, 0, (u - h % u) % u, (u - w % u) % u);
+        x = pixel_unshuffle(x, u);
+    }
+    const int tile = o.tiling == Tiling::whole ? kWhole : std::max(1, o.tile / u);
+    Array out = x;
+    if (o.tiling == Tiling::whole) {
+        run.stats.halo = 0;
+        out = rrdb_full(m, x);
+        mx::eval(out);
+        run.tile_done();
+    } else if (o.tiling == Tiling::halo) {
+        const int halo = std::max(0, (o.halo + u - 1) / u);
+        run.stats.halo = int64_t{halo} * u;
+        out = tiled(run, x, halo, 4, tile, [&](const Array& c, int, int) { return rrdb_full(m, c); });
+    } else {
+        // Exact: synchronise the full feature map after every stage so each
+        // stage only needs its own receptive radius (1, 15 per RRDB, 1, 2).
+        run.stats.halo = int64_t{rrdb_feature_halo(m.desc.blocks)} * u;
+        auto feat = tiled(run, x, 1, 1, tile, [&](const Array& c, int, int) { return conv(m, c, "conv_first", 1); });
+        auto body = feat;
+        for (int b = 0; b < m.desc.blocks; ++b) {
+            body = tiled(run, body, 15, 1, tile, [&](const Array& c, int, int) { return rrdb(m, c, b); });
+        }
+        auto trunk = tiled(run, body, 1, 1, tile, [&](const Array& c, int y0, int x0) {
+            auto skip = window(feat, y0, y0 + rows(c), x0, x0 + cols(c));
+            return finite_guard(mx::add(skip, conv(m, c, "conv_body", 1)));
+        });
+        out = tiled(run, trunk, 2, 4, tile, [&](const Array& c, int, int) { return rrdb_head(m, c); });
+    }
+    out = window(mx::astype(out, mx::float32), 0, (4 / u) * h, 0, (4 / u) * w);
+    return out;
+}
+
+// ---------------------------------------------------------- SRVGGNetCompact
+
+Array compact_full(const Model& m, const Array& x) {
+    const int convs = m.desc.blocks;
+    auto y = x;
+    for (int i = 0; i <= convs; ++i) {
+        y = conv(m, y, "body." + std::to_string(2 * i), 1);
+        const auto& a = m.get("body." + std::to_string(2 * i + 1) + ".weight");
+        y = mx::add(mx::maximum(y, scalar(0.0f, y.dtype())),
+                    mx::multiply(a, mx::minimum(y, scalar(0.0f, y.dtype()))));
+    }
+    y = conv(m, y, "body." + std::to_string(2 * convs + 2), 1);
+    y = pixel_shuffle(y, m.desc.scale);
+    return mx::add(y, nearest(x, m.desc.scale));
+}
+
+Array run_compact(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+    auto x = mx::astype(image, m.dtype);
+    const int s = m.desc.scale;
+    Array out = x;
+    if (o.tiling == Tiling::whole) {
+        out = compact_full(m, x);
+        mx::eval(out);
+        run.tile_done();
+    } else {
+        const int halo = o.tiling == Tiling::exact ? m.desc.blocks + 2 : std::max(0, o.halo);
+        run.stats.halo = halo;
+        out = tiled(run, x, halo, s, o.tile, [&](const Array& c, int, int) { return compact_full(m, c); });
+    }
+    return mx::astype(out, mx::float32);
+}
+
+// ------------------------------------------------------------- Real-CUGAN
+
+struct Cugan {
+    const Model& m;
+    int stop = -1;  // capture the pre-SE feature of this barrier and stop
+    bool inline_means = false;
+    std::array<std::optional<Array>, 4> means;
+    std::optional<Array> captured;
+
+    // Returns false when the forward pass must stop at barrier `k`.
+    bool se(int k, Array& z, const std::string& p) {
+        if (stop == k) {
+            captured = z;
+            return false;
+        }
+        const Array mean = inline_means ? mx::mean(mx::astype(z, mx::float32), {0, 1, 2}) : *means[k];
+        auto v = mx::reshape(mean, {1, -1});
+        auto hdn = mx::maximum(mx::add(mx::matmul(v, mx::transpose(m.get(p + ".conv1.weight"))),
+                                       m.get(p + ".conv1.bias")),
+                               scalar(0.0f, mx::float32));
+        auto gate = mx::sigmoid(
+            mx::add(mx::matmul(hdn, mx::transpose(m.get(p + ".conv2.weight"))), m.get(p + ".conv2.bias")));
+        z = mx::multiply(z, mx::astype(gate, z.dtype()));
+        return true;
+    }
+
+    Array unet_conv(const Array& x, const std::string& p) {
+        auto y = lrelu(conv(m, x, p + ".conv.0", 0), 0.1f);
+        return lrelu(conv(m, y, p + ".conv.2", 0), 0.1f);
+    }
+
+    std::optional<Array> unet1(const Array& x) {
+        const int s = m.desc.scale;
+        auto x1 = unet_conv(x, "unet1.conv1");
+        auto x2 = lrelu(conv(m, x1, "unet1.conv1_down", 0, 2), 0.1f);
+        x2 = unet_conv(x2, "unet1.conv2");
+        if (!se(0, x2, "unet1.conv2.seblock")) {
+            return std::nullopt;
+        }
+        x2 = lrelu(conv_t(m, x2, "unet1.conv2_up", 2, 0), 0.1f);
+        auto x3 = lrelu(conv(m, mx::add(crop(x1, 4), x2), "unet1.conv3", 0), 0.1f);
+        return s == 3 ? conv_t(m, x3, "unet1.conv_bottom", 3, 2) : conv_t(m, x3, "unet1.conv_bottom", 2, 3);
+    }
+
+    std::optional<Array> unet2(const Array& x) {
+        auto x1 = unet_conv(x, "unet2.conv1");
+        auto x2 = lrelu(conv(m, x1, "unet2.conv1_down", 0, 2), 0.1f);
+        x2 = unet_conv(x2, "unet2.conv2");
+        if (!se(1, x2, "unet2.conv2.seblock")) {
+            return std::nullopt;
+        }
+        auto x3 = lrelu(conv(m, x2, "unet2.conv2_down", 0, 2), 0.1f);
+        x3 = unet_conv(x3, "unet2.conv3");
+        if (!se(2, x3, "unet2.conv3.seblock")) {
+            return std::nullopt;
+        }
+        x3 = lrelu(conv_t(m, x3, "unet2.conv3_up", 2, 0), 0.1f);
+        auto x4 = unet_conv(mx::add(crop(x2, 4), x3), "unet2.conv4");
+        if (!se(3, x4, "unet2.conv4.seblock")) {
+            return std::nullopt;
+        }
+        x4 = lrelu(conv_t(m, x4, "unet2.conv4_up", 2, 0), 0.1f);
+        auto x5 = lrelu(conv(m, mx::add(crop(x1, 16), x4), "unet2.conv5", 0), 0.1f);
+        return conv(m, x5, "unet2.conv_bottom", 0);
+    }
+
+    // From the UNet1 output to the network output (before the 4x residual).
+    std::optional<Array> tail(const Array& u1) {
+        auto x0 = unet2(u1);
+        if (!x0) {
+            return std::nullopt;
+        }
+        auto y = mx::add(*x0, crop(u1, 20));
+        if (m.desc.scale == 4) {
+            y = crop(conv(m, y, "conv_final", 0), 1);
+            y = pixel_shuffle(y, 2);
+        }
+        return y;
+    }
+};
+
+struct CuganGeometry {
+    int align;
+    int pad;
+    int t;  // UNet1 output grid factor
+};
+
+CuganGeometry cugan_geometry(int scale) {
+    switch (scale) {
+    case 2:
+        return {2, 18, 2};
+    case 3:
+        return {4, 14, 3};
+    case 4:
+        return {2, 19, 2};
+    default:
+        throw std::runtime_error("Real-CUGAN supports 2x, 3x and 4x");
+    }
+}
+
+// Feature-grid offset of barrier k for an input offset aligned to `align`.
+int barrier_offset(int k, int t, int input) {
+    switch (k) {
+    case 0:
+        return input / 2;
+    case 1:
+        return t * input / 2;
+    case 2:
+        return t * input / 4;
+    default:
+        return t * input / 2;
+    }
+}
+
+Array run_cugan(Runner& run, const Model& m, const Array& image, const RunOptions& o) {
+    const int s = m.desc.scale;
+    const auto g = cugan_geometry(s);
+    const int h = rows(image);
+    const int w = cols(image);
+    auto x = mx::astype(image, mx::float32);
+    if (m.desc.pro) {
+        x = mx::add(mx::multiply(x, scalar(0.7f, mx::float32)), scalar(0.15f, mx::float32));
+    }
+    const int qh = g.align * ((h + g.align - 1) / g.align);
+    const int qw = g.align * ((w + g.align - 1) / g.align);
+    auto xp = mx::astype(reflect_pad(x, g.pad, g.pad, g.pad + qh - h, g.pad + qw - w), m.dtype);
+    mx::eval(xp);
+    run.stats.halo = g.pad;
+
+    auto finish = [&](Array y, int y0, int y1, int x0, int x1) {
+        y = mx::astype(y, mx::float32);
+        if (s == 4) {
+            auto base = window(xp, g.pad + y0, g.pad + y1, g.pad + x0, g.pad + x1);
+            y = mx::add(y, nearest(mx::astype(base, mx::float32), 4));
+        }
+        if (m.desc.pro) {
+            y = mx::divide(mx::subtract(y, scalar(0.15f, mx::float32)), scalar(0.7f, mx::float32));
+        }
+        return y;
+    };
+
+    int tile = o.tiling == Tiling::whole ? kWhole : std::max(g.align, (o.tile / g.align) * g.align);
+    const auto ys = starts(qh, tile);
+    const auto xs = starts(qw, tile);
+    const int r2 = 2 * g.pad;
+    auto input_tile = [&](size_t i, size_t j) {
+        const int y0 = ys[i];
+        const int y1 = std::min(qh, y0 + tile);
+        const int x0 = xs[j];
+        const int x1 = std::min(qw, x0 + tile);
+        return window(xp, y0, y1 + r2, x0, x1 + r2);
+    };
+
+    Cugan net{m, -1, false, {}, std::nullopt};
+    if (ys.size() == 1 && xs.size() == 1) {
+        // One tile covers the image: single pass with inline global means.
+        net.inline_means = true;
+        auto u1 = net.unet1(xp);
+        auto y = finish(*net.tail(*u1), 0, qh, 0, qw);
+        mx::eval(y);
+        run.tile_done();
+        return window(y, 0, s * h, 0, s * w);
+    }
+
+    // Four global SE barriers. Each tile owns the feature rectangle from its
+    // own origin to the next tile's origin (the last tile reaches the layer
+    // end), so the accumulated sums cover every whole-image feature exactly
+    // once; recomputed prefixes use the means of earlier barriers.
+    const size_t n_tiles = ys.size() * xs.size();
+    std::vector<std::optional<Array>> u1_cache(n_tiles);
+    size_t cached_bytes = 0;
+    constexpr size_t kCacheBudget = size_t{768} << 20;
+    for (int k = 0; k < 4; ++k) {
+        std::vector<double> sums;
+        double count = 0;
+        net.stop = k;
+        for (size_t i = 0; i < ys.size(); ++i) {
+            for (size_t j = 0; j < xs.size(); ++j) {
+                const size_t id = i * xs.size() + j;
+                net.captured.reset();
+                if (k == 0) {
+                    net.unet1(input_tile(i, j));
+                } else {
+                    Array u1 = u1_cache[id] ? *u1_cache[id] : *net.unet1(input_tile(i, j));
+                    if (!u1_cache[id]) {
+                        mx::eval(u1);
+                        if (cached_bytes + u1.nbytes() <= kCacheBudget) {
+                            cached_bytes += u1.nbytes();
+                            u1_cache[id] = u1;
+                        }
+                    }
+                    net.tail(u1);
+                }
+                if (!net.captured) {
+                    throw std::runtime_error("SE barrier was not reached");
+                }
+                const auto& z = *net.captured;
+                const int oy = barrier_offset(k, g.t, ys[i]);
+                const int ox = barrier_offset(k, g.t, xs[j]);
+                const int ly = i + 1 < ys.size() ? barrier_offset(k, g.t, ys[i + 1]) - oy : rows(z);
+                const int lx = j + 1 < xs.size() ? barrier_offset(k, g.t, xs[j + 1]) - ox : cols(z);
+                if (ly > rows(z) || lx > cols(z) || ly <= 0 || lx <= 0) {
+                    throw std::runtime_error("SE ownership exceeds the tile feature map");
+                }
+                auto part = mx::sum(mx::astype(window(z, 0, ly, 0, lx), mx::float32), {0, 1, 2});
+                mx::eval(part);
+                const float* p = part.data<float>();
+                if (sums.empty()) {
+                    sums.assign(static_cast<size_t>(part.size()), 0.0);
+                }
+                for (size_t c = 0; c < sums.size(); ++c) {
+                    sums[c] += p[c];
+                }
+                count += double(ly) * double(lx);
+                run.tile_done();
+            }
+        }
+        std::vector<float> mean(sums.size());
+        for (size_t c = 0; c < sums.size(); ++c) {
+            mean[c] = static_cast<float>(sums[c] / count);
+        }
+        net.means[k] = Array(mean.begin(), {static_cast<int>(mean.size())}, mx::float32);
+        ++run.stats.se_barriers;
+    }
+
+    net.stop = -1;
+    std::vector<Array> out_rows;
+    for (size_t i = 0; i < ys.size(); ++i) {
+        std::vector<Array> out_cols;
+        for (size_t j = 0; j < xs.size(); ++j) {
+            const size_t id = i * xs.size() + j;
+            const Array u1 = u1_cache[id] ? *u1_cache[id] : *net.unet1(input_tile(i, j));
+            const int y0 = ys[i];
+            const int y1 = std::min(qh, y0 + tile);
+            const int x0 = xs[j];
+            const int x1 = std::min(qw, x0 + tile);
+            auto y = finish(*net.tail(u1), y0, y1, x0, x1);
+            if (rows(y) != s * (y1 - y0) || cols(y) != s * (x1 - x0)) {
+                throw std::runtime_error("Real-CUGAN tile produced an unexpected shape");
+            }
+            mx::eval(y);
+            u1_cache[id].reset();
+            out_cols.push_back(std::move(y));
+            run.tile_done();
+        }
+        out_rows.push_back(out_cols.size() == 1 ? out_cols[0] : mx::concatenate(out_cols, 2));
+    }
+    auto out = out_rows.size() == 1 ? out_rows[0] : mx::concatenate(out_rows, 1);
+    out = window(out, 0, s * h, 0, s * w);
+    mx::eval(out);
+    return out;
+}
+
+// ------------------------------------------------------------------ loading
+
+struct Expect {
+    std::string name;
+    int rank;
+};
+
+std::vector<Expect> expected_keys(const ModelDesc& d) {
+    std::vector<Expect> out;
+    auto conv_pair = [&](const std::string& p) {
+        out.push_back({p + ".weight", 4});
+        out.push_back({p + ".bias", 1});
+    };
+    switch (d.arch) {
+    case Arch::rrdb:
+        conv_pair("conv_first");
+        for (int b = 0; b < d.blocks; ++b) {
+            for (int q = 1; q <= 3; ++q) {
+                for (int j = 1; j <= 5; ++j) {
+                    conv_pair("body." + std::to_string(b) + ".rdb" + std::to_string(q) + ".conv" + std::to_string(j));
+                }
+            }
+        }
+        for (const char* p : {"conv_body", "conv_up1", "conv_up2", "conv_hr", "conv_last"}) {
+            conv_pair(p);
+        }
+        break;
+    case Arch::compact:
+        for (int i = 0; i <= d.blocks; ++i) {
+            conv_pair("body." + std::to_string(2 * i));
+            out.push_back({"body." + std::to_string(2 * i + 1) + ".weight", 1});
+        }
+        conv_pair("body." + std::to_string(2 * d.blocks + 2));
+        break;
+    case Arch::cugan:
+        for (const char* p : {"unet1.conv1.conv.0", "unet1.conv1.conv.2", "unet1.conv1_down", "unet1.conv2.conv.0",
+                              "unet1.conv2.conv.2", "unet1.conv2.seblock.conv1", "unet1.conv2.seblock.conv2",
+                              "unet1.conv2_up", "unet1.conv3", "unet1.conv_bottom", "unet2.conv1.conv.0",
+                              "unet2.conv1.conv.2", "unet2.conv1_down", "unet2.conv2.conv.0", "unet2.conv2.conv.2",
+                              "unet2.conv2.seblock.conv1", "unet2.conv2.seblock.conv2", "unet2.conv2_down",
+                              "unet2.conv3.conv.0", "unet2.conv3.conv.2", "unet2.conv3.seblock.conv1",
+                              "unet2.conv3.seblock.conv2", "unet2.conv3_up", "unet2.conv4.conv.0",
+                              "unet2.conv4.conv.2", "unet2.conv4.seblock.conv1", "unet2.conv4.seblock.conv2",
+                              "unet2.conv4_up", "unet2.conv5", "unet2.conv_bottom"}) {
+            conv_pair(p);
+        }
+        if (d.scale == 4) {
+            conv_pair("conv_final");
+        }
+        break;
+    }
+    return out;
+}
+
+bool is_transposed(const std::string& name) {
+    static const std::unordered_set<std::string> names{"unet1.conv2_up.weight", "unet1.conv_bottom.weight",
+                                                       "unet2.conv3_up.weight", "unet2.conv4_up.weight"};
+    return names.contains(name);
+}
+
+void copy_error(const char* message, char* error, size_t capacity) {
+    if (error && capacity) {
+        std::snprintf(error, capacity, "%s", message);
+    }
+}
+
+}  // namespace
+
+const Array& Model::get(const std::string& name) const {
+    auto it = w.find(name);
+    if (it == w.end()) {
+        throw std::runtime_error("missing upscale tensor " + name);
+    }
+    return it->second;
+}
+
+Array conv_transpose_torch(const Array& x, const Array& w_ohwi, int stride, int pad) {
+    // PyTorch ConvTranspose2d(padding=p) is the full transposed convolution
+    // cropped by p on each side (output_padding 0, dilation 1).
+    auto y = mx::conv_transpose2d(x, w_ohwi, {stride, stride}, {0, 0});
+    return pad > 0 ? crop(y, pad) : y;
+}
+
+Array pixel_shuffle(const Array& x, int r) {
+    const int h = rows(x);
+    const int w = cols(x);
+    const int c = chans(x) / (r * r);
+    auto y = mx::reshape(x, {1, h, w, c, r, r});
+    y = mx::transpose(y, {0, 1, 4, 2, 5, 3});
+    return mx::reshape(y, {1, h * r, w * r, c});
+}
+
+Array pixel_unshuffle(const Array& x, int r) {
+    const int h = rows(x) / r;
+    const int w = cols(x) / r;
+    const int c = chans(x);
+    auto y = mx::reshape(x, {1, h, r, w, r, c});
+    y = mx::transpose(y, {0, 1, 3, 5, 2, 4});
+    return mx::reshape(y, {1, h, w, c * r * r});
+}
+
+Array reflect_pad(const Array& x, int top, int left, int bottom, int right) {
+    const int ah = x.ndim() - 3;
+    const int aw = x.ndim() - 2;
+    auto y = x;
+    if (top || bottom) {
+        y = mx::take(y, index_array(reflect_index(rows(x), top, bottom)), ah);
+    }
+    if (left || right) {
+        y = mx::take(y, index_array(reflect_index(cols(x), left, right)), aw);
+    }
+    return y;
+}
+
+Array resize_bilinear(const Array& x, int out_h, int out_w) {
+    // Half-pixel centres (align_corners = false), edge clamped.
+    auto axis = [&](const Array& in, int ax, int n, int m) {
+        std::vector<int32_t> i0(m), i1(m);
+        std::vector<float> f(m);
+        const double ratio = double(n) / double(m);
+        for (int o = 0; o < m; ++o) {
+            double src = std::max(0.0, (o + 0.5) * ratio - 0.5);
+            int a = std::min(n - 1, static_cast<int>(std::floor(src)));
+            i0[o] = a;
+            i1[o] = std::min(n - 1, a + 1);
+            f[o] = static_cast<float>(src - a);
+        }
+        auto lo = mx::take(in, index_array(i0), ax);
+        auto hi = mx::take(in, index_array(i1), ax);
+        mx::Shape fshape(in.ndim(), 1);
+        fshape[ax] = m;
+        auto frac = mx::reshape(Array(f.begin(), {m}, mx::float32), fshape);
+        return mx::add(lo, mx::multiply(mx::subtract(hi, lo), mx::astype(frac, in.dtype())));
+    };
+    auto y = x;
+    if (out_h != rows(x)) {
+        y = axis(y, x.ndim() - 3, rows(x), out_h);
+    }
+    if (out_w != cols(x)) {
+        y = axis(y, x.ndim() - 2, cols(x), out_w);
+    }
+    return y;
+}
+
+int exact_halo(const ModelDesc& d) {
+    switch (d.arch) {
+    case Arch::rrdb:
+        return rrdb_feature_halo(d.blocks) * d.unshuffle;
+    case Arch::compact:
+        return d.blocks + 2;
+    case Arch::cugan:
+        return cugan_geometry(d.scale).pad;
+    }
+    return 0;
+}
+
+Model load(const ModelDesc& desc, const std::vector<TensorView>& tensors, mx::Dtype dtype) {
+    if (dtype != mx::float16 && dtype != mx::float32 && dtype != mx::bfloat16) {
+        throw std::runtime_error("upscale execution dtype must be float16, bfloat16 or float32");
+    }
+    if (desc.arch == Arch::rrdb && (desc.unshuffle < 1 || 4 % desc.unshuffle != 0)) {
+        throw std::runtime_error("RRDB unshuffle must be 1, 2 or 4");
+    }
+    if (desc.arch == Arch::compact && (desc.scale < 1 || desc.scale > 8)) {
+        throw std::runtime_error("Compact scale out of range");
+    }
+    if (desc.arch == Arch::cugan) {
+        cugan_geometry(desc.scale);
+    }
+    Model model;
+    model.desc = desc;
+    model.dtype = dtype;
+    const auto expected = expected_keys(desc);
+    std::unordered_map<std::string, int> ranks;
+    for (const auto& e : expected) {
+        ranks[e.name] = e.rank;
+    }
+    std::vector<Array> pending;
+    for (const auto& t : tensors) {
+        auto it = ranks.find(t.name);
+        if (it == ranks.end()) {
+            throw std::runtime_error("unexpected upscale tensor " + t.name);
+        }
+        if (static_cast<int>(t.shape.size()) != it->second) {
+            throw std::runtime_error("upscale tensor " + t.name + " has the wrong rank");
+        }
+        mx::Shape shape(t.shape.begin(), t.shape.end());
+        Array a(t.data, shape, mx::float32);
+        const bool se = t.name.find(".seblock.") != std::string::npos;
+        if (se) {
+            // 1x1 conv kernels [O, I, 1, 1] -> matrices [O, I], kept in FP32.
+            if (shape.size() == 4) {
+                a = mx::reshape(a, {shape[0], shape[1]});
+            }
+        } else if (shape.size() == 4) {
+            const bool transposed = is_transposed(t.name);
+            a = mx::transpose(a, transposed ? std::vector<int>{1, 2, 3, 0} : std::vector<int>{0, 2, 3, 1});
+            if (!transposed) {
+                // Spatially flipped for `conv` (flip=true convolution == correlation).
+                const int kh = a.shape(1);
+                const int kw = a.shape(2);
+                a = mx::slice(a, {0, kh - 1, kw - 1, 0}, {a.shape(0), -kh - 1, -kw - 1, a.shape(3)}, {1, -1, -1, 1});
+                const int ci = a.shape(3);
+                if (ci > 4 && ci % 16 != 0) {
+                    a = mx::pad(a, {{0, 0}, {0, 0}, {0, 0}, {0, 16 - ci % 16}});
+                }
+            }
+            a = mx::astype(a, dtype);
+        } else {
+            a = mx::astype(a, dtype);
+        }
+        a = mx::contiguous(a);
+        pending.push_back(a);
+        if (!model.w.emplace(t.name, std::move(a)).second) {
+            throw std::runtime_error("duplicate upscale tensor " + t.name);
+        }
+    }
+    for (const auto& e : expected) {
+        if (!model.w.contains(e.name)) {
+            throw std::runtime_error("missing upscale tensor " + e.name);
+        }
+    }
+    mx::eval(pending);
+    return model;
+}
+
+Array run(const Model& model, const Array& image, const RunOptions& options, const Yield& yield, RunStats* stats) {
+    auto x = image.ndim() == 3 ? mx::expand_dims(image, 0) : image;
+    if (x.ndim() != 4 || x.shape(0) != 1 || chans(x) != 3 || rows(x) < 1 || cols(x) < 1) {
+        throw std::runtime_error("upscale input must be a non-empty [H, W, 3] image");
+    }
+    if (options.tile < 1) {
+        throw std::runtime_error("upscale tile must be positive");
+    }
+    Runner runner{yield, {}};
+    Array out = x;
+    switch (model.desc.arch) {
+    case Arch::rrdb:
+        out = run_rrdb(runner, model, x, options);
+        break;
+    case Arch::compact:
+        out = run_compact(runner, model, x, options);
+        break;
+    case Arch::cugan:
+        out = run_cugan(runner, model, x, options);
+        break;
+    }
+    if (options.clamp) {
+        out = mx::clip(out, scalar(0.0f, mx::float32), scalar(1.0f, mx::float32));
+    }
+    out = mx::squeeze(out, 0);
+    mx::eval(out);
+    if (stats) {
+        *stats = runner.stats;
+    }
+    return out;
+}
+
+}  // namespace vf::upscale
+
+// =================================================================== C ABI
+
+namespace mx = mlx::core;
+using vf::upscale::Array;
+
+struct VfFrame {
+    Array image;  // [H, W, C] float32
+};
+
+struct VfUpscaler {
+    vf::upscale::Model model;
+};
+
+namespace {
+
+template <class F>
+auto guarded(char* error, size_t capacity, F&& fn) noexcept -> decltype(fn()) {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        vf::upscale::copy_error(e.what(), error, capacity);
+    } catch (...) {
+        vf::upscale::copy_error("unknown native upscale error", error, capacity);
+    }
+    return decltype(fn())();
+}
+
+VfFrame* wrap(Array a) {
+    mx::eval(a);
+    return new VfFrame{std::move(a)};
+}
+
+template <class T>
+struct CFRef {
+    T ref = nullptr;
+    explicit CFRef(T r) : ref(r) {}
+    ~CFRef() {
+        if (ref) {
+            CFRelease(ref);
+        }
+    }
+    CFRef(const CFRef&) = delete;
+    CFRef& operator=(const CFRef&) = delete;
+    T get() const {
+        return ref;
+    }
+};
+
+}  // namespace
+
+extern "C" int vf_upscale_noop_probe(char* /*error*/, size_t /*capacity*/) noexcept {
+    return 0;
+}
+
+extern "C" VfUpscaler* vf_upscaler_new(const VfUpscaleDesc* desc, const VfTensor* tensors, size_t count, char* error,
+                                       size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfUpscaler* {
+        if (!desc || (!tensors && count)) {
+            throw std::runtime_error("null upscale descriptor");
+        }
+        vf::upscale::ModelDesc d;
+        if (desc->arch < 0 || desc->arch > 2) {
+            throw std::runtime_error("unknown upscale architecture");
+        }
+        d.arch = static_cast<vf::upscale::Arch>(desc->arch);
+        d.scale = desc->scale;
+        d.blocks = desc->blocks;
+        d.features = desc->features;
+        d.growth = desc->growth;
+        d.unshuffle = std::max(1, desc->unshuffle);
+        d.pro = desc->pro != 0;
+        std::vector<vf::upscale::TensorView> views;
+        views.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& t = tensors[i];
+            if (!t.name || !t.data || !t.shape || t.ndim < 0 || t.ndim > 8) {
+                throw std::runtime_error("malformed upscale tensor view");
+            }
+            views.push_back({t.name, std::vector<int64_t>(t.shape, t.shape + t.ndim), t.data});
+        }
+        auto model = vf::upscale::load(d, views, desc->fp32 ? mx::float32 : mx::float16);
+        return new VfUpscaler{std::move(model)};
+    });
+}
+
+extern "C" void vf_upscaler_free(VfUpscaler* model) noexcept {
+    delete model;
+}
+
+extern "C" VfFrame* vf_upscaler_run(const VfUpscaler* model, const VfFrame* input, const VfUpscaleRun* options,
+                                    VfYield yield, void* user, VfUpscaleStats* stats, char* error,
+                                    size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!model || !input || !options) {
+            throw std::runtime_error("null upscale argument");
+        }
+        if (options->tiling < 0 || options->tiling > 2) {
+            throw std::runtime_error("unknown tiling mode");
+        }
+        vf::upscale::RunOptions o;
+        o.tiling = static_cast<vf::upscale::Tiling>(options->tiling);
+        o.tile = options->tile;
+        o.halo = options->halo;
+        o.clamp = options->clamp != 0;
+        vf::upscale::Yield cb;
+        if (yield) {
+            cb = [yield, user] { yield(user); };
+        }
+        vf::upscale::RunStats s;
+        auto out = vf::upscale::run(model->model, input->image, o, cb, &s);
+        if (stats) {
+            *stats = {s.tiles, s.yields, s.se_barriers, s.halo};
+        }
+        return new VfFrame{std::move(out)};
+    });
+}
+
+extern "C" VfFrame* vf_frame_from_host(const void* data, int32_t host_type, int32_t height, int32_t width,
+                                       int32_t channels, char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!data || height < 1 || width < 1 || channels < 1 || channels > 4) {
+            throw std::runtime_error("invalid host image");
+        }
+        const mx::Shape shape{height, width, channels};
+        const size_t n = size_t(height) * size_t(width) * size_t(channels);
+        Array a(0.0f);
+        switch (host_type) {
+        case VF_HOST_U8: {
+            auto p = static_cast<const uint8_t*>(data);
+            a = mx::divide(mx::astype(Array(p, shape, mx::uint8), mx::float32), Array(255.0f));
+            break;
+        }
+        case VF_HOST_F16: {
+            auto p = static_cast<const mx::float16_t*>(data);
+            a = mx::astype(Array(p, shape, mx::float16), mx::float32);
+            break;
+        }
+        case VF_HOST_F32: {
+            auto p = static_cast<const float*>(data);
+            a = Array(p, shape, mx::float32);
+            break;
+        }
+        default:
+            throw std::runtime_error("unknown host element type");
+        }
+        (void)n;
+        return wrap(std::move(a));
+    });
+}
+
+extern "C" int vf_frame_to_host(const VfFrame* frame, int32_t host_type, void* out, size_t bytes, char* error,
+                                size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> int {
+        if (!frame || !out) {
+            throw std::runtime_error("null frame");
+        }
+        Array a = frame->image;
+        size_t item = 0;
+        switch (host_type) {
+        case VF_HOST_U8:
+            a = mx::astype(mx::round(mx::multiply(mx::clip(a, Array(0.0f), Array(1.0f)), Array(255.0f))), mx::uint8);
+            item = 1;
+            break;
+        case VF_HOST_F16:
+            a = mx::astype(a, mx::float16);
+            item = 2;
+            break;
+        case VF_HOST_F32:
+            a = mx::astype(a, mx::float32);
+            item = 4;
+            break;
+        default:
+            throw std::runtime_error("unknown host element type");
+        }
+        a = mx::contiguous(a);
+        mx::eval(a);
+        if (a.size() * item != bytes) {
+            throw std::runtime_error("host buffer size mismatch");
+        }
+        std::memcpy(out, a.data<uint8_t>(), bytes);
+        return 1;
+    });
+}
+
+extern "C" void vf_frame_info(const VfFrame* frame, int32_t* height, int32_t* width, int32_t* channels) noexcept {
+    if (!frame) {
+        return;
+    }
+    if (height) {
+        *height = frame->image.shape(0);
+    }
+    if (width) {
+        *width = frame->image.shape(1);
+    }
+    if (channels) {
+        *channels = frame->image.shape(2);
+    }
+}
+
+extern "C" void vf_frame_free(VfFrame* frame) noexcept {
+    delete frame;
+}
+
+extern "C" VfFrame* vf_frame_resize(const VfFrame* frame, int32_t height, int32_t width, char* error,
+                                    size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!frame || height < 1 || width < 1) {
+            throw std::runtime_error("invalid resize");
+        }
+        return wrap(vf::upscale::resize_bilinear(frame->image, height, width));
+    });
+}
+
+extern "C" VfFrame* vf_frame_pad(const VfFrame* frame, int32_t top, int32_t left, int32_t bottom, int32_t right,
+                                 char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!frame || top < 0 || left < 0 || bottom < 0 || right < 0) {
+            throw std::runtime_error("invalid pad");
+        }
+        return wrap(vf::upscale::reflect_pad(frame->image, top, left, bottom, right));
+    });
+}
+
+extern "C" VfFrame* vf_frame_crop(const VfFrame* frame, int32_t top, int32_t left, int32_t height, int32_t width,
+                                  char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!frame || top < 0 || left < 0 || height < 1 || width < 1 || top + height > frame->image.shape(0) ||
+            left + width > frame->image.shape(1)) {
+            throw std::runtime_error("invalid crop");
+        }
+        const int c = frame->image.shape(2);
+        return wrap(mx::contiguous(mx::slice(frame->image, {top, left, 0}, {top + height, left + width, c})));
+    });
+}
+
+extern "C" VfFrame* vf_frame_composite(const VfFrame* frame, float r, float g, float b, char* error,
+                                       size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!frame || frame->image.shape(2) != 4) {
+            throw std::runtime_error("alpha composite needs an RGBA frame");
+        }
+        const auto& x = frame->image;
+        const int h = x.shape(0);
+        const int w = x.shape(1);
+        auto rgb = mx::slice(x, {0, 0, 0}, {h, w, 3});
+        auto alpha = mx::slice(x, {0, 0, 3}, {h, w, 4});
+        auto bg = mx::reshape(Array({r, g, b}), {1, 1, 3});
+        return wrap(mx::add(mx::multiply(rgb, alpha), mx::multiply(bg, mx::subtract(Array(1.0f), alpha))));
+    });
+}
+
+extern "C" int vf_frame_split_alpha(const VfFrame* frame, VfFrame** rgb, VfFrame** alpha, char* error,
+                                    size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> int {
+        if (!frame || !rgb || !alpha || frame->image.shape(2) != 4) {
+            throw std::runtime_error("alpha split needs an RGBA frame");
+        }
+        const auto& x = frame->image;
+        const int h = x.shape(0);
+        const int w = x.shape(1);
+        *rgb = wrap(mx::contiguous(mx::slice(x, {0, 0, 0}, {h, w, 3})));
+        *alpha = wrap(mx::contiguous(mx::slice(x, {0, 0, 3}, {h, w, 4})));
+        return 1;
+    });
+}
+
+extern "C" VfFrame* vf_frame_merge_alpha(const VfFrame* rgb, const VfFrame* alpha, char* error,
+                                         size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> VfFrame* {
+        if (!rgb || !alpha || rgb->image.shape(2) != 3 || alpha->image.shape(2) != 1 ||
+            rgb->image.shape(0) != alpha->image.shape(0) || rgb->image.shape(1) != alpha->image.shape(1)) {
+            throw std::runtime_error("alpha merge needs matching RGB and alpha frames");
+        }
+        return wrap(mx::concatenate({rgb->image, alpha->image}, 2));
+    });
+}
+
+extern "C" int vf_image_decode(const uint8_t* bytes, size_t len, uint8_t** rgba, int32_t* width, int32_t* height,
+                               int32_t* has_alpha, char* error, size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> int {
+        if (!bytes || !len || !rgba || !width || !height) {
+            throw std::runtime_error("invalid decode arguments");
+        }
+        CFRef<CFDataRef> data(CFDataCreateWithBytesNoCopy(nullptr, bytes, static_cast<CFIndex>(len), kCFAllocatorNull));
+        CFRef<CGImageSourceRef> source(CGImageSourceCreateWithData(data.get(), nullptr));
+        if (!source.get() || CGImageSourceGetCount(source.get()) < 1) {
+            throw std::runtime_error("unsupported or corrupt image");
+        }
+        CFRef<CFDictionaryRef> props(CGImageSourceCopyPropertiesAtIndex(source.get(), 0, nullptr));
+        int pw = 0;
+        int ph = 0;
+        if (props.get()) {
+            auto num = [&](CFStringRef key) {
+                int v = 0;
+                if (auto n = static_cast<CFNumberRef>(CFDictionaryGetValue(props.get(), key))) {
+                    CFNumberGetValue(n, kCFNumberIntType, &v);
+                }
+                return v;
+            };
+            pw = num(kCGImagePropertyPixelWidth);
+            ph = num(kCGImagePropertyPixelHeight);
+        }
+        if (pw < 1 || ph < 1 || int64_t(pw) * ph > (int64_t{1} << 28)) {
+            throw std::runtime_error("image dimensions missing or too large");
+        }
+        // The thumbnail path applies the EXIF orientation transform at full size.
+        int max_side = std::max(pw, ph);
+        CFRef<CFNumberRef> side(CFNumberCreate(nullptr, kCFNumberIntType, &max_side));
+        const void* keys[] = {kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailWithTransform,
+                              kCGImageSourceThumbnailMaxPixelSize, kCGImageSourceShouldCacheImmediately};
+        const void* values[] = {kCFBooleanTrue, kCFBooleanTrue, side.get(), kCFBooleanTrue};
+        CFRef<CFDictionaryRef> options(CFDictionaryCreate(nullptr, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+                                                          &kCFTypeDictionaryValueCallBacks));
+        CFRef<CGImageRef> image(CGImageSourceCreateThumbnailAtIndex(source.get(), 0, options.get()));
+        if (!image.get()) {
+            throw std::runtime_error("image decode failed");
+        }
+        const int w = static_cast<int>(CGImageGetWidth(image.get()));
+        const int h = static_cast<int>(CGImageGetHeight(image.get()));
+        const auto info = CGImageGetAlphaInfo(image.get());
+        const bool alpha = info != kCGImageAlphaNone && info != kCGImageAlphaNoneSkipLast &&
+                           info != kCGImageAlphaNoneSkipFirst;
+        const size_t stride = size_t(w) * 4;
+        auto* pixels = static_cast<uint8_t*>(std::malloc(stride * size_t(h)));
+        if (!pixels) {
+            throw std::runtime_error("out of memory");
+        }
+        std::memset(pixels, 0, stride * size_t(h));
+        CFRef<CGColorSpaceRef> srgb(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+        CFRef<CGContextRef> ctx(CGBitmapContextCreate(pixels, w, h, 8, stride, srgb.get(),
+                                                      static_cast<uint32_t>(kCGImageAlphaPremultipliedLast) | static_cast<uint32_t>(kCGBitmapByteOrderDefault)));
+        if (!ctx.get()) {
+            std::free(pixels);
+            throw std::runtime_error("bitmap context creation failed");
+        }
+        CGContextSetBlendMode(ctx.get(), kCGBlendModeCopy);
+        CGContextDrawImage(ctx.get(), CGRectMake(0, 0, w, h), image.get());
+        // Premultiplied -> straight alpha.
+        for (size_t i = 0; i < stride * size_t(h); i += 4) {
+            const int a = pixels[i + 3];
+            if (a != 0 && a != 255) {
+                for (int c = 0; c < 3; ++c) {
+                    pixels[i + c] = static_cast<uint8_t>(std::min(255, (pixels[i + c] * 255 + a / 2) / a));
+                }
+            }
+        }
+        *rgba = pixels;
+        *width = w;
+        *height = h;
+        if (has_alpha) {
+            *has_alpha = alpha ? 1 : 0;
+        }
+        return 1;
+    });
+}
+
+extern "C" int vf_image_encode(const uint8_t* pixels, int32_t width, int32_t height, int32_t channels,
+                               const char* format, float quality, uint8_t** out, size_t* out_len, char* error,
+                               size_t capacity) noexcept {
+    return guarded(error, capacity, [&]() -> int {
+        if (!pixels || width < 1 || height < 1 || (channels != 3 && channels != 4) || !out || !out_len) {
+            throw std::runtime_error("invalid encode arguments");
+        }
+        const std::string fmt = format ? format : "png";
+        CFStringRef uti = nullptr;
+        if (fmt == "png") {
+            uti = CFSTR("public.png");
+        } else if (fmt == "jpeg" || fmt == "jpg") {
+            uti = CFSTR("public.jpeg");
+        } else if (fmt == "webp") {
+            uti = CFSTR("org.webmproject.webp");
+        } else if (fmt == "tiff") {
+            uti = CFSTR("public.tiff");
+        } else {
+            throw std::runtime_error("unsupported output format " + fmt);
+        }
+        const size_t stride = size_t(width) * size_t(channels);
+        CFRef<CFDataRef> data(CFDataCreate(nullptr, pixels, static_cast<CFIndex>(stride * size_t(height))));
+        CFRef<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(data.get()));
+        CFRef<CGColorSpaceRef> srgb(CGColorSpaceCreateWithName(kCGColorSpaceSRGB));
+        const CGBitmapInfo info = channels == 4 ? static_cast<CGBitmapInfo>(kCGImageAlphaLast)
+                                                : static_cast<CGBitmapInfo>(kCGImageAlphaNone);
+        CFRef<CGImageRef> image(CGImageCreate(width, height, 8, 8 * channels, stride, srgb.get(), info,
+                                              provider.get(), nullptr, false, kCGRenderingIntentDefault));
+        if (!image.get()) {
+            throw std::runtime_error("CGImage creation failed");
+        }
+        CFRef<CFMutableDataRef> encoded(CFDataCreateMutable(nullptr, 0));
+        CFRef<CGImageDestinationRef> dest(CGImageDestinationCreateWithData(encoded.get(), uti, 1, nullptr));
+        if (!dest.get()) {
+            throw std::runtime_error("no system encoder for " + fmt);
+        }
+        float q = std::clamp(quality, 0.0f, 1.0f);
+        CFRef<CFNumberRef> qn(CFNumberCreate(nullptr, kCFNumberFloatType, &q));
+        const void* keys[] = {kCGImageDestinationLossyCompressionQuality};
+        const void* values[] = {qn.get()};
+        CFRef<CFDictionaryRef> props(CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks,
+                                                        &kCFTypeDictionaryValueCallBacks));
+        CGImageDestinationAddImage(dest.get(), image.get(), props.get());
+        if (!CGImageDestinationFinalize(dest.get())) {
+            throw std::runtime_error("image encode failed");
+        }
+        const size_t n = static_cast<size_t>(CFDataGetLength(encoded.get()));
+        auto* buffer = static_cast<uint8_t*>(std::malloc(std::max<size_t>(n, 1)));
+        if (!buffer) {
+            throw std::runtime_error("out of memory");
+        }
+        std::memcpy(buffer, CFDataGetBytePtr(encoded.get()), n);
+        *out = buffer;
+        *out_len = n;
+        return 1;
+    });
+}
+
+extern "C" void vf_buffer_free(void* buffer) noexcept {
+    std::free(buffer);
+}
+
+extern "C" void vf_upscale_memory(size_t* active, size_t* peak, size_t* cache) noexcept {
+    try {
+        if (active) {
+            *active = mx::get_active_memory();
+        }
+        if (peak) {
+            *peak = mx::get_peak_memory();
+        }
+        if (cache) {
+            *cache = mx::get_cache_memory();
+        }
+    } catch (...) {
+    }
+}
+
+extern "C" void vf_upscale_reset_peak(void) noexcept {
+    try {
+        mx::reset_peak_memory();
+    } catch (...) {
+    }
+}

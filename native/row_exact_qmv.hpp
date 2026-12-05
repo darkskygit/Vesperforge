@@ -15,7 +15,7 @@ namespace vf::row_exact_qmv {
 namespace mx = mlx::core;
 using mx::array;
 
-inline thread_local std::array<uint64_t, 5> calls{};
+inline thread_local std::array<uint64_t, 9> calls{};
 inline thread_local uint64_t paired_four_calls = 0;
 
 // `VESPERFORGE_BATCH_ROW_EXACT_QMV` is parsed by Rust into the call's routing.
@@ -25,7 +25,7 @@ inline bool enabled() {
 
 inline bool supports(const array& x, const array& w, const array& scales, const array& biases,
                      int group, int bits) {
-    if (x.ndim() != 2 || x.shape(0) < 2 || x.shape(0) > 4 ||
+    if (x.ndim() != 2 || x.shape(0) < 2 || x.shape(0) > 8 || (x.shape(0) > 4 && x.shape(0) % 2 != 0) ||
         (x.dtype() != mx::bfloat16 && x.dtype() != mx::float16) ||
         w.ndim() != 2 || w.dtype() != mx::uint32 || w.shape(0) <= 0 || w.shape(0) % 2 != 0 ||
         scales.dtype() != x.dtype() || biases.dtype() != x.dtype() ||
@@ -91,7 +91,13 @@ inline std::optional<array> project(const array& x, const array& w, const array&
     }
     const int rows = x.shape(0);
     const bool paired = pair_four && rows == 4;
-    const int rows_per_tile = paired ? 2 : rows;
+    // Six and eight rows (two verification rows per lane at widths 3 and 4) share each
+    // weight word across tiles of three or four rows (an eight-row tile spills registers);
+    // a vocabulary-wide output keeps two-row tiles, which M5 Ultra runs faster at 8 rows
+    // (lm_head 248320 x 2048 q6: 2.09 ms against 2.37-2.43 ms for four-row tiles).
+    const int rows_per_tile = paired ? 2
+        : rows > 4 ? (w.shape(0) >= 65536 ? 2 : rows / 2)
+                   : rows;
     auto y = group == 32 ? dispatch<32>(x, w, scales, biases, bits, rows_per_tile)
            : group == 64 ? dispatch<64>(x, w, scales, biases, bits, rows_per_tile)
                          : dispatch<128>(x, w, scales, biases, bits, rows_per_tile);

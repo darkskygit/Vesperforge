@@ -1,7 +1,7 @@
 use crate::chat::CliResult;
 use serde::Serialize;
 use std::path::Path;
-use vesperforge::text::glm_checkpoint_bytes;
+use vesperforge::text::{glm_checkpoint_bytes, indexed_checkpoint_bytes};
 
 const GIB: u64 = 1 << 30;
 const HOST_RESERVE_BYTES: u64 = 16 * GIB;
@@ -32,6 +32,54 @@ impl Budget {
             requested,
             checkpoint,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn default_for_checkpoint(path: &Path, gib: u64) -> CliResult<Option<Self>> {
+        Self::default_for_indexed_checkpoint(path, &[gib])
+    }
+
+    #[allow(dead_code)]
+    pub fn default_for_indexed_checkpoint(
+        path: &Path,
+        candidates_gib: &[u64],
+    ) -> CliResult<Option<Self>> {
+        let Some(mut limits) = vesperforge::bench_memory::wired_limits() else {
+            return Ok(None);
+        };
+        let mut eligible = Vec::new();
+        for &gib in candidates_gib {
+            let Some(req) = gib.checked_mul(GIB) else {
+                continue;
+            };
+            if req < limits[0] && (limits[3] == 0 || req < limits[3]) {
+                eligible.push(req);
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(None);
+        }
+        let top_needed = eligible[0].saturating_add(HOST_RESERVE_BYTES);
+        // Wait up to 15s for XNU IOGPU to unpin large wired/GPU pools after a 200+ GiB process exits.
+        for _ in 0..60 {
+            if limits[1] >= top_needed && limits[2] == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Some(updated) = vesperforge::bench_memory::wired_limits() {
+                limits = updated;
+            }
+        }
+        let checkpoint = indexed_checkpoint_bytes(path)?;
+        for requested in eligible {
+            if checkpoint <= requested && admit(requested, limits).is_ok() {
+                return Ok(Some(Self {
+                    requested,
+                    checkpoint,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     pub fn requested_bytes(&self) -> u64 {

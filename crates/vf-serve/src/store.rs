@@ -1,0 +1,369 @@
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::backend::{Asset, Fault, ImageJob, Result, Turn};
+
+type Command = Box<dyn FnOnce(&mut Connection) + Send>;
+
+#[derive(Clone)]
+pub struct Store(mpsc::Sender<Command>);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct StoredTurn {
+    pub model: String,
+    pub parent: Option<String>,
+    pub turn: Turn,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct JobRecord {
+    pub id: String,
+    pub status: String,
+    pub asset_id: Option<String>,
+    pub error: Option<String>,
+}
+
+pub(crate) fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
+}
+
+fn expires(ttl: Duration) -> i64 {
+    now().saturating_add(ttl.as_secs().min(i64::MAX as u64) as i64)
+}
+
+fn storage(error: rusqlite::Error) -> Fault {
+    eprintln!("metadata database: {error}");
+    Fault::new("storage_unavailable", "Metadata storage is unavailable")
+}
+
+fn open_owned_db(path: &Path) -> Result<(Connection, File)> {
+    let fail = |err: std::io::Error| {
+        eprintln!("metadata database owner: {err}");
+        Fault::new(
+            "storage_unavailable",
+            "Cannot acquire exclusive ownership of the metadata database",
+        )
+    };
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(fail)
+    };
+    drop(open(path)?);
+    let path = path.canonicalize().map_err(fail)?;
+    let mut owner_path = path.as_os_str().to_owned();
+    owner_path.push(".owner");
+    let owner = open(Path::new(&owner_path))?;
+    // A sidecar lock keeps ownership independent of SQLite's VFS locking style.
+    if unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(fail(std::io::Error::last_os_error()));
+    }
+    let db = Connection::open(path).map_err(storage)?;
+    Ok((db, owner))
+}
+
+fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
+    serde_json::from_slice(data).map_err(|_| Fault::internal())
+}
+
+impl Store {
+    pub(crate) fn ready(&self) -> bool {
+        !self.0.is_closed()
+    }
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_owned();
+        let (tx, mut rx) = mpsc::channel::<Command>(128);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("vf-metadata".into())
+            .spawn(move || {
+                let init = || -> Result<(Connection, File)> {
+                    let (db, owner) = open_owned_db(&path)?;
+                    db.busy_timeout(Duration::from_secs(5)).map_err(storage)?;
+                    let mode: String = db
+                        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+                        .map_err(storage)?;
+                    if mode != "wal" {
+                        return Err(Fault::new(
+                            "storage_unavailable",
+                            "The metadata database requires WAL mode",
+                        ));
+                    }
+                    db.execute_batch(
+                        "
+                    PRAGMA synchronous=NORMAL;
+                    PRAGMA foreign_keys=ON;
+                    CREATE TABLE IF NOT EXISTS responses(
+                        id TEXT PRIMARY KEY, replay BLOB NOT NULL, expires INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS responses_expiry ON responses(expires);
+                    CREATE TABLE IF NOT EXISTS image_jobs(
+                        id TEXT PRIMARY KEY, request BLOB NOT NULL, status TEXT NOT NULL,
+                        error TEXT, expires INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS image_jobs_expiry ON image_jobs(expires);
+                    CREATE TABLE IF NOT EXISTS assets(
+                        id TEXT PRIMARY KEY REFERENCES image_jobs(id) ON DELETE CASCADE,
+                        media_type TEXT NOT NULL, content BLOB NOT NULL
+                    );
+                    UPDATE image_jobs SET status='failed', error='server_restarted'
+                       WHERE status IN ('queued', 'running');
+                ",
+                    )
+                    .map_err(storage)?;
+                    Ok((db, owner))
+                };
+                match init() {
+                    Ok((mut db, _owner)) => {
+                        let _ = ready_tx.send(Ok(()));
+                        while let Some(command) = rx.blocking_recv() {
+                            command(&mut db);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                    }
+                }
+            })
+            .map_err(|_| Fault::internal())?;
+        ready_rx.await.map_err(|_| Fault::internal())??;
+        Ok(Self(tx))
+    }
+
+    async fn call<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.0
+            .send(Box::new(move |db| {
+                if !tx.is_closed() {
+                    let _ = tx.send(operation(db));
+                }
+            }))
+            .await
+            .map_err(|_| Fault::new("storage_unavailable", "Metadata storage is unavailable"))?;
+        rx.await.map_err(|_| Fault::internal())?
+    }
+
+    pub async fn purge(&self) -> Result<()> {
+        self.call(|db| {
+            let tx = db.transaction().map_err(storage)?;
+            tx.execute("DELETE FROM responses WHERE expires<=?1", [now()])
+                .map_err(storage)?;
+            tx.execute(
+                "DELETE FROM image_jobs WHERE expires<=?1 AND status NOT IN ('queued','running')",
+                [now()],
+            )
+            .map_err(storage)?;
+            tx.commit().map_err(storage)
+        })
+        .await
+    }
+
+    pub(crate) async fn put_turn(&self, id: String, turn: StoredTurn, ttl: Duration) -> Result<()> {
+        let data = serde_json::to_vec(&turn).map_err(|_| Fault::internal())?;
+        self.call(move |db| {
+            let tx = db.transaction().map_err(storage)?;
+            // Keep ancestors readable for the life of the newly committed child.
+            let deadline = expires(ttl);
+            let mut parent = turn.parent;
+            while let Some(key) = parent {
+                let data: Vec<u8> = tx
+                    .query_row("SELECT replay FROM responses WHERE id=?1", [&key], |row| {
+                        row.get(0)
+                    })
+                    .optional()
+                    .map_err(storage)?
+                    .ok_or_else(parent_missing)?;
+                parent = decode::<StoredTurn>(&data)?.parent;
+                tx.execute(
+                    "UPDATE responses SET expires=max(expires,?2) WHERE id=?1",
+                    params![key, deadline],
+                )
+                .map_err(storage)?;
+            }
+            tx.execute(
+                "INSERT INTO responses VALUES (?1,?2,?3)",
+                params![id, data, deadline],
+            )
+            .map_err(storage)?;
+            tx.commit().map_err(storage)
+        })
+        .await
+    }
+
+    pub(crate) async fn chain(&self, id: String, model: String, bytes: usize) -> Result<Vec<Turn>> {
+        self.call(move |db| {
+            let at = now();
+            let mut next = Some(id);
+            let mut turns = Vec::new();
+            let mut remaining = bytes;
+            let mut query = db
+                .prepare_cached("SELECT replay FROM responses WHERE id=?1 AND expires>?2")
+                .map_err(storage)?;
+            while let Some(id) = next {
+                let data: Vec<u8> = query
+                    .query_row(params![id, at], |r| r.get(0))
+                    .optional()
+                    .map_err(storage)?
+                    .ok_or_else(parent_missing)?;
+                remaining = remaining
+                    .checked_sub(data.len())
+                    .ok_or_else(history_limit)?;
+                let row: StoredTurn = decode(&data)?;
+                if row.model != model {
+                    return Err(Fault::new(
+                        "invalid_request",
+                        "The parent uses a different model",
+                    ));
+                }
+                next = row.parent;
+                turns.push(row.turn);
+            }
+            turns.reverse();
+            Ok(turns)
+        })
+        .await
+    }
+
+    pub(crate) async fn create_job(&self, id: String, job: ImageJob, ttl: Duration) -> Result<()> {
+        let data = serde_json::to_vec(&job).map_err(|_| Fault::internal())?;
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO image_jobs VALUES (?1,?2,'queued',NULL,?3)",
+                params![id, data, expires(ttl)],
+            )
+            .map_err(storage)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn job(&self, id: String) -> Result<JobRecord> {
+        self.call(move |db| {
+            db.query_row(
+                "SELECT id,status,error FROM image_jobs WHERE id=?1
+                AND (expires>?2 OR status IN ('queued','running'))",
+                params![id, now()],
+                |row| {
+                    let id: String = row.get(0)?;
+                    let status: String = row.get(1)?;
+                    let asset_id = (status == "completed").then(|| id.clone());
+                    Ok(JobRecord {
+                        id,
+                        status,
+                        asset_id,
+                        error: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or_else(job_missing)
+        })
+        .await
+    }
+
+    pub(crate) async fn job_transition(
+        &self,
+        id: String,
+        status: &'static str,
+        error: Option<String>,
+        ttl: Duration,
+    ) -> Result<bool> {
+        self.call(move |db| {
+            let changed = db
+                .execute(
+                    "UPDATE image_jobs SET status=?2,error=?3,expires=?4
+                WHERE id=?1 AND status IN ('queued','running')",
+                    params![id, status, error, expires(ttl)],
+                )
+                .map_err(storage)?;
+            Ok(changed != 0)
+        })
+        .await
+    }
+
+    pub(crate) async fn finish_job(
+        &self,
+        id: String,
+        asset: Asset,
+        ttl: Duration,
+        cancel: CancellationToken,
+    ) -> Result<bool> {
+        self.call(move |db| {
+            let tx = db.transaction().map_err(storage)?;
+            let cancelled = cancel.is_cancelled();
+            let status = if cancelled { "cancelled" } else { "completed" };
+            let changed = tx
+                .execute(
+                    "UPDATE image_jobs SET status=?3,expires=?2
+                WHERE id=?1 AND status IN ('queued','running')",
+                    params![id, expires(ttl), status],
+                )
+                .map_err(storage)?;
+            let published = changed != 0 && !cancelled;
+            if published {
+                tx.execute(
+                    "INSERT INTO assets VALUES (?1,?2,?3)",
+                    params![id, asset.media_type, asset.bytes],
+                )
+                .map_err(storage)?;
+            }
+            tx.commit().map_err(storage)?;
+            Ok(published)
+        })
+        .await
+    }
+
+    pub(crate) async fn asset(&self, id: String) -> Result<(String, Vec<u8>)> {
+        self.call(move |db| {
+            db.query_row(
+                "SELECT media_type,content FROM assets JOIN image_jobs USING(id)
+                WHERE id=?1 AND expires>?2",
+                params![id, now()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or_else(|| Fault::new("asset_not_found", "The asset is unavailable or expired"))
+        })
+        .await
+    }
+}
+
+pub(crate) fn parent_missing() -> Fault {
+    Fault::new(
+        "previous_response_not_found",
+        "The parent response is unavailable or expired",
+    )
+}
+
+pub(crate) fn history_limit() -> Fault {
+    Fault::new(
+        "request_too_large",
+        "Response history exceeds the transport byte budget",
+    )
+}
+
+fn job_missing() -> Fault {
+    Fault::new("job_not_found", "The image job is unavailable or expired")
+}

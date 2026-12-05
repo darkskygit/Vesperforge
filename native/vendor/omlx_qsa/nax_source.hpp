@@ -48,7 +48,7 @@ inline constexpr auto nax_source = R"metal(
     // feeds both fragments. Q and K share the permutation (only the Q K^T
     // summation order changes); O undoes V's at the store.
     const int64_t sqh = q_strides[1], sql = q_strides[2];
-    const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
+    const int64_t skl = k_strides[2], svl = v_strides[2];
     const short fcol = 2 * fn;
     const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
     const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;

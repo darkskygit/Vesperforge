@@ -1,0 +1,921 @@
+//! On-disk v1 format, little-endian. Page zero identifies the segment and the
+//! start of its directory. Each directory page precedes one padded payload
+//! and one commit page. Recovery can skip payloads using directory lengths.
+//! The commit authenticates the directory (including the payload digest).
+
+use super::crypto::{self, EphemeralColdPolicy, SegmentCrypto};
+use super::key::{BlockKey, PayloadKind, RecordId};
+use super::residency::Singleflight;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IoSlice, IoSliceMut};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub const PAGE_BYTES: usize = 16 * 1024;
+pub const SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PAYLOAD_BYTES: usize = SEGMENT_BYTES as usize - 3 * PAGE_BYTES;
+pub(crate) const PAGE: u64 = PAGE_BYTES as u64;
+pub(crate) const MAX_BATCH_RECORDS: usize = 128;
+
+const SEGMENT_MAGIC: &[u8; 8] = b"VFCTXSEG";
+const ENTRY_MAGIC: &[u8; 8] = b"VFCTXENT";
+const COMMIT_MAGIC: &[u8; 8] = b"VFCTXEND";
+const VERSION: u64 = 1;
+
+#[repr(C, align(16384))]
+#[derive(Clone)]
+struct Page([u8; PAGE_BYTES]);
+
+impl Page {
+    fn zero() -> Self {
+        Self([0; PAGE_BYTES])
+    }
+}
+
+/// A verified payload with a page-aligned backing allocation.
+#[derive(Debug)]
+pub struct Payload {
+    pages: AlignedPages,
+    length: usize,
+}
+
+impl Payload {
+    pub(super) fn padded_bytes(&self) -> &[u8] {
+        self.pages.bytes()
+    }
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        &self.pages.bytes()[..self.length]
+    }
+}
+
+pub(super) struct AlignedPages(Box<[Page]>);
+
+impl std::fmt::Debug for AlignedPages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedPages")
+            .field("pages", &self.0.len())
+            .finish()
+    }
+}
+
+impl AlignedPages {
+    pub fn new(bytes: usize) -> Self {
+        assert!(bytes.is_multiple_of(PAGE_BYTES));
+        // SAFETY: Page contains only bytes and is valid when zeroed.
+        Self(unsafe { Box::<[Page]>::new_zeroed_slice(bytes / PAGE_BYTES).assume_init() })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: Page is exactly PAGE_BYTES bytes with no padding.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * PAGE_BYTES) }
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: Page is padding-free and the allocation is uniquely borrowed.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * PAGE_BYTES)
+        }
+    }
+}
+
+pub(super) fn padded(bytes: usize) -> usize {
+    bytes.div_ceil(PAGE_BYTES) * PAGE_BYTES
+}
+
+fn number(bytes: &[u8], start: usize) -> u64 {
+    u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+}
+
+fn put_number(bytes: &mut [u8], start: usize, value: u64) {
+    bytes[start..start + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn corrupt(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn nocache(file: &File) -> io::Result<()> {
+    // SAFETY: the descriptor is live and F_NOCACHE takes an integer argument.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn exact_at(
+    mut offset: u64,
+    mut call: impl FnMut(u64, usize) -> io::Result<Option<usize>>,
+) -> io::Result<()> {
+    let mut consumed = 0;
+    loop {
+        match call(offset, consumed) {
+            Ok(None) => return Ok(()),
+            Ok(Some(0)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+            Ok(Some(bytes)) => {
+                if !bytes.is_multiple_of(PAGE_BYTES) {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                offset += bytes as u64;
+                consumed += bytes;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn checked_io(result: isize) -> io::Result<Option<usize>> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(result as usize))
+}
+
+fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    exact_at(offset, |offset, consumed| {
+        if consumed == buffer.len() {
+            return Ok(None);
+        }
+        // Break large reads into a single vectored transfer with page-aligned lanes.
+        let mut buffers: Vec<_> = buffer[consumed..]
+            .chunks_mut(4 * 1024 * 1024)
+            .map(IoSliceMut::new)
+            .collect();
+        // SAFETY: Darwin IoSliceMut has iovec ABI and all slices remain live.
+        checked_io(unsafe {
+            libc::preadv(
+                file.as_raw_fd(),
+                buffers.as_mut_ptr().cast(),
+                buffers.len() as i32,
+                offset as i64,
+            )
+        })
+    })
+}
+
+fn write_at(file: &File, offset: u64, mut buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
+    let mut advanced = 0;
+    exact_at(offset, |offset, consumed| {
+        IoSlice::advance_slices(&mut buffers, consumed - advanced);
+        advanced = consumed;
+        if buffers.is_empty() {
+            return Ok(None);
+        }
+        // SAFETY: Darwin IoSlice has iovec ABI and all slices remain live.
+        checked_io(unsafe {
+            libc::pwritev(
+                file.as_raw_fd(),
+                buffers.as_ptr().cast(),
+                buffers.len() as i32,
+                offset as i64,
+            )
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiskIo {
+    pub written_bytes: u64,
+    pub read_bytes: u64,
+    pub write_nanos: u64,
+    pub read_nanos: u64,
+}
+
+#[derive(Default)]
+struct IoCounters {
+    written_bytes: AtomicU64,
+    read_bytes: AtomicU64,
+    write_nanos: AtomicU64,
+    read_nanos: AtomicU64,
+}
+
+impl IoCounters {
+    fn snapshot(&self) -> DiskIo {
+        DiskIo {
+            written_bytes: self.written_bytes.load(Relaxed),
+            read_bytes: self.read_bytes.load(Relaxed),
+            write_nanos: self.write_nanos.load(Relaxed),
+            read_nanos: self.read_nanos.load(Relaxed),
+        }
+    }
+}
+
+pub(super) struct SegmentFile {
+    file: File,
+    path: PathBuf,
+    id: u64,
+    crypto: Option<SegmentCrypto>,
+    root: Arc<StoreRoot>,
+    leases: AtomicU64,
+}
+
+impl SegmentFile {
+    pub(super) fn has_leases(&self) -> bool {
+        self.leases.load(Relaxed) != 0
+    }
+
+    fn digest(&self, bytes: &[u8]) -> [u8; 32] {
+        match &self.crypto {
+            Some(crypto) => crypto.digest(bytes),
+            None => crypto::sha256(bytes),
+        }
+    }
+
+    fn transform(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if let Some(crypto) = &self.crypto {
+            crypto.apply(offset, bytes)?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        let start = Instant::now();
+        read_at(&self.file, offset, bytes)?;
+        self.root
+            .io
+            .read_nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.root
+            .io
+            .read_bytes
+            .fetch_add(bytes.len() as u64, Relaxed);
+        self.transform(offset, bytes)
+    }
+
+    fn write(&self, offset: u64, buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
+        let bytes: usize = buffers.iter().map(|buffer| buffer.len()).sum();
+        let start = Instant::now();
+        write_at(&self.file, offset, buffers)?;
+        self.root
+            .io
+            .write_nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        self.root.io.written_bytes.fetch_add(bytes as u64, Relaxed);
+        Ok(())
+    }
+
+    fn read_entry(
+        &self,
+        offset: u64,
+        file_len: u64,
+        page: &mut Page,
+    ) -> io::Result<Option<DirectoryEntry>> {
+        if offset + PAGE > file_len {
+            return Ok(None);
+        }
+        self.read(offset, &mut page.0)?;
+        if page.0.iter().all(|&byte| byte == 0) {
+            return Ok(None);
+        }
+        if &page.0[..8] != ENTRY_MAGIC {
+            return Err(corrupt("invalid context directory page"));
+        }
+        let kind = match page.0[40] {
+            1 => PayloadKind::Attention,
+            2 => PayloadKind::Anchor,
+            _ => return Err(corrupt("unknown context payload kind")),
+        };
+        let length = number(&page.0, 56);
+        if length == 0 || length > MAX_PAYLOAD_BYTES as u64 {
+            return Err(corrupt("context payload length out of range"));
+        }
+        let entry = DirectoryEntry {
+            id: RecordId {
+                key: BlockKey(page.0[8..40].try_into().unwrap()),
+                kind,
+                end: number(&page.0, 48),
+            },
+            offset,
+            length: length as usize,
+            digest: page.0[64..96].try_into().unwrap(),
+        };
+        if entry.next() > file_len {
+            return Err(corrupt("context record has no complete commit page"));
+        }
+        let directory_digest = self.digest(&page.0);
+        self.read(entry.next() - PAGE, &mut page.0)?;
+        if &page.0[..8] != COMMIT_MAGIC
+            || number(&page.0, 8) != self.id
+            || number(&page.0, 16) != offset
+            || page.0[24..56] != directory_digest
+        {
+            return Err(corrupt("invalid context commit page"));
+        }
+        Ok(Some(entry))
+    }
+
+    fn read_payload(&self, entry: &DirectoryEntry) -> io::Result<Payload> {
+        let mut pages = AlignedPages::new(padded(entry.length));
+        self.read(entry.offset + PAGE, pages.bytes_mut())?;
+        if self.digest(pages.bytes()) != entry.digest {
+            return Err(corrupt("context payload checksum mismatch"));
+        }
+        Ok(Payload {
+            pages,
+            length: entry.length,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryEntry {
+    id: RecordId,
+    offset: u64,
+    length: usize,
+    digest: [u8; 32],
+}
+
+impl DirectoryEntry {
+    fn next(&self) -> u64 {
+        self.offset + padded(self.length) as u64 + 2 * PAGE
+    }
+
+    fn encode(&self, segment: &SegmentFile) -> (Page, Page) {
+        let mut directory = Page::zero();
+        directory.0[..8].copy_from_slice(ENTRY_MAGIC);
+        directory.0[8..40].copy_from_slice(&self.id.key.0);
+        directory.0[40] = self.id.kind as u8;
+        put_number(&mut directory.0, 48, self.id.end);
+        put_number(&mut directory.0, 56, self.length as u64);
+        directory.0[64..96].copy_from_slice(&self.digest);
+
+        let mut commit = Page::zero();
+        commit.0[..8].copy_from_slice(COMMIT_MAGIC);
+        put_number(&mut commit.0, 8, segment.id);
+        put_number(&mut commit.0, 16, self.offset);
+        commit.0[24..56].copy_from_slice(&segment.digest(&directory.0));
+        (directory, commit)
+    }
+}
+
+pub(super) struct IndexedBlock {
+    pub segment: Arc<SegmentFile>,
+    entry: DirectoryEntry,
+    pub last_use: AtomicU64,
+}
+
+impl IndexedBlock {
+    pub(super) fn segment_id(&self) -> u64 {
+        self.segment.id
+    }
+
+    pub(super) fn id(&self) -> RecordId {
+        self.entry.id
+    }
+
+    pub(super) fn extent(&self) -> u64 {
+        self.entry.next() - self.entry.offset
+    }
+
+    pub(super) fn read(&self) -> io::Result<Payload> {
+        self.segment.read_payload(&self.entry)
+    }
+}
+
+/// The pinned block keeps its segment generation readable through GC.
+pub struct BlockLease(Arc<IndexedBlock>);
+
+impl Clone for BlockLease {
+    fn clone(&self) -> Self {
+        Self::pin(&self.0)
+    }
+}
+
+impl Drop for BlockLease {
+    fn drop(&mut self) {
+        self.0.segment.leases.fetch_sub(1, Relaxed);
+    }
+}
+
+impl BlockLease {
+    fn pin(entry: &Arc<IndexedBlock>) -> Self {
+        entry.segment.leases.fetch_add(1, Relaxed);
+        Self(Arc::clone(entry))
+    }
+
+    pub fn id(&self) -> RecordId {
+        self.0.id()
+    }
+
+    pub fn read(&self) -> io::Result<Payload> {
+        self.0.read()
+    }
+}
+
+pub(super) struct WriteRecord<'a> {
+    pub id: RecordId,
+    pub length: usize,
+    pub pages: &'a [u8],
+}
+
+pub(super) struct SegmentSet {
+    root: Arc<StoreRoot>,
+    ephemeral_prefix: Option<String>,
+    pub(super) segments: BTreeMap<u64, Arc<SegmentFile>>,
+    pub(super) index: HashMap<BlockKey, Arc<IndexedBlock>>,
+    pub(super) active: Option<(u64, u64)>,
+    next_id: u64,
+    pub(super) generation: u64,
+}
+
+struct StoreRoot {
+    path: PathBuf,
+    // The root lock also covers all connection-scoped ephemeral files.
+    _lock: File,
+    dir: File,
+    io: IoCounters,
+}
+
+impl SegmentSet {
+    fn new(root: Arc<StoreRoot>, ephemeral_prefix: Option<String>) -> Self {
+        Self {
+            root,
+            ephemeral_prefix,
+            segments: BTreeMap::new(),
+            index: HashMap::new(),
+            active: None,
+            next_id: 0,
+            generation: 0,
+        }
+    }
+
+    fn index(&mut self, segment: &Arc<SegmentFile>, entry: DirectoryEntry) {
+        self.index.insert(
+            entry.id.key,
+            Arc::new(IndexedBlock {
+                segment: Arc::clone(segment),
+                entry,
+                last_use: AtomicU64::new(self.generation),
+            }),
+        );
+    }
+
+    fn path(&self, id: u64) -> PathBuf {
+        let prefix = self.ephemeral_prefix.as_deref().unwrap_or("context");
+        self.root.path.join(format!("{prefix}-{id:016x}.seg"))
+    }
+
+    fn create(&mut self) -> io::Result<(Arc<SegmentFile>, u64)> {
+        let id = self.next_id;
+        self.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("segment ID exhausted"))?;
+        let path = self.path(id);
+        let crypto = if self.ephemeral_prefix.is_some() {
+            Some(SegmentCrypto::new()?)
+        } else {
+            None
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let segment = Arc::new(SegmentFile {
+            file,
+            path,
+            id,
+            crypto,
+            root: Arc::clone(&self.root),
+            leases: AtomicU64::new(0),
+        });
+        let result = (|| {
+            nocache(&segment.file)?;
+            segment.file.set_len(SEGMENT_BYTES)?;
+            let mut page = Page::zero();
+            page.0[..8].copy_from_slice(SEGMENT_MAGIC);
+            put_number(&mut page.0, 8, VERSION);
+            put_number(&mut page.0, 16, id);
+            put_number(&mut page.0, 24, PAGE);
+            let digest = segment.digest(&page.0[..32]);
+            page.0[32..64].copy_from_slice(&digest);
+            segment.transform(0, &mut page.0)?;
+            segment.write(0, &mut [IoSlice::new(&page.0)])?;
+            self.root.dir.sync_all()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&segment.path);
+            return Err(error);
+        }
+        self.segments.insert(id, Arc::clone(&segment));
+        Ok((segment, PAGE))
+    }
+
+    fn recover(&mut self, id: u64, path: PathBuf) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        nocache(&file)?;
+        let segment = Arc::new(SegmentFile {
+            file,
+            path,
+            id,
+            crypto: None,
+            root: Arc::clone(&self.root),
+            leases: AtomicU64::new(0),
+        });
+        let actual_len = segment.file.metadata()?.len();
+        let file_len = actual_len.min(SEGMENT_BYTES);
+        let mut page = Page::zero();
+        if file_len >= PAGE {
+            segment.read(0, &mut page.0)?;
+        }
+        if &page.0[..8] != SEGMENT_MAGIC
+            || number(&page.0, 8) != VERSION
+            || number(&page.0, 16) != id
+            || number(&page.0, 24) != PAGE
+            || page.0[32..64] != segment.digest(&page.0[..32])
+        {
+            fs::remove_file(&segment.path)?;
+            return Ok(());
+        }
+
+        let mut entries = Vec::new();
+        let mut offset = PAGE;
+        let mut truncate = actual_len > SEGMENT_BYTES || !file_len.is_multiple_of(PAGE);
+        loop {
+            match segment.read_entry(offset, file_len, &mut page) {
+                Ok(Some(entry)) => {
+                    entries.push(entry);
+                    offset = entry.next();
+                }
+                Ok(None) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    truncate = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // A power loss may leave a complete trailer and a torn final payload.
+        // Older committed bodies are validated when restored.
+        while let Some(entry) = entries.last() {
+            match segment.read_payload(entry) {
+                Ok(_) => break,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    offset = entries.pop().unwrap().offset;
+                    truncate = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if truncate {
+            segment.file.set_len(offset)?;
+            segment.file.sync_data()?;
+        }
+        for entry in entries {
+            self.index(&segment, entry);
+        }
+        self.segments.insert(id, segment);
+        // Always append to a new generation after reopening.
+        Ok(())
+    }
+
+    pub(super) fn append(&mut self, records: &[WriteRecord<'_>]) -> io::Result<()> {
+        let mut remaining = records;
+        while !remaining.is_empty() {
+            let (segment, offset) = match self.active {
+                Some((id, offset)) if offset + record_extent(&remaining[0]) <= SEGMENT_BYTES => {
+                    (Arc::clone(&self.segments[&id]), offset)
+                }
+                _ => self.create()?,
+            };
+            // If any write or flush fails, seal this segment. In particular,
+            // an encrypted segment must never reuse a CTR offset.
+            self.active = None;
+            let mut end = offset;
+            let mut entries = Vec::new();
+            let mut headers = Vec::new();
+            let mut encrypted = Vec::new();
+            for record in remaining.iter().take(MAX_BATCH_RECORDS) {
+                if end + record_extent(record) > SEGMENT_BYTES {
+                    break;
+                }
+                let entry = DirectoryEntry {
+                    id: record.id,
+                    offset: end,
+                    length: record.length,
+                    digest: segment.digest(record.pages),
+                };
+                let (mut directory, mut commit) = entry.encode(&segment);
+                if segment.crypto.is_some() {
+                    let mut payload = AlignedPages::new(record.pages.len());
+                    payload.bytes_mut().copy_from_slice(record.pages);
+                    segment.transform(end, &mut directory.0)?;
+                    segment.transform(end + PAGE, payload.bytes_mut())?;
+                    segment.transform(entry.next() - PAGE, &mut commit.0)?;
+                    encrypted.push(payload);
+                }
+                end = entry.next();
+                entries.push(entry);
+                headers.push((directory, commit));
+            }
+            debug_assert!(!entries.is_empty());
+            let mut buffers = Vec::with_capacity(entries.len() * 3);
+            for (index, (directory, commit)) in headers.iter().enumerate() {
+                let pages = encrypted
+                    .get(index)
+                    .map_or(remaining[index].pages, AlignedPages::bytes);
+                buffers.extend([
+                    IoSlice::new(&directory.0),
+                    IoSlice::new(pages),
+                    IoSlice::new(&commit.0),
+                ]);
+            }
+            segment.write(offset, &mut buffers)?;
+            segment.file.sync_data()?;
+            self.active = Some((segment.id, end));
+            remaining = &remaining[entries.len()..];
+            for entry in entries {
+                self.index(&segment, entry);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_segment(&mut self, id: u64) -> io::Result<()> {
+        fs::remove_file(&self.segments[&id].path)?;
+        self.segments.remove(&id);
+        self.index.retain(|_, entry| entry.segment_id() != id);
+        if self.active.is_some_and(|(active, _)| active == id) {
+            self.active = None;
+        }
+        self.root.dir.sync_all()
+    }
+
+    fn capture(&mut self, records: &[WriteRecord<'_>]) -> io::Result<()> {
+        let mut unique = HashMap::with_capacity(records.len());
+        let mut pending = Vec::new();
+        for record in records {
+            if let Some(existing) = self.index.get(&record.id.key) {
+                if existing.id() != record.id {
+                    return Err(corrupt("context key refers to a different record"));
+                }
+                existing.last_use.store(self.generation, Relaxed);
+                continue;
+            }
+            match unique.insert(record.id.key, record.id) {
+                Some(id) if id != record.id => {
+                    return Err(corrupt("inconsistent context key in batch"));
+                }
+                Some(_) => {}
+                None => pending.push(WriteRecord {
+                    id: record.id,
+                    length: record.length,
+                    pages: record.pages,
+                }),
+            }
+        }
+        self.append(&pending)
+    }
+}
+
+fn record_extent(record: &WriteRecord<'_>) -> u64 {
+    2 * PAGE + record.pages.len() as u64
+}
+
+#[derive(Clone)]
+pub struct ContextStore {
+    pub(super) set: Arc<Mutex<SegmentSet>>,
+    flights: Arc<Singleflight<Payload>>,
+}
+
+impl ContextStore {
+    /// The directory is private to one store owner. Clones share that owner.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        fs::create_dir_all(&path)?;
+        let path = path.canonicalize()?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path.join(".context-store.lock"))?;
+        // SAFETY: the descriptor is live for the lifetime of StoreRoot.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = File::open(&path)?;
+        let root = Arc::new(StoreRoot {
+            path,
+            _lock: lock,
+            dir,
+            io: IoCounters::default(),
+        });
+        let mut set = SegmentSet::new(root, None);
+        let mut segments = BTreeMap::new();
+        for entry in fs::read_dir(&set.root.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            if name.starts_with("ephemeral-") && name.ends_with(".seg") {
+                fs::remove_file(entry.path())?;
+            } else if let Some(hex) = name
+                .strip_prefix("context-")
+                .and_then(|stem| stem.strip_suffix(".seg"))
+            {
+                if hex.len() == 16
+                    && let Ok(id) = u64::from_str_radix(hex, 16)
+                {
+                    segments.insert(id, entry.path());
+                }
+            }
+        }
+        for (id, path) in segments {
+            set.next_id = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("segment ID exhausted"))?;
+            set.recover(id, path)?;
+        }
+        Ok(Self {
+            set: Arc::new(Mutex::new(set)),
+            flights: Arc::default(),
+        })
+    }
+
+    pub fn lease(&self, key: BlockKey) -> Option<BlockLease> {
+        let set = self.set.lock().unwrap();
+        let entry = set.index.get(&key)?;
+        entry.last_use.store(set.generation, Relaxed);
+        Some(BlockLease::pin(entry))
+    }
+
+    /// A missing, torn or modified record is a cache miss. Drop the invalid
+    /// index entry so callers can capture the recomputed block again.
+    pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {
+        self.flights.restore(key, || self.load(key))
+    }
+
+    fn load(&self, key: BlockKey) -> io::Result<Option<Payload>> {
+        let Some(lease) = self.lease(key) else {
+            return Ok(None);
+        };
+        match lease.read() {
+            Ok(payload) => Ok(Some(payload)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                let mut set = self.set.lock().unwrap();
+                if set
+                    .index
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &lease.0))
+                {
+                    set.index.remove(&key);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn io_counters(&self) -> DiskIo {
+        self.set.lock().unwrap().root.io.snapshot()
+    }
+
+    pub fn ephemeral(&self, policy: EphemeralColdPolicy) -> io::Result<EphemeralStore> {
+        let set = if policy == EphemeralColdPolicy::Encrypted {
+            let token: String = crypto::random::<16>()?
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let root = Arc::clone(&self.set.lock().unwrap().root);
+            Some(SegmentSet::new(root, Some(format!("ephemeral-{token}"))))
+        } else {
+            None
+        };
+        Ok(EphemeralStore {
+            policy,
+            target: Arc::new(EphemeralState {
+                closed: AtomicBool::new(false),
+                set: Mutex::new(set),
+            }),
+            flights: Singleflight::default(),
+        })
+    }
+
+    pub(super) fn capture(&self, records: &[WriteRecord<'_>]) -> io::Result<()> {
+        self.set.lock().unwrap().capture(records)
+    }
+}
+
+/// Session-owned handle. The writer holds revocable queue references only.
+pub struct EphemeralStore {
+    pub(super) policy: EphemeralColdPolicy,
+    target: EphemeralTarget,
+    flights: Singleflight<Payload>,
+}
+
+pub(super) type EphemeralTarget = Arc<EphemeralState>;
+
+pub(super) struct EphemeralState {
+    closed: AtomicBool,
+    set: Mutex<Option<SegmentSet>>,
+}
+
+pub(super) fn capture_ephemeral(
+    target: &EphemeralTarget,
+    records: &[WriteRecord<'_>],
+) -> io::Result<()> {
+    let mut live = target.set.lock().unwrap();
+    if target.closed.load(Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "ephemeral context disconnected",
+        ));
+    }
+    live.as_mut()
+        .ok_or_else(|| io::Error::other("ephemeral cold capture disabled"))?
+        .capture(records)
+}
+
+impl EphemeralStore {
+    pub(super) fn capture_target(&self) -> Option<EphemeralTarget> {
+        (!self.target.closed.load(Acquire)).then(|| Arc::clone(&self.target))
+    }
+
+    pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {
+        if self.target.closed.load(Acquire) {
+            return Ok(None);
+        }
+        let result = self.flights.restore(key, || self.load(key));
+        if self.target.closed.load(Acquire) {
+            return Ok(None);
+        }
+        result
+    }
+
+    fn load(&self, key: BlockKey) -> io::Result<Option<Payload>> {
+        let mut live = self.target.set.lock().unwrap();
+        let Some(set) = live.as_mut() else {
+            return Ok(None);
+        };
+        let Some(entry) = set.index.get(&key) else {
+            return Ok(None);
+        };
+        match entry.read() {
+            Ok(payload) => Ok(Some(payload)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                set.index.remove(&key);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Revoke pending captures, discard segment keys and unlink every file.
+    /// Files whose unlink failed are treated as ciphertext orphans at reopen.
+    pub fn disconnect(&self) -> io::Result<()> {
+        self.target.closed.store(true, Release);
+        let mut live = self.target.set.lock().unwrap();
+        let Some(mut set) = live.take() else {
+            return Ok(());
+        };
+        let mut outcome = Ok(());
+        let ids: Vec<_> = set.segments.keys().copied().collect();
+        for id in ids {
+            if let Err(error) = set.remove_segment(id) {
+                outcome = Err(error);
+            }
+        }
+        outcome
+    }
+}
+
+impl Drop for EphemeralStore {
+    fn drop(&mut self) {
+        let _ = self.disconnect();
+    }
+}

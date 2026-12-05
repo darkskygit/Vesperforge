@@ -1,5 +1,6 @@
 #pragma once
 
+#include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
 #include "vendor/omlx_qsa/dispatch.hpp"
@@ -37,8 +38,8 @@ inline bool bank_enabled() {
 }
 
 inline constexpr int threads = 1024;
-// One threadgroup covers up to 64 blocks per thread: 65,536 blocks, 262,144 tokens.
-inline constexpr int max_per = 64;
+// Bound scratch space for this kernel. Larger score rows use the generic top-k.
+inline constexpr int max_per = 512;
 inline thread_local uint64_t pair_rows = 0;
 
 inline int blocks_per_thread(int blocks) {
@@ -90,7 +91,7 @@ inline std::vector<Array> select_pair(const Array& scores, const Array& counts, 
                   std::nullopt, false, {});
 }
 
-// Keys held in registers: all of them up to 32 per thread. PER = 64 keeps the first
+// Keys held in registers: all of them up to 32 per thread. Wider variants keep the first
 // 32 (or none, if that variant cannot launch 1,024 threads) and recomputes the rest.
 inline int keep_override() {
     static const int value = [] {
@@ -151,6 +152,20 @@ inline int qualified_keep(int per, int tail = 3) {
 }
 
 inline std::optional<Array> tokens(const Array& head_scores, int key_tokens) {
+    if (head_scores.ndim() == 2 && head_scores.shape(0) == 1 && head_scores.dtype() == mx::uint32) {
+        const int blocks = head_scores.shape(1);
+        const int tail = key_tokens - 4 * blocks;
+        if (!supported(blocks, tail)) {
+            return std::nullopt;
+        }
+        const int per = qsa_block_keys::blocks_per_thread(blocks);
+        const int keep = qsa_block_keys::qualified_keep(per);
+        if (keep < 0) {
+            return std::nullopt;
+        }
+        const std::array<int, 1> counts{blocks}, tails{tail};
+        return qsa_block_keys::select(head_scores, counts, tails, per, keep, 2048 + tail);
+    }
     if (head_scores.ndim() != 3 || head_scores.shape(0) != 4 || head_scores.shape(1) != 1
         || head_scores.dtype() != mx::float32) {
         return std::nullopt;
@@ -181,7 +196,6 @@ inline Array pair_head_scores(const Array& queries, const Array& keys, mx::Strea
 }
 
 inline Array row_head_scores(const Array& queries, const Array& keys, mx::StreamOrDevice stream = {}) {
-    // Same graph as attention_detail::index_head_scores for one query row.
     return mx::matmul(mx::astype(mx::transpose(queries, {1, 0, 2}, stream), mx::float32, stream),
                       mx::transpose(mx::astype(keys, mx::float32, stream), stream), stream);
 }
@@ -268,14 +282,27 @@ inline int qualified_pair_keep(int per, int tail0 = 2, int tail1 = 3) {
     return entry->second;
 }
 
-//Selected tokens of two verify rows: row r sees blocks [0, blocks[r]) of `keys`
-// (FP32 index bank, at least blocks[1] rows) and key_tokens[r] tokens. Same token
+// Selected tokens of two verify rows: row r sees blocks [0, blocks[r]) of `keys`
+// (FP32 or BF16 index bank, at least blocks[1] rows) and key_tokens[r] tokens. Same token
 // lists as `tokens(index_head_scores(row_query, keys[:blocks[r]]), key_tokens[r])`.
+// A BF16 bank is scored by the fused key route (one read of the bank for both rows).
 inline std::optional<std::array<Array, 2>> pair_tokens(const Array& queries, const Array& keys,
                                                        std::array<int, 2> blocks,
                                                        std::array<int, 2> key_tokens) {
     if (!pair_enabled() || queries.shape() != mx::Shape{2, 4, 128} || keys.ndim() != 2 ||
-        keys.dtype() != mx::float32 || keys.shape(1) != 128) {
+        keys.shape(1) != 128) {
+        return std::nullopt;
+    }
+    if (keys.dtype() == mx::bfloat16) {
+        const std::array<int, 2> tails{key_tokens[0] - 4 * blocks[0], key_tokens[1] - 4 * blocks[1]};
+        const std::array<Array, 1> bank{keys};
+        auto selected = qsa_block_keys::tokens(queries, bank, blocks, tails, 2);
+        if (selected) {
+            pair_rows += 2;
+            return std::array<Array, 2>{std::move(selected->rows[0]), std::move(selected->rows[1])};
+        }
+    }
+    if (keys.dtype() != mx::float32 && keys.dtype() != mx::bfloat16 && keys.dtype() != mx::float16) {
         return std::nullopt;
     }
     const int stride = std::max(blocks[0], blocks[1]);
@@ -307,7 +334,8 @@ inline void prewarm(bool mtp) {
     if (!selector_enabled() || mx::default_device() != mx::Device::gpu) {
         return;
     }
-    for (const int per : {1, 2, 4, 8, 16, 32, 64}) {
+    // PER 128 and 256 cover contexts through 512K and 1M tokens, respectively.
+    for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256}) {
         (void)qualified_keep(per);
         if (mtp && pair_enabled()) {
             (void)qualified_pair_keep(per);
@@ -316,10 +344,11 @@ inline void prewarm(bool mtp) {
     if (mtp && pair_enabled()) {
         (void)pair_scores_qualified();
     }
+    qsa_block_keys::prewarm();
 }
 
-// Decode top-512 for indexes beyond the single-threadgroup selector (more than
-// 32,768 blocks, i.e. contexts above 131K). The scores stay the caller's exact FP32
+// Decode top-512 when the single-threadgroup selector is unavailable.
+// The scores stay the caller's exact FP32
 // head sums; only argpartition is replaced by the oMLX radix top-k that Flash
 // prefill already links. The block set is identical when both keep the higher
 // block id among equal scores, which a one-time probe on a private stream checks.
