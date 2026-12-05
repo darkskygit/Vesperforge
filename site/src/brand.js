@@ -18,6 +18,13 @@ export const MARKS = {
 /** The mark the site ships. */
 export const MARK = "a";
 
+/**
+ * The link preview layout public/og.png ships (scripts/render-og.mjs): "x" anodized silver
+ * monolith, "y" white spec card on silver, "z" cobalt blueprint.
+ */
+export const OG_THEMES = { x: "Anodized silver monolith", y: "Spec card on silver", z: "Cobalt blueprint" };
+export const OG_THEME = "x";
+
 export const markPath = (id = MARK) => {
   const m = MARKS[id];
   if (!m) throw new Error(`no mark "${id}" (one of ${Object.keys(MARKS).join(", ")})`);

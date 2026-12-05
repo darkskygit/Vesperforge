@@ -3,6 +3,7 @@
 #include "kv_capacity.hpp"
 
 #include "flash_qk_prep.hpp"
+#include "gdn_multi_step.hpp"
 #include "gdn_native.hpp"
 #include "gdn_out_norm.hpp"
 #include "qsa_native.hpp"
@@ -14,9 +15,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -839,6 +842,107 @@ inline Array delta_state(const Weights& weights, const std::string& prefix,
     auto flat = mx::reshape(out, {rows, value_dim});
     return variant == DeltaVariant::DenseQwen && own_tail
         ? mx::depends({flat}, {*cache.conv_tail})[0] : flat;
+}
+
+// `VESPERFORGE_GDN_MULTISTEP=0` keeps one fused decode launch per row and lane.
+inline bool gdn_multistep_enabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("VESPERFORGE_GDN_MULTISTEP");
+        return !value || std::string_view(value) != "0";
+    }();
+    return enabled;
+}
+
+// Decode `steps` consecutive rows for each of 1..4 sessions in one GDN launch. Input rows
+// are ordered by (lane, step). The recurrent state stays in registers across a lane's rows,
+// so rows 1.. never re-read the state row 0 wrote; the states after rows 0 .. steps - 2 are
+// written out of band and handed to `checkpoint(lane, step, cache)` (with the lane's cache
+// holding that state) for rollback marks. Bit-identical to the serial one-row launches.
+// Returns nullopt when the fused route does not apply; the caller keeps the serial path.
+inline std::optional<Array> delta_state_rows(
+    const Weights& weights, const std::string& prefix, const DeltaInputs& input,
+    std::span<AttentionCache* const> caches, int steps, DeltaVariant variant, bool fused_decode,
+    const std::function<void(int, int, const AttentionCache&)>& checkpoint = {}) {
+    const int lanes = static_cast<int>(caches.size());
+    const auto& [qkv, z_rows, a, b] = input;
+    if (!fused_decode || !gdn_multistep_enabled() || lanes < 1 ||
+        lanes > gdn_multistep::max_split_lanes || steps < 1 || steps > 8 || lanes * steps < 2 ||
+        mx::default_device() != mx::Device::gpu || qkv.ndim() != 2 ||
+        qkv.shape(0) != lanes * steps || qkv.dtype() != mx::bfloat16) {
+        return std::nullopt;
+    }
+    const int value_heads = z_rows.shape(1) / gdn_head_dim;
+    const int channels = qkv.shape(1);
+    const auto dtype = qkv.dtype();
+    const bool dense_variant = variant == DeltaVariant::DenseQwen;
+    const auto& conv_weight = weights.get(prefix + ".conv1d.weight");
+    const auto& norm = weights.get(prefix + ".norm.weight");
+    const auto& rate_log = weights.get(prefix + ".A_log");
+    const auto& step_bias = weights.get(prefix + ".dt_bias");
+    if (!gdn::supported_value_heads(value_heads) || channels != gdn::channels_for(value_heads) ||
+        dtype != conv_weight.dtype() || dtype != z_rows.dtype() || dtype != a.dtype() ||
+        dtype != b.dtype() || dtype != norm.dtype() || dtype != step_bias.dtype() ||
+        (dtype != rate_log.dtype() && rate_log.dtype() != mx::float32) ||
+        (dense_variant && !gdn::dense_available())) {
+        return std::nullopt;
+    }
+    std::vector<Array> tails, states;
+    for (auto* cache : caches) {
+        if (!cache || !cache->conv_tail || !cache->recurrent ||
+            cache->recurrent->dtype() != mx::float32 ||
+            cache->recurrent->shape() != gdn::recurrent_shape(value_heads) ||
+            cache->conv_tail->dtype() != dtype ||
+            cache->conv_tail->shape() != mx::Shape{conv_width - 1, channels}) {
+            return std::nullopt;
+        }
+        tails.push_back(*cache->conv_tail);
+        states.push_back(*cache->recurrent);
+    }
+    const bool save = steps > 1 && static_cast<bool>(checkpoint);
+    std::vector<Array> conv_out, state_out;
+    std::optional<Array> out;
+    std::function<std::pair<Array, Array>(int, int)> saved;
+    if (lanes == 1) {
+        auto result = gdn_multistep::decode(qkv, z_rows, b, a, tails[0], conv_weight, rate_log,
+                                            step_bias, states[0], norm, eps, 1, steps,
+                                            dense_variant, save);
+        conv_out.push_back(result.lane_conv_out(0));
+        state_out.push_back(result.state_out);
+        out = result.out;
+        if (save) {
+            saved = [result](int lane, int step) {
+                return std::pair{result.lane_conv_checkpoint(lane, step),
+                                 result.lane_state_checkpoint(lane, step)};
+            };
+        }
+    } else {
+        auto result = gdn_multistep::decode_split(qkv, z_rows, b, a, tails, conv_weight, rate_log,
+                                                  step_bias, states, norm, eps, steps,
+                                                  dense_variant, save);
+        conv_out = result.conv_out;
+        state_out = result.state_out;
+        out = result.out;
+        if (save) {
+            saved = [result](int lane, int step) {
+                return std::pair{result.lane_conv_checkpoint(lane, step),
+                                 result.lane_state_checkpoint(lane, step)};
+            };
+        }
+    }
+    for (int n = 0; n < lanes; ++n) {
+        auto& cache = *caches[n];
+        if (save) {
+            for (int step = 0; step + 1 < steps; ++step) {
+                auto [tail, state] = saved(n, step);
+                cache.conv_tail = std::move(tail);
+                cache.recurrent = std::move(state);
+                checkpoint(n, step, cache);
+            }
+        }
+        cache.conv_tail = std::move(conv_out[n]);
+        cache.recurrent = std::move(state_out[n]);
+    }
+    return out;
 }
 
 inline Array gated_delta(const Weights& weights, const std::string& prefix,

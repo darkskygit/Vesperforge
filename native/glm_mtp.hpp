@@ -5,8 +5,12 @@
 #include "session_transaction.hpp"
 #include "text_readout.hpp"
 
+#include <mlx/backend/metal/kernels/steel/gemm/params.h>
+#include <mlx/backend/metal/utils.h>
+
 #include <atomic>
 #include <mutex>
+#include <span>
 
 namespace vf::glm_mtp {
 
@@ -126,23 +130,7 @@ inline Array fuse_norms_stock(const Array& next_embedding, const Array& hidden,
         1, stream);
 }
 
-inline Array fuse_norms_kernel(const Array& next_embedding, const Array& hidden,
-                               const Array& enorm, const Array& hnorm,
-                               mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
-        "vf_glm_mtp_fuse_norms", {"embed", "hidden", "enorm", "hnorm", "eps"}, {"out"},
-        R"metal(
-        constexpr uint D = 4096;
-        const uint row = threadgroup_position_in_grid.x;
-        const uint lid = thread_position_in_threadgroup.x;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        threadgroup float sums_e[32];
-        threadgroup float sums_h[32];
-        threadgroup float inv_s[2];
-
-        const device T* er = embed + size_t(row) * D + lid * 4;
-        const device T* hr = hidden + size_t(row) * D + lid * 4;
+inline constexpr auto fuse_norms_body = R"metal(
         float xe[4], xh[4];
         float acc_e = 0.0f, acc_h = 0.0f;
         for (int i = 0; i < 4; ++i) {
@@ -182,7 +170,26 @@ inline Array fuse_norms_kernel(const Array& next_embedding, const Array& hidden,
             out_e[i] = we[i] * static_cast<T>(xe[i] * inv_e);
             out_h[i] = wh[i] * static_cast<T>(xh[i] * inv_h);
         }
-        )metal");
+        )metal";
+
+inline Array fuse_norms_kernel(const Array& next_embedding, const Array& hidden,
+                               const Array& enorm, const Array& hnorm,
+                               mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_mtp_fuse_norms", {"embed", "hidden", "enorm", "hnorm", "eps"}, {"out"},
+        R"metal(
+        constexpr uint D = 4096;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        threadgroup float sums_e[32];
+        threadgroup float sums_h[32];
+        threadgroup float inv_s[2];
+
+        const device T* er = embed + size_t(row) * D + lid * 4;
+        const device T* hr = hidden + size_t(row) * D + lid * 4;
+        )metal" + std::string(fuse_norms_body));
     const int rows = hidden.shape(0);
     auto e_c = mx::contiguous(next_embedding, false, stream);
     auto h_c = mx::contiguous(hidden, false, stream);
@@ -277,16 +284,151 @@ inline void sync(State& state) {
     evaluate(state.cache, std::move(roots));
 }
 
-inline void prime(const Weights& w, State& state, const Array& hidden, const Array& next_embedding) {
-    const auto local = norm(w, fuse(w, hidden, next_embedding), "input_layernorm");
+struct Observation {
+    Array latent;
+    Array keys;
+    Array gate;
+};
+
+inline Observation project_observation(const Weights& w, const Array& local) {
     const auto indexer = attention + "indexer";
-    auto latent = mx::fast::rms_norm(w.linear(local, attention + "kv_a_proj_with_mqa"),
-                                   w.get(attention + "kv_a_layernorm.weight"), glm53::eps);
-    state.cache.latent.append(latent);
-    glm53::append_pools(w, indexer, w.linear(local, indexer + ".wk"),
+    return {
+        mx::fast::rms_norm(w.linear(local, attention + "kv_a_proj_with_mqa"),
+                           w.get(attention + "kv_a_layernorm.weight"), glm53::eps),
+        w.linear(local, indexer + ".wk"),
         mx::matmul(local, mx::transpose(w.get(indexer + ".index_kpool_compress_gate"))),
-        state.cache);
-    state.stats.folded_rows += hidden.shape(0);
+    };
+}
+
+// Execute the segment's split-K tree across the joined rows. MLX 0.32.5
+// normally chooses the tree from the product's M, so stock matmul at the
+// total row count can round differently from the products it replaces.
+class ObserveSplitK : public mx::Primitive {
+public:
+    ObserveSplitK(mx::Stream stream, int bits, int splits)
+        : Primitive(stream), bits_(bits), splits_(splits) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::logic_error("GLM NextN split-K requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        const auto& x = inputs[0];
+        const auto& weight = inputs[1];
+        auto& out = outputs[0];
+        const int m = x.shape(0), n = weight.shape(0), k = x.shape(1);
+        constexpr int tile = 64;
+        const int tiles_m = (m + tile - 1) / tile;
+        const int tiles_n = n / tile;
+        const int partition_stride = m * n;
+        const int partition_size = k / splits_;
+        auto& device = mx::metal::device(stream().device);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        Array partials({splits_, m, n}, mx::float32, nullptr, {});
+        partials.set_data(mx::allocator::malloc(partials.nbytes()));
+        encoder.add_temporary(partials);
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+
+        if (bits_) {
+            const std::string name = "affine_qmm_t_nax_splitk_bfloat16_t_gs_64_b_" +
+                std::to_string(bits_) + "_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_4_wn_1";
+            encoder.set_compute_pipeline_state(device.get_kernel(name));
+            encoder.set_input_array(weight, 0);
+            encoder.set_input_array(inputs[2], 1);
+            encoder.set_input_array(inputs[3], 2);
+            encoder.set_input_array(x, 3);
+            encoder.set_output_array(partials, 4);
+            encoder.set_bytes(k, 5);
+            encoder.set_bytes(n, 6);
+            encoder.set_bytes(m, 7);
+            encoder.set_bytes(partition_size, 8);
+            encoder.set_bytes(partition_stride, 9);
+            encoder.dispatch_threadgroups(MTL::Size(tiles_n, tiles_m, splits_), MTL::Size(128, 1, 1));
+        } else {
+            const bool aligned_m = m % tile == 0;
+            const bool aligned_n = true;
+            const mx::metal::MTLFCList constants{
+                {&aligned_m, MTL::DataType::DataTypeBool, 200},
+                {&aligned_n, MTL::DataType::DataTypeBool, 201},
+            };
+            const std::string name = "steel_gemm_splitk_nax_nt_" + mx::type_to_name(x) +
+                "_float32_bm64_bn64_bk256_wm2_wn2";
+            const auto hash = name + (aligned_m ? "_align_M_t" : "_align_M_f") + "_align_N_t_align_K_t";
+            encoder.set_compute_pipeline_state(device.get_kernel(name, hash, constants));
+            const mlx::steel::GEMMSpiltKParams params{
+                m, n, k, k, k, n, tiles_n, tiles_m, splits_, partition_stride, partition_size,
+                0, partition_size / 256,
+            };
+            encoder.set_input_array(x, 0);
+            encoder.set_input_array(weight, 1);
+            encoder.set_output_array(partials, 2);
+            encoder.set_bytes(params, 3);
+            encoder.dispatch_threadgroups(MTL::Size(tiles_n * tiles_m * splits_, 1, 1),
+                                          MTL::Size(32, 2, 2));
+        }
+
+        const auto reduce = "steel_gemm_splitk_accum_" + mx::type_to_name(out) + "_float32";
+        encoder.set_compute_pipeline_state(device.get_kernel(reduce));
+        encoder.set_input_array(partials, 0);
+        encoder.set_output_array(out, 1);
+        encoder.set_bytes(splits_, 2);
+        encoder.set_bytes(partition_stride, 3);
+        encoder.set_bytes(n, 4);
+        encoder.dispatch_threads(MTL::Size(n, m, 1), MTL::Size(64, 8, 1));
+    }
+
+    DEFINE_NAME(GlmObserveSplitK)
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        return {{inputs[0].shape(0), inputs[1].shape(0)}};
+    }
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const ObserveSplitK&>(other);
+        return bits_ == rhs.bits_ && splits_ == rhs.splits_;
+    }
+
+private:
+    int bits_;
+    int splits_;
+};
+
+inline Array joined_observe_projection(const Weights& w, const Array& x, const std::string& name,
+                                       int n, bool dense_gate = false) {
+    const auto& weight = w.get(dense_gate ? name : name + ".weight");
+    const bool quantized = !dense_gate && w.has(name + ".scales");
+    int splits = 2;
+    int bits = 0;
+    std::vector<Array> inputs{mx::contiguous(x, false), mx::contiguous(weight, false)};
+    if (quantized) {
+        bits = w.quant(name).bits;
+        // A 1023- or 1024-row segment occupies 16 tiles in the stock launch.
+        constexpr int segment_tiles = 16;
+        const int tiles = n / 64 * segment_tiles;
+        const int cores = glm_kda_prefill::gpu_core_count();
+        const int max_tgs = cores > 0 ? std::min(256, 12 * cores) : 256;
+        splits = 1;
+        while (splits < 4 && tiles * splits * 2 <= max_tgs) {
+            splits *= 2;
+        }
+        if (splits == 1) {
+            return w.linear(x, name);
+        }
+        inputs.push_back(mx::contiguous(w.get(name + ".scales"), false));
+        inputs.push_back(mx::contiguous(w.get(name + ".biases"), false));
+    }
+    const auto stream = mx::to_stream({});
+    return Array({x.shape(0), n}, mx::bfloat16,
+                 std::make_shared<ObserveSplitK>(stream, bits, splits), std::move(inputs));
+}
+
+inline void append_observation(const Weights& w, State& state, const Observation& rows) {
+    state.cache.latent.append(rows.latent);
+    glm53::append_pools(w, attention + "indexer", rows.keys, rows.gate, state.cache);
+    state.stats.folded_rows += rows.latent.shape(0);
+}
+
+inline void prime(const Weights& w, State& state, const Array& hidden, const Array& next_embedding) {
+    append_observation(w, state,
+        project_observation(w, norm(w, fuse(w, hidden, next_embedding), "input_layernorm")));
 }
 
 // raw[i] pairs with embedding[i+1]. The first embedding finishes the preceding
@@ -330,6 +472,222 @@ inline void observe(const Weights& w, State& state, const Array& raw, const Arra
         state.drafted_input.reset();
     } catch (...) {
         restore(state, before);
+        throw;
+    }
+}
+
+struct ObserveView {
+    State* state;
+    Array raw;
+    Array embedding;
+    uint32_t first_token;
+};
+
+inline bool joined_observe_weight(const Weights& w, const std::string& name, int n, int k) {
+    const auto& weight = w.get(name + ".weight");
+    if (!w.has(name + ".scales")) {
+        return weight.dtype() == mx::bfloat16 && weight.shape() == mx::Shape{n, k};
+    }
+    const auto [group, bits] = w.quant(name);
+    const auto& scale = w.get(name + ".scales");
+    const auto& bias = w.get(name + ".biases");
+    return group == 64 && (bits == 4 || bits == 8) && weight.dtype() == mx::uint32 &&
+        weight.shape() == mx::Shape{n, k * bits / 32} &&
+        scale.dtype() == mx::bfloat16 && bias.dtype() == mx::bfloat16 &&
+        scale.shape() == mx::Shape{n, k / group} && bias.shape() == scale.shape();
+}
+
+struct ObserveSegment {
+    const ObserveView* view;
+    std::optional<Array> pending;
+    int first;
+    int last;
+
+    std::pair<Array, Array> pairs() const {
+        const auto& raw = view->raw;
+        const auto& embedding = view->embedding;
+        const int rows = raw.shape(0);
+        if (!pending) {
+            return {glm53::row_slice(raw, 0, rows - 1), glm53::row_slice(embedding, 1, rows)};
+        }
+        return {rows == 1 ? *pending : mx::concatenate(
+            {*pending, glm53::row_slice(raw, 0, rows - 1)}, 0), embedding};
+    }
+};
+
+// Dispatch one threadgroup per paired row. Reading the input segments in
+// place avoids copying both 4096-wide inputs before the rowwise norms.
+inline Array fuse_norms_cohort(const Weights& w, std::span<const ObserveSegment> segments) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_mtp_fuse_norms_cohort",
+        {"raw0", "embedding0", "pending0", "raw1", "embedding1", "pending1",
+         "raw2", "embedding2", "pending2", "raw3", "embedding3", "pending3",
+         "enorm", "hnorm", "eps", "bounds"}, {"out"},
+        R"metal(
+        constexpr uint D = 4096;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        threadgroup float sums_e[32];
+        threadgroup float sums_h[32];
+        threadgroup float inv_s[2];
+
+        const uint segment = row >= bounds[6] ? 3 :
+                             row >= bounds[4] ? 2 : row >= bounds[2] ? 1 : 0;
+        const uint i = row - bounds[2 * segment];
+        const bool pair_pending = bounds[2 * segment + 1];
+        const device T* raw = segment == 0 ? raw0 : segment == 1 ? raw1 :
+                              segment == 2 ? raw2 : raw3;
+        const device T* embedding = segment == 0 ? embedding0 : segment == 1 ? embedding1 :
+                                    segment == 2 ? embedding2 : embedding3;
+        const device T* pending = segment == 0 ? pending0 : segment == 1 ? pending1 :
+                                  segment == 2 ? pending2 : pending3;
+        const device T* er = embedding + size_t(i + !pair_pending) * D + lid * 4;
+        const device T* hr = (pair_pending && i == 0 ? pending :
+                              raw + size_t(i - pair_pending) * D) + lid * 4;
+        )metal" + std::string(fuse_norms_body));
+
+    std::array<uint32_t, 8> bounds;
+    bounds.fill(segments.back().last);
+    std::vector<Array> inputs;
+    inputs.reserve(16);
+    for (size_t i = 0; i < 4; ++i) {
+        const auto& s = i < segments.size() ? segments[i] : segments.front();
+        inputs.push_back(mx::contiguous(s.view->raw, false));
+        inputs.push_back(mx::contiguous(s.view->embedding, false));
+        inputs.push_back(s.pending ? mx::contiguous(*s.pending, false) : inputs[inputs.size() - 2]);
+        if (i < segments.size()) {
+            bounds[i * 2] = s.first;
+            bounds[i * 2 + 1] = s.pending.has_value();
+        }
+    }
+    inputs.push_back(mx::contiguous(w.get(prefix + "enorm.weight"), false));
+    inputs.push_back(mx::contiguous(w.get(prefix + "hnorm.weight"), false));
+    inputs.push_back(mx::reshape(Array(glm53::eps), {1}));
+    inputs.emplace_back(bounds.data(), mx::Shape{8}, mx::uint32);
+    const int rows = segments.back().last;
+    ++fuse_kernel_calls;
+    return kernel(inputs, {{rows, 2 * glm53::hidden}}, {mx::bfloat16},
+                  {1024 * rows, 1, 1}, {1024, 1, 1}, {{"T", mx::bfloat16}},
+                  std::nullopt, false, {})[0];
+}
+
+inline void observe_cohort(const Weights& w, std::span<const ObserveView> views) {
+    // Validate every view before any state changes, then save handle-free marks.
+    // A mark records append-only lengths as integers, so the latent and pool
+    // buffers keep a single reference and slice_update still donates them in
+    // place on long caches. Rollback lowers lengths and swaps tail handles.
+    std::vector<std::pair<State*, Mark>> before;
+    before.reserve(views.size());
+    for (const auto& view : views) {
+        if (!view.state || !view.state->valid) {
+            continue;
+        }
+        const int rows = view.raw.ndim() == 2 ? view.raw.shape(0) : 0;
+        if (rows < 1 || view.raw.shape() != view.embedding.shape() ||
+            view.raw.shape() != mx::Shape{rows, glm53::hidden}) {
+            throw std::invalid_argument("GLM NextN observation needs aligned trunk and embedding rows");
+        }
+        if (std::none_of(before.begin(), before.end(), [&](const auto& saved) {
+                return saved.first == view.state;
+            })) {
+            before.emplace_back(view.state, capture(*view.state));
+        }
+    }
+    std::vector<ObserveSegment> segments;
+    segments.reserve(views.size());
+    int offset = 0;
+    try {
+        for (const auto& view : views) {
+            if (!view.state || !view.state->valid) {
+                continue;
+            }
+            auto& state = *view.state;
+            const int rows = view.raw.shape(0);
+            if (state.drafted_input && *state.drafted_input != view.first_token) {
+                state.valid = false;
+                state.pending.reset();
+                state.drafted_input.reset();
+                continue;
+            }
+            const auto prior = state.drafted_input ? std::nullopt : state.pending;
+            const int pairs = rows - !prior;
+            if (pairs > 0) {
+                if (pairs > std::numeric_limits<int>::max() - offset) {
+                    throw std::length_error("GLM NextN cohort rows overflow");
+                }
+                segments.push_back({&view, prior, offset, offset + pairs});
+                offset += pairs;
+            }
+            state.pending = mx::gather(view.raw, Array(rows - 1), 0, {1, glm53::hidden});
+            state.drafted_input.reset();
+        }
+        const auto indexer = attention + "indexer";
+        const auto kv = attention + "kv_a_proj_with_mqa";
+        const auto gate = indexer + ".index_kpool_compress_gate";
+        constexpr std::array norms{"enorm.weight", "hnorm.weight", "input_layernorm.weight"};
+        const bool batch = segments.size() > 1 && segments.size() <= 4 &&
+            std::string_view(mx::version()) == "0.32.5" &&
+            mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
+            std::all_of(segments.begin(), segments.end(), [](const auto& segment) {
+                const int pairs = segment.last - segment.first;
+                return (pairs == 1023 || pairs == 1024) &&
+                    segment.view->raw.dtype() == mx::bfloat16 &&
+                    segment.view->embedding.dtype() == mx::bfloat16 &&
+                    (!segment.pending || (segment.pending->dtype() == mx::bfloat16 &&
+                        segment.pending->shape() == mx::Shape{1, glm53::hidden}));
+            }) &&
+            fuse_kernel_available() &&
+            std::all_of(norms.begin(), norms.end(),
+                        [&](const char* name) {
+                const auto& weight = w.get(prefix + name);
+                return weight.dtype() == mx::bfloat16 && weight.shape() == mx::Shape{glm53::hidden};
+            }) &&
+            joined_observe_weight(w, prefix + "eh_proj", glm53::hidden, 2 * glm53::hidden) &&
+            joined_observe_weight(w, kv, glm53::rank, glm53::hidden) &&
+            joined_observe_weight(w, indexer + ".wk", glm53::index_dim, glm53::hidden) &&
+            w.get(gate).dtype() == mx::bfloat16 &&
+            w.get(gate).shape() == mx::Shape{glm53::index_dim, glm53::hidden};
+        if (batch) {
+            const auto local = norm(w, w.linear(fuse_norms_cohort(w, segments), prefix + "eh_proj"),
+                                    "input_layernorm");
+            const auto latent = mx::fast::rms_norm(
+                joined_observe_projection(w, local, kv, glm53::rank),
+                w.get(attention + "kv_a_layernorm.weight"), glm53::eps);
+            const auto keys = joined_observe_projection(w, local, indexer + ".wk", glm53::index_dim);
+            const auto gates = joined_observe_projection(w, local, gate, glm53::index_dim, true);
+            for (const auto& segment : segments) {
+                const auto [first, last] = std::pair{segment.first, segment.last};
+                append_observation(w, *segment.view->state, {glm53::row_slice(latent, first, last),
+                                                             glm53::row_slice(keys, first, last),
+                                                             glm53::row_slice(gates, first, last)});
+            }
+        } else {
+            for (const auto& s : segments) {
+                const auto [hidden, embedding] = s.pairs();
+                prime(w, *s.view->state, hidden, embedding);
+            }
+        }
+        std::vector<Array> roots;
+        for (const auto& entry : before) {
+            auto* state = entry.first;
+            if (state->pending) {
+                roots.push_back(*state->pending);
+                glm53::retain_cache(state->cache, roots, nullptr);
+            }
+        }
+        if (!roots.empty()) {
+            if (glm_kda_prefill::env_flag("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", true)) {
+                mx::async_eval(std::move(roots));
+            } else {
+                mx::eval(std::move(roots));
+            }
+        }
+    } catch (...) {
+        for (const auto& [state, saved] : before) {
+            restore(*state, saved);
+        }
         throw;
     }
 }
@@ -740,7 +1098,7 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
     using namespace glm53;
     if (cache.size() != layers || !state.valid || !state.pending ||
         state.drafted_input != tok0 || state.cache.latent.size() != position ||
-        position < 1 || position >= context - 1 || tok0 >= vocabulary || draft1 >= vocabulary ||
+        position < 1 || (context > 0 && position >= context - 1) || tok0 >= vocabulary || draft1 >= vocabulary ||
         mx::default_device() != mx::Device::gpu ||
         (!logits.empty() && logits.size() != 2 * vocabulary)) {
         throw std::invalid_argument("invalid GLM NextN verification frontier");
@@ -850,7 +1208,7 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
         const int committed = accepted ? 2 : 1;
         const auto current = accepted ? row1_pick : next;
 
-        const bool draft_next = !terminal(current) && position + committed < context;
+        const bool draft_next = !terminal(current) && (context <= 0 || position + committed < context);
         if (accepted) {
             prime(w, state, row_slice(rows.raw, 0, 1), row_slice(input, 1, 2));
             if (!draft_next) {

@@ -437,15 +437,16 @@ impl TextModel {
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let layout = if matches!(
             self.kind(),
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53
         )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
             && env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").is_none()
             && env::var_os("VESPERFORGE_QWEN_COHORT_ROWS").is_none()
         {
-            flash_cohort_tail_layout(&pending, max_segment)
-                .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, max_segment, true))
+            flash_cohort_tail_layout(&pending, max_segment).unwrap_or_else(|| {
+                cohort_layout_with_max(&pending, rounds, rows, max_segment, self.is_flash_next())
+            })
         } else {
             cohort_layout_with_max(&pending, rounds, rows, max_segment, self.is_flash_next())
         };
@@ -1229,6 +1230,10 @@ impl TextModel {
         }).collect())
     }
 
+    pub fn max_context(&self) -> usize {
+        self.max_context
+    }
+
     pub fn session(&self, context_len: usize) -> Result<TextSession<'_>, TextError> {
         if !(1..=self.max_context).contains(&context_len) {
             return Err(TextError(format!(
@@ -1244,6 +1249,29 @@ impl TextModel {
             model: self,
             native: NonNull::new(native).expect("successful native session creation"),
             context_len,
+            consumed: 0,
+            next_position: 0,
+            ready: false,
+            pending_prefill: None,
+            plan: Plan::EXACT,
+            precision_mode: PrecisionMode::Auto,
+            savepoints: Vec::new(),
+            glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
+            device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
+        })
+    }
+
+    /// Create a session bounded by the model's context window whose KV caches grow on demand
+    /// instead of preallocating the full context upfront when `--max-tokens` is omitted.
+    pub fn session_unbounded(&self) -> Result<TextSession<'_>, TextError> {
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_session_new(self.native.as_ptr(), &mut native, err, cap)
+        })?;
+        Ok(TextSession {
+            model: self,
+            native: NonNull::new(native).expect("successful native session creation"),
+            context_len: self.max_context,
             consumed: 0,
             next_position: 0,
             ready: false,
@@ -1374,18 +1402,40 @@ fn flash_cohort_tail_layout(
 fn cohort_layout_with_max(
     pending: &[&TextPrefill],
     rounds: usize,
+    budget: usize,
+    max_segment: usize,
+    full_segments: bool,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    if pending.len() >= 2 && cohort_lrf_enabled() {
+        longest_remaining_layout(pending, rounds, budget, max_segment, full_segments)
+    } else {
+        rotation_layout(pending, rounds, budget, max_segment, full_segments)
+    }
+}
+
+/// `VESPERFORGE_COHORT_LRF=0` restores the fixed lane rotation for multi-session prefill.
+fn cohort_lrf_enabled() -> bool {
+    env::var_os("VESPERFORGE_COHORT_LRF").is_none_or(|value| value != "0")
+}
+
+fn cohort_step_rows(p: &TextPrefill, cursor: usize, max_segment: usize, full_segments: bool) -> usize {
+    let end = if full_segments && matches!(p.schedule, PrefillChunks::Full(_)) {
+        p.tokens.len()
+    } else {
+        p.schedule.end(cursor, p.tokens.len())
+    };
+    (end - cursor).min(max_segment)
+}
+
+/// Fixed lane rotation: each round gives every unfinished lane one segment in lane order.
+fn rotation_layout(
+    pending: &[&TextPrefill],
+    rounds: usize,
     mut budget: usize,
     max_segment: usize,
     full_segments: bool,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
-    let step_rows = |p: &TextPrefill, cursor| {
-        let end = if full_segments && matches!(p.schedule, PrefillChunks::Full(_)) {
-            p.tokens.len()
-        } else {
-            p.schedule.end(cursor, p.tokens.len())
-        };
-        (end - cursor).min(max_segment)
-    };
+    let step_rows = |p: &TextPrefill, cursor| cohort_step_rows(p, cursor, max_segment, full_segments);
     let mut cursors: Vec<_> = pending.iter().map(|p| p.cursor).collect();
     let mut layout = Vec::new();
     for _ in 0..rounds {
@@ -1427,6 +1477,67 @@ fn cohort_layout_with_max(
     layout
 }
 
+/// Longest-remaining-first: every segment goes to the lane with the most unprefilled
+/// tokens (ties to the lower lane), so unequal prompts reach their ends together and
+/// decode as one wide cohort instead of draining early finishers one lane at a time.
+/// Segment sizes, the per-lane `rounds` limit and the rule that an unaligned final tail
+/// runs alone are those of the rotation, so every native segment keeps its row count.
+fn longest_remaining_layout(
+    pending: &[&TextPrefill],
+    rounds: usize,
+    mut budget: usize,
+    max_segment: usize,
+    full_segments: bool,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let step_rows = |p: &TextPrefill, cursor| cohort_step_rows(p, cursor, max_segment, full_segments);
+    let mut cursors: Vec<_> = pending.iter().map(|p| p.cursor).collect();
+    let mut taken = vec![0usize; pending.len()];
+    let mut skipped = vec![false; pending.len()];
+    let mut layout = Vec::new();
+    let order = |cursors: &[usize]| {
+        let mut lanes: Vec<_> = (0..pending.len()).collect();
+        lanes.sort_by_key(|&lane| (std::cmp::Reverse(pending[lane].tokens.len().saturating_sub(cursors[lane])), lane));
+        lanes
+    };
+    'pick: while budget > 0 {
+        for lane in order(&cursors) {
+            let (p, cursor) = (pending[lane], cursors[lane]);
+            if cursor == p.tokens.len() || taken[lane] == rounds || skipped[lane] {
+                continue;
+            }
+            let step = step_rows(p, cursor);
+            let final_tail =
+                cursor + step == p.tokens.len() && (step % 64 != 0 || step < max_segment);
+            if final_tail {
+                if layout.is_empty() && step <= budget {
+                    return vec![(lane, cursor..cursor + step)];
+                }
+                skipped[lane] = true;
+                continue;
+            }
+            if step > budget {
+                skipped[lane] = true;
+                continue;
+            }
+            layout.push((lane, cursor..cursor + step));
+            cursors[lane] += step;
+            taken[lane] += 1;
+            budget -= step;
+            continue 'pick;
+        }
+        break;
+    }
+    if layout.is_empty()
+        && let Some(&lane) = order(&cursors).iter().find(|&&lane| cursors[lane] < pending[lane].tokens.len())
+    {
+        let p = pending[lane];
+        let rows = step_rows(p, p.cursor).min(budget.max(1));
+        layout.push((lane, p.cursor..p.cursor + rows));
+    }
+    // Keep each session's segments adjacent and in cursor order.
+    layout.sort_by_key(|(lane, range)| (*lane, range.start));
+    layout
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForwardMode {
@@ -2898,6 +3009,12 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_new(
+        model: *const c_void,
+        output: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_text_session_new_bounded(
         model: *const c_void,
         context_len: usize,
@@ -3162,13 +3279,23 @@ mod tests {
         let unaligned_tail = prompt(1200, 1024, 1024);
         let aligned_tail = prompt(1216, 1024, 1024);
         // Unaligned final tails run alone at the head of rotation instead of breaking 64-row tiles.
-        assert_eq!(cohort_layout(&[&long, &unaligned_tail], 1, 4096), [(0, 1024..2048)]);
-        assert_eq!(cohort_layout(&[&unaligned_tail, &long], 2, 2048), [(0, 1024..1200)]);
+        assert_eq!(rotation_layout(&[&long, &unaligned_tail], 1, 4096, 1024, true), [(0, 1024..2048)]);
+        assert_eq!(rotation_layout(&[&unaligned_tail, &long], 2, 2048, 1024, true), [(0, 1024..1200)]);
         // 64-row-aligned tails join the cohort without splitting `long` off its 1024 boundary.
-        assert_eq!(cohort_layout(&[&long, &aligned_tail], 2, 2048),
+        assert_eq!(rotation_layout(&[&long, &aligned_tail], 2, 2048, 1024, true),
                    [(0, 1024..2048), (1, 1024..1216)]);
         assert_eq!(cohort_layout(&[&long], 4, 4096),
                    [(0, 1024..2048), (0, 2048..3072), (0, 3072..4096), (0, 4096..5120)]);
+        // Longest-remaining-first keeps the tail rules but serves the longest prompt first.
+        assert_eq!(cohort_layout(&[&long, &unaligned_tail], 1, 4096), [(0, 1024..2048)]);
+        assert_eq!(cohort_layout(&[&unaligned_tail, &long], 2, 2048), [(1, 1024..2048), (1, 2048..3072)]);
+        assert_eq!(cohort_layout(&[&long, &aligned_tail], 2, 2048), [(0, 1024..2048), (0, 2048..3072)]);
+        let short_tail = prompt(1100, 1024, 1024);
+        assert_eq!(cohort_layout(&[&short_tail, &unaligned_tail], 1, 4096), [(1, 1024..1200)]);
+        // Segments of one session stay adjacent in cursor order.
+        let other = prompt(5_000, 0, 4096);
+        assert_eq!(cohort_layout(&[&other, &long], 4, 4096),
+                   [(0, 0..1024), (0, 1024..2048), (1, 1024..2048), (1, 2048..3072)]);
 
         // Terminal Flash/Qwen4 multi-lane tails converge into a single cohort step.
         let q4_a = prompt(1_040_000, 1_036_288, 4096);
@@ -3183,6 +3310,82 @@ mod tests {
             flash_cohort_tail_layout(&[&tail_a, &tail_b], 1024),
             Some(vec![(0, 997_376..998_000), (1, 997_376..998_000)]),
         );
+    }
+
+    /// Drive one model's multi-session prefill schedule to completion the way
+    /// `TextModel::prefill_cohort` picks each step, and report each step's sessions.
+    fn simulate_cohort_prefill(
+        lengths: &[usize], width: usize, rounds: usize, rows: usize, segment: usize,
+        tail_converge: bool,
+    ) -> Vec<Vec<(usize, std::ops::Range<usize>)>> {
+        let mut prompts: Vec<_> = lengths.iter().map(|&len| TextPrefill {
+            schedule: PrefillChunks::Full(width),
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            cursor: 0,
+            next_position: len as i32,
+        }).collect();
+        let mut steps = Vec::new();
+        loop {
+            let live: Vec<usize> = (0..prompts.len()).filter(|&i| prompts[i].cursor < prompts[i].tokens.len()).collect();
+            if live.is_empty() {
+                return steps;
+            }
+            let pending: Vec<_> = live.iter().map(|&i| &prompts[i]).collect();
+            let layout = if tail_converge && pending.len() >= 2 {
+                flash_cohort_tail_layout(&pending, segment)
+                    .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, segment, false))
+            } else {
+                cohort_layout_with_max(&pending, rounds, rows, segment, false)
+            };
+            assert!(!layout.is_empty());
+            let layout: Vec<_> = layout.into_iter().map(|(lane, range)| (live[lane], range)).collect();
+            for (session, range) in &layout {
+                assert_eq!(prompts[*session].cursor, range.start, "segments must be contiguous");
+                prompts[*session].cursor = range.end;
+            }
+            steps.push(layout);
+            assert!(steps.len() < 10_000);
+        }
+    }
+
+    #[test]
+    fn longest_remaining_prefill_finishes_unequal_prompts_together() {
+        // Dense Qwen: one 1024-row segment per step, converging tails in one cohort.
+        let qwen27 = [200_391, 202_584, 221_849, 221_073];
+        let steps = simulate_cohort_prefill(&qwen27, 1024, 1, 1024, 1024, true);
+        let last = steps.last().unwrap();
+        assert_eq!(last.iter().map(|(lane, _)| *lane).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(last.iter().all(|(_, range)| range.len() <= 1024));
+        assert!(steps[..steps.len() - 1].iter().all(|step| step.len() == 1 && step[0].1.len() == 1024));
+        let total: usize = qwen27.iter().sum();
+        assert_eq!(steps.len() - 1, (total - last.iter().map(|(_, r)| r.len()).sum::<usize>()) / 1024);
+
+        // GLM: four 1024-row segments per step; sub-1024 tails converge on the final step.
+        let glm = [197_774, 180_672, 194_868, 187_052];
+        let steps = simulate_cohort_prefill(&glm, 1024, 4, 4096, 1024, true);
+        let last = steps.last().unwrap();
+        assert_eq!(last.iter().map(|(lane, _)| *lane).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(last.iter().all(|(_, range)| range.len() <= 1024));
+        assert!(steps[..steps.len() - 1]
+            .iter()
+            .all(|step| step.iter().all(|(_, r)| r.len() == 1024)));
+
+        // The fixed rotation drains the shortest GLM prompt long before the others.
+        let mut prompts: Vec<_> = glm.iter().map(|&len| TextPrefill {
+            schedule: PrefillChunks::Full(1024), tokens: vec![0; len], positions: Vec::new(),
+            cursor: 0, next_position: len as i32,
+        }).collect();
+        let mut rotation_steps = 0;
+        while prompts.iter().all(|p| p.cursor < p.tokens.len()) {
+            let pending: Vec<_> = prompts.iter().collect();
+            let layout = rotation_layout(&pending, 4, 4096, 1024, false);
+            for (lane, range) in layout {
+                prompts[lane].cursor = range.end;
+            }
+            rotation_steps += 1;
+        }
+        assert!(rotation_steps + 8 <= steps.len());
     }
 
     #[test]

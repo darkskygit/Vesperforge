@@ -35,15 +35,16 @@ export const models = [
     name: "Qwen4-35B-A3B",
     kind: "Mixture of experts",
     inputs: "Text, images",
+    weights: "MLX affine 2 to 8-bit (g32/64/128, mixed) or BF16",
     context: "1M",
     contextNote: "1,040,000-token engineering sessions",
     runs: {
       1: {
-        vf: { prefill: 5361.4, decode: 128.8, memory: 63.9 },
+        vf: { prefill: 5363.7, decode: 136.2, memory: 64.0 },
         omlx: { prefill: 5325.7, decode: 90.6, memory: 96.5 },
       },
       4: {
-        vf: { prefill: 4856.0, decode: 260.5, memory: 131.6 },
+        vf: { prefill: 4836.2, decode: 249.6, memory: 131.6 },
         omlx: ABORTED,
       },
     },
@@ -53,15 +54,16 @@ export const models = [
     name: "Qwen3.8-Flash-Next",
     kind: "Mixture of experts",
     inputs: "Text, images",
+    weights: "MLX affine 2 to 8-bit (g32/64/128, mixed) or BF16",
     context: "1M",
     contextNote: "998,000-token engineering sessions",
     runs: {
       1: {
-        vf: { prefill: 3431.3, decode: 95.1, memory: 133.7 },
+        vf: { prefill: 3431.4, decode: 95.7, memory: 133.7 },
         omlx: { prefill: 3408.0, decode: 65.4, memory: 163.5 },
       },
       4: {
-        vf: { prefill: 3244.6, decode: 141.0, memory: 180.3 },
+        vf: { prefill: 3229.5, decode: 158.2, memory: 180.4 },
         omlx: ABORTED,
       },
     },
@@ -71,15 +73,16 @@ export const models = [
     name: "GLM-5.3-Flash",
     kind: "Mixture of experts",
     inputs: "Text, images",
+    weights: "MLX affine 2 to 8-bit (g32/64/128, sharded)",
     context: "200K",
     contextNote: "200K-token engineering sessions",
     runs: {
       1: {
-        vf: { prefill: 1872.4, decode: 64.2, memory: 178.5 },
+        vf: { prefill: 1876.9, decode: 64.2, memory: 178.3 },
         omlx: { prefill: 1936.5, decode: 55.2, memory: 180.1 },
       },
       4: {
-        vf: { prefill: 1823.4, decode: 68.6, memory: 186.1 },
+        vf: { prefill: 1904.1, decode: 80.3, memory: 185.6 },
         omlx: { prefill: 1949.7, decode: 23.7, memory: 193.1 },
       },
     },
@@ -89,17 +92,18 @@ export const models = [
     name: "Qwen3.8-27B",
     kind: "Dense",
     inputs: "Text, images",
+    weights: "MLX affine 2 to 8-bit (g32/64/128) or BF16",
     context: "200K",
     contextNote: "200K-token engineering sessions",
     runs: {
       1: {
-        vf: { prefill: 863.0, decode: 37.2, memory: 30.4 },
+        vf: { prefill: 868.8, decode: 36.6, memory: 30.4 },
         omlx: { prefill: 862.0, decode: 26.6, memory: 34.0 },
         vllm: { prefill: 646.5, decode: 27.4, memory: 71.7 },
         sglang: { prefill: 815.5, decode: 29.4, memory: 58.1 },
       },
       4: {
-        vf: { prefill: 803.7, decode: 39.8, memory: 73.3 },
+        vf: { prefill: 834.7, decode: 39.9, memory: 75.3 },
         omlx: { prefill: 833.1, decode: 5.2, memory: 105.6 },
         vllm: { prefill: 548.1, decode: 0.4, memory: 97.8 },
         sglang: ABORTED,
@@ -111,6 +115,7 @@ export const models = [
     name: "MOSS-Image",
     kind: "Image generation",
     inputs: "Text to image",
+    weights: "BF16 transformer, FP32 VAE, LoRA",
     context: "1024 × 1024",
     contextNote: "1024 × 1024, 50 steps",
     image: true,
@@ -132,6 +137,7 @@ export const upscalers = {
   name: "Real-ESRGAN, Real-CUGAN",
   kind: "Super-resolution",
   inputs: "Image to image",
+  weights: "F32, F16 or BF16 (.safetensors, .pth)",
   context: "2×, 3×, 4×",
 };
 

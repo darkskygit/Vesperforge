@@ -2,110 +2,81 @@
 
 Native long-context, multimodal and multi-stream inference for Apple silicon.
 
-Vesperforge runs hybrid-attention MoE language models, a diffusion image
-model and native super-resolution networks directly on Apple's unified memory,
-from 1M-token prompts to 1024×1024+ images, with one to four concurrent
-streams sharing the same weights. Rust owns request admission, tokenization,
-multi-dialect tool templates, grammar-constrained streaming, `F_NOCACHE` disk
-context caching, continuous batching, transactional rollback and the
-`vesperforge-serve` HTTP/SSE + WebSocket daemon. C++20 and Metal own the
-numerics: fused quantized projections, zero-mirror BF16 sparse attention,
-linear-attention recurrences, Gumbel-max masked readout, FP32 LoRA DiT
-denoising and tiled super-resolution, built on Apple MLX and Metal 4 NAX
-tensor operations.
+Vesperforge runs frontier MoE and dense language models, diffusion image
+generation and super-resolution natively on Apple unified memory. One
+`brew install` puts self-contained Rust and Metal binaries plus the
+`vesperforge-serve` OpenAI-compatible daemon on your `PATH`, with no Python
+interpreter or virtual environment.
 
-The default precision is exact: every fused kernel is checked against the
-stock MLX operator it replaces and only activates when it matches bit for bit.
-Lossy plans exist, but are opt-in or individually certified.
+On a single 256 GB Mac Studio, Vesperforge prefills 1M-token prompts at over
+`5,300 tok/s`, serves four concurrent 1M-token or 200K-token sessions up to
+`7.7×` faster than stock MLX servers, and stays tens of gigabytes inside memory
+where other runtimes abort. Arithmetic is bit-exact by default: every default
+fused kernel matches the reference graph bit for bit (`0 ULP`), and optional
+lossy plans are gated by blind real-session benchmarks with instant exact
+rollback.
 
-## How it works
+## Why it outruns stock MLX servers
 
-```
- JSONL requests / CLI prompt / images
-        │
- Rust   ├─ admission: precision plan, KV and wired-memory budget, stream slot
-        ├─ chat template (minijinja) + tokenizer, vision patch layout
-        ├─ scheduler: ragged cohort prefill ⇄ time-sliced decode, 1–4 streams
-        ├─ SessionTransaction: O(1) rollback of KV, conv tails, recurrent state
-        └─ VfHealth sentinel: non-finite / loop / contract checks per lane
-        │  one FFI crossing per prefill chunk, decode tick or denoise group
- C++20  ├─ model graphs: Qwen hybrid GDN/QSA, GLM KDA/MLA, MOSS DiT + VAE
- Metal  └─ fused kernels: MoE gate/up/down, QSA select, GDN/KDA scans,
-           sparse MLA, hyper-connections, PLE gather, row-exact QMV
-        │
- Apple MLX (arrays, quantized matmul, SDPA, kernel JIT) on unified memory
-```
-
-- **Ragged cohort prefill.** Prompts of different lengths from different
-  streams are packed into one prefill batch without materializing padded
-  tensors; projections and MoE run once over the cohort, attention and
-  recurrent state stay per request. Prefill is chunked (1,024–2,048 rows by default)
-  and interleaved with decode, so a long prompt never stalls running streams.
-- **Time-sliced continuous batching.** Decode ticks share every weight read
-  across ready lanes while keeping each lane's KV cache, convolution tail and
-  recurrent state independent. Lanes that finish early drain without blocking
-  the cohort; outputs stream back over a private pipe as they are produced.
-- **Native 2W-row MTP.** Checkpoints with a multi-token-prediction head draft
-  one token per active lane and verify `2W` rows in a single trunk step (`W = 1..4`).
-  The output is the greedy sequence of plain decoding; rejected drafts and
-  mid-pair stop tokens roll back through `SessionTransaction` marks in O(1)
-  without copying caches.
-- **Full 1M sparse and linear attention.** Qwen Sparse Attention scores the
-  resident BF16 index bank directly into `uint32` rank keys with multi-word
-  selection masks supporting full `1,000,000–1,048,576` `max_position_embeddings`
-  without FP32 index mirrors; Gated DeltaNet and Kimi Delta Attention keep
-  FP32 recurrent state register-resident through staged scans, and GLM's
-  sparse MLA scales across 262,144+ pools.
-- **Dual-track `F_NOCACHE` context cache.** Content-addressed attention blocks
-  and recurrent anchors spill and restore via 16 KiB page-aligned vectored I/O
-  (`F_NOCACHE`, zero UBC double-residency), with AES-256-CTR ephemeral segments
-  for `store: false` sessions unlinked on disconnect.
-- **Unified-memory residency.** Per-layer embedding tables stay resident or map
-  read-only from the checkpoint according to host memory and stream count;
-  large checkpoints negotiate Metal wired budgets automatically, and process
-  footprint is measured with Mach `task_info`.
-- **Precision plans.** A request carries a `Plan(u32)` of opt-in lossy
-  transforms. `auto` only admits plans certified by the offline gates (see
-  [Verification](#verification)); `exact` never deviates from the stock
-  reduction order.
+- **Shared-weight batching with `2W` speculative verification.** Concurrent
+  sessions read each weight matrix once per decode step and verify two-token
+  speculative drafts together in one forward pass, instead of queuing requests
+  or disabling multi-token prediction when batching.
+- **Zero-mirror 1M sparse and recurrent attention.** Custom Metal and Apple M5
+  NAX kernels score sparse attention directly on resident BF16 blocks without
+  allocating multi-gigabyte FP32 index mirrors, and keep linear-attention
+  recurrent state in GPU registers across steps. Four 1M-token sessions run in
+  `131.6 GiB` instead of aborting past `218 GiB`.
+- **Zero-padding interleaved prefill.** Prompts of different lengths pack into
+  ragged cohorts without padding, schedule longest remaining work first so
+  concurrent streams converge together, and interleave chunk by chunk with
+  active generation so a 1M-token prompt never stalls live streams.
+- **Zero double-residency memory management.** Large embedding tables stay
+  resident or map read-only from disk based on host RAM and stream count, and
+  spilled multi-turn context blocks bypass the OS page cache so unified memory
+  never holds two copies. Subsystem details live in
+  [`docs/architecture.md`](docs/architecture.md) and [`docs/`](docs).
 
 ## Supported models
 
-| Model | `model_type` | Architecture | Inputs |
-| --- | --- | --- | --- |
-| Qwen4-35B-A3B | `qwen4_moe` | MoE with shared experts, GDN + QSA, hyper-connections, per-layer embeddings (PLE), MTP | text, images |
-| Qwen3.8-Flash-Next | `qwen4_exp` | MoE with shared experts, GDN + QSA, hyper-connections, per-layer embeddings (PLE), MTP | text, images |
-| GLM-5.3-Flash | `glm5_next` | MoE with sigmoid router, KDA linear attention + sparse MLA, hyper-connections, NextN MTP | text, images |
-| Qwen3.8-27B | `qwen3_5` | Dense, hybrid GDN + full attention, MTP | text, images |
-| MOSS-Image | — | Flow-matching DiT, Qwen3.5-9B text encoder, FLUX.2 VAE, paired CFG | text → image |
+| Model | Type | Context / resolution | Inputs | Weights (SafeTensors) |
+| --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, mixed such as `oQ4e-mtp`) or MLX `BF16` |
+| Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, mixed such as `oQ4e-mtp`) or MLX `BF16` |
+| GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, sharded) |
+| Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, uniform or mixed) or `BF16` |
+| MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
+| Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
 
-Language models load MLX-format affine-quantized SafeTensors checkpoints
-(`config.json`, `model.safetensors.index.json`, tokenizer and chat template).
-MOSS-Image loads the BF16 ComfyUI weights.
+Fused Metal and M5 NAX kernels accelerate the primary `4-bit` and `8-bit` mixed
+profiles, while other valid MLX `affine` settings fall back automatically to
+stock MLX operators. Unquantized `GLM-5.3-Flash` or `FP16` language weights,
+HuggingFace `FP8` / `AWQ` / `GPTQ` / `MXFP4` checkpoints and GGUF files are not
+loaded directly in `v0.0.2`.
 
 ## Performance
 
 Apple M5 Ultra, 256 GiB. Fast-prefill models (`Qwen4-35B-A3B` and
 `Qwen3.8-Flash-Next`) are measured at their full 1M-token context window on
 real multi-turn engineering sessions (`1,040,000` and `998,000` tokens per
-stream); `GLM-5.3-Flash` and `Qwen3.8-27B` are measured on 200K-token real
-engineering sessions; `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
-is the number of concurrent streams; decode (`TG`) at `W=4` is total tokens
+stream). `GLM-5.3-Flash` and `Qwen3.8-27B` are measured on 200K-token real
+engineering sessions. `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
+is the number of concurrent streams, and decode (`TG`) at `W=4` is total tokens
 over the union of decode windows, with the active-step rate in parentheses.
 Memory is peak process physical footprint. Same checkpoints, prompts and greedy
-settings for every runtime; oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
-`vllm-metal` (`0.34.0`), `SGLang-MLX` and ComfyUI are the external baselines.
+settings for every runtime, against oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
+`vllm-metal` (`0.34.0`), `SGLang-MLX` and ComfyUI.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 5,361.4 | 128.78 | 63.89 | 5,325.7 | 90.57 | 96.53 |
-| Qwen4-35B-A3B | 1M | 4 | 4,856.0 | 260.51 (279.59) | 131.63 | — | — | >218 (aborted) |
-| Qwen3.8-Flash-Next | 1M | 1 | 3,431.3 | 95.09 | 133.70 | 3,408.0 | 65.41 | 163.46 |
-| Qwen3.8-Flash-Next | 1M | 4 | 3,244.6 | 140.97 (146.95) | 180.33 | — | — | >218 (aborted) |
-| GLM-5.3-Flash | 200K | 1 | 1,872.4 | 64.17 | 178.49 | 1,936.5 | 55.20 | 180.10 |
-| GLM-5.3-Flash | 200K | 4 | 1,823.4 | 68.64 (71.32) | 186.14 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| Qwen3.8-27B | 200K | 1 | 863.0 | 37.17 | 30.39 | 862.0 | 26.62 | 33.95 |
-| Qwen3.8-27B | 200K | 4 | 803.7 | 39.77 (40.03) | 73.34 | 833.1 | 5.21 (21.90) | 105.61 |
+| Qwen4-35B-A3B | 1M | 1 | 5,363.7 | 136.21 | 63.98 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
+| Qwen3.8-Flash-Next | 1M | 1 | 3,431.4 | 95.69 | 133.71 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
+| GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
+| GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| Qwen3.8-27B | 200K | 1 | 868.8 | 36.64 | 30.42 | 862.0 | 26.62 | 33.95 |
+| Qwen3.8-27B | 200K | 4 | 834.7 | 39.89 (39.84) | 75.35 | 833.1 | 5.21 (21.90) | 105.61 |
 
 Same-machine `vllm-metal` and `SGLang-MLX` comparison on Qwen3.8-27B at 200K
 (Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash are not supported by
@@ -113,10 +84,10 @@ either upstream runtime on Apple silicon):
 
 | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --: | --: | --: | --: |
-| Vesperforge | 200K | 1 | 863.0 | 37.17 | 30.39 |
+| Vesperforge | 200K | 1 | 868.8 | 36.64 | 30.42 |
 | `vllm-metal` `0.34.0` | 200K | 1 | 646.5 | 27.41 | 71.74 |
 | `SGLang-MLX` | 200K | 1 | 815.5 | 29.41 | 58.12 |
-| Vesperforge | 200K | 4 | 803.7 | 39.77 (40.03) | 73.34 |
+| Vesperforge | 200K | 4 | 834.7 | 39.89 (39.84) | 75.35 |
 | `vllm-metal` `0.34.0` | 200K | 4 | 548.1 | 0.44 (1.60) | 97.82 |
 | `SGLang-MLX` | 200K | 4 | — | — | >218 (aborted) |
 
@@ -179,11 +150,12 @@ qwen27=/path/to/models/Qwen3.8-27B-4bit
 ./target/release/vesperforge --model "$qwen27" --mtp --json --prompt 'Name the capital of Japan.'
 ```
 
-`--image` may be repeated; images are attached in order. `--prompt-file -`
-reads the prompt from stdin, `--system` sets a system message, `--thinking`
-enables the checkpoint's reasoning mode and `--dry-run` renders and tokenizes
-without loading weights. `--json` prints one result object with timings,
-memory and route counters.
+`--prompt` generates until EOS (up to the model's `max_position_embeddings`)
+unless `--max-tokens` sets a cap, with KV caches growing on demand. `--image`
+may be repeated in order, `--prompt-file -` reads the prompt from stdin,
+`--system` sets a system message, `--thinking` enables the checkpoint's
+reasoning mode and `--dry-run` renders and tokenizes without loading weights.
+`--json` prints one result object with timings, memory and route counters.
 
 ### Concurrent streams
 

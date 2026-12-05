@@ -145,6 +145,17 @@ inline Array project(const Weights& weights, const std::string& prefix, bool lin
         const auto name = prefix + ".linear_attn";
         const auto projections = delta_inputs(weights, name, x, exact);
         const bool fused = gdn::decode_enabled();
+        std::array<AttentionCache*, gdn_multistep::max_split_lanes> caches{};
+        if (lanes.size() <= caches.size()) {
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                caches[n] = lanes[n].attention;
+            }
+            if (auto outputs = delta_state_rows(weights, name, projections,
+                                                {caches.data(), lanes.size()}, 1,
+                                                DeltaVariant::FlashNext, fused)) {
+                return weights.linear(*outputs, name + ".out_proj", exact);
+            }
+        }
         auto outputs = concat_lanes(lanes, [&](int n, const Lane& lane) {
             return delta_state(weights, name, projections.lane(n), *lane.attention,
                                DeltaVariant::FlashNext, fused);

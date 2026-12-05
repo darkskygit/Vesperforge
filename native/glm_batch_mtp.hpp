@@ -1341,7 +1341,7 @@ std::vector<Step> verify_mtp2_batch(
         const auto& st = *lane.state;
         if (!st.valid || !st.pending || st.drafted_input != lane.tok0 ||
             st.cache.latent.size() != lane.position ||
-            lane.position < 1 || lane.position >= lane.context - 1 ||
+            lane.position < 1 || (lane.context > 0 && lane.position >= lane.context - 1) ||
             lane.tok0 >= vocabulary || lane.draft1 >= vocabulary) {
             throw std::invalid_argument("invalid GLM NextN batch verification frontier");
         }
@@ -1486,7 +1486,7 @@ std::vector<Step> verify_mtp2_batch(
             const uint32_t committed = accepted ? 2u : 1u;
             const uint32_t current = accepted ? row1_pick : next;
             const bool draft_next = !terminal(current) &&
-                lane.position + static_cast<int>(committed) < lane.context;
+                (lane.context <= 0 || lane.position + static_cast<int>(committed) < lane.context);
 
             lane_accepted[n] = accepted;
             lane_committed[n] = committed;

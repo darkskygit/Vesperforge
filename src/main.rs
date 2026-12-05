@@ -31,7 +31,7 @@ Options:
   --system TEXT      System message
   --model PATH       Checkpoint directory (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
   --image PATH       Attach an image (repeat to attach multiple images)
-  --max-tokens N     Maximum generated tokens (default: 128)
+  --max-tokens N     Maximum generated tokens (default: until EOS in --prompt, 128 in --requests)
   --glm-sparse-nax    Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
   --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB (auto runs pick a
                      default budget that this host admits)
@@ -64,7 +64,7 @@ struct Options {
     prompt: PromptInput,
     system: Option<String>,
     images: Vec<PathBuf>,
-    max_tokens: usize,
+    max_tokens: Option<usize>,
     glm_wired_gib: Option<u64>,
     glm_sparse_nax: bool,
     thinking: bool,
@@ -193,7 +193,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     let mut prompt_file = None;
     let mut system = None;
     let mut images = Vec::new();
-    let mut max_tokens = DEFAULT_MAX_TOKENS;
+    let mut max_tokens = None;
     let mut glm_wired_gib = None;
     let mut glm_sparse_nax = false;
     let mut thinking = false;
@@ -225,11 +225,13 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             "--system" => system = Some(text()?),
             "--image" => images.push(PathBuf::from(value()?)),
             "--max-tokens" => {
-                max_tokens = text()?
+            max_tokens = Some(
+                text()?
                     .parse::<usize>()
                     .ok()
                     .filter(|&count| count > 0)
-                    .ok_or("--max-tokens requires a positive integer")?;
+                    .ok_or("--max-tokens requires a positive integer")?,
+            );
             }
             "--requests" => requests = Some(PathBuf::from(value()?)),
             "--stream" => stream = true,
@@ -272,7 +274,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             model,
             requests,
             streams: streams.unwrap_or(2),
-            max_tokens,
+            max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             glm_wired_gib,
             glm_sparse_nax,
             mtp: mtp == Some(MtpMode::Draft),
@@ -418,10 +420,26 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let prompt_tokens = multimodal
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
-    let context_len = context_len(prompt_tokens, options.max_tokens)?;
     let model = policy.load.load_single(&model_path)?;
-    let mut session = model.session(context_len)?;
-    session.set_plan(precision::resolve(options.precision, model.kind(), context_len, 1))?;
+    let (mut session, max_tokens, plan_context) = match options.max_tokens {
+        Some(limit) => {
+            let context_len = context_len(prompt_tokens, limit)?;
+            (model.session(context_len)?, limit, context_len)
+        }
+        None => {
+            let max_context = model.max_context();
+            let remaining = max_context
+                .checked_sub(prompt_tokens)
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "Prompt length ({prompt_tokens}) reaches or exceeds the model context window ({max_context})"
+                    )
+                })?;
+            (model.session_unbounded()?, remaining, prompt_tokens.max(1))
+        }
+    };
+    session.set_plan(precision::resolve(options.precision, model.kind(), plan_context, 1))?;
     if options.mtp != MtpMode::Off {
         session.enable_mtp()?;
     }
@@ -441,7 +459,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let mut stream = chat.tokenizer.decode_stream(true);
     let mut streamed = String::new();
 
-    for index in 0..options.max_tokens {
+    for index in 0..max_tokens {
         if chat.is_eos(next_token) {
             stop_reason = "eos";
             break;
@@ -454,8 +472,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             output.flush()?;
             streamed.push_str(&text);
         }
-        if index + 1 < options.max_tokens {
-            next_token = decoder.next(&mut session, next_token, options.max_tokens - index - 1)?;
+        if index + 1 < max_tokens {
+            next_token = decoder.next(&mut session, next_token, max_tokens - index - 1)?;
         }
     }
 
@@ -583,6 +601,11 @@ mod batch_cli_tests {
         };
         assert!(!default.glm_sparse_nax);
         assert!(nax.glm_sparse_nax);
+        assert_eq!(default.max_tokens, None);
+        let Command::Run(capped) = parse(&["--prompt", "hello", "--max-tokens", "4096"]).unwrap() else {
+            panic!("expected single chat");
+        };
+        assert_eq!(capped.max_tokens, Some(4096));
     }
 
     #[test]

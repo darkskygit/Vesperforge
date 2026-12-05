@@ -71,6 +71,24 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             if (layer.linear) {
                 const auto name = layer.prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, input, true);
+                std::array<AttentionCache*, gdn_multistep::max_split_lanes> caches{};
+                if (width <= caches.size()) {
+                    for (size_t n = 0; n < width; ++n) {
+                        caches[n] = &lanes[n].session->layers[i].dense.delta;
+                    }
+                    if (auto out = attention_detail::delta_state_rows(
+                            w, name, projected, {caches.data(), width}, 2,
+                            attention_detail::DeltaVariant::DenseQwen, fused_gdn,
+                            [&](int n, int, const AttentionCache& row0) {
+                                auto& mark = saved[i * width + n];
+                                mark.conv_tail = row0.conv_tail;
+                                mark.recurrent = row0.recurrent;
+                                pending.keep(*mark.conv_tail);
+                                pending.keep(*mark.recurrent);
+                            })) {
+                        return w.linear(*out, name + ".out_proj", true);
+                    }
+                }
                 for (size_t n = 0; n < width; ++n) {
                     auto& cache = lanes[n].session->layers[i].dense;
                     auto& mark = saved[i * width + n];

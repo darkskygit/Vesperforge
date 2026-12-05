@@ -126,7 +126,7 @@ for (const [p, w, h] of [["dist/og.png", 1200, 630], ["dist/apple-touch-icon.png
 }
 // og.png prints figures from benchmarks.js: it must have been drawn from the data as it is now.
 const og = existsSync(join(root, "dist/og.png")) && png("dist/og.png");
-if (og && og.text["vesperforge:og"] !== ogReadouts().key) fail(`dist/og.png was drawn from other figures or another mark (run npm run og):\n  png:  ${og.text["vesperforge:og"]}\n  data: ${ogReadouts().key}`);
+if (og && og.text["vesperforge:og"] !== ogReadouts().key) fail(`dist/og.png was drawn from other figures, another mark or another preview layout (run npm run og):\n  png:  ${og.text["vesperforge:og"]}\n  data: ${ogReadouts().key}`);
 if (!existsSync(join(root, "dist/favicon.svg"))) fail("dist/favicon.svg is missing");
 else if (!read("dist/favicon.svg").includes(`d="${markPath()}"`)) fail(`dist/favicon.svg is not mark "${MARK}" (run npm run og)`);
 

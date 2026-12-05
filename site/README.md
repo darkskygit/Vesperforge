@@ -38,9 +38,12 @@ the one the header and footer render at build time (`<!-- render:brand-mark -->`
 
 `npm run og` draws `public/og.png` (1200 × 630, `og:image` and `twitter:image`),
 `public/apple-touch-icon.png` (180 × 180) and `public/favicon.svg` from that mark, the tokens and
-the site's fonts, with the hero figures from `src/data/benchmarks.js`. The name, mark and line sit
-in the middle 630 × 630, so chat apps that crop the preview to a centered square keep them whole;
-the figures sit outside it and drop out whole. `npm run og -- --mark=b --out=shots/b` draws a
+the site's fonts, with the hero figures from `src/data/benchmarks.js`. The mark, the name, a short
+line and one plate of three figures sit in a single block under 600 px wide in the middle, so chat
+apps that crop the preview to a centered square (often shown at 108 px) keep all of it, and the
+ground is never near-black, so the card keeps its edge on dark chat themes. `OG_THEME` in
+`src/brand.js` picks the layout (`x` anodized silver, `y` white spec card on silver, `z` cobalt);
+`npm run og -- --og-theme=z --out=shots/z` or `npm run og -- --mark=b --out=shots/b` draws a
 candidate elsewhere. og.png carries the figures it was drawn from; `npm run check` fails when
 `benchmarks.js` or `MARK` changes without a redraw.
 

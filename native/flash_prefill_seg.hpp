@@ -230,7 +230,7 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         row_map.dtype() == mx::uint32 ? row_map : mx::astype(row_map, mx::uint32), false);
     const auto gate_tiles = gp::scan_tiles(sorted_ids, experts, gate_plan);
     auto activated = gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, gate_tiles, routes);
-    const auto down_tiles = down_tiles_for(sorted_ids, experts, gate_tiles, down_plan);
+    const auto down_tiles = flash_prefill_seg::down_tiles_for(sorted_ids, experts, gate_tiles, down_plan);
     ++usage.calls;
     usage.routed_rows += routes;
     count(usage.gate_up_bm, gate_plan);

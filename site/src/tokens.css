@@ -126,6 +126,36 @@
   --t-fast: 140ms;
 }
 
+/*
+ * The link preview (scripts/render-og.mjs). Chat apps show og.png on light and dark chrome alike,
+ * so no theme may be near-black: X is the site's light ground in anodized silver, Y a white spec
+ * card on silver, Z the cobalt of the accent, dark enough for white text at 9:1.
+ */
+:root {
+  --og-x-top: oklch(0.968 0.003 100);
+  --og-x-bottom: oklch(0.930 0.004 100);
+  --og-x-frame: oklch(0.845 0.004 100);
+  --og-x-tick: oklch(0.640 0.004 100);
+  --og-x-sheen: oklch(1 0 0 / 0.75);
+  --og-x-lead: oklch(0.966 0.015 252);
+
+  --og-y-ground: oklch(0.935 0.004 265);
+  --og-y-ground-2: oklch(0.905 0.005 265);
+  --og-y-card: oklch(1 0 0);
+  --og-y-line: oklch(0.875 0.004 265);
+  --og-y-shadow: oklch(0.25 0.01 265 / 0.10);
+
+  --og-z-top: oklch(0.455 0.170 258);
+  --og-z-bottom: oklch(0.355 0.140 260);
+  --og-z-ink: oklch(1 0 0);
+  --og-z-ink-2: oklch(0.900 0.040 255);
+  --og-z-ink-3: oklch(0.820 0.060 255);
+  --og-z-line: oklch(1 0 0 / 0.26);
+  --og-z-grid: oklch(1 0 0 / 0.055);
+  --og-z-glass: oklch(1 0 0 / 0.09);
+  --og-z-tile: oklch(1 0 0 / 0.12);
+}
+
 @media (max-width: 639.98px) {
   :root {
     --gutter: 16px;

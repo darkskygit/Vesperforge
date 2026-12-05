@@ -38,7 +38,7 @@ struct Usage {
     uint64_t weighted_sum_calls = 0;
     uint64_t routed_rows = 0;
     uint64_t seg_probe_passed = 0;
-    uint64_t seg_calls = 0;     // gate/up + down on one shared 128-row tile list
+    uint64_t seg_calls = 0;     // gate/up + down on segmented tiles
     uint64_t seg_fallbacks = 0; // eligible calls left on the 64-row path
     uint64_t route_sort_calls = 0;
 };
@@ -363,6 +363,7 @@ struct Plan {
 
 inline constexpr int seg_gx = 32;
 inline constexpr Plan seg128{0, 128, 128, seg_gx, 8192};
+inline constexpr Plan seg96{0, 96, 128, seg_gx, 0};
 
 inline Plan plan_for(int routes, int experts, int k, int n) {
     if (k % 64 || n % 64) {
@@ -382,6 +383,24 @@ inline Plan plan_for(int routes, int experts, int k, int n) {
         return {1, 96, 64, seg_gx, 0};
     }
     return seg128;
+}
+
+inline Plan gate_up_plan_for(int routes, int experts, int k, int n) {
+    const auto stock = plan_for(routes, experts, k, n);
+    if (stock != seg128 && k == hidden && n == 2 * intermediate &&
+        routes >= 80 * experts) {
+        return seg96;
+    }
+    return stock;
+}
+
+inline Plan down_plan_for(int routes, int experts, int k, int n, Quant quant) {
+    const auto stock = plan_for(routes, experts, k, n);
+    if (stock != seg128 && k == intermediate && n == hidden &&
+        quant.group_size == 64 && quant.bits == 4 && routes >= 80 * experts) {
+        return seg96;
+    }
+    return stock;
 }
 
 inline bool seg_requested() {
@@ -413,8 +432,7 @@ inline const std::string& seg_header() {
 }
 
 // Expert-major (row_start, expert, rows, 0) tiles of at most plan.bm sorted
-// rows of one expert. One list serves gate/up and down: both read the same
-// sorted routes.
+// rows of one expert. Projections with the same row tile share a list.
 struct Tiles {
     Array tiles;
     Array count;
@@ -434,6 +452,14 @@ inline Tiles scan_tiles(const Array& sorted_ids, int experts, Plan plan,
         {{max_tiles * 4}, {1}}, {mx::uint32, mx::uint32}, {1024, 1, 1}, {1024, 1, 1},
         {{"BM", plan.bm}, {"MAXE", experts}}, std::nullopt, false, stream);
     return {std::move(out[0]), std::move(out[1]), max_tiles, plan};
+}
+
+inline Tiles down_tiles_for(const Array& sorted_ids, int experts, const Tiles& gate_tiles,
+                            Plan down_plan) {
+    if (down_plan.bm == gate_tiles.plan.bm) {
+        return {gate_tiles.tiles, gate_tiles.count, gate_tiles.max_tiles, down_plan};
+    }
+    return scan_tiles(sorted_ids, experts, down_plan);
 }
 
 inline std::tuple<int, int, int> seg_grid(const Tiles& tiles, int n) {
@@ -730,27 +756,28 @@ inline bool seg_available(Plan plan) {
     if (!seg_requested() || !available()) {
         return false;
     }
-    static std::vector<std::pair<Plan, bool>> verdicts;
-    for (const auto& [seen, passed] : verdicts) {
-        if (seen == plan) {
-            return passed;
+    const auto probe = [](Plan candidate) {
+        try {
+            return seg_probe(candidate, mx::new_stream(mx::default_device()));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
+            return false;
         }
-    }
+    };
     bool passed = false;
-    try {
-        passed = seg_probe(plan, mx::new_stream(mx::default_device()));
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
+    if (plan == seg128) {
+        static const bool ready = probe(seg128);
+        passed = ready;
+    } else if (plan == seg96) {
+        static const bool ready = probe(seg96);
+        passed = ready;
     }
-    verdicts.emplace_back(plan, passed);
     usage.seg_probe_passed = passed;
     return passed;
 }
 
-// Routed experts of the sorted prefill MoE (gate/up, clamped SwiGLU and
-// down) on one tile list when the mean rows per expert reach the 128-row
-// segmented schedule. Returns the sorted down rows [routes, 1, hidden], or
-// nullopt to keep the 64-row gate/up kernel and stock down projection.
+// Routed experts of the sorted prefill MoE. The gate/up and down projections
+// use independently selected plans and share the scan when their row heights match.
 inline std::optional<Array> routed(const Weights& weights, const std::string& prefix,
                                    const Array& tokens, const Array& ids, const Array& row_map) {
     if (tokens.ndim() != 2 || tokens.shape(0) <= 0 || !seg_requested()) {
@@ -792,12 +819,9 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         d.biases.shape() != d.scales.shape()) {
         return std::nullopt;
     }
-    // Both products must land on the 128-row schedule to share its tile list.
-    const auto plan = plan_for(routes, experts, k, n * 2);
-    if (plan != seg128 || plan_for(routes, experts, n, d.weight.shape(1)) != seg128) {
-        return std::nullopt;
-    }
-    if (!seg_available(plan)) {
+    const auto gate_plan = gate_up_plan_for(routes, experts, k, n * 2);
+    const auto down_plan = down_plan_for(routes, experts, n, d.weight.shape(1), dq);
+    if ((gate_plan != seg128 && gate_plan != seg96) || !seg_available(gate_plan)) {
         ++usage.seg_fallbacks;
         return std::nullopt;
     }
@@ -805,13 +829,18 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
         ids.dtype() == mx::uint32 ? ids : mx::astype(ids, mx::uint32), false);
     auto mapped_rows = mx::contiguous(
         row_map.dtype() == mx::uint32 ? row_map : mx::astype(row_map, mx::uint32), false);
-    const auto tiles = scan_tiles(sorted_ids, experts, plan);
-    auto activated = seg_gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, tiles, routes,
-                                 64, 4);
-    ++usage.seg_calls;
+    const auto gate_tiles = scan_tiles(sorted_ids, experts, gate_plan);
+    auto activated = seg_gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, gate_tiles,
+                                 routes, 64, 4);
     ++usage.gate_up_calls;
     usage.routed_rows += routes;
-    return seg_down(activated, d, tiles, dq.group_size, dq.bits);
+    if (down_plan != gate_plan && !seg_available(down_plan)) {
+        ++usage.seg_fallbacks;
+        return weights.expert(activated, sorted_ids, down, true);
+    }
+    const auto down_tiles = down_tiles_for(sorted_ids, experts, gate_tiles, down_plan);
+    ++usage.seg_calls;
+    return seg_down(activated, d, down_tiles, dq.group_size, dq.bits);
 }
 
 inline std::optional<Array> activate(const Weights& weights, const std::string& prefix,

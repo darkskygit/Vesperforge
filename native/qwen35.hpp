@@ -562,6 +562,18 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
     if (linear) {
         const auto name = prefix + ".linear_attn";
         const auto projected = attention_detail::delta_inputs(weights, name, input, exact_lanes);
+        std::array<AttentionCache*, gdn_multistep::max_split_lanes> caches{};
+        if (lanes.size() <= caches.size()) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                caches[i] = &lanes[i].cache->delta;
+            }
+            if (auto out = attention_detail::delta_state_rows(
+                    weights, name, projected, {caches.data(), lanes.size()}, 1,
+                    attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled())) {
+                ++shared_attention_layers[0];
+                return weights.linear(*out, name + ".out_proj", exact_lanes);
+            }
+        }
         for (int i = 0; i < static_cast<int>(lanes.size()); ++i) {
             states.push_back(attention_detail::delta_state(
                 weights, name, projected.lane(i), lanes[i].cache->delta,

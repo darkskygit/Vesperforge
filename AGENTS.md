@@ -1,0 +1,164 @@
+# Working on Vesperforge (for agents)
+
+These rules apply to the whole repository. `README.md` is the user manual. `docs/architecture.md` and the other
+files in `docs/` are the subsystem specifications. Read the section you touch before you change its code.
+
+## The parts
+
+- `src/`: the `vesperforge` crate (root `Cargo.toml`). It owns the CLI (`src/main.rs`), admission, tokenization, chat
+  templates and dialects, grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`,
+  `src/batch.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
+  (`src/load_policy.rs`) and the `F_NOCACHE` context store (`src/context_store/`). `src/bin/` holds the image,
+  upscale, benchmark, quality and lossy-gate tools.
+- `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,
+  Chat Completions and image-job daemon. Its wire contract is `docs/text-api.md`, `docs/runtime.md` and
+  `docs/operations.md`.
+- `native/`: C++20 model graphs and Metal kernels on Apple MLX, behind a small C ABI (`native/mlx_ffi.cpp`).
+  `build.rs` compiles the translation units it lists and links MLX from `MLX_ROOT`.
+- `native/vendor/`: adapted third-party Metal kernels. Each file keeps its upstream license.
+- `tests/`: `native_*.cpp` operator parity suites, Rust integration tests and Python harness tests.
+  `crates/vf-serve/tests/` holds the daemon tests.
+- `tools/`: validation, quality, benchmark and lossy-gate harnesses, and `tools/release.sh`.
+- `site/`: the `vesperforge.dev` page and its Cloudflare Worker. `site/README.md` holds its rules.
+- `Formula/vesperforge.rb` and `.github/workflows/release.yml`: the Homebrew formula and the tagged release build.
+
+## Keep these files true
+
+- If a change makes a path, command, flag or invariant in this file, `README.md`, `docs/` or `site/README.md` false,
+  update that file in the same commit.
+- Put a rule here once, short, with its reason. Do not repeat code or comments. Do not add dates or names.
+- Keep code, comments, docs and commit messages free of internal process words: iteration numbers, review roles,
+  agent or tool names, machine names, private paths and private checkpoint names.
+
+## Engine rules
+
+### Full context, no fixed ceilings
+
+- Support the full `max_position_embeddings` from the checkpoint's `config.json` (1M tokens and more). Never hardcode
+  a context ceiling such as 200K or 256K in the scheduler, the FFI or a kernel. A limit comes from the checkpoint, the
+  request or the memory budget.
+- `--prompt` generates until EOS or the end of the context. Do not add a fixed default token cap to it.
+- Grow KV and index buffers on demand (`native/kv_capacity.hpp`). Never preallocate the full context.
+- A selection mask or index that can exceed one machine word must keep a multi-word path. Keep the single-word fast
+  path beside it.
+
+### Exact by default
+
+- `Plan::EXACT` is bit-exact: same input, same tokens, on every width and every run. A fused kernel enters the
+  `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph.
+- Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
+  `native/precision_env.hpp`. That header is for test and probe harnesses only.
+- Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated
+  from lossy requests.
+- A lossy plan is an explicit `Plan` bit. It enters `AUTO_CERTIFIED` only after `tools/lossy_gate.py` (which drives
+  `vesperforge-lossy-gate`) and the paired real-session check `tools/session_bench_eval.py` both pass. A lossy lane
+  must roll back to the exact plan through `SessionTransaction` (`native/session_transaction.hpp`) without a copy.
+- `VESPERFORGE_*` variables select the stock control in an A/B run. The default is the qualified path. Document each
+  one next to the code that reads it.
+
+### Delete what does not pay
+
+- Before a change lands, remove each experimental path, flag or kernel that measured no gain (`<= 0`) or that no
+  default reaches. Do not keep dead code for later.
+- Fix the structure, not the symptom. Prefer a smaller design over a new layer. Do not stack fallbacks or workarounds.
+- Do not add reserved fields, unused interfaces or fallback branches that hide an error.
+
+### Concurrency and unified memory
+
+- Serve concurrent streams with ragged cohort prefill and batched decode. Never fall back to serial queues. Never turn
+  off MTP to make batching work.
+- Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`) and keeps each row's
+  reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
+- Design a kernel from the unified-memory limits: bandwidth, SLC reuse, register pressure and sync fences
+  (`docs/architecture.md`, section 5).
+- A run must not swap. Do not trade throughput for a fixed memory line without a measured cost per GiB. The wired and
+  admission budgets live in `src/load_policy.rs` and `src/governor.rs`.
+
+## Build and test
+
+This repository has no pull-request CI. Run the checks for what you changed before you push.
+
+```sh
+export MLX_ROOT=/path/to/mlx                     # tools/release.sh mlx <dir> fetches the pinned MLX
+RUSTFLAGS="-D warnings" cargo build --workspace --bins --release --locked
+DYLD_LIBRARY_PATH="$MLX_ROOT/lib" cargo test --workspace --lib --bins --tests --release --locked
+python3 -B -m unittest discover -s tests -p 'test_*.py'
+```
+
+- A change in `native/` runs the `tests/native_*.cpp` suites for the operators it touches. The build command is in the
+  header of each file.
+- A new native translation unit goes into the file list in `build.rs`. A new C ABI entry point that a binary must keep
+  goes into the `-Wl,-u` list in `build.rs`.
+- Keep tests deterministic with fixed seeds and synthetic weights. Never add sleeps, retries or longer timeouts to hide
+  a flaky result. Find the uncontrolled input and remove it.
+- Give each test a name that matches what it asserts. Put similar cases in one table-driven test.
+
+### Tiered verification and benchmark discipline
+
+Run the narrowest check that proves or falsifies a change before escalating to full builds or long-context benchmarks:
+
+1. **Tier 0 (local iteration, under 90s):** Build only the touched binary (`cargo build --release --bin vesperforge`)
+   and run filtered unit tests (`cargo test --release <filter>`). Compile and run only the `tests/native_*.cpp` suites
+   whose `#include` graph touches the edited headers. Keep correctness suites free of millisecond wall-clock assertions
+   that flake on shared hosts; measure speed in dedicated benchmark probes.
+2. **Tier 1 (short-window signal gate, 1 to 3 min):** Never test a decode, MTP, sampling or MoE dispatch change by
+   prefilling 200K or 1M tokens first. Measure acceptance rate and decode speed on a 4K to 16K prompt (256 generated
+   tokens) or restore a saved `ContextStore` segment snapshot for zero-prefill long-context decode. Measure prefill
+   kernel changes on 16K to 32K tokens (four to eight steady-state chunks). Drop any change that regresses or gains
+   `<= 0.5%` at Tier 1.
+3. **Tier 2 (targeted cell re-run):** When a batch of changes trims a branch or tunes one model's kernel, re-run only
+   the benchmark cells whose code path changed. Key benchmark caches by per-model source inputs or explicit cell
+   filters rather than whole-binary hashes, so CLI, docs, `site/` or single-model edits never invalidate unrelated
+   model baselines. Run a single 200K or 1M cell mid-iteration only when the change targets full-window paging, memory
+   watermarks or cross-chunk attention.
+4. **Tier 3 (release gate, once per batch):** Run the full workspace build and test suite, all `tests/native_*.cpp`
+   parity suites and the full 8-cell 200K/1M matrix once, after all positive changes are locked, zero-gain branches are
+   deleted and CLI/docs updates are assembled.
+
+## Numbers and the site
+
+- `README.md` (section Performance) and `site/src/data/benchmarks.js` hold one data set. Change both in the same commit.
+- Publish only numbers from release binaries with default flags (`--precision auto`) and no environment overrides.
+  Give absolute values. Keep rows that did not improve.
+- After a change to `site/src/data/benchmarks.js` or `site/src/brand.js`, run:
+
+  ```sh
+  cd site && npm ci && npm run og && npm run build && npm test && npm run check
+  ```
+
+  `site/public/og.png` carries the figures it was drawn from. `npm run check` fails when they differ from the data.
+- For visual changes in `site/`, attach before-and-after screenshots to the pull request, plus a short video for motion
+  or timing changes. Never commit pull-request-only assets.
+
+## Licenses and data
+
+- Vesperforge is `AGPL-3.0-only`. Take third-party code only under a license that `THIRD_PARTY.md` shows to be
+  compatible (Apache-2.0 or MIT). Put it under `native/vendor/` with its `SPDX-License-Identifier` line, the SHA-256 of
+  the upstream source and its license text, and add a row to `THIRD_PARTY.md`.
+- A file outside `native/vendor/` that adapts an upstream algorithm says so in a header comment and is listed in
+  `THIRD_PARTY.md`.
+- Never commit model weights, `.metallib` files, private session corpora, real user prompts, credentials or files from
+  private machines. `.gitignore` excludes the usual paths. Tests and docs use synthetic data and fictional values.
+
+## Commits and history
+
+- Write commit messages in English. Use one line: `{type}({scope}): {summary}`. Types: `feat`, `fix`, `perf`,
+  `refactor`, `test`, `docs`, `build`, `ci`, `chore`. The scope is the area changed (for example `serve`, `cli`,
+  `glm`, `qsa`, `site`, `release`). Start the summary with a lowercase imperative verb and say what changed.
+  Example: `fix(cli): generate --prompt until EOS`.
+- Do not name the project in the summary. Do not use marketing words (fast, powerful, seamless) or internal design
+  names that the code does not use.
+- Write prose in docs, comments, error messages and commit messages in plain active-voice English: one name per thing,
+  short common words, no semicolons and no em or en dashes.
+- Add no trailers and no body: no `Co-authored-by`, no tool or model attribution.
+- Author and committer are `DarkSky <darksky2048@gmail.com>`.
+- Never force-push `main` and never rewrite published history. Squash each batch of work into one commit and append it.
+
+## Releases
+
+- `Cargo.toml` and `crates/vf-serve/Cargo.toml` carry the same version. `.github/workflows/release.yml` fails when they
+  differ or when the tag is not `v<version>`.
+- Push the tag `v<version>` to build, test, package and publish the archive. After the release, set the new URL and
+  `sha256` in `Formula/vesperforge.rb` in a separate `chore(release)` commit.
+- The MLX pin lives in `tools/release.sh` (`MLX_VERSION`, `MLX_WHEEL_SHA256`). Change `README.md`, `THIRD_PARTY.md`
+  and the release notes in `.github/workflows/release.yml` with it.

@@ -782,6 +782,7 @@ impl TextEngineBackend for NativeText {
             .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
         let checkpoint = self.checkpoint.clone();
         let chat = self.chat.clone();
+        let explicit_limit = !request.generate || request.sampling.max_output_tokens.is_some();
         let sampling = request.sampling;
         Ok(Prepared {
             memory: Memory {
@@ -798,7 +799,11 @@ impl TextEngineBackend for NativeText {
                         .ok_or_else(unavailable)
                 })?;
                 let session = OwnedSession::try_new(model, |model| {
-                    let mut session = model.session(size as usize)?;
+                    let mut session = if explicit_limit {
+                        model.session(size as usize)?
+                    } else {
+                        model.session_unbounded()?
+                    };
                     session.set_stop_ids(&terminal);
                     if model.mtp_loaded() && !special {
                         let _ = session.enable_mtp();

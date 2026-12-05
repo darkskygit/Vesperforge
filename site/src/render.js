@@ -4,7 +4,7 @@
 // and no layout shift. Bars are SVG rects sized by attribute: the CSP allows no style attributes.
 
 import { machine, engines, abortGiB, models, upscalers, hero } from "./data/benchmarks.js";
-import { brandMark, MARK } from "./brand.js";
+import { brandMark, MARK, OG_THEME } from "./brand.js";
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -171,13 +171,13 @@ export function memoryMap() {
 
 /** The model list: what runs, what it takes, and where it was measured. */
 export function modelList() {
-  const rows = [...models.map((m) => ({ name: m.name, kind: m.kind, inputs: m.inputs, context: m.image ? m.context : `${m.context} tokens` })), upscalers]
+  const rows = [...models.map((m) => ({ name: m.name, kind: m.kind, inputs: m.inputs, weights: m.weights, context: m.image ? m.context : `${m.context} tokens` })), upscalers]
     .map(
       (m) =>
-        `<li class="model-row"><span class="model-name">${esc(m.name)}</span><span class="model-kind">${esc(m.kind)}</span><span class="model-inputs">${esc(m.inputs)}</span><span class="model-ctx">${esc(m.context)}</span></li>`,
+        `<li class="model-row"><span class="model-name">${esc(m.name)}</span><span class="model-kind">${esc(m.kind)}</span><span class="model-inputs">${esc(m.inputs)}</span><span class="model-weights">${esc(m.weights)}</span><span class="model-ctx">${esc(m.context)}</span></li>`,
     )
     .join("");
-  return `<div class="model-row model-row-head" aria-hidden="true"><span>Model</span><span>Kind</span><span>Inputs</span><span>Tested at</span></div><ul class="model-list" aria-label="Supported models">${rows}</ul>`;
+  return `<div class="model-row model-row-head" aria-hidden="true"><span>Model</span><span>Kind</span><span>Inputs</span><span>Weights (SafeTensors)</span><span>Tested at</span></div><ul class="model-list" aria-label="Supported models">${rows}</ul>`;
 }
 
 /** The model names, for the strip under the hero. */
@@ -202,17 +202,28 @@ export function ogReadouts() {
   const m = modelById(hero.model);
   const one = m.runs[1];
   const four = m.runs[4];
+  const batchRatios = models
+    .filter((x) => !x.image && x.runs[4]?.omlx && !x.runs[4].omlx.aborted)
+    .map((x) => ({ model: x, ratio: x.runs[4].vf.decode / x.runs[4].omlx.decode }))
+    .sort((a, b) => a.ratio - b.ratio);
+  const maxBatch = batchRatios[batchRatios.length - 1];
+  const minBatch = batchRatios[0];
   const readouts = {
     model: m.name,
     context: m.context,
+    prefill: Math.round(one.vf.prefill).toLocaleString("en-US"),
     decode: num(one.vf.decode),
     lead: `${gain(one.vf.decode, one.omlx.decode)} vs ${engines.omlx.name}`,
     fourDecode: num(four.vf.decode),
+    maxSpeedup: `${num(maxBatch.ratio)}×`,
+    speedupNote: `${num(minBatch.ratio)}× GLM, ${num(maxBatch.ratio)}× Qwen at ${maxBatch.model.context}`,
     fourNote: four.omlx?.aborted ? `${engines.omlx.name} stopped at ${abortGiB} GiB` : `${engines.omlx.name} ${num(four.omlx.decode)}`,
     memory: num(one.vf.memory),
     machine: `${machine.name}, ${machine.chip}, ${machine.memoryGiB} GB`,
+    chip: machine.chip.replace(/^Apple /, ""),
+    box: `${machine.name}, ${machine.memoryGiB} GB`,
   };
-  return { ...readouts, key: `mark=${MARK};${Object.entries(readouts).map(([k, v]) => `${k}=${v}`).join(";")}` };
+  return { ...readouts, key: `mark=${MARK};og=${OG_THEME};${Object.entries(readouts).map(([k, v]) => `${k}=${v}`).join(";")}` };
 }
 
 export const blocks = { "brand-mark": () => brandMark(), "brand-mark-sm": () => brandMark("brand-mark brand-mark-sm"), "bench-note": benchNote, benchmarks, "full-table": fullTable, "hero-readout": heroReadout, "memory-map": memoryMap, models: modelList, "model-strip": modelStrip };

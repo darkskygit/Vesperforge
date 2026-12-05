@@ -1297,6 +1297,18 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     if (segments.empty() || segments.size() > 16) {
         throw std::invalid_argument("invalid prefill cohort size");
     }
+    if (model.glm && segments.size() > 1 &&
+        std::all_of(segments.begin(), segments.end(), [](const VfCohortSegment& seg) {
+            return (seg.flags & vf_cohort_emit_seed) != 0;
+        })) {
+        if (seeds.size() < segments.size()) {
+            throw std::invalid_argument("invalid GLM tail cohort seed buffer");
+        }
+        for (size_t i = 0; i < segments.size(); ++i) {
+            prefill_cohort(model, segments.subspan(i, 1), seeds.subspan(i, 1));
+        }
+        return;
+    }
     auto phase = PrefillClock::now();
     std::vector<CohortView> views;
     std::vector<uint32_t> tokens;
@@ -1394,12 +1406,19 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
     }
     if (glm_embedded) {
+        // One cohort observation folds every session's NextN rows with a single
+        // fused norm launch and joined projections when the segments allow it.
+        std::vector<glm_mtp::ObserveView> observe_views;
+        observe_views.reserve(views.size());
         for (size_t i = 0; i < views.size(); ++i) {
             if (glm_raw[i]) {
                 const auto& view = views[i];
-                glm_mtp::observe(model.weights, *view.session.glm_mtp_state, *glm_raw[i],
-                                 view.slice(*glm_embedded), view.tokens.front());
+                observe_views.push_back({&*view.session.glm_mtp_state, *glm_raw[i],
+                                         view.slice(*glm_embedded), view.tokens.front()});
             }
+        }
+        if (!observe_views.empty()) {
+            glm_mtp::observe_cohort(model.weights, observe_views);
         }
     }
 }
@@ -1608,6 +1627,16 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
             if (layer.linear) {
                 const auto name = layer.prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, input, true);
+                AttentionCache* const delta = &cache.delta;
+                if (auto both = attention_detail::delta_state_rows(
+                        w, name, projected, {&delta, 1}, 2,
+                        attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled(),
+                        [&](int, int, const AttentionCache& row0) {
+                            saved[i].conv_tail = row0.conv_tail;
+                            saved[i].recurrent = row0.recurrent;
+                        })) {
+                    return w.linear(*both, name + ".out_proj", true);
+                }
                 auto first = attention_detail::delta_state(
                     w, name, projected.lane(0), cache.delta,
                     attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled());
@@ -1974,6 +2003,15 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
                 const auto name = prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                 const bool fused = gdn::decode_enabled();
+                AttentionCache* const cache = &state.attention;
+                if (auto both = attention_detail::delta_state_rows(
+                        w, name, projected, {&cache, 1}, 2,
+                        attention_detail::DeltaVariant::FlashNext, fused,
+                        [&](int, int, const AttentionCache& row0) {
+                            after_first[i] = transaction::capture(row0);
+                        })) {
+                    return w.linear(*both, name + ".out_proj", true);
+                }
                 auto first = attention_detail::delta_state(
                     w, name, projected.lane(0), state.attention,
                     attention_detail::DeltaVariant::FlashNext, fused);
@@ -2272,6 +2310,18 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
                 const auto name = prefix + ".linear_attn";
                 const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                 const bool fused = gdn::decode_enabled();
+                std::array<AttentionCache*, max_lanes> caches{};
+                for (size_t n = 0; n < width; ++n) {
+                    caches[n] = &lanes[n].session->layers[i].attention;
+                }
+                if (auto rows = attention_detail::delta_state_rows(
+                        w, name, projected, {caches.data(), width}, 2,
+                        attention_detail::DeltaVariant::FlashNext, fused,
+                        [&](int n, int, const AttentionCache& row0) {
+                            after_first[i * width + n] = transaction::capture(row0);
+                        })) {
+                    return w.linear(*rows, name + ".out_proj", true);
+                }
                 for (size_t n = 0; n < width; ++n) {
                     auto& state = lanes[n].session->layers[i];
                     const int r = static_cast<int>(2 * n);
@@ -2947,6 +2997,18 @@ struct RestoreWarmupCounters {
     ~RestoreWarmupCounters() { counters = previous; }
 };
 
+// Compile the multi-row / multi-session GDN decode pipelines for this model's head count
+// and rate dtype at load, so the first verify or batched step has no Metal JIT.
+void prewarm_gdn_multistep(const Model& model, bool dense_variant) {
+    for (const auto& layer : model.layers) {
+        if (layer.linear) {
+            const auto& rate = model.weights.get(layer.prefix + ".linear_attn.A_log");
+            gdn_multistep::prewarm(rate.shape(0), dense_variant, rate.dtype());
+            return;
+        }
+    }
+}
+
 void prewarm_qwen27_decode(const Model& model) {
     if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
         return;
@@ -2997,6 +3059,7 @@ void prewarm_qwen27_decode(const Model& model) {
             }
         }
         mx::eval(roots);
+        prewarm_gdn_multistep(model, true);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Qwen27 decode prewarm failed: %s\n", error.what());
     }
@@ -3034,6 +3097,7 @@ void prewarm_flash_mtp(const Model& model) {
             }
         }
         mx::eval(roots);
+        prewarm_gdn_multistep(model, false);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Flash decode prewarm failed: %s\n", error.what());
     }
@@ -3974,7 +4038,7 @@ extern "C" void vf_flash_hc_v2_counts(uint64_t* out) noexcept {
 }
 
 extern "C" std::uint64_t vf_flash_gdn_decode_count() noexcept {
-    return vf::gdn::decode_calls;
+    return vf::gdn::decode_calls + vf::gdn_multistep::calls;
 }
 
 extern "C" std::uint64_t vf_flash_qsa_indexed_decode_count() noexcept {
