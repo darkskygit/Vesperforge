@@ -61,6 +61,11 @@ inline void restore(State& state, const Mark& mark) {
 
 inline void prewarm_pair(Weights& w);
 
+inline void (*&batch_prewarm_hook())(Weights&) {
+    static void (*hook)(Weights&) = nullptr;
+    return hook;
+}
+
 inline void prepare(Weights& w, Parameters& params) {
     // GLM VLM stores NextN under the canonical prefix. Also accept the two
     // NextN-only aliases oMLX recognizes, including their quant overrides.
@@ -457,6 +462,10 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_dense = dense_stock_m4_projection_calls;
     const auto saved_kda = glm_kda_decode::counts;
     const auto saved_hoisted = mla_hoisted_layers;
+    const auto saved_router = glm_router::counters;
+    const auto saved_moe = glm_decode_moe::counts;
+    const auto saved_moe_v2 = glm_decode_moe::v2_counts;
+    const auto saved_hc_prefill = glm_hc_prefill::counts;
     try {
         // Run the bitwise probes with the same FP32 Metal configuration as
         // exact decode. They publish their result once per process or thread.
@@ -526,6 +535,9 @@ inline void prewarm_pair(Weights& w) {
                 mla_hoist_status(w, p, *key, *value);
             }
         }
+        if (auto* hook = batch_prewarm_hook()) {
+            hook(w);
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: GLM NextN pair prewarm skipped: %s\n", error.what());
     }
@@ -543,6 +555,10 @@ inline void prewarm_pair(Weights& w) {
     dense_stock_m4_projection_calls = saved_dense;
     glm_kda_decode::counts = saved_kda;
     mla_hoisted_layers = saved_hoisted;
+    glm_router::counters = saved_router;
+    glm_decode_moe::counts = saved_moe;
+    glm_decode_moe::v2_counts = saved_moe_v2;
+    glm_hc_prefill::counts = saved_hc_prefill;
 }
 
 inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,

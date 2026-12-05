@@ -14,9 +14,10 @@ use std::time::Instant;
 
 use chat::{Chat, CliResult};
 use serde_json::json;
+use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
 use vesperforge::precision::{self, PrecisionMode};
 use vesperforge::sentinel::SentinelMode;
-use vesperforge::text::{TextError, TextModel, TextSession};
+use vesperforge::text::{TextError, TextSession};
 use vesperforge::vision::{self, Vision};
 
 const DEFAULT_MODEL: &str = "models/Qwen3.8-Flash-Next-oQ4e-mtp";
@@ -31,8 +32,9 @@ Options:
   --model PATH       Checkpoint directory (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
   --image PATH       Attach an image (repeat to attach multiple images)
   --max-tokens N     Maximum generated tokens (default: 128)
-  --glm-sparse-nax    Enable GLM long indexed NAX prefill
-  --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB
+  --glm-sparse-nax    Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
+  --glm-wired-gib N  GLM-only process-local Metal wired limit in GiB (auto runs pick a
+                     default budget that this host admits)
   --precision MODE   auto, exact or fast (default: auto; auto uses certified plans only)
   --sentinel MODE    Batch fallback sentinel: off, shadow or active (default: shadow)
   --thinking         Enable the checkpoint's reasoning mode
@@ -376,7 +378,30 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Ok(());
     }
 
+    // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
+    // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
+    let policy = load_policy::resolve(
+        &LoadPolicyInput {
+            entry: Entry::Prompt,
+            precision: options.precision,
+            mtp: options.mtp != MtpMode::Off,
+            glm_sparse_nax: options.glm_sparse_nax,
+            comparison: false,
+        },
+        &Checkpoint::probe(&model_path),
+        &EnvKnobs::from_env(),
+    );
+    let wired = match wired {
+        Some(budget) => Some(budget),
+        None if !policy.wired_candidates_gib.is_empty() => {
+            glm_wired::Budget::default_for_indexed_checkpoint(&model_path, policy.wired_candidates_gib)?
+        }
+        None => None,
+    };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
+    if let Some(bytes) = policy.cache_limit_bytes {
+        load_policy::exchange_cache_limit(bytes)?;
+    }
     let images = if options.images.is_empty() {
         Vec::new()
     } else {
@@ -394,15 +419,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
     let context_len = context_len(prompt_tokens, options.max_tokens)?;
-    let model = if options.glm_sparse_nax && options.mtp != MtpMode::Off {
-        TextModel::load_glm_sparse_nax_mtp(&model_path)?
-    } else if options.glm_sparse_nax {
-        TextModel::load_glm_sparse_nax(&model_path)?
-    } else if options.mtp != MtpMode::Off {
-        TextModel::load_mtp(&model_path)?
-    } else {
-        TextModel::load(&model_path)?
-    };
+    let model = policy.load.load_single(&model_path)?;
     let mut session = model.session(context_len)?;
     session.set_plan(precision::resolve(options.precision, model.kind(), context_len, 1))?;
     if options.mtp != MtpMode::Off {

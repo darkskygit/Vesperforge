@@ -38,7 +38,8 @@ inline Array batch_linear(const Weights& w, const std::string& name, const Array
                           ProjectionFamily family) {
     const int width = x.shape(0);
     const auto index = static_cast<std::size_t>(family);
-    if (w.has_fast(name)) {
+    const bool track_width = width >= 0 && width <= static_cast<int>(max_batch_lanes);
+    if (track_width && w.has_fast(name)) {
         return w.linear(x, name, true);
     }
     if (width >= 2 && w.has(name + ".scales")) {
@@ -46,12 +47,16 @@ inline Array batch_linear(const Weights& w, const std::string& name, const Array
         if (auto out = row_exact_qmv::project(
                 mx::contiguous(x), w.get(name + ".weight"), w.get(name + ".scales"),
                 w.get(name + ".biases"), quant.group_size, quant.bits)) {
-            ++batch_counts.shared[index][width];
+            if (track_width) {
+                ++batch_counts.shared[index][width];
+            }
             return *out;
         }
     }
 
-    batch_counts.fallback[index][width] += width;
+    if (track_width) {
+        batch_counts.fallback[index][width] += width;
+    }
     return map_rows(x, [&](int, const Array& row) { return w.linear(row, name); });
 }
 

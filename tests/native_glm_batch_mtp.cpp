@@ -1,0 +1,752 @@
+#include "glm_batch_mtp.hpp"
+#include "mlx/config.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+namespace mx = mlx::core;
+using namespace vf;
+namespace glm = glm53;
+
+void check(bool condition, const std::string& message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+Array random_bf16(const mx::Shape& shape, uint64_t seed, float scale = 0.25f) {
+    return mx::astype(
+        mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed)),
+        mx::bfloat16);
+}
+
+Array random_fp32(const mx::Shape& shape, uint64_t seed, float scale = 0.25f) {
+    return mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed));
+}
+
+std::tuple<Array, Array, Array> make_q4_tensors(
+    std::mt19937& rng, const mx::Shape& weight_shape, int groups_per_row, int bits = 4) {
+    const int64_t total_words = std::accumulate(
+        weight_shape.begin(), weight_shape.end(), int64_t{1}, std::multiplies<int64_t>{});
+    mx::Shape scale_shape = weight_shape;
+    scale_shape.back() = groups_per_row;
+    const int64_t total_groups = std::accumulate(
+        scale_shape.begin(), scale_shape.end(), int64_t{1}, std::multiplies<int64_t>{});
+
+    std::vector<uint32_t> packed(static_cast<size_t>(total_words));
+    for (auto& word : packed) {
+        word = rng();
+    }
+    const float denom = bits == 4 ? 16384.0f : 65536.0f;
+    const float bias_mul = bits == 4 ? -7.5f : -127.5f;
+    std::vector<float> scales(static_cast<size_t>(total_groups));
+    std::vector<float> biases(static_cast<size_t>(total_groups));
+    for (size_t i = 0; i < scales.size(); ++i) {
+        const float s = static_cast<float>(16 + (rng() % 97)) / denom;
+        scales[i] = s;
+        biases[i] = bias_mul * s;
+    }
+    auto out_w = Array(packed.data(), weight_shape, mx::uint32);
+    auto out_s = mx::astype(Array(scales.data(), scale_shape), mx::bfloat16);
+    auto out_b = mx::astype(Array(biases.data(), scale_shape), mx::bfloat16);
+    mx::eval(out_w, out_s, out_b);
+    return {std::move(out_w), std::move(out_s), std::move(out_b)};
+}
+
+void add_q_proj(Weights& w, std::mt19937& rng, const std::string& name, int out_dim, int in_dim,
+                int bits = 4, int group_size = 64) {
+    const int words = in_dim * bits / 32;
+    const int groups = in_dim / group_size;
+    auto [weight, scales, biases] = make_q4_tensors(rng, {out_dim, words}, groups, bits);
+    w.tensors.emplace(name + ".weight", std::move(weight));
+    w.tensors.emplace(name + ".scales", std::move(scales));
+    w.tensors.emplace(name + ".biases", std::move(biases));
+    if (bits != w.defaults.bits || group_size != w.defaults.group_size) {
+        w.overrides.emplace(name, Quant{group_size, bits});
+    }
+}
+
+void clone_proj(Weights& w, const std::string& dst, const std::string& src) {
+    w.tensors.emplace(dst + ".weight", w.get(src + ".weight"));
+    w.tensors.emplace(dst + ".scales", w.get(src + ".scales"));
+    w.tensors.emplace(dst + ".biases", w.get(src + ".biases"));
+    if (auto it = w.overrides.find(src); it != w.overrides.end()) {
+        w.overrides.emplace(dst, it->second);
+    }
+}
+
+void add_switch_mlp(Weights& w, std::mt19937& rng, const std::string& prefix) {
+    auto add_exp = [&](const char* proj, int out_dim, int in_dim) {
+        const std::string key = prefix + ".switch_mlp." + proj;
+        auto [weight, scales, biases] = make_q4_tensors(
+            rng, {glm::routed, out_dim, in_dim * 4 / 32}, in_dim / 64, 4);
+        w.tensors.emplace(key + ".weight", std::move(weight));
+        w.tensors.emplace(key + ".scales", std::move(scales));
+        w.tensors.emplace(key + ".biases", std::move(biases));
+    };
+    add_exp("gate_proj", glm_decode_moe::intermediate, glm::hidden);
+    add_exp("up_proj", glm_decode_moe::intermediate, glm::hidden);
+    add_exp("down_proj", glm::hidden, glm_decode_moe::intermediate);
+}
+
+void clone_switch_mlp(Weights& w, const std::string& dst, const std::string& src) {
+    for (const char* proj : {"gate_proj", "up_proj", "down_proj"}) {
+        clone_proj(w, dst + ".switch_mlp." + proj, src + ".switch_mlp." + proj);
+    }
+}
+
+struct SyntheticModel {
+    Weights weights;
+    glm::Parameters trunk;
+    glm_mtp::Parameters nextn;
+    std::optional<Array> embed_table;
+};
+
+SyntheticModel build_synthetic_model() {
+    SyntheticModel model;
+    auto& w = model.weights;
+    w.defaults = {64, 4};
+    std::mt19937 rng(20261205u);
+
+    model.embed_table = random_bf16({glm::vocabulary, glm::hidden}, 1001, 0.08f);
+    mx::eval(*model.embed_table);
+
+    w.tensors.emplace(std::string(glm::trunk) + "norm.weight",
+                      mx::ones({glm::hidden}, mx::bfloat16));
+    add_q_proj(w, rng, "lm_head", glm::vocabulary, glm::hidden, 4, 64);
+
+    // Template tensors for each layer family (shared across layers to keep memory compact).
+    const std::string p0 = glm::layer_name(0);
+    const std::string p1 = glm::layer_name(1);
+    const std::string p3 = glm::layer_name(3);
+
+    // Shared HC weights
+    auto add_hc = [&](const std::string& hc_prefix, uint64_t seed) {
+        w.tensors.emplace(hc_prefix + "fn",
+                          random_bf16({glm_hc_decode::mixes, glm_hc_decode::width}, seed, 0.02f));
+        w.tensors.emplace(hc_prefix + "scale", random_fp32({3}, seed + 1, 0.1f));
+        w.tensors.emplace(hc_prefix + "base",
+                          random_fp32({glm_hc_decode::mixes}, seed + 2, 0.1f));
+    };
+
+    // Layer 0 (KDA + dense MLP) and Layer 1 (KDA + MoE), Layer 3 (MLA + MoE)
+    auto add_kda_weights = [&](const std::string& lp, uint64_t seed) {
+        const std::string ap = lp + ".self_attn.";
+        add_q_proj(w, rng, ap + "q_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+        add_q_proj(w, rng, ap + "k_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+        add_q_proj(w, rng, ap + "v_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+        add_q_proj(w, rng, ap + "f_a_proj", glm::kda_dim, glm::hidden, 8);
+        add_q_proj(w, rng, ap + "g_a_proj", glm::kda_dim, glm::hidden, 8);
+        add_q_proj(w, rng, ap + "b_proj", glm::heads, glm::hidden, 8);
+        add_q_proj(w, rng, ap + "f_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, 8);
+        add_q_proj(w, rng, ap + "g_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, 8);
+        add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::kda_dim, 4);
+        w.tensors.emplace(ap + "q_conv1d.weight",
+                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed, 0.05f));
+        w.tensors.emplace(ap + "k_conv1d.weight",
+                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 1, 0.05f));
+        w.tensors.emplace(ap + "v_conv1d.weight",
+                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 2, 0.05f));
+        w.tensors.emplace(ap + "A_log", random_fp32({glm::heads}, seed + 3, 0.2f));
+        w.tensors.emplace(ap + "dt_bias", random_fp32({glm::heads * glm::kda_dim}, seed + 4, 0.1f));
+        w.tensors.emplace(ap + "o_norm.weight", mx::ones({glm::kda_dim}, mx::bfloat16));
+    };
+
+    auto add_mla_weights = [&](const std::string& lp, uint64_t seed) {
+        const std::string ap = lp + ".self_attn.";
+        const std::string ix = ap + "indexer";
+        add_q_proj(w, rng, ap + "q_a_proj", 1536, glm::hidden, 4);
+        w.tensors.emplace(ap + "q_a_layernorm.weight", mx::ones({1536}, mx::bfloat16));
+        add_q_proj(w, rng, ap + "q_b_proj", glm::heads * glm::q_dim, 1536, 4);
+        add_q_proj(w, rng, ap + "kv_a_proj_with_mqa", glm::rank, glm::hidden, 4);
+        w.tensors.emplace(ap + "kv_a_layernorm.weight", mx::ones({glm::rank}, mx::bfloat16));
+        add_q_proj(w, rng, ap + "kv_b_proj", glm::heads * 2 * glm::q_dim, glm::rank, 4);
+        add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::q_dim, 4);
+        add_q_proj(w, rng, ix + ".wk", glm::index_dim, glm::hidden, 8);
+        add_q_proj(w, rng, ix + ".weights_proj", glm::index_heads, glm::hidden, 8);
+        add_q_proj(w, rng, ix + ".wq_b", glm::index_heads * glm::index_dim, 1536, 4);
+        w.tensors.emplace(ix + ".k_norm.weight", mx::ones({glm::index_dim}, mx::bfloat16));
+        w.tensors.emplace(ix + ".k_norm.bias", mx::zeros({glm::index_dim}, mx::bfloat16));
+        w.tensors.emplace(ix + ".index_kpool_compress_gate",
+                          random_bf16({glm::index_dim, glm::hidden}, seed, 0.04f));
+        w.tensors.emplace(ix + ".index_kpool_compress_ape",
+                          random_bf16({glm::pool_width, glm::index_dim}, seed + 1, 0.05f));
+    };
+
+    auto add_dense_mlp = [&](const std::string& mp) {
+        add_q_proj(w, rng, mp + ".gate_proj", glm_decode_moe::intermediate, glm::hidden, 4);
+        add_q_proj(w, rng, mp + ".up_proj", glm_decode_moe::intermediate, glm::hidden, 4);
+        add_q_proj(w, rng, mp + ".down_proj", glm::hidden, glm_decode_moe::intermediate, 4);
+    };
+
+    auto add_moe_weights = [&](const std::string& mp, uint64_t seed, bool create_switch) {
+        w.tensors.emplace(mp + ".gate.weight",
+                          random_bf16({glm::routed, glm::hidden}, seed, 0.04f));
+        w.tensors.emplace(mp + ".gate.e_score_correction_bias",
+                          random_bf16({glm::routed}, seed + 1, 0.02f));
+        add_q_proj(w, rng, mp + ".shared_experts.gate_proj",
+                   glm_decode_moe::intermediate, glm::hidden, 8);
+        add_q_proj(w, rng, mp + ".shared_experts.up_proj",
+                   glm_decode_moe::intermediate, glm::hidden, 8);
+        add_q_proj(w, rng, mp + ".shared_experts.down_proj",
+                   glm::hidden, glm_decode_moe::intermediate, 8);
+        if (create_switch) {
+            add_switch_mlp(w, rng, mp);
+        } else {
+            clone_switch_mlp(w, mp, p3 + ".mlp");
+        }
+    };
+
+    // Build layer 0 (dense KDA), layer 3 (MLA + MoE), and layer 45 (NextN).
+    add_hc(p0 + ".hc_attn_", 2000);
+    add_hc(p0 + ".hc_ffn_", 2010);
+    w.tensors.emplace(p0 + ".input_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    w.tensors.emplace(p0 + ".post_attention_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    add_kda_weights(p0, 2100);
+    add_dense_mlp(p0 + ".mlp");
+
+    add_hc(p3 + ".hc_attn_", 3000);
+    add_hc(p3 + ".hc_ffn_", 3010);
+    w.tensors.emplace(p3 + ".input_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    w.tensors.emplace(p3 + ".post_attention_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    add_mla_weights(p3, 3100);
+    add_moe_weights(p3 + ".mlp", 3200, true);
+
+    for (int i = 0; i < glm::layers; ++i) {
+        const auto lp = glm::layer_name(i);
+        if (i != 0 && i != 3) {
+            w.tensors.emplace(lp + ".input_layernorm.weight",
+                              w.get(p0 + ".input_layernorm.weight"));
+            w.tensors.emplace(lp + ".post_attention_layernorm.weight",
+                              w.get(p0 + ".post_attention_layernorm.weight"));
+            for (const auto* sfx : {"fn", "scale", "base"}) {
+                w.tensors.emplace(lp + ".hc_attn_" + sfx, w.get(p0 + ".hc_attn_" + sfx));
+                w.tensors.emplace(lp + ".hc_ffn_" + sfx, w.get(p0 + ".hc_ffn_" + sfx));
+            }
+            if (glm::sparse(i)) {
+                const auto src_ap = p3 + ".self_attn.";
+                const auto dst_ap = lp + ".self_attn.";
+                for (const auto* proj : {"q_a_proj", "q_b_proj", "kv_a_proj_with_mqa",
+                                         "kv_b_proj", "o_proj", "indexer.wk",
+                                         "indexer.weights_proj", "indexer.wq_b"}) {
+                    clone_proj(w, dst_ap + proj, src_ap + proj);
+                }
+                for (const auto* ten : {"q_a_layernorm.weight", "kv_a_layernorm.weight",
+                                        "indexer.k_norm.weight", "indexer.k_norm.bias",
+                                        "indexer.index_kpool_compress_gate",
+                                        "indexer.index_kpool_compress_ape"}) {
+                    w.tensors.emplace(dst_ap + ten, w.get(src_ap + ten));
+                }
+            } else {
+                const auto src_ap = p0 + ".self_attn.";
+                const auto dst_ap = lp + ".self_attn.";
+                for (const auto* proj : {"q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj",
+                                         "b_proj", "f_b_proj", "g_b_proj", "o_proj"}) {
+                    clone_proj(w, dst_ap + proj, src_ap + proj);
+                }
+                for (const auto* ten : {"q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight",
+                                        "A_log", "dt_bias", "o_norm.weight"}) {
+                    w.tensors.emplace(dst_ap + ten, w.get(src_ap + ten));
+                }
+            }
+            if (i < 3) {
+                for (const auto* proj : {"gate_proj", "up_proj", "down_proj"}) {
+                    clone_proj(w, lp + ".mlp." + proj, p0 + ".mlp." + proj);
+                }
+            } else {
+                const auto src_mp = p3 + ".mlp.";
+                const auto dst_mp = lp + ".mlp.";
+                w.tensors.emplace(dst_mp + "gate.weight", w.get(src_mp + "gate.weight"));
+                w.tensors.emplace(dst_mp + "gate.e_score_correction_bias",
+                                  w.get(src_mp + "gate.e_score_correction_bias"));
+                for (const auto* proj : {"shared_experts.gate_proj", "shared_experts.up_proj",
+                                         "shared_experts.down_proj", "switch_mlp.gate_proj",
+                                         "switch_mlp.up_proj", "switch_mlp.down_proj"}) {
+                    clone_proj(w, dst_mp + proj, src_mp + proj);
+                }
+            }
+        }
+        if (i >= 3) {
+            model.trunk.experts_ready[i] = true;
+        }
+    }
+    (void)p1;
+
+    // Layer 45 NextN head (reuses MLA and MoE template tensors to stay compact)
+    const std::string p45 = glm::layer_name(glm::layers);
+    w.tensors.emplace(p45 + ".enorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    w.tensors.emplace(p45 + ".hnorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    add_q_proj(w, rng, p45 + ".eh_proj", glm::hidden, 2 * glm::hidden, 4);
+    w.tensors.emplace(p45 + ".input_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    w.tensors.emplace(p45 + ".post_attention_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    w.tensors.emplace(p45 + ".shared_head.norm.weight", mx::ones({glm::hidden}, mx::bfloat16));
+    {
+        const auto src_ap = p3 + ".self_attn.";
+        const auto dst_ap = p45 + ".self_attn.";
+        for (const auto* proj : {"q_a_proj", "q_b_proj", "kv_a_proj_with_mqa",
+                                 "kv_b_proj", "o_proj", "indexer.wk",
+                                 "indexer.weights_proj", "indexer.wq_b"}) {
+            clone_proj(w, dst_ap + proj, src_ap + proj);
+        }
+        for (const auto* ten : {"q_a_layernorm.weight", "kv_a_layernorm.weight",
+                                "indexer.k_norm.weight", "indexer.k_norm.bias",
+                                "indexer.index_kpool_compress_gate",
+                                "indexer.index_kpool_compress_ape"}) {
+            w.tensors.emplace(dst_ap + ten, w.get(src_ap + ten));
+        }
+        const auto src_mp = p3 + ".mlp.";
+        const auto dst_mp = p45 + ".mlp.";
+        w.tensors.emplace(dst_mp + "gate.weight", w.get(src_mp + "gate.weight"));
+        w.tensors.emplace(dst_mp + "gate.e_score_correction_bias",
+                          w.get(src_mp + "gate.e_score_correction_bias"));
+        for (const auto* proj : {"shared_experts.gate_proj", "shared_experts.up_proj",
+                                 "shared_experts.down_proj", "switch_mlp.gate_proj",
+                                 "switch_mlp.up_proj", "switch_mlp.down_proj"}) {
+            clone_proj(w, dst_mp + proj, src_mp + proj);
+        }
+    }
+
+    // Prepare NextN weights and prewarm both pair and batch shapes.
+    glm_mtp::prepare(model.weights, model.nextn);
+    return model;
+}
+
+glm::Cache seed_layer_cache(int layer, int pos, int context, uint64_t seed_base, bool force_mla = false) {
+    glm::Cache cache(context);
+    const auto seed = seed_base + static_cast<uint64_t>(layer) * 17;
+    if (force_mla || glm::sparse(layer)) {
+        cache.latent.append(random_bf16({pos, glm::rank}, seed, 0.2f));
+        const int pools = pos / glm::pool_width;
+        if (pools > 0) {
+            cache.pools.append(random_bf16({pools, glm::index_dim}, seed + 1, 0.2f));
+        }
+        if (const int tail = pos % glm::pool_width) {
+            cache.keys_tail = random_bf16({tail, glm::index_dim}, seed + 2, 0.2f);
+            cache.gate_tail = random_bf16({tail, glm::index_dim}, seed + 3, 0.2f);
+        }
+    } else {
+        cache.conv = random_bf16({3, 3 * glm::heads * glm::kda_dim}, seed + 4, 0.2f);
+        cache.recurrent = random_fp32({glm::heads, glm::kda_dim, glm::kda_dim}, seed + 5, 0.05f);
+    }
+    std::vector<Array> roots;
+    glm::retain_cache(cache, roots, nullptr);
+    mx::eval(std::move(roots));
+    return cache;
+}
+
+struct LaneBundle {
+    std::vector<glm::Cache> trunk;
+    glm_mtp::State state;
+
+    LaneBundle(int pos, int context, uint64_t seed_base, uint32_t tok0)
+        : state(context) {
+        trunk.reserve(glm::layers);
+        for (int i = 0; i < glm::layers; ++i) {
+            trunk.push_back(seed_layer_cache(i, pos, context, seed_base));
+        }
+        state.cache = seed_layer_cache(glm::layers, pos, context, seed_base + 900, true);
+        state.pending = random_bf16({1, glm::hidden}, seed_base + 999, 0.2f);
+        state.drafted_input = tok0;
+        mx::eval(*state.pending);
+    }
+};
+
+void compare_bits(const Array& a, const Array& b, const std::string& label) {
+    check(glm_g6::same_bits(a, b), "bit mismatch: " + label);
+}
+
+void compare_opt_bits(const std::optional<Array>& a, const std::optional<Array>& b,
+                      const std::string& label) {
+    check(a.has_value() == b.has_value(), "presence mismatch: " + label);
+    if (a) {
+        compare_bits(*a, *b, label);
+    }
+}
+
+void compare_lane_state(std::span<const glm::Cache> a_trunk, const glm_mtp::State& a_state,
+                        std::span<const glm::Cache> b_trunk, const glm_mtp::State& b_state,
+                        const std::string& tag) {
+    for (int i = 0; i < glm::layers; ++i) {
+        const auto name = tag + " L" + std::to_string(i);
+        compare_opt_bits(a_trunk[i].conv, b_trunk[i].conv, name + " conv");
+        compare_opt_bits(a_trunk[i].recurrent, b_trunk[i].recurrent, name + " recurrent");
+        compare_opt_bits(a_trunk[i].keys_tail, b_trunk[i].keys_tail, name + " keys_tail");
+        compare_opt_bits(a_trunk[i].gate_tail, b_trunk[i].gate_tail, name + " gate_tail");
+        if (glm::sparse(i)) {
+            check(a_trunk[i].latent.size() == b_trunk[i].latent.size(), name + " latent len");
+            check(a_trunk[i].pools.size() == b_trunk[i].pools.size(), name + " pools len");
+            compare_bits(a_trunk[i].latent.active(), b_trunk[i].latent.active(), name + " latent");
+            if (a_trunk[i].pools.size() > 0) {
+                compare_bits(a_trunk[i].pools.active(), b_trunk[i].pools.active(), name + " pools");
+            }
+        }
+    }
+    compare_opt_bits(a_state.pending, b_state.pending, tag + " head pending");
+    check(a_state.drafted_input == b_state.drafted_input, tag + " drafted_input");
+    check(a_state.valid == b_state.valid, tag + " valid");
+    check(a_state.cache.latent.size() == b_state.cache.latent.size(), tag + " head latent len");
+    check(a_state.cache.pools.size() == b_state.cache.pools.size(), tag + " head pools len");
+    compare_bits(a_state.cache.latent.active(), b_state.cache.latent.active(), tag + " head latent");
+    if (a_state.cache.pools.size() > 0) {
+        compare_bits(a_state.cache.pools.active(), b_state.cache.pools.active(), tag + " head pools");
+    }
+    compare_opt_bits(a_state.cache.keys_tail, b_state.cache.keys_tail, tag + " head keys_tail");
+    compare_opt_bits(a_state.cache.gate_tail, b_state.cache.gate_tail, tag + " head gate_tail");
+    check(a_state.stats.drafts == b_state.stats.drafts &&
+          a_state.stats.verify_steps == b_state.stats.verify_steps &&
+          a_state.stats.accepted == b_state.stats.accepted &&
+          a_state.stats.committed == b_state.stats.committed &&
+          a_state.stats.folded_rows == b_state.stats.folded_rows &&
+          a_state.stats.draft_rows == b_state.stats.draft_rows,
+          tag + " stats mismatch");
+}
+
+constexpr uint32_t schedule_flags =
+    1 | 2 | 8 | 32 | 64 | glm_schedule::Decode::early_eval_flag;
+
+void test_batch_mtp_parity(SyntheticModel& model) {
+    auto embed = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+
+    enum class Outcome { accept, reject, eos_row0, eos_row1 };
+
+    struct Scenario {
+        std::string name;
+        std::vector<int> positions;
+        std::vector<int> contexts;
+        std::vector<Outcome> outcomes;
+        int steps;
+    };
+
+    const std::vector<Scenario> scenarios{
+        {"single_accept", {2052}, {2100}, {Outcome::accept}, 1},
+        {"single_reject", {2052}, {2100}, {Outcome::reject}, 1},
+        {"dual_all_accept", {2050, 2055}, {2100, 2100}, {Outcome::accept, Outcome::accept}, 2},
+        {"dual_all_reject", {2051, 2056}, {2100, 2100}, {Outcome::reject, Outcome::reject}, 2},
+        {"dual_mixed_and_eos_row1", {2047, 2052}, {2100, 2100}, {Outcome::accept, Outcome::eos_row1}, 1},
+        {"triple_mixed_2accept_1reject", {2047, 2051, 2055}, {2100, 2100, 2100},
+         {Outcome::accept, Outcome::reject, Outcome::accept}, 2},
+        {"triple_all_accept_3draft", {128, 2048, 2053}, {2100, 2100, 2100},
+         {Outcome::accept, Outcome::accept, Outcome::accept}, 2},
+        {"quad_all_accept_multistep", {128, 2047, 2051, 2060}, {2100, 2100, 2100, 2100},
+         {Outcome::accept, Outcome::accept, Outcome::accept, Outcome::accept}, 4},
+        {"quad_all_reject", {2049, 2050, 2051, 2052}, {2100, 2100, 2100, 2100},
+         {Outcome::reject, Outcome::reject, Outcome::reject, Outcome::reject}, 2},
+        {"quad_mixed_and_eos_row0", {2050, 2051, 2052, 2053}, {2100, 2100, 2100, 2100},
+         {Outcome::accept, Outcome::eos_row0, Outcome::reject, Outcome::accept}, 1},
+        {"quad_context_limit", {2097, 2097, 2098, 2098}, {2100, 2100, 2100, 2100},
+         {Outcome::accept, Outcome::reject, Outcome::reject, Outcome::accept}, 1},
+    };
+
+    setenv("VESPERFORGE_GLM_MTP_VERIFY_DONATION", "1", 1);
+
+    for (const auto& sc : scenarios) {
+        const size_t width = sc.positions.size();
+        std::vector<LaneBundle> ref_lanes, batch_lanes;
+        std::vector<uint32_t> tok0s(width);
+        for (size_t n = 0; n < width; ++n) {
+            tok0s[n] = static_cast<uint32_t>(10 + n * 31);
+            const uint64_t seed = 5000 + static_cast<uint64_t>(n) * 1000 + sc.positions[n];
+            ref_lanes.emplace_back(sc.positions[n], sc.contexts[n], seed, tok0s[n]);
+            batch_lanes.emplace_back(sc.positions[n], sc.contexts[n], seed, tok0s[n]);
+        }
+
+        std::vector<int> cur_pos = sc.positions;
+        for (int step = 0; step < sc.steps; ++step) {
+            std::vector<uint32_t> draft1s(width);
+            std::vector<std::vector<uint32_t>> eos_lists(width);
+
+            for (size_t n = 0; n < width; ++n) {
+                // Probe deterministic next tokens on a disposable copy on step 0.
+                const uint64_t seed = 5000 + static_cast<uint64_t>(n) * 1000 + sc.positions[n];
+                if (step == 0) {
+                    LaneBundle probe(cur_pos[n], sc.contexts[n], seed, tok0s[n]);
+                    // Copy current state into probe if needed (step 0 matches initial seed).
+                    glm_schedule::Decode s_probe(schedule_flags, 8);
+                    const auto res = glm_mtp::verify_mtp2(
+                        model.weights, model.trunk, model.nextn, probe.trunk, probe.state,
+                        tok0s[n], 0, cur_pos[n], sc.contexts[n], {}, s_probe, embed);
+                    const uint32_t pred0 = res.tokens[0];
+                    switch (sc.outcomes[n]) {
+                        case Outcome::accept:
+                            draft1s[n] = pred0;
+                            break;
+                        case Outcome::reject:
+                            draft1s[n] = (pred0 + 1) % glm::vocabulary;
+                            break;
+                        case Outcome::eos_row0:
+                            draft1s[n] = pred0;
+                            eos_lists[n] = {pred0};
+                            break;
+                        case Outcome::eos_row1: {
+                            draft1s[n] = pred0;
+                            LaneBundle probe2(cur_pos[n], sc.contexts[n], seed, tok0s[n]);
+                            glm_schedule::Decode s_probe2(schedule_flags, 8);
+                            const auto res2 = glm_mtp::verify_mtp2(
+                                model.weights, model.trunk, model.nextn, probe2.trunk, probe2.state,
+                                tok0s[n], pred0, cur_pos[n], sc.contexts[n], {}, s_probe2, embed);
+                            eos_lists[n] = {res2.tokens[1]};
+                            break;
+                        }
+                    }
+                } else {
+                    // For subsequent steps, continue from the previous step's next_draft (or force
+                    // reject on all_reject scenarios so rollback is tested repeatedly).
+                    if (sc.outcomes[n] == Outcome::reject) {
+                        draft1s[n] = (draft1s[n] + 1) % glm::vocabulary;
+                    }
+                }
+            }
+
+            // Record serial reference results.
+            std::vector<glm_mtp::Step> ref_steps(width);
+            for (size_t n = 0; n < width; ++n) {
+                glm_schedule::Decode sched(schedule_flags, 8);
+                ref_steps[n] = glm_mtp::verify_mtp2(
+                    model.weights, model.trunk, model.nextn,
+                    ref_lanes[n].trunk, ref_lanes[n].state,
+                    tok0s[n], draft1s[n], cur_pos[n], sc.contexts[n],
+                    eos_lists[n], sched, embed);
+            }
+
+            // Run batched verification.
+            std::vector<glm_mtp::BatchVerifyLane> input_lanes;
+            input_lanes.reserve(width);
+            for (size_t n = 0; n < width; ++n) {
+                input_lanes.push_back({
+                    batch_lanes[n].trunk, &batch_lanes[n].state,
+                    tok0s[n], draft1s[n], cur_pos[n], sc.contexts[n], eos_lists[n]});
+            }
+            glm_schedule::Decode batch_sched(schedule_flags, 8);
+            const auto batch_steps = glm_mtp::verify_mtp2_batch(
+                model.weights, model.trunk, model.nextn, input_lanes, batch_sched, embed);
+
+            check(batch_steps.size() == width, sc.name + " step size");
+            for (size_t n = 0; n < width; ++n) {
+                const auto tag = sc.name + " step=" + std::to_string(step) +
+                    " lane=" + std::to_string(n);
+                check(batch_steps[n].tokens == ref_steps[n].tokens, tag + " tokens");
+                check(batch_steps[n].count == ref_steps[n].count, tag + " count");
+                check(batch_steps[n].next_draft == ref_steps[n].next_draft, tag + " next_draft");
+                compare_lane_state(batch_lanes[n].trunk, batch_lanes[n].state,
+                                   ref_lanes[n].trunk, ref_lanes[n].state, tag);
+
+                cur_pos[n] += static_cast<int>(batch_steps[n].count);
+                tok0s[n] = batch_steps[n].tokens[batch_steps[n].count - 1];
+                if (step + 1 < sc.steps) {
+                    check(batch_steps[n].next_draft != glm_mtp::no_draft, tag + " unexpected no_draft");
+                    draft1s[n] = (sc.outcomes[n] == Outcome::reject)
+                        ? (batch_steps[n].next_draft + 1) % glm::vocabulary
+                        : batch_steps[n].next_draft;
+                }
+            }
+        }
+        std::printf("PASS scenario=%-28s width=%zu steps=%d (0 ULP)\n",
+                    sc.name.c_str(), width, sc.steps);
+    }
+    unsetenv("VESPERFORGE_GLM_MTP_VERIFY_DONATION");
+}
+
+void test_long_selector_bucket_reuse() {
+    constexpr int rows = 1024;
+    const auto q = random_bf16({rows, glm::index_heads, glm::index_dim}, 7001, 0.5f);
+    const auto weights = random_bf16({rows, glm::index_heads}, 7002, 0.1f);
+    const auto full_bank = random_bf16({8192, glm::index_dim}, 7003, 0.5f);
+    mx::eval(q, weights, full_bank);
+
+    // 1. Verify Metal buffer reuse for bucketed long_negative_scores across growing pools.
+    constexpr int bucket = 4096;
+    const void* first_ptr = nullptr;
+    size_t first_buf_bytes = 0;
+    mx::clear_cache();
+    for (const int pools : {2304, 2560, 3072, 4096}) {
+        const int past = pools * glm::pool_width - rows;
+        const int context = pools * glm::pool_width;
+        auto bank = mx::slice(full_bank, {0, 0}, {pools, glm::index_dim});
+        auto ref_scores = glm_sparse_nax::long_negative_scores(
+            q, weights, bank, past, glm::pool_width, 0);
+        auto bucket_scores = glm_sparse_nax::long_negative_scores(
+            q, weights, bank, past, glm::pool_width, bucket);
+        mx::eval(ref_scores, bucket_scores);
+
+        check(bucket_scores.shape() == mx::Shape{rows, pools}, "bucket scores shape");
+        compare_bits(bucket_scores, ref_scores,
+                     "long_negative_scores pools=" + std::to_string(pools));
+
+        if (!first_ptr) {
+            first_ptr = bucket_scores.buffer().raw_ptr();
+            first_buf_bytes = bucket_scores.buffer_size();
+            check(first_buf_bytes >= static_cast<size_t>(rows) * bucket * 2,
+                  "bucket allocation smaller than bucket size");
+        } else {
+            check(bucket_scores.buffer_size() == first_buf_bytes,
+                  "bucket buffer_size changed at pools=" + std::to_string(pools));
+        }
+
+        // Verify select_long_nax (both 4096-bucket and session-capacity bucket) matches stock.
+        setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", "0", 1);
+        auto stock_ids = glm::select_long_nax(q, weights, bank, past, context, 0);
+        unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
+        auto fast_ids_4096 = glm::select_long_nax(q, weights, bank, past, context, 0);
+        auto fast_ids_cap = glm::select_long_nax(q, weights, bank, past, context, 8192);
+        mx::eval(stock_ids, fast_ids_4096, fast_ids_cap);
+
+        compare_bits(fast_ids_4096, stock_ids,
+                     "select_long_nax(4096 bucket) pools=" + std::to_string(pools));
+        compare_bits(fast_ids_cap, stock_ids,
+                     "select_long_nax(cap=8192) pools=" + std::to_string(pools));
+    }
+
+    // Also test 8192 pools (next 4096 bucket).
+    {
+        constexpr int pools = 8192;
+        const int past = pools * glm::pool_width - rows;
+        const int context = pools * glm::pool_width;
+        setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", "0", 1);
+        auto stock_ids = glm::select_long_nax(q, weights, full_bank, past, context, 0);
+        unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
+        auto fast_ids = glm::select_long_nax(q, weights, full_bank, past, context, 8192);
+        mx::eval(stock_ids, fast_ids);
+        compare_bits(fast_ids, stock_ids, "select_long_nax pools=8192");
+    }
+
+    // Measure buffer reuse strictly in sequence (eval + release back to BufferCache between calls).
+    mx::synchronize();
+    mx::clear_cache();
+    mx::reset_peak_memory();
+    const void* reused_ptr = nullptr;
+    size_t peak_after_first = 0;
+    int reuse_hits = 0;
+    for (const int pools : {2304, 2560, 3072, 3584, 4096}) {
+        const int past = pools * glm::pool_width - rows;
+        auto bank = mx::slice(full_bank, {0, 0}, {pools, glm::index_dim});
+        auto s = glm_sparse_nax::long_negative_scores(
+            q, weights, bank, past, glm::pool_width, bucket);
+        mx::eval(s);
+        mx::synchronize();
+        const void* ptr = s.buffer().raw_ptr();
+        if (!reused_ptr) {
+            reused_ptr = ptr;
+            peak_after_first = mx::get_peak_memory();
+        } else if (ptr == reused_ptr) {
+            ++reuse_hits;
+        }
+    }
+    check(mx::get_peak_memory() == peak_after_first,
+          "peak memory grew across bucketed calls");
+    check(reuse_hits == 4, "expected 100% BufferCache reuse across growing pools");
+    std::printf("PASS long_selector_bucket_reuse (2304->2560->3072->3584->4096 reuse_hits=%d/4, 0 ULP)\n",
+                reuse_hits);
+}
+
+void bench_batch_vs_serial(SyntheticModel& model) {
+    auto embed = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+    constexpr int start_pos = 4096;
+    constexpr int context = 4200;
+    constexpr int warmup = 2;
+    constexpr int iters = 8;
+
+    auto time_median_ms = [&](auto&& fn) {
+        for (int i = 0; i < warmup; ++i) {
+            fn(i);
+        }
+        mx::synchronize();
+        std::vector<double> times;
+        times.reserve(iters);
+        for (int i = 0; i < iters; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            fn(warmup + i);
+            mx::synchronize();
+            times.push_back(std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count());
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    };
+
+    std::vector<LaneBundle> serial_lanes, batch_lanes;
+    std::array<uint32_t, 4> ser_tok0{11, 22, 33, 44};
+    std::array<uint32_t, 4> ser_draft1{12, 23, 34, 45};
+    std::array<int, 4> ser_pos{start_pos, start_pos, start_pos, start_pos};
+    std::array<uint32_t, 4> bat_tok0{11, 22, 33, 44};
+    std::array<uint32_t, 4> bat_draft1{12, 23, 34, 45};
+    std::array<int, 4> bat_pos{start_pos, start_pos, start_pos, start_pos};
+    for (int n = 0; n < 4; ++n) {
+        serial_lanes.emplace_back(start_pos, context, 9000 + n * 100, ser_tok0[n]);
+        batch_lanes.emplace_back(start_pos, context, 9000 + n * 100, bat_tok0[n]);
+    }
+
+    const double serial_ms = time_median_ms([&](int) {
+        for (int n = 0; n < 4; ++n) {
+            glm_schedule::Decode sched(schedule_flags, 8);
+            const auto res = glm_mtp::verify_mtp2(
+                model.weights, model.trunk, model.nextn,
+                serial_lanes[n].trunk, serial_lanes[n].state,
+                ser_tok0[n], ser_draft1[n], ser_pos[n], context, {}, sched, embed);
+            ser_pos[n] += static_cast<int>(res.count);
+            ser_tok0[n] = res.tokens[res.count - 1];
+            ser_draft1[n] = res.next_draft;
+        }
+    });
+
+    const double batch_ms = time_median_ms([&](int) {
+        std::vector<glm_mtp::BatchVerifyLane> lanes;
+        lanes.reserve(4);
+        for (int n = 0; n < 4; ++n) {
+            lanes.push_back({
+                batch_lanes[n].trunk, &batch_lanes[n].state,
+                bat_tok0[n], bat_draft1[n], bat_pos[n], context, {}});
+        }
+        glm_schedule::Decode sched(schedule_flags, 8);
+        const auto res = glm_mtp::verify_mtp2_batch(
+            model.weights, model.trunk, model.nextn, lanes, sched, embed);
+        for (int n = 0; n < 4; ++n) {
+            bat_pos[n] += static_cast<int>(res[n].count);
+            bat_tok0[n] = res[n].tokens[res[n].count - 1];
+            bat_draft1[n] = res[n].next_draft;
+        }
+    });
+
+    std::printf("BENCH pos=%d..%d 4x_serial=%.3f ms  quad_batch=%.3f ms  speedup=%.2fx\n",
+                start_pos, start_pos + warmup + iters - 1,
+                serial_ms, batch_ms, serial_ms / batch_ms);
+}
+
+}  // namespace
+
+int main() {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        if (mx::default_device() != mx::Device::gpu) {
+            std::printf("SKIP requires Metal GPU\n");
+            return 0;
+        }
+        mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        auto model = build_synthetic_model();
+        test_long_selector_bucket_reuse();
+        test_batch_mtp_parity(model);
+        bench_batch_vs_serial(model);
+        std::printf("ALL PASSED\n");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+}

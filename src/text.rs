@@ -142,12 +142,10 @@ fn flash_cohort_rows(setting: Option<&OsStr>, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-fn qwen_default_cohort_rows(_streams: usize, _mode: PrecisionMode) -> usize {
-    1024
-}
+const QWEN_DEFAULT_COHORT_ROWS: usize = 1024;
 
-fn qwen_cohort_rows(setting: Option<&OsStr>, streams: usize, mode: PrecisionMode) -> usize {
-    cohort_rows(setting, qwen_default_cohort_rows(streams, mode))
+fn qwen_cohort_rows(setting: Option<&OsStr>) -> usize {
+    cohort_rows(setting, QWEN_DEFAULT_COHORT_ROWS)
 }
 
 fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
@@ -267,6 +265,67 @@ struct NativeMtpStep {
     draft: u32,
 }
 
+/// Native entry point of a batched two-row MTP verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MtpBatchRoute {
+    Flash,
+    Qwen27,
+    Glm { flags: u32 },
+}
+
+/// Session state that decides whether a lane can join a batched MTP verification.
+#[derive(Clone, Copy, Debug)]
+struct MtpLaneFacts {
+    ready: bool,
+    exact: bool,
+    consumed: usize,
+    context_len: usize,
+    next_position: i32,
+    glm_schedule: Option<u32>,
+}
+
+/// Pick the native route and each lane's verify position. GLM addresses its cache by the
+/// consumed count (as `TextSession::mtp_verify` does); the Qwen families by the next position.
+fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchRoute, Vec<i32>), TextError> {
+    if !(1..=4).contains(&lanes.len()) {
+        return Err(TextError("batched MTP verification needs 1 to 4 sessions".into()));
+    }
+    if lanes.iter().any(|lane| !lane.ready || !lane.exact) {
+        return Err(TextError("MTP lanes must be ready exact sessions of one model".into()));
+    }
+    let overflow = || TextError("text position overflow".into());
+    let route = match kind {
+        ModelKind::FlashNext | ModelKind::Qwen4Moe35B => MtpBatchRoute::Flash,
+        ModelKind::Qwen27 => MtpBatchRoute::Qwen27,
+        ModelKind::Glm53 => {
+            let flags = lanes[0].glm_schedule
+                .ok_or_else(|| TextError("GLM NextN lanes need a decode schedule".into()))?;
+            if lanes.iter().any(|lane| lane.glm_schedule != Some(flags)) {
+                return Err(TextError("GLM NextN lanes must use one decode schedule".into()));
+            }
+            MtpBatchRoute::Glm { flags }
+        }
+        ModelKind::Moss => return Err(TextError("MOSS has no text sessions".into())),
+    };
+    let positions = lanes.iter().map(|lane| match route {
+        MtpBatchRoute::Glm { .. } => {
+            let end = lane.consumed.checked_add(2).ok_or_else(overflow)?;
+            if end > lane.context_len {
+                return Err(TextError(format!(
+                    "text input exceeds session context length {}",
+                    lane.context_len
+                )));
+            }
+            i32::try_from(lane.consumed).ok().filter(|p| p.checked_add(2).is_some()).ok_or_else(overflow)
+        }
+        MtpBatchRoute::Flash | MtpBatchRoute::Qwen27 => {
+            lane.next_position.checked_add(2).ok_or_else(overflow)?;
+            Ok(lane.next_position)
+        }
+    }).collect::<Result<_, _>>()?;
+    Ok((route, positions))
+}
+
 pub struct VisionSpan<'a> {
     /// Index of the first image placeholder in the expanded token sequence.
     pub offset: usize,
@@ -370,25 +429,20 @@ impl TextModel {
                 env::var_os("VESPERFORGE_FLASH_COHORT_SEG").as_deref(),
             ),
             ModelKind::Qwen27 => {
-                let mode = if sessions.iter().any(|s| s.precision_mode == PrecisionMode::Exact) {
-                    PrecisionMode::Exact
-                } else {
-                    PrecisionMode::Auto
-                };
-                let rows = qwen_cohort_rows(
-                    env::var_os("VESPERFORGE_QWEN_COHORT_ROWS").as_deref(),
-                    sessions.len(),
-                    mode,
-                );
+                let rows = qwen_cohort_rows(env::var_os("VESPERFORGE_QWEN_COHORT_ROWS").as_deref());
                 (1, rows, 1024)
             }
             ModelKind::Moss => unreachable!("MOSS has no text sessions"),
         };
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
-        let layout = if matches!(self.kind(), ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
+        let layout = if matches!(
+            self.kind(),
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+        )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
             && env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").is_none()
+            && env::var_os("VESPERFORGE_QWEN_COHORT_ROWS").is_none()
         {
             flash_cohort_tail_layout(&pending, max_segment)
                 .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, max_segment, true))
@@ -1118,36 +1172,53 @@ impl TextModel {
         Ok(output)
     }
 
-    /// Verify one drafted pair `(token, draft)` per Flash lane in one trunk pass of two rows
-    /// per lane. Each lane commits exactly what `TextSession::mtp_verify` commits for it alone.
+    /// Verify one drafted pair `(token, draft)` per lane in one trunk pass of two rows per
+    /// lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B and GLM NextN). Each lane commits exactly what
+    /// `TextSession::mtp_verify` commits for it alone.
     pub fn mtp_verify_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, u32)],
     ) -> Result<Vec<MtpStep>, TextError> {
-        if !self.is_flash_next() || !(1..=4).contains(&lanes.len()) {
-            return Err(TextError("batched MTP verification needs 1 to 4 Flash-Next sessions".into()));
+        if !self.mtp {
+            return Err(TextError("batched MTP verification needs a model loaded with its MTP head".into()));
         }
-        let mut inputs = Vec::with_capacity(lanes.len());
+        let mut facts = Vec::with_capacity(lanes.len());
         for (session, token, draft) in lanes.iter() {
-            if !std::ptr::eq(session.model, self) || !session.ready || !session.plan.is_exact() {
-                return Err(TextError("MTP lanes must be ready exact sessions of one model".into()));
+            if !std::ptr::eq(session.model, self) {
+                return Err(TextError("MTP lanes must be sessions of one model".into()));
             }
+            facts.push(MtpLaneFacts {
+                ready: session.ready,
+                exact: session.plan.is_exact(),
+                consumed: session.consumed,
+                context_len: session.context_len,
+                next_position: session.next_position,
+                glm_schedule: session.glm_decode_schedule,
+            });
             session.check_ids(&[*token, *draft], session.consumed)?;
-            session.next_position.checked_add(2)
-                .ok_or_else(|| TextError("text position overflow".into()))?;
-            inputs.push(NativeMtpLane {
+        }
+        let (route, positions) = mtp_batch_route(self.kind, &facts)?;
+        let inputs: Vec<_> = lanes.iter().zip(positions).map(|((session, token, draft), position)| {
+            NativeMtpLane {
                 session: session.native.as_ptr(),
                 tok0: *token,
                 draft1: *draft,
-                position: session.next_position,
-            });
-        }
+                position,
+            }
+        }).collect();
         let mut steps = vec![NativeMtpStep { tokens: [0; 2], count: 0, draft: 0 }; lanes.len()];
         for (session, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
         native_call(|err, cap| unsafe {
-            vf_flash_verify_mtp2_batch(inputs.as_ptr(), inputs.len(), steps.as_mut_ptr(), err, cap)
+            let (lanes, count, out) = (inputs.as_ptr(), inputs.len(), steps.as_mut_ptr());
+            match route {
+                MtpBatchRoute::Flash => vf_flash_verify_mtp2_batch(lanes, count, out, err, cap),
+                MtpBatchRoute::Qwen27 => vf_qwen27_verify_mtp2_batch(lanes, count, out, err, cap),
+                MtpBatchRoute::Glm { flags } => vf_glm_verify_mtp2_batch_p(
+                    lanes, count, out, flags, crate::glm53::decode_async_interval(), err, cap,
+                ),
+            }
         })?;
         Ok(lanes.iter_mut().zip(steps).map(|((session, _, _), step)| {
             let count = step.count as usize;
@@ -2653,6 +2724,22 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_qwen27_verify_mtp2_batch(
+        lanes: *const NativeMtpLane,
+        count: usize,
+        steps: *mut NativeMtpStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_verify_mtp2_batch_p(
+        lanes: *const NativeMtpLane,
+        count: usize,
+        steps: *mut NativeMtpStep,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_text_mtp_ready(session: *const c_void) -> bool;
     fn vf_flash_geometry_config(
         model: *mut c_void,
@@ -3147,19 +3234,15 @@ mod tests {
 
     #[test]
     fn dense_qwen_cohort_rows_default_to_1024_with_env_override() {
-        for mode in [PrecisionMode::Auto, PrecisionMode::Fast, PrecisionMode::Exact] {
-            for streams in 0..=4 {
-                assert_eq!(qwen_cohort_rows(None, streams, mode), 1024);
-            }
-        }
+        assert_eq!(qwen_cohort_rows(None), 1024);
 
         // Explicit VESPERFORGE_QWEN_COHORT_ROWS overrides the 1024 default.
-        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1024")), 4, PrecisionMode::Auto), 1024);
-        assert_eq!(qwen_cohort_rows(Some(OsStr::new("2048")), 4, PrecisionMode::Auto), 2048);
-        assert_eq!(qwen_cohort_rows(Some(OsStr::new("4096")), 4, PrecisionMode::Exact), 4096);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1024"))), 1024);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("2048"))), 2048);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("4096"))), 4096);
         // Invalid values fall back to 1024.
-        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1000")), 4, PrecisionMode::Auto), 1024);
-        assert_eq!(qwen_cohort_rows(Some(OsStr::new("8192")), 4, PrecisionMode::Auto), 1024);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("1000"))), 1024);
+        assert_eq!(qwen_cohort_rows(Some(OsStr::new("8192"))), 1024);
     }
 
     #[test]
@@ -3263,5 +3346,42 @@ mod tests {
             }
             assert_eq!(next_row, span.rows);
         }
+    }
+
+    #[test]
+    fn batched_mtp_routes_every_text_family_and_validates_lanes() {
+        let lane = |consumed: usize, next_position: i32, glm_schedule| MtpLaneFacts {
+            ready: true,
+            exact: true,
+            consumed,
+            context_len: 64,
+            next_position,
+            glm_schedule,
+        };
+        // Qwen families verify at the next rotary position.
+        for (kind, route) in [
+            (ModelKind::FlashNext, MtpBatchRoute::Flash),
+            (ModelKind::Qwen4Moe35B, MtpBatchRoute::Flash),
+            (ModelKind::Qwen27, MtpBatchRoute::Qwen27),
+        ] {
+            let (got, positions) = mtp_batch_route(kind, &[lane(10, 12, None), lane(20, 21, None)]).unwrap();
+            assert_eq!(got, route);
+            assert_eq!(positions, [12, 21]);
+        }
+        // GLM verifies at the consumed count and needs one shared schedule.
+        let (route, positions) =
+            mtp_batch_route(ModelKind::Glm53, &[lane(10, 99, Some(7)), lane(62, 99, Some(7))]).unwrap();
+        assert_eq!(route, MtpBatchRoute::Glm { flags: 7 });
+        assert_eq!(positions, [10, 62]);
+        assert!(mtp_batch_route(ModelKind::Glm53, &[lane(63, 0, Some(7))]).is_err());
+        assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, Some(7)), lane(1, 0, Some(5))]).is_err());
+        assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, None)]).is_err());
+        // Width, readiness, exactness and position overflow.
+        assert!(mtp_batch_route(ModelKind::Qwen27, &[]).is_err());
+        assert!(mtp_batch_route(ModelKind::Qwen27, &[lane(0, 0, None); 5]).is_err());
+        assert!(mtp_batch_route(ModelKind::Qwen27, &[MtpLaneFacts { ready: false, ..lane(0, 0, None) }]).is_err());
+        assert!(mtp_batch_route(ModelKind::FlashNext, &[MtpLaneFacts { exact: false, ..lane(0, 0, None) }]).is_err());
+        assert!(mtp_batch_route(ModelKind::FlashNext, &[lane(0, i32::MAX - 1, None)]).is_err());
+        assert!(mtp_batch_route(ModelKind::Moss, &[lane(0, 0, None)]).is_err());
     }
 }

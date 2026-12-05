@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <limits>
+
 #include "text_weights.hpp"
 #include "vendor/omlx_glm/indexer_nax.hpp"
 #include "vendor/omlx_glm/sparse_mla_nax.hpp"
@@ -28,19 +31,31 @@ inline bool supports_long_selector(const Array& query, const Array& weights, con
 }
 
 // Write one BF16 score per query and pool. MLX owns the subsequent top-k ordering.
+// When bucket_pools > pools, allocate [rows, cap_pools] to reuse Metal buffers across
+// growing contexts while returning a zero-copy contiguous [rows, pools] prefix view.
 inline Array long_negative_scores(const Array& query, const Array& weights, const Array& bank,
-                                  int past, int pool_width) {
+                                  int past, int pool_width, int bucket_pools = 0) {
     static const auto kernel = mx::fast::metal_kernel(
         "vf_glm53_indexer_nax", {"q", "k", "w", "params"}, {"out"},
         omlx_glm::indexer_nax_score, omlx_glm::indexer_nax_header);
     constexpr int row_tile = 64, pool_tile = 64, threads = 128;
     const int rows = query.shape(0), pools = bank.shape(0);
+    int cap_pools = std::max(pools, bucket_pools);
+    if (static_cast<int64_t>(rows) * cap_pools > std::numeric_limits<int>::max()) {
+        cap_pools = pools;
+    }
     const Array params({rows, pools, past, pools, pool_width, index_heads});
-    return kernel({query, bank, weights, params}, {{rows, pools}}, {mx::bfloat16},
-                  {((pools + pool_tile - 1) / pool_tile) * threads,
-                   (rows + row_tile - 1) / row_tile, 1},
-                  {threads, 1, 1}, {{"T", mx::bfloat16}, {"WM", 2}, {"WN", 2}},
-                  std::nullopt, false, {})[0];
+    auto out = kernel({query, bank, weights, params}, {{rows, cap_pools}}, {mx::bfloat16},
+                      {((pools + pool_tile - 1) / pool_tile) * threads,
+                       (rows + row_tile - 1) / row_tile, 1},
+                      {threads, 1, 1}, {{"T", mx::bfloat16}, {"WM", 2}, {"WN", 2}},
+                      std::nullopt, false, {})[0];
+    if (cap_pools == pools) {
+        return out;
+    }
+    return mx::reshape(
+        mx::slice(mx::reshape(out, {rows * cap_pools}), {0}, {rows * pools}),
+        {rows, pools});
 }
 
 inline bool supported(const Array& queries, const Array& latent) {

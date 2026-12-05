@@ -683,3 +683,46 @@ fn strict_tool_grammar_admits_exactly_the_wire_form() {
         assert!(rejected, "{model_type}: an unknown tool name was admitted");
     }
 }
+
+#[test]
+fn unclosed_reasoning_and_envelope_header_variants_emit_structured_calls() {
+    let tok = Tok::new();
+    let d = dialect(&tok, "qwen4_moe");
+
+    // 1. Dedicated tool_open emitted directly inside an unclosed reasoning block, while plain
+    //    `<tool_call>` bytes earlier in reasoning stay literal reasoning text.
+    let mut ids = tok.encode_text("\nchecking `<tool_call>` syntax before calling\n");
+    let expected = ToolCallItem {
+        call_id: "call_0".into(),
+        name: "search".into(),
+        arguments_json: json!({"query":"unclosed think","limit":3}).to_string(),
+    };
+    ids.extend(d.render_tool_call(&tok, &expected).expect("wire form"));
+    ids.push(tok.eos());
+    let parsed = run_parser(&tok, parser(&d, true, true), &ids);
+    assert!(parsed.outcome.errors.is_empty(), "errors: {:?}", parsed.outcome.errors);
+    assert_eq!(parsed.reasoning, "checking `<tool_call>` syntax before calling");
+    assert_eq!(parsed.outcome.stop_reason, StopReason::ToolCalls);
+    assert_eq!(parsed.outcome.tool_calls, vec![expected]);
+
+    // 2. Missing leading `<` (`function=name>`) and `<invoke name="...">` inside a real tool_open envelope.
+    for body in [
+        "function=search>\n<parameter=query>\nbare header\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>",
+        "<invoke name=\"search\"><parameter name=\"query\"> bare header </parameter><parameter name=\"limit\">5</parameter></invoke>",
+        "<function_calls>\n<invoke name=\"search\">\n<parameter name=\"query\">bare header</parameter>\n<parameter name=\"limit\">5</parameter>\n</invoke>\n</function_calls>",
+    ] {
+        let mut env_ids = vec![d.ids.tool_open];
+        for ch in body.as_bytes().chunks(3) {
+            env_ids.extend(tok.encode_text(std::str::from_utf8(ch).unwrap()));
+        }
+        env_ids.push(d.ids.tool_close);
+        env_ids.push(tok.eos());
+        let parsed = run_parser(&tok, parser(&d, false, true), &env_ids);
+        assert!(parsed.outcome.errors.is_empty(), "body={body:?} errors={:?}", parsed.outcome.errors);
+        assert_eq!(parsed.outcome.tool_calls.len(), 1);
+        assert_eq!(parsed.outcome.tool_calls[0].name, "search");
+        let args: serde_json::Value = serde_json::from_str(&parsed.outcome.tool_calls[0].arguments_json).unwrap();
+        assert_eq!(args["limit"], json!(5));
+        assert!(args["query"].as_str().unwrap().contains("bare header"));
+    }
+}

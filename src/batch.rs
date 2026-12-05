@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use vesperforge::{
     dialect::{self, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions},
     grammar::{self, Constraint, Grammar, GrammarSpec, Vocabulary},
+    load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput},
     precision::{self, Plan, PrecisionMode, VfHealth},
     protocol::{EventCreditBudget, OutputContract, SamplingSpec, SemanticEvent, StopReason},
     scheduler::{self, Rotation},
@@ -499,7 +500,19 @@ fn admit<'model>(
 
     let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
     let mut session = model.session(context).map_err(|_| "context_limit")?;
-    let plan = precision::resolve(mode, model.kind(), context, max_width);
+    // Qwen3.8-27B auto lanes with the head verify MTP pairs on the exact plan instead of the
+    // certified wide plan, so all four lanes share lossless 2W-row verification.
+    let lossless_mtp = load_policy::prefers_lossless_mtp(
+        model.kind(),
+        model.mtp_loaded(),
+        mode,
+        std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some(),
+    );
+    let plan = if lossless_mtp {
+        Plan::EXACT
+    } else {
+        precision::resolve(mode, model.kind(), context, max_width)
+    };
     session.set_precision_mode(mode);
     session.set_plan(plan).map_err(|_| "precision_plan")?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
@@ -1085,8 +1098,8 @@ fn decode_tick(
                 plain.push(slot);
             }
         }
-        if model.is_flash_next() && verify.len() >= 2 {
-            // Flash lanes verify their pairs together: 2W trunk rows in one pass.
+        if verify.len() >= 2 {
+            // Lanes verify their pairs together: 2W trunk rows in one pass.
             decode_mtp_batch(model, slots, &verify, run)?;
         } else {
             for slot in verify {
@@ -1421,14 +1434,44 @@ const SHORT_TAIL_PREFILL_MIN_S: f64 = 0.5;
 const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
 const FLASH_MTP_CONVERGE_PREFILL_TOKENS: usize = 8192;
 
-fn flash_mtp_decode_budget(
+/// How ready lanes wait for a sibling that is about to finish its prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SiblingConverge {
+    /// Ready lanes pause while the closest prefilling sibling has at most this many tokens left.
+    prefill_tokens: usize,
+    /// Farther siblings: drain short tails (<= 128 tokens) at once instead of time slicing.
+    drain_far_short_tails: bool,
+}
+
+/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens (and drain short tails
+/// otherwise); slow-prefill models keep disjoint ready-lane decode windows without holding
+/// first-token intervals open across multi-second prefill chunks.
+fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool) -> Option<SiblingConverge> {
+    use precision::ModelKind::*;
+    match kind {
+        FlashNext | Qwen4Moe35B if flash_mtp => Some(SiblingConverge {
+            prefill_tokens: FLASH_MTP_CONVERGE_PREFILL_TOKENS,
+            drain_far_short_tails: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Decode budget while siblings prefill. `Some(0)` holds ready lanes so the closest sibling
+/// joins them in a wide decode (or 2W-row MTP verify) instead of ready lanes draining their
+/// short tails at width one; `None` defers to [`decode_budget_with_min_prefill`].
+fn sibling_converge_decode_budget(
     min_pending_prefill_tokens: Option<usize>,
     remaining_decode_tokens: impl IntoIterator<Item = usize>,
     slice_max: usize,
+    converge: SiblingConverge,
 ) -> Option<usize> {
     let pending = min_pending_prefill_tokens?;
-    if pending <= FLASH_MTP_CONVERGE_PREFILL_TOKENS {
+    if pending <= converge.prefill_tokens {
         return Some(0);
+    }
+    if !converge.drain_far_short_tails {
+        return None;
     }
     let tail = remaining_decode_tokens
         .into_iter()
@@ -1540,9 +1583,26 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     assert_eq!(decode_budget(2.66, 0.0244, [127], 32), 32);
     // Batched Flash MTP holds ready lanes briefly when a sibling has <=8192 prefill tokens left,
     // and drains converged ready pairs together when remaining prefill lanes are still far away.
-    assert_eq!(flash_mtp_decode_budget(Some(3_712), [127], 256), Some(0));
-    assert_eq!(flash_mtp_decode_budget(Some(20_000), [127, 127], 256), Some(127));
-    assert_eq!(flash_mtp_decode_budget(Some(20_000), [512], 256), None);
+    let flash = sibling_converge(precision::ModelKind::FlashNext, true).unwrap();
+    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, true), Some(flash));
+    assert_eq!(sibling_converge_decode_budget(Some(3_712), [127], 256, flash), Some(0));
+    assert_eq!(sibling_converge_decode_budget(Some(8_192), [127], 256, flash), Some(0));
+    assert_eq!(sibling_converge_decode_budget(Some(20_000), [127, 127], 256, flash), Some(127));
+    assert_eq!(sibling_converge_decode_budget(Some(20_000), [127], 32, flash), Some(32));
+    assert_eq!(sibling_converge_decode_budget(Some(20_000), [512], 256, flash), None);
+    assert_eq!(sibling_converge_decode_budget(None, [127], 256, flash), None);
+    // Flash without batched MTP keeps the time-sliced budget.
+    assert_eq!(sibling_converge(precision::ModelKind::FlashNext, false), None);
+    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn slow_prefill_models_do_not_hold_ready_lanes_across_prefill_chunks() {
+    for kind in [precision::ModelKind::Qwen27, precision::ModelKind::Glm53, precision::ModelKind::Moss] {
+        assert_eq!(sibling_converge(kind, false), None);
+        assert_eq!(sibling_converge(kind, true), None);
+    }
 }
 
 #[cfg(test)]
@@ -1562,7 +1622,7 @@ const GIB: u64 = 1 << 30;
 
 /// MLX buffer-cache limit during Flash prefill: 8 GiB by default (paired with wide
 /// cohort prefill across 1-4 streams), or `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` (1-64).
-fn flash_prefill_cache_bytes(_streams: usize) -> u64 {
+fn flash_prefill_cache_bytes() -> u64 {
     let default_gib = 8;
     std::env::var("VESPERFORGE_FLASH_PREFILL_CACHE_GIB")
         .ok()
@@ -1574,7 +1634,6 @@ fn flash_prefill_cache_bytes(_streams: usize) -> u64 {
 
 #[derive(Default)]
 struct FlashBatchCache {
-    streams: usize,
     previous_limit: Option<u64>,
     decoding: bool,
     decode_transitions: u64,
@@ -1582,13 +1641,9 @@ struct FlashBatchCache {
 }
 
 impl FlashBatchCache {
-    fn new(streams: usize) -> Self {
-        Self { streams, ..Self::default() }
-    }
-
     fn enter(&mut self) -> io::Result<()> {
         let mut previous = 0;
-        if !unsafe { vf_bench_exchange_cache_limit(flash_prefill_cache_bytes(self.streams), &mut previous) } {
+        if !unsafe { vf_bench_exchange_cache_limit(flash_prefill_cache_bytes(), &mut previous) } {
             return Err(io::Error::other("Could not set the Flash prefill cache limit"));
         }
         self.previous_limit = Some(previous);
@@ -1597,7 +1652,7 @@ impl FlashBatchCache {
 
     fn prefill(&mut self) -> io::Result<()> {
         if self.decoding {
-            if !unsafe { vf_bench_set_cache_limit(flash_prefill_cache_bytes(self.streams)) } {
+            if !unsafe { vf_bench_set_cache_limit(flash_prefill_cache_bytes()) } {
                 return Err(io::Error::other("Could not restore the Flash prefill cache limit"));
             }
             self.decoding = false;
@@ -1635,38 +1690,6 @@ impl Drop for FlashBatchCache {
     }
 }
 
-fn is_glm5_checkpoint(path: &Path) -> bool {
-    File::open(path.join("config.json"))
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file)).ok())
-        .is_some_and(|config| config["model_type"] == "glm5_next")
-}
-
-fn is_flash_next_checkpoint(path: &Path) -> bool {
-    File::open(path.join("config.json"))
-        .ok()
-        .and_then(|file| serde_json::from_reader::<_, Value>(BufReader::new(file)).ok())
-        .is_some_and(|config| config["model_type"] == "qwen4_exp")
-}
-
-fn glm_nextn_available(path: &Path) -> bool {
-    let read = |name| -> Option<Value> {
-        serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
-    };
-    if !is_glm5_checkpoint(path) {
-        return false;
-    }
-    read("model.safetensors.index.json").is_some_and(|index| {
-        [
-            "model.language_model.layers.45.eh_proj.weight",
-            "language_model.model.layers.45.eh_proj.weight",
-            "model.layers.45.eh_proj.weight",
-        ]
-        .iter()
-        .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
-    })
-}
-
 pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let path = crate::model_path(options.model)?;
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
@@ -1676,60 +1699,37 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let swap_before = memory()[13];
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
-    let mut cache = FlashBatchCache::new(options.streams);
-    let is_glm = is_glm5_checkpoint(&path);
+    let mut cache = FlashBatchCache::default();
+    let checkpoint = Checkpoint::probe(&path);
+    let policy = load_policy::resolve(
+        &LoadPolicyInput {
+            entry: Entry::Batch { streams: options.streams },
+            precision: options.precision,
+            mtp: options.mtp,
+            glm_sparse_nax: options.glm_sparse_nax,
+            comparison: comparison.is_some(),
+        },
+        &checkpoint,
+        &EnvKnobs::from_env(),
+    );
+    // Flash lossless MTP is on by default for one to four streams: W lanes verify their pairs
+    // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
+    // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
+    let flash_mtp = policy.flash_mtp;
     let configure_cache = |is_flash| {
         if is_flash && m1_requested {
             cache.enter()?;
-        } else if !unsafe { vf_bench_set_cache_limit(if is_glm { 2 * GIB } else { 4 * GIB }) } {
+        } else if let Some(bytes) = policy.cache_limit_bytes
+            && !unsafe { vf_bench_set_cache_limit(bytes) }
+        {
             return Err(io::Error::other("Could not set the batch cache limit"));
         }
         Ok(())
     };
-    let auto_mtp = options.precision == PrecisionMode::Auto
-        && comparison.is_none()
-        && std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_none()
-        && std::env::var_os("VESPERFORGE_MTP").as_deref() != Some(std::ffi::OsStr::new("0"));
-    // Flash lossless MTP: on by default for one to four streams. W lanes verify their pairs
-    // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
-    // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
-    let flash_mtp = match std::env::var_os("VESPERFORGE_FLASH_MTP").as_deref() {
-        Some(value) if value == "1" => true,
-        Some(value) if value == "0" => false,
-        _ => auto_mtp && (1..=4).contains(&options.streams),
-    };
-    let glm_has_nextn = std::cell::OnceCell::new();
-    let has_nextn = || *glm_has_nextn.get_or_init(|| glm_nextn_available(&path));
-    let glm_mtp = match std::env::var_os("VESPERFORGE_GLM_MTP").as_deref() {
-        Some(value) if value == "1" => true,
-        Some(value) if value == "0" => false,
-        _ => auto_mtp && options.streams == 1 && has_nextn(),
-    };
-    let glm_sparse_nax = match std::env::var_os("VESPERFORGE_GLM_SPARSE_NAX").as_deref() {
-        Some(value) if value == "1" => true,
-        Some(value) if value == "0" => false,
-        _ => {
-            options.glm_sparse_nax
-                || (is_glm
-                    && auto_mtp
-                    && std::env::var("VESPERFORGE_GLM_PREFILL_CHUNK")
-                        .ok()
-                        .as_deref()
-                        .is_none_or(|v| v == "1024" || v == "2048"))
-        }
-    };
     let wired_budget = match options.glm_wired_gib {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
-        None if is_glm => {
-            let candidates: &[u64] = if (options.mtp || glm_mtp) && has_nextn() {
-                &[192, 188, 184]
-            } else {
-                &[188, 184]
-            };
-            glm_wired::Budget::default_for_indexed_checkpoint(&path, candidates)?
-        }
-        None if is_flash_next_checkpoint(&path) => {
-            glm_wired::Budget::default_for_indexed_checkpoint(&path, &[188, 184, 176])?
+        None if !policy.wired_candidates_gib.is_empty() => {
+            glm_wired::Budget::default_for_indexed_checkpoint(&path, policy.wired_candidates_gib)?
         }
         None => None,
     };
@@ -1740,23 +1740,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             })
         })
         .transpose()?;
-    let mut model = if glm_sparse_nax && (options.mtp || glm_mtp) {
-        TextModel::load_glm_sparse_nax_mtp_with(&path, configure_cache)?
-    } else if glm_sparse_nax {
-        TextModel::load_glm_sparse_nax_with(&path, configure_cache)?
-    } else if options.mtp || glm_mtp {
-        TextModel::load_batch_streams_mtp(&path, options.streams, configure_cache)?
-    } else if auto_mtp || flash_mtp {
-        TextModel::load_batch_streams_auto_mtp_with(
-            &path,
-            options.streams,
-            auto_mtp,
-            flash_mtp,
-            configure_cache,
-        )?
-    } else {
-        TextModel::load_batch_streams_with(&path, options.streams, configure_cache)?
-    };
+    let mut model = policy.load.load_batch(&path, options.streams, configure_cache)?;
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }
@@ -1881,11 +1865,15 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 .filter(|lane| lane.generation.ids.is_empty())
                 .map(|lane| lane.session.remaining_prefill_tokens())
                 .min();
-            let mtp_converge = (flash_mtp && model.is_flash_next() && std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX").is_none())
-                .then(|| flash_mtp_decode_budget(min_pending_prefill, ready_remaining(), slice_max))
-                .flatten();
-            if let Some(mtp_budget) = mtp_converge {
-                mtp_budget
+            let converge = std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX")
+                .is_none()
+                .then(|| sibling_converge(model.kind(), flash_mtp))
+                .flatten()
+                .and_then(|converge| {
+                    sibling_converge_decode_budget(min_pending_prefill, ready_remaining(), slice_max, converge)
+                });
+            if let Some(converge_budget) = converge {
+                converge_budget
             } else {
                 let min_prefill_s =
                     if model.kind() == precision::ModelKind::Qwen4Moe35B && !flash_mtp {

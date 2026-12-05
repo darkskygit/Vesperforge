@@ -26,6 +26,7 @@ use vesperforge::{
         ImageJobSpec, ImagePipeline, MaskInput, ModelCapabilities, ProcessorSpec, ReferenceImage,
         ReferenceRole, UpscaleSpec, UpscalerRegistry,
     },
+    load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossModel,
         MossRunRequest, OwnedMossRun,
@@ -348,29 +349,41 @@ impl NativeText {
             .clone()
     }
 
-    /// Called on the device owner before any session is created.
+    /// Called on the device owner before any session is created. Limits left open by the
+    /// configuration take the checkpoint's defaults; GLM loads long indexed NAX prefill and
+    /// its NextN head, degrading to a plain load when a richer loader fails.
     pub fn start_device(&self, wired_limit: Option<u64>, cache_limit: Option<u64>) -> Result<()> {
         unsafe extern "C" {
             fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
-            fn vf_bench_exchange_cache_limit(requested: u64, previous: *mut u64) -> bool;
         }
+        let policy = load_policy::resolve(
+            &LoadPolicyInput::serve(),
+            &Checkpoint::probe(&self.checkpoint),
+            &EnvKnobs::from_env(),
+        );
+        let wired_limit = wired_limit.or_else(|| {
+            load_policy::default_wired_bytes(&self.checkpoint, policy.wired_candidates_gib)
+        });
+        let cache_limit = cache_limit.or(policy.cache_limit_bytes);
         let mut previous = 0;
         if wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) })
-            || cache_limit.is_some_and(|limit| !unsafe {
-                vf_bench_exchange_cache_limit(limit, &mut previous)
-            })
+            || cache_limit.is_some_and(|limit| load_policy::exchange_cache_limit(limit).is_err())
         {
             return Err(Fault::new(
                 "invalid_config",
                 "MLX rejected an allocator limit",
             ));
         }
-        let model = TextModel::load_mtp(&self.checkpoint)
-            .or_else(|_| TextModel::load(&self.checkpoint))
+        let (_, mut model) = policy
+            .load
+            .load_single_with_fallback(&self.checkpoint)
             .map_err(|error| {
                 eprintln!("Checkpoint initialization failed: {error}");
                 unavailable()
             })?;
+        if model.is_flash_next() {
+            let _ = model.enable_flash_batch_defaults();
+        }
         MODELS.with(|slot| *slot.borrow_mut() = Some((self.checkpoint.clone(), Rc::new(model))));
         Ok(())
     }

@@ -6,6 +6,7 @@ mod glm_embed;
 pub mod governor;
 pub mod grammar;
 pub mod image_job;
+pub mod load_policy;
 mod mapped_safetensors;
 pub mod moss;
 pub mod moss_lora;

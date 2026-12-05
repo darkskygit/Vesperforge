@@ -3,7 +3,7 @@
 // Native multi-token prediction (MTP) head for Qwen3.8-27B.
 //
 // The checkpoint ships one extra full-attention decoder layer under
-// `language_model.mtp.*` (Qwen3.5 PR 990 layout, also used by oMLX):
+// `language_model.mtp.*` (Qwen3.5 PR 990 layout):
 //
 //   fused = fc(concat(rms(embed(token[t + 1]), pre_fc_norm_embedding),
 //                     rms(hidden[t], pre_fc_norm_hidden)))         // BF16 [5120, 10240]
@@ -11,9 +11,7 @@
 //   h     = h + mlp(rms(h, post_attention_layernorm))
 //   draft = argmax(lm_head(rms(h, mtp.norm)))                      // shared lm_head
 //
-// `hidden[t]` is the trunk's post-norm hidden by default (oMLX
-// `HEAD_HIDDEN_POST_NORM`, measured to accept higher than PR 990's pre-norm).
-// The head only proposes tokens. Every emitted token comes from the trunk, so
+// The head consumes the trunk's post-norm hidden by default and only proposes tokens. Every emitted token comes from the trunk, so
 // the head arithmetic never changes the output sequence.
 //
 // The head cache folds one (hidden[t], token[t + 1]) pair per committed trunk
@@ -138,22 +136,29 @@ struct Folded {
     Array input;  // [rows, hidden] after input_layernorm
 };
 
-// Append the K/V of every pair with a single slice_update per buffer.
-inline Folded append(const Weights& weights, const Layout& layout,
-                     const attention_detail::RotaryEmbedding& rotary, State& state,
-                     const Pairs& pairs) {
+// Append the projected K/V of every pair with a single slice_update per buffer.
+inline void append_projected(const Weights& weights, const std::string& attn,
+                             const attention_detail::RotaryEmbedding& rotary, State& state,
+                             const Array& keys, const Array& values, const Array& positions) {
     using namespace qwen35;
-    const auto attn = name(layout.layer, "self_attn");
-    auto fused = fuse(weights, layout, pairs);
-    auto input = norm(weights, fused, layout.layer, "input_layernorm.weight");
-    const int count = input.shape(0);
-    auto k = mx::reshape(weights.linear(input, name(attn, "k_proj")), {count, kv_heads, head_dim});
+    const int count = keys.shape(0);
+    auto k = mx::reshape(keys, {count, kv_heads, head_dim});
     k = attention_detail::rope(qwen35::norm(weights, k, name(attn, "k_norm.weight")),
-                               pairs.positions, rotary);
-    auto v = mx::reshape(weights.linear(input, name(attn, "v_proj")), {count, kv_heads, head_dim});
+                               positions, rotary);
+    auto v = mx::reshape(values, {count, kv_heads, head_dim});
     append_kv(state.kv.keys, mx::transpose(k, {1, 0, 2}), state.kv.length, state.kv.max_capacity);
     append_kv(state.kv.values, mx::transpose(v, {1, 0, 2}), state.kv.length, state.kv.max_capacity);
     state.kv.length += count;
+}
+
+inline Folded append(const Weights& weights, const Layout& layout,
+                     const attention_detail::RotaryEmbedding& rotary, State& state,
+                     const Pairs& pairs) {
+    const auto attn = name(layout.layer, "self_attn");
+    auto fused = fuse(weights, layout, pairs);
+    auto input = norm(weights, fused, layout.layer, "input_layernorm.weight");
+    append_projected(weights, attn, rotary, state, weights.linear(input, name(attn, "k_proj")),
+                     weights.linear(input, name(attn, "v_proj")), pairs.positions);
     return {std::move(fused), std::move(input)};
 }
 
@@ -165,19 +170,10 @@ inline void retain(std::vector<Array>& roots, const State& state) {
     }
 }
 
-// Head logits for the newest folded pair. Earlier rows only contribute K/V.
-inline Array draft_scores(const Weights& weights, const Layout& layout,
-                          const attention_detail::RotaryEmbedding& rotary, State& state,
-                          const Pairs& pairs) {
+inline Array attend_projected(const Weights& weights, const std::string& attn,
+                              const attention_detail::RotaryEmbedding& rotary,
+                              const State& state, const Array& qg, const Array& position) {
     using namespace qwen35;
-    const auto attn = name(layout.layer, "self_attn");
-    auto [fused_rows, input_rows] = append(weights, layout, rotary, state, pairs);
-    const int last = fused_rows.shape(0) - 1;
-    auto fused = rows(fused_rows, last, last + 1);
-    auto input = rows(input_rows, last, last + 1);
-    auto position = mx::slice(pairs.positions, {last, 0}, {last + 1, 3});
-
-    auto qg = weights.linear(input, name(attn, "q_proj"));
     auto parts = mx::split(mx::reshape(qg, {1, query_heads, 2 * head_dim}), 2, -1);
     auto q = attention_detail::rope(qwen35::norm(weights, parts[0], name(attn, "q_norm.weight")),
                                     position, rotary);
@@ -188,7 +184,22 @@ inline Array draft_scores(const Weights& weights, const Layout& layout,
         mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
         mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
     attended = mx::transpose(mx::squeeze(attended, 0), {1, 0, 2});
-    auto gated = mx::reshape(attended * mx::sigmoid(parts[1]), {1, query_width});
+    return mx::reshape(attended * mx::sigmoid(parts[1]), {1, query_width});
+}
+
+// Head logits for the newest folded pair. Earlier rows only contribute K/V.
+inline Array draft_scores(const Weights& weights, const Layout& layout,
+                          const attention_detail::RotaryEmbedding& rotary, State& state,
+                          const Pairs& pairs) {
+    const auto attn = name(layout.layer, "self_attn");
+    auto [fused_rows, input_rows] = append(weights, layout, rotary, state, pairs);
+    const int last = fused_rows.shape(0) - 1;
+    auto fused = rows(fused_rows, last, last + 1);
+    auto input = rows(input_rows, last, last + 1);
+    auto position = mx::slice(pairs.positions, {last, 0}, {last + 1, 3});
+
+    auto qg = weights.linear(input, name(attn, "q_proj"));
+    auto gated = attend_projected(weights, attn, rotary, state, qg, position);
     auto h = fused + weights.linear(gated, name(attn, "o_proj"));
 
     const auto mlp = name(layout.layer, "mlp");
@@ -228,6 +239,163 @@ inline Array draft(const Weights& weights, const Layout& layout,
     state.stats.draft_rows += count;
     ++state.stats.drafts;
     return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+}
+
+struct DraftLane {
+    State* state;
+    Pairs pairs;
+};
+
+inline Array draft_lanes(const Weights& weights, const Layout& layout,
+                         const attention_detail::RotaryEmbedding& rotary,
+                         std::span<const DraftLane> lanes) {
+    using namespace qwen35;
+    const auto exact = [&](const Array& input, const std::string& projection) {
+        return weights.linear(input, projection, true);
+    };
+
+    std::vector<Array> hidden, tokens;
+    std::vector<int> offsets(lanes.size());
+    std::array<int, 2> counts{};
+    int total = 0;
+    for (const int height : {1, 2}) {
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            const auto& pairs = lanes[n].pairs;
+            if (pairs.hidden.shape(0) != height) {
+                continue;
+            }
+            offsets[n] = total;
+            total += height;
+            ++counts[height - 1];
+            hidden.push_back(pairs.hidden);
+            tokens.push_back(pairs.tokens);
+        }
+    }
+
+    // MLX stock affine M=2 and M=1 can round differently. Batch the accepted
+    // pairs with the original matrix height so the serial head KV stays exact.
+    const auto project_fold = [&](const Array& all, const std::string& projection) {
+        std::vector<Array> outputs;
+        const auto& weight = weights.get(projection + ".weight");
+        const bool affine = weights.has(projection + ".scales");
+        const int width = all.shape(1);
+        int offset = 0;
+        for (const int height : {1, 2}) {
+            const int count = counts[height - 1];
+            if (!count) {
+                continue;
+            }
+            auto packed = rows(all, offset, offset + count * height);
+            offset += count * height;
+            if (count == 1) {
+                outputs.push_back(weights.linear(packed, projection));
+                continue;
+            }
+            auto input = mx::reshape(packed, {count, height, width});
+            auto projected = [&] {
+                if (!affine) {
+                    // A gap between otherwise contiguous matrices prevents dense
+                    // matmul from flattening the batch axis into the matrix rows.
+                    auto gap = mx::slice(input, {0, 0, 0}, {count, 1, width});
+                    auto interleaved = mx::concatenate({input, gap}, 1);
+                    auto strided = mx::slice(interleaved, {0, 0, 0}, {count, height, width});
+                    return mx::matmul(strided, mx::expand_dims(mx::transpose(weight), 0));
+                }
+                const auto params = weights.quant(projection);
+                return mx::quantized_matmul(input, mx::expand_dims(weight, 0),
+                    mx::expand_dims(weights.get(projection + ".scales"), 0),
+                    mx::expand_dims(weights.get(projection + ".biases"), 0), true,
+                    params.group_size, params.bits);
+            }();
+            outputs.push_back(mx::reshape(projected, {count * height, projected.shape(-1)}));
+        }
+        return mx::concatenate(std::move(outputs), 0);
+    };
+
+    auto embedded = weights.embedding(mx::concatenate(std::move(tokens), 0),
+                                      std::string(layout.embedding));
+    auto e = norm(weights, embedded, layout.root, "pre_fc_norm_embedding.weight");
+    auto h = norm(weights, mx::astype(mx::concatenate(std::move(hidden), 0), embedded.dtype()),
+                  layout.root, "pre_fc_norm_hidden.weight");
+    auto fused = project_fold(mx::concatenate({e, h}, -1), name(layout.root, "fc"));
+    auto input = norm(weights, fused, layout.layer, "input_layernorm.weight");
+    const auto attn = name(layout.layer, "self_attn");
+    auto k = project_fold(input, name(attn, "k_proj"));
+    auto v = project_fold(input, name(attn, "v_proj"));
+    std::vector<Array> last_fused, last_input;
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        const auto& lane = lanes[n];
+        const int offset = offsets[n];
+        auto& state = *lane.state;
+        const int count = lane.pairs.hidden.shape(0);
+        const int end = offset + count;
+        append_projected(weights, attn, rotary, state, rows(k, offset, end),
+                         rows(v, offset, end), lane.pairs.positions);
+        state.stats.draft_rows += count;
+        ++state.stats.drafts;
+
+        last_fused.push_back(rows(fused, end - 1, end));
+        last_input.push_back(rows(input, end - 1, end));
+    }
+
+    auto qg = exact(mx::concatenate(std::move(last_input), 0), name(attn, "q_proj"));
+    std::vector<Array> attended;
+    for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
+        const auto& [state, pairs] = lanes[n];
+        const int last = pairs.positions.shape(0) - 1;
+        auto position = mx::slice(pairs.positions, {last, 0}, {last + 1, 3});
+        attended.push_back(attend_projected(weights, attn, rotary, *state, rows(qg, n, n + 1),
+                                            position));
+    }
+
+    h = mx::concatenate(std::move(last_fused), 0) +
+        exact(mx::concatenate(std::move(attended), 0), name(attn, "o_proj"));
+    const auto mlp = name(layout.layer, "mlp");
+    auto feed = norm(weights, h, layout.layer, "post_attention_layernorm.weight");
+    auto gate = exact(feed, name(mlp, "gate_proj"));
+    auto up = exact(feed, name(mlp, "up_proj"));
+    h = h + exact((gate * mx::sigmoid(gate)) * up, name(mlp, "down_proj"));
+    auto out = norm(weights, h, layout.root, "norm.weight");
+
+    const auto head = std::string(layout.head);
+    const int vocab = weights.get(head + ".weight").shape(0);
+    const auto keep = [vocab](const DraftLane& lane) {
+        const int limit = lane.state->options.draft_vocab;
+        return limit > 0 ? std::min(limit, vocab) : vocab;
+    };
+    int largest = 0;
+    for (const auto& lane : lanes) {
+        largest = std::max(largest, keep(lane));
+    }
+    auto scores = [&] {
+        if (largest == vocab) {
+            return exact(out, head);
+        }
+        const auto prefix = [largest](const Array& weight) { return rows(weight, 0, largest); };
+        auto weight = prefix(weights.get(head + ".weight"));
+        auto x = mx::expand_dims(out, 1);
+        if (!weights.has(head + ".scales")) {
+            return mx::squeeze(mx::matmul(x, mx::expand_dims(mx::transpose(weight), 0)), 1);
+        }
+        auto scales = prefix(weights.get(head + ".scales"));
+        auto biases = prefix(weights.get(head + ".biases"));
+        const auto params = weights.quant(head);
+        if (row_exact_qmv::enabled()) {
+            if (auto shared = row_exact_qmv::project(out, weight, scales, biases,
+                                                     params.group_size, params.bits)) {
+                return *shared;
+            }
+        }
+        return mx::squeeze(mx::quantized_matmul(x, mx::expand_dims(weight, 0),
+            mx::expand_dims(scales, 0), mx::expand_dims(biases, 0), true,
+            params.group_size, params.bits), 1);
+    }();
+    std::vector<Array> proposals;
+    for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {
+        auto prefix = mx::slice(scores, {n, 0}, {n + 1, keep(lanes[n])});
+        proposals.push_back(mx::argmax(prefix, -1));
+    }
+    return mx::astype(mx::concatenate(std::move(proposals), 0), mx::uint32);
 }
 
 inline Array position_rows(int32_t first, int count) {
@@ -272,7 +440,7 @@ inline void observe(const Weights& weights, const Layout& layout,
     mx::async_eval(std::move(roots));
 }
 
-// Load-time repair from oMLX `norm_repair.py`: legacy conversions left some head
+// Load-time repair: legacy conversions left some head
 // norms without the +1 shift of the MLX gamma convention. A stored head norm
 // that sits more than 0.4 below the mean of its trunk counterparts gets +1.
 inline int repair_head_norms(Weights& weights, const Layout& layout, size_t layers) {

@@ -21,6 +21,9 @@
 #if __has_include("glm_cohort_prefill.hpp")
 #include "glm_cohort_prefill.hpp"
 #endif
+#if __has_include("glm_batch_mtp.hpp")
+#include "glm_batch_mtp.hpp"
+#endif
 #include "vision.h"
 #include "mlx/config.h"
 #include "flash_decode_eval.hpp"
@@ -1136,6 +1139,16 @@ struct CohortView {
 };
 
 Array prefill_dense_cohort(const Model& model, Array x, std::span<const CohortView> views) {
+    if (views.size() > 1 && views.front().emit_seed) {
+        std::vector<Array> parts;
+        parts.reserve(views.size());
+        for (const auto& view : views) {
+            const CohortView single{view.session, view.tokens, view.position_ids, view.positions,
+                                    0, view.rows, view.emit_seed};
+            parts.push_back(prefill_dense_cohort(model, view.slice(x), {&single, 1}));
+        }
+        return mx::concatenate(std::move(parts), 0);
+    }
     const auto layers = model.layers.size();
     const int group = qwen_prefill_eval_group(layers, "8");
     const auto* fence_setting = std::getenv("VESPERFORGE_QWEN27_PREFILL_FENCE");
@@ -2415,6 +2428,24 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     ++mtp_batch_steps_by_width[width];
 }
 
+#if __has_include("qwen27_batch_mtp.inl")
+#include "qwen27_batch_mtp.inl"
+#else
+void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> results) {
+    if (lanes.empty() || lanes.size() > 4 || results.size() != lanes.size()) {
+        throw std::invalid_argument("Qwen27 MTP batch requires 1 to 4 lanes");
+    }
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        if (!lanes[n].session) {
+            throw std::invalid_argument("null Qwen27 MTP session");
+        }
+        verify_mtp2(*lanes[n].session, lanes[n].tok0, lanes[n].draft1, lanes[n].position,
+                    results[n], {});
+    }
+    ++mtp_batch_steps_by_width[lanes.size()];
+}
+#endif
+
 void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                   std::span<float> margins, bool allow_fast_weights = true) {
     constexpr size_t max_lanes = 4;
@@ -2916,6 +2947,61 @@ struct RestoreWarmupCounters {
     ~RestoreWarmupCounters() { counters = previous; }
 };
 
+void prewarm_qwen27_decode(const Model& model) {
+    if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
+        return;
+    }
+    const RestoreWarmupCounters restore(
+        row_exact_qmv::calls, row_exact_qmv::paired_four_calls, fast_hot_weight_calls,
+        dense_stock_m4_projection_calls, verify_device_readouts);
+    try {
+        precision::Context context;
+        context.phase = precision::Phase::decode;
+        context.routing = model.routing;
+        context.default_row_exact_qmv = true;
+        const precision::Scope scope(context);
+        const auto& w = model.weights;
+        const int hidden = model.width();
+        std::vector<Array> roots;
+        for (int rows : {2, 4, 6, 8}) {
+            const auto x_h = mx::zeros({rows, hidden}, mx::bfloat16);
+            bool seen_linear = false, seen_full = false;
+            for (const auto& layer : model.layers) {
+                if (layer.linear && !seen_linear) {
+                    const auto name = layer.prefix + ".linear_attn";
+                    roots.push_back(w.linear(x_h, name + ".in_proj_qkv", true));
+                    auto z = w.linear(x_h, name + ".in_proj_z", true);
+                    roots.push_back(z);
+                    roots.push_back(w.linear(x_h, name + ".in_proj_a", true));
+                    roots.push_back(w.linear(x_h, name + ".in_proj_b", true));
+                    roots.push_back(w.linear(mx::zeros_like(z), name + ".out_proj", true));
+                    auto gate = w.linear(x_h, layer.prefix + ".mlp.gate_proj", true);
+                    roots.push_back(gate);
+                    roots.push_back(w.linear(mx::zeros_like(gate), layer.prefix + ".mlp.down_proj", true));
+                    seen_linear = true;
+                } else if (!layer.linear && !seen_full) {
+                    const auto name = layer.prefix + ".self_attn";
+                    auto qg = w.linear(x_h, name + ".q_proj", true);
+                    roots.push_back(qg);
+                    roots.push_back(w.linear(x_h, name + ".k_proj", true));
+                    roots.push_back(w.linear(mx::zeros({rows, qg.shape(1) / 2}, mx::bfloat16),
+                                             name + ".o_proj", true));
+                    seen_full = true;
+                }
+                if (seen_linear && seen_full) break;
+            }
+            auto scores = w.linear(x_h, head_name, true);
+            roots.push_back(scores);
+            if (model.mtp_requested && !host_verify_readout()) {
+                roots.push_back(verify_readout(scores));
+            }
+        }
+        mx::eval(roots);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: Qwen27 decode prewarm failed: %s\n", error.what());
+    }
+}
+
 void prewarm_flash_mtp(const Model& model) {
     if (mx::default_device() != mx::Device::gpu ||
         (!model.flash_mtp && !model.scoped_batch_defaults)) {
@@ -3192,6 +3278,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_projection(weights, prefix + ".mlp.up_proj", width, intermediate);
                 vf::check_projection(weights, prefix + ".mlp.down_proj", intermediate, width);
             }
+            vf::prewarm_qwen27_decode(model);
             return;
         }
         const auto& geom = model.flash_geom;
@@ -4010,9 +4097,9 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
                                  char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& state = *static_cast<vf::Session*>(session);
+        vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
         if (state.flash_mtp) {
-            vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
-                                                        vf::precision::Phase::decode, nullptr, 0));
             *draft = vf::flash_mtp_draft(state, token);
             return;
         }
@@ -4026,9 +4113,9 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
                                    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& state = *static_cast<vf::Session*>(session);
+        vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
         if (state.flash_mtp) {
-            vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
-                                                        vf::precision::Phase::decode, nullptr, 0));
             vf::verify_flash_mtp2(state, tok0, draft1, position, *step,
                                   {logits, logits ? 2 * vocab : 0});
             return;
@@ -4045,6 +4132,16 @@ extern "C" int vf_flash_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count
         vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
                                                     vf::precision::Phase::decode, nullptr, 0));
         vf::verify_flash_mtp_lanes({lanes, count}, {steps, count});
+    });
+}
+
+extern "C" int vf_qwen27_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
+                                           char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto* model = lanes && count > 0 && lanes[0].session ? &lanes[0].session->model : nullptr;
+        vf::precision::Scope scope(vf::call_context(model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        vf::verify_qwen27_mtp_lanes({lanes, count}, {steps, count});
     });
 }
 
@@ -4108,6 +4205,67 @@ extern "C" int vf_glm_verify_mtp2_p(void* handle, uint32_t tok0, uint32_t draft1
                 return vf::glm_embedding(model, ids);
             });
         *output = {{step.tokens[0], step.tokens[1]}, step.count, step.next_draft};
+    });
+}
+
+extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
+                                          uint32_t flags, uint32_t interval,
+                                          char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || count == 0 || count > 4 || !steps || !interval || !lanes[0].session) {
+            throw std::invalid_argument("invalid GLM NextN batch verification");
+        }
+        const auto& model = lanes[0].session->model;
+        if (!model.glm || !model.glm_nextn) {
+            throw std::invalid_argument("invalid GLM NextN model");
+        }
+        vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
+                                                    vf::precision::Phase::decode,
+                                                    nullptr, count, lanes[0].session));
+        std::optional<vf::mx::config::ScopedUpdate> tf32;
+        vf::glm_tf32_scope(tf32);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count,
+            std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr);
+        vf::glm_schedule::Decode schedule(flags, interval);
+#if __has_include("glm_batch_mtp.hpp")
+        std::vector<vf::glm_mtp::BatchVerifyLane> batch_lanes;
+        batch_lanes.reserve(count);
+        std::vector<std::vector<uint32_t>> lane_stops(count);
+        for (size_t n = 0; n < count; ++n) {
+            if (!lanes[n].session || &lanes[n].session->model != &model ||
+                !lanes[n].session->glm_mtp_state) {
+                throw std::invalid_argument("invalid GLM NextN batch lane");
+            }
+            auto& s = *lanes[n].session;
+            lane_stops[n] = model.glm_mtp_eos;
+            lane_stops[n].insert(lane_stops[n].end(), s.stop_ids.begin(), s.stop_ids.end());
+            batch_lanes.push_back({s.glm, &*s.glm_mtp_state, lanes[n].tok0,
+                                   lanes[n].draft1, lanes[n].position, s.context_len,
+                                   lane_stops[n]});
+        }
+        const auto out = vf::glm_mtp::verify_mtp2_batch(
+            model.weights, *model.glm, *model.glm_nextn, batch_lanes, schedule,
+            [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); });
+        for (size_t n = 0; n < count; ++n) {
+            steps[n] = {{out[n].tokens[0], out[n].tokens[1]}, out[n].count, out[n].next_draft};
+        }
+#else
+        for (size_t n = 0; n < count; ++n) {
+            if (!lanes[n].session || &lanes[n].session->model != &model ||
+                !lanes[n].session->glm_mtp_state) {
+                throw std::invalid_argument("invalid GLM NextN batch lane");
+            }
+            auto& s = *lanes[n].session;
+            std::vector<uint32_t> stops = model.glm_mtp_eos;
+            stops.insert(stops.end(), s.stop_ids.begin(), s.stop_ids.end());
+            const auto step = vf::glm_mtp::verify_mtp2(
+                model.weights, *model.glm, *model.glm_nextn, s.glm, *s.glm_mtp_state,
+                lanes[n].tok0, lanes[n].draft1, lanes[n].position, s.context_len, stops,
+                schedule, [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); });
+            steps[n] = {{step.tokens[0], step.tokens[1]}, step.count, step.next_draft};
+        }
+#endif
+        ++vf::mtp_batch_steps_by_width[count];
     });
 }
 

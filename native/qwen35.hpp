@@ -58,6 +58,7 @@ struct FullInputs {
         return segment(index * rows, rows);
     }
 
+    // Slice whole rows, leaving the projected buffers shared between lanes.
     FullInputs segment(int offset, int rows) const {
         auto row = [offset, rows](const Array& x) {
             return mx::slice(x, {offset, 0}, {offset + rows, x.shape(1)});
@@ -590,6 +591,7 @@ struct PrefillAttentionLane {
 inline Array prefill_attention(const Weights& weights, const std::string& prefix, bool linear,
                                const Array& input, std::span<const PrefillAttentionLane> lanes,
                                const attention_detail::RotaryEmbedding& rotary) {
+    // Even when the cohort ends in one-row tails, project the whole cohort.
     int offset = 0;
     const auto name = prefix + (linear ? ".linear_attn" : ".self_attn");
     std::vector<Array> states;

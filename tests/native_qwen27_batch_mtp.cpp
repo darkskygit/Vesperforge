@@ -1,0 +1,440 @@
+// Synthetic GPU parity and timing for the Qwen27 verification ABI.
+// Compile text.cpp through this translation unit to inspect the logical cache state:
+//   clang++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_batch_mtp.cpp \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//     -framework Foundation -framework Metal -o native_qwen27_batch_mtp
+// Run again with VESPERFORGE_HOST_VERIFY_READOUT=1 to cover host readout.
+
+#include "text.cpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("image embeddings are outside this test");
+}
+
+namespace {
+
+namespace mx = mlx::core;
+using vf::Array;
+constexpr int hidden = vf::qwen35::hidden_size;
+constexpr int vocab = 1024;
+constexpr int group = 64;
+char error[512];
+
+void require(bool ok, const std::string& description) {
+    if (!ok) {
+        throw std::runtime_error(description);
+    }
+}
+
+void check(int status) {
+    if (status != 0) {
+        throw std::runtime_error(error);
+    }
+}
+
+struct Fixture {
+    vf::Model model{false, true};
+    uint64_t seed = 13;
+
+    Array uniform(const mx::Shape& shape, float bound) {
+        return mx::astype(mx::random::uniform(Array(-bound), Array(bound), shape, mx::float32,
+                                             mx::random::key(seed++)), mx::bfloat16);
+    }
+
+    void tensor(const std::string& name, Array value) {
+        model.weights.tensors.emplace(name, std::move(value));
+    }
+
+    void gamma(const std::string& name, int size) {
+        tensor(name, uniform({size}, 0.2f) + Array(1.0f, mx::bfloat16));
+    }
+
+    void quant(const std::string& name, int out, int in, int bits, float gain = 1.0f) {
+        const float levels = static_cast<float>((1 << bits) - 1);
+        const float scale = gain * std::sqrt(12.0f / in) / levels;
+        auto scales = uniform({out, in / group}, 0.4f * scale) + Array(scale, mx::bfloat16);
+        tensor(name + ".weight", mx::view(mx::random::bits({out, in * bits / 32}, 4,
+                                                          mx::random::key(seed++)), mx::uint32));
+        tensor(name + ".scales", scales);
+        tensor(name + ".biases", scales * Array(-0.5f * levels, mx::bfloat16));
+        model.weights.overrides.emplace(name, vf::Quant{group, bits});
+    }
+
+    void block(const std::string& prefix, bool linear, int bits, int intermediate) {
+        gamma(prefix + ".input_layernorm.weight", hidden);
+        gamma(prefix + ".post_attention_layernorm.weight", hidden);
+        quant(prefix + ".mlp.gate_proj", intermediate, hidden, bits);
+        quant(prefix + ".mlp.up_proj", intermediate, hidden, bits);
+        quant(prefix + ".mlp.down_proj", hidden, intermediate, bits, 0.5f);
+        if (linear) {
+            const auto name = prefix + ".linear_attn";
+            constexpr int channels = (2 * 16 + 48) * 128;
+            quant(name + ".in_proj_qkv", channels, hidden, bits);
+            quant(name + ".in_proj_z", 48 * 128, hidden, bits);
+            quant(name + ".in_proj_a", 48, hidden, bits);
+            quant(name + ".in_proj_b", 48, hidden, bits);
+            quant(name + ".out_proj", hidden, 48 * 128, bits, 0.5f);
+            tensor(name + ".conv1d.weight", uniform({channels, 4, 1}, 0.4f));
+            tensor(name + ".A_log", uniform({48}, 0.8f));
+            tensor(name + ".dt_bias", uniform({48}, 0.4f));
+            gamma(name + ".norm.weight", 128);
+        } else {
+            const auto name = prefix + ".self_attn";
+            quant(name + ".q_proj", 2 * vf::qwen35::query_width, hidden, bits);
+            quant(name + ".k_proj", 4 * 256, hidden, bits);
+            quant(name + ".v_proj", 4 * 256, hidden, bits);
+            quant(name + ".o_proj", hidden, vf::qwen35::query_width, bits, 0.5f);
+            gamma(name + ".q_norm.weight", 256);
+            gamma(name + ".k_norm.weight", 256);
+        }
+    }
+
+    Fixture(int bits, bool benchmark = false, bool dense_fusion = true) {
+        model.eos = vocab - 1;
+        model.mtp_requested = true;
+        model.weights.pair_exact_four = true;
+        quant("language_model.model.embed_tokens", vocab, hidden, bits, 8.0f);
+        quant("language_model.lm_head", vocab, hidden, bits, 4.0f);
+        gamma(vf::qwen35::norm_name, hidden);
+        const int layers = benchmark ? 12 : 2;
+        const int intermediate = benchmark ? vf::qwen35::intermediate_size : 1024;
+        for (int i = 0; i < layers; ++i) {
+            const bool linear = benchmark ? i % 4 != 3 : i == 0;
+            auto prefix = "language_model.model.layers." + std::to_string(i);
+            block(prefix, linear, bits, intermediate);
+            model.layers.push_back({std::move(prefix), linear, false});
+        }
+        const std::string mtp = "language_model.mtp";
+        gamma(mtp + ".norm.weight", hidden);
+        gamma(mtp + ".pre_fc_norm_embedding.weight", hidden);
+        gamma(mtp + ".pre_fc_norm_hidden.weight", hidden);
+        if (dense_fusion) {
+            tensor(mtp + ".fc.weight", uniform({hidden, 2 * hidden}, std::sqrt(3.0f / (2 * hidden))));
+        } else {
+            quant(mtp + ".fc", hidden, 2 * hidden, bits);
+        }
+        block(mtp + ".layers.0", false, bits, intermediate);
+
+        std::vector<Array> roots;
+        for (const auto& [name, value] : model.weights.tensors) {
+            roots.push_back(value);
+        }
+        mx::eval(std::move(roots));
+    }
+};
+
+void same_bits(const Array& actual, const Array& expected, const std::string& description) {
+    require(actual.shape() == expected.shape() && actual.dtype() == expected.dtype(),
+            description + " shape or dtype");
+    auto a = mx::contiguous(actual);
+    auto b = mx::contiguous(expected);
+    mx::eval(a, b);
+    if (std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) != 0) {
+        size_t differences = 0;
+        for (size_t byte = 0; byte < a.nbytes(); byte += a.itemsize()) {
+            differences += std::memcmp(a.data<uint8_t>() + byte, b.data<uint8_t>() + byte,
+                                       a.itemsize()) != 0;
+        }
+        throw std::runtime_error(description + " bit mismatch (" + std::to_string(differences) + ")");
+    }
+}
+
+void same_cache(const vf::qwen35::Cache& a, const vf::qwen35::Cache& b, const std::string& description) {
+    require(a.length == b.length, description + " KV length");
+    if (a.length > 0) {
+        const auto prefix = [length = a.length](const Array& buf) {
+            return mx::slice(buf, {0, 0, 0}, {buf.shape(0), length, buf.shape(2)});
+        };
+        same_bits(prefix(*a.keys), prefix(*b.keys), description + " keys");
+        same_bits(prefix(*a.values), prefix(*b.values), description + " values");
+    }
+    require(a.delta.conv_tail.has_value() == b.delta.conv_tail.has_value() &&
+            a.delta.recurrent.has_value() == b.delta.recurrent.has_value(),
+            description + " GDN state presence");
+    if (a.delta.conv_tail) {
+        same_bits(*a.delta.conv_tail, *b.delta.conv_tail, description + " conv tail");
+        same_bits(*a.delta.recurrent, *b.delta.recurrent, description + " recurrent state");
+    }
+}
+
+void same_state(const vf::Session& a, const vf::Session& b, const std::string& description) {
+    for (size_t layer = 0; layer < a.layers.size(); ++layer) {
+        same_cache(a.layers[layer].dense, b.layers[layer].dense,
+                   description + " layer=" + std::to_string(layer));
+    }
+    same_bits(*a.mtp->pending, *b.mtp->pending, description + " head pending");
+    same_cache(a.mtp->kv, b.mtp->kv, description + " head");
+    require(a.mtp->pending_position == b.mtp->pending_position &&
+            a.mtp->valid == b.mtp->valid && a.mtp->consumed == b.mtp->consumed,
+            description + " head timeline");
+    uint64_t stats_a[8], stats_b[8];
+    vf_text_mtp_stats(&a, stats_a);
+    vf_text_mtp_stats(&b, stats_b);
+    require(std::equal(std::begin(stats_a), std::end(stats_a), std::begin(stats_b)),
+            description + " head counters");
+}
+
+std::vector<int32_t> positions(int first, int count) {
+    std::vector<int32_t> out;
+    for (int p = first; p < first + count; ++p) {
+        out.insert(out.end(), {p, p, p});
+    }
+    return out;
+}
+
+void check_prefill_tail(const vf::Model& model) {
+    vf::Session long_lane(model, 256), tail_lane(model, 256);
+    const uint32_t long_tokens[]{9, 17, 25};
+    const uint32_t tail_token = 31;
+    const auto long_positions = positions(0, 3);
+    const auto tail_positions = positions(0, 1);
+    const VfCohortSegment segments[]{
+        {&long_lane, long_tokens, long_positions.data(), 3, 0},
+        {&tail_lane, &tail_token, tail_positions.data(), 1, 0},
+    };
+    const auto projections = vf::dense_stock_m4_projection_calls;
+    check(vf_text_cohort_prefill_p(segments, 2, nullptr, vf::precision::exact, error, sizeof error));
+    // Four packed rows take all eight GDN and all seven GQA/MLP projections together.
+    require(vf::dense_stock_m4_projection_calls - projections == 15, "ragged prefill projection count");
+    require(long_lane.layers[1].dense.length == 3 && tail_lane.layers[1].dense.length == 1,
+            "ragged prefill KV lengths");
+    require(long_lane.layers[0].dense.delta.recurrent && tail_lane.layers[0].dense.delta.recurrent,
+            "ragged prefill recurrent state");
+    std::puts("ragged prefill (3+1 rows): 15 shared stock projections");
+}
+
+struct Run {
+    std::vector<std::unique_ptr<vf::Session>> sessions;
+    std::vector<vf::MtpLane> lanes;
+    std::vector<vf::MtpStep> steps;
+
+    Run(const vf::Model& model, int width, bool pre_norm, int prompt_length, bool mixed_options)
+        : steps(width) {
+        for (int n = 0; n < width; ++n) {
+            auto& session = *sessions.emplace_back(std::make_unique<vf::Session>(model, 2048));
+            check(vf_text_mtp_enable(&session, error, sizeof error));
+            session.mtp->options.pre_norm_hidden = pre_norm;
+            if (mixed_options) {
+                session.mtp->options.causal_pair_sdpa = n % 2 == 0;
+                session.mtp->options.draft_vocab = pre_norm ? 768 - 128 * n : (n % 2 == 0 ? 0 : 383);
+            }
+            const int length = prompt_length + 2 * n;
+            std::vector<uint32_t> prompt(length);
+            for (int p = 0; p < length; ++p) {
+                prompt[p] = (p * 119 + n * 17 + 13) % vocab;
+            }
+            const auto pos = positions(0, length);
+            uint32_t token = 0, draft = 0;
+            check(vf_text_forward(&session, prompt.data(), pos.data(), prompt.size(), nullptr, 0,
+                                  nullptr, vocab, &token, error, sizeof error));
+            check(vf_text_mtp_draft(&session, token, &draft, error, sizeof error));
+            lanes.push_back({&session, token, draft, length});
+        }
+    }
+
+    void verify(bool batch) {
+        if (batch) {
+            check(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), steps.data(), error, sizeof error));
+        } else {
+            for (size_t n = 0; n < lanes.size(); ++n) {
+                const auto& lane = lanes[n];
+                check(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position,
+                                          &steps[n], nullptr, 0, error, sizeof error));
+            }
+        }
+    }
+
+    void advance() {
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            auto& lane = lanes[n];
+            const auto& step = steps[n];
+            lane.position += step.count;
+            lane.tok0 = step.tokens[step.count - 1];
+            lane.draft1 = step.draft;
+        }
+    }
+};
+
+void check_invalid_batch(const vf::Model& model) {
+    Run batch(model, 2, false, 15, false), reference(model, 2, false, 15, false);
+    const auto expect_error = [&](std::span<const vf::MtpLane> lanes) {
+        require(vf_qwen27_verify_mtp2_batch(lanes.data(), lanes.size(), batch.steps.data(),
+                                            error, sizeof error) != 0,
+                "invalid MTP batch was accepted");
+    };
+    expect_error({});
+    auto invalid = batch.lanes;
+    invalid[1].session = invalid[0].session;
+    expect_error(invalid);
+    invalid[1] = batch.lanes[1];
+    ++invalid[1].position;
+    expect_error(invalid);
+    invalid[1] = batch.lanes[1];
+    invalid[1].draft1 = vocab;
+    expect_error(invalid);
+    invalid[1] = batch.lanes[1];
+    invalid[1].session->mtp->consumed = false;
+    expect_error(invalid);
+    invalid[1].session->mtp->consumed = true;
+    for (size_t n = 0; n < batch.sessions.size(); ++n) {
+        same_state(*batch.sessions[n], *reference.sessions[n], "invalid batch left lane unchanged");
+    }
+    std::puts("invalid batch rejected before changing an earlier lane");
+}
+
+vf::MtpStep probe(const vf::MtpLane& lane, uint32_t draft) {
+    auto session = *lane.session;
+    vf::MtpStep step{};
+    check(vf_text_verify_mtp2(&session, lane.tok0, draft, lane.position, &step,
+                              nullptr, 0, error, sizeof error));
+    return step;
+}
+
+void compare(const Run& batch, const Run& serial, int tick) {
+    for (size_t n = 0; n < batch.lanes.size(); ++n) {
+        const auto describe = "width=" + std::to_string(batch.lanes.size()) +
+            " step=" + std::to_string(tick) + " lane=" + std::to_string(n);
+        const auto& a = batch.steps[n];
+        const auto& b = serial.steps[n];
+        require(a.count == b.count && a.tokens[0] == b.tokens[0] && a.tokens[1] == b.tokens[1],
+                describe + " committed tokens");
+        require(a.draft == b.draft, describe + " next draft");
+        same_state(*batch.sessions[n], *serial.sessions[n], describe);
+    }
+}
+
+int parity(const vf::Model& model, int width, bool pre_norm) {
+    const int prompt = width == 4 ? 253 : 15;
+    Run serial(model, width, pre_norm, prompt, true);
+    Run batch(model, width, pre_norm, prompt, true);
+    int terminal_second_rows = 0;
+    const auto calls = vf::mtp_batch_steps_by_width[width];
+    for (int tick = 0; tick < 6; ++tick) {
+        for (int n = 0; n < width; ++n) {
+            auto& lane = serial.lanes[n];
+            const auto first = probe(lane, 0).tokens[0];
+            const bool accept = tick != 1 && (tick != 2 || n % 2 == 0);
+            if (tick < 5) {
+                lane.draft1 = batch.lanes[n].draft1 = accept ? first : (first + 1) % vocab;
+            }
+            if (tick == 3) {
+                serial.sessions[n]->stop_ids = batch.sessions[n]->stop_ids = {first};
+            } else if (tick == 4) {
+                const auto second = probe(lane, first).tokens[1];
+                if (second != first) {
+                    serial.sessions[n]->stop_ids = batch.sessions[n]->stop_ids = {second};
+                    ++terminal_second_rows;
+                }
+            }
+        }
+        serial.verify(false);
+        const auto projections = vf::row_exact_qmv::calls[2 * width];
+        batch.verify(true);
+        if (width > 1) {
+            require(vf::row_exact_qmv::calls[2 * width] >= projections + 16,
+                    "verification did not share trunk and vocabulary projections");
+        }
+        compare(batch, serial, tick);
+        for (int n = 0; n < width; ++n) {
+            if (tick < 4) {
+                const bool expect_accept = tick == 0 || (tick == 2 && n % 2 == 0);
+                require(serial.steps[n].count == (expect_accept ? 2 : 1), "forced acceptance");
+            }
+            if (tick == 4) {
+                require(serial.steps[n].count == 2, "second-row terminal must keep both rows");
+            }
+            serial.sessions[n]->stop_ids.clear();
+            batch.sessions[n]->stop_ids.clear();
+        }
+        serial.advance();
+        batch.advance();
+    }
+    for (int n = 0; n < width; ++n) {
+        const auto decode = [](const vf::MtpLane& lane, uint32_t& next, std::vector<float>& logits) {
+            const auto pos = positions(lane.position, 1);
+            check(vf_text_decode(lane.session, &lane.tok0, pos.data(), 1, nullptr, 0, logits.data(),
+                                 logits.size(), &next, error, sizeof error));
+        };
+        uint32_t a{}, b{};
+        std::vector<float> logits(vocab), reference(vocab);
+        decode(batch.lanes[n], a, logits);
+        decode(serial.lanes[n], b, reference);
+        require(a == b && std::memcmp(logits.data(), reference.data(), vocab * sizeof(float)) == 0,
+                "continuing decode logits or token");
+        same_state(*batch.sessions[n], *serial.sessions[n], "continuing decode");
+    }
+    require(vf::mtp_batch_steps_by_width[width] == calls + 6, "batch dispatch count");
+    std::printf("parity width=%d pre_norm_hidden=%d: 0-ULP (%d second-row stops)\n",
+                width, pre_norm, terminal_second_rows);
+    return terminal_second_rows;
+}
+
+void benchmark(const vf::Model& model) {
+    constexpr int ticks = 24;
+    Run serial(model, 4, false, 96, false), batch(model, 4, false, 96, false);
+    const auto one_tick = [](Run& run, bool batched) {
+        const auto start = std::chrono::steady_clock::now();
+        run.verify(batched);
+        const auto end = std::chrono::steady_clock::now();
+        run.advance();
+        return std::chrono::duration<double, std::milli>(end - start).count();
+    };
+    for (int i = 0; i < 4; ++i) {
+        one_tick(serial, false);
+        one_tick(batch, true);
+    }
+    std::vector<double> serial_ms, batch_ms;
+    for (int i = 0; i < ticks; ++i) {
+        if (i % 2 == 0) {
+            serial_ms.push_back(one_tick(serial, false));
+            batch_ms.push_back(one_tick(batch, true));
+        } else {
+            batch_ms.push_back(one_tick(batch, true));
+            serial_ms.push_back(one_tick(serial, false));
+        }
+    }
+    std::sort(serial_ms.begin(), serial_ms.end());
+    std::sort(batch_ms.begin(), batch_ms.end());
+    const double a = (serial_ms[ticks / 2 - 1] + serial_ms[ticks / 2]) / 2;
+    const double b = (batch_ms[ticks / 2 - 1] + batch_ms[ticks / 2]) / 2;
+    std::printf("Q4 synthetic %zu layers, median of %d ticks: serial %.3f ms, batch %.3f ms, %.3fx\n",
+                model.layers.size(), ticks, a, b, a / b);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && std::string_view(argv[1]) == "--bench") {
+            Fixture fixture(4, true);
+            benchmark(fixture.model);
+        } else {
+            for (int bits : {4, 8}) {
+                for (bool dense_fusion : {true, false}) {
+                    Fixture fixture(bits, false, dense_fusion);
+                    std::printf("Q%d %s FC, %s readout\n", bits, dense_fusion ? "dense" : "affine",
+                                vf::host_verify_readout() ? "host" : "device");
+                    check_prefill_tail(fixture.model);
+                    check_invalid_batch(fixture.model);
+                    int terminal_second_rows = 0;
+                    for (bool pre_norm : {false, true}) {
+                        for (int width = 1; width <= 4; ++width) {
+                            terminal_second_rows += parity(fixture.model, width, pre_norm);
+                        }
+                    }
+                    require(terminal_second_rows > 0, "no fixture lane reached a second-row stop");
+                }
+            }
+        }
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "%s\n", failure.what());
+        return 1;
+    }
+}

@@ -44,9 +44,131 @@ inline bool supports(const array& x, const array& w, const array& scales, const 
            scales.shape() == affine && biases.shape() == affine;
 }
 
+inline constexpr auto tg_wide_footer = R"metal(
+template <typename T, int K_SIZE, int N_OUT, int ROWS>
+METAL_FUNC void row_exact_tg_tile(
+    const device T* x,
+    const device uint32_t* w,
+    const device T* scales,
+    const device T* biases,
+    device T* y,
+    int tile,
+    uint simd_gid,
+    uint simd_lid,
+    threadgroup float* tg_x,
+    threadgroup float* tg_sum) {
+  constexpr int SG = 4;
+  constexpr int RPS = 2;
+  const int in_vec_size_w = K_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+  const int in_vec_size_g = K_SIZE / GS;
+  const int out_row = tile * (SG * RPS) + int(simd_gid) * RPS;
+
+  const device uint8_t* ws = (const device uint8_t*)w + size_t(out_row) * in_vec_size_w +
+      int(simd_lid) * PACKS_PER_THREAD * BYTES_PER_PACK;
+  const device T* sc = scales + size_t(out_row) * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* bs = biases + size_t(out_row) * in_vec_size_g + int(simd_lid) / SCALE_STEP_PER_THREAD;
+  const device T* xp = x + int(simd_lid) * VALUES_PER_THREAD;
+
+  float acc0[ROWS];
+  float acc1[ROWS];
+  ROW_EXACT_UNROLL
+  for (int i = 0; i < ROWS; i++) {
+    acc0[i] = 0.0f;
+    acc1[i] = 0.0f;
+  }
+
+  for (int k = 0; k < K_SIZE; k += BLOCK_SIZE) {
+    if (k > 0) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = int(simd_gid); i < ROWS; i += SG) {
+      float x_loc[VALUES_PER_THREAD];
+      tg_sum[i * SIMD_SIZE + int(simd_lid)] = load_vector<T>(xp + size_t(i) * K_SIZE, x_loc);
+      ROW_EXACT_UNROLL
+      for (int v = 0; v < VALUES_PER_THREAD; v++) {
+        tg_x[(i * VALUES_PER_THREAD + v) * SIMD_SIZE + int(simd_lid)] = x_loc[v];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float wq0[W_TERMS];
+    float wq1[W_TERMS];
+    decode_w(ws, wq0);
+    decode_w(ws + in_vec_size_w, wq1);
+    float s0 = sc[0];
+    float b0 = bs[0];
+    float s1 = sc[in_vec_size_g];
+    float b1 = bs[in_vec_size_g];
+
+    ROW_EXACT_UNROLL
+    for (int i = 0; i < ROWS; i++) {
+      float xi[VALUES_PER_THREAD];
+      ROW_EXACT_UNROLL
+      for (int v = 0; v < VALUES_PER_THREAD; v++) {
+        xi[v] = tg_x[(i * VALUES_PER_THREAD + v) * SIMD_SIZE + int(simd_lid)];
+      }
+      float sum_i = tg_sum[i * SIMD_SIZE + int(simd_lid)];
+      acc0[i] += s0 * wdot(wq0, xi) + sum_i * b0;
+      acc1[i] += s1 * wdot(wq1, xi) + sum_i * b1;
+    }
+
+    ws += BLOCK_SIZE * BYTES_PER_PACK / PACK_FACTOR;
+    sc += BLOCK_SIZE / GS;
+    bs += BLOCK_SIZE / GS;
+    xp += BLOCK_SIZE;
+  }
+
+  ROW_EXACT_UNROLL
+  for (int i = 0; i < ROWS; i++) {
+    float v0 = simd_sum(acc0[i]);
+    float v1 = simd_sum(acc1[i]);
+    if (simd_lid == 0) {
+      y[size_t(i) * N_OUT + out_row] = static_cast<T>(v0);
+      y[size_t(i) * N_OUT + out_row + 1] = static_cast<T>(v1);
+    }
+  }
+}
+)metal";
+
+inline constexpr auto tg_wide_source = R"metal(
+    threadgroup float tg_x[ROWS * VALUES_PER_THREAD * SIMD_SIZE];
+    threadgroup float tg_sum[ROWS * SIMD_SIZE];
+    row_exact_tg_tile<T, K_SIZE, N_SIZE, ROWS>(
+        x, w, scales, biases, y,
+        int(threadgroup_position_in_grid.z),
+        simdgroup_index_in_threadgroup,
+        thread_index_in_simdgroup,
+        tg_x, tg_sum);
+)metal";
+
+template<int Group, int Bits>
+array launch_tg_wide(const array& x, const array& w, const array& scales, const array& biases) {
+    static const auto kernel = [] {
+        auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header + tg_wide_footer;
+        const auto set = [&code](std::string_view key, int value) {
+            code.replace(code.find(key), key.size(), std::to_string(value));
+        };
+        set("__BITS__", Bits);
+        set("__GS__", Group);
+        set("__FAST__", 1);
+        return mx::fast::metal_kernel("vf_row_exact_qmv_tg_b" + std::to_string(Bits) + "_g" +
+            std::to_string(Group), {"x", "w", "scales", "biases"}, {"y"},
+            tg_wide_source, code, true);
+    }();
+    const int rows = x.shape(0), n = w.shape(0);
+    return kernel({x, w, scales, biases}, {{rows, n}}, {x.dtype()},
+        {32, 4, n / 8}, {32, 4, 1},
+        {{"T", x.dtype()}, {"K_SIZE", x.shape(1)}, {"N_SIZE", n}, {"ROWS", rows}},
+        std::nullopt, false, {})[0];
+}
+
 template<int Group, int Bits>
 array launch(const array& x, const array& w, const array& scales, const array& biases,
              int rows_per_tile) {
+    if (rows_per_tile == x.shape(0) && (rows_per_tile == 4 || rows_per_tile == 8) &&
+        w.shape(0) >= 512 && w.shape(0) % 8 == 0) {
+        return launch_tg_wide<Group, Bits>(x, w, scales, biases);
+    }
     static const auto kernel = [] {
         auto code = std::string("#define ROW_EXACT_UNROLL\n") + omlx_row_exact_qmv::header;
         const auto set = [&code](std::string_view key, int value) {
@@ -91,11 +213,10 @@ inline std::optional<array> project(const array& x, const array& w, const array&
     }
     const int rows = x.shape(0);
     const bool paired = pair_four && rows == 4;
-    // Six rows (two verification rows per lane at width 3) reuse two-row tiles so dropping
-    // from width 4 or 2 triggers zero cold ROWS=3 shader compiles; eight rows keep four-row
-    // tiles (or two-row tiles for vocabulary-wide outputs >= 65536, which M5 Ultra runs faster).
-    const int rows_per_tile = (paired || rows == 6) ? 2
-        : rows > 4 ? (w.shape(0) >= 65536 ? 2 : rows / 2)
+    const bool tg_wide = (rows == 4 || rows == 8) && w.shape(0) >= 512 && w.shape(0) % 8 == 0;
+    const int rows_per_tile = tg_wide ? rows
+        : (paired || rows >= 6) ? 2
+        : rows > 4 ? rows / 2
                    : rows;
     auto y = group == 32 ? dispatch<32>(x, w, scales, biases, bits, rows_per_tile)
            : group == 64 ? dispatch<64>(x, w, scales, biases, bits, rows_per_tile)

@@ -130,9 +130,18 @@ enum CallStage {
     AfterFunction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QwenFraming {
+    /// `<function=NAME>` or `function=NAME>`, parameters `<parameter=KEY>\nVALUE\n</parameter>`, closed by `</function>`.
+    Function,
+    /// `<invoke name="NAME">` (optionally inside `<function_calls>`), parameters `<parameter name="KEY">VALUE</parameter>`, closed by `</invoke>`.
+    Invoke { wrapped: bool },
+}
+
 #[derive(Clone, Debug)]
 struct CallState {
     stage: CallStage,
+    framing: QwenFraming,
     utf8: Utf8Pending,
     buf: String,
     name: Option<String>,
@@ -148,6 +157,43 @@ struct CallState {
 }
 
 const QWEN_VALUE_END: &str = "\n</parameter>";
+const INVOKE_VALUE_END: &str = "</parameter>";
+
+fn parse_attr_tag<'a>(trimmed: &'a str, tag: &str, attr: &str) -> Result<Option<(&'a str, &'a str)>, ()> {
+    if trimmed.len() < tag.len() {
+        return if tag.starts_with(trimmed) { Ok(None) } else { Err(()) };
+    }
+    if !trimmed.starts_with(tag) {
+        return Err(());
+    }
+    let after_tag = &trimmed[tag.len()..];
+    if after_tag.is_empty() {
+        return Ok(None);
+    }
+    if !after_tag.starts_with(char::is_whitespace) {
+        return Err(());
+    }
+    let rest = after_tag.trim_start();
+    if rest.len() < attr.len() {
+        return if attr.starts_with(rest) { Ok(None) } else { Err(()) };
+    }
+    if !rest.starts_with(attr) {
+        return Err(());
+    }
+    let after_attr = rest[attr.len()..].trim_start();
+    let Some(quote) = after_attr.chars().next() else { return Ok(None) };
+    if quote != '"' && quote != '\'' {
+        return Err(());
+    }
+    let body = &after_attr[quote.len_utf8()..];
+    let Some(close_q) = body.find(quote) else { return Ok(None) };
+    let val = &body[..close_q];
+    let after_q = body[close_q + quote.len_utf8()..].trim_start();
+    let Some(after_gt) = after_q.strip_prefix('>') else {
+        return if after_q.is_empty() { Ok(None) } else { Err(()) };
+    };
+    Ok(Some((val, after_gt)))
+}
 
 #[derive(Clone, Debug)]
 enum SegBuilder {
@@ -257,7 +303,10 @@ impl StreamParser {
             self.open_seg(SegBuilder::Content);
             return Step::Continue;
         }
-        if id == ids.tool_open && self.cfg.tools_enabled && matches!(self.mode, Mode::Content | Mode::AfterCall) {
+        if id == ids.tool_open
+            && self.cfg.tools_enabled
+            && matches!(self.mode, Mode::Reasoning | Mode::Content | Mode::AfterCall)
+        {
             self.flush_text();
             self.held_space.clear();
             self.open_seg(SegBuilder::ToolCall);
@@ -265,6 +314,7 @@ impl StreamParser {
             let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.calls.len());
             self.call = Some(CallState {
                 stage: CallStage::Header,
+                framing: QwenFraming::Function,
                 utf8: Utf8Pending::default(),
                 buf: String::new(),
                 name: None,
@@ -597,37 +647,102 @@ impl StreamParser {
             match call.stage.clone() {
                 CallStage::Header => {
                     let trimmed = call.buf.trim_start();
+                    if trimmed.is_empty() {
+                        return;
+                    }
                     const OPEN: &str = "<function=";
-                    if trimmed.len() < OPEN.len() {
-                        if !OPEN.starts_with(trimmed) {
-                            self.break_call("malformed call header".into());
+                    const BARE: &str = "function=";
+                    const CALLS: &str = "<function_calls>";
+                    if let Some(prefix) = [OPEN, BARE].into_iter().find(|p| trimmed.starts_with(*p)) {
+                        let Some(end) = trimmed.find('>') else { return };
+                        let name = trimmed[prefix.len()..end].trim().to_string();
+                        let rest = trimmed[end + 1..].to_string();
+                        call.buf = rest;
+                        call.framing = QwenFraming::Function;
+                        call.stage = CallStage::BetweenArgs;
+                        self.add_call(name);
+                    } else if OPEN.starts_with(trimmed) || BARE.starts_with(trimmed) {
+                        return;
+                    } else if let Some(inner_raw) = trimmed.strip_prefix(CALLS) {
+                        let inner = inner_raw.trim_start();
+                        if inner.is_empty() {
+                            return;
                         }
+                        match parse_attr_tag(inner, "<invoke", "name=") {
+                            Ok(Some((name, rest))) => {
+                                let name = name.trim().to_string();
+                                let rest = rest.to_string();
+                                call.buf = rest;
+                                call.framing = QwenFraming::Invoke { wrapped: true };
+                                call.stage = CallStage::BetweenArgs;
+                                self.add_call(name);
+                            }
+                            Ok(None) => return,
+                            Err(()) => {
+                                self.break_call("malformed call header".into());
+                                return;
+                            }
+                        }
+                    } else if CALLS.starts_with(trimmed) {
                         return;
+                    } else {
+                        match parse_attr_tag(trimmed, "<invoke", "name=") {
+                            Ok(Some((name, rest))) => {
+                                let name = name.trim().to_string();
+                                let rest = rest.to_string();
+                                call.buf = rest;
+                                call.framing = QwenFraming::Invoke { wrapped: false };
+                                call.stage = CallStage::BetweenArgs;
+                                self.add_call(name);
+                            }
+                            Ok(None) => return,
+                            Err(()) => {
+                                self.break_call("malformed call header".into());
+                                return;
+                            }
+                        }
                     }
-                    if !trimmed.starts_with(OPEN) {
-                        self.break_call("malformed call header".into());
-                        return;
-                    }
-                    let Some(end) = trimmed.find('>') else { return };
-                    let name = trimmed[OPEN.len()..end].trim().to_string();
-                    let rest = trimmed[end + 1..].to_string();
-                    call.buf = rest;
-                    call.stage = CallStage::BetweenArgs;
-                    self.add_call(name);
                 }
                 CallStage::BetweenArgs => {
                     let trimmed = call.buf.trim_start().to_string();
+                    if trimmed.is_empty() {
+                        call.buf.clear();
+                        return;
+                    }
+                    let framing = call.framing;
                     const PARAM: &str = "<parameter=";
-                    const END: &str = "</function>";
+                    let end_tag = match framing {
+                        QwenFraming::Function => "</function>",
+                        QwenFraming::Invoke { .. } => "</invoke>",
+                    };
                     if trimmed.starts_with(PARAM) {
                         let Some(end) = trimmed.find('>') else { return };
                         let key = trimmed[PARAM.len()..end].trim().to_string();
                         call.buf = trimmed[end + 1..].to_string();
                         self.open_value(key);
-                    } else if trimmed.starts_with(END) {
-                        call.buf = trimmed[END.len()..].to_string();
+                    } else if matches!(framing, QwenFraming::Invoke { .. })
+                        && (trimmed.starts_with("<parameter") || "<parameter".starts_with(trimmed.as_str()))
+                        && !trimmed.starts_with(PARAM)
+                    {
+                        match parse_attr_tag(&trimmed, "<parameter", "name=") {
+                            Ok(Some((key, rest))) => {
+                                let key = key.trim().to_string();
+                                call.buf = rest.to_string();
+                                self.open_value(key);
+                            }
+                            Ok(None) => {
+                                call.buf = trimmed;
+                                return;
+                            }
+                            Err(()) => {
+                                self.break_call("malformed call body".into());
+                                return;
+                            }
+                        }
+                    } else if trimmed.starts_with(end_tag) {
+                        call.buf = trimmed[end_tag.len()..].to_string();
                         call.stage = CallStage::AfterFunction;
-                    } else if PARAM.starts_with(trimmed.as_str()) || END.starts_with(trimmed.as_str()) {
+                    } else if PARAM.starts_with(trimmed.as_str()) || end_tag.starts_with(trimmed.as_str()) {
                         call.buf = trimmed;
                         return;
                     } else {
@@ -636,20 +751,27 @@ impl StreamParser {
                     }
                 }
                 CallStage::Value { first } => {
+                    let framing = call.framing;
+                    let terminator = match framing {
+                        QwenFraming::Function => QWEN_VALUE_END,
+                        QwenFraming::Invoke { .. } => INVOKE_VALUE_END,
+                    };
                     let mut buf = std::mem::take(&mut call.buf);
                     if first {
                         if buf.is_empty() {
                             return;
                         }
-                        // The template frames every value as "\n{value}\n".
-                        if let Some(stripped) = buf.strip_prefix('\n') {
-                            buf = stripped.to_string();
+                        if matches!(framing, QwenFraming::Function) {
+                            // The template frames every value as "\n{value}\n".
+                            if let Some(stripped) = buf.strip_prefix('\n') {
+                                buf = stripped.to_string();
+                            }
                         }
                         call.stage = CallStage::Value { first: false };
                     }
-                    if let Some(end) = buf.find(QWEN_VALUE_END) {
+                    if let Some(end) = buf.find(terminator) {
                         let value = buf[..end].to_string();
-                        let rest = buf[end + QWEN_VALUE_END.len()..].to_string();
+                        let rest = buf[end + terminator.len()..].to_string();
                         self.value_text(&value);
                         self.close_value();
                         self.call.as_mut().expect("open call").buf = rest;
@@ -657,9 +779,9 @@ impl StreamParser {
                     }
                     // Hold back any suffix that could start the terminator.
                     let mut keep = 0;
-                    for len in (1..QWEN_VALUE_END.len()).rev() {
+                    for len in (1..terminator.len()).rev() {
                         if buf.len() >= len && buf.is_char_boundary(buf.len() - len)
-                            && QWEN_VALUE_END.starts_with(&buf[buf.len() - len..])
+                            && terminator.starts_with(&buf[buf.len() - len..])
                         {
                             keep = len;
                             break;
@@ -672,7 +794,23 @@ impl StreamParser {
                     return;
                 }
                 CallStage::AfterFunction => {
-                    let stray = !call.buf.trim().is_empty();
+                    let trimmed = call.buf.trim();
+                    if matches!(call.framing, QwenFraming::Invoke { wrapped: true }) {
+                        const CLOSE_CALLS: &str = "</function_calls>";
+                        if trimmed.is_empty() || CLOSE_CALLS.starts_with(trimmed) {
+                            if trimmed == CLOSE_CALLS {
+                                call.buf.clear();
+                            }
+                            return;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix(CLOSE_CALLS)
+                            && rest.trim().is_empty()
+                        {
+                            call.buf.clear();
+                            return;
+                        }
+                    }
+                    let stray = !trimmed.is_empty();
                     call.buf.clear();
                     if stray {
                         self.break_call("text after </function>".into());

@@ -116,6 +116,10 @@ public:
 
     const std::optional<Array>& storage() const { return data; }
 
+    int capacity() const {
+        return data ? std::max(max_capacity, static_cast<int>(data->shape(0))) : max_capacity;
+    }
+
     bool float32_backing() const { return promoted; }
 
 private:
@@ -1717,10 +1721,22 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
     return select(q, weights, fp32(bank), past, rows, context);
 }
 
+inline int long_pool_bucket(int pools, int capacity_pools = 0) {
+    constexpr int pool_bucket_granularity = 4096;
+    if (capacity_pools > 0) {
+        const int aligned = (std::max(pools, capacity_pools) + 63) & ~63;
+        return std::min(glm_sparse_nax::max_long_pools, aligned);
+    }
+    const int aligned =
+        ((pools + pool_bucket_granularity - 1) / pool_bucket_granularity) * pool_bucket_granularity;
+    return std::min(glm_sparse_nax::max_long_pools, std::max(pools, aligned));
+}
+
 inline Array select_long_nax(const Array& q, const Array& weights, const Array& bank,
-                             int past, int context) {
+                             int past, int context, int capacity_pools = 0) {
     const int rows = q.shape(0), pools = bank.shape(0);
-    auto scores = glm_sparse_nax::long_negative_scores(q,weights,bank,past,pool_width);
+    const int bucket = long_pool_bucket(pools, capacity_pools);
+    auto scores = glm_sparse_nax::long_negative_scores(q, weights, bank, past, pool_width, bucket);
     if (auto fast = glm_prefill_select::try_select(scores, past, rows, pools, pool_width, pool_budget, context)) {
         return *fast;
     }
@@ -1947,7 +1963,7 @@ inline Array short_select(const Array& index_q, const Array& weights, const Arra
 
 inline Array indexed_prefill(const Array& embedded, const Array& latent, const Array& index_q,
                              const Array& weights, const Array& pool_bank, int past,
-                             bool compact_selector) {
+                             bool compact_selector, int capacity_pools = 0) {
     constexpr int selector_tile = 8;
     const int rows = index_q.shape(0);
     ++indexed_prefill_counts.layers;
@@ -1959,7 +1975,7 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
         const auto pools = static_cast<uint64_t>(pool_bank.shape(0));
         counts.max_pools = std::max(counts.max_pools,pools);
         counts.max_score_bytes = std::max(counts.max_score_bytes,2 * rows * pools);
-        auto ids = select_long_nax(index_q,weights,pool_bank,past,latent.shape(0));
+        auto ids = select_long_nax(index_q, weights, pool_bank, past, latent.shape(0), capacity_pools);
         return glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
     }
     auto bank = fp32(pool_bank);
@@ -2080,7 +2096,8 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
         if ((long_indexed_prefill || plan_nax_long) && cache.pools.size() <= glm_sparse_nax::max_long_pools) {
             auto bank = cache.pools.active();
             if (glm_sparse_nax::supports_long_selector(index_q,weights,bank)) {
-                return indexed_prefill(embedded,latent,index_q,weights,bank,past,true);
+                return indexed_prefill(embedded, latent, index_q, weights, bank, past, true,
+                                       cache.pools.capacity());
             }
         }
     }
