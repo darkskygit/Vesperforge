@@ -1560,10 +1560,10 @@ fn fast_decode_keeps_its_half_prefill_time_budget() {
 
 const GIB: u64 = 1 << 30;
 
-/// MLX buffer-cache limit during Flash prefill: 8 GiB by default (paired with 2,048-row
-/// cohort rotation across 1-4 streams), or `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` (1-64).
-fn flash_prefill_cache_bytes(streams: usize) -> u64 {
-    let default_gib = if streams <= 1 { 4 } else { 8 };
+/// MLX buffer-cache limit during Flash prefill: 8 GiB by default (paired with wide
+/// cohort prefill across 1-4 streams), or `VESPERFORGE_FLASH_PREFILL_CACHE_GIB` (1-64).
+fn flash_prefill_cache_bytes(_streams: usize) -> u64 {
+    let default_gib = 8;
     std::env::var("VESPERFORGE_FLASH_PREFILL_CACHE_GIB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1677,10 +1677,11 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let mut cache = FlashBatchCache::new(options.streams);
+    let is_glm = is_glm5_checkpoint(&path);
     let configure_cache = |is_flash| {
         if is_flash && m1_requested {
             cache.enter()?;
-        } else if !unsafe { vf_bench_set_cache_limit(4 * GIB) } {
+        } else if !unsafe { vf_bench_set_cache_limit(if is_glm { 2 * GIB } else { 4 * GIB }) } {
             return Err(io::Error::other("Could not set the batch cache limit"));
         }
         Ok(())
@@ -1704,9 +1705,22 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         Some(value) if value == "0" => false,
         _ => auto_mtp && options.streams == 1 && has_nextn(),
     };
+    let glm_sparse_nax = match std::env::var_os("VESPERFORGE_GLM_SPARSE_NAX").as_deref() {
+        Some(value) if value == "1" => true,
+        Some(value) if value == "0" => false,
+        _ => {
+            options.glm_sparse_nax
+                || (is_glm
+                    && auto_mtp
+                    && std::env::var("VESPERFORGE_GLM_PREFILL_CHUNK")
+                        .ok()
+                        .as_deref()
+                        .is_none_or(|v| v == "1024" || v == "2048"))
+        }
+    };
     let wired_budget = match options.glm_wired_gib {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
-        None if is_glm5_checkpoint(&path) => {
+        None if is_glm => {
             let candidates: &[u64] = if (options.mtp || glm_mtp) && has_nextn() {
                 &[192, 188, 184]
             } else {
@@ -1726,9 +1740,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             })
         })
         .transpose()?;
-    let mut model = if options.glm_sparse_nax && (options.mtp || glm_mtp) {
+    let mut model = if glm_sparse_nax && (options.mtp || glm_mtp) {
         TextModel::load_glm_sparse_nax_mtp_with(&path, configure_cache)?
-    } else if options.glm_sparse_nax {
+    } else if glm_sparse_nax {
         TextModel::load_glm_sparse_nax_with(&path, configure_cache)?
     } else if options.mtp || glm_mtp {
         TextModel::load_batch_streams_mtp(&path, options.streams, configure_cache)?

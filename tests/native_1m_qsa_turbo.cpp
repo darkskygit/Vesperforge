@@ -7,9 +7,11 @@
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -framework Metal -framework Foundation -framework Accelerate \
 //     -o target/native_1m_qsa_turbo
-//   target/native_1m_qsa_turbo [--parity] [--bench] [--prefill] [--standalone]
+//   target/native_1m_qsa_turbo [--parity] [--bench] [--prefill] [--standalone] [--tiled] [--tiled-bench] [--growth] [--mtp]
 #include "attention.hpp"
 #include "flash_batch_qsa.hpp"
+#include "flash_mtp.hpp"
+#include "ple.hpp"
 #include "qsa_block_keys.hpp"
 
 #include <chrono>
@@ -255,6 +257,366 @@ static int count_score_diffs(const mx::array& got, const mx::array& ref) {
     return diffs;
 }
 
+// Standalone reference scorer, kept here as a bit-for-bit control.
+static constexpr auto baseline_prefill_score_source = R"metal(
+    #pragma clang fp contract(off)
+    constexpr int D = 128;
+    constexpr int BN = 64;
+    constexpr int STEP = 16;
+    constexpr int RM = BM / STEP;
+    constexpr int RN = BN / STEP;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_position_in_threadgroup.x;
+    const int M = int(queries_shape[2]);
+    const int N = int(bank_shape[0]);
+    const int row0 = int(threadgroup_position_in_grid.y) * BM;
+    const int col0 = int(threadgroup_position_in_grid.x) * BN;
+    const int fr = int(((lane >> 2) & 4) + ((lane >> 1) & 3));
+    const int fc = int((((lane >> 2) & 2) | (lane & 1)) * 2);
+    const int sm = int(sg / 2) * 8 + fr;
+    const int sn = int(sg % 2) * 8 + fc;
+
+    threadgroup T bank_tile[D][BN];
+    for (int i = int(tid); i < BN * D; i += 128) {
+        const int col = i / D;
+        bank_tile[i % D][col] = col0 + col < N ? bank[size_t(col0 + col) * D + i % D] : T(0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float2 total[RM][RN] = {};
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        simdgroup_matrix<float, 8, 8> dots[RM][RN];
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < RN; ++c) {
+                dots[r][c] = simdgroup_matrix<float, 8, 8>(0.0f);
+            }
+        }
+        #pragma unroll
+        for (int k = 0; k < D; k += 8) {
+            simdgroup_matrix<T, 8, 8> qa[RM], kb[RN];
+            #pragma unroll
+            for (int r = 0; r < RM; ++r) {
+                const int m = row0 + r * STEP + sm;
+                const device T* q = queries + (size_t(h) * M + min(m, M - 1)) * D + k + fc;
+                reinterpret_cast<thread vec<T, 2>&>(qa[r].thread_elements()) =
+                    *reinterpret_cast<const device vec<T, 2>*>(q);
+            }
+            #pragma unroll
+            for (int c = 0; c < RN; ++c) {
+                const threadgroup T* v = &bank_tile[k + fr][c * STEP + sn];
+                reinterpret_cast<thread vec<T, 2>&>(kb[c].thread_elements()) =
+                    *reinterpret_cast<const threadgroup vec<T, 2>*>(v);
+            }
+            #pragma unroll
+            for (int r = 0; r < RM; ++r) {
+                #pragma unroll
+                for (int c = 0; c < RN; ++c) {
+                    simdgroup_multiply_accumulate(dots[r][c], qa[r], kb[c], dots[r][c]);
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            #pragma unroll
+            for (int c = 0; c < RN; ++c) {
+                const float2 dot = reinterpret_cast<thread float2&>(dots[r][c].thread_elements());
+                total[r][c] += max(dot, float2(0.0f));
+            }
+        }
+    }
+
+    const float div = divisor[0];
+    const int offset = bounds[0];
+    const float masked = as_type<float>(0xFF7FFFFFu);
+    #pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        const int m = row0 + r * STEP + sm;
+        if (m >= M) continue;
+        const int complete = (offset + m + 1) / 4;
+        #pragma unroll
+        for (int c = 0; c < RN; ++c) {
+            const int n0 = col0 + c * STEP + sn;
+            for (int j = 0; j < 2; ++j) {
+                const int n = n0 + j;
+                if (n < N) {
+                    out[size_t(m) * N + n] = n < complete ? metal::precise::divide(total[r][c][j], div)
+                                                           : masked;
+                }
+            }
+        }
+    }
+)metal";
+
+static mx::array baseline_prefill_scores(const mx::array& queries, const mx::array& bank, int offset) {
+    constexpr int row_tile = 64;
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_qsa_baseline_prefill_scores", {"queries", "bank", "divisor", "bounds"}, {"out"}, baseline_prefill_score_source,
+        "#include <metal_simdgroup_matrix>\n", true);
+    const int rows = queries.shape(2);
+    const int blocks = bank.shape(0);
+    const int32_t bound[] = {offset};
+    return kernel({queries, bank, keys::divisor(), mx::array(bound, {1}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
+                  {((blocks + 63) / 64) * 128, (rows + row_tile - 1) / row_tile, 1}, {128, 1, 1},
+                  {{"T", queries.dtype()}, {"BM", row_tile}}, std::nullopt, false, {})[0];
+}
+
+// Compare against the actual portable partition, including cutoff ties.
+static void check_tiled_prefill(int rows, int blocks, int kind, mx::Dtype dtype, int offset) {
+    const auto query = make_queries(rows, kind, 300 + kind, dtype);
+    const auto q = mx::contiguous(mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0));
+    const auto bank = make_bank(blocks, kind, 400 + kind, dtype);
+    const auto tiled = (offset + 1) / 4 >= 512
+        ? keys::prefill_tiled_picks(q, bank, offset)
+        : mx::reshape(mx::astype(native::picks(keys::prefill_scores(q, bank, offset), offset), mx::int32),
+                      {rows, 512});
+    mx::eval(tiled);
+    for (int band_start = 0; band_start < rows; band_start += 1024) {
+        const int band_end = std::min(rows, band_start + 1024);
+        const int band_rows = band_end - band_start;
+        const auto q_band = mx::contiguous(mx::slice(q, {0, 0, band_start, 0}, {1, 4, band_end, 128}));
+        const auto baseline = baseline_prefill_scores(q_band, bank, offset + band_start);
+        mx::eval(baseline);
+        if (rows <= 1024) {
+            for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
+                const int width = std::min(keys::prefill_block_tile, blocks - col);
+                auto want = mx::slice(baseline, {0, 0, col}, {1, band_rows, col + width});
+                auto got = keys::prefill_scores_tile(q_band, bank, offset + band_start, col, width);
+                if (count_score_diffs(got, want) != 0) throw std::runtime_error("tiled FP32 score bits differ");
+            }
+        }
+        for (int start = 0; start < band_rows; start += 64) {
+            const int end = std::min(band_rows, start + 64);
+            const auto control = mx::slice(baseline, {0, start, 0}, {1, end, blocks});
+            const auto want = mx::reshape(native::portable_picks(control), {end - start, 512});
+            equal_ids(mx::slice(tiled, {band_start + start, 0}, {band_start + end, 512}),
+                      want, "tiled top-512");
+        }
+    }
+    std::printf("Tiled prefill %d x %d kind=%d dtype=%s offset=%d: score bits and IDs exact\n",
+                rows, blocks, kind, dtype == mx::bfloat16 ? "bf16" : "fp16", offset);
+}
+
+static void bench_tiled_prefill(int rows, int blocks) {
+    const auto q = mx::contiguous(mx::expand_dims(mx::transpose(make_queries(rows, 0, 300), {1, 0, 2}), 0));
+    const auto bank = make_bank(blocks, 0, 400);
+    const int offset = 4 * blocks - rows;
+    mx::eval(q, bank);
+    const auto tiled = [&] { return keys::prefill_tiled_picks(q, bank, offset); };
+    const auto compare = [&](const char* description, const auto& control) {
+        equal_ids(mx::reshape(control(), {rows, 512}), tiled(), description);
+        for (int i = 0; i < 3; ++i) {
+            mx::eval(control());
+            mx::eval(tiled());
+        }
+        std::vector<double> old_ms, new_ms;
+        size_t old_peak = 0, new_peak = 0;
+        const auto sample = [](const auto& run, std::vector<double>& times, size_t& peak) {
+            mx::reset_peak_memory();
+            const auto start = Clock::now();
+            mx::eval(run());
+            times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+            peak = std::max(peak, mx::get_peak_memory());
+        };
+        for (int i = 0; i < 9; ++i) {
+            if (i % 2 == 0) sample(control, old_ms, old_peak);
+            sample(tiled, new_ms, new_peak);
+            if (i % 2 != 0) sample(control, old_ms, old_peak);
+        }
+        std::sort(old_ms.begin(), old_ms.end());
+        std::sort(new_ms.begin(), new_ms.end());
+        report(description, rows, blocks, {old_ms[4], old_peak}, {new_ms[4], new_peak});
+    };
+    const int band = std::min(rows, keys::effective_prefill_slc_band_rows());
+    const std::string band_label = "Unbanded candidates vs SLC band=" + std::to_string(band);
+    compare(band_label.c_str(), [&] {
+        return keys::prefill_tiled_picks(q, bank, offset, {}, rows);
+    });
+    compare("Standalone score + KEEP=0", [&] {
+        return sheet_picks(baseline_prefill_scores(q, bank, offset), offset);
+    });
+    if (!reference::kernel_root().empty()) {
+        compare("Reference score + KEEP=0", [&] { return sheet_picks(vendor_scores(q, bank, offset), offset); });
+        compare("Reference score + reference topk", [&] { return vendor_picks(vendor_scores(q, bank, offset)); });
+    }
+    std::printf("largest FP32 score allocation: %zu -> %zu bytes (unbanded tile %zu)\n",
+                size_t(rows) * blocks * sizeof(float),
+                size_t(band) * keys::prefill_score_columns(blocks) * sizeof(float),
+                size_t(rows) * keys::prefill_score_columns(blocks) * sizeof(float));
+}
+
+static void check_fused_ops() {
+    int cases = 0;
+    for (int rows : {1, 16, 513, 4096, 8192}) {
+        for (int dim : {128, 256}) {
+            const int heads = dim == 128 ? 4 : 16;
+            const auto raw = mx::astype(
+                mx::random::normal({rows, heads + 1, dim}, mx::float32, 0.0f, 1.5f,
+                                   mx::random::key(11000u + rows + dim)),
+                mx::bfloat16);
+            const auto x_3d = mx::slice(raw, {0, 0, 0}, {rows, heads, dim});
+            const auto x_2d = mx::contiguous(mx::reshape(
+                mx::slice(raw, {0, 0, 0}, {rows, 1, dim}), {rows, dim}));
+            mx::eval(raw, x_2d);
+            for (const auto w_dtype : {mx::bfloat16, mx::float32}) {
+                const auto weight = mx::astype(
+                    mx::random::normal({dim}, mx::float32, 0.0f, 0.25f,
+                                       mx::random::key(12000u + dim)),
+                    w_dtype);
+                mx::eval(weight);
+                const auto got3 = vf::attention_detail::centered_norm_fused(x_3d, weight);
+                const auto ref3 = vf::attention_detail::centered_norm_stock(x_3d, weight);
+                const auto got2 = vf::attention_detail::centered_norm_fused(x_2d, weight);
+                const auto ref2 = vf::attention_detail::centered_norm_stock(x_2d, weight);
+                if (!mx::array_equal(mx::view(got3, mx::uint16), mx::view(ref3, mx::uint16)).item<bool>() ||
+                    !mx::array_equal(mx::view(got2, mx::uint16), mx::view(ref2, mx::uint16)).item<bool>()) {
+                    throw std::runtime_error("centered_norm 0-ULP mismatch");
+                }
+                cases += 2;
+                for (bool yarn : {false, true}) {
+                    const vf::attention_detail::RotaryEmbedding rot(yarn);
+                    const auto pos = mx::reshape(
+                        mx::arange(500, 500 + rows * 3, mx::int32), {rows, 3});
+                    const auto [c, s] = vf::attention_detail::rope_cos_sin(pos, rot, mx::bfloat16);
+                    const auto got_r0 = vf::attention_detail::centered_norm_rope_fused(
+                        x_3d, weight, c, s, false);
+                    const auto got_r1 = vf::attention_detail::centered_norm_rope_fused(
+                        x_3d, weight, c, s, true);
+                    const auto ref_r0 = vf::attention_detail::rope(ref3, pos, rot);
+                    const auto ref_r1 = mx::contiguous(mx::transpose(ref_r0, {1, 0, 2}));
+                    if (!mx::array_equal(mx::view(got_r0, mx::uint16), mx::view(ref_r0, mx::uint16)).item<bool>() ||
+                        !mx::array_equal(mx::view(got_r1, mx::uint16), mx::view(ref_r1, mx::uint16)).item<bool>()) {
+                        throw std::runtime_error("centered_norm_rope 0-ULP mismatch");
+                    }
+                    cases += 2;
+                }
+            }
+        }
+        if (rows >= 16) {
+            for (int h : {2048, 2560}) {
+                const auto x_ple = mx::astype(
+                    mx::random::normal({rows, 4 * h}, mx::float32, 0.0f, 1.5f,
+                                       mx::random::key(19000u + rows + h)),
+                    mx::bfloat16);
+                for (const auto w_dtype : {mx::bfloat16, mx::float32}) {
+                    const auto w_ple = mx::astype(
+                        mx::random::normal({4 * h}, mx::float32, 0.0f, 0.25f,
+                                           mx::random::key(19500u + h)),
+                        w_dtype);
+                    mx::eval(x_ple, w_ple);
+                    const auto got_ple = vf::ple_detail::grouped_rms(x_ple, w_ple);
+                    const auto ref_ple = vf::ple_detail::grouped_rms_stock(x_ple, w_ple);
+                    if (!mx::array_equal(mx::view(got_ple, mx::uint16), mx::view(ref_ple, mx::uint16)).item<bool>()) {
+                        throw std::runtime_error("ple grouped_rms 0-ULP mismatch");
+                    }
+                    ++cases;
+                }
+            }
+        }
+        for (int q_heads : {16, 24}) {
+            const auto out = mx::astype(
+                mx::random::normal({rows, q_heads, 256}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(13000u + rows + q_heads)),
+                mx::bfloat16);
+            const auto q_proj = mx::astype(
+                mx::random::normal({rows, q_heads, 512}, mx::float32, 0.0f, 5.0f,
+                                   mx::random::key(14000u + rows + q_heads)),
+                mx::bfloat16);
+            const auto gate = mx::slice(q_proj, {0, 0, 256}, {rows, q_heads, 512});
+            mx::eval(out, q_proj);
+            const auto got = vf::attention_detail::qsa_out_gate_fused(out, gate, rows, q_heads);
+            const auto ref = vf::attention_detail::qsa_out_gate_stock(out, gate, rows, q_heads);
+            if (!mx::array_equal(mx::view(got, mx::uint16), mx::view(ref, mx::uint16)).item<bool>()) {
+                throw std::runtime_error("qsa_out_gate 0-ULP mismatch");
+            }
+            ++cases;
+        }
+        for (int hv : {32, 48}) {
+            const auto a = mx::astype(
+                mx::random::normal({rows, hv}, mx::float32, 0.0f, 3.0f,
+                                   mx::random::key(15000u + rows + hv)),
+                mx::bfloat16);
+            const auto b = mx::astype(
+                mx::random::normal({rows, hv}, mx::float32, 0.0f, 5.0f,
+                                   mx::random::key(16000u + rows + hv)),
+                mx::bfloat16);
+            const auto dt_bias = mx::astype(
+                mx::random::normal({hv}, mx::float32, 0.0f, 1.0f,
+                                   mx::random::key(17000u + hv)),
+                mx::bfloat16);
+            mx::eval(a, b, dt_bias);
+            for (const auto rate_dtype : {mx::bfloat16, mx::float32}) {
+                const auto rate_log = mx::astype(
+                    mx::random::normal({hv}, mx::float32, 0.0f, 0.5f,
+                                       mx::random::key(18000u + hv)),
+                    rate_dtype);
+                mx::eval(rate_log);
+                const auto got = vf::attention_detail::gdn_decay_beta_fused(a, b, dt_bias, rate_log);
+                const auto ref = vf::attention_detail::gdn_decay_beta_stock(a, b, dt_bias, rate_log);
+                if (!mx::array_equal(mx::view(got[0], mx::uint32), mx::view(ref[0], mx::uint32)).item<bool>() ||
+                    !mx::array_equal(mx::view(got[1], mx::uint16), mx::view(ref[1], mx::uint16)).item<bool>()) {
+                    throw std::runtime_error("gdn_decay_beta 0-ULP mismatch");
+                }
+                ++cases;
+            }
+        }
+    }
+    std::printf("Fused S3 kernels 0-ULP parity: %d cases bit-identical\n", cases);
+}
+
+static void check_mtp_index_k() {
+    const vf::flash_mtp::Layout layout{"mtp", "mtp.layers.0", "mtp.hyper_connection_mixer"};
+    const auto attn = layout.attn();
+    const auto prefix = attn + ".indexer.index_qk_proj";
+    int cases = 0, mismatches = 0;
+    for (int k : {2048, 2560}) {
+        const auto dense = mx::astype(mx::random::normal({640, k}, mx::float32, 0.0f, 1.0f,
+                                                       mx::random::key(k)), mx::bfloat16);
+        for (int bits : {0, 4, 6, 8}) {
+            for (int group : {32, 64, 128}) {
+                if (bits == 0 && group != 64) continue;
+                vf::Weights weights;
+                weights.tensors.emplace(attn + ".k_proj.weight", mx::zeros({512, k}, mx::bfloat16));
+                weights.tensors.emplace(attn + ".v_proj.weight", mx::zeros({512, k}, mx::bfloat16));
+                if (bits == 0) {
+                    weights.tensors.emplace(prefix + ".weight", dense);
+                } else {
+                    auto pack = mx::quantize(dense, group, bits);
+                    weights.tensors.emplace(prefix + ".weight", pack[0]);
+                    weights.tensors.emplace(prefix + ".scales", pack[1]);
+                    weights.tensors.emplace(prefix + ".biases", pack[2]);
+                    weights.overrides.emplace(prefix, vf::Quant{group, bits});
+                    mx::eval(pack);
+                }
+                for (int rows : {1, 2, 4, 5, 7, 8, 16, 17, 24, 25, 26, 31, 32, 33, 63, 64, 65,
+                                 127, 128, 129, 256, 384, 385, 511, 512, 768, 769, 1024, 4095, 4096}) {
+                    const auto x = mx::astype(mx::random::normal({rows * k + 1}, mx::float32, 0.0f, 1.0f,
+                                                                mx::random::key(rows)), mx::bfloat16);
+                    const int alignments = (rows == 65 || rows == 1024) ? 2 : 1;
+                    for (int skip = 0; skip < alignments; ++skip) {
+                        auto mixed = mx::reshape(mx::slice(x, {skip}, {skip + rows * k}), {rows, k});
+                        const auto full = weights.linear(mixed, prefix);
+                        const auto want = mx::view(mx::slice(full, {0, 512}, {rows, 640}), mx::uint16);
+                        const auto got = mx::view(vf::flash_mtp::cache_inputs(weights, layout, mixed).index_k,
+                                                  mx::uint16);
+                        if (!mx::array_equal(got, want).item<bool>()) {
+                            std::fprintf(stderr, "MTP key differs k=%d bits=%d group=%d rows=%d skip=%d\n",
+                                         k, bits, group, rows, skip);
+                            ++mismatches;
+                        }
+                        ++cases;
+                    }
+                }
+            }
+        }
+    }
+    if (mismatches) throw std::runtime_error("MTP index key projection differs");
+    std::printf("Flash MTP index key 0 ULP: %d cases (Q4/Q6/Q8/BF16)\n", cases);
+}
+
 static void check_prefill(int rows, int blocks, int kind, mx::Dtype dtype, bool bench) {
     const int offset = 4 * blocks - rows - 3;
     const auto query = make_queries(rows, kind, 300 + kind, dtype);
@@ -313,8 +675,7 @@ static void check_prefill_route(bool standalone) {
         mx::array(17)), {1, 4 * blocks, 1}), mx::bfloat16), {2, 4 * blocks, 256}));
     mx::eval(q, k, iq, bank);
     if (reference::kernel_root().empty() != standalone) throw std::runtime_error("unexpected reference library");
-    const int tile = native::score_tile_rows(blocks);
-    if (tile >= rows) throw std::runtime_error("route check requires multiple tiles");
+    const int tile = native::score_tile_rows(keys::prefill_block_tile);
     mx::reset_peak_memory();
     const auto old_counts = native::counts;
     const auto route = native::route(q, k, k, iq, bank);
@@ -428,12 +789,18 @@ static void bench_decode(int blocks, int width, int layers, int rpl) {
 
 int main(int argc, char** argv) {
     bool parity = argc == 1, bench = false, prefill = false, standalone = false;
+    bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         parity |= arg == "--parity";
         bench |= arg == "--bench";
         prefill |= arg == "--prefill";
         standalone |= arg == "--standalone";
+        tiled |= arg == "--tiled";
+        tiled_bench |= arg == "--tiled-bench";
+        growth |= arg == "--growth";
+        mtp |= arg == "--mtp";
+        fused |= arg == "--fused";
     }
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -443,7 +810,7 @@ int main(int argc, char** argv) {
         const auto info = mx::device_info();
         std::printf("GPU architecture=%s, TF32=%d\n", std::get<std::string>(info.at("architecture")).c_str(),
                     mx::config::get("MLX_ENABLE_TF32", 1));
-        if ((parity || bench) && !keys::qualified()) {
+        if ((parity || bench || growth) && !keys::qualified()) {
             throw std::runtime_error("fused QSA keys did not qualify");
         }
         if (parity) {
@@ -458,6 +825,8 @@ int main(int argc, char** argv) {
             for (int width : {1, 2, 3, 4}) {
                 for (int rpl : {1, 2}) bench_decode(260000, width, width == 1 ? 10 : 3, rpl);
             }
+        }
+        if (bench || growth) {
             // Regression gate: 33 consecutive unseen block widths (260000..260032, as 128 output
             // tokens grow the QSA index bank) must execute with zero Metal shader recompilation.
             keys::prewarm();
@@ -478,6 +847,33 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("growing-width QSA decode hit unexpected JIT stall");
             }
         }
+        if (mtp) check_mtp_index_k();
+        if (tiled) {
+            for (int blocks : {600, 4096, 32768, 32769, 65536, 131072, 260000, 262145}) {
+                for (int rows : {1, 64, 1024}) {
+                    for (int kind : {0, 1, 2}) {
+                        check_tiled_prefill(rows, blocks, kind, mx::bfloat16,
+                                           std::max(4 * 512 - 1, 4 * blocks - rows - 3));
+                    }
+                }
+            }
+            for (int blocks : {65536, 130000}) {
+                for (int rows : {1, 64, 513, 1024, 4096, 8192}) {
+                    check_tiled_prefill(rows, blocks, 0, mx::bfloat16,
+                                        std::max(4 * 512 - 1, 4 * blocks - rows - 3));
+                }
+            }
+            check_tiled_prefill(64, 600, 2, mx::bfloat16, 4 * 511 - 1);
+            check_tiled_prefill(65, 32769, 1, mx::bfloat16, 4 * 32769 - 50);
+            check_tiled_prefill(200, 65537, 0, mx::float16, 4 * 65537 - 201);
+            check_tiled_prefill(64, 262145, 1, mx::bfloat16, 4 * 262145 - 8);
+        }
+        if (tiled_bench) {
+            bench_tiled_prefill(1024, 260000);
+            bench_tiled_prefill(4096, 130000);
+            bench_tiled_prefill(8192, 65536);
+        }
+        if (fused || tiled || parity) check_fused_ops();
         if (prefill) {
             for (int blocks : {131072, 260000}) {
                 for (int kind : {0, 1, 2}) check_prefill(1024, blocks, kind, mx::bfloat16, kind == 0);

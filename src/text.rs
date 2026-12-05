@@ -64,10 +64,10 @@ impl PrefillChunks {
         }
     }
 
-    /// Qwen4-35B-A3B runs its full 2048- and 4096-row chunks on the grouped schedule
-    /// (the layer-group pipeline takes up to 4096 rows per chunk).
+    /// Qwen4-35B-A3B and Flash-Next run wide full chunks (2048..8192 rows) on the
+    /// grouped schedule (the layer-group pipeline takes up to 8192 rows per chunk).
     fn qwen4_grouped(self) -> bool {
-        matches!(self, Self::Full(2048) | Self::Full(4096))
+        matches!(self, Self::Full(2048) | Self::Full(4096) | Self::Full(8192))
     }
 
     fn end(self, start: usize, len: usize) -> usize {
@@ -82,40 +82,63 @@ impl PrefillChunks {
     }
 }
 
-/// Qwen4-35B-A3B keeps full 4096-row chunks through its whole 1,048,576-token context:
-/// 4096 rows give its 256-expert top-8 MoE 128 routes per expert, the full NAX seg tiles
-/// (M5 Ultra, 200K W=1: 8,969 tok/s vs 8,163 at 2048 rows).
-fn qwen4_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
+fn flash_prefill_chunk(
+    kind: ModelKind,
+    setting: Option<&OsStr>,
+    host_memory: Option<u64>,
+    streams: usize,
+) -> PrefillChunks {
+    let memory = host_memory.unwrap_or(0);
     match setting {
-        None => PrefillChunks::Full(4096),
-        _ => flash_prefill_chunk(setting),
-    }
-}
-
-/// Flash-Next keeps full 1024-row chunks through its whole context.
-fn flash_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
-    match setting {
-        None => PrefillChunks::Full(1024),
+        None => PrefillChunks::Full(match kind {
+            ModelKind::Qwen4Moe35B => 4096,
+            ModelKind::FlashNext if memory >= WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY && streams == 1 => 8192,
+            ModelKind::FlashNext if memory >= WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY => 4096,
+            _ if memory >= LARGE_FLASH_HOST_MEMORY => 2048,
+            _ => 1024,
+        }),
         Some(value) if value == "512" => PrefillChunks::Bounded(512),
         Some(value) if value == "1024" => PrefillChunks::Bounded(1024),
         Some(value) if value == "512-full" => PrefillChunks::Full(512),
         Some(value) if value == "1024-full" => PrefillChunks::Full(1024),
         Some(value) if value == "2048" => PrefillChunks::Full(2048),
         Some(value) if value == "4096" => PrefillChunks::Full(4096),
+        Some(value) if value == "8192" || value == "8192-wide" => PrefillChunks::Full(8192),
         _ => PrefillChunks::Full(PREFILL_CHUNK),
     }
 }
 
-/// Rows per cohort prefill step. Flash keeps 2048 (two 1024-row lanes per step; a
-/// 4096-row step costs 22-24% more per row on M5). Dense Qwen keeps one 1024-row lane
-/// (at 200K W=4 on M5 Ultra, r1024 achieves 806.7 tok/s vs r2048 749.1 and r4096 698.2
-/// due to 200K SDPA + 17408-wide MLP working-set pressure). Explicit environment
-/// overrides serve discrimination runs.
+fn flash_cohort_limits(
+    schedule: PrefillChunks,
+    rows_setting: Option<&OsStr>,
+    segment_setting: Option<&OsStr>,
+) -> (usize, usize, usize) {
+    let width = match schedule {
+        PrefillChunks::Full(width) | PrefillChunks::Bounded(width) => width,
+    };
+    let segment = segment_setting
+        .and_then(OsStr::to_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|segment| matches!(segment, 1024 | 2048 | 4096 | 8192))
+        .unwrap_or(width);
+    let rows = flash_cohort_rows(rows_setting, segment.max(2048));
+    let segment = segment.min(rows);
+    (rows.div_ceil(segment).clamp(1, 8), rows, segment)
+}
+
 fn cohort_rows(setting: Option<&OsStr>, default: usize) -> usize {
     setting
         .and_then(OsStr::to_str)
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|rows| (64..=4096).contains(rows) && rows % 64 == 0)
+        .unwrap_or(default)
+}
+
+fn flash_cohort_rows(setting: Option<&OsStr>, default: usize) -> usize {
+    setting
+        .and_then(OsStr::to_str)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|rows| (64..=8192).contains(rows) && rows % 64 == 0)
         .unwrap_or(default)
 }
 
@@ -135,8 +158,9 @@ fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     }
 }
 
-/// Hosts with at least this much memory keep the Qwen4-35B-A3B PLE tables resident.
-const RESIDENT_PLE_HOST_MEMORY: u64 = 128 << 30;
+/// Larger hosts can keep Qwen4 PLE tables resident and use wider prefill chunks.
+const LARGE_FLASH_HOST_MEMORY: u64 = 128 << 30;
+const WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY: u64 = 192 << 30;
 /// Multi-stream Flash-Next (`29.0 GiB` PLE + up to `92 GiB` 4x1M KV) maps PLE read-only below 384 GiB
 /// so Metal GPU allocations stay inside macOS `recommendedMaxWorkingSetSize` (`~196 GiB` on 256 GiB).
 const RESIDENT_MULTI_STREAM_FLASH_NEXT_HOST_MEMORY: u64 = 384 << 30;
@@ -155,7 +179,7 @@ fn flash_ple_mmap(
         Some(value) => value == "1",
         None => match kind {
             ModelKind::Qwen4Moe35B => {
-                host_memory.is_none_or(|bytes| bytes < RESIDENT_PLE_HOST_MEMORY)
+                host_memory.is_none_or(|bytes| bytes < LARGE_FLASH_HOST_MEMORY)
             }
             ModelKind::FlashNext => {
                 streams >= 2
@@ -168,19 +192,22 @@ fn flash_ple_mmap(
 }
 
 fn host_memory_bytes() -> Option<u64> {
-    let mut bytes = 0_u64;
-    let mut length = std::mem::size_of_val(&bytes);
-    // SAFETY: hw.memsize writes at most `length` bytes into the provided u64.
-    let status = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&mut bytes as *mut u64).cast(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0 && length == std::mem::size_of_val(&bytes)).then_some(bytes)
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(|| {
+        let mut bytes = 0_u64;
+        let mut length = std::mem::size_of_val(&bytes);
+        // SAFETY: hw.memsize writes at most `length` bytes into the provided u64.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && length == std::mem::size_of_val(&bytes)).then_some(bytes)
+    })
 }
 
 #[derive(Debug)]
@@ -256,6 +283,7 @@ pub struct TextModel {
     ple_tables: Option<Box<ple::Tables>>,
     glm_embedding: Option<glm_embed::Table>,
     glm_prefill_width: Option<usize>,
+    streams: usize,
     mtp: bool,
 }
 
@@ -331,22 +359,16 @@ impl TextModel {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
                 ((4096 / seg).max(1), 4096, seg)
             }
-            ModelKind::FlashNext => {
-                let rows = cohort_rows(
-                    env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
-                    2048,
-                );
-                (rows.div_ceil(1024).clamp(1, 4), rows, 1024)
-            }
-            ModelKind::Qwen4Moe35B => {
-                // One 4096-row segment per step by default, as its one-request prefill chunk.
-                let rows = cohort_rows(
-                    env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
-                    4096,
-                );
-                let seg = rows.min(4096);
-                (rows.div_ceil(seg).clamp(1, 4), rows, seg)
-            }
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B => flash_cohort_limits(
+                flash_prefill_chunk(
+                    self.kind(),
+                    env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
+                    host_memory_bytes(),
+                    self.streams.max(sessions.len()),
+                ),
+                env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
+                env::var_os("VESPERFORGE_FLASH_COHORT_SEG").as_deref(),
+            ),
             ModelKind::Qwen27 => {
                 let mode = if sessions.iter().any(|s| s.precision_mode == PrecisionMode::Exact) {
                     PrecisionMode::Exact
@@ -365,12 +387,13 @@ impl TextModel {
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let layout = if matches!(self.kind(), ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
             && pending.len() >= 2
+            && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
             && env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").is_none()
         {
-            flash_cohort_tail_layout(&pending, self.kind() == ModelKind::Qwen4Moe35B)
-                .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, max_segment))
+            flash_cohort_tail_layout(&pending, max_segment)
+                .unwrap_or_else(|| cohort_layout_with_max(&pending, rounds, rows, max_segment, true))
         } else {
-            cohort_layout_with_max(&pending, rounds, rows, max_segment)
+            cohort_layout_with_max(&pending, rounds, rows, max_segment, self.is_flash_next())
         };
         let segments: Vec<_> = layout.iter().map(|(lane, range)| {
             let p = pending[*lane];
@@ -615,10 +638,15 @@ impl TextModel {
             ple_tables: None,
             glm_embedding: None,
             glm_prefill_width: None,
+            streams: mode.streams(),
             mtp,
             spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
         };
         if flash_next {
+            if matches!(mode, LoadMode::Batch(_)) {
+                // Batch kernels must be selected before the native load-time prewarm.
+                unsafe { vf_text_flash_batch_defaults(model.native.as_ptr()) };
+            }
             native_call(|err, cap| unsafe {
                 vf_flash_geometry_config(
                     model.native.as_ptr(),
@@ -731,6 +759,7 @@ impl TextModel {
             glm_embedding: None,
             mtp,
             glm_prefill_width: Some(width),
+            streams: 1,
         };
         let sort_prefill = crate::glm53::sort_prefill(width);
         let own_conv_tail = crate::glm53::own_conv_tail(width);
@@ -1234,12 +1263,12 @@ fn cohort_layout(
     rounds: usize,
     budget: usize,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
-    cohort_layout_with_max(pending, rounds, budget, 1024)
+    cohort_layout_with_max(pending, rounds, budget, 1024, true)
 }
 
 fn flash_cohort_tail_layout(
     pending: &[&TextPrefill],
-    hold_penultimate: bool,
+    max_segment: usize,
 ) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
     if pending.len() < 2 {
         return None;
@@ -1257,9 +1286,11 @@ fn flash_cohort_tail_layout(
                 .collect(),
         );
     }
-    if hold_penultimate {
+    if max_segment > 1024 {
         let head = rems[0];
-        if (1025..=4096).contains(&head) && rems[1..].iter().any(|&rem| (1..=8192).contains(&rem)) {
+        if (1025..=max_segment).contains(&head)
+            && rems[1..].iter().any(|&rem| (1..=2 * max_segment).contains(&rem))
+        {
             let step = ((head - 512) & !63).max(64);
             if step < head {
                 return Some(vec![(0, pending[0].cursor..pending[0].cursor + step)]);
@@ -1274,7 +1305,16 @@ fn cohort_layout_with_max(
     rounds: usize,
     mut budget: usize,
     max_segment: usize,
+    full_segments: bool,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
+    let step_rows = |p: &TextPrefill, cursor| {
+        let end = if full_segments && matches!(p.schedule, PrefillChunks::Full(_)) {
+            p.tokens.len()
+        } else {
+            p.schedule.end(cursor, p.tokens.len())
+        };
+        (end - cursor).min(max_segment)
+    };
     let mut cursors: Vec<_> = pending.iter().map(|p| p.cursor).collect();
     let mut layout = Vec::new();
     for _ in 0..rounds {
@@ -1283,7 +1323,7 @@ fn cohort_layout_with_max(
             if *cursor == p.tokens.len() {
                 continue;
             }
-            let step = (p.schedule.end(*cursor, p.tokens.len()) - *cursor).min(max_segment);
+            let step = step_rows(p, *cursor);
             let unaligned_tail = *cursor + step == p.tokens.len() && step % 64 != 0;
             if unaligned_tail {
                 if layout.is_empty() && step <= budget {
@@ -1310,9 +1350,7 @@ fn cohort_layout_with_max(
     if layout.is_empty()
         && let Some((lane, p)) = pending.iter().enumerate().find(|(_, p)| p.cursor < p.tokens.len())
     {
-        let rows = (p.schedule.end(p.cursor, p.tokens.len()) - p.cursor)
-            .min(max_segment)
-            .min(budget.max(1));
+        let rows = step_rows(p, p.cursor).min(budget.max(1));
         layout.push((lane, p.cursor..p.cursor + rows));
     }
     layout
@@ -1581,7 +1619,8 @@ impl TextSession<'_> {
         let complete = end == p.tokens.len();
         let tokens = &p.tokens[p.cursor..end];
         let positions = &p.positions[p.cursor..end];
-        let mode = if self.model.kind == ModelKind::Qwen4Moe35B && p.schedule.qwen4_grouped() {
+        let mode = if self.model.is_flash_next() && p.schedule.qwen4_grouped()
+        {
             PrefillChunks::Full(1024).forward_mode(p.tokens.len(), true)
         } else {
             p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next())
@@ -1615,10 +1654,13 @@ impl TextSession<'_> {
     }
 
     fn prefill_schedule(&self) -> PrefillChunks {
-        if self.model.kind == ModelKind::Qwen4Moe35B {
-            qwen4_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref())
-        } else if self.model.is_flash_next() {
-            flash_prefill_chunk(env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref())
+        if self.model.is_flash_next() {
+            flash_prefill_chunk(
+                self.model.kind,
+                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
+                host_memory_bytes(),
+                self.model.streams,
+            )
         } else if self.model.kind == ModelKind::Qwen27 {
             qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
         } else if let Some(width) = self.model.glm_prefill_width {
@@ -1647,7 +1689,7 @@ impl TextSession<'_> {
         self.reset_prefill()?;
         let mut output = self.output();
         let schedule = self.prefill_schedule();
-        let mode = if self.model.kind == ModelKind::Qwen4Moe35B
+        let mode = if self.model.is_flash_next()
             && vision.is_empty()
             && schedule.qwen4_grouped()
         {
@@ -3045,15 +3087,53 @@ mod tests {
         let q4_a = prompt(1_040_000, 1_036_288, 4096);
         let q4_b = prompt(1_040_000, 1_036_288, 4096);
         assert_eq!(
-            flash_cohort_tail_layout(&[&q4_a, &q4_b], true),
+            flash_cohort_tail_layout(&[&q4_a, &q4_b], 4096),
             Some(vec![(0, 1_036_288..1_039_488)]),
         );
         let tail_a = prompt(998_000, 997_376, 1024);
         let tail_b = prompt(998_000, 997_376, 1024);
         assert_eq!(
-            flash_cohort_tail_layout(&[&tail_a, &tail_b], false),
+            flash_cohort_tail_layout(&[&tail_a, &tail_b], 1024),
             Some(vec![(0, 997_376..998_000), (1, 997_376..998_000)]),
         );
+    }
+
+    #[test]
+    fn flash_cohort_uses_full_segments_at_million_token_contexts() {
+        for (kind, len, width, expected, override_segment) in [
+            (ModelKind::Qwen4Moe35B, 1_040_000, 1, 4096, None),
+            (ModelKind::Qwen4Moe35B, 1_040_000, 4, 4096, None),
+            (ModelKind::FlashNext, 998_000, 1, 8192, None),
+            (ModelKind::FlashNext, 998_000, 2, 4096, None),
+            (ModelKind::FlashNext, 998_000, 4, 4096, None),
+            (ModelKind::FlashNext, 998_000, 4, 8192, Some("8192")),
+        ] {
+            let schedule = flash_prefill_chunk(kind, None, Some(256 << 30), width);
+            let (rounds, rows, segment) = flash_cohort_limits(
+                schedule, None, override_segment.map(OsStr::new),
+            );
+            let prompt = TextPrefill {
+                tokens: vec![0; len],
+                positions: Vec::new(),
+                next_position: len as i32,
+                schedule,
+                cursor: 0,
+            };
+            let pending = vec![&prompt; width];
+            assert_eq!(
+                cohort_layout_with_max(&pending, rounds, rows, segment, true),
+                [(0, 0..expected)],
+            );
+        }
+
+        let bounded = TextPrefill {
+            tokens: vec![0; 9000],
+            positions: Vec::new(),
+            next_position: 9000,
+            schedule: PrefillChunks::Bounded(1024),
+            cursor: 8192,
+        };
+        assert_eq!(cohort_layout_with_max(&[&bounded], 1, 8192, 8192, true), [(0, 8192..8448)]);
     }
 
     #[test]
@@ -3096,16 +3176,22 @@ mod tests {
             (Some("1024-full"), Full(1024)),
             (Some("2048"), Full(2048)),
             (Some("4096"), Full(4096)),
-            (Some("8192"), Full(256)),
+            (Some("8192"), Full(8192)),
+            (Some("8192-wide"), Full(8192)),
         ] {
-            assert_eq!(flash_prefill_chunk(setting.map(OsStr::new)), expected);
+            assert_eq!(flash_prefill_chunk(ModelKind::FlashNext, setting.map(OsStr::new), None, 1), expected);
         }
         // No length cliff: the default stays on full chunks through 1M-token contexts.
-        assert_eq!(flash_prefill_chunk(None), Full(1024));
-        assert_eq!(qwen4_prefill_chunk(None), Full(4096));
+        assert_eq!(flash_prefill_chunk(ModelKind::FlashNext, None, Some(191 << 30), 1), Full(2048));
+        assert_eq!(flash_prefill_chunk(ModelKind::FlashNext, None, Some(192 << 30), 1), Full(8192));
+        assert_eq!(
+            flash_prefill_chunk(ModelKind::FlashNext, Some(OsStr::new("8192")), Some(192 << 30), 4),
+            Full(8192)
+        );
+        assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, None, Some(256 << 30), 1), Full(4096));
         assert!(Full(4096).qwen4_grouped() && Full(2048).qwen4_grouped() && !Full(1024).qwen4_grouped());
-        assert_eq!(qwen4_prefill_chunk(Some(OsStr::new("4096"))), Full(4096));
-        assert_eq!(qwen4_prefill_chunk(Some(OsStr::new("1024"))), Bounded(1024));
+        assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("4096")), Some(256 << 30), 1), Full(4096));
+        assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("1024")), Some(256 << 30), 1), Bounded(1024));
         assert_eq!(Full(2048).end(1_046_528, 1_048_576), 1_048_576);
         assert_eq!(Full(1024).end(262_144, 1_000_000), 263_168);
 

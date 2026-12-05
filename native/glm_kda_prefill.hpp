@@ -547,8 +547,9 @@ inline int percore_groups() {
         }
     }
     const int cores = gpu_core_count();
+    const int min_groups = cores >= 60 ? 128 : 64;
     for (int groups : {64, 128, 256}) {
-        if (cores <= groups) return groups;
+        if (groups >= min_groups && cores <= groups) return groups;
     }
     return 512;
 }

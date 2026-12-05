@@ -210,8 +210,8 @@ pub struct Certification {
 /// Version of the certification table. Bump it with every promotion.
 pub const CERTIFICATION_VERSION: u32 = 2;
 
-/// Certified `auto` promotions. Every entry passed both offline lossy-gate and un-truncated paired
-/// session-benchmark blind-holdout gates (`target/validation/unified/certification_final.json`).
+/// Certified `auto` promotions. Every entry passed both offline lossy-gate and un-truncated
+/// paired session-benchmark blind-holdout gates.
 pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
     model: ModelKind::Qwen27,
     buckets: (0, 2),
@@ -220,7 +220,7 @@ pub const AUTO_CERTIFIED: &[Certification] = &[Certification {
     receipt_sha256: "03dbc2051bfc2275dfb124013792c9471e52674a570c870ca80119a9eb2f6241",
 }];
 
-/// Knobs `fast` may add on top of `auto` once Stage-2 passes.
+/// Knobs `fast` may add on top of `auto` once blind-holdout certification passes.
 pub const FAST_CERTIFIED: &[Certification] = &[];
 
 fn lookup(table: &[Certification], model: ModelKind, context_len: usize, max_width: usize) -> Plan {

@@ -16,12 +16,18 @@
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
 
+#include <mlx/backend/metal/device.h>
+#include <mlx/backend/metal/utils.h>
+#include <mlx/primitives.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <sys/sysctl.h>
 #include <map>
 #include <optional>
 #include <span>
@@ -410,6 +416,86 @@ inline Array prefill_select(const Array& scores, int offset, int keep, mx::Strea
                   std::nullopt, false, stream)[0];
 }
 
+inline constexpr int prefill_register_tile = 32 * threads;
+inline constexpr int prefill_block_tile = 16 * threads;
+inline constexpr int prefill_row_tile = 64;
+inline constexpr int prefill_column_group_count = 2;
+inline constexpr int prefill_row_group_count = 4;
+inline constexpr int prefill_score_threads = 32 * prefill_column_group_count * prefill_row_group_count;
+inline constexpr int prefill_topk = 512;
+inline constexpr int prefill_slc_band_rows = 512;
+
+inline int effective_prefill_slc_band_rows() {
+    static const int band = [] {
+        if (const auto* value = std::getenv("VESPERFORGE_QSA_SLC_BAND_ROWS")) {
+            const std::string_view text(value);
+            int parsed = 0;
+            const auto* end = text.data() + text.size();
+            const auto [ptr, ec] = std::from_chars(text.data(), end, parsed);
+            if (ec == std::errc{} && ptr == end && parsed > 0) {
+                return parsed;
+            }
+        }
+        uint64_t memory = 0;
+        size_t size = sizeof(memory);
+        return sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 &&
+               size == sizeof(memory) && memory >= (uint64_t{192} << 30) ? 1024 : prefill_slc_band_rows;
+    }();
+    return band;
+}
+
+inline const std::string& prefill_candidates_source() {
+    static const auto source = [] {
+        std::string text = prefill_select_source();
+        replace_once(text, "const uint n = min(stride, (row_offset + 1) / 4);",
+                     "const uint base = uint(bounds[1]);\n"
+                     "    const uint end = (row_offset + 1) / 4;\n"
+                     "    const uint n = end > base ? min(stride, end - base) : 0;");
+        replace_once(text, "device int* out = blocks + size_t(row) * K;",
+                     "device ulong* out = candidates + size_t(row) * K;");
+        replace_once(text, "uint keys[KEEP > 0 ? KEEP : 1];",
+                     "if (n <= K) {\n"
+                     "        if (tid < K) {\n"
+                     "            out[tid] = tid < n ? (ulong(qsa_prefill_key(hs[tid])) << 32) | (base + tid) : ulong(0xFFFFFFFFu);\n"
+                     "        }\n"
+                     "        return;\n"
+                     "    }\n"
+                     "    uint keys[KEEP];");
+        replace_once(text, "out[rank * R + r] = int(e * R + r);",
+                     "out[rank] = (ulong(QSA_KEY(j)) << 32) | (base + e);");
+        return text;
+    }();
+    return source;
+}
+
+inline Array prefill_merge(const std::vector<Array>& tiles, bool final, mx::StreamOrDevice stream) {
+    static const auto source = [] {
+        std::string text = prefill_select_source();
+        replace_once(text, "    const uint row_offset = uint(bounds[0]) + row;", "");
+        replace_once(text, "uint(scores_shape[scores_ndim - 1])", "uint(candidates_shape[1])");
+        replace_once(text, "const uint n = min(stride, (row_offset + 1) / 4);", "const uint n = stride;");
+        replace_once(text, "const device float* hs = scores + size_t(row) * stride;",
+                     "const device ulong* hs = candidates + size_t(row) * stride;");
+        replace_once(text, "device int* out = blocks + size_t(row) * K;",
+                     "device U* out = blocks + size_t(row) * K;");
+        replace_once(text, "qsa_prefill_key(hs[e])", "uint(hs[e] >> 32)");
+        replace_once(text, "qsa_prefill_key(hs[(j) * TG + tid])", "uint(hs[(j) * TG + tid] >> 32)");
+        replace_once(text, "out[rank * R + r] = int(e * R + r);",
+                     "out[rank] = FINAL ? U(uint(hs[e])) : U(hs[e]);");
+        return text;
+    }();
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_qsa_prefill_merge", {"candidates"}, {"blocks"}, source,
+        omlx_qsa::decode_select_header, true);
+    const auto joined = tiles.size() == 1 ? tiles.front() : mx::concatenate(tiles, 1, stream);
+    const int rows = joined.shape(0);
+    const int per = blocks_per_thread(joined.shape(1));
+    const auto dtype = final ? mx::int32 : mx::uint64;
+    return kernel({joined}, {{rows, prefill_topk}}, {dtype}, {threads, rows, 1}, {threads, 1, 1},
+                  {{"U", dtype}, {"FINAL", final}, {"H", 4}, {"K", prefill_topk}, {"R", 1},
+                   {"PER", per}, {"KEEP", per}}, std::nullopt, false, stream)[0];
+}
+
 // Prefill scores [1, M, N] in the reference Steel GEMM's FP32 accumulation order.
 // Transpose each BF16/FP16 bank tile once into threadgroup memory and reuse it for
 // all four heads. Each SIMD group computes independent 8x8 output fragments.
@@ -417,25 +503,44 @@ inline constexpr auto prefill_score_source = R"metal(
     #pragma clang fp contract(off)
     constexpr int D = 128;
     constexpr int BN = 64;
-    constexpr int STEP = 16;
-    constexpr int RM = BM / STEP;
-    constexpr int RN = BN / STEP;
+    constexpr int TM = 8 * WM;
+    constexpr int TN = 8 * WN;
+    constexpr int TG = 32 * WM * WN;
+    constexpr int RM = BM / TM;
+    constexpr int RN = BN / TN;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint tid = thread_position_in_threadgroup.x;
     const int M = int(queries_shape[2]);
-    const int N = int(bank_shape[0]);
+    const int N = bounds[2];
+    const int offset = bounds[0];
+    const int first_block = bounds[1];
+    const float masked = as_type<float>(0xFF7FFFFFu);
     const int row0 = int(threadgroup_position_in_grid.y) * BM;
     const int col0 = int(threadgroup_position_in_grid.x) * BN;
     const int fr = int(((lane >> 2) & 4) + ((lane >> 1) & 3));
     const int fc = int((((lane >> 2) & 2) | (lane & 1)) * 2);
-    const int sm = int(sg / 2) * 8 + fr;
-    const int sn = int(sg % 2) * 8 + fc;
+    const int sm = int(sg / WN) * 8 + fr;
+    const int sn = int(sg % WN) * 8 + fc;
 
-    threadgroup T bank_tile[D][BN];
-    for (int i = int(tid); i < BN * D; i += 128) {
-        const int col = i / D;
-        bank_tile[i % D][col] = col0 + col < N ? bank[size_t(col0 + col) * D + i % D] : T(0);
+    if (first_block + col0 >= (offset + min(row0 + BM, M)) / 4) {
+        for (int i = int(tid); i < BM * BN; i += TG) {
+            const int m = row0 + i / BN;
+            const int n = col0 + i % BN;
+            if (m < M && n < N) out[size_t(m) * N + n] = masked;
+        }
+        return;
+    }
+
+    // Pad the transposed bank so lanes reading different dimensions use different banks.
+    threadgroup T bank_tile[D][BN + 8];
+    for (int i = int(tid); i < BN * (D / 4); i += TG) {
+        const int col = i / (D / 4);
+        const int d = i % (D / 4) * 4;
+        const vec<T, 4> v = col0 + col < N
+            ? *reinterpret_cast<const device vec<T, 4>*>(bank + size_t(first_block + col0 + col) * D + d)
+            : vec<T, 4>(0);
+        for (int j = 0; j < 4; ++j) bank_tile[d + j][col] = v[j];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -455,14 +560,14 @@ inline constexpr auto prefill_score_source = R"metal(
             simdgroup_matrix<T, 8, 8> qa[RM], kb[RN];
             #pragma unroll
             for (int r = 0; r < RM; ++r) {
-                const int m = row0 + r * STEP + sm;
+                const int m = row0 + r * TM + sm;
                 const device T* q = queries + (size_t(h) * M + min(m, M - 1)) * D + k + fc;
                 reinterpret_cast<thread vec<T, 2>&>(qa[r].thread_elements()) =
                     *reinterpret_cast<const device vec<T, 2>*>(q);
             }
             #pragma unroll
             for (int c = 0; c < RN; ++c) {
-                const threadgroup T* v = &bank_tile[k + fr][c * STEP + sn];
+                const threadgroup T* v = &bank_tile[k + fr][c * TN + sn];
                 reinterpret_cast<thread vec<T, 2>&>(kb[c].thread_elements()) =
                     *reinterpret_cast<const threadgroup vec<T, 2>*>(v);
             }
@@ -485,20 +590,18 @@ inline constexpr auto prefill_score_source = R"metal(
     }
 
     const float div = divisor[0];
-    const int offset = bounds[0];
-    const float masked = as_type<float>(0xFF7FFFFFu);
     #pragma unroll
     for (int r = 0; r < RM; ++r) {
-        const int m = row0 + r * STEP + sm;
+        const int m = row0 + r * TM + sm;
         if (m >= M) continue;
         const int complete = (offset + m + 1) / 4;
         #pragma unroll
         for (int c = 0; c < RN; ++c) {
-            const int n0 = col0 + c * STEP + sn;
+            const int n0 = col0 + c * TN + sn;
             for (int j = 0; j < 2; ++j) {
                 const int n = n0 + j;
                 if (n < N) {
-                    out[size_t(m) * N + n] = n < complete ? metal::precise::divide(total[r][c][j], div)
+                    out[size_t(m) * N + n] = first_block + n < complete ? metal::precise::divide(total[r][c][j], div)
                                                            : masked;
                 }
             }
@@ -506,18 +609,181 @@ inline constexpr auto prefill_score_source = R"metal(
     }
 )metal";
 
-inline Array prefill_scores(const Array& queries, const Array& bank, int offset,
-                            mx::StreamOrDevice stream = {}) {
-    constexpr int row_tile = 64;
+inline Array prefill_scores_tile(const Array& queries, const Array& bank, int offset, int first_block,
+                                 int blocks, mx::StreamOrDevice stream = {}) {
     static const auto kernel = mx::fast::metal_kernel(
         "vf_qsa_prefill_scores", {"queries", "bank", "divisor", "bounds"}, {"out"}, prefill_score_source,
         "#include <metal_simdgroup_matrix>\n", true);
     const int rows = queries.shape(2);
-    const int blocks = bank.shape(0);
-    const int32_t bound[] = {offset};
-    return kernel({queries, bank, divisor(), Array(bound, {1}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
-                  {((blocks + 63) / 64) * 128, (rows + row_tile - 1) / row_tile, 1}, {128, 1, 1},
-                  {{"T", queries.dtype()}, {"BM", row_tile}}, std::nullopt, false, stream)[0];
+    const int32_t bound[] = {offset, first_block, blocks};
+    return kernel({queries, bank, divisor(), Array(bound, {3}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
+                  {((blocks + 63) / 64) * prefill_score_threads,
+                   (rows + prefill_row_tile - 1) / prefill_row_tile, 1}, {prefill_score_threads, 1, 1},
+                  {{"T", queries.dtype()}, {"BM", prefill_row_tile},
+                   {"WM", prefill_row_group_count}, {"WN", prefill_column_group_count}}, std::nullopt, false, stream)[0];
+}
+
+inline Array prefill_scores(const Array& queries, const Array& bank, int offset,
+                            mx::StreamOrDevice stream = {}) {
+    return prefill_scores_tile(queries, bank, offset, 0, bank.shape(0), stream);
+}
+
+// Encode score/select pairs against one score allocation. With independent MLX
+// nodes, all score arrays remain live until the command buffer completes.
+class PrefillCandidates : public mx::Primitive {
+public:
+    PrefillCandidates(mx::Stream stream, int offset, int visible,
+                      int band_rows = effective_prefill_slc_band_rows())
+        : Primitive(stream), offset_(offset), visible_(visible), band_rows_(std::max(1, band_rows)) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("QSA prefill candidates require Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        const auto& q = inputs[0];
+        const auto& bank = inputs[1];
+        auto& out = outputs[0];
+        auto& d = mx::metal::device(stream().device);
+        const int rows = q.shape(2);
+        const int band_rows = std::min(rows, band_rows_);
+        const int width = std::min(prefill_block_tile, visible_);
+        auto* lib = library(d, q.dtype());
+        auto* score = d.get_kernel("prefill_score", lib);
+        auto* select = d.get_kernel("prefill_candidates", lib);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+        Array scratch({band_rows, width}, mx::float32, nullptr, {});
+        scratch.set_data(mx::allocator::malloc(scratch.nbytes()));
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        encoder.add_temporary(scratch);
+
+        const float scale = std::sqrt(128.0f);
+        bool need_barrier = false;
+        for (int first = 0, tile = 0; first < visible_; ++tile) {
+            const int cols = std::min(prefill_block_tile, visible_ - first);
+            for (int row_base = 0; row_base < rows; row_base += band_rows) {
+                const int sub_rows = std::min(band_rows, rows - row_base);
+                const int bounds[] = {
+                    offset_ + row_base,
+                    first,
+                    cols,
+                    sub_rows,
+                    out.shape(1),
+                    tile * prefill_topk,
+                    rows,
+                    row_base,
+                };
+                if (need_barrier) encoder.barrier(); // Wait for selection to finish reading scratch.
+                need_barrier = true;
+                encoder.set_compute_pipeline_state(score);
+                encoder.set_input_array(q, 0);
+                encoder.set_input_array(bank, 1);
+                encoder.set_output_array(scratch, 2);
+                encoder.set_bytes(scale, 3);
+                encoder.set_bytes(bounds, 8, 4);
+                encoder.dispatch_threadgroups(
+                    MTL::Size((cols + 63) / 64, (sub_rows + prefill_row_tile - 1) / prefill_row_tile, 1),
+                    MTL::Size(prefill_score_threads, 1, 1));
+                encoder.set_compute_pipeline_state(select);
+                encoder.set_input_array(scratch, 0);
+                encoder.set_output_array(out, 1);
+                encoder.set_bytes(bounds, 8, 2);
+                encoder.dispatch_threadgroups(MTL::Size(1, sub_rows, 1), MTL::Size(threads, 1, 1));
+            }
+            first += cols;
+        }
+    }
+
+    DEFINE_NAME(QSAPrefillCandidates)
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        const int tiles = (visible_ + prefill_block_tile - 1) / prefill_block_tile;
+        return {{inputs[0].shape(2), tiles * prefill_topk}};
+    }
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const PrefillCandidates&>(other);
+        return offset_ == rhs.offset_ && visible_ == rhs.visible_ && band_rows_ == rhs.band_rows_;
+    }
+
+private:
+    static MTL::Library* library(mx::metal::Device& device, mx::Dtype dtype) {
+        const std::string type = dtype == mx::bfloat16 ? "bfloat" : "half";
+        return device.get_library("vf_qsa_prefill_candidates_" + type, [&] {
+            std::string select = prefill_candidates_source();
+            replace_once(select, "uint(scores_shape[scores_ndim - 1])", "uint(bounds[2])");
+            replace_once(select, "candidates + size_t(row) * K",
+                         "candidates + (size_t(bounds[7]) + row) * bounds[4] + bounds[5]");
+            std::string score = prefill_score_source;
+            replace_once(score, "int(queries_shape[2])", "bounds[3]");
+            replace_once(score, "(size_t(h) * M + min(m, M - 1)) * D + k + fc",
+                         "(size_t(h) * bounds[6] + bounds[7] + min(m, M - 1)) * D + k + fc");
+            return std::string("#include <metal_stdlib>\n#include <metal_simdgroup_matrix>\n"
+                               "using namespace metal;\n#define BM ") + std::to_string(prefill_row_tile) +
+                "\n#define WM " + std::to_string(prefill_row_group_count) +
+                "\n#define WN " + std::to_string(prefill_column_group_count) + "\nusing T = " + type + ";\n" +
+                prefill_key_header + R"metal(
+kernel void prefill_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + score + R"metal(
+}
+kernel void prefill_candidates(
+    const device float* scores [[buffer(0)]], device ulong* candidates [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr int K = 512, R = 1, PER = )metal" +
+                std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n";
+        });
+    }
+
+    int offset_;
+    int visible_;
+    int band_rows_;
+};
+
+// Each row must have at least 512 visible blocks. Tile candidates store an
+// order-preserving FP32 key in the high word and a global ID in the low word.
+// Padding has key 0 and ID -1. Tile and candidate order is ascending block ID,
+// so stable cutoff ties keep the largest global IDs at every merge.
+inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int offset,
+                                mx::StreamOrDevice stream = {},
+                                int band_rows = effective_prefill_slc_band_rows()) {
+    const int rows = queries.shape(2);
+    const int visible = std::min(bank.shape(0), (offset + rows) / 4);
+    if (visible <= prefill_register_tile) {
+        auto sheet = prefill_scores_tile(queries, bank, offset, 0, visible, stream);
+        return prefill_select(sheet, offset, blocks_per_thread(visible), stream);
+    }
+    const auto gpu = mx::to_stream(stream);
+    const int column_tiles = (visible + prefill_block_tile - 1) / prefill_block_tile;
+    const int width = column_tiles * prefill_topk;
+    const Array candidates({rows, width}, mx::uint64,
+                           std::make_shared<PrefillCandidates>(gpu, offset, visible, band_rows),
+                           {mx::contiguous(queries, false, gpu), mx::contiguous(bank, false, gpu)});
+    constexpr int merge_width = 16 * prefill_topk;
+    if (width <= merge_width) return prefill_merge({candidates}, true, gpu);
+
+    // Reduce very long banks in groups of tiles with a bounded radix register budget.
+    std::vector<Array> parts;
+    for (int first = 0; first < width;) {
+        const int stop = first + std::min(merge_width, width - first);
+        parts.push_back(mx::slice(candidates, {0, first}, {rows, stop}, gpu));
+        first = stop;
+        if (first < width) {
+            auto selected = prefill_merge(parts, false, gpu);
+            parts = {std::move(selected)};
+        }
+    }
+    return prefill_merge(parts, true, gpu);
+}
+
+inline int prefill_score_columns(int visible) {
+    return visible <= prefill_register_tile ? visible : prefill_block_tile;
 }
 
 inline mx::Stream probe_stream() {

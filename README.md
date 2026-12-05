@@ -98,14 +98,14 @@ settings for every runtime; oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 4,334.3 | 120.06 | 62.19 | 5,325.7 | 90.57 | 96.53 |
-| Qwen4-35B-A3B | 1M | 4 | 4,685.1 | 263.94 (254.60) | 134.48 | — | — | >218.23 (OOM) |
-| Qwen3.8-Flash-Next | 1M | 1 | 2,571.1 | 95.35 | 130.89 | 3,408.0 | 65.41 | 163.46 |
-| Qwen3.8-Flash-Next | 1M | 4 | 2,891.3 | 113.32 (115.37) | 181.61 | — | — | >218.17 (OOM) |
-| GLM-5.3-Flash | 200K | 1 | 1,830.4 | 55.33 | 179.76 | 1,936.5 | 55.20 | 180.10 |
-| GLM-5.3-Flash | 200K | 4 | 1,854.1 | 52.29 (53.57) | 182.76 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| Qwen3.8-27B | 200K | 1 | 847.1 | 35.07 | 32.95 | 862.0 | 26.62 | 33.95 |
-| Qwen3.8-27B | 200K | 4 | 808.0 | 35.13 (35.03) | 75.15 | 833.1 | 5.21 (21.90) | 105.61 |
+| Qwen4-35B-A3B | 1M | 1 | 5,361.4 | 128.78 | 63.89 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 4 | 4,856.0 | 260.51 (279.59) | 131.63 | — | — | >218 (aborted) |
+| Qwen3.8-Flash-Next | 1M | 1 | 3,431.3 | 95.09 | 133.70 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 4 | 3,244.6 | 140.97 (146.95) | 180.33 | — | — | >218 (aborted) |
+| GLM-5.3-Flash | 200K | 1 | 1,864.0 | 61.47 | 178.23 | 1,936.5 | 55.20 | 180.10 |
+| GLM-5.3-Flash | 200K | 4 | 1,871.5 | 58.71 (60.29) | 180.67 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| Qwen3.8-27B | 200K | 1 | 870.0 | 35.15 | 30.39 | 862.0 | 26.62 | 33.95 |
+| Qwen3.8-27B | 200K | 4 | 821.4 | 35.15 (35.01) | 73.32 | 833.1 | 5.21 (21.90) | 105.61 |
 
 Same-machine `vllm-metal` and `SGLang-MLX` comparison on Qwen3.8-27B at 200K
 (Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash are not supported by
@@ -113,10 +113,10 @@ either upstream runtime on Apple silicon):
 
 | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --: | --: | --: | --: |
-| Vesperforge | 200K | 1 | 847.1 | 35.07 | 32.95 |
+| Vesperforge | 200K | 1 | 870.0 | 35.15 | 30.39 |
 | `vllm-metal` `0.34.0` | 200K | 1 | 646.5 | 27.41 | 71.74 |
 | `SGLang-MLX` | 200K | 1 | 815.5 | 29.41 | 58.12 |
-| Vesperforge | 200K | 4 | 808.0 | 35.13 (35.03) | 75.15 |
+| Vesperforge | 200K | 4 | 821.4 | 35.15 (35.01) | 73.32 |
 | `vllm-metal` `0.34.0` | 200K | 4 | 548.1 | 0.44 (1.60) | 97.82 |
 | `SGLang-MLX` | 200K | 4 | — | — | >218 (aborted) |
 
@@ -194,7 +194,7 @@ counts. Batch requests are text-only.
 Model-specific switches are `VESPERFORGE_*` environment variables; the
 defaults are the qualified configuration and each switch exists to select
 the stock control in an A/B run. They are documented next to the code that
-reads them.
+reads them and in [`docs/`](docs).
 
 ### Images
 
@@ -241,7 +241,9 @@ ephemeral state and `response.interrupt`), `POST /v1/chat/completions`,
 streaming parallel tool calls across all four text dialects, JSON Schema
 constrained decoding, `POST /v1/images/generations`,
 `POST /vf/v1/images/upscale` and asynchronous `/vf/v1/image-jobs`. See
-[`docs/serving-protocol.md`](docs/serving-protocol.md) for the wire contract.
+[`docs/text-api.md`](docs/text-api.md), [`docs/runtime.md`](docs/runtime.md)
+and [`docs/operations.md`](docs/operations.md) for the wire contract and daemon
+configuration.
 
 ## Verification
 
@@ -264,7 +266,7 @@ constrained decoding, `POST /v1/images/generations`,
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
-| `docs/` | Subsystem architecture and protocol specifications (`architecture.md`, `serving-protocol.md`, `context-store.md`, `text-streaming-toolcall.md`, `image-pipeline-upscale.md`, `moss-lora.md`) |
+| `docs/` | Subsystem architecture and protocol specifications (`architecture.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
 | `tests/` | Native operator parity suites, Rust integration tests and Python harness tests |
 | `tools/` | Validation, quality and benchmark harnesses |
 

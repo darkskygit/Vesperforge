@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_hc_nax.hpp"
 #include "text_weights.hpp"
 
 #include <cstdint>
@@ -398,6 +399,74 @@ inline bool inject_scale_qualified() {
         }
     }();
     return ok;
+}
+
+inline bool up_mix_probe(int h, int rank, int mode) {
+    try {
+        const auto stream = mx::new_stream(mx::Device::gpu);
+        const auto sample = [&](const mx::Shape& shape, uint64_t seed, float scale) {
+            return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
+                                                mx::random::key(seed), stream),
+                              mx::bfloat16, stream);
+        };
+        const auto input = sample({16, rank}, 17431u, 0.4f);
+        const auto normed = sample({16, streams * h}, 19423u, 1.f);
+        const auto weight = sample({streams * h, rank}, 28791u, 0.05f);
+        const auto packed = mx::quantize(weight, 64, 8, "affine", std::nullopt, stream);
+        const auto up = mx::quantized_matmul(input, packed[0], packed[1], packed[2],
+                                             true, 64, 8, "affine", stream);
+        return equal_bits(flash_hc_nax::up_mix(input, normed, packed[0], packed[1], packed[2],
+                                               mode, stream),
+                          reference_mix_up_mean(up, normed, stream), stream);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: Flash HC up-mix probe failed: %s\n", error.what());
+        return false;
+    }
+}
+
+inline bool up_mix_qualified(int h, int mode) {
+    if (h == 2048) {
+        static const bool narrow = up_mix_probe(2048, 256, mode);
+        return narrow;
+    }
+    static const bool wide = up_mix_probe(2560, 320, mode);
+    return wide;
+}
+
+inline std::optional<Array> project_up_mix(const Weights& weights, const std::string& prefix,
+                                          const Array& input, const Array& normed) {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("VESPERFORGE_FLASH_HC_UP_MIX");
+        return !value || std::string_view(value) == "1";
+    }();
+    if (!enabled || mx::default_device() != mx::Device::gpu || !mx::metal::is_nax_available() ||
+        input.ndim() != 2 || input.shape(0) < 64 || input.dtype() != mx::bfloat16 ||
+        normed.dtype() != input.dtype() || normed.ndim() != 2 ||
+        normed.shape(0) != input.shape(0) || !weights.has(prefix + ".scales")) {
+        return std::nullopt;
+    }
+    const int h = normed.shape(1) / streams;
+    const int rank = input.shape(1);
+    const auto q = weights.quant(prefix);
+    if (!supported_hidden(h) || normed.shape(1) != streams * h || rank != h / 8 ||
+        q.bits != 8 || q.group_size != 64 || !weights.has(prefix + ".biases")) {
+        return std::nullopt;
+    }
+    const auto& weight = weights.get(prefix + ".weight");
+    const auto& scales = weights.get(prefix + ".scales");
+    const auto& biases = weights.get(prefix + ".biases");
+    const mx::Shape affine_shape{streams * h, rank / 64};
+    if (weight.dtype() != mx::uint32 || weight.shape() != mx::Shape{streams * h, rank / 4} ||
+        scales.dtype() != input.dtype() || biases.dtype() != input.dtype() ||
+        scales.shape() != affine_shape || biases.shape() != affine_shape) {
+        return std::nullopt;
+    }
+    const int mode = mix_mode(h);
+    if (!mode || !up_mix_qualified(h, mode)) {
+        return std::nullopt;
+    }
+    ++mix_calls;
+    return flash_hc_nax::up_mix(input, normed, weight, scales, biases, mode);
 }
 
 inline Array mix_up_mean(const Array& up, const Array& normed) {

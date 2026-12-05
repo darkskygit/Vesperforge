@@ -23,7 +23,8 @@ inline bool supports_long_selector(const Array& query, const Array& weights, con
         weights.shape() == mx::Shape{query.shape(0), index_heads} &&
         bank.ndim() == 2 && bank.shape(0) > max_pools && bank.shape(0) <= max_long_pools &&
         bank.shape(1) == index_dim && query.dtype() == mx::bfloat16 &&
-        weights.dtype() == query.dtype() && bank.dtype() == query.dtype();
+        weights.dtype() == query.dtype() && bank.dtype() == query.dtype() &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
 }
 
 // Write one BF16 score per query and pool. MLX owns the subsequent top-k ordering.

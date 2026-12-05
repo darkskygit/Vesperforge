@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_hc_bulk.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -476,12 +477,37 @@ inline Array mapped_embeddings(const MappedSource& source, std::span<const uint3
                        {static_cast<int>(tokens.size()), heads * head_width});
 }
 
-inline Array grouped_rms(const Array& x, const Array& weight) {
+inline Array grouped_rms_stock(const Array& x, const Array& weight,
+                               mx::StreamOrDevice stream = {}) {
     const int hidden_size = x.shape(-1) / streams;
-    auto y = mx::reshape(mx::astype(x, mx::float32), {-1, streams, hidden_size});
-    y = y * mx::rsqrt(mx::mean(mx::square(y), -1, true) + norm_eps);
-    auto scale = 1.0f + mx::reshape(mx::astype(weight, mx::float32), {streams, hidden_size});
-    return mx::astype(mx::reshape(y * scale, x.shape()), x.dtype());
+    auto y = mx::reshape(mx::astype(x, mx::float32, stream), {-1, streams, hidden_size}, stream);
+    y = mx::multiply(
+        y,
+        mx::rsqrt(mx::add(mx::mean(mx::square(y, stream), -1, true, stream), Array(norm_eps), stream),
+                  stream),
+        stream);
+    auto scale = mx::add(
+        Array(1.0f),
+        mx::reshape(mx::astype(weight, mx::float32, stream), {streams, hidden_size}, stream),
+        stream);
+    return mx::astype(mx::reshape(mx::multiply(y, scale, stream), x.shape(), stream), x.dtype(),
+                      stream);
+}
+
+inline Array grouped_rms(const Array& x, const Array& weight) {
+    static const bool enabled = [] {
+        const auto* flag = std::getenv("VESPERFORGE_PLE_FUSED_RMS");
+        return !flag || std::string_view(flag) != "0";
+    }();
+    if (enabled && mx::default_device() == mx::Device::gpu &&
+        x.ndim() == 2 && x.shape(0) >= 8 && x.dtype() == mx::bfloat16 &&
+        x.flags().row_contiguous && weight.ndim() == 1 && weight.flags().row_contiguous &&
+        flash_hc_bulk::valid_weight(weight) &&
+        x.shape(1) == static_cast<int>(weight.size()) &&
+        flash_hc_bulk::qualified(x.shape(1) / streams)) {
+        return flash_hc_bulk::fused_norm(x, weight);
+    }
+    return grouped_rms_stock(x, weight);
 }
 
 }  // namespace ple_detail

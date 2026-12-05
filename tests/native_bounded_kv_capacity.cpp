@@ -12,11 +12,15 @@ constexpr int limit = 65664;
 constexpr std::array chunks{128, 32640, 32768, 1, 127};
 static_assert(kv_capacity(1, 17) == 17);
 static_assert(kv_capacity(128, limit) == 256);
-static_assert(kv_capacity(32768, limit) == 32768);
+static_assert(kv_capacity(2048, limit) == 2048);
+static_assert(kv_capacity(2049, limit) == limit);
+static_assert(kv_capacity(32768, limit) == limit);
 static_assert(kv_capacity(32769, limit) == limit);
 static_assert(kv_capacity(65537, limit) == limit);
 static_assert(kv_capacity(65537, 0) == 131072);
 static_assert(kv_capacity(16385, 16416) == 16416);
+static_assert(kv_capacity(2048, 1048576) == 2048);
+static_assert(kv_capacity(4096, 1048576) == 1048576);
 
 template<class Append>
 void check_attention(int heads, int dim, Append append) {

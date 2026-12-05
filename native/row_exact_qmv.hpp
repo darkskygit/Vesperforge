@@ -91,11 +91,10 @@ inline std::optional<array> project(const array& x, const array& w, const array&
     }
     const int rows = x.shape(0);
     const bool paired = pair_four && rows == 4;
-    // Six and eight rows (two verification rows per lane at widths 3 and 4) share each
-    // weight word across tiles of three or four rows (an eight-row tile spills registers);
-    // a vocabulary-wide output keeps two-row tiles, which M5 Ultra runs faster at 8 rows
-    // (lm_head 248320 x 2048 q6: 2.09 ms against 2.37-2.43 ms for four-row tiles).
-    const int rows_per_tile = paired ? 2
+    // Six rows (two verification rows per lane at width 3) reuse two-row tiles so dropping
+    // from width 4 or 2 triggers zero cold ROWS=3 shader compiles; eight rows keep four-row
+    // tiles (or two-row tiles for vocabulary-wide outputs >= 65536, which M5 Ultra runs faster).
+    const int rows_per_tile = (paired || rows == 6) ? 2
         : rows > 4 ? (w.shape(0) >= 65536 ? 2 : rows / 2)
                    : rows;
     auto y = group == 32 ? dispatch<32>(x, w, scales, biases, bits, rows_per_tile)

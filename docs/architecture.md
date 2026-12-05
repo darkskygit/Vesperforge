@@ -54,8 +54,8 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 Detailed contracts and wire invariants for the serving daemon and media/context pipelines live alongside this overview:
 
-- [`serving-protocol.md`](./serving-protocol.md) — `vesperforge-serve` (`crates/vf-serve`) HTTP/SSE + WebSocket `Responses API`, `/v1/chat/completions`, image job routes, SQLite WAL state, and single-owner GPU coordinator.
-- [`text-streaming-toolcall.md`](./text-streaming-toolcall.md) — Native multi-dialect tool injection, byte-level streaming parser, parallel tool calls, JSON Schema bitmask constraints, and stateless Philox Gumbel-max sampling readout.
+- [`text-api.md`](./text-api.md) — HTTP/SSE + WebSocket `Responses API`, `/v1/chat/completions`, native multi-dialect tool injection, byte-level streaming parser, parallel tool calls, JSON Schema bitmask constraints, and stateless Philox Gumbel-max sampling readout.
 - [`context-store.md`](./context-store.md) — Dual-track `F_NOCACHE` page-aligned disk context cache (`context-*.seg` and AES-256-CTR `ephemeral-*.seg`), non-blocking write-behind ring, and `Singleflight` restore.
-- [`image-pipeline-upscale.md`](./image-pipeline-upscale.md) — GPU-resident `ImageFrame`, composable `ImageProcessor` pipeline, and Python-free native `Real-ESRGAN` / `Real-CUGAN` super-resolution with exact halo/SE-barrier tiling.
-- [`moss-lora.md`](./moss-lora.md) — Multi-dialect `MOSS-Image` `.safetensors` LoRA normalization, zero-UBC `FP32` static fusion and `0-ULP` pristine restoration, and block-group cooperative GPU yielding.
+- [`images.md`](./images.md) — GPU-resident `ImageFrame`, Python-free native `Real-ESRGAN` / `Real-CUGAN` super-resolution with exact halo/SE-barrier tiling, multi-dialect `MOSS-Image` `.safetensors` `FP32` static LoRA fusion (`0-ULP` pristine restoration), and block-group cooperative GPU yielding.
+- [`runtime.md`](./runtime.md) — Single-owner GPU `Coordinator`, priority scheduling, preemptive `response.interrupt` rollback, and SQLite WAL persistence.
+- [`operations.md`](./operations.md) — `vesperforge-serve` TOML configuration, unified-memory admission caps, endpoints, and deployment runbook.

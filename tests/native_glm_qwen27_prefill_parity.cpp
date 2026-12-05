@@ -1,0 +1,605 @@
+// Metal 0-ULP parity and microbenchmark suite for GLM-5.3-Flash and Qwen3.8-27B prefill.
+// Compile with the same MLX headers/library as build.rs:
+//   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_glm_qwen27_prefill_parity.cpp \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//     -o target/native_glm_qwen27_prefill_parity
+
+#include "glm_mtp.hpp"
+#include "qwen35.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+namespace glm = vf::glm53;
+namespace mtp = vf::glm_mtp;
+namespace qwen = vf::qwen35;
+using vf::Array;
+using vf::Weights;
+
+int failures = 0;
+
+void check(bool ok, const std::string& label) {
+    if (!ok) {
+        std::printf("FAIL %s\n", label.c_str());
+        ++failures;
+    }
+}
+
+uint64_t diff_bits(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return UINT64_MAX;
+    }
+    const auto view_type = a.itemsize() == 2 ? mx::uint16 : mx::uint32;
+    return mx::sum(mx::astype(mx::not_equal(mx::view(a, view_type), mx::view(b, view_type)),
+                              mx::uint64))
+        .item<uint64_t>();
+}
+
+Array bf16_normal(const mx::Shape& shape, uint64_t seed, float scale = 1.0f) {
+    return mx::astype(
+        mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed)),
+        mx::bfloat16);
+}
+
+Array fp32_normal(const mx::Shape& shape, uint64_t seed, float scale = 1.0f) {
+    return mx::random::normal(shape, mx::float32, 0.f, scale, mx::random::key(seed));
+}
+
+void add_bf16_linear(Weights& w, const std::string& name, int out_features, int in_features,
+                     uint64_t seed, float scale = 0.02f) {
+    auto weight = bf16_normal({out_features, in_features}, seed, scale);
+    mx::eval(weight);
+    w.tensors.emplace(name + ".weight", std::move(weight));
+}
+
+void add_q4_linear(Weights& w, const std::string& name, int out_features, int in_features,
+                   uint64_t seed) {
+    constexpr int group_size = 64;
+    constexpr int bits = 4;
+    auto packed = mx::random::bits({out_features, in_features * bits / 32}, 4,
+                                   mx::random::key(seed));
+    auto scales = mx::astype(
+        mx::random::uniform(Array(0.005f), Array(0.02f), {out_features, in_features / group_size},
+                            mx::float32, mx::random::key(seed + 1000)),
+        mx::bfloat16);
+    auto biases = mx::astype(mx::astype(scales, mx::float32) * (-7.5f), mx::bfloat16);
+    mx::eval(packed, scales, biases);
+    w.tensors.emplace(name + ".weight", std::move(packed));
+    w.tensors.emplace(name + ".scales", std::move(scales));
+    w.tensors.emplace(name + ".biases", std::move(biases));
+    w.overrides.emplace(name, vf::Quant{group_size, bits});
+}
+
+struct BenchResult {
+    double stock_ms = 0.0;
+    double fused_ms = 0.0;
+    double speedup = 1.0;
+};
+
+template <class StockFn, class FusedFn>
+BenchResult bench_ab(StockFn&& stock, FusedFn&& fused, int iters = 9) {
+    using Clock = std::chrono::steady_clock;
+    auto time_once = [](auto& fn) {
+        const auto t0 = Clock::now();
+        fn();
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    };
+    // Warm up both paths.
+    stock();
+    fused();
+    stock();
+    fused();
+    std::vector<double> stock_times(iters), fused_times(iters);
+    for (int i = 0; i < iters; ++i) {
+        if (i % 2 == 0) {
+            stock_times[i] = time_once(stock);
+            fused_times[i] = time_once(fused);
+        } else {
+            fused_times[i] = time_once(fused);
+            stock_times[i] = time_once(stock);
+        }
+    }
+    std::sort(stock_times.begin(), stock_times.end());
+    std::sort(fused_times.begin(), fused_times.end());
+    const double s = stock_times[iters / 2];
+    const double f = fused_times[iters / 2];
+    return {s, f, s / f};
+}
+
+void test_glm_mtp_fuse() {
+    const std::vector<int> row_counts{1, 17, 256, 1024, 2048};
+    Weights w;
+    w.tensors.emplace(mtp::prefix + "enorm.weight", bf16_normal({glm::hidden}, 101, 0.5f));
+    w.tensors.emplace(mtp::prefix + "hnorm.weight", bf16_normal({glm::hidden}, 102, 0.5f));
+    add_bf16_linear(w, mtp::prefix + "eh_proj", glm::hidden, 2 * glm::hidden, 103, 0.02f);
+    mx::eval(w.tensors.at(mtp::prefix + "enorm.weight"),
+             w.tensors.at(mtp::prefix + "hnorm.weight"));
+
+    for (int rows : row_counts) {
+        auto emb = bf16_normal({rows, glm::hidden}, 200 + rows, 1.0f);
+        auto hid = bf16_normal({rows, glm::hidden}, 300 + rows, 1.5f);
+        mx::eval(emb, hid);
+
+        auto ref = mtp::fuse_norms_stock(emb, hid, w.get(mtp::prefix + "enorm.weight"),
+                                         w.get(mtp::prefix + "hnorm.weight"));
+        auto got = mtp::fuse_norms_kernel(emb, hid, w.get(mtp::prefix + "enorm.weight"),
+                                          w.get(mtp::prefix + "hnorm.weight"));
+        mx::eval(ref, got);
+        check(diff_bits(got, ref) == 0,
+              "glm_mtp::fuse_norms 0-ULP rows=" + std::to_string(rows));
+
+        setenv("VESPERFORGE_GLM_MTP_FUSE_KERNEL", "0", 1);
+        auto proj_ref = mtp::fuse(w, hid, emb);
+        setenv("VESPERFORGE_GLM_MTP_FUSE_KERNEL", "1", 1);
+        const auto before_calls = mtp::fuse_kernel_calls;
+        auto proj_got = mtp::fuse(w, hid, emb);
+        mx::eval(proj_ref, proj_got);
+        check(mtp::fuse_kernel_calls == before_calls + 1,
+              "glm_mtp::fuse kernel activated rows=" + std::to_string(rows));
+        check(diff_bits(proj_got, proj_ref) == 0,
+              "glm_mtp::fuse end-to-end 0-ULP rows=" + std::to_string(rows));
+    }
+
+    for (int rows : {1024, 2048}) {
+        auto emb = bf16_normal({rows, glm::hidden}, 400 + rows, 1.0f);
+        auto hid = bf16_normal({rows, glm::hidden}, 500 + rows, 1.5f);
+        mx::eval(emb, hid);
+        const auto& enorm = w.get(mtp::prefix + "enorm.weight");
+        const auto& hnorm = w.get(mtp::prefix + "hnorm.weight");
+        const auto res = bench_ab(
+            [&] {
+                auto out = mtp::fuse_norms_stock(emb, hid, enorm, hnorm);
+                mx::eval(out);
+            },
+            [&] {
+                auto out = mtp::fuse_norms_kernel(emb, hid, enorm, hnorm);
+                mx::eval(out);
+            });
+        std::printf("BENCH glm_mtp_fuse_norms rows=%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, res.stock_ms, res.fused_ms, res.speedup);
+    }
+}
+
+void test_glm_mtp_observe_sequence() {
+    Weights w;
+    w.tensors.emplace(mtp::prefix + "enorm.weight", bf16_normal({glm::hidden}, 1001, 0.5f));
+    w.tensors.emplace(mtp::prefix + "hnorm.weight", bf16_normal({glm::hidden}, 1002, 0.5f));
+    w.tensors.emplace(mtp::prefix + "input_layernorm.weight", bf16_normal({glm::hidden}, 1003, 0.5f));
+    add_bf16_linear(w, mtp::prefix + "eh_proj", glm::hidden, 2 * glm::hidden, 1004, 0.02f);
+    const std::string idx = mtp::attention + "indexer";
+    add_bf16_linear(w, mtp::attention + "kv_a_proj_with_mqa", glm::rank, glm::hidden, 1005, 0.02f);
+    w.tensors.emplace(mtp::attention + "kv_a_layernorm.weight", bf16_normal({glm::rank}, 1006, 0.5f));
+    add_bf16_linear(w, idx + ".wk", glm::index_dim, glm::hidden, 1007, 0.02f);
+    w.tensors.emplace(idx + ".k_norm.weight", fp32_normal({glm::index_dim}, 1008, 0.5f));
+    w.tensors.emplace(idx + ".k_norm.bias", fp32_normal({glm::index_dim}, 1009, 0.05f));
+    w.tensors.emplace(idx + ".index_kpool_compress_gate",
+                      bf16_normal({glm::index_dim, glm::hidden}, 1010, 0.02f));
+    w.tensors.emplace(idx + ".index_kpool_compress_ape",
+                      bf16_normal({1, glm::pool_width, glm::index_dim}, 1011, 0.02f));
+    for (const auto& [k, v] : w.tensors) {
+        mx::eval(v);
+    }
+
+    const std::vector<int> chunk_rows{1024, 17, 1, 256, 1024, 2048};
+    std::vector<Array> raws, embs;
+    int total = 0;
+    for (size_t i = 0; i < chunk_rows.size(); ++i) {
+        raws.push_back(bf16_normal({chunk_rows[i], glm::hidden}, 2000 + i, 1.0f));
+        embs.push_back(bf16_normal({chunk_rows[i], glm::hidden}, 3000 + i, 1.0f));
+        mx::eval(raws.back(), embs.back());
+        total += chunk_rows[i];
+    }
+
+    const auto run_seq = [&](bool async_mode) {
+        setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", async_mode ? "1" : "0", 1);
+        mtp::State state(total + 64);
+        for (size_t i = 0; i < chunk_rows.size(); ++i) {
+            mtp::observe(w, state, raws[i], embs[i], static_cast<uint32_t>(i + 1));
+        }
+        mtp::sync(state);
+        return state;
+    };
+
+    auto sync_state = run_seq(false);
+    auto async_state = run_seq(true);
+    check(sync_state.cache.latent.size() == total - 1 &&
+          async_state.cache.latent.size() == total - 1,
+          "glm_mtp::observe latent length");
+    check(diff_bits(async_state.cache.latent.active(), sync_state.cache.latent.active()) == 0,
+          "glm_mtp::observe latent 0-ULP");
+    check(diff_bits(async_state.cache.pools.active(), sync_state.cache.pools.active()) == 0,
+          "glm_mtp::observe pools 0-ULP");
+    check(async_state.cache.keys_tail.has_value() == sync_state.cache.keys_tail.has_value(),
+          "glm_mtp::observe keys_tail presence");
+    if (sync_state.cache.keys_tail) {
+        check(diff_bits(*async_state.cache.keys_tail, *sync_state.cache.keys_tail) == 0,
+              "glm_mtp::observe keys_tail 0-ULP");
+        check(diff_bits(*async_state.cache.gate_tail, *sync_state.cache.gate_tail) == 0,
+              "glm_mtp::observe gate_tail 0-ULP");
+    }
+    check(async_state.pending.has_value() && sync_state.pending.has_value() &&
+          diff_bits(*async_state.pending, *sync_state.pending) == 0,
+          "glm_mtp::observe pending 0-ULP");
+
+    // Benchmark multi-chunk sequence overlapped with simulated trunk work.
+    constexpr int bench_chunks = 8;
+    auto b_raw = bf16_normal({1024, glm::hidden}, 4001, 1.0f);
+    auto b_emb = bf16_normal({1024, glm::hidden}, 4002, 1.0f);
+    auto trunk_w = bf16_normal({glm::hidden, glm::hidden}, 4003, 0.02f);
+    mx::eval(b_raw, b_emb, trunk_w);
+
+    const auto run_bench = [&](bool async_mode) {
+        setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", async_mode ? "1" : "0", 1);
+        mtp::State state(bench_chunks * 1024 + 64);
+        for (int c = 0; c < bench_chunks; ++c) {
+            auto trunk_work = mx::matmul(b_raw, trunk_w);
+            mx::eval(trunk_work);
+            mtp::observe(w, state, b_raw, b_emb, 1);
+        }
+        mtp::sync(state);
+    };
+    const auto res = bench_ab(
+        [&] { run_bench(false); },
+        [&] { run_bench(true); },
+        7);
+    std::printf("BENCH glm_mtp_observe_8x1024 sync_ms=%.3f async_ms=%.3f speedup=%.2fx\n",
+                res.stock_ms, res.fused_ms, res.speedup);
+    unsetenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE");
+}
+
+void test_glm_clamped_swiglu() {
+    const std::vector<int> row_counts{1, 17, 256, 1024, 2048};
+    for (int cols : {vf::glm_prefill_moe::intermediate, 12288}) {
+        for (int rows : row_counts) {
+            auto gate = bf16_normal({rows, cols}, 5000 + rows + cols, 6.0f);
+            auto up = bf16_normal({rows, cols}, 6000 + rows + cols, 6.0f);
+            mx::eval(gate, up);
+
+            auto ref = vf::glm_prefill_moe::clamped_swiglu(gate, up);
+            setenv("VESPERFORGE_GLM_SWIGLU_KERNEL", "1", 1);
+            const auto before = glm::clamped_swiglu_kernel_calls;
+            auto got = glm::swiglu(gate, up);
+            mx::eval(ref, got);
+            check(glm::clamped_swiglu_kernel_calls == before + 1,
+                  "glm53::swiglu kernel activated rows=" + std::to_string(rows) +
+                      " cols=" + std::to_string(cols));
+            check(diff_bits(got, ref) == 0,
+                  "glm53::swiglu 0-ULP rows=" + std::to_string(rows) +
+                      " cols=" + std::to_string(cols));
+        }
+    }
+    for (auto [rows, cols] : {std::pair{1024, 12288}, std::pair{4096, 2048}}) {
+        auto gate = bf16_normal({rows, cols}, 7000 + rows, 6.0f);
+        auto up = bf16_normal({rows, cols}, 8000 + rows, 6.0f);
+        mx::eval(gate, up);
+        const auto res = bench_ab(
+            [&] {
+                auto out = vf::glm_prefill_moe::clamped_swiglu(gate, up);
+                mx::eval(out);
+            },
+            [&] {
+                auto out = glm::clamped_swiglu_kernel(gate, up);
+                mx::eval(out);
+            });
+        std::printf("BENCH glm_clamped_swiglu shape=%dx%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, cols, res.stock_ms, res.fused_ms, res.speedup);
+    }
+}
+
+void test_qwen_swiglu() {
+    const std::vector<int> row_counts{1, 17, 256, 1024, 2048};
+    for (int rows : row_counts) {
+        auto gate = bf16_normal({rows, qwen::intermediate_size}, 9000 + rows, 4.0f);
+        auto up = bf16_normal({rows, qwen::intermediate_size}, 10000 + rows, 4.0f);
+        mx::eval(gate, up);
+
+        auto ref = qwen::swiglu_stock(gate, up);
+        setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", "1", 1);
+        const auto before = qwen::swiglu_kernel_calls;
+        auto got = qwen::swiglu_exact(gate, up);
+        mx::eval(ref, got);
+        check(qwen::swiglu_kernel_calls == before + 1,
+              "qwen35::swiglu_exact kernel activated rows=" + std::to_string(rows));
+        check(diff_bits(got, ref) == 0,
+              "qwen35::swiglu_exact 0-ULP rows=" + std::to_string(rows));
+    }
+
+    for (int rows : {1024, 2048}) {
+        auto gate = bf16_normal({rows, qwen::intermediate_size}, 11000 + rows, 4.0f);
+        auto up = bf16_normal({rows, qwen::intermediate_size}, 12000 + rows, 4.0f);
+        mx::eval(gate, up);
+        const auto res = bench_ab(
+            [&] {
+                auto out = qwen::swiglu_stock(gate, up);
+                mx::eval(out);
+            },
+            [&] {
+                auto out = qwen::swiglu_kernel(gate, up);
+                mx::eval(out);
+            });
+        std::printf("BENCH qwen_swiglu shape=%dx%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, qwen::intermediate_size, res.stock_ms, res.fused_ms, res.speedup);
+    }
+}
+
+void test_qwen_gdn_norm_silu_gate() {
+    constexpr int hv = vf::gdn::value_heads;
+    constexpr int d = vf::gdn::dim;
+    auto norm_w = bf16_normal({d}, 13001, 0.4f);
+    mx::eval(norm_w);
+
+    const std::vector<int> row_counts{1, 17, 256, 1024, 2048};
+    for (int rows : row_counts) {
+        auto y = bf16_normal({1, rows, hv, d}, 13100 + rows, 1.5f);
+        auto z = bf16_normal({rows, hv * d}, 13200 + rows, 2.5f);
+        mx::eval(y, z);
+
+        auto ref = qwen::gdn_norm_silu_gate_stock(y, z, norm_w, vf::attention_detail::eps);
+        setenv("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL", "1", 1);
+        const auto before = qwen::gdn_norm_gate_kernel_calls;
+        auto got = qwen::gdn_norm_silu_gate(y, z, norm_w, vf::attention_detail::eps);
+        mx::eval(ref, got);
+        check(qwen::gdn_norm_gate_kernel_calls == before + 1,
+              "qwen35::gdn_norm_silu_gate kernel activated rows=" + std::to_string(rows));
+        check(diff_bits(got, ref) == 0,
+              "qwen35::gdn_norm_silu_gate 0-ULP rows=" + std::to_string(rows));
+    }
+
+    for (int rows : {1024, 2048}) {
+        auto y = bf16_normal({1, rows, hv, d}, 14100 + rows, 1.5f);
+        auto z = bf16_normal({rows, hv * d}, 14200 + rows, 2.5f);
+        mx::eval(y, z);
+        const auto res = bench_ab(
+            [&] {
+                auto out = qwen::gdn_norm_silu_gate_stock(y, z, norm_w, vf::attention_detail::eps);
+                mx::eval(out);
+            },
+            [&] {
+                auto out = qwen::gdn_norm_silu_gate_kernel(y, z, norm_w, vf::attention_detail::eps);
+                mx::eval(out);
+            });
+        std::printf("BENCH qwen_gdn_norm_silu_gate shape=%dx%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, hv * d, res.stock_ms, res.fused_ms, res.speedup);
+    }
+}
+
+void test_qwen_full_gate() {
+    const std::vector<int> row_counts{1, 17, 256, 1024, 2048};
+    for (int rows : row_counts) {
+        auto att = bf16_normal({qwen::query_heads, rows, qwen::head_dim}, 15000 + rows, 1.5f);
+        auto qg = bf16_normal({rows, 2 * qwen::query_width}, 16000 + rows, 3.0f);
+        mx::eval(att, qg);
+
+        auto ref = qwen::full_gate_stock(att, qg);
+        setenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL", "1", 1);
+        const auto before = qwen::full_gate_kernel_calls;
+        auto got = qwen::full_gate_output(att, qg);
+        mx::eval(ref, got);
+        check(qwen::full_gate_kernel_calls == before + 1,
+              "qwen35::full_gate_output kernel activated rows=" + std::to_string(rows));
+        check(diff_bits(got, ref) == 0,
+              "qwen35::full_gate_output 0-ULP rows=" + std::to_string(rows));
+    }
+
+    for (int rows : {1024, 2048}) {
+        auto att = bf16_normal({qwen::query_heads, rows, qwen::head_dim}, 17000 + rows, 1.5f);
+        auto qg = bf16_normal({rows, 2 * qwen::query_width}, 18000 + rows, 3.0f);
+        mx::eval(att, qg);
+        const auto res = bench_ab(
+            [&] {
+                auto out = qwen::full_gate_stock(att, qg);
+                mx::eval(out);
+            },
+            [&] {
+                auto out = qwen::full_gate_kernel(att, qg);
+                mx::eval(out);
+            });
+        std::printf("BENCH qwen_full_gate shape=%dx%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, qwen::query_width, res.stock_ms, res.fused_ms, res.speedup);
+    }
+}
+
+Weights build_qwen_layers(int num_layers) {
+    Weights w;
+    constexpr int h = qwen::hidden_size;
+    constexpr int inter = qwen::intermediate_size;
+    constexpr int gdn_c = vf::gdn::channels;
+    constexpr int gdn_v = vf::gdn::value_heads * vf::gdn::dim;
+    constexpr int gdn_hv = vf::gdn::value_heads;
+    constexpr int full_q = 2 * qwen::query_heads * qwen::head_dim;
+    constexpr int full_kv = qwen::kv_heads * qwen::head_dim;
+
+    for (int i = 0; i < num_layers; ++i) {
+        const std::string p = "language_model.model.layers." + std::to_string(i);
+        const uint64_t s = 20000ULL + i * 100ULL;
+        const bool linear = (i % 4 != 3);
+        w.tensors.emplace(p + ".input_layernorm.weight", bf16_normal({h}, s + 1, 0.3f));
+        w.tensors.emplace(p + ".post_attention_layernorm.weight", bf16_normal({h}, s + 2, 0.3f));
+        add_q4_linear(w, p + ".mlp.gate_proj", inter, h, s + 10);
+        add_q4_linear(w, p + ".mlp.up_proj", inter, h, s + 12);
+        add_q4_linear(w, p + ".mlp.down_proj", h, inter, s + 14);
+        if (linear) {
+            const std::string la = p + ".linear_attn";
+            add_q4_linear(w, la + ".in_proj_qkv", gdn_c, h, s + 20);
+            add_q4_linear(w, la + ".in_proj_z", gdn_v, h, s + 22);
+            add_bf16_linear(w, la + ".in_proj_a", gdn_hv, h, s + 24, 0.02f);
+            add_bf16_linear(w, la + ".in_proj_b", gdn_hv, h, s + 25, 0.02f);
+            w.tensors.emplace(la + ".conv1d.weight",
+                              bf16_normal({gdn_c, vf::gdn::conv_width, 1}, s + 26, 0.3f));
+            w.tensors.emplace(la + ".dt_bias", bf16_normal({gdn_hv}, s + 27, 0.2f));
+            w.tensors.emplace(la + ".A_log", fp32_normal({gdn_hv}, s + 28, 0.4f));
+            w.tensors.emplace(la + ".norm.weight", bf16_normal({vf::gdn::dim}, s + 29, 0.4f));
+            add_q4_linear(w, la + ".out_proj", h, gdn_v, s + 30);
+        } else {
+            const std::string sa = p + ".self_attn";
+            add_q4_linear(w, sa + ".q_proj", full_q, h, s + 40);
+            add_q4_linear(w, sa + ".k_proj", full_kv, h, s + 42);
+            add_q4_linear(w, sa + ".v_proj", full_kv, h, s + 44);
+            add_q4_linear(w, sa + ".o_proj", h, qwen::query_width, s + 46);
+            w.tensors.emplace(sa + ".q_norm.weight", bf16_normal({qwen::head_dim}, s + 48, 0.3f));
+            w.tensors.emplace(sa + ".k_norm.weight", bf16_normal({qwen::head_dim}, s + 49, 0.3f));
+        }
+    }
+    for (auto& [k, v] : w.tensors) {
+        mx::eval(v);
+    }
+    return w;
+}
+
+Array position_ids(int start, int rows) {
+    auto col = mx::reshape(mx::arange(start, start + rows, 1, mx::int32), {rows, 1});
+    return mx::broadcast_to(col, {rows, 3});
+}
+
+void test_qwen_prefill_blocks() {
+    constexpr int num_layers = 4;  // 3 GDN + 1 FullAttn
+    Weights w = build_qwen_layers(num_layers);
+    vf::attention_detail::RotaryEmbedding rotary;
+
+    for (int rows : {17, 256, 1024}) {
+        auto x0 = bf16_normal({rows, qwen::hidden_size}, 30000 + rows, 0.5f);
+        auto pos = position_ids(0, rows);
+        mx::eval(x0, pos);
+
+        auto run_blocks = [&](bool fused) {
+            setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL", fused ? "1" : "0", 1);
+            std::vector<qwen::Cache> caches(num_layers);
+            Array x = x0;
+            for (int i = 0; i < num_layers; ++i) {
+                const std::string prefix = "language_model.model.layers." + std::to_string(i);
+                x = qwen::block(w, prefix, i % 4 != 3, x, pos, caches[i], rotary);
+            }
+            std::vector<Array> roots{x};
+            for (const auto& c : caches) {
+                if (c.delta.conv_tail) roots.push_back(*c.delta.conv_tail);
+                if (c.delta.recurrent) roots.push_back(*c.delta.recurrent);
+                if (c.keys) roots.push_back(*c.keys);
+                if (c.values) roots.push_back(*c.values);
+            }
+            mx::eval(roots);
+            return std::pair{x, std::move(caches)};
+        };
+
+        auto [ref_x, ref_caches] = run_blocks(false);
+        auto [got_x, got_caches] = run_blocks(true);
+        check(diff_bits(got_x, ref_x) == 0,
+              "qwen35::block 4-layer prefill 0-ULP rows=" + std::to_string(rows));
+        for (int i = 0; i < num_layers; ++i) {
+            if (i % 4 != 3) {
+                check(diff_bits(*got_caches[i].delta.conv_tail, *ref_caches[i].delta.conv_tail) == 0,
+                      "qwen35::block conv_tail 0-ULP layer=" + std::to_string(i));
+                check(diff_bits(*got_caches[i].delta.recurrent, *ref_caches[i].delta.recurrent) == 0,
+                      "qwen35::block recurrent 0-ULP layer=" + std::to_string(i));
+            } else {
+                check(diff_bits(*got_caches[i].keys, *ref_caches[i].keys) == 0,
+                      "qwen35::block keys 0-ULP layer=" + std::to_string(i));
+                check(diff_bits(*got_caches[i].values, *ref_caches[i].values) == 0,
+                      "qwen35::block values 0-ULP layer=" + std::to_string(i));
+            }
+        }
+    }
+
+    // Verify prefill_attention (multi-lane W=2 cohort path) 0-ULP.
+    {
+        constexpr int lane_rows = 256;
+        auto x0 = bf16_normal({2 * lane_rows, qwen::hidden_size}, 31000, 0.5f);
+        auto p0 = position_ids(0, lane_rows);
+        auto p1 = position_ids(0, lane_rows);
+        mx::eval(x0, p0, p1);
+        auto run_cohort = [&](bool fused) {
+            setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL", fused ? "1" : "0", 1);
+            std::vector<qwen::Cache> c0(num_layers), c1(num_layers);
+            Array x = x0;
+            for (int i = 0; i < num_layers; ++i) {
+                const std::string prefix = "language_model.model.layers." + std::to_string(i);
+                const std::array<qwen::PrefillAttentionLane, 2> lanes{
+                    qwen::PrefillAttentionLane{&c0[i], p0},
+                    qwen::PrefillAttentionLane{&c1[i], p1},
+                };
+                x = qwen::block_with_attention(w, prefix, x, [&](const Array& input) {
+                    return qwen::prefill_attention(w, prefix, i % 4 != 3, input, lanes, rotary);
+                });
+            }
+            mx::eval(x);
+            return x;
+        };
+        auto ref = run_cohort(false);
+        auto got = run_cohort(true);
+        check(diff_bits(got, ref) == 0, "qwen35::prefill_attention 4-layer 0-ULP");
+    }
+
+    // Microbenchmark 4-layer prefill block at rows=1024.
+    {
+        constexpr int rows = 1024;
+        auto x0 = bf16_normal({rows, qwen::hidden_size}, 32000, 0.5f);
+        auto pos = position_ids(0, rows);
+        mx::eval(x0, pos);
+        auto run_once = [&](bool fused) {
+            setenv("VESPERFORGE_QWEN_SWIGLU_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL", fused ? "1" : "0", 1);
+            setenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL", fused ? "1" : "0", 1);
+            std::vector<qwen::Cache> caches(num_layers);
+            Array x = x0;
+            for (int i = 0; i < num_layers; ++i) {
+                const std::string prefix = "language_model.model.layers." + std::to_string(i);
+                x = qwen::block(w, prefix, i % 4 != 3, x, pos, caches[i], rotary);
+            }
+            std::vector<Array> roots{x};
+            for (const auto& c : caches) {
+                if (c.delta.conv_tail) roots.push_back(*c.delta.conv_tail);
+                if (c.delta.recurrent) roots.push_back(*c.delta.recurrent);
+                if (c.keys) roots.push_back(*c.keys);
+                if (c.values) roots.push_back(*c.values);
+            }
+            mx::eval(roots);
+        };
+        const auto res = bench_ab([&] { run_once(false); }, [&] { run_once(true); }, 7);
+        std::printf("BENCH qwen_4layer_prefill rows=%d stock_ms=%.3f fused_ms=%.3f speedup=%.2fx\n",
+                    rows, res.stock_ms, res.fused_ms, res.speedup);
+    }
+
+    unsetenv("VESPERFORGE_QWEN_SWIGLU_KERNEL");
+    unsetenv("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL");
+    unsetenv("VESPERFORGE_QWEN_FULL_GATE_KERNEL");
+}
+
+} // namespace
+
+int main() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::printf("Metal GPU device required\n");
+        return 1;
+    }
+    try {
+        test_glm_mtp_fuse();
+        test_glm_mtp_observe_sequence();
+        test_glm_clamped_swiglu();
+        test_qwen_swiglu();
+        test_qwen_gdn_norm_silu_gate();
+        test_qwen_full_gate();
+        test_qwen_prefill_blocks();
+    } catch (const std::exception& e) {
+        std::printf("EXCEPTION: %s\n", e.what());
+        return 1;
+    }
+    if (failures == 0) {
+        std::printf("PASS all GLM and Qwen3.8-27B 0-ULP prefill parity checks\n");
+        return 0;
+    }
+    std::printf("FAIL %d check(s)\n", failures);
+    return 1;
+}

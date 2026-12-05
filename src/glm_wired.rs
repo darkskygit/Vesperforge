@@ -60,8 +60,8 @@ impl Budget {
             return Ok(None);
         }
         let top_needed = eligible[0].saturating_add(HOST_RESERVE_BYTES);
-        // Wait up to 15s for XNU IOGPU to unpin large wired/GPU pools after a 200+ GiB process exits.
-        for _ in 0..60 {
+        // Wait up to 30s for XNU IOGPU to unpin large wired/GPU pools after a 200+ GiB process exits.
+        for _ in 0..120 {
             if limits[1] >= top_needed && limits[2] == 1 {
                 break;
             }

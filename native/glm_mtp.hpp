@@ -5,6 +5,9 @@
 #include "session_transaction.hpp"
 #include "text_readout.hpp"
 
+#include <atomic>
+#include <mutex>
+
 namespace vf::glm_mtp {
 
 inline constexpr int layer = glm53::layers;
@@ -107,14 +110,166 @@ inline Array norm(const Weights& w, const Array& x, const char* name) {
     return mx::fast::rms_norm(x, w.get(prefix + name + ".weight"), glm53::eps);
 }
 
+inline thread_local uint64_t fuse_kernel_calls = 0;
+
+inline Array fuse_norms_stock(const Array& next_embedding, const Array& hidden,
+                              const Array& enorm, const Array& hnorm,
+                              mx::StreamOrDevice stream = {}) {
+    return mx::concatenate(
+        {mx::fast::rms_norm(next_embedding, enorm, glm53::eps, stream),
+         mx::fast::rms_norm(hidden, hnorm, glm53::eps, stream)},
+        1, stream);
+}
+
+inline Array fuse_norms_kernel(const Array& next_embedding, const Array& hidden,
+                               const Array& enorm, const Array& hnorm,
+                               mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm_mtp_fuse_norms", {"embed", "hidden", "enorm", "hnorm", "eps"}, {"out"},
+        R"metal(
+        constexpr uint D = 4096;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        threadgroup float sums_e[32];
+        threadgroup float sums_h[32];
+        threadgroup float inv_s[2];
+
+        const device T* er = embed + size_t(row) * D + lid * 4;
+        const device T* hr = hidden + size_t(row) * D + lid * 4;
+        float xe[4], xh[4];
+        float acc_e = 0.0f, acc_h = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            xe[i] = float(er[i]);
+            acc_e += xe[i] * xe[i];
+            xh[i] = float(hr[i]);
+            acc_h += xh[i] * xh[i];
+        }
+        acc_e = simd_sum(acc_e);
+        acc_h = simd_sum(acc_h);
+        if (sg == 0) {
+            sums_e[lane] = 0.0f;
+            sums_h[lane] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0) {
+            sums_e[sg] = acc_e;
+            sums_h[sg] = acc_h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            const float total_e = simd_sum(sums_e[lane]);
+            const float total_h = simd_sum(sums_h[lane]);
+            if (lane == 0) {
+                inv_s[0] = metal::precise::rsqrt(total_e / D + eps[0]);
+                inv_s[1] = metal::precise::rsqrt(total_h / D + eps[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float inv_e = inv_s[0];
+        const float inv_h = inv_s[1];
+        device T* out_e = out + size_t(row) * (2 * D) + lid * 4;
+        device T* out_h = out_e + D;
+        const device T* we = enorm + lid * 4;
+        const device T* wh = hnorm + lid * 4;
+        for (int i = 0; i < 4; ++i) {
+            out_e[i] = we[i] * static_cast<T>(xe[i] * inv_e);
+            out_h[i] = wh[i] * static_cast<T>(xh[i] * inv_h);
+        }
+        )metal");
+    const int rows = hidden.shape(0);
+    auto e_c = mx::contiguous(next_embedding, false, stream);
+    auto h_c = mx::contiguous(hidden, false, stream);
+    auto we_c = mx::contiguous(enorm, false, stream);
+    auto wh_c = mx::contiguous(hnorm, false, stream);
+    auto eps_arr = mx::reshape(Array(glm53::eps), {1}, stream);
+    return kernel({e_c, h_c, we_c, wh_c, eps_arr},
+                  {{rows, 2 * glm53::hidden}}, {hidden.dtype()},
+                  {1024 * rows, 1, 1}, {1024, 1, 1},
+                  {{"T", hidden.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+inline bool fuse_kernel_available() {
+    if (!glm_kda_prefill::env_flag("VESPERFORGE_GLM_MTP_FUSE_KERNEL", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int rows = 16;
+        auto keys = mx::random::split(mx::random::key(0x6d747066u), 4);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto bf16 = [&](const mx::Shape& shape, int idx, float scale) {
+            return mx::astype(
+                mx::random::normal(shape, mx::float32, 0.f, scale, k(idx), probe_stream),
+                mx::bfloat16, probe_stream);
+        };
+        auto embed = bf16({rows, glm53::hidden}, 0, 1.0f);
+        auto hidden = bf16({rows, glm53::hidden}, 1, 1.5f);
+        auto enorm = bf16({glm53::hidden}, 2, 0.5f);
+        auto hnorm = bf16({glm53::hidden}, 3, 0.5f);
+        mx::eval(embed, hidden, enorm, hnorm);
+        auto expected = fuse_norms_stock(embed, hidden, enorm, hnorm, probe_stream);
+        auto actual = fuse_norms_kernel(embed, hidden, enorm, hnorm, probe_stream);
+        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
+                                 mx::view(expected, mx::uint16, probe_stream),
+                                 probe_stream)
+                     .item<bool>();
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline Array fuse_norms(const Weights& w, const Array& hidden, const Array& next_embedding) {
+    const auto& enorm = w.get(prefix + "enorm.weight");
+    const auto& hnorm = w.get(prefix + "hnorm.weight");
+    if (hidden.ndim() == 2 && next_embedding.ndim() == 2 &&
+        hidden.shape() == next_embedding.shape() &&
+        hidden.shape(0) >= 1 && hidden.shape(1) == glm53::hidden &&
+        hidden.dtype() == mx::bfloat16 && next_embedding.dtype() == mx::bfloat16 &&
+        enorm.dtype() == mx::bfloat16 && hnorm.dtype() == mx::bfloat16 &&
+        enorm.shape() == mx::Shape{glm53::hidden} && hnorm.shape() == mx::Shape{glm53::hidden} &&
+        fuse_kernel_available()) {
+        ++fuse_kernel_calls;
+        return fuse_norms_kernel(next_embedding, hidden, enorm, hnorm);
+    }
+    return fuse_norms_stock(next_embedding, hidden, enorm, hnorm);
+}
+
 inline Array fuse(const Weights& w, const Array& hidden, const Array& next_embedding) {
-    return w.linear(mx::concatenate({norm(w, next_embedding, "enorm"),
-                                    norm(w, hidden, "hnorm")}, 1), prefix + "eh_proj");
+    return w.linear(fuse_norms(w, hidden, next_embedding), prefix + "eh_proj");
 }
 
 inline void evaluate(glm53::Cache& cache, std::vector<Array> roots = {}) {
     glm53::retain_cache(cache, roots, nullptr);
     mx::eval(std::move(roots));
+}
+
+inline void async_evaluate(glm53::Cache& cache, std::vector<Array> roots = {}) {
+    glm53::retain_cache(cache, roots, nullptr);
+    mx::async_eval(std::move(roots));
+}
+
+inline void sync(State& state) {
+    std::vector<Array> roots;
+    if (state.pending) {
+        roots.push_back(*state.pending);
+    }
+    evaluate(state.cache, std::move(roots));
 }
 
 inline void prime(const Weights& w, State& state, const Array& hidden, const Array& next_embedding) {
@@ -160,8 +315,12 @@ inline void observe(const Weights& w, State& state, const Array& raw, const Arra
         } else if (pair_pending) {
             prime(w, state, *state.pending, embedding);
         }
-        auto pending = mx::copy(glm53::row_slice(raw, rows - 1, rows));
-        evaluate(state.cache, {pending});
+        auto pending = mx::gather(raw, Array(rows - 1), 0, {1, glm53::hidden});
+        if (glm_kda_prefill::env_flag("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", true)) {
+            async_evaluate(state.cache, {pending});
+        } else {
+            evaluate(state.cache, {pending});
+        }
         state.pending = std::move(pending);
         state.drafted_input.reset();
     } catch (...) {
@@ -290,23 +449,56 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_hc_widths = glm_hc_mix::dispatches_by_width;
     const auto saved_batch = batch_counts;
     const auto saved_rows = row_exact_qmv::calls;
+    const auto saved_select = fast_select_counts;
+    const auto saved_prefill_select = glm_prefill_select::calls;
+    const auto saved_sdpa = glm_mla_decode_sdpa::counts;
+    const auto saved_proj = glm_proj::counts;
+    const auto saved_kvb = native_kvb_calls;
+    const auto saved_dense = dense_stock_m4_projection_calls;
+    const auto saved_kda = glm_kda_decode::counts;
+    const auto saved_hoisted = mla_hoisted_layers;
     try {
         // Run the bitwise probes with the same FP32 Metal configuration as
         // exact decode. They publish their result once per process or thread.
         const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        // Prewarm rows=2 sparse pool selector (both BF16 and FP32 banks) and
+        // rows=2 sparse MLA decode SDPA so the first verify_mtp2 step at >= 2048
+        // tokens pays no synchronous qualification probe or Metal JIT stall.
+        if (mx::default_device() == mx::Device::gpu) {
+            constexpr int prewarm_pools = pool_budget + 1;
+            constexpr int prewarm_past = pool_budget * pool_width;
+            constexpr int prewarm_context = prewarm_pools * pool_width;
+            const auto idx_q = glm_proj::random_rows({2, index_heads, index_dim}, 0x6d747033u);
+            const auto idx_w = glm_proj::random_rows({2, index_heads}, 0x6d747034u);
+            const auto bank = mx::random::normal(
+                {prewarm_pools, index_dim}, mx::float32, 0.f, 1.f, mx::random::key(0x6d747035u));
+            const auto bank16 = mx::astype(bank, mx::bfloat16);
+            mx::eval(idx_q, idx_w, bank, bank16);
+            std::vector<Array> sparse_outputs;
+            auto ids16 = select_decode(idx_q, idx_w, bank16, prewarm_past, 2, prewarm_context);
+            auto ids32 = select_decode(idx_q, idx_w, bank, prewarm_past, 2, prewarm_context);
+            sparse_outputs.push_back(ids16);
+            sparse_outputs.push_back(std::move(ids32));
+            const auto query = glm_proj::random_rows({2, heads, rank}, 0x6d747036u);
+            const auto latent = glm_proj::random_rows({prewarm_context, rank}, 0x6d747037u);
+            sparse_outputs.push_back(glm_mla_decode_sdpa::run(query, latent, ids16));
+            mx::eval(std::move(sparse_outputs));
+        }
         // Materialize only scratch activations and decode bindings. Session
         // caches are built by prefill, with their actual admitted context.
         const glm_schedule::Decode schedule(32 | 64, 1);
         const auto x = glm_proj::random_rows({2, hidden}, 0x6d747031u);
         const auto p0 = layer_name(0);
         const auto hc = p0 + ".hc_attn_";
-        Hidden carry{mx::broadcast_to(mx::expand_dims(x, 1), {2, streams, hidden})};
-        const auto& norm = w.get(p0 + ".input_layernorm.weight");
-        if (hc_decode_v2(w, hc, carry, norm, &schedule)) {
-            const auto identity = [](const Array& branch) { return branch; };
-            hyper_decode(w, hc, carry, norm, &schedule, identity);
-            hyper_decode(w, hc, carry, norm, &schedule, identity);
-            mx::eval(carry.value());
+        if (w.has(p0 + ".input_layernorm.weight")) {
+            Hidden carry{mx::broadcast_to(mx::expand_dims(x, 1), {2, streams, hidden})};
+            const auto& norm = w.get(p0 + ".input_layernorm.weight");
+            if (hc_decode_v2(w, hc, carry, norm, &schedule)) {
+                const auto identity = [](const Array& branch) { return branch; };
+                hyper_decode(w, hc, carry, norm, &schedule, identity);
+                hyper_decode(w, hc, carry, norm, &schedule, identity);
+                mx::eval(carry.value());
+            }
         }
         glm53::Parameters scratch;
         for (int i = 0; i < layers; ++i) {
@@ -318,6 +510,9 @@ inline void prewarm_pair(Weights& w) {
                 continue;
             }
             const auto indexer = p + "indexer";
+            if (!w.has(p + "q_a_proj.weight") || !w.has(p + "q_a_layernorm.weight")) {
+                continue;
+            }
             const std::array input_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
                                          indexer + ".wk", indexer + ".weights_proj"};
             const std::array query_names{p + "q_b_proj", indexer + ".wq_b"};
@@ -325,7 +520,7 @@ inline void prewarm_pair(Weights& w) {
             const auto normalized = glm_proj::random_rows({2, norm.shape(0)}, 0x6d747032u);
             mla_pair_projections(w, x, input_names);
             mla_pair_projections(w, normalized, query_names);
-            if (i == 3 && !packed_kv_b(w, p, false)) {
+            if (i == 3 && !packed_kv_b(w, p, false) && w.has(p + "kv_b_proj.weight")) {
                 std::optional<Array> key, value;
                 prepare_mla_weights(w, key, value, p);
                 mla_hoist_status(w, p, *key, *value);
@@ -340,6 +535,14 @@ inline void prewarm_pair(Weights& w) {
     glm_hc_mix::dispatches_by_width = saved_hc_widths;
     batch_counts = saved_batch;
     row_exact_qmv::calls = saved_rows;
+    fast_select_counts = saved_select;
+    glm_prefill_select::calls = saved_prefill_select;
+    glm_mla_decode_sdpa::counts = saved_sdpa;
+    glm_proj::counts = saved_proj;
+    native_kvb_calls = saved_kvb;
+    dense_stock_m4_projection_calls = saved_dense;
+    glm_kda_decode::counts = saved_kda;
+    mla_hoisted_layers = saved_hoisted;
 }
 
 inline TrunkRows trunk_pair(Weights& w, glm53::Parameters& params, std::span<glm53::Cache> cache,

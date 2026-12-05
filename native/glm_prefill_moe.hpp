@@ -256,16 +256,14 @@ inline RouteMaps stock_route_maps(const Array& ids, mx::StreamOrDevice stream = 
             mx::argsort(order, stream)};
 }
 
-inline bool route_sort_probe(mx::Stream stream) {
-    // Ties everywhere (repeated experts within and across 1,024-route blocks),
-    // an unused expert and a ragged last block.
-    constexpr int rows = 389;
-    constexpr int experts = 37;
-    std::vector<uint32_t> raw(rows * active_experts);
-    for (int i = 0; i < rows * active_experts; ++i) {
+inline bool route_sort_probe(mx::Stream stream, int experts = 37, int rows = 389,
+                             int top_k = active_experts) {
+    // Repeated experts within and across blocks, an unused expert and a partial final block.
+    std::vector<uint32_t> raw(rows * top_k);
+    for (int i = 0; i < rows * top_k; ++i) {
         raw[i] = static_cast<uint32_t>((i * 7 + (i / 13) * 5) % (experts - 1));
     }
-    const Array ids(raw.data(), {rows, active_experts}, mx::uint32);
+    const Array ids(raw.data(), {rows, top_k}, mx::uint32);
     auto fast = counting_route_maps(ids, experts, stream);
     auto ref = stock_route_maps(ids, stream);
     auto same = [&](const Array& a, const Array& b) {
@@ -280,13 +278,29 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
     if (!route_sort_requested()) {
         return std::nullopt;
     }
-    static const bool passed = [] {
+    const auto qualify = [](int experts, int rows, int top_k) {
         try {
-            return route_sort_probe(mx::new_stream(mx::default_device()));
+            return route_sort_probe(mx::new_stream(mx::default_device()), experts, rows, top_k);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill route sort probe failed: %s\n",
                          error.what());
             return false;
+        }
+    };
+    const bool passed = [&] {
+        switch (experts) {
+            case 256: {
+                static const bool ok = qualify(256, 4097, 8);
+                return ok;
+            }
+            case 512: {
+                static const bool ok = qualify(512, 8193, 10);
+                return ok;
+            }
+            default: {
+                static const bool ok = qualify(37, 389, active_experts);
+                return ok;
+            }
         }
     }();
     if (!passed) {

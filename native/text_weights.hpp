@@ -4,6 +4,8 @@
 
 #include <mlx/mlx.h>
 #include <cstdint>
+#include <cstdio>
+#include <vector>
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
@@ -32,6 +34,127 @@ struct AffineProjection {
     const Array& biases;
     Quant params;
 };
+
+namespace narrow_row_qmv {
+
+inline Array stock(const Array& x, const Array& weight, const Array& scales, const Array& biases,
+                   Quant params, mx::StreamOrDevice stream = {}) {
+    auto rows = mx::gather_qmm(mx::expand_dims(x, -2, stream),
+                               mx::expand_dims(weight, 0, stream),
+                               mx::expand_dims(scales, 0, stream),
+                               mx::expand_dims(biases, 0, stream),
+                               std::nullopt, mx::zeros({x.shape(0)}, mx::uint32, stream),
+                               true, params.group_size, params.bits, "affine", std::nullopt,
+                               false, stream);
+    return mx::squeeze(rows, -2, stream);
+}
+
+inline Array project(const Array& x, const Array& packed, const Array& scales, const Array& biases,
+                     int bits, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_narrow_row_qmv", {"x", "packed", "scales", "biases", "rows"}, {"y"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.x * 4 + simdgroup_index_in_threadgroup;
+        if (row >= uint(rows)) return;
+        // Match the narrow gather QMV: one packed word per lane per K step.
+        constexpr int values = 32 / Bits;
+        float accum[N] = {};
+        for (uint k = lane * values; k < K; k += 32 * values) {
+            const auto input = x + row * K + k;
+            float a[values];
+            float sum = 0;
+            if constexpr (Bits == 4) {
+                for (int i = 0; i < values; i += 4) {
+                    sum += float(input[i]) + float(input[i + 1]) + float(input[i + 2]) + float(input[i + 3]);
+                    a[i] = float(input[i]);
+                    a[i + 1] = float(input[i + 1]) / 16.0f;
+                    a[i + 2] = float(input[i + 2]) / 256.0f;
+                    a[i + 3] = float(input[i + 3]) / 4096.0f;
+                }
+            } else {
+                for (int i = 0; i < values; ++i) {
+                    a[i] = float(input[i]);
+                    sum += a[i];
+                }
+            }
+            for (int n = 0; n < N; ++n) {
+                const auto word = packed + (n * K + k) / values;
+                const uint group = (n * K + k) / 64;
+                float dot = 0;
+                if constexpr (Bits == 4) {
+                    const auto quad = reinterpret_cast<const device ushort*>(word);
+                    for (int i = 0; i < values; i += 4) {
+                        const ushort q = quad[i / 4];
+                        dot += a[i] * (q & 0x000f) + a[i + 1] * (q & 0x00f0) +
+                               a[i + 2] * (q & 0x0f00) + a[i + 3] * (q & 0xf000);
+                    }
+                } else {
+                    const auto bytes = reinterpret_cast<const device uchar*>(word);
+                    for (int i = 0; i < values; ++i) {
+                        dot += a[i] * bytes[i];
+                    }
+                }
+                const float part = dot * float(scales[group]) + sum * float(biases[group]);
+                accum[n] += part;
+            }
+        }
+        for (int n = 0; n < N; ++n) {
+            const float result = simd_sum(accum[n]);
+            if (lane == 0) y[row * N + n] = T(result);
+        }
+        )metal");
+    const int rows = x.shape(0);
+    const int output = packed.shape(0);
+    return kernel({x, packed, scales, biases, Array(rows)}, {{rows, output}}, {x.dtype()},
+                  {128 * ((rows + 3) / 4), 1, 1}, {128, 1, 1},
+                  {{"T", x.dtype()}, {"Bits", bits}, {"K", x.shape(1)}, {"N", output}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream) {
+    constexpr int rows = 67;
+    const auto sequence = mx::arange(rows * k, mx::float32, stream);
+    const auto signal = mx::sin(mx::multiply(sequence, Array(0.071f), stream), stream);
+    const auto x = mx::reshape(mx::astype(signal, dtype, stream), {rows, k}, stream);
+    auto packed = mx::arange(n * k * bits / 32, mx::uint32, stream);
+    packed = mx::add(mx::multiply(packed, Array(1664525u), stream), Array(1013904223u), stream);
+    packed = mx::reshape(packed, {n, k * bits / 32}, stream);
+    auto groups = mx::arange(n * k / 64, mx::float32, stream);
+    auto scale = mx::multiply(mx::add(mx::remainder(groups, Array(29.0f), stream),
+                                     Array(1.0f), stream), Array(0.002f), stream);
+    const auto scales = mx::reshape(mx::astype(scale, dtype, stream), {n, k / 64}, stream);
+    const auto biases = mx::reshape(mx::astype(mx::multiply(scale, Array(-7.25f), stream),
+                                              dtype, stream), {n, k / 64}, stream);
+    const auto ref = stock(x, packed, scales, biases, {64, bits}, stream);
+    const auto fast = project(x, packed, scales, biases, bits, stream);
+    return mx::array_equal(mx::view(ref, mx::uint16, stream), mx::view(fast, mx::uint16, stream),
+                           false, stream).item<bool>();
+}
+
+inline bool qualified(int k, int n, int bits, mx::Dtype dtype) {
+    struct Verdict {
+        int k, n, bits;
+        mx::Dtype dtype;
+        bool passed;
+    };
+    static thread_local std::vector<Verdict> verdicts;
+    for (const auto& v : verdicts) {
+        if (v.k == k && v.n == n && v.bits == bits && v.dtype == dtype) {
+            return v.passed;
+        }
+    }
+    bool passed = false;
+    try {
+        passed = probe(k, n, bits, dtype, mx::new_stream(mx::default_device()));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: narrow row QMV probe failed: %s\n", error.what());
+    }
+    verdicts.push_back({k, n, bits, dtype, passed});
+    return passed;
+}
+
+} // namespace narrow_row_qmv
 
 struct Weights {
     std::unordered_map<std::string, Array> tensors;
@@ -130,14 +253,24 @@ struct Weights {
             return linear(x, prefix);
         }
         const auto& weight = get(prefix + ".weight");
-        auto params = quant(prefix);
-        auto rows = mx::gather_qmm(mx::expand_dims(x, -2),
-                                   mx::expand_dims(weight, 0),
-                                   mx::expand_dims(get(prefix + ".scales"), 0),
-                                   mx::expand_dims(get(prefix + ".biases"), 0),
-                                   std::nullopt, mx::zeros({x.shape(0)}, mx::uint32),
-                                   true, params.group_size, params.bits);
-        return mx::squeeze(rows, -2);
+        const auto& scales = get(prefix + ".scales");
+        const auto& biases = get(prefix + ".biases");
+        const auto params = quant(prefix);
+        if (mx::default_device() == mx::Device::gpu && x.ndim() == 2 && x.shape(0) >= 16 &&
+            (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
+            weight.ndim() == 2 && weight.dtype() == mx::uint32 &&
+            weight.shape(0) >= 1 && weight.shape(0) <= 4 &&
+            params.group_size == 64 && (params.bits == 4 || params.bits == 8)) {
+            const int k = x.shape(1), n = weight.shape(0);
+            const mx::Shape affine{n, k / 64};
+            if (k > 0 && k % 64 == 0 && weight.shape(1) == int64_t(k) * params.bits / 32 &&
+                scales.shape() == affine && biases.shape() == affine &&
+                scales.dtype() == x.dtype() && biases.dtype() == x.dtype() &&
+                narrow_row_qmv::qualified(k, n, params.bits, x.dtype())) {
+                return narrow_row_qmv::project(x, weight, scales, biases, params.bits);
+            }
+        }
+        return narrow_row_qmv::stock(x, weight, scales, biases, params);
     }
 
     Array expert(const Array& x, const Array& indices, const std::string& prefix,

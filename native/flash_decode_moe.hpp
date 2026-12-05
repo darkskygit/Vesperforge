@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -261,20 +262,83 @@ inline Array router_logits(const Array& x, const Array& w) {
     constexpr int groups = 4;
     static const auto projection = mx::fast::metal_kernel(
         "vf_flash_decode_router_gemv", {"x", "w"}, {"y"},
-        omlx_router::source, omlx_router::header);
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const int M = int(x_shape[0]);
+        const int s = int(threadgroup_position_in_grid.y) * NSG +
+                      int(simdgroup_index_in_threadgroup);
+        const int expert = s / M;
+        const int m = s % M;
+        if (expert < N && m < M) {
+          float result[1];
+          omlx_router_gemv_rows<T, K, 1>(w + size_t(expert) * K, x + size_t(m) * K, lane, result);
+          if (lane == 0) {
+            y[size_t(m) * N + expert] = static_cast<T>(result[0]);
+          }
+        }
+        )metal",
+        omlx_router::header);
     const int rows = x.shape(0);
     const int experts = w.shape(0);
     const int hidden = w.shape(1);
+    const int dispatch_rows = ((rows * experts + groups - 1) / groups) * groups;
     ++router_gemv_calls.at(rows);
     return projection({x, w}, {{rows, experts}}, {x.dtype()},
-        {32, rows * experts, 1}, {32, groups, 1},
-        {{"T", x.dtype()}, {"K", hidden}, {"N", experts}, {"M", rows}, {"NSG", groups}},
+        {32, dispatch_rows, 1}, {32, groups, 1},
+        {{"T", x.dtype()}, {"K", hidden}, {"N", experts}, {"NSG", groups}},
         std::nullopt, false, {})[0];
+}
+
+inline Array fused_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_flash_swiglu", {"gate", "up", "size"}, {"out"},
+        R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i < uint(size)) {
+            out[i] = flash_swiglu<T>(float(gate[i]), float(up[i]));
+        }
+        )metal", metal_header);
+    const int size = static_cast<int>(gate.size());
+    return kernel({gate, up, Array(size)}, {gate.shape()}, {gate.dtype()},
+                  {size, 1, 1}, {256, 1, 1}, {{"T", gate.dtype()}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool prefill_swiglu_qualified() {
+    static const bool passed = [] {
+        try {
+            const auto stream = mx::new_stream(mx::default_device());
+            const auto i = mx::arange(64 * 640, mx::float32, stream);
+            const auto gate = mx::reshape(mx::astype(
+                mx::multiply(mx::sin(i, stream), Array(24.0f), stream), mx::bfloat16, stream),
+                {64, 640}, stream);
+            const auto up = mx::reshape(mx::astype(mx::cos(i, stream), mx::bfloat16, stream),
+                                        {64, 640}, stream);
+            const auto ref = mx::multiply(mx::multiply(gate, mx::sigmoid(gate, stream), stream),
+                                          up, stream);
+            return mx::array_equal(mx::view(fused_swiglu(gate, up, stream), mx::uint16, stream),
+                                   mx::view(ref, mx::uint16, stream), false, stream).item<bool>();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: prefill SwiGLU probe failed: %s\n", error.what());
+            return false;
+        }
+    }();
+    return passed;
+}
+
+inline Array prefill_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
+    if (gate.shape() == up.shape() && gate.dtype() == mx::bfloat16 && up.dtype() == gate.dtype() &&
+        gate.size() > 0 && gate.size() <= INT32_MAX && mx::default_device() == mx::Device::gpu &&
+        prefill_swiglu_qualified()) {
+        return fused_swiglu(gate, up, stream);
+    }
+    return mx::multiply(mx::multiply(gate, mx::sigmoid(gate, stream), stream), up, stream);
 }
 
 // Top-k router ids and scores of [rows, E] probabilities (or logits with the fused
 // softmax), E in {256, 512}: stable ascending MLX partition order, ties included.
-inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from_logits = false) {
+inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from_logits = false,
+                                           bool normalize = false, mx::StreamOrDevice stream = {}) {
     // Match the stable ascending MLX partition order, including tied BF16 probabilities.
     static const auto kernel = mx::fast::metal_kernel(
         "vf_flash_decode_router_partition", {"input"}, {"ids", "scores"},
@@ -295,6 +359,7 @@ inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from
             const T score = FromLogits ? T(vals[j]) : row_input[index];
             keys[j] = (uint(as_type<ushort>(score)) << 9) | index;
         }
+        T picked = T(0);
         for (int output = TOPK - 1; output >= 0; --output) {
             uint best = 0;
             for (uint j = 0; j < per_lane; ++j) {
@@ -304,7 +369,22 @@ inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from
             const uint index = winner & 511;
             if (lane == 0) {
                 ids[output_base + output] = index;
-                scores[output_base + output] = as_type<T>(ushort(winner >> 9));
+                if constexpr (!Normalize) {
+                    scores[output_base + output] = as_type<T>(ushort(winner >> 9));
+                }
+            }
+            if constexpr (Normalize) {
+                if (lane == uint(output)) {
+                    picked = as_type<T>(ushort(winner >> 9));
+                }
+                if (output == 0) {
+                    // MLX's small-row reducer accumulates in the output dtype.
+                    T sum = T(0);
+                    for (int i = 0; i < TOPK; ++i) {
+                        sum = as_type<T>(simd_shuffle(as_type<ushort>(picked), i)) + sum;
+                    }
+                    if (lane < TOPK) scores[output_base + lane] = picked / sum;
+                }
             }
             if constexpr (FromLogits) {
                 if (lane == ((index >> 2) & 31)) {
@@ -320,13 +400,62 @@ inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from
     if (!supported_router(experts, k)) {
         throw std::invalid_argument("unsupported fused router geometry");
     }
-    ++(from_logits ? router_softmax_calls : router_select_calls).at(rows);
+    if (rows <= 8) {
+        ++(from_logits ? router_softmax_calls : router_select_calls).at(rows);
+    }
     const auto out = kernel({input}, {{rows, k}, {rows, k}},
                             {mx::uint32, input.dtype()}, {32, rows, 1}, {32, 1, 1},
                             {{"T", input.dtype()}, {"FromLogits", int(from_logits)},
-                             {"NE", experts}, {"TOPK", k}},
-                            std::nullopt, false, {});
+                             {"NE", experts}, {"TOPK", k}, {"Normalize", int(normalize)}},
+                            std::nullopt, false, stream);
     return {out[0], out[1]};
+}
+
+inline bool prefill_router_probe(int experts, int k, bool normalize, mx::Stream stream) {
+    // Include tied, nearly uniform, and sharply peaked distributions.
+    constexpr int rows = 257;
+    std::vector<float> values(rows * experts);
+    uint32_t random = 29;
+    for (int r = 0; r < rows; ++r) {
+        for (int e = 0; e < experts; ++e) {
+            random = random * 1664525u + 1013904223u;
+            const auto v = float(random >> 16) / 32768.0f - 1.0f;
+            values[r * experts + e] = v * (r % 5 == 0 ? 0.0f : r % 5 == 1 ? 0.01f : r % 5 == 2 ? 120.0f : 9.0f);
+        }
+    }
+    auto logits = mx::astype(Array(values.data(), {rows, experts}, mx::float32), mx::bfloat16, stream);
+    const auto probs = mx::softmax(logits, -1, true, stream);
+    const auto order = mx::argpartition(probs, experts - k, -1, stream);
+    const auto ids = mx::slice(order, {0, experts - k}, {rows, experts}, stream);
+    auto scores = mx::take_along_axis(probs, ids, -1, stream);
+    if (normalize) {
+        scores = mx::divide(scores, mx::sum(scores, -1, true, stream), stream);
+    }
+    const auto [actual_ids, actual_scores] = select_top_k(logits, k, true, normalize, stream);
+    return mx::array_equal(actual_ids, ids, false, stream).item<bool>() &&
+        mx::array_equal(mx::view(actual_scores, mx::uint16, stream),
+                        mx::view(scores, mx::uint16, stream), false, stream).item<bool>();
+}
+
+inline bool prefill_router_qualified(int experts, int k, bool normalize) {
+    struct Verdict {
+        int experts, k;
+        bool normalize, passed;
+    };
+    static thread_local std::vector<Verdict> verdicts;
+    for (const auto& v : verdicts) {
+        if (v.experts == experts && v.k == k && v.normalize == normalize) {
+            return v.passed;
+        }
+    }
+    bool passed = false;
+    try {
+        passed = prefill_router_probe(experts, k, normalize, mx::new_stream(mx::default_device()));
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: prefill router probe failed: %s\n", error.what());
+    }
+    verdicts.push_back({experts, k, normalize, passed});
+    return passed;
 }
 
 // Flash-Next 80B router: 512 experts, top-10.

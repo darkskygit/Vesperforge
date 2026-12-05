@@ -29,6 +29,9 @@
 #include "flash_batch_qk_prep.hpp"
 #include "flash_batch_qsa.hpp"
 #include "flash_decode_moe.hpp"
+#include "glm_kda_prefill.hpp"
+
+#include <mlx/backend/metal/utils.h>
 
 #include <array>
 #include <cstdint>
@@ -151,13 +154,153 @@ inline Array fuse(const Weights& weights, const Layout& layout, const std::strin
 struct CacheInputs {
     Array k;      // [rows, 512]
     Array v;      // [rows, 512]
-    Array index;  // [rows, 640]
+    Array index_k;  // [rows, 128]
 };
+
+// MLX 0.32.5 chooses its NAX split-K tree using the output width. Use the
+// full 640-output tree while launching only the 128 key columns.
+class IndexKeyQmm : public mx::Primitive {
+public:
+    IndexKeyQmm(mx::Stream stream, Quant quant) : Primitive(stream), quant_(quant) {}
+
+    void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
+        throw std::runtime_error("Flash MTP index key QMM requires Metal");
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, std::vector<Array>& outputs) override {
+        const auto& [group, bits] = quant_;
+        auto x = inputs[0];
+        auto& out = outputs[0];
+        const int m = x.shape(0), n = out.shape(1), k = x.shape(1);
+        auto& d = mx::metal::device(stream().device);
+        auto& encoder = mx::metal::get_command_encoder(stream());
+
+        constexpr int bn = 64, bk = 64;
+        constexpr int full_n = (attention_detail::index_heads + 1) * attention_detail::index_head_dim;
+        const int full_tiles = (full_n / bn) * ((m + 63) / 64);
+        const int cores = glm_kda_prefill::gpu_core_count();
+        const int max_tgs = cores > 0 ? std::min(256, 6 * cores * std::max(k, 2048) / 2048) : 256;
+        const int k_align = std::max(bk, group);
+        int splits = 1;
+        while (splits < 4 && full_tiles * splits * 2 <= max_tgs &&
+               k % (splits * 2 * k_align) == 0 && k / (splits * 2) >= 256) {
+            splits *= 2;
+        }
+
+        // The stock split-K entry point aligns x before choosing the staged kernel.
+        if (full_tiles * 2 <= 256 && k % (2 * k_align) == 0 && x.offset() % 8 != 0) {
+            Array aligned(x.shape(), x.dtype(), nullptr, {});
+            aligned.set_data(mx::allocator::malloc(aligned.nbytes()));
+            encoder.add_temporary(aligned);
+            encoder.set_compute_pipeline_state(d.get_kernel("v_copyuint16uint16"));
+            encoder.set_input_array(x, 0);
+            encoder.set_output_array(aligned, 1);
+            encoder.set_bytes(static_cast<int>(x.size()), 2);
+            encoder.dispatch_threads(MTL::Size(x.size(), 1, 1), MTL::Size(256, 1, 1));
+            x = std::move(aligned);
+        }
+        const bool staged = x.offset() % 8 == 0;
+        constexpr int bm = 64;
+        const int wm = staged ? 4 : 2, wn = staged ? 1 : 2;
+        const MTL::Size group_dims = staged ? MTL::Size(128, 1, 1) : MTL::Size(32, wn, wm);
+        const auto type = x.dtype() == mx::bfloat16 ? "bfloat16_t" : "half";
+        const std::string func = splits > 1 ? "affine_qmm_t_nax_splitk" : "affine_qmm_t_nax";
+        const std::string name = func + "_" + type + "_gs_" + std::to_string(group) + "_b_" +
+            std::to_string(bits) + "_hgs_0_alN_1_batch_0_bm_64_bn_64_wm_" +
+            std::to_string(wm) + "_wn_" + std::to_string(wn);
+        auto* kernel = d.get_kernel(name);
+
+        out.set_data(mx::allocator::malloc(out.nbytes()));
+        Array partials({splits, m, n}, mx::float32, nullptr, {});
+        if (splits > 1) {
+            partials.set_data(mx::allocator::malloc(partials.nbytes()));
+            encoder.add_temporary(partials);
+        }
+        encoder.set_compute_pipeline_state(kernel);
+        for (int i = 0; i < 3; ++i) encoder.set_input_array(inputs[i + 1], i);
+        encoder.set_input_array(x, 3);
+        encoder.set_output_array(splits > 1 ? partials : out, 4);
+        encoder.set_bytes(k, 5);
+        encoder.set_bytes(n, 6);
+        encoder.set_bytes(m, 7);
+        if (splits > 1) {
+            encoder.set_bytes(k / splits, 8);
+            encoder.set_bytes(m * n, 9);
+        }
+        encoder.dispatch_threadgroups(MTL::Size(n / bn, (m + bm - 1) / bm, splits), group_dims);
+
+        if (splits > 1) {
+            const auto reduce_name = "steel_gemm_splitk_accum_" + mx::type_to_name(out) + "_float32";
+            auto* reduce = d.get_kernel(reduce_name);
+            encoder.set_compute_pipeline_state(reduce);
+            encoder.set_input_array(partials, 0);
+            encoder.set_output_array(out, 1);
+            encoder.set_bytes(splits, 2);
+            encoder.set_bytes(m * n, 3);
+            encoder.set_bytes(n, 4);
+            encoder.dispatch_threads(MTL::Size(n, m, 1), MTL::Size(128, 4, 1));
+        }
+    }
+
+    DEFINE_NAME(FlashMTPIndexKeyQmm)
+    std::vector<mx::Shape> output_shapes(const std::vector<Array>& inputs) override {
+        return {{inputs[0].shape(0), attention_detail::index_head_dim}};
+    }
+    bool is_equivalent(const Primitive& other) const override {
+        const auto& rhs = static_cast<const IndexKeyQmm&>(other);
+        return quant_.group_size == rhs.quant_.group_size && quant_.bits == rhs.quant_.bits;
+    }
+
+private:
+    Quant quant_;
+};
+
+inline Array project_index_k(const Weights& weights, const std::string& prefix, const Array& mixed) {
+    using namespace attention_detail;
+    constexpr int first = index_heads * index_head_dim;
+    constexpr int stop = first + index_head_dim;
+    const int rows = mixed.shape(0);
+    const int input_width = mixed.shape(1);
+    const auto fallback = [&] {
+        return mx::slice(weights.linear(mixed, prefix), {0, first}, {rows, stop});
+    };
+    if (std::string_view(mx::version()) != "0.32.5" || mx::default_device() != mx::Device::gpu ||
+        !mx::metal::is_nax_available() ||
+        (mixed.dtype() != mx::bfloat16 && mixed.dtype() != mx::float16) ||
+        (input_width != 2048 && input_width != 2560)) {
+        return fallback();
+    }
+    const auto key_rows = [](const Array& a) {
+        return mx::slice(a, {first, 0}, {stop, a.shape(1)});
+    };
+    const auto& full_weight = weights.get(prefix + ".weight");
+    const bool quantized = weights.has(prefix + ".scales");
+    if (rows <= 4 && weights.has_fast(prefix)) return fallback();
+    if (!quantized) {
+        return full_weight.dtype() == mixed.dtype()
+            ? mx::matmul(mixed, mx::transpose(key_rows(full_weight)))
+            : fallback();
+    }
+    const auto quant = weights.quant(prefix);
+    // The stock 640-output projection uses several vector kernels on these short tails.
+    // Keeping their dispatch intact avoids changing the arithmetic of cache updates.
+    if (rows < 33 || (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) ||
+        (quant.bits != 4 && quant.bits != 6 && quant.bits != 8)) {
+        return fallback();
+    }
+    const auto& scales = weights.get(prefix + ".scales");
+    const auto& biases = weights.get(prefix + ".biases");
+    if (scales.dtype() != mixed.dtype() || biases.dtype() != mixed.dtype()) return fallback();
+    const auto stream = mx::to_stream({});
+    return Array({rows, index_head_dim}, mixed.dtype(), std::make_shared<IndexKeyQmm>(stream, quant),
+                 {mx::contiguous(mixed, false, stream), key_rows(full_weight),
+                  key_rows(scales), key_rows(biases)});
+}
 
 inline CacheInputs cache_inputs(const Weights& weights, const Layout& layout, const Array& mixed) {
     const auto attn = layout.attn();
     return {weights.linear(mixed, attn + ".k_proj"), weights.linear(mixed, attn + ".v_proj"),
-            weights.linear(mixed, attn + ".indexer.index_qk_proj")};
+            project_index_k(weights, attn + ".indexer.index_qk_proj", mixed)};
 }
 
 // Append rows [offset, offset + count) of `inputs` to the head cache at its own
@@ -181,9 +324,7 @@ inline void append_cache(const Weights& weights, const Layout& layout,
     const bool reuse = flash_kv_reuse_enabled() && can_reuse_kv(cache, k, v);
     append_kv(cache.keys, k, past, reuse, cache.max_capacity);
     append_kv(cache.values, v, past, reuse, cache.max_capacity);
-    auto index = mx::reshape(segment(inputs.index), {count, index_heads + 1, index_head_dim});
-    auto raw = mx::squeeze(mx::slice(index, {0, index_heads, 0}, {count, index_heads + 1, index_head_dim}), 1);
-    append_index_keys(weights, attn + ".indexer", raw, positions, cache, rotary,
+    append_index_keys(weights, attn + ".indexer", segment(inputs.index_k), positions, cache, rotary,
                       qsa_singleton::bank_enabled());
     cache.kv_length = past + count;
     state.stats.folded_rows += count;

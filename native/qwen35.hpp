@@ -3,8 +3,13 @@
 #include "attention.hpp"
 
 #include <array>
-#include <span>
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace vf::qwen35 {
@@ -68,12 +73,15 @@ inline FullInputs full_inputs(const Weights& weights, const std::string& name,
             weights.linear(x, name + ".v_proj", exact_lanes)};
 }
 
+inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows);
+
 inline Array full_state(const Weights& weights, const std::string& name, const FullInputs& inputs,
                         const Array& positions, Cache& cache,
                         const attention_detail::RotaryEmbedding& rotary) {
     const int rows = inputs.qg.shape(0);
-    auto parts = mx::split(mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim}), 2, -1);
-    auto q = attention_detail::rope(norm(weights, parts[0], name + ".q_norm.weight"),
+    auto qg_3d = mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim});
+    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
+    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
                                     positions, rotary);
     auto k = mx::reshape(inputs.k, {rows, kv_heads, head_dim});
     k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
@@ -87,8 +95,7 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
         mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(k, 0),
         mx::expand_dims(v, 0), 1.0f / 16.0f, -1, rows == 1 ? "" : "causal",
         {}, {}, force_fused);
-    attended = mx::transpose(mx::squeeze(attended, 0), {1, 0, 2});
-    return mx::reshape(attended * mx::sigmoid(parts[1]), {rows, query_width});
+    return full_gate_output(mx::squeeze(attended, 0), inputs.qg);
 }
 
 // Two consecutive rows of one session, as the MTP verification feeds them.
@@ -146,13 +153,396 @@ inline Array full_attention(const Weights& weights, const std::string& name, con
     return weights.linear(out, name + ".o_proj");
 }
 
+inline thread_local uint64_t swiglu_kernel_calls = 0;
+inline thread_local uint64_t gdn_norm_gate_kernel_calls = 0;
+inline thread_local uint64_t full_gate_kernel_calls = 0;
+
+inline bool env_flag(const char* name, bool default_value) {
+    const auto* setting = std::getenv(name);
+    if (!setting) {
+        return default_value;
+    }
+    const std::string_view value(setting);
+    if (value == "1") {
+        return true;
+    }
+    if (value == "0") {
+        return false;
+    }
+    return default_value;
+}
+
+inline Array full_gate_stock(const Array& sdpa_head_major, const Array& qg_rows,
+                             mx::StreamOrDevice stream = {}) {
+    const int rows = qg_rows.shape(0);
+    auto gate = mx::slice(
+        mx::reshape(qg_rows, {rows, query_heads, 2 * head_dim}, stream),
+        {0, 0, head_dim}, {rows, query_heads, 2 * head_dim}, stream);
+    auto attended = mx::transpose(sdpa_head_major, {1, 0, 2}, stream);
+    return mx::reshape(
+        mx::multiply(attended, mx::sigmoid(gate, stream), stream),
+        {rows, query_width}, stream);
+}
+
+inline Array full_gate_kernel(const Array& sdpa_head_major, const Array& qg_rows,
+                              mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_qwen35_full_gate", {"attended", "qg", "rows"}, {"out"},
+        R"metal(
+        constexpr uint QH = 24, HD = 256, VW = QH * HD;
+        const uint d4 = thread_position_in_grid.x;
+        const uint h = thread_position_in_grid.y;
+        const uint r = thread_position_in_grid.z;
+        const uint d = d4 * 4u;
+        if (d >= HD || h >= QH || r >= uint(rows)) return;
+        const size_t att_off = (size_t(h) * uint(rows) + r) * HD + d;
+        const size_t qg_off = (size_t(r) * QH + h) * (2u * HD) + HD + d;
+        const size_t out_off = size_t(r) * VW + size_t(h) * HD + d;
+        const vec<T, 4> a = *(const device vec<T, 4>*)(attended + att_off);
+        const vec<T, 4> g = *(const device vec<T, 4>*)(qg + qg_off);
+        vec<T, 4> res;
+        for (uint i = 0; i < 4u; ++i) {
+            const T gi = g[i];
+            const auto sy = 1 / (1 + metal::precise::exp(metal::abs(gi)));
+            const T s = static_cast<T>((gi < T(0)) ? sy : 1 - sy);
+            res[i] = static_cast<T>(a[i] * s);
+        }
+        *(device vec<T, 4>*)(out + out_off) = res;
+        )metal");
+    const int rows = qg_rows.shape(0);
+    auto att_c = mx::contiguous(sdpa_head_major, false, stream);
+    auto qg_c = mx::contiguous(qg_rows, false, stream);
+    return kernel({att_c, qg_c, Array(rows, mx::int32)},
+                  {{rows, query_width}}, {att_c.dtype()},
+                  {head_dim / 4, query_heads, rows}, {head_dim / 4, 1, 1},
+                  {{"T", att_c.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+inline bool full_gate_available() {
+    if (!env_flag("VESPERFORGE_QWEN_FULL_GATE_KERNEL", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int rows = 16;
+        auto keys = mx::random::split(mx::random::key(0x71776667u), 2);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto att = mx::astype(
+            mx::random::normal({query_heads, rows, head_dim}, mx::float32, 0.f, 1.5f, k(0), probe_stream),
+            mx::bfloat16, probe_stream);
+        auto qg = mx::astype(
+            mx::random::normal({rows, 2 * query_width}, mx::float32, 0.f, 3.0f, k(1), probe_stream),
+            mx::bfloat16, probe_stream);
+        mx::eval(att, qg);
+        auto expected = full_gate_stock(att, qg, probe_stream);
+        auto actual = full_gate_kernel(att, qg, probe_stream);
+        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
+                                 mx::view(expected, mx::uint16, probe_stream),
+                                 probe_stream)
+                     .item<bool>();
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline Array full_gate_output(const Array& sdpa_head_major, const Array& qg_rows) {
+    const int rows = qg_rows.shape(0);
+    if (sdpa_head_major.dtype() == mx::bfloat16 && qg_rows.dtype() == mx::bfloat16 &&
+        sdpa_head_major.shape() == mx::Shape{query_heads, rows, head_dim} &&
+        qg_rows.shape() == mx::Shape{rows, 2 * query_width} &&
+        rows >= 1 && full_gate_available()) {
+        ++full_gate_kernel_calls;
+        return full_gate_kernel(sdpa_head_major, qg_rows);
+    }
+    return full_gate_stock(sdpa_head_major, qg_rows);
+}
+
+inline Array swiglu_stock(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
+    return mx::multiply(mx::multiply(gate, mx::sigmoid(gate, stream), stream), up, stream);
+}
+
+inline Array swiglu_kernel(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_qwen35_swiglu_exact", {"gate", "up", "n"}, {"out"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        const uint base = gid * 4u;
+        if (base + 4u <= uint(n)) {
+            const vec<T, 4> g_in = *(const device vec<T, 4>*)(gate + base);
+            const vec<T, 4> u_in = *(const device vec<T, 4>*)(up + base);
+            vec<T, 4> res;
+            for (uint i = 0; i < 4; ++i) {
+                const T g = g_in[i];
+                const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+                const T s = static_cast<T>((g < T(0)) ? sy : 1 - sy);
+                res[i] = static_cast<T>(static_cast<T>(g * s) * u_in[i]);
+            }
+            *(device vec<T, 4>*)(out + base) = res;
+        } else {
+            for (uint i = 0; i < 4 && base + i < uint(n); ++i) {
+                const uint idx = base + i;
+                const T g = gate[idx];
+                const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+                const T s = static_cast<T>((g < T(0)) ? sy : 1 - sy);
+                out[idx] = static_cast<T>(static_cast<T>(g * s) * up[idx]);
+            }
+        }
+        )metal");
+    auto g_c = mx::contiguous(gate, false, stream);
+    auto u_c = mx::contiguous(up, false, stream);
+    const int total = static_cast<int>(g_c.size());
+    const int groups = (total + 3) / 4;
+    const int tg = std::min(groups, 256);
+    const int grid = ((groups + tg - 1) / tg) * tg;
+    return kernel({g_c, u_c, Array(total, mx::int32)},
+                  {g_c.shape()}, {g_c.dtype()},
+                  {grid, 1, 1}, {tg, 1, 1},
+                  {{"T", g_c.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+inline bool swiglu_kernel_available() {
+    if (!env_flag("VESPERFORGE_QWEN_SWIGLU_KERNEL", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int rows = 16;
+        auto keys = mx::random::split(mx::random::key(0x71777367u), 2);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto gate = mx::astype(
+            mx::random::normal({rows, intermediate_size}, mx::float32, 0.f, 4.0f, k(0), probe_stream),
+            mx::bfloat16, probe_stream);
+        auto up = mx::astype(
+            mx::random::normal({rows, intermediate_size}, mx::float32, 0.f, 4.0f, k(1), probe_stream),
+            mx::bfloat16, probe_stream);
+        mx::eval(gate, up);
+        auto expected = swiglu_stock(gate, up, probe_stream);
+        auto actual = swiglu_kernel(gate, up, probe_stream);
+        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
+                                 mx::view(expected, mx::uint16, probe_stream),
+                                 probe_stream)
+                     .item<bool>();
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline Array swiglu_exact(const Array& gate, const Array& up) {
+    if (gate.dtype() == mx::bfloat16 && up.dtype() == mx::bfloat16 &&
+        gate.shape() == up.shape() && gate.size() > 0 &&
+        swiglu_kernel_available()) {
+        ++swiglu_kernel_calls;
+        return swiglu_kernel(gate, up);
+    }
+    return swiglu_stock(gate, up);
+}
+
+inline Array gdn_norm_silu_gate_stock(const Array& y, const Array& z_rows, const Array& norm_w,
+                                      float eps, mx::StreamOrDevice stream = {}) {
+    const int rows = z_rows.shape(0);
+    const int value_heads = z_rows.shape(1) / gdn::dim;
+    auto out = mx::fast::rms_norm(y, norm_w, eps, stream);
+    auto z_float = mx::astype(mx::reshape(z_rows, {1, rows, value_heads, gdn::dim}, stream),
+                              mx::float32, stream);
+    auto gate = mx::multiply(z_float, mx::sigmoid(z_float, stream), stream);
+    auto gated = mx::astype(mx::multiply(mx::astype(out, mx::float32, stream), gate, stream),
+                            y.dtype(), stream);
+    return mx::reshape(gated, {rows, value_heads * gdn::dim}, stream);
+}
+
+inline Array gdn_norm_silu_gate_kernel(const Array& y, const Array& z_rows, const Array& norm_w,
+                                       float eps, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_qwen35_gdn_norm_silu_gate", {"y", "z", "norm_w", "eps", "rows"}, {"out"},
+        R"metal(
+        constexpr uint D = 128;
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.y / uint(SG_GROUPS);
+        const uint head = (threadgroup_position_in_grid.y % uint(SG_GROUPS)) * 8u + sg;
+        if (row >= uint(rows) || head >= uint(HV)) return;
+        const size_t base = (size_t(row) * uint(HV) + head) * D + lane * 4u;
+        float v[4];
+        float sum = 0.0f;
+        for (uint t = 0; t < 4u; ++t) {
+            v[t] = float(y[base + t]);
+            sum += v[t] * v[t];
+        }
+        const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + eps[0]);
+        for (uint t = 0; t < 4u; ++t) {
+            const T normed = norm_w[4u * lane + t] * static_cast<T>(v[t] * inv);
+            const float zf = float(z[base + t]);
+            const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zf)));
+            const float gate = zf * ((zf < 0.0f) ? sy : 1.0f - sy);
+            out[base + t] = static_cast<T>(float(normed) * gate);
+        }
+        )metal");
+    const int rows = z_rows.shape(0);
+    const int value_heads = z_rows.shape(1) / gdn::dim;
+    const int sg_groups = (value_heads + 7) / 8;
+    auto y_c = mx::contiguous(y, false, stream);
+    auto z_c = mx::contiguous(z_rows, false, stream);
+    auto nw_c = mx::contiguous(norm_w, false, stream);
+    auto eps_arr = mx::reshape(Array(eps, mx::float32), {1}, stream);
+    return kernel({y_c, z_c, nw_c, eps_arr, Array(rows, mx::int32)},
+                  {{rows, value_heads * gdn::dim}}, {y_c.dtype()},
+                  {256, rows * sg_groups, 1}, {256, 1, 1},
+                  {{"T", y_c.dtype()}, {"HV", value_heads}, {"SG_GROUPS", sg_groups}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool gdn_norm_silu_gate_available() {
+    if (!env_flag("VESPERFORGE_QWEN_GDN_NORM_GATE_KERNEL", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int rows = 16;
+        constexpr int hv = gdn::value_heads;
+        auto keys = mx::random::split(mx::random::key(0x7177676eu), 3);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto y = mx::astype(
+            mx::random::normal({1, rows, hv, gdn::dim}, mx::float32, 0.f, 1.5f, k(0), probe_stream),
+            mx::bfloat16, probe_stream);
+        auto z = mx::astype(
+            mx::random::normal({rows, hv * gdn::dim}, mx::float32, 0.f, 2.5f, k(1), probe_stream),
+            mx::bfloat16, probe_stream);
+        auto nw = mx::astype(
+            mx::random::normal({gdn::dim}, mx::float32, 1.f, 0.4f, k(2), probe_stream),
+            mx::bfloat16, probe_stream);
+        mx::eval(y, z, nw);
+        auto expected = gdn_norm_silu_gate_stock(y, z, nw, attention_detail::eps, probe_stream);
+        auto actual = gdn_norm_silu_gate_kernel(y, z, nw, attention_detail::eps, probe_stream);
+        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
+                                 mx::view(expected, mx::uint16, probe_stream),
+                                 probe_stream)
+                     .item<bool>();
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline Array gdn_norm_silu_gate(const Array& y, const Array& z_rows, const Array& norm_w, float eps) {
+    const int value_heads = z_rows.shape(1) / gdn::dim;
+    if (y.dtype() == mx::bfloat16 && z_rows.dtype() == mx::bfloat16 && norm_w.dtype() == mx::bfloat16 &&
+        y.ndim() == 4 && y.shape(0) == 1 && y.shape(1) == z_rows.shape(0) &&
+        y.shape(2) == value_heads && y.shape(3) == gdn::dim &&
+        z_rows.ndim() == 2 && z_rows.shape(1) == value_heads * gdn::dim &&
+        norm_w.shape() == mx::Shape{gdn::dim} &&
+        value_heads > 0 && z_rows.shape(0) >= 1 &&
+        gdn_norm_silu_gate_available()) {
+        ++gdn_norm_gate_kernel_calls;
+        return gdn_norm_silu_gate_kernel(y, z_rows, norm_w, eps);
+    }
+    return gdn_norm_silu_gate_stock(y, z_rows, norm_w, eps);
+}
+
+inline Array dense_delta_state(const Weights& weights, const std::string& prefix,
+                               const attention_detail::DeltaInputs& input,
+                               AttentionCache& cache, bool fused_decode) {
+    const auto& [qkv, z_rows, a, b] = input;
+    const int rows = qkv.shape(0);
+    const int value_heads = z_rows.shape(1) / gdn::dim;
+    const int channels = qkv.shape(1);
+    const auto& norm_w = weights.get(prefix + ".norm.weight");
+    if ((fused_decode && rows == 1) ||
+        mx::default_device() != mx::Device::gpu ||
+        qkv.dtype() != mx::bfloat16 || z_rows.dtype() != mx::bfloat16 || norm_w.dtype() != mx::bfloat16 ||
+        norm_w.shape() != mx::Shape{gdn::dim} || value_heads <= 0 ||
+        !gdn_norm_silu_gate_available()) {
+        return attention_detail::delta_state(
+            weights, prefix, input, cache, attention_detail::DeltaVariant::DenseQwen, fused_decode);
+    }
+
+    auto history = cache.conv_tail ? *cache.conv_tail : mx::zeros({gdn::tail, channels}, qkv.dtype());
+    const auto& conv_weight = weights.get(prefix + ".conv1d.weight");
+    const bool own_tail = rows > 1 && attention_detail::own_prefill_tails();
+    auto [q, k, v, next_tail] = own_tail &&
+            gdn::prefill_prework_enabled() &&
+            gdn::dense_available() &&
+            gdn::prefill_prework_eligible(qkv, history, conv_weight)
+        ? gdn::prefill_prework<true>(qkv, history, conv_weight, attention_detail::eps)
+        : attention_detail::delta_prework_stock(
+              qkv, history, conv_weight, attention_detail::DeltaVariant::DenseQwen, own_tail);
+    const auto& dt_bias = weights.get(prefix + ".dt_bias");
+    const auto& rate_log = weights.get(prefix + ".A_log");
+    const bool decay_beta_ok = attention_detail::gdn_decay_beta_enabled() &&
+        a.dtype() == mx::bfloat16 && b.dtype() == mx::bfloat16 &&
+        dt_bias.dtype() == mx::bfloat16 &&
+        (rate_log.dtype() == mx::bfloat16 || rate_log.dtype() == mx::float32) &&
+        a.ndim() == 2 && b.shape() == a.shape() &&
+        dt_bias.shape() == mx::Shape{value_heads} && rate_log.shape() == mx::Shape{value_heads} &&
+        value_heads > 0 && value_heads <= 1024 &&
+        attention_detail::gdn_decay_beta_qualified(rate_log.dtype());
+    auto decay_beta = decay_beta_ok
+        ? attention_detail::gdn_decay_beta_fused(a, b, dt_bias, rate_log)
+        : attention_detail::gdn_decay_beta_stock(a, b, dt_bias, rate_log);
+    auto result = attention_detail::delta_scan(
+        q, k, v, decay_beta[0], decay_beta[1],
+        cache.recurrent, rows >= 64 && gdn::tb12_enabled());
+    auto flat = gdn_norm_silu_gate(result[0], z_rows, norm_w, attention_detail::eps);
+
+    cache.conv_tail = std::move(next_tail);
+    cache.recurrent = std::move(result[1]);
+    return own_tail ? mx::depends({flat}, {*cache.conv_tail})[0] : flat;
+}
+
 inline Array attention_block(const Weights& weights, const std::string& prefix, bool linear,
                              const Array& input, const Array& positions, Cache& cache,
                              const attention_detail::RotaryEmbedding& rotary) {
-    return linear
-        ? attention_detail::gated_delta(weights, prefix + ".linear_attn", input, cache.delta,
-                                        attention_detail::DeltaVariant::DenseQwen)
-        : full_attention(weights, prefix + ".self_attn", input, positions, cache, rotary);
+    if (!linear) {
+        return full_attention(weights, prefix + ".self_attn", input, positions, cache, rotary);
+    }
+    if (input.shape(0) > 1) {
+        const auto name = prefix + ".linear_attn";
+        auto out = dense_delta_state(
+            weights, name, attention_detail::delta_inputs(weights, name, input), cache.delta, false);
+        return weights.linear(out, name + ".out_proj");
+    }
+    return attention_detail::gated_delta(weights, prefix + ".linear_attn", input, cache.delta,
+                                         attention_detail::DeltaVariant::DenseQwen);
 }
 
 struct AttentionLane {
@@ -208,9 +598,8 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
         const auto projected = attention_detail::delta_inputs(weights, name, input);
         for (const auto& lane : lanes) {
             const int rows = lane.positions.shape(0);
-            states.push_back(attention_detail::delta_state(
-                weights, name, projected.segment(offset, rows), lane.cache->delta,
-                attention_detail::DeltaVariant::DenseQwen, false));
+            states.push_back(dense_delta_state(
+                weights, name, projected.segment(offset, rows), lane.cache->delta, false));
             offset += rows;
         }
     } else {
@@ -235,7 +624,7 @@ inline Array block_with_attention(const Weights& weights, const std::string& pre
     const auto mlp = prefix + ".mlp";
     auto gate = weights.linear(feed, mlp + ".gate_proj", exact_lanes);
     auto up = weights.linear(feed, mlp + ".up_proj", exact_lanes);
-    return h + weights.linear((gate * mx::sigmoid(gate)) * up, mlp + ".down_proj", exact_lanes);
+    return h + weights.linear(swiglu_exact(gate, up), mlp + ".down_proj", exact_lanes);
 }
 
 inline Array block(const Weights& weights, const std::string& prefix, bool linear,

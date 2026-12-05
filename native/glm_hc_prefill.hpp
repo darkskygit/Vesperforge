@@ -76,8 +76,11 @@ struct Status {
     int collapse_order = 0; // 0: sequential four-stream sum, 1: pairwise (two y lanes)
     int expand_mode = 0;    // 0: 8x8 simdgroup product, 1: sequential scalar sum
     bool chain = false;     // expand + next site's scores + collapse in one kernel
+    bool fast_sinkhorn = false; // 16-lane SIMD Sinkhorn verified bit-exact
     bool any() const { return normalize || collapse || expand || invariant; }
 };
+
+inline Status& status_slot();
 
 struct Counts {
     uint64_t calls = 0;
@@ -109,6 +112,7 @@ inline bool env_flag(const char* name, bool default_value) {
 inline bool requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL", true); }
 inline bool chain_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_CHAIN", true); }
 inline bool invariant_requested() { return env_flag("VESPERFORGE_GLM_HC_PREFILL_INVARIANT", false); }
+inline bool fast_sinkhorn_requested() { return env_flag("VESPERFORGE_GLM_HC_FAST_SINKHORN", true); }
 
 inline bool eligible(const Array& residual, const Array& norm_weight) {
     return residual.ndim() == 3 && residual.shape(0) >= min_rows &&
@@ -179,7 +183,8 @@ inline Array normalize(const Array& residual, float eps) {
 
 // Sinkhorn + pre-weighted collapse + BF16 rms_norm, one threadgroup per row.
 inline Pre collapse(const Array& scores, const Array& residual, const Array& scale,
-                    const Array& base, const Array& norm_weight, float eps, int order) {
+                    const Array& base, const Array& norm_weight, float eps, int order,
+                    std::optional<bool> fast_sinkhorn = std::nullopt) {
     static const auto kernel = mx::fast::metal_kernel(
         "vf_glm53_hc_prefill_collapse",
         {"mixes", "x", "scale", "base", "norm", "eps"}, {"branch", "pre", "post", "comb"},
@@ -192,7 +197,61 @@ inline Pre collapse(const Array& scores, const Array& residual, const Array& sca
         threadgroup float pre_s[4];
         threadgroup float sums[32];
         threadgroup float inv_s[1];
-        if (lid == 0) {
+        if (FAST_SINKHORN) {
+            if (sg == 0u) {
+                const bool active = lane < 16u;
+                const uint local = lane & 15u;
+                const uint r = local >> 2;
+                const uint c = local & 3u;
+                const uint offset = row * 24u;
+                if (active) {
+                    if (local < 4u) {
+                        const float p = 1.f / (1.f + exp(-(mixes[offset + local] * scale[0] + base[local]))) + 1e-6f;
+                        pre[row * 4 + local] = p;
+                        pre_s[local] = p;
+                    } else if (local < 8u) {
+                        const uint i = local - 4u;
+                        post[row * 4 + i] = 2.f / (1.f + exp(-(mixes[offset + 4 + i] * scale[1] + base[4 + i])));
+                    }
+                }
+                const uint at = 8u + local;
+                float v = active ? (mixes[offset + at] * scale[2] + base[at]) : 0.f;
+                const uint row_base = r << 2;
+                const float m0 = simd_shuffle(v, ushort(row_base + 0u));
+                const float m1 = simd_shuffle(v, ushort(row_base + 1u));
+                const float m2 = simd_shuffle(v, ushort(row_base + 2u));
+                const float m3 = simd_shuffle(v, ushort(row_base + 3u));
+                float maximum = max(-1.0e30f, m0);
+                maximum = max(maximum, m1);
+                maximum = max(maximum, m2);
+                maximum = max(maximum, m3);
+                v = exp(v - maximum);
+                const float e0 = simd_shuffle(v, ushort(row_base + 0u));
+                const float e1 = simd_shuffle(v, ushort(row_base + 1u));
+                const float e2 = simd_shuffle(v, ushort(row_base + 2u));
+                const float e3 = simd_shuffle(v, ushort(row_base + 3u));
+                const float rsum = (((0.f + e0) + e1) + e2) + e3;
+                v = v / rsum + 1e-6f;
+                for (uint step = 0; step < 20; ++step) {
+                    const float a0 = simd_shuffle(v, ushort(c + 0u));
+                    const float a1 = simd_shuffle(v, ushort(c + 4u));
+                    const float a2 = simd_shuffle(v, ushort(c + 8u));
+                    const float a3 = simd_shuffle(v, ushort(c + 12u));
+                    const float csum = (((1e-6f + a0) + a1) + a2) + a3;
+                    v /= csum;
+                    if (step + 1u == 20u) break;
+                    const float b0 = simd_shuffle(v, ushort(row_base + 0u));
+                    const float b1 = simd_shuffle(v, ushort(row_base + 1u));
+                    const float b2 = simd_shuffle(v, ushort(row_base + 2u));
+                    const float b3 = simd_shuffle(v, ushort(row_base + 3u));
+                    const float bsum = (((1e-6f + b0) + b1) + b2) + b3;
+                    v /= bsum;
+                }
+                if (active) {
+                    comb[row * 16 + local] = v;
+                }
+            }
+        } else if (lid == 0) {
             // vf_glm53_sinkhorn, unchanged.
             const uint offset = row * 24;
             float values[4][4];
@@ -293,12 +352,16 @@ inline Pre collapse(const Array& scores, const Array& residual, const Array& sca
         }
         )metal");
     const int rows = residual.shape(0);
+    const bool use_fast_sinkhorn =
+        fast_sinkhorn.value_or(status_slot().fast_sinkhorn && fast_sinkhorn_requested());
     ++counts.collapse;
     auto out = kernel({scores, residual, scale, base, norm_weight, scalar(eps)},
                       {{rows, hidden}, {rows, streams}, {rows, streams}, {rows, streams, streams}},
                       {residual.dtype(), mx::float32, mx::float32, mx::float32},
                       {1024 * rows, 1, 1}, {1024, 1, 1},
-                      {{"T", residual.dtype()}, {"ORDER", order}}, std::nullopt, false, {});
+                      {{"T", residual.dtype()}, {"ORDER", order},
+                       {"FAST_SINKHORN", use_fast_sinkhorn ? 1 : 0}},
+                      std::nullopt, false, {});
     return {out[0], out[1], out[2], out[3]};
 }
 
@@ -509,7 +572,8 @@ inline bool chain_fused_squares = [] {
 inline Chain chain(const Array& residual, const Array& out, const Array& post, const Array& comb,
                    const Array& fn, const Array& scale, const Array& base,
                    const Array& norm_weight, float eps, int partitions, bool stock_tree,
-                   int expand_mode, int collapse_order) {
+                   int expand_mode, int collapse_order,
+                   std::optional<bool> fast_sinkhorn = std::nullopt) {
     // 256 (or 512) threads per 8-row tile, so several tiles in different
     // phases share a GPU core. The reductions that ran over 1,024 lanes run
     // here over 1,024 / THREADS virtual lanes per thread (virtual lane
@@ -766,8 +830,65 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Sinkhorn of each row (vf_glm53_sinkhorn, unchanged), one thread per row.
-        if (tid < rows_here) {
+        // 3. Sinkhorn of each row: 16 SIMD lanes per row (2 rows per 32-lane
+        // simdgroup, zero idle threads at 256 threads / 16 rows) or single-thread reference.
+        if (FAST_SINKHORN) {
+            const uint m = tid >> 4;
+            const bool active = m < rows_here;
+            const uint lane_base = lane & 16u;
+            const uint local = lane & 15u;
+            const uint r = local >> 2;
+            const uint c = local & 3u;
+            const uint row = row0 + m;
+            const uint offset = m * 24u;
+            if (active) {
+                if (local < 4u) {
+                    const float p = 1.f / (1.f + exp(-(mixes[offset + local] * scale[0] + base[local]))) + 1e-6f;
+                    pre[row * 4 + local] = p;
+                    pre_s[m][local] = p;
+                } else if (local < 8u) {
+                    const uint i = local - 4u;
+                    post[row * 4 + i] = 2.f / (1.f + exp(-(mixes[offset + 4 + i] * scale[1] + base[4 + i])));
+                }
+            }
+            const uint at = 8u + local;
+            float v = active ? (mixes[offset + at] * scale[2] + base[at]) : 0.f;
+            const uint row_base = lane_base + (r << 2);
+            const uint col_base = lane_base + c;
+            const float m0 = simd_shuffle(v, ushort(row_base + 0u));
+            const float m1 = simd_shuffle(v, ushort(row_base + 1u));
+            const float m2 = simd_shuffle(v, ushort(row_base + 2u));
+            const float m3 = simd_shuffle(v, ushort(row_base + 3u));
+            float maximum = max(-1.0e30f, m0);
+            maximum = max(maximum, m1);
+            maximum = max(maximum, m2);
+            maximum = max(maximum, m3);
+            v = exp(v - maximum);
+            const float e0 = simd_shuffle(v, ushort(row_base + 0u));
+            const float e1 = simd_shuffle(v, ushort(row_base + 1u));
+            const float e2 = simd_shuffle(v, ushort(row_base + 2u));
+            const float e3 = simd_shuffle(v, ushort(row_base + 3u));
+            const float rsum = (((0.f + e0) + e1) + e2) + e3;
+            v = v / rsum + 1e-6f;
+            for (uint step = 0; step < 20; ++step) {
+                const float a0 = simd_shuffle(v, ushort(col_base + 0u));
+                const float a1 = simd_shuffle(v, ushort(col_base + 4u));
+                const float a2 = simd_shuffle(v, ushort(col_base + 8u));
+                const float a3 = simd_shuffle(v, ushort(col_base + 12u));
+                const float csum = (((1e-6f + a0) + a1) + a2) + a3;
+                v /= csum;
+                if (step + 1u == 20u) break;
+                const float b0 = simd_shuffle(v, ushort(row_base + 0u));
+                const float b1 = simd_shuffle(v, ushort(row_base + 1u));
+                const float b2 = simd_shuffle(v, ushort(row_base + 2u));
+                const float b3 = simd_shuffle(v, ushort(row_base + 3u));
+                const float bsum = (((1e-6f + b0) + b1) + b2) + b3;
+                v /= bsum;
+            }
+            if (active) {
+                comb[row * 16 + local] = v;
+            }
+        } else if (tid < rows_here) {
             const uint row = row0 + tid;
             const uint offset = tid * 24;
             float values[4][4];
@@ -872,6 +993,8 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
     // partials fit threadgroup memory (at most 16 K partitions).
     const int tile_rows = partitions <= 16 ? chain_tile_rows : invariant_rows;
     const int groups = (rows + tile_rows - 1) / tile_rows;
+    const bool use_fast_sinkhorn =
+        fast_sinkhorn.value_or(status_slot().fast_sinkhorn && fast_sinkhorn_requested());
     ++counts.chain;
     auto out_arrays = kernel(
         {residual, out, post, comb, fn, scale, base, norm_weight, scalar(eps), Array(rows)},
@@ -880,7 +1003,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
         {chain_threads * groups, 1, 1}, {chain_threads, 1, 1},
         {{"T", residual.dtype()}, {"PARTS", partitions}, {"STOCK", stock_tree},
          {"MODE", expand_mode}, {"ORDER", collapse_order}, {"THREADS", chain_threads}, {"RM", tile_rows},
-         {"FUSED", chain_fused_squares}},
+         {"FUSED", chain_fused_squares}, {"FAST_SINKHORN", use_fast_sinkhorn ? 1 : 0}},
         std::nullopt, false, {});
     return {out_arrays[0], {out_arrays[1], out_arrays[2], out_arrays[3], out_arrays[4]}};
 }
@@ -1025,7 +1148,7 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
     }
     for (int order : {0, 1}) {
         try {
-            auto fused = collapse(scores, residual, scale32, base32, norm_weight, eps, order);
+            auto fused = collapse(scores, residual, scale32, base32, norm_weight, eps, order, false);
             mx::eval(fused.branch, fused.post, fused.comb);
             if (same_bits(fused.branch, stock.branch) && same_bits(fused.post, stock.post) &&
                 same_bits(fused.comb, stock.comb)) {
@@ -1036,6 +1159,17 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         } catch (const std::exception& error) {
             failed += std::string(" collapse: ") + error.what();
             break;
+        }
+    }
+    if (status.collapse && fast_sinkhorn_requested()) {
+        try {
+            auto fast = collapse(scores, residual, scale32, base32, norm_weight, eps,
+                                 status.collapse_order, true);
+            mx::eval(fast.branch, fast.post, fast.comb);
+            status.fast_sinkhorn = same_bits(fast.branch, stock.branch) &&
+                same_bits(fast.post, stock.post) && same_bits(fast.comb, stock.comb);
+        } catch (const std::exception& error) {
+            failed += std::string(" fast_sinkhorn_collapse: ") + error.what();
         }
     }
     for (int mode : {0, 1}) {
@@ -1073,7 +1207,7 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         // The chained kernel against expand -> scores -> collapse, for each score
         // tree the caller may select, on the stock site's post/comb as the
         // previous site's write.
-        try {
+        auto probe_chain = [&](bool use_fast_sinkhorn) {
             bool same = true;
             for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
                                                    std::pair{32, false}}) {
@@ -1083,18 +1217,27 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
                 auto written = expand(residual, out, stock.post, stock.comb, status.expand_mode);
                 auto scores = mix_scores(written, fn, eps, partitions, stock_order);
                 auto reference = collapse(scores, written, scale32, base32, norm_weight, eps,
-                                          status.collapse_order);
+                                          status.collapse_order, false);
                 auto fused = chain(residual, out, stock.post, stock.comb, fn, scale32, base32,
                                    norm_weight, eps, partitions, stock_order, status.expand_mode,
-                                   status.collapse_order);
+                                   status.collapse_order, use_fast_sinkhorn);
                 same = same && same_bits(fused.residual, written) &&
                     same_bits(fused.pre.branch, reference.branch) &&
                     same_bits(fused.pre.pre, reference.pre) &&
                     same_bits(fused.pre.post, reference.post) &&
                     same_bits(fused.pre.comb, reference.comb);
             }
-            status.chain = same;
+            return same;
+        };
+        try {
+            if (status.fast_sinkhorn && probe_chain(true)) {
+                status.chain = true;
+            } else {
+                status.fast_sinkhorn = false;
+                status.chain = probe_chain(false);
+            }
         } catch (const std::exception& error) {
+            status.fast_sinkhorn = false;
             failed += std::string(" chain: ") + error.what();
         }
     }
@@ -1106,9 +1249,9 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
          !status.chain)) {
         std::fprintf(stderr,
                      "vesperforge: GLM HC prefill probe normalize=%d collapse=%d expand=%d "
-                     "stock_tree=%d invariant=%d chain=%d; failed components keep stock MLX.%s\n",
+                     "stock_tree=%d invariant=%d chain=%d fast_sinkhorn=%d; failed components keep stock MLX.%s\n",
                      status.normalize, status.collapse, status.expand, status.stock_tree,
-                     status.fixed_tree, status.chain,
+                     status.fixed_tree, status.chain, status.fast_sinkhorn,
                      failed.c_str());
     }
     return status;

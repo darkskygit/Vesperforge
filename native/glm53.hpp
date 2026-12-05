@@ -20,11 +20,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -564,7 +566,103 @@ void hyper_decode(const Weights& w, const std::string& prefix, Hidden& carry,
     carry.x = hyper(w, prefix, carry.value(), norm_weight, decode, branch);
 }
 
+inline thread_local uint64_t clamped_swiglu_kernel_calls = 0;
+
+inline Array clamped_swiglu_kernel(const Array& gate, const Array& up,
+                                   mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_clamped_swiglu", {"gate", "up", "limit", "n"}, {"out"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        const uint base = gid * 4u;
+        if (base + 4u <= uint(n)) {
+            const vec<T, 4> g_in = *(const device vec<T, 4>*)(gate + base);
+            const vec<T, 4> u_in = *(const device vec<T, 4>*)(up + base);
+            vec<T, 4> res;
+            const T hi = T(limit);
+            const T lo = T(-limit);
+            for (uint i = 0; i < 4; ++i) {
+                const T g = g_in[i] < hi ? g_in[i] : hi;
+                const T u = u_in[i] < lo ? lo : (u_in[i] > hi ? hi : u_in[i]);
+                const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+                const T s = static_cast<T>((g < T(0)) ? sy : 1 - sy);
+                res[i] = static_cast<T>(static_cast<T>(g * s) * u);
+            }
+            *(device vec<T, 4>*)(out + base) = res;
+        } else {
+            const T hi = T(limit);
+            const T lo = T(-limit);
+            for (uint i = 0; i < 4 && base + i < uint(n); ++i) {
+                const uint idx = base + i;
+                const T g = gate[idx] < hi ? gate[idx] : hi;
+                const T u = up[idx] < lo ? lo : (up[idx] > hi ? hi : up[idx]);
+                const auto sy = 1 / (1 + metal::precise::exp(metal::abs(g)));
+                const T s = static_cast<T>((g < T(0)) ? sy : 1 - sy);
+                out[idx] = static_cast<T>(static_cast<T>(g * s) * u);
+            }
+        }
+        )metal");
+    auto g_c = mx::contiguous(gate, false, stream);
+    auto u_c = mx::contiguous(up, false, stream);
+    const int total = static_cast<int>(g_c.size());
+    const int groups = (total + 3) / 4;
+    const int tg = std::min(groups, 256);
+    const int grid = ((groups + tg - 1) / tg) * tg;
+    return kernel({g_c, u_c, Array(glm_prefill_moe::clamped_limit, g_c.dtype()), Array(total, mx::int32)},
+                  {g_c.shape()}, {g_c.dtype()},
+                  {grid, 1, 1}, {tg, 1, 1},
+                  {{"T", g_c.dtype()}}, std::nullopt, false, stream)[0];
+}
+
+inline bool clamped_swiglu_kernel_available() {
+    if (!glm_kda_prefill::env_flag("VESPERFORGE_GLM_SWIGLU_KERNEL", true) ||
+        mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int rows = 16;
+        constexpr int cols = glm_prefill_moe::intermediate;
+        auto keys = mx::random::split(mx::random::key(0x676c6d73u), 2);
+        auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto gate = mx::astype(
+            mx::random::normal({rows, cols}, mx::float32, 0.f, 6.0f, k(0), probe_stream),
+            mx::bfloat16, probe_stream);
+        auto up = mx::astype(
+            mx::random::normal({rows, cols}, mx::float32, 0.f, 6.0f, k(1), probe_stream),
+            mx::bfloat16, probe_stream);
+        mx::eval(gate, up);
+        auto expected = glm_prefill_moe::clamped_swiglu(gate, up, glm_prefill_moe::clamped_limit, probe_stream);
+        auto actual = clamped_swiglu_kernel(gate, up, probe_stream);
+        passed = mx::array_equal(mx::view(actual, mx::uint16, probe_stream),
+                                 mx::view(expected, mx::uint16, probe_stream),
+                                 probe_stream)
+                     .item<bool>();
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
 inline Array swiglu(const Array& gate, const Array& up) {
+    if (gate.dtype() == mx::bfloat16 && up.dtype() == mx::bfloat16 &&
+        gate.shape() == up.shape() && gate.size() > 0 &&
+        clamped_swiglu_kernel_available()) {
+        ++clamped_swiglu_kernel_calls;
+        return clamped_swiglu_kernel(gate, up);
+    }
     return glm_prefill_moe::clamped_swiglu(gate, up);
 }
 
@@ -2218,8 +2316,10 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
     const bool paired_prefill = !decode && params.pair_prefill_layers &&
         mx::default_device() == mx::Device::gpu;
     std::vector<Array> prefill_pending;
+    size_t prefill_submitted = 0;
+    constexpr int prefill_eval_step = 15;
     if (paired_prefill) {
-        prefill_pending.reserve(12);
+        prefill_pending.reserve(prefill_eval_step * 6 + 4);
     }
     if (grouped) {
         decode->roots().reserve(layers * 4 + 2);
@@ -2269,13 +2369,19 @@ inline Array forward(Weights& w, Parameters& params, std::span<Cache> states,
             retain_cache(cache, prefill_pending, nullptr);
             glm_schedule::counts.cache_roots += prefill_pending.size() - before;
             prefill_pending.push_back(state.value());
-            if (i % 2 == 0 && i + 1 < layers) {
-                mx::async_eval(prefill_pending);
-                ++glm_schedule::counts.layer_async;
+            if ((i + 1) % prefill_eval_step != 0 && i + 1 < layers) {
+                if (i % 3 == 2) {
+                    std::vector<Array> chunk(prefill_pending.begin() + prefill_submitted,
+                                             prefill_pending.end());
+                    mx::async_eval(std::move(chunk));
+                    prefill_submitted = prefill_pending.size();
+                    ++glm_schedule::counts.layer_async;
+                }
             } else {
-                // Drain both layers before retaining roots from the next pair.
+                // Drain the group before retaining roots from the next group.
                 mx::eval(prefill_pending);
                 prefill_pending.clear();
+                prefill_submitted = 0;
                 ++glm_schedule::counts.layer_sync;
             }
         } else {

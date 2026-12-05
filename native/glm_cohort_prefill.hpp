@@ -125,17 +125,33 @@ inline Array join(std::vector<Array> parts) {
 class LayerPipeline {
 public:
     LayerPipeline(bool paired, bool rolling, std::size_t capacity)
-        : paired_(paired), rolling_(paired && rolling) {
-        current_.reserve(capacity);
+        : paired_(paired), rolling_(paired && rolling), group_size_(rolling_ ? effective_group_size() : 1) {
+        current_.reserve(capacity * static_cast<std::size_t>(group_size_));
         if (rolling_) {
-            previous_.reserve(capacity);
+            previous_.reserve(capacity * static_cast<std::size_t>(group_size_));
         }
+    }
+
+    static int effective_group_size() {
+        static const int size = [] {
+            if (const auto* value = std::getenv("VESPERFORGE_GLM_PREFILL_GROUP")) {
+                const int parsed = std::atoi(value);
+                if (parsed >= 1 && parsed <= 45) {
+                    return parsed;
+                }
+            }
+            return 1;
+        }();
+        return size;
     }
 
     std::vector<Array>& roots() { return current_; }
 
     void submit(int layer, bool last) {
         if (rolling_) {
+            if ((layer + 1) % group_size_ != 0 && !last) {
+                return;
+            }
             mx::async_eval(current_);
             ++glm_schedule::counts.layer_async;
             drain(previous_);
@@ -161,6 +177,7 @@ private:
 
     bool paired_;
     bool rolling_;
+    int group_size_;
     std::vector<Array> previous_;
     std::vector<Array> current_;
 };
@@ -546,27 +563,81 @@ inline bool fused_select_requested() {
 // argpartition, take, sum, divide and multiply of every segment in two
 // launches over the whole cohort.
 inline glm_router::Selection fused_select(const Array& raw, const Array& bias) {
-    static const auto scores = mx::fast::metal_kernel(
-        "vf_glm_prefill_router_scores", {"raw", "bias"}, {"sigmoid", "biased"},
+    static const auto select_rows = mx::fast::metal_kernel(
+        "vf_glm_prefill_router_select_raw", {"raw", "bias"}, {"ids", "weights"},
         R"metal(
-        const uint i = thread_position_in_grid.x;
-        if (i < uint(N)) {
-            const float x = raw[i];
-            const float y = 1 / (1 + metal::precise::exp(metal::abs(x)));
-            const float s = (x < 0) ? y : 1 - y;
-            sigmoid[i] = s;
-            biased[i] = s + static_cast<float>(bias[i % 288]);
+        #pragma clang fp contract(off)
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = threadgroup_position_in_grid.x;
+        const device float* row_raw = raw + size_t(row) * 288u;
+        float sig_local[9];
+        float local[9];
+        bool used[9] = {false};
+        for (uint j = 0; j < 9; ++j) {
+            const uint e = j * 32u + lane;
+            const float x = row_raw[e];
+            const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+            const float s = (x < 0.0f) ? y : (1.0f - y);
+            sig_local[j] = s;
+            local[j] = s + static_cast<float>(bias[e]);
+        }
+        uint picked[8];
+        for (uint rank = 0; rank < 8; ++rank) {
+            float best = -INFINITY;
+            uint index = 0x7fffffffu;
+            for (uint j = 0; j < 9; ++j) {
+                const uint e = j * 32u + lane;
+                const float s = local[j];
+                if (!used[j] && !isnan(s) &&
+                    (index == 0x7fffffffu || s > best || (s == best && e < index))) {
+                    best = s;
+                    index = e;
+                }
+            }
+            for (ushort off = 16; off >= 1; off >>= 1) {
+                const float other = simd_shuffle_xor(best, off);
+                const uint other_index = simd_shuffle_xor(index, off);
+                if (other_index != 0x7fffffffu &&
+                    (index == 0x7fffffffu || other > best ||
+                     (other == best && other_index < index))) {
+                    best = other;
+                    index = other_index;
+                }
+            }
+            if (index == 0x7fffffffu) {
+                for (uint j = 0; j < 9; ++j) {
+                    if (!used[j]) {
+                        index = min(index, j * 32u + lane);
+                    }
+                }
+                for (ushort off = 16; off >= 1; off >>= 1) {
+                    index = min(index, simd_shuffle_xor(index, off));
+                }
+            }
+            picked[rank] = index;
+            if (index % 32u == lane) {
+                used[index / 32u] = true;
+            }
+        }
+        float gathered[8];
+        for (uint rank = 0; rank < 8; ++rank) {
+            const uint idx = picked[rank];
+            const float mine = (idx % 32u == lane) ? sig_local[idx / 32u] : 0.0f;
+            gathered[rank] = simd_shuffle(mine, ushort(idx % 32u));
+        }
+        if (lane == 0) {
+            float total = 0.0f;
+            for (uint rank = 0; rank < 8; ++rank) {
+                total = gathered[rank] + total;
+            }
+            for (uint rank = 0; rank < 8; ++rank) {
+                ids[row * 8 + rank] = picked[rank];
+                weights[row * 8 + rank] = (gathered[rank] / total) * 2.5f;
+            }
         }
         )metal");
-    static const auto select_rows = mx::fast::metal_kernel(
-        "vf_glm_prefill_router_select", {"sigmoid", "biased"}, {"ids", "weights"},
-        omlx_glm::router_select);
     const int rows = raw.shape(0);
-    const int n = rows * glm_router::experts;
-    auto s = scores({raw, bias}, {{rows, glm_router::experts}, {rows, glm_router::experts}},
-                    {mx::float32, mx::float32}, {((n + 255) / 256) * 256, 1, 1}, {256, 1, 1},
-                    {{"N", n}}, std::nullopt, false, {});
-    auto out = select_rows({s[0], s[1]}, {{rows, glm_router::top_k}, {rows, glm_router::top_k}},
+    auto out = select_rows({raw, bias}, {{rows, glm_router::top_k}, {rows, glm_router::top_k}},
                            {mx::uint32, mx::float32}, {32 * rows, 1, 1}, {32, 1, 1}, {},
                            std::nullopt, false, {});
     return {out[0], out[1]};

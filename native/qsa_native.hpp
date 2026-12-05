@@ -191,11 +191,11 @@ inline Route route(const Array& q, const Array& k, const Array& v,
     return candidate;
 }
 
-inline Array scores(const Array& queries, const Array& keys, int offset) {
+inline Array scores(const Array& queries, const Array& keys, int offset, mx::StreamOrDevice stream = {}) {
     if (!omlx_qsa::kernel_root().empty()) {
-        return omlx_qsa::qsa_indexer_scores(queries, keys, 4, offset, {});
+        return omlx_qsa::qsa_indexer_scores(queries, keys, 4, offset, stream);
     }
-    return qsa_block_keys::prefill_scores(queries, mx::reshape(keys, {keys.shape(2), 128}), offset);
+    return qsa_block_keys::prefill_scores(queries, mx::reshape(keys, {keys.shape(2), 128}, stream), offset, stream);
 }
 
 inline Array portable_picks(const Array& scores, mx::StreamOrDevice stream = {}) {
@@ -249,14 +249,53 @@ inline bool sheet_select_qualified(int per) {
     return entry->second;
 }
 
-inline Array picks(const Array& block_scores, int offset = -1) {
+// Qualify the register path and the tiled merge on the current GPU. The reference
+// scorer may come from an installed oMLX metallib.
+inline bool tiled_prefill_qualified(mx::Dtype dtype) {
+    using namespace qsa_block_keys;
+    using Key = std::tuple<mx::Device, bool>;
+    static thread_local std::map<Key, bool> qualified;
+    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), dtype == mx::bfloat16}, false);
+    if (!fresh) return entry->second;
+    try {
+        constexpr int rows = 16;
+        constexpr int blocks = prefill_register_tile + 16;
+        constexpr int offset = 4 * blocks - rows - 3;
+        const auto stream = probe_stream();
+        const auto query = mx::astype(mx::random::normal({1, 4, rows, 128}, mx::float32, 0.0f, 1.0f,
+                                                         mx::random::key(951), stream), dtype, stream);
+        const auto bank = mx::astype(mx::random::normal({blocks, 128}, mx::float32, 0.0f, 1.0f,
+                                                        mx::random::key(952), stream), dtype, stream);
+        auto ref = scores(query, mx::reshape(bank, {1, 1, blocks, 128}, stream), offset, stream);
+        auto got = prefill_tiled_picks(query, bank, offset, stream);
+        auto want = mx::reshape(portable_picks(ref, stream), {rows, prefill_topk}, stream);
+        auto long_ok = mx::array_equal(got, want, false, stream);
+        const auto zeros = mx::zeros({1, 4, rows, 128}, dtype, stream);
+        auto short_bank = mx::slice(bank, {0, 0}, {prefill_register_tile, 128}, stream);
+        auto short_got = prefill_tiled_picks(zeros, short_bank, offset, stream);
+        auto short_want = mx::broadcast_to(mx::arange(prefill_register_tile - prefill_topk,
+            prefill_register_tile, mx::int32, stream), {rows, prefill_topk}, stream);
+        auto short_ok = mx::array_equal(short_got, short_want, false, stream);
+        mx::eval(long_ok, short_ok);
+        entry->second = long_ok.item<bool>() && short_ok.item<bool>();
+    } catch (const std::exception&) {
+        entry->second = false;
+    }
+    return entry->second;
+}
+
+inline bool sheet_select_enabled() {
     static const bool sheet_select_enabled = [] {
         const auto* value = std::getenv("VESPERFORGE_QSA_PREFILL_SELECT");
         return !value || std::string_view(value) != "0";
     }();
+    return sheet_select_enabled;
+}
+
+inline Array picks(const Array& block_scores, int offset = -1) {
     const int rows = block_scores.shape(1);
     const int per = qsa_block_keys::blocks_per_thread(block_scores.shape(2));
-    if (offset >= 0 && (offset + 1) / 4 >= 512 && sheet_select_enabled &&
+    if (offset >= 0 && (offset + 1) / 4 >= 512 && sheet_select_enabled() &&
         mx::default_device() == mx::Device::gpu && sheet_select_qualified(per)) {
         counts.sheet_select_rows += rows;
         return mx::reshape(qsa_block_keys::prefill_select(block_scores, offset, 0), {1, rows, 512});
@@ -288,7 +327,10 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
     const int blocks = index_k.shape(0);
     // Size the FP32 score tiles for this host. Score, selection, and indexed
     // attention stay on the request stream as one graph.
-    const int tile = score_tile_rows(blocks);
+    const bool tiled = sheet_select_enabled() && (past + 1) / 4 >= qsa_block_keys::prefill_topk &&
+                       blocks >= qsa_block_keys::prefill_topk && tiled_prefill_qualified(index_q.dtype());
+    const int score_columns = tiled ? qsa_block_keys::prefill_score_columns(blocks) : blocks;
+    const int tile = score_tile_rows(score_columns);
     auto index_bank = mx::reshape(index_k, {1, 1, blocks, 128});
     auto keys = mx::expand_dims(k, 0);
     auto values = mx::expand_dims(v, 0);
@@ -299,10 +341,16 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
         iq = mx::expand_dims(mx::transpose(iq, {1, 0, 2}), 0);
         auto query = mx::slice(q, {start, 0, 0}, {stop, q.shape(1), 256});
         query = mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0);
-        auto selected = picks(scores(iq, index_bank, past + start), past + start);
+        auto selected = tiled
+            ? mx::reshape(qsa_block_keys::prefill_tiled_picks(iq, index_k, past + start),
+                          {1, stop - start, qsa_block_keys::prefill_topk})
+            : picks(scores(iq, index_bank, past + start), past + start);
+        if (tiled) counts.sheet_select_rows += stop - start;
         auto output = mx::squeeze(
             indexed_attention(query, keys, values, selected, past + start, selected_route), 0);
-        const auto score_bytes = uint64_t{sizeof(float)} * (stop - start) * blocks;
+        const int columns = tiled
+            ? qsa_block_keys::prefill_score_columns(std::min(blocks, (past + stop) / 4)) : blocks;
+        const auto score_bytes = uint64_t{sizeof(float)} * (stop - start) * columns;
         counts.native_peak_score_bytes = std::max(counts.native_peak_score_bytes, score_bytes);
         if (score_bytes >= (uint64_t{512} << 20)) {
             // Submit large (>= 512 MiB) score-sheet tiles asynchronously without blocking the host

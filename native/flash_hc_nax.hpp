@@ -1,0 +1,100 @@
+#pragma once
+
+#include "flash_prefill_moe.hpp"
+
+namespace vf::flash_hc_nax {
+
+inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
+                    const Array& scale, const Array& bias, int mode,
+                    mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
+        R"metal(
+        using namespace mlx::steel;
+        constexpr int tile = 32;
+        constexpr int groups = 4;
+        const int rows = size[0];
+        const int row = threadgroup_position_in_grid.y * tile;
+        const int col = threadgroup_position_in_grid.x * tile;
+        const uint group = simdgroup_index_in_threadgroup;
+        const int weight_col = col + group * H;
+        const short2 coord = BaseNAXFrag::get_coord();
+
+        NAXTile<float, 2, 2> sum;
+        sum.clear();
+        for (int k = 0; k < K; k += tile) {
+            NAXTile<T, 2, 2> left;
+            if (row + tile <= rows) {
+                left.load(input + row * K + k, K);
+            } else {
+                left.load_safe(input + row * K + k, K, short2(tile, rows - row));
+            }
+            NAXTile<T, 2, 2> right;
+            for (short n = 0; n < 2; ++n) {
+                for (short kk = 0; kk < 2; ++kk) {
+                    for (short h = 0; h < 2; ++h) {
+                        const int c = weight_col + n * 16 + h * 8 + coord.y;
+                        const int v = k + kk * 16 + coord.x;
+                        const int affine = c * (K / 64) + k / 64;
+                        const auto packed = reinterpret_cast<const device uchar4*>(weight);
+                        const uchar4 q = packed[(c * K + v) / 4];
+                        const float s = float(scale[affine]);
+                        const float b = float(bias[affine]);
+                        for (short j = 0; j < 4; ++j) {
+                            right.frag_at(n, kk)[h * 4 + j] = T(s * float(q[j]) + b);
+                        }
+                    }
+                }
+            }
+            tile_matmad_nax(sum, left, metal::bool_constant<false>{},
+                            right, metal::bool_constant<true>{});
+        }
+
+        threadgroup T products[groups * tile * tile];
+        for (short m = 0; m < 2; ++m) {
+            for (short n = 0; n < 2; ++n) {
+                for (short h = 0; h < 2; ++h) {
+                    const int r = m * 16 + h * 8 + coord.y;
+                    const int c = n * 16 + coord.x;
+                    if (row + r < rows) {
+                        for (short j = 0; j < 4; ++j) {
+                            const T projected = T(sum.frag_at(m, n)[h * 4 + j]);
+                            const T tail = T(1) / (T(1) + metal::precise::exp(metal::abs(projected)));
+                            const T gate = projected < T(0) ? tail : T(1) - tail;
+                            products[group * tile * tile + r * tile + c + j] =
+                                gate * normed[(row + r) * (groups * H) + weight_col + c + j];
+                        }
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        for (int e = thread_index_in_threadgroup; e < tile * tile; e += groups * 32) {
+            const int r = row + e / tile;
+            if (r < rows) {
+                const T a = products[e];
+                const T b = products[tile * tile + e];
+                const T c = products[2 * tile * tile + e];
+                const T d = products[3 * tile * tile + e];
+                const float total = ((float(a) + float(b)) + float(c)) + float(d);
+                T result;
+                if (MODE == 1) {
+                    result = T(((a + b) + c) + d) * T(0.25f);
+                } else if (MODE == 2) {
+                    result = T(total) * T(0.25f);
+                } else {
+                    result = T(total * 0.25f);
+                }
+                out[r * H + col + e % tile] = result;
+            }
+        }
+        )metal", flash_prefill_moe::metal_header());
+    const int rows = input.shape(0);
+    const int hidden = normed.shape(1) / 4;
+    return kernel({input, normed, weight, scale, bias, Array({rows})},
+                  {{rows, hidden}}, {normed.dtype()}, {128 * (hidden / 32), (rows + 31) / 32, 1},
+                  {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden}, {"MODE", mode}},
+                  std::nullopt, false, stream)[0];
+}
+
+} // namespace vf::flash_hc_nax
