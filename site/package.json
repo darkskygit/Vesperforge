@@ -9,6 +9,7 @@
     "build": "vite build",
     "test": "node --test worker/index.test.mjs",
     "check": "node scripts/check.mjs",
+    "og": "node scripts/render-og.mjs",
     "serve": "node scripts/serve.mjs",
     "preview": "npm run build && wrangler dev",
     "deploy": "npm run build && npm test && node scripts/check.mjs && wrangler deploy"
@@ -17,6 +18,7 @@
     "@fontsource-variable/geist": "5.3.0",
     "@fontsource-variable/geist-mono": "5.3.0",
     "@fontsource-variable/newsreader": "5.3.0",
+    "playwright-core": "1.65.2",
     "vite": "8.3.8",
     "wrangler": "4.160.1"
   },

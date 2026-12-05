@@ -5,6 +5,8 @@ import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import worker, { CSP } from "../worker/index.js";
+import { ogReadouts } from "../src/render.js";
+import { MARK, markPath } from "../src/brand.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const failures = [];
@@ -82,6 +84,51 @@ const text = index
   .replace(/<[^>]+>/g, " ");
 const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja"];
 for (const term of JARGON) if (new RegExp(`(^|[^\\w-])${term}([^\\w-]|$)`).test(text)) fail(`index.html: internal term "${term}" in the page copy`);
+
+// ---------------------------------------------------------------- link preview and icons
+// Chat apps and social sites read og:image and the touch icon; a missing one is an empty card.
+const meta = (attr, name) => index.match(new RegExp(`<meta ${attr}="${name}" content="([^"]*)"`))?.[1];
+const wantMeta = [
+  ["property", "og:image", "https://vesperforge.dev/og.png"],
+  ["property", "og:image:type", "image/png"],
+  ["property", "og:image:width", "1200"],
+  ["property", "og:image:height", "630"],
+  ["name", "twitter:card", "summary_large_image"],
+  ["name", "twitter:image", "https://vesperforge.dev/og.png"],
+];
+for (const [attr, name, want] of wantMeta) if (meta(attr, name) !== want) fail(`index.html: <meta ${attr}="${name}"> is "${meta(attr, name)}", not "${want}"`);
+for (const [attr, name] of [["property", "og:image:alt"], ["name", "twitter:image:alt"], ["property", "og:title"], ["property", "og:description"]]) if (!meta(attr, name)) fail(`index.html: no <meta ${attr}="${name}">`);
+for (const [p, h] of Object.entries(html)) {
+  if (!h.includes('<link rel="apple-touch-icon" href="/apple-touch-icon.png" />')) fail(`${p}: no apple-touch-icon link`);
+  if (!h.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />')) fail(`${p}: no favicon link`);
+  if (!h.includes(`<path d="${markPath()}" />`)) fail(`${p}: the brand mark is not mark "${MARK}" from src/brand.js`);
+}
+/** Width, height and tEXt chunks of a PNG. */
+function png(p) {
+  const b = readFileSync(join(root, p));
+  if (b.subarray(1, 4).toString() !== "PNG") return null;
+  const text = {};
+  for (let o = 8; o < b.length; ) {
+    const len = b.readUInt32BE(o);
+    if (b.toString("latin1", o + 4, o + 8) === "tEXt") {
+      const [k, v] = b.toString("latin1", o + 8, o + 8 + len).split("\0");
+      text[k] = v;
+    }
+    o += 12 + len;
+  }
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20), text, bytes: b.length };
+}
+for (const [p, w, h] of [["dist/og.png", 1200, 630], ["dist/apple-touch-icon.png", 180, 180]]) {
+  if (!existsSync(join(root, p))) { fail(`${p} is missing (npm run og)`); continue; }
+  const img = png(p);
+  if (!img || img.width !== w || img.height !== h) fail(`${p}: not a ${w} × ${h} PNG`);
+  else if (img.bytes > 600 * 1024) fail(`${p}: ${(img.bytes / 1024).toFixed(0)} KB, over the 600 KB some apps fetch`);
+}
+// og.png prints figures from benchmarks.js: it must have been drawn from the data as it is now.
+const og = existsSync(join(root, "dist/og.png")) && png("dist/og.png");
+if (og && og.text["vesperforge:og"] !== ogReadouts().key) fail(`dist/og.png was drawn from other figures or another mark (run npm run og):\n  png:  ${og.text["vesperforge:og"]}\n  data: ${ogReadouts().key}`);
+if (!existsSync(join(root, "dist/favicon.svg"))) fail("dist/favicon.svg is missing");
+else if (!read("dist/favicon.svg").includes(`d="${markPath()}"`)) fail(`dist/favicon.svg is not mark "${MARK}" (run npm run og)`);
 
 // ---------------------------------------------------------------- styles
 const siteCss = read("src/site.css").replace(/\/\*[\s\S]*?\*\//g, "");

@@ -9,6 +9,7 @@ npm run dev             # Vite on :5173
 npm run build           # dist/
 npm test                # after a build: the Worker's headers, the rendered numbers, no inline styles
 npm run check           # after a build: the static gates (scripts/check.mjs)
+npm run og              # redraw public/og.png, apple-touch-icon.png, favicon.svg (needs Chrome)
 npm run serve -- 8788   # dist/ through the Worker, with its real headers and CSP
 npm run deploy          # build, test, check, then wrangler deploy
 ```
@@ -29,6 +30,20 @@ The leads (`+42%`, `2.9×`) are computed from the values; change a value and reb
 - Nothing animates on first paint. Transitions start after `data-ready` and respect
   `prefers-reduced-motion`.
 
+## Mark and link preview
+
+The mark is one filled path on a 32 × 32 grid in `src/brand.js`, drawn in `currentColor`. Three
+candidates live there (`a` press-brake V-die, `b` Vesper horizon, `c` interlocked VF); `MARK` picks
+the one the header and footer render at build time (`<!-- render:brand-mark -->`).
+
+`npm run og` draws `public/og.png` (1200 × 630, `og:image` and `twitter:image`),
+`public/apple-touch-icon.png` (180 × 180) and `public/favicon.svg` from that mark, the tokens and
+the site's fonts, with the hero figures from `src/data/benchmarks.js`. The name, mark and line sit
+in the middle 630 × 630, so chat apps that crop the preview to a centered square keep them whole;
+the figures sit outside it and drop out whole. `npm run og -- --mark=b --out=shots/b` draws a
+candidate elsewhere. og.png carries the figures it was drawn from; `npm run check` fails when
+`benchmarks.js` or `MARK` changes without a redraw.
+
 ## Worker
 
 `worker/index.js` sends `www.` to the apex, answers `/healthz` with a plain-text `ok`, and adds
@@ -43,4 +58,5 @@ and `www.vesperforge.dev` as custom domains.
 dot joining text; a link or load to anywhere but the repository and the site; a `$` prompt inside a
 copied `<code>`; implementation jargon in the page copy; a color literal outside `src/tokens.css`;
 a font weight other than 400 or 500; an animation, or a transition outside the reduced-motion gate;
-and a CSP, `/healthz`, redirect or 404 that differs from the above.
+a CSP, `/healthz`, redirect or 404 that differs from the above; and a missing or stale
+`og:image`, `twitter:image`, touch icon or favicon.

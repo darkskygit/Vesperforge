@@ -4,7 +4,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
-import { gain, num } from "../src/render.js";
+import { gain, num, ogReadouts } from "../src/render.js";
+import { MARK, MARKS, markPath } from "../src/brand.js";
 import { models, hero } from "../src/data/benchmarks.js";
 
 /** An ASSETS binding that answers every request with one status and content type. */
@@ -128,4 +129,38 @@ test("the page installs with Homebrew only", () => {
   for (const term of ["cargo build", "target/release", "git clone", "MLX_ROOT"]) assert.ok(!html.includes(term), term);
   assert.match(html, /<code id="cmd-run">vesperforge --model/);
   assert.match(html, /<code id="cmd-serve">[\s\S]*vesperforge-serve --config serve\.toml<\/code>/);
+});
+
+test("the link preview and icons are linked and shipped", () => {
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  for (const tag of [
+    '<meta property="og:image" content="https://vesperforge.dev/og.png" />',
+    '<meta property="og:image:width" content="1200" />',
+    '<meta property="og:image:height" content="630" />',
+    '<meta property="og:image:type" content="image/png" />',
+    '<meta name="twitter:card" content="summary_large_image" />',
+    '<meta name="twitter:image" content="https://vesperforge.dev/og.png" />',
+    '<link rel="apple-touch-icon" href="/apple-touch-icon.png" />',
+  ]) assert.ok(html.includes(tag), tag);
+  assert.match(html, /<meta property="og:image:alt" content="[^"]+" \/>/);
+  for (const file of ["og.png", "apple-touch-icon.png", "favicon.svg"]) assert.ok(existsSync(new URL(file, dist)), `dist/${file}`);
+  const og = readFileSync(new URL("og.png", dist));
+  assert.deepEqual([og.readUInt32BE(16), og.readUInt32BE(20)], [1200, 630]);
+  assert.ok(og.includes(Buffer.from(`vesperforge:og\0${ogReadouts().key}`, "latin1")), "og.png is stale: npm run og");
+  const touch = readFileSync(new URL("apple-touch-icon.png", dist));
+  assert.deepEqual([touch.readUInt32BE(16), touch.readUInt32BE(20)], [180, 180]);
+});
+
+test("the brand mark is one of the candidates and the same everywhere", () => {
+  assert.ok(MARKS[MARK]);
+  for (const page of ["index.html", "404.html"]) assert.ok(readFileSync(new URL(page, dist), "utf8").includes(`<path d="${markPath()}" />`), page);
+  assert.ok(readFileSync(new URL("favicon.svg", dist), "utf8").includes(`d="${markPath()}"`));
+});
+
+test("the preview's figures come from the data", () => {
+  const m = models.find((x) => x.id === hero.model);
+  const r = ogReadouts();
+  assert.equal(r.decode, num(m.runs[1].vf.decode));
+  assert.equal(r.fourDecode, num(m.runs[4].vf.decode));
+  assert.equal(r.context, m.context);
 });

@@ -53,7 +53,7 @@ export default {
       // Vite's content-hashed files never change under their name.
       h.set("cache-control", "public, max-age=31536000, immutable");
     } else if (res.ok) {
-      // public/: favicon.svg, theme.js, robots.txt, under fixed names.
+      // public/: favicon.svg, og.png, apple-touch-icon.png, theme.js, robots.txt, under fixed names.
       h.set("cache-control", "public, max-age=3600");
     }
     return out;

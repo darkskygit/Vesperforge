@@ -4,6 +4,7 @@
 // and no layout shift. Bars are SVG rects sized by attribute: the CSP allows no style attributes.
 
 import { machine, engines, abortGiB, models, upscalers, hero } from "./data/benchmarks.js";
+import { brandMark, MARK } from "./brand.js";
 
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
@@ -193,4 +194,25 @@ export function benchNote() {
   return `${esc(machine.name)}, ${esc(machine.chip)}, ${machine.memoryGiB} GB. Release binaries with default flags against ${others}. Peak memory is the process's physical footprint; four-session speed is total tokens over the time all four were generating.`;
 }
 
-export const blocks = { "bench-note": benchNote, benchmarks, "full-table": fullTable, "hero-readout": heroReadout, "memory-map": memoryMap, models: modelList, "model-strip": modelStrip };
+/**
+ * The figures the link preview (public/og.png, scripts/render-og.mjs) prints, from the same data as
+ * the hero. `key` is stamped into the PNG; scripts/check.mjs fails when the data moves past it.
+ */
+export function ogReadouts() {
+  const m = modelById(hero.model);
+  const one = m.runs[1];
+  const four = m.runs[4];
+  const readouts = {
+    model: m.name,
+    context: m.context,
+    decode: num(one.vf.decode),
+    lead: `${gain(one.vf.decode, one.omlx.decode)} vs ${engines.omlx.name}`,
+    fourDecode: num(four.vf.decode),
+    fourNote: four.omlx?.aborted ? `${engines.omlx.name} stopped at ${abortGiB} GiB` : `${engines.omlx.name} ${num(four.omlx.decode)}`,
+    memory: num(one.vf.memory),
+    machine: `${machine.name}, ${machine.chip}, ${machine.memoryGiB} GB`,
+  };
+  return { ...readouts, key: `mark=${MARK};${Object.entries(readouts).map(([k, v]) => `${k}=${v}`).join(";")}` };
+}
+
+export const blocks = { "brand-mark": () => brandMark(), "brand-mark-sm": () => brandMark("brand-mark brand-mark-sm"), "bench-note": benchNote, benchmarks, "full-table": fullTable, "hero-readout": heroReadout, "memory-map": memoryMap, models: modelList, "model-strip": modelStrip };
