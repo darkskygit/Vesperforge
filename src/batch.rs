@@ -27,6 +27,7 @@ use vesperforge::{
     sampling::StopRules,
     stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
     text::{SavepointId, TextModel, TextSession},
+    text_engine,
 };
 
 use crate::{
@@ -500,24 +501,12 @@ fn admit<'model>(
 
     let context = batch_context(input_tokens, limit).ok_or("context_limit")?;
     let mut session = model.session(context).map_err(|_| "context_limit")?;
-    // Qwen3.8-27B auto lanes with the head verify MTP pairs on the exact plan instead of the
-    // certified wide plan, so all four lanes share lossless 2W-row verification.
-    let lossless_mtp = load_policy::prefers_lossless_mtp(
-        model.kind(),
-        model.mtp_loaded(),
-        mode,
-        std::env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some(),
-    );
-    let plan = if lossless_mtp {
-        Plan::EXACT
-    } else {
-        precision::resolve(mode, model.kind(), context, max_width)
-    };
+    let plan = text_engine::lane_plan(model.kind(), model.mtp_loaded(), mode, context, max_width);
     session.set_precision_mode(mode);
     session.set_plan(plan).map_err(|_| "precision_plan")?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
-    if model.mtp_loaded() && plan.is_exact() && !special {
+    if text_engine::lane_mtp(model.mtp_loaded(), plan, !special) {
         session.enable_mtp().map_err(|_| "mtp")?;
     }
     session
@@ -1109,24 +1098,12 @@ fn decode_tick(
         ready = plain;
     }
     let mut ready = ready.as_slice();
-    for width in decode_widths(ready.len()) {
+    for &width in text_engine::decode_widths(ready.len()) {
         let (group, rest) = ready.split_at(width);
         decode_group(model, slots, group, run)?;
         ready = rest;
     }
     Ok(true)
-}
-
-fn decode_widths(width: usize) -> impl Iterator<Item = usize> {
-    let widths: &[usize] = match width {
-        0 => &[],
-        1 => &[1],
-        2 => &[2],
-        3 => &[2, 1],
-        4 => &[4],
-        _ => unreachable!("batch width exceeds four"),
-    };
-    widths.iter().copied()
 }
 
 fn decode_mtp_batch(
@@ -1542,12 +1519,7 @@ fn decode_budget(
 
 #[cfg(test)]
 #[test]
-fn decode_groups_and_time_slices_cover_mixed_load() {
-    assert_eq!(decode_widths(0).count(), 0);
-    assert_eq!(decode_widths(1).collect::<Vec<_>>(), [1]);
-    assert_eq!(decode_widths(2).collect::<Vec<_>>(), [2]);
-    assert_eq!(decode_widths(3).collect::<Vec<_>>(), [2, 1]);
-    assert_eq!(decode_widths(4).collect::<Vec<_>>(), [4]);
+fn decode_time_slices_cover_mixed_load() {
     assert_eq!(decode_slice_with_max(100.0, 0.0, 128), 1);
     assert_eq!(decode_slice_with_max(0.1, 1.0, 128), 1);
     assert_eq!(decode_slice_with_max(5.0, 1.0, 128), 3);

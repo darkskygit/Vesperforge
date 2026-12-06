@@ -23,5 +23,6 @@ pub mod sentinel;
 pub mod session_cache;
 pub mod stream_parser;
 pub mod text;
+pub mod text_engine;
 pub mod upscale;
 pub mod vision;

@@ -27,6 +27,12 @@ argument completion precedes its item completion. The terminal event is
 `response.completed`, `response.incomplete` or `response.failed`. Interrupt
 terminals discard the partial output.
 
+Concurrent requests share batched device steps. Greedy unconstrained requests
+prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
+constrained requests read one row each. In `exact` mode a request never changes
+the tokens of another request. In `auto` mode concurrent lanes share ragged
+cohort prefill tails while batched decode stays row-exact.
+
 ## WebSocket
 
 Upgrade via `GET /v1/responses` using the same Bearer authentication as HTTP.

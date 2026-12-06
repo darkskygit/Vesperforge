@@ -46,16 +46,22 @@ pools and the MTP head caches. The anchor holds the rest of the state at `L`:
 recurrent states, convolution tails, unfinished blocks, PLE token history,
 logical lengths, buffer capacities and the MTP head inputs. An anchor larger
 than one payload splits into parts keyed by part index. The key domain covers
-a weights fingerprint, the prefill precision plan, the prefill chunk schedule
-and whether the MTP head runs.
+the source checkpoint fingerprint, the effective post-load weight and
+conversion layout fingerprint, the prefill precision plan, the prefill chunk
+schedule, whether the MTP head runs and whether a multi-lane cohort shaped the
+state (`ragged`).
 
-A prefill captures a snapshot at the start of its last chunk. A later prompt
-restores the deepest snapshot that ends at one of its own chunk boundaries and
-prefills the rest. Both runs then evaluate the same chunks, so the restored
-output equals a prefill from zero bit for bit. Decoded rows never enter a
-snapshot, because a decode step uses other kernels than the prefill chunk
-that a later prompt runs over the same tokens. A response's tip block key is
-the anchor key of its prompt. `cached_tokens` counts only restored tokens.
+A prefill captures a snapshot at the start of its last canonical chunk. An
+`exact` lane reads and writes canonical snapshots only, so a restored session
+evaluates the same chunks and matches a prefill from zero bit for bit. An
+`auto` lane probes both domains by metadata, reserves admission before reading
+the deeper winner from disk and writes ragged snapshots after joining a cohort.
+Ragged snapshots reuse already-stored canonical prefix blocks instead of
+re-exporting them and record the shared prefix length beside the anchor.
+Decoded rows never enter a snapshot, because a decode step uses other kernels
+than the prefill chunk that a later prompt runs over the same tokens. A
+response's tip block key is the anchor key of its prompt. `cached_tokens`
+counts only restored tokens.
 
 ## Metadata and retention
 

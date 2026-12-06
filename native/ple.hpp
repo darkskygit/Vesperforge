@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flash_hc_bulk.hpp"
+#include "gguf_repack.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -505,10 +506,10 @@ struct MappedSource {
     const void* tables = nullptr;
     size_t shard_rows = 0;
     PackRows pack = nullptr;
-    // Row geometry: width 160 or 128, Q4_g32 or Q4_g64.
+    // Row geometry: width 160 or 128. A zero group size denotes raw GGUF rows.
     int head_width = ple_detail::head_width;
     int group_size = 32;
-    int bits = 4;
+    int bits = 4; // GGUF encoding when group_size is zero.
     PrefetchRows prefetch = nullptr;
 
     explicit operator bool() const { return pack != nullptr; }
@@ -518,16 +519,64 @@ inline thread_local uint64_t mapped_calls = 0;
 
 inline Array mapped_embeddings(const MappedSource& source, std::span<const uint32_t> tokens,
                                uint32_t eos, const Hash& hash, std::array<uint32_t, 2>& history) {
-    const int bits = source.bits > 0 ? source.bits : 4;
-    const int group_size = source.group_size > 0 ? source.group_size : 32;
+    const int bits = source.bits;
+    const int group_size = source.group_size;
     const int head_width = source.head_width;
-    if (!supported_head_width(head_width) || bits != 4 || (group_size != 32 && group_size != 64) ||
-        head_width % group_size != 0) {
-        throw std::runtime_error("unsupported mapped PLE row layout");
+    if (!supported_head_width(head_width) ||
+        tokens.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max() / heads)) {
+        throw std::runtime_error("unsupported mapped PLE row layout or token count");
+    }
+    const int positions = static_cast<int>(tokens.size()) * heads;
+    uint32_t boundary[2]{history[0], history[1]};
+    const auto pack = [&](uint8_t* weight, uint8_t* scales, uint8_t* biases) {
+        if (!source.pack(source.tables, &hash, tokens.data(), tokens.size(), eos, boundary,
+                         weight, scales, biases)) {
+            throw std::runtime_error("could not gather mapped PLE rows");
+        }
+        history = {boundary[0], boundary[1]};
+        ++mapped_calls;
+    };
+
+    if (group_size == 0) {
+        const auto encoding = static_cast<gguf::Encoding>(bits);
+        const auto format = gguf::layout(encoding);
+        const bool nonlinear = encoding == gguf::Encoding::iq4_nl;
+        if (format.columns != 32 || (!nonlinear && format.bits == 0) ||
+            positions > std::numeric_limits<int32_t>::max() / head_width) {
+            throw std::runtime_error("unsupported GGUF PLE row encoding or token count");
+        }
+        const int row_bytes = head_width / format.columns * format.bytes;
+        Array packed(mx::allocator::malloc(size_t(positions) * row_bytes),
+                     {positions, row_bytes}, mx::uint8);
+        pack(packed.data<uint8_t>(), nullptr, nullptr);
+        if (!nonlinear) {
+            const auto parts = gguf::affine(packed, positions * head_width / format.columns,
+                                            encoding, format);
+            const int groups = head_width / format.columns;
+            auto values = mx::dequantize(mx::reshape(parts[0], {positions, groups * format.bits}),
+                                         mx::reshape(parts[1], {positions, groups}),
+                                         mx::reshape(parts[2], {positions, groups}),
+                                         format.columns, format.bits);
+            return mx::reshape(values, {static_cast<int>(tokens.size()), heads * head_width});
+        }
+        if (tokens.size() <= 2) {
+            Array out(mx::allocator::malloc(size_t(positions) * head_width * sizeof(mx::bfloat16_t)),
+                      {static_cast<int>(tokens.size()), heads * head_width}, mx::bfloat16);
+            for (int row = 0; row < positions; ++row) {
+                iq4_nl::dequantize_row_cpu(packed.data<uint8_t>() + size_t(row) * row_bytes,
+                                          head_width,
+                                          out.data<mx::bfloat16_t>() + size_t(row) * head_width);
+            }
+            return out;
+        }
+        return mx::reshape(iq4_nl::dequantize_rows(packed),
+                           {static_cast<int>(tokens.size()), heads * head_width});
+    }
+    if (bits != 4 || (group_size != 32 && group_size != 64) || head_width % group_size != 0) {
+        throw std::runtime_error("unsupported mapped PLE affine layout");
     }
     const int packed_width = head_width * bits / 32;
     const int groups = head_width / group_size;
-    const int positions = static_cast<int>(tokens.size()) * heads;
 
     Array packed(mx::allocator::malloc(size_t(positions) * packed_width * sizeof(uint32_t)),
                  {positions, packed_width}, mx::uint32);
@@ -535,13 +584,7 @@ inline Array mapped_embeddings(const MappedSource& source, std::span<const uint3
                  {positions, groups}, mx::bfloat16);
     Array biases(mx::allocator::malloc(size_t(positions) * groups * sizeof(uint16_t)),
                  {positions, groups}, mx::bfloat16);
-    uint32_t boundary[2]{history[0], history[1]};
-    if (!source.pack(source.tables, &hash, tokens.data(), tokens.size(), eos, boundary,
-                     packed.data<uint8_t>(), scales.data<uint8_t>(), biases.data<uint8_t>())) {
-        throw std::runtime_error("could not gather mapped PLE rows");
-    }
-    history = {boundary[0], boundary[1]};
-    ++mapped_calls;
+    pack(packed.data<uint8_t>(), scales.data<uint8_t>(), biases.data<uint8_t>());
     return mx::reshape(mx::dequantize(packed, scales, biases, group_size, bits),
                        {static_cast<int>(tokens.size()), heads * head_width});
 }

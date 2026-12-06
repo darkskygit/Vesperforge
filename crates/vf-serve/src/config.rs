@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::backend::{Fault, Result};
+use crate::coordinator::TextOptions;
 use crate::protocol::EventCreditBudget;
+use vesperforge::precision::PrecisionMode;
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -24,6 +26,8 @@ pub struct Config {
     pub response_ttl_seconds: u64,
     pub image_ttl_seconds: u64,
     pub drain_seconds: u64,
+    /// A text lane whose client reads no event for this long is cancelled.
+    pub max_stall_seconds: u64,
     pub device_max_wait_ms: u64,
     pub max_active_lanes: usize,
     pub metal_cap_bytes: Option<u64>,
@@ -45,6 +49,13 @@ pub struct TextModelConfig {
     pub checkpoint: PathBuf,
     pub lane_base_bytes: u64,
     pub lane_bytes_per_token: u64,
+    /// Generated tokens a lane reserves memory for beyond its prompt, and the step it
+    /// reserves next whenever it grows past that.
+    #[serde(default = "default_lane_reserve_tokens")]
+    pub lane_reserve_tokens: u64,
+    /// Precision of every lane: auto, exact or fast.
+    #[serde(default)]
+    pub precision: PrecisionMode,
     /// Layout for Hugging Face FP8 and activation-order GPTQ weights: auto, bf16, q8 or oq4.
     #[serde(default)]
     pub convert_target: Option<String>,
@@ -67,6 +78,10 @@ pub struct ImageModelConfig {
     pub lane_wired_bytes: u64,
     #[serde(default = "default_image_peak_bytes")]
     pub lane_peak_bytes: u64,
+}
+
+fn default_lane_reserve_tokens() -> u64 {
+    4096
 }
 
 fn default_image_wired_bytes() -> u64 {
@@ -95,6 +110,7 @@ impl Default for Config {
             response_ttl_seconds: 86400,
             image_ttl_seconds: 3600,
             drain_seconds: 30,
+            max_stall_seconds: 60,
             device_max_wait_ms: 1000,
             max_active_lanes: crate::governor::DEFAULT_MAX_ACTIVE_LANES,
             metal_cap_bytes: None,
@@ -136,6 +152,7 @@ impl Config {
                 self.image_ttl_seconds,
                 self.device_max_wait_ms,
                 self.drain_seconds,
+                self.max_stall_seconds,
             ]
             .contains(&0)
         {
@@ -158,6 +175,9 @@ impl Config {
             max_events: self.max_event_count,
             max_bytes: self.max_event_bytes,
         }
+    }
+    pub fn text_options(&self) -> TextOptions {
+        TextOptions { stall_limit: Duration::from_secs(self.max_stall_seconds) }
     }
     pub(crate) fn response_ttl(&self) -> Duration {
         Duration::from_secs(self.response_ttl_seconds)

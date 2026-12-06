@@ -169,3 +169,203 @@ fn chunked_block_streaming_persists_snapshots_larger_than_ring_capacity() {
         assert_eq!(*block, big_block((idx + 1) * SNAPSHOT_BLOCK));
     }
 }
+
+fn write_safetensors_shard(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])]) {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for &(name, dtype, shape, data) in tensors {
+        header.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [offset, offset + data.len()],
+            }),
+        );
+        offset += data.len();
+    }
+    let mut json = serde_json::Value::Object(header).to_string().into_bytes();
+    while json.len() % 8 != 0 {
+        json.push(b' ');
+    }
+    let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&json);
+    for &(_, _, _, data) in tensors {
+        bytes.extend_from_slice(data);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shards() {
+    use vesperforge::session_cache::weights_fingerprint;
+
+    let ckpt = TempDir::new();
+    let store_dir = TempDir::new();
+    let mut small_bytes = vec![0x11u8; 256 * 1024];
+    // Large shard > 8 MiB with an interior tensor starting away from sample boundaries.
+    let mut pad_a = vec![0x22u8; 4 * 1024 * 1024 + 123];
+    let mut interior = vec![0x33u8; 1024];
+    let pad_b = vec![0x44u8; 5 * 1024 * 1024];
+
+    let write_all = |small: &[u8], pad_a: &[u8], interior: &[u8]| {
+        std::fs::write(
+            ckpt.path().join("config.json"),
+            serde_json::json!({"model_type": "synthetic"}).to_string(),
+        )
+        .unwrap();
+        let small_path = ckpt.path().join("model-00001-of-00002.safetensors");
+        let large_path = ckpt.path().join("model-00002-of-00002.safetensors");
+        write_safetensors_shard(
+            &small_path,
+            &[("model.layers.0.weight", "U8", &[small.len()], small)],
+        );
+        write_safetensors_shard(
+            &large_path,
+            &[
+                ("model.layers.1.pad_a", "U8", &[pad_a.len()], pad_a),
+                ("model.layers.1.interior", "U8", &[interior.len()], interior),
+                ("model.layers.1.pad_b", "U8", &[pad_b.len()], &pad_b),
+            ],
+        );
+        std::fs::write(
+            ckpt.path().join("model.safetensors.index.json"),
+            serde_json::json!({
+                "weight_map": {
+                    "model.layers.0.weight": "model-00001-of-00002.safetensors",
+                    "model.layers.1.pad_a": "model-00002-of-00002.safetensors",
+                    "model.layers.1.interior": "model-00002-of-00002.safetensors",
+                    "model.layers.1.pad_b": "model-00002-of-00002.safetensors",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+
+    write_all(&small_bytes, &pad_a, &interior);
+    let baseline = weights_fingerprint(ckpt.path()).unwrap();
+    let domain = Domain::new(baseline, b"plan".to_vec());
+    let prompt = tokens(5, 600);
+    let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
+    assert!(store(&CacheScope::durable(cache.clone()), &domain, &prompt, 256).0);
+    let cache = reopen(cache, store_dir.path());
+    let scope = CacheScope::durable(cache.clone());
+    assert!(scope.find(&domain, &prompt, &[256]).is_some());
+
+    // Local 1-byte edit in small shard (<= 8 MiB) must invalidate the fingerprint and miss.
+    small_bytes[131_077] ^= 0x01;
+    write_all(&small_bytes, &pad_a, &interior);
+    let small_edited = weights_fingerprint(ckpt.path()).unwrap();
+    assert_ne!(small_edited, baseline);
+    assert!(scope.find(&Domain::new(small_edited, b"plan".to_vec()), &prompt, &[256]).is_none());
+
+    // Restore small shard, then flip bytes in the interior tensor of the > 8 MiB shard.
+    small_bytes[131_077] ^= 0x01;
+    interior[0] ^= 0x01;
+    write_all(&small_bytes, &pad_a, &interior);
+    let large_edited = weights_fingerprint(ckpt.path()).unwrap();
+    assert_ne!(large_edited, baseline);
+    assert!(scope.find(&Domain::new(large_edited, b"plan".to_vec()), &prompt, &[256]).is_none());
+
+    // Same for pad_a start (ensures first byte changes are detected even in large shards).
+    interior[0] ^= 0x01;
+    pad_a[0] ^= 0x01;
+    write_all(&small_bytes, &pad_a, &interior);
+    assert_ne!(weights_fingerprint(ckpt.path()).unwrap(), baseline);
+}
+
+#[test]
+fn effective_weight_precision_switch_rejects_cross_precision_kv_restore() {
+    use vesperforge::quant_config::Quantization;
+    use vesperforge::quant_convert::{Target, cached};
+    use vesperforge::session_cache::{effective_weights_fingerprint, weights_fingerprint};
+
+    let ckpt = TempDir::new();
+    let quant_cache = TempDir::new();
+    let store_dir = TempDir::new();
+
+    let (n, k) = (128usize, 128usize);
+    let codes: Vec<u8> = (0..n * k).map(|i| ((i * 19 + 3) as u8) & 0x7e).collect();
+    let scales: Vec<u8> = [0.01f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(
+        ckpt.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "synthetic",
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    write_safetensors_shard(
+        &ckpt.path().join("model-00001-of-00001.safetensors"),
+        &[
+            ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[n, k], &codes),
+            ("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[1, 1], &scales),
+        ],
+    );
+    std::fs::write(
+        ckpt.path().join("model.safetensors.index.json"),
+        serde_json::json!({
+            "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors",
+                "model.layers.0.self_attn.q_proj.weight_scale_inv": "model-00001-of-00001.safetensors",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let raw_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(ckpt.path().join("config.json")).unwrap()).unwrap();
+    let source_quant = Quantization::from_config(&raw_cfg).unwrap();
+    let source_weights = weights_fingerprint(ckpt.path()).unwrap();
+    let accepts = |name: &str| name.starts_with("language_model.");
+    let gib = 1u64 << 30;
+
+    let domain_for_target = |target: Target| -> Domain {
+        let converted = cached(ckpt.path(), &source_quant, &accepts, target, 64 * gib, quant_cache.path())
+            .unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(converted.join("config.json")).unwrap()).unwrap();
+        let converted_quant = Quantization::from_config(&cfg).unwrap();
+        let index: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(converted.join("model.safetensors.index.json")).unwrap(),
+        )
+        .unwrap();
+        let names: Vec<String> = index["weight_map"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let layouts = converted_quant
+            .packed_layouts(names.iter().map(String::as_str))
+            .unwrap();
+        let effective_target = index["metadata"]["conversion_target"].as_str();
+        let effective = effective_weights_fingerprint(
+            effective_target,
+            source_quant.native_defaults(),
+            &source_quant.source,
+            &layouts,
+        );
+        Domain::with_effective_weights(source_weights, effective, b"plan".to_vec())
+    };
+
+    let bf16_domain = domain_for_target(Target::Bf16);
+    let q8_domain = domain_for_target(Target::Q8);
+
+    let prompt = tokens(11, 600);
+    let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
+    assert!(store(&CacheScope::durable(cache.clone()), &bf16_domain, &prompt, 256).0);
+    let cache = reopen(cache, store_dir.path());
+    let scope = CacheScope::durable(cache.clone());
+
+    assert!(scope.find(&bf16_domain, &prompt, &[256]).is_some());
+    assert!(
+        scope.find(&q8_domain, &prompt, &[256]).is_none(),
+        "switching conversion precision on the same checkpoint must not restore stale KV snapshots"
+    );
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+}

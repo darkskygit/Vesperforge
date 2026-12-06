@@ -35,11 +35,12 @@ everywhere.
   ragged cohorts without padding, schedule longest remaining work first so
   concurrent streams converge together, and interleave chunk by chunk with
   active generation so a 1M-token prompt never stalls live streams.
-- **Zero double-residency memory management.** On SafeTensors checkpoints,
-  large embedding and Engram tables stay resident while memory headroom allows,
-  and automatically stream from disk via `F_NOCACHE` async lookahead or evict
-  mid-run without dropping active sessions when unified memory tightens (GGUF
-  PLE tables remain resident). Multi-turn context snapshots stream chunk by
+- **Zero double-residency memory management.** Large embedding and Engram PLE
+  tables (SafeTensors and GGUF `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
+  `Q8_0`) stay resident while memory headroom allows, and automatically stream
+  the original packed blocks from disk via `F_NOCACHE` async lookahead or evict
+  mid-run without dropping active sessions when unified memory tightens.
+  Multi-turn context snapshots stream chunk by
   chunk into `F_NOCACHE` segment files so unified memory never holds a second
   copy in the OS page cache. Subsystem details live in
   [`docs/architecture.md`](docs/architecture.md) and [`docs/`](docs).
@@ -297,8 +298,11 @@ preserving exact receptive-field halos and global SE statistics across tiles.
 Exposes OpenAI-compatible `POST /v1/responses` (SSE), `GET /v1/responses`
 (WebSocket mode with `generate: false` prewarm, `store: false` encrypted
 ephemeral state and `response.interrupt`), `POST /v1/chat/completions`,
-streaming parallel tool calls across all four text dialects, JSON Schema
-constrained decoding, `POST /v1/images/generations`,
+concurrent batched text scheduling (shared ragged cohort prefill, `2W` MTP
+decode verification, per-lane non-finite isolation on plain decode and
+Flash/Qwen4 MTP, and incremental lane memory reservation), streaming parallel
+tool calls across all four text dialects,
+JSON Schema constrained decoding, `POST /v1/images/generations`,
 `POST /vf/v1/images/upscale` and asynchronous `/vf/v1/image-jobs`. See
 [`docs/text-api.md`](docs/text-api.md), [`docs/runtime.md`](docs/runtime.md)
 and [`docs/operations.md`](docs/operations.md) for the wire contract and daemon

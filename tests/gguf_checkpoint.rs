@@ -192,6 +192,35 @@ fn cli_renders_embedded_bpe_and_tiktoken_without_sidecars() {
 }
 
 #[test]
+fn engram_split_gguf_keeps_iq4_nl_block_geometry() {
+    let fixture = Fixture::new("engram");
+    let first = fixture.0.join("model-00001-of-00002.gguf");
+    let second = fixture.0.join("model-00002-of-00002.gguf");
+    let first_metadata = [
+        ("general.architecture", Metadata::Text("qwen4exp")),
+        ("split.count", Metadata::U32(2)),
+        ("split.no", Metadata::U32(0)),
+        ("split.tensors.count", Metadata::U32(1)),
+        ("qwen4exp.ple.layers", Metadata::U32s(&[1])),
+    ];
+    let second_metadata = [
+        ("split.count", Metadata::U32(2)),
+        ("split.no", Metadata::U32(1)),
+    ];
+    let weights: Vec<u8> = (0..256 * 72).map(|i| (i % 251) as u8).collect();
+    gguf(&first, 3, &first_metadata, &[]);
+    gguf(&second, 3, &second_metadata, &[
+        ("per_layer_token_embd.weight", &[128, 256], 20, &weights),
+    ]);
+    let checkpoint = Checkpoint::open(&second).unwrap();
+    assert_eq!(checkpoint.resident_bytes(), weights.len() as u64);
+    // The parser measures raw 18-byte blocks and rejects missing tail data.
+    let len = fs::metadata(&second).unwrap().len();
+    fs::OpenOptions::new().write(true).open(&second).unwrap().set_len(len - 1).unwrap();
+    assert!(Checkpoint::open(&first).err().unwrap().to_string().contains("truncated GGUF tensor"));
+}
+
+#[test]
 fn validates_v2_shard_set_and_truncated_tensor_range() {
     let root = Fixture::new("shards");
     let paths = [

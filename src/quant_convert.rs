@@ -18,7 +18,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use serde_json::{Value, json};
@@ -65,7 +68,7 @@ impl FromStr for Target {
 }
 
 impl Target {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Bf16 => "bf16",
@@ -613,7 +616,8 @@ fn run(
     Ok((with_expert_banks(layouts)?, target))
 }
 
-/// Convert `path` while loading and hand each converted projection to `adopt`.
+/// Convert `path` while loading, hand each converted projection to `adopt`, and return the
+/// converted layouts together with the resolved conversion target.
 pub(crate) fn stream(
     path: &Path,
     quant: &Quantization,
@@ -621,42 +625,150 @@ pub(crate) fn stream(
     target: Target,
     host_bytes: u64,
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
-) -> Result<Layouts, String> {
+) -> Result<(Layouts, Target), String> {
     let mut sink = |batch: &Batch, _last: bool| {
         adopt(batch.as_ptr())?;
         batch.clear();
         Ok(())
     };
-    run(path, quant, accepts, target, host_bytes, &mut sink).map(|(layouts, _)| layouts)
+    run(path, quant, accepts, target, host_bytes, &mut sink)
 }
 
-/// The cache directory for `path` and `target`: a SHA-256 over the conversion recipe, the
-/// checkpoint configuration and each shard's name, length and header. Payload bytes are not
-/// hashed, so the key costs one header read per shard.
-fn cache_key(path: &Path, target: Target, host_bytes: u64) -> Result<String, String> {
+fn hash_optional_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update(&[1]);
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => hasher.update(&[0]),
+    }
+}
+
+fn hash_job(hasher: &mut Sha256, job: &Job) {
+    match job {
+        Job::Keep { source, output } => {
+            hasher.update(&[0]);
+            hash_optional_str(hasher, Some(source));
+            hash_optional_str(hasher, Some(output));
+        }
+        Job::Awq { prefix, output } => {
+            hasher.update(&[1]);
+            hash_optional_str(hasher, Some(prefix));
+            hash_optional_str(hasher, Some(output));
+        }
+        Job::Gptq { prefix, output } => {
+            hasher.update(&[2]);
+            hash_optional_str(hasher, Some(prefix));
+            hash_optional_str(hasher, Some(output));
+        }
+        Job::Fp8 { prefix, weight, output, scale } => {
+            hasher.update(&[3]);
+            hash_optional_str(hasher, Some(prefix));
+            hash_optional_str(hasher, Some(weight));
+            hash_optional_str(hasher, Some(output));
+            hash_optional_str(hasher, Some(scale));
+        }
+        Job::Fp4 { prefix, output, weight, scales, global } => {
+            hasher.update(&[4]);
+            hash_optional_str(hasher, Some(prefix));
+            hash_optional_str(hasher, Some(output));
+            hash_optional_str(hasher, Some(weight));
+            hash_optional_str(hasher, Some(scales));
+            match global {
+                None => hasher.update(&[0]),
+                Some(Global::Multiply(name)) => {
+                    hasher.update(&[1]);
+                    hash_optional_str(hasher, Some(name));
+                }
+                Some(Global::Divide(name)) => {
+                    hasher.update(&[2]);
+                    hash_optional_str(hasher, Some(name));
+                }
+            }
+        }
+    }
+}
+
+/// The cache directory for `path`, `quant`, `accepts` and `target`: a SHA-256 over the
+/// conversion recipe, quantization settings, tensor selection plan, checkpoint configuration,
+/// shard headers and deterministic weight payload bytes.
+fn cache_key(
+    path: &Path,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"vf-quant-cache-v1\0");
+    hasher.update(b"vf-quant-cache-v2\0");
     hasher.update(target.name().as_bytes());
+    hasher.update(&[0]);
     if target == Target::Auto {
         hasher.update(&host_bytes.to_le_bytes());
+    }
+    match quant.defaults {
+        Some(spec) => {
+            hasher.update(&[1]);
+            crate::session_cache::hash_quant_spec(&mut hasher, spec);
+        }
+        None => hasher.update(&[0]),
+    }
+    crate::session_cache::hash_quant_source(&mut hasher, &quant.source);
+    hasher.update(&(quant.overrides.len() as u64).to_le_bytes());
+    for (prefix, spec) in &quant.overrides {
+        hash_optional_str(&mut hasher, Some(prefix));
+        match spec {
+            Some(spec) => {
+                hasher.update(&[1]);
+                crate::session_cache::hash_quant_spec(&mut hasher, *spec);
+            }
+            None => hasher.update(&[0]),
+        }
     }
     let config = fs::read(path.join("config.json")).map_err(|err| err.to_string())?;
     hasher.update(&(config.len() as u64).to_le_bytes());
     hasher.update(&config);
+    let index_path = path.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let index = fs::read(&index_path).map_err(|err| err.to_string())?;
+        hasher.update(&[1]);
+        hasher.update(&(index.len() as u64).to_le_bytes());
+        hasher.update(&index);
+    } else {
+        hasher.update(&[0]);
+    }
     let (reader, files) = Reader::open(path)?;
+    let tensors = reader.tensors();
     for (file, source) in files.iter().zip(&reader.shards) {
         hasher.update(file.as_bytes());
         hasher.update(&[0]);
         let header = source.header();
         hasher.update(&header.file_len.to_le_bytes());
+        hasher.update(&header.data_start.to_le_bytes());
         for (name, meta) in &header.tensors {
             hasher.update(name.as_bytes());
+            hasher.update(&[0]);
             hasher.update(meta.raw_dtype.as_bytes());
+            hasher.update(&[0]);
             for dim in &meta.shape {
                 hasher.update(&(*dim as u64).to_le_bytes());
             }
             hasher.update(&meta.file_offset_start.to_le_bytes());
+            hasher.update(&meta.file_offset_end.to_le_bytes());
+            hasher.update(&[u8::from(accepts(name))]);
+            hash_optional_str(&mut hasher, canonical(name, accepts).as_deref());
         }
+        crate::session_cache::hash_safetensors_shard_body(&path.join(file), header, &mut hasher)
+            .map_err(|err| err.to_string())?;
+    }
+    let plan = plan(quant, &tensors, accepts)?;
+    hasher.update(&plan.sizes.kept.to_le_bytes());
+    hasher.update(&plan.sizes.decoded.to_le_bytes());
+    hasher.update(&(plan.jobs.len() as u64).to_le_bytes());
+    for (shard, job) in &plan.jobs {
+        hasher.update(&(*shard as u64).to_le_bytes());
+        hash_job(&mut hasher, job);
     }
     Ok(hex_sha256(&hasher.finalize()))
 }
@@ -698,9 +810,64 @@ fn converted_config(raw: &Value, layouts: &Layouts) -> Value {
     config
 }
 
+struct TempWork(Option<PathBuf>);
+
+impl TempWork {
+    fn create(cache: &Path, key: &str) -> Result<Self, String> {
+        static WORK_SEQ: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = cache.join(format!("{key}.partial.{pid}.{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(Some(dir))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("{}: {err}", dir.display())),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("work directory active")
+    }
+
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempWork {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Remove abandoned `{key}.partial.{pid}.{seq}` staging directories whose owning process is
+/// no longer running, leaving active concurrent conversions untouched.
+fn sweep_stale_partials(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Some((_, rest)) = text.rsplit_once(".partial.") else { continue };
+        let Some((pid_str, _)) = rest.split_once('.') else { continue };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else { continue };
+        if pid <= 0 {
+            continue;
+        }
+        let alive = unsafe { libc::kill(pid, 0) == 0 }
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+        if !alive {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Return the MLX checkpoint directory for `path`, converting it into `cache` first when
 /// no committed conversion exists there.
-pub(crate) fn cached(
+pub fn cached(
     path: &Path,
     quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
@@ -708,16 +875,15 @@ pub(crate) fn cached(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let key = cache_key(path, target, host_bytes)?;
+    let key = cache_key(path, quant, accepts, target, host_bytes)?;
     let done = cache.join(&key);
     if done.join("READY").is_file() {
         return Ok(done);
     }
-    let work = cache.join(format!("{key}.partial"));
-    if work.exists() {
-        fs::remove_dir_all(&work).map_err(|err| format!("{}: {err}", work.display()))?;
-    }
-    fs::create_dir_all(&work).map_err(|err| format!("{}: {err}", work.display()))?;
+    fs::create_dir_all(cache).map_err(|err| format!("{}: {err}", cache.display()))?;
+    sweep_stale_partials(cache);
+    let mut work_guard = TempWork::create(cache, &key)?;
+    let work = work_guard.path().to_path_buf();
     let mut weight_map = BTreeMap::new();
     let mut shard = 0usize;
     let mut flush = |batch: &Batch, last: bool| -> Result<(), String> {
@@ -756,11 +922,22 @@ pub(crate) fn cached(
     let config = converted_config(&raw, &layouts);
     write_synced(&work.join("config.json"), config.to_string().as_bytes())?;
     write_synced(&work.join("READY"), key.as_bytes())?;
-    if done.exists() {
-        fs::remove_dir_all(&done).map_err(|err| format!("{}: {err}", done.display()))?;
+    if done.join("READY").is_file() {
+        return Ok(done);
     }
-    fs::rename(&work, &done).map_err(|err| format!("{}: {err}", done.display()))?;
-    Ok(done)
+    match fs::rename(&work, &done) {
+        Ok(()) => {
+            work_guard.keep();
+            Ok(done)
+        }
+        Err(err) => {
+            if done.join("READY").is_file() {
+                Ok(done)
+            } else {
+                Err(format!("{}: {err}", done.display()))
+            }
+        }
+    }
 }
 
 fn cstring(value: &str) -> Result<CString, String> {
@@ -1143,7 +1320,7 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
             let mut adopted = 0;
-            let layouts = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
+            let (layouts, _) = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
                 assert!(!batch.is_null());
                 adopted += 1;
                 Ok(())
@@ -1207,7 +1384,7 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(fp8_dir.join("config.json")).unwrap()).unwrap(),
             ).unwrap();
-            let layouts = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
+            let (layouts, _) = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
             assert_eq!(
                 layouts.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj"),
                 Some(&QuantSpec::affine(64, 4))
@@ -1222,6 +1399,126 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
             let _ = fs::remove_dir_all(&fp8_dir);
+        }
+
+        #[test]
+        fn quant_convert_cache_distinguishes_isomorphic_weights_and_accepts_filters() {
+            let (n, k) = (128usize, 128usize);
+            let codes_a = vec![0x38u8; n * k];
+            let mut codes_b = codes_a.clone();
+            codes_b[n * k / 2 + 17] ^= 0x11;
+            let scales = floats(&[0.01]);
+            let mtp_weight = halves(&vec![0x3c00u16; 64 * 128]);
+            let make_shards = |codes: Vec<u8>| {
+                vec![vec![
+                    tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[n, k], codes),
+                    tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[1, 1], scales.clone()),
+                    tensor("mtp.fc.weight", "BF16", &[64, 128], mtp_weight.clone()),
+                ]]
+            };
+            let cfg = json!({"model_type": "synthetic", "quantization_config":
+                {"quant_method": "fp8", "weight_block_size": [128, 128]}});
+            let dir_a = scratch("iso-a");
+            let dir_b = scratch("iso-b");
+            write_checkpoint(&dir_a, cfg.clone(), make_shards(codes_a.clone()));
+            write_checkpoint(&dir_b, cfg, make_shards(codes_b.clone()));
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(dir_a.join("config.json")).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let cache = scratch("iso-cache");
+            let _ = fs::remove_dir_all(&cache);
+
+            let accepts_base = |name: &str| name.starts_with("language_model.model.");
+            let out_a = cached(&dir_a, &quant, &accepts_base, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let out_b = cached(&dir_b, &quant, &accepts_base, Target::Bf16, 64 * GIB, &cache).unwrap();
+            assert_ne!(out_a, out_b, "isomorphic weight edits must not collide in quant cache");
+
+            let tensors_a = read_cache(&out_a);
+            let tensors_b = read_cache(&out_b);
+            let q_name = "language_model.model.layers.0.self_attn.q_proj.weight";
+            assert_ne!(tensors_a[q_name].2, tensors_b[q_name].2);
+            assert!(!tensors_a.contains_key("language_model.mtp.fc.weight"));
+
+            let accepts_mtp = |name: &str| accepts_base(name) || name.starts_with("language_model.mtp.");
+            let out_a_mtp = cached(&dir_a, &quant, &accepts_mtp, Target::Bf16, 64 * GIB, &cache).unwrap();
+            assert_ne!(out_a_mtp, out_a, "distinct accepts filters must not share quant cache");
+            let tensors_a_mtp = read_cache(&out_a_mtp);
+            assert!(tensors_a_mtp.contains_key("language_model.mtp.fc.weight"));
+            assert_eq!(tensors_a_mtp[q_name].2, tensors_a[q_name].2);
+
+            let _ = fs::remove_dir_all(&dir_a);
+            let _ = fs::remove_dir_all(&dir_b);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn quant_convert_concurrent_cold_cache_preserves_published_dir() {
+            use std::os::unix::fs::MetadataExt;
+            use std::sync::{Arc, Barrier};
+
+            let (n, k) = (128usize, 128usize);
+            let codes: Vec<u8> = (0..n * k).map(|i| ((i * 29) as u8) & 0x7e).collect();
+            let shards = vec![vec![
+                tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[n, k], codes),
+                tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[1, 1], floats(&[0.02])),
+            ]];
+            let dir = scratch("race");
+            write_checkpoint(
+                &dir,
+                json!({"model_type": "synthetic", "quantization_config":
+                    {"quant_method": "fp8", "weight_block_size": [128, 128]}}),
+                shards,
+            );
+            let quant = Arc::new(
+                Quantization::from_config(
+                    &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
+                )
+                .unwrap(),
+            );
+            let cache = scratch("race-cache");
+            let _ = fs::remove_dir_all(&cache);
+
+            let workers = 6usize;
+            let barrier = Arc::new(Barrier::new(workers));
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let dir = dir.clone();
+                    let cache = cache.clone();
+                    let quant = quant.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        cached(&dir, &quant, &accepts, Target::Q8, 64 * GIB, &cache)
+                    })
+                })
+                .collect();
+
+            let mut outputs = Vec::with_capacity(workers);
+            for handle in handles {
+                outputs.push(handle.join().unwrap().unwrap());
+            }
+            let published = &outputs[0];
+            assert!(outputs.iter().all(|path| path == published));
+            assert!(published.join("READY").is_file());
+            let published_ino = fs::metadata(published).unwrap().ino();
+            let tensors = read_cache(published);
+            assert!(tensors.contains_key("language_model.model.layers.0.self_attn.q_proj.weight"));
+
+            let leftovers: Vec<_> = fs::read_dir(&cache)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".partial"))
+                .collect();
+            assert!(leftovers.is_empty(), "stale partial directories remained: {leftovers:?}");
+
+            // Another call after publication never replaces or deletes the published inode.
+            let again = cached(&dir, &quant, &accepts, Target::Q8, 64 * GIB, &cache).unwrap();
+            assert_eq!(again, *published);
+            assert_eq!(fs::metadata(&again).unwrap().ino(), published_ino);
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
         }
     }
 

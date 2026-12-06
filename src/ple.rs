@@ -8,6 +8,7 @@ use crate::{
     engram_stream::{
         DEFAULT_PLE_CACHE_MIB, EngramStreamBuilder, FilePool, TensorRange, cache_limit_bytes,
     },
+    gguf::Encoding,
     mapped_safetensors::{Entry, Header, invalid},
 };
 #[cfg(test)]
@@ -27,6 +28,7 @@ pub(crate) enum Layout {
     Q4G32Width160,
     Q4G32Width128,
     Q4G64Width128,
+    Gguf { width: usize, encoding: Encoding },
 }
 
 impl Layout {
@@ -39,10 +41,22 @@ impl Layout {
         }
     }
 
+    pub(crate) fn from_gguf(width: usize, encoding: Encoding) -> Option<Self> {
+        if matches!(width, 128 | 160)
+            && matches!(encoding, Encoding::Iq4Nl | Encoding::Q4_0 | Encoding::Q4_1 |
+                                  Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q8_0)
+        {
+            Some(Self::Gguf { width, encoding })
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn head_width(self) -> usize {
         match self {
             Self::Q4G32Width160 => 160,
             Self::Q4G32Width128 | Self::Q4G64Width128 => 128,
+            Self::Gguf { width, .. } => width,
         }
     }
 
@@ -50,11 +64,17 @@ impl Layout {
         match self {
             Self::Q4G32Width160 | Self::Q4G32Width128 => 32,
             Self::Q4G64Width128 => 64,
+            Self::Gguf { .. } => 0,
         }
     }
 
     pub(crate) fn bits(self) -> i32 {
-        4
+        match self {
+            // A zero group size identifies raw GGUF rows. Pass the encoding in
+            // the field used for the bit width by affine sources.
+            Self::Gguf { encoding, .. } => encoding as i32,
+            _ => 4,
+        }
     }
 
     pub(crate) fn columns(self) -> [usize; 3] {
@@ -62,11 +82,18 @@ impl Layout {
             Self::Q4G32Width160 => [20, 5, 5],
             Self::Q4G32Width128 => [16, 4, 4],
             Self::Q4G64Width128 => [16, 2, 2],
+            Self::Gguf { width, encoding } => {
+                let (block, bytes) = encoding.block();
+                [width / block as usize * bytes as usize, 0, 0]
+            }
         }
     }
 
     pub(crate) fn row_bytes(self) -> [usize; 3] {
         let cols = self.columns();
+        if self.group_size() == 0 {
+            return cols;
+        }
         std::array::from_fn(|i| cols[i] * COMPONENTS[i].2)
     }
 
@@ -74,6 +101,18 @@ impl Layout {
         let [w, s, b] = self.row_bytes();
         w + s + b
     }
+}
+
+pub(crate) fn split_table_ranges(table: TensorRange) -> Box<[TensorRange]> {
+    let rows = table.rows / SHARDS;
+    (0..SHARDS)
+        .map(|shard| TensorRange {
+            file: table.file.clone(),
+            start: table.start + shard * rows * table.row_bytes,
+            row_bytes: table.row_bytes,
+            rows,
+        })
+        .collect()
 }
 
 pub(crate) fn prefix(layer: usize) -> String {
@@ -228,12 +267,9 @@ impl Loader {
             .into_iter()
             .map(|[w, s, b]| Some([w?, s?, b?]))
             .collect::<Option<Box<_>>>()?;
-        let table_bytes: u64 = shards
-            .iter()
-            .flat_map(|comps| comps.iter())
-            .map(TensorRange::byte_len)
-            .sum();
-        builder.add_layer(layer_idx, self.layout, rows, shards);
+        let ranges: Box<[_]> = shards.into_vec().into_iter().flatten().collect();
+        let table_bytes = ranges.iter().map(TensorRange::byte_len).sum();
+        builder.add_layer(layer_idx, self.layout, rows, ranges);
         Some(table_bytes)
     }
 
@@ -449,12 +485,12 @@ mod tests {
     ) -> [Vec<u8>; 3] {
         let hash = hash();
         let binding = &engine.bindings()[binding_idx];
-        let layout = Layout::for_geometry(
-            binding.head_width as usize,
-            binding.group_size,
-            binding.bits,
-        )
-        .unwrap();
+        let width = binding.head_width as usize;
+        let layout = if binding.group_size == 0 {
+            Layout::from_gguf(width, Encoding::new(binding.bits as u32).unwrap())
+        } else {
+            Layout::for_geometry(width, binding.group_size, binding.bits)
+        }.unwrap();
         let [weight_bytes, scale_bytes, bias_bytes] = layout.row_bytes();
         let mut output = layout
             .row_bytes()
@@ -487,8 +523,16 @@ mod tests {
                     eos,
                     history.as_mut_ptr(),
                     w[start * HEADS * weight_bytes..].as_mut_ptr(),
-                    s[start * HEADS * scale_bytes..].as_mut_ptr(),
-                    b[start * HEADS * bias_bytes..].as_mut_ptr(),
+                    if s.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        s[start * HEADS * scale_bytes..].as_mut_ptr()
+                    },
+                    if b.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        b[start * HEADS * bias_bytes..].as_mut_ptr()
+                    },
                 ));
             }
             start += count;
@@ -498,6 +542,60 @@ mod tests {
         }
         assert_eq!(start, tokens.len());
         output
+    }
+
+    #[test]
+    fn engram_iq4_nl_preserves_raw_rows_and_clock_hits() {
+        let tmp = Fixture::new();
+        for (id, width) in [128, 160].into_iter().enumerate() {
+            let layout = Layout::from_gguf(width, Encoding::Iq4Nl).unwrap();
+            let row_bytes = layout.total_row_bytes();
+            // The GGUF tensor starts inside a page and some rows straddle a page.
+            let start = 96;
+            let mut data = vec![0; start];
+            for shard in 0..SHARDS {
+                for row in 0..ROWS {
+                    data.extend((0..row_bytes).map(|col| byte(1, shard, 0, row, col)));
+                }
+            }
+            let path = tmp.0.join(format!("{id}.gguf"));
+            std::fs::write(&path, &data).unwrap();
+            let mut builder = EngramStreamBuilder::new(1 << 20);
+            let file = builder
+                .files_mut()
+                .open(File::open(path).unwrap(), data.len())
+                .unwrap();
+            let ranges = split_table_ranges(TensorRange {
+                file,
+                start,
+                row_bytes,
+                rows: SHARDS * ROWS,
+            });
+            builder.add_layer(1, layout, ROWS, ranges);
+            let engine = builder.finish().unwrap();
+            assert_eq!(engine.table_bytes(), (data.len() - start) as u64);
+            assert!(!engine.is_cache_allocated());
+
+            let eos = 248044;
+            let tokens: Vec<u32> = (0..48)
+                .map(|i| if i % 7 == 0 { eos } else { i * 19 })
+                .collect();
+            let expected = reference(1, &hash(), &tokens, eos, layout);
+            assert_eq!(
+                packed(&engine, 0, &tokens, eos, &[tokens.len()], false),
+                expected
+            );
+            let cold = engine.stats();
+            assert!(cold.nocache_pread_calls > 0);
+            assert!(cold.nocache_pread_calls < cold.cache_misses);
+            assert_eq!(packed(&engine, 0, &tokens, eos, &[12, 36], true), expected);
+            let warm = engine.stats();
+            assert_eq!(warm.nocache_pread_calls, cold.nocache_pread_calls);
+            assert_eq!(
+                warm.cache_hits - cold.cache_hits,
+                (tokens.len() * HEADS) as u64
+            );
+        }
     }
 
     #[test]

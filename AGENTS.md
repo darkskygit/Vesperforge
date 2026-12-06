@@ -7,7 +7,7 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 - `src/`: the `vesperforge` crate (root `Cargo.toml`). It owns the CLI (`src/main.rs`), admission, tokenization, chat
   templates and dialects, grammar masks, the streaming tool-call parser, the scheduler (`src/scheduler.rs`,
-  `src/batch.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
+  `src/batch.rs`, `src/text_engine.rs`), precision plans (`src/precision.rs`), the sentinel (`src/sentinel.rs`), the checkpoint load policy
   (`src/load_policy.rs`) and the `F_NOCACHE` context store (`src/context_store/`). `src/bin/` holds the image,
   upscale, benchmark, quality and lossy-gate tools.
 - `crates/vf-serve/`: the `vf-serve` crate. It builds `vesperforge-serve`, the HTTP/SSE and WebSocket Responses API,

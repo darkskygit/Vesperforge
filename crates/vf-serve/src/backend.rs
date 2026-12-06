@@ -2,7 +2,11 @@ use crate::protocol::{ImageSizeSpec, MossLoraLayer, ReplaySeg, SamplingSpec, Sem
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use vesperforge::image_job::ProcessorSpec;
+use vesperforge::{
+    grammar::TokenMask,
+    image_job::ProcessorSpec,
+    text_engine::{LaneSpec, Opened},
+};
 
 #[derive(Clone, Debug)]
 pub struct Fault {
@@ -127,15 +131,46 @@ pub struct Asset {
     pub bytes: Vec<u8>,
 }
 
-/// Build a device-thread-local session. Preparation must not allocate GPU state.
+/// Build device-thread-local work. Preparation must not allocate GPU state.
 pub struct Prepared<T: ?Sized> {
     pub memory: Memory,
     pub start: Box<dyn FnOnce() -> Result<Box<T>> + Send>,
 }
 
+/// Memory of one text lane: fixed bytes plus bytes per context token. A lane reserves its
+/// prompt and up to `step_tokens` more, and reserves the next step when it grows past that.
+#[derive(Clone, Copy, Debug)]
+pub struct LaneBudget {
+    pub base: u64,
+    pub per_token: u64,
+    pub step_tokens: u64,
+    /// The most context tokens the lane can hold: its prompt and output limit.
+    pub max_tokens: u64,
+}
+
+impl LaneBudget {
+    /// Tokens to reserve for a lane that holds `tokens`.
+    pub fn reserve(&self, tokens: u64) -> u64 {
+        tokens.saturating_add(self.step_tokens).min(self.max_tokens).max(tokens)
+    }
+
+    pub fn memory(&self, tokens: u64) -> Option<Memory> {
+        let bytes = self.per_token.checked_mul(tokens)?.checked_add(self.base)?;
+        Some(Memory { wired: bytes, peak: bytes })
+    }
+}
+
+/// A text request ready for the device thread. Preparation renders and tokenizes the input,
+/// compiles grammars and reads any prompt snapshot on a worker thread.
+pub struct PreparedText {
+    pub lane: LaneSpec,
+    pub budget: LaneBudget,
+    pub run: Box<dyn TextRun>,
+}
+
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
-    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>>;
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
 }
 
 pub trait ImageEngineBackend: Send + Sync + 'static {
@@ -146,7 +181,6 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
 }
 
 pub enum TextStep {
-    Prefill,
     Decode(Vec<SemanticEvent>),
     Finished {
         events: Vec<SemanticEvent>,
@@ -154,14 +188,21 @@ pub enum TextStep {
     },
 }
 
-/// Each call returns after its device completion fence. Events cross the commit
-/// frontier before they leave the backend. Interrupt must release or restore the turn.
-pub trait TextRun {
-    fn advance(&mut self) -> Result<TextStep>;
-    fn interrupt(&mut self) -> SemanticEvent;
-    fn commit(&mut self) -> Result<()> {
-        Ok(())
+/// The protocol state of one text request on the device thread. The scheduler feeds it the
+/// tokens its lane commits, in order, and it decides the events and the end of the response.
+/// Interrupting closes the lane, which leaves nothing to roll back.
+pub trait TextRun: Send {
+    /// The prompt is in the lane and `token` is its first output token.
+    fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep>;
+    /// The next committed output token.
+    fn accept(&mut self, token: u32) -> Result<TextStep>;
+    /// A complete prompt snapshot is stored or queued under `tip`.
+    fn captured(&mut self, _tip: [u8; 32]) {}
+    /// Tokens the output grammar allows next.
+    fn mask(&self) -> Option<Arc<TokenMask>> {
+        None
     }
+    fn interrupt(&mut self) -> SemanticEvent;
 }
 
 pub trait ImageRun {

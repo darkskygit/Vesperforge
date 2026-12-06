@@ -185,7 +185,7 @@ fn host_memory_bytes() -> Option<u64> {
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TextError(pub(crate) String);
 
 impl fmt::Display for TextError {
@@ -195,6 +195,12 @@ impl fmt::Display for TextError {
 }
 
 impl std::error::Error for TextError {}
+
+impl From<&str> for TextError {
+    fn from(message: &str) -> Self {
+        Self(message.into())
+    }
+}
 
 #[derive(Debug)]
 pub struct TextOutput {
@@ -327,6 +333,7 @@ pub struct TextModel {
     glm_prefill_width: Option<usize>,
     streams: usize,
     mtp: bool,
+    effective_weight_fingerprint: [u8; 32],
 }
 
 /// Checkpoint spellings of the Flash head root (oMLX normalizes all of them to `mtp.`).
@@ -385,7 +392,9 @@ impl TextModel {
             || env::var_os("VESPERFORGE_QWEN27_PREFILL_BATCH").is_none_or(|v| v != "0")
     }
 
-    /// Run one ordered cohort and report each session's chunks and optional seed.
+    /// Run one ordered cohort and report each session's chunks and optional seed. An `exact`
+    /// session keeps chunk shapes independent of its siblings: when it leads it runs alone,
+    /// otherwise the `auto` sessions run together and the `exact` ones wait.
     pub fn prefill_cohort(
         &self,
         sessions: &mut [&mut TextSession<'_>],
@@ -396,21 +405,32 @@ impl TextModel {
         }) {
             return Err(TextError("cohort prefill needs up to four pending sessions with one plan".into()));
         }
-        if sessions.len() > 1
-            && sessions.iter().any(|s| s.precision_mode == PrecisionMode::Exact)
-        {
-            // Exact mode keeps each session's prefill chunk shapes independent of sibling lanes.
-            let mut outcomes = self.prefill_cohort_with_streams(&mut sessions[..1], 1)?;
-            outcomes.resize(sessions.len(), CohortPrefill::default());
-            return Ok(outcomes);
+        let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
+        if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
+            return self.prefill_cohort_lanes(sessions);
         }
-        self.prefill_cohort_with_streams(sessions, self.streams.max(sessions.len()))
+        let run: Vec<usize> = if exact(&*sessions[0]) {
+            vec![0]
+        } else {
+            (0..sessions.len()).filter(|&lane| !exact(&*sessions[lane])).collect()
+        };
+        let mut group: Vec<&mut TextSession<'_>> = sessions
+            .iter_mut()
+            .enumerate()
+            .filter(|(lane, _)| run.contains(lane))
+            .map(|(_, session)| &mut **session)
+            .collect();
+        let ran = self.prefill_cohort_lanes(&mut group)?;
+        let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
+        for (lane, outcome) in run.into_iter().zip(ran) {
+            outcomes[lane] = outcome;
+        }
+        Ok(outcomes)
     }
 
-    fn prefill_cohort_with_streams(
+    fn prefill_cohort_lanes(
         &self,
         sessions: &mut [&mut TextSession<'_>],
-        stream_budget: usize,
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
@@ -423,7 +443,7 @@ impl TextModel {
                     self.kind(),
                     env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
                     host_memory_bytes(),
-                    stream_budget,
+                    sessions.len(),
                 ),
                 env::var_os("VESPERFORGE_FLASH_COHORT_ROWS").as_deref(),
                 env::var_os("VESPERFORGE_FLASH_COHORT_SEG").as_deref(),
@@ -731,6 +751,12 @@ impl TextModel {
             streams: mode.streams(),
             mtp,
             spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
+            effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
+                None,
+                defaults,
+                &quant.source,
+                &BTreeMap::new(),
+            ),
         };
         if flash_next {
             if matches!(mode, LoadMode::Batch(_)) {
@@ -862,6 +888,12 @@ impl TextModel {
             mtp,
             glm_prefill_width: Some(width),
             streams: 1,
+            effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
+                None,
+                defaults,
+                &quant.source,
+                &BTreeMap::new(),
+            ),
         };
         let sort_prefill = crate::glm53::sort_prefill(width);
         let own_conv_tail = crate::glm53::own_conv_tail(width);
@@ -905,19 +937,67 @@ impl TextModel {
         }
     }
 
-    fn finish_gguf(self, checkpoint: &gguf::Checkpoint, dir: Option<&Path>) -> Result<Self, TextError> {
+    fn finish_gguf(
+        mut self,
+        checkpoint: &gguf::Checkpoint,
+        dir: Option<&Path>,
+    ) -> Result<Self, TextError> {
         let model = self.native.as_ptr();
         unsafe { vf_text_model_set_routing(model, &self.routing) };
+        let standby = if self.stream_mode == StreamMode::Never {
+            None
+        } else {
+            checkpoint.prepare_ple_stream()?
+        };
+        let stream_at_load = standby.is_some() && {
+            let table_bytes = checkpoint.resident_ple_bytes();
+            let backbone = checkpoint.resident_bytes().saturating_sub(table_bytes);
+            engram_stream::should_stream_at_load(
+                self.stream_mode,
+                backbone,
+                table_bytes,
+                self.streams,
+                crate::bench_memory::wired_limits(),
+            )
+        };
+
         let global_cache = quant_convert::options().cache;
         let dir = dir.or(global_cache.as_deref());
-        let cache = dir.map(|dir| checkpoint.cache_path(dir, self.mtp)).transpose()?;
-        let loaded = cache.as_ref().is_some_and(|path| path.is_file() && gguf::load_cache(model, path).is_ok());
-        if !loaded {
-            checkpoint.load_weights(model, self.mtp)?;
+        let full_cache = dir.map(|dir| checkpoint.cache_path(dir, self.mtp)).transpose()?;
+        let cache = full_cache.as_ref().map(|path| {
+            if stream_at_load {
+                path.with_extension("stream.safetensors")
+            } else {
+                path.clone()
+            }
+        });
+        let try_cache = |path: &Path| path.is_file() && gguf::load_cache(model, path).is_ok();
+        let loaded = cache.as_deref().is_some_and(try_cache);
+        let loaded_full = !loaded && stream_at_load && full_cache.as_deref().is_some_and(try_cache);
+        if !loaded && !loaded_full {
+            checkpoint.load_weights(model, self.mtp, stream_at_load)?;
         }
+        if let Some(engine) = standby {
+            if stream_at_load {
+                engine.activate();
+            }
+            self.set_engram_stream(engine, stream_at_load);
+            self.has_standby_tables = !stream_at_load;
+        }
+        if loaded_full {
+            // Drop the lazy cache tensors before model validation can materialize them.
+            let mut freed = 0;
+            native_call(|err, cap| unsafe {
+                vf_text_evict_resident_tables(model, &mut freed, err, cap)
+            })?;
+        }
+        self.resident_tables_evicted
+            .store(!self.has_standby_tables, Ordering::Release);
         native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
-        if let (Some(dir), Some(path)) = (dir, cache.filter(|_| !loaded))
-            && checkpoint.cache_path(dir, self.mtp)? == path
+        if !loaded
+            && !loaded_full
+            && let (Some(dir), Some(full_cache), Some(path)) = (dir, full_cache, cache)
+            && checkpoint.cache_path(dir, self.mtp)? == full_cache
         {
             gguf::save_cache(model, &path)?;
         }
@@ -939,6 +1019,7 @@ impl TextModel {
         let cached: Quantization;
         // The native model starts from these defaults. A converted cache names every packed
         // tensor explicitly, so its own defaults never apply.
+        let source_quant = quant;
         let defaults = quant.native_defaults();
         let hf_convert = quant.source.needs_conversion()
             || (quant.defaults.is_none()
@@ -953,9 +1034,21 @@ impl TextModel {
             let options = quant_convert::options();
             let host = host_memory_bytes().unwrap_or(0);
             let Some(cache) = options.cache else {
-                let layouts = quant_convert::stream(path, quant, &accepts, options.target, host,
-                    &mut |batch| model.adopt(batch).map_err(|err| err.0))
-                    .map_err(|err| file_error(path, err))?;
+                let (layouts, picked) = quant_convert::stream(
+                    path,
+                    quant,
+                    &accepts,
+                    options.target,
+                    host,
+                    &mut |batch| model.adopt(batch).map_err(|err| err.0),
+                )
+                .map_err(|err| file_error(path, err))?;
+                model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
+                    Some(picked.name()),
+                    defaults,
+                    &source_quant.source,
+                    &layouts,
+                );
                 model.send_layouts(&layouts, defaults)?;
                 native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
                 return Ok(model);
@@ -1002,6 +1095,17 @@ impl TextModel {
             let layouts = quant
                 .packed_layouts(shards.values().flatten().map(String::as_str))
                 .map_err(TextError)?;
+            let conversion_target = if hf_convert {
+                index.metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
+            } else {
+                None
+            };
+            model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
+                conversion_target,
+                defaults,
+                &source_quant.source,
+                &layouts,
+            );
             model.send_layouts(&layouts, defaults)?;
             let mut shards = shards
                 .into_iter()
@@ -1108,6 +1212,12 @@ impl TextModel {
             let layouts = quant
                 .packed_layouts(header.tensors.keys().map(String::as_str).filter(|name| accepts(name)))
                 .map_err(TextError)?;
+            model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
+                None,
+                defaults,
+                &source_quant.source,
+                &layouts,
+            );
             model.send_layouts(&layouts, defaults)?;
             let mut names = Vec::new();
             if !ple_layers.is_empty() {
@@ -1535,6 +1645,51 @@ impl TextModel {
         self.max_context
     }
 
+    /// Digest of the loaded weights' effective quantization layout and conversion target.
+    pub fn effective_weight_fingerprint(&self) -> [u8; 32] {
+        self.effective_weight_fingerprint
+    }
+
+    /// Build the disk KV snapshot [`Domain`](crate::session_cache::Domain) for `session` from
+    /// the source checkpoint digest and this model's effective post-load weight identity.
+    pub fn session_cache_domain(
+        &self,
+        source_weights: [u8; 32],
+        session: &TextSession<'_>,
+    ) -> crate::session_cache::Domain {
+        self.layout()
+            .session_cache_domain(source_weights, session.plan, session.mtp, false)
+    }
+
+    /// The prefill chunk grid of every session of this model. It depends on the model and the
+    /// host only, never on how many sessions run, so snapshot keys stay stable under load.
+    fn prefill_schedule(&self) -> PrefillChunks {
+        if self.is_flash_next() {
+            flash_prefill_chunk(
+                self.kind,
+                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
+                host_memory_bytes(),
+                1,
+            )
+        } else if self.kind == ModelKind::Qwen27 {
+            qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
+        } else if let Some(width) = self.glm_prefill_width {
+            PrefillChunks::Full(width)
+        } else {
+            PrefillChunks::Full(PREFILL_CHUNK)
+        }
+    }
+
+    /// What preparing a request needs to know about this model away from its device thread.
+    pub fn layout(&self) -> TextLayout {
+        TextLayout {
+            kind: self.kind,
+            mtp: self.mtp,
+            schedule: self.prefill_schedule(),
+            effective_weights: self.effective_weight_fingerprint,
+        }
+    }
+
     pub fn session(&self, context_len: usize) -> Result<TextSession<'_>, TextError> {
         if !(1..=self.max_context).contains(&context_len) {
             return Err(TextError(format!(
@@ -1593,6 +1748,89 @@ impl TextModel {
 impl Drop for TextModel {
     fn drop(&mut self) {
         unsafe { vf_text_model_free(self.native.as_ptr()) }
+    }
+}
+
+/// The parts of a loaded model that decide snapshot keys and lane plans. It is plain data, so
+/// request preparation can read snapshots on a worker thread instead of the device thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextLayout {
+    kind: ModelKind,
+    mtp: bool,
+    schedule: PrefillChunks,
+    effective_weights: [u8; 32],
+}
+
+impl TextLayout {
+    pub fn kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    /// Whether the model loaded its MTP head.
+    pub fn mtp_loaded(&self) -> bool {
+        self.mtp
+    }
+
+    /// Digest of the loaded weights' effective quantization layout and conversion target.
+    pub fn effective_weight_fingerprint(&self) -> [u8; 32] {
+        self.effective_weights
+    }
+
+    /// Build the disk KV snapshot [`Domain`](crate::session_cache::Domain) for a session with
+    /// `plan`, `mtp` and `ragged` cohort history.
+    pub fn session_cache_domain(
+        &self,
+        source_weights: [u8; 32],
+        plan: Plan,
+        mtp: bool,
+        ragged: bool,
+    ) -> crate::session_cache::Domain {
+        crate::session_cache::Domain::with_effective_weights(
+            source_weights,
+            self.effective_weights,
+            self.snapshot_identity(plan, mtp, ragged),
+        )
+    }
+
+    /// Snapshot identity of a session with `plan` that runs an MTP timeline when `mtp`.
+    /// `ragged` marks state that a multi-session cohort shaped: some chunk of it did not run
+    /// alone on the model's grid. A canonical identity has the bytes of
+    /// [`TextSession::snapshot_identity`], and a ragged one adds a byte, so exact sessions
+    /// never read ragged state.
+    pub fn snapshot_identity(&self, plan: Plan, mtp: bool, ragged: bool) -> Vec<u8> {
+        let (kind, width) = match self.schedule {
+            PrefillChunks::Bounded(width) => (0_u8, width),
+            PrefillChunks::Full(width) => (1_u8, width),
+        };
+        let mut bytes = Vec::with_capacity(47);
+        bytes.extend_from_slice(&plan.for_prefill().bits().to_le_bytes());
+        bytes.push(kind);
+        bytes.extend_from_slice(&(width as u64).to_le_bytes());
+        bytes.push(u8::from(mtp));
+        bytes.extend_from_slice(&self.effective_weights);
+        if ragged {
+            bytes.push(1);
+        }
+        bytes
+    }
+
+    /// Chunk boundaries of a `len`-token text prefill where a snapshot can start: the
+    /// 256-aligned starts of every chunk after the first, in ascending order.
+    pub fn prefill_boundaries(&self, len: usize) -> Vec<usize> {
+        let mut boundaries = Vec::new();
+        let mut start = 0;
+        while start < len {
+            if start > 0 && start.is_multiple_of(SNAPSHOT_BLOCK) {
+                boundaries.push(start);
+            }
+            start = self.schedule.end(start, len);
+        }
+        boundaries
+    }
+
+    /// The start of the last chunk of a `len`-token prefill when a snapshot can end there.
+    pub fn snapshot_point(&self, len: usize) -> Option<usize> {
+        self.prefill_boundaries(len).last().copied().filter(|&at| self.schedule.end(at, len) == len)
     }
 }
 
@@ -1666,6 +1904,18 @@ struct TextPrefill {
     next_position: i32,
     schedule: PrefillChunks,
     cursor: usize,
+    /// A cohort segment ends here instead of crossing it, so a snapshot can be exported.
+    stop: Option<usize>,
+}
+
+impl TextPrefill {
+    /// Where a cohort segment that starts at `cursor` must end at the latest.
+    fn segment_end(&self, cursor: usize) -> usize {
+        match self.stop {
+            Some(stop) if cursor < stop => stop,
+            _ => self.tokens.len(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1692,14 +1942,14 @@ fn flash_cohort_tail_layout(
     }
     let rems: Vec<usize> = pending
         .iter()
-        .map(|p| p.tokens.len().saturating_sub(p.cursor))
+        .map(|p| p.segment_end(p.cursor).saturating_sub(p.cursor))
         .collect();
     if rems.iter().all(|&rem| (1..=1024).contains(&rem)) && rems.iter().sum::<usize>() <= 4096 {
         return Some(
             pending
                 .iter()
                 .enumerate()
-                .map(|(lane, p)| (lane, p.cursor..p.tokens.len()))
+                .map(|(lane, p)| (lane, p.cursor..p.segment_end(p.cursor)))
                 .collect(),
         );
     }
@@ -1737,10 +1987,11 @@ fn cohort_lrf_enabled() -> bool {
 }
 
 fn cohort_step_rows(p: &TextPrefill, cursor: usize, max_segment: usize, full_segments: bool) -> usize {
+    let limit = p.segment_end(cursor);
     let end = if full_segments && matches!(p.schedule, PrefillChunks::Full(_)) {
-        p.tokens.len()
+        limit
     } else {
-        p.schedule.end(cursor, p.tokens.len())
+        p.schedule.end(cursor, p.tokens.len()).min(limit)
     };
     (end - cursor).min(max_segment)
 }
@@ -1950,6 +2201,20 @@ impl TextSession<'_> {
         self.consumed
     }
 
+    /// Context slots left for decoded tokens.
+    pub fn context_left(&self) -> usize {
+        self.context_len - self.consumed
+    }
+
+    /// Keep cohort segments of the running prefill from crossing the start of its last
+    /// chunk, so a snapshot of the prompt can be exported there.
+    pub fn hold_snapshot_point(&mut self) {
+        let layout = self.model.layout();
+        if let Some(p) = &mut self.pending_prefill {
+            p.stop = layout.snapshot_point(p.tokens.len()).filter(|&at| at > p.cursor);
+        }
+    }
+
     /// Decode `token` once with `candidate` and once with the exact plan from the same state,
     /// compare both readouts on the device and keep the exact state. Returns the exact greedy
     /// token. `target`, when given, scores the next token's likelihood under both plans.
@@ -2080,6 +2345,7 @@ impl TextSession<'_> {
             positions,
             next_position,
             cursor: 0,
+            stop: None,
         });
         Ok(())
     }
@@ -2089,16 +2355,7 @@ impl TextSession<'_> {
     /// restored at one of them and prefilled from there runs the same chunks as a prefill
     /// from zero, so its outputs match bit for bit.
     pub fn prefill_boundaries(&self, len: usize) -> Vec<usize> {
-        let schedule = self.prefill_schedule();
-        let mut boundaries = Vec::new();
-        let mut start = 0;
-        while start < len {
-            if start > 0 && start.is_multiple_of(SNAPSHOT_BLOCK) {
-                boundaries.push(start);
-            }
-            start = schedule.end(start, len);
-        }
-        boundaries
+        self.model.layout().prefill_boundaries(len)
     }
 
     /// The token count at a 256-aligned chunk boundary of a running text prefill, and whether
@@ -2121,18 +2378,10 @@ impl TextSession<'_> {
     }
 
     /// Bytes that decide whether a snapshot of this session fits another session: the
-    /// prefill precision plan, the chunk schedule and the MTP head.
+    /// prefill precision plan, the chunk schedule, the MTP head and the model's effective
+    /// weight identity.
     pub fn snapshot_identity(&self) -> Vec<u8> {
-        let (kind, width) = match self.prefill_schedule() {
-            PrefillChunks::Bounded(width) => (0_u8, width),
-            PrefillChunks::Full(width) => (1_u8, width),
-        };
-        let mut bytes = Vec::with_capacity(14);
-        bytes.extend_from_slice(&self.plan.for_prefill().bits().to_le_bytes());
-        bytes.push(kind);
-        bytes.extend_from_slice(&(width as u64).to_le_bytes());
-        bytes.push(u8::from(self.mtp));
-        bytes
+        self.model.layout().snapshot_identity(self.plan, self.mtp, false)
     }
 
     /// Export the session at the snapshot point `length`: one block record for each end in
@@ -2201,6 +2450,7 @@ impl TextSession<'_> {
             positions,
             next_position,
             cursor: restored,
+            stop: None,
         });
         Ok(())
     }
@@ -2281,20 +2531,7 @@ impl TextSession<'_> {
     }
 
     fn prefill_schedule(&self) -> PrefillChunks {
-        if self.model.is_flash_next() {
-            flash_prefill_chunk(
-                self.model.kind,
-                env::var_os("VESPERFORGE_FLASH_PREFILL_CHUNK").as_deref(),
-                host_memory_bytes(),
-                self.model.streams,
-            )
-        } else if self.model.kind == ModelKind::Qwen27 {
-            qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
-        } else if let Some(width) = self.model.glm_prefill_width {
-            PrefillChunks::Full(width)
-        } else {
-            PrefillChunks::Full(PREFILL_CHUNK)
-        }
+        self.model.prefill_schedule()
     }
 
     fn complete_prefill(&mut self, consumed: usize, next_position: i32) {
@@ -2701,6 +2938,12 @@ impl<'a> TextSession<'a> {
     pub fn model(&self) -> &'a TextModel {
         self.model
     }
+
+    /// Build the disk KV snapshot [`Domain`](crate::session_cache::Domain) for this session from
+    /// the source checkpoint digest and the owning model's effective post-load weight identity.
+    pub fn session_cache_domain(&self, source_weights: [u8; 32]) -> crate::session_cache::Domain {
+        self.model.session_cache_domain(source_weights, self)
+    }
 }
 
 impl Drop for TextSession<'_> {
@@ -3088,8 +3331,16 @@ impl Config {
     }
 }
 
+#[derive(Deserialize, Default)]
+struct IndexMetadata {
+    #[serde(default)]
+    conversion_target: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct Index {
+    #[serde(default)]
+    metadata: Option<Box<IndexMetadata>>,
     weight_map: BTreeMap<String, String>,
 }
 
@@ -3802,6 +4053,7 @@ mod tests {
             positions: vec![[0; 3]; len],
             cursor,
             next_position: len as i32,
+            stop: None,
         };
         let long = prompt(6_000, 1024, 4096);
         let unaligned_tail = prompt(1200, 1024, 1024);
@@ -3852,6 +4104,7 @@ mod tests {
             positions: Vec::new(),
             cursor: 0,
             next_position: len as i32,
+            stop: None,
         }).collect();
         let mut steps = Vec::new();
         loop {
@@ -3902,7 +4155,7 @@ mod tests {
         // The fixed rotation drains the shortest GLM prompt long before the others.
         let mut prompts: Vec<_> = glm.iter().map(|&len| TextPrefill {
             schedule: PrefillChunks::Full(1024), tokens: vec![0; len], positions: Vec::new(),
-            cursor: 0, next_position: len as i32,
+            cursor: 0, next_position: len as i32, stop: None,
         }).collect();
         let mut rotation_steps = 0;
         while prompts.iter().all(|p| p.cursor < p.tokens.len()) {
@@ -3914,6 +4167,64 @@ mod tests {
             rotation_steps += 1;
         }
         assert!(rotation_steps + 8 <= steps.len());
+    }
+
+    #[test]
+    fn layout_identity_marks_ragged_state_and_keeps_canonical_bytes() {
+        let layout = TextLayout {
+            kind: ModelKind::Qwen4Moe35B,
+            mtp: true,
+            schedule: PrefillChunks::Full(4096),
+            effective_weights: [0xAB; 32],
+        };
+        let mut canonical = Plan::EXACT.bits().to_le_bytes().to_vec();
+        canonical.push(1);
+        canonical.extend_from_slice(&4096_u64.to_le_bytes());
+        canonical.push(1);
+        canonical.extend_from_slice(&[0xAB; 32]);
+        assert_eq!(layout.snapshot_identity(Plan::EXACT, true, false), canonical);
+        assert_ne!(layout.snapshot_identity(Plan::EXACT, true, true), canonical);
+        assert_ne!(layout.snapshot_identity(Plan::EXACT, false, false), canonical);
+        let other = TextLayout { effective_weights: [0xCD; 32], ..layout };
+        assert_ne!(
+            layout.snapshot_identity(Plan::EXACT, true, false),
+            other.snapshot_identity(Plan::EXACT, true, false),
+        );
+        assert_ne!(
+            layout.session_cache_domain([7; 32], Plan::EXACT, true, false),
+            other.session_cache_domain([7; 32], Plan::EXACT, true, false),
+        );
+        assert_ne!(
+            layout.session_cache_domain([7; 32], Plan::EXACT, true, false),
+            layout.session_cache_domain([7; 32], Plan::EXACT, true, true),
+        );
+        assert_eq!(layout.prefill_boundaries(10_000), [4096, 8192]);
+        assert_eq!(layout.snapshot_point(10_000), Some(8192));
+        // A last chunk that starts off the 256-token grid has no snapshot point.
+        let bounded = TextLayout { schedule: PrefillChunks::Bounded(1000), ..layout };
+        assert_eq!(bounded.snapshot_point(1500), None);
+    }
+
+    #[test]
+    fn cohort_segments_stop_at_the_snapshot_point() {
+        let prompt = |len, cursor, stop| TextPrefill {
+            schedule: PrefillChunks::Full(4096),
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            next_position: len as i32,
+            cursor,
+            stop,
+        };
+        let held = prompt(10_000, 4096, Some(8192));
+        let free = prompt(10_000, 4096, None);
+        assert_eq!(cohort_step_rows(&held, 4096, 8192, true), 4096);
+        assert_eq!(cohort_step_rows(&free, 4096, 8192, true), 5904);
+        // Past the stop the segment runs to the end of the prompt.
+        assert_eq!(cohort_step_rows(&held, 8192, 8192, true), 1808);
+        // A short tail cohort ends each held lane at its stop.
+        let a = prompt(1300, 768, Some(1024));
+        let b = prompt(900, 512, None);
+        assert_eq!(flash_cohort_tail_layout(&[&a, &b], 4096), Some(vec![(0, 768..1024), (1, 512..900)]));
     }
 
     #[test]
@@ -3936,6 +4247,7 @@ mod tests {
                 next_position: len as i32,
                 schedule,
                 cursor: 0,
+                stop: None,
             };
             let pending = vec![&prompt; width];
             assert_eq!(
@@ -3950,6 +4262,7 @@ mod tests {
             next_position: 9000,
             schedule: PrefillChunks::Bounded(1024),
             cursor: 8192,
+            stop: None,
         };
         assert_eq!(cohort_layout_with_max(&[&bounded], 1, 8192, 8192, true), [(0, 8192..8448)]);
     }
@@ -4204,6 +4517,7 @@ mod tests {
             glm_prefill_width: None,
             streams: 1,
             mtp: false,
+            effective_weight_fingerprint: [0; 32],
         };
         model.load_shard(&path, &names).unwrap();
         model.set_engram_stream(engine, false);
@@ -4218,5 +4532,97 @@ mod tests {
         assert!(!model.evict_resident_tables().unwrap());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn text_model_session_cache_domain_distinguishes_effective_weights() {
+        use crate::quant_config::{QuantSpec, Source};
+        use crate::session_cache::{CacheScope, SessionCache, effective_weights_fingerprint};
+
+        let make_model = |target: &str, layouts: &BTreeMap<String, QuantSpec>| {
+            let plan = [1u8, 3u8];
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe {
+                vf_text_model_new(
+                    plan.as_ptr(),
+                    plan.len(),
+                    248_044,
+                    8,
+                    true,
+                    64,
+                    4,
+                    0,
+                    false,
+                    false,
+                    &mut native,
+                    err,
+                    cap,
+                )
+            })
+            .unwrap();
+            TextModel {
+                native: NonNull::new(native).unwrap(),
+                routing: KernelRouting::from_env(),
+                vocab_size: 248_320,
+                max_context: 4096,
+                spatial_merge_size: 2,
+                kind: ModelKind::Qwen4Moe35B,
+                ple_tables: None,
+                glm_embedding: None,
+                stream_mode: StreamMode::Auto,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                has_standby_tables: false,
+                resident_tables_evicted: AtomicBool::new(true),
+                last_memory_probe_ns: AtomicU64::new(0),
+                last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None,
+                streams: 1,
+                mtp: false,
+                effective_weight_fingerprint: effective_weights_fingerprint(
+                    Some(target),
+                    QuantSpec::affine(64, 4),
+                    &Source::Fp8 { block: Some([128, 128]) },
+                    layouts,
+                ),
+            }
+        };
+
+        let bf16_model = make_model("bf16", &BTreeMap::new());
+        let mut q8_layouts = BTreeMap::new();
+        q8_layouts.insert("language_model.model.layers.0.self_attn.q_proj".into(), QuantSpec::affine(64, 8));
+        let q8_model = make_model("q8", &q8_layouts);
+        assert_ne!(bf16_model.effective_weight_fingerprint(), q8_model.effective_weight_fingerprint());
+
+        let dir = std::env::temp_dir().join(format!("vf-text-domain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = std::sync::Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let source_weights = [42u8; 32];
+        let prompt: Vec<u32> = (0..512).collect();
+
+        let bf16_session = bf16_model.session(1024).unwrap();
+        let q8_session = q8_model.session(1024).unwrap();
+        let bf16_domain = bf16_model.session_cache_domain(source_weights, &bf16_session);
+        let q8_domain = q8_model.session_cache_domain(source_weights, &q8_session);
+        assert_ne!(bf16_session.snapshot_identity(), q8_session.snapshot_identity());
+        assert_eq!(bf16_session.snapshot_identity().len(), q8_session.snapshot_identity().len());
+
+        let block = vec![1u8; 4096];
+        let anchor = vec![2u8; 4096];
+        assert!(scope.store(&bf16_domain, &prompt, 256, |ends, sink| {
+            ends.iter().all(|&end| sink(SnapshotRecord::Block { end: end as usize, bytes: &block }))
+                && sink(SnapshotRecord::Anchor { end: 256, bytes: &anchor })
+        }).is_some());
+        drop(scope);
+        std::sync::Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let reopened = std::sync::Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(reopened.clone());
+        assert!(scope.find(&bf16_domain, &prompt, &[256]).is_some());
+        assert!(scope.find(&q8_domain, &prompt, &[256]).is_none());
+        drop(scope);
+        std::sync::Arc::into_inner(reopened).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

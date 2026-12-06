@@ -153,15 +153,20 @@ pub struct LoadPolicyInput {
 }
 
 impl LoadPolicyInput {
-    /// The server has no per-run flags: it loads as an `auto` run.
-    pub fn serve() -> Self {
+    /// Server load policy for `precision`.
+    pub fn serve_with_precision(precision: PrecisionMode) -> Self {
         Self {
             entry: Entry::Serve,
-            precision: PrecisionMode::Auto,
+            precision,
             mtp: false,
             glm_sparse_nax: false,
             comparison: false,
         }
+    }
+
+    /// Default `auto` server load policy.
+    pub fn serve() -> Self {
+        Self::serve_with_precision(PrecisionMode::Auto)
     }
 }
 

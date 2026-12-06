@@ -18,17 +18,24 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async,
     tungstenite::{Message, client::IntoClientRequest},
 };
+use vesperforge::{
+    precision::{Plan, PrecisionMode},
+    text_engine::{LaneSpec, Opened, Readout, SessionOpen},
+};
 use vf_serve::{
     App,
     backend::{
-        Asset, ContextScope, ContextStoreBackend, ImageEngineBackend, ImageJob, ImageRun, Memory,
-        Model, Prepared, Result, TextEngineBackend, TextRequest, TextRun, TextStep,
+        Asset, ContextScope, ContextStoreBackend, ImageEngineBackend, ImageJob, ImageRun,
+        LaneBudget, Memory, Model, Prepared, PreparedText, Result, TextEngineBackend, TextRequest,
+        TextRun, TextStep,
     },
     config::Config,
-    coordinator::Coordinator,
+    coordinator::{Coordinator, TextOptions},
     governor::DualGateBudget,
     protocol::{OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent as E, StopReason},
 };
+
+mod support;
 
 #[derive(Default)]
 struct Mock {
@@ -61,7 +68,7 @@ impl TextEngineBackend for Backend {
         }]
     }
 
-    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>> {
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         let array = request.input.as_array();
         let input = request.input.as_str().unwrap_or_default().to_owned();
         let has_image = array.is_some_and(|items| {
@@ -76,35 +83,46 @@ impl TextEngineBackend for Backend {
             assert_eq!(last.tip, Some([4; 32]));
             assert_eq!(last.replay.first().unwrap().token_ids, [11, 45]);
         }
-        let schema = match request.sampling.contract {
+        let schema = match &request.sampling.contract {
             OutputContract::JsonSchema {
                 canonical_schema_json,
                 ..
             } => {
-                *self.0.captured_schema.lock().unwrap() = Some(canonical_schema_json);
+                *self.0.captured_schema.lock().unwrap() = Some(canonical_schema_json.clone());
                 true
             }
             _ => false,
         };
-        let mock = self.0.clone();
-        Ok(Prepared {
-            memory: Memory { wired: 2, peak: 5 },
-            start: Box::new(move || {
-                Ok(Box::new(TextFixture {
-                    mock,
-                    id: request.id,
-                    input,
-                    step: 0,
-                    history,
-                    has_image,
-                    schema,
-                    generate: request.generate,
-                    calls: if request.parallel_tool_calls {
-                        request.tools.len().min(2)
-                    } else {
-                        request.tools.len().min(1)
-                    },
-                }))
+        let calls = if request.parallel_tool_calls {
+            request.tools.len().min(2)
+        } else {
+            request.tools.len().min(1)
+        };
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![1; 10],
+                    context: None,
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Auto,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots: None,
+                },
+                readout: Readout { spec: request.sampling, mask: None },
+                limit: if request.generate { 1000 } else { 0 },
+            },
+            budget: LaneBudget { base: 5, per_token: 0, step_tokens: 16, max_tokens: 1010 },
+            run: Box::new(TextFixture {
+                mock: self.0.clone(),
+                id: request.id,
+                input,
+                step: 0,
+                history,
+                has_image,
+                schema,
+                generate: request.generate,
+                calls,
             }),
         })
     }
@@ -136,6 +154,24 @@ fn end(output_tokens: u64) -> E {
 }
 
 impl TextRun for TextFixture {
+    fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
+        self.advance()
+    }
+
+    fn accept(&mut self, _: u32) -> Result<TextStep> {
+        self.advance()
+    }
+
+    fn interrupt(&mut self) -> E {
+        self.mock.rolled_back.fetch_add(1, Ordering::Relaxed);
+        E::Interrupted {
+            output_tokens: 0,
+            rolled_back_to_turn_start: true,
+        }
+    }
+}
+
+impl TextFixture {
     fn advance(&mut self) -> Result<TextStep> {
         self.step += 1;
         if self.step == 1 {
@@ -224,14 +260,6 @@ impl TextRun for TextFixture {
             terminal: end(2),
         })
     }
-
-    fn interrupt(&mut self) -> E {
-        self.mock.rolled_back.fetch_add(1, Ordering::Relaxed);
-        E::Interrupted {
-            output_tokens: 0,
-            rolled_back_to_turn_start: true,
-        }
-    }
 }
 
 impl ImageEngineBackend for Backend {
@@ -313,8 +341,15 @@ impl Harness {
             ..Config::default()
         };
         let mock = Arc::new(Mock::default());
-        let device =
-            Coordinator::new(budget, Duration::from_millis(150), move || available).unwrap();
+        let device = Coordinator::with_text(
+            budget,
+            Duration::from_millis(150),
+            move || available,
+            Memory::default(),
+            TextOptions { stall_limit: Duration::from_secs(30) },
+            || Ok(Box::new(support::Mock::new().0)),
+        )
+        .unwrap();
         let backend = Arc::new(Backend(mock.clone()));
         let app = App::with_context(
             config,

@@ -63,13 +63,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let text = Arc::new(NativeText::load(model).map_err(fault)?);
             let wired = config.metal_cap_bytes;
             let cache = config.mlx_cache_limit_bytes;
+            let lanes = config.max_active_lanes;
             let init = text.clone();
-            let device = Coordinator::with_device(
+            let device = Coordinator::with_text(
                 budget,
                 wait,
                 host_available_bytes,
                 text.resident_memory(),
-                move || init.start_device(wired, cache),
+                config.text_options(),
+                move || init.start_device(wired, cache, lanes),
             )?;
             (text, device)
         }

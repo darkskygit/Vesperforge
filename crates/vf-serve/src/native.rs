@@ -8,6 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -16,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
-    session_cache::{self, CacheScope, Domain, SessionCache},
+    session_cache::{self, CacheScope, SessionCache},
     dialect::{
         self, AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
         ToolCallItem, ToolDef,
@@ -29,6 +30,7 @@ use vesperforge::{
         ReferenceRole, UpscaleSpec, UpscalerRegistry,
     },
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
+    precision::PrecisionMode,
     moss::{
         DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossModel,
         MossRunRequest, OwnedMossRun,
@@ -37,15 +39,18 @@ use vesperforge::{
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
     stream_parser::{ParserConfig, Step, StreamParser},
-    text::{SavepointId, TextModel, TextSession},
+    text::{CohortPrefill, MtpStep, TextError, TextLayout, TextModel},
+    text_engine::{
+        self, Device, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
+    },
     upscale::{self, RunOptions, Tiling},
 };
 
 use crate::{
     backend::{
         Asset, ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, ImageJob, ImageRun,
-        Memory, Model, NoContextStore, Prepared, Result, TextEngineBackend, TextRequest, TextRun,
-        TextStep, Turn,
+        LaneBudget, Memory, Model, NoContextStore, Prepared, PreparedText, Result,
+        TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
     },
     config::{ImageModelConfig, TextModelConfig},
 };
@@ -216,7 +221,11 @@ pub struct NativeText {
     vocab_size: usize,
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
+    lane_reserve_tokens: u64,
+    precision: PrecisionMode,
     checkpoint_bytes: u64,
+    /// Set once the device thread loads the model, with the lanes one batched call takes.
+    layout: OnceLock<(TextLayout, usize)>,
 }
 
 pub struct NoText;
@@ -226,7 +235,7 @@ impl TextEngineBackend for NoText {
     fn models(&self) -> Vec<Model> {
         Vec::new()
     }
-    fn prepare(&self, _: TextRequest) -> Result<Prepared<dyn TextRun>> {
+    fn prepare(&self, _: TextRequest) -> Result<PreparedText> {
         Err(unavailable())
     }
 }
@@ -256,10 +265,14 @@ fn unsupported(message: &str) -> Fault {
 
 impl NativeText {
     pub fn load(config: TextModelConfig) -> Result<Self> {
-        if config.id.is_empty() || config.lane_base_bytes == 0 || config.lane_bytes_per_token == 0 {
+        if config.id.is_empty()
+            || config.lane_base_bytes == 0
+            || config.lane_bytes_per_token == 0
+            || config.lane_reserve_tokens < 2
+        {
             return Err(Fault::new(
                 "invalid_config",
-                "A model ID and nonzero lane estimates are required",
+                "A model ID, nonzero lane estimates and a lane reserve of two or more tokens are required",
             ));
         }
         let target = match config.convert_target.as_deref() {
@@ -359,7 +372,10 @@ impl NativeText {
             vocab_size,
             lane_base_bytes: config.lane_base_bytes,
             lane_bytes_per_token: config.lane_bytes_per_token,
+            lane_reserve_tokens: config.lane_reserve_tokens,
+            precision: config.precision,
             checkpoint_bytes,
+            layout: OnceLock::new(),
         })
     }
 
@@ -382,14 +398,20 @@ impl NativeText {
     }
 
     /// Called on the device owner before any session is created. Limits left open by the
-    /// configuration take the checkpoint's defaults; GLM loads long indexed NAX prefill and
-    /// its NextN head, degrading to a plain load when a richer loader fails.
-    pub fn start_device(&self, wired_limit: Option<u64>, cache_limit: Option<u64>) -> Result<()> {
+    /// configuration take the checkpoint's defaults. The model loads for `lanes` concurrent
+    /// lanes, so batch kernels are chosen before the load-time prewarm. A loader that fails
+    /// gives way to the next weaker one: the MTP head goes first, then the NAX route.
+    pub fn start_device(
+        &self,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+        lanes: usize,
+    ) -> Result<Box<dyn Device>> {
         unsafe extern "C" {
             fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
         }
         let policy = load_policy::resolve(
-            &LoadPolicyInput::serve(),
+            &LoadPolicyInput::serve_with_precision(self.precision),
             &Checkpoint::probe(&self.checkpoint),
             &EnvKnobs::from_env(),
         );
@@ -406,18 +428,25 @@ impl NativeText {
                 "MLX rejected an allocator limit",
             ));
         }
-        let (_, mut model) = policy
-            .load
-            .load_single_with_fallback(&self.checkpoint)
-            .map_err(|error| {
-                eprintln!("Checkpoint initialization failed: {error}");
-                unavailable()
-            })?;
-        if model.is_flash_next() {
-            let _ = model.enable_flash_batch_defaults();
-        }
-        MODELS.with(|slot| *slot.borrow_mut() = Some((self.checkpoint.clone(), Rc::new(model))));
-        Ok(())
+        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
+        let mut load = policy.load;
+        let model = loop {
+            match load.load_batch(&self.checkpoint, streams, |_| Ok(())) {
+                Ok(model) => break model,
+                Err(error) => match load.degrade() {
+                    Some(next) => {
+                        eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
+                        load = next;
+                    }
+                    None => {
+                        eprintln!("Checkpoint initialization failed: {error}");
+                        return Err(unavailable());
+                    }
+                },
+            }
+        };
+        let _ = self.layout.set((model.layout(), streams));
+        Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
     }
 }
 
@@ -673,7 +702,8 @@ impl TextEngineBackend for NativeText {
         vec![self.model.clone()]
     }
 
-    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>> {
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let (layout, width) = *self.layout.get().ok_or_else(unavailable)?;
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
@@ -784,7 +814,7 @@ impl TextEngineBackend for NativeText {
             })
             .transpose()
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-        let special = !request.sampling.is_greedy_unconstrained() || grammar.is_some();
+        let greedy = request.sampling.is_greedy_unconstrained() && grammar.is_none();
         let parser = self.dialect.as_ref().map(|dialect| {
             StreamParser::new(ParserConfig {
                 dialect: dialect.clone(),
@@ -797,85 +827,75 @@ impl TextEngineBackend for NativeText {
             })
         });
 
-        let memory = self
-            .lane_bytes_per_token
-            .checked_mul(size)
-            .and_then(|v| v.checked_add(self.lane_base_bytes))
-            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
-        let checkpoint = self.checkpoint.clone();
-        let chat = self.chat.clone();
         let explicit_limit = !request.generate || request.sampling.max_output_tokens.is_some();
-        let sampling = request.sampling;
-        let cache = self.weights.zip(request.context_store.session_scope(&request.scope));
-        Ok(Prepared {
-            memory: Memory {
-                wired: memory,
-                peak: memory,
-            },
-            start: Box::new(move || {
-                let model = MODELS.with(|cache| {
-                    cache
-                        .borrow()
-                        .as_ref()
-                        .filter(|(path, _)| *path == checkpoint)
-                        .map(|(_, model)| model.clone())
-                        .ok_or_else(unavailable)
-                })?;
-                let mut snapshots = None;
-                let mut tip = None;
-                let mut cached_tokens = 0;
-                let prompt = ids.clone();
-                let session = OwnedSession::try_new(model, |model| {
-                    let mut session = if explicit_limit {
-                        model.session(size as usize)?
-                    } else {
-                        model.session_unbounded()?
-                    };
-                    session.set_stop_ids(&terminal);
-                    if model.mtp_loaded() && !special {
-                        let _ = session.enable_mtp();
-                    }
-                    if let Some((weights, scope)) = cache {
-                        let domain = Domain::new(weights, session.snapshot_identity());
-                        let boundaries = session.prefill_boundaries(ids.len());
-                        if let Some(restored) = scope.find(&domain, &ids, &boundaries)
-                            && restored.start(&mut session, ids.clone()).is_ok()
-                        {
-                            cached_tokens = restored.end as u64;
-                            tip = Some(restored.tip);
-                        }
-                        snapshots = Some((scope, domain));
-                    }
-                    if cached_tokens == 0 {
-                        session.start_text_prefill(ids)?;
-                    }
-                    Ok::<_, vesperforge::text::TextError>(session)
-                })
-                .map_err(|_| unavailable())?;
-                let decoder = Decoder::new(chat.clone(), |chat| {
-                    let mut decoder = chat.tokenizer.decode_stream(true);
-                    Box::new(move |id| decoder.step(id))
-                });
-                Ok(Box::new(NativeRun {
-                    session,
-                    chat,
-                    decoder,
-                    parser,
-                    constraint: grammar.map(Constraint::new),
-                    sampling,
-                    stop_rules,
-                    id: request.id,
-                    input_tokens: count,
-                    cached_tokens,
+        let plan = text_engine::lane_plan(
+            layout.kind(),
+            layout.mtp_loaded(),
+            self.precision,
+            size as usize,
+            width,
+        );
+        let mtp = text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        let snapshots = self
+            .weights
+            .zip(request.context_store.session_scope(&request.scope))
+            .map(|(weights, scope)| {
+                let canonical = layout.session_cache_domain(weights, plan, mtp, false);
+                let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+                // Probe snapshot metadata only (zero payload reads). The winning domain's
+                // payload is read on a worker thread only after admission reserves a lease.
+                let boundaries = layout.prefill_boundaries(ids.len());
+                let plan = text_engine::pick_snapshot(
+                    self.precision,
+                    scope.probe(&canonical, &ids, &boundaries),
+                    || scope.probe_ragged(&canonical, &ragged, &ids, &boundaries),
+                    |plan| plan.end,
+                );
+                Snapshots { scope, canonical, ragged, plan, restored: None }
+            });
+        let constraint = grammar.map(Constraint::new);
+        let readout = Readout {
+            mask: constraint.as_ref().map(Constraint::mask),
+            spec: request.sampling,
+        };
+        let chat = self.chat.clone();
+        let decoder = Decoder::new(chat.clone(), |chat| {
+            let mut decoder = chat.tokenizer.decode_stream(true);
+            Box::new(move |id| decoder.step(id))
+        });
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: ids,
+                    context: explicit_limit.then_some(size as usize),
+                    stop_ids: terminal,
+                    mode: self.precision,
+                    plan,
+                    mtp,
                     snapshots,
-                    prompt,
-                    tip,
-                    limit,
-                    next: None,
-                    anchor: None,
-                    tokens: Vec::new(),
-                    text: String::new(),
-                }))
+                },
+                readout,
+                limit,
+            },
+            budget: LaneBudget {
+                base: self.lane_base_bytes,
+                per_token: self.lane_bytes_per_token,
+                step_tokens: self.lane_reserve_tokens,
+                max_tokens: size,
+            },
+            run: Box::new(NativeRun {
+                chat,
+                decoder,
+                parser,
+                constraint,
+                stop_rules,
+                id: request.id,
+                input_tokens: count,
+                cached_tokens: 0,
+                tip: None,
+                limit,
+                tokens: Vec::new(),
+                text: String::new(),
             }),
         })
     }
@@ -888,19 +908,55 @@ fn context_error() -> Fault {
     )
 }
 
-thread_local! {
-    static MODELS: RefCell<Option<(PathBuf, Rc<TextModel>)>> = const { RefCell::new(None) };
-}
-
 self_cell::self_cell! {
-    struct OwnedSession {
+    /// The loaded model and the sessions of every text lane, on the device thread.
+    struct OwnedDevice {
         owner: Rc<TextModel>,
         #[not_covariant]
-        dependent: TextSession,
+        dependent: ModelDevice,
     }
 }
 
-type Decode<'a> = Box<dyn FnMut(u32) -> tokenizer::CliResult<Option<String>> + 'a>;
+impl Device for OwnedDevice {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+        self.with_dependent_mut(|_, device| device.open(slot, open))
+    }
+    fn close(&mut self, slot: usize) {
+        self.with_dependent_mut(|_, device| device.close(slot));
+    }
+    fn facts(&self, slot: usize) -> Facts {
+        self.with_dependent(|_, device| device.facts(slot))
+    }
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+        self.with_dependent_mut(|_, device| device.prefill(slot, readout))
+    }
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        self.with_dependent_mut(|_, device| device.prefill_cohort(slots))
+    }
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.with_dependent_mut(|_, device| device.decode(lanes))
+    }
+    fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
+        self.with_dependent_mut(|_, device| device.decode_one(slot, token, readout))
+    }
+    fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+        self.with_dependent_mut(|_, device| device.mtp_draft(slot, token))
+    }
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+        self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
+    }
+    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+        self.with_dependent_mut(|_, device| device.capture(slot, ragged))
+    }
+    fn evict(&mut self) -> u64 {
+        self.with_dependent_mut(|_, device| device.evict())
+    }
+    fn now(&self) -> Duration {
+        self.with_dependent(|_, device| device.now())
+    }
+}
+
+type Decode<'a> = Box<dyn FnMut(u32) -> tokenizer::CliResult<Option<String>> + Send + 'a>;
 
 self_cell::self_cell! {
     struct Decoder {
@@ -910,33 +966,25 @@ self_cell::self_cell! {
     }
 }
 
+/// The protocol state of one text response: stop rules, the output grammar, the dialect
+/// parser and the detokenizer.
 struct NativeRun {
-    session: OwnedSession,
     chat: Arc<tokenizer::Chat>,
     decoder: Decoder,
     parser: Option<StreamParser>,
     constraint: Option<Constraint>,
-    sampling: crate::protocol::SamplingSpec,
     stop_rules: StopRules,
     id: String,
     input_tokens: u64,
     /// Prompt tokens restored from a snapshot instead of prefilled.
     cached_tokens: u64,
-    snapshots: Option<(CacheScope, Domain)>,
-    prompt: Vec<u32>,
-    tip: Option<BlockKey>,
+    tip: Option<[u8; 32]>,
     limit: u64,
-    next: Option<u32>,
-    anchor: Option<SavepointId>,
     tokens: Vec<u32>,
     text: String,
 }
 
 impl NativeRun {
-    fn current_mask(&self) -> Option<Arc<TokenMask>> {
-        self.constraint.as_ref().map(Constraint::mask)
-    }
-
     fn finish(
         &mut self,
         stop_token: Option<u32>,
@@ -966,51 +1014,34 @@ impl NativeRun {
                 output_tokens,
                 stop_reason,
                 replay_segments: replay,
-                tip_block_key: self.tip.map(|key| key.0),
+                tip_block_key: self.tip,
             },
         })
     }
 }
 
 impl TextRun for NativeRun {
-    fn advance(&mut self) -> Result<TextStep> {
-        if self.next.is_none() {
-            if let Some((scope, domain)) = &self.snapshots {
-                let prompt = &self.prompt;
-                let captured = self.session.with_dependent_mut(|_, session| {
-                    scope.capture(domain, session, prompt)
-                });
-                if captured.is_some() {
-                    self.tip = captured;
-                }
-            }
-            let mask = self.current_mask();
-            let sampling = self.sampling.clone();
-            self.next = self
-                .session
-                .with_dependent_mut(|_, session| {
-                    session.prefill_step_sampled(&sampling, mask.as_ref().map(|m| m.words.as_slice()))
-                })
-                .map_err(|_| unavailable())?;
-            if self.next.is_none() {
-                return Ok(TextStep::Prefill);
-            }
-            let event = SemanticEvent::ResponseStarted {
-                response_id: self.id.clone(),
-                input_tokens: self.input_tokens,
-                cached_tokens: self.cached_tokens,
-            };
-            if self.limit == 0 {
-                return self.finish(None, StopReason::EndTurn, vec![event]);
-            }
-            self.anchor = Some(
-                self.session
-                    .with_dependent_mut(|_, session| session.savepoint())
-                    .map_err(|_| unavailable())?,
-            );
-            return Ok(TextStep::Decode(vec![event]));
+    fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {
+        self.cached_tokens = opened.cached_tokens as u64;
+        self.tip = self.tip.or(opened.tip);
+        let started = SemanticEvent::ResponseStarted {
+            response_id: self.id.clone(),
+            input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
+        };
+        if self.limit == 0 {
+            return self.finish(None, StopReason::EndTurn, vec![started]);
         }
-        let token = self.next.unwrap();
+        Ok(match self.accept(token)? {
+            TextStep::Decode(events) => TextStep::Decode([vec![started], events].concat()),
+            TextStep::Finished { events, terminal } => TextStep::Finished {
+                events: [vec![started], events].concat(),
+                terminal,
+            },
+        })
+    }
+
+    fn accept(&mut self, token: u32) -> Result<TextStep> {
         let produced = self.tokens.len() as u64;
         if let Some(Stop::Token(stop_id)) = self.stop_rules.check(token, produced) {
             let reason = if self.chat.is_eos(stop_id) {
@@ -1056,42 +1087,21 @@ impl TextRun for NativeRun {
         if self.tokens.len() as u64 >= self.limit {
             return self.finish(None, StopReason::MaxOutputTokens, events);
         }
-
-        let mask = self.current_mask();
-        let sampling = self.sampling.clone();
-        let next = self
-            .session
-            .with_dependent_mut(|_, session| {
-                session.decode_sampled(
-                    token,
-                    &sampling,
-                    mask.as_ref().map(|m| m.words.as_slice()),
-                    None,
-                )
-            })
-            .map_err(|_| unavailable())?;
-        self.next = Some(next);
         Ok(TextStep::Decode(events))
     }
 
-    fn commit(&mut self) -> Result<()> {
-        if let Some(anchor) = self.anchor.take() {
-            self.session
-                .with_dependent_mut(|_, session| session.commit(anchor))
-                .map_err(|_| unavailable())?;
-        }
-        Ok(())
+    fn captured(&mut self, tip: [u8; 32]) {
+        self.tip = Some(tip);
+    }
+
+    fn mask(&self) -> Option<Arc<TokenMask>> {
+        self.constraint.as_ref().map(Constraint::mask)
     }
 
     fn interrupt(&mut self) -> SemanticEvent {
-        let restored = self.anchor.take().is_none_or(|anchor| {
-            self.session
-                .with_dependent_mut(|_, session| session.rollback(anchor))
-                .is_ok()
-        });
         SemanticEvent::Interrupted {
             output_tokens: self.tokens.len() as u64,
-            rolled_back_to_turn_start: restored,
+            rolled_back_to_turn_start: true,
         }
     }
 }
@@ -1710,6 +1720,8 @@ mod gguf_tests {
             checkpoint,
             lane_base_bytes: 1,
             lane_bytes_per_token: 1,
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: None,
         }).unwrap();

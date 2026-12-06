@@ -230,10 +230,12 @@ bool nocache_ple_pack(const void* tables, const vf::ple_detail::Hash* hash,
             const auto& off = t->offsets[static_cast<size_t>(shard)];
             t->backing->pread_exact(off.weight + static_cast<size_t>(row) * t->w_row_bytes,
                                     weight + slot * t->w_row_bytes, t->w_row_bytes);
-            t->backing->pread_exact(off.scales + static_cast<size_t>(row) * t->g_row_bytes,
-                                    scales + slot * t->g_row_bytes, t->g_row_bytes);
-            t->backing->pread_exact(off.biases + static_cast<size_t>(row) * t->g_row_bytes,
-                                    biases + slot * t->g_row_bytes, t->g_row_bytes);
+            if (t->g_row_bytes != 0) {
+                t->backing->pread_exact(off.scales + static_cast<size_t>(row) * t->g_row_bytes,
+                                        scales + slot * t->g_row_bytes, t->g_row_bytes);
+                t->backing->pread_exact(off.biases + static_cast<size_t>(row) * t->g_row_bytes,
+                                        biases + slot * t->g_row_bytes, t->g_row_bytes);
+            }
             ++slot;
         });
     }
@@ -246,6 +248,139 @@ void nocache_ple_prefetch(const void* tables, const vf::ple_detail::Hash*, const
                           size_t, uint32_t, const uint32_t*) {
     auto* t = const_cast<NocachePleTable*>(static_cast<const NocachePleTable*>(tables));
     ++t->prefetch_calls;
+}
+
+void test_iq4_nl_streamed_embeddings() {
+    using namespace vf::ple_detail;
+    for (const int width : {128, 160}) {
+        constexpr int rows = 16;
+        const int row_bytes = width / vf::iq4_nl::block_elements * vf::iq4_nl::block_bytes;
+        const std::string layer = "language_model.model.layers.0";
+        const auto prefix = layer + ".ple.ple_embedding.ngram_embedding.shards.";
+        vf::Model model(false, false);
+        model.layers.push_back({layer, false, true});
+        auto& weights = model.weights;
+        NocacheBacking backing;
+        NocachePleTable table;
+        table.backing = &backing;
+        table.shard_rows = rows;
+        table.w_row_bytes = row_bytes;
+        std::mt19937 rng(2026);
+        std::vector<uint8_t> bytes(rows * row_bytes);
+        for (int shard = 0; shard < shards; ++shard) {
+            for (size_t i = 0; i < bytes.size(); i += vf::iq4_nl::block_bytes) {
+                // Exercise positive and negative finite FP16 scales and all LUT entries.
+                const uint16_t scale = (rng() & 0x83ff) | 0x2400;
+                bytes[i] = static_cast<uint8_t>(scale);
+                bytes[i + 1] = static_cast<uint8_t>(scale >> 8);
+                for (int j = 2; j < vf::iq4_nl::block_bytes; ++j) {
+                    bytes[i + j] = static_cast<uint8_t>(rng());
+                }
+            }
+            auto key = prefix + std::to_string(shard);
+            auto packed = Array(bytes.data(), {rows, row_bytes}, mx::uint8);
+            table.offsets[shard].weight = backing.append_array(packed);
+            weights.iq4_nl.insert(key);
+            dense(weights, key + ".weight", std::move(packed));
+        }
+        constexpr auto encoding = static_cast<int>(vf::gguf::Encoding::iq4_nl);
+        const MappedSource standalone{&table, rows, nocache_ple_pack, width, 0, encoding, nullptr};
+        HashTables hash{{{1000003, -2000029, 3000017}, {}, {}}, rows};
+        for (int h = 0; h < heads; ++h) {
+            hash.sizes[h] = 127;
+            hash.offsets[h] = h * 127;
+        }
+        auto history = std::array<uint32_t, 2>{eos_token, eos_token};
+        std::optional<HostShardCache> host;
+        const std::array<uint32_t, 11> tokens{17, 89, eos_token, 42, 89, 5, 128, 77, 17, 40, 11};
+        auto previous = history;
+        const auto singleton = std::span(tokens).first(1);
+        auto warm = host_packed_rows(weights, prefix, singleton, eos_token, hash, history, host);
+        auto streamed = mapped_embeddings(standalone, singleton, eos_token, hash, previous);
+        CHECK(warm && mismatches(*warm, streamed) == 0 && history == previous,
+              "IQ4_NL %d first token differs", width);
+
+        const auto pair = std::span(tokens).subspan(1, 2);
+        const auto bulk = std::span(tokens).subspan(3);
+        auto pair_ref = host_packed_rows(weights, prefix, pair, eos_token, hash, history, host);
+        auto bulk_ref = embeddings(weights, prefix, bulk, eos_token, hash, history);
+        // Evaluate the control before resident weights are removed.
+        mx::eval(bulk_ref);
+        const auto resident_bytes = static_cast<uint64_t>(shards) * rows * row_bytes;
+        vf_text_set_ple_stream_layer(&model, 0, &table, rows, width, 0, encoding,
+                                     nocache_ple_pack, nullptr, false);
+        char error[256]{};
+        uint64_t freed = 0;
+        CHECK(vf_text_evict_resident_tables(&model, &freed, error, sizeof(error)) == 0 &&
+              freed == resident_bytes && vf_text_resident_table_bytes(&model) == 0,
+              "IQ4_NL %d eviction failed: %s", width, error);
+
+        auto streamed_pair = mapped_embeddings(model.ple_source(0), pair, eos_token, hash, previous);
+        auto streamed_bulk = mapped_embeddings(model.ple_source(0), bulk, eos_token, hash, previous);
+        CHECK(pair_ref && mismatches(*pair_ref, streamed_pair) == 0,
+              "IQ4_NL %d verification pair differs", width);
+        CHECK(mismatches(bulk_ref, streamed_bulk) == 0 && history == previous,
+              "IQ4_NL %d prefill rows or history differ", width);
+    }
+}
+
+void test_affine_gguf_streamed_embeddings() {
+    using namespace vf::ple_detail;
+    using vf::gguf::Encoding;
+    constexpr int width = 160;
+    constexpr int rows = 16;
+    const std::array<uint32_t, 5> tokens{17, 89, eos_token, 42, 11};
+    HashTables hash{{{1000003, -2000029, 3000017}, {}, {}}, rows};
+    for (int h = 0; h < heads; ++h) {
+        hash.sizes[h] = 127;
+        hash.offsets[h] = h * 127;
+    }
+    for (const auto encoding : {Encoding::q4_0, Encoding::q4_1, Encoding::q5_0,
+                                Encoding::q5_1, Encoding::q8_0}) {
+        const auto layout = vf::gguf::layout(encoding);
+        const int row_bytes = width / layout.columns * layout.bytes;
+        std::vector<uint8_t> bytes(shards * rows * row_bytes);
+        std::mt19937 rng(2026);
+        for (size_t i = 0; i < bytes.size(); i += layout.bytes) {
+            for (int j = 0; j < layout.bytes; ++j) {
+                bytes[i + j] = static_cast<uint8_t>(rng());
+            }
+            bytes[i + 1] = (bytes[i + 1] & 0x83) | 0x24;
+            if (encoding == Encoding::q4_1 || encoding == Encoding::q5_1) {
+                bytes[i + 3] = (bytes[i + 3] & 0x83) | 0x24;
+            }
+        }
+        NocacheBacking backing;
+        const auto offset = backing.append_array(
+            Array(bytes.data(), {shards * rows, row_bytes}, mx::uint8));
+        NocachePleTable table;
+        table.backing = &backing;
+        table.shard_rows = rows;
+        table.w_row_bytes = row_bytes;
+        for (int shard = 0; shard < shards; ++shard) {
+            table.offsets[shard].weight = offset + size_t(shard) * rows * row_bytes;
+        }
+
+        const mx::Shape shape{shards * rows, width};
+        auto resident = vf::gguf::repack(backing.fd, offset, shape, shape, encoding, false);
+        auto values = mx::dequantize(resident.weight, *resident.scales, *resident.biases,
+                                     resident.group, resident.bits);
+        auto expected_history = std::array<uint32_t, 2>{eos_token, eos_token};
+        auto history = expected_history;
+        std::vector<int32_t> ids;
+        for (const auto token : tokens) {
+            hash_token(token, eos_token, hash, expected_history, [&](int32_t shard, int32_t row) {
+                ids.push_back(shard * rows + row);
+            });
+        }
+        auto expected = mx::reshape(mx::take(values, Array(ids.begin(), {int(ids.size())}), 0),
+                                    {int(tokens.size()), heads * width});
+        const MappedSource source{&table, rows, nocache_ple_pack, width, 0,
+                                  static_cast<int>(encoding), nullptr};
+        const auto actual = mapped_embeddings(source, tokens, eos_token, hash, history);
+        CHECK(mismatches(expected, actual) == 0 && history == expected_history,
+              "GGUF type %d streamed PLE differs", static_cast<int>(encoding));
+    }
 }
 
 uint64_t add_ple_layer(Weights& w, const std::string& prefix, const Geo& g, int group_size,
@@ -630,6 +765,8 @@ int main() {
     mx::set_default_device(mx::Device::gpu);
     const std::array<int, 1> single_ple{1};
     const std::array<int, 2> multi_ple{1, 2};
+    test_iq4_nl_streamed_embeddings();
+    test_affine_gguf_streamed_embeddings();
     test_mid_run_ple_eviction(32, single_ple, "Q4_g32 single PLE");
     test_mid_run_ple_eviction(64, multi_ple, "Q4_g64 multi-layer Engram");
     test_glm_embed_mid_run_eviction();

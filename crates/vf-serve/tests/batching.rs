@@ -1,0 +1,629 @@
+//! Concurrent text lanes through the daemon: HTTP and WebSocket requests drive the real
+//! coordinator, scheduler and transport over the scripted device in `support`. Each request
+//! input is a list of `key=value` words that the test backend turns into a lane.
+
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+use vesperforge::{
+    grammar::TokenMask,
+    precision::{Plan, PrecisionMode},
+    protocol::{SamplingSpec, SemanticEvent as E, StopReason},
+    session_cache::{CacheScope, Domain, SessionCache},
+    text_engine::{LaneSpec, Opened, Readout, SessionOpen, Snapshots},
+};
+use vf_serve::{
+    App,
+    backend::{
+        ContextScope, ContextStoreBackend, LaneBudget, Memory, Model, PreparedText, Result,
+        TextEngineBackend, TextRequest, TextRun, TextStep,
+    },
+    config::Config,
+    coordinator::Coordinator,
+    governor::DualGateBudget,
+    native::NoImages,
+};
+
+mod support;
+use support::{CHUNK, Call, Hold, Mock, Probe};
+
+/// Turns `tag=3 prompt=300 limit=9 stop=3002 mode=exact temp=0.7 mask snap` into a lane.
+struct Backend {
+    cache: Arc<SessionCache>,
+    _dir: tempfile::TempDir,
+}
+
+impl ContextStoreBackend for Backend {
+    fn contains_tip(&self, _: &ContextScope, _: &[u8; 32]) -> bool {
+        false
+    }
+    fn release_scope(&self, _: &ContextScope) {}
+}
+
+impl TextEngineBackend for Backend {
+    fn models(&self) -> Vec<Model> {
+        vec![Model { id: "mock".into(), max_position_embeddings: 1 << 20 }]
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let input = request.input.as_str().unwrap_or_default().to_owned();
+        let word = |key: &str| {
+            input.split_whitespace().find_map(|word| word.strip_prefix(key)?.strip_prefix('='))
+        };
+        let number = |key: &str, default: u64| word(key).map_or(default, |value| value.parse().unwrap());
+        let tag = number("tag", 1) as u32;
+        let prompt = number("prompt", CHUNK as u64) as usize;
+        let limit = number("limit", 1);
+        let has = |flag: &str| input.split_whitespace().any(|word| word == flag);
+        let mode = if word("mode") == Some("exact") { PrecisionMode::Exact } else { PrecisionMode::Auto };
+        let spec = SamplingSpec {
+            temperature: word("temp").map_or(0.0, |value| value.parse().unwrap()),
+            ..SamplingSpec::default()
+        };
+        let mask = has("mask").then(|| Arc::new(TokenMask { words: vec![u32::MAX] }));
+        let greedy = spec.temperature <= 0.0 && mask.is_none();
+        let snapshots = has("snap").then(|| Snapshots {
+            scope: CacheScope::durable(self.cache.clone()),
+            canonical: Domain::new([1; 32], vec![0]),
+            ragged: Domain::new([1; 32], vec![0, 1]),
+            plan: None,
+            restored: None,
+        });
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![tag; prompt],
+                    context: snapshots.is_some().then_some(prompt + limit as usize),
+                    stop_ids: Vec::new(),
+                    mode,
+                    plan: Plan::EXACT,
+                    mtp: greedy,
+                    snapshots,
+                },
+                readout: Readout { spec, mask },
+                limit,
+            },
+            budget: LaneBudget {
+                base: 1,
+                per_token: number("bytes", 0),
+                step_tokens: 16,
+                max_tokens: prompt as u64 + limit,
+            },
+            run: Box::new(Echo {
+                id: request.id,
+                limit,
+                stop: word("stop").map(|value| value.parse().unwrap()),
+                tokens: Vec::new(),
+            }),
+        })
+    }
+}
+
+/// Emits each committed token as `"<token> "` and stops at `stop` or after `limit` tokens.
+struct Echo {
+    id: String,
+    limit: u64,
+    stop: Option<u32>,
+    tokens: Vec<u32>,
+}
+
+impl Echo {
+    fn end(&self, events: Vec<E>, stop_reason: StopReason) -> TextStep {
+        TextStep::Finished {
+            events,
+            terminal: E::Completed {
+                output_tokens: self.tokens.len() as u64,
+                stop_reason,
+                replay_segments: Vec::new(),
+                tip_block_key: None,
+            },
+        }
+    }
+}
+
+impl TextRun for Echo {
+    fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {
+        let started = E::ResponseStarted {
+            response_id: self.id.clone(),
+            input_tokens: 0,
+            cached_tokens: opened.cached_tokens as u64,
+        };
+        if self.limit == 0 {
+            return Ok(self.end(vec![started], StopReason::EndTurn));
+        }
+        Ok(match self.accept(token)? {
+            TextStep::Decode(events) => TextStep::Decode([vec![started], events].concat()),
+            TextStep::Finished { events, terminal } => {
+                TextStep::Finished { events: [vec![started], events].concat(), terminal }
+            }
+        })
+    }
+
+    fn accept(&mut self, token: u32) -> Result<TextStep> {
+        if Some(token) == self.stop {
+            return Ok(self.end(Vec::new(), StopReason::EndTurn));
+        }
+        self.tokens.push(token);
+        let events = vec![E::OutputTextDelta { item_index: 0, text: format!("{token} ") }];
+        if self.tokens.len() as u64 >= self.limit {
+            return Ok(self.end(events, StopReason::MaxOutputTokens));
+        }
+        Ok(TextStep::Decode(events))
+    }
+
+    fn interrupt(&mut self) -> E {
+        E::Interrupted { output_tokens: self.tokens.len() as u64, rolled_back_to_turn_start: true }
+    }
+}
+
+struct Harness {
+    app: Arc<App>,
+    probe: Probe,
+    base: String,
+    client: Client,
+    server: JoinHandle<()>,
+}
+
+impl Harness {
+    async fn start(hold: Option<Hold>, fail: Option<u32>) -> Self {
+        Self::configured(hold, fail, Config::default(), 1 << 40).await
+    }
+
+    async fn configured(hold: Option<Hold>, fail: Option<u32>, config: Config, wired: u64) -> Self {
+        Self::with_memory(hold, fail, config, wired, 0, 0).await
+    }
+
+    async fn with_memory(
+        hold: Option<Hold>,
+        fail: Option<u32>,
+        config: Config,
+        wired: u64,
+        resident: u64,
+        evict_bytes: u64,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = DualGateBudget {
+            metal_cap_bytes: wired,
+            policy_cap_bytes: 1 << 40,
+            os_reserve_bytes: 0,
+            max_active_lanes: 16,
+        };
+        let (mock, probe) = Mock::with_evict(hold, fail, evict_bytes);
+        let options = config.text_options();
+        let device = Coordinator::with_text(
+            budget,
+            Duration::from_millis(1000),
+            || 1 << 40,
+            Memory { wired: resident, peak: resident },
+            options,
+            move || Ok(Box::new(mock)),
+        )
+        .unwrap();
+        let cache = Arc::new(SessionCache::open(&dir.path().join("context")).unwrap());
+        let backend = Arc::new(Backend { cache, _dir: dir });
+        let config = Config { database: backend._dir.path().join("test.db"), max_preparations: 16, ..config };
+        let app = App::with_context(config, None, backend.clone(), Arc::new(NoImages), device, backend)
+            .await
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = app.router();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
+        Self { app, probe, base, client, server }
+    }
+
+    /// One non-streaming response.
+    fn respond(&self, input: &str) -> JoinHandle<Value> {
+        let request = self
+            .client
+            .post(format!("{}/v1/responses", self.base))
+            .json(&json!({"model":"mock","input":input}));
+        tokio::spawn(async move { request.send().await.unwrap().json::<Value>().await.unwrap() })
+    }
+
+    /// A streaming response whose body the caller reads or abandons.
+    async fn stream(&self, input: &str) -> reqwest::Response {
+        self.client
+            .post(format!("{}/v1/responses", self.base))
+            .json(&json!({"model":"mock","input":input,"stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    }
+
+    async fn idle(&self) {
+        until(|| self.app.device.active_lanes() == 0 && self.probe.open_lanes() == 0).await;
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.app.begin_shutdown();
+        self.server.abort();
+    }
+}
+
+async fn until(pred: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pred() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the expected condition was not reached");
+}
+
+/// The text a lane with `tag` produces for its output tokens `from..=to`.
+fn text(tag: u32, tokens: std::ops::RangeInclusive<u32>) -> String {
+    tokens.map(|n| format!("{} ", tag * 1000 + n)).collect()
+}
+
+fn output(response: &Value) -> String {
+    response["output"][0]["content"][0]["text"].as_str().unwrap_or_default().to_owned()
+}
+
+/// Admit requests while the device waits in its first open, so they start together.
+async fn together(h: &Harness, inputs: &[String]) -> Vec<Value> {
+    let pending: Vec<_> = inputs.iter().map(|input| h.respond(input)).collect();
+    until(|| h.app.device.active_lanes() == inputs.len() && h.probe.gate.reached()).await;
+    h.probe.gate.open();
+    let mut responses = Vec::new();
+    for response in pending {
+        responses.push(response.await.unwrap());
+    }
+    responses
+}
+
+/// Consecutive equal entries collapse into one.
+fn runs(widths: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for &width in widths {
+        if out.last() != Some(&width) {
+            out.push(width);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn four_equal_lanes_share_every_cohort_and_verify_2w_rows() {
+    let h = Harness::start(Some(Hold::Open), None).await;
+    let inputs: Vec<String> = (1..=4).map(|tag| format!("tag={tag} prompt=300 limit=9")).collect();
+    let responses = together(&h, &inputs).await;
+    for (tag, response) in (1..=4).zip(&responses) {
+        assert_eq!(response["status"], "incomplete", "{response}");
+        assert_eq!(output(response), text(tag, 1..=9));
+    }
+    assert_eq!(h.probe.cohort_widths(), [4, 4, 4]);
+    assert_eq!(h.probe.verify_widths(), [4, 4, 4, 4]);
+    let calls = h.probe.calls();
+    assert_eq!(calls.iter().filter(|call| matches!(call, Call::Draft(_))).count(), 4);
+    assert!(!calls.iter().any(|call| matches!(call, Call::Decode(_) | Call::Prefill(_))));
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staggered_lanes_widen_from_one_to_four_and_narrow_back_to_one() {
+    let h = Harness::start(Some(Hold::Tokens { tag: 1, tokens: 5 }), None).await;
+    let first = h.respond("tag=1 prompt=100 limit=41");
+    until(|| h.probe.gate.reached()).await;
+    let later: Vec<_> = [(2, 11), (3, 21), (4, 31)]
+        .iter()
+        .map(|(tag, limit)| h.respond(&format!("tag={tag} prompt=300 limit={limit}")))
+        .collect();
+    until(|| h.app.device.active_lanes() == 4).await;
+    h.probe.gate.open();
+    assert_eq!(output(&first.await.unwrap()), text(1, 1..=41));
+    for ((tag, limit), response) in [(2, 11), (3, 21), (4, 31)].into_iter().zip(later) {
+        assert_eq!(output(&response.await.unwrap()), text(tag, 1..=limit));
+    }
+    assert_eq!(h.probe.cohort_widths(), [3, 3, 3]);
+    let widths = runs(&h.probe.verify_widths());
+    assert_eq!(widths.first(), Some(&1));
+    assert_eq!(widths.last(), Some(&1));
+    let four = widths.iter().position(|&width| width == 4).expect("a width-4 verify");
+    assert!(widths[four..].contains(&3), "{widths:?}");
+    // The lone lane kept decoding while its siblings prefilled.
+    let calls = h.probe.calls();
+    let cohorts: Vec<usize> = calls.iter().enumerate().filter(|(_, c)| matches!(c, Call::Cohort(_))).map(|(i, _)| i).collect();
+    for pair in cohorts.windows(2) {
+        assert!(calls[pair[0]..pair[1]].iter().any(|call| *call == Call::Verify(vec![1])));
+    }
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_lanes_prefill_alone_and_capture_only_canonical_state() {
+    let h = Harness::start(Some(Hold::Open), None).await;
+    let inputs: Vec<String> = [
+        "tag=1 prompt=300 limit=1 snap",
+        "tag=2 prompt=300 limit=1 snap",
+        "tag=3 prompt=300 limit=1 snap mode=exact",
+        "tag=4 prompt=300 limit=1 snap",
+    ]
+    .map(String::from)
+    .to_vec();
+    together(&h, &inputs).await;
+    let calls = h.probe.calls();
+    let cohorts: Vec<&Vec<u32>> = calls.iter().filter_map(|call| match call {
+        Call::Cohort(tags) => Some(tags),
+        _ => None,
+    }).collect();
+    assert!(!cohorts.is_empty());
+    assert!(cohorts.iter().all(|tags| !tags.contains(&3)));
+    let captures: BTreeSet<(u32, bool)> = calls.iter().filter_map(|call| match call {
+        Call::Capture(tag, ragged) => Some((*tag, *ragged)),
+        _ => None,
+    }).collect();
+    assert_eq!(captures, BTreeSet::from([(1, true), (2, true), (3, false), (4, true)]));
+    // Every lane waits for its export: one capture per lane, and none in one tick with another.
+    for pair in calls.windows(2) {
+        assert!(!(matches!(pair[0], Call::Capture(..)) && matches!(pair[1], Call::Capture(..))));
+    }
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_one_lane_at_any_stage_leaves_its_siblings_and_leases_intact() {
+    let stages = [
+        ("queued", Hold::Open),
+        ("prefill", Hold::Rows { tag: 9, rows: CHUNK }),
+        ("first token", Hold::Tokens { tag: 9, tokens: 1 }),
+        ("verified pair", Hold::Tokens { tag: 9, tokens: 3 }),
+    ];
+    for (stage, hold) in stages {
+        let h = Harness::start(Some(hold), None).await;
+        let victim = h.stream("tag=9 prompt=300 limit=1000000").await;
+        if matches!(hold, Hold::Open) {
+            until(|| h.probe.gate.reached()).await;
+        }
+        let siblings: Vec<_> = (1..=3).map(|tag| h.respond(&format!("tag={tag} prompt=300 limit=21"))).collect();
+        until(|| h.app.device.active_lanes() == 4 && h.probe.gate.reached()).await;
+        drop(victim);
+        h.probe.gate.open();
+        for (tag, sibling) in (1..=3).zip(siblings) {
+            let response = sibling.await.unwrap();
+            assert_eq!(output(&response), text(tag, 1..=21), "{stage}: {response}");
+        }
+        h.idle().await;
+        let closes = h.probe.calls().iter().filter(|call| **call == Call::Close(9)).count();
+        assert_eq!(closes, 1, "{stage}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_response_is_cancelled_and_the_connection_continues() {
+    let h = Harness::start(None, None).await;
+    let mut request = format!("ws{}/v1/responses", &h.base[4..]).into_client_request().unwrap();
+    request.headers_mut().remove("Authorization");
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    let send = |value: Value| Message::Text(value.to_string().into());
+    ws.send(send(json!({"type":"response.create","model":"mock","store":false,
+        "input":"tag=5 prompt=100 limit=1000000"}))).await.unwrap();
+    let mut id = Value::Null;
+    loop {
+        let Message::Text(frame) = ws.next().await.unwrap().unwrap() else { continue };
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        if frame["type"] == "response.created" {
+            id = frame["response"]["id"].clone();
+        }
+        if frame["type"] == "response.output_text.delta" {
+            break;
+        }
+    }
+    ws.send(send(json!({"type":"response.interrupt","response_id":id}))).await.unwrap();
+    let (mut accepted, mut terminal) = (false, Value::Null);
+    while !accepted || terminal.is_null() {
+        let Message::Text(frame) = ws.next().await.unwrap().unwrap() else { continue };
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        match frame["type"].as_str() {
+            Some("response.interrupt.accepted") => accepted = true,
+            Some("response.incomplete") => terminal = frame,
+            Some(kind) => assert_ne!(kind, "response.interrupt.failed"),
+            None => {}
+        }
+    }
+    assert_eq!(terminal["response"]["incomplete_details"]["reason"], "cancelled");
+    ws.send(send(json!({"type":"response.create","model":"mock","store":false,
+        "input":"tag=6 prompt=100 limit=3"}))).await.unwrap();
+    loop {
+        let Message::Text(frame) = ws.next().await.unwrap().unwrap() else { continue };
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        if frame["type"] == "response.incomplete" {
+            assert_eq!(output(&frame["response"]), text(6, 1..=3));
+            break;
+        }
+        assert_ne!(frame["type"], "response.failed");
+    }
+    h.idle().await;
+    let calls = h.probe.calls();
+    assert_eq!(calls.iter().filter(|call| **call == Call::Close(5)).count(), 1);
+    assert!(calls.contains(&Call::Open(6)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn early_stops_and_tiny_limits_end_lanes_without_touching_siblings() {
+    let h = Harness::start(Some(Hold::Open), None).await;
+    let inputs: Vec<String> = [
+        "tag=1 prompt=100 limit=1",
+        "tag=2 prompt=100 limit=2",
+        "tag=3 prompt=100 limit=50 stop=3001",
+        // Row 0 of the first verified pair stops the lane: row 1 is dropped.
+        "tag=4 prompt=100 limit=50 stop=4002",
+        "tag=5 prompt=100 limit=7",
+    ]
+    .map(String::from)
+    .to_vec();
+    let responses = together(&h, &inputs).await;
+    let expected = [text(1, 1..=1), text(2, 1..=2), String::new(), text(4, 1..=1), text(5, 1..=7)];
+    for (response, expected) in responses.iter().zip(expected) {
+        assert_eq!(output(response), expected, "{response}");
+    }
+    assert_eq!(responses[2]["status"], "completed");
+    assert_eq!(responses[3]["status"], "completed");
+    let calls = h.probe.calls();
+    // A lane with one token left decodes plainly instead of verifying a pair.
+    assert!(calls.iter().any(|call| matches!(call, Call::Decode(tags) if tags.contains(&2))));
+    assert!(!calls.iter().any(|call| matches!(call, Call::Verify(tags) if tags.contains(&2))));
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_four_ready_lanes_rotate_and_every_lane_finishes() {
+    let h = Harness::start(Some(Hold::Open), None).await;
+    let inputs: Vec<String> = (1..=7).map(|tag| format!("tag={tag} prompt=100 limit=21")).collect();
+    let responses = together(&h, &inputs).await;
+    for (tag, response) in (1..=7).zip(&responses) {
+        assert_eq!(output(response), text(tag, 1..=21));
+    }
+    let verifies: Vec<BTreeSet<u32>> = h.probe.calls().iter().filter_map(|call| match call {
+        Call::Verify(tags) => Some(tags.iter().copied().collect()),
+        _ => None,
+    }).collect();
+    assert!(verifies.iter().all(|tags| tags.len() <= 4));
+    // Two consecutive steps of the full set reach every lane.
+    let first_full = verifies.iter().position(|tags| tags.len() == 4).unwrap();
+    let union: BTreeSet<u32> = verifies[first_full].union(&verifies[first_full + 1]).copied().collect();
+    assert_eq!(union, (1..=7).collect());
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lane_with_non_finite_logits_fails_alone() {
+    let h = Harness::start(Some(Hold::Open), Some(2)).await;
+    let inputs: Vec<String> = (1..=3).map(|tag| format!("tag={tag} prompt=100 limit=2")).collect();
+    let responses = together(&h, &inputs).await;
+    assert_eq!(responses[1]["status"], "failed", "{}", responses[1]);
+    assert_eq!(output(&responses[0]), text(1, 1..=2));
+    assert_eq!(output(&responses[2]), text(3, 1..=2));
+    let shared = h.probe.calls().iter().any(|call| {
+        matches!(call, Call::Decode(tags) if tags.iter().copied().collect::<BTreeSet<_>>() == BTreeSet::from([1, 2, 3]))
+    });
+    assert!(shared, "the failing lane shared its decode call");
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_reader_stalls_alone_and_its_lane_expires() {
+    let config = Config { max_stall_seconds: 1, ..Config::default() };
+    let h = Harness::configured(None, None, config, 1 << 40).await;
+    let slow = h.stream("tag=9 prompt=100 limit=100000000").await;
+    until(|| h.probe.calls().iter().filter(|call| matches!(call, Call::Verify(tags) if tags.contains(&9))).count() > 10).await;
+    let siblings: Vec<_> = (1..=3).map(|tag| h.respond(&format!("tag={tag} prompt=300 limit=31"))).collect();
+    for (tag, sibling) in (1..=3).zip(siblings) {
+        assert_eq!(output(&sibling.await.unwrap()), text(tag, 1..=31));
+    }
+    // The unread lane holds its slot only until the stall limit.
+    h.idle().await;
+    assert!(h.probe.calls().contains(&Call::Close(9)));
+    drop(slow);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_short_requests_never_hold_a_long_decode_for_more_than_one_prefill_step() {
+    // Credit large enough that the long lane never stalls on its reader, which would rightly
+    // leave prefill steps to run back to back.
+    let config = Config { max_event_count: 1 << 20, max_event_bytes: 1 << 30, ..Config::default() };
+    let h = Harness::configured(None, None, config, 1 << 40).await;
+    let long = h.stream("tag=1 prompt=100 limit=100000000").await;
+    let reader = tokio::spawn(async move {
+        let mut body = long.bytes_stream();
+        while body.next().await.is_some() {}
+    });
+    until(|| h.probe.calls().iter().any(|call| matches!(call, Call::Verify(_)))).await;
+    for tag in 2..=9 {
+        let short = h.respond(&format!("tag={tag} prompt=500 limit=1 mode=exact"));
+        assert_eq!(output(&short.await.unwrap()), text(tag, 1..=1));
+    }
+    reader.abort();
+    h.idle().await;
+    // Between two decode steps of the long lane at most one prefill step runs.
+    let calls = h.probe.calls();
+    let decodes: Vec<usize> = calls.iter().enumerate()
+        .filter(|(_, call)| matches!(call, Call::Verify(tags) | Call::Decode(tags) if tags.contains(&1)))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(calls.iter().filter(|call| matches!(call, Call::Prefill(tag) if *tag > 1)).count(), 8 * 5);
+    for pair in decodes.windows(2) {
+        let prefills = calls[pair[0]..pair[1]].iter().filter(|call| matches!(call, Call::Prefill(_) | Call::Cohort(_))).count();
+        assert!(prefills <= 1, "{:?}", &calls[pair[0]..=pair[1]]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn greedy_sampled_and_constrained_lanes_take_their_own_device_paths() {
+    let h = Harness::start(Some(Hold::Open), None).await;
+    let inputs: Vec<String> = [
+        "tag=1 prompt=200 limit=9",
+        "tag=2 prompt=200 limit=9 temp=0.7",
+        "tag=3 prompt=200 limit=9 mask",
+        "tag=4 prompt=200 limit=9",
+    ]
+    .map(String::from)
+    .to_vec();
+    let responses = together(&h, &inputs).await;
+    for (tag, response) in (1..=4).zip(&responses) {
+        assert_eq!(output(response), text(tag, 1..=9));
+    }
+    let calls = h.probe.calls();
+    for special in [2, 3] {
+        assert!(calls.contains(&Call::Sampled(special)));
+        assert!(calls.iter().all(|call| match call {
+            Call::Cohort(tags) | Call::Verify(tags) | Call::Decode(tags) => !tags.contains(&special),
+            _ => true,
+        }));
+    }
+    let pair = BTreeSet::from([1, 4]);
+    let set = |tags: &Vec<u32>| tags.iter().copied().collect::<BTreeSet<u32>>();
+    assert!(calls.iter().any(|call| matches!(call, Call::Cohort(tags) if set(tags) == pair)));
+    assert!(calls.iter().any(|call| matches!(call, Call::Verify(tags) if set(tags) == pair)));
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lanes_reserve_memory_in_steps_and_evict_before_failing() {
+    // 500-byte cap with 200 resident bytes: initial reservation for a 100-token prompt is
+    // 233 bytes (total 433), growing to 133 tokens reaches 467, and growing to 150 tokens
+    // reaches 501. Evicting 200 resident bytes drops the total to 301 so the retry succeeds
+    // and the lane completes all 60 tokens.
+    let h = Harness::with_memory(None, None, Config::default(), 500, 200, 200).await;
+    let recovered = h.respond("tag=1 prompt=100 limit=60 bytes=2").await.unwrap();
+    assert_eq!(output(&recovered), text(1, 1..=60), "{recovered}");
+    assert_eq!(h.probe.evictions.load(Ordering::Relaxed), 1);
+    // Once resident tables are gone (evict returns 0), a lane that outgrows 500 bytes fails.
+    let grows = h.respond("tag=2 prompt=100 limit=1000 bytes=2").await.unwrap();
+    assert_eq!(grows["status"], "failed");
+    assert_eq!(grows["error"]["code"], "memory_pressure");
+    assert_eq!(h.probe.evictions.load(Ordering::Relaxed), 2);
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_ends_every_lane_with_a_terminal_event() {
+    let h = Harness::start(None, None).await;
+    let mut streams = Vec::new();
+    for tag in 1..=16 {
+        streams.push(h.stream(&format!("tag={tag} prompt=200 limit=100000000")).await);
+    }
+    until(|| h.probe.open_lanes() == 16).await;
+    h.app.begin_shutdown();
+    for stream in streams {
+        let body = stream.text().await.unwrap();
+        assert!(body.contains("\"response.incomplete\""), "{}", &body[body.len().saturating_sub(400)..]);
+    }
+    h.idle().await;
+}

@@ -12,7 +12,13 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 
-use crate::text::TextError;
+use crate::{
+    engram_stream::{EngramStreamBuilder, EngramStreamEngine, TensorRange},
+    ple::{self, Layout},
+    text::TextError,
+};
+
+const PLE_TENSOR: &str = "per_layer_token_embd.weight";
 
 pub fn is_gguf(path: &Path) -> bool {
     path.extension()
@@ -117,7 +123,7 @@ pub(crate) enum Encoding {
 }
 
 impl Encoding {
-    fn new(kind: u32) -> io::Result<Self> {
+    pub(crate) fn new(kind: u32) -> io::Result<Self> {
         Ok(match kind {
             0 => Self::F32,
             1 => Self::F16,
@@ -157,7 +163,7 @@ impl Encoding {
         })
     }
 
-    fn block(self) -> (u64, u64) {
+    pub(crate) fn block(self) -> (u64, u64) {
         match self {
             Self::F32 | Self::I32 => (1, 4),
             Self::F16 | Self::Bf16 => (1, 2),
@@ -755,23 +761,33 @@ impl Checkpoint {
         self.shards
             .iter()
             .flat_map(|shard| &shard.tensors)
-            .map(|tensor| {
-                let (elements, bytes) = tensor.encoding.block();
-                let blocks = tensor.bytes / bytes;
-                let output_block_bytes = match tensor.encoding {
-                    Encoding::F32 | Encoding::I32 => 4,
-                    Encoding::F16 | Encoding::Bf16 => 2,
-                    Encoding::Q4_0 | Encoding::Q4_1 => 20,
-                    Encoding::Q5_0 | Encoding::Q5_1 => 24,
-                    Encoding::Q8_0 => 36,
-                    Encoding::Q4K => 20 * 8,
-                    Encoding::Q5K => 24 * 8,
-                    Encoding::Q6K => elements + 16,
-                    Encoding::Iq4Nl => 18,
-                };
-                blocks.saturating_mul(output_block_bytes)
-            })
+            .map(Tensor::resident_bytes)
             .fold(0, u64::saturating_add)
+    }
+
+    pub(crate) fn resident_ple_bytes(&self) -> u64 {
+        self.shards.iter()
+            .flat_map(|shard| &shard.tensors)
+            .find(|tensor| tensor.name == PLE_TENSOR)
+            .map_or(0, Tensor::resident_bytes)
+    }
+}
+
+impl Tensor {
+    fn resident_bytes(&self) -> u64 {
+        let (elements, bytes) = self.encoding.block();
+        let output_block_bytes = match self.encoding {
+            Encoding::F32 | Encoding::I32 => 4,
+            Encoding::F16 | Encoding::Bf16 => 2,
+            Encoding::Q4_0 | Encoding::Q4_1 => 20,
+            Encoding::Q5_0 | Encoding::Q5_1 => 24,
+            Encoding::Q8_0 => 36,
+            Encoding::Q4K => 20 * 8,
+            Encoding::Q5K => 24 * 8,
+            Encoding::Q6K => elements + 16,
+            Encoding::Iq4Nl => 18,
+        };
+        (self.bytes / bytes).saturating_mul(output_block_bytes)
     }
 }
 
@@ -829,7 +845,7 @@ impl Checkpoint {
             && tensor.encoding == Encoding::Iq4Nl
             && !matches!(
                 tensor.name.as_str(),
-                "token_embd.weight" | "per_layer_token_embd.weight"
+                "token_embd.weight" | PLE_TENSOR
             )
         {
             return Err(TextError(format!(
@@ -884,7 +900,7 @@ impl Checkpoint {
                     tensor,
                 )]
             }
-            "per_layer_token_embd.weight" if flash => {
+            PLE_TENSOR if flash => {
                 let ple = self.ple_layers()?;
                 if ple.len() != 1 || tensor.dims.len() != 2 || tensor.dims[0] % 128 != 0 {
                     return Err(TextError("invalid GGUF PLE table shape".into()));
@@ -1333,7 +1349,56 @@ unsafe extern "C" {
 }
 
 impl Checkpoint {
-    pub(crate) fn load_weights(&self, model: *mut c_void, mtp: bool) -> Result<(), TextError> {
+    pub(crate) fn prepare_ple_stream(&self) -> Result<Option<Box<EngramStreamEngine>>, TextError> {
+        if !matches!(self.architecture(), "qwen4exp" | "qwen4_exp") {
+            return Ok(None);
+        }
+        let Some((shard, tensor)) = self.shards.iter().find_map(|shard| {
+            shard.tensors.iter()
+                .find(|tensor| tensor.name == PLE_TENSOR)
+                .map(|tensor| (shard, tensor))
+        }) else {
+            return Ok(None);
+        };
+        let layers = self.ple_layers()?;
+        let ([layer], [rows, width]) = (layers.as_slice(), tensor.dims.as_slice()) else {
+            return Err(TextError("invalid GGUF PLE table shape".into()));
+        };
+        let Some(layout) = Layout::from_gguf(*width as usize, tensor.encoding) else {
+            return Ok(None);
+        };
+        let rows = *rows as usize;
+        let layer_count = self.trunk_layers()?;
+        if !rows.is_multiple_of(ple::SHARDS)
+            || self.arch("embedding_length").as_u64() != Some(*width as u64 * ple::HEADS as u64)
+            || *layer >= layer_count
+        {
+            return Err(TextError("invalid GGUF PLE table geometry".into()));
+        }
+        let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
+        let file = shard.file.try_clone()
+            .and_then(|file| {
+                let len = usize::try_from(file.metadata()?.len())
+                    .map_err(|_| invalid("GGUF shard is too large"))?;
+                builder.files_mut().open(file, len)
+            })
+            .map_err(|err| TextError(format!("open GGUF PLE table: {err}")))?;
+        let ranges = ple::split_table_ranges(TensorRange {
+            file,
+            start: tensor.offset as usize,
+            row_bytes: layout.total_row_bytes(),
+            rows,
+        });
+        builder.add_layer(*layer as usize, layout, rows / ple::SHARDS, ranges);
+        Ok(builder.finish())
+    }
+
+    pub(crate) fn load_weights(
+        &self,
+        model: *mut c_void,
+        mtp: bool,
+        stream_ple: bool,
+    ) -> Result<(), TextError> {
         use crate::text::native_call;
         let previous = crate::load_policy::exchange_cache_limit(512 << 20)?;
         struct CacheLimit(u64);
@@ -1370,6 +1435,9 @@ impl Checkpoint {
                 )));
             }
             for tensor in &shard.tensors {
+                if stream_ple && tensor.name == PLE_TENSOR {
+                    continue;
+                }
                 for spec in self.import_specs(tensor, layers, mtp)? {
                     let name = CString::new(spec.name)
                         .map_err(|_| TextError("invalid GGUF tensor name".into()))?;
@@ -1627,6 +1695,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn engram_stream_opens_iq4_nl_ple_from_a_later_gguf_shard() {
+        let mut checkpoint = mock_checkpoint("qwen4exp");
+        checkpoint.metadata.insert("qwen4exp.ple.layers".into(), json!([1]));
+        checkpoint.metadata.insert("qwen4exp.block_count".into(), json!(2));
+        checkpoint.metadata.insert("qwen4exp.embedding_length".into(), json!(2048));
+        let path = std::env::temp_dir().join(format!("vf-gguf-ple-{}", std::process::id()));
+        let row_bytes = 72;
+        let rows = 256;
+        let start = 96;
+        let bytes = rows as u64 * row_bytes;
+        std::fs::write(&path, vec![0; (start + bytes) as usize]).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        checkpoint.shards = vec![
+            Shard { file: file.try_clone().unwrap(), tensors: Vec::new(), data_offset: 0 },
+            Shard {
+                file,
+                tensors: vec![Tensor {
+                    name: PLE_TENSOR.into(),
+                    dims: vec![rows, 128],
+                    encoding: Encoding::Iq4Nl,
+                    offset: start,
+                    bytes,
+                }],
+                data_offset: start,
+            },
+        ];
+        let engine = checkpoint.prepare_ple_stream().unwrap().unwrap();
+        assert_eq!(engine.table_bytes(), bytes);
+        assert!(!engine.is_cache_allocated());
+        let bindings = engine.bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].layer_idx, 1);
+        assert_eq!(bindings[0].shard_rows, 2);
+        assert_eq!(bindings[0].head_width, 128);
+        assert_eq!(bindings[0].group_size, 0);
+        assert_eq!(bindings[0].bits, Encoding::Iq4Nl as i32);
+
+        checkpoint.shards[1].tensors[0].dims[0] = 255;
+        assert!(checkpoint.prepare_ple_stream().is_err());
     }
 
     #[test]

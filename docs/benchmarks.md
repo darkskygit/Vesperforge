@@ -12,8 +12,11 @@ commands behind the numbers in [`README.md`](../README.md) and
 - **Mid-range reference host:** Apple Mac Studio (`Mac17,14`), Apple M5 Max
   (18-core CPU, 40-core GPU), 64 GiB unified memory, macOS 27.0.1.
 
-Every published run verifies `0.0 MiB` swap delta (`vm.swapusage` before and
-after each cell). No run is accepted if host swap increases.
+Every published Vesperforge cell verifies `0.0 MiB` (or negative) host swap
+delta (`vm.swapusage` before and after each cell). No Vesperforge run is
+accepted if host swap increases. On the 64 GiB M5 Max host, every Vesperforge
+cell recorded `0.0 MiB` swap delta, while the baseline `oMLX 0.8.5` default
+`8K W=1` cell recorded `+0.50 MiB` host swap delta.
 
 ## Precision and fairness rules
 
@@ -181,7 +184,11 @@ with its checkpoint MTP drafter enabled (`MTP=1`), `INFERD_PRESET=exact` (BF16
 KV) or `INFERD_PRESET=fast` (8-bit KV), `--agents 4 --context 1048576 --spill off`,
 via a read-only symlink view pointing root tokenizer files to `tokenizer-compat/`
 and `/v1/completions` (its Python frontend does not pass `trust_remote_code=True`
-and `tokenizer-compat/` has no `chat_template`). On a 256 GiB Mac Studio, `inferd` statically sizes its pool at `32.0 GiB`
+and `tokenizer-compat/` has no `chat_template`). Because `inferd 0.7.0` does not
+return `prompt_tokens` in its `/v1/completions` response, `inferd` prefill
+throughput (`PP`) across all 12 M5 Ultra cells (`exact` and `fast` at `8K`,
+`128K` and `1M`, `W=1` and `W=4`) divides the target prompt lengths (`8,192`,
+`131,072` and `1,040,000` tokens) by prefill wall time. On a 256 GiB Mac Studio, `inferd` statically sizes its pool at `32.0 GiB`
 weights plus `140 GiB` KV. Direct `proc_pid_rusage` (`ri_phys_footprint`)
 probing of `./build/inferd` plus `frontend/serve.py` under `--agents 4 --context
 1048576 --spill off` measured **`186.6` to `186.7 GiB`** (`exact`) and
@@ -236,8 +243,9 @@ faster, decodes `1.84x` faster at `1M W=1` and `61.7x` faster at `128K W=4`, and
 completes `1M W=4` (`4.19M` total tokens) at `158.3 tok/s` in `124.0 GiB` where
 `llama-server` stalled at `122.7 GiB` with `0%` GPU utilization. At `8K W=1`,
 `llama.cpp` leads decode (`99.1` vs `88.6 tok/s`) and uses lower resident memory
-at short contexts because GGUF `IQ4_NL` PLE tables remain resident in Vesperforge
-`0.0.3` (`F_NOCACHE` disk streaming currently applies to SafeTensors checkpoints).
+at short contexts because GGUF `IQ4_NL` PLE tables remained resident in that
+`0.0.3` run (`0.0.4` adds `F_NOCACHE` disk streaming and mid-run eviction for
+GGUF PLE tables under memory pressure).
 Single-session Vesperforge GGUF physical footprint is omitted (`—`) because that
 pass sampled `ps` RSS rather than Mach `task_vm_info` `phys_footprint`.
 
@@ -262,7 +270,7 @@ factual TLB response completed in `10.22 s`, and warm cache reload completed in
 
 Measured on an idle `Apple Mac Studio (Apple M5 Max, 18-core CPU, 40-core GPU,
 64 GiB unified memory, macOS 27.0.1)` with `0.0 MiB` swap delta across every
-Vesperforge cell (`oMLX default 8K W=1` recorded `+0.5 MiB` swap delta). A
+Vesperforge cell (`oMLX default 8K W=1` recorded `+0.50 MiB` swap delta). A
 safety guard halts any cell exceeding `52.0 GiB` physical footprint or `64 MiB`
 host swap delta.
 
@@ -306,8 +314,11 @@ triggered the 64 GiB swap guard at `128K W=4`).
 
 On 64 GiB unified memory, `inferd 0.7.0` statically pre-allocates `50.2` to
 `51.4 GiB` (whole-job physical footprint recorded by the host memory monitor:
-`51.1` to `51.4 GiB` exact, `50.2` to `51.4 GiB` fast) even for the `15 GiB`
-`Qwen3.8-27B` checkpoint. `inferd-fast` ran `24.0 / 18.4 / 13.7 tok/s` at
+`51.1 GiB` exact at `W=1` and `51.4 GiB` exact at `W=4`, and `50.2 GiB` fast at
+`W=1` and `51.4 GiB` fast at `W=4`) even for the `15 GiB` `Qwen3.8-27B`
+checkpoint. These M5 Max `inferd` memory figures reflect the host-observed static
+pool footprint for each stream-width phase (`W=1` and `W=4`) rather than separate
+per-context-length memory re-measurements. `inferd-fast` ran `24.0 / 18.4 / 13.7 tok/s` at
 `8K W=1 / 64K W=1 / 8K W=4` and was stopped by the host memory pressure guard
 at `64K W=4` using `51.4 GiB`. Vesperforge sustains `40.1 tok/s` at `64K W=4`
 (`4.33x` oMLX, `23.2x` `inferd` exact) in `32.8 GiB`.
@@ -319,6 +330,26 @@ at `64K W=4` using `51.4 GiB`. Vesperforge sustains `40.1 tok/s` at `64K W=4`
 - **`W=4` (`--queue` serial reuse):** `678.02 s` total (`169.51 s/image`) at
   **`14.11 GiB`** peak physical footprint (`0.0 MiB` swap delta, byte-identical
   seed 42 output).
+
+## Daemon batching and exact width-invariance (`0.0.4`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta:
+
+- **`vesperforge-serve` concurrent HTTP/SSE (`Qwen4-35B-A3B`):**
+  - `precision = "exact"`: `16K W=1` HTTP/SSE decodes at `206.2 tok/s`
+    (`1.70 s` TTFT), and `16K W=4` lane 0 matches `W=1` bit for bit.
+  - `precision = "auto"`: `16K W=4` reaches `8,592.0 PP / 203.0 tok/s` union
+    (`98.7%` of CLI `205.6 tok/s` on the same prompts, `39.7 GiB`), and
+    `128K W=4` reaches `8,584.2 PP / 268.1 tok/s` union (`49.3 GiB`). Mixed
+    concurrent batches (greedy, sampled, JSON Schema constrained and early
+    client disconnect) drain cleanly to `0` active lanes.
+  - Cold process restart `.seg` restore: a `125,979`-token prompt restores
+    `122,880` tokens (`97.5%`) from disk in `2.32 s` TTFT while a live decoding
+    sibling holds `8.21 ms` median and `10.84 ms` max inter-token latency.
+- **`GLM-5.3-Flash` `200K` `--precision exact` full-length parity:** across the
+  four real sessions (`[197774, 180672, 194868, 187052]` tokens, `--glm-wired-gib 184`),
+  `W=4` (`181.1 GiB`) matches standalone `W=1` bit for bit on all four lanes,
+  including lane 4 (`187,052` tokens).
 
 ## Third-party attribution
 

@@ -32,6 +32,7 @@ pub(crate) const STREAM_SAFETY_STEP_BYTES: u64 = 16 << 30;
 pub(crate) const PROBE_THROTTLE_NS: u64 = 50_000_000;
 
 const PARALLEL_TOKENS: usize = 32;
+const MAX_PLE_ROW_BYTES: usize = 160 / 32 * 34;
 const CACHE_WAYS: usize = 8;
 const MAX_CACHE_SHARDS: usize = 128;
 const CACHE_META_BYTES_PER_SLOT: usize = 16;
@@ -166,7 +167,7 @@ impl NocacheFile {
         if !metadata.is_file() || metadata.len() != len as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid safetensors file length",
+                "invalid streaming file length",
             ));
         }
         #[cfg(target_os = "macos")]
@@ -231,7 +232,7 @@ impl FilePool {
             if existing.len() != len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "safetensors file length changed",
+                    "streaming file length changed",
                 ));
             }
             return Ok(existing.clone());
@@ -780,7 +781,7 @@ struct EngramLayerTable {
     layer_idx: usize,
     layout: Layout,
     rows: usize,
-    shards: Box<[[TensorRange; 3]]>,
+    ranges: Box<[TensorRange]>,
 }
 
 impl EngramLayerTable {
@@ -789,11 +790,27 @@ impl EngramLayerTable {
     }
 
     fn byte_len(&self) -> u64 {
-        self.shards
-            .iter()
-            .flat_map(|comps| comps.iter())
-            .map(TensorRange::byte_len)
-            .sum()
+        self.ranges.iter().map(TensorRange::byte_len).sum()
+    }
+
+    fn read_pieces<'a>(&'a self, unique_rows: &[(usize, usize, u64)]) -> Vec<ReadPiece<'a>> {
+        let components = if self.layout.group_size() == 0 { 1 } else { 3 };
+        let row_bytes = self.layout.total_row_bytes();
+        let mut pieces = Vec::with_capacity(unique_rows.len() * components);
+        for (uid, &(shard, row, _)) in unique_rows.iter().enumerate() {
+            let mut dst_offset = uid * row_bytes;
+            for range in &self.ranges[shard * components..(shard + 1) * components] {
+                pieces.push(ReadPiece {
+                    file_id: range.file.id(),
+                    file: &range.file,
+                    byte_start: range.row_offset(row),
+                    byte_len: range.row_bytes,
+                    dst_offset,
+                });
+                dst_offset += range.row_bytes;
+            }
+        }
+        pieces
     }
 }
 
@@ -825,19 +842,14 @@ pub(crate) struct EngramStreamEngine {
     _files: Vec<Arc<NocacheFile>>,
     layers: Vec<Arc<EngramLayerTable>>,
     contexts: Vec<EngramLayerContext>,
-    cache: LazyHotCache,
+    cache: Arc<LazyHotCache>,
     inflight: Mutex<VecDeque<(PrefetchKey, Arc<PrefetchSlot>)>>,
-    counters: StreamCounters,
+    counters: Arc<StreamCounters>,
 }
-
-// SAFETY: All internal shared state uses Mutex, OnceLock, and Atomics while NocacheFile only
-// uses stateless pread on shared immutable descriptors.
-unsafe impl Send for EngramStreamEngine {}
-unsafe impl Sync for EngramStreamEngine {}
 
 pub(crate) struct EngramStreamBuilder {
     files: FilePool,
-    layers: Vec<(usize, Layout, usize, Box<[[TensorRange; 3]]>)>,
+    layers: Vec<(usize, Layout, usize, Box<[TensorRange]>)>,
     cache_bytes: usize,
 }
 
@@ -859,9 +871,9 @@ impl EngramStreamBuilder {
         layer_idx: usize,
         layout: Layout,
         rows: usize,
-        shards: Box<[[TensorRange; 3]]>,
+        ranges: Box<[TensorRange]>,
     ) {
-        self.layers.push((layer_idx, layout, rows, shards));
+        self.layers.push((layer_idx, layout, rows, ranges));
     }
 
     pub(crate) fn finish(self) -> Option<Box<EngramStreamEngine>> {
@@ -878,12 +890,12 @@ impl EngramStreamBuilder {
         let layers: Vec<_> = self
             .layers
             .into_iter()
-            .map(|(layer_idx, layout, rows, shards)| {
+            .map(|(layer_idx, layout, rows, ranges)| {
                 Arc::new(EngramLayerTable {
                     layer_idx,
                     layout,
                     rows,
-                    shards,
+                    ranges,
                 })
             })
             .collect();
@@ -902,9 +914,9 @@ impl EngramStreamBuilder {
             _files: files,
             layers,
             contexts,
-            cache: LazyHotCache::new(self.cache_bytes, max_row_bytes),
+            cache: Arc::new(LazyHotCache::new(self.cache_bytes, max_row_bytes)),
             inflight: Mutex::new(VecDeque::with_capacity(MAX_INFLIGHT_PREFETCHES)),
-            counters: StreamCounters::default(),
+            counters: Arc::default(),
         });
         let engine_ptr: *const EngramStreamEngine = &*engine;
         for ctx in &mut engine.contexts {
@@ -948,11 +960,7 @@ impl EngramStreamEngine {
                 head_width: ctx.layout.head_width() as i32,
                 group_size: ctx.layout.group_size(),
                 bits: ctx.layout.bits(),
-                pack: match ctx.layout {
-                    Layout::Q4G32Width160 => pack_rows::<80, 10>,
-                    Layout::Q4G32Width128 => pack_rows::<64, 8>,
-                    Layout::Q4G64Width128 => pack_rows::<64, 4>,
-                },
+                pack: pack_rows,
                 prefetch: prefetch_rows,
             })
             .collect()
@@ -992,7 +1000,7 @@ impl EngramStreamEngine {
         slots
     }
 
-    fn pack_sync<const W: usize, const G: usize>(
+    fn pack_sync(
         &self,
         layer: &EngramLayerTable,
         hash: &Hash,
@@ -1005,165 +1013,115 @@ impl EngramStreamEngine {
     ) -> io::Result<()> {
         let cache = self.cache.activate();
         let initial = *history;
-        let row_total = W + G + G;
-        let slot_count = tokens.len() * HEADS;
-        debug_assert_eq!(weight.len(), slot_count * W);
-        debug_assert_eq!(scales.len(), slot_count * G);
-        debug_assert_eq!(biases.len(), slot_count * G);
-
-        let mut misses: Vec<(usize, usize, usize)> = Vec::new();
-        let mut unique_map: HashMap<u64, usize> = HashMap::new();
-        let mut unique_rows: Vec<(usize, usize, u64)> = Vec::new();
-
-        let probe_token = |tok_idx: usize,
-                           w_tok: &mut [MaybeUninit<u8>],
-                           s_tok: &mut [MaybeUninit<u8>],
-                           b_tok: &mut [MaybeUninit<u8>]| {
-            let previous = if tok_idx == 0 {
+        let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
+        let row_total = w_bytes + s_bytes + b_bytes;
+        let outputs = [weight, scales, biases].map(|buf| SharedBuf {
+            ptr: buf.as_mut_ptr().cast(),
+            len: buf.len(),
+        });
+        let scatter = |slot: usize, row: &[u8]| {
+            // SAFETY: Each caller writes a distinct slot and the output slices are disjoint.
+            unsafe {
+                outputs[0].write_at(slot * w_bytes, &row[..w_bytes]);
+                if s_bytes != 0 {
+                    outputs[1].write_at(slot * s_bytes, &row[w_bytes..w_bytes + s_bytes]);
+                    outputs[2].write_at(slot * b_bytes, &row[w_bytes + s_bytes..row_total]);
+                }
+            }
+        };
+        let probe = |(slot, index): (usize, usize)| {
+            let shard = index / layer.rows;
+            let row = index % layer.rows;
+            let key = layer.row_key(shard, row);
+            if let Some(cache) = cache {
+                let mut buf = [0; MAX_PLE_ROW_BYTES];
+                if cache.get(key, &mut buf[..cache.row_bytes]) {
+                    self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    scatter(slot, &buf);
+                    return None;
+                }
+                self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+            }
+            Some((slot, shard, row, key))
+        };
+        let token_indices = |(idx, &token): (usize, &u32)| {
+            let previous = if idx == 0 {
                 initial[1]
             } else {
-                tokens[tok_idx - 1]
+                tokens[idx - 1]
             };
-            let older = if tok_idx < 2 {
-                initial[tok_idx]
+            let older = if idx < 2 {
+                initial[idx]
             } else {
-                tokens[tok_idx - 2]
+                tokens[idx - 2]
             };
-            let mut local_misses = Vec::new();
-            let mut row_buf = [0u8; 100];
-            for (head_idx, index) in hash.indices(tokens[tok_idx], previous, older, eos).enumerate() {
-                let shard = index / layer.rows;
-                let row = index % layer.rows;
-                let key = layer.row_key(shard, row);
-                if let Some(c) = cache {
-                    let dst = &mut row_buf[..c.row_bytes];
-                    if c.get(key, dst) {
-                        self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                        let w_dst = &mut w_tok[head_idx * W..(head_idx + 1) * W];
-                        let s_dst = &mut s_tok[head_idx * G..(head_idx + 1) * G];
-                        let b_dst = &mut b_tok[head_idx * G..(head_idx + 1) * G];
-                        copy_to_uninit(&dst[..W], w_dst);
-                        copy_to_uninit(&dst[W..W + G], s_dst);
-                        copy_to_uninit(&dst[W + G..W + G + G], b_dst);
-                        continue;
-                    }
-                    self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
-                }
-                local_misses.push((tok_idx * HEADS + head_idx, shard, row));
-            }
-            local_misses
+            hash.indices(token, previous, older, eos)
+                .enumerate()
+                .map(move |(head, index)| (idx * HEADS + head, index))
         };
-
-        if tokens.len() >= PARALLEL_TOKENS {
-            let per_tok: Vec<Vec<(usize, usize, usize)>> = weight
-                .par_chunks_exact_mut(HEADS * W)
-                .zip(scales.par_chunks_exact_mut(HEADS * G))
-                .zip(biases.par_chunks_exact_mut(HEADS * G))
+        let misses: Vec<_> = if tokens.len() >= PARALLEL_TOKENS {
+            tokens
+                .par_iter()
                 .with_min_len(8)
                 .enumerate()
-                .map(|(idx, ((w_t, s_t), b_t))| probe_token(idx, w_t, s_t, b_t))
-                .collect();
-            for list in per_tok {
-                for (slot_idx, shard, row) in list {
-                    let key = layer.row_key(shard, row);
-                    let uid = *unique_map.entry(key).or_insert_with(|| {
-                        let id = unique_rows.len();
-                        unique_rows.push((shard, row, key));
-                        id
-                    });
-                    misses.push((slot_idx, uid, shard));
-                }
-            }
+                .flat_map_iter(token_indices)
+                .filter_map(probe)
+                .collect()
         } else {
-            for (idx, ((w_t, s_t), b_t)) in weight
-                .chunks_exact_mut(HEADS * W)
-                .zip(scales.chunks_exact_mut(HEADS * G))
-                .zip(biases.chunks_exact_mut(HEADS * G))
+            tokens
+                .iter()
                 .enumerate()
-            {
-                for (slot_idx, shard, row) in probe_token(idx, w_t, s_t, b_t) {
-                    let key = layer.row_key(shard, row);
+                .flat_map(token_indices)
+                .filter_map(probe)
+                .collect()
+        };
+
+        if !misses.is_empty() {
+            let mut unique_map = HashMap::new();
+            let mut unique_rows = Vec::new();
+            let misses: Vec<_> = misses
+                .into_iter()
+                .map(|(slot, shard, row, key)| {
                     let uid = *unique_map.entry(key).or_insert_with(|| {
                         let id = unique_rows.len();
                         unique_rows.push((shard, row, key));
                         id
                     });
-                    misses.push((slot_idx, uid, shard));
-                }
-            }
-        }
-
-        if !unique_rows.is_empty() {
+                    (slot, uid)
+                })
+                .collect();
             let mut staging = vec![0u8; unique_rows.len() * row_total];
-            let mut pieces = Vec::with_capacity(unique_rows.len() * 3);
-            for (uid, &(shard, row, _)) in unique_rows.iter().enumerate() {
-                let [w_t, s_t, b_t] = &layer.shards[shard];
-                let base = uid * row_total;
-                pieces.push(ReadPiece {
-                    file_id: w_t.file.id(),
-                    file: &w_t.file,
-                    byte_start: w_t.row_offset(row),
-                    byte_len: W,
-                    dst_offset: base,
-                });
-                pieces.push(ReadPiece {
-                    file_id: s_t.file.id(),
-                    file: &s_t.file,
-                    byte_start: s_t.row_offset(row),
-                    byte_len: G,
-                    dst_offset: base + W,
-                });
-                pieces.push(ReadPiece {
-                    file_id: b_t.file.id(),
-                    file: &b_t.file,
-                    byte_start: b_t.row_offset(row),
-                    byte_len: G,
-                    dst_offset: base + W + G,
-                });
-            }
-            execute_coalesced_reads(&mut pieces, &mut staging, &self.counters)?;
+            execute_coalesced_reads(
+                &mut layer.read_pieces(&unique_rows),
+                &mut staging,
+                &self.counters,
+            )?;
 
-            if let Some(c) = cache {
-                let mut cache_buf = [0u8; 100];
+            if let Some(cache) = cache {
+                let mut buf = [0; MAX_PLE_ROW_BYTES];
                 for (uid, &(_, _, key)) in unique_rows.iter().enumerate() {
-                    let row_slice = &staging[uid * row_total..(uid + 1) * row_total];
-                    let evicted = if c.row_bytes == row_total {
-                        c.put(key, row_slice)
+                    let row = &staging[uid * row_total..(uid + 1) * row_total];
+                    let evicted = if cache.row_bytes == row_total {
+                        cache.put(key, row)
                     } else {
-                        cache_buf[..row_total].copy_from_slice(row_slice);
-                        c.put(key, &cache_buf[..c.row_bytes])
+                        buf[..row_total].copy_from_slice(row);
+                        cache.put(key, &buf[..cache.row_bytes])
                     };
                     if evicted {
-                        self.counters.cache_evictions.fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .cache_evictions
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
 
-            let w_shared = SharedBuf {
-                ptr: weight.as_mut_ptr().cast(),
-                len: weight.len(),
-            };
-            let s_shared = SharedBuf {
-                ptr: scales.as_mut_ptr().cast(),
-                len: scales.len(),
-            };
-            let b_shared = SharedBuf {
-                ptr: biases.as_mut_ptr().cast(),
-                len: biases.len(),
-            };
-            let scatter = |&(slot_idx, uid, _): &(usize, usize, usize)| {
-                let src = &staging[uid * row_total..(uid + 1) * row_total];
-                // SAFETY: Each miss entry owns a distinct slot_idx in the output arrays.
-                unsafe {
-                    w_shared.write_at(slot_idx * W, &src[..W]);
-                    s_shared.write_at(slot_idx * G, &src[W..W + G]);
-                    b_shared.write_at(slot_idx * G, &src[W + G..row_total]);
-                }
+            let scatter_miss = |&(slot, uid): &(usize, usize)| {
+                scatter(slot, &staging[uid * row_total..(uid + 1) * row_total]);
             };
             if misses.len() >= 64 {
-                misses.par_iter().for_each(scatter);
+                misses.par_iter().for_each(scatter_miss);
             } else {
-                misses.iter().for_each(scatter);
+                misses.iter().for_each(scatter_miss);
             }
         }
 
@@ -1192,15 +1150,12 @@ impl EngramStreamEngine {
             return;
         }
         let key = PrefetchKey::new(layer.layer_idx, eos, history, tokens);
-        {
-            let guard = self.inflight.lock().unwrap();
-            if guard.iter().any(|(k, _)| *k == key) {
-                return;
-            }
-        }
         let slot = Arc::new(PrefetchSlot::new());
         {
             let mut guard = self.inflight.lock().unwrap();
+            if guard.iter().any(|(k, _)| *k == key) {
+                return;
+            }
             if guard.len() >= MAX_INFLIGHT_PREFETCHES {
                 guard.pop_front();
             }
@@ -1211,35 +1166,25 @@ impl EngramStreamEngine {
             .fetch_add(1, Ordering::Relaxed);
         let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
         let total_row_bytes = w_bytes + s_bytes + b_bytes;
-        let cache_ptr: *const LazyHotCache = &self.cache;
-        let counters_ptr: *const StreamCounters = &self.counters;
-        // SAFETY: PrefetchSlot completion is awaited inside pack() or dropped with engine,
-        // wait: we must ensure the worker holds Arc<...> or doesn't outlive EngramStreamEngine!
-        // Wait: to make lifetime 100% sound even if a speculative prefetch isn't consumed before
-        // TextModel::drop, pass owned clones of Arc<EngramLayerTable> and only touch cache/counters
-        // through Arc, or drain/complete inflight on Drop! Let's pass Arc clones or wait in Drop.
-        let _ = (cache_ptr, counters_ptr);
+        let cache = Arc::clone(&self.cache);
+        let counters = Arc::clone(&self.counters);
         let next_history = Self::advance_history(tokens, history);
         let slot_count = slots.len();
-        let engine_addr = self as *const EngramStreamEngine as usize;
         PrefetchPool::global().spawn(move || {
             let mut weight = vec![0u8; slot_count * w_bytes];
             let mut scales = vec![0u8; slot_count * s_bytes];
             let mut biases = vec![0u8; slot_count * b_bytes];
-            // SAFETY: EngramStreamEngine::drop waits for every inflight PrefetchSlot before
-            // tearing down engine memory, so engine_addr stays valid for this job.
-            let engine = unsafe { &*(engine_addr as *const EngramStreamEngine) };
-            let cache = engine.cache.activate();
+            let cache = cache.activate();
             let mut misses = Vec::new();
             let mut unique_map = HashMap::new();
             let mut unique_rows = Vec::new();
-            let mut row_buf = [0u8; 100];
+            let mut row_buf = [0u8; MAX_PLE_ROW_BYTES];
             for (slot_idx, &(shard, row)) in slots.iter().enumerate() {
                 let key = layer.row_key(shard, row);
                 if let Some(c) = cache {
                     let dst = &mut row_buf[..c.row_bytes];
                     if c.get(key, dst) {
-                        engine.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        counters.cache_hits.fetch_add(1, Ordering::Relaxed);
                         weight[slot_idx * w_bytes..(slot_idx + 1) * w_bytes]
                             .copy_from_slice(&dst[..w_bytes]);
                         scales[slot_idx * s_bytes..(slot_idx + 1) * s_bytes]
@@ -1248,7 +1193,7 @@ impl EngramStreamEngine {
                             .copy_from_slice(&dst[w_bytes + s_bytes..total_row_bytes]);
                         continue;
                     }
-                    engine.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
+                    counters.cache_misses.fetch_add(1, Ordering::Relaxed);
                 }
                 let uid = *unique_map.entry(key).or_insert_with(|| {
                     let id = unique_rows.len();
@@ -1259,40 +1204,16 @@ impl EngramStreamEngine {
             }
             if !unique_rows.is_empty() {
                 let mut staging = vec![0u8; unique_rows.len() * total_row_bytes];
-                let mut pieces = Vec::with_capacity(unique_rows.len() * 3);
-                for (uid, &(shard, row, _)) in unique_rows.iter().enumerate() {
-                    let [wt, st, bt] = &layer.shards[shard];
-                    let base = uid * total_row_bytes;
-                    pieces.push(ReadPiece {
-                        file_id: wt.file.id(),
-                        file: &wt.file,
-                        byte_start: wt.row_offset(row),
-                        byte_len: w_bytes,
-                        dst_offset: base,
-                    });
-                    pieces.push(ReadPiece {
-                        file_id: st.file.id(),
-                        file: &st.file,
-                        byte_start: st.row_offset(row),
-                        byte_len: s_bytes,
-                        dst_offset: base + w_bytes,
-                    });
-                    pieces.push(ReadPiece {
-                        file_id: bt.file.id(),
-                        file: &bt.file,
-                        byte_start: bt.row_offset(row),
-                        byte_len: b_bytes,
-                        dst_offset: base + w_bytes + s_bytes,
-                    });
-                }
-                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut staging, &engine.counters) {
+                let mut pieces = layer.read_pieces(&unique_rows);
+                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut staging, &counters) {
                     slot.complete(Err(err));
                     return;
                 }
                 if let Some(c) = cache {
-                    let mut cache_buf = [0u8; 100];
+                    let mut cache_buf = [0u8; MAX_PLE_ROW_BYTES];
                     for (uid, &(_, _, key)) in unique_rows.iter().enumerate() {
-                        let row_slice = &staging[uid * total_row_bytes..(uid + 1) * total_row_bytes];
+                        let row_slice =
+                            &staging[uid * total_row_bytes..(uid + 1) * total_row_bytes];
                         let evicted = if c.row_bytes == total_row_bytes {
                             c.put(key, row_slice)
                         } else {
@@ -1300,10 +1221,7 @@ impl EngramStreamEngine {
                             c.put(key, &cache_buf[..c.row_bytes])
                         };
                         if evicted {
-                            engine
-                                .counters
-                                .cache_evictions
-                                .fetch_add(1, Ordering::Relaxed);
+                            counters.cache_evictions.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1332,7 +1250,7 @@ impl EngramStreamEngine {
         guard.remove(pos).map(|(_, slot)| slot)
     }
 
-    fn pack_with_prefetch<const W: usize, const G: usize>(
+    fn pack_with_prefetch(
         &self,
         layer: &EngramLayerTable,
         hash: &Hash,
@@ -1355,7 +1273,7 @@ impl EngramStreamEngine {
                 return Ok(());
             }
         }
-        self.pack_sync::<W, G>(layer, hash, tokens, eos, history, weight, scales, biases)
+        self.pack_sync(layer, hash, tokens, eos, history, weight, scales, biases)
     }
 }
 
@@ -1377,7 +1295,7 @@ fn copy_to_uninit(src: &[u8], dst: &mut [MaybeUninit<u8>]) {
     }
 }
 
-unsafe extern "C" fn pack_rows<const W: usize, const G: usize>(
+unsafe extern "C" fn pack_rows(
     tables: *const c_void,
     hash: *const Hash,
     tokens: *const u32,
@@ -1391,8 +1309,7 @@ unsafe extern "C" fn pack_rows<const W: usize, const G: usize>(
     if tables.is_null()
         || hash.is_null()
         || history.is_null()
-        || (count > 0
-            && (tokens.is_null() || weight.is_null() || scales.is_null() || biases.is_null()))
+        || (count > 0 && (tokens.is_null() || weight.is_null()))
     {
         return false;
     }
@@ -1406,16 +1323,27 @@ unsafe extern "C" fn pack_rows<const W: usize, const G: usize>(
             let engine = &*ctx.engine;
             let layer = &engine.layers[ctx.layer_index_pos];
             let history = &mut *history.cast::<[u32; 2]>();
+            let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
+            if s_bytes != 0 && (scales.is_null() || biases.is_null()) {
+                return false;
+            }
+            let output = |ptr: *mut u8, bytes| {
+                if bytes == 0 {
+                    &mut []
+                } else {
+                    std::slice::from_raw_parts_mut(ptr.cast(), count * HEADS * bytes)
+                }
+            };
             engine
-                .pack_with_prefetch::<W, G>(
+                .pack_with_prefetch(
                     layer,
                     &*hash,
                     std::slice::from_raw_parts(tokens, count),
                     eos,
                     history,
-                    std::slice::from_raw_parts_mut(weight.cast(), count * HEADS * W),
-                    std::slice::from_raw_parts_mut(scales.cast(), count * HEADS * G),
-                    std::slice::from_raw_parts_mut(biases.cast(), count * HEADS * G),
+                    output(weight, w_bytes),
+                    output(scales, s_bytes),
+                    output(biases, b_bytes),
                 )
                 .is_ok()
         }

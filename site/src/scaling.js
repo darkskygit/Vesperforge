@@ -379,13 +379,20 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
     .map((s, i) => `<button type="button" role="radio" class="stop" data-i="${i}" aria-checked="${i === sel}"${i === sel ? "" : ` tabindex="-1"`}>${esc(s)}</button>`)
     .join("");
   const anyAbort = ["1", "4"].some((w) => rivals.some((id) => model.scaling[w]?.[id] && firstAbort(model.scaling[w][id]) >= 0));
-  const anyStopped = ["1", "4"].some((w) => rivals.some((id) => model.scaling[w]?.[id] && firstStop(model.scaling[w][id]) >= 0));
   const anyZone = ["1", "4"].some((w) => model.scaling[w] && allRivalsStoppedAt(model.scaling[w], stops.length) >= 0);
+  const anyStopMark = ["1", "4"].some((w) => {
+    const pts = model.scaling[w];
+    if (!pts) return false;
+    const zoneStop = allRivalsStoppedAt(pts, stops.length);
+    return rivals.some((id) =>
+      (pts[id] ?? []).some((p, i) => Boolean(p && (p.aborted || p.stalled) && (zoneStop < 0 || i < zoneStop))),
+    );
+  });
   const legendItems = ids.map((id) => `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(engines[id]?.name ?? id)}</li>`);
   if (anyAbort) {
     legendItems.push(`<li><span class="${anyZone ? "legend-zone" : "legend-limit"}" aria-hidden="true"></span>Memory guard (${hw.abortGiB} GiB)</li>`);
   }
-  if (anyStopped && !anyZone) {
+  if (anyStopMark) {
     legendItems.push(`<li><span class="legend-stop" aria-hidden="true">×</span>Stopped</li>`);
   }
   const legend = `<ul class="scale-legend" aria-label="Legend">\n  ${legendItems.join("\n  ")}\n</ul>`;

@@ -33,17 +33,23 @@ use vesperforge::{
         synthetic_checkpoint,
     },
 };
+use vesperforge::{
+    precision::{Plan, PrecisionMode},
+    text_engine::{LaneSpec, Opened, Readout, SessionOpen},
+};
 use vf_serve::{
     App,
     backend::{
-        ContextScope, ContextStoreBackend, Memory, Model, Prepared, Result, TextEngineBackend,
-        TextRequest, TextRun, TextStep,
+        ContextScope, ContextStoreBackend, LaneBudget, Memory, Model, PreparedText, Result,
+        TextEngineBackend, TextRequest, TextRun, TextStep,
     },
     config::Config,
-    coordinator::Coordinator,
+    coordinator::{Coordinator, TextOptions},
     governor::DualGateBudget,
     native::{NativeContextStore, NativeImages},
 };
+
+mod support;
 
 fn gradient_png(w: u32, h: u32, alpha: bool) -> Vec<u8> {
     let c = if alpha { 4 } else { 3 };
@@ -81,7 +87,7 @@ impl TextEngineBackend for ContextProbeBackend {
         }]
     }
 
-    fn prepare(&self, request: TextRequest) -> Result<Prepared<dyn TextRun>> {
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         if let Some(last) = request.history.last()
             && let Some(tip) = last.tip
         {
@@ -130,14 +136,22 @@ impl TextEngineBackend for ContextProbeBackend {
             .unwrap()
             .push((request.scope.clone(), record_id.key.0));
 
-        let id = request.id;
-        let tip = record_id.key.0;
-        Ok(Prepared {
-            memory: Memory {
-                wired: 64 << 20,
-                peak: 128 << 20,
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![1; 256],
+                    context: None,
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Auto,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots: None,
+                },
+                readout: Readout { spec: request.sampling, mask: None },
+                limit: 1,
             },
-            start: Box::new(move || Ok(Box::new(SingleStepRun { id, tip }))),
+            budget: LaneBudget { base: 64 << 20, per_token: 1 << 10, step_tokens: 16, max_tokens: 257 },
+            run: Box::new(SingleStepRun { id: request.id, tip: record_id.key.0 }),
         })
     }
 }
@@ -148,7 +162,11 @@ struct SingleStepRun {
 }
 
 impl TextRun for SingleStepRun {
-    fn advance(&mut self) -> Result<TextStep> {
+    fn accept(&mut self, _: u32) -> Result<TextStep> {
+        unreachable!("the response ends with its first token")
+    }
+
+    fn start(&mut self, _: Opened, _: u32) -> Result<TextStep> {
         Ok(TextStep::Finished {
             events: vec![
                 E::ResponseStarted {
@@ -245,7 +263,15 @@ async fn native_context_store_and_native_images_end_to_end_over_loopback() {
         max_active_lanes: 8,
     };
     let device =
-        Coordinator::new(budget, Duration::from_millis(200), || 16 << 30).unwrap();
+        Coordinator::with_text(
+            budget,
+            Duration::from_millis(200),
+            || 16 << 30,
+            Memory::default(),
+            TextOptions { stall_limit: Duration::from_secs(30) },
+            || Ok(Box::new(support::Mock::new().0)),
+        )
+        .unwrap();
     let config = Config {
         database: dir.path().join("serve.db"),
         websocket: true,
@@ -521,6 +547,8 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
             checkpoint: checkpoint.to_path_buf(),
             lane_base_bytes: 1 << 30,
             lane_bytes_per_token: 1 << 20,
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: None,
         })
@@ -533,12 +561,13 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
         os_reserve_bytes: 0,
         max_active_lanes: 4,
     };
-    let device = Coordinator::with_device(
+    let device = Coordinator::with_text(
         budget,
         Duration::from_millis(200),
         || 512 << 30,
         text.resident_memory(),
-        move || init.start_device(None, None),
+        TextOptions { stall_limit: Duration::from_secs(30) },
+        move || init.start_device(None, None, 4),
     )
     .unwrap();
     let config = Config { database: database.to_path_buf(), websocket: true, ..Config::default() };

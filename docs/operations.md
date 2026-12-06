@@ -12,6 +12,7 @@ database = "vesperforge.sqlite"
 websocket = true
 max_active_lanes = 16
 device_max_wait_ms = 1000
+max_stall_seconds = 60
 response_ttl_seconds = 86400
 image_ttl_seconds = 3600
 drain_seconds = 30
@@ -34,8 +35,17 @@ per-token runtime conversion overhead (fused MoE decode kernels activate where
 checkpoint layer bit-widths match). `convert_target`
 (`auto`, `bf16`, `q8` or `oq4`) sets the layout of SafeTensors weights that
 decode to floating point, and `quant_cache_dir` keeps converted shards for the
-next start.
+next start. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
+the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM=1`.
+A conversion cache built in streaming mode holds the other weights and still
+requires the original GGUF files. Set `VESPERFORGE_ENGRAM_STREAM=0` to keep
+the tables resident.
 Measure lane costs through prefill and decode at the deployment’s context sizes.
+A lane reserves its prompt and `lane_reserve_tokens` (default 4096) more, and
+reserves the next step as it grows, so a request without `max_output_tokens`
+does not reserve the whole window. `precision` (`auto`, `exact` or `fast`)
+applies to every lane. `max_stall_seconds` cancels a lane whose client stops
+reading events.
 
 Transport limits include `max_request_bytes`, `max_history_bytes`,
 `max_asset_bytes`, `max_event_count`, `max_event_bytes`, `max_preparations`

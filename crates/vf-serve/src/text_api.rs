@@ -1,6 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{State, rejection::JsonRejection};
@@ -16,12 +16,16 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     App,
-    backend::{ContextScope, Fault, Result, TextRequest, TextRun, TextStep, Turn},
-    coordinator::{CancelOnDrop, Work},
+    backend::{
+        ContextScope, Fault, LaneBudget, Memory, PreparedText, Result, TextRequest, TextRun,
+        TextStep, Turn,
+    },
+    coordinator::{CancelOnDrop, Lease},
     governor::WorkClass,
     protocol::{OutputContract, SamplingSpec, SemanticEvent, StopReason},
     store::{StoredTurn, history_limit, now},
 };
+use vesperforge::text_engine::{self, Device, LaneId, Opened, TextEngine};
 
 #[derive(Deserialize)]
 pub(crate) struct Create {
@@ -89,10 +93,10 @@ fn contract(format: &Value) -> Result<OutputContract> {
 }
 
 type Credited = (SemanticEvent, OwnedSemaphorePermit);
-struct TextWork {
-    start: Option<Box<dyn FnOnce() -> Result<Box<dyn TextRun>> + Send>>,
-    run: Option<Box<dyn TextRun>>,
-    class: WorkClass,
+
+/// The transport side of one text response: its event queue under byte credit, its
+/// terminal slot and its cancellation.
+struct Link {
     cancel: CancellationToken,
     events: mpsc::Sender<Credited>,
     terminal: Option<oneshot::Sender<SemanticEvent>>,
@@ -100,31 +104,21 @@ struct TextWork {
     max_bytes: usize,
     pending: VecDeque<(SemanticEvent, u32)>,
     pending_terminal: Option<SemanticEvent>,
-    finished: bool,
     output_bytes: usize,
     output_cap: usize,
     _scope: Option<Arc<crate::EphemeralScope>>,
 }
 
-impl TextWork {
-    fn finish(&mut self, event: SemanticEvent) -> bool {
-        if let Some(tx) = self.terminal.take() {
-            let _ = tx.send(event);
-        }
-        true
+impl Link {
+    fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.events.is_closed()
     }
 
-    fn finish_pending(&mut self, mut terminal: SemanticEvent) -> bool {
-        let run = self.run.as_mut().unwrap();
-        if self.cancel.is_cancelled() || self.events.is_closed() {
-            terminal = run.interrupt();
-        } else if matches!(terminal, SemanticEvent::Completed { .. }) {
-            if let Err(fault) = run.commit() {
-                run.interrupt();
-                terminal = failed(fault);
-            }
-        }
-        self.finish(terminal)
+    /// The first queued event fits the free credit.
+    fn can_flush(&self) -> bool {
+        self.pending.front().is_some_and(|(_, size)| {
+            self.events.capacity() > 0 && self.bytes.available_permits() >= *size as usize
+        })
     }
 
     fn flush(&mut self) {
@@ -139,66 +133,16 @@ impl TextWork {
             slot.send((event, credit));
         }
     }
-}
 
-impl Work for TextWork {
-    fn class(&self) -> WorkClass {
-        self.class
+    fn finish(&mut self, event: SemanticEvent) {
+        if let Some(tx) = self.terminal.take() {
+            let _ = tx.send(event);
+        }
     }
 
-    fn cancelled(&self) -> bool {
-        self.cancel.is_cancelled() || self.events.is_closed()
-    }
-
-    fn runnable(&self) -> bool {
-        self.cancel.is_cancelled()
-            || self.events.is_closed()
-            || self.pending.front().is_none_or(|(_, size)| {
-                self.events.capacity() > 0 && self.bytes.available_permits() >= *size as usize
-            })
-    }
-
-    fn advance(&mut self) -> bool {
-        if self.cancel.is_cancelled() || self.events.is_closed() {
-            let terminal = self.run.as_mut().map(|run| run.interrupt()).unwrap_or(
-                SemanticEvent::Interrupted {
-                    output_tokens: 0,
-                    rolled_back_to_turn_start: true,
-                },
-            );
-            return self.finish(terminal);
-        }
-        self.flush();
-        if !self.pending.is_empty() {
-            return false;
-        }
-        if let Some(terminal) = self.pending_terminal.take() {
-            return self.finish_pending(terminal);
-        }
-        let outcome = (|| {
-            if let Some(start) = self.start.take() {
-                self.run = Some(start()?);
-            }
-            self.run.as_mut().unwrap().advance()
-        })();
-        let events = match outcome {
-            Ok(TextStep::Prefill) => return false,
-            Ok(TextStep::Decode(events)) => {
-                self.class = WorkClass::TextDecodeTick;
-                events
-            }
-            Ok(TextStep::Finished { events, terminal }) => {
-                self.pending_terminal = Some(terminal);
-                self.finished = true;
-                events
-            }
-            Err(fault) => {
-                if let Some(run) = &mut self.run {
-                    run.interrupt();
-                }
-                return self.finish(failed(fault));
-            }
-        };
+    /// Queue one batch of events. Fails when the batch exceeds the credit or the response
+    /// exceeds its output cap.
+    fn push(&mut self, events: Vec<SemanticEvent>) -> Result<()> {
         let sizes: Vec<_> = events.iter().map(event_bytes).collect();
         if events.len() > self.events.max_capacity()
             || sizes
@@ -206,13 +150,10 @@ impl Work for TextWork {
                 .try_fold(0_usize, |sum, size| sum.checked_add(*size))
                 .is_none_or(|sum| sum > self.max_bytes)
         {
-            if let Some(run) = &mut self.run {
-                run.interrupt();
-            }
-            return self.finish(failed(Fault::new(
+            return Err(Fault::new(
                 "event_credit_exceeded",
                 "An engine event batch exceeded the configured credit",
-            )));
+            ));
         }
         let batch_bytes = events
             .iter()
@@ -228,20 +169,233 @@ impl Work for TextWork {
             .sum::<usize>();
         self.output_bytes = self.output_bytes.saturating_add(batch_bytes);
         if self.output_bytes > self.output_cap {
-            if let Some(run) = &mut self.run {
-                run.interrupt();
-            }
-            return self.finish(failed(history_limit()));
+            return Err(history_limit());
         }
         self.pending
             .extend(events.into_iter().zip(sizes.into_iter().map(|n| n as u32)));
         self.flush();
-        if self.finished && self.pending.is_empty() {
-            let terminal = self.pending_terminal.take().unwrap();
-            return self.finish_pending(terminal);
-        }
-        false
+        Ok(())
     }
+}
+
+/// One text request on its way to the device thread.
+pub(crate) struct TextLane {
+    prepared: PreparedText,
+    link: Link,
+}
+
+impl TextLane {
+    pub(crate) fn reject(mut self, fault: Fault) {
+        self.link.finish(failed(fault));
+    }
+}
+
+/// A text lane on the device thread.
+struct Host {
+    run: Box<dyn TextRun>,
+    link: Link,
+    budget: LaneBudget,
+    lease: Lease,
+    /// Context tokens the lease covers.
+    reserved: u64,
+    opened: Opened,
+    /// The lane left the engine: it finished and waits to deliver its events.
+    closed: bool,
+    stalled_since: Option<Instant>,
+}
+
+/// Every text lane of the device thread. One step is one engine tick with the boundary work
+/// around it: cancellations, event delivery, stall expiry and memory growth before the tick,
+/// and the protocol after it.
+pub(crate) struct TextBatch {
+    engine: TextEngine,
+    hosts: BTreeMap<LaneId, Host>,
+    stall_limit: Duration,
+}
+
+impl TextBatch {
+    pub(crate) fn new(device: Box<dyn Device>, stall_limit: Duration) -> Self {
+        Self { engine: TextEngine::new(device), hosts: BTreeMap::new(), stall_limit }
+    }
+
+    pub(crate) fn idle(&self) -> bool {
+        self.hosts.is_empty()
+    }
+
+    pub(crate) fn join(&mut self, lane: TextLane, lease: Lease) {
+        let TextLane { prepared: PreparedText { lane, budget, run }, mut link } = lane;
+        let reserved = budget.reserve(lane.open.prompt.len() as u64);
+        match self.engine.admit(lane) {
+            Ok((id, opened)) => {
+                let host = Host { run, link, budget, lease, reserved, opened, closed: false, stalled_since: None };
+                self.hosts.insert(id, host);
+            }
+            Err(_) => link.finish(failed(unavailable())),
+        }
+    }
+
+    pub(crate) fn class(&self) -> WorkClass {
+        if self.engine.decoding() { WorkClass::TextDecodeTick } else { WorkClass::TextPrefillSlice }
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.hosts.values().any(|host| host.link.cancelled())
+    }
+
+    pub(crate) fn runnable(&self) -> bool {
+        let now = Instant::now();
+        self.engine.has_work()
+            || self.hosts.values().any(|host| {
+                host.link.cancelled()
+                    || host.link.can_flush()
+                    || host.stalled_since.is_some_and(|since| now.duration_since(since) >= self.stall_limit)
+            })
+    }
+
+    pub(crate) fn tick(&mut self) {
+        let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
+        for id in ids {
+            self.boundary(id);
+        }
+        for event in self.engine.tick() {
+            match event {
+                text_engine::Event::Started { lane, token } => {
+                    let Some(host) = self.hosts.get_mut(&lane) else { continue };
+                    let step = host.run.start(host.opened, token);
+                    self.apply(lane, step);
+                }
+                text_engine::Event::Tokens { lane, tokens } => {
+                    for token in tokens {
+                        let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed) else { break };
+                        let step = host.run.accept(token);
+                        self.apply(lane, step);
+                    }
+                }
+                text_engine::Event::Captured { lane, tip } => {
+                    if let Some(host) = self.hosts.get_mut(&lane) {
+                        host.run.captured(tip);
+                    }
+                }
+                text_engine::Event::Failed { lane, error } => {
+                    eprintln!("vesperforge-serve: text lane failed: {error}");
+                    if let Some(mut host) = self.hosts.remove(&lane) {
+                        host.run.interrupt();
+                        let message = error.to_string();
+                        let fault = if message.contains("context") {
+                            Fault::new("context_limit", message)
+                        } else {
+                            unavailable()
+                        };
+                        host.link.finish(failed(fault));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Work on one lane between ticks.
+    fn boundary(&mut self, id: LaneId) {
+        let host = self.hosts.get_mut(&id).expect("lane host");
+        if host.link.cancelled() {
+            let terminal = host.run.interrupt();
+            return self.end(id, terminal);
+        }
+        host.link.flush();
+        if host.link.pending.is_empty()
+            && let Some(terminal) = host.link.pending_terminal.take()
+        {
+            return self.end(id, terminal);
+        }
+        let stalled = !host.link.pending.is_empty();
+        let now = Instant::now();
+        if !stalled {
+            host.stalled_since = None;
+        } else if now.duration_since(*host.stalled_since.get_or_insert(now)) >= self.stall_limit {
+            host.run.interrupt();
+            return self.end(id, failed(Fault::new("client_stalled", "The client stopped reading events")));
+        }
+        self.engine.set_stalled(id, stalled);
+        if let Err(fault) = self.grow(id) {
+            let host = self.hosts.get_mut(&id).expect("lane host");
+            host.run.interrupt();
+            self.end(id, failed(fault));
+        }
+    }
+
+    /// Reserve the next step of memory before the lane outgrows its lease. A full budget
+    /// first releases streamable resident tables and then ends the lane.
+    fn grow(&mut self, id: LaneId) -> Result<()> {
+        let Some(tokens) = self.engine.tokens(id) else { return Ok(()) };
+        let host = self.hosts.get_mut(&id).expect("lane host");
+        // A verified MTP pair commits two tokens in one tick.
+        let next = tokens.saturating_add(2).min(host.budget.max_tokens);
+        if next <= host.reserved {
+            return Ok(());
+        }
+        let reserve = host.budget.reserve(next);
+        let bytes = host
+            .budget
+            .per_token
+            .checked_mul(reserve - host.reserved)
+            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+        let more = Memory { wired: bytes, peak: bytes };
+        if let Err(err) = host.lease.grow(more) {
+            let freed = self.engine.evict();
+            if freed == 0 {
+                return Err(err);
+            }
+            let host = self.hosts.get_mut(&id).expect("lane host");
+            host.lease.release_resident(freed);
+            host.lease.grow(more)?;
+        }
+        self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
+        Ok(())
+    }
+
+    fn apply(&mut self, id: LaneId, step: Result<TextStep>) {
+        let host = self.hosts.get_mut(&id).expect("lane host");
+        let (events, terminal) = match step {
+            Ok(TextStep::Decode(events)) => (events, None),
+            Ok(TextStep::Finished { events, terminal }) => (events, Some(terminal)),
+            Err(fault) => {
+                host.run.interrupt();
+                return self.end(id, failed(fault));
+            }
+        };
+        if let Err(fault) = host.link.push(events) {
+            host.run.interrupt();
+            return self.end(id, failed(fault));
+        }
+        match terminal {
+            Some(terminal) if host.link.pending.is_empty() => self.end(id, terminal),
+            Some(terminal) => {
+                // The lane is done: free its device state while its events wait for credit.
+                host.link.pending_terminal = Some(terminal);
+                host.closed = true;
+                self.engine.release(id);
+            }
+            None => {
+                let mask = host.run.mask();
+                if mask.is_some() {
+                    self.engine.set_mask(id, mask);
+                }
+            }
+        }
+    }
+
+    fn end(&mut self, id: LaneId, terminal: SemanticEvent) {
+        self.engine.release(id);
+        if let Some(mut host) = self.hosts.remove(&id) {
+            host.link.finish(terminal);
+        }
+    }
+}
+
+fn unavailable() -> Fault {
+    Fault::new(
+        "device_unavailable",
+        "The checkpoint could not be initialized or evaluated",
+    )
 }
 
 fn event_bytes(event: &SemanticEvent) -> usize {
@@ -414,7 +568,7 @@ pub(crate) async fn start(
         generate: request.generate,
     };
     let backend = app.text.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let mut prepared = tokio::task::spawn_blocking(move || {
         let _admission = admission;
         backend.prepare(core_request)
     })
@@ -426,26 +580,50 @@ pub(crate) async fn start(
     let budget = app.config.event_credit();
     let (event_tx, events) = mpsc::channel(budget.max_events);
     let (term_tx, terminal) = oneshot::channel();
-    let work_scope = scope.clone();
-    let output_cap = app.config.max_history_bytes;
-    app.device.submit(prepared.memory, move || {
-        Box::new(TextWork {
-            start: Some(prepared.start),
-            run: None,
-            class: WorkClass::TextPrefillSlice,
-            cancel: token,
-            events: event_tx,
-            terminal: Some(term_tx),
-            bytes: Arc::new(Semaphore::new(budget.max_bytes)),
-            max_bytes: budget.max_bytes,
-            pending: VecDeque::new(),
-            pending_terminal: None,
-            finished: false,
-            output_bytes: 0,
-            output_cap,
-            _scope: work_scope,
+    let lane_budget = prepared.budget;
+    let memory = lane_budget
+        .memory(lane_budget.reserve(prepared.lane.open.prompt.len() as u64))
+        .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+    // Acquire the lane and memory lease before reading any snapshot payload from disk.
+    let lease = app.device.reserve_text(memory)?;
+    if prepared
+        .lane
+        .open
+        .snapshots
+        .as_ref()
+        .is_some_and(|snapshots| snapshots.plan.is_some())
+    {
+        prepared = tokio::task::spawn_blocking(move || {
+            if let Some(snapshots) = prepared.lane.open.snapshots.as_mut() {
+                snapshots.load_restored();
+            }
+            prepared
         })
-    })?;
+        .await
+        .map_err(|_| Fault::internal())?;
+    }
+    if token.is_cancelled() {
+        drop(lease);
+        return Err(Fault::new("request_cancelled", "The request was cancelled"));
+    }
+    app.device.enqueue_text(
+        lease,
+        TextLane {
+            prepared,
+            link: Link {
+                cancel: token,
+                events: event_tx,
+                terminal: Some(term_tx),
+                bytes: Arc::new(Semaphore::new(budget.max_bytes)),
+                max_bytes: budget.max_bytes,
+                pending: VecDeque::new(),
+                pending_terminal: None,
+                output_bytes: 0,
+                output_cap: app.config.max_history_bytes,
+                _scope: scope.clone(),
+            },
+        },
+    )?;
     Ok(Execution {
         app,
         id,

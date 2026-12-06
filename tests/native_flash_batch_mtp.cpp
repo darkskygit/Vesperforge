@@ -5,6 +5,7 @@
 //     (any mode) [--pattern GGGQ] [--ple-layer 1]: layer kinds cycle through the pattern
 //     (G GDN, Q QSA); --ple-layer -1 drops the PLE layer. Per-kind costs: --pattern G / Q.
 //   bench-mtp [--layers L] [--ctx N] [--ticks T]  batched MTP verification step time, W = 1, 2, 4
+//   mtp-nonfinite [--layers L] [--ctx N]        non-finite lane rollback and sibling isolation
 //   mtp [--layers L] [--ctx N]                 batched MTP verification == one-lane verification
 //   qsa [--layers L] [--ctx N]                 cross-lane sparse QSA decode == one-lane (kernels + ticks)
 //   seg [--geometry a3b|80b]                   NAX prefill MoE shared-tile route == stock (M5)
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <random>
@@ -685,6 +687,83 @@ int run_mtp(const Geo& g, int prompt_len) {
     return 0;
 }
 
+int run_mtp_nonfinite(const Geo& g, int ctx) {
+    mx::set_cache_limit(size_t{512} << 20);
+    auto* handle = make_model(g, true);
+    auto& model = *static_cast<vf::Model*>(handle);
+    constexpr uint32_t poisoned = 248111;
+    std::vector<float> logits(vf::vocabulary), expected_logits(vf::vocabulary);
+    const auto scales_name = std::string(vf::embedding_name) + ".scales";
+    const auto original_scales = model.weights.get(scales_name);
+    auto bad_scales = mx::full({1, original_scales.shape(1)}, std::numeric_limits<float>::quiet_NaN(),
+                               original_scales.dtype());
+    auto poison = mx::slice_update(original_scales, bad_scales, {poisoned, 0},
+                                   {poisoned + 1, original_scales.shape(1)});
+    mx::eval(poison);
+
+    for (const int width : {1, 4}) {
+        const int bad_lane = width == 1 ? 0 : 1;
+        std::array<vf::MtpLane, 4> lanes{};
+        std::array<vf::Session*, 4> reference{};
+        std::array<vf::MtpStep, 4> expected{}, actual{};
+        for (int n = 0; n < width; ++n) {
+            const auto ids = prompt(ctx - n, 70 + n);
+            auto seed = [&](vf::Session*& output) {
+                void* raw = nullptr;
+                ok(vf_text_session_new_bounded(handle, ctx + 16, &raw, error_buffer,
+                                               sizeof(error_buffer)), "session");
+                output = static_cast<vf::Session*>(raw);
+                ok(vf_text_mtp_enable(raw, error_buffer, sizeof(error_buffer)), "mtp enable");
+                const auto token = prefill(raw, ids, logits);
+                uint32_t proposal = 0;
+                ok(vf_text_mtp_draft(raw, token, &proposal, error_buffer, sizeof(error_buffer)), "draft");
+                return std::pair{token, proposal};
+            };
+            auto [token, proposal] = seed(lanes[n].session);
+            CHECK(seed(reference[n]) == (std::pair{token, proposal}), "different reference seed");
+            CHECK(token != poisoned && proposal != poisoned, "poison overlaps a healthy token");
+            lanes[n].tok0 = token;
+            lanes[n].draft1 = n == bad_lane ? poisoned : proposal;
+            lanes[n].position = static_cast<int32_t>(ids.size());
+        }
+
+        for (int n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            if (n != bad_lane) {
+                ok(vf_text_verify_mtp2(reference[n], lane.tok0, lane.draft1, lane.position, &expected[n],
+                                       nullptr, logits.size(), error_buffer, sizeof(error_buffer)), "reference");
+            }
+        }
+        model.weights.tensors.insert_or_assign(scales_name, poison);
+        ok(vf_flash_verify_mtp2_batch(lanes.data(), width, actual.data(), error_buffer,
+                                      sizeof(error_buffer)), "verify with non-finite lane");
+        model.weights.tensors.insert_or_assign(scales_name, original_scales);
+        CHECK(actual[bad_lane].count == 0 && actual[bad_lane].draft == UINT32_MAX,
+              "non-finite lane must report zero tokens and no draft");
+        CHECK(!vf_text_mtp_ready(lanes[bad_lane].session), "non-finite lane must leave its MTP timeline");
+        for (int n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            if (n != bad_lane) {
+                CHECK(std::memcmp(&actual[n], &expected[n], sizeof(vf::MtpStep)) == 0,
+                      "W=%d, healthy lane %d differs", width, n);
+                CHECK(vf_text_mtp_ready(lane.session), "healthy lane lost its MTP timeline");
+            }
+            const auto count = expected[n].count;
+            const auto input = count ? expected[n].tokens[count - 1] : lane.tok0;
+            const auto next_position = lane.position + static_cast<int32_t>(count);
+            const auto token = decode(lane.session, input, next_position, logits);
+            const auto reference_token = decode(reference[n], input, next_position, expected_logits);
+            CHECK(token == reference_token &&
+                  std::memcmp(logits.data(), expected_logits.data(), logits.size() * sizeof(float)) == 0,
+                  "W=%d, lane %d resumed with different logits", width, n);
+            vf_text_session_free(lane.session);
+            vf_text_session_free(reference[n]);
+        }
+    }
+    vf_text_model_free(handle);
+    return 0;
+}
+
 // MTP decode bench: batched verification steps at widths 1, 2 and 4 on the same trunk
 // (synthetic drafts are rarely accepted; tokens/s at acceptance a is W * (1 + a) / step).
 int run_bench_mtp(const Geo& g, int ctx, int ticks) {
@@ -1073,6 +1152,8 @@ int main(int argc, char** argv) {
             run_qsa(g, ctx);
         } else if (command == "seg") {
             run_seg(g);
+        } else if (command == "mtp-nonfinite") {
+            run_mtp_nonfinite(g, ctx);
         } else if (command == "mtp") {
             run_mtp(g, ctx);
         } else if (command == "qmv") {

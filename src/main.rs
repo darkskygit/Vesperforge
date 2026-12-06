@@ -19,7 +19,7 @@ use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInpu
 use vesperforge::precision::{self, PrecisionMode};
 use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
-use vesperforge::session_cache::{self, CacheScope, Domain, SessionCache};
+use vesperforge::session_cache::{self, CacheScope, SessionCache};
 use vesperforge::text::{TextError, TextSession};
 use vesperforge::vision::{self, Vision};
 
@@ -575,7 +575,7 @@ fn cached_prefill(
     tokens: &[u32],
 ) -> CliResult<(u32, usize)> {
     let weights = session_cache::weights_fingerprint(model_path)?;
-    let domain = Domain::new(weights, session.snapshot_identity());
+    let domain = session.model().session_cache_domain(weights, session);
     let scope = CacheScope::durable(cache.clone());
     let boundaries = session.prefill_boundaries(tokens.len());
     let mut restored = 0;

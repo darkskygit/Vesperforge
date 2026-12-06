@@ -2280,6 +2280,13 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
     HcResidual hc_residual;
     flash_decode_eval::Pending pending(layers, false);
+    // A lane with non-finite scores can restore its frontier before both rows.
+    struct TrunkMark {
+        transaction::AttentionMark attention;
+        transaction::PleMark ple;
+    };
+    std::vector<TrunkMark> before_pair;
+    before_pair.reserve(layers * width);
     // Row-0 marks per (layer, lane).
     std::vector<std::optional<transaction::AttentionMark>> after_first(layers * width);
     std::vector<std::optional<transaction::PleMark>> ple_after_first(layers * width);
@@ -2291,6 +2298,10 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
         const auto& prefix = layer.prefix;
+        for (const auto& lane : lanes) {
+            const auto& state = lane.session->layers[i];
+            before_pair.push_back({transaction::capture(state.attention), transaction::capture(state.ple)});
+        }
         if (layer.has_ple) {
             flush_hc_residual(x, hc_residual);
             const auto ple_prefix = prefix + ".ple.";
@@ -2448,6 +2459,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
 
     std::vector<flash_mtp::State*> heads;
     std::vector<Array> draft_hidden, draft_tokens;
+    std::array<size_t, max_lanes> head_lanes{};
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
         auto& session = *lane.session;
@@ -2455,7 +2467,16 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         auto& result = results[n];
         const auto* lane_words = words + 4 * n;
         if (!lane_words[0] || !lane_words[2]) {
-            throw std::runtime_error("non-finite Flash MTP verification logits");
+            for (int i = 0; i < layers; ++i) {
+                auto& state = session.layers[i];
+                const auto& mark = before_pair[i * width + n];
+                transaction::restore(state.attention, mark.attention);
+                transaction::restore(state.ple, mark.ple);
+            }
+            // Zero committed rows and no proposal let the caller retry plain decode.
+            head.invalidate();
+            result = {{0, 0}, 0, std::numeric_limits<uint32_t>::max()};
+            continue;
         }
         const uint32_t verified0 = lane_words[1];
         const uint32_t verified1 = lane_words[3];
@@ -2489,6 +2510,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             draft_hidden.push_back(flash_mtp::rows(lane_rows, 0, 1));
             draft_tokens.push_back(Array(&verified0, {1}, mx::uint32));
         }
+        head_lanes[heads.size()] = n;
         heads.push_back(&head);
         head.stats.committed += result.count;
         flash_mtp::totals.committed += result.count;
@@ -2497,8 +2519,13 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         head.pending_position = lane.position + last;
         head.consumed = true;
     }
+    before_pair.clear();
     after_first.clear();
     ple_after_first.clear();
+    if (heads.empty()) {
+        ++mtp_batch_steps_by_width[width];
+        return;
+    }
     // Pending rows were taken above from the verified trunk rows; the drafts read them too.
     auto drafts = flash_mtp_draft_tokens(model, heads, draft_hidden, draft_tokens);
     std::vector<Array> roots{drafts};
@@ -2507,8 +2534,8 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     }
     mx::eval(std::move(roots));
     const auto* draft_ids = drafts.data<uint32_t>();
-    for (size_t n = 0; n < width; ++n) {
-        results[n].draft = draft_ids[n];
+    for (size_t n = 0; n < heads.size(); ++n) {
+        results[head_lanes[n]].draft = draft_ids[n];
     }
     ++mtp_batch_steps_by_width[width];
 }
@@ -4470,6 +4497,7 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
 }
 
 // Width-W Flash MTP verification (`lanes` drafted sessions, W = 1..4), one MtpStep per lane.
+// A non-finite lane keeps its input frontier and returns count=0, draft=UINT32_MAX.
 extern "C" int vf_flash_verify_mtp2_batch(const vf::MtpLane* lanes, size_t count, vf::MtpStep* steps,
                                           char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {

@@ -1,0 +1,1216 @@
+//! Device-thread scheduler for concurrent text lanes.
+//!
+//! A [`TextEngine`] owns the lanes of one model and advances them one tick at a time. A tick
+//! first exports at most one due snapshot, then runs one decode step or one prefill step.
+//! Wall-clock deficit round robin picks the step: decode and prefill get equal device time
+//! while both have work, and all of it goes to the side that has work when the other has
+//! none. A ready lane therefore waits at most one prefill step between two decode steps, and
+//! a pending cohort prompt joins the next prefill step once earlier solo prompts have drained.
+//!
+//! - Decode takes the ready lanes of one precision plan, at most [`MAX_BATCH`] of them from a
+//!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass,
+//!   the other greedy lanes decode in one batched step, and sampled or constrained lanes read
+//!   one row each through the sampling readout.
+//! - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged cohort.
+//!   An `exact` lane, a sampled or constrained lane and a lone lane run their own chunks on
+//!   the model's grid, so their state matches a prefill from zero.
+//!
+//! Release, masks and stalls take effect between ticks and never inside a device call. A
+//! failed lane fails alone: devices report each lane's outcome, and a device call that fails
+//! as a whole fails only the lanes it carried.
+
+use std::{env, sync::Arc, time::{Duration, Instant}};
+
+use crate::{
+    grammar::TokenMask,
+    load_policy,
+    precision::{self, ModelKind, Plan, PrecisionMode, VfHealth},
+    protocol::SamplingSpec,
+    scheduler::Rotation,
+    session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
+    text::{CohortPrefill, MtpStep, TextError, TextModel, TextSession},
+};
+
+/// Lanes that one batched device call takes.
+pub const MAX_BATCH: usize = 4;
+
+/// The plan a lane runs with. Qwen3.8-27B `auto` lanes with the MTP head use the exact plan
+/// instead of the certified wide plan, so all lanes share lossless `2W`-row verification.
+pub fn lane_plan(kind: ModelKind, mtp_loaded: bool, mode: PrecisionMode, context: usize, max_width: usize) -> Plan {
+    let candidate = env::var_os("VESPERFORGE_CANDIDATE_PLAN").is_some();
+    if load_policy::prefers_lossless_mtp(kind, mtp_loaded, mode, candidate) {
+        Plan::EXACT
+    } else {
+        precision::resolve(mode, kind, context, max_width)
+    }
+}
+
+/// Whether a lane drafts with the MTP head: greedy unconstrained lanes on the exact plan.
+pub fn lane_mtp(mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
+    mtp_loaded && plan.is_exact() && greedy
+}
+
+/// Widths of the batched decode calls for `width` ready lanes.
+pub fn decode_widths(width: usize) -> &'static [usize] {
+    match width {
+        0 => &[],
+        1 => &[1],
+        2 => &[2],
+        3 => &[2, 1],
+        4 => &[4],
+        _ => unreachable!("batch width exceeds four"),
+    }
+}
+
+/// How a lane draws its next token.
+#[derive(Clone, Debug)]
+pub struct Readout {
+    pub spec: SamplingSpec,
+    /// Tokens the output grammar allows next.
+    pub mask: Option<Arc<TokenMask>>,
+}
+
+impl Readout {
+    fn greedy(&self) -> bool {
+        self.spec.temperature <= 0.0 && self.mask.is_none()
+    }
+
+    fn mask_words(&self) -> Option<&[u32]> {
+        self.mask.as_ref().map(|mask| mask.words.as_slice())
+    }
+}
+
+/// Where a lane reads and writes prompt snapshots.
+pub struct Snapshots {
+    pub scope: CacheScope,
+    /// Keys of state from chunks that ran alone on the model's grid.
+    pub canonical: Domain,
+    /// Keys of state that a cohort shaped.
+    pub ragged: Domain,
+    /// Winning snapshot located by metadata probe; loaded off the device thread after admission.
+    pub plan: Option<(SnapshotPlan, bool)>,
+    /// A snapshot read ahead of time, and whether it came from the ragged domain.
+    pub restored: Option<(Restored, bool)>,
+}
+
+impl Snapshots {
+    /// Load the probed winning snapshot from disk. Safe to run on a worker thread after
+    /// admission so rejected requests never read snapshot payloads.
+    pub fn load_restored(&mut self) {
+        if self.restored.is_none()
+            && let Some((plan, from_ragged)) = self.plan.take()
+            && let Some(restored) = self.scope.load(&plan)
+        {
+            self.restored = Some((restored, from_ragged));
+        }
+    }
+}
+
+/// What a device needs to open a lane.
+pub struct SessionOpen {
+    pub prompt: Vec<u32>,
+    /// Context to allocate up front, or `None` to grow the caches on demand.
+    pub context: Option<usize>,
+    pub stop_ids: Vec<u32>,
+    pub mode: PrecisionMode,
+    pub plan: Plan,
+    /// Start an MTP head timeline.
+    pub mtp: bool,
+    pub snapshots: Option<Snapshots>,
+}
+
+/// What opening a lane found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Opened {
+    /// Prompt tokens restored from a snapshot instead of prefilled.
+    pub cached_tokens: usize,
+    /// Anchor key of the restored snapshot.
+    pub tip: Option<[u8; 32]>,
+    /// The restored snapshot holds state that a cohort shaped.
+    pub ragged: bool,
+}
+
+/// Pick the snapshot a lane restores: the deeper of its canonical and ragged candidates,
+/// canonical on a tie. An `exact` lane reads canonical state only.
+pub fn pick_snapshot<T>(
+    mode: PrecisionMode,
+    canonical: Option<T>,
+    ragged: impl FnOnce() -> Option<T>,
+    end: impl Fn(&T) -> usize,
+) -> Option<(T, bool)> {
+    if mode == PrecisionMode::Exact {
+        return canonical.map(|snapshot| (snapshot, false));
+    }
+    match (canonical, ragged()) {
+        (Some(canonical), Some(ragged)) if end(&ragged) > end(&canonical) => Some((ragged, true)),
+        (Some(canonical), _) => Some((canonical, false)),
+        (None, ragged) => ragged.map(|snapshot| (snapshot, true)),
+    }
+}
+
+/// The state of an open lane that decides which device call it can join.
+#[derive(Clone, Copy, Debug)]
+pub struct Facts {
+    pub plan: Plan,
+    pub mode: PrecisionMode,
+    /// Context slots left for decoded tokens.
+    pub context_left: usize,
+    /// The next decode step can verify an MTP pair.
+    pub mtp_ready: bool,
+    /// The prefill sits at a boundary whose snapshot records are not exported yet.
+    pub capture_due: bool,
+}
+
+/// The device side of a [`TextEngine`]: sessions in numbered slots. Every batched call
+/// reports one outcome per lane, in the order of its input.
+pub trait Device {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError>;
+    fn close(&mut self, slot: usize);
+    fn facts(&self, slot: usize) -> Facts;
+    /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
+    /// Run one ragged cohort step of two to four greedy `auto` lanes.
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>>;
+    /// Decode one greedy token for each lane. A lane with non-finite logits fails.
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>>;
+    /// Decode one token through the lane's sampling readout.
+    fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError>;
+    /// Draft the token after `token` with the MTP head.
+    fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError>;
+    /// Verify one `(token, draft)` pair for each lane in one trunk pass.
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
+    /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
+    /// full write ring skips the export.
+    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]>;
+    /// Release streamable resident tables to make room. Returns the bytes released.
+    fn evict(&mut self) -> u64;
+    /// Monotonic time that the scheduler charges each step with.
+    fn now(&self) -> Duration;
+}
+
+/// A lane in the engine. A slot is reused, so the generation tells apart its occupants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LaneId {
+    slot: u32,
+    generation: u32,
+}
+
+/// One request to admit.
+pub struct LaneSpec {
+    pub open: SessionOpen,
+    pub readout: Readout,
+    /// Output tokens the lane may produce, counting the first. Zero only prefills.
+    pub limit: u64,
+}
+
+/// What a tick produced for one lane, in order.
+#[derive(Debug)]
+pub enum Event {
+    /// The prompt is prefilled and its first token drawn.
+    Started { lane: LaneId, token: u32 },
+    /// Tokens committed after the first: one, or two from a verified MTP pair.
+    Tokens { lane: LaneId, tokens: Vec<u32> },
+    /// A complete prompt snapshot is stored or queued under this anchor key.
+    Captured { lane: LaneId, tip: [u8; 32] },
+    /// The lane failed and is closed.
+    Failed { lane: LaneId, error: TextError },
+}
+
+enum Phase {
+    Prefill,
+    /// The next decode input.
+    Decode(u32),
+}
+
+struct Lane {
+    generation: u32,
+    phase: Phase,
+    readout: Readout,
+    greedy: bool,
+    prompt: u64,
+    limit: u64,
+    produced: u64,
+    draft: Option<u32>,
+    stalled: bool,
+    /// A multi-lane cohort shaped some chunk of this lane's state.
+    ragged: bool,
+}
+
+impl Lane {
+    fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.produced)
+    }
+}
+
+pub struct TextEngine {
+    device: Box<dyn Device>,
+    lanes: Vec<Option<Lane>>,
+    generation: u32,
+    rotation: Rotation,
+    decode_cursor: usize,
+    prefill_cursor: usize,
+    capture_cursor: usize,
+    /// Decode minus prefill device time while both have work, in nanoseconds.
+    balance: i128,
+}
+
+impl TextEngine {
+    pub fn new(device: Box<dyn Device>) -> Self {
+        Self {
+            device,
+            lanes: Vec::new(),
+            generation: 0,
+            rotation: Rotation::default(),
+            decode_cursor: 0,
+            prefill_cursor: 0,
+            capture_cursor: 0,
+            balance: 0,
+        }
+    }
+
+    /// Open a lane in a free slot.
+    pub fn admit(&mut self, spec: LaneSpec) -> Result<(LaneId, Opened), TextError> {
+        let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
+        let slot_id = u32::try_from(slot).map_err(|_| TextError("too many text lanes".into()))?;
+        let prompt = spec.open.prompt.len() as u64;
+        let opened = self.device.open(slot, spec.open)?;
+        if slot == self.lanes.len() {
+            self.lanes.push(None);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.lanes[slot] = Some(Lane {
+            generation: self.generation,
+            phase: Phase::Prefill,
+            greedy: spec.readout.greedy(),
+            readout: spec.readout,
+            prompt,
+            limit: spec.limit,
+            produced: 0,
+            draft: None,
+            stalled: false,
+            ragged: opened.ragged,
+        });
+        Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
+    }
+
+    /// Close a lane. An identifier of a closed lane is ignored.
+    pub fn release(&mut self, lane: LaneId) {
+        if self.lane(lane).is_some() {
+            self.close(lane.slot as usize);
+        }
+    }
+
+    /// A stalled lane joins no device call until it is resumed.
+    pub fn set_stalled(&mut self, lane: LaneId, stalled: bool) {
+        if let Some(lane) = self.lane_mut(lane) {
+            lane.stalled = stalled;
+        }
+    }
+
+    /// Set the grammar mask of the lane's next readout.
+    pub fn set_mask(&mut self, lane: LaneId, mask: Option<Arc<TokenMask>>) {
+        if let Some(lane) = self.lane_mut(lane) {
+            lane.readout.mask = mask;
+        }
+    }
+
+    /// Context tokens the lane holds: its prompt and the tokens it produced.
+    pub fn tokens(&self, lane: LaneId) -> Option<u64> {
+        self.lane(lane).map(|lane| lane.prompt + lane.produced)
+    }
+
+    /// Release streamable resident tables. Call between ticks.
+    pub fn evict(&mut self) -> u64 {
+        self.device.evict()
+    }
+
+    /// Some lane can decode now.
+    pub fn decoding(&self) -> bool {
+        !self.ready_decode().is_empty()
+    }
+
+    /// The next tick has work.
+    pub fn has_work(&self) -> bool {
+        self.decoding() || self.open_slots().any(|slot| {
+            let lane = self.lanes[slot].as_ref().expect("open lane");
+            matches!(lane.phase, Phase::Prefill) && !lane.stalled
+        })
+    }
+
+    pub fn tick(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        self.capture(&mut events);
+        let decode = self.ready_decode();
+        let prefill = self.ready_prefill();
+        let both = !decode.is_empty() && !prefill.is_empty();
+        let run_decode = match (decode.is_empty(), prefill.is_empty()) {
+            (true, true) => return events,
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) => self.balance <= 0,
+        };
+        let start = self.device.now();
+        if run_decode {
+            self.decode_step(&decode, &mut events);
+        } else {
+            self.prefill_step(&prefill, &mut events);
+        }
+        let spent = self.device.now().saturating_sub(start).as_nanos() as i128;
+        self.balance = match (both, run_decode) {
+            (false, _) => 0,
+            (true, true) => self.balance + spent,
+            (true, false) => self.balance - spent,
+        };
+        events
+    }
+
+    fn lane(&self, id: LaneId) -> Option<&Lane> {
+        self.lanes
+            .get(id.slot as usize)
+            .and_then(Option::as_ref)
+            .filter(|lane| lane.generation == id.generation)
+    }
+
+    fn lane_mut(&mut self, id: LaneId) -> Option<&mut Lane> {
+        self.lanes
+            .get_mut(id.slot as usize)
+            .and_then(Option::as_mut)
+            .filter(|lane| lane.generation == id.generation)
+    }
+
+    fn id(&self, slot: usize) -> LaneId {
+        let generation = self.lanes[slot].as_ref().expect("open lane").generation;
+        LaneId { slot: slot as u32, generation }
+    }
+
+    fn open_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes.iter().enumerate().filter(|(_, lane)| lane.is_some()).map(|(slot, _)| slot)
+    }
+
+    fn slot(&mut self, slot: usize) -> &mut Lane {
+        self.lanes[slot].as_mut().expect("open lane")
+    }
+
+    fn close(&mut self, slot: usize) {
+        self.device.close(slot);
+        self.lanes[slot] = None;
+    }
+
+    fn fail(&mut self, slot: usize, error: TextError, events: &mut Vec<Event>) {
+        events.push(Event::Failed { lane: self.id(slot), error });
+        self.close(slot);
+    }
+
+    fn ready_decode(&self) -> Vec<usize> {
+        self.open_slots()
+            .filter(|&slot| {
+                let lane = self.lanes[slot].as_ref().expect("open lane");
+                matches!(lane.phase, Phase::Decode(_)) && !lane.stalled && lane.remaining() > 0
+            })
+            .collect()
+    }
+
+    fn ready_prefill(&self) -> Vec<usize> {
+        self.open_slots()
+            .filter(|&slot| {
+                let lane = self.lanes[slot].as_ref().expect("open lane");
+                matches!(lane.phase, Phase::Prefill) && !lane.stalled && !self.device.facts(slot).capture_due
+            })
+            .collect()
+    }
+
+    /// Export the snapshot of one lane at its prefill boundary. Other due lanes wait a tick,
+    /// which bounds the copy work of one tick.
+    fn capture(&mut self, events: &mut Vec<Event>) {
+        let due: Vec<usize> = self
+            .open_slots()
+            .filter(|&slot| {
+                matches!(self.lanes[slot].as_ref().expect("open lane").phase, Phase::Prefill)
+                    && self.device.facts(slot).capture_due
+            })
+            .collect();
+        let Some(slot) = rotated(&due, self.capture_cursor).next() else { return };
+        self.capture_cursor = slot + 1;
+        let ragged = self.slot(slot).ragged;
+        if let Some(tip) = self.device.capture(slot, ragged) {
+            events.push(Event::Captured { lane: self.id(slot), tip });
+        }
+    }
+
+    fn start(&mut self, slot: usize, token: u32, events: &mut Vec<Event>) {
+        let lane = self.slot(slot);
+        lane.phase = Phase::Decode(token);
+        lane.produced = 1;
+        events.push(Event::Started { lane: self.id(slot), token });
+    }
+
+    fn commit(&mut self, slot: usize, tokens: &[u32], events: &mut Vec<Event>) {
+        let lane = self.slot(slot);
+        lane.produced += tokens.len() as u64;
+        lane.phase = Phase::Decode(*tokens.last().expect("committed token"));
+        events.push(Event::Tokens { lane: self.id(slot), tokens: tokens.to_vec() });
+    }
+
+    fn prefill_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
+        let lead = rotated(ready, self.prefill_cursor).next().expect("a prefilling lane");
+        self.prefill_cursor = lead + 1;
+        let facts = self.device.facts(lead);
+        let cohort = self.slot(lead).greedy && facts.mode == PrecisionMode::Auto;
+        let group: Vec<usize> = if cohort {
+            rotated(ready, lead)
+                .filter(|&slot| {
+                    let other = self.device.facts(slot);
+                    self.lanes[slot].as_ref().expect("open lane").greedy
+                        && other.mode == PrecisionMode::Auto
+                        && other.plan.for_prefill() == facts.plan.for_prefill()
+                })
+                .take(MAX_BATCH)
+                .collect()
+        } else {
+            vec![lead]
+        };
+        if let [slot] = group[..] {
+            let readout = self.slot(slot).readout.clone();
+            match self.device.prefill(slot, &readout) {
+                Ok(Some(token)) => self.start(slot, token, events),
+                Ok(None) => {}
+                Err(error) => self.fail(slot, error, events),
+            }
+            return;
+        }
+        let outcomes = self.device.prefill_cohort(&group);
+        for (slot, outcome) in lanes_with(&group, outcomes) {
+            match outcome {
+                Ok(CohortPrefill { chunks, seed }) => {
+                    self.slot(slot).ragged |= !chunks.is_empty();
+                    if let Some(token) = seed {
+                        self.start(slot, token, events);
+                    }
+                }
+                Err(error) => self.fail(slot, error, events),
+            }
+        }
+    }
+
+    fn decode_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
+        let plans: Vec<Plan> = ready.iter().map(|&slot| self.device.facts(slot).plan).collect();
+        let plan = self.rotation.choose(&plans).expect("a ready lane");
+        let group: Vec<usize> = rotated(ready, self.decode_cursor)
+            .filter(|&slot| self.device.facts(slot).plan == plan)
+            .take(MAX_BATCH)
+            .collect();
+        self.decode_cursor = group.last().expect("a ready lane") + 1;
+        let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
+        for slot in group {
+            let facts = self.device.facts(slot);
+            if facts.context_left == 0 {
+                self.fail(slot, TextError("the lane reached the end of its context".into()), events);
+                continue;
+            }
+            let lane = self.slot(slot);
+            let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
+            if !lane.greedy {
+                sampled.push((slot, token));
+            } else if facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
+                verify.push((slot, token));
+            } else {
+                lane.draft = None;
+                plain.push((slot, token));
+            }
+        }
+        for (slot, token) in sampled {
+            let readout = self.slot(slot).readout.clone();
+            match self.device.decode_one(slot, token, &readout) {
+                Ok(next) => self.commit(slot, &[next], events),
+                Err(error) => self.fail(slot, error, events),
+            }
+        }
+        self.verify(verify, events);
+        if !plain.is_empty() {
+            let outcomes = self.device.decode(&plain);
+            let slots: Vec<usize> = plain.iter().map(|&(slot, _)| slot).collect();
+            for (slot, outcome) in lanes_with(&slots, outcomes) {
+                match outcome {
+                    Ok(next) => self.commit(slot, &[next], events),
+                    Err(error) => self.fail(slot, error, events),
+                }
+            }
+        }
+    }
+
+    /// A lane drafts on its own only on its first verified step. Later drafts come from the
+    /// head proposal of the previous verification.
+    fn verify(&mut self, lanes: Vec<(usize, u32)>, events: &mut Vec<Event>) {
+        let mut pairs = Vec::with_capacity(lanes.len());
+        for (slot, token) in lanes {
+            let draft = match self.slot(slot).draft.take() {
+                Some(draft) => Ok(draft),
+                None => self.device.mtp_draft(slot, token),
+            };
+            match draft {
+                Ok(draft) => pairs.push((slot, token, draft)),
+                Err(error) => self.fail(slot, error, events),
+            }
+        }
+        if pairs.is_empty() {
+            return;
+        }
+        let outcomes = self.device.mtp_verify(&pairs);
+        let slots: Vec<usize> = pairs.iter().map(|&(slot, _, _)| slot).collect();
+        for (slot, outcome) in lanes_with(&slots, outcomes) {
+            match outcome {
+                Ok(step) if step.count > 0 => {
+                    self.slot(slot).draft = step.proposal();
+                    self.commit(slot, step.committed(), events);
+                }
+                Ok(_) => self.fail(slot, TextError("MTP verification committed no token".into()), events),
+                Err(error) => self.fail(slot, error, events),
+            }
+        }
+    }
+}
+
+/// `slots` from the first at or after `cursor`, wrapping around. `slots` is ascending.
+fn rotated(slots: &[usize], cursor: usize) -> impl Iterator<Item = usize> + '_ {
+    let start = slots.partition_point(|&slot| slot < cursor);
+    slots[start..].iter().chain(&slots[..start]).copied()
+}
+
+/// Pair each lane with its outcome. A device that returns too few outcomes fails the rest.
+fn lanes_with<T>(slots: &[usize], outcomes: Vec<Result<T, TextError>>) -> Vec<(usize, Result<T, TextError>)> {
+    let mut outcomes = outcomes.into_iter();
+    slots
+        .iter()
+        .map(|&slot| {
+            let outcome = outcomes
+                .next()
+                .unwrap_or_else(|| Err(TextError("the device returned no outcome for the lane".into())));
+            (slot, outcome)
+        })
+        .collect()
+}
+
+/// Snapshot state of an open model lane.
+struct Capture {
+    scope: CacheScope,
+    canonical: Domain,
+    ragged: Domain,
+    /// Canonical snapshot boundary where the prompt's final anchor belongs.
+    anchor_at: Option<usize>,
+    /// Leading tokens whose attention blocks are already stored under `canonical`.
+    canonical_prefix: usize,
+    /// The boundary whose records were exported last, or the restored boundary.
+    exported: Option<usize>,
+}
+
+impl Capture {
+    fn from_opened(
+        scope: CacheScope,
+        canonical: Domain,
+        ragged: Domain,
+        anchor_at: Option<usize>,
+        cached_tokens: usize,
+        canonical_prefix: usize,
+    ) -> Self {
+        Self {
+            scope,
+            canonical,
+            ragged,
+            anchor_at,
+            canonical_prefix,
+            exported: (cached_tokens > 0).then_some(cached_tokens),
+        }
+    }
+
+    fn due(&self, boundary: Option<(usize, bool)>) -> bool {
+        boundary.is_some_and(|(at, _)| self.exported != Some(at))
+    }
+}
+
+struct ModelLane<'m> {
+    session: TextSession<'m>,
+    prompt: Vec<u32>,
+    capture: Option<Capture>,
+}
+
+/// [`Device`] over the sessions of one loaded model.
+pub struct ModelDevice<'m> {
+    model: &'m TextModel,
+    lanes: Vec<Option<ModelLane<'m>>>,
+    origin: Instant,
+}
+
+impl<'m> ModelDevice<'m> {
+    pub fn new(model: &'m TextModel) -> Self {
+        Self { model, lanes: Vec::new(), origin: Instant::now() }
+    }
+
+    fn lane(&self, slot: usize) -> &ModelLane<'m> {
+        self.lanes[slot].as_ref().expect("open model lane")
+    }
+
+    fn lane_mut(&mut self, slot: usize) -> &mut ModelLane<'m> {
+        self.lanes[slot].as_mut().expect("open model lane")
+    }
+
+    /// The lanes of `slots`, in that order.
+    fn group(&mut self, slots: &[usize]) -> Vec<&mut ModelLane<'m>> {
+        let mut open: Vec<Option<&mut ModelLane<'m>>> =
+            self.lanes.iter_mut().map(Option::as_mut).collect();
+        slots.iter().map(|&slot| open[slot].take().expect("distinct open lanes")).collect()
+    }
+}
+
+impl Device for ModelDevice<'_> {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+        let mut session = match open.context {
+            Some(context) => self.model.session(context)?,
+            None => self.model.session_unbounded()?,
+        };
+        session.set_precision_mode(open.mode);
+        session.set_plan(open.plan)?;
+        // An MTP verification whose row 0 is terminal commits only row 0.
+        session.set_stop_ids(&open.stop_ids);
+        if open.mtp {
+            session.enable_mtp()?;
+        }
+        let mut opened = Opened::default();
+        let anchor_at = self.model.layout().snapshot_point(open.prompt.len());
+        let capture = match open.snapshots {
+            Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
+                let mut canonical_prefix = 0;
+                if let Some((restored, from_ragged)) = restored
+                    && restored.start(&mut session, open.prompt.clone()).is_ok()
+                {
+                    canonical_prefix = restored.canonical_prefix;
+                    opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
+                }
+                Some(Capture::from_opened(scope, canonical, ragged, anchor_at, opened.cached_tokens, canonical_prefix))
+            }
+            None => None,
+        };
+        if opened.cached_tokens == 0 {
+            session.start_text_prefill(open.prompt.clone())?;
+        }
+        if capture.is_some() {
+            session.hold_snapshot_point();
+        }
+        if slot >= self.lanes.len() {
+            self.lanes.resize_with(slot + 1, || None);
+        }
+        self.lanes[slot] = Some(ModelLane { session, prompt: open.prompt, capture });
+        Ok(opened)
+    }
+
+    fn close(&mut self, slot: usize) {
+        self.lanes[slot] = None;
+    }
+
+    fn facts(&self, slot: usize) -> Facts {
+        let lane = self.lane(slot);
+        let session = &lane.session;
+        let capture_due = lane.capture.as_ref().is_some_and(|capture| capture.due(session.snapshot_boundary()));
+        Facts {
+            plan: session.plan(),
+            mode: session.precision_mode(),
+            context_left: session.context_left(),
+            mtp_ready: session.mtp_ready(),
+            capture_due,
+        }
+    }
+
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
+        self.lane_mut(slot).session.prefill_step_sampled(&readout.spec, readout.mask_words())
+    }
+
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+        let model = self.model;
+        let mut lanes = self.group(slots);
+        let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
+        match model.prefill_cohort(&mut sessions) {
+            Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
+            Err(error) => slots.iter().map(|_| Err(error.clone())).collect(),
+        }
+    }
+
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+        let model = self.model;
+        let mut outcomes = Vec::with_capacity(lanes.len());
+        let mut rest = lanes;
+        for &width in decode_widths(lanes.len()) {
+            let (part, tail) = rest.split_at(width);
+            rest = tail;
+            let slots: Vec<usize> = part.iter().map(|&(slot, _)| slot).collect();
+            let mut group = self.group(&slots);
+            let mut inputs: Vec<(&mut TextSession<'_>, u32)> =
+                group.iter_mut().zip(part).map(|(lane, &(_, token))| (&mut lane.session, token)).collect();
+            let mut health = vec![VfHealth::default(); width];
+            match model.decode_batch_observed(&mut inputs, None, &mut health) {
+                Ok(tokens) => outcomes.extend(tokens.into_iter().zip(&health).map(|(token, health)| {
+                    if health.is_finite() {
+                        Ok(token)
+                    } else {
+                        Err(TextError("the lane produced non-finite logits".into()))
+                    }
+                })),
+                Err(error) => outcomes.extend(part.iter().map(|_| Err(error.clone()))),
+            }
+        }
+        outcomes
+    }
+
+    fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError> {
+        self.lane_mut(slot).session.decode_sampled(token, &readout.spec, readout.mask_words(), None)
+    }
+
+    fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError> {
+        self.lane_mut(slot).session.mtp_draft(token)
+    }
+
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>> {
+        if let [(slot, token, draft)] = *lanes {
+            return vec![self.lane_mut(slot).session.mtp_verify(token, draft)];
+        }
+        let model = self.model;
+        let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _)| slot).collect();
+        let mut group = self.group(&slots);
+        let mut inputs: Vec<(&mut TextSession<'_>, u32, u32)> = group
+            .iter_mut()
+            .zip(lanes)
+            .map(|(lane, &(_, token, draft))| (&mut lane.session, token, draft))
+            .collect();
+        match model.mtp_verify_batch(&mut inputs) {
+            Ok(steps) => steps.into_iter().map(Ok).collect(),
+            Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
+        }
+    }
+
+    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+        let lane = self.lane_mut(slot);
+        let capture = lane.capture.as_mut()?;
+        let (at, _) = lane.session.snapshot_boundary()?;
+        capture.exported = Some(at);
+        // Only write an anchor at the canonical snapshot point, never at an intermediate
+        // cohort segment inside the final chunk.
+        let write_anchor = Some(at) == capture.anchor_at;
+        let tip = if ragged {
+            capture.scope.capture_at(
+                &capture.ragged,
+                Some((&capture.canonical, capture.canonical_prefix)),
+                &mut lane.session,
+                &lane.prompt,
+                write_anchor,
+            )
+        } else {
+            let stored = capture.scope.capture_at(
+                &capture.canonical,
+                None,
+                &mut lane.session,
+                &lane.prompt,
+                write_anchor,
+            );
+            if stored.is_some() {
+                capture.canonical_prefix = capture.canonical_prefix.max(at);
+            }
+            stored
+        };
+        if write_anchor { tip.map(|key| key.0) } else { None }
+    }
+
+    fn evict(&mut self) -> u64 {
+        self.model.evict_resident_tables_bytes().unwrap_or(0)
+    }
+
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    /// What the device was asked to do, in order.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Call {
+        Prefill(usize),
+        Cohort(Vec<usize>),
+        Decode(Vec<usize>),
+        Sampled(usize),
+        Draft(usize),
+        Verify(Vec<usize>),
+        Capture(usize, bool),
+        Close(usize),
+    }
+
+    struct FakeLane {
+        mode: PrecisionMode,
+        prompt: usize,
+        cursor: usize,
+        mtp: bool,
+        drafted: bool,
+        next: u32,
+        boundary: Option<usize>,
+        exported: Option<usize>,
+    }
+
+    /// Prompts prefill in 100-token chunks (a cohort gives each lane one chunk). Each lane
+    /// emits `slot * 1000 + n` for its n-th token. Prefill costs 50 ms, decode 10 ms.
+    #[derive(Default)]
+    struct Fake {
+        lanes: Vec<Option<FakeLane>>,
+        calls: Rc<RefCell<Vec<Call>>>,
+        clock: Duration,
+        fail_decode: Option<usize>,
+    }
+
+    impl Fake {
+        fn lane(&mut self, slot: usize) -> &mut FakeLane {
+            self.lanes[slot].as_mut().unwrap()
+        }
+
+        fn chunk(&mut self, slot: usize) -> Option<u32> {
+            let lane = self.lane(slot);
+            lane.cursor = (lane.cursor + 100).min(lane.prompt);
+            (lane.cursor == lane.prompt).then(|| {
+                lane.next += 1;
+                slot as u32 * 1000 + lane.next
+            })
+        }
+
+        fn token(&mut self, slot: usize) -> u32 {
+            let lane = self.lane(slot);
+            lane.next += 1;
+            slot as u32 * 1000 + lane.next
+        }
+    }
+
+    impl Device for Fake {
+        fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+            if slot >= self.lanes.len() {
+                self.lanes.resize_with(slot + 1, || None);
+            }
+            self.lanes[slot] = Some(FakeLane {
+                mode: open.mode,
+                prompt: open.prompt.len(),
+                cursor: 0,
+                mtp: open.mtp,
+                drafted: false,
+                next: 0,
+                boundary: open.context.map(|_| 100),
+                exported: None,
+            });
+            Ok(Opened::default())
+        }
+        fn close(&mut self, slot: usize) {
+            self.calls.borrow_mut().push(Call::Close(slot));
+            self.lanes[slot] = None;
+        }
+        fn facts(&self, slot: usize) -> Facts {
+            let lane = self.lanes[slot].as_ref().unwrap();
+            Facts {
+                plan: Plan::EXACT,
+                mode: lane.mode,
+                context_left: 1 << 20,
+                mtp_ready: lane.mtp && lane.cursor == lane.prompt,
+                capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
+            }
+        }
+        fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+            self.calls.borrow_mut().push(Call::Prefill(slot));
+            self.clock += Duration::from_millis(50);
+            Ok(self.chunk(slot))
+        }
+        fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+            self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
+            self.clock += Duration::from_millis(50);
+            slots.iter().map(|&slot| Ok(CohortPrefill { chunks: vec![100], seed: self.chunk(slot) })).collect()
+        }
+        fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+            self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
+            self.clock += Duration::from_millis(10);
+            lanes.iter().map(|&(slot, _)| {
+                if self.fail_decode == Some(slot) {
+                    Err(TextError("non-finite".into()))
+                } else {
+                    Ok(self.token(slot))
+                }
+            }).collect()
+        }
+        fn decode_one(&mut self, slot: usize, _: u32, _: &Readout) -> Result<u32, TextError> {
+            self.calls.borrow_mut().push(Call::Sampled(slot));
+            self.clock += Duration::from_millis(10);
+            Ok(self.token(slot))
+        }
+        fn mtp_draft(&mut self, slot: usize, _: u32) -> Result<u32, TextError> {
+            self.calls.borrow_mut().push(Call::Draft(slot));
+            self.lane(slot).drafted = true;
+            Ok(7)
+        }
+        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>> {
+            self.calls.borrow_mut().push(Call::Verify(lanes.iter().map(|l| l.0).collect()));
+            self.clock += Duration::from_millis(12);
+            lanes.iter().map(|&(slot, _, _)| {
+                let tokens = [self.token(slot), self.token(slot)];
+                Ok(MtpStep { tokens, count: 2, draft: 7 })
+            }).collect()
+        }
+        fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+            self.calls.borrow_mut().push(Call::Capture(slot, ragged));
+            let lane = self.lane(slot);
+            lane.exported = lane.boundary;
+            Some([slot as u8; 32])
+        }
+        fn evict(&mut self) -> u64 {
+            0
+        }
+        fn now(&self) -> Duration {
+            self.clock
+        }
+    }
+
+    fn spec(prompt: usize, limit: u64, mode: PrecisionMode, greedy: bool, mtp: bool) -> LaneSpec {
+        LaneSpec {
+            open: SessionOpen {
+                prompt: vec![1; prompt],
+                context: None,
+                stop_ids: Vec::new(),
+                mode,
+                plan: Plan::EXACT,
+                mtp,
+                snapshots: None,
+            },
+            readout: Readout {
+                spec: SamplingSpec { temperature: if greedy { 0.0 } else { 0.7 }, ..SamplingSpec::default() },
+                mask: None,
+            },
+            limit,
+        }
+    }
+
+    fn engine() -> (TextEngine, Rc<RefCell<Vec<Call>>>) {
+        let device = Fake::default();
+        let calls = device.calls.clone();
+        (TextEngine::new(Box::new(device)), calls)
+    }
+
+    fn run(engine: &mut TextEngine) -> Vec<Event> {
+        let mut events = Vec::new();
+        while engine.has_work() {
+            events.extend(engine.tick());
+        }
+        events
+    }
+
+    fn tokens_of(events: &[Event], lane: LaneId) -> Vec<u32> {
+        events.iter().flat_map(|event| match event {
+            Event::Started { lane: id, token } if *id == lane => vec![*token],
+            Event::Tokens { lane: id, tokens } if *id == lane => tokens.clone(),
+            _ => Vec::new(),
+        }).collect()
+    }
+
+    #[test]
+    fn exact_lanes_restore_only_canonical_snapshots_and_auto_lanes_the_deeper_one() {
+        let pick = |mode, canonical: Option<usize>, ragged: Option<usize>| {
+            pick_snapshot(mode, canonical, || ragged, |end| *end)
+        };
+        assert_eq!(pick(PrecisionMode::Exact, Some(256), Some(4096)), Some((256, false)));
+        assert_eq!(pick(PrecisionMode::Exact, None, Some(4096)), None);
+        assert_eq!(pick(PrecisionMode::Auto, Some(256), Some(4096)), Some((4096, true)));
+        assert_eq!(pick(PrecisionMode::Auto, Some(4096), Some(4096)), Some((4096, false)));
+        assert_eq!(pick(PrecisionMode::Auto, None, Some(512)), Some((512, true)));
+        assert_eq!(pick(PrecisionMode::Auto, None, None), None);
+    }
+
+    #[test]
+    fn cohort_lanes_capture_ragged_state_and_lone_lanes_canonical_state() {
+        let (mut engine, calls) = engine();
+        let lane = |engine: &mut TextEngine, mode| {
+            let mut spec = spec(300, 1, mode, true, false);
+            spec.open.context = Some(400);
+            engine.admit(spec).unwrap().0
+        };
+        lane(&mut engine, PrecisionMode::Auto);
+        lane(&mut engine, PrecisionMode::Auto);
+        lane(&mut engine, PrecisionMode::Exact);
+        run(&mut engine);
+        lane(&mut engine, PrecisionMode::Auto);
+        run(&mut engine);
+        let captures: Vec<Call> = calls.borrow().iter().filter(|call| matches!(call, Call::Capture(..))).cloned().collect();
+        assert_eq!(
+            captures,
+            [Call::Capture(0, true), Call::Capture(1, true), Call::Capture(2, false), Call::Capture(3, false)],
+        );
+    }
+
+    #[test]
+    fn decode_widths_split_three_lanes_and_cover_the_rest_in_one_call() {
+        for (width, expected) in [(0, &[][..]), (1, &[1]), (2, &[2]), (3, &[2, 1]), (4, &[4])] {
+            assert_eq!(decode_widths(width), expected);
+        }
+    }
+
+    #[test]
+    fn auto_lanes_share_cohorts_and_exact_lanes_prefill_alone() {
+        let (mut engine, calls) = engine();
+        let auto: Vec<_> = (0..3).map(|_| engine.admit(spec(200, 1, PrecisionMode::Auto, true, false)).unwrap().0).collect();
+        let exact = engine.admit(spec(100, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+        let sampled = engine.admit(spec(100, 1, PrecisionMode::Auto, false, false)).unwrap().0;
+        let events = run(&mut engine);
+        let calls = calls.borrow();
+        assert_eq!(calls[0], Call::Cohort(vec![0, 1, 2]));
+        assert!(calls.contains(&Call::Prefill(3)));
+        assert!(calls.contains(&Call::Prefill(4)));
+        assert!(!calls.iter().any(|call| matches!(call, Call::Cohort(slots) if slots.contains(&3) || slots.contains(&4))));
+        for lane in auto.into_iter().chain([exact, sampled]) {
+            assert_eq!(tokens_of(&events, lane).len(), 1);
+        }
+    }
+
+    #[test]
+    fn greedy_mtp_lanes_verify_pairs_together_and_draft_only_once() {
+        let (mut engine, calls) = engine();
+        let lanes: Vec<_> = (0..3).map(|_| engine.admit(spec(100, 7, PrecisionMode::Auto, true, true)).unwrap().0).collect();
+        let events = run(&mut engine);
+        let calls = calls.borrow();
+        assert_eq!(calls.iter().filter(|call| matches!(call, Call::Draft(_))).count(), 3);
+        assert_eq!(calls.iter().filter(|call| **call == Call::Verify(vec![0, 1, 2])).count(), 3);
+        // Three verified pairs after the first token reach the limit of seven.
+        assert_eq!(calls.iter().filter(|call| **call == Call::Decode(vec![0, 1, 2])).count(), 0);
+        for (slot, lane) in lanes.into_iter().enumerate() {
+            let expected: Vec<u32> = (1..=7).map(|n| slot as u32 * 1000 + n).collect();
+            assert_eq!(tokens_of(&events, lane), expected);
+        }
+    }
+
+    #[test]
+    fn more_than_four_ready_lanes_rotate_so_each_lane_advances() {
+        let (mut engine, calls) = engine();
+        let lanes: Vec<_> = (0..7).map(|_| engine.admit(spec(100, 4, PrecisionMode::Auto, true, false)).unwrap().0).collect();
+        let events = run(&mut engine);
+        let decodes: Vec<Vec<usize>> = calls.borrow().iter().filter_map(|call| match call {
+            Call::Decode(slots) => Some(slots.clone()),
+            _ => None,
+        }).collect();
+        assert!(decodes.iter().all(|slots| slots.len() <= 4));
+        assert_eq!(decodes[0], [0, 1, 2, 3]);
+        assert_eq!(decodes[1], [4, 5, 6, 0]);
+        for lane in lanes {
+            assert_eq!(tokens_of(&events, lane).len(), 4);
+        }
+    }
+
+    #[test]
+    fn decode_and_prefill_share_device_time() {
+        let (mut engine, calls) = engine();
+        let long = engine.admit(spec(100, 1000, PrecisionMode::Exact, true, false)).unwrap().0;
+        while engine.tokens(long) == Some(100) {
+            engine.tick();
+        }
+        // A 1000-token prompt arrives while the long lane decodes.
+        engine.admit(spec(1000, 1, PrecisionMode::Exact, true, false)).unwrap();
+        calls.borrow_mut().clear();
+        for _ in 0..60 {
+            engine.tick();
+        }
+        let calls = calls.borrow();
+        let prefills = calls.iter().filter(|call| matches!(call, Call::Prefill(_))).count();
+        assert_eq!(prefills, 10, "the new prompt finishes within the window");
+        // A decode step separates every two prefill steps: the decode lane never waits for
+        // more than one prefill step.
+        let order: Vec<bool> = calls.iter().map(|call| matches!(call, Call::Prefill(_))).collect();
+        assert!(order.windows(2).all(|pair| !(pair[0] && pair[1])));
+    }
+
+    #[test]
+    fn released_lanes_close_once_and_their_ids_go_stale() {
+        let (mut engine, calls) = engine();
+        let lanes: Vec<_> = (0..3).map(|_| engine.admit(spec(100, 3, PrecisionMode::Exact, true, false)).unwrap().0).collect();
+        let mut events = Vec::new();
+        while lanes.iter().any(|&lane| engine.tokens(lane) == Some(100)) {
+            events.extend(engine.tick());
+        }
+        engine.release(lanes[2]);
+        engine.release(lanes[2]);
+        events.extend(run(&mut engine));
+        assert_eq!(tokens_of(&events, lanes[0]).len(), 3);
+        assert_eq!(tokens_of(&events, lanes[1]).len(), 3);
+        assert_eq!(engine.tokens(lanes[2]), None);
+        assert_eq!(calls.borrow().iter().filter(|call| **call == Call::Close(2)).count(), 1);
+        let reused = engine.admit(spec(100, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+        assert_eq!(reused.slot, lanes[2].slot);
+        assert_ne!(reused, lanes[2]);
+        engine.set_stalled(lanes[2], true);
+        assert!(engine.has_work(), "a stale id leaves the new lane alone");
+    }
+
+    #[test]
+    fn non_finite_lane_fails_without_its_siblings() {
+        let device = Fake { fail_decode: Some(1), ..Fake::default() };
+        let mut engine = TextEngine::new(Box::new(device));
+        let lanes: Vec<_> = (0..3).map(|_| engine.admit(spec(100, 3, PrecisionMode::Exact, true, false)).unwrap().0).collect();
+        let events = run(&mut engine);
+        let failed: Vec<LaneId> = events.iter().filter_map(|event| match event {
+            Event::Failed { lane, .. } => Some(*lane),
+            _ => None,
+        }).collect();
+        assert_eq!(failed, [lanes[1]]);
+        assert_eq!(tokens_of(&events, lanes[0]).len(), 3);
+        assert_eq!(tokens_of(&events, lanes[2]).len(), 3);
+    }
+
+    #[test]
+    fn stalled_lanes_join_no_call_and_captures_run_one_per_tick() {
+        let (mut engine, calls) = engine();
+        let capture = |engine: &mut TextEngine| {
+            let mut spec = spec(300, 2, PrecisionMode::Exact, true, false);
+            spec.open.context = Some(400);
+            engine.admit(spec).unwrap().0
+        };
+        let a = capture(&mut engine);
+        let b = capture(&mut engine);
+        engine.set_stalled(b, true);
+        let events = run(&mut engine);
+        assert!(!calls.borrow().iter().any(|call| matches!(call, Call::Prefill(1) | Call::Capture(1, _))));
+        assert_eq!(tokens_of(&events, a).len(), 2);
+        assert!(events.iter().any(|event| matches!(event, Event::Captured { lane, .. } if *lane == a)));
+        engine.set_stalled(b, false);
+        let c = capture(&mut engine);
+        calls.borrow_mut().clear();
+        let events = run(&mut engine);
+        let calls = calls.borrow();
+        let captures: Vec<usize> = calls.iter().enumerate().filter(|(_, call)| matches!(call, Call::Capture(..))).map(|(i, _)| i).collect();
+        assert_eq!(captures.len(), 2);
+        // A due lane waits for its export: no chunk of it runs before its capture.
+        for (slot, lane) in [(1, b), (2, c)] {
+            let exported = calls.iter().position(|call| *call == Call::Capture(slot, false)).unwrap();
+            let chunks: Vec<usize> = calls.iter().enumerate()
+                .filter(|(_, call)| **call == Call::Prefill(slot)).map(|(i, _)| i).collect();
+            assert!(chunks[0] < exported && chunks[1] > exported);
+            assert_eq!(tokens_of(&events, lane).len(), 2);
+        }
+    }
+
+    #[test]
+    fn restored_boundary_is_not_reexported_before_prefill_advances() {
+        let dir = std::env::temp_dir().join(format!("vf-capture-restored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = std::sync::Arc::new(crate::session_cache::SessionCache::open(&dir).unwrap());
+        let mut capture = Capture::from_opened(
+            CacheScope::durable(cache),
+            Domain::new([1; 32], vec![0]),
+            Domain::new([1; 32], vec![0, 1]),
+            Some(8192),
+            4096,
+            4096,
+        );
+        assert!(!capture.due(Some((4096, true))));
+        assert!(capture.due(Some((8192, true))));
+        capture.exported = Some(8192);
+        assert!(!capture.due(Some((8192, true))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
