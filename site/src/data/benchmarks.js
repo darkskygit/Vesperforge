@@ -138,7 +138,7 @@ const QWEN4_ULTRA_SCALING = {
 
 const FLASH_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "All seven single-session Vesperforge stops run on the same release binary with default 6-gram copy drafting. oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
+  note: "All seven single-session Vesperforge stops run on the same release binary with default 6-gram copy drafting, so decode speed varies with real prompt-tail repetition across depths (47 verify steps at 1M versus 76 at 512K). oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
       { ctx: "8K", prefill: 4912.4, decode: 120.1, memory: 103.2 },
