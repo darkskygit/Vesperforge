@@ -1,8 +1,8 @@
 class Vesperforge < Formula
   desc "Native long-context LLM and multimodal inference engine for Apple silicon"
   homepage "https://vesperforge.dev"
-  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.7/vesperforge-0.0.7-aarch64-apple-darwin.tar.gz"
-  sha256 "c076039525cd76f7a55d92d4a2a9f24c0e43e4eb877b82e90074f0b85eac0ce8"
+  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.8/vesperforge-0.0.8-aarch64-apple-darwin.tar.gz"
+  sha256 "4209d07228a6c496161a9dee141dba439185f86778c222d2305bd579caee7ef8"
   license "AGPL-3.0-only"
 
   depends_on arch: :arm64
@@ -15,8 +15,7 @@ class Vesperforge < Formula
     # Binaries find the bundled MLX library and runtime Metal headers through
     # @executable_path/../lib, so bin/, lib/ and include/ stay together under
     # libexec and only symlinks enter the prefix.
-    libexec.install "bin", "lib"
-    libexec.install "include" if (buildpath/"include").exist?
+    libexec.install "bin", "lib", "include"
     bin.install_symlink Dir["#{libexec}/bin/*"]
     doc.install "README.md", "THIRD_PARTY.md"
   end
