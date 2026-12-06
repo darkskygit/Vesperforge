@@ -301,3 +301,110 @@ fn glm_split_probe_detects_nextn_and_counts_all_files() {
         actual
     );
 }
+
+#[test]
+fn gguf_quant_cache_invalidates_after_in_place_payload_edit_with_verify_env() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
+
+    let root = Fixture::new("quant-cache-tamper");
+    let cache_dir = root.0.join("quant-cache");
+    fs::create_dir(&cache_dir).unwrap();
+    let gguf_path = root.0.join("synthetic.gguf");
+
+    let payload = vec![0x42u8; 4096];
+    gguf(
+        &gguf_path,
+        3,
+        &[("general.architecture", Metadata::Text("qwen35"))],
+        &[("token_embd.weight", &[1024, 1], 0, &payload)],
+    );
+
+    // 1. Cold pass populates `.vf-weight-digests-v1` and produces a cache path; simulate
+    //    the converted `.safetensors` artifact written by `--quant-cache` and confirm a hit.
+    let fp_v1 = weights_fingerprint_in_cache(&gguf_path, Some(&cache_dir)).unwrap();
+    let cache_v1 = Checkpoint::open(&gguf_path)
+        .unwrap()
+        .cache_path(&cache_dir, false)
+        .unwrap();
+    fs::write(&cache_v1, b"stale-converted-weights").unwrap();
+    assert_eq!(
+        Checkpoint::open(&gguf_path)
+            .unwrap()
+            .cache_path(&cache_dir, false)
+            .unwrap(),
+        cache_v1
+    );
+    assert!(cache_v1.is_file());
+
+    // Capture the original sidecar digest so we can poison the sidecar after in-place tamper.
+    let sidecar_path = cache_dir.join(".vf-weight-digests-v1");
+    let sidecar_text = fs::read_to_string(&sidecar_path).unwrap();
+    let old_digest_hex = sidecar_text
+        .lines()
+        .skip(1)
+        .find_map(|line| line.split_ascii_whitespace().nth(9))
+        .expect("sidecar must contain the GGUF shard digest")
+        .to_owned();
+
+    // 2. Tamper with tensor payload bytes in-place (preserving file size, GGUF header and mtime).
+    let before_meta = fs::metadata(&gguf_path).unwrap();
+    let old_mtime = before_meta.modified().unwrap();
+    let file_len = before_meta.len();
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gguf_path)
+        .unwrap();
+    file.seek(SeekFrom::Start(file_len - 128)).unwrap();
+    file.write_all(&[0x99, 0x88, 0x77, 0x66]).unwrap();
+    file.flush().unwrap();
+    file.set_modified(old_mtime).unwrap();
+    drop(file);
+
+    let after_meta = fs::metadata(&gguf_path).unwrap();
+    assert_eq!(after_meta.len(), file_len);
+    assert_eq!(
+        (after_meta.mtime(), after_meta.mtime_nsec()),
+        (before_meta.mtime(), before_meta.mtime_nsec())
+    );
+
+    // 3. Poison `.vf-weight-digests-v1` with the post-tamper metadata mapped to the OLD digest,
+    //    simulating a weak-metadata volume where metadata failed to advance on overwrite.
+    let poisoned_sidecar = format!(
+        "vf-weight-digest-v1\n{:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x} {}\n",
+        after_meta.dev(),
+        after_meta.ino(),
+        after_meta.len(),
+        after_meta.mtime() as u64,
+        after_meta.mtime_nsec() as u64,
+        after_meta.ctime() as u64,
+        after_meta.ctime_nsec() as u64,
+        0u64,
+        after_meta.len(),
+        old_digest_hex,
+    );
+    fs::write(&sidecar_path, poisoned_sidecar).unwrap();
+
+    // 4. With VESPERFORGE_VERIFY_WEIGHT_DIGEST=1, both weights_fingerprint and GGUF cache_path
+    //    bypass the poisoned sidecar, recompute full payload SHA-256 and strictly miss cache_v1.
+    // SAFETY: no other test in this integration test binary reads this environment variable.
+    unsafe { std::env::set_var("VESPERFORGE_VERIFY_WEIGHT_DIGEST", "1") };
+    let fp_v2 = weights_fingerprint_in_cache(&gguf_path, Some(&cache_dir)).unwrap();
+    let cache_v2 = Checkpoint::open(&gguf_path)
+        .unwrap()
+        .cache_path(&cache_dir, false)
+        .unwrap();
+    unsafe { std::env::remove_var("VESPERFORGE_VERIFY_WEIGHT_DIGEST") };
+
+    assert_ne!(fp_v2, fp_v1, "forced verification must detect payload tamper");
+    assert_ne!(
+        cache_v2, cache_v1,
+        "GGUF conversion cache key must strictly invalidate after in-place payload tamper"
+    );
+    assert!(
+        !cache_v2.is_file(),
+        "stale GGUF conversion artifact at {cache_v1:?} must not be hit"
+    );
+}

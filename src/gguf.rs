@@ -6,14 +6,11 @@ use std::ffi::{CString, c_char, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek};
 use std::os::fd::AsRawFd;
-use std::os::unix::{
-    ffi::OsStrExt,
-    fs::{FileExt, MetadataExt},
-};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    engram_stream::{EngramStreamBuilder, EngramStreamEngine, TensorRange},
+    engram_stream::{EngramStreamBuilder, EngramStreamEngine, StreamableTableBytes, TensorRange},
     ple::{self, Layout},
     text::TextError,
 };
@@ -765,11 +762,161 @@ impl Checkpoint {
             .fold(0, u64::saturating_add)
     }
 
-    pub(crate) fn resident_ple_bytes(&self) -> u64 {
-        self.shards.iter()
-            .flat_map(|shard| &shard.tensors)
-            .find(|tensor| tensor.name == PLE_TENSOR)
-            .map_or(0, Tensor::resident_bytes)
+    /// Provable lower bound on the resident weight bytes imported for `mtp`, using the same
+    /// import plan and per-tensor output layout rules as `native/gguf_repack.hpp` (including
+    /// `Q6_K` 6-bit/g32 output heads, `F32 -> BF16` / explicit `FLOAT32` casts, and joined
+    /// MLA/indexer pairs). Tied output aliases share backing buffers and add zero bytes.
+    pub fn resident_bytes_for(&self, mtp: bool) -> Result<u64, TextError> {
+        let layers = self.trunk_layers()?;
+        let glm = self.is_glm();
+        let flash = !glm && !matches!(self.architecture(), "qwen35" | "qwen3_5");
+        let mut entries: BTreeMap<String, (u64, RepackedKind)> = BTreeMap::new();
+        for shard in &self.shards {
+            for tensor in &shard.tensors {
+                for spec in self.import_specs(tensor, layers, mtp)? {
+                    let elements = spec
+                        .dims
+                        .iter()
+                        .try_fold(1u64, |acc, &dim| acc.checked_mul(u64::try_from(dim).ok()?))
+                        .unwrap_or(0);
+                    let output_head = spec.name == "lm_head.weight"
+                        || spec.name == "language_model.lm_head.weight";
+                    let as_f32 = (spec.transform.flags & FLOAT32) != 0;
+                    let kind = repacked_kind(tensor.encoding, output_head, as_f32);
+                    entries.insert(spec.name, (elements, kind));
+                }
+            }
+        }
+        // Account for `vf_gguf_join` (`native/gguf_repack.hpp::combine`) replacing pair entries.
+        let mut total = 0u64;
+        if glm || flash {
+            let trunk = if glm { "model.language_model" } else { "language_model.model" };
+            for layer in 0..layers + i32::from(mtp) {
+                let prefix = if flash && layer == layers {
+                    "mtp.layers.0.self_attn.".to_owned()
+                } else {
+                    format!("{trunk}.layers.{layer}.self_attn.")
+                };
+                let (first_key, second_key) = if glm {
+                    (format!("{prefix}k_b_proj.weight"), format!("{prefix}v_b_proj.weight"))
+                } else {
+                    (
+                        format!("{prefix}indexer.q_part.weight"),
+                        format!("{prefix}indexer.k_part.weight"),
+                    )
+                };
+                if entries.contains_key(&first_key) && entries.contains_key(&second_key) {
+                    let (e1, k1) = entries.remove(&first_key).unwrap();
+                    let (e2, k2) = entries.remove(&second_key).unwrap();
+                    let combined_kind = if glm {
+                        RepackedKind::Affine { group: 64, bits: 8 }
+                    } else if matches!(k1, RepackedKind::Affine { .. }) && k1 == k2 {
+                        k1
+                    } else {
+                        RepackedKind::Dense { elem_bytes: 2 }
+                    };
+                    total = total.saturating_add(repacked_bytes(combined_kind, e1.saturating_add(e2)));
+                }
+            }
+        }
+        for (elements, kind) in entries.into_values() {
+            total = total.saturating_add(repacked_bytes(kind, elements));
+        }
+        Ok(total)
+    }
+
+    pub(crate) fn streamable_ple(&self) -> Result<Option<StreamablePle<'_>>, TextError> {
+        if !matches!(self.architecture(), "qwen4exp" | "qwen4_exp") {
+            return Ok(None);
+        }
+        let Some((shard, tensor)) = self.shards.iter().find_map(|shard| {
+            shard
+                .tensors
+                .iter()
+                .find(|tensor| tensor.name == PLE_TENSOR)
+                .map(|tensor| (shard, tensor))
+        }) else {
+            return Ok(None);
+        };
+        let layers = self.ple_layers()?;
+        let ([layer], [rows, width]) = (layers.as_slice(), tensor.dims.as_slice()) else {
+            return Err(TextError::other("invalid GGUF PLE table shape".into()));
+        };
+        let Some(layout) = Layout::from_gguf(*width as usize, tensor.encoding) else {
+            return Ok(None);
+        };
+        let rows = *rows as usize;
+        let layer_count = self.trunk_layers()?;
+        if !rows.is_multiple_of(ple::SHARDS)
+            || self.arch("embedding_length").as_u64() != Some(*width as u64 * ple::HEADS as u64)
+            || *layer >= layer_count
+        {
+            return Err(TextError::other("invalid GGUF PLE table geometry".into()));
+        }
+        Ok(Some(StreamablePle {
+            shard,
+            tensor,
+            layer: *layer as usize,
+            rows,
+            layout,
+        }))
+    }
+
+    pub(crate) fn streamable_table_bytes(&self) -> StreamableTableBytes {
+        self.streamable_ple()
+            .ok()
+            .flatten()
+            .map_or(StreamableTableBytes::default(), |ple| ple.bytes())
+    }
+}
+
+pub(crate) struct StreamablePle<'a> {
+    pub(crate) shard: &'a Shard,
+    pub(crate) tensor: &'a Tensor,
+    pub(crate) layer: usize,
+    pub(crate) rows: usize,
+    pub(crate) layout: Layout,
+}
+
+impl StreamablePle<'_> {
+    pub(crate) fn bytes(&self) -> StreamableTableBytes {
+        StreamableTableBytes {
+            disk: self.tensor.bytes,
+            resident: self.tensor.resident_bytes(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepackedKind {
+    Iq4Nl,
+    Dense { elem_bytes: u64 },
+    Affine { group: u64, bits: u64 },
+}
+
+fn repacked_kind(encoding: Encoding, output_head: bool, as_f32: bool) -> RepackedKind {
+    match encoding {
+        Encoding::Iq4Nl => RepackedKind::Iq4Nl,
+        Encoding::I32 => RepackedKind::Dense { elem_bytes: 4 },
+        Encoding::F32 | Encoding::F16 | Encoding::Bf16 => {
+            RepackedKind::Dense { elem_bytes: if as_f32 { 4 } else { 2 } }
+        }
+        Encoding::Q4_0 | Encoding::Q4_1 | Encoding::Q4K => RepackedKind::Affine { group: 32, bits: 4 },
+        Encoding::Q5_0 | Encoding::Q5_1 | Encoding::Q5K => RepackedKind::Affine { group: 32, bits: 5 },
+        Encoding::Q8_0 => RepackedKind::Affine { group: 32, bits: 8 },
+        Encoding::Q6K if output_head => RepackedKind::Affine { group: 32, bits: 6 },
+        Encoding::Q6K => RepackedKind::Affine { group: 64, bits: 8 },
+    }
+}
+
+fn repacked_bytes(kind: RepackedKind, elements: u64) -> u64 {
+    match kind {
+        RepackedKind::Iq4Nl => (elements / 32).saturating_mul(18),
+        RepackedKind::Dense { elem_bytes } => elements.saturating_mul(elem_bytes),
+        RepackedKind::Affine { group, bits } => elements
+            .saturating_mul(bits)
+            .saturating_div(8)
+            .saturating_add((elements / group).saturating_mul(4)),
     }
 }
 
@@ -1349,34 +1496,18 @@ unsafe extern "C" {
 }
 
 impl Checkpoint {
-    pub(crate) fn prepare_ple_stream(&self) -> Result<Option<Box<EngramStreamEngine>>, TextError> {
-        if !matches!(self.architecture(), "qwen4exp" | "qwen4_exp") {
-            return Ok(None);
-        }
-        let Some((shard, tensor)) = self.shards.iter().find_map(|shard| {
-            shard.tensors.iter()
-                .find(|tensor| tensor.name == PLE_TENSOR)
-                .map(|tensor| (shard, tensor))
-        }) else {
+    pub(crate) fn prepare_ple_stream(
+        &self,
+    ) -> Result<Option<(Box<EngramStreamEngine>, StreamableTableBytes)>, TextError> {
+        let Some(ple) = self.streamable_ple()? else {
             return Ok(None);
         };
-        let layers = self.ple_layers()?;
-        let ([layer], [rows, width]) = (layers.as_slice(), tensor.dims.as_slice()) else {
-            return Err(TextError::other("invalid GGUF PLE table shape".into()));
-        };
-        let Some(layout) = Layout::from_gguf(*width as usize, tensor.encoding) else {
-            return Ok(None);
-        };
-        let rows = *rows as usize;
-        let layer_count = self.trunk_layers()?;
-        if !rows.is_multiple_of(ple::SHARDS)
-            || self.arch("embedding_length").as_u64() != Some(*width as u64 * ple::HEADS as u64)
-            || *layer >= layer_count
-        {
-            return Err(TextError::other("invalid GGUF PLE table geometry".into()));
-        }
+        let bytes = ple.bytes();
         let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
-        let file = shard.file.try_clone()
+        let file = ple
+            .shard
+            .file
+            .try_clone()
             .and_then(|file| {
                 let len = usize::try_from(file.metadata()?.len())
                     .map_err(|_| invalid("GGUF shard is too large"))?;
@@ -1385,12 +1516,12 @@ impl Checkpoint {
             .map_err(|err| TextError::other(format!("open GGUF PLE table: {err}")))?;
         let ranges = ple::split_table_ranges(TensorRange {
             file,
-            start: tensor.offset as usize,
-            row_bytes: layout.total_row_bytes(),
-            rows,
+            start: ple.tensor.offset as usize,
+            row_bytes: ple.layout.total_row_bytes(),
+            rows: ple.rows,
         });
-        builder.add_layer(*layer as usize, layout, rows / ple::SHARDS, ranges);
-        Ok(builder.finish())
+        builder.add_layer(ple.layer, ple.layout, ple.rows / ple::SHARDS, ranges);
+        Ok(builder.finish().map(|engine| (engine, bytes)))
     }
 
     pub(crate) fn load_weights(
@@ -1543,38 +1674,28 @@ impl Checkpoint {
 }
 
 impl Checkpoint {
-    pub(crate) fn cache_path(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
-        let mut hash = crate::moss_lora::Sha256::new();
-        hash.update(b"vesperforge-gguf-affine-v2");
-        hash.update(&[u8::from(mtp)]);
-        let mut slab = [0; 64 << 10];
+    /// Content-addressed path for the converted SafeTensors cache of this GGUF checkpoint.
+    pub fn cache_path(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
+        let mut regions = Vec::with_capacity(self.shards.len());
+        let mut sizes = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
-            let metadata = shard
+            let len = shard
                 .file
                 .metadata()
-                .map_err(|err| TextError::other(err.to_string()))?;
-            for stamp in [
-                metadata.dev(),
-                metadata.ino(),
-                metadata.len(),
-                metadata.mtime() as u64,
-                metadata.mtime_nsec() as u64,
-                metadata.ctime() as u64,
-                metadata.ctime_nsec() as u64,
-                shard.data_offset,
-            ] {
-                hash.update(&stamp.to_le_bytes());
-            }
-            let mut offset = 0;
-            while offset < shard.data_offset {
-                let count = (shard.data_offset - offset).min(slab.len() as u64) as usize;
-                shard
-                    .file
-                    .read_exact_at(&mut slab[..count], offset)
-                    .map_err(|err| TextError::other(err.to_string()))?;
-                hash.update(&slab[..count]);
-                offset += count as u64;
-            }
+                .map_err(|err| TextError::other(err.to_string()))?
+                .len();
+            regions.push((&shard.file, 0, len));
+            sizes.push((len, shard.data_offset));
+        }
+        let digests = crate::weight_digest::digest_files(&regions, Some(dir))
+            .map_err(|err| TextError::other(err.to_string()))?;
+        let mut hash = crate::moss_lora::Sha256::new();
+        hash.update(b"vesperforge-gguf-affine-v3");
+        hash.update(&[u8::from(mtp)]);
+        for ((len, data_offset), digest) in sizes.into_iter().zip(digests) {
+            hash.update(&len.to_le_bytes());
+            hash.update(&data_offset.to_le_bytes());
+            hash.update(&digest);
         }
         let key = hash
             .finalize()
@@ -1725,7 +1846,9 @@ mod tests {
                 data_offset: start,
             },
         ];
-        let engine = checkpoint.prepare_ple_stream().unwrap().unwrap();
+        let (engine, stream_bytes) = checkpoint.prepare_ple_stream().unwrap().unwrap();
+        assert_eq!(stream_bytes, StreamableTableBytes::same(bytes));
+        assert_eq!(checkpoint.streamable_table_bytes(), stream_bytes);
         assert_eq!(engine.table_bytes(), bytes);
         assert!(!engine.is_cache_allocated());
         let bindings = engine.bindings();
@@ -1806,5 +1929,299 @@ mod tests {
         assert_eq!(gate_specs.len(), 1);
         assert_eq!(gate_specs[0].name, "language_model.model.layers.0.mlp.shared_expert_gate.weight");
         assert_eq!(gate_specs[0].dims, vec![1, 2048]);
+    }
+
+    #[test]
+    fn streamable_ple_rejects_f16_and_wrong_arch_and_tracks_disk_vs_resident() {
+        let path = std::env::temp_dir().join(format!("vf-gguf-ple-policy-{}", std::process::id()));
+        let max_bytes = 256 * 144usize;
+        std::fs::write(&path, vec![0; 96 + max_bytes]).unwrap();
+        let template_file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let make_checkpoint = |arch: &str, width: i32, embed: u64, encoding: Encoding, rows: i32, layers: serde_json::Value, block_count: i32| {
+            let mut cp = mock_checkpoint(arch);
+            cp.metadata.insert(format!("{arch}.ple.layers"), layers);
+            cp.metadata.insert(format!("{arch}.block_count"), json!(block_count));
+            cp.metadata.insert(format!("{arch}.embedding_length"), json!(embed));
+            let (block, block_bytes) = encoding.block();
+            let bytes = (rows as u64) * (width as u64 / block) * block_bytes;
+            cp.shards = vec![Shard {
+                file: template_file.try_clone().unwrap(),
+                tensors: vec![Tensor {
+                    name: PLE_TENSOR.into(),
+                    dims: vec![rows, width],
+                    encoding,
+                    offset: 96,
+                    bytes,
+                }],
+                data_offset: 96,
+            }];
+            cp
+        };
+
+        // Supported streamable encodings (both disk bytes and repacked resident bytes).
+        for (arch, width, embed, encoding, disk_row, res_row) in [
+            ("qwen4exp", 128, 2048u64, Encoding::Iq4Nl, 72u64, 72u64),
+            ("qwen4_exp", 128, 2048, Encoding::Q4_0, 72, 80),
+            ("qwen4exp", 128, 2048, Encoding::Q8_0, 136, 144),
+            ("qwen4exp", 160, 2560, Encoding::Iq4Nl, 90, 90),
+        ] {
+            let cp = make_checkpoint(arch, width, embed, encoding, 256, json!([1]), 2);
+            let want = StreamableTableBytes {
+                disk: 256 * disk_row,
+                resident: 256 * res_row,
+            };
+            assert_eq!(cp.streamable_table_bytes(), want);
+            let (engine, desc) = cp.prepare_ple_stream().unwrap().unwrap();
+            assert_eq!(desc, want);
+            assert_eq!(engine.table_bytes(), want.disk);
+        }
+
+        // Valid resident F16 PLE or non-qwen4exp architecture: never streamable (0 bytes, Ok(None)).
+        for (arch, encoding) in [
+            ("qwen4exp", Encoding::F16),
+            ("qwen4exp", Encoding::Bf16),
+            ("glm5-next", Encoding::Iq4Nl),
+            ("qwen35", Encoding::Iq4Nl),
+        ] {
+            let cp = make_checkpoint(arch, 128, 2048, encoding, 256, json!([1]), 2);
+            assert!(cp.streamable_ple().unwrap().is_none());
+            assert!(cp.prepare_ple_stream().unwrap().is_none());
+            assert_eq!(cp.streamable_table_bytes(), StreamableTableBytes::default());
+        }
+
+        // Invalid PLE geometry/shape: estimator returns 0 while loader preserves Err.
+        for (rows, embed, layers, blocks) in [
+            (255, 2048u64, json!([1]), 2),
+            (256, 4096, json!([1]), 2),
+            (256, 2048, json!([0, 1]), 2),
+            (256, 2048, json!([2]), 2),
+        ] {
+            let cp = make_checkpoint("qwen4exp", 128, embed, Encoding::Iq4Nl, rows, layers, blocks);
+            assert!(cp.streamable_ple().is_err());
+            assert!(cp.prepare_ple_stream().is_err());
+            assert_eq!(cp.streamable_table_bytes(), StreamableTableBytes::default());
+        }
+    }
+
+    #[test]
+    fn resident_bytes_for_matches_import_plan_and_toggles_draft_layer() {
+        let path = std::env::temp_dir().join(format!("vf-gguf-resident-mtp-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let file = File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let make_tensor = |name: &str, dims: &[i32], encoding: Encoding| -> Tensor {
+            let (block, block_bytes) = encoding.block();
+            let elems: u64 = dims.iter().map(|&d| d as u64).product();
+            Tensor {
+                name: name.into(),
+                dims: dims.to_vec(),
+                encoding,
+                offset: 0,
+                bytes: (elems / block) * block_bytes,
+            }
+        };
+
+        // 1. Qwen4/Flash GGUF with trunk layer 0, skipped rope_freqs, and draft layer 40.
+        let mut q4 = mock_checkpoint("qwen4exp");
+        q4.metadata.insert("qwen4exp.block_count".into(), json!(40));
+        let trunk_q = make_tensor("blk.0.attn_q.weight", &[256, 256], Encoding::Q4K);
+        let rope_skip = make_tensor("rope_freqs.weight", &[64], Encoding::F32);
+        let draft_q = make_tensor("blk.40.attn_q.weight", &[256, 256], Encoding::Q8_0);
+        let draft_norm = make_tensor("blk.40.attn_norm.weight", &[256], Encoding::F32);
+        // F32 attn_norm repacks to BF16 (2 B/elem, not 4 B/elem).
+        let expected_trunk = (256 * 256 / 32) * 20;
+        let expected_draft = (256 * 256 / 32) * 36 + 256 * 2;
+        q4.shards = vec![Shard {
+            file: file.try_clone().unwrap(),
+            tensors: vec![trunk_q, rope_skip, draft_q, draft_norm],
+            data_offset: 0,
+        }];
+        let without_mtp = q4.resident_bytes_for(false).unwrap();
+        let with_mtp = q4.resident_bytes_for(true).unwrap();
+        assert_eq!(without_mtp, expected_trunk);
+        assert_eq!(with_mtp - without_mtp, expected_draft);
+        assert!(q4.resident_bytes() > with_mtp, "unfiltered resident_bytes included skipped rope_freqs");
+
+        // 2. GLM GGUF with trunk layer 0, FLOAT32 output_hc_fn, MLA k_b/v_b join, and NextN draft layer 45.
+        // GGUF `block_count` includes the 1 NextN draft layer (45 trunk + 1 draft = 46).
+        let mut glm = mock_checkpoint("glm5-next");
+        glm.metadata.insert("glm5-next.block_count".into(), json!(46));
+        let glm_trunk = make_tensor("blk.0.attn_q.weight", &[256, 256], Encoding::Q8_0);
+        let glm_hc_fn = make_tensor("output_hc_fn.weight", &[4, 256], Encoding::F16);
+        let glm_kb = make_tensor("blk.3.attn_k_b.weight", &[4, 64, 128], Encoding::Q4K);
+        let glm_vb = make_tensor("blk.3.attn_v_b.weight", &[4, 64, 128], Encoding::Q4K);
+        let glm_draft = make_tensor("blk.45.nextn.eh_proj.weight", &[256, 512], Encoding::Q4K);
+        // output_hc_fn gets FLOAT32 flag -> 4 B/elem (4096 B, not 2048 B).
+        // k_b + v_b join under MLA -> Q8_g64 (68 B / 64 elems) instead of Q4K (40 B / 64 elems).
+        let joined_mla_elems: u64 = 2 * 4 * 64 * 128;
+        let joined_mla_bytes = joined_mla_elems + (joined_mla_elems / 64) * 4;
+        let glm_trunk_bytes = (256 * 256 / 32) * 36 + 4 * 256 * 4 + joined_mla_bytes;
+        let glm_draft_bytes = (256 * 512 / 32) * 20;
+        glm.shards = vec![Shard {
+            file: file.try_clone().unwrap(),
+            tensors: vec![glm_trunk, glm_hc_fn, glm_kb, glm_vb, glm_draft],
+            data_offset: 0,
+        }];
+        assert_eq!(glm.resident_bytes_for(false).unwrap(), glm_trunk_bytes);
+        assert_eq!(
+            glm.resident_bytes_for(true).unwrap() - glm.resident_bytes_for(false).unwrap(),
+            glm_draft_bytes
+        );
+
+        // 3. IQ4_NL draft GEMM tensor: skipped cleanly when mtp=false, rejected when mtp=true.
+        q4.shards[0]
+            .tensors
+            .push(make_tensor("blk.40.ffn_gate_exps.weight", &[4, 64, 64], Encoding::Iq4Nl));
+        assert_eq!(q4.resident_bytes_for(false).unwrap(), expected_trunk);
+        assert!(q4.resident_bytes_for(true).is_err());
+    }
+
+    #[test]
+    fn gguf_resident_bytes_for_matches_native_repack_nbytes_across_q6k_f32_tie_and_cache() {
+        unsafe extern "C" {
+            fn vf_text_model_new(
+                layers: *const u8,
+                layer_count: usize,
+                eos: u32,
+                experts_per_tok: usize,
+                norm_topk_prob: bool,
+                group_size: i32,
+                bits: i32,
+                mode: i32,
+                yarn_4x: bool,
+                dense_27b: bool,
+                model: *mut *mut c_void,
+                error: *mut c_char,
+                capacity: usize,
+            ) -> i32;
+            fn vf_text_model_weight_bytes(model: *const c_void) -> u64;
+            fn vf_text_model_free(model: *mut c_void);
+        }
+
+        let dir = std::env::temp_dir().join(format!("vf-gguf-native-nbytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let new_model = || -> *mut c_void {
+            let plan = [0u8; 4];
+            let mut handle = std::ptr::null_mut();
+            let mut err = [0 as c_char; 256];
+            let rc = unsafe {
+                vf_text_model_new(
+                    plan.as_ptr(),
+                    plan.len(),
+                    0,
+                    0,
+                    false,
+                    64,
+                    4,
+                    0,
+                    false,
+                    true,
+                    &mut handle,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            assert_eq!(rc, 0);
+            handle
+        };
+
+        let write_gguf = |path: &Path, include_output: bool| {
+            let mut bytes = b"GGUF".to_vec();
+            let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+            let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+            let push_str = |out: &mut Vec<u8>, s: &str| {
+                push_u64(out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            };
+            // Tensors:
+            // - token_embd.weight: BF16 [64, 256] -> 32,768 B
+            // - blk.0.attn_q.weight: F32 [64, 256] -> repacks to BF16 = 32,768 B (NOT 65,536 B!)
+            // - blk.4.ffn_gate.weight: Q8_0 [64, 256] (draft) -> (16384/32)*36 = 18,432 B
+            // - optional output.weight: Q6_K [64, 256] -> 6-bit/g32 = (16384/256)*224 = 14,336 B (NOT 17,408 B!)
+            let embd_data = vec![0u8; 64 * 256 * 2];
+            let q_f32_data = vec![0u8; 64 * 256 * 4];
+            let draft_q8_data = vec![0u8; (64 * 256 / 32) * 34];
+            let out_q6k_data = vec![0u8; (64 * 256 / 256) * 210];
+            let mut tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
+                ("token_embd.weight", &[256, 64], 30, &embd_data),
+                ("blk.0.attn_q.weight", &[256, 64], 0, &q_f32_data),
+                ("blk.4.ffn_gate.weight", &[256, 64], 8, &draft_q8_data),
+            ];
+            if include_output {
+                tensors.push(("output.weight", &[256, 64], 14, &out_q6k_data));
+            }
+            push_u32(&mut bytes, 3);
+            push_u64(&mut bytes, tensors.len() as u64);
+            push_u64(&mut bytes, 2); // 2 metadata entries
+            push_str(&mut bytes, "general.architecture");
+            push_u32(&mut bytes, 8);
+            push_str(&mut bytes, "qwen35");
+            push_str(&mut bytes, "qwen35.block_count");
+            push_u32(&mut bytes, 4);
+            push_u32(&mut bytes, 4);
+            let mut offset = 0usize;
+            for (name, dims, kind, data) in &tensors {
+                push_str(&mut bytes, name);
+                push_u32(&mut bytes, dims.len() as u32);
+                for &d in *dims {
+                    push_u64(&mut bytes, d);
+                }
+                push_u32(&mut bytes, *kind);
+                push_u64(&mut bytes, offset as u64);
+                offset += data.len().next_multiple_of(32);
+            }
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            for (_, _, _, data) in &tensors {
+                bytes.extend_from_slice(data);
+                bytes.resize(bytes.len().next_multiple_of(32), 0);
+            }
+            std::fs::write(path, bytes).unwrap();
+        };
+
+        // Case A: untied Q6_K output.weight + F32 attn_q + Q8_0 draft, direct import & cache hit.
+        let untied_path = dir.join("untied.gguf");
+        write_gguf(&untied_path, true);
+        let cp = Checkpoint::open(&untied_path).unwrap();
+        let expected_no_mtp: u64 = 32_768 + 32_768 + 14_336;
+        let expected_draft: u64 = 18_432;
+        assert_eq!(cp.resident_bytes_for(false).unwrap(), expected_no_mtp);
+        assert_eq!(cp.resident_bytes_for(true).unwrap(), expected_no_mtp + expected_draft);
+        // Old source-encoding estimate would have overcounted Q6_K (17,408 vs 14,336) and F32 (65,536 vs 32,768).
+        assert!(cp.resident_bytes() > expected_no_mtp + expected_draft);
+
+        for (mtp, want) in [(false, expected_no_mtp), (true, expected_no_mtp + expected_draft)] {
+            let m = new_model();
+            cp.load_weights(m, mtp, false).unwrap();
+            let direct_nbytes = unsafe { vf_text_model_weight_bytes(m) };
+            assert_eq!(direct_nbytes, want, "direct native nbytes mismatch for mtp={mtp}");
+            let cache_file = dir.join(format!("untied-mtp-{mtp}.safetensors"));
+            save_cache(m, &cache_file).unwrap();
+            unsafe { vf_text_model_free(m) };
+
+            let cached_m = new_model();
+            load_cache(cached_m, &cache_file).unwrap();
+            let cached_nbytes = unsafe { vf_text_model_weight_bytes(cached_m) };
+            assert_eq!(cached_nbytes, want, "cached native nbytes mismatch for mtp={mtp}");
+            unsafe { vf_text_model_free(cached_m) };
+        }
+
+        // Case B: tied output head (no output.weight) -> tie_output shares Array, deduplicated to 0 extra bytes.
+        let tied_path = dir.join("tied.gguf");
+        write_gguf(&tied_path, false);
+        let tied_cp = Checkpoint::open(&tied_path).unwrap();
+        let expected_tied_no_mtp: u64 = 32_768 + 32_768;
+        assert_eq!(tied_cp.resident_bytes_for(false).unwrap(), expected_tied_no_mtp);
+        let m = new_model();
+        tied_cp.load_weights(m, false, false).unwrap();
+        let tied_nbytes = unsafe { vf_text_model_weight_bytes(m) };
+        assert_eq!(tied_nbytes, expected_tied_no_mtp, "tied lm_head must be deduplicated");
+        unsafe { vf_text_model_free(m) };
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

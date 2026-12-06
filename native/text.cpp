@@ -2169,19 +2169,20 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         // Set VESPERFORGE_MTP_SPEC_DRAFT=0 or =1 to override the default. Narrow Flash-Next
         // models (hidden size <= 2048) enable speculative drafting by default. Wider heads pay
         // more to re-draft on rejections than the removed host synchronization saves.
-        // The prediction serves the head's draft pair. Copy rows read the result first.
+        // VESPERFORGE_MTP_SPEC_WIDE=0 limits prediction to the draft pair.
         const auto* spec_draft = std::getenv("VESPERFORGE_MTP_SPEC_DRAFT");
         const bool use_spec_draft = spec_draft
             ? std::string_view(spec_draft) != "0"
             : model.flash_geom.hidden_size <= 2048;
-        if (rows == 2 && !session.stops(ids[1]) && use_spec_draft) {
+        const auto* spec_wide = rows > 2 ? std::getenv("VESPERFORGE_MTP_SPEC_WIDE") : nullptr;
+        if (use_spec_draft && (!spec_wide || std::string_view(spec_wide) != "0") && !session.stops(ids[1])) {
             // The trunk graph already owns its weights. The head uses the base weights.
             hot.reset();
             head_before = transaction::capture(head.attention);
             try {
-                const auto next_token = mx::reshape(mx::slice(readout, {1, 1}, {2, 2}), {1});
-                const auto next_ids = mx::concatenate({Array(&ids[1], {1}, mx::uint32), next_token});
-                predicted_pending = flash_mtp::own_row(head_rows, 1);
+                const auto next_token = mx::reshape(mx::slice(readout, {rows - 1, 1}, {rows, 2}), {1});
+                const auto next_ids = mx::concatenate({Array(ids.data() + 1, {rows - 1}, mx::uint32), next_token});
+                predicted_pending = flash_mtp::own_row(head_rows, rows - 1);
                 draft = flash_mtp_draft_token(model, head, head_rows, next_ids);
                 std::vector<Array> roots;
                 flash_mtp::retain(roots, head);
@@ -2282,7 +2283,6 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     head_before.reset();
     after_row.clear();
     ple_after_row.clear();
-    head.copy.append(ids.first(count));
 
     ++head.stats.verify_steps;
     ++flash_mtp::totals.verify_steps;
@@ -2312,6 +2312,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         mx::eval(std::move(roots));
     }
     result.draft = draft->item<uint32_t>();
+    head.copy.append(ids.first(count));
 }
 
 // Set VESPERFORGE_COPY_DRAFT=0 to verify only the head's draft pair (the stock control of an
@@ -2326,6 +2327,9 @@ bool copy_draft_enabled() {
 // bounds the rows the caller can take: its remaining tokens and the session's context.
 void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
                        MtpStep& result, std::span<float> logits, int max_rows = 2) {
+    if (max_rows < 2) {
+        throw std::invalid_argument("Flash MTP verification needs room for two rows");
+    }
     std::array<uint32_t, flash_mtp::max_verify_rows> ids{tok0, draft1};
     int rows = 2;
     auto* head = session.flash_mtp && session.flash_mtp->valid ? &*session.flash_mtp : nullptr;
@@ -2353,8 +2357,8 @@ struct MtpLane {
     uint32_t draft1;
     int32_t position;
     // Most rows the lane can commit (its remaining tokens and context). A single Flash lane
-    // with four or more adds copy rows. Wider batches and 0 or 2 verify the pair.
-    uint32_t max_rows = 0;
+    // with four or more adds copy rows. Wider batches verify the pair.
+    uint32_t max_rows = 2;
 };
 
 thread_local std::array<uint64_t, 5> mtp_batch_steps_by_width{};
@@ -2393,6 +2397,9 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     std::vector<int32_t> position_rows;
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
+        if (lane.max_rows < 2) {
+            throw std::invalid_argument("Flash MTP verification needs room for two rows");
+        }
         if (!lane.session || &lane.session->model != &model ||
             std::any_of(lanes.begin(), lanes.begin() + n,
                         [&](const auto& earlier) { return earlier.session == lane.session; })) {
@@ -3746,6 +3753,29 @@ int vf_gguf_cache(void* handle, const char* path, bool load, char* error, size_t
     });
 }
 
+extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
+    if (!handle) {
+        return 0;
+    }
+    const auto& weights = static_cast<const vf::Model*>(handle)->weights;
+    std::unordered_set<std::uintptr_t> seen_ids;
+    std::unordered_set<const void*> seen_buffers;
+    uint64_t total = 0;
+    for (const auto& [_, tensor] : weights.tensors) {
+        if (!seen_ids.insert(tensor.id()).second) {
+            continue;
+        }
+        if (tensor.is_available() && !tensor.has_primitive()) {
+            const void* raw = tensor.buffer().raw_ptr();
+            if (raw && !seen_buffers.insert(raw).second) {
+                continue;
+            }
+        }
+        total += tensor.nbytes();
+    }
+    return total;
+}
+
 int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);
@@ -3865,7 +3895,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         model.prefill_gate_up = vf::flash_prefill_moe::available(geom.hidden_size, geom.moe_intermediate);
         vf::qsa_singleton::prewarm(model.mtp_requested);
         vf::qsa_indexed_decode::prewarm(geom.q_heads);
-        vf::flash_batch_qsa::prewarm(model.mtp_requested);
+        vf::flash_batch_qsa::prewarm(model.mtp_requested, geom.q_heads);
         vf::prewarm_flash_mtp(model);
     });
 }
@@ -4672,6 +4702,9 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
                                    uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
                                    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
+        if (max_rows < 2) {
+            throw std::invalid_argument("MTP verification needs room for two rows");
+        }
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
                                                     vf::precision::Phase::decode, nullptr, 0));
@@ -4781,6 +4814,17 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
         if (!model.glm || !model.glm_nextn) {
             throw std::invalid_argument("invalid GLM NextN model");
         }
+        for (size_t n = 0; n < count; ++n) {
+            if (lanes[n].max_rows < 2) {
+                throw std::invalid_argument("GLM NextN MTP verification needs room for two rows");
+            }
+            if (!lanes[n].session || &lanes[n].session->model != &model ||
+                !lanes[n].session->glm_mtp_state ||
+                std::any_of(lanes, lanes + n,
+                            [&](const vf::MtpLane& earlier) { return earlier.session == lanes[n].session; })) {
+                throw std::invalid_argument("invalid GLM NextN batch lane");
+            }
+        }
         vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
                                                     vf::precision::Phase::decode,
                                                     nullptr, count, lanes[0].session));
@@ -4794,10 +4838,6 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
         batch_lanes.reserve(count);
         std::vector<std::vector<uint32_t>> lane_stops(count);
         for (size_t n = 0; n < count; ++n) {
-            if (!lanes[n].session || &lanes[n].session->model != &model ||
-                !lanes[n].session->glm_mtp_state) {
-                throw std::invalid_argument("invalid GLM NextN batch lane");
-            }
             auto& s = *lanes[n].session;
             lane_stops[n] = model.glm_mtp_eos;
             lane_stops[n].insert(lane_stops[n].end(), s.stop_ids.begin(), s.stop_ids.end());
@@ -4813,10 +4853,6 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
         }
 #else
         for (size_t n = 0; n < count; ++n) {
-            if (!lanes[n].session || &lanes[n].session->model != &model ||
-                !lanes[n].session->glm_mtp_state) {
-                throw std::invalid_argument("invalid GLM NextN batch lane");
-            }
             auto& s = *lanes[n].session;
             std::vector<uint32_t> stops = model.glm_mtp_eos;
             stops.insert(stops.end(), s.stop_ids.begin(), s.stop_ids.end());

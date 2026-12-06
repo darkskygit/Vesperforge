@@ -16,6 +16,9 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     std::array<int32_t, 6 * max_lanes> position_rows{};
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
+        if (lane.max_rows < 2) {
+            throw std::invalid_argument("Qwen27 MTP verification needs room for two rows");
+        }
         if (!lane.session || &lane.session->model != &model ||
             std::any_of(lanes.begin(), lanes.begin() + n,
                         [&](const MtpLane& earlier) { return earlier.session == lane.session; })) {

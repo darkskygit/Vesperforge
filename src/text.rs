@@ -13,7 +13,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    engram_stream::{self, EngramStreamBuilder, EngramStreamEngine, GlmStreamEmbed, StreamMode},
+    engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamMode},
     gguf,
     glm_embed,
     mapped_safetensors::{Entry as StEntry, Header as StHeader},
@@ -166,7 +166,7 @@ fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
 const LARGE_FLASH_HOST_MEMORY: u64 = 128 << 30;
 const WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY: u64 = 192 << 30;
 
-fn host_memory_bytes() -> Option<u64> {
+pub fn host_memory_bytes() -> Option<u64> {
     static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MEMORY.get_or_init(|| {
         let mut bytes = 0_u64;
@@ -355,6 +355,7 @@ pub struct TextModel {
     low_watermark_bytes: u64,
     has_standby_tables: bool,
     resident_tables_evicted: AtomicBool,
+    loaded_weight_bytes: u64,
     streamed_table_bytes: u64,
     evicted_table_bytes: AtomicU64,
     last_memory_probe_ns: AtomicU64,
@@ -722,17 +723,7 @@ impl TextModel {
         let family = cfg.family()?;
         let flash_next = family != ModelFamily::Dense27B;
         let auto = if flash_next { auto_mtp.flash } else { auto_mtp.dense };
-        let mtp = mtp || (auto && gguf.map_or_else(|| {
-            std::fs::read_to_string(path.join("model.safetensors.index.json")).is_ok_and(|index| {
-                if flash_next {
-                    FLASH_MTP_ROOTS
-                        .iter()
-                        .any(|root| index.contains(&format!("\"{root}fc_embedding.")))
-                } else {
-                    index.contains("\"language_model.mtp.")
-                }
-            })
-        }, gguf::Checkpoint::has_mtp));
+        let mtp = mtp || (auto && has_checkpoint_mtp(path, flash_next, gguf));
         if matches!(mode, LoadMode::FlashBatch) && !flash_next {
             return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
         }
@@ -775,6 +766,7 @@ impl TextModel {
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
             resident_tables_evicted: AtomicBool::new(true),
+            loaded_weight_bytes: 0,
             streamed_table_bytes: 0,
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
@@ -814,12 +806,6 @@ impl TextModel {
             })?;
         }
 
-        let ple_layers: Vec<(usize, String)> = plan
-            .iter()
-            .enumerate()
-            .filter(|&(_, &flags)| flags & 2 != 0)
-            .map(|(layer, _)| (layer, ple::prefix(layer)))
-            .collect();
         if mtp {
             native_call(|err, cap| unsafe { vf_text_mtp_request(model.native.as_ptr(), err, cap) })?;
             if flash_next {
@@ -837,12 +823,9 @@ impl TextModel {
         if let Some(checkpoint) = gguf {
             return model.finish_gguf(checkpoint, cache);
         }
-        let accepts = move |name: &str| {
-            is_text_tensor(name)
-                || (mtp && name.starts_with("language_model.mtp."))
-                || (mtp && flash_next && FLASH_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
-        };
-        let ple_spec = (!ple_layers.is_empty()).then_some((ple_layers, flash.ple_head_width()));
+        let accepts = non_glm_accepts(flash_next, mtp);
+        let ple_spec = (!matches!(family, ModelFamily::Dense27B) && !flash.ple_layer_ids.is_empty())
+            .then_some((plan.as_slice(), flash.ple_head_width()));
         model.finish_load(path, quant, accepts, false, ple_spec)
     }
 
@@ -916,6 +899,7 @@ impl TextModel {
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
             resident_tables_evicted: AtomicBool::new(true),
+            loaded_weight_bytes: 0,
             streamed_table_bytes: 0,
             evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
@@ -984,9 +968,10 @@ impl TextModel {
         } else {
             checkpoint.prepare_ple_stream()?
         };
-        let stream_at_load = standby.is_some() && {
-            let table_bytes = checkpoint.resident_ple_bytes();
-            let backbone = checkpoint.resident_bytes().saturating_sub(table_bytes);
+        let total_weight_bytes = checkpoint.resident_bytes_for(self.mtp)?;
+        let stream_at_load = standby.as_ref().is_some_and(|(_, ple_bytes)| {
+            let table_bytes = ple_bytes.resident;
+            let backbone = total_weight_bytes.saturating_sub(table_bytes);
             engram_stream::should_stream_at_load(
                 self.stream_mode,
                 backbone,
@@ -994,7 +979,7 @@ impl TextModel {
                 self.streams,
                 crate::bench_memory::wired_limits(),
             )
-        };
+        });
 
         let global_cache = quant_convert::options().cache;
         let dir = dir.or(global_cache.as_deref());
@@ -1012,11 +997,10 @@ impl TextModel {
         if !loaded && !loaded_full {
             checkpoint.load_weights(model, self.mtp, stream_at_load)?;
         }
-        if stream_at_load {
-            self.streamed_table_bytes = checkpoint.resident_ple_bytes();
-        }
-        if let Some(engine) = standby {
+        self.loaded_weight_bytes = total_weight_bytes;
+        if let Some((engine, ple_bytes)) = standby {
             if stream_at_load {
+                self.streamed_table_bytes = ple_bytes.resident;
                 engine.activate();
             }
             self.set_engram_stream(engine, stream_at_load);
@@ -1032,6 +1016,8 @@ impl TextModel {
         self.resident_tables_evicted
             .store(!self.has_standby_tables, Ordering::Release);
         native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
+        let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
+        self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         if !loaded
             && !loaded_full
             && let (Some(dir), Some(full_cache), Some(path)) = (dir, full_cache, cache)
@@ -1048,7 +1034,7 @@ impl TextModel {
         quant: &Quantization,
         accepts: impl Fn(&str) -> bool,
         needs_index: bool,
-        ple: Option<(Vec<(usize, String)>, usize)>,
+        ple: Option<(&[u8], usize)>,
     ) -> Result<Self, TextError> {
         let mut model = self;
         // Native kernels read exact-preserving routes from the model, never from getenv.
@@ -1072,7 +1058,7 @@ impl TextModel {
             let options = quant_convert::options();
             let host = host_memory_bytes().unwrap_or(0);
             let Some(cache) = options.cache else {
-                let (layouts, picked) = quant_convert::stream(
+                let (layouts, picked, loaded_bytes) = quant_convert::stream(
                     path,
                     quant,
                     &accepts,
@@ -1081,6 +1067,7 @@ impl TextModel {
                     &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
                 .map_err(|err| file_error(path, err))?;
+                model.loaded_weight_bytes = loaded_bytes;
                 model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
                     Some(picked.name()),
                     defaults,
@@ -1089,6 +1076,8 @@ impl TextModel {
                 );
                 model.send_layouts(&layouts, defaults)?;
                 native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
+                let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
+                model.loaded_weight_bytes = if actual_resident > 0 { actual_resident } else { loaded_bytes };
                 return Ok(model);
             };
             converted = quant_convert::cached(path, quant, &accepts, options.target, host, &cache)
@@ -1099,23 +1088,8 @@ impl TextModel {
         } else {
             (path, quant)
         };
-        let ple_layers: Vec<(usize, String, ple::Layout)> = ple
-            .map(|(layers, head_width)| {
-                layers
-                    .into_iter()
-                    .filter_map(|(layer_idx, prefix)| {
-                        let shard_quant = |shard| quant.resolve(&format!("{prefix}{shard}"));
-                        let spec = shard_quant(0)?;
-                        if spec.mode != crate::quant_config::Mode::Affine {
-                            return None;
-                        }
-                        let layout = ple::Layout::for_geometry(head_width, spec.group_size, spec.bits)?;
-                        (1..ple::SHARDS)
-                            .all(|shard| shard_quant(shard) == Some(spec))
-                            .then_some((layer_idx, prefix, layout))
-                    })
-                    .collect()
-            })
+        let ple_layers = ple
+            .map(|(plan, head_width)| ple::eligible_layers(plan, head_width, quant))
             .unwrap_or_default();
 
         let index_path = path.join("model.safetensors.index.json");
@@ -1123,18 +1097,12 @@ impl TextModel {
             .try_exists()
             .map_err(|err| file_error(&index_path, err))?
         {
-            let index: Index = read_json(&index_path)?;
-            let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (name, shard) in index.weight_map {
-                if accepts(&name) {
-                    shards.entry(shard).or_default().push(name);
-                }
-            }
+            let (metadata, mut shards) = read_indexed_shards(path, &accepts)?;
             let layouts = quant
-                .packed_layouts(shards.values().flatten().map(String::as_str))
+                .packed_layouts(shards.iter().flat_map(|(_, names)| names).map(String::as_str))
                 .map_err(TextError::other)?;
             let conversion_target = if hf_convert {
-                index.metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
+                metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
             } else {
                 None
             };
@@ -1145,55 +1113,19 @@ impl TextModel {
                 &layouts,
             );
             model.send_layouts(&layouts, defaults)?;
-            let mut shards = shards
-                .into_iter()
-                .map(|(filename, names)| Ok((path.join(checkpoint_shard(&filename)?), names)))
-                .collect::<Result<Vec<_>, TextError>>()?;
-            let glm_standby = if model.glm_prefill_width.is_some()
-                && quant.resolve(glm_embed::PREFIX) == Some(QuantSpec::affine(64, 8))
-            {
-                let mut loader = glm_embed::Loader::default();
-                let mut compatible = true;
-                for (shard, names) in &shards {
-                    if !loader.add(shard, names).map_err(|err| file_error(shard, err))? {
-                        compatible = false;
-                        break;
-                    }
-                }
-                if compatible { loader.finish() } else { None }
+            let glm_standby = if model.glm_prefill_width.is_some() {
+                glm_embed::load_indexed(quant, &shards)
+                    .map_err(|(shard, err)| file_error(&shard, err))?
             } else {
                 None
             };
-            let mut engram_prefixes = Vec::new();
-            let engram_standby = if !ple_layers.is_empty() {
-                let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
-                for (layer_idx, prefix, layout) in &ple_layers {
-                    let mut loader = ple::Loader::new(*layout);
-                    let mut compatible = true;
-                    for (shard, names) in &shards {
-                        let candidates = ple::indexed_names(prefix, names);
-                        if !loader
-                            .indexed(shard, candidates, builder.files_mut())
-                            .map_err(|err| file_error(shard, err))?
-                        {
-                            compatible = false;
-                            break;
-                        }
-                    }
-                    if compatible
-                        && loader.finish_into(*layer_idx, &mut builder).is_some()
-                    {
-                        engram_prefixes.push(prefix.clone());
-                    }
-                }
-                builder.finish()
-            } else {
-                None
-            };
-            let table_bytes = glm_standby.as_ref().map_or(0, |g| g.table_bytes())
-                + engram_standby.as_ref().map_or(0, |e| e.table_bytes());
+            let engram_standby = ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes())
+                .map_err(|(shard, err)| file_error(&shard, err))?;
+            let total_bytes = accepted_checkpoint_bytes(&shards)?;
+            model.loaded_weight_bytes = total_bytes;
+            let table_bytes = glm_standby.as_ref().map_or(0, |(_, b)| b.resident)
+                + engram_standby.as_ref().map_or(0, |(_, _, b)| b.resident);
             let stream_at_load = if table_bytes > 0 {
-                let total_bytes = accepted_checkpoint_bytes(&shards)?;
                 let backbone_bytes = total_bytes.saturating_sub(table_bytes);
                 engram_stream::should_stream_at_load(
                     model.stream_mode,
@@ -1208,26 +1140,22 @@ impl TextModel {
             if stream_at_load {
                 model.streamed_table_bytes = table_bytes;
             }
-            if let Some(table) = glm_standby {
+            if let Some((table, _)) = glm_standby {
                 if stream_at_load {
                     table.activate();
                     for (_, names) in &mut shards {
-                        names.retain(|name| !glm_embed::NAMES.contains(&name.as_str()));
+                        names.retain(|name| !glm_embed::is_tensor(name));
                     }
                 } else {
                     model.has_standby_tables = true;
                 }
                 model.set_glm_stream(table, stream_at_load);
             }
-            if let Some(engine) = engram_standby {
+            if let Some((engine, engram_prefixes, _)) = engram_standby {
                 if stream_at_load {
                     engine.activate();
                     for (_, names) in &mut shards {
-                        names.retain(|name| {
-                            !engram_prefixes
-                                .iter()
-                                .any(|prefix| ple::is_tensor(prefix, name))
-                        });
+                        names.retain(|name| !ple::is_any_tensor(&engram_prefixes, name));
                     }
                 } else {
                     model.has_standby_tables = true;
@@ -1260,63 +1188,48 @@ impl TextModel {
                 &layouts,
             );
             model.send_layouts(&layouts, defaults)?;
+            let single_total_bytes = single_accepted_bytes(&shard, &accepts)?;
+            model.loaded_weight_bytes = single_total_bytes;
             let mut names = Vec::new();
-            if !ple_layers.is_empty() {
-                let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
-                let mut engram_prefixes = Vec::new();
-                let mut file_keys = None;
-                let mut file_total_bytes = 0u64;
-                for (layer_idx, prefix, layout) in &ple_layers {
-                    let mut loader = ple::Loader::new(*layout);
-                    if let Some(keys) = loader
-                        .single(&shard, prefix, builder.files_mut())
-                        .map_err(|err| file_error(&shard, err))?
-                        && loader.finish_into(*layer_idx, &mut builder).is_some()
-                    {
-                        engram_prefixes.push(prefix.clone());
-                        if file_keys.is_none() {
-                            file_total_bytes = single_accepted_bytes(&shard, &accepts)?;
-                            file_keys = Some(keys);
-                        }
+            if let Some((engine, engram_prefixes, file_keys, ple_bytes)) =
+                ple::load_single(&ple_layers, &shard, ple::default_cache_bytes())
+                    .map_err(|err| file_error(&shard, err))?
+            {
+                let table_bytes = ple_bytes.resident;
+                let backbone_bytes = single_total_bytes.saturating_sub(table_bytes);
+                let stream_at_load = engram_stream::should_stream_at_load(
+                    model.stream_mode,
+                    backbone_bytes,
+                    table_bytes,
+                    model.streams,
+                    crate::bench_memory::wired_limits(),
+                );
+                if stream_at_load {
+                    model.streamed_table_bytes = table_bytes;
+                    engine.activate();
+                    names.extend(file_keys.into_iter().filter(|name| {
+                        accepts(name)
+                            && name != "language_model.lm_head"
+                            && !ple::is_any_tensor(&engram_prefixes, name)
+                    }));
+                    if names.is_empty() {
+                        return Err(file_error(&shard, "missing text tensors"));
                     }
+                } else {
+                    model.has_standby_tables = true;
                 }
-                if let Some(engine) = builder.finish() {
-                    let table_bytes = engine.table_bytes();
-                    let backbone_bytes = file_total_bytes.saturating_sub(table_bytes);
-                    let stream_at_load = engram_stream::should_stream_at_load(
-                        model.stream_mode,
-                        backbone_bytes,
-                        table_bytes,
-                        model.streams,
-                        crate::bench_memory::wired_limits(),
-                    );
-                    if stream_at_load {
-                        model.streamed_table_bytes = table_bytes;
-                        engine.activate();
-                        if let Some(keys) = file_keys {
-                            names.extend(keys.into_iter().filter(|name| {
-                                accepts(name)
-                                    && name != "language_model.lm_head"
-                                    && !engram_prefixes
-                                        .iter()
-                                        .any(|prefix| ple::is_tensor(prefix, name))
-                            }));
-                            if names.is_empty() {
-                                return Err(file_error(&shard, "missing text tensors"));
-                            }
-                        }
-                    } else {
-                        model.has_standby_tables = true;
-                    }
-                    model.set_engram_stream(engine, stream_at_load);
-                    model
-                        .resident_tables_evicted
-                        .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
-                }
+                model.set_engram_stream(engine, stream_at_load);
+                model
+                    .resident_tables_evicted
+                    .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
             }
             model.load_shard(&shard, &names)?;
         }
         native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
+        let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
+        if actual_resident > 0 {
+            model.loaded_weight_bytes = actual_resident.saturating_add(model.streamed_table_bytes);
+        }
         Ok(model)
     }
 
@@ -1472,6 +1385,12 @@ impl TextModel {
             self.resident_tables_evicted.store(false, Ordering::Release);
         }
         result.map(|()| evicted)
+    }
+
+    /// Actual resident weight bytes loaded into device memory after subtracting tables
+    /// that stream from disk at load time.
+    pub fn resident_weight_bytes(&self) -> u64 {
+        self.loaded_weight_bytes.saturating_sub(self.streamed_table_bytes)
     }
 
     /// Checkpoint bytes omitted because the tables stream from the first forward call.
@@ -1653,7 +1572,8 @@ impl TextModel {
     /// Verify one drafted pair `(token, draft, max_rows)` per lane in one trunk pass of two rows
     /// per lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B and GLM NextN). Each lane commits exactly
     /// what `TextSession::mtp_verify` commits for it alone. `max_rows` counts the tokens the
-    /// lane can still take. A single Flash lane uses it for copy rows.
+    /// lane can still take and must be at least two (use `decode_batch` when fewer than two
+    /// tokens remain). A single Flash lane uses it for copy rows.
     pub fn mtp_verify_batch(
         &self,
         lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
@@ -1680,7 +1600,7 @@ impl TextModel {
         let rows: Vec<usize> = lanes
             .iter()
             .map(|(session, _, _, max_rows)| session.verify_rows(*max_rows))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let max_projected = lanes
             .iter()
             .zip(&rows)
@@ -2853,22 +2773,36 @@ impl TextSession<'_> {
     }
 
     /// Rows a verification step may take: the caller's `max_rows` within the context left
-    /// and [`MTP_VERIFY_ROWS`].
-    fn verify_rows(&self, max_rows: usize) -> usize {
-        max_rows.min(self.context_left()).min(MTP_VERIFY_ROWS)
+    /// and [`MTP_VERIFY_ROWS`]. Verifying a `[token, draft]` pair commits up to two tokens,
+    /// so `max_rows` must be at least two.
+    fn verify_rows(&self, max_rows: usize) -> Result<usize, TextError> {
+        if max_rows < 2 {
+            return Err(TextError::other(format!(
+                "MTP verification requires max_rows >= 2, got {max_rows}"
+            )));
+        }
+        let rows = max_rows.min(self.context_left()).min(MTP_VERIFY_ROWS);
+        if rows < 2 {
+            return Err(TextError::context_limit(format!(
+                "text input exceeds session context length {}",
+                self.context_len
+            )));
+        }
+        Ok(rows)
     }
 
     /// Verify `[token, draft]` in one trunk step. `max_rows` counts the tokens the caller can
-    /// still take. A Flash session adds copy rows within it. Returns the committed greedy
-    /// tokens, which equal those of as many plain decode steps, and the head's next proposal.
+    /// still take and must be at least two (use `decode` when fewer than two tokens remain).
+    /// A Flash session adds copy rows within it. Returns the committed greedy tokens, which
+    /// equal those of as many plain decode steps, and the head's next proposal.
     pub fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
         if !self.ready {
             return Err(TextError::other("prefill is required before MTP verification".into()));
         }
+        let rows = self.verify_rows(max_rows)?;
         self.check_ids(&[token, draft], self.consumed)?;
-        let rows = self.verify_rows(max_rows);
         self.model
-            .maybe_evict_resident_tables(false, self.consumed + rows.max(2))?;
+            .maybe_evict_resident_tables(false, self.consumed + rows)?;
         let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
         if let Some(flags) = self.glm_decode_schedule {
             if !self.plan.is_exact() {
@@ -3446,14 +3380,45 @@ struct Index {
     weight_map: BTreeMap<String, String>,
 }
 
+fn read_indexed_shards(
+    path: &Path,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<(Option<Box<IndexMetadata>>, Vec<(PathBuf, Vec<String>)>), TextError> {
+    let index: Index = read_json(&path.join("model.safetensors.index.json"))?;
+    let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, shard) in index.weight_map {
+        if accepts(&name) {
+            shards.entry(shard).or_default().push(name);
+        }
+    }
+    let shards = shards
+        .into_iter()
+        .map(|(filename, names)| Ok((path.join(checkpoint_shard(&filename)?), names)))
+        .collect::<Result<Vec<_>, TextError>>()?;
+    Ok((index.metadata, shards))
+}
+
 /// Bytes of checkpoint tables that may stream from disk instead of staying resident in RAM.
 /// Used to bound pre-load startup admission without falsely rejecting streaming hosts.
 pub fn streamable_table_bytes(path: &Path) -> u64 {
+    streamable_table_bytes_with_mode(
+        path,
+        StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
+        StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
+    )
+}
+
+fn streamable_table_bytes_with_mode(
+    path: &Path,
+    ple_mode: StreamMode,
+    glm_mode: StreamMode,
+) -> u64 {
     if gguf::is_gguf(path) {
-        if StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()) == StreamMode::Never {
+        if ple_mode == StreamMode::Never {
             return 0;
         }
-        return gguf::Checkpoint::open(path).map_or(0, |checkpoint| checkpoint.resident_ple_bytes());
+        return gguf::Checkpoint::open(path)
+            .map_or(0, |checkpoint| checkpoint.streamable_table_bytes().resident);
     }
     let Ok(raw) = read_json::<serde_json::Value>(&path.join("config.json")) else {
         return 0;
@@ -3464,36 +3429,19 @@ pub fn streamable_table_bytes(path: &Path) -> u64 {
     if quant.source.needs_conversion() {
         return 0;
     }
-    let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
-    if is_glm {
-        if StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()) == StreamMode::Never {
+    if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
+        if glm_mode == StreamMode::Never {
             return 0;
         }
-        if quant.resolve(glm_embed::PREFIX) != Some(QuantSpec::affine(64, 8)) {
-            return 0;
-        }
-        let Ok(index) = read_json::<Index>(&path.join("model.safetensors.index.json")) else {
+        let Ok((_, shards)) = read_indexed_shards(path, glm_embed::is_tensor) else {
             return 0;
         };
-        let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, shard) in index.weight_map {
-            if glm_embed::NAMES.contains(&name.as_str()) {
-                shards.entry(shard).or_default().push(name);
-            }
-        }
-        let mut loader = glm_embed::Loader::default();
-        for (filename, names) in shards {
-            let Ok(shard) = checkpoint_shard(&filename) else {
-                return 0;
-            };
-            match loader.add(&path.join(shard), &names) {
-                Ok(true) => {}
-                _ => return 0,
-            }
-        }
-        return loader.finish().map_or(0, |table| table.table_bytes());
+        return glm_embed::load_indexed(&quant, &shards)
+            .ok()
+            .flatten()
+            .map_or(0, |(_, bytes)| bytes.resident);
     }
-    if StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()) == StreamMode::Never {
+    if ple_mode == StreamMode::Never {
         return 0;
     }
     let Ok(cfg) = serde_json::from_value::<Config>(raw) else {
@@ -3502,79 +3450,99 @@ pub fn streamable_table_bytes(path: &Path) -> u64 {
     let Ok(family) = cfg.family() else {
         return 0;
     };
-    if family == ModelFamily::Dense27B {
-        return 0;
-    }
     let Ok(plan) = cfg.layer_plan(family) else {
         return 0;
     };
-    let head_width = cfg.text_config.flash.ple_head_width();
-    let ple_layers: Vec<(usize, String, ple::Layout)> = plan
-        .iter()
-        .enumerate()
-        .filter(|&(_, &flags)| flags & 2 != 0)
-        .filter_map(|(layer_idx, _)| {
-            let prefix = ple::prefix(layer_idx);
-            let shard_quant = |shard| quant.resolve(&format!("{prefix}{shard}"));
-            let spec = shard_quant(0)?;
-            if spec.mode != crate::quant_config::Mode::Affine {
-                return None;
-            }
-            let layout = ple::Layout::for_geometry(head_width, spec.group_size, spec.bits)?;
-            (1..ple::SHARDS)
-                .all(|shard| shard_quant(shard) == Some(spec))
-                .then_some((layer_idx, prefix, layout))
-        })
-        .collect();
+    let ple_layers = ple::eligible_layers(&plan, cfg.text_config.flash.ple_head_width(), &quant);
     if ple_layers.is_empty() {
         return 0;
     }
-    let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
-    let index_path = path.join("model.safetensors.index.json");
-    if index_path.is_file() {
-        let Ok(index) = read_json::<Index>(&index_path) else {
+    if path.join("model.safetensors.index.json").is_file() {
+        let Ok((_, shards)) = read_indexed_shards(path, is_text_tensor) else {
             return 0;
         };
-        let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (name, shard) in index.weight_map {
-            if is_text_tensor(&name) {
-                shards.entry(shard).or_default().push(name);
-            }
-        }
-        let Ok(shards) = shards
-            .into_iter()
-            .map(|(filename, names)| Ok::<_, TextError>((path.join(checkpoint_shard(&filename)?), names)))
-            .collect::<Result<Vec<_>, _>>()
-        else {
-            return 0;
-        };
-        for (layer_idx, prefix, layout) in &ple_layers {
-            let mut loader = ple::Loader::new(*layout);
-            let mut compatible = true;
-            for (shard, names) in &shards {
-                let candidates = ple::indexed_names(prefix, names);
-                if !matches!(loader.indexed(shard, candidates, builder.files_mut()), Ok(true)) {
-                    compatible = false;
-                    break;
-                }
-            }
-            if compatible {
-                let _ = loader.finish_into(*layer_idx, &mut builder);
-            }
-        }
+        ple::load_indexed(&ple_layers, &shards, ple::default_cache_bytes())
+            .ok()
+            .flatten()
+            .map_or(0, |(_, _, bytes)| bytes.resident)
     } else {
         let shard = path.join("model.safetensors");
         if !shard.is_file() {
             return 0;
         }
-        for (layer_idx, prefix, layout) in &ple_layers {
-            let mut loader = ple::Loader::new(*layout);
-            if matches!(loader.single(&shard, prefix, builder.files_mut()), Ok(Some(_))) {
-                let _ = loader.finish_into(*layer_idx, &mut builder);
-            }
-        }
+        ple::load_single(&ple_layers, &shard, ple::default_cache_bytes())
+            .ok()
+            .flatten()
+            .map_or(0, |(_, _, _, bytes)| bytes.resident)
     }
-    builder.finish().map_or(0, |engine| engine.table_bytes())
+}
+
+fn is_flash_model_type(raw: &serde_json::Value) -> bool {
+    let root = raw.get("model_type").and_then(serde_json::Value::as_str);
+    let text = raw
+        .get("text_config")
+        .and_then(|t| t.get("model_type"))
+        .and_then(serde_json::Value::as_str);
+    matches!(root, Some("qwen4_exp" | "qwen4_moe"))
+        || matches!(text, Some("qwen4_exp_text" | "qwen4_moe_text"))
+}
+
+fn has_checkpoint_mtp(path: &Path, flash_next: bool, gguf: Option<&gguf::Checkpoint>) -> bool {
+    gguf.map_or_else(
+        || {
+            std::fs::read_to_string(path.join("model.safetensors.index.json")).is_ok_and(|index| {
+                if flash_next {
+                    FLASH_MTP_ROOTS
+                        .iter()
+                        .any(|root| index.contains(&format!("\"{root}fc_embedding.")))
+                } else {
+                    index.contains("\"language_model.mtp.")
+                }
+            })
+        },
+        gguf::Checkpoint::has_mtp,
+    )
+}
+
+fn non_glm_accepts(flash_next: bool, mtp: bool) -> impl Fn(&str) -> bool {
+    move |name: &str| {
+        is_text_tensor(name)
+            || (mtp && name.starts_with("language_model.mtp."))
+            || (mtp && flash_next && FLASH_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
+    }
+}
+
+/// Resolve whether loading `path` under `load` enables the checkpoint's MTP head.
+pub fn resolves_mtp(
+    path: &Path,
+    raw: &serde_json::Value,
+    load: crate::load_policy::ModelLoad,
+    gguf: Option<&gguf::Checkpoint>,
+) -> bool {
+    use crate::load_policy::ModelLoad;
+    let (explicit, auto_dense, auto_flash) = match load {
+        ModelLoad::GlmSparseNax { mtp } => (mtp, false, false),
+        ModelLoad::Mtp => (true, false, false),
+        ModelLoad::AutoMtp { dense, flash } => (false, dense, flash),
+        ModelLoad::Plain => (false, false, false),
+    };
+    if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
+        return explicit;
+    }
+    if explicit {
+        return true;
+    }
+    let flash_next = is_flash_model_type(raw);
+    let auto = if flash_next { auto_flash } else { auto_dense };
+    auto && has_checkpoint_mtp(path, flash_next, gguf)
+}
+
+/// Build the tensor-name filter used when loading or sizing a SafeTensors checkpoint.
+pub fn checkpoint_accepts(raw: &serde_json::Value, mtp: bool) -> Box<dyn Fn(&str) -> bool> {
+    if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
+        return Box::new(move |name| crate::glm53::text_tensor_with_mtp(name, mtp));
+    }
+    Box::new(non_glm_accepts(is_flash_model_type(raw), mtp))
 }
 
 fn is_text_tensor(name: &str) -> bool {
@@ -4000,6 +3968,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_model_weight_bytes(model: *const c_void) -> u64;
     fn vf_text_session_new(
         model: *const c_void,
         output: *mut *mut c_void,
@@ -4688,6 +4657,7 @@ mod tests {
 
     #[test]
     fn table_residency_records_load_and_runtime_streaming_once() {
+        use crate::engram_stream::EngramStreamBuilder;
         use crate::text_engine::{Device, ModelDevice};
         use std::io::Write;
         let rows = 11usize;
@@ -4766,6 +4736,7 @@ mod tests {
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
                 has_standby_tables: !at_load,
                 resident_tables_evicted: AtomicBool::new(at_load),
+                loaded_weight_bytes: expected_bytes,
                 streamed_table_bytes: if at_load { expected_bytes } else { 0 },
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
@@ -4838,6 +4809,7 @@ mod tests {
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
                 has_standby_tables: false,
                 resident_tables_evicted: AtomicBool::new(true),
+                loaded_weight_bytes: 0,
                 streamed_table_bytes: 0,
                 evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
@@ -4891,5 +4863,407 @@ mod tests {
         drop(scope);
         std::sync::Arc::into_inner(reopened).unwrap().finish().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamable_table_bytes_matches_loaders_across_families_modes_and_failures() {
+        use std::io::{Seek, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let path = std::env::temp_dir().join(format!(
+                    "vf-stream-table-{tag}-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, AtomicOrdering::Relaxed),
+                ));
+                let _ = fs::remove_dir_all(&path);
+                fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn write_safetensors_sparse(path: &Path, entries: &[(&str, &str, &[usize], usize)]) -> u64 {
+            let mut header = serde_json::Map::new();
+            let mut cursor = 0usize;
+            for &(name, dtype, shape, row_bytes) in entries {
+                let bytes = shape[0] * row_bytes;
+                header.insert(
+                    name.to_owned(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [cursor, cursor + bytes],
+                    }),
+                );
+                cursor += bytes;
+            }
+            let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(&(header_bytes.len() as u64).to_le_bytes()).unwrap();
+            f.write_all(&header_bytes).unwrap();
+            let start = f.stream_position().unwrap();
+            f.set_len(start + cursor as u64).unwrap();
+            cursor as u64
+        }
+
+        fn write_gguf_ple(path: &Path, arch: &str, width: u32, embed: u32, encoding: u32, rows: u32) -> u64 {
+            let mut body = Vec::new();
+            let push_str = |buf: &mut Vec<u8>, s: &str| {
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            };
+            body.extend_from_slice(b"GGUF");
+            body.extend_from_slice(&3u32.to_le_bytes());
+            body.extend_from_slice(&1u64.to_le_bytes()); // tensor_count
+            body.extend_from_slice(&4u64.to_le_bytes()); // metadata_kv_count
+            // 1. general.architecture
+            push_str(&mut body, "general.architecture");
+            body.extend_from_slice(&8u32.to_le_bytes());
+            push_str(&mut body, arch);
+            // 2. <arch>.block_count
+            push_str(&mut body, &format!("{arch}.block_count"));
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&2u32.to_le_bytes());
+            // 3. <arch>.embedding_length
+            push_str(&mut body, &format!("{arch}.embedding_length"));
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&embed.to_le_bytes());
+            // 4. <arch>.ple.layers
+            push_str(&mut body, &format!("{arch}.ple.layers"));
+            body.extend_from_slice(&9u32.to_le_bytes());
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&1u64.to_le_bytes());
+            body.extend_from_slice(&1u32.to_le_bytes());
+            // tensor info: per_layer_token_embd.weight
+            push_str(&mut body, "per_layer_token_embd.weight");
+            body.extend_from_slice(&2u32.to_le_bytes());
+            body.extend_from_slice(&(width as u64).to_le_bytes());
+            body.extend_from_slice(&(rows as u64).to_le_bytes());
+            body.extend_from_slice(&encoding.to_le_bytes());
+            body.extend_from_slice(&0u64.to_le_bytes());
+            let pad = (32 - (body.len() % 32)) % 32;
+            body.resize(body.len() + pad, 0);
+            let row_bytes = match encoding {
+                1 => width as usize * 2,           // F16
+                20 => (width as usize / 32) * 18,  // IQ4_NL
+                _ => unreachable!(),
+            };
+            let tensor_bytes = rows as u64 * row_bytes as u64;
+            let mut f = fs::File::create(path).unwrap();
+            f.write_all(&body).unwrap();
+            f.set_len(body.len() as u64 + tensor_bytes).unwrap();
+            tensor_bytes
+        }
+
+        let ple_entries = |prefix: &str, layout: ple::Layout, rows: usize| -> Vec<(String, &'static str, Vec<usize>, usize)> {
+            let cols = layout.columns();
+            let row_b = layout.row_bytes();
+            let mut out = Vec::with_capacity(ple::SHARDS * 3);
+            for shard in 0..ple::SHARDS {
+                for (c, (suffix, dtype)) in [("weight", "U32"), ("scales", "BF16"), ("biases", "BF16")].into_iter().enumerate() {
+                    out.push((format!("{prefix}{shard}.{suffix}"), dtype, vec![rows, cols[c]], row_b[c]));
+                }
+            }
+            out
+        };
+
+        // 1. Qwen4-35B-A3B indexed + single SafeTensors + conversion source + Dense27B.
+        let q4_raw: serde_json::Value = serde_json::from_str(QWEN4_CONFIG).unwrap();
+        let mut q4_uniform = q4_raw.clone();
+        q4_uniform["quantization"] = serde_json::json!({"group_size": 32, "bits": 4, "mode": "affine"});
+        let q4_cfg: Config = serde_json::from_value(q4_uniform.clone()).unwrap();
+        let q4_quant = Quantization::from_config(&q4_uniform).unwrap();
+        let q4_plan = q4_cfg.layer_plan(q4_cfg.family().unwrap()).unwrap();
+        let q4_ple = ple::eligible_layers(&q4_plan, q4_cfg.text_config.flash.ple_head_width(), &q4_quant);
+        let q4_entries = ple_entries(&ple::prefix(1), ple::Layout::Q4G32Width128, 11);
+        let q4_refs: Vec<(&str, &str, &[usize], usize)> = q4_entries
+            .iter()
+            .map(|(n, d, s, rb)| (n.as_str(), *d, s.as_slice(), *rb))
+            .collect();
+
+        // 1a. Indexed Qwen4
+        let q4_idx_dir = TempDir::new("q4-idx");
+        fs::write(q4_idx_dir.0.join("config.json"), serde_json::to_vec(&q4_uniform).unwrap()).unwrap();
+        let q4_data_bytes = write_safetensors_sparse(&q4_idx_dir.0.join("part.safetensors"), &q4_refs);
+        let q4_wmap: BTreeMap<String, String> = q4_entries
+            .iter()
+            .map(|(n, _, _, _)| (n.clone(), "part.safetensors".to_owned()))
+            .collect();
+        fs::write(
+            q4_idx_dir.0.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": q4_wmap})).unwrap(),
+        )
+        .unwrap();
+        let (_, q4_shards) = read_indexed_shards(&q4_idx_dir.0, is_text_tensor).unwrap();
+        let (_, _, q4_loader_bytes) = ple::load_indexed(&q4_ple, &q4_shards, 0).unwrap().unwrap();
+        assert_eq!(q4_loader_bytes.resident, q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Auto, StreamMode::Auto), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always, StreamMode::Always), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Never, StreamMode::Never), 0);
+        // vf-serve native.rs:363,399,466 reconciliation
+        let q4_file_bytes = fs::metadata(q4_idx_dir.0.join("part.safetensors")).unwrap().len();
+        assert_eq!(
+            q4_file_bytes.saturating_sub(streamable_table_bytes_with_mode(&q4_idx_dir.0, StreamMode::Always, StreamMode::Always)),
+            q4_file_bytes.saturating_sub(q4_loader_bytes.resident),
+        );
+
+        // 1b. Single-file Qwen4 + corrupt offset check
+        let q4_single_dir = TempDir::new("q4-single");
+        fs::write(q4_single_dir.0.join("config.json"), serde_json::to_vec(&q4_uniform).unwrap()).unwrap();
+        let single_shard = q4_single_dir.0.join("model.safetensors");
+        write_safetensors_sparse(&single_shard, &q4_refs);
+        let (_, _, _, single_bytes) = ple::load_single(&q4_ple, &single_shard, 0).unwrap().unwrap();
+        assert_eq!(single_bytes.resident, q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto, StreamMode::Auto), q4_data_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Never, StreamMode::Never), 0);
+        // Truncated shard: loader errors while estimator returns 0.
+        let shard_len = fs::metadata(&single_shard).unwrap().len();
+        fs::OpenOptions::new().write(true).open(&single_shard).unwrap().set_len(shard_len - 1).unwrap();
+        assert!(ple::load_single(&q4_ple, &single_shard, 0).is_err());
+        assert_eq!(streamable_table_bytes_with_mode(&q4_single_dir.0, StreamMode::Auto, StreamMode::Auto), 0);
+
+        // 1c. Conversion source (fp8) -> 0.
+        let fp8_dir = TempDir::new("fp8");
+        let mut fp8_raw = q4_uniform.clone();
+        fp8_raw["quantization_config"] = serde_json::json!({"quant_method": "fp8"});
+        fs::write(fp8_dir.0.join("config.json"), serde_json::to_vec(&fp8_raw).unwrap()).unwrap();
+        assert_eq!(streamable_table_bytes_with_mode(&fp8_dir.0, StreamMode::Always, StreamMode::Always), 0);
+
+        // 1d. Dense27B -> 0.
+        let dense_dir = TempDir::new("dense27");
+        let mut dense_raw = q4_uniform.clone();
+        dense_raw["model_type"] = "qwen3_5".into();
+        dense_raw["text_config"]["model_type"] = "qwen3_5_text".into();
+        dense_raw["text_config"]["hidden_size"] = 5120.into();
+        dense_raw["text_config"]["num_hidden_layers"] = 64.into();
+        dense_raw["text_config"]["num_attention_heads"] = 24.into();
+        dense_raw["text_config"]["num_key_value_heads"] = 4.into();
+        dense_raw["text_config"]["linear_num_value_heads"] = 48.into();
+        dense_raw["text_config"]["intermediate_size"] = 17408.into();
+        dense_raw["text_config"]["full_attention_interval"] = 4.into();
+        dense_raw["text_config"]["attn_output_gate"] = true.into();
+        dense_raw["text_config"]["output_gate_type"] = "swish".into();
+        dense_raw["text_config"]["max_position_embeddings"] = 262144.into();
+        dense_raw["text_config"]["layer_types"] = (0..64)
+            .map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" })
+            .collect::<Vec<_>>()
+            .into();
+        fs::write(dense_dir.0.join("config.json"), serde_json::to_vec(&dense_raw).unwrap()).unwrap();
+        assert_eq!(streamable_table_bytes_with_mode(&dense_dir.0, StreamMode::Always, StreamMode::Always), 0);
+
+        // 2. Flash-Next indexed SafeTensors (width 160).
+        let fn_dir = TempDir::new("flash-next");
+        let mut fn_raw = q4_uniform.clone();
+        fn_raw["model_type"] = "qwen4_exp".into();
+        let ft = fn_raw["text_config"].as_object_mut().unwrap();
+        ft.insert("model_type".into(), "qwen4_exp_text".into());
+        ft.insert("hidden_size".into(), 2560.into());
+        ft.insert("num_hidden_layers".into(), 48.into());
+        ft.insert("num_attention_heads".into(), 24.into());
+        ft.insert("linear_num_value_heads".into(), 48.into());
+        ft.insert("hc_lowrank".into(), 320.into());
+        ft.insert("num_experts".into(), 512.into());
+        ft.insert("num_experts_per_tok".into(), 10.into());
+        ft.insert("moe_intermediate_size".into(), 640.into());
+        ft.insert("shared_expert_intermediate_size".into(), 640.into());
+        ft.insert("ngram_vocab_size_base".into(), 20_000_000.into());
+        ft.insert("ple_embed_dim".into(), 2560.into());
+        ft.insert("make_ngram_vocab_size_divisible_by".into(), 128.into());
+        ft.insert("max_position_embeddings".into(), 262_144.into());
+        ft.insert(
+            "layer_types".into(),
+            (0..48)
+                .map(|i| if (i + 1) % 4 == 0 { "full_attention" } else { "linear_attention" })
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        fs::write(fn_dir.0.join("config.json"), serde_json::to_vec(&fn_raw).unwrap()).unwrap();
+        let fn_entries = ple_entries(&ple::prefix(1), ple::Layout::Q4G32Width160, 7);
+        let fn_refs: Vec<(&str, &str, &[usize], usize)> = fn_entries
+            .iter()
+            .map(|(n, d, s, rb)| (n.as_str(), *d, s.as_slice(), *rb))
+            .collect();
+        let fn_data_bytes = write_safetensors_sparse(&fn_dir.0.join("fn.safetensors"), &fn_refs);
+        let fn_wmap: BTreeMap<String, String> = fn_entries
+            .iter()
+            .map(|(n, _, _, _)| (n.clone(), "fn.safetensors".to_owned()))
+            .collect();
+        fs::write(
+            fn_dir.0.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": fn_wmap})).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(streamable_table_bytes_with_mode(&fn_dir.0, StreamMode::Auto, StreamMode::Auto), fn_data_bytes);
+
+        // 3. GLM-5.3 3-component affine64 Q8 + missing component + wrong quant + bad offset.
+        let glm_dir = TempDir::new("glm53");
+        let glm_cfg = serde_json::json!({
+            "model_type": "glm5_next",
+            "quantization": {"group_size": 64, "bits": 8, "mode": "affine"}
+        });
+        fs::write(glm_dir.0.join("config.json"), serde_json::to_vec(&glm_cfg).unwrap()).unwrap();
+        let glm_bytes = write_safetensors_sparse(
+            &glm_dir.0.join("glm.safetensors"),
+            &[
+                (glm_embed::NAMES[0], "U32", &[154_880, 1024], 4096),
+                (glm_embed::NAMES[1], "BF16", &[154_880, 64], 128),
+                (glm_embed::NAMES[2], "BF16", &[154_880, 64], 128),
+            ],
+        );
+        let glm_wmap = serde_json::json!({
+            "weight_map": {
+                (glm_embed::NAMES[0]): "glm.safetensors",
+                (glm_embed::NAMES[1]): "glm.safetensors",
+                (glm_embed::NAMES[2]): "glm.safetensors",
+            }
+        });
+        fs::write(glm_dir.0.join("model.safetensors.index.json"), serde_json::to_vec(&glm_wmap).unwrap()).unwrap();
+        let glm_quant = Quantization::from_config(&glm_cfg).unwrap();
+        let (_, glm_shards) = read_indexed_shards(&glm_dir.0, glm_embed::is_tensor).unwrap();
+        let (_, glm_loader_bytes) = glm_embed::load_indexed(&glm_quant, &glm_shards).unwrap().unwrap();
+        assert_eq!(glm_loader_bytes.resident, glm_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Auto), glm_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Never), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Never, StreamMode::Always), glm_bytes);
+        // Wrong quant (Q4 instead of Q8) -> 0.
+        fs::write(
+            glm_dir.0.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "model_type": "glm5_next",
+                "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}
+            })).unwrap(),
+        ).unwrap();
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+        // Missing 1 of 3 components -> 0.
+        fs::write(glm_dir.0.join("config.json"), serde_json::to_vec(&glm_cfg).unwrap()).unwrap();
+        fs::write(
+            glm_dir.0.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "weight_map": {
+                    (glm_embed::NAMES[0]): "glm.safetensors",
+                    (glm_embed::NAMES[1]): "glm.safetensors",
+                }
+            })).unwrap(),
+        ).unwrap();
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+        // Restored index + truncated shard -> estimator 0, loader Err.
+        fs::write(glm_dir.0.join("model.safetensors.index.json"), serde_json::to_vec(&glm_wmap).unwrap()).unwrap();
+        let glm_len = fs::metadata(glm_dir.0.join("glm.safetensors")).unwrap().len();
+        fs::OpenOptions::new().write(true).open(glm_dir.0.join("glm.safetensors")).unwrap().set_len(glm_len - 1).unwrap();
+        assert!(glm_embed::load_indexed(&glm_quant, &glm_shards).is_err());
+        assert_eq!(streamable_table_bytes_with_mode(&glm_dir.0, StreamMode::Auto, StreamMode::Always), 0);
+
+        // 4. GGUF: IQ4_NL streamable vs valid F16 PLE (must report 0) vs bad geometry (0 estimate, Err loader).
+        let gguf_dir = TempDir::new("gguf");
+        let iq4_path = gguf_dir.0.join("iq4.gguf");
+        let iq4_bytes = write_gguf_ple(&iq4_path, "qwen4exp", 128, 2048, 20, 256);
+        let iq4_cp = gguf::Checkpoint::open(&iq4_path).unwrap();
+        let (_, iq4_desc) = iq4_cp.prepare_ple_stream().unwrap().unwrap();
+        assert_eq!(iq4_desc.resident, iq4_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Auto, StreamMode::Auto), iq4_bytes);
+        assert_eq!(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Never, StreamMode::Auto), 0);
+        assert_eq!(
+            iq4_cp.resident_bytes().saturating_sub(streamable_table_bytes_with_mode(&iq4_path, StreamMode::Always, StreamMode::Auto)),
+            iq4_cp.resident_bytes().saturating_sub(iq4_desc.resident),
+        );
+
+        let f16_path = gguf_dir.0.join("f16.gguf");
+        let f16_bytes = write_gguf_ple(&f16_path, "qwen4exp", 128, 2048, 1, 256);
+        let f16_cp = gguf::Checkpoint::open(&f16_path).unwrap();
+        assert_eq!(f16_cp.resident_bytes(), f16_bytes);
+        assert!(f16_cp.prepare_ple_stream().unwrap().is_none());
+        assert_eq!(streamable_table_bytes_with_mode(&f16_path, StreamMode::Auto, StreamMode::Auto), 0);
+        assert_eq!(streamable_table_bytes_with_mode(&f16_path, StreamMode::Always, StreamMode::Auto), 0);
+        assert_eq!(
+            f16_cp.resident_bytes().saturating_sub(streamable_table_bytes_with_mode(&f16_path, StreamMode::Always, StreamMode::Auto)),
+            f16_cp.resident_bytes(),
+        );
+
+        let bad_gguf = gguf_dir.0.join("bad.gguf");
+        write_gguf_ple(&bad_gguf, "qwen4exp", 128, 2048, 20, 255);
+        assert!(gguf::Checkpoint::open(&bad_gguf).unwrap().prepare_ple_stream().is_err());
+        assert_eq!(streamable_table_bytes_with_mode(&bad_gguf, StreamMode::Auto, StreamMode::Auto), 0);
+    }
+
+    #[test]
+    fn mtp_verify_rejects_max_rows_below_two_without_mutating_session() {
+        use std::mem::ManuallyDrop;
+        let model = ManuallyDrop::new(TextModel {
+            native: NonNull::dangling(),
+            routing: KernelRouting::from_env(),
+            vocab_size: 128,
+            max_context: 64,
+            spatial_merge_size: 2,
+            kind: ModelKind::Qwen4Moe35B,
+            ple_tables: None,
+            glm_embedding: None,
+            stream_mode: StreamMode::Auto,
+            low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            has_standby_tables: false,
+            resident_tables_evicted: AtomicBool::new(true),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams: 1,
+            mtp: true,
+            effective_weight_fingerprint: [0; 32],
+        });
+        let make_session = |consumed: usize, next_position: i32| {
+            ManuallyDrop::new(TextSession {
+                model: &model,
+                native: NonNull::dangling(),
+                context_len: 64,
+                consumed,
+                next_position,
+                ready: true,
+                pending_prefill: None,
+                device_argmax: false,
+                glm_decode_schedule: None,
+                plan: Plan::EXACT,
+                precision_mode: PrecisionMode::Exact,
+                savepoints: Vec::new(),
+                mtp: true,
+            })
+        };
+
+        let mut single = make_session(10, 10);
+        for cap in [0usize, 1] {
+            let err = single.mtp_verify(1, 2, cap).unwrap_err();
+            assert!(
+                err.to_string().contains("max_rows >= 2"),
+                "unexpected error for cap={cap}: {err}"
+            );
+            assert!(single.ready);
+            assert_eq!(single.consumed, 10);
+            assert_eq!(single.next_position, 10);
+        }
+
+        let mut lane_a = make_session(8, 8);
+        let mut lane_b = make_session(12, 12);
+        for cap in [0usize, 1] {
+            let mut lanes = [(&mut *lane_a, 1, 2, 4), (&mut *lane_b, 3, 4, cap)];
+            let err = model.mtp_verify_batch(&mut lanes).unwrap_err();
+            assert!(
+                err.to_string().contains("max_rows >= 2"),
+                "unexpected batch error for cap={cap}: {err}"
+            );
+            assert!(lane_a.ready);
+            assert_eq!(lane_a.consumed, 8);
+            assert_eq!(lane_a.next_position, 8);
+            assert!(lane_b.ready);
+            assert_eq!(lane_b.consumed, 12);
+            assert_eq!(lane_b.next_position, 12);
+        }
     }
 }

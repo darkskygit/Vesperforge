@@ -167,26 +167,6 @@ inline int qualified_keep(int per, int rpl = 1, bool block_keys = false) {
     return entry->second;
 }
 
-// Pre-qualify both selector variants at model load (Metal JIT and the probe stay out of
-// the first long-context decode window).
-inline void prewarm(bool mtp) {
-    if (!enabled() || !qsa_singleton::selector_enabled()) {
-        return;
-    }
-    for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
-        (void)qualified_keep(per, 1);
-        if (qsa_block_keys::enabled() && qsa_block_keys::qualified()) {
-            (void)qualified_keep(per, 1, true);
-            if (mtp && qsa_singleton::pair_enabled()) {
-                (void)qualified_keep(per, 2, true);
-            }
-        }
-        if (mtp && qsa_singleton::pair_enabled()) {
-            (void)qualified_keep(per, 2);
-        }
-    }
-}
-
 // Row token lists; `packed` is the selector's [rows, 2051] output they are rows of, which
 // the batched attention reads in place.
 struct Tokens : std::vector<array> {
@@ -380,14 +360,16 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
 // Per-lane outputs [1, heads, 256] of the batched indexed attention, or nullopt where the
 // one-lane kernel would not run (then each lane takes `qsa_singleton`'s gathered control).
 // With `rpl` 2, q and indices hold both rows of each verify pair (2W rows) and k/v the W
-// lanes' caches; a pair's rows share the buffer and read different key prefixes.
+// lanes' caches. A single cache can also serve 4, 6 or 8 consecutive queries. The
+// index count of each row bounds that query's reads from the shared cache.
 inline std::optional<std::vector<array>> attention(std::span<const array> q, std::span<const array> k,
                                                    std::span<const array> v,
                                                    std::span<const array> indices, int rpl = 1,
                                                    const array* packed = nullptr) {
     const int lanes = static_cast<int>(q.size());
     const int kv_lanes = static_cast<int>(k.size());
-    if (!enabled() || kv_lanes < 2 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
+    if (!enabled() || kv_lanes < 1 || kv_lanes > max_lanes || lanes != kv_lanes * rpl ||
+        (kv_lanes == 1 && rpl != 4 && rpl != 6 && rpl != 8) ||
         static_cast<int>(v.size()) != kv_lanes || static_cast<int>(indices.size()) != lanes ||
         !(qsa_indexed_decode::enabled() || qsa_indexed_decode::batch_enabled()) ||
         !qsa_indexed_decode::matches_stock_plan()) {
@@ -406,6 +388,39 @@ inline std::optional<std::vector<array>> attention(std::span<const array> q, std
         out.push_back(mx::slice(all, {r, 0, 0}, {r + 1, all.shape(1), all.shape(2)}));
     }
     return out;
+}
+
+// Prewarm selector and shared-cache attention kernels before long-context decode.
+inline void prewarm(bool mtp, int heads = qsa_indexed_decode::query_heads) {
+    if (!enabled() || !qsa_singleton::selector_enabled()) {
+        return;
+    }
+    for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
+        (void)qualified_keep(per, 1);
+        if (qsa_block_keys::enabled() && qsa_block_keys::qualified()) {
+            (void)qualified_keep(per, 1, true);
+            if (mtp && qsa_singleton::pair_enabled()) {
+                (void)qualified_keep(per, 2, true);
+            }
+        }
+        if (mtp && qsa_singleton::pair_enabled()) {
+            (void)qualified_keep(per, 2);
+        }
+    }
+    namespace qid = qsa_indexed_decode;
+    if (!mtp || !qsa_singleton::pair_enabled() || !qsa_block_keys::wide_rows_enabled() ||
+        !(qid::enabled() || qid::batch_enabled()) || !qid::matches_stock_plan() ||
+        !qid::supported_query_heads(heads)) {
+        return;
+    }
+    constexpr int keys = token_slots - 3;
+    const auto q = mx::zeros({1, heads, qid::head_dim}, mx::bfloat16);
+    const std::array<array, 1> cache{mx::zeros({qid::kv_heads, keys, qid::head_dim}, mx::bfloat16)};
+    const auto ids = mx::reshape(mx::arange(keys, mx::int32), {1, keys});
+    for (const int rows : {4, 6, 8}) {
+        const std::vector<array> queries(rows, q), indices(rows, ids);
+        mx::eval(launch(queries, cache, cache, indices, rows));
+    }
 }
 
 } // namespace vf::flash_batch_qsa

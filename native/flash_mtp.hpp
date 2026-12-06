@@ -580,8 +580,7 @@ inline Array rows_gate(RowStage& stage, AttentionCache& cache, std::vector<Array
     return mx::reshape(out * mx::sigmoid(stage.gate), {stage.rows, stage.q_heads * attention_detail::full_head_dim});
 }
 
-// Attention of staged rows: the pair selector for each sparse row pair (2j, 2j + 1), else
-// each row's own dense or sparse decode route.
+// Select sparse rows with their own causal prefixes, sharing bank reads across rows.
 inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
     using namespace attention_detail;
     constexpr float scale = 1.0f / 16.0f;
@@ -592,35 +591,71 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
     const auto& v = stage.v;
     auto& score_bank = stage.score_bank;
     std::vector<Array> outputs(rows, Array(0.0f));
-    std::array<bool, max_verify_rows> done{};
+    std::array<std::optional<Array>, max_verify_rows> selected_rows;
     // Row r reads the blocks complete at its own end. The last row reads the whole bank.
     const auto row_blocks = [&](int r) { return r == rows - 1 ? score_bank->shape(0) : stage.blocks[r]; };
     if (past + 1 > pair_dense_limit && qsa_singleton::selector_enabled()) {
-        // Both rows of a pair sparse: score both queries in one pass over the FP32 index bank
-        // and select both rows in one dispatch (each row reads its own block prefix).
         if (!score_bank) {
             score_bank = index_score_keys(updated);
         }
-        for (int r = 0; r + 1 < rows; r += 2) {
-            auto queries = mx::concatenate({*stage.prepared[r]->index_q, *stage.prepared[r + 1]->index_q}, 0);
-            if (auto selected = qsa_singleton::pair_tokens(queries, *score_bank, {row_blocks(r), row_blocks(r + 1)},
-                                                           {past + r + 1, past + r + 2})) {
-                for (int j = 0; j < 2; ++j) {
-                    outputs[r + j] = selected_attention(stage.prepared[r + j]->q, kv_prefix(k, past + r + j + 1),
-                                                        kv_prefix(v, past + r + j + 1), (*selected)[j]);
-                    done[r + j] = true;
+        const bool wide = rows > 2 && qsa_block_keys::wide_rows_enabled() && qsa_singleton::pair_enabled();
+        const bool score_four = wide && qsa_block_keys::wide_scores_available(*score_bank);
+        std::vector<Array> packed_groups;
+        for (int r = 0; r + 1 < rows;) {
+            if (score_four && r + 4 <= rows) {
+                std::array<int, 4> blocks, tails;
+                std::vector<Array> queries;
+                for (int j = 0; j < 4; ++j) {
+                    blocks[j] = row_blocks(r + j);
+                    tails[j] = past + r + j + 1 - block_size * blocks[j];
+                    queries.push_back(*stage.prepared[r + j]->index_q);
                 }
+                const std::array<Array, 1> banks{*score_bank};
+                if (auto group = qsa_block_keys::tokens(mx::concatenate(queries, 0), banks, blocks, tails, 4)) {
+                    for (int j = 0; j < 4; ++j) {
+                        selected_rows[r + j] = std::move(group->rows[j]);
+                    }
+                    packed_groups.push_back(std::move(group->packed));
+                    r += 4;
+                    continue;
+                }
+            }
+            auto queries = mx::concatenate({*stage.prepared[r]->index_q, *stage.prepared[r + 1]->index_q}, 0);
+            if (auto pair = qsa_singleton::pair_tokens(queries, *score_bank, {row_blocks(r), row_blocks(r + 1)},
+                                                       {past + r + 1, past + r + 2})) {
+                selected_rows[r] = std::move((*pair)[0]);
+                selected_rows[r + 1] = std::move((*pair)[1]);
+            }
+            r += 2;
+        }
+        if (wide && std::all_of(selected_rows.begin(), selected_rows.begin() + rows,
+                                [](const auto& selected) { return selected.has_value(); })) {
+            std::vector<Array> queries, indices;
+            for (int r = 0; r < rows; ++r) {
+                queries.push_back(stage.prepared[r]->q);
+                indices.push_back(*selected_rows[r]);
+            }
+            std::optional<Array> packed;
+            if (4 * packed_groups.size() == static_cast<size_t>(rows)) {
+                packed = packed_groups.size() == 1 ? packed_groups.front() : mx::concatenate(packed_groups, 0);
+            }
+            const std::array<Array, 1> keys{k}, values{v};
+            if (auto out = flash_batch_qsa::attention(queries, keys, values, indices, rows,
+                                                      packed ? &*packed : nullptr)) {
+                qsa_singleton::selected_rows += rows;
+                return rows_gate(stage, cache, std::move(*out));
             }
         }
     }
     for (int r = 0; r < rows; ++r) {
-        if (done[r]) {
-            continue;
-        }
         const int end = past + r + 1;
         const auto& row = *stage.prepared[r];
         auto keys = kv_prefix(k, end);
         auto values = kv_prefix(v, end);
+        if (selected_rows[r]) {
+            outputs[r] = selected_attention(row.q, keys, values, *selected_rows[r]);
+            continue;
+        }
         if (end <= pair_dense_limit) {
             qsa_native::counts.dense_rows += 1;
             auto out = mx::fast::scaled_dot_product_attention(

@@ -1,18 +1,18 @@
 //! Read-only metadata, hash geometry and streaming loader for PLE and Engram tables.
 
-use std::{ffi::c_void, fs::File, io, path::Path};
+use std::{ffi::c_void, fs::File, io, path::{Path, PathBuf}};
 
 use serde::Deserialize;
 
 use crate::{
     engram_stream::{
-        DEFAULT_PLE_CACHE_MIB, EngramStreamBuilder, FilePool, TensorRange, cache_limit_bytes,
+        DEFAULT_PLE_CACHE_MIB, EngramStreamBuilder, EngramStreamEngine, FilePool,
+        StreamableTableBytes, TensorRange, cache_limit_bytes,
     },
     gguf::Encoding,
     mapped_safetensors::{Entry, Header, invalid},
+    quant_config::{Mode, Quantization},
 };
-#[cfg(test)]
-use crate::engram_stream::EngramStreamEngine;
 
 pub(crate) const SHARDS: usize = 128;
 pub(crate) const HEADS: usize = 16;
@@ -150,6 +150,100 @@ pub(crate) fn indexed_names<'a>(prefix: &str, names: &'a [String]) -> Candidates
 
 pub(crate) fn is_tensor(prefix: &str, name: &str) -> bool {
     key(prefix, name).is_some()
+}
+
+pub(crate) fn is_any_tensor(prefixes: &[String], name: &str) -> bool {
+    prefixes.iter().any(|prefix| is_tensor(prefix, name))
+}
+
+pub(crate) fn eligible_layers(
+    plan: &[u8],
+    head_width: usize,
+    quant: &Quantization,
+) -> Vec<(usize, String, Layout)> {
+    plan.iter()
+        .enumerate()
+        .filter(|&(_, &flags)| flags & 2 != 0)
+        .filter_map(|(layer_idx, _)| {
+            let prefix = prefix(layer_idx);
+            let shard_quant = |shard| quant.resolve(&format!("{prefix}{shard}"));
+            let spec = shard_quant(0)?;
+            if spec.mode != Mode::Affine {
+                return None;
+            }
+            let layout = Layout::for_geometry(head_width, spec.group_size, spec.bits)?;
+            (1..SHARDS)
+                .all(|shard| shard_quant(shard) == Some(spec))
+                .then_some((layer_idx, prefix, layout))
+        })
+        .collect()
+}
+
+pub(crate) fn load_indexed(
+    layers: &[(usize, String, Layout)],
+    shards: &[(PathBuf, Vec<String>)],
+    cache_bytes: usize,
+) -> Result<Option<(Box<EngramStreamEngine>, Vec<String>, StreamableTableBytes)>, (PathBuf, io::Error)> {
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = EngramStreamBuilder::new(cache_bytes);
+    let mut prefixes = Vec::new();
+    for (layer_idx, prefix, layout) in layers {
+        let mut loader = Loader::new(*layout);
+        let mut compatible = true;
+        for (shard, names) in shards {
+            let candidates = indexed_names(prefix, names);
+            match loader.indexed(shard, candidates, builder.files_mut()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    compatible = false;
+                    break;
+                }
+                Err(err) => return Err((shard.clone(), err)),
+            }
+        }
+        if compatible && loader.finish_into(*layer_idx, &mut builder).is_some() {
+            prefixes.push(prefix.clone());
+        }
+    }
+    Ok(builder.finish().map(|engine| {
+        let bytes = engine.table_bytes();
+        (engine, prefixes, StreamableTableBytes::same(bytes))
+    }))
+}
+
+pub(crate) fn load_single(
+    layers: &[(usize, String, Layout)],
+    shard: &Path,
+    cache_bytes: usize,
+) -> io::Result<Option<(Box<EngramStreamEngine>, Vec<String>, Vec<String>, StreamableTableBytes)>> {
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = EngramStreamBuilder::new(cache_bytes);
+    let mut prefixes = Vec::new();
+    let mut all_keys = None;
+    for (layer_idx, prefix, layout) in layers {
+        let mut loader = Loader::new(*layout);
+        if let Some(keys) = loader.single(shard, prefix, builder.files_mut())?
+            && loader.finish_into(*layer_idx, &mut builder).is_some()
+        {
+            prefixes.push(prefix.clone());
+            if all_keys.is_none() {
+                all_keys = Some(keys);
+            }
+        }
+    }
+    Ok(builder.finish().map(|engine| {
+        let bytes = engine.table_bytes();
+        (
+            engine,
+            prefixes,
+            all_keys.unwrap_or_default(),
+            StreamableTableBytes::same(bytes),
+        )
+    }))
 }
 
 pub(crate) struct Loader {
@@ -796,5 +890,84 @@ mod tests {
                 .single(&invalid_header, &prefix, &mut files)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn eligible_layers_and_tensor_matching_cover_all_families_and_boundaries() {
+        use crate::quant_config::{QuantSpec, Quantization};
+
+        let q4_quant = |shard_override: Option<(&str, QuantSpec)>| -> Quantization {
+            let mut overrides = std::collections::BTreeMap::new();
+            let ple_spec = QuantSpec::affine(32, 4);
+            overrides.insert(format!("{}0", prefix(1)), Some(ple_spec));
+            if let Some((key, spec)) = shard_override {
+                overrides.insert(key.into(), Some(spec));
+            }
+            Quantization {
+                defaults: Some(QuantSpec::affine(64, 4)),
+                overrides,
+                ..Quantization::default()
+            }
+        };
+
+        let ple_plan = [1u8, 3u8, 1u8, 0u8];
+        let dense_plan = [1u8, 1u8, 1u8, 0u8];
+        // Note: shards 1..127 fall back to defaults (64, 4), so only shard 0 having (32, 4)
+        // must fail the all-128-shards consistency check.
+        assert!(eligible_layers(&ple_plan, 128, &q4_quant(None)).is_empty());
+
+        // Uniform affine across all 128 shards passes for both Qwen4 (128) and Flash-Next (160).
+        let uniform_g32 = Quantization {
+            defaults: Some(QuantSpec::affine(32, 4)),
+            ..Quantization::default()
+        };
+        let uniform_g64 = Quantization {
+            defaults: Some(QuantSpec::affine(64, 4)),
+            ..Quantization::default()
+        };
+        assert_eq!(
+            eligible_layers(&ple_plan, 128, &uniform_g32),
+            vec![(1, prefix(1), Layout::Q4G32Width128)]
+        );
+        assert_eq!(
+            eligible_layers(&ple_plan, 128, &uniform_g64),
+            vec![(1, prefix(1), Layout::Q4G64Width128)]
+        );
+        assert_eq!(
+            eligible_layers(&ple_plan, 160, &uniform_g32),
+            vec![(1, prefix(1), Layout::Q4G32Width160)]
+        );
+        // Flash-Next width 160 does not stream g64, Dense27B has no PLE layers, Mxfp4 is non-affine.
+        assert!(eligible_layers(&ple_plan, 160, &uniform_g64).is_empty());
+        assert!(eligible_layers(&dense_plan, 128, &uniform_g32).is_empty());
+        let mxfp4 = Quantization {
+            defaults: Some(QuantSpec { group_size: 32, bits: 4, mode: Mode::Mxfp4 }),
+            ..Quantization::default()
+        };
+        assert!(eligible_layers(&ple_plan, 128, &mxfp4).is_empty());
+
+        // Heterogeneous shard 127 override disqualifies the layer.
+        let mut hetero = uniform_g32.clone();
+        hetero.overrides.insert(format!("{}127", prefix(1)), Some(QuantSpec::affine(64, 4)));
+        assert!(eligible_layers(&ple_plan, 128, &hetero).is_empty());
+
+        let prefixes = vec![prefix(1)];
+        let cases = [
+            (format!("{}0.weight", prefix(1)), true),
+            (format!("{}127.scales", prefix(1)), true),
+            (format!("{}42.biases", prefix(1)), true),
+            (format!("{}001.weight", prefix(1)), false),
+            (format!("{}+1.weight", prefix(1)), false),
+            (format!("{}128.weight", prefix(1)), false),
+            (format!("{}0.scales.extra", prefix(1)), false),
+            (format!("{}0.extra", prefix(1)), false),
+            (format!("{}0.weight", prefix(2)), false),
+            ("language_model.model.layers.1.ple.key_proj.weight".into(), false),
+            ("language_model.lm_head.weight".into(), false),
+            ("model.language_model.embed_tokens.weight".into(), false),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(is_any_tensor(&prefixes, &name), expected, "name={name}");
+        }
     }
 }

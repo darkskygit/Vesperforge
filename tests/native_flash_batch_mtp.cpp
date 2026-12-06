@@ -7,6 +7,8 @@
 //   bench-mtp [--layers L] [--ctx N] [--ticks T]  batched MTP verification step time, W = 1, 2, 4
 //   all                                      run the correctness suite (default)
 //   spec-draft                                 compare single-lane MTP with and without prediction
+//   wide-spec                                  compare accepted, rejected and failed wide steps
+//   wide-qsa                                   compare wide QSA with pair selection and per-row attention
 //   copy-draft                                 copy rows (4, 6, 8) against pair-only verification
 //   mtp-nonfinite [--layers L] [--ctx N]        non-finite lane rollback and sibling isolation
 //   mtp [--layers L] [--ctx N]                 batched MTP verification == one-lane verification
@@ -832,6 +834,7 @@ void check_spec_state(const vf::Session& a, const vf::Session& b) {
     CHECK(ha.pending_position == hb.pending_position && ha.consumed == hb.consumed && ha.valid == hb.valid,
           "head timeline differs");
     CHECK(mtp_stats(ha.stats) == mtp_stats(hb.stats), "head counters differ");
+    CHECK(ha.copy.length() == hb.copy.length(), "copy history length differs");
     check_array(ha.pending, hb.pending, "pending head row");
     check_attention(ha.attention, hb.attention);
 }
@@ -989,6 +992,175 @@ int run_spec_draft(const Geo& g) {
     vf_text_session_free(control);
     vf_text_model_free(handle);
     std::printf("   %zu spec-draft steps and four non-finite retries compared at 0 ULP\n", std::size(cases));
+    return 0;
+}
+
+int run_wide_spec(const Geo& g) {
+    mx::set_cache_limit(size_t{512} << 20);
+    auto* handle = make_model(g, true);
+    auto& model = *static_cast<vf::Model*>(handle);
+    auto& weights = model.weights;
+    constexpr int ctx = 255;  // The first four-row step crosses a pool and grows K/V.
+    const auto inputs = prompt(ctx, 211);
+    std::vector<float> logits(vf::vocabulary);
+    const auto seed = [&](bool mtp, uint32_t& token) {
+        void* raw = nullptr;
+        ok(vf_text_session_new_bounded(handle, ctx + 4096, &raw, error_buffer, sizeof(error_buffer)), "session");
+        if (mtp) {
+            ok(vf_text_mtp_enable(raw, error_buffer, sizeof(error_buffer)), "mtp enable");
+        }
+        token = prefill(raw, inputs, logits);
+        if (mtp) {
+            uint32_t proposal = 0;
+            ok(vf_text_mtp_draft(raw, token, &proposal, error_buffer, sizeof(error_buffer)), "draft");
+        }
+        return static_cast<vf::Session*>(raw);
+    };
+
+    uint32_t first = 0, stock_first = 0, spec_first = 0;
+    auto* plain = seed(false, first);
+    auto* stock = seed(true, stock_first);
+    auto* spec = seed(true, spec_first);
+    CHECK(first == stock_first && first == spec_first, "different verification seeds");
+    std::vector<uint32_t> greedy{first};
+    for (int i = 0; i < 128; ++i) {
+        greedy.push_back(decode(plain, greedy.back(), ctx + i, logits));
+    }
+    vf_text_session_free(plain);
+
+    for (uint32_t max_rows : {0u, 1u}) {
+        vf::MtpStep step{};
+        CHECK(vf_text_verify_mtp2(spec, first, greedy[1], ctx, max_rows, &step, nullptr, vf::vocabulary,
+                                  error_buffer, sizeof(error_buffer)) != 0 && step.count == 0,
+              "native verification accepted a %u-row limit", max_rows);
+        check_spec_state(*stock, *spec);
+    }
+    {
+        uint32_t peer_first = 0;
+        auto* peer = seed(true, peer_first);
+        CHECK(peer_first == first, "peer seed differed");
+        for (uint32_t bad_cap : {0u, 1u}) {
+            const vf::MtpLane mixed[2]{
+                {spec, first, greedy[1], ctx, 2},
+                {peer, peer_first, greedy[1], ctx, bad_cap},
+            };
+            vf::MtpStep steps[2]{};
+            CHECK(vf_flash_verify_mtp2_batch(mixed, 2, steps, error_buffer, sizeof(error_buffer)) != 0 &&
+                  steps[0].count == 0 && steps[1].count == 0,
+                  "Flash MTP batch accepted a mixed lane with max_rows=%u", bad_cap);
+            check_spec_state(*stock, *spec);
+            check_spec_state(*stock, *peer);
+        }
+        vf_text_session_free(peer);
+    }
+
+    const auto checked = vf::flash_mtp::checked_steps;
+    int at = 0, cases = 0;
+    const auto verify = [&](vf::Session& session, std::span<const uint32_t> ids, bool predict, vf::MtpStep& result,
+                            std::span<float> out = {}) {
+        setenv("VESPERFORGE_MTP_SPEC_WIDE", predict ? "1" : "0", 1);
+        vf::precision::Scope scope(vf::call_context(&model, vf::precision::exact, vf::precision::Phase::decode,
+                                                    nullptr, 0));
+        vf::verify_flash_mtp_rows(session, ids, ctx + at, result, out);
+    };
+    setenv("VESPERFORGE_MTP_SPEC_DRAFT", "1", 1);
+    const auto layer = std::find_if(model.layers.begin(), model.layers.end(), [](const auto& l) { return !l.linear; });
+    CHECK(layer != model.layers.end(), "test model needs a QSA layer");
+    const size_t qsa = static_cast<size_t>(layer - model.layers.begin());
+    const int initial_capacity = spec->layers[qsa].attention.keys->shape(1);
+
+    // Each input row after row zero can be the first rejected row.
+    for (const int width : {4, 6, 8}) {
+        for (int reject = 0; reject < width; ++reject) {
+            std::vector<uint32_t> ids(greedy.begin() + at, greedy.begin() + at + width);
+            if (reject > 0) {
+                ids[reject] = (ids[reject] + 7) % 248000;
+            }
+            vf::MtpStep reference{}, actual{};
+            const auto totals = vf::flash_mtp::totals;
+            const auto dense_before = vf::qsa_native::counts.dense_rows;
+            verify(*stock, ids, false, reference);
+            const auto dense_stock = vf::qsa_native::counts.dense_rows;
+            const auto reference_totals = mtp_stats(vf::flash_mtp::totals);
+            vf::flash_mtp::totals = totals;
+            verify(*spec, ids, true, actual);
+            const auto dense_spec = vf::qsa_native::counts.dense_rows;
+            CHECK(dense_spec - dense_stock == dense_stock - dense_before + (reject > 0),
+                  "%d rows with rejection at %d did not run the predicted head", width, reject);
+            CHECK(std::memcmp(&reference, &actual, sizeof(actual)) == 0 &&
+                  actual.count == static_cast<uint32_t>(reject == 0 ? width : reject),
+                  "%d rows with rejection at %d differ", width, reject);
+            CHECK(mtp_stats(vf::flash_mtp::totals) == reference_totals, "wide step changed total counters");
+            check_spec_state(*stock, *spec);
+            at += actual.count;
+            ++cases;
+        }
+
+        std::vector<uint32_t> ids(greedy.begin() + at, greedy.begin() + at + width);
+        // Stop at the first occurrence of the last input token, including when it repeats.
+        const auto stop = std::find(ids.begin() + 1, ids.end(), ids.back()) - ids.begin();
+        stock->stop_ids = spec->stop_ids = {ids.back()};
+        vf::MtpStep reference{}, actual{};
+        verify(*stock, ids, false, reference);
+        verify(*spec, ids, true, actual);
+        CHECK(std::memcmp(&reference, &actual, sizeof(actual)) == 0 && actual.count == stop,
+              "%d rows stopped at a different position", width);
+        check_spec_state(*stock, *spec);
+        at += actual.count;
+        ++cases;
+        stock->stop_ids.clear();
+        spec->stop_ids.clear();
+    }
+    CHECK(spec->layers[qsa].attention.keys->shape(1) > initial_capacity, "the test did not grow the K/V allocation");
+    CHECK(!vf::flash_mtp_check() || vf::flash_mtp::checked_steps == checked + 2 * cases,
+          "the plain replay did not check both wide paths");
+
+    // A poison at any input row leaves all state at the previous committed frontier.
+    constexpr uint32_t poisoned = 248111;
+    const auto scales_name = std::string(vf::embedding_name) + ".scales";
+    const auto scales = weights.get(scales_name);
+    auto poison = mx::slice_update(scales, mx::full({1, scales.shape(1)},
+        std::numeric_limits<float>::quiet_NaN(), scales.dtype()), {poisoned, 0}, {poisoned + 1, scales.shape(1)});
+    mx::eval(poison);
+    weights.tensors.insert_or_assign(scales_name, poison);
+    int retries = 0;
+    for (const int width : {4, 6, 8}) {
+        for (int row = 0; row < width; ++row) {
+            std::vector<uint32_t> ids(greedy.begin() + at, greedy.begin() + at + width);
+            ids[row] = poisoned;
+            const auto totals = mtp_stats(vf::flash_mtp::totals);
+            const auto history = spec->flash_mtp->copy.length();
+            vf::MtpStep result{};
+            bool rejected = false;
+            try {
+                verify(*spec, ids, true, result);
+            } catch (const vf::NonFiniteMtpLogits&) {
+                rejected = true;
+            }
+            CHECK(rejected && result.count == 0 && spec->flash_mtp->copy.length() == history &&
+                  mtp_stats(vf::flash_mtp::totals) == totals, "%d rows poisoned at %d committed", width, row);
+            check_spec_state(*stock, *spec);
+            ++retries;
+        }
+    }
+    weights.tensors.insert_or_assign(scales_name, scales);
+
+    // Compare logits at the recovered frontier, as well as the following draft and state.
+    std::vector<float> expected(8 * vf::vocabulary), recovered(expected.size());
+    const std::span<const uint32_t> rows(greedy.data() + at, 8);
+    vf::MtpStep reference{}, actual{};
+    verify(*stock, rows, false, reference, expected);
+    verify(*spec, rows, true, actual, recovered);
+    CHECK(std::memcmp(expected.data(), recovered.data(), expected.size() * sizeof(float)) == 0 &&
+          std::memcmp(&reference, &actual, sizeof(actual)) == 0, "logits or next draft differ after retry");
+    check_spec_state(*stock, *spec);
+
+    unsetenv("VESPERFORGE_MTP_SPEC_DRAFT");
+    unsetenv("VESPERFORGE_MTP_SPEC_WIDE");
+    vf_text_session_free(spec);
+    vf_text_session_free(stock);
+    vf_text_model_free(handle);
+    std::printf("   %d wide steps and %d non-finite retries compared at 0 ULP\n", cases, retries);
     return 0;
 }
 
@@ -1422,6 +1594,64 @@ Array one_lane_indexed(const Array& q, const Array& k, const Array& v, const Arr
                   {{"BLOCKS", qid::blocks}, {"D", qid::head_dim}, {"T", q.dtype()}}, std::nullopt, false, {})[0];
 }
 
+int run_wide_qsa(const Geo& g) {
+    using namespace vf::attention_detail;
+    using vf::flash_mtp::RowQueries;
+    using vf::flash_mtp::RowStage;
+    mx::set_cache_limit(size_t{512} << 20);
+    int cases = 0;
+    for (const int rows : {2, 4, 6, 8}) {
+        for (const int past : {2046, 2047, 2048, 2049, 2050, 2051, 2052, 8192}) {
+            for (const bool mirror : {false, true}) {
+                const int end = past + rows;
+                const auto kv = [&](uint64_t seed) {
+                    return mx::slice(normal({kv_heads, end + 64, full_head_dim}, seed, 1.0f),
+                                     {0, 0, 0}, {kv_heads, end, full_head_dim});
+                };
+                RowStage stage{vf::AttentionCache{}, {}, kv(210), kv(211),
+                               normal({rows, g.q_heads, full_head_dim}, 212, 0.5f),
+                               rows, past, g.q_heads, {}, std::nullopt};
+                stage.updated.index_bank_rows = end / block_size;
+                stage.updated.index_keys = mirror
+                    ? mx::zeros({end / block_size, index_head_dim}, mx::bfloat16)
+                    : normal({end / block_size, index_head_dim}, 213, 1.0f);
+                stage.score_bank = mirror ? mx::astype(*stage.updated.index_keys, mx::float32)
+                                          : *stage.updated.index_keys;
+                for (int r = 0; r < rows; ++r) {
+                    stage.blocks[r] = (past + r + 1) / block_size;
+                    stage.prepared[r] = RowQueries{
+                        normal({1, g.q_heads, full_head_dim}, 214 + r, 1.0f), Array(0.0f),
+                        normal({1, index_heads, index_head_dim}, 225 + r, 1.0f),
+                    };
+                }
+                auto stock = stage;
+                vf::AttentionCache stock_cache, wide_cache;
+                setenv("VESPERFORGE_QSA_WIDE_ROWS", "0", 1);
+                auto expected = vf::flash_mtp::rows_finish(stock, stock_cache);
+                const auto before_attention = vf::flash_batch_qsa::attention_calls[1];
+                const auto before_pairs = vf::qsa_singleton::pair_rows;
+                setenv("VESPERFORGE_QSA_WIDE_ROWS", "1", 1);
+                auto actual = vf::flash_mtp::rows_finish(stage, wide_cache);
+                CHECK(mismatches(actual, expected) == 0, "QSA at %d past, %d rows, FP32 %d differs",
+                      past, rows, mirror);
+                if (past == 8192 && rows >= 4 && vf::qsa_indexed_decode::matches_stock_plan()) {
+                    CHECK(vf::flash_batch_qsa::attention_calls[1] == before_attention + 1,
+                          "packed attention did not run for %d rows, FP32 %d", rows, mirror);
+                    if (!mirror && vf::qsa_block_keys::wide_scores_available(*stage.score_bank)) {
+                        CHECK(vf::qsa_singleton::pair_rows == before_pairs + (rows % 4),
+                              "expected at most one pair scan for %d rows", rows);
+                    }
+                }
+                ++cases;
+            }
+        }
+    }
+    unsetenv("VESPERFORGE_QSA_WIDE_ROWS");
+    std::printf("   %d QSA comparisons at 0 ULP (%s scorer)\n", cases,
+                vf::qsa_block_keys::current_variant() == vf::qsa_block_keys::Variant::nax ? "NAX" : "SIMD");
+    return 0;
+}
+
 int run_qsa(const Geo& g, int ctx) {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(size_t{512} << 20);
@@ -1653,6 +1883,8 @@ int main(int argc, char** argv) {
         }
         if (command == "all") {
             run_spec_draft(g);
+            run_wide_spec(g);
+            run_wide_qsa(g);
             run_copy_history();
             run_copy_draft(g, 15);
             run_copy_draft(g, flash_mtp_sparse_context);
@@ -1663,6 +1895,10 @@ int main(int argc, char** argv) {
             run_qmv(ticks);
         } else if (command == "spec-draft") {
             run_spec_draft(g);
+        } else if (command == "wide-spec") {
+            run_wide_spec(g);
+        } else if (command == "wide-qsa") {
+            run_wide_qsa(g);
         } else if (command == "copy-draft") {
             run_copy_history();
             run_copy_draft(g, 15);

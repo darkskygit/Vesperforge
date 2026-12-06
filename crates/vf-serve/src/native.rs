@@ -339,23 +339,60 @@ impl NativeText {
                 .ok()?;
                 Dialect::new(kind, ids).ok()
             });
+        let policy = load_policy::resolve(
+            &LoadPolicyInput::serve_with_precision(config.precision),
+            &match &gguf {
+                Some(gguf) => Checkpoint::from_gguf(gguf),
+                None => Checkpoint::probe(&checkpoint),
+            },
+            &EnvKnobs::from_env(),
+        );
         let checkpoint_bytes = if let Some(gguf) = &gguf {
-            gguf.resident_bytes()
+            let mut load = policy.load;
+            loop {
+                let mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
+                match gguf.resident_bytes_for(mtp) {
+                    Ok(bytes) => break bytes,
+                    Err(error) => match load.degrade() {
+                        Some(next) => load = next,
+                        None => {
+                            eprintln!("GGUF resident weight estimation failed: {error}");
+                            return Err(unavailable());
+                        }
+                    },
+                }
+            }
         } else {
-            std::fs::read_dir(&checkpoint)
-                .map_err(|_| unavailable())?
-                .try_fold(0_u64, |total, entry| {
-                    let entry = entry.map_err(|_| unavailable())?;
-                    if entry
-                        .path()
-                        .extension()
-                        .is_some_and(|ext| ext == "safetensors")
-                    {
-                        let size = entry.path().metadata().map_err(|_| unavailable())?.len();
-                        return total.checked_add(size).ok_or_else(unavailable);
-                    }
-                    Ok(total)
-                })?
+            let host = vesperforge::text::host_memory_bytes().unwrap_or(0);
+            let planned_mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, policy.load, None);
+            let accepts = vesperforge::text::checkpoint_accepts(&raw, planned_mtp);
+            match vesperforge::quant_convert::estimated_resident_bytes(
+                &checkpoint,
+                &raw,
+                &*accepts,
+                target,
+                host,
+            ) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => std::fs::read_dir(&checkpoint)
+                    .map_err(|_| unavailable())?
+                    .try_fold(0_u64, |total, entry| {
+                        let entry = entry.map_err(|_| unavailable())?;
+                        if entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "safetensors")
+                        {
+                            let size = entry.path().metadata().map_err(|_| unavailable())?.len();
+                            return total.checked_add(size).ok_or_else(unavailable);
+                        }
+                        Ok(total)
+                    })?,
+                Err(error) => {
+                    eprintln!("Checkpoint conversion size estimation failed: {error}");
+                    return Err(unavailable());
+                }
+            }
         };
         if checkpoint_bytes == 0 {
             return Err(unavailable());
@@ -463,7 +500,7 @@ impl NativeText {
                 },
             }
         };
-        let resident = self.checkpoint_bytes.saturating_sub(model.streamed_table_bytes());
+        let resident = model.resident_weight_bytes();
         let _ = self.loaded_resident.set(Memory { wired: resident, peak: resident });
         let _ = self.layout.set((model.layout(), streams));
         Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
@@ -970,6 +1007,9 @@ impl Device for OwnedDevice {
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
+    }
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        self.with_dependent(|_, device| device.resident_weight_bytes())
     }
     fn streamed_table_bytes(&self) -> u64 {
         self.with_dependent(|_, device| device.streamed_table_bytes())
@@ -1806,5 +1846,585 @@ mod gguf_tests {
             },
             TextStep::Decode(_) => panic!("expected Finished"),
         }
+    }
+
+    struct CalibrationDummyDevice(Option<u64>);
+    impl vesperforge::text_engine::Device for CalibrationDummyDevice {
+        fn open(
+            &mut self,
+            _: usize,
+            _: vesperforge::text_engine::SessionOpen,
+        ) -> std::result::Result<vesperforge::text_engine::Opened, vesperforge::text::TextError> {
+            unreachable!()
+        }
+        fn close(&mut self, _: usize) {}
+        fn set_context_limit(
+            &mut self,
+            _: usize,
+            _: usize,
+        ) -> std::result::Result<(), vesperforge::text::TextError> {
+            Ok(())
+        }
+        fn facts(&self, _: usize) -> vesperforge::text_engine::Facts {
+            unreachable!()
+        }
+        fn prefill(
+            &mut self,
+            _: usize,
+            _: &vesperforge::text_engine::Readout,
+        ) -> std::result::Result<Option<u32>, vesperforge::text::TextError> {
+            unreachable!()
+        }
+        fn prefill_cohort(
+            &mut self,
+            _: &[usize],
+        ) -> Vec<std::result::Result<vesperforge::text::CohortPrefill, vesperforge::text::TextError>> {
+            unreachable!()
+        }
+        fn decode(
+            &mut self,
+            _: &[(usize, u32)],
+        ) -> Vec<std::result::Result<u32, vesperforge::text::TextError>> {
+            unreachable!()
+        }
+        fn decode_one(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: &vesperforge::text_engine::Readout,
+        ) -> std::result::Result<u32, vesperforge::text::TextError> {
+            unreachable!()
+        }
+        fn mtp_draft(
+            &mut self,
+            _: usize,
+            _: u32,
+        ) -> std::result::Result<u32, vesperforge::text::TextError> {
+            unreachable!()
+        }
+        fn mtp_verify(
+            &mut self,
+            _: &[(usize, u32, u32, usize)],
+        ) -> Vec<std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> {
+            unreachable!()
+        }
+        fn capture(&mut self, _: usize, _: bool) -> Option<[u8; 32]> {
+            None
+        }
+        fn resident_weight_bytes(&self) -> Option<u64> {
+            self.0
+        }
+        fn evict(&mut self) -> u64 {
+            0
+        }
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    #[test]
+    fn hf_fp8_bf16_resident_accounting_and_post_load_calibration_enforce_policy_cap() {
+        use crate::coordinator::{Coordinator, TextOptions};
+        use crate::governor::DualGateBudget;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt = dir.path();
+        std::fs::write(
+            ckpt.join("config.json"),
+            serde_json::to_vec(&json!({
+                "model_type": "qwen3_5",
+                "max_position_embeddings": 4096,
+                "vocab_size": 16,
+                "eos_token_id": 0,
+                "quantization_config": {
+                    "quant_method": "fp8",
+                    "weight_block_size": [128, 128]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(ckpt.join("tokenizer_config.json"), "{}").unwrap();
+        std::fs::write(ckpt.join("chat_template.jinja"), "{{ messages[0].content }}").unwrap();
+        std::fs::write(
+            ckpt.join("tokenizer.json"),
+            serde_json::to_vec(&json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": { "hello": 0 },
+                    "unk_token": "hello"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let kept_bytes = vec![0u8; 16 * 64 * 2]; // BF16 embed_tokens: 2,048 B
+        let fp8_elems = 512usize * 512; // 262,144 elements (262,144 B FP8 -> 524,288 B BF16)
+        let fp8_bytes = vec![0u8; fp8_elems];
+        let scale_bytes = vec![0u8; 4 * 4 * 4]; // F32 [4, 4]: 64 B
+        let mut header = serde_json::Map::new();
+        let mut off = 0usize;
+        for (name, dtype, shape, data) in [
+            ("model.embed_tokens.weight", "BF16", vec![16usize, 64], &kept_bytes),
+            ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", vec![512, 512], &fp8_bytes),
+            ("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", vec![4, 4], &scale_bytes),
+        ] {
+            header.insert(
+                name.to_owned(),
+                json!({ "dtype": dtype, "shape": shape, "data_offsets": [off, off + data.len()] }),
+            );
+            off += data.len();
+        }
+        let mut header_json = Value::Object(header).to_string().into_bytes();
+        while header_json.len() % 8 != 0 {
+            header_json.push(b' ');
+        }
+        let mut shard = (header_json.len() as u64).to_le_bytes().to_vec();
+        shard.extend_from_slice(&header_json);
+        shard.extend_from_slice(&kept_bytes);
+        shard.extend_from_slice(&fp8_bytes);
+        shard.extend_from_slice(&scale_bytes);
+        let shard_path = ckpt.join("model.safetensors");
+        std::fs::write(&shard_path, &shard).unwrap();
+        let raw_bytes = std::fs::metadata(&shard_path).unwrap().len();
+
+        let expected_bf16 = kept_bytes.len() as u64 + fp8_elems as u64 * 2;
+        assert!(raw_bytes < expected_bf16);
+
+        let load_with = |target: &str| {
+            NativeText::load(TextModelConfig {
+                id: "fp8-test".to_owned(),
+                checkpoint: ckpt.to_path_buf(),
+                lane_base_bytes: 1,
+                lane_bytes_per_token: 1,
+                lane_reserve_tokens: 4096,
+                precision: PrecisionMode::Auto,
+                convert_target: Some(target.to_owned()),
+                quant_cache_dir: None,
+            })
+            .unwrap()
+        };
+
+        let bf16 = load_with("bf16");
+        assert_eq!(bf16.resident_memory().wired, expected_bf16);
+        assert_eq!(bf16.minimum_resident_memory().wired, expected_bf16);
+
+        let q8 = load_with("q8");
+        let expected_q8 = kept_bytes.len() as u64 + fp8_elems as u64 + (fp8_elems as u64) / 16;
+        assert_eq!(q8.resident_memory().wired, expected_q8);
+        assert!(q8.resident_memory().wired < bf16.resident_memory().wired);
+
+        // Policy cap strictly between compressed FP8 file size and converted BF16 resident size:
+        // startup must reject before loading weights.
+        let between_cap = (raw_bytes + expected_bf16) / 2;
+        let budget = DualGateBudget {
+            metal_cap_bytes: 16 << 30,
+            policy_cap_bytes: between_cap,
+            os_reserve_bytes: 0,
+            max_active_lanes: 4,
+        };
+        let err = Coordinator::with_text(
+            budget,
+            Duration::from_millis(50),
+            || 16 << 30,
+            bf16.resident_memory(),
+            bf16.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            || panic!("coordinator must reject before loading weights"),
+        )
+        .err()
+        .expect("BF16 resident size must exceed policy_cap");
+        assert!(err.to_string().contains("memory headroom"), "{err}");
+
+        // Post-load calibration: even if a caller passed the smaller raw size before load,
+        // recording the actual converted resident bytes during startup enforces policy_cap.
+        let raw_mem = Memory { wired: raw_bytes, peak: raw_bytes };
+        let err = Coordinator::with_text(
+            budget,
+            Duration::from_millis(50),
+            || 16 << 30,
+            raw_mem,
+            raw_mem,
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(expected_bf16)))),
+        )
+        .err()
+        .expect("post-load calibrated BF16 bytes must be rejected by policy_cap");
+        assert!(err.to_string().contains("memory"), "{err}");
+
+        // When policy_cap allows loading with 64 KiB headroom above the calibrated BF16 resident
+        // size, a 128 KiB lease must be rejected even though raw_bytes + 128 KiB would fit.
+        let tight_cap = expected_bf16 + (64 << 10);
+        assert!(raw_bytes + (128 << 10) <= tight_cap);
+        let coordinator = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: tight_cap,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            raw_mem,
+            raw_mem,
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(expected_bf16)))),
+        )
+        .unwrap();
+        let lease_err = coordinator
+            .reserve_text(Memory { wired: 128 << 10, peak: 128 << 10 })
+            .err()
+            .expect("calibrated resident base must reject over-cap lease");
+        assert_eq!(lease_err.code, "memory_pressure");
+    }
+
+    #[test]
+    fn gptq_and_gguf_startup_admission_matches_actual_adopted_weights() {
+        use crate::coordinator::{Coordinator, TextOptions};
+        use crate::governor::DualGateBudget;
+
+        // Write a GPTQ SafeTensors checkpoint with Astra's exact 4096x4096 4-bit group-128
+        // geometry (F16 scales) plus an unaccepted vision_tower layer.
+        let (n, k, group) = (4096usize, 4096usize, 128usize);
+        let groups = k / group;
+        let qweight = vec![0u8; (k / 8) * n * 4]; // 8.000 MiB
+        let qzeros = vec![0u8; groups * (n / 8) * 4]; // 0.0625 MiB
+        let scales = vec![0u8; groups * n * 2]; // 0.250 MiB
+        let ordered_gidx: Vec<u8> = (0..k as i32)
+            .flat_map(|i| (i / group as i32).to_le_bytes())
+            .collect();
+        let unordered_gidx: Vec<u8> = (0..k as i32)
+            .flat_map(|i| ((groups as i32 - 1) - (i / group as i32)).to_le_bytes())
+            .collect();
+        let packed_bytes: u64 = 8_912_896; // 8.500 MiB
+        let decoded_bf16_bytes: u64 = 33_554_432; // 32.000 MiB
+
+        let build_gptq = |dir: &Path, gidx: Option<&[u8]>| {
+            std::fs::write(
+                dir.join("config.json"),
+                serde_json::to_vec(&json!({
+                    "model_type": "qwen3_5",
+                    "max_position_embeddings": 4096,
+                    "vocab_size": 16,
+                    "eos_token_id": 0,
+                    "quantization_config": {
+                        "quant_method": "gptq",
+                        "bits": 4,
+                        "group_size": group,
+                        "desc_act": true
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
+            std::fs::write(dir.join("chat_template.jinja"), "{{ messages[0].content }}").unwrap();
+            std::fs::write(
+                dir.join("tokenizer.json"),
+                serde_json::to_vec(&json!({
+                    "version": "1.0",
+                    "truncation": null,
+                    "padding": null,
+                    "added_tokens": [],
+                    "normalizer": null,
+                    "pre_tokenizer": null,
+                    "post_processor": null,
+                    "decoder": null,
+                    "model": {
+                        "type": "WordLevel",
+                        "vocab": { "hello": 0 },
+                        "unk_token": "hello"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut entries: Vec<(&str, &str, Vec<usize>, &[u8])> = vec![
+                ("model.layers.0.self_attn.q_proj.qweight", "I32", vec![k / 8, n], &qweight),
+                ("model.layers.0.self_attn.q_proj.qzeros", "I32", vec![groups, n / 8], &qzeros),
+                ("model.layers.0.self_attn.q_proj.scales", "F16", vec![groups, n], &scales),
+                ("vision_tower.blocks.0.q_proj.qweight", "I32", vec![k / 8, n], &qweight),
+                ("vision_tower.blocks.0.q_proj.qzeros", "I32", vec![groups, n / 8], &qzeros),
+                ("vision_tower.blocks.0.q_proj.scales", "F16", vec![groups, n], &scales),
+            ];
+            if let Some(g) = gidx {
+                entries.push(("model.layers.0.self_attn.q_proj.g_idx", "I32", vec![k], g));
+                entries.push(("vision_tower.blocks.0.q_proj.g_idx", "I32", vec![k], g));
+            }
+            let mut header = serde_json::Map::new();
+            let mut off = 0usize;
+            for (name, dtype, shape, data) in &entries {
+                header.insert(
+                    (*name).to_owned(),
+                    json!({ "dtype": dtype, "shape": shape, "data_offsets": [off, off + data.len()] }),
+                );
+                off += data.len();
+            }
+            let mut header_json = Value::Object(header).to_string().into_bytes();
+            while header_json.len() % 8 != 0 {
+                header_json.push(b' ');
+            }
+            let mut shard = Vec::with_capacity(8 + header_json.len() + off);
+            shard.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+            shard.extend_from_slice(&header_json);
+            for (_, _, _, data) in &entries {
+                shard.extend_from_slice(data);
+            }
+            std::fs::write(dir.join("model.safetensors"), shard).unwrap();
+            NativeText::load(TextModelConfig {
+                id: "gptq-test".to_owned(),
+                checkpoint: dir.to_path_buf(),
+                lane_base_bytes: 1,
+                lane_bytes_per_token: 1,
+                lane_reserve_tokens: 4096,
+                precision: PrecisionMode::Auto,
+                convert_target: Some("bf16".to_owned()),
+                quant_cache_dir: None,
+            })
+            .unwrap()
+        };
+
+        // Case 1: ordered g_idx. Budget 16 MiB sits between true 8.500 MiB and old 40.328 MiB.
+        let ordered_dir = tempfile::tempdir().unwrap();
+        let ordered = build_gptq(ordered_dir.path(), Some(&ordered_gidx));
+        assert_eq!(ordered.resident_memory().wired, packed_bytes);
+        let coord = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: 16 << 20,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            ordered.resident_memory(),
+            ordered.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(packed_bytes)))),
+        )
+        .expect("ordered GPTQ must be admitted between 8.500 MiB truth and 40.328 MiB old estimate");
+        drop(coord);
+
+        // Case 2: unordered g_idx. Budget 36 MiB sits between 32.000 MiB truth and 40.328 MiB old
+        // estimate -> admitted, and calibrated to 32.000 MiB. Budget 20 MiB (< 32 MiB) -> rejected
+        // on post-load calibration.
+        let unordered_dir = tempfile::tempdir().unwrap();
+        let unordered = build_gptq(unordered_dir.path(), Some(&unordered_gidx));
+        assert_eq!(unordered.resident_memory().wired, packed_bytes);
+        let coord = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: 36 << 20,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            unordered.resident_memory(),
+            unordered.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(decoded_bf16_bytes)))),
+        )
+        .expect("unordered GPTQ must be admitted at 36 MiB");
+        assert_eq!(
+            coord
+                .reserve_text(Memory { wired: 5 << 20, peak: 5 << 20 })
+                .err()
+                .expect("32 + 5 MiB must exceed 36 MiB cap")
+                .code,
+            "memory_pressure"
+        );
+        drop(coord);
+        let err = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: 20 << 20,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            unordered.resident_memory(),
+            unordered.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(decoded_bf16_bytes)))),
+        )
+        .err()
+        .expect("unordered GPTQ calibrated to 32 MiB must be rejected at 20 MiB cap");
+        assert!(err.to_string().contains("memory"), "{err}");
+
+        // Case 3: no g_idx. Old estimate was 8.313 MiB; true packed output is 8.500 MiB.
+        // Budget 8,800,000 B sits strictly between 8.313 MiB and 8.500 MiB -> hard-reject before load.
+        let nogidx_dir = tempfile::tempdir().unwrap();
+        let nogidx = build_gptq(nogidx_dir.path(), None);
+        assert_eq!(nogidx.resident_memory().wired, packed_bytes);
+        let err = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: 8_800_000,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            nogidx.resident_memory(),
+            nogidx.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            || panic!("no-g_idx GPTQ over 8.500 MiB cap must reject before loading"),
+        )
+        .err()
+        .expect("no-g_idx GPTQ must reject between 8.313 MiB old estimate and 8.500 MiB truth");
+        assert!(err.to_string().contains("memory headroom"), "{err}");
+
+        // Case 4: GGUF with Q6_K output.weight (6-bit/g32 = 224 B/256, NOT 272 B/256), F32
+        // blk.0.attn_q.weight (repacks to BF16 = 2 B/elem, NOT 4 B/elem), and skipped IQ4_NL draft
+        // layer (degrades to Plain / mtp=false). Budget sandwiched strictly between true repacked
+        // bytes and old source-encoding overestimate must admit.
+        let gguf_dir = tempfile::tempdir().unwrap();
+        let gguf_path = gguf_dir.path().join("model.gguf");
+        let mut bytes = b"GGUF".to_vec();
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |out: &mut Vec<u8>, v: f32| out.extend_from_slice(&v.to_le_bytes());
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            push_u64(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        };
+        let mut spare = 256u32;
+        let vocab: Vec<String> = (0u32..=255)
+            .map(|b| {
+                let code = if matches!(b, 33..=126 | 161..=172 | 174..=255) {
+                    b
+                } else {
+                    let c = spare;
+                    spare += 1;
+                    c
+                };
+                char::from_u32(code).unwrap().to_string()
+            })
+            .collect();
+        let q_f32_data = vec![0u8; 256 * 256 * 4]; // F32 [256, 256] -> repacks to BF16 = 131,072 B
+        let out_q6k_data = vec![0u8; (256 * 256 / 256) * 210]; // Q6_K [256, 256] output -> 6-bit/g32 = 57,344 B (old 69,632 B)
+        let draft_data = vec![0u8; (256 * 256 / 32) * 18]; // IQ4_NL [256, 256] = 36,864 B (skipped on mtp=false)
+        let expected_gguf_repacked: u64 = 131_072 + 57_344; // 188,416 B
+        let old_gguf_overestimate: u64 = 262_144 + 69_632 + 36_864; // 368,640 B
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, 3); // 3 tensors
+        push_u64(&mut bytes, 19); // 19 metadata keys
+        let kv_str = |out: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(out, k);
+            push_u32(out, 8);
+            push_str(out, v);
+        };
+        let kv_u32 = |out: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(out, k);
+            push_u32(out, 4);
+            push_u32(out, v);
+        };
+        let kv_f32 = |out: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(out, k);
+            push_u32(out, 6);
+            push_f32(out, v);
+        };
+        kv_str(&mut bytes, "general.architecture", "qwen35");
+        kv_u32(&mut bytes, "qwen35.context_length", 4096);
+        kv_u32(&mut bytes, "qwen35.block_count", 4);
+        kv_u32(&mut bytes, "qwen35.embedding_length", 256);
+        kv_u32(&mut bytes, "qwen35.attention.head_count", 4);
+        kv_u32(&mut bytes, "qwen35.attention.head_count_kv", 2);
+        kv_f32(&mut bytes, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        kv_u32(&mut bytes, "qwen35.rope.dimension_count", 16);
+        kv_u32(&mut bytes, "qwen35.ssm.time_step_rank", 4);
+        kv_u32(&mut bytes, "qwen35.ssm.group_count", 4);
+        kv_u32(&mut bytes, "qwen35.ssm.state_size", 16);
+        kv_u32(&mut bytes, "qwen35.ssm.inner_size", 64);
+        kv_u32(&mut bytes, "qwen35.ssm.conv_kernel", 4);
+        kv_u32(&mut bytes, "tokenizer.ggml.eos_token_id", 0);
+        kv_str(&mut bytes, "tokenizer.ggml.model", "gpt2");
+        kv_str(&mut bytes, "tokenizer.chat_template", "{{ messages[0].content }}");
+        push_str(&mut bytes, "tokenizer.ggml.tokens");
+        push_u32(&mut bytes, 9);
+        push_u32(&mut bytes, 8);
+        push_u64(&mut bytes, vocab.len() as u64);
+        for tok in &vocab {
+            push_str(&mut bytes, tok);
+        }
+        push_str(&mut bytes, "tokenizer.ggml.merges");
+        push_u32(&mut bytes, 9);
+        push_u32(&mut bytes, 8);
+        push_u64(&mut bytes, 0);
+        push_str(&mut bytes, "tokenizer.ggml.token_type");
+        push_u32(&mut bytes, 9);
+        push_u32(&mut bytes, 4);
+        push_u64(&mut bytes, vocab.len() as u64);
+        for _ in &vocab {
+            push_u32(&mut bytes, 1);
+        }
+        // Tensor headers: GGUF stores dims reversed (cols, rows).
+        let mut t_off = 0usize;
+        for (name, kind, data) in [
+            ("blk.0.attn_q.weight", 0u32, q_f32_data.as_slice()), // F32
+            ("output.weight", 14u32, out_q6k_data.as_slice()),    // Q6_K
+            ("blk.4.ffn_gate.weight", 20u32, draft_data.as_slice()), // IQ4_NL
+        ] {
+            push_str(&mut bytes, name);
+            push_u32(&mut bytes, 2);
+            push_u64(&mut bytes, 256);
+            push_u64(&mut bytes, 256);
+            push_u32(&mut bytes, kind);
+            push_u64(&mut bytes, t_off as u64);
+            t_off += data.len().next_multiple_of(32);
+        }
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        for data in [&q_f32_data, &out_q6k_data, &draft_data] {
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+        }
+        std::fs::write(&gguf_path, bytes).unwrap();
+
+        let cp = vesperforge::gguf::Checkpoint::open(&gguf_path).unwrap();
+        assert_eq!(cp.resident_bytes(), old_gguf_overestimate);
+        assert_eq!(cp.resident_bytes_for(false).unwrap(), expected_gguf_repacked);
+        assert!(cp.resident_bytes_for(true).is_err());
+
+        let loaded_gguf = NativeText::load(TextModelConfig {
+            id: "gguf-repack-admission".to_owned(),
+            checkpoint: gguf_path,
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 4096,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None,
+        })
+        .unwrap();
+        assert_eq!(loaded_gguf.resident_memory().wired, expected_gguf_repacked);
+        // Budget 220,000 B sits strictly between true repacked 188,416 B and old 368,640 B.
+        let gguf_coord = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 16 << 30,
+                policy_cap_bytes: 220_000,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(50),
+            || 16 << 30,
+            loaded_gguf.resident_memory(),
+            loaded_gguf.minimum_resident_memory(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || Ok(Box::new(CalibrationDummyDevice(Some(expected_gguf_repacked)))),
+        )
+        .expect("Q6_K output + F32->BF16 + skipped draft GGUF must be admitted at 220,000 B");
+        drop(gguf_coord);
     }
 }

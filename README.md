@@ -91,9 +91,9 @@ notes.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 5,367.6 | 161.92 | 63.95 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 1 | 5,367.3 | 185.18 | 64.04 | 5,325.7 | 90.57 | 96.53 |
 | Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
-| Qwen3.8-Flash-Next | 1M | 1 | 3,430.7 | 112.92 | 133.95 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 1 | 3,433.3 | 129.50 | 133.94 | 3,408.0 | 65.41 | 163.46 |
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
@@ -129,7 +129,7 @@ cells were not separately probed (`—`).
 
 | Checkpoint | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --- | --: | --: | --: | --: |
-| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,367.6 | 161.9 | 64.0 |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,367.3 | 185.2 | 64.0 |
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 1 | 4,989.7 | 43.1 | 83.6 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 1 | 2,205.3 | 157.0 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 1 | 2,222.2 | 158.0 | — |

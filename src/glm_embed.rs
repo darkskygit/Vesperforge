@@ -1,14 +1,16 @@
 //! Checkpoint-backed F_NOCACHE streaming rows for the GLM token lookup.
 
-use std::{fs::File, io, path::Path};
+use std::{fs::File, io, path::{Path, PathBuf}};
 
 use serde::Deserialize;
 
 use crate::{
     engram_stream::{
-        DEFAULT_GLM_CACHE_MIB, FilePool, GlmStreamEmbed, TensorRange, cache_limit_bytes,
+        DEFAULT_GLM_CACHE_MIB, FilePool, GlmStreamEmbed, StreamableTableBytes, TensorRange,
+        cache_limit_bytes,
     },
     mapped_safetensors::{Entry, Header, invalid},
+    quant_config::{QuantSpec, Quantization},
 };
 
 pub(crate) const PREFIX: &str = "model.language_model.embed_tokens";
@@ -20,6 +22,35 @@ pub(crate) const NAMES: [&str; 3] = [
 
 const ROWS: usize = 154_880;
 const LAYOUT: [(&str, usize, usize); 3] = [("U32", 1024, 4), ("BF16", 64, 2), ("BF16", 64, 2)];
+
+pub(crate) fn is_tensor(name: &str) -> bool {
+    NAMES.contains(&name)
+}
+
+pub(crate) fn is_eligible(quant: &Quantization) -> bool {
+    quant.resolve(PREFIX) == Some(QuantSpec::affine(64, 8))
+}
+
+pub(crate) fn load_indexed(
+    quant: &Quantization,
+    shards: &[(PathBuf, Vec<String>)],
+) -> Result<Option<(Box<GlmStreamEmbed>, StreamableTableBytes)>, (PathBuf, io::Error)> {
+    if !is_eligible(quant) {
+        return Ok(None);
+    }
+    let mut loader = Loader::default();
+    for (shard, names) in shards {
+        match loader.add(shard, names) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(err) => return Err((shard.clone(), err)),
+        }
+    }
+    Ok(loader.finish().map(|table| {
+        let bytes = table.table_bytes();
+        (table, StreamableTableBytes::same(bytes))
+    }))
+}
 
 pub(crate) fn default_cache_bytes() -> usize {
     cache_limit_bytes(DEFAULT_GLM_CACHE_MIB)
@@ -204,5 +235,63 @@ mod tests {
         let valid = FileFixture::new(0, "U32", false);
         assert!(loader.add(&valid.0, &[NAMES[0].into()]).unwrap());
         assert!(loader.finish().is_none());
+    }
+
+    #[test]
+    fn eligibility_and_tensor_matching_cover_glm_boundaries_and_errors() {
+        use crate::quant_config::Mode;
+
+        let q_affine64_q8 = Quantization {
+            defaults: Some(QuantSpec::affine(64, 8)),
+            ..Quantization::default()
+        };
+        let q_affine64_q4 = Quantization {
+            defaults: Some(QuantSpec::affine(64, 4)),
+            ..Quantization::default()
+        };
+        let q_mxfp8 = Quantization {
+            defaults: Some(QuantSpec { group_size: 32, bits: 8, mode: Mode::Mxfp8 }),
+            ..Quantization::default()
+        };
+        assert!(is_eligible(&q_affine64_q8));
+        assert!(!is_eligible(&q_affine64_q4));
+        assert!(!is_eligible(&q_mxfp8));
+
+        for (name, expected) in [
+            ("model.language_model.embed_tokens.weight", true),
+            ("model.language_model.embed_tokens.scales", true),
+            ("model.language_model.embed_tokens.biases", true),
+            ("model.language_model.embed_tokens_extra.weight", false),
+            ("model.language_model.embed_tokens.weight.extra", false),
+            ("language_model.model.embed_tokens.weight", false),
+            ("lm_head.weight", false),
+        ] {
+            assert_eq!(is_tensor(name), expected, "name={name}");
+        }
+
+        let files: Vec<_> = LAYOUT
+            .iter()
+            .enumerate()
+            .map(|(i, (dtype, _, _))| FileFixture::new(i, dtype, false))
+            .collect();
+        let shards: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.0.clone(), vec![NAMES[i].to_owned()]))
+            .collect();
+        assert!(load_indexed(&q_affine64_q4, &shards).unwrap().is_none());
+        let (table, bytes) = load_indexed(&q_affine64_q8, &shards).unwrap().unwrap();
+        assert_eq!(bytes, StreamableTableBytes::same(table.table_bytes()));
+        assert_eq!(bytes.disk, (ROWS * (4096 + 128 + 128)) as u64);
+        // Incomplete (2 of 3 components) falls back cleanly.
+        assert!(load_indexed(&q_affine64_q8, &shards[..2]).unwrap().is_none());
+        // Truncated shard returns Err.
+        let bad = FileFixture::new(2, "BF16", true);
+        let bad_shards = vec![
+            shards[0].clone(),
+            shards[1].clone(),
+            (bad.0.clone(), vec![NAMES[2].to_owned()]),
+        ];
+        assert!(load_indexed(&q_affine64_q8, &bad_shards).is_err());
     }
 }

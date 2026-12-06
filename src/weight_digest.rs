@@ -306,15 +306,15 @@ fn write_sidecar(dir: &Path, updates: &[(RegionKey, [u8; 32])]) {
     }
 }
 
-struct OpenedRegion {
+struct OpenedRegion<'a> {
     idx: usize,
-    file: File,
+    file: &'a File,
     key: RegionKey,
 }
 
-fn hash_opened_region(item: &OpenedRegion) -> io::Result<([u8; 32], bool)> {
-    enable_nocache(&item.file);
-    let digest = stream_region_sha256(&item.file, item.key.start, item.key.end)?;
+fn hash_opened_region(item: &OpenedRegion<'_>) -> io::Result<([u8; 32], bool)> {
+    enable_nocache(item.file);
+    let digest = stream_region_sha256(item.file, item.key.start, item.key.end)?;
     let stable = item
         .file
         .metadata()
@@ -332,6 +332,15 @@ pub(crate) fn digest_regions(
     digest_regions_with_options(regions, resolve_cache_dir(cache_dir).as_deref(), verify_from_env())
 }
 
+/// Like [`digest_regions`], hashing already-opened file descriptors so callers share the
+/// exact metadata cache and forced verification mode without reopening by path.
+pub(crate) fn digest_files(
+    files: &[(&File, u64, u64)],
+    cache_dir: Option<&Path>,
+) -> io::Result<Vec<[u8; 32]>> {
+    digest_files_with_options(files, resolve_cache_dir(cache_dir).as_deref(), verify_from_env())
+}
+
 fn digest_regions_with_options(
     regions: &[Region<'_>],
     sidecar_dir: Option<&Path>,
@@ -340,8 +349,8 @@ fn digest_regions_with_options(
     if regions.is_empty() {
         return Ok(Vec::new());
     }
-    let mut opened = Vec::with_capacity(regions.len());
-    for (idx, region) in regions.iter().enumerate() {
+    let mut files = Vec::with_capacity(regions.len());
+    for region in regions {
         if region.start > region.end {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -367,12 +376,55 @@ fn digest_regions_with_options(
                 ),
             ));
         }
-        let key = RegionKey::from_metadata(&meta, region.start, region.end);
-        opened.push(OpenedRegion { idx, file, key });
+        files.push((file, region.start, region.end, RegionKey::from_metadata(&meta, region.start, region.end)));
     }
+    let opened: Vec<OpenedRegion<'_>> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, (file, _, _, key))| OpenedRegion { idx, file, key: *key })
+        .collect();
+    digest_opened_regions(opened, sidecar_dir, verify)
+}
 
-    let mut out: Vec<Option<[u8; 32]>> = vec![None; regions.len()];
-    let mut misses: Vec<OpenedRegion> = Vec::new();
+fn digest_files_with_options(
+    files: &[(&File, u64, u64)],
+    sidecar_dir: Option<&Path>,
+    verify: bool,
+) -> io::Result<Vec<[u8; 32]>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut opened = Vec::with_capacity(files.len());
+    for (idx, &(file, start, end)) in files.iter().enumerate() {
+        if start > end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("weight digest region start {start} exceeds end {end}"),
+            ));
+        }
+        let meta = file.metadata()?;
+        if end > meta.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("weight digest region {start}..{end} extends past {} bytes", meta.len()),
+            ));
+        }
+        opened.push(OpenedRegion {
+            idx,
+            file,
+            key: RegionKey::from_metadata(&meta, start, end),
+        });
+    }
+    digest_opened_regions(opened, sidecar_dir, verify)
+}
+
+fn digest_opened_regions(
+    opened: Vec<OpenedRegion<'_>>,
+    sidecar_dir: Option<&Path>,
+    verify: bool,
+) -> io::Result<Vec<[u8; 32]>> {
+    let mut out: Vec<Option<[u8; 32]>> = vec![None; opened.len()];
+    let mut misses: Vec<OpenedRegion<'_>> = Vec::new();
     if verify {
         misses = opened;
     } else {

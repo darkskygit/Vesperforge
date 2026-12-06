@@ -120,7 +120,7 @@ test("the readout shows all measured runtimes, honest trailing leads, and stops"
   assert.ok(one.includes(`>${num(q.runs[1].omlx.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].omlx_spec.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].inferd.decode)}<`));
-  // At 1M W=1 decode, VF leads every runtime including inferd (161.9 vs 157.0 exact).
+  // At 1M W=1 decode, VF leads every runtime including inferd (185.2 vs 157.0 exact).
   assert.doesNotMatch(one, /class="lead-tag is-behind"/);
   // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 212.0), so lead tag must be neutral is-behind.
   const one8k = readout(q, "1", "decode", 0, ultra);

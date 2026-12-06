@@ -94,15 +94,68 @@ impl Target {
         }
     }
 
+    fn decoded_bytes(self, elements: u64, expert: bool, quantizable: bool) -> u64 {
+        if !quantizable {
+            return elements.saturating_mul(2);
+        }
+        match self {
+            Self::Auto | Self::Bf16 => elements.saturating_mul(2),
+            Self::Q8 => elements.saturating_add(elements / 16),
+            Self::Oq4 if expert => (elements / 2).saturating_add(elements / 16),
+            Self::Oq4 => elements.saturating_add(elements / 16),
+        }
+    }
+
+    fn known_bytes(self, sizes: &Sizes) -> u64 {
+        match self {
+            Self::Auto | Self::Bf16 => sizes.kept.saturating_add(sizes.decoded.saturating_mul(2)),
+            Self::Q8 => sizes
+                .kept
+                .saturating_add(sizes.decoded)
+                .saturating_add(sizes.decoded / 16),
+            Self::Oq4 => {
+                let experts = sizes.decoded_experts.min(sizes.decoded);
+                let dense = sizes.decoded.saturating_sub(experts);
+                sizes
+                    .kept
+                    .saturating_add(dense)
+                    .saturating_add(dense / 16)
+                    .saturating_add(experts / 2)
+                    .saturating_add(experts / 16)
+            }
+        }
+    }
+
+    /// Upper-bound resident weight bytes for a resolved conversion target, used by `Auto`
+    /// layout selection. GPTQ layers with `g_idx` are mutually exclusive between contiguous
+    /// packed output and dense/repacked output (never both).
+    fn estimated_bytes(self, sizes: &Sizes) -> u64 {
+        sizes.ambiguous_gptq.iter().fold(self.known_bytes(sizes), |acc, layer| {
+            let decoded = self.decoded_bytes(layer.elements, layer.expert, layer.quantizable);
+            acc.saturating_add(layer.packed_bytes.max(decoded))
+        })
+    }
+
+    /// Provable header-only lower bound on post-conversion resident weight bytes for `self`.
+    /// Unambiguous layers (kept, AWQ, FP4, FP8, GPTQ without `g_idx`) contribute their exact
+    /// output bytes; GPTQ layers carrying `g_idx` contribute `min(packed, decoded)` so pre-load
+    /// admission never rejects a checkpoint that fits after inspecting `g_idx`.
+    fn minimum_bytes(self, sizes: &Sizes) -> u64 {
+        sizes.ambiguous_gptq.iter().fold(self.known_bytes(sizes), |acc, layer| {
+            let decoded = self.decoded_bytes(layer.elements, layer.expert, layer.quantizable);
+            acc.saturating_add(layer.packed_bytes.min(decoded))
+        })
+    }
+
     /// Resolve `Auto` from the resident size of each candidate layout.
     fn pick(self, sizes: &Sizes, host_bytes: u64) -> Self {
         if self != Self::Auto {
             return self;
         }
         let budget = host_bytes / 2;
-        if sizes.kept + sizes.decoded * 2 <= budget {
+        if Self::Bf16.estimated_bytes(sizes) <= budget {
             Self::Bf16
-        } else if sizes.kept + sizes.decoded + sizes.decoded / 16 <= budget {
+        } else if Self::Q8.estimated_bytes(sizes) <= budget {
             Self::Q8
         } else {
             Self::Oq4
@@ -134,13 +187,27 @@ pub(crate) fn options() -> Options {
     OPTIONS.lock().unwrap_or_else(|err| err.into_inner()).clone()
 }
 
+/// A GPTQ projection carrying `g_idx` whose header alone cannot distinguish contiguous
+/// packed output from activation-order dense/repacked output.
+struct AmbiguousGptq {
+    packed_bytes: u64,
+    elements: u64,
+    expert: bool,
+    quantizable: bool,
+}
+
 /// Weight bytes before the decode target is known.
 #[derive(Default)]
 struct Sizes {
-    /// Tensors that keep their size (packed AWQ, GPTQ and FP4, norms, embeddings).
+    /// Output bytes whose size does not depend on the decode target (kept tensors, AWQ/FP4,
+    /// GPTQ without `g_idx`, and non-64-aligned FP8 weights that stay BF16).
     kept: u64,
-    /// Elements of weights that decode to floating point.
+    /// Elements of 64-aligned weights that always decode to floating point (FP8).
     decoded: u64,
+    /// Elements of `decoded` weights that `Oq4` quantizes to 4-bit (routed experts).
+    decoded_experts: u64,
+    /// GPTQ projections with `g_idx`, mutually exclusive between packed and decoded outputs.
+    ambiguous_gptq: Vec<AmbiguousGptq>,
 }
 
 enum Job {
@@ -337,20 +404,35 @@ fn plan(
         let job = match &quant.source {
             Source::Awq { .. } | Source::Gptq { .. } => name.strip_suffix(".qweight").and_then(|prefix| {
                 let out = output(prefix)?;
-                let mut members = vec![format!("{prefix}.qweight"), format!("{prefix}.qzeros"),
-                                       format!("{prefix}.scales")];
-                members.push(format!("{prefix}.g_idx"));
-                sizes.kept += members.iter().map(|m| bytes(m)).sum::<u64>();
+                let qweight_name = format!("{prefix}.qweight");
+                let scales_name = format!("{prefix}.scales");
+                let g_idx_name = format!("{prefix}.g_idx");
+                let mut members = vec![qweight_name.clone(), format!("{prefix}.qzeros"), scales_name.clone()];
+                members.push(g_idx_name.clone());
+                let qweight_bytes = bytes(&qweight_name);
+                let packed_bytes = packed_affine_bytes(&quant.source, tensors, &qweight_name, &scales_name, qweight_bytes);
                 consumed.extend(members);
                 Some(match quant.source {
-                    Source::Awq { .. } => Job::Awq { prefix: prefix.into(), output: out },
-                    _ => {
-                        if has(&format!("{prefix}.g_idx")) {
-                            sizes.decoded += (bytes(&format!("{prefix}.qweight")) * 8)
-                                / gptq_bits(&quant.source) as u64;
+                    Source::Awq { .. } => {
+                        sizes.kept = sizes.kept.saturating_add(packed_bytes);
+                        Job::Awq { prefix: prefix.into(), output: out }
+                    }
+                    Source::Gptq { bits, .. } => {
+                        if has(&g_idx_name) {
+                            let elements = (qweight_bytes.saturating_mul(8)) / bits as u64;
+                            let columns = located.meta.shape.first().copied().unwrap_or(0) * 32 / bits as usize;
+                            sizes.ambiguous_gptq.push(AmbiguousGptq {
+                                packed_bytes,
+                                elements,
+                                expert: out.contains(".experts.") || out.contains(".switch_mlp."),
+                                quantizable: columns % 64 == 0,
+                            });
+                        } else {
+                            sizes.kept = sizes.kept.saturating_add(packed_bytes);
                         }
                         Job::Gptq { prefix: prefix.into(), output: out }
                     }
+                    _ => unreachable!(),
                 })
             }),
             Source::Fp8 { .. } if located.meta.raw_dtype == "F8_E4M3" => {
@@ -369,7 +451,16 @@ fn plan(
                         .iter()
                         .map(|suffix| format!("{prefix}{suffix}"))
                         .find(|scale| has(scale))?;
-                    sizes.decoded += located.meta.shape.iter().product::<usize>() as u64;
+                    let elements = located.meta.shape.iter().product::<usize>() as u64;
+                    let columns = *located.meta.shape.last().unwrap_or(&0);
+                    if columns % 64 == 0 {
+                        sizes.decoded = sizes.decoded.saturating_add(elements);
+                        if out.contains(".experts.") || out.contains(".switch_mlp.") {
+                            sizes.decoded_experts = sizes.decoded_experts.saturating_add(elements);
+                        }
+                    } else {
+                        sizes.kept = sizes.kept.saturating_add(elements.saturating_mul(2));
+                    }
                     consumed.insert(name.to_owned());
                     consumed.insert(scale.clone());
                     Some(Job::Fp8 { prefix: prefix.into(), weight: name.into(), output: out, scale })
@@ -390,12 +481,12 @@ fn plan(
         if consumed.contains(name) || activation_scale(name) {
             continue;
         }
-        if located.meta.raw_dtype == "F8_E4M3" {
-            return Err(format!("FP8 tensor {name} has no scale"));
-        }
         let Some(output) = canonical(name, accepts) else {
             continue;
         };
+        if located.meta.raw_dtype == "F8_E4M3" {
+            return Err(format!("FP8 tensor {name} has no scale"));
+        }
         sizes.kept += bytes(name);
         jobs.push((located.shard, Job::Keep { source: name.to_owned(), output }));
     }
@@ -421,11 +512,28 @@ fn check_groups(
     Ok(())
 }
 
-fn gptq_bits(source: &Source) -> i32 {
-    match source {
-        Source::Gptq { bits, .. } => *bits,
-        _ => 4,
-    }
+/// Exact resident output bytes of a contiguous packed AWQ or GPTQ projection:
+/// U32 `weight` (same byte length as `qweight`) plus BF16 `scales` and `biases` `[N, G]`.
+fn packed_affine_bytes(
+    source: &Source,
+    tensors: &BTreeMap<&str, Located<'_>>,
+    qweight_name: &str,
+    scales_name: &str,
+    qweight_bytes: u64,
+) -> u64 {
+    let ng = match source {
+        Source::Awq { group_size, gemv: true, .. } if *group_size > 0 => {
+            tensors.get(qweight_name).map_or(0, |t| {
+                let n = t.meta.shape.first().copied().unwrap_or(0) as u64;
+                let k = (t.meta.shape.get(1).copied().unwrap_or(0) as u64).saturating_mul(8);
+                n.saturating_mul(k / *group_size as u64)
+            })
+        }
+        _ => tensors
+            .get(scales_name)
+            .map_or(0, |t| t.meta.shape.iter().product::<usize>() as u64),
+    };
+    qweight_bytes.saturating_add(ng.saturating_mul(4))
 }
 
 fn fp4_job(
@@ -617,8 +725,30 @@ fn run(
     Ok((with_expert_banks(layouts)?, target))
 }
 
+/// Provable header-only lower bound on the post-conversion resident weight bytes of a packed
+/// Hugging Face SafeTensors checkpoint, filtered by the same `accepts` predicate and target
+/// selection model as conversion.
+/// Returns `Ok(None)` when the checkpoint does not require load-time conversion.
+pub fn estimated_resident_bytes(
+    path: &Path,
+    raw_config: &Value,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+) -> Result<Option<u64>, String> {
+    let quant = Quantization::from_config(raw_config)?;
+    if !quant.source.needs_conversion() {
+        return Ok(None);
+    }
+    let (reader, _) = Reader::open(path)?;
+    let tensors = reader.tensors();
+    let plan = plan(&quant, &tensors, accepts)?;
+    let picked = target.pick(&plan.sizes, host_bytes);
+    Ok(Some(picked.minimum_bytes(&plan.sizes)))
+}
+
 /// Convert `path` while loading, hand each converted projection to `adopt`, and return the
-/// converted layouts together with the resolved conversion target.
+/// converted layouts, the resolved conversion target and the total adopted tensor bytes.
 pub(crate) fn stream(
     path: &Path,
     quant: &Quantization,
@@ -626,13 +756,16 @@ pub(crate) fn stream(
     target: Target,
     host_bytes: u64,
     adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
-) -> Result<(Layouts, Target), String> {
+) -> Result<(Layouts, Target, u64), String> {
+    let mut loaded_bytes = 0u64;
     let mut sink = |batch: &Batch, _last: bool| {
+        loaded_bytes = loaded_bytes.saturating_add(batch.bytes());
         adopt(batch.as_ptr())?;
         batch.clear();
         Ok(())
     };
-    run(path, quant, accepts, target, host_bytes, &mut sink)
+    let (layouts, picked) = run(path, quant, accepts, target, host_bytes, &mut sink)?;
+    Ok((layouts, picked, loaded_bytes))
 }
 
 fn hash_optional_str(hasher: &mut Sha256, value: Option<&str>) {
@@ -1068,7 +1201,12 @@ mod tests {
     #[test]
     fn quant_target_picks_the_widest_layout_that_fits_half_the_host() {
         let gib = 1u64 << 30;
-        let sizes = Sizes { kept: 4 * gib, decoded: 27 * gib };
+        let sizes = Sizes {
+            kept: 4 * gib,
+            decoded: 27 * gib,
+            decoded_experts: 0,
+            ambiguous_gptq: Vec::new(),
+        };
         assert_eq!(Target::Auto.pick(&sizes, 256 * gib), Target::Bf16);
         assert_eq!(Target::Auto.pick(&sizes, 96 * gib), Target::Q8);
         assert_eq!(Target::Auto.pick(&sizes, 32 * gib), Target::Oq4);
@@ -1395,11 +1533,12 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
             let mut adopted = 0;
-            let (layouts, _) = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
+            let (layouts, _, loaded_bytes) = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
                 assert!(!batch.is_null());
                 adopted += 1;
                 Ok(())
             }).unwrap();
+            assert!(loaded_bytes > 0);
             assert_eq!(adopted, 2);
             // Activation order decodes to BF16. Ordered groups stay packed and lossless.
             assert_eq!(layouts.get("language_model.model.layers.0.mlp.up_proj"), None);
@@ -1459,7 +1598,8 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(fp8_dir.join("config.json")).unwrap()).unwrap(),
             ).unwrap();
-            let (layouts, _) = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
+            let (layouts, _, loaded_bytes) = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
+            assert!(loaded_bytes > 0);
             assert_eq!(
                 layouts.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj"),
                 Some(&QuantSpec::affine(64, 4))
@@ -1715,6 +1855,155 @@ mod tests {
             assert!(owned_live.is_dir(), "live process staging dir must stay");
 
             let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn gptq_resident_estimate_and_stream_match_ordered_unordered_no_gidx_and_accepts() {
+            // 1. Exact header math at 4096x4096 4-bit group 128 F16 scales:
+            // packed = 8.000 MiB qweight + 0.250 MiB BF16 scales + 0.250 MiB BF16 biases = 8.500 MiB.
+            // dense BF16 = 32.000 MiB. Old double-count was 40.328 MiB; old no-g_idx was 8.313 MiB.
+            let (n_big, k_big, g_big) = (4096usize, 4096usize, 128usize);
+            let groups_big = k_big / g_big;
+            let qweight_big = (k_big / 8) * n_big * 4;
+            let scales_big = groups_big * n_big * 2;
+            let qzeros_big = groups_big * (n_big / 8) * 4;
+            let g_idx_big = k_big * 4;
+            let packed_big = qweight_big as u64 + (groups_big * n_big * 4) as u64;
+            assert_eq!(packed_big, 8_912_896); // 8.500 MiB
+            let dense_big = (n_big * k_big * 2) as u64;
+            assert_eq!(dense_big, 33_554_432); // 32.000 MiB
+            let old_no_gidx = (qweight_big + scales_big + qzeros_big) as u64;
+            assert_eq!(old_no_gidx, 8_716_288); // 8.313 MiB
+            let old_with_gidx = old_no_gidx + g_idx_big as u64 + dense_big;
+            assert_eq!(old_with_gidx, 42_287_104); // 40.328 MiB
+
+            // 2. Real MLX conversion (`stream`) at 256x256 4-bit group 64 across all three g_idx
+            // cases, plus an unaccepted vision_tower GPTQ tensor that must not pollute Auto pick
+            // or pre-load sizing.
+            let (n, k, group) = (256usize, 256usize, 64usize);
+            let groups = k / group;
+            let qw_bytes = vec![0u8; (k / 8) * n * 4];
+            let qz_bytes = vec![0u8; groups * (n / 8) * 4];
+            let sc_bytes = vec![0u8; groups * n * 2];
+            let ordered_gidx: Vec<u8> = (0..k as i32)
+                .flat_map(|i| (i / group as i32).to_le_bytes())
+                .collect();
+            let unordered_gidx: Vec<u8> = (0..k as i32)
+                .flat_map(|i| ((groups as i32 - 1) - (i / group as i32)).to_le_bytes())
+                .collect();
+            let cfg = json!({
+                "model_type": "qwen3_5",
+                "quantization_config": {
+                    "quant_method": "gptq",
+                    "bits": 4,
+                    "group_size": group,
+                    "desc_act": true
+                }
+            });
+            let quant = Quantization::from_config(&cfg).unwrap();
+            let model_accepts = crate::text::checkpoint_accepts(&cfg, false);
+            let expected_packed = qw_bytes.len() as u64 + (groups * n * 4) as u64;
+            let expected_bf16 = (n * k * 2) as u64;
+            let expected_q8 = (n * k) as u64 + (n * k) as u64 / 16;
+
+            for (case, gidx, expected_stream_bf16, expected_stream_q8) in [
+                ("ordered", Some(ordered_gidx.as_slice()), expected_packed, expected_packed),
+                ("unordered", Some(unordered_gidx.as_slice()), expected_bf16, expected_q8),
+                ("no-gidx", None, expected_packed, expected_packed),
+            ] {
+                let mut items = vec![
+                    tensor("model.layers.0.self_attn.q_proj.qweight", "I32", &[k / 8, n], qw_bytes.clone()),
+                    tensor("model.layers.0.self_attn.q_proj.qzeros", "I32", &[groups, n / 8], qz_bytes.clone()),
+                    tensor("model.layers.0.self_attn.q_proj.scales", "F16", &[groups, n], sc_bytes.clone()),
+                    // Unaccepted multimodal weight that must be ignored by `model_accepts`.
+                    tensor("vision_tower.blocks.0.q_proj.qweight", "I32", &[k / 8, n], qw_bytes.clone()),
+                    tensor("vision_tower.blocks.0.q_proj.qzeros", "I32", &[groups, n / 8], qz_bytes.clone()),
+                    tensor("vision_tower.blocks.0.q_proj.scales", "F16", &[groups, n], sc_bytes.clone()),
+                ];
+                if let Some(g) = gidx {
+                    items.push(tensor("model.layers.0.self_attn.q_proj.g_idx", "I32", &[k], g.to_vec()));
+                    items.push(tensor("vision_tower.blocks.0.q_proj.g_idx", "I32", &[k], g.to_vec()));
+                }
+                let dir = scratch(&format!("gptq-size-{case}"));
+                write_checkpoint(&dir, cfg.clone(), vec![items]);
+
+                // Pre-load estimate is exact packed bytes (and provable lower bound for unordered),
+                // strictly excluding the unaccepted vision_tower layer.
+                let est_bf16 = estimated_resident_bytes(&dir, &cfg, &*model_accepts, Target::Bf16, 64 * GIB)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(est_bf16, expected_packed, "case={case} bf16 estimate");
+
+                let est_q8 = estimated_resident_bytes(&dir, &cfg, &*model_accepts, Target::Q8, 64 * GIB)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(est_q8, expected_packed, "case={case} q8 estimate");
+
+                // Actual adopted bytes from real MLX conversion.
+                let (_, _, loaded_bf16) =
+                    stream(&dir, &quant, &*model_accepts, Target::Bf16, 64 * GIB, &mut |_| Ok(())).unwrap();
+                assert_eq!(loaded_bf16, expected_stream_bf16, "case={case} bf16 adopted bytes");
+                assert!(est_bf16 <= loaded_bf16, "case={case} pre-load lower bound must never exceed adopted");
+
+                let (_, _, loaded_q8) =
+                    stream(&dir, &quant, &*model_accepts, Target::Q8, 64 * GIB, &mut |_| Ok(())).unwrap();
+                assert_eq!(loaded_q8, expected_stream_q8, "case={case} q8 adopted bytes");
+                assert!(est_q8 <= loaded_q8, "case={case} q8 pre-load lower bound must never exceed adopted");
+
+                // Auto selection sees ONLY accepted tensors and never double-counts kept + decoded.
+                let (reader, _) = Reader::open(&dir).unwrap();
+                let tensors = reader.tensors();
+                let filtered = plan(&quant, &tensors, &*model_accepts).unwrap();
+                let upper = Target::Bf16.estimated_bytes(&filtered.sizes);
+                let expected_upper = if gidx.is_some() { expected_bf16 } else { expected_packed };
+                assert_eq!(upper, expected_upper, "case={case} Auto upper bound must be mutually exclusive");
+                // Host budget = 2 * upper admits Bf16 only because vision_tower was excluded.
+                assert_eq!(Target::Auto.pick(&filtered.sizes, upper * 2), Target::Bf16, "case={case}");
+
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        #[test]
+        fn fp8_plan_ignores_unaccepted_vision_fp8_with_scale_and_rejects_unscaled_text_fp8() {
+            let cfg = json!({
+                "model_type": "qwen3_5",
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+            });
+            let model_accepts = crate::text::checkpoint_accepts(&cfg, false);
+
+            // 1. Accepted text FP8 + unaccepted vision_tower FP8 (with scale): must succeed and
+            //    count only the accepted text tensor.
+            let dir_ok = scratch("fp8-vision-filter-ok");
+            write_checkpoint(
+                &dir_ok,
+                cfg.clone(),
+                vec![vec![
+                    tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[128, 128], vec![0u8; 128 * 128]),
+                    tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[1, 1], floats(&[1.0])),
+                    tensor("vision_tower.blocks.0.proj.weight", "F8_E4M3", &[256, 256], vec![0u8; 256 * 256]),
+                    tensor("vision_tower.blocks.0.proj.weight_scale_inv", "F32", &[2, 2], floats(&[1.0; 4])),
+                ]],
+            );
+            let est = estimated_resident_bytes(&dir_ok, &cfg, &*model_accepts, Target::Bf16, 64 * GIB)
+                .unwrap()
+                .unwrap();
+            assert_eq!(est, (128 * 128 * 2) as u64);
+            let _ = fs::remove_dir_all(&dir_ok);
+
+            // 2. Accepted text FP8 missing its scale must still error.
+            let dir_bad = scratch("fp8-text-missing-scale");
+            write_checkpoint(
+                &dir_bad,
+                cfg.clone(),
+                vec![vec![
+                    tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[128, 128], vec![0u8; 128 * 128]),
+                ]],
+            );
+            let err = estimated_resident_bytes(&dir_bad, &cfg, &*model_accepts, Target::Bf16, 64 * GIB)
+                .unwrap_err();
+            assert!(err.contains("has no scale"), "unexpected error: {err}");
+            let _ = fs::remove_dir_all(&dir_bad);
         }
     }
 

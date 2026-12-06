@@ -23,7 +23,23 @@ use rayon::prelude::*;
 use crate::ple::{self, HEADS, Hash, Layout};
 
 pub(crate) const PAGE_SIZE: usize = 16 * 1024;
+pub(crate) const MAX_COALESCE_GAP: usize = 32 * 1024;
 pub(crate) const MAX_COALESCED_READ: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StreamableTableBytes {
+    pub(crate) disk: u64,
+    pub(crate) resident: u64,
+}
+
+impl StreamableTableBytes {
+    pub(crate) const fn same(bytes: u64) -> Self {
+        Self {
+            disk: bytes,
+            resident: bytes,
+        }
+    }
+}
 pub(crate) const DEFAULT_PLE_CACHE_MIB: usize = 256;
 pub(crate) const DEFAULT_GLM_CACHE_MIB: usize = 64;
 pub(crate) const DEFAULT_LOW_WATERMARK_MIB: u64 = 20 * 1024;
@@ -394,10 +410,27 @@ impl StreamCounters {
     }
 }
 
+// Set VESPERFORGE_ENGRAM_COALESCE_GAP=0 for the contiguous-only stock control in A/B runs.
+fn coalesce_gap_bytes() -> usize {
+    std::env::var("VESPERFORGE_ENGRAM_COALESCE_GAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(MAX_COALESCE_GAP, |gap| gap.min(MAX_COALESCED_READ))
+}
+
 fn execute_coalesced_reads(
     pieces: &mut [ReadPiece<'_>],
     staging: &mut [u8],
     counters: &StreamCounters,
+) -> io::Result<()> {
+    execute_coalesced_reads_with_gap(pieces, staging, counters, coalesce_gap_bytes())
+}
+
+fn execute_coalesced_reads_with_gap(
+    pieces: &mut [ReadPiece<'_>],
+    staging: &mut [u8],
+    counters: &StreamCounters,
+    max_gap: usize,
 ) -> io::Result<()> {
     if pieces.is_empty() {
         return Ok(());
@@ -406,6 +439,7 @@ fn execute_coalesced_reads(
 
     let mut ios: Vec<CoalescedIo<'_>> = Vec::with_capacity(pieces.len());
     let mut i = 0;
+    let max_gap = max_gap.min(MAX_COALESCED_READ);
     while i < pieces.len() {
         let file = pieces[i].file;
         let file_id = pieces[i].file_id;
@@ -418,7 +452,9 @@ fn execute_coalesced_reads(
             let p_end =
                 align_up(pieces[i].byte_start + pieces[i].byte_len, PAGE_SIZE).min(file.len());
             let merged_end = aligned_end.max(p_end);
-            if p_start <= aligned_end && merged_end - aligned_start <= MAX_COALESCED_READ {
+            if p_start.saturating_sub(aligned_end) <= max_gap
+                && merged_end - aligned_start <= MAX_COALESCED_READ
+            {
                 aligned_end = merged_end;
                 i += 1;
             } else {
@@ -1774,28 +1810,46 @@ mod tests {
         let mut pool = FilePool::default();
         let nocache = pool.open(file, total_len).unwrap();
 
-        // Four reads across adjacent 16 KiB pages merge into one <= 256 KiB pread,
-        // and a fifth read separated by > 16 KiB starts a second batch.
-        let mut staging = vec![0u8; 5 * 64];
-        let offsets = [100usize, 16_400, 32_900, 48_000, 128_000];
-        let mut pieces: Vec<ReadPiece<'_>> = offsets
-            .iter()
-            .enumerate()
-            .map(|(i, &off)| ReadPiece {
-                file_id: nocache.id(),
-                file: &nocache,
-                byte_start: off,
-                byte_len: 64,
-                dst_offset: i * 64,
-            })
-            .collect();
-        let counters = StreamCounters::default();
-        execute_coalesced_reads(&mut pieces, &mut staging, &counters).unwrap();
-        let snap = counters.snapshot();
-        assert_eq!(snap.coalesced_batches, 2);
-        assert_eq!(snap.nocache_pread_calls, 2);
-        for (i, &off) in offsets.iter().enumerate() {
-            assert_eq!(&staging[i * 64..(i + 1) * 64], &payload[off..off + 64]);
+        // Table-driven check independent of process env:
+        // - gap=0 (stock contiguous control): only the first pair is adjacent -> 8 batches/preads.
+        // - gap=32 KiB (default): <=32 KiB gaps merge within 256 KiB span, 48 KiB gap splits batch 2,
+        //   span 272 KiB > 256 KiB splits batch 3 -> 3 batches/preads.
+        let offsets = [
+            100usize,        // [0, 16K)
+            16_400,          // [16K, 32K) gap 0
+            65_600,          // [64K, 80K) gap 32K -> merges into batch 1
+            131_100,         // [128K, 144K) gap 48K -> starts batch 2
+            180_300,         // [176K, 192K) gap 32K -> merges into batch 2
+            229_500,         // [224K, 240K) gap 32K -> merges into batch 2
+            278_700,         // [272K, 288K) gap 32K -> merges into batch 2
+            327_900,         // [320K, 336K) gap 32K -> merges into batch 2 (span 208K)
+            393_300,         // [384K, 400K) span 272K > 256K -> starts batch 3
+        ];
+        // Table-driven check independent of process env:
+        // - gap=0 (stock contiguous control): only the first pair is adjacent -> 8 batches/preads.
+        // - gap=32 KiB (default): <=32 KiB gaps merge within 256 KiB span, 48 KiB gap splits batch 2,
+        //   span 272 KiB > 256 KiB splits batch 3 -> 3 batches/preads.
+        for (max_gap, expected_calls) in [(0usize, 8u64), (MAX_COALESCE_GAP, 3u64)] {
+            let mut staging = vec![0u8; 9 * 64];
+            let mut pieces: Vec<ReadPiece<'_>> = offsets
+                .iter()
+                .enumerate()
+                .map(|(i, &off)| ReadPiece {
+                    file_id: nocache.id(),
+                    file: &nocache,
+                    byte_start: off,
+                    byte_len: 64,
+                    dst_offset: i * 64,
+                })
+                .collect();
+            let counters = StreamCounters::default();
+            execute_coalesced_reads_with_gap(&mut pieces, &mut staging, &counters, max_gap).unwrap();
+            let snap = counters.snapshot();
+            assert_eq!(snap.coalesced_batches, expected_calls, "max_gap={max_gap}");
+            assert_eq!(snap.nocache_pread_calls, expected_calls, "max_gap={max_gap}");
+            for (i, &off) in offsets.iter().enumerate() {
+                assert_eq!(&staging[i * 64..(i + 1) * 64], &payload[off..off + 64]);
+            }
         }
         let _ = std::fs::remove_file(&path);
     }

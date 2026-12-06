@@ -53,6 +53,12 @@ inline bool enabled() {
     return requested && mx::default_device() == mx::Device::gpu;
 }
 
+// VESPERFORGE_QSA_WIDE_ROWS=0 keeps pair selection and per-row attention.
+inline bool wide_rows_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_QSA_WIDE_ROWS");
+    return !flag || std::string_view(flag) != "0";
+}
+
 inline const Array& divisor() {
     static const Array value({std::sqrt(128.0f)});
     return value;
@@ -926,6 +932,11 @@ inline bool usable(const Array& queries, const Array& bank) {
            (queries.dtype() == mx::bfloat16 || queries.dtype() == mx::float32) && qualified();
 }
 
+// The SIMD scorer fits eight head rows. Only the sixteen-row NAX tile fits four queries.
+inline bool wide_scores_available(const Array& bank) {
+    return bank.dtype() == mx::bfloat16 && current_variant() == Variant::nax;
+}
+
 struct Selected {
     std::vector<Array> rows;
     Array packed;
@@ -939,7 +950,8 @@ inline std::optional<Selected> tokens(const Array& queries, std::span<const Arra
                                       std::span<const int> blocks, std::span<const int> tails, int rpl) {
     const int rows = static_cast<int>(blocks.size());
     const int lanes = static_cast<int>(banks.size());
-    if (lanes < 1 || lanes > max_lanes || (rpl != 1 && rpl != 2) ||
+    if (lanes < 1 || lanes > max_lanes ||
+        (rpl != 1 && rpl != 2 && !(rpl == 4 && lanes == 1 && wide_scores_available(banks.front()))) ||
         rows != lanes * rpl || tails.size() != blocks.size() ||
         queries.ndim() != 3 || queries.shape(0) != rows) {
         return std::nullopt;
@@ -978,7 +990,10 @@ inline void prewarm() {
     }
     const auto stream = probe_stream();
     auto bank = mx::zeros({520, index_dim}, mx::bfloat16, stream);
-    for (const int rpl : {1, 2}) {
+    for (const int rpl : {1, 2, 4}) {
+        if (rpl == 4 && !(wide_rows_enabled() && wide_scores_available(bank))) {
+            continue;
+        }
         auto q = mx::zeros({rpl, index_heads, index_dim}, mx::bfloat16, stream);
         const std::array<Array, 1> banks{bank};
         const std::vector<int> counts(rpl, 520);

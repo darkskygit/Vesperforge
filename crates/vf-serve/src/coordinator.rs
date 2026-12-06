@@ -83,6 +83,11 @@ impl Shared {
         Ok(())
     }
 
+    fn set_resident(&self, bytes: u64) {
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.resident = Memory { wired: bytes, peak: bytes };
+    }
+
     fn release_resident(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -217,8 +222,15 @@ impl Coordinator {
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match startup() {
                         Ok(text) => {
-                            let streamed = text.as_ref().map_or(0, TextBatch::streamed_table_bytes);
-                            health.release_resident(streamed);
+                            if let Some(calibrated) =
+                                text.as_ref().and_then(TextBatch::resident_weight_bytes)
+                            {
+                                health.set_resident(calibrated);
+                            } else {
+                                let streamed =
+                                    text.as_ref().map_or(0, TextBatch::streamed_table_bytes);
+                                health.release_resident(streamed);
+                            }
                             let admission = {
                                 let state = health.reserved.lock().unwrap();
                                 budget.check_admission(

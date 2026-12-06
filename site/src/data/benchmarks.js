@@ -62,10 +62,10 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "8K", prefill: 9287.2, decode: 212.0, memory: 34.6 },
       { ctx: "32K", prefill: 9627.5, decode: 223.6, memory: 35.6 },
       { ctx: "64K", prefill: 9424.3, decode: 220.5, memory: 37.9 },
-      { ctx: "128K", prefill: 8951.6, decode: 181.5, memory: 44.0 },
+      { ctx: "128K", prefill: 8951.6, decode: 184.0, memory: 44.0 },
       { ctx: "256K", prefill: 8158.4, decode: 222.4, memory: 46.8 },
       { ctx: "512K", prefill: 6939.4, decode: 155.8, memory: 52.4 },
-      { ctx: "1M", prefill: 5367.6, decode: 161.9, memory: 64.0 },
+      { ctx: "1M", prefill: 5367.3, decode: 185.2, memory: 64.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 7481.3, decode: 122.4, memory: 36.1 },
@@ -146,7 +146,7 @@ const FLASH_ULTRA_SCALING = {
       { ctx: "128K", prefill: 4844.7, decode: 118.8, memory: 111.6 },
       { ctx: "256K", prefill: 4557.8, decode: 112.2, memory: 115.1 },
       { ctx: "512K", prefill: 4082.0, decode: 98.1, memory: 121.8 },
-      { ctx: "1M", prefill: 3430.7, decode: 112.9, memory: 134.0 },
+      { ctx: "1M", prefill: 3433.3, decode: 129.5, memory: 133.9 },
     ],
     omlx: [
       { ctx: "8K", prefill: 4943.9, decode: 117.3, memory: 103.3 },

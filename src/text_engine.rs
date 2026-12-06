@@ -186,6 +186,11 @@ pub trait Device {
     /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
     /// full write ring skips the export.
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]>;
+    /// Actual resident weight bytes loaded into device memory after subtracting tables
+    /// streamed at load time, when known by the device implementation.
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Checkpoint bytes that the loader streams from disk.
     fn streamed_table_bytes(&self) -> u64 {
         0
@@ -337,6 +342,10 @@ impl TextEngine {
     /// The prompt and generated tokens that count against the lane's context.
     pub fn tokens(&self, lane: LaneId) -> Option<u64> {
         self.lane(lane).map(|lane| lane.prompt + lane.produced)
+    }
+
+    pub fn resident_weight_bytes(&self) -> Option<u64> {
+        self.device.resident_weight_bytes()
     }
 
     pub fn streamed_table_bytes(&self) -> u64 {
@@ -849,6 +858,10 @@ impl Device for ModelDevice<'_> {
             stored
         };
         if write_anchor { tip.map(|key| key.0) } else { None }
+    }
+
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        Some(self.model.resident_weight_bytes())
     }
 
     fn streamed_table_bytes(&self) -> u64 {

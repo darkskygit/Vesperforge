@@ -283,6 +283,21 @@ void check_invalid_batch(const vf::Model& model) {
     invalid[1].session->mtp->consumed = false;
     expect_error(invalid);
     invalid[1].session->mtp->consumed = true;
+    for (uint32_t bad_cap : {0u, 1u}) {
+        vf::MtpStep single{};
+        const auto& lane0 = batch.lanes[0];
+        require(vf_text_verify_mtp2(lane0.session, lane0.tok0, lane0.draft1, lane0.position, bad_cap,
+                                    &single, nullptr, 0, error, sizeof error) != 0 &&
+                single.count == 0,
+                "single-lane Qwen27 MTP accepted max_rows < 2");
+        auto mixed = batch.lanes;
+        mixed[0].max_rows = 2;
+        mixed[1].max_rows = bad_cap;
+        std::fill(batch.steps.begin(), batch.steps.end(), vf::MtpStep{});
+        expect_error(mixed);
+        require(batch.steps[0].count == 0 && batch.steps[1].count == 0,
+                "rejected mixed Qwen27 batch reported committed tokens");
+    }
     for (size_t n = 0; n < batch.sessions.size(); ++n) {
         same_state(*batch.sessions[n], *reference.sessions[n], "invalid batch left lane unchanged");
     }

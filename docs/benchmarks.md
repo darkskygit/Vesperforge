@@ -156,16 +156,16 @@ same checkpoints and prompts, `0.0 MiB` swap delta):
 | Model | Ctx | W | Vesperforge TG | oMLX default TG | oMLX MTP TG | Vesperforge GiB | oMLX default GiB | oMLX MTP GiB |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
 | Qwen4-35B-A3B | 8K | 1 | 212.0 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
-| Qwen4-35B-A3B | 128K | 1 | 181.5 | 140.5 | 83.7 | 44.0 | 40.5 | 41.4 |
+| Qwen4-35B-A3B | 128K | 1 | 184.0 | 140.5 | 83.7 | 44.0 | 40.5 | 41.4 |
 | Qwen4-35B-A3B | 512K | 1 | 155.8 | 108.7 | 71.8 | 52.4 | 59.0 | 54.8 |
-| Qwen4-35B-A3B | 1M | 1 | 161.9 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
+| Qwen4-35B-A3B | 1M | 1 | 185.2 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
 | Qwen4-35B-A3B | 8K | 4 | 385.6 | 110.3 | 90.5 | 37.1 | 36.4 | 38.0 |
 | Qwen4-35B-A3B | 128K | 4 | 346.2 | 78.7 | 55.5 | 53.2 | 55.6 | 56.0 |
 | Qwen4-35B-A3B | 512K | 4 | 293.3 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
 | Qwen4-35B-A3B | 1M | 4 | 249.6 | >218 (aborted) | 11.9 | 131.6 | >218 | 183.2 |
 | Qwen3.8-Flash-Next | 8K | 1 | 123.5 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
 | Qwen3.8-Flash-Next | 128K | 1 | 118.8 | 94.8 | 86.3 | 111.6 | 107.9 | 109.9 |
-| Qwen3.8-Flash-Next | 1M | 1 | 112.9 | 65.4 | 33.5 | 134.0 | 163.5 | 152.7 |
+| Qwen3.8-Flash-Next | 1M | 1 | 129.5 | 65.4 | 33.5 | 133.9 | 163.5 | 152.7 |
 | Qwen3.8-Flash-Next | 8K | 4 | 204.4 | 58.9 | 42.1 | 106.0 | 103.2 | 105.3 |
 | Qwen3.8-Flash-Next | 128K | 4 | 196.1 | 47.0 | 38.8 | 121.5 | 124.6 | 126.1 |
 | Qwen3.8-Flash-Next | 1M | 4 | 158.2 | >218 (aborted) | >218 (aborted) | 180.4 | >218 | >218 |
@@ -203,8 +203,8 @@ extrapolated.
 | Ctx | W | Vesperforge PP | `inferd` exact PP | `inferd` fast PP | Vesperforge TG | `inferd` exact TG | `inferd` fast TG | Vesperforge GiB | `inferd` exact GiB | `inferd` fast GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | **9,287.2** | 5,263.3 | 6,232.5 | 212.0 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
-| 128K | 1 | **8,951.6** | 5,979.4 | 6,000.8 | **181.5** | 146.1 | 178.7 | **44.0** | 186.6 | 181.0 |
-| 1M | 1 | **5,367.6** | 2,205.3 | 2,222.2 | **161.9** | 157.0 | 158.0 | **64.0** | — | — |
+| 128K | 1 | **8,951.6** | 5,979.4 | 6,000.8 | **184.0** | 146.1 | 178.7 | **44.0** | 186.6 | 181.0 |
+| 1M | 1 | **5,367.3** | 2,205.3 | 2,222.2 | **185.2** | 157.0 | 158.0 | **64.0** | — | — |
 | 8K | 4 | **9,756.8** | 8,847.3 | 9,250.3 | **385.6** | 153.8 | 163.6 | **37.1** | 186.7 | 181.2 |
 | 128K | 4 | **8,960.6** | 7,021.6 | 6,994.5 | **346.2** | 6.84 | 6.82 | **53.2** | — | — |
 | 1M | 4 | **4,836.2** | 2,944.5 | 2,883.4 | **249.6** | 2.50 | 3.51 | **131.6** | — | — |
@@ -214,8 +214,8 @@ Trade-offs observed on the same checkpoint:
 - **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1`
   session decode (`311.1` exact / `337.4` fast vs Vesperforge `212.0 tok/s`).
   At `128K` and `1M W=1`, Vesperforge leads both prefill (`1.49x` at `128K`,
-  `2.43x` at `1M`) and decode (`181.5` vs `146.1` exact / `178.7` fast at
-  `128K`, and `161.9` vs `157.0` exact / `158.0` fast at `1M`) while growing
+  `2.43x` at `1M`) and decode (`184.0` vs `146.1` exact / `178.7` fast at
+  `128K`, and `185.2` vs `157.0` exact / `158.0` fast at `1M`) while growing
   memory on demand (`34.6` to `64.0 GiB` vs `186.6 GiB` static startup
   allocation).
 - **Concurrent (`W=4`):** Vesperforge batches prefill and `2W` MTP decode across
@@ -372,9 +372,11 @@ Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta:
 
 ## Single-stream speculative decoding and daemon verification (`0.0.5`)
 
-Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta. Every
-speculative draft-overlap and copy-draft arm matches its stock control at
-`0 ULP` (bit-identical output tokens):
+Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta. All six
+whole-model edit and prose arms and the `1M` toggle runs verify matching
+output-text `SHA-256` digests against their stock controls, while the native
+operator suite (`tests/native_flash_batch_mtp.cpp`) checks `4/4` `0 ULP`
+numerical parity on the multi-row verification kernels:
 
 - **Single-stream MTP speculative drafting and 6-gram anchored copy rows:**
   Narrow checkpoints (`hidden_size <= 2048`, such as `Qwen4-35B-A3B`) overlap
@@ -383,22 +385,25 @@ speculative draft-overlap and copy-draft arm matches its stock control at
   median on `8K` code and prose, gated off by default for `hidden_size > 2048`
   such as `Flash-Next 80B`). Single-stream `6-gram` anchored copy drafting
   (`R in {4, 6, 8}`, `VESPERFORGE_COPY_DRAFT=0` disables) yields workload-dependent
-  `0 ULP` results measured by 3-rep interleaved `ABABAB` medians:
-  - `Qwen4-35B-A3B` (`8K W=1`, resident `34.1` to `34.9 GiB`): `+0.49%` on
-    adversarial pure narrative prose (`186.8` to `187.7 tok/s`), `+26.1%` on
-    structured JSON edits (`213.0` to `268.6 tok/s`), and `+50%` to `+69%` on
-    verbatim Rust source edits (`206.8` to `232.8 tok/s` across control runs
-    vs `349.6 tok/s` with copy drafting, verify steps `144` to `55`).
-  - `Qwen4-35B-A3B` (`8K W=1`, `VESPERFORGE_ENGRAM_STREAM=always`, `23.1` to
-    `23.2 GiB`): `+0.53%` on pure narrative prose (`176.2` to `177.1 tok/s`)
-    and `+62.9%` on verbatim source edits (`232.7` to `379.1 tok/s`).
+  results measured by 3-rep interleaved `AB / BA / AB` medians across three
+  synthetic prompt shapes (`code_edit` verbatim Rust source edits, `tool_json`
+  structured JSON edits and `prose_floor` adversarial pure narrative prose) and
+  real long-context multi-turn sessions:
+  - `Qwen4-35B-A3B` (short-window `W=1`, resident `34.1` to `34.9 GiB`):
+    `+0.49%` on `prose_floor` (`186.8` to `187.7 tok/s`), `+26.1%` on
+    `tool_json` (`213.0` to `268.6 tok/s`) and `+50%` to `+69%` on
+    `code_edit` (`206.8` to `232.8 tok/s` across control runs vs `349.6 tok/s`
+    with copy drafting, verify steps `144` to `55`).
+  - `Qwen4-35B-A3B` (short-window `W=1`, `VESPERFORGE_ENGRAM_STREAM=always`,
+    `23.1` to `23.2 GiB`): `+0.53%` on `prose_floor` (`176.2` to `177.1 tok/s`)
+    and `+62.9%` on `code_edit` (`232.7` to `379.1 tok/s`).
   - `Qwen4-35B-A3B` (`32K` to `128K W=1`, real multi-turn sessions): `+0.69%`
     at `32K` (`222.1` to `223.6 tok/s`), `-0.02%` at `64K` (`220.6` to
-    `220.5 tok/s`), and `-1.8%` at `128K` (`184.8` to `181.5 tok/s`, where
-    fewer verify steps `76` to `67` are offset by wider multi-row step cost;
-    `181.5 tok/s` remains `+7.7%` above `0.0.4` `168.6 tok/s`).
-  - `Qwen3.8-Flash-Next` (`8K W=1`, `101.8 GiB`): `+56.3%` on verbatim source
-    edits (`139.9` to `218.7 tok/s`, verify steps `144` to `55`).
+    `220.5 tok/s`) and `-1.8%` at `128K` (`184.8` to `181.5 tok/s`, where
+    fewer verify steps `76` to `67` are offset by wider multi-row step cost,
+    while `181.5 tok/s` remains `+7.7%` above `0.0.4` `168.6 tok/s`).
+  - `Qwen3.8-Flash-Next` (`code_edit` `W=1`, `101.8 GiB`): `+56.3%` on
+    verbatim source edits (`139.9` to `218.7 tok/s`, verify steps `144` to `55`).
   - Real `1M W=1` multi-turn sessions: `Qwen4-35B-A3B` reaches a 3-rep median
     of `161.9 tok/s` (`161.0`, `161.9`, `163.5 tok/s` across three runs,
     `5,367.6 tok/s` prefill, `64.0 GiB`, `+17.6%` over `137.7 tok/s` without
@@ -415,14 +420,72 @@ speculative draft-overlap and copy-draft arm matches its stock control at
   reproduce the `0.0.4` `--prompt-file` token sequence bit for bit. On
   `Qwen3.8-Flash-Next` `--prompt --image` (single run, `14` generated tokens),
   decode improved from `45.5` to `75.1 tok/s` (`+64.9%`, bit-identical output).
-- **Full-shard digest caching and daemon lease boundary:** On the first run
-  without a digest sidecar, macOS `CommonCrypto` `CC_SHA256` hashes a 35 GiB
-  checkpoint via `F_NOCACHE` in `5.13 s` total wall time (`0.83 s` prefill),
-  and subsequent runs reuse `.vf-weight-digests-v1` in `1.77 s` wall time. In
-  `vesperforge-serve` (`precision = "exact"`, `73`-token prompt), a
+- **Full-shard digest caching and daemon lease boundary:** On a short prompt
+  (`34` input tokens, `8` output tokens), the first cold-start CLI run without
+  a digest sidecar takes `5.13 s` total wall time (`0.83 s` prefill), covering
+  checkpoint loading, full-shard `F_NOCACHE` `CommonCrypto` `CC_SHA256` hashing
+  over a 35 GiB checkpoint, prefill and generation. Subsequent runs on the same
+  prompt reuse `.vf-weight-digests-v1` in `1.77 s` total wall time. Because
+  this short-prompt wall clock includes loading and prefill on a different input
+  than earlier `16K` trials, their ratio is not a standalone SHA-256 algorithm
+  speedup. In `vesperforge-serve` (`precision = "exact"`, `73`-token prompt), a
   `4,200`-token response crossing the default `4,096`-token reservation step
   completes in `15.49 s` (`15.90 ms` p99 and `16.79 ms` max inter-token
   latency) with byte-identical output to an `8,192`-token static reservation.
+
+## Wide-row sparse verification, coalesced streaming and admission hardening (`0.0.6`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta. Whole-model
+runs verify matching output-text `SHA-256` digests against their `0.0.5` and
+stock controls, while the native C++20 operator suites
+(`tests/native_flash_batch_mtp.cpp` and `tests/native_qwen27_batch_mtp.cpp`)
+verify `0 ULP` numerical parity and direct-ABI `max_rows < 2` rejection without
+mutating any session frontier:
+
+- **Wide-row QSA bank sharing and `R in {4, 6, 8}` single-sync speculative
+  drafting:** The NAX sparse-index scorer (`native/qsa_block_keys.hpp`) now
+  scores up to four verification queries per BF16 index-bank tile (`R=4` in one
+  pass, `R=6` as `4 + 2` passes and `R=8` as `4 + 4` passes, keeping `R=2` on
+  the paired path), paired with single-KV multi-row QSA attention
+  (`native/flash_batch_qsa.hpp`) and extended single-sync accept-branch draft
+  overlap across `R in {2, 4, 6, 8}` for narrow checkpoints
+  (`hidden_size <= 2048`):
+  - Real `1M W=1` multi-turn sessions (3-rep medians, `0.0 MiB` swap delta):
+    `Qwen4-35B-A3B` reaches **`185.2 tok/s`** (`182.1`, `185.2`, `186.4 tok/s`,
+    `5,367.3 tok/s` prefill, `64.0 GiB`, `+14.4%` over `0.0.5` `161.9 tok/s`,
+    `+34.5%` over `137.7 tok/s` without copy drafting, `2.04x` `oMLX 90.6`,
+    matching output-text `SHA-256` `e78b386b58f1f1c3`), and
+    `Qwen3.8-Flash-Next` reaches **`129.5 tok/s`** (`129.5`, `128.3`,
+    `129.9 tok/s`, `3,433.3 tok/s` prefill, `133.9 GiB`, `+14.7%` over `0.0.5`
+    `112.9 tok/s`, `+35.3%` over `95.7 tok/s` without copy drafting, `1.98x`
+    `oMLX 65.4`, matching output-text `SHA-256` `0a5e6a543513a874`).
+  - `Qwen4-35B-A3B` `128K W=1` (3-rep interleaved medians): raw `w4.jsonl`
+    `128K` rises from `181.0` to **`184.0 tok/s`** (`+1.64%`, closing `83%` of
+    the gap to `R=2` `184.6 tok/s`, matching output-text `SHA-256`
+    `cdf187347ffb7b43`), `.seg`-restored `128K` improves `+2.00%` (`193.4` to
+    `197.3 tok/s`), and synthetic `code_edit` rises `+2.54%` (`397.1` to
+    `407.2 tok/s`).
+- **Coalesced `32 KiB` gap-bridging `F_NOCACHE` streaming (`src/engram_stream.rs`):**
+  Bridging page gaps up to `32 KiB` within the `256 KiB` coalesced `pread`
+  budget (`VESPERFORGE_ENGRAM_COALESCE_GAP=0` selects the contiguous stock
+  control) yields whole-model streaming prefill gains measured by 3-rep
+  interleaved `AB / BA / AB` medians under `VESPERFORGE_ENGRAM_STREAM=always`:
+  - `Qwen4-35B-A3B` (`16K W=1`, `23.1 GiB`): prefill **`+5.06%`** (`8,054.9` to
+    `8,462.5 tok/s`, decode `310.0` to `308.9 tok/s`, `-0.35%`, matching
+    output-text `SHA-256` `2edc21ca4747c343`).
+  - `Qwen3.8-Flash-Next` (`16K W=1`, `74.4 GiB`): prefill **`+7.38%`**
+    (`3,304.4` to `3,548.1 tok/s`, decode `117.3` to `116.9 tok/s`, `-0.32%`,
+    matching output-text `SHA-256` `1afff7783e10c3dc`).
+- **Daemon admission, GGUF cache integrity and four-family verification:**
+  `vesperforge-serve` now calibrates resident memory directly from deduplicated
+  native MLX tensor bytes (`vf_text_model_weight_bytes`) after model check,
+  computes pre-load lower bounds from mutually exclusive HF/GPTQ and GGUF
+  output layouts filtered by the checkpoint's accepted text tensors, binds
+  `vesperforge-gguf-affine-v3` cache paths to full-shard content digests
+  (`src/weight_digest.rs`), enforces `max_rows >= 2` uniformly before mutating
+  any lane across Rust and native C ABI MTP entry points, and verifies all four
+  text families at `W=4` plus same-build `W=1` exact lane-0 parity on
+  `Qwen3.8-27B` (`09dfa5d3bd626fef`) and `GLM-5.3-Flash` (`fcd90e991bdca312`).
 
 ## Third-party attribution
 

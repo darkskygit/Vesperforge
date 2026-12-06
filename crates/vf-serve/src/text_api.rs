@@ -219,6 +219,10 @@ impl TextBatch {
         Self { engine: TextEngine::new(device), hosts: BTreeMap::new(), stall_limit }
     }
 
+    pub(crate) fn resident_weight_bytes(&self) -> Option<u64> {
+        self.engine.resident_weight_bytes()
+    }
+
     pub(crate) fn streamed_table_bytes(&self) -> u64 {
         self.engine.streamed_table_bytes()
     }
