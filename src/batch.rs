@@ -1413,6 +1413,7 @@ const SHORT_TAIL_REMAINING_MAX: usize = 128;
 const SHORT_TAIL_PREFILL_MIN_S: f64 = 0.5;
 const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
 const FLASH_MTP_CONVERGE_PREFILL_TOKENS: usize = 8192;
+const DEEPSEEK41_CONVERGE_PREFILL_TOKENS: usize = 4096;
 
 /// How ready lanes wait for a sibling that is about to finish its prefill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1423,14 +1424,19 @@ struct SiblingConverge {
     drain_far_short_tails: bool,
 }
 
-/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens (and drain short tails
-/// otherwise); slow-prefill models keep disjoint ready-lane decode windows without holding
-/// first-token intervals open across multi-second prefill chunks.
+/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and DeepSeek-V4.1 waits up to
+/// 4096 prefill tokens (two chunks) so nearby natural-length lanes converge into shared-weight
+/// batched decode instead of draining serially at width one. Slower dense/MLA models keep disjoint
+/// ready-lane decode windows.
 fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool) -> Option<SiblingConverge> {
     use precision::ModelKind::*;
     match kind {
         FlashNext | Qwen4Moe35B if flash_mtp => Some(SiblingConverge {
             prefill_tokens: FLASH_MTP_CONVERGE_PREFILL_TOKENS,
+            drain_far_short_tails: true,
+        }),
+        DeepSeek41 => Some(SiblingConverge {
+            prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
         _ => None,
@@ -1569,6 +1575,13 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     // Flash without batched MTP keeps the time-sliced budget.
     assert_eq!(sibling_converge(precision::ModelKind::FlashNext, false), None);
     assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, false), None);
+    // DeepSeek-V4.1 converges nearby siblings within two prefill chunks (4096 tokens) and
+    // still drains short tails when remaining prefill lanes are farther away.
+    let dsv41 = sibling_converge(precision::ModelKind::DeepSeek41, false).unwrap();
+    assert_eq!(sibling_converge(precision::ModelKind::DeepSeek41, true), Some(dsv41));
+    assert_eq!(sibling_converge_decode_budget(Some(2_158), [127], 256, dsv41), Some(0));
+    assert_eq!(sibling_converge_decode_budget(Some(4_096), [127], 256, dsv41), Some(0));
+    assert_eq!(sibling_converge_decode_budget(Some(12_000), [127], 256, dsv41), Some(127));
 }
 
 #[cfg(test)]

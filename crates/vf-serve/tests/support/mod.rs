@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -40,6 +41,8 @@ pub enum Call {
 pub enum Hold {
     /// Inside the first open.
     Open,
+    /// Before running a cohort prefill of `width` lanes.
+    BeforeCohort { width: usize },
     /// After lane `tag` has prefilled `rows` prompt rows.
     Rows { tag: u32, rows: usize },
     /// After lane `tag` has produced `tokens` output tokens.
@@ -48,25 +51,28 @@ pub enum Hold {
 
 #[derive(Default)]
 pub struct Gate {
-    state: Mutex<(bool, bool)>,
+    state: Mutex<(usize, usize)>,
     changed: Condvar,
 }
 
 impl Gate {
     /// The device thread waits at the hold.
     pub fn reached(&self) -> bool {
-        self.state.lock().unwrap().0
+        let state = self.state.lock().unwrap();
+        state.0 > state.1
     }
 
     pub fn open(&self) {
-        self.state.lock().unwrap().1 = true;
+        let mut state = self.state.lock().unwrap();
+        state.1 = state.1.saturating_add(1);
         self.changed.notify_all();
     }
 
     fn wait(&self) {
         let mut state = self.state.lock().unwrap();
-        state.0 = true;
-        while !state.1 {
+        state.0 += 1;
+        let target = state.0;
+        while state.1 < target {
             state = self.changed.wait(state).unwrap();
         }
     }
@@ -124,6 +130,18 @@ struct Lane {
     context: usize,
     capture: bool,
     exported: Option<usize>,
+    cohort: Option<u64>,
+}
+
+/// Deferred cohort state as the DeepSeek device keeps it. A cohort keeps its width,
+/// continues only when the same lanes run together again, and lives until every lane
+/// takes its state back. Replaying a cohort for one lane drains it, and its other lanes
+/// take their state back before their next cohort.
+#[derive(Default)]
+struct Cohorts {
+    next: u64,
+    widths: BTreeMap<u64, usize>,
+    drained: BTreeSet<u64>,
 }
 
 impl Lane {
@@ -142,7 +160,7 @@ impl Lane {
 pub struct Mock {
     lanes: Vec<Option<Lane>>,
     probe: Probe,
-    hold: Option<Hold>,
+    holds: VecDeque<Hold>,
     /// Lanes with this tag report non-finite logits in every batched decode.
     fail: Option<u32>,
     /// Resident bytes freed once on the first `evict()` call.
@@ -150,6 +168,7 @@ pub struct Mock {
     streamed_bytes: u64,
     forward_eviction: bool,
     evicted_on_forward: u64,
+    cohorts: Option<Cohorts>,
     clock: Duration,
 }
 
@@ -164,11 +183,26 @@ impl Mock {
 
     pub fn with_evict(hold: Option<Hold>, fail: Option<u32>, evict_bytes: u64) -> (Self, Probe) {
         let probe = Probe::default();
+        let mut holds = VecDeque::new();
+        if let Some(hold) = hold {
+            holds.push_back(hold);
+        }
         let mock = Self {
-            lanes: Vec::new(), probe: probe.clone(), hold, fail, evict_bytes, clock: Duration::ZERO,
-            streamed_bytes: 0, forward_eviction: false, evicted_on_forward: 0,
+            lanes: Vec::new(), probe: probe.clone(), holds, fail, evict_bytes, clock: Duration::ZERO,
+            streamed_bytes: 0, forward_eviction: false, evicted_on_forward: 0, cohorts: None,
         };
         (mock, probe)
+    }
+
+    #[allow(dead_code)]
+    pub fn then_hold(&mut self, hold: Hold) {
+        self.holds.push_back(hold);
+    }
+
+    /// Keep deferred state in multi-lane prefill cohorts until the lanes flush them.
+    #[allow(dead_code)]
+    pub fn defer_cohorts(&mut self) {
+        self.cohorts = Some(Cohorts::default());
     }
 
     #[allow(dead_code)]
@@ -197,16 +231,63 @@ impl Mock {
         self.clock += Duration::from_millis(millis);
     }
 
+    /// Replay the lane's cohort and give the lane its state back.
+    fn flush(&mut self, slot: usize) {
+        if let Some(id) = self.lane(slot).cohort.take()
+            && let Some(cohorts) = &mut self.cohorts
+        {
+            cohorts.drained.insert(id);
+        }
+    }
+
+    /// Run one shared chunk of `slots` and return each lane's seed.
+    fn cohort_chunk(&mut self, slots: &[usize]) -> Vec<Option<u32>> {
+        let Some(cohorts) = &self.cohorts else {
+            return slots.iter().map(|&slot| self.lane(slot).chunk()).collect();
+        };
+        let drained = cohorts.drained.clone();
+        for &slot in slots {
+            let lane = self.lane(slot);
+            if lane.cohort.is_some_and(|id| drained.contains(&id)) {
+                lane.cohort = None;
+            }
+        }
+        let first = self.lane(slots[0]).cohort;
+        let width = first.map(|id| self.cohorts.as_ref().unwrap().widths[&id]);
+        let keep = slots.iter().all(|&slot| self.lanes[slot].as_ref().unwrap().cohort == first)
+            && width.is_none_or(|width| width == slots.len());
+        if !keep {
+            for &slot in slots {
+                self.flush(slot);
+            }
+        }
+        let seeds: Vec<Option<u32>> = slots.iter().map(|&slot| self.lane(slot).chunk()).collect();
+        if seeds.iter().any(Option::is_some) {
+            for &slot in slots {
+                self.flush(slot);
+            }
+        } else if keep && first.is_none() {
+            let cohorts = self.cohorts.as_mut().unwrap();
+            cohorts.next += 1;
+            let id = cohorts.next;
+            cohorts.widths.insert(id, slots.len());
+            for &slot in slots {
+                self.lane(slot).cohort = Some(id);
+            }
+        }
+        seeds
+    }
+
     /// Stop at the hold once its condition holds.
     fn check(&mut self, slot: usize) {
         let lane = self.lanes[slot].as_ref().expect("open mock lane");
-        let reached = match self.hold {
+        let reached = match self.holds.front().copied() {
             Some(Hold::Rows { tag, rows }) => lane.tag == tag && lane.cursor >= rows,
             Some(Hold::Tokens { tag, tokens }) => lane.tag == tag && lane.produced >= tokens,
             _ => false,
         };
         if reached {
-            self.hold = None;
+            self.holds.pop_front();
             self.probe.gate.wait();
         }
     }
@@ -214,8 +295,8 @@ impl Mock {
 
 impl Device for Mock {
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
-        if matches!(self.hold, Some(Hold::Open)) {
-            self.hold = None;
+        if matches!(self.holds.front(), Some(Hold::Open)) {
+            self.holds.pop_front();
             self.probe.gate.wait();
         }
         let tag = open.prompt[0];
@@ -238,6 +319,7 @@ impl Device for Mock {
             context: open.context.unwrap_or(1 << 20),
             capture: open.snapshots.is_some(),
             exported: None,
+            cohort: None,
         });
         Ok(Opened::default())
     }
@@ -268,12 +350,14 @@ impl Device for Mock {
                 && lane.cursor == CHUNK
                 && lane.cursor < lane.prompt
                 && lane.exported != Some(lane.cursor),
+            prefill_cohort: lane.cohort,
         }
     }
 
     fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
         self.record(Call::Prefill(self.tag(slot)));
         self.charge(50);
+        self.flush(slot);
         let token = self.lane(slot).chunk();
         if self.forward_eviction {
             self.evicted_on_forward = std::mem::take(&mut self.evict_bytes);
@@ -284,11 +368,16 @@ impl Device for Mock {
     }
 
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
+        if matches!(self.holds.front(), Some(Hold::BeforeCohort { width }) if *width == slots.len()) {
+            self.holds.pop_front();
+            self.probe.gate.wait();
+        }
         self.record(Call::Cohort(slots.iter().map(|&slot| self.tag(slot)).collect()));
         self.charge(50);
-        let outcomes = slots
-            .iter()
-            .map(|&slot| Ok(CohortPrefill { chunks: vec![CHUNK], seed: self.lane(slot).chunk() }))
+        let outcomes = self
+            .cohort_chunk(slots)
+            .into_iter()
+            .map(|seed| Ok(CohortPrefill { chunks: vec![CHUNK], seed }))
             .collect();
         for &slot in slots {
             self.check(slot);
@@ -354,6 +443,7 @@ impl Device for Mock {
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
         self.record(Call::Capture(self.tag(slot), ragged));
+        self.flush(slot);
         let lane = self.lane(slot);
         lane.exported = Some(lane.cursor);
         Some([lane.tag as u8; 32])

@@ -14,14 +14,15 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
 use crate::context_store::{BlockKey, ContextStore, EphemeralStore, KeyDomain, RecordId};
-use crate::moss_lora::{SafetensorsHeader, Sha256};
+use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
 
@@ -624,13 +625,75 @@ pub fn weights_fingerprint_in_cache(
     weights_fingerprint_with_manifest(checkpoint, cache_dir, None)
 }
 
-pub(crate) fn deepseek_weights_fingerprint(
-    checkpoint: &Path,
+/// Compute the DeepSeek checkpoint weights digest from already-opened shard descriptors
+/// and pre-read metadata bytes so hashing and model loading share one pinned file identity.
+pub(crate) fn deepseek_weights_fingerprint_from_files(
+    canonical_root: &Path,
     cache_dir: Option<&Path>,
-    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    config_bytes: &[u8],
+    index_bytes: Option<&[u8]>,
     engram_digest: [u8; 32],
+    shards: &[(&Path, &File)],
 ) -> io::Result<[u8; 32]> {
-    weights_fingerprint_with_manifest(checkpoint, cache_dir, Some((manifest, engram_digest)))
+    let mut hasher = Sha256::new();
+    hasher.update(b"vesperforge/weights/v3\0");
+    hasher.update(&(config_bytes.len() as u64).to_le_bytes());
+    hasher.update(config_bytes);
+    if let Some(index) = index_bytes {
+        hasher.update(&[1]);
+        hasher.update(&(index.len() as u64).to_le_bytes());
+        hasher.update(index);
+    } else {
+        hasher.update(&[0]);
+    }
+    hasher.update(&engram_digest);
+    hash_safetensors_files(&mut hasher, canonical_root, true, shards, cache_dir)?;
+    Ok(hasher.finalize())
+}
+
+fn hash_safetensors_files(
+    hasher: &mut Sha256,
+    root: &Path,
+    deepseek: bool,
+    shards: &[(&Path, &File)],
+    cache_dir: Option<&Path>,
+) -> io::Result<()> {
+    let mut spans = Vec::with_capacity(shards.len());
+    for &(path, file) in shards {
+        let size = file.metadata()?.len();
+        let name = if deepseek {
+            path.strip_prefix(root).unwrap_or(path).as_os_str()
+        } else {
+            path.file_name().unwrap_or_default()
+        };
+        hasher.update(name.as_encoded_bytes());
+        hasher.update(&[0]);
+        hasher.update(&size.to_le_bytes());
+        let mut header_len_buf = [0u8; 8];
+        file.read_exact_at(&mut header_len_buf, 0)?;
+        let header_len = u64::from_le_bytes(header_len_buf);
+        if header_len == 0 || header_len > size.saturating_sub(8) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid safetensors header"));
+        }
+        let mut json = vec![0u8; header_len as usize];
+        file.read_exact_at(&mut json, 8)?;
+        let parsed: serde_json::Value = serde_json::from_slice(&json)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+        if !parsed.is_object() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid safetensors header"));
+        }
+        hasher.update(&header_len.to_le_bytes());
+        hasher.update(&json);
+        let data_start = 8u64.saturating_add(header_len);
+        spans.push((file, data_start, size));
+    }
+    let digests = crate::weight_digest::digest_files(&spans, cache_dir)?;
+    for ((_, data_start, file_len), digest) in spans.iter().zip(digests) {
+        hasher.update(&data_start.to_le_bytes());
+        hasher.update(&file_len.to_le_bytes());
+        hasher.update(&digest);
+    }
+    Ok(())
 }
 
 fn weights_fingerprint_with_manifest(
@@ -704,45 +767,12 @@ fn weights_fingerprint_with_manifest(
             .collect()
     };
     shards.sort();
-    let mut headers = Vec::with_capacity(shards.len());
+    let mut opened = Vec::with_capacity(shards.len());
     for path in &shards {
-        let mut file = File::open(path)?;
-        let size = file.metadata()?.len();
-        let name = if deepseek {
-            path.strip_prefix(&root).unwrap_or(path).as_os_str()
-        } else {
-            path.file_name().unwrap_or_default()
-        };
-        hasher.update(name.as_encoded_bytes());
-        hasher.update(&[0]);
-        hasher.update(&size.to_le_bytes());
-        let mut header_len_buf = [0; 8];
-        file.read_exact(&mut header_len_buf)?;
-        let header_len = u64::from_le_bytes(header_len_buf);
-        if header_len > size.saturating_sub(8) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid safetensors header"));
-        }
-        let mut json = vec![0; header_len as usize];
-        file.read_exact(&mut json)?;
-        hasher.update(&header_len.to_le_bytes());
-        hasher.update(&json);
-        let parsed = SafetensorsHeader::read(path)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        headers.push(parsed);
+        opened.push((path.as_path(), File::open(path)?));
     }
-    let regions: Vec<_> = shards
-        .iter()
-        .zip(&headers)
-        .map(|(path, header)| {
-            crate::weight_digest::Region::new(path, header.data_start, header.file_len)
-        })
-        .collect();
-    let digests = crate::weight_digest::digest_regions(&regions, cache_dir)?;
-    for (header, digest) in headers.iter().zip(digests) {
-        hasher.update(&header.data_start.to_le_bytes());
-        hasher.update(&header.file_len.to_le_bytes());
-        hasher.update(&digest);
-    }
+    let refs: Vec<(&Path, &File)> = opened.iter().map(|(path, file)| (*path, file)).collect();
+    hash_safetensors_files(&mut hasher, &root, deepseek, &refs, cache_dir)?;
     Ok(hasher.finalize())
 }
 
@@ -849,6 +879,68 @@ mod tests {
 
         drop(scope);
         Arc::into_inner(reopened).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_pinned_shard_fingerprint_ignores_atomic_replacement() {
+        let dir = std::env::temp_dir().join(format!("vf-dsv41-pin-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let write_shard = |path: &Path, byte: u8| {
+            let header = br#"{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(&[byte; 4]);
+            fs::write(path, raw).unwrap();
+        };
+        let shard = root.join("model.safetensors");
+        let staged = root.join("model.safetensors.new");
+        write_shard(&shard, 0x11);
+        let pinned = File::open(&shard).unwrap();
+        let config_bytes = br#"{"model_type":"deepseek_v41"}"#;
+        let engram_digest = [0x22u8; 32];
+        let cache = root.join("cache");
+
+        let before = deepseek_weights_fingerprint_from_files(
+            &root,
+            Some(&cache),
+            config_bytes,
+            None,
+            engram_digest,
+            &[(shard.as_path(), &pinned)],
+        )
+        .unwrap();
+
+        // Atomically replace the shard on disk while keeping the original fd open.
+        write_shard(&staged, 0x33);
+        fs::rename(&staged, &shard).unwrap();
+
+        let from_pinned = deepseek_weights_fingerprint_from_files(
+            &root,
+            Some(&cache),
+            config_bytes,
+            None,
+            engram_digest,
+            &[(shard.as_path(), &pinned)],
+        )
+        .unwrap();
+        assert_eq!(from_pinned, before);
+
+        let reopened = File::open(&shard).unwrap();
+        let from_reopened = deepseek_weights_fingerprint_from_files(
+            &root,
+            Some(&cache),
+            config_bytes,
+            None,
+            engram_digest,
+            &[(shard.as_path(), &reopened)],
+        )
+        .unwrap();
+        assert_ne!(from_reopened, before);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

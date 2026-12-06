@@ -33,6 +33,7 @@ struct Config {
     int hidden_size = 5120;
     int num_layers = 40;
     int num_heads = 64;
+    static constexpr int num_kv_heads = 1;
     int head_dim = 512;
     int rope_head_dim = 64;
     int q_lora_rank = 1280;
@@ -82,7 +83,8 @@ struct Config {
     // Paged storage geometry and cone midpoint rows.
     int global_page_rows = kDefaultGlobalPageRows;
     int swa_ring_size = 136;  // window_size + 8 slack for zero-copy verify
-    int cone_rows = 2668;     // window_size + (num_layers - candidate_source_layer) * (window_size - 1)
+    int cone_rows = default_cone_rows();
+    int prefill_chunk_rows = 2048;
 
     int swa_main_group_size = 32;
     int global_kv_group_size = 16;
@@ -101,7 +103,7 @@ struct Config {
         c.engram_layers = {1, 14};
         c.candidate_source_layer = 20;
         c.swa_ring_size = c.window_size + kDefaultRingSlack;
-        c.cone_rows = 2668;
+        c.cone_rows = c.default_cone_rows();
         return c;
     }
 
@@ -140,6 +142,7 @@ struct Config {
         c.beta_fast = 32;
         c.beta_slow = 1;
         c.max_position_embeddings = 2048;
+        c.prefill_chunk_rows = 256;
         // Layer 0: SWA only (ratio 0)
         // Layer 1: ratio 2 owner + Engram
         // Layer 2: ratio 1 owner + candidate source (midpoint)
@@ -153,8 +156,24 @@ struct Config {
         c.engram_pad_id = 2;
         c.global_page_rows = 32;
         c.swa_ring_size = 16;
-        c.cone_rows = 22;
+        c.cone_rows = c.default_cone_rows();
         return c;
+    }
+
+    static Config checkpoint(int layers) {
+        if (layers == 40) return production_40();
+        if (layers == 4) {
+            auto c = mini_4();
+            c.engram_layers = {0, 1};
+            c.engram_n_cols = 24;
+            c.engram_head_dim = 256;
+            return c;
+        }
+        throw std::invalid_argument("invalid DeepSeek model geometry");
+    }
+
+    int default_cone_rows() const {
+        return window_size + (num_layers - candidate_source_layer) * (window_size - 1);
     }
 
     int compress_ratio(int layer) const {
@@ -560,22 +579,15 @@ struct LaneRng {
     }
 };
 
-// GPU midpoint cone ring buffer for DS_CONE exact prefill.
-// Holds trailing `cone_rows` of Layer-midpoint input hidden state h [capacity, hc, dim] BF16,
-// previous FFN pre_mix [capacity, hc] FP32, and image_mask [capacity] uint8 on GPU.
+// GPU midpoint ring sized for the causal horizon and one whole prefill chunk.
 struct ConeMidpointBuffer {
     int capacity = 0;
     int hc_mult = 4;
     int hidden_size = 0;
-    int head_pos = 0;
-    int flushed_pos = 0;
-    int valid_start = 0;
-    bool swa_synced_at_valid_start = true;
-    bool active = false;
 
     std::optional<Array> h_bf16;       // [capacity, hc_mult, hidden_size] bfloat16
     std::optional<Array> pre_mix_f32;  // [capacity, hc_mult] float32
-    std::vector<uint8_t> image_mask;   // [capacity] (tiny host metadata, <= 3 KB)
+    std::vector<uint8_t> image_mask;   // [capacity] host metadata
 
     ConeMidpointBuffer() = default;
     ConeMidpointBuffer(int cap, int hc, int dim)
@@ -588,31 +600,24 @@ struct ConeMidpointBuffer {
         }
     }
 
-    // Lazy GPU ring push of [count, hc, dim] and [count, hc] starting at `start_pos`.
     void push_rows_gpu(int start_pos, const Array& h_rows, const Array& pre_rows,
                        const std::vector<uint8_t>* img_mask) {
         const int count = h_rows.shape(0);
-        if (count <= 0) {
-            return;
-        }
         ensure_allocated();
-        const int keep = std::min(count, capacity);
-        const int src_base = count - keep;
-        const int pos_base = start_pos + src_base;
 
         int written = 0;
-        while (written < keep) {
-            const int abs_pos = pos_base + written;
+        while (written < count) {
+            const int abs_pos = start_pos + written;
             const int slot = abs_pos % capacity;
-            const int take = std::min(keep - written, capacity - slot);
-            auto h_part = mx::slice(h_rows, {src_base + written, 0, 0},
-                                    {src_base + written + take, hc_mult, hidden_size});
-            auto p_part = mx::slice(pre_rows, {src_base + written, 0},
-                                    {src_base + written + take, hc_mult});
+            const int take = std::min(count - written, capacity - slot);
+            auto h_part = mx::slice(h_rows, {written, 0, 0},
+                                    {written + take, hc_mult, hidden_size});
+            auto p_part = mx::slice(pre_rows, {written, 0},
+                                    {written + take, hc_mult});
             h_bf16 = mx::slice_update(*h_bf16, h_part, {slot, 0, 0}, {slot + take, hc_mult, hidden_size});
             pre_mix_f32 = mx::slice_update(*pre_mix_f32, p_part, {slot, 0}, {slot + take, hc_mult});
             for (int i = 0; i < take; ++i) {
-                const int src_i = src_base + written + i;
+                const int src_i = written + i;
                 image_mask[static_cast<size_t>(slot + i)] =
                     (img_mask != nullptr && src_i < static_cast<int>(img_mask->size()))
                         ? (*img_mask)[static_cast<size_t>(src_i)]
@@ -620,10 +625,9 @@ struct ConeMidpointBuffer {
             }
             written += take;
         }
-        head_pos = std::max(head_pos, start_pos + count);
     }
 
-    // Lazy GPU chronological read of [replay_start .. head_pos).
+    // Read one original prefill chunk in chronological order.
     void read_range_gpu(int replay_start, int replay_len,
                         Array& out_h, Array& out_pre, std::vector<uint8_t>& out_img) const {
         const int s0 = replay_start % capacity;
@@ -645,6 +649,15 @@ struct ConeMidpointBuffer {
     }
 };
 
+struct ConeCohort;
+
+struct ConeState {
+    std::shared_ptr<ConeCohort> active;
+    size_t lane = 0;
+    uint64_t evicted_chunks = 0;
+    uint64_t skipped_upper_rows = 0;
+};
+
 // Outer transaction savepoint (supports rolling back past RING=136 via COW SWA GPU pages).
 struct TurnMark {
     uint64_t id = 0;
@@ -655,11 +668,6 @@ struct TurnMark {
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
     LaneRng rng;
-    int cone_head_pos = 0;
-    int cone_flushed_pos = 0;
-    int cone_valid_start = 0;
-    bool cone_swa_synced = true;
-    bool cone_active = false;
 };
 
 // Inner step savepoint (zero-copy rollback within RING slack, with GPU ratio-2 odd tape).
@@ -686,13 +694,15 @@ struct Session {
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
     LaneRng rng;
-    ConeMidpointBuffer cone;
+    ConeState cone;
 
     std::optional<TurnMark> active_turn;
     std::optional<StepMark> active_step;
     uint64_t next_mark_id = 1;
 
     Session() = default;
+    Session(Session&&) noexcept = default;
+    Session& operator=(Session&&) noexcept = default;
 
     explicit Session(const Config& cfg, int max_ctx = 0, uint64_t rng_seed = 0x9e3779b97f4a7c15ULL)
         : config(cfg),
@@ -720,7 +730,6 @@ struct Session {
             swa_rings.emplace_back(config.swa_ring_size, config.window_size, swa_stride);
         }
 
-        cone = ConeMidpointBuffer(config.cone_rows, config.hc_mult, config.hidden_size);
     }
 
     void set_context_limit(int limit) {
@@ -777,11 +786,6 @@ struct Session {
         mark.eng_hist = eng_hist;
         mark.eng_hist_image = eng_hist_image;
         mark.rng = rng;
-        mark.cone_head_pos = cone.head_pos;
-        mark.cone_flushed_pos = cone.flushed_pos;
-        mark.cone_valid_start = cone.valid_start;
-        mark.cone_swa_synced = cone.swa_synced_at_valid_start;
-        mark.cone_active = cone.active;
         active_turn = std::move(mark);
         return active_turn->id;
     }
@@ -803,11 +807,6 @@ struct Session {
         eng_hist = mark.eng_hist;
         eng_hist_image = mark.eng_hist_image;
         rng = mark.rng;
-        cone.head_pos = mark.cone_head_pos;
-        cone.flushed_pos = mark.cone_flushed_pos;
-        cone.valid_start = mark.cone_valid_start;
-        cone.swa_synced_at_valid_start = mark.cone_swa_synced;
-        cone.active = mark.cone_active;
     }
 
     void commit_turn(uint64_t mark_id) {
@@ -927,10 +926,6 @@ struct Session {
             }
         }
         rng = post_accept_rng ? *post_accept_rng : mark.rng;
-        cone.head_pos = new_cursor;
-        cone.flushed_pos = new_cursor;
-        cone.valid_start = new_cursor;
-        cone.swa_synced_at_valid_start = true;
     }
 
     void commit_step(uint64_t mark_id) {

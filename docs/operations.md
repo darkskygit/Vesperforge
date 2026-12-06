@@ -78,8 +78,9 @@ execution returns an allocation or model error.
 
 The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
 tensors, each lane's SWA rings, and about 890 bytes per leased token for
-global buffers. With `VESPERFORGE_DSV41_CONE=1`, each production lane also
-reserves 109,323,968 bytes (104.26 MiB) for decoder replay.
+global buffers. With decoder-cone replay active by default (disable with
+`VESPERFORGE_DSV41_CONE=0`), each production lane also reserves
+193,242,816 bytes (184.29 MiB) for the rolling midpoint ring.
 
 The host peak includes the old slab that can coexist with its replacement
 during lease growth and the cold Engram read and lookahead buffers for each

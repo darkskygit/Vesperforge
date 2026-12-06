@@ -891,7 +891,8 @@ const std::map<std::string, std::vector<std::pair<const char*, const char*>>>& m
                    {"VESPERFORGE_FLASH_HC_V2", "0"}, {"VESPERFORGE_FLASH_HC_CROSS_WRITE", "0"},
                    {"VESPERFORGE_FLASH_PREFILL_HC_BULK", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "0"},
                    {"VESPERFORGE_FLASH_FUSED_ROUTER_SOFTMAX", "0"},
-                   {"VESPERFORGE_FLASH_EXACT_ROUTER_SELECT", "0"}, {"VESPERFORGE_FLASH_BATCH_HOIST", "0"}}},
+                   {"VESPERFORGE_FLASH_EXACT_ROUTER_SELECT", "0"}, {"VESPERFORGE_FLASH_BATCH_HOIST", "0"},
+                   {"VESPERFORGE_FLASH_COMPILE_ISLAND", "0"}}},
         // Every exact-preserving fused route, the NAX QSA prefill kept on the portable control.
         {"fused", {{"VESPERFORGE_FLASH_HC_V2", "0"}, {"VESPERFORGE_FLASH_HC_CROSS_WRITE", "0"},
                    {"VESPERFORGE_QSA_NATIVE", "0"}, {"VESPERFORGE_FLASH_ROUTER_GEMV", "1"},

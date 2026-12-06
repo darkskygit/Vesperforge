@@ -23,6 +23,11 @@ BINARIES=(
   vesperforge-glm-teacher
   vesperforge-lossy-gate
 )
+RUNTIME_METAL_HEADERS=(
+  include/mlx/backend/metal/kernels/steel/gemm/nax.h
+  include/mlx/backend/metal/kernels/unary_ops.h
+  include/mlx/backend/metal/kernels/binary_ops.h
+)
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -37,7 +42,8 @@ fetch_mlx() {
   echo "${MLX_WHEEL_SHA256}  ${wheel}" | shasum -a 256 -c -
   unzip -q -o "$wheel" 'mlx/*' 'mlx_metal-*/licenses/*' -d "$dir"
   for file in include/mlx/mlx.h include/metal_cpp/Metal/Metal.hpp \
-    lib/libmlx.dylib lib/libjaccl.dylib lib/mlx.metallib; do
+    lib/libmlx.dylib lib/libjaccl.dylib lib/mlx.metallib \
+    "${RUNTIME_METAL_HEADERS[@]}"; do
     [[ -f $dir/mlx/$file ]] || die "MLX wheel lacks $file"
   done
   cp "$dir"/mlx_metal-*/licenses/LICENSE "$dir/mlx/LICENSE"
@@ -66,13 +72,23 @@ package() {
   local leaks=("$HOME" "$PWD" "$mlx")
   [[ -n ${RUNNER_TEMP:-} ]] && leaks+=("$RUNNER_TEMP")
   rm -rf "$root"
-  mkdir -p "$root/bin" "$root/lib"
+  mkdir -p "$root/bin" "$root/lib" "$root/include/mlx/backend/metal/kernels"
 
   for binary in "${BINARIES[@]}"; do
     install -m 755 "target/release/$binary" "$root/bin/$binary"
   done
   install -m 755 "$mlx/lib/libmlx.dylib" "$mlx/lib/libjaccl.dylib" "$root/lib/"
   install -m 644 "$mlx/lib/mlx.metallib" "$root/lib/"
+  for file in "${RUNTIME_METAL_HEADERS[@]}"; do
+    [[ -f $mlx/$file ]] || die "MLX root lacks $file"
+  done
+  (cd "$mlx/include/mlx/backend/metal/kernels" && find . -type f -name '*.h' -print0) \
+    | while IFS= read -r -d '' rel; do
+        rel=${rel#./}
+        install -d "$root/include/mlx/backend/metal/kernels/$(dirname "$rel")"
+        install -m 644 "$mlx/include/mlx/backend/metal/kernels/$rel" \
+          "$root/include/mlx/backend/metal/kernels/$rel"
+      done
   install -m 644 "$mlx/LICENSE" "$root/lib/MLX-LICENSE"
   install -m 644 "$mlx/include/metal_cpp/LICENSE.txt" "$root/lib/METAL-CPP-LICENSE"
   install -m 644 LICENSE THIRD_PARTY.md README.md "$root/"
@@ -97,6 +113,9 @@ package() {
 
 smoke() {
   local root=$1
+  for file in "${RUNTIME_METAL_HEADERS[@]}"; do
+    [[ -f $root/$file ]] || die "missing bundled runtime Metal header $file"
+  done
   for binary in vesperforge vesperforge-serve; do
     "$root/bin/$binary" --help >/dev/null || die "$binary --help failed"
   done

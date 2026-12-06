@@ -573,6 +573,7 @@ impl Device for DsDevice {
             context_left: 1_000_000,
             mtp_ready: false,
             capture_due: false,
+            prefill_cohort: None,
         }
     }
 
@@ -1215,8 +1216,8 @@ fn four_deepseek_cones_require_their_wired_memory() {
 
     let stock = production_deepseek_lane_budget(false).memory(8192).unwrap();
     let cone = production_deepseek_lane_budget(true).memory(8192).unwrap();
-    assert_eq!(cone.wired - stock.wired, 109_323_968);
-    assert_eq!(cone.peak - stock.peak, 109_323_968);
+    assert_eq!(cone.wired - stock.wired, 193_242_816);
+    assert_eq!(cone.peak - stock.peak, 193_242_816);
     let mut caps = DualGateBudget {
         metal_cap_bytes: 4 * stock.wired + 1,
         policy_cap_bytes: 4 * cone.peak,
@@ -1232,6 +1233,14 @@ fn four_deepseek_cones_require_their_wired_memory() {
         Err(AdmissionDeny::DeviceWiredExceeded { projected: 4 * cone.wired, cap: caps.metal_cap_bytes }),
     );
     caps.metal_cap_bytes = 4 * cone.wired;
+    assert!(admit(&caps, cone).is_ok());
+    caps.policy_cap_bytes = 4 * cone.peak - 1;
+    assert!(admit(&caps, stock).is_ok());
+    assert_eq!(
+        admit(&caps, cone),
+        Err(AdmissionDeny::PolicyPeakExceeded { projected: 4 * cone.peak, cap: caps.policy_cap_bytes }),
+    );
+    caps.policy_cap_bytes = 4 * cone.peak;
     assert!(admit(&caps, cone).is_ok());
 }
 
@@ -1293,4 +1302,392 @@ fn cohort_forward_workspace_rejects_under_two_gib_headroom_for_four_2048_lanes()
     );
     caps.policy_cap_bytes = headroom_5_gib;
     assert!(admit(&caps).is_ok());
+}
+
+/// Where the device thread waits until the test opens the gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Inside the first open.
+    Open,
+    /// After a cohort prefill of `width` lanes.
+    AfterCohort(usize),
+    /// Before a cohort prefill of `width` lanes.
+    BeforeCohort(usize),
+}
+
+#[derive(Default)]
+struct Gate {
+    /// Holds reached and holds opened.
+    state: Mutex<(usize, usize)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn reached(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.0 > state.1
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 += 1;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        let target = state.0;
+        while state.1 < target {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+}
+
+/// Forwards every call to the native device and records the prefill cohort that each open
+/// slot reports after the calls that move device state. The device thread waits at each
+/// hold in turn.
+struct CohortSpy {
+    inner: Box<dyn Device>,
+    cohorts: Arc<Mutex<std::collections::BTreeMap<usize, Option<u64>>>>,
+    holds: std::collections::VecDeque<Hold>,
+    gate: Arc<Gate>,
+}
+
+impl CohortSpy {
+    fn new(inner: Box<dyn Device>, holds: &[Hold]) -> Self {
+        Self { inner, cohorts: Arc::default(), holds: holds.iter().copied().collect(), gate: Arc::default() }
+    }
+
+    fn hold(&mut self, hold: Hold) {
+        if self.holds.front() == Some(&hold) {
+            self.holds.pop_front();
+            self.gate.wait();
+        }
+    }
+
+    fn refresh(&self) {
+        let mut cohorts = self.cohorts.lock().unwrap();
+        let slots: Vec<usize> = cohorts.keys().copied().collect();
+        for slot in slots {
+            cohorts.insert(slot, self.inner.facts(slot).prefill_cohort);
+        }
+    }
+}
+
+impl Device for CohortSpy {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+        self.hold(Hold::Open);
+        let opened = self.inner.open(slot, open)?;
+        self.cohorts.lock().unwrap().insert(slot, None);
+        self.refresh();
+        Ok(opened)
+    }
+    fn close(&mut self, slot: usize) {
+        self.inner.close(slot);
+        self.cohorts.lock().unwrap().remove(&slot);
+        self.refresh();
+    }
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> std::result::Result<(), TextError> {
+        self.inner.set_context_limit(slot, context_len)
+    }
+    fn facts(&self, slot: usize) -> Facts {
+        self.inner.facts(slot)
+    }
+    fn prefill_can_batch(&self, slot: usize) -> bool {
+        self.inner.prefill_can_batch(slot)
+    }
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+        let outcome = self.inner.prefill(slot, readout);
+        self.refresh();
+        outcome
+    }
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        self.hold(Hold::BeforeCohort(slots.len()));
+        let outcomes = self.inner.prefill_cohort(slots);
+        self.refresh();
+        self.hold(Hold::AfterCohort(slots.len()));
+        outcomes
+    }
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        let outcomes = self.inner.decode(lanes);
+        self.refresh();
+        outcomes
+    }
+    fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
+        let outcome = self.inner.decode_one(slot, token, readout);
+        self.refresh();
+        outcome
+    }
+    fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+        self.inner.mtp_draft(slot, token)
+    }
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+        self.inner.mtp_verify(lanes)
+    }
+    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+        let tip = self.inner.capture(slot, ragged);
+        self.refresh();
+        tip
+    }
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        self.inner.resident_weight_bytes()
+    }
+    fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.inner.host_cache_memory()
+    }
+    fn streamed_table_bytes(&self) -> u64 {
+        self.inner.streamed_table_bytes()
+    }
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        self.inner.take_evicted_table_bytes()
+    }
+    fn evict(&mut self) -> u64 {
+        self.inner.evict()
+    }
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+}
+
+/// Four greedy lanes of a 1000-token prompt on the native device. Lane 0 captures a snapshot
+/// at each 256-token boundary. Snapshot blocks that the store already holds skip the export,
+/// which leaves the shared cohort in place. Exporting a block replays the cohort, so the next
+/// shared chunk starts a new one. A released lane reports the cohort its peers still hold,
+/// which keeps its memory lease until the cohort is gone.
+#[test]
+fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
+    use vesperforge::{
+        session_cache::{CacheScope, Domain, SessionCache},
+        text_engine::{LaneId, Snapshots, TextEngine},
+    };
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek-cohort".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    })
+    .unwrap();
+    let spy = CohortSpy::new(native.start_device(None, Some(8 << 20), 4).unwrap(), &[]);
+    let cohorts = spy.cohorts.clone();
+    let mut engine = TextEngine::new(Box::new(spy));
+    let cache = Arc::new(SessionCache::open(&fixture.0.join("snapshots")).unwrap());
+    let reported = |slot: usize| cohorts.lock().unwrap()[&slot];
+
+    let admit = |engine: &mut TextEngine| -> Vec<LaneId> {
+        (0..4u32)
+            .map(|lane| {
+                let prompt = (0..1000u32).map(|t| 9 + (t * 7 + lane * 31) % 190).collect();
+                let snapshots = (lane == 0).then(|| Snapshots {
+                    scope: CacheScope::durable(cache.clone()),
+                    canonical: Domain::new([7; 32], vec![1]),
+                    ragged: Domain::new([7; 32], vec![2]),
+                    plan: None,
+                    restored: None,
+                });
+                let open = SessionOpen {
+                    prompt,
+                    context: None,
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Exact,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots,
+                };
+                let readout = Readout { spec: SamplingSpec::default(), mask: None };
+                engine.admit(LaneSpec { open, readout, limit: 1 }).unwrap().0
+            })
+            .collect()
+    };
+    let drain = |engine: &mut TextEngine, lanes: &[LaneId]| {
+        while engine.has_work() {
+            assert!(!engine.tick().iter().any(|event| matches!(event, vesperforge::text_engine::Event::Failed { .. })));
+        }
+        for &lane in lanes {
+            assert_eq!(engine.release(lane), None);
+        }
+    };
+
+    // The store is empty, so lane 0 exports its first block.
+    let lanes = admit(&mut engine);
+    engine.tick();
+    let first = reported(0).expect("a shared prefill cohort");
+    assert!((1..4).all(|slot| reported(slot) == Some(first)));
+    engine.tick();
+    let second = reported(1).expect("a new shared prefill cohort");
+    assert_ne!(second, first);
+    assert!((0..4).all(|slot| reported(slot) == Some(second)));
+    assert!(!engine.cohort_active(first));
+    assert_eq!(engine.release(lanes[1]), Some(second));
+    assert!(engine.cohort_active(second));
+    // Lane 0 exports again and the three lanes no longer match the width of the cohort.
+    engine.tick();
+    assert!(!engine.cohort_active(second));
+    drain(&mut engine, &[lanes[0], lanes[2], lanes[3]]);
+    assert!(cohorts.lock().unwrap().is_empty());
+
+    // The store holds the first block now, so lane 0 skips its export and keeps the cohort.
+    let lanes = admit(&mut engine);
+    engine.tick();
+    let held = reported(0).expect("a shared prefill cohort");
+    engine.tick();
+    assert!((0..4).all(|slot| reported(slot) == Some(held)));
+    assert_eq!(engine.release(lanes[0]), Some(held));
+    assert!(engine.cohort_active(held));
+    engine.tick();
+    assert!(!engine.cohort_active(held));
+    drain(&mut engine, &lanes[1..]);
+    assert!(cohorts.lock().unwrap().is_empty());
+}
+
+/// The daemon on the native device: four lanes share one prefill cohort and a fifth lane
+/// does not fit beside them. Cancelling one lane after the first shared chunk keeps its
+/// memory lease while its peers hold the cohort, so the fifth lane gets `memory_pressure`.
+/// Once the peers flush the cohort, the lease returns and the fifth lane runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes() {
+    use vf_serve::{
+        backend::{ContextScope, NoContextStore, TextEngineBackend},
+        config::TextModelConfig,
+        native::NativeText,
+    };
+
+    async fn until(pred: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !pred() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the expected condition was not reached");
+    }
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let native = Arc::new(
+        NativeText::load(TextModelConfig {
+            id: "deepseek-cohort".into(),
+            checkpoint: fixture.0.clone(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 32,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: Some(fixture.0.join("cache")),
+        })
+        .unwrap(),
+    );
+    // Every lane has a 600-word prompt, so it prefills in three chunks.
+    let input = |lane: u32| -> String {
+        (0..600u32).map(|t| format!("token{}", 9 + (t * 7 + lane * 31) % 190)).collect::<Vec<_>>().join(" ")
+    };
+    // Load once on this thread to learn the resident weights and the lease of one lane.
+    let lane = {
+        let _device = native.start_device(None, Some(8 << 20), 4).unwrap();
+        let prepared = native
+            .prepare(TextRequest {
+                scope: ContextScope::Durable,
+                context_store: Arc::new(NoContextStore),
+                id: "probe".into(),
+                model: native.models().remove(0),
+                input: json!(input(1)),
+                instructions: None,
+                reasoning: Value::Null,
+                history: Vec::new(),
+                tools: Vec::new(),
+                tool_choice: json!("auto"),
+                parallel_tool_calls: true,
+                sampling: SamplingSpec { max_output_tokens: Some(1), ..SamplingSpec::default() },
+                generate: true,
+            })
+            .unwrap();
+        prepared.budget.memory(prepared.budget.reserve(prepared.lane.open.prompt.len() as u64)).unwrap()
+    };
+    let resident = native.resident_memory();
+    // Four leases fit and a fifth one does not.
+    let budget = DualGateBudget {
+        metal_cap_bytes: resident.wired + 4 * lane.wired + lane.wired / 2,
+        policy_cap_bytes: u64::MAX,
+        os_reserve_bytes: 0,
+        max_active_lanes: 8,
+    };
+    let holds = [Hold::Open, Hold::AfterCohort(4), Hold::BeforeCohort(3)];
+    let gate = Arc::new(Mutex::new(None));
+    let (init, gate_slot) = (native.clone(), gate.clone());
+    let device = Coordinator::with_text(
+        budget,
+        Duration::from_millis(50),
+        || u64::MAX,
+        resident,
+        resident,
+        TextOptions { stall_limit: Duration::from_secs(60) },
+        move || {
+            let spy = CohortSpy::new(init.start_device(None, Some(8 << 20), 4)?, &holds);
+            *gate_slot.lock().unwrap() = Some((spy.gate.clone(), spy.cohorts.clone()));
+            Ok(Box::new(spy))
+        },
+    )
+    .unwrap();
+    let (gate, cohorts) = gate.lock().unwrap().clone().expect("a started device");
+    let open_lanes = || cohorts.lock().unwrap().len();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { database: dir.path().join("serve.db"), websocket: true, ..Config::default() };
+    let app = App::new(config, None, native.clone(), Arc::new(vf_serve::native::NoImages), device).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::builder().timeout(Duration::from_secs(120)).build().unwrap();
+    let request = |lane: u32| json!({"model": "deepseek-cohort", "input": input(lane), "max_output_tokens": 1});
+    let respond = |lane: u32| {
+        let request = client.post(format!("{base}/v1/responses")).json(&request(lane));
+        tokio::spawn(async move { request.send().await.unwrap() })
+    };
+
+    let ws_request = format!("ws{}/v1/responses", &base[4..]).into_client_request().unwrap();
+    let (mut ws, _) = connect_async(ws_request).await.unwrap();
+    let mut create = request(1);
+    create["type"] = json!("response.create");
+    create["store"] = json!(false);
+    ws.send(Message::Text(create.to_string().into())).await.unwrap();
+    until(|| gate.reached()).await;
+    let peers: Vec<_> = (2..=4).map(respond).collect();
+    until(|| app.device.active_lanes() == 4).await;
+    gate.open();
+
+    // The four lanes share one cohort after their first chunk.
+    until(|| gate.reached()).await;
+    let shared = cohorts.lock().unwrap().values().copied().collect::<Vec<_>>();
+    assert_eq!(shared.len(), 4);
+    assert!(shared[0].is_some() && shared.iter().all(|&cohort| cohort == shared[0]), "{shared:?}");
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+    gate.open();
+
+    // The three peers wait before the chunk that flushes the cohort.
+    until(|| gate.reached()).await;
+    assert_eq!(open_lanes(), 3);
+    assert_eq!(app.device.active_lanes(), 4);
+    let rejected = respond(5).await.unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = rejected.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "memory_pressure");
+
+    gate.open();
+    until(|| app.device.active_lanes() <= 3).await;
+    let admitted = respond(5).await.unwrap();
+    assert_eq!(admitted.status(), reqwest::StatusCode::OK);
+    for peer in peers {
+        assert_eq!(peer.await.unwrap().status(), reqwest::StatusCode::OK);
+    }
+    until(|| app.device.active_lanes() == 0 && open_lanes() == 0).await;
+
+    app.begin_shutdown();
+    server.abort();
 }

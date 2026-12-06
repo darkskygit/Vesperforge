@@ -234,7 +234,7 @@ bool test_advance_parity_case(
             mx::eval(ref_latent);
         }
     }
-    const auto ref_image = decode_image(vae, ref_latent);
+    const auto ref_image = decode_image(vae, ref_latent).image;
     mx::eval(ref_image);
 
     // 2. Chunked MossRun::advance(max_blocks)
@@ -376,6 +376,45 @@ bool test_native_fp32_lora_fusion_and_restore() {
     return assert_bitwise_equal("native_fp32_lora_restore", restored, expected_base);
 }
 
+// The finite flag reads the unclipped image. One +inf or -inf pixel must clear it, while finite values
+// outside [0, 1] clip exactly as before and keep it set.
+bool test_clip_decoded_image_flags_infinity_before_clip() {
+    struct Case {
+        const char* name;
+        float pixel;
+        float clipped;
+        bool finite;
+    };
+    const float inf = std::numeric_limits<float>::infinity();
+    const Case cases[] = {
+        {"positive_infinity", inf, 1.0f, false},
+        {"negative_infinity", -inf, 0.0f, false},
+        {"finite_above_one", 1.5f, 1.0f, true},
+        {"finite_below_zero", -0.2f, 0.0f, true},
+    };
+    bool ok = true;
+    for (const auto& c : cases) {
+        std::vector<float> values(2 * 2 * 3, 0.25f);
+        values[4] = c.pixel;
+        const Array unclipped(values.data(), {1, 2, 2, 3}, mx::float32);
+        const auto decoded = clip_decoded_image(unclipped);
+        mx::eval(decoded.image, decoded.finite);
+        const bool finite = decoded.finite.item<bool>();
+        std::vector<float> want = values;
+        want[4] = c.clipped;
+        const Array expected(want.data(), {1, 2, 2, 3}, mx::float32);
+        if (finite != c.finite) {
+            std::fprintf(stderr, "clip_decoded_image %s finite=%d want %d\n", c.name, finite, c.finite);
+            ok = false;
+        }
+        const auto stock = mx::clip(unclipped, Array(0.0f), Array(1.0f));
+        ok = assert_bitwise_equal((std::string("clip_decoded_image ") + c.name).c_str(), decoded.image, expected)
+            && assert_bitwise_equal((std::string("clip_decoded_image stock ") + c.name).c_str(), decoded.image, stock)
+            && ok;
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -391,6 +430,7 @@ int main() {
     ok = ok && test_advance_parity_case(
         "paired_stock3072_2layer_advance1", 2, 3072, 128, 8192, 512, 128, true, 1, {1.0f, 0.5f, 0.0f}, false);
     ok = ok && test_native_fp32_lora_fusion_and_restore();
+    ok = ok && test_clip_decoded_image_flags_infinity_before_clip();
 
     if (!ok) {
         return 1;

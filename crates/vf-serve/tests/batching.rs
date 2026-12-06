@@ -740,3 +740,100 @@ async fn shutdown_ends_every_lane_with_a_terminal_event() {
     }
     h.idle().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_cohort_lane_retains_lease_until_shared_cohort_flushes() {
+    // Each lane reserves 1 + 501 = 502 bytes (prompt=500, limit=1, bytes=1).
+    // Four lanes need 2008 bytes, five lanes need 2510 bytes. A 2200-byte cap sits
+    // strictly between the pre-release peak (4 + 1 = 2510) and post-release peak (3 + 1 = 2008).
+    let h = Harness::with_memory(Some(Hold::Open), None, Config::default(), 2200, 0, 0, |mock| {
+        mock.defer_cohorts();
+        mock.then_hold(Hold::Rows { tag: 1, rows: CHUNK });
+        mock.then_hold(Hold::BeforeCohort { width: 3 });
+    })
+    .await;
+
+    let mut ws_req = format!("ws{}/v1/responses", &h.base[4..]).into_client_request().unwrap();
+    ws_req.headers_mut().remove("Authorization");
+    let (mut ws, _) = connect_async(ws_req).await.unwrap();
+    ws.send(Message::Text(
+        json!({"type":"response.create","model":"mock","store":false,"input":"tag=1 prompt=500 limit=1 bytes=1"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    until(|| h.probe.gate.reached()).await;
+    let siblings: Vec<_> = (2..=4)
+        .map(|tag| h.respond(&format!("tag={tag} prompt=500 limit=1 bytes=1")))
+        .collect();
+    until(|| h.app.device.active_lanes() == 4).await;
+    // Release Hold::Open so all four lanes enter one W=4 prefill cohort.
+    h.probe.gate.open();
+
+    // Pause after the first W=4 cohort chunk while the shared cohort is active.
+    until(|| h.probe.gate.reached()).await;
+    assert_eq!(h.probe.cohort_widths(), [4]);
+    // Close lane 1's WebSocket and wait for server EOF so its cancellation token is set
+    // before resuming into the next tick.
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+    h.probe.gate.open();
+
+    until(|| h.probe.gate.reached()).await;
+    assert_eq!(h.probe.open_lanes(), 3);
+    assert_eq!(h.app.device.active_lanes(), 4);
+
+    // Before the shared cohort flushes, a 5th lane must be rejected under the tight cap.
+    let rejected = h
+        .client
+        .post(format!("{}/v1/responses", h.base))
+        .json(&json!({"model": "mock", "input": "tag=5 prompt=500 limit=1 bytes=1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let err_body: Value = rejected.json().await.unwrap();
+    assert_eq!(err_body["error"]["code"], "memory_pressure");
+
+    // Release BeforeCohort(3) so the surviving lanes flush the shared cohort and lane 1's
+    // retained lease is immediately released.
+    h.probe.gate.open();
+    until(|| h.app.device.active_lanes() <= 3).await;
+
+    let admitted = h.respond("tag=5 prompt=500 limit=1 bytes=1").await.unwrap();
+    assert_eq!(output(&admitted), text(5, 1..=1), "{admitted}");
+    for (tag, sibling) in (2..=4).zip(siblings) {
+        let response = sibling.await.unwrap();
+        assert_eq!(output(&response), text(tag, 1..=1), "{response}");
+    }
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_every_lane_in_a_cohort_releases_all_retained_leases() {
+    let h = Harness::with_memory(Some(Hold::Open), None, Config::default(), 2200, 0, 0, |mock| {
+        mock.defer_cohorts();
+        mock.then_hold(Hold::Rows { tag: 1, rows: CHUNK });
+    })
+    .await;
+
+    let mut streams = Vec::new();
+    streams.push(h.stream("tag=1 prompt=500 limit=1 bytes=1").await);
+    until(|| h.probe.gate.reached()).await;
+    for tag in 2..=4 {
+        streams.push(h.stream(&format!("tag={tag} prompt=500 limit=1 bytes=1")).await);
+    }
+    until(|| h.app.device.active_lanes() == 4).await;
+    h.probe.gate.open();
+
+    until(|| h.probe.gate.reached()).await;
+    assert_eq!(h.probe.cohort_widths(), [4]);
+    drop(streams);
+    h.probe.gate.open();
+
+    h.idle().await;
+    let admitted = h.respond("tag=5 prompt=500 limit=1 bytes=1").await.unwrap();
+    assert_eq!(output(&admitted), text(5, 1..=1), "{admitted}");
+    h.idle().await;
+}

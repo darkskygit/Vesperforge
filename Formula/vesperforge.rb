@@ -12,9 +12,11 @@ class Vesperforge < Formula
     if MacOS.full_version < "26.2"
       odie "Vesperforge requires macOS 26.2 or newer (found #{MacOS.full_version})."
     end
-    # Binaries find the bundled MLX through @executable_path/../lib, so bin/
-    # and lib/ stay together under libexec and only symlinks enter the prefix.
+    # Binaries find the bundled MLX library and runtime Metal headers through
+    # @executable_path/../lib, so bin/, lib/ and include/ stay together under
+    # libexec and only symlinks enter the prefix.
     libexec.install "bin", "lib"
+    libexec.install "include" if (buildpath/"include").exist?
     bin.install_symlink Dir["#{libexec}/bin/*"]
     doc.install "README.md", "THIRD_PARTY.md"
   end

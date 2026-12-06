@@ -721,26 +721,29 @@ inline Array moe_forward_routed(const Array& x,
         auto ids = mx::take(flat_idx, order, 0);
         auto [row_map, inv] = moe_route_maps_gpu(order, topk);
         auto x_sorted = mx::expand_dims(mx::take(x, row_map, 0), 1);
-        auto g = weights.expert(x_sorted, ids, ep + ".w1", true);
-        auto u = weights.expert(x_sorted, ids, ep + ".w3", true);
+        auto g = decode_expert(weights, x_sorted, ids, ep + ".w1", true);
+        auto u = decode_expert(weights, x_sorted, ids, ep + ".w3", true);
         auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
         auto weighted_act = swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit);
-        auto down_sorted = weights.expert(weighted_act, ids, ep + ".w2", true);
+        auto down_sorted = decode_expert(weights, weighted_act, ids, ep + ".w2", true);
         down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
     } else {
         auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
-        auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
-        auto u = weights.expert(x_exp, sorted_idx, ep + ".w3");
+        auto g = decode_expert(weights, x_exp, sorted_idx, ep + ".w1");
+        auto u = decode_expert(weights, x_exp, sorted_idx, ep + ".w3");
         auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
         auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
-        down = mx::squeeze(weights.expert(mx::astype(weighted_act, x.dtype()), sorted_idx, ep + ".w2"), 2);
+        down = mx::squeeze(decode_expert(weights, mx::astype(weighted_act, x.dtype()), sorted_idx, ep + ".w2"), 2);
     }
 
+    if (auto* profile = decode_profile) profile->roots(DecodePhase::routed, {down});
+
     const std::string sp = ffn_prefix + ".shared_experts";
-    auto sh_g = weights.linear(x, sp + ".w1", exact_lanes);
-    auto sh_u = weights.linear(x, sp + ".w3", exact_lanes);
+    auto sh_g = decode_linear(weights, x, sp + ".w1", exact_lanes);
+    auto sh_u = decode_linear(weights, x, sp + ".w3", exact_lanes);
     auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
-    auto shared_out = weights.linear(sh_act, sp + ".w2", exact_lanes);
+    auto shared_out = decode_linear(weights, sh_act, sp + ".w2", exact_lanes);
+    if (auto* profile = decode_profile) profile->roots(DecodePhase::shared, {shared_out});
     return moe_sum_routed_shared(down, shared_out);
 }
 
@@ -777,6 +780,10 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
         idx_parts.size() == 1 ? idx_parts[0] : mx::concatenate(idx_parts, 0),
         w_parts.size() == 1 ? w_parts[0] : mx::concatenate(w_parts, 0),
     };
+    if (auto* profile = decode_profile) {
+        profile->roots(DecodePhase::ffn_prep, {x_ffn, ffn_mix.pre, ffn_mix.post, ffn_mix.comb});
+        profile->roots(DecodePhase::routed, {combined.indices, combined.weights});
+    }
     int min_lane_len = std::numeric_limits<int>::max();
     for (int len : lane_lengths) {
         if (len > 0 && len < min_lane_len) min_lane_len = len;
@@ -785,6 +792,7 @@ inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
     auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
                                       min_lane_len);
     auto h_next = hc_post(ffn_out, h, ffn_mix.post, ffn_mix.comb);
+    if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_post, {h_next});
     return {h_next, ffn_mix.pre};
 }
 

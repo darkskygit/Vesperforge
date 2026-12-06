@@ -76,7 +76,7 @@ class MossCompareTest(unittest.TestCase):
             result = compare(args)
             self.assertFalse(result["gate"]["passes"])
             self.assertTrue(result["gate"]["checks"]["laplacian_energy_ratio"])
-            self.assertFalse(result["gate"]["checks"]["edge_roi_psnr_db"])
+            self.assertFalse(result["gate"]["checks"]["edge_roi_psnr_db_vs_baseline"])
             args.noise_multiplier = 5
             self.assertTrue(compare(args)["gate"]["passes"])
 
@@ -102,8 +102,95 @@ class MossCompareTest(unittest.TestCase):
         altered = self.lines * 0.99
         gate = visual_gate(visual_metrics(self.lines, altered), baseline)
         self.assertTrue(gate["checks"]["laplacian_energy_ratio"])
-        self.assertFalse(gate["checks"]["psnr_db"])
-        self.assertIsNone(gate["limits"]["psnr_db"])
+        self.assertFalse(gate["checks"]["psnr_db_vs_baseline"])
+        self.assertIsNone(gate["limits"]["psnr_db_vs_baseline"])
+        self.assertNotIn("psnr_db", gate["limits"])
+
+    def test_baseline_cannot_lower_absolute_psnr_floor(self):
+        base = {"rgb8_abs_error_p99": 1.0, "lpips": 0.01, "laplacian_energy_ratio": 1.0,
+                "edge_roi_psnr_db": 40.0, "block_p05_psnr_db": 40.0, "ssim": 0.999,
+                "mean_absolute_error": 0.001}
+        candidate = {**base, "psnr_db": 30.0}
+        baseline = {**base, "psnr_db": 28.0}
+        cases = (
+            ("absolute only", None, False),
+            ("baseline only", baseline, True),
+            ("absolute and baseline", baseline, False),
+        )
+        for label, calibration, expected in cases:
+            with self.subTest(label):
+                gate = visual_gate(candidate, calibration, quality_gate=label != "baseline only")
+                self.assertEqual(gate["passes"], expected)
+                if calibration is not None:
+                    self.assertTrue(gate["checks"]["psnr_db_vs_baseline"])
+                    self.assertEqual(gate["limits"]["psnr_db_vs_baseline"], 28.0)
+                if label != "baseline only":
+                    self.assertFalse(gate["checks"]["psnr_db"])
+                    self.assertEqual(gate["limits"]["psnr_db"], 35.0)
+
+    def test_quality_gate_metrics_nonfinite_lpips_hook_and_timing(self):
+        ref = self.lines * 0.8 + 0.1
+        good = np.clip(ref + 2.0 / 255.0, 0.0, 1.0)
+        good_metrics = visual_metrics(ref, good, lpips_fn=lambda a, b: 0.012)
+        self.assertEqual(good_metrics["nonfinite_pixels"], 0)
+        self.assertGreater(good_metrics["psnr_db"], 35.0)
+        self.assertLessEqual(good_metrics["rgb8_abs_error_p99"], 8.0)
+        self.assertAlmostEqual(good_metrics["lpips"], 0.012)
+        self.assertEqual(good_metrics["lpips_status"], "computed_hook")
+        self.assertGreater(good_metrics["ms_ssim"], 0.98)
+        self.assertTrue(visual_gate(good_metrics, quality_gate=True)["passes"])
+
+        bad_lpips = visual_metrics(ref, good, lpips_fn=lambda a, b: 0.05)
+        bad_lpips_gate = visual_gate(bad_lpips, quality_gate=True)
+        self.assertFalse(bad_lpips_gate["passes"])
+        self.assertFalse(bad_lpips_gate["checks"]["lpips"])
+
+        bad_rgb8 = np.clip(ref + 16.0 / 255.0, 0.0, 1.0)
+        bad_rgb8_metrics = visual_metrics(ref, bad_rgb8)
+        self.assertGreater(bad_rgb8_metrics["rgb8_abs_error_p99"], 8.0)
+        self.assertFalse(visual_gate(bad_rgb8_metrics, quality_gate=True)["passes"])
+
+        nan_cand = ref.copy()
+        nan_cand[0, 0, 0] = np.nan
+        nan_metrics = visual_metrics(ref, nan_cand)
+        self.assertEqual(nan_metrics["nonfinite_pixels"], 1)
+        self.assertEqual(nan_metrics["candidate_nonfinite_pixels"], 1)
+        self.assertFalse(visual_gate(nan_metrics, quality_gate=True)["passes"])
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            ref_png = directory / "ref.png"
+            cand_png = directory / "cand.png"
+            ref_rcpt = directory / "ref.json"
+            cand_rcpt = directory / "cand.json"
+            Image.fromarray((ref * 255).astype(np.uint8)).save(ref_png)
+            Image.fromarray((good * 255).astype(np.uint8)).save(cand_png)
+            ref_rcpt.write_text(json.dumps({"seconds": 100.0}))
+            cand_rcpt.write_text(json.dumps({"seconds": 75.0}))
+            script = Path(__file__).resolve().parents[1] / "tools" / "moss_compare.py"
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "compare",
+                    "--reference",
+                    str(ref_png),
+                    "--native",
+                    str(cand_png),
+                    "--reference-receipt",
+                    str(ref_rcpt),
+                    "--native-receipt",
+                    str(cand_rcpt),
+                    "--quality-gate",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            payload = json.loads(completed.stdout)
+            self.assertTrue(payload["gate"]["passes"])
+            self.assertAlmostEqual(payload["timing"]["speedup"], 100.0 / 75.0)
+            self.assertAlmostEqual(payload["timing"]["wall_delta_pct"], -25.0)
 
 
 if __name__ == "__main__":

@@ -272,6 +272,15 @@ fn denoise_receipt(receipt: &ImageReceipt, requested: DenoisePrecision) -> Value
         "denoise_step_seconds": {"first": receipt.first_step_seconds, "steady": steady},
         "bf16_steps": receipt.bf16_steps, "full_steps": receipt.full_steps,
         "cached_steps": receipt.cached_steps, "probe_fallbacks": receipt.probe_fallbacks,
+        "fp16_proj": receipt.fp16_proj_steps > 0,
+        "fp16_sdpa": receipt.fp16_sdpa_steps > 0,
+        "fp16_proj_steps": receipt.fp16_proj_steps,
+        "fp16_sdpa_steps": receipt.fp16_sdpa_steps,
+        "fp16_proj_calls": receipt.fp16_proj_calls,
+        "fp16_proj_fallbacks": receipt.fp16_proj_fallbacks,
+        "fp16_sdpa_calls": receipt.fp16_sdpa_calls,
+        "fp16_sdpa_fallbacks": receipt.fp16_sdpa_fallbacks,
+        "nonfinite_fallbacks": receipt.nonfinite_fallbacks,
     })
 }
 

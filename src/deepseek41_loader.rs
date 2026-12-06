@@ -4,7 +4,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     ops::Range,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Deserialize;
@@ -29,6 +31,110 @@ pub struct DeepSeek41Yarn {
     pub beta_slow: Option<i32>,
 }
 
+/// Fixed native dimensions shared by checkpoint validation and memory admission.
+#[repr(C)]
+#[derive(Debug)]
+pub(crate) struct DeepSeek41Geometry {
+    pub num_layers: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub rope_head_dim: u32,
+    pub hidden_size: u32,
+    pub q_lora_rank: u32,
+    pub o_lora_rank: u32,
+    pub o_groups: u32,
+    pub num_experts: u32,
+    pub topk: u32,
+    pub moe_intermediate: u32,
+    pub shared_experts: u32,
+    pub swa_window: u32,
+    pub swa_ring_rows: u32,
+    pub swa_row_bytes: u32,
+    pub slab_row_bytes: u32,
+    pub ratio1_owners: u32,
+    pub ratio2_owners: u32,
+    pub hc_mult: u32,
+    pub hc_sinkhorn_iters: u32,
+    pub index_heads: u32,
+    pub index_head_dim: u32,
+    pub index_topk: u32,
+    pub candidate_source_layer: u32,
+    pub candidate_topk_blocks: u32,
+    pub candidate_block_size: u32,
+    pub cone_tail_rows: u32,
+    pub prefill_chunk_rows: u32,
+    pub engram_cols: u32,
+    pub engram_head_dim: u32,
+    pub beta_fast: u32,
+    pub beta_slow: u32,
+    kv_sources: [u32; 4],
+    index_sources: [u32; 8],
+    compress_ratios: [u32; 40],
+}
+
+unsafe extern "C" {
+    fn vf_dsv41_geometry(num_layers: i32, output: *mut DeepSeek41Geometry) -> bool;
+}
+
+impl DeepSeek41Geometry {
+    fn for_layers(num_layers: usize) -> Result<&'static Self, String> {
+        use std::{mem::MaybeUninit, sync::OnceLock};
+        static MINI: OnceLock<Option<DeepSeek41Geometry>> = OnceLock::new();
+        static PRODUCTION: OnceLock<Option<DeepSeek41Geometry>> = OnceLock::new();
+        let slot = match num_layers {
+            4 => &MINI,
+            40 => &PRODUCTION,
+            _ => return Err("unsupported DeepSeek V4.1 layer count".into()),
+        };
+        slot.get_or_init(|| {
+            let mut geometry = MaybeUninit::uninit();
+            // The native factory initializes every field before returning true.
+            unsafe {
+                vf_dsv41_geometry(num_layers as i32, geometry.as_mut_ptr())
+                    .then(|| geometry.assume_init())
+            }
+        }).as_ref().ok_or_else(|| "failed to read DeepSeek V4.1 native geometry".into())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DeepSeek41DeclaredGeometry {
+    hidden_size: Option<u32>,
+    moe_intermediate_size: Option<u32>,
+    num_attention_heads: Option<u32>,
+    num_key_value_heads: Option<u32>,
+    head_dim: Option<u32>,
+    qk_rope_head_dim: Option<u32>,
+    q_lora_rank: Option<u32>,
+    o_lora_rank: Option<u32>,
+    o_groups: Option<u32>,
+    sliding_window: Option<u32>,
+    n_routed_experts: Option<u32>,
+    n_shared_experts: Option<u32>,
+    num_experts_per_tok: Option<u32>,
+    index_head_dim: Option<u32>,
+    index_topk: Option<u32>,
+    candidate_source_layer_id: Option<u32>,
+    candidate_topk_blocks: Option<u32>,
+    candidate_block_size: Option<u32>,
+    hc_mult: Option<u32>,
+    hc_sinkhorn_iters: Option<u32>,
+    norm_topk_prob: Option<bool>,
+    scoring_func: Option<String>,
+    topk_method: Option<String>,
+    hidden_act: Option<String>,
+    attention_bias: Option<bool>,
+    swiglu_limit: Option<f64>,
+    rms_norm_eps: Option<f64>,
+    routed_scaling_factor: Option<f64>,
+    rope_theta: Option<f64>,
+    compress_rope_theta: Option<f64>,
+    hc_eps: Option<f64>,
+    kv_source_layer_ids: Option<Vec<u32>>,
+    index_source_layer_ids: Option<Vec<u32>>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DeepSeek41Config {
     pub engram_vocab_size: u64,
@@ -46,7 +152,7 @@ pub struct DeepSeek41Config {
     pub max_position_embeddings: usize,
     pub num_hidden_layers: usize,
     #[serde(flatten)]
-    pub other: BTreeMap<String, serde_json::Value>,
+    declared: DeepSeek41DeclaredGeometry,
 }
 
 impl DeepSeek41Config {
@@ -65,13 +171,15 @@ impl DeepSeek41Config {
         let config = serde_json::from_slice::<ConfigFile>(bytes)
             .map_err(|err| err.to_string())?
             .text_config;
+        let geometry = config.geometry()?;
+        config.validate_declared_dimensions(geometry, false)?;
         let model_geometry = match config.num_hidden_layers {
             40 => config.engram_vocab_size == 16_000_000
                 && config.engram_compressed_vocab_size == COMPRESSED_VOCAB_SIZE
                 && config.engram_num_embeddings == TABLE_ROWS
                 && config.engram_layer_ids == LAYER_IDS
                 && config.vocab_size == VOCAB_SIZE
-                && config.index_n_heads == 32
+                && config.index_n_heads == geometry.index_heads as usize
                 && config.rope_scaling.factor == 16.0
                 && config.rope_scaling.original_max_position_embeddings == 65_536
                 && config.compress_ratios.len() == 43,
@@ -80,10 +188,12 @@ impl DeepSeek41Config {
                 && config.engram_num_embeddings.iter().all(|&rows| rows > 0)
                 && config.engram_layer_ids == [0, 1]
                 && config.vocab_size == 256
-                && config.index_n_heads == 4
+                && config.index_n_heads == geometry.index_heads as usize
                 && config.rope_scaling.factor == 4.0
                 && config.rope_scaling.original_max_position_embeddings == 64
-                && config.compress_ratios == [0, 2, 1, 1],
+                && config.compress_ratios.iter().copied().eq(
+                    geometry.compress_ratios[..4].iter().map(|&ratio| ratio as usize)
+                ),
             _ => false,
         };
         if !model_geometry
@@ -98,61 +208,91 @@ impl DeepSeek41Config {
         }
         Ok(config)
     }
-    /// Check the fixed kernel geometry against the declared production model.
+    pub(crate) fn geometry(&self) -> Result<&'static DeepSeek41Geometry, String> {
+        DeepSeek41Geometry::for_layers(self.num_hidden_layers)
+    }
+
+    fn validate_declared_dimensions(&self, geometry: &DeepSeek41Geometry, required: bool) -> Result<(), String> {
+        macro_rules! check {
+            ($actual:expr, $name:ident, $expected:expr) => {
+                if match $actual {
+                    Some(actual) => actual != $expected,
+                    None => required,
+                } {
+                    return Err(concat!("unsupported DeepSeek text_config field ", stringify!($name)).into());
+                }
+            };
+        }
+        check!(self.declared.hidden_size, hidden_size, geometry.hidden_size);
+        check!(self.declared.moe_intermediate_size, moe_intermediate_size, geometry.moe_intermediate);
+        check!(self.declared.num_attention_heads, num_attention_heads, geometry.q_heads);
+        check!(self.declared.num_key_value_heads, num_key_value_heads, geometry.kv_heads);
+        check!(self.declared.head_dim, head_dim, geometry.head_dim);
+        check!(self.declared.qk_rope_head_dim, qk_rope_head_dim, geometry.rope_head_dim);
+        check!(self.declared.q_lora_rank, q_lora_rank, geometry.q_lora_rank);
+        check!(self.declared.o_lora_rank, o_lora_rank, geometry.o_lora_rank);
+        check!(self.declared.o_groups, o_groups, geometry.o_groups);
+        check!(self.declared.sliding_window, sliding_window, geometry.swa_window);
+        check!(self.declared.n_routed_experts, n_routed_experts, geometry.num_experts);
+        check!(self.declared.n_shared_experts, n_shared_experts, geometry.shared_experts);
+        check!(self.declared.num_experts_per_tok, num_experts_per_tok, geometry.topk);
+        check!(self.declared.index_head_dim, index_head_dim, geometry.index_head_dim);
+        check!(self.declared.index_topk, index_topk, geometry.index_topk);
+        check!(self.declared.candidate_source_layer_id, candidate_source_layer_id, geometry.candidate_source_layer);
+        check!(self.declared.candidate_topk_blocks, candidate_topk_blocks, geometry.candidate_topk_blocks);
+        check!(self.declared.candidate_block_size, candidate_block_size, geometry.candidate_block_size);
+        check!(self.declared.hc_mult, hc_mult, geometry.hc_mult);
+        check!(self.declared.hc_sinkhorn_iters, hc_sinkhorn_iters, geometry.hc_sinkhorn_iters);
+        Ok(())
+    }
+
+    /// Check the declared production layout before loading native weights.
     pub(crate) fn validate_native_geometry(&self) -> Result<(), String> {
+        let geometry = self.geometry()?;
+        self.validate_declared_dimensions(geometry, self.num_hidden_layers == 40)?;
         if self.num_hidden_layers == 4 {
             return Ok(());
         }
-        use serde_json::json;
-        for (name, expected) in [
-            ("hidden_size", json!(5120)),
-            ("moe_intermediate_size", json!(2304)),
-            ("num_attention_heads", json!(64)),
-            ("num_key_value_heads", json!(1)),
-            ("head_dim", json!(512)),
-            ("qk_rope_head_dim", json!(64)),
-            ("q_lora_rank", json!(1280)),
-            ("o_lora_rank", json!(1024)),
-            ("o_groups", json!(8)),
-            ("sliding_window", json!(128)),
-            ("n_routed_experts", json!(384)),
-            ("n_shared_experts", json!(1)),
-            ("num_experts_per_tok", json!(6)),
-            ("norm_topk_prob", json!(true)),
-            ("kv_source_layer_ids", json!([2, 8, 14, 20])),
-            ("index_source_layer_ids", json!([2, 8, 14, 20, 24, 28, 32, 36])),
-            ("index_head_dim", json!(128)),
-            ("index_topk", json!(512)),
-            ("candidate_source_layer_id", json!(20)),
-            ("candidate_topk_blocks", json!(2048)),
-            ("candidate_block_size", json!(8)),
-            ("hc_mult", json!(4)),
-            ("hc_sinkhorn_iters", json!(20)),
-            ("scoring_func", json!("sqrtsoftplus")),
-            ("topk_method", json!("noaux_tc")),
-            ("hidden_act", json!("silu")),
-            ("attention_bias", json!(false)),
-        ] {
-            if self.other.get(name) != Some(&expected) {
-                return Err(format!("unsupported DeepSeek text_config field {name}"));
-            }
+        if self.declared.norm_topk_prob != Some(true) {
+            return Err("unsupported DeepSeek text_config field norm_topk_prob".into());
         }
-        for (name, expected) in [
-            ("swiglu_limit", 10.0),
-            ("rms_norm_eps", 1e-20),
-            ("routed_scaling_factor", 1.5),
-            ("rope_theta", 10_000.0),
-            ("compress_rope_theta", 160_000.0),
-            ("hc_eps", 1e-6),
-        ] {
-            if self.other.get(name).and_then(serde_json::Value::as_f64) != Some(expected) {
-                return Err(format!("unsupported DeepSeek text_config field {name}"));
-            }
+        if self.declared.scoring_func.as_deref() != Some("sqrtsoftplus") {
+            return Err("unsupported DeepSeek text_config field scoring_func".into());
         }
-        if self.rope_scaling.beta_fast != Some(32) || self.rope_scaling.beta_slow != Some(1)
-            || self.compress_ratios[..2] != [0, 0]
-            || self.compress_ratios[2..20].iter().any(|&ratio| ratio != 2)
-            || self.compress_ratios[20..40].iter().any(|&ratio| ratio != 1)
+        if self.declared.topk_method.as_deref() != Some("noaux_tc") {
+            return Err("unsupported DeepSeek text_config field topk_method".into());
+        }
+        if self.declared.hidden_act.as_deref() != Some("silu") {
+            return Err("unsupported DeepSeek text_config field hidden_act".into());
+        }
+        if self.declared.attention_bias != Some(false) {
+            return Err("unsupported DeepSeek text_config field attention_bias".into());
+        }
+        if self.declared.swiglu_limit != Some(10.0) {
+            return Err("unsupported DeepSeek text_config field swiglu_limit".into());
+        }
+        if self.declared.rms_norm_eps != Some(1e-20) {
+            return Err("unsupported DeepSeek text_config field rms_norm_eps".into());
+        }
+        if self.declared.routed_scaling_factor != Some(1.5) {
+            return Err("unsupported DeepSeek text_config field routed_scaling_factor".into());
+        }
+        if self.declared.rope_theta != Some(10_000.0) {
+            return Err("unsupported DeepSeek text_config field rope_theta".into());
+        }
+        if self.declared.compress_rope_theta != Some(160_000.0) {
+            return Err("unsupported DeepSeek text_config field compress_rope_theta".into());
+        }
+        if self.declared.hc_eps != Some(1e-6) {
+            return Err("unsupported DeepSeek text_config field hc_eps".into());
+        }
+        if self.declared.kv_source_layer_ids.as_deref() != Some(&geometry.kv_sources)
+            || self.declared.index_source_layer_ids.as_deref() != Some(&geometry.index_sources)
+            || self.rope_scaling.beta_fast != Some(geometry.beta_fast as i32)
+            || self.rope_scaling.beta_slow != Some(geometry.beta_slow as i32)
+            || !self.compress_ratios.iter().take(geometry.num_layers as usize).copied().eq(
+                geometry.compress_ratios.iter().map(|&ratio| ratio as usize)
+            )
         {
             return Err("unsupported DeepSeek RoPE or compression geometry".into());
         }
@@ -181,6 +321,82 @@ impl DeepSeek41Tensor {
     }
 }
 
+/// Snapshot of an open descriptor's metadata for in-place mutation checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+impl FileIdentity {
+    pub(crate) fn of(file: &File) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+
+    /// An atomic rename unlinks the old inode (nlink -> 0) and bumps ctime
+    /// without modifying its bytes. Any in-place write keeps nlink > 0 or
+    /// alters size or mtime.
+    pub(crate) fn content_unchanged(self, after: Self) -> bool {
+        self == after
+            || (after.nlink == 0
+                && self.dev == after.dev
+                && self.ino == after.ino
+                && self.size == after.size
+                && self.mtime_sec == after.mtime_sec
+                && self.mtime_nsec == after.mtime_nsec)
+    }
+}
+
+/// A shard descriptor pinned at inspection time and reused across fingerprinting,
+/// MLX ingestion, WOA8 re-encoding and Engram streaming.
+#[derive(Debug)]
+pub(crate) struct PinnedShard {
+    pub file: Arc<File>,
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug)]
+pub(crate) struct PinnedDeepSeek41 {
+    pub root: PathBuf,
+    pub manifest: DeepSeek41Manifest,
+    pub config_bytes: Vec<u8>,
+    pub index_bytes: Option<Vec<u8>>,
+    /// Pinned shards keyed by their resolved path, the `path` of each tensor.
+    pub files: BTreeMap<PathBuf, PinnedShard>,
+    /// Each adopted shard by its name under the root, mapped to its key in `files`. A
+    /// weight fingerprint hashes these names so a symlinked shard matches its unpinned
+    /// fingerprint.
+    pub names: BTreeMap<PathBuf, PathBuf>,
+}
+
+fn read_pinned_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|err| err.to_string())?;
+    let id = FileIdentity::of(&file).map_err(|err| err.to_string())?;
+    let mut bytes = vec![0u8; id.size as usize];
+    file.read_exact_at(&mut bytes, 0).map_err(|err| err.to_string())?;
+    let after = FileIdentity::of(&file).map_err(|err| err.to_string())?;
+    if !id.content_unchanged(after) {
+        return Err(format!("checkpoint metadata changed while reading {}", path.display()));
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug)]
 pub struct DeepSeek41Manifest {
     pub config: DeepSeek41Config,
@@ -196,11 +412,18 @@ pub struct DeepSeek41Manifest {
 
 impl DeepSeek41Manifest {
     pub fn inspect(checkpoint: &Path, include_mtp: bool) -> Result<Self, String> {
+        Self::inspect_pinned(checkpoint, include_mtp).map(|pinned| pinned.manifest)
+    }
+
+    pub(crate) fn inspect_pinned(
+        checkpoint: &Path,
+        include_mtp: bool,
+    ) -> Result<PinnedDeepSeek41, String> {
         let root = fs::canonicalize(checkpoint).map_err(|err| err.to_string())?;
         let config_path = checkpoint_file(&root, Path::new("config.json"))?;
-        let config =
-            DeepSeek41Config::parse(&fs::read(config_path).map_err(|err| err.to_string())?)?;
-        let index = read_index(&root)?;
+        let config_bytes = read_pinned_bytes(&config_path)?;
+        let config = DeepSeek41Config::parse(&config_bytes)?;
+        let (index, index_bytes) = read_index_pinned(&root)?;
         let mut files: BTreeSet<_> = index.iter().flat_map(|map| map.values()).cloned().collect();
         if index.is_none() {
             list_safetensors(&root, Path::new(""), &mut files)?;
@@ -211,7 +434,8 @@ impl DeepSeek41Manifest {
             Err(err) => return Err(err.to_string()),
         }
 
-        let mut adopted = BTreeSet::new();
+        let mut adopted = BTreeMap::new();
+        let mut pinned_files = BTreeMap::new();
         let mut tensors = BTreeMap::new();
         let mut external = BTreeMap::new();
         let mut found = BTreeSet::new();
@@ -222,9 +446,12 @@ impl DeepSeek41Manifest {
             let path = checkpoint_file(&root, &relative)?;
             let mut file =
                 File::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
+            let identity =
+                FileIdentity::of(&file).map_err(|err| format!("{}: {err}", relative.display()))?;
             let header =
                 Header::read(&mut file).map_err(|err| format!("{}: {err}", relative.display()))?;
             let sidecar = relative.starts_with("engram");
+            let mut shard_adopted = false;
             for (name, value) in &header.entries {
                 if let Some(expected) = index.as_ref().and_then(|map| map.get(name)) {
                     if expected != &relative {
@@ -262,8 +489,15 @@ impl DeepSeek41Manifest {
                     return Err(format!("duplicate checkpoint tensor {key}"));
                 }
                 if !sidecar || key.contains(".engram.embed.") {
-                    adopted.insert(root.join(&relative));
+                    adopted.insert(root.join(&relative), path.clone());
+                    shard_adopted = true;
                 }
+            }
+            if shard_adopted {
+                pinned_files.entry(path).or_insert(PinnedShard {
+                    file: Arc::new(file),
+                    identity,
+                });
             }
         }
         if let Some(index) = &index
@@ -292,16 +526,24 @@ impl DeepSeek41Manifest {
                 woa8_savings.insert(layer, elements - elements / MX_GROUP as u64);
             }
         }
-        Ok(Self {
+        let manifest = Self {
             config,
             tensors,
             quant,
             tables,
-            files: adopted.into_iter().collect(),
+            files: adopted.keys().cloned().collect(),
             base_bytes,
             table_bytes,
             woa8: BTreeMap::new(),
             woa8_savings,
+        };
+        Ok(PinnedDeepSeek41 {
+            root,
+            manifest,
+            config_bytes,
+            index_bytes,
+            files: pinned_files,
+            names: adopted,
         })
     }
 
@@ -406,11 +648,11 @@ impl DeepSeek41Manifest {
 
 type WeightIndex = BTreeMap<String, PathBuf>;
 
-fn read_index(root: &Path) -> Result<Option<WeightIndex>, String> {
+fn read_index_pinned(root: &Path) -> Result<(Option<WeightIndex>, Option<Vec<u8>>), String> {
     let relative = Path::new("model.safetensors.index.json");
     match root.join(relative).symlink_metadata() {
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
         Err(err) => return Err(err.to_string()),
     }
     #[derive(Deserialize)]
@@ -418,10 +660,11 @@ fn read_index(root: &Path) -> Result<Option<WeightIndex>, String> {
         weight_map: WeightIndex,
     }
     let path = checkpoint_file(root, relative)?;
-    let bytes = fs::read(path).map_err(|err| err.to_string())?;
-    serde_json::from_slice::<Index>(&bytes)
-        .map(|index| Some(index.weight_map))
-        .map_err(|err| err.to_string())
+    let bytes = read_pinned_bytes(&path)?;
+    let index = serde_json::from_slice::<Index>(&bytes)
+        .map(|index| index.weight_map)
+        .map_err(|err| err.to_string())?;
+    Ok((Some(index), Some(bytes)))
 }
 
 fn checkpoint_file(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -506,9 +749,11 @@ fn engram_specs(
 ) -> Result<([RowTableSpec; 2], StreamableTableBytes), String> {
     let mut tables = Vec::new();
     let mut byte_len = 0;
-    let hidden = if config.num_hidden_layers == 4 { 64 } else { 5120 };
-    let input = 24 * ENGRAM_WIDTH;
-    let output = 5 * hidden;
+    let geometry = config.geometry()?;
+    let hidden = geometry.hidden_size as usize;
+    let hc_mult = geometry.hc_mult as usize;
+    let input = geometry.engram_cols as usize * geometry.engram_head_dim as usize;
+    let output = (hc_mult + 1) * hidden;
     for (table_id, (layer, rows)) in config.engram_layer_ids.into_iter()
         .zip(config.engram_num_embeddings).enumerate()
     {
@@ -521,8 +766,8 @@ fn engram_specs(
         for (suffix, dtype, shape) in [
             ("wkv.weight", "F8_E4M3", [output, input]),
             ("wkv.scale", "F8_E8M0", [output / MX_GROUP, input / MX_GROUP]),
-            ("q_weight", "BF16", [4, hidden]),
-            ("k_weight", "BF16", [4, hidden]),
+            ("q_weight", "BF16", [hc_mult, hidden]),
+            ("k_weight", "BF16", [hc_mult, hidden]),
         ] {
             let key = format!("{prefix}.{suffix}");
             if sidecar.contains_key(&key) {

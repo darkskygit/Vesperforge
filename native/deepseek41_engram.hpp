@@ -7,12 +7,13 @@
 // All FP8+UE8M0 dequantization and gating run on GPU with zero CPU sync.
 
 #include "deepseek41_state.hpp"
-#include "text_weights.hpp"
+#include "deepseek41_profile.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -29,18 +30,41 @@ struct EngramLayerInput {
 
 struct EngramBatchInput {
     std::unordered_map<int, EngramLayerInput> by_layer;
-    std::function<std::optional<EngramLayerInput>(int layer_id, int layer_hash_index)> provider;
+    std::function<std::optional<EngramLayerInput>(int layer_id, int layer_hash_index,
+                                                   std::span<const size_t> caller_by_lane)> provider;
     std::function<void(int layer_hash_index)> consumed;
 
-    std::optional<EngramLayerInput> resolve(int layer_id, int layer_hash_index) const {
-        auto it = by_layer.find(layer_id);
-        if (it != by_layer.end()) {
-            return it->second;
+    std::optional<EngramLayerInput> resolve(int layer_id, int layer_hash_index,
+                                            std::span<const size_t> caller_by_lane = {},
+                                            std::span<const int> lane_lengths = {}) const {
+        const auto it = by_layer.find(layer_id);
+        if (it == by_layer.end()) {
+            return provider ? provider(layer_id, layer_hash_index, caller_by_lane) : std::nullopt;
         }
-        if (provider) {
-            return provider(layer_id, layer_hash_index);
+        if (caller_by_lane.empty()) return it->second;
+
+        std::vector<int> starts(caller_by_lane.size() + 1, 0);
+        for (size_t lane = 0; lane < caller_by_lane.size(); ++lane) {
+            starts[caller_by_lane[lane] + 1] = lane_lengths[lane];
         }
-        return std::nullopt;
+        for (size_t i = 1; i < starts.size(); ++i) starts[i] += starts[i - 1];
+
+        // Materialized inputs are packed in caller order before the cohort is known.
+        const auto reorder = [&](const std::optional<Array>& input) -> std::optional<Array> {
+            if (!input) return std::nullopt;
+            std::vector<Array> parts;
+            mx::Shape begin(input->ndim(), 0);
+            auto end = input->shape();
+            for (size_t caller : caller_by_lane) {
+                begin[0] = starts[caller];
+                end[0] = starts[caller + 1];
+                parts.push_back(mx::slice(*input, begin, end));
+            }
+            return mx::concatenate(parts, 0);
+        };
+        const auto& input = it->second;
+        return EngramLayerInput{reorder(input.embeddings_bf16), reorder(input.fp8_weights),
+                                reorder(input.ue8m0_scales), reorder(input.token_mask)};
     }
 };
 
@@ -122,7 +146,7 @@ inline Array apply_engram(const Array& h,
     const int dim = cfg.hidden_size;
 
     const std::string p = layer_prefix + ".engram";
-    auto kv = weights.linear(emb_bf16, p + ".wkv", exact_lanes);
+    auto kv = decode_linear(weights, emb_bf16, p + ".wkv", exact_lanes);
     auto key_flat = mx::slice(kv, {0, 0}, {n_tokens, hc * dim});
     auto val_raw = mx::slice(kv, {0, hc * dim}, {n_tokens, (hc + 1) * dim});
 

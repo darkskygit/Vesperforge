@@ -215,6 +215,9 @@ inline std::vector<std::vector<uint8_t>> export_blocks(const Session& session,
 
 inline std::vector<uint8_t> export_anchor(const Session& session,
                                           const SnapshotIdentity& identity) {
+    if (session.cone.active) {
+        throw std::logic_error("flush the DeepSeek cone before exporting an anchor");
+    }
     detail::Writer w;
     w.u32(kAnchorMagic);
     w.u32(kSnapshotVersion);
@@ -298,6 +301,9 @@ inline void import_snapshot(Session& session,
     if (ar.u32() != kSnapshotVersion) {
         throw std::invalid_argument("deepseek41 snapshot: unsupported anchor version");
     }
+    if (expected_identity.weight_digest == 0 || expected_identity.config_digest == 0) {
+        throw std::invalid_argument("deepseek41 snapshot: unbound model identity");
+    }
     if (!(ar.read_identity() == expected_identity)) {
         throw std::invalid_argument("deepseek41 snapshot: anchor identity mismatch");
     }
@@ -320,6 +326,9 @@ inline void import_snapshot(Session& session,
         }
         if (br.u32() != kSnapshotVersion) {
             throw std::invalid_argument("deepseek41 snapshot: unsupported block version");
+        }
+        if (expected_identity.weight_digest == 0 || expected_identity.config_digest == 0) {
+            throw std::invalid_argument("deepseek41 snapshot: unbound model identity");
         }
         if (!(br.read_identity() == expected_identity)) {
             throw std::invalid_argument("deepseek41 snapshot: block identity mismatch");
@@ -438,11 +447,6 @@ inline void import_snapshot(Session& session,
     ar.require_eof();
 
     staged.cursor = cursor;
-    staged.cone.head_pos = cursor;
-    staged.cone.flushed_pos = cursor;
-    staged.cone.valid_start = cursor;
-    staged.cone.swa_synced_at_valid_start = true;
-    staged.cone.active = false;
 
     session = std::move(staged);
 }

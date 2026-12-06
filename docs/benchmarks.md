@@ -46,16 +46,20 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 ## Metric definitions
 
 - **Prefill (`tok/s`):** Total prompt tokens across active streams divided by
-  the prefill wall time to first token.
+  the prefill wall time from first admission to last first-token timestamp
+  (`tools/bench_guard.py: prefill_tok_s`).
 - **Generation (`TG`, `tok/s`):** At `W=1`, generated tokens divided by decode
   wall time. At `W=4`, total generated tokens across all four streams divided by
-  the union of decode windows (`last_token - min(first_token)`). The parenthetical
-  value in `README.md` reports the active-step rate while decode steps execute.
+  the strict union of per-stream `[first_token, last_token]` decode intervals
+  with idle gaps excluded (`tools/bench_guard.py: decode_union_seconds`). The
+  parenthetical value in `README.md` reports the active-step rate while decode
+  steps execute.
 - **Peak memory (`GiB`):** Maximum process `phys_footprint` (`task_vm_info`)
   observed over the full lifetime of the run, in binary gibibytes (`1024^3`).
 - **Memory safety abort (`>218 GiB`):** On the 256 GiB Mac Studio, a benchmark
-  cell is halted when process physical footprint crosses `218 GiB` to protect
-  the host from swap collapse.
+  cell is halted when process physical footprint crosses `218 GiB`
+  (`tools/bench_guard.py: M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB`) or host swap grows
+  above `0.0 MiB` (`MAX_SWAP_DELTA_MIB`) to protect the host from swap collapse.
 
 ## Reproduction commands
 
@@ -138,12 +142,15 @@ python3 -B -m unittest discover -s tests -p 'test_*.py'
 
 ## Multi-context scaling policy
 
-Any supported language model whose prefill exceeds `3,000 tok/s` (or whose full
-common-context sweep completes within 5 minutes) is measured across all common
-context sizes (`8K`, `32K`, `64K`, `128K`, `256K`, `512K`, `1M`) at both `W=1`
-and `W=4` on real engineering sessions, and rendered interactively in
-[`vesperforge.dev`](https://vesperforge.dev/). Slower prefill models
-(`GLM-5.3-Flash` and `Qwen3.8-27B`) are measured at `200K`.
+Fast-prefill models (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`) are measured
+across all common context sizes (`8K`, `32K`, `64K`, `128K`, `256K`, `512K`,
+`1M`) at both `W=1` and `W=4` on real multi-turn engineering sessions. Slower
+prefill models (`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash` and `Qwen3.8-27B`) are
+measured across `8K`, `32K`, `64K`, `128K` and `200K` at both `W=1` and `W=4`.
+Starting in `0.0.8`, new and refreshed curves cut prompts at natural
+conversation turn boundaries nearest each target depth (recording exact input
+token counts) rather than mid-message fixed token offsets, and every curve is
+rendered interactively in [`vesperforge.dev`](https://vesperforge.dev/).
 
 ## oMLX 0.8.5 Lightning MTP (`mtp_enabled=True`) comparison
 
@@ -307,14 +314,25 @@ against `oMLX` `5,162.8` to `6,131.6 tok/s`.
 | 32K | 4 | 3,565.4 | **5,781.9** | 5,404.2 | **241.9** (243.6) | 73.2 (152.0) | 61.5 (124.8) | **27.8** | 40.6 | 42.1 |
 | 128K | 4 | 3,843.1 | **5,443.4** | — | **229.2** (223.4) | 46.7 (87.6) | >52.0 (aborted) | **41.1** | 52.0 | 52.7 (aborted) |
 
-Cross-format reference on 64 GiB M5 Max (different checkpoint, not apples to
-apples with `oQ4e-mtp` above): on `ggml-org/Qwen4-35B-A3B-GGUF` (`Q4_K_M`, no
-MTP weights), `llama.cpp` measured `1,684.8 PP / 84.1 TG` (`21.4 GiB`) at
-`8K W=1`, `1,798.2 PP / 72.3 TG` (`30.5 GiB`) at `128K W=1`, `1,926.9 PP /
-39.8 TG` (`25.2 GiB`) at `8K W=4`, and `1,638.2 PP / 2.13 TG` (`44.2 GiB`) at
-`128K W=4`. A clean-idle Vesperforge pass on the same `Q4_K_M` GGUF on 64 GiB
-M5 Max is not yet measured (an earlier pass ran under host GPU contention and
-triggered the 64 GiB swap guard at `128K W=4`).
+### `Qwen4-35B-A3B-GGUF` (`Q4_K_M`, 3 shards, no MTP) on 64 GiB M5 Max
+
+Clean-idle 64 GiB `0.0.8` measurement loading `ggml-org/Qwen4-35B-A3B-GGUF`
+(`Q4_K_M`, 3 shards, warm `--quant-cache`, default flags, `-8.0 MiB` host swap
+delta across the sweep) on real multi-turn engineering sessions cut at natural
+conversation turn boundaries:
+
+| Ctx | W | Input tokens | Vesperforge PP | Vesperforge TG (active) | Peak GiB | Swap delta |
+| --- | --: | --- | --: | --: | --: | --: |
+| 8K | 1 | `7,620` | 4,456.1 | 77.15 (57.23) | 25.26 | `0.0 MiB` |
+| 8K | 4 | `7,620 / 11,057 / 9,940 / 10,870` | 3,825.6 | 75.99 (84.76) | 30.38 | `0.0 MiB` |
+| 128K | 1 | `131,040` | 4,374.8 | 69.53 (59.72) | 33.97 | `0.0 MiB` |
+| 128K | 4 | `131,040 / 131,713 / 128,697 / 133,530` | 4,497.5 | 105.08 (128.84) | 41.76 | `-8.0 MiB` |
+
+Earlier fixed-length reference on the same `Q4_K_M` GGUF and 64 GiB M5 Max host
+(not apples to apples with the natural-boundary prompt slices above):
+`llama.cpp` measured `1,684.8 PP / 84.1 TG` (`21.4 GiB`) at `8K W=1`,
+`1,798.2 PP / 72.3 TG` (`30.5 GiB`) at `128K W=1`, `1,926.9 PP / 39.8 TG`
+(`25.2 GiB`) at `8K W=4`, and `1,638.2 PP / 2.13 TG` (`44.2 GiB`) at `128K W=4`.
 
 ### `Qwen3.8-27B-MLX-4bit` (`Vesperforge` vs `oMLX 0.8.5` vs `inferd 0.7.0`)
 
@@ -497,10 +515,15 @@ mutating any session frontier:
 
 Measured on `Apple M5 Ultra (256 GiB)` with the `0.0.7` release binary (`0.0 MiB`
 swap delta across all 27 cells, `509.19` to `509.19 MiB`). Whole-model runs
-verify output-text `SHA-256` digests, while all five native C++20 GPU suites
-(`tests/native_deepseek41.cpp` Gates A to F, `tests/native_glm_cohort_prefill.cpp`,
-`tests/native_glm_batch_mtp.cpp`, `tests/native_flash_batch_mtp.cpp` and
-`tests/native_qwen27_batch_mtp.cpp`) pass at `0 ULP`.
+verify output-text `SHA-256` digests. All four batch and cohort C++20 GPU suites
+(`tests/native_glm_cohort_prefill.cpp`, `tests/native_glm_batch_mtp.cpp`,
+`tests/native_flash_batch_mtp.cpp` and `tests/native_qwen27_batch_mtp.cpp`) plus
+the fused-vs-stock, cross-width, chunked, cone, ragged, snapshot and rollback
+checks in `tests/native_deepseek41.cpp` (Gates A to F) pass bitwise `0 ULP`
+assertions. Standalone scalar FP32 mathematical reference checks in Gate A of
+`tests/native_deepseek41.cpp` (`mHC` pre/post/Sinkhorn, `hc_pre`/`hc_post`,
+`SwiGLU` clamp, router normalization and `Engram`) use explicit numerical
+tolerances (`1e-6` for FP32 references and `1e-2` for BF16-rounded outputs).
 
 - **Same-version `W=1` `8K` to `1M` curves (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`):**
   All seven stops on each model ran on the same `0.0.7` binary (`PP`, `TG` and
@@ -543,12 +566,134 @@ verify output-text `SHA-256` digests, while all five native C++20 GPU suites
     opt-in while chunked cone replay and admission accounting land in the next release.
 - **Unified five-family `W=4` and exact-parity verification (`0.0 MiB` swap delta):**
   All five families ran through the unified `W=4` runner recording exact
-  `native_tg_active`, per-lane timestamps and per-cell swap deltas: `Qwen4-35B-A3B`
-  `8K W=4` (`352.4` union / `358.8` active, `37.14 GiB`), `Qwen3.8-Flash-Next`
+  `native_tg_active`, per-lane timestamps and per-cell swap deltas. The paired
+  `span` figures below come from the `0.0.7` runner's `[min(first_token), max(last_token)]`
+  window (equal to the strict interval union when all four decode windows overlap,
+  and all subsequent runs compute strict gap-excluded interval unions through
+  `tools/bench_guard.py: decode_union_seconds`): `Qwen4-35B-A3B`
+  `8K W=4` (`352.4` span / `358.8` active, `37.14 GiB`), `Qwen3.8-Flash-Next`
   `8K W=4` (`191.9` / `194.2` active, `106.48 GiB`), and same-build `W=4 lane 0 == W=1`
   exact parity on `Qwen3.8-27B` (`55.1` / `74.8` active, `19.45 GiB`, `09dfa5d3bd626fef`),
   `GLM-5.3-Flash` (`51.1` / `69.7` active, `175.14 GiB`, `fcd90e991bdca312`) and
   `DeepSeek-V4.1-Flash` (`42.9` / `42.9` active, `206.15 GiB`, `58d0002760264696`).
+
+## Default decoder cone, fused DeepSeek-V4.1 decode, multi-context curves and bundled headers (`0.0.8`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with the `0.0.8` release binary (`0.0 MiB`
+swap delta across all 26 curve cells and all 5 Gate 2 exact-parity checks,
+`751.0` to `751.0 MiB`). Release validation passed all 7 native C++20 GPU suites
+(`native_qwen4_a3b`, `native_flash_compile`, `native_dsv41_gemv`,
+`native_dsv41_sparse_split`, `native_deepseek41`, `moss_fp16_nax`,
+`native_moss_advance_parity`), all Python harness suites (`tests/` and `tools/`),
+and `341/341` Rust release tests under `-D warnings`.
+
+Verification scope in `0.0.8`:
+- **Native operator parity (`0 ULP`):** All fused DeepSeek-V4.1 decode kernels
+  (`mqa8`, two-pass parallel split sparse attention including the
+  `2^24, 1, -2^24` cancellation test across 746 cases, shared-read BF16 `head`
+  and grouped `wo_a`, and shared-read `mxfp8` across all 7 shapes and all
+  `256 x 256` E4M3/E8M0 codes), the `Qwen4`/`Flash-Next` compiled PLE island
+  (`native_flash_compile`), and `MOSS-Image` exact clipping
+  (`native_moss_advance_parity`) assert bitwise `0 ULP` parity against stock
+  MLX graphs.
+- **Whole-model text runs:** CLI and Gate 2 runs verify output-text `SHA-256`
+  digests (`--precision exact` enforces `W=4` lane 0 == `W=1` parity across all
+  five model families).
+- **Opt-in `MOSS-Image` FP16 NAX (`VESPERFORGE_MOSS_FP16_PROJ` / `SDPA`):**
+  Evaluated against `--precision exact` with `tools/moss_compare.py` visual
+  tolerances (`PSNR >= 35.0 dB`, `RGB8 P99 <= 8`, `MS-SSIM >= 0.98`,
+  `nonfinite_pixels == 0`, `laplacian_energy_ratio` in `[0.95, 1.05]`);
+  default `--precision auto` remains bitwise identical to `--precision exact`.
+
+- **`DeepSeek-V4.1-Flash` (`iQ-MLX-3.0bpw`, default flags, natural turn-boundary sessions, `0.0 MiB` swap delta):**
+  Default decoder cone (`VESPERFORGE_DSV41_CONE=1`), single-stream decode
+  routing fix, `mqa8`, two-pass parallel split sparse attention, shared-read
+  BF16 `head`/`wo_a` and `mxfp8` GEMV, and `sibling_converge(4096)` raise `200K`
+  prefill from `671.8` to `1,327.0 tok/s` (`+97.5%` `W=1`) and `697.5` to
+  `1,358.5 tok/s` (`+94.8%` `W=4`), and raise `200K` decode from `16.62` to
+  `23.41 tok/s` (`+40.9%` `W=1`) and `31.83 (32.00 active)` to
+  `50.61 (55.24 active) tok/s` (`+59.0%` union / `+72.6%` active `W=4`). Across
+  all five `W=4` depths, `130/130` decode ticks run at full width `4`
+  (`55.24` to `71.82 tok/s` active), while unequal natural turn-boundary prompt
+  lengths (`1,000` to `4,747` token spread) widen the `[first_token, last_token]`
+  union window when the shortest lane enters decode before sibling prefill
+  finishes. Under default `--precision auto`, lane 0 matches `W=1` output text
+  byte for byte at `8K`, `32K` and `64K`, while ragged `W=4` cohorts at `128K`
+  and `200K` diverge in `auto` mode (`--precision exact` enforces `W=4` == `W=1`
+  parity, verified in Gate 2 below):
+
+| Ctx | W | Input tokens (natural turn boundaries) | Prefill tok/s | TG union (active) tok/s | Peak GiB | Output digest (lane 0) |
+| --- | --: | --- | --: | --: | --: | --- |
+| 8K | 1 | `6,116` | 854.6 | 26.79 (26.14) | 207.64 | `1a749a0460027177` |
+| 8K | 4 | `6,116 / 9,037 / 8,274 / 9,234` | 952.2 | 31.54 (71.82) | 211.70 | `1a749a0460027177` (matches `W=1`) |
+| 32K | 1 | `33,170` | 1,203.7 | 25.63 (25.62) | 207.47 | `b0fa5be99c17df29` |
+| 32K | 4 | `33,170 / 31,300 / 33,391 / 34,051` | 1,329.4 | 48.43 (69.92) | 211.95 | `b0fa5be99c17df29` (matches `W=1`) |
+| 64K | 1 | `67,916` | 1,271.8 | 24.76 (24.69) | 208.47 | `e662d90e0f6a56a0` |
+| 64K | 4 | `67,916 / 63,169 / 64,755 / 65,987` | 1,308.7 | 26.71 (66.77) | 212.28 | `e662d90e0f6a56a0` (matches `W=1`) |
+| 128K | 1 | `132,322` | 1,336.6 | 23.69 (23.71) | 209.81 | `21c8d193105db845` |
+| 128K | 4 | `132,322 / 131,474 / 130,526 / 133,059` | 1,382.2 | 35.17 (59.81) | 214.58 | `6bdf18da6591f095` (`auto` ragged) |
+| 200K | 1 | `199,752` | 1,327.0 | 23.41 (23.37) | 211.45 | `a28e8b6dedae3d28` |
+| 200K | 4 | `199,752 / 200,879 / 198,822 / 199,484` | 1,358.5 | 50.61 (55.24) | 216.94 | `9067d28e5521d51f` (`auto` ragged) |
+
+- **`GLM-5.3-Flash` and `Qwen3.8-27B` intermediate scaling curves (`8K` to `128K`, natural turn-boundary sessions):**
+  Every Vesperforge cell recorded `0.0 MiB` swap delta. Cached `oMLX` baselines
+  ran on the exact same natural-boundary prompts (`oMLX 0.8.5` for all eight
+  `Qwen3.8-27B` cells with `0.0 MiB` swap delta, `oMLX 0.8.5` for `GLM-5.3-Flash`
+  `8K/32K/64K W=1` and `128K W=4`, and `oMLX 0.8.4` for `GLM-5.3-Flash`
+  `8K/32K/64K W=4` and `128K W=1`, where `oMLX` recorded `+1.07` to `+33.31 MiB`
+  host swap delta across the 8 `GLM-5.3-Flash` cells):
+
+| Model | Ctx | W | Input tokens | VF PP | oMLX PP | VF TG (active) | oMLX TG (active) | VF GiB | oMLX GiB |
+| --- | --- | --: | --- | --: | --: | --: | --: | --: | --: |
+| GLM-5.3-Flash | 8K | 1 | `6,980` | 1,574.9 | 2,030.0 | **70.34** | 59.95 | **175.56** | 180.18 |
+| GLM-5.3-Flash | 8K | 4 | `6,811..8,170` | **1,652.6** | 1,553.3 | **101.86** (98.05) | 40.27 (88.21) | **176.58** | 180.18 |
+| GLM-5.3-Flash | 32K | 1 | `32,594` | 1,851.3 | 2,065.2 | **70.71** | 59.08 | **176.53** | 180.18 |
+| GLM-5.3-Flash | 32K | 4 | `32,594..34,714` | **1,937.7** | 1,896.8 | **104.42** (102.64) | 31.34 (87.63) | **177.88** | 180.18 |
+| GLM-5.3-Flash | 64K | 1 | `65,632` | 1,924.8 | 1,990.9 | **68.32** | 57.92 | **176.26** | 180.18 |
+| GLM-5.3-Flash | 64K | 4 | `64,422..66,600` | 1,951.0 | 2,007.4 | **103.25** (101.69) | 57.41 (89.91) | **179.38** | 182.77 |
+| GLM-5.3-Flash | 128K | 1 | `130,914` | 1,907.6 | 2,002.7 | **67.09** | 55.88 | **177.71** | 180.18 |
+| GLM-5.3-Flash | 128K | 4 | `129,903..132,210` | 1,933.6 | 1,962.5 | **103.43** (101.81) | 34.59 (73.70) | **182.56** | 187.09 |
+| Qwen3.8-27B | 8K | 1 | `7,063` | **1,769.7** | 1,624.8 | **76.02** | 44.98 | **18.21** | 20.18 |
+| Qwen3.8-27B | 8K | 4 | `7,063..8,945` | **1,760.4** | 1,446.4 | **94.82** (93.66) | 49.84 (86.30) | **23.00** | 23.46 |
+| Qwen3.8-27B | 32K | 1 | `32,758` | **1,571.4** | 1,495.2 | **63.57** | 40.91 | **20.00** | 21.66 |
+| Qwen3.8-27B | 32K | 4 | `32,758..33,617` | **1,567.7** | 1,426.9 | **78.72** (78.62) | 35.58 (68.50) | **29.33** | 32.14 |
+| Qwen3.8-27B | 64K | 1 | `64,995` | **1,363.0** | 1,299.9 | **60.42** | 37.39 | **22.00** | 23.63 |
+| Qwen3.8-27B | 64K | 4 | `64,995..66,467` | **1,358.7** | 1,263.7 | **69.68** (69.69) | 30.46 (56.73) | **37.71** | 42.55 |
+| Qwen3.8-27B | 128K | 1 | `131,884` | **1,064.2** | 1,014.3 | **49.03** | 32.14 | **26.29** | 27.83 |
+| Qwen3.8-27B | 128K | 4 | `130,556..131,884` | **1,057.8** | 1,004.0 | **54.42** (54.79) | 24.23 (41.36) | **55.00** | 69.66 |
+
+- **`Qwen4` / `Flash-Next` compiled PLE island (`VESPERFORGE_FLASH_COMPILE_ISLAND=1` default, `0 ULP`):**
+  Warm interleaved ABBA on `Apple M5 Ultra` (`0.0 MiB` swap delta, matching
+  output-text `SHA-256` on every arm) measured `+2.49%` union (`+2.45%` active,
+  `352.96` to `361.74 tok/s`) on `Qwen4-35B-A3B 8K W=4`, `+0.80%` union
+  (`202.41` to `204.02 tok/s`) on `Qwen3.8-Flash-Next 8K W=4`, and `+0.23%`
+  (`211.15` to `211.63 tok/s`) on `Qwen4-35B-A3B 8K W=1`.
+- **Opt-in `MOSS-Image` `64x64` prescaled FP16 NAX (`VESPERFORGE_MOSS_FP16_PROJ=1` and `VESPERFORGE_MOSS_FP16_SDPA=1`):**
+  Default `--precision auto` stays bitwise identical to `--precision exact`.
+  Enabling both opt-in flags on `1024x1024` 50-step runs (`0.0 MiB` swap delta)
+  accelerates the studio photograph prompt from `84.72 s` to `70.84 s`
+  (`1.196x`, `PSNR 54.22 dB`, `RGB8 P99 2.0`, `MS-SSIM 0.99988`, worst `64x64`
+  block `45.11 dB`, `0` fallbacks, gate `PASS`) and a `LoRA`-fused prompt from
+  `87.59 s` to `74.94 s` (`1.169x`, `PSNR 51.47 dB`, `RGB8 P99 2.0`,
+  `MS-SSIM 0.99972`, gate `PASS`). A high-contrast watercolor prompt drops from
+  `85.64 s` to `70.67 s` (`1.212x`) with `PSNR 28.52 dB` when `FP16_SDPA` is
+  enabled (while `FP16_PROJ` alone passes at `45.57 dB`, `P99 4.0`,
+  `MS-SSIM 0.99978`), so both flags stay explicit opt-ins in `0.0.8`.
+- **Unified five-family `--precision exact` Gate 2 (`0.0 MiB` swap delta):**
+  All five families passed same-build `W=4` lane 0 == `W=1` output-text
+  `SHA-256` parity on `0.0.8`:
+  - `Qwen4-35B-A3B`: `W=4` `109.52` union (`160.22` active), `35.19 GiB`, `d6516590f1ca21da` (`parity = true`).
+  - `Qwen3.8-Flash-Next`: `W=4` `79.69` union (`128.26` active), `102.41 GiB`, `7386f1dc92376075` (`parity = true`).
+  - `Qwen3.8-27B`: `W=4` `49.18` union (`63.26` active), `19.09 GiB`, `09dfa5d3bd626fef` (`parity = true`).
+  - `GLM-5.3-Flash`: `W=4` `42.93` union (`55.35` active), `171.19 GiB`, `fcd90e991bdca312` (`parity = true`).
+  - `DeepSeek-V4.1-Flash`: `W=4` `78.36` union (`78.41` active, `1.83x` `0.0.7` `42.9`), `206.85 GiB`, `58d0002760264696` (`parity = true`).
+- **Release packaging and security hardening:**
+  `tools/release.sh` and `Formula/vesperforge.rb` now bundle Apple MLX `0.32.5`
+  runtime Metal headers (`include/mlx/backend/metal/kernels/`, 98 headers) so
+  portable and Homebrew builds compile inline NAX kernels without falling back
+  to scalar paths, and DeepSeek-V4.1 shard loading pins single-open file
+  descriptors across header inspection, Engram I/O and MLX loading with atomic
+  snapshot validation.
 
 ## Third-party attribution
 

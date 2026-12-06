@@ -5,7 +5,7 @@
 /** Runtimes compared, in the order they are drawn. `self` is this project; `tone` picks the chart stroke. */
 export const engines = {
   vf: { name: "Vesperforge", self: true },
-  omlx: { name: "oMLX", version: "0.8.5 at 1M and M5 Max, 0.8.4 at 200K", tone: "tone-1" },
+  omlx: { name: "oMLX", version: "0.8.5 at 1M and M5 Max, 0.8.4 to 0.8.5 at 8K to 200K", tone: "tone-1" },
   omlx_spec: { name: "oMLX Lightning", version: "0.8.5 with speculative decoding", tone: "tone-2" },
   inferd: { name: "inferd (exact)", version: "0.7.0, BF16 KV", tone: "tone-3" },
   inferd_fast: { name: "inferd (fast)", version: "0.7.0, 8-bit KV", tone: "tone-4" },
@@ -25,9 +25,10 @@ export const engines = {
 const ABORTED = { aborted: true };
 
 const STOPS_1M = ["8K", "32K", "64K", "128K", "256K", "512K", "1M"];
-const STOPS_200K_DSV41 = ["8K", "32K", "64K", "128K", "200K"];
+const STOPS_200K = ["8K", "32K", "64K", "128K", "200K"];
 const STOPS_GGUF = ["8K", "128K", "1M"];
 const STOPS_M5MAX_QWEN4 = ["8K", "32K", "128K", "256K"];
+const STOPS_M5MAX_GGUF = ["8K", "128K"];
 const STOPS_M5MAX_Q27 = ["8K", "64K", "200K"];
 
 /**
@@ -200,24 +201,98 @@ const FLASH_ULTRA_SCALING = {
 };
 
 const DSV41_ULTRA_SCALING = {
-  stops: STOPS_200K_DSV41,
-  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags and 0.0 MiB host swap delta. Four-session scaling was measured at 8K and 200K (dotted span bridges intermediate stops), and lane 0 output matches single-session output byte for byte at both depths. oMLX 0.8.4 did not serve this checkpoint.",
+  stops: STOPS_200K,
+  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags and 0.0 MiB host swap delta on real multi-turn sessions cut at natural conversation turns. Because the four natural prompts differ in length by 1,000 to 4,700 tokens, the union-window four-session rate includes sibling prefill overlap while active decode steps run at 55.2 to 71.8 tok/s across 8K to 200K. Lane 0 matches single-session output byte for byte at 8K, 32K and 64K under default flags, and across all widths under --precision exact. oMLX 0.8.4 did not serve this checkpoint.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 745.7, decode: 18.6, memory: 207.0 },
-      { ctx: "32K", prefill: 764.6, decode: 18.7, memory: 207.3 },
-      { ctx: "64K", prefill: 755.3, decode: 18.0, memory: 207.6 },
-      { ctx: "128K", prefill: 718.2, decode: 17.3, memory: 207.8 },
-      { ctx: "200K", prefill: 671.8, decode: 16.6, memory: 208.5 },
+      { ctx: "8K", prefill: 854.6, decode: 26.8, memory: 207.6 },
+      { ctx: "32K", prefill: 1203.7, decode: 25.6, memory: 207.5 },
+      { ctx: "64K", prefill: 1271.8, decode: 24.8, memory: 208.5 },
+      { ctx: "128K", prefill: 1336.6, decode: 23.7, memory: 209.8 },
+      { ctx: "200K", prefill: 1327.0, decode: 23.4, memory: 211.5 },
     ],
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 859.5, decode: 42.7, memory: 211.0 },
-      null,
-      null,
-      null,
-      { ctx: "200K", prefill: 697.5, decode: 31.8, memory: 216.5 },
+      { ctx: "8K", prefill: 952.2, decode: 31.5, memory: 211.7 },
+      { ctx: "32K", prefill: 1329.4, decode: 48.4, memory: 212.0 },
+      { ctx: "64K", prefill: 1308.7, decode: 26.7, memory: 212.3 },
+      { ctx: "128K", prefill: 1382.2, decode: 35.2, memory: 214.6 },
+      { ctx: "200K", prefill: 1358.5, decode: 50.6, memory: 216.9 },
+    ],
+  },
+};
+
+const GLM_ULTRA_SCALING = {
+  stops: STOPS_200K,
+  note: "Intermediate stops (8K, 32K, 64K and 128K) run on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 200K stop carries the paired 200K headline run against oMLX 0.8.4.",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 1574.9, decode: 70.3, memory: 175.6 },
+      { ctx: "32K", prefill: 1851.3, decode: 70.7, memory: 176.5 },
+      { ctx: "64K", prefill: 1924.8, decode: 68.3, memory: 176.3 },
+      { ctx: "128K", prefill: 1907.6, decode: 67.1, memory: 177.7 },
+      { ctx: "200K", prefill: 1876.9, decode: 64.2, memory: 178.3 },
+    ],
+    omlx: [
+      { ctx: "8K", prefill: 2030.0, decode: 60.0, memory: 180.2 },
+      { ctx: "32K", prefill: 2065.2, decode: 59.1, memory: 180.2 },
+      { ctx: "64K", prefill: 1990.9, decode: 57.9, memory: 180.2 },
+      { ctx: "128K", prefill: 2002.7, decode: 55.9, memory: 180.2 },
+      { ctx: "200K", prefill: 1936.5, decode: 55.2, memory: 180.1 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 1652.6, decode: 101.9, memory: 176.6 },
+      { ctx: "32K", prefill: 1937.7, decode: 104.4, memory: 177.9 },
+      { ctx: "64K", prefill: 1951.0, decode: 103.3, memory: 179.4 },
+      { ctx: "128K", prefill: 1933.6, decode: 103.4, memory: 182.6 },
+      { ctx: "200K", prefill: 1904.1, decode: 80.3, memory: 185.6 },
+    ],
+    omlx: [
+      { ctx: "8K", prefill: 1553.3, decode: 40.3, memory: 180.2 },
+      { ctx: "32K", prefill: 1896.8, decode: 31.3, memory: 180.2 },
+      { ctx: "64K", prefill: 2007.4, decode: 57.4, memory: 182.8 },
+      { ctx: "128K", prefill: 1962.5, decode: 34.6, memory: 187.1 },
+      { ctx: "200K", prefill: 1949.7, decode: 23.7, memory: 193.1 },
+    ],
+  },
+};
+
+const Q27_ULTRA_SCALING = {
+  stops: STOPS_200K,
+  note: "Intermediate stops (8K, 32K, 64K and 128K) run on real multi-turn sessions cut at natural conversation turns against oMLX 0.8.5 with 0.0 MiB host swap delta on both runtimes. The 200K stop carries the paired 200K headline run (vllm-metal and SGLang-MLX at 200K are listed in the full table below).",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 1769.7, decode: 76.0, memory: 18.2 },
+      { ctx: "32K", prefill: 1571.4, decode: 63.6, memory: 20.0 },
+      { ctx: "64K", prefill: 1363.0, decode: 60.4, memory: 22.0 },
+      { ctx: "128K", prefill: 1064.2, decode: 49.0, memory: 26.3 },
+      { ctx: "200K", prefill: 870.6, decode: 39.9, memory: 30.4 },
+    ],
+    omlx: [
+      { ctx: "8K", prefill: 1624.8, decode: 45.0, memory: 20.2 },
+      { ctx: "32K", prefill: 1495.2, decode: 40.9, memory: 21.7 },
+      { ctx: "64K", prefill: 1299.9, decode: 37.4, memory: 23.6 },
+      { ctx: "128K", prefill: 1014.3, decode: 32.1, memory: 27.8 },
+      { ctx: "200K", prefill: 862.0, decode: 26.6, memory: 34.0 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 1760.4, decode: 94.8, memory: 23.0 },
+      { ctx: "32K", prefill: 1567.7, decode: 78.7, memory: 29.3 },
+      { ctx: "64K", prefill: 1358.7, decode: 69.7, memory: 37.7 },
+      { ctx: "128K", prefill: 1057.8, decode: 54.4, memory: 55.0 },
+      { ctx: "200K", prefill: 839.4, decode: 43.1, memory: 75.4 },
+    ],
+    omlx: [
+      { ctx: "8K", prefill: 1446.4, decode: 49.8, memory: 23.5 },
+      { ctx: "32K", prefill: 1426.9, decode: 35.6, memory: 32.1 },
+      { ctx: "64K", prefill: 1263.7, decode: 30.5, memory: 42.6 },
+      { ctx: "128K", prefill: 1004.0, decode: 24.2, memory: 69.7 },
+      { ctx: "200K", prefill: 833.1, decode: 5.2, memory: 105.6 },
     ],
   },
 };
@@ -292,6 +367,23 @@ const QWEN4_M5MAX_SCALING = {
       { ctx: "32K", prefill: 5404.2, decode: 61.5, memory: 42.1 },
       { ctx: "128K", aborted: true },
       null,
+    ],
+  },
+};
+
+const QWEN4_GGUF_M5MAX_SCALING = {
+  stops: STOPS_M5MAX_GGUF,
+  note: "Clean-idle 64 GB measurement loading the three-shard community Q4_K_M GGUF (no speculative draft weights) with default flags, warm converted shard cache and zero host swap growth (-8.0 MiB swap delta). Prompts are real multi-turn sessions cut at natural conversation turns (7,620 to 11,057 tokens at 8K and 128,697 to 133,530 tokens at 128K); four-session active decode steps reach 84.8 tok/s at 8K and 128.8 tok/s at 128K.",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 4456.1, decode: 77.2, memory: 25.3 },
+      { ctx: "128K", prefill: 4374.8, decode: 69.5, memory: 34.0 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 3825.6, decode: 76.0, memory: 30.4 },
+      { ctx: "128K", prefill: 4497.5, decode: 105.1, memory: 41.8 },
     ],
   },
 };
@@ -399,24 +491,16 @@ export const machines = [
         inputs: "Text, images",
         weights: "SafeTensors (MLX affine 2, 3, 4, 5, 6, 8-bit, HF FP8/AWQ/GPTQ/FP4, BF16/FP16) or GGUF (Q4_0 to Q6_K)",
         context: "200K",
-        contextNote: "200K-token engineering sessions",
-        runs: {
-          1: {
-            vf: { prefill: 1876.9, decode: 64.2, memory: 178.3 },
-            omlx: { prefill: 1936.5, decode: 55.2, memory: 180.1 },
-          },
-          4: {
-            vf: { prefill: 1904.1, decode: 80.3, memory: 185.6 },
-            omlx: { prefill: 1949.7, decode: 23.7, memory: 193.1 },
-          },
-        },
+        contextNote: "8K to 200K engineering sessions",
+        scaling: GLM_ULTRA_SCALING,
+        runs: headlineRuns(GLM_ULTRA_SCALING),
       },
       {
         id: "deepseek41",
         name: "DeepSeek-V4.1-Flash",
         kind: "Mixture of experts",
         inputs: "Text",
-        weights: "SafeTensors (MLX affine 2, 3, 4, 5, 6, 8-bit, mxfp8/mxfp4/nvfp4, BF16/FP16)",
+        weights: "SafeTensors (MLX affine 2, 3-bit g64, mxfp8/mxfp4 g32, BF16)",
         context: "200K",
         contextNote: "8K to 200K engineering sessions (3.0-bit MLX checkpoint)",
         scaling: DSV41_ULTRA_SCALING,
@@ -429,21 +513,18 @@ export const machines = [
         inputs: "Text, images",
         weights: "SafeTensors (MLX affine 2, 3, 4, 5, 6, 8-bit, HF FP8/AWQ/GPTQ/FP4, BF16/FP16) or GGUF (Q4_0 to Q6_K)",
         context: "200K",
-        contextNote: "200K-token engineering sessions",
-        runs: {
+        contextNote: "8K to 200K engineering sessions",
+        scaling: Q27_ULTRA_SCALING,
+        runs: headlineRuns(Q27_ULTRA_SCALING, {
           1: {
-            vf: { prefill: 870.6, decode: 39.9, memory: 30.4 },
-            omlx: { prefill: 862.0, decode: 26.6, memory: 34.0 },
             vllm: { prefill: 646.5, decode: 27.4, memory: 71.7 },
             sglang: { prefill: 815.5, decode: 29.4, memory: 58.1 },
           },
           4: {
-            vf: { prefill: 839.4, decode: 43.1, memory: 75.4 },
-            omlx: { prefill: 833.1, decode: 5.2, memory: 105.6 },
             vllm: { prefill: 548.1, decode: 0.4, memory: 97.8 },
             sglang: ABORTED,
           },
-        },
+        }),
       },
       {
         id: "moss",
@@ -485,6 +566,18 @@ export const machines = [
         contextByStream: { 1: "256K", 4: "128K" },
         scaling: QWEN4_M5MAX_SCALING,
         runs: headlineRuns(QWEN4_M5MAX_SCALING),
+      },
+      {
+        id: "qwen4-gguf",
+        name: "Qwen4-35B-A3B (GGUF)",
+        variantOf: "qwen4",
+        kind: "Mixture of experts",
+        inputs: "Text",
+        weights: "Community Q4_K_M GGUF (3 shards, no speculative head)",
+        context: "128K",
+        contextNote: "Community Q4_K_M GGUF, 8K to 128K sessions on 64 GB unified memory",
+        scaling: QWEN4_GGUF_M5MAX_SCALING,
+        runs: headlineRuns(QWEN4_GGUF_M5MAX_SCALING),
       },
       {
         id: "q27",

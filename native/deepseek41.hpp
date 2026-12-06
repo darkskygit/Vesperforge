@@ -40,8 +40,7 @@ struct Model {
 struct PrefillSegment {
     std::vector<int32_t> tokens;
     std::vector<uint8_t> is_image;  // empty means all text (non-image)
-    // When use_cone is enabled, set flush_cone = true on the final prompt chunk
-    // or on a canonical anchor boundary (such as 8192) to complete the decoder cone.
+    // Complete the decoder cone when the caller needs logits or materialized state.
     bool flush_cone = true;
     // When true, returns logits for every token in the segment (forces full 0..L-1 path).
     bool full_logits = false;
@@ -74,5 +73,10 @@ void forward_decode_batch(const Model& model,
 void flush_cone_tail(const Model& model,
                       Session& session,
                       vf::precision::Plan plan);
+
+// The id of the DS_CONE cohort whose deferred state this session still shares, or 0.
+// The cohort lives while any session holds it, so open sessions reporting one id
+// pin exactly the memory of that cohort.
+uint64_t cone_cohort_id(const Session& session);
 
 }  // namespace vf::dsv41

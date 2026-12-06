@@ -202,6 +202,7 @@ struct Host {
     opened: Opened,
     /// The lane left the engine: it finished and waits to deliver its events.
     closed: bool,
+    retained_cohort: Option<u64>,
     stalled_since: Option<Instant>,
 }
 
@@ -211,12 +212,19 @@ struct Host {
 pub(crate) struct TextBatch {
     engine: TextEngine,
     hosts: BTreeMap<LaneId, Host>,
+    /// Leases of cancelled or failed lanes kept until their shared prefill cohort flushes.
+    retained_leases: BTreeMap<u64, Vec<Lease>>,
     stall_limit: Duration,
 }
 
 impl TextBatch {
     pub(crate) fn new(device: Box<dyn Device>, stall_limit: Duration) -> Self {
-        Self { engine: TextEngine::new(device), hosts: BTreeMap::new(), stall_limit }
+        Self {
+            engine: TextEngine::new(device),
+            hosts: BTreeMap::new(),
+            retained_leases: BTreeMap::new(),
+            stall_limit,
+        }
     }
 
     pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -232,7 +240,7 @@ impl TextBatch {
     }
 
     pub(crate) fn idle(&self) -> bool {
-        self.hosts.is_empty()
+        self.hosts.is_empty() && self.retained_leases.is_empty()
     }
 
     pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) {
@@ -242,7 +250,17 @@ impl TextBatch {
         lease.release_resident(self.engine.take_evicted_table_bytes());
         match outcome {
             Ok((id, opened)) => {
-                let host = Host { run, link, budget, lease, reserved, opened, closed: false, stalled_since: None };
+                let host = Host {
+                    run,
+                    link,
+                    budget,
+                    lease,
+                    reserved,
+                    opened,
+                    closed: false,
+                    retained_cohort: None,
+                    stalled_since: None,
+                };
                 self.hosts.insert(id, host);
             }
             Err(error) => link.finish(failed(text_fault(error))),
@@ -298,10 +316,14 @@ impl TextBatch {
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
                         host.link.finish(failed(text_fault(error)));
+                        if let Some(cohort) = self.engine.take_retained_cohort(lane).or(host.retained_cohort) {
+                            self.retained_leases.entry(cohort).or_default().push(host.lease);
+                        }
                     }
                 }
             }
         }
+        self.release_drained_cohorts();
     }
 
     /// Work on one lane between ticks.
@@ -391,7 +413,8 @@ impl TextBatch {
                 // The lane is done: free its device state while its events wait for credit.
                 host.link.pending_terminal = Some(terminal);
                 host.closed = true;
-                self.engine.release(id);
+                host.retained_cohort = self.engine.release(id);
+                self.release_drained_cohorts();
             }
             None => {
                 let mask = host.run.mask();
@@ -403,10 +426,18 @@ impl TextBatch {
     }
 
     fn end(&mut self, id: LaneId, terminal: SemanticEvent) {
-        self.engine.release(id);
+        let retained = self.engine.release(id);
         if let Some(mut host) = self.hosts.remove(&id) {
             host.link.finish(terminal);
+            if let Some(cohort) = retained.or(host.retained_cohort) {
+                self.retained_leases.entry(cohort).or_default().push(host.lease);
+            }
         }
+        self.release_drained_cohorts();
+    }
+
+    fn release_drained_cohorts(&mut self) {
+        self.retained_leases.retain(|&cohort, _| self.engine.cohort_active(cohort));
     }
 }
 

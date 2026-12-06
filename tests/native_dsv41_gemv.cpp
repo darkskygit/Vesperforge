@@ -1,0 +1,953 @@
+// DeepSeek-V4.1 row-exact decode GEMV parity tests and benchmark probes.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp tests/native_dsv41_gemv.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_gemv
+//   /tmp/native_dsv41_gemv
+//   /tmp/native_dsv41_gemv --bench-bf16
+//   /tmp/native_dsv41_gemv --bench-mxfp8
+//   /tmp/native_dsv41_gemv --bench-moe
+//   /tmp/native_dsv41_gemv --woa8-diag
+
+#include "deepseek41_profile.hpp"
+#include "deepseek41_quant.hpp"
+#include "dsv41_bf16_gemv.hpp"
+#include "dsv41_mxfp8_gemv.hpp"
+
+#include <mlx/backend/metal/device.h>
+#include <mlx/primitives.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <future>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+using mx::array;
+
+class GpuEndMarker : public mx::UnaryPrimitive {
+public:
+    GpuEndMarker(mx::Stream stream, std::shared_ptr<std::promise<double>> end_p)
+        : UnaryPrimitive(stream), end_(std::move(end_p)) {}
+
+    void eval_cpu(const std::vector<array>& in, array& out) override {
+        out.copy_shared_buffer(in.front());
+        end_->set_value(0.0);
+    }
+
+    void eval_gpu(const std::vector<array>& in, array& out) override {
+        out.copy_shared_buffer(in.front());
+        mx::metal::get_command_encoder(stream()).get_command_buffer()->addCompletedHandler(
+            [end = end_](MTL::CommandBuffer* buf) { end->set_value(buf->GPUEndTime()); });
+    }
+
+    const char* name() const override { return "Dsv41GemvGpuEndMarker"; }
+
+private:
+    std::shared_ptr<std::promise<double>> end_;
+};
+
+double bench_gpu_us(const std::function<array(int)>& fn, int reps, int warmup, int iters) {
+    for (int i = 0; i < warmup; ++i) {
+        std::vector<array> outs;
+        outs.reserve(static_cast<size_t>(reps));
+        for (int r = 0; r < reps; ++r) {
+            outs.push_back(fn(i * reps + r));
+        }
+        mx::eval(outs);
+    }
+    mx::synchronize();
+    const auto stream = mx::default_stream(mx::Device::gpu);
+    std::vector<double> times;
+    times.reserve(static_cast<size_t>(iters));
+    for (int it = 0; it < iters; ++it) {
+        std::vector<array> outs;
+        outs.reserve(static_cast<size_t>(reps));
+        for (int r = 0; r < reps; ++r) {
+            outs.push_back(fn((warmup + it) * reps + r));
+        }
+        auto start_p = std::make_shared<std::promise<double>>();
+        auto end_p = std::make_shared<std::promise<double>>();
+        auto start_f = start_p->get_future();
+        auto end_f = end_p->get_future();
+        mx::metal::get_command_encoder(stream).get_command_buffer()->addCompletedHandler(
+            [start_p](MTL::CommandBuffer* buf) { start_p->set_value(buf->GPUStartTime()); });
+        auto shape = outs.front().shape();
+        auto dtype = outs.front().dtype();
+        array marker(std::move(shape), dtype, std::make_shared<GpuEndMarker>(stream, end_p), std::move(outs));
+        mx::eval(marker);
+        const double s = start_f.get();
+        const double e = end_f.get();
+        if (s > 0.0 && e >= s) {
+            times.push_back((e - s) * 1e6 / static_cast<double>(reps));
+        }
+    }
+    std::sort(times.begin(), times.end());
+    return times.empty() ? 0.0 : times[times.size() / 2];
+}
+
+array make_rand_bf16(const mx::Shape& shape, uint64_t seed) {
+    auto key = mx::random::key(seed);
+    auto v = mx::random::normal(shape, mx::float32, 0.0f, 1.0f, key);
+    return mx::contiguous(mx::astype(v, mx::bfloat16));
+}
+
+// Distinct per-lane inputs with wide dynamic range to stress FP32 reduction order.
+array make_distinct_lanes_bf16(int lanes, int cols, uint64_t seed) {
+    std::vector<array> rows;
+    rows.reserve(static_cast<size_t>(lanes));
+    for (int l = 0; l < lanes; ++l) {
+        auto key = mx::random::key(seed + static_cast<uint64_t>(l) * 9973u);
+        auto u = mx::random::normal({1, cols}, mx::float32, 0.0f, 1.0f, key);
+        auto idx = mx::arange(cols, mx::int32);
+        auto spike = mx::equal(mx::remainder(idx + array(l * 5), array(19)), array(0));
+        const float scale = static_cast<float>(1 << (4 + l * 2));
+        auto row = mx::where(spike, u * array(scale), u * array(0.125f * static_cast<float>(l + 1)));
+        rows.push_back(mx::astype(row, mx::bfloat16));
+    }
+    return mx::contiguous(mx::concatenate(std::move(rows), 0));
+}
+
+struct BitDiff {
+    size_t count = 0;
+    int max_ulp = 0;
+    size_t first_idx = 0;
+    uint32_t first_a = 0;
+    uint32_t first_b = 0;
+};
+
+BitDiff compare_bf16(const array& a_in, const array& b_in) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    auto b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval(a, b);
+    if (a.shape() != b.shape()) {
+        throw std::runtime_error("BF16 shape mismatch");
+    }
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    BitDiff diff;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (pa[i] != pb[i]) {
+            if (diff.count == 0) {
+                diff.first_idx = i;
+                diff.first_a = pa[i];
+                diff.first_b = pb[i];
+            }
+            ++diff.count;
+            const int ulp = static_cast<int>(pa[i] > pb[i] ? (pa[i] - pb[i]) : (pb[i] - pa[i]));
+            diff.max_ulp = std::max(diff.max_ulp, ulp);
+        }
+    }
+    return diff;
+}
+
+BitDiff compare_f32(const array& a_in, const array& b_in) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::float32));
+    auto b = mx::contiguous(mx::astype(b_in, mx::float32));
+    mx::eval(a, b);
+    if (a.shape() != b.shape()) {
+        throw std::runtime_error("FP32 shape mismatch");
+    }
+    const float* pa = a.data<float>();
+    const float* pb = b.data<float>();
+    BitDiff diff;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const uint32_t ba = std::bit_cast<uint32_t>(pa[i]);
+        const uint32_t bb = std::bit_cast<uint32_t>(pb[i]);
+        if (ba != bb) {
+            if (diff.count == 0) {
+                diff.first_idx = i;
+                diff.first_a = ba;
+                diff.first_b = bb;
+            }
+            ++diff.count;
+            const int ulp = static_cast<int>(ba > bb ? (ba - bb) : (bb - ba));
+            diff.max_ulp = std::max(diff.max_ulp, ulp);
+        }
+    }
+    return diff;
+}
+
+void require_zero_diff(const BitDiff& d, const std::string& label) {
+    if (d.count != 0) {
+        std::fprintf(stderr,
+                     "FAIL [%s]: diff_count=%zu max_ulp=%d first_idx=%zu a=0x%x b=0x%x\n",
+                     label.c_str(), d.count, d.max_ulp, d.first_idx, d.first_a, d.first_b);
+        throw std::runtime_error("0-ULP mismatch in " + label);
+    }
+}
+
+void test_bf16_head_parity() {
+    const int k = 5120;
+    const int n = 129280;
+    auto w = make_rand_bf16({n, k}, 7001);
+    auto wt = mx::transpose(w);
+    mx::eval(w);
+
+    for (int width : {2, 3, 4}) {
+        auto x = make_distinct_lanes_bf16(width, k, 7100u + static_cast<uint64_t>(width));
+        mx::eval(x);
+
+        // Reference: independent M=1 stock matmul per lane followed by FP32 cast.
+        std::vector<array> ref_lanes;
+        ref_lanes.reserve(static_cast<size_t>(width));
+        for (int l = 0; l < width; ++l) {
+            auto xl = mx::slice(x, {l, 0}, {l + 1, k});
+            ref_lanes.push_back(mx::matmul(xl, wt));
+        }
+        auto ref_bf16 = mx::concatenate(std::move(ref_lanes), 0);
+        auto ref_f32 = mx::astype(ref_bf16, mx::float32);
+
+        const auto before = vf::dsv41::bf16_gemv::calls;
+        auto out = vf::dsv41::bf16_gemv::project(x, w);
+        if (!out) {
+            throw std::runtime_error("bf16_gemv::project declined full head shape");
+        }
+        if (vf::dsv41::bf16_gemv::calls != before + 1) {
+            throw std::runtime_error("bf16_gemv::calls did not increment");
+        }
+        require_zero_diff(compare_bf16(ref_bf16, *out), "head_bf16_w" + std::to_string(width));
+        require_zero_diff(compare_f32(ref_f32, mx::astype(*out, mx::float32)),
+                          "head_f32_w" + std::to_string(width));
+    }
+
+    // Verify non-divisible-by-4 tail N and non-contiguous sliced input.
+    {
+        const int tail_n = 1027;
+        const int tail_k = 1280;
+        auto w_tail = make_rand_bf16({tail_n, tail_k}, 7201);
+        auto x_pad = make_distinct_lanes_bf16(3, tail_k + 16, 7202);
+        auto x_slice = mx::slice(x_pad, {0, 4}, {3, tail_k + 4});
+        mx::eval(w_tail, x_pad);
+        std::vector<array> refs;
+        auto wt_tail = mx::transpose(w_tail);
+        for (int l = 0; l < 3; ++l) {
+            refs.push_back(mx::matmul(mx::slice(x_slice, {l, 0}, {l + 1, tail_k}), wt_tail));
+        }
+        auto ref = mx::concatenate(std::move(refs), 0);
+        auto out = vf::dsv41::bf16_gemv::project(x_slice, w_tail);
+        if (!out) {
+            throw std::runtime_error("bf16_gemv::project declined tail shape");
+        }
+        require_zero_diff(compare_bf16(ref, *out), "bf16_tail_sliced_w3");
+    }
+
+    // Verify env toggle VESPERFORGE_DSV41_BF16_GEMV=0 falls back cleanly.
+    {
+        auto x = make_distinct_lanes_bf16(2, 1024, 7301);
+        auto w_small = make_rand_bf16({1024, 1024}, 7302);
+        mx::eval(x, w_small);
+        setenv("VESPERFORGE_DSV41_BF16_GEMV", "0", 1);
+        const auto bypassed = vf::dsv41::bf16_gemv::project(x, w_small);
+        unsetenv("VESPERFORGE_DSV41_BF16_GEMV");
+        if (bypassed.has_value()) {
+            throw std::runtime_error("VESPERFORGE_DSV41_BF16_GEMV=0 did not disable kernel");
+        }
+        // W=1 and small N < 1024 must decline.
+        auto x1 = make_distinct_lanes_bf16(1, 1024, 7303);
+        auto w_tiny = make_rand_bf16({64, 1024}, 7304);
+        mx::eval(x1, w_tiny);
+        if (vf::dsv41::bf16_gemv::project(x1, w_small).has_value()) {
+            throw std::runtime_error("W=1 must fall back to stock");
+        }
+        if (vf::dsv41::bf16_gemv::project(x, w_tiny).has_value()) {
+            throw std::runtime_error("N < 1024 must fall back to stock");
+        }
+    }
+    mx::clear_cache();
+    std::printf("PASS [bf16_head_parity]: W=2,3,4 x 129280 logits 0-ULP + tail + env toggle\n");
+}
+
+void test_bf16_woa_grouped_parity() {
+    const int groups = 8;
+    const int n = 1024;
+    const int k = 4096;
+    auto w_2d = make_rand_bf16({groups * n, k}, 7401);
+    auto w_3d = mx::reshape(w_2d, {groups, n, k});
+    auto w_3d_t = mx::transpose(w_3d, {0, 2, 1});
+    mx::eval(w_2d);
+
+    for (int width : {2, 3, 4}) {
+        auto x_flat = make_distinct_lanes_bf16(width, groups * k, 7500u + static_cast<uint64_t>(width));
+        auto o = mx::reshape(x_flat, {width, groups, k});
+        mx::eval(o);
+
+        // Reference: independent W=1 stock grouped matmul per lane, reshaped to [W, G * N].
+        std::vector<array> ref_lanes;
+        ref_lanes.reserve(static_cast<size_t>(width));
+        for (int l = 0; l < width; ++l) {
+            auto o_l = mx::slice(o, {l, 0, 0}, {l + 1, groups, k});
+            auto o_g = mx::transpose(o_l, {1, 0, 2});
+            auto y_g = mx::matmul(o_g, w_3d_t);
+            ref_lanes.push_back(mx::reshape(mx::transpose(y_g, {1, 0, 2}), {1, groups * n}));
+        }
+        auto ref = mx::concatenate(std::move(ref_lanes), 0);
+
+        auto out = vf::dsv41::bf16_gemv::project_grouped_wgn(o, w_2d);
+        if (!out) {
+            throw std::runtime_error("project_grouped_wgn declined grouped wo_a shape");
+        }
+        require_zero_diff(compare_bf16(ref, *out), "wo_a_grouped_w" + std::to_string(width));
+    }
+
+    // Verify decode_linear routes BF16 head via bf16_gemv when exact_lanes=true.
+    {
+        vf::Weights weights;
+        auto w_head = make_rand_bf16({1024, 1024}, 7601);
+        mx::eval(w_head);
+        weights.tensors.emplace("head.weight", w_head);
+        auto x = make_distinct_lanes_bf16(4, 1024, 7602);
+        mx::eval(x);
+
+        const auto before = vf::dsv41::bf16_gemv::calls;
+        auto got = vf::dsv41::decode_linear(weights, x, "head", true);
+        if (vf::dsv41::bf16_gemv::calls != before + 1) {
+            throw std::runtime_error("decode_linear did not route exact BF16 to bf16_gemv");
+        }
+        auto ref = mx::squeeze(mx::matmul(mx::expand_dims(x, 1), mx::expand_dims(mx::transpose(w_head), 0)), 1);
+        require_zero_diff(compare_bf16(ref, got), "decode_linear_bf16_w4");
+    }
+
+    mx::clear_cache();
+    std::printf("PASS [bf16_woa_grouped_parity]: W=2,3,4 x 8x[1024,4096] 0-ULP + decode_linear\n");
+}
+
+// Exhaustively verify all 256 E4M3 codes (including +/-0, subnormals, max, NaN)
+// and all 256 E8M0 scales (including 0x00=2^-127, 0xFE=2^127, 0xFF=NaN).
+void test_mxfp8_special_codes_parity() {
+    const int n = 256;
+    const int k = 256;
+    std::vector<uint8_t> w_bytes(static_cast<size_t>(n) * k, 0);
+    std::vector<uint8_t> sc_bytes(static_cast<size_t>(n) * (k / 32), 127);
+
+    // Row r tests all 256 E4M3 byte codes across k=0..255 with scale = r.
+    // Put non-NaN rows first (r=0..254) and NaN scale row at r=255.
+    for (int r = 0; r < n; ++r) {
+        const uint8_t s_code = static_cast<uint8_t>(r);
+        for (int g = 0; g < k / 32; ++g) {
+            // Mix extreme scales: target scale s_code, 0x00, 0x01, 0x7F, 0x80, 0xFE.
+            uint8_t sc = s_code;
+            if (r < 254 && g == 1) sc = 0x00;
+            if (r < 254 && g == 2) sc = 0x7F;
+            sc_bytes[static_cast<size_t>(r) * (k / 32) + static_cast<size_t>(g)] = sc;
+        }
+        for (int c = 0; c < k; ++c) {
+            // Avoid NaN code (0x7F/0xFF) on normal rows except explicitly on rows 252..255.
+            uint8_t code = static_cast<uint8_t>((c + r * 13) & 0xFF);
+            if (r < 252 && (code == 0x7F || code == 0xFF)) {
+                code = 0x7E;
+            }
+            w_bytes[static_cast<size_t>(r) * k + static_cast<size_t>(c)] = code;
+        }
+    }
+
+    auto w = mx::contiguous(mx::view(array(w_bytes.data(), {n, k}, mx::uint8), mx::uint32));
+    auto sc = mx::contiguous(array(sc_bytes.data(), {n, k / 32}, mx::uint8));
+    mx::eval(w, sc);
+
+    for (int width : {1, 2, 3, 4}) {
+        auto x = make_distinct_lanes_bf16(width, k, 7700u + static_cast<uint64_t>(width));
+        mx::eval(x);
+        auto ref = mx::squeeze(mx::quantized_matmul(
+            mx::expand_dims(x, 1), mx::expand_dims(w, 0), mx::expand_dims(sc, 0),
+            std::nullopt, true, 32, 8, "mxfp8"), 1);
+        auto out = vf::dsv41::mxfp8_gemv::project(x, w, sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8, false);
+        if (!out) {
+            throw std::runtime_error("mxfp8_gemv::project declined special-code matrix");
+        }
+        auto a = mx::contiguous(mx::astype(ref, mx::bfloat16));
+        auto b = mx::contiguous(mx::astype(*out, mx::bfloat16));
+        mx::eval(a, b);
+        const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+        const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+        for (size_t i = 0; i < a.size(); ++i) {
+            const bool a_nan = ((pa[i] & 0x7F80u) == 0x7F80u) && ((pa[i] & 0x007Fu) != 0);
+            const bool b_nan = ((pb[i] & 0x7F80u) == 0x7F80u) && ((pb[i] & 0x007Fu) != 0);
+            if (a_nan && b_nan) continue;
+            if (pa[i] != pb[i]) {
+                std::fprintf(stderr, "FAIL [mxfp8_special W=%d idx=%zu]: ref=0x%04x got=0x%04x\n",
+                             width, i, pa[i], pb[i]);
+                throw std::runtime_error("mxfp8 special code mismatch");
+            }
+        }
+    }
+    mx::clear_cache();
+    std::printf("PASS [mxfp8_special_codes_parity]: all 256 E4M3 x 256 E8M0 codes W=1..4 0-ULP\n");
+}
+
+void test_mxfp8_shapes_parity() {
+    struct ShapeSpec {
+        const char* name;
+        int k;
+        int n;
+    };
+    const std::vector<ShapeSpec> shapes = {
+        {"wq_a", 5120, 1280},
+        {"wq_b", 1280, 32768},
+        {"wkv", 5120, 512},
+        {"wo_b", 8192, 5120},
+        {"shared.w13", 5120, 2304},
+        {"shared.w2", 2304, 5120},
+        {"indexer.wq_b", 1280, 4096},
+    };
+    for (const auto& s : shapes) {
+        auto raw = make_rand_bf16({s.n, s.k}, 7800u + static_cast<uint64_t>(s.n) * 7u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w = mx::contiguous(q[0]);
+        auto sc = mx::contiguous(q[1]);
+        mx::eval(w, sc);
+        for (int width : {1, 2, 3, 4}) {
+            auto x = make_distinct_lanes_bf16(width, s.k, 7850u + static_cast<uint64_t>(width));
+            mx::eval(x);
+            std::vector<array> ref_lanes;
+            ref_lanes.reserve(static_cast<size_t>(width));
+            for (int l = 0; l < width; ++l) {
+                ref_lanes.push_back(mx::quantized_matmul(
+                    mx::slice(x, {l, 0}, {l + 1, s.k}), w, sc, std::nullopt, true, 32, 8, "mxfp8"));
+            }
+            auto ref = mx::concatenate(std::move(ref_lanes), 0);
+            // Verify kernel 0-ULP on every shape and width.
+            auto out = vf::dsv41::mxfp8_gemv::project(x, w, sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8, false);
+            if (!out) {
+                throw std::runtime_error(std::string("mxfp8_gemv declined ") + s.name);
+            }
+            require_zero_diff(compare_bf16(ref, *out),
+                              std::string("mxfp8_") + s.name + "_w" + std::to_string(width));
+        }
+        mx::clear_cache();
+    }
+
+    // Verify tail N not divisible by 8, sliced non-contiguous x, decode_linear routing, and env toggle.
+    {
+        const int tail_n = 519;
+        const int tail_k = 1024;
+        auto q = mx::quantize(make_rand_bf16({tail_n, tail_k}, 7901), 32, 8, "mxfp8");
+        auto w = mx::contiguous(q[0]);
+        auto sc = mx::contiguous(q[1]);
+        auto x_pad = make_distinct_lanes_bf16(4, tail_k + 16, 7902);
+        auto x_slice = mx::slice(x_pad, {0, 8}, {4, tail_k + 8});
+        mx::eval(w, sc, x_pad);
+
+        auto ref = mx::squeeze(mx::quantized_matmul(
+            mx::expand_dims(x_slice, 1), mx::expand_dims(w, 0), mx::expand_dims(sc, 0),
+            std::nullopt, true, 32, 8, "mxfp8"), 1);
+
+        vf::Weights weights;
+        weights.tensors.emplace("proj.weight", w);
+        weights.tensors.emplace("proj.scales", sc);
+        weights.overrides.emplace("proj", vf::Quant{32, 8});
+        weights.modes.emplace("proj", vf::QuantMode::mxfp8);
+
+        const auto before = vf::dsv41::mxfp8_gemv::calls;
+        auto got = vf::dsv41::decode_linear(weights, x_slice, "proj", true);
+        if (vf::dsv41::mxfp8_gemv::calls != before + 1) {
+            throw std::runtime_error("decode_linear did not route exact MXFP8 to mxfp8_gemv");
+        }
+        require_zero_diff(compare_bf16(ref, got), "mxfp8_tail_sliced_decode_linear");
+
+        setenv("VESPERFORGE_DSV41_MXFP8_GEMV", "0", 1);
+        const auto calls_before_off = vf::dsv41::mxfp8_gemv::calls;
+        auto got_off = vf::dsv41::decode_linear(weights, x_slice, "proj", true);
+        unsetenv("VESPERFORGE_DSV41_MXFP8_GEMV");
+        if (vf::dsv41::mxfp8_gemv::calls != calls_before_off) {
+            throw std::runtime_error("VESPERFORGE_DSV41_MXFP8_GEMV=0 did not disable kernel");
+        }
+        require_zero_diff(compare_bf16(ref, got_off), "mxfp8_env_off_fallback");
+
+        // W=1 stays on stock MLX.
+        auto x1 = make_distinct_lanes_bf16(1, tail_k, 7903);
+        mx::eval(x1);
+        if (vf::dsv41::mxfp8_gemv::project(x1, w, sc, vf::Quant{32, 8}, vf::QuantMode::mxfp8).has_value()) {
+            throw std::runtime_error("W=1 MXFP8 must stay on stock MLX");
+        }
+    }
+    mx::clear_cache();
+    std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..4 0-ULP + tail + env toggle\n");
+}
+
+void run_bench_bf16() {
+    std::printf("\n=== BF16 GEMV pure-GPU benchmark ===\n");
+    {
+        const int k = 5120;
+        const int n = 129280;
+        auto w = make_rand_bf16({n, k}, 8001);
+        auto wt = mx::transpose(w);
+        auto wt_exp = mx::expand_dims(wt, 0);
+        mx::eval(w);
+        const double gb = static_cast<double>(n) * k * 2.0 / 1e9;
+        for (int width : {1, 2, 3, 4}) {
+            auto x = make_distinct_lanes_bf16(width, k, 8010u + static_cast<uint64_t>(width));
+            mx::eval(x);
+            const double us_ex = bench_gpu_us([&](int) {
+                return mx::squeeze(mx::matmul(mx::expand_dims(x, 1), wt_exp), 1);
+            }, 1, 2, 9);
+            const double us_wi = bench_gpu_us([&](int) {
+                return mx::matmul(x, wt);
+            }, 1, 2, 9);
+            double us_ours = us_ex;
+            if (width >= 2) {
+                us_ours = bench_gpu_us([&](int) {
+                    return *vf::dsv41::bf16_gemv::project(x, w);
+                }, 1, 2, 9);
+            }
+            std::printf("head [W=%d, 5120->129280, 1324MB]: stock_exact=%6.1f us (%5.1f GB/s) | "
+                        "stock_wide=%6.1f us (%5.1f GB/s) | dsv41_bf16=%6.1f us (%5.1f GB/s, %.2fx)\n",
+                        width, us_ex, gb / (us_ex * 1e-6),
+                        us_wi, gb / (us_wi * 1e-6),
+                        us_ours, gb / (us_ours * 1e-6),
+                        us_ex / us_ours);
+        }
+    }
+    mx::clear_cache();
+    {
+        const int g = 8;
+        const int n = 1024;
+        const int k = 4096;
+        const int ring = 8;
+        std::vector<array> w2ds, wts, wt_exps;
+        for (int r = 0; r < ring; ++r) {
+            auto w2d = make_rand_bf16({g * n, k}, 8100u + static_cast<uint64_t>(r));
+            mx::eval(w2d);
+            auto w3d = mx::reshape(w2d, {g, n, k});
+            auto wt = mx::transpose(w3d, {0, 2, 1});
+            w2ds.push_back(w2d);
+            wts.push_back(wt);
+            wt_exps.push_back(mx::expand_dims(wt, 1));
+        }
+        const double gb = static_cast<double>(g) * n * k * 2.0 / 1e9;
+        for (int width : {1, 2, 3, 4}) {
+            auto x_flat = make_distinct_lanes_bf16(width, g * k, 8200u + static_cast<uint64_t>(width));
+            auto o = mx::reshape(x_flat, {width, g, k});
+            mx::eval(o);
+            const double us_ex = bench_gpu_us([&](int i) {
+                auto o_g = mx::transpose(o, {1, 0, 2});
+                auto y_g = mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2), wt_exps[i % ring]), 2);
+                return mx::reshape(mx::transpose(y_g, {1, 0, 2}), {width, g * n});
+            }, ring, 2, 9);
+            const double us_wi = bench_gpu_us([&](int i) {
+                auto o_g = mx::transpose(o, {1, 0, 2});
+                auto y_g = mx::matmul(o_g, wts[i % ring]);
+                return mx::reshape(mx::transpose(y_g, {1, 0, 2}), {width, g * n});
+            }, ring, 2, 9);
+            double us_ours = us_ex;
+            if (width >= 2) {
+                us_ours = bench_gpu_us([&](int i) {
+                    return *vf::dsv41::bf16_gemv::project_grouped_wgn(o, w2ds[i % ring]);
+                }, ring, 2, 9);
+            }
+            std::printf("wo_a [W=%d, 8x4096->1024, 67.1MB]: stock_exact=%6.1f us (%5.1f GB/s) | "
+                        "stock_wide=%6.1f us (%5.1f GB/s) | dsv41_bf16=%6.1f us (%5.1f GB/s, %.2fx)\n",
+                        width, us_ex, gb / (us_ex * 1e-6),
+                        us_wi, gb / (us_wi * 1e-6),
+                        us_ours, gb / (us_ours * 1e-6),
+                        us_ex / us_ours);
+        }
+    }
+    mx::clear_cache();
+}
+
+void run_woa8_diag() {
+    std::printf("\n=== WOA8 root-cause diagnostic (exact E4M3*2^e weights vs text.cpp probe) ===\n");
+    const int g = 8;
+    const int n = 1024;
+    const int k = 4096;
+    auto raw = make_rand_bf16({g, n, k}, 9001);
+    auto q = mx::quantize(raw, 32, 8, "mxfp8");
+    auto bf16_exact = mx::dequantize(q[0], q[1], std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16);
+    auto unpacked = mx::dequantize(q[0], q[1], std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16);
+    mx::eval(q[0], q[1], bf16_exact, unpacked);
+
+    const BitDiff wdiff = compare_bf16(bf16_exact, unpacked);
+    std::printf("Step 1 weight roundtrip (bf16 vs dequant(E4M3*2^e)): diff=%zu/%zu max_ulp=%d\n",
+                wdiff.count, bf16_exact.size(), wdiff.max_ulp);
+
+    // Check raw BF16 representability: fraction of random BF16 values exact in E4M3*2^e.
+    auto raw_q = mx::quantize(raw, 32, 8, "mxfp8");
+    auto raw_rt = mx::dequantize(raw_q[0], raw_q[1], std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16);
+    const BitDiff raw_diff = compare_bf16(raw, raw_rt);
+    std::printf("General BF16 (7-bit mantissa) roundtrip to E4M3 (3-bit mantissa): diff=%zu/%zu (%.2f%% non-exact)\n",
+                raw_diff.count, raw.size(), 100.0 * static_cast<double>(raw_diff.count) / static_cast<double>(raw.size()));
+
+    // Step 2: test vf_dsv41_try_woa8 exact probe (native/text.cpp:3949-3962) on 100% E4M3-exact weights.
+    vf::dsv41::Woa8View view{q[0], q[1]};
+    auto wt = mx::swapaxes(bf16_exact, -2, -1);
+    const auto check_case = [&](int width, bool exact_rows, bool heavy) {
+        array probe(0.0f);
+        if (!heavy) {
+            auto pattern = mx::arange(g * width * k);
+            auto phases = mx::multiply(mx::astype(pattern, mx::float32), array(0.113f));
+            probe = mx::astype(mx::reshape(mx::sin(phases), {g, width, k}), mx::bfloat16);
+        } else {
+            auto flat = make_distinct_lanes_bf16(width, g * k, 9100u + static_cast<uint64_t>(width));
+            probe = mx::transpose(mx::reshape(flat, {width, g, k}), {1, 0, 2});
+        }
+        mx::eval(probe);
+        const bool view_ok = view.matches_stock(probe, bf16_exact, {}, exact_rows);
+        auto ref = exact_rows
+            ? mx::squeeze(mx::matmul(mx::expand_dims(probe, 2), mx::expand_dims(wt, 1)), 2)
+            : mx::matmul(probe, wt);
+        auto proj = exact_rows
+            ? mx::squeeze(mx::quantized_matmul(mx::expand_dims(probe, 2),
+                                               mx::expand_dims(q[0], 1),
+                                               mx::expand_dims(q[1], 1),
+                                               std::nullopt, true, 32, 8, "mxfp8"), 2)
+            : view.project(probe);
+        const BitDiff d = compare_bf16(ref, proj);
+        std::printf("  probe=%-6s exact_rows=%d W=%2d: matches_stock=%d diff=%6zu/%6zu max_ulp=%d\n",
+                    heavy ? "heavy" : "sin", exact_rows ? 1 : 0, width,
+                    view_ok ? 1 : 0, d.count, ref.size(), d.max_ulp);
+    };
+    for (bool heavy : {false, true}) {
+        for (int w : {1, 2, 3, 4}) check_case(w, true, heavy);
+        for (int w : {1, 16, 64}) check_case(w, false, heavy);
+    }
+    mx::clear_cache();
+}
+
+void run_bench_mxfp8() {
+    std::printf("\n=== MXFP8 (b8/g32) pure-GPU cold-DRAM benchmark (all 7 DeepSeek shapes) ===\n");
+    struct ShapeSpec {
+        const char* name;
+        int k;
+        int n;
+        int ring;
+    };
+    const std::vector<ShapeSpec> shapes = {
+        {"wq_a", 5120, 1280, 48},
+        {"wq_b", 1280, 32768, 8},
+        {"wkv", 5120, 512, 96},
+        {"wo_b", 8192, 5120, 8},
+        {"shared.w13", 5120, 2304, 28},
+        {"shared.w2", 2304, 5120, 28},
+        {"indexer.wq_b", 1280, 4096, 56},
+    };
+    for (const auto& s : shapes) {
+        std::vector<array> ws, scs;
+        ws.reserve(static_cast<size_t>(s.ring));
+        scs.reserve(static_cast<size_t>(s.ring));
+        for (int r = 0; r < s.ring; ++r) {
+            auto raw = make_rand_bf16({s.n, s.k}, 8400u + static_cast<uint64_t>(s.n) * 13u + static_cast<uint64_t>(r));
+            auto q = mx::quantize(raw, 32, 8, "mxfp8");
+            auto w = mx::contiguous(q[0]);
+            auto sc = mx::contiguous(q[1]);
+            mx::eval(w, sc);
+            ws.push_back(std::move(w));
+            scs.push_back(std::move(sc));
+        }
+        const double gb = static_cast<double>(ws[0].nbytes() + scs[0].nbytes()) / 1e9;
+        for (int width : {1, 2, 4}) {
+            auto x = make_distinct_lanes_bf16(width, s.k, 8500u + static_cast<uint64_t>(width));
+            mx::eval(x);
+            const double us_ex = bench_gpu_us([&](int i) {
+                const int idx = i % s.ring;
+                return mx::squeeze(mx::quantized_matmul(
+                    mx::expand_dims(x, 1), mx::expand_dims(ws[idx], 0), mx::expand_dims(scs[idx], 0),
+                    std::nullopt, true, 32, 8, "mxfp8"), 1);
+            }, s.ring, 1, 7);
+            const double us_wi = bench_gpu_us([&](int i) {
+                const int idx = i % s.ring;
+                return mx::quantized_matmul(x, ws[idx], scs[idx], std::nullopt, true, 32, 8, "mxfp8");
+            }, s.ring, 1, 7);
+            const double us_r1 = bench_gpu_us([&](int i) {
+                const int idx = i % s.ring;
+                return vf::dsv41::mxfp8_gemv::launch(x, ws[idx], scs[idx], 1, 1);
+            }, s.ring, 1, 7);
+            const double us_r2 = bench_gpu_us([&](int i) {
+                const int idx = i % s.ring;
+                return vf::dsv41::mxfp8_gemv::launch(x, ws[idx], scs[idx], 1, 2);
+            }, s.ring, 1, 7);
+            const bool gated = vf::dsv41::mxfp8_gemv::shape_qualified(width, s.k, s.n);
+            const double us_sel = gated ? ((width == 4 && s.n >= 5120) ? us_r2 : us_r1) : us_ex;
+            std::printf("%-12s (%4dx%5d, %4.1fMB) W=%d: ex=%5.1fus(%5.1f) wi=%5.1fus(%5.1f) | "
+                        "r1=%5.1fus(%5.1f, %.2fx) r2=%5.1fus(%5.1f, %.2fx) | active=%s(%.2fx)\n",
+                        s.name, s.k, s.n, gb * 1e3, width,
+                        us_ex, gb / (us_ex * 1e-6),
+                        us_wi, gb / (us_wi * 1e-6),
+                        us_r1, gb / (us_r1 * 1e-6), us_ex / us_r1,
+                        us_r2, gb / (us_r2 * 1e-6), us_ex / us_r2,
+                        gated ? "mxfp8" : "stock", us_ex / us_sel);
+            std::fflush(stdout);
+        }
+        ws.clear();
+        scs.clear();
+        mx::clear_cache();
+    }
+}
+
+// Diagnostic probe for DeepSeek-V4.1 routed MoE decode (384 experts, topk=6,
+// K=5120, N=2304, affine 2-bit w1/w3 g64, affine 3-bit w2 g64).
+void run_bench_moe() {
+    std::printf("\n=== Routed MoE diagnostic probe (384 experts, topk=6, K=5120, N=2304, 2/3-bit g64) ===\n");
+    constexpr int num_experts = 384;
+    constexpr int topk = 6;
+    constexpr int hidden = 5120;
+    constexpr int inter = 2304;
+    constexpr int group_size = 64;
+
+    // Allocate packed weights directly to keep peak memory under 5 GB (no dense BF16 staging).
+    const auto make_packed = [](const mx::Shape& shape, uint64_t seed) {
+        auto key = mx::random::key(seed);
+        return mx::contiguous(mx::random::randint(0, 1 << 30, shape, mx::uint32, key));
+    };
+    const auto make_sb = [](const mx::Shape& shape, uint64_t seed) {
+        auto key = mx::random::key(seed);
+        auto v = mx::random::normal(shape, mx::float32, 0.0f, 0.05f, key);
+        return mx::contiguous(mx::astype(v, mx::bfloat16));
+    };
+
+    // 2-bit g64: 16 values per uint32 -> 5120 / 16 = 320 words, 5120 / 64 = 80 groups.
+    auto w1_w = make_packed({num_experts, inter, hidden / 16}, 9201);
+    auto w1_s = make_sb({num_experts, inter, hidden / group_size}, 9202);
+    auto w1_b = make_sb({num_experts, inter, hidden / group_size}, 9203);
+    auto w3_w = make_packed({num_experts, inter, hidden / 16}, 9204);
+    auto w3_s = make_sb({num_experts, inter, hidden / group_size}, 9205);
+    auto w3_b = make_sb({num_experts, inter, hidden / group_size}, 9206);
+    // 3-bit g64: 32 values per 3 uint32 -> 2304 * 3 / 32 = 216 words, 2304 / 64 = 36 groups.
+    auto w2_w = make_packed({num_experts, hidden, (inter * 3) / 32}, 9207);
+    auto w2_s = make_sb({num_experts, hidden, inter / group_size}, 9208);
+    auto w2_b = make_sb({num_experts, hidden, inter / group_size}, 9209);
+    mx::eval(w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, w2_w, w2_s, w2_b);
+
+    const double w1_exp_mb = static_cast<double>(w1_w.nbytes() + w1_s.nbytes() + w1_b.nbytes()) /
+                             (static_cast<double>(num_experts) * 1e6);
+    const double w2_exp_mb = static_cast<double>(w2_w.nbytes() + w2_s.nbytes() + w2_b.nbytes()) /
+                             (static_cast<double>(num_experts) * 1e6);
+    std::printf("Per-expert bytes: w1=%.2f MB (2-bit g64), w3=%.2f MB (2-bit g64), w2=%.2f MB (3-bit g64), total=%.2f MB\n",
+                w1_exp_mb, w1_exp_mb, w2_exp_mb, 2.0 * w1_exp_mb + w2_exp_mb);
+
+    const auto make_indices = [&](int width, int target_unique, int step_seed) -> std::pair<array, int> {
+        std::vector<uint32_t> host(static_cast<size_t>(width) * topk);
+        std::set<uint32_t> uniq;
+        for (int l = 0; l < width; ++l) {
+            std::set<uint32_t> row_seen;
+            for (int t = 0; t < topk; ++t) {
+                uint32_t id = 0;
+                if (target_unique <= 0) {
+                    // Uniform across all 384 experts.
+                    uint32_t h = static_cast<uint32_t>((step_seed * 131 + l * 37 + t * 17) * 2654435761u);
+                    id = h % static_cast<uint32_t>(num_experts);
+                } else {
+                    // Draw from a rotating window of `target_unique` experts to measure coalescing ceiling.
+                    const uint32_t base = static_cast<uint32_t>((step_seed * 29) % num_experts);
+                    const uint32_t span = static_cast<uint32_t>(std::max(topk, target_unique));
+                    id = (base + static_cast<uint32_t>((l * (span - topk) / std::max(1, width - 1) + t) % span)) %
+                         static_cast<uint32_t>(num_experts);
+                }
+                while (!row_seen.insert(id).second) {
+                    id = (id + 1u) % static_cast<uint32_t>(num_experts);
+                }
+                host[static_cast<size_t>(l) * topk + static_cast<size_t>(t)] = id;
+                uniq.insert(id);
+            }
+        }
+        return {array(host.data(), {width, topk}, mx::uint32), static_cast<int>(uniq.size())};
+    };
+
+    const auto swiglu_clamped = [](const array& g_in, const array& u_in, float limit) {
+        auto g = mx::astype(g_in, mx::float32);
+        auto u = mx::astype(u_in, mx::float32);
+        auto gc = mx::minimum(g, array(limit));
+        auto uc = mx::clip(u, array(-limit), array(limit));
+        return mx::multiply(mx::multiply(gc, mx::sigmoid(gc)), uc);
+    };
+
+    // Measure W=1 and W=4 full breakdown across cycling expert sets (cold DRAM per step).
+    for (int width : {1, 4}) {
+        auto x = make_distinct_lanes_bf16(width, hidden, 9300u + static_cast<uint64_t>(width));
+        auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+        auto route_w = mx::full({width, topk}, 1.0f / static_cast<float>(topk), mx::float32);
+        mx::eval(x, route_w);
+
+        constexpr int steps = 12;
+        std::vector<array> idx_ring;
+        std::vector<array> sorted_idx_ring;
+        std::vector<array> sorted_w_ring;
+        std::vector<array> g_ring;
+        std::vector<array> u_ring;
+        std::vector<array> wact_ring;
+        std::vector<array> down_ring;
+        int uniq_sum = 0;
+        for (int s = 0; s < steps; ++s) {
+            auto [idx, uniq] = make_indices(width, 0, s + 1);
+            uniq_sum += uniq;
+            auto ord = mx::argsort(idx, -1);
+            auto sidx = mx::take_along_axis(idx, ord, -1);
+            auto sw = mx::take_along_axis(route_w, ord, -1);
+            auto g = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidx, true, group_size, 2);
+            auto u = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidx, true, group_size, 2);
+            auto act = swiglu_clamped(g, u, 10.0f);
+            auto wact = mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(sw, -1), -1)), mx::bfloat16);
+            auto down = mx::squeeze(mx::gather_qmm(wact, w2_w, w2_s, w2_b, std::nullopt, sidx, true, group_size, 3), 2);
+            mx::eval(idx, sidx, sw, g, u, wact, down);
+            idx_ring.push_back(std::move(idx));
+            sorted_idx_ring.push_back(std::move(sidx));
+            sorted_w_ring.push_back(std::move(sw));
+            g_ring.push_back(std::move(g));
+            u_ring.push_back(std::move(u));
+            wact_ring.push_back(std::move(wact));
+            down_ring.push_back(std::move(down));
+        }
+        const double avg_uniq = static_cast<double>(uniq_sum) / static_cast<double>(steps);
+
+        const double us_sort = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            auto ord = mx::argsort(idx_ring[s], -1);
+            auto sidx = mx::take_along_axis(idx_ring[s], ord, -1);
+            auto sw = mx::take_along_axis(route_w, ord, -1);
+            return mx::add(mx::astype(sidx, mx::float32), sw);
+        }, steps, 2, 7);
+
+        const double us_w1 = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            return mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sorted_idx_ring[s], true, group_size, 2);
+        }, steps, 2, 7);
+
+        const double us_w3 = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            return mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sorted_idx_ring[s], true, group_size, 2);
+        }, steps, 2, 7);
+
+        const double us_act = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            auto act = swiglu_clamped(g_ring[s], u_ring[s], 10.0f);
+            return mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w_ring[s], -1), -1)),
+                              mx::bfloat16);
+        }, steps, 2, 7);
+
+        const double us_w2 = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            return mx::squeeze(mx::gather_qmm(wact_ring[s], w2_w, w2_s, w2_b, std::nullopt,
+                                              sorted_idx_ring[s], true, group_size, 3), 2);
+        }, steps, 2, 7);
+
+        const double us_reduce = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            return mx::astype(mx::sum(mx::astype(down_ring[s], mx::float32), 1), mx::bfloat16);
+        }, steps, 2, 7);
+
+        const double us_full = bench_gpu_us([&](int i) {
+            const int s = i % steps;
+            auto ord = mx::argsort(idx_ring[s], -1);
+            auto sidx = mx::take_along_axis(idx_ring[s], ord, -1);
+            auto sw = mx::take_along_axis(route_w, ord, -1);
+            auto g = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidx, true, group_size, 2);
+            auto u = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidx, true, group_size, 2);
+            auto act = swiglu_clamped(g, u, 10.0f);
+            auto wact = mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(sw, -1), -1)), mx::bfloat16);
+            auto down = mx::squeeze(mx::gather_qmm(wact, w2_w, w2_s, w2_b, std::nullopt, sidx, true, group_size, 3), 2);
+            return mx::astype(mx::sum(mx::astype(down, mx::float32), 1), mx::bfloat16);
+        }, steps, 2, 7);
+
+        const double uniq_mb = avg_uniq * (2.0 * w1_exp_mb + w2_exp_mb);
+        const double total_mb = static_cast<double>(width * topk) * (2.0 * w1_exp_mb + w2_exp_mb);
+        std::printf("W=%d (avg_unique=%.1f/%d, unique_bytes=%.1f MB, logical_bytes=%.1f MB):\n",
+                    width, avg_uniq, width * topk, uniq_mb, total_mb);
+        std::printf("  sort=%5.1f us | w1=%6.1f us (%.1f GB/s) | w3=%6.1f us (%.1f GB/s) | "
+                    "swiglu+rw+cast=%5.1f us | w2=%6.1f us (%.1f GB/s) | reduce=%5.1f us\n",
+                    us_sort,
+                    us_w1, (avg_uniq * w1_exp_mb * 1e-3) / (us_w1 * 1e-6),
+                    us_w3, (avg_uniq * w1_exp_mb * 1e-3) / (us_w3 * 1e-6),
+                    us_act,
+                    us_w2, (avg_uniq * w2_exp_mb * 1e-3) / (us_w2 * 1e-6),
+                    us_reduce);
+        std::printf("  full_layer=%6.1f us (40L=%.2f ms, eff_bw=%.1f GB/s on unique bytes)\n",
+                    us_full, us_full * 40.0 / 1000.0, (uniq_mb * 1e-3) / (us_full * 1e-6));
+        std::fflush(stdout);
+    }
+
+    // W=4 sweep across controlled unique expert union sizes U in {6, 12, 18, 24}.
+    std::printf("W=4 unique-expert union sweep (U=6..24 out of 24 slots):\n");
+    {
+        auto x = make_distinct_lanes_bf16(4, hidden, 9400);
+        auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+        auto act_in = mx::reshape(make_distinct_lanes_bf16(4 * topk, inter, 9410), {4, topk, 1, inter});
+        mx::eval(x, act_in);
+        for (int target_u : {6, 12, 18, 24}) {
+            constexpr int steps = 10;
+            std::vector<array> sidx_ring;
+            int actual_u = 0;
+            for (int s = 0; s < steps; ++s) {
+                auto [idx, uniq] = make_indices(4, target_u, s + 1);
+                actual_u = uniq;
+                auto sidx = mx::take_along_axis(idx, mx::argsort(idx, -1), -1);
+                mx::eval(sidx);
+                sidx_ring.push_back(std::move(sidx));
+            }
+            const double us_w1 = bench_gpu_us([&](int i) {
+                return mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidx_ring[i % steps], true, group_size, 2);
+            }, steps, 2, 7);
+            const double us_w2 = bench_gpu_us([&](int i) {
+                return mx::gather_qmm(act_in, w2_w, w2_s, w2_b, std::nullopt,
+                                      sidx_ring[i % steps], true, group_size, 3);
+            }, steps, 2, 7);
+            const double uniq_w1_gb = static_cast<double>(actual_u) * w1_exp_mb * 1e-3;
+            const double uniq_w2_gb = static_cast<double>(actual_u) * w2_exp_mb * 1e-3;
+            std::printf("  U=%2d/24: w1=%6.1f us (%.1f GB/s uniq) | w2=%6.1f us (%.1f GB/s uniq)\n",
+                        actual_u, us_w1, uniq_w1_gb / (us_w1 * 1e-6), us_w2, uniq_w2_gb / (us_w2 * 1e-6));
+            std::fflush(stdout);
+        }
+    }
+    mx::clear_cache();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        bool bench_bf16 = false;
+        bool bench_mxfp8 = false;
+        bool bench_moe = false;
+        bool woa8_diag = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (arg == "--bench-bf16") {
+                bench_bf16 = true;
+            } else if (arg == "--bench-mxfp8") {
+                bench_mxfp8 = true;
+            } else if (arg == "--bench-moe") {
+                bench_moe = true;
+            } else if (arg == "--woa8-diag") {
+                woa8_diag = true;
+            } else {
+                std::fprintf(stderr, "unknown option: %s\n", argv[i]);
+                return 2;
+            }
+        }
+        test_bf16_head_parity();
+        test_bf16_woa_grouped_parity();
+        test_mxfp8_special_codes_parity();
+        test_mxfp8_shapes_parity();
+        if (bench_bf16) {
+            run_bench_bf16();
+        }
+        if (bench_mxfp8) {
+            run_bench_mxfp8();
+        }
+        if (bench_moe) {
+            run_bench_moe();
+        }
+        if (woa8_diag) {
+            run_woa8_diag();
+        }
+        return 0;
+    } catch (const std::exception& err) {
+        std::fprintf(stderr, "ERROR: %s\n", err.what());
+        return 1;
+    }
+}

@@ -12,7 +12,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -923,6 +923,14 @@ impl RowTableReader {
     }
 
     pub fn with_cache_budget(specs: &[RowTableSpec], bytes: u64) -> io::Result<Self> {
+        Self::with_cache_budget_with_opener(specs, bytes, |path| File::open(path))
+    }
+
+    pub(crate) fn with_cache_budget_with_opener(
+        specs: &[RowTableSpec],
+        bytes: u64,
+        mut open: impl FnMut(&Path) -> io::Result<File>,
+    ) -> io::Result<Self> {
         let mut pool = FilePool::default();
         let mut tables = HashMap::new();
         let mut width = 0;
@@ -933,7 +941,7 @@ impl RowTableReader {
             let mut row_bytes = 0usize;
             let mut files = Vec::with_capacity(spec.extents.len());
             for extent in &spec.extents {
-                let file = File::open(&extent.path)?;
+                let file = open(&extent.path)?;
                 let len = file.metadata()?.len();
                 let end = extent
                     .offset(spec.rows - 1)

@@ -48,9 +48,10 @@ DeepSeek-V4.1-Flash batches decode across up to four lanes. Prefill uses
 matrix multiplication at each lane's scheduled chunk boundaries. The
 `auto` plan can combine those chunks in a shared-weight prefill cohort.
 `exact` combines chunks of at least 128 tokens per lane and runs shorter
-chunks individually. The default prefill evaluates the entire text trunk. `VESPERFORGE_DSV41_CONE=1`
-enables midpoint replay and flushes its tail before a canonical anchor,
-decode or a savepoint. DeepSeek anchors store the SWA rings, unfinished
+chunks individually. By default, prefill skips expired upper decoder layers
+outside the trailing replay window and replays the midpoint ring before a
+canonical anchor, decode or a savepoint. Set `VESPERFORGE_DSV41_CONE=0` to
+evaluate the full trunk on every chunk for A/B comparison. DeepSeek anchors store the SWA rings, unfinished
 ratio-2 rows, Engram history and RNG state. Global attention blocks and
 anchors both carry a version and checkpoint identity. The identity covers
 the Engram token compression map and row hash.

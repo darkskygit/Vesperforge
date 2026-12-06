@@ -154,11 +154,13 @@ fn stock_cone_and_woa8_match_across_processes() {
             .args([
                 "--exact",
                 "checkpoint_streaming_batch_and_snapshot_share_one_model",
+                "--nocapture",
             ])
             .env("VF_TEST_DEEPSEEK_TRUNK", &fixture.0)
             .env("VF_TEST_DEEPSEEK_TRACE", &trace)
             .env("VESPERFORGE_DSV41_CONE", cone)
             .env("VESPERFORGE_DSV41_WOA8", woa8)
+            .env("VESPERFORGE_DSV41_PROFILE", "1")
             .output()
             .unwrap();
         assert!(
@@ -166,6 +168,10 @@ fn stock_cone_and_woa8_match_across_processes() {
             "{}{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("dsv41 profile width=1 "),
+            "{variant} missed the native single-lane decode path"
         );
         serde_json::from_slice(&fs::read(trace).unwrap()).unwrap()
     };

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "moss.hpp"
+#include "moss_fp16.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -59,6 +61,7 @@ struct DitStepCursor {
     int skip_layer = -1;
     int pending_async = 0;
     ProjectionMode projection_mode = ProjectionMode::fp32;
+    bool fp16_sdpa = false;
     Array latent;
     Array image;
     Array x;
@@ -95,6 +98,7 @@ DitStepCursor begin_dit_step(
     float guidance,
     int skip_layer,
     ProjectionMode proj_mode,
+    bool fp16_sdpa,
     bool paired,
     bool record_residual,
     bool dump_step0);
@@ -111,7 +115,10 @@ bool advance_dit_blocks(
     DenoiseStats* stats,
     DitStepCursor& cursor,
     int max_blocks,
-    int& executed_blocks);
+    int& executed_blocks,
+    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
+    std::vector<Array>* proj_status_flags = nullptr,
+    std::vector<Array>* sdpa_ok_flags = nullptr);
 
 DitStepOutput finish_dit_step(
     const Weights& w,
@@ -223,6 +230,7 @@ public:
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing);
+    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_weight_cache(bool enabled) const;
 
     void gpu_fence() const;
     void restore_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes, bool is_block);
@@ -236,6 +244,7 @@ public:
 private:
     Weights dit_weights_;
     mutable std::optional<Weights> vae_weights_;
+    mutable std::unordered_map<std::string, fp16_nax::PrescaledTensor> fp16_weight_cache_;
     std::string vae_path_;
     DitConfig cfg_;
     DenoiseOptions options_;
@@ -278,6 +287,9 @@ public:
     size_t cached_steps() const { return cached_steps_; }
     size_t probe_fallbacks() const { return probe_fallbacks_; }
     size_t bf16_steps() const { return bf16_steps_; }
+    size_t fp16_proj_steps() const { return fp16_proj_steps_; }
+    size_t fp16_sdpa_steps() const { return fp16_sdpa_steps_; }
+    size_t nonfinite_fallbacks() const { return nonfinite_fallbacks_; }
     const DenoiseStats& stats() const { return stats_; }
     const std::optional<Array>& flow_cond_0() const { return flow_cond_0_; }
     const std::optional<Array>& flow_uncond_0() const { return flow_uncond_0_; }
@@ -292,6 +304,11 @@ private:
     bool paired_cfg_;
     bool use_d1c_;
     bool use_nax_f32_out_;
+    bool use_fp16_proj_;
+    bool use_fp16_sdpa_;
+    bool step_disable_fp16_sdpa_ = false;
+    bool fp16_ever_used_ = false;
+    bool stock_replayed_ = false;
     size_t fp32_edge_steps_;
     float cache_delta_;
     bool cache_enabled_;
@@ -302,7 +319,9 @@ private:
     DenoiserContext pos_ctx_;
     std::optional<DenoiserContext> neg_ctx_;
 
+    Array initial_noise_nchw_;
     Array latent_;
+    Array prev_latent_;
     std::optional<Array> image_;
     DitStepCursor cursor_;
     std::optional<DitStepCursor> neg_cursor_;
@@ -315,9 +334,16 @@ private:
     size_t cached_steps_ = 0;
     size_t probe_fallbacks_ = 0;
     size_t bf16_steps_ = 0;
+    size_t fp16_proj_steps_ = 0;
+    size_t fp16_sdpa_steps_ = 0;
+    size_t nonfinite_fallbacks_ = 0;
     DenoiseStats stats_;
+    std::vector<Array> step_proj_status_flags_;
+    std::vector<Array> step_sdpa_ok_flags_;
     std::optional<Array> flow_cond_0_;
     std::optional<Array> flow_uncond_0_;
+    std::optional<Array> prev_flow_cond_0_;
+    std::optional<Array> prev_flow_uncond_0_;
 
     struct ResidualSample {
         size_t step;

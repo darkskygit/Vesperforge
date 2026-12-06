@@ -52,7 +52,7 @@ everywhere.
 | Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, sharded), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
-| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), `mxfp8`/`mxfp4`/`nvfp4`, or `BF16`/`FP16` SafeTensors |
+| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3`-bit (`g64`), `mxfp8`/`mxfp4` (`g32`), or `BF16` SafeTensors |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
@@ -98,8 +98,8 @@ notes.
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| DeepSeek-V4.1-Flash | 200K | 1 | 671.8 | 16.62 | 208.52 | — | — | — |
-| DeepSeek-V4.1-Flash | 200K | 4 | 697.5 | 31.83 (32.00) | 216.45 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 1 | 1,327.0 | 23.41 | 211.45 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 4 | 1,358.5 | 50.61 (55.24) | 216.94 | — | — | — |
 | Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |
 | Qwen3.8-27B | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 | 833.1 | 5.21 (21.90) | 105.61 |
 
@@ -155,6 +155,8 @@ against oMLX `5,163` to `5,443 tok/s`:
 | --- | --- | --: | --: | --: | --: |
 | Qwen4-35B-A3B | 256K | 1 | 3,269.4 / 104.0 / 35.3 | 5,162.8 / 96.7 / 45.3 | oMLX Lightning: 4,914.6 / 91.9 / 45.3 |
 | Qwen4-35B-A3B | 128K | 4 | 3,843.1 / 229.2 / 41.1 | 5,443.4 / 46.7 / 52.0 | oMLX Lightning: >52 (aborted) |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | 128K | 1 | 4,374.8 / 69.5 / 34.0 | — | — |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | 128K | 4 | 4,497.5 / 105.1 (128.8) / 41.8 | — | — |
 | Qwen3.8-27B | 200K | 1 | 482.4 / 18.1 / 28.2 | 486.0 / 16.9 / 31.3 | — |
 | Qwen3.8-27B | 64K | 4 | 679.8 / 40.1 / 32.8 | 670.8 / 9.2 / 42.9 | `inferd` exact: 916.9 / 1.7 / 51.4 (`fast`: stopped at 51.4) |
 | MOSS-Image, 50 steps | 1024×1024 | 1 / 4 | 163.3s / 14.9 GiB, 169.5s / 14.1 GiB | — | — |
@@ -168,8 +170,8 @@ GGUF results and reproduction steps live in
 ## Install
 
 Prebuilt releases target Apple silicon on macOS 26.2 or newer and bundle Apple
-MLX `0.32.5` (`libmlx.dylib`, `mlx.metallib`); no Python or MLX install is
-needed.
+MLX `0.32.5` (`libmlx.dylib`, `mlx.metallib` and runtime Metal kernel headers);
+no Python or MLX install is needed.
 
 ```sh
 brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge
@@ -178,8 +180,9 @@ brew install vesperforge
 
 The archives are also attached to each
 [GitHub release](https://github.com/darkskygit/Vesperforge/releases):
-`bin/` holds the binaries and `lib/` the bundled MLX they load through
-`@executable_path/../lib`, so the unpacked directory can live anywhere.
+`bin/` holds the binaries, `lib/` the bundled MLX they load through
+`@executable_path/../lib`, and `include/` the runtime Metal headers compiled
+inline by custom kernels, so the unpacked directory can live anywhere.
 
 ### From source
 

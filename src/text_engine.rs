@@ -159,6 +159,9 @@ pub struct Facts {
     pub mtp_ready: bool,
     /// The prefill sits at a boundary whose snapshot records are not exported yet.
     pub capture_due: bool,
+    /// The shared prefill cohort whose deferred device state the lane still holds. The device
+    /// frees that state once no open lane reports the id.
+    pub prefill_cohort: Option<u64>,
 }
 
 /// The device side of a [`TextEngine`]: sessions in numbered slots. Every batched call
@@ -277,6 +280,8 @@ pub struct TextEngine {
     capture_cursor: usize,
     /// Decode minus prefill device time while both have work, in nanoseconds.
     balance: i128,
+    /// Lanes that failed in the last tick while their prefill cohort stayed held by peers.
+    failed_cohorts: Vec<(LaneId, u64)>,
 }
 
 impl TextEngine {
@@ -290,6 +295,7 @@ impl TextEngine {
             prefill_cursor: 0,
             capture_cursor: 0,
             balance: 0,
+            failed_cohorts: Vec::new(),
         }
     }
 
@@ -318,11 +324,23 @@ impl TextEngine {
         Ok((LaneId { slot: slot_id, generation: self.generation }, opened))
     }
 
-    /// Close a lane. An identifier of a closed lane is ignored.
-    pub fn release(&mut self, lane: LaneId) {
-        if self.lane(lane).is_some() {
-            self.close(lane.slot as usize);
-        }
+    /// Close a lane. Returns its shared prefill cohort id if surviving peers still
+    /// retain that cohort's deferred workspace.
+    pub fn release(&mut self, lane: LaneId) -> Option<u64> {
+        self.lane(lane)?;
+        self.close(lane.slot as usize)
+    }
+
+    /// Take the retained cohort id of a lane that failed during the last tick.
+    pub fn take_retained_cohort(&mut self, lane: LaneId) -> Option<u64> {
+        let pos = self.failed_cohorts.iter().position(|&(id, _)| id == lane)?;
+        let (_, cid) = self.failed_cohorts.swap_remove(pos);
+        self.cohort_active(cid).then_some(cid)
+    }
+
+    /// Whether any open lane still holds the deferred device state of `cohort`.
+    pub fn cohort_active(&self, cohort: u64) -> bool {
+        self.open_slots().any(|slot| self.device.facts(slot).prefill_cohort == Some(cohort))
     }
 
     /// A stalled lane joins no device call until it is resumed.
@@ -440,14 +458,20 @@ impl TextEngine {
         self.lanes[slot].as_mut().expect("open lane")
     }
 
-    fn close(&mut self, slot: usize) {
+    /// Close a slot. Returns its prefill cohort id if open peers still hold that cohort.
+    fn close(&mut self, slot: usize) -> Option<u64> {
+        let cohort = self.device.facts(slot).prefill_cohort;
         self.device.close(slot);
         self.lanes[slot] = None;
+        cohort.filter(|&cid| self.cohort_active(cid))
     }
 
     fn fail(&mut self, slot: usize, error: TextError, events: &mut Vec<Event>) {
-        events.push(Event::Failed { lane: self.id(slot), error });
-        self.close(slot);
+        let id = self.id(slot);
+        events.push(Event::Failed { lane: id, error });
+        if let Some(cid) = self.close(slot) {
+            self.failed_cohorts.push((id, cid));
+        }
     }
 
     fn ready_decode(&self) -> Vec<usize> {
@@ -775,6 +799,7 @@ impl Device for ModelDevice<'_> {
             context_left: session.context_left(),
             mtp_ready: session.mtp_ready(),
             capture_due,
+            prefill_cohort: session.prefill_cohort_id(),
         }
     }
 
@@ -907,7 +932,11 @@ impl Device for ModelDevice<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, BTreeSet},
+        rc::Rc,
+    };
 
     /// What the device was asked to do, in order.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -932,6 +961,21 @@ mod tests {
         next: u32,
         boundary: Option<usize>,
         exported: Option<usize>,
+        cohort: Option<u64>,
+    }
+
+    /// Deferred cohort state as the DeepSeek device keeps it. A cohort keeps its width,
+    /// continues only when the same lanes run together again, and lives until every lane
+    /// takes its state back. Replaying a cohort for one lane drains it, and its other lanes
+    /// take their state back before their next cohort.
+    #[derive(Default)]
+    struct Cohorts {
+        next: u64,
+        widths: BTreeMap<u64, usize>,
+        drained: BTreeSet<u64>,
+        /// A capture exports the snapshot and so replays the lane's cohort. When unset, the
+        /// snapshot store already holds the records and the capture leaves the cohort alone.
+        capture_replays: bool,
     }
 
     /// Prompts prefill in 100-token chunks (a cohort gives each lane one chunk). Each lane
@@ -946,6 +990,10 @@ mod tests {
         verify_commits: Option<usize>,
         /// Context slots each lane has left (unbounded when unset).
         context_left: Option<usize>,
+        /// Model deferred cohort state (no lane reports a cohort when unset).
+        cohorts: Option<Cohorts>,
+        /// The slot whose cohort chunk fails once it reaches the cursor.
+        fail_cohort: Option<(usize, usize)>,
     }
 
     impl Fake {
@@ -960,6 +1008,53 @@ mod tests {
                 lane.next += 1;
                 slot as u32 * 1000 + lane.next
             })
+        }
+
+        /// Replay the lane's cohort and give the lane its state back.
+        fn flush(&mut self, slot: usize) {
+            if let Some(id) = self.lane(slot).cohort.take()
+                && let Some(cohorts) = &mut self.cohorts
+            {
+                cohorts.drained.insert(id);
+            }
+        }
+
+        /// Run one shared chunk of `slots` as the device does.
+        fn cohort_chunk(&mut self, slots: &[usize]) -> Vec<Option<u32>> {
+            let Some(cohorts) = &self.cohorts else {
+                return slots.iter().map(|&slot| self.chunk(slot)).collect();
+            };
+            let drained = cohorts.drained.clone();
+            for &slot in slots {
+                let lane = self.lane(slot);
+                if lane.cohort.is_some_and(|id| drained.contains(&id)) {
+                    lane.cohort = None;
+                }
+            }
+            let first = self.lane(slots[0]).cohort;
+            let width = first.map(|id| self.cohorts.as_ref().unwrap().widths[&id]);
+            let keep = slots.iter().all(|&slot| self.lanes[slot].as_ref().unwrap().cohort == first)
+                && width.is_none_or(|width| width == slots.len());
+            if !keep {
+                for &slot in slots {
+                    self.flush(slot);
+                }
+            }
+            let seeds: Vec<Option<u32>> = slots.iter().map(|&slot| self.chunk(slot)).collect();
+            if seeds.iter().any(Option::is_some) {
+                for &slot in slots {
+                    self.flush(slot);
+                }
+            } else if keep && first.is_none() {
+                let cohorts = self.cohorts.as_mut().unwrap();
+                cohorts.next += 1;
+                let id = cohorts.next;
+                cohorts.widths.insert(id, slots.len());
+                for &slot in slots {
+                    self.lane(slot).cohort = Some(id);
+                }
+            }
+            seeds
         }
 
         fn token(&mut self, slot: usize) -> u32 {
@@ -983,6 +1078,7 @@ mod tests {
                 next: 0,
                 boundary: open.context.map(|_| 100),
                 exported: None,
+                cohort: None,
             });
             Ok(Opened::default())
         }
@@ -1002,17 +1098,30 @@ mod tests {
                 context_left: self.context_left.unwrap_or(1 << 20),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
                 capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
+                prefill_cohort: lane.cohort,
             }
         }
         fn prefill(&mut self, slot: usize, _: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
             self.clock += Duration::from_millis(50);
+            self.flush(slot);
             Ok(self.chunk(slot))
         }
         fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
             self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
             self.clock += Duration::from_millis(50);
-            slots.iter().map(|&slot| Ok(CohortPrefill { chunks: vec![100], seed: self.chunk(slot) })).collect()
+            let seeds = self.cohort_chunk(slots);
+            slots
+                .iter()
+                .zip(seeds)
+                .map(|(&slot, seed)| {
+                    if self.fail_cohort == Some((slot, self.lanes[slot].as_ref().unwrap().cursor)) {
+                        Err(TextError::other("non-finite".into()))
+                    } else {
+                        Ok(CohortPrefill { chunks: vec![100], seed })
+                    }
+                })
+                .collect()
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
@@ -1050,6 +1159,9 @@ mod tests {
         }
         fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
             self.calls.borrow_mut().push(Call::Capture(slot, ragged));
+            if self.cohorts.as_ref().is_some_and(|cohorts| cohorts.capture_replays) {
+                self.flush(slot);
+            }
             let lane = self.lane(slot);
             lane.exported = lane.boundary;
             Some([slot as u8; 32])
@@ -1138,6 +1250,58 @@ mod tests {
             captures,
             [Call::Capture(0, true), Call::Capture(1, true), Call::Capture(2, false), Call::Capture(3, false)],
         );
+    }
+
+    #[test]
+    fn released_lanes_report_the_cohort_their_peers_still_hold() {
+        // Four lanes share cohort 1 in the first tick. Lane 0 alone captures at row 100.
+        // A capture that finds the snapshot stored keeps cohort 1, so the lanes continue it.
+        // A capture that exports replays cohort 1, so the next shared chunk starts cohort 2.
+        for (capture_replays, held) in [(false, 1), (true, 2)] {
+            let (mut engine, _) = engine_with(Fake {
+                cohorts: Some(Cohorts { capture_replays, ..Cohorts::default() }),
+                ..Fake::default()
+            });
+            let lanes: Vec<LaneId> = (0..4)
+                .map(|slot| {
+                    let mut spec = spec(300, 1, PrecisionMode::Auto, true, false);
+                    spec.open.context = (slot == 0).then_some(400);
+                    engine.admit(spec).unwrap().0
+                })
+                .collect();
+            engine.tick();
+            assert!(engine.cohort_active(1));
+            engine.tick();
+            assert_eq!(engine.cohort_active(1), held == 1, "replays {capture_replays}");
+            assert!(engine.cohort_active(held), "replays {capture_replays}");
+            // The released lane's state stays with cohort `held` while its peers hold it.
+            assert_eq!(engine.release(lanes[0]), Some(held), "replays {capture_replays}");
+            assert!(engine.cohort_active(held));
+            // The three peers no longer match the width of cohort `held` and flush it.
+            engine.tick();
+            assert!(!engine.cohort_active(held), "replays {capture_replays}");
+            assert_eq!(engine.release(lanes[1]), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_cohort_lane_reports_its_cohort_until_the_peers_flush() {
+        let (mut engine, _) = engine_with(Fake {
+            cohorts: Some(Cohorts::default()),
+            fail_cohort: Some((2, 200)),
+            ..Fake::default()
+        });
+        let lanes: Vec<LaneId> =
+            (0..3).map(|_| engine.admit(spec(300, 1, PrecisionMode::Auto, true, false)).unwrap().0).collect();
+        engine.tick();
+        let events = engine.tick();
+        assert!(matches!(events[..], [Event::Failed { lane, .. }] if lane == lanes[2]));
+        assert_eq!(engine.take_retained_cohort(lanes[2]), Some(1));
+        assert_eq!(engine.take_retained_cohort(lanes[2]), None);
+        // The two peers no longer match the width of cohort 1 and flush it.
+        engine.tick();
+        assert!(!engine.cohort_active(1));
+        assert_eq!(engine.release(lanes[0]), None);
     }
 
     #[test]

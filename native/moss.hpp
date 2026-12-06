@@ -31,7 +31,13 @@ inline Array attention_heads(const Array& q, const Array& k, const Array& v, flo
 }
 
 Array encode(const Weights& w, std::span<const uint32_t> ids);
-Array decode_image(const Weights& w, const Array& latent);
+// `finite` is reduced from the unclipped image, so an overflow to +inf or -inf cannot pass as a saturated pixel.
+struct DecodedImage {
+    Array image;
+    Array finite;
+};
+DecodedImage clip_decoded_image(const Array& unclipped);
+DecodedImage decode_image(const Weights& w, const Array& latent);
 
 struct DenoiseStats {
     size_t fp32_inputs = 0;
@@ -45,6 +51,10 @@ struct DenoiseStats {
     size_t flow_syncs = 0;
     size_t bf16_projections = 0;
     size_t nax_f32_projections = 0;
+    size_t fp16_proj_calls = 0;
+    size_t fp16_proj_fallbacks = 0;
+    size_t fp16_sdpa_calls = 0;
+    size_t fp16_sdpa_fallbacks = 0;
 };
 
 struct DenoiseOptions {
@@ -53,12 +63,16 @@ struct DenoiseOptions {
     bool async_blocks;
     bool bf16_trunk;
     bool nax_keep_o_fp32;
+    bool fp16_proj = false;
+    bool fp16_sdpa = false;
+    bool fp16_keep_o_fp32 = false;
 };
 
 enum class ProjectionMode {
     fp32,
     bf16_d1c,
     nax_f32,
+    fp16_nax,
 };
 
 // A retained sample contains only stack output minus stack input on image

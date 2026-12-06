@@ -96,6 +96,13 @@ pub struct ImageReceipt {
     pub cached_steps: usize,
     pub probe_fallbacks: usize,
     pub bf16_steps: usize,
+    pub fp16_proj_steps: usize,
+    pub fp16_sdpa_steps: usize,
+    pub fp16_proj_calls: usize,
+    pub fp16_proj_fallbacks: usize,
+    pub fp16_sdpa_calls: usize,
+    pub fp16_sdpa_fallbacks: usize,
+    pub nonfinite_fallbacks: usize,
     pub precision_used: DenoisePrecision,
 }
 
@@ -112,6 +119,13 @@ impl Default for ImageReceipt {
             cached_steps: 0,
             probe_fallbacks: 0,
             bf16_steps: 0,
+            fp16_proj_steps: 0,
+            fp16_sdpa_steps: 0,
+            fp16_proj_calls: 0,
+            fp16_proj_fallbacks: 0,
+            fp16_sdpa_calls: 0,
+            fp16_sdpa_fallbacks: 0,
+            nonfinite_fallbacks: 0,
             precision_used: DenoisePrecision::Exact,
         }
     }

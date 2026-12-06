@@ -2,12 +2,14 @@
 
 use std::{
     collections::BTreeMap,
+    os::fd::AsRawFd,
     os::unix::fs::FileExt,
     env,
     ffi::{CString, OsStr, c_char, c_int, c_void},
     fmt, fs,
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
+    num::NonZeroU64,
     ptr::NonNull,
 };
 
@@ -376,14 +378,30 @@ impl DeepSeekEngram {
         }
     }
 
-    fn open(path: &Path, manifest: &DeepSeek41Manifest) -> Result<Self, TextError> {
+    fn open_pinned(
+        path: &Path,
+        manifest: &DeepSeek41Manifest,
+        pinned_files: &BTreeMap<PathBuf, crate::deepseek41_loader::PinnedShard>,
+    ) -> Result<Self, TextError> {
         let tokenizer_path = path.join("tokenizer.json");
         let hasher = DeepSeek41EngramHasher::from_tokenizer(
             &tokenizer_path, manifest.config.vocab_size, manifest.config.engram_compressed_vocab_size,
         ).map_err(|err| file_error(&tokenizer_path, err))?;
         let budget = crate::load_policy::deepseek41_engram_cache_bytes(manifest);
-        let rows = RowTableReader::with_cache_budget(&manifest.engram_table_specs(), budget)
-            .map_err(|err| file_error(path, err))?;
+        let rows = RowTableReader::with_cache_budget_with_opener(
+            &manifest.engram_table_specs(),
+            budget,
+            |extent_path| {
+                let shard = pinned_files.get(extent_path).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("unpinned DeepSeek Engram sidecar {}", extent_path.display()),
+                    )
+                })?;
+                shard.file.try_clone()
+            },
+        )
+        .map_err(|err| file_error(path, err))?;
         let prefill_rows = deepseek41_prefill_rows(&manifest.config);
         Ok(Self { hasher, rows, generation: AtomicU64::new(0), row_counts: manifest.config.engram_num_embeddings, prefill_rows })
     }
@@ -510,6 +528,7 @@ pub struct TextModel {
     glm_prefill_width: Option<usize>,
     streams: usize,
     mtp: bool,
+    source_weight_fingerprint: Option<[u8; 32]>,
     effective_weight_fingerprint: [u8; 32],
 }
 
@@ -948,6 +967,7 @@ impl TextModel {
             streams: mode.streams(),
             mtp,
             spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
+            source_weight_fingerprint: None,
             effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
                 None,
                 defaults,
@@ -1002,10 +1022,43 @@ impl TextModel {
         model.finish_load(path, quant, accepts, false, ple_spec)
     }
 
-    /// Load a GLM checkpoint with long indexed NAX prefill enabled.
+    /// Load a DeepSeek V4.1 checkpoint using pinned file descriptors across
+    /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
+    /// and Engram sidecar binding.
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
-        let mut manifest = DeepSeek41Manifest::inspect(path, false)
+        Self::load_deepseek41_with_hooks(path, streams, cache, || Ok(()), || Ok(()))
+    }
+
+    #[cfg(test)]
+    fn load_deepseek41_with_hook(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        after_fingerprint: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_deepseek41_with_hooks(path, streams, cache, || Ok(()), after_fingerprint)
+    }
+
+    fn load_deepseek41_with_hooks(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        after_inspect: impl FnOnce() -> std::io::Result<()>,
+        after_fingerprint: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        use crate::deepseek41_loader::FileIdentity;
+
+        let pinned = DeepSeek41Manifest::inspect_pinned(path, false)
             .map_err(|err| file_error(path, err))?;
+        let root = pinned.root;
+        let mut manifest = pinned.manifest;
+        let config_bytes = pinned.config_bytes;
+        let index_bytes = pinned.index_bytes;
+        let pinned_files = pinned.files;
+        let shard_names = pinned.names;
+
+        after_inspect().map_err(|err| file_error(path, err))?;
+
         if let Some(limits) = crate::bench_memory::wired_limits()
             && crate::load_policy::deepseek41_wired_limit(&manifest, limits, streams).is_none()
         {
@@ -1018,13 +1071,28 @@ impl TextModel {
         let ratios: Vec<i32> = manifest.config.compress_ratios[..manifest.config.num_hidden_layers]
             .iter().map(|&ratio| i32::try_from(ratio))
             .collect::<Result<_, _>>().map_err(|err| file_error(path, err))?;
-        let engram = Box::new(DeepSeekEngram::open(path, &manifest)?);
-        let engram_digest = engram.hasher.table_digest();
-        let source = crate::session_cache::deepseek_weights_fingerprint(path, cache, &manifest, engram_digest)
-            .map_err(|err| file_error(path, err))?;
 
-        // Set VESPERFORGE_DSV41_CONE=1 to opt into decoder-cone replay.
+        // Set VESPERFORGE_DSV41_CONE=0 to disable decoder-cone replay.
         let cone = crate::load_policy::deepseek41_cone_enabled();
+        let engram = Box::new(DeepSeekEngram::open_pinned(path, &manifest, &pinned_files)?);
+        let engram_digest = engram.hasher.table_digest();
+        // Hash each shard under its name in the checkpoint and read it through its pinned fd.
+        let pinned_refs: Vec<(&Path, &fs::File)> = shard_names
+            .iter()
+            .map(|(name, resolved)| (name.as_path(), pinned_files[resolved].file.as_ref()))
+            .collect();
+        let source = crate::session_cache::deepseek_weights_fingerprint_from_files(
+            &root,
+            cache,
+            &config_bytes,
+            index_bytes.as_deref(),
+            engram_digest,
+            &pinned_refs,
+        )
+        .map_err(|err| file_error(path, err))?;
+
+        after_fingerprint().map_err(|err| file_error(path, err))?;
+
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
@@ -1052,6 +1120,7 @@ impl TextModel {
             glm_prefill_width: None,
             streams,
             mtp: false,
+            source_weight_fingerprint: Some(source),
             effective_weight_fingerprint: [0; 32],
         };
         let mut shards = BTreeMap::<_, Vec<_>>::new();
@@ -1067,13 +1136,28 @@ impl TextModel {
             }
         }
         for (file, tensors) in shards {
+            let Some(shard) = pinned_files.get(file) else {
+                return Err(TextError::other(format!(
+                    "unpinned DeepSeek shard {}",
+                    file.display()
+                )));
+            };
             let filename = cstring(file.as_os_str().as_bytes())?;
             let names = tensors.iter().map(|(_, name)| cstring(name.as_bytes())).collect::<Result<Vec<_>, _>>()?;
             let keys = tensors.iter().map(|(key, _)| cstring(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
             let names_ptr: Vec<_> = names.iter().map(|v| v.as_ptr()).collect();
             let keys_ptr: Vec<_> = keys.iter().map(|v| v.as_ptr()).collect();
             native_call(|err, cap| unsafe {
-                vf_dsv41_load_shard(native, filename.as_ptr(), names_ptr.as_ptr(), keys_ptr.as_ptr(), keys.len(), err, cap)
+                vf_dsv41_load_shard(
+                    native,
+                    shard.file.as_raw_fd(),
+                    filename.as_ptr(),
+                    names_ptr.as_ptr(),
+                    keys_ptr.as_ptr(),
+                    keys.len(),
+                    err,
+                    cap,
+                )
             })?;
         }
 
@@ -1083,9 +1167,15 @@ impl TextModel {
             for layer in 0..manifest.config.num_hidden_layers {
                 let key = format!("layers.{layer}.attn.wo_a.weight");
                 let Some(tensor) = manifest.tensors().get(&key) else { continue };
+                let Some(shard) = pinned_files.get(&tensor.path) else {
+                    return Err(TextError::other(format!(
+                        "unpinned DeepSeek WOA8 shard {}",
+                        tensor.path.display()
+                    )));
+                };
                 let mut bytes = vec![0; tensor.bytes() as usize];
-                fs::File::open(&tensor.path)
-                    .and_then(|file| file.read_exact_at(&mut bytes, tensor.range.start))
+                shard.file
+                    .read_exact_at(&mut bytes, tensor.range.start)
                     .map_err(|err| file_error(&tensor.path, err))?;
                 let Some(encoded) = manifest.woa8_reencode_layer(layer, &bytes, tensor.shape[0], tensor.shape[1]) else {
                     continue;
@@ -1098,6 +1188,16 @@ impl TextModel {
                 if manifest.adopt_woa8_layer(&encoded, stock_matches) {
                     adopted.push(layer as u8);
                 }
+            }
+        }
+        // Verify no pinned shard descriptor was mutated in place while loading.
+        for (shard_path, shard) in &pinned_files {
+            let after_id = FileIdentity::of(&shard.file).map_err(|err| file_error(shard_path, err))?;
+            if !shard.identity.content_unchanged(after_id) {
+                return Err(TextError::other(format!(
+                    "DeepSeek shard modified in place during load: {}",
+                    shard_path.display()
+                )));
             }
         }
         let mut effective = crate::moss_lora::Sha256::new();
@@ -1197,6 +1297,7 @@ impl TextModel {
             mtp,
             glm_prefill_width: Some(width),
             streams: 1,
+            source_weight_fingerprint: None,
             effective_weight_fingerprint: crate::session_cache::effective_weights_fingerprint(
                 None,
                 defaults,
@@ -1932,6 +2033,11 @@ impl TextModel {
         self.max_context
     }
 
+    /// Digest of the source checkpoint pinned during model load, when bound by handle.
+    pub fn source_weight_fingerprint(&self) -> Option<[u8; 32]> {
+        self.source_weight_fingerprint
+    }
+
     /// Digest of the loaded weights' effective quantization layout and conversion target.
     pub fn effective_weight_fingerprint(&self) -> [u8; 32] {
         self.effective_weight_fingerprint
@@ -1975,6 +2081,7 @@ impl TextModel {
             kind: self.kind,
             mtp: self.mtp,
             schedule: self.prefill_schedule(),
+            source_weights: self.source_weight_fingerprint,
             effective_weights: self.effective_weight_fingerprint,
         }
     }
@@ -2047,6 +2154,7 @@ pub struct TextLayout {
     kind: ModelKind,
     mtp: bool,
     schedule: PrefillChunks,
+    source_weights: Option<[u8; 32]>,
     effective_weights: [u8; 32],
 }
 
@@ -2058,6 +2166,11 @@ impl TextLayout {
     /// Whether the model loaded its MTP head.
     pub fn mtp_loaded(&self) -> bool {
         self.mtp
+    }
+
+    /// Digest of the source checkpoint pinned during model load, when bound by handle.
+    pub fn source_weight_fingerprint(&self) -> Option<[u8; 32]> {
+        self.source_weights
     }
 
     /// Digest of the loaded weights' effective quantization layout and conversion target.
@@ -2075,7 +2188,7 @@ impl TextLayout {
         ragged: bool,
     ) -> crate::session_cache::Domain {
         crate::session_cache::Domain::with_effective_weights(
-            source_weights,
+            self.source_weights.unwrap_or(source_weights),
             self.effective_weights,
             self.snapshot_identity(plan, mtp, ragged),
         )
@@ -2785,6 +2898,13 @@ impl TextSession<'_> {
         })
     }
 
+    /// The shared prefill cohort whose deferred device state this session still holds.
+    /// The device frees that state once no open session reports the id.
+    pub fn prefill_cohort_id(&self) -> Option<u64> {
+        // SAFETY: The native handle stays valid for the life of the session.
+        NonZeroU64::new(unsafe { vf_text_session_prefill_cohort_id(self.native.as_ptr()) }).map(NonZeroU64::get)
+    }
+
     pub(crate) fn exact_prefill_can_batch(&self) -> bool {
         self.precision_mode == PrecisionMode::Exact && self.model.kind == ModelKind::DeepSeek41
             && self.pending_prefill.as_ref().is_some_and(|p| {
@@ -3265,7 +3385,7 @@ impl TextSession<'_> {
                     plan, health, err, cap,
                 ),
                 ForwardMode::Decode
-                    if self.model.kind == ModelKind::Qwen27
+                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41)
                         || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
                 {
                     vf_text_decode_p(
@@ -4294,7 +4414,7 @@ unsafe extern "C" {
         output: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_load_shard(
-        model: *mut c_void, path: *const c_char, names: *const *const c_char,
+        model: *mut c_void, fd: c_int, path: *const c_char, names: *const *const c_char,
         keys: *const *const c_char, count: usize, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_dsv41_try_woa8(
@@ -4375,6 +4495,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_text_session_free(session: *mut c_void);
     fn vf_text_session_reset(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_text_session_prefill_cohort_id(session: *const c_void) -> u64;
     fn vf_text_session_snapshot_export(
         session: *mut c_void, length: u64, ends: *const u64, count: usize, anchor: bool,
         sink: unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, usize) -> bool, user: *mut c_void,
@@ -4397,6 +4518,10 @@ unsafe extern "C" {
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
 }
+
+#[cfg(test)]
+#[path = "../tests/support/deepseek41.rs"]
+mod deepseek41_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -4772,6 +4897,7 @@ mod tests {
             kind: ModelKind::Qwen4Moe35B,
             mtp: true,
             schedule: PrefillChunks::Full(4096),
+            source_weights: None,
             effective_weights: [0xAB; 32],
         };
         let mut canonical = Plan::EXACT.bits().to_le_bytes().to_vec();
@@ -5133,6 +5259,7 @@ mod tests {
                 glm_prefill_width: None,
                 streams: 1,
                 mtp: false,
+                source_weight_fingerprint: None,
                 effective_weight_fingerprint: [0; 32],
             };
 
@@ -5207,6 +5334,7 @@ mod tests {
                 glm_prefill_width: None,
                 streams: 1,
                 mtp: false,
+                source_weight_fingerprint: None,
                 effective_weight_fingerprint: effective_weights_fingerprint(
                     Some(target),
                     QuantSpec::affine(64, 4),
@@ -5608,6 +5736,7 @@ mod tests {
             glm_prefill_width: None,
             streams: 1,
             mtp: true,
+            source_weight_fingerprint: None,
             effective_weight_fingerprint: [0; 32],
         });
         let make_session = |consumed: usize, next_position: i32| {
@@ -5656,5 +5785,334 @@ mod tests {
             assert_eq!(lane_b.consumed, 12);
             assert_eq!(lane_b.next_position, 12);
         }
+    }
+
+    #[test]
+    fn deepseek41_atomic_shard_replacement_during_load_does_not_cross_bind_snapshot() {
+        use std::sync::Arc;
+        use crate::session_cache::{CacheScope, SessionCache};
+
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let cache_dir = root.join("kv-cache");
+        let digest_cache = root.join("digest-cache");
+        let tokens: Vec<u32> = (0..257).map(|i| 9 + i % 101).collect();
+
+        // Prepare a same-layout replacement shard with modified head.weight payload.
+        let shard_path = root.join("model.safetensors");
+        let staged_v2 = root.join("model.safetensors.v2");
+        let mut shard_v2 = fs::read(&shard_path).unwrap();
+        let header_len = u64::from_le_bytes(shard_v2[..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(&shard_v2[8..8 + header_len]).unwrap();
+        let head_start = header["language_model.head.weight"]["data_offsets"][0]
+            .as_u64()
+            .unwrap() as usize;
+        let data_start = 8 + header_len;
+        for byte in &mut shard_v2[data_start + head_start..data_start + head_start + 64] {
+            *byte ^= 0x10;
+        }
+        fs::write(&staged_v2, &shard_v2).unwrap();
+
+        let run_eval = |model: &TextModel| -> (u32, Vec<u32>) {
+            let mut session = model.session(1024).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session.start_text_prefill(tokens.clone()).unwrap();
+            assert_eq!(session.prefill_step_greedy().unwrap(), None);
+            let seed = session.prefill_step_greedy().unwrap().unwrap();
+            let logits = session
+                .decode(seed)
+                .unwrap()
+                .logits
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            (seed, logits)
+        };
+
+        // 1. Baseline load of weights A: export and store a 256-token KV snapshot.
+        let model_a = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        let fp_a = model_a.source_weight_fingerprint().unwrap();
+        let (seed_a, logits_a) = run_eval(&model_a);
+
+        let cache = Arc::new(SessionCache::open(&cache_dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let mut export_session = model_a.session(1024).unwrap();
+        export_session.set_precision_mode(PrecisionMode::Exact);
+        export_session.start_text_prefill(tokens.clone()).unwrap();
+        assert_eq!(export_session.prefill_step_greedy().unwrap(), None);
+        let domain_a = model_a.session_cache_domain(fp_a, &export_session);
+        let mut raw_blocks = Vec::new();
+        let mut raw_anchor = Vec::new();
+        export_session
+            .export_snapshot(256, &[256], true, |record| {
+                match record {
+                    SnapshotRecord::Block { bytes, .. } => raw_blocks.push(bytes.to_vec()),
+                    SnapshotRecord::Anchor { bytes, .. } => raw_anchor.extend_from_slice(bytes),
+                }
+                true
+            })
+            .unwrap();
+        scope
+            .store(&domain_a, &tokens, 256, |missing, sink| {
+                export_session
+                    .export_snapshot(256, missing, true, sink)
+                    .is_ok()
+            })
+            .unwrap();
+        drop(export_session);
+
+        // 2. Unmodified reload still hits and restores the snapshot cleanly.
+        let model_a_reloaded = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        assert_eq!(model_a_reloaded.source_weight_fingerprint(), Some(fp_a));
+        let mut hit_session = model_a_reloaded.session(1024).unwrap();
+        hit_session.set_precision_mode(PrecisionMode::Exact);
+        let hit_domain = model_a_reloaded.session_cache_domain(fp_a, &hit_session);
+        let plan = scope.probe(&hit_domain, &tokens, &[256]).unwrap();
+        let restored = scope.load(&plan).unwrap();
+        let restored_blocks = restored.blocks();
+        hit_session
+            .start_text_prefill_restored(tokens.clone(), 256, &restored_blocks, restored.anchor())
+            .unwrap();
+        assert_eq!(hit_session.prefill_step_greedy().unwrap(), Some(seed_a));
+        let restored_logits: Vec<u32> = hit_session
+            .decode(seed_a)
+            .unwrap()
+            .logits
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(restored_logits, logits_a);
+        drop(hit_session);
+
+        // 3. Atomically replace model.safetensors between fingerprinting and MLX shard load.
+        // Pinned descriptors must keep both fingerprint and loaded tensors on weights A.
+        let raced_model = TextModel::load_deepseek41_with_hook(root, 1, Some(&digest_cache), || {
+            fs::rename(&staged_v2, &shard_path)
+        })
+        .unwrap();
+        assert_eq!(raced_model.source_weight_fingerprint(), Some(fp_a));
+        let (raced_seed, raced_logits) = run_eval(&raced_model);
+        assert_eq!(raced_seed, seed_a);
+        assert_eq!(raced_logits, logits_a);
+
+        // 4. Subsequent load picks up weights B, never reuses weights A's snapshot,
+        // and native snapshot import rejects A's anchor against B's bound identity.
+        let model_b = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        let fp_b = model_b.source_weight_fingerprint().unwrap();
+        assert_ne!(fp_b, fp_a);
+        let (_seed_b, logits_b) = run_eval(&model_b);
+        assert_ne!(logits_b, logits_a);
+
+        let mut session_b = model_b.session(1024).unwrap();
+        session_b.set_precision_mode(PrecisionMode::Exact);
+        // Even if a caller passes stale fp_a, the loaded model binds its domain to fp_b.
+        let domain_b = model_b.session_cache_domain(fp_a, &session_b);
+        assert_ne!(domain_b, domain_a);
+        assert!(scope.probe(&domain_b, &tokens, &[256]).is_none());
+
+        let block_refs: Vec<&[u8]> = raw_blocks.iter().map(Vec::as_slice).collect();
+        let err = session_b
+            .start_text_prefill_restored(tokens.clone(), 256, &block_refs, &raw_anchor)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("anchor identity mismatch"),
+            "expected anchor identity mismatch, got: {err}"
+        );
+
+        drop(session_b);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn deepseek41_reordered_shard_replacement_after_inspect_keeps_pinned_engram_and_weights() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let digest_cache = root.join("digest-cache");
+        let tokens: Vec<u32> = (0..257).map(|i| 9 + i % 101).collect();
+
+        // Build valid replacement shards whose tensors are laid out in reverse order with
+        // shifted data_offsets and distinct payload bytes.
+        let rewrite_reordered = |src: &Path, dst: &Path, mutate: &dyn Fn(&str, &mut [u8])| {
+            let raw = fs::read(src).unwrap();
+            let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            let data_start = 8 + header_len;
+            let parsed: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&raw[8..data_start]).unwrap();
+            let mut tensors: Vec<(String, String, serde_json::Value, Vec<u8>)> = parsed
+                .iter()
+                .filter(|(k, _)| k.as_str() != "__metadata__")
+                .map(|(name, entry)| {
+                    let dtype = entry["dtype"].as_str().unwrap().to_owned();
+                    let shape = entry["shape"].clone();
+                    let start = entry["data_offsets"][0].as_u64().unwrap() as usize;
+                    let end = entry["data_offsets"][1].as_u64().unwrap() as usize;
+                    let mut payload = raw[data_start + start..data_start + end].to_vec();
+                    mutate(name, &mut payload);
+                    (name.clone(), dtype, shape, payload)
+                })
+                .collect();
+            tensors.reverse();
+
+            let mut new_header = serde_json::Map::new();
+            let mut body = Vec::new();
+            for (name, dtype, shape, payload) in tensors {
+                let start = body.len();
+                body.extend_from_slice(&payload);
+                let end = body.len();
+                new_header.insert(
+                    name,
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let header_bytes = serde_json::to_vec(&new_header).unwrap();
+            let mut out = Vec::with_capacity(8 + header_bytes.len() + body.len());
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.extend_from_slice(&body);
+            fs::write(dst, out).unwrap();
+        };
+
+        let main_path = root.join("model.safetensors");
+        let staged_main_b = root.join("model.safetensors.reordered");
+        rewrite_reordered(&main_path, &staged_main_b, &|name, payload| {
+            if name.ends_with(".head.weight") || name.ends_with(".attn.wo_a.weight") {
+                for byte in payload.iter_mut().take(64) {
+                    *byte ^= 0x10;
+                }
+            }
+        });
+
+        let engram_path = root.join("engram").join("1.safetensors");
+        let staged_engram_b = root.join("engram_1.safetensors.reordered");
+        rewrite_reordered(&engram_path, &staged_engram_b, &|name, payload| {
+            if name.contains(".engram.embed.") {
+                for byte in payload.iter_mut() {
+                    *byte ^= 0x05;
+                }
+            }
+        });
+
+        let run_eval = |model: &TextModel| -> (u32, Vec<u32>) {
+            let mut session = model.session(1024).unwrap();
+            session.set_precision_mode(PrecisionMode::Exact);
+            session.start_text_prefill(tokens.clone()).unwrap();
+            assert_eq!(session.prefill_step_greedy().unwrap(), None);
+            let seed = session.prefill_step_greedy().unwrap().unwrap();
+            let logits = session
+                .decode(seed)
+                .unwrap()
+                .logits
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            (seed, logits)
+        };
+
+        let sample_rows = [0u64, 1, 2, 3];
+        let model_a = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        let fp_a = model_a.source_weight_fingerprint().unwrap();
+        let engram_a_t0 = model_a
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(0, 1, &sample_rows)
+            .unwrap();
+        let engram_a_t1 = model_a
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(1, 1, &sample_rows)
+            .unwrap();
+        let (seed_a, logits_a) = run_eval(&model_a);
+
+        // Replace both main and engram shards with offset-reordered versions right after
+        // header inspection, before Engram binding, fingerprinting, MLX load and WOA8.
+        let raced_model = TextModel::load_deepseek41_with_hooks(
+            root,
+            1,
+            Some(&digest_cache),
+            || {
+                fs::rename(&staged_main_b, &main_path)?;
+                fs::rename(&staged_engram_b, &engram_path)
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(raced_model.source_weight_fingerprint(), Some(fp_a));
+        let raced_engram_t0 = raced_model
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(0, 1, &sample_rows)
+            .unwrap();
+        let raced_engram_t1 = raced_model
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(1, 1, &sample_rows)
+            .unwrap();
+        assert_eq!(raced_engram_t0, engram_a_t0);
+        assert_eq!(raced_engram_t1, engram_a_t1);
+        let (raced_seed, raced_logits) = run_eval(&raced_model);
+        assert_eq!(raced_seed, seed_a);
+        assert_eq!(raced_logits, logits_a);
+
+        // A fresh load reads the reordered replacement shards cleanly with distinct bytes.
+        let model_b = TextModel::load_deepseek41(root, 1, Some(&digest_cache)).unwrap();
+        assert_ne!(model_b.source_weight_fingerprint(), Some(fp_a));
+        let engram_b_t0 = model_b
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(0, 1, &sample_rows)
+            .unwrap();
+        let engram_b_t1 = model_b
+            .deepseek_engram
+            .as_ref()
+            .unwrap()
+            .rows
+            .fetch_rows_ordered(1, 1, &sample_rows)
+            .unwrap();
+        assert_ne!(engram_b_t0, engram_a_t0);
+        assert_ne!(engram_b_t1, engram_a_t1);
+        let (_seed_b, logits_b) = run_eval(&model_b);
+        assert_ne!(logits_b, logits_a);
+    }
+
+    #[test]
+    fn deepseek41_symlinked_shards_fingerprint_by_their_checkpoint_names() {
+        use std::os::unix::fs::symlink;
+
+        let (plain, _) = super::deepseek41_fixture::Fixture::new();
+        let (linked, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &linked.0;
+        // Both shards resolve to files under `objects/` through links inside the root.
+        fs::create_dir(root.join("objects")).unwrap();
+        fs::rename(root.join("model.safetensors"), root.join("objects/a.safetensors")).unwrap();
+        symlink("objects/a.safetensors", root.join("model.safetensors")).unwrap();
+        fs::rename(root.join("engram/1.safetensors"), root.join("objects/e.safetensors")).unwrap();
+        symlink("../objects/e.safetensors", root.join("engram/1.safetensors")).unwrap();
+
+        let digest_cache = root.join("digest-cache");
+        let loaded = TextModel::load_deepseek41(root, 1, Some(&digest_cache))
+            .unwrap()
+            .source_weight_fingerprint()
+            .unwrap();
+        let unpinned = crate::session_cache::weights_fingerprint_in_cache(root, Some(&digest_cache)).unwrap();
+        let plain_loaded = TextModel::load_deepseek41(&plain.0, 1, None).unwrap().source_weight_fingerprint();
+        assert_eq!(loaded, unpinned);
+        assert_eq!(Some(loaded), plain_loaded);
+        assert_eq!(crate::session_cache::weights_fingerprint(&plain.0).unwrap(), unpinned);
     }
 }

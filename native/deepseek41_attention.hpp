@@ -12,9 +12,10 @@
 // retained for standalone unit tests and snapshot verification.
 
 #include "deepseek41_state.hpp"
-#include "text_weights.hpp"
+#include "deepseek41_profile.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -683,6 +684,7 @@ struct LaneSharedAttn {
     std::optional<Array> topk_idxs;   // [seqlen, topk_k] int32 on GPU (-1 for invalid)
     std::optional<Array> cand_mask;   // [seqlen, mask_words] uint32 bitmask on GPU (Layer 20 -> 24/28/32/36)
     int cand_num_blocks = 0;
+    int swa_valid_start = 0;
 };
 
 inline Array rms_norm(const Array& x, const Array& weight, float eps) {
@@ -698,6 +700,10 @@ inline Array rms_norm(const Array& x, const Array& weight, float eps) {
 inline Array linear_f32_quant_aware(const Array& x, const Weights& weights,
                                     const std::string& prefix, bool exact_lanes) {
     auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    if (auto* profile = decode_profile) {
+        profile->projection(weights, prefix, x_f32,
+                            weights.has(prefix + ".scales") ? "dequantize_matmul" : "matmul");
+    }
     Array w_f32(0.0f);
     if (weights.has(prefix + ".scales")) {
         const auto qparams = weights.quant(prefix);
@@ -739,7 +745,7 @@ inline void compress_and_append_owner(const Array& x_norm,
     int first_group_pos = 0;
 
     if (ratio == 1) {
-        auto proj = weights.linear(x_norm, comp_p + ".wkv", exact_lanes);
+        auto proj = decode_linear(weights, x_norm, comp_p + ".wkv", exact_lanes);
         latent = rms_norm(proj, weights.get(comp_p + ".norm.weight"), cfg.norm_eps);
         first_group_pos = start_pos;
     } else if (ratio == 2) {
@@ -801,7 +807,7 @@ inline void compress_and_append_owner(const Array& x_norm,
     const Array inv_freqs = rope::layer_inv_freqs_gpu(cfg, layer);
 
     // 1. Indexer K from unrotated unquantized BF16 latent -> RoPE at g*ratio -> FP4 (gs=32 UE8M0).
-    auto idx_k = rms_norm(weights.linear(*latent, idx_p + ".wk", exact_lanes),
+    auto idx_k = rms_norm(decode_linear(weights, *latent, idx_p + ".wk", exact_lanes),
                           weights.get(idx_p + ".k_norm.weight"), cfg.norm_eps);
     idx_k = rope::apply_partial_traditional_gpu(idx_k, inv_freqs, first_group_pos, ratio, cfg.rope_head_dim, false);
     auto idx_packed = quant::pack_fp4_ue8m0_gpu(idx_k, cfg.index_k_group_size);
@@ -811,6 +817,14 @@ inline void compress_and_append_owner(const Array& x_norm,
     auto main_packed = quant::pack_fp4_e4m3_gpu(main_kv, cfg.global_kv_group_size);
 
     pool.append_gpu(main_packed, idx_packed);
+    if (auto* profile = decode_profile) {
+        if (const auto* slab = pool.page_ptr(0)) {
+            profile->roots(DecodePhase::indexer, {slab->main_bytes, slab->index_bytes});
+        }
+        if (pend.has_pending) {
+            profile->roots(DecodePhase::indexer, {*pend.kv_f32, *pend.score_f32});
+        }
+    }
 }
 
 // GPU Metal kernel: unpack FP4 (E2M1FN + UE8M0) packed index_k [rows, idx_stride] -> [rows, hdim] bf16.
@@ -1189,7 +1203,8 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                              bool use_ring,
                              bool has_global,
                              int swa_gs,
-                             int global_gs) {
+                             int global_gs,
+                             bool single_row_mqa8 = false) {
     const int seqlen = q.shape(0);
     const int num_heads = q.shape(1);
     const int head_dim = q.shape(2);
@@ -1477,7 +1492,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                            std::nullopt, false, {})[0];
     }
 
-    if (seqlen >= 4 && (num_heads % 8) == 0 && head_dim <= 512 &&
+    if ((seqlen >= 4 || (seqlen == 1 && single_row_mqa8)) && (num_heads % 8) == 0 && head_dim <= 512 &&
         (swa_gs % d_coop) == 0 && (global_gs % d_coop) == 0) {
         static const auto mh_kernel = mx::fast::metal_kernel(
             "vf_dsv41_sparse_attn_mqa8",
@@ -1913,25 +1928,430 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                   std::nullopt, false, {})[0];
 }
 
-// Execute per-lane RoPE, SWA ring write, compressor, indexer, sparse attention, and inverse RoPE.
-// Shared input projections (wq_a, wq_b, wkv, indexer.wq_b, indexer.weights_proj) and output
+// Decode sparse attention split into two dispatches that keep every rounding step of the
+// single-row MQA8 kernel. Pass 1 runs one threadgroup per (lane, slot tile) for all heads. It
+// decodes each row once, writes the BF16 row and the two simdgroup halves of every QK dot with
+// the MQA8 thread layout. Pass 2 runs one threadgroup per (lane, 8-head group, output slice),
+// replays the online softmax over the 64-slot blocks in slot order and accumulates PV for its
+// slice only. Independent per-block PV partial sums are never merged, because rescaling and
+// adding them changes the FP32 rounding order.
+struct SparseAttnLane {
+    Array q;            // [1, H, D] bf16
+    Array swa_src;      // [swa_rows, swa_stride] uint8
+    Array global_main;  // [g_rows, main_stride] uint8
+    Array topk_idxs;    // [1, topk_k] int32
+    Array inv_freqs;
+    int start_pos = 0;
+    int window_size = 0;
+    int ring_size = 0;
+    int swa_valid_start = 0;
+    int swa_base = 0;
+    bool use_ring = false;
+    bool has_global = false;
+};
+
+// Metal binds at most 31 buffers per dispatch. Pass 1 takes four per lane plus three, and the
+// engine decodes at most four lanes at once.
+inline constexpr int kSparseSplitMaxLanes = 4;
+inline constexpr int kSparseSplitLaneParams = 8;
+
+inline bool sparse_attn_split_supported(int num_heads, int head_dim, int swa_gs, int global_gs) {
+    const int d_coop = head_dim / 32;
+    return (num_heads % 8) == 0 && (head_dim % 64) == 0 && head_dim <= 512 &&
+           (swa_gs % d_coop) == 0 && (global_gs % d_coop) == 0;
+}
+
+inline constexpr const char* kSparseSplitLaneSetup = R"metal(
+            const auto lane_params = params + 1u + vf_lane * 8u;
+            const int score_stride = params[0];
+            const int start_pos = lane_params[0];
+            const int window_size = lane_params[1];
+            const int ring_size = lane_params[2];
+            const int swa_valid_start = lane_params[3];
+            const int swa_base = lane_params[4];
+            const int use_ring = lane_params[5];
+            const int has_global = lane_params[6];
+            const int topk_k = lane_params[7];
+            const int seqlen = 1;
+
+            const int abs_pos = start_pos;
+            const int swa_slots = (start_pos == 0) ? min(seqlen, window_size) : window_size;
+            const int swa_origin = (start_pos == 0) ? max(0, abs_pos - window_size + 1)
+                                                    : (abs_pos - window_size + 1);
+            const int total_slots = swa_slots + ((has_global != 0) ? topk_k : 0);
+)metal";
+
+inline constexpr const char* kSparseSplitQkBody = R"metal(
+            const auto row_idxs = topk_idxs;
+            const uint tile = threadgroup_position_in_grid.x;
+            const uint tid = thread_index_in_threadgroup;
+            const uint w = tid >> 6;
+            const uint d_tid = tid & 63u;
+            const uint sg = (d_tid >> 5);
+            const uint lane = thread_index_in_simdgroup;
+
+            threadgroup bfloat kv_tile[QK_TILE][HEAD_DIM];
+            threadgroup uchar row_valid[QK_TILE];
+
+            const int sub = int(tile) * QK_TILE;
+            if (sub >= total_slots) return;
+            const int blk = sub & ~63;
+            const int blk_n = min(64, total_slots - blk);
+            if (blk + blk_n <= swa_slots && (swa_origin + blk + blk_n - 1) < swa_valid_start) return;
+            const int sub_n = min(int(QK_TILE), total_slots - sub);
+
+            // Each thread holds its D_PER_T query channels for all heads at its head position.
+            const uint d_base = d_tid * uint(D_PER_T);
+            float q_reg[NUM_HEADS / 8][D_PER_T];
+            for (uint hg = 0u; hg < uint(NUM_HEADS / 8); ++hg) {
+                const auto q_ptr = q + size_t(hg * 8u + w) * HEAD_DIM + d_base;
+                for (uint i = 0u; i < uint(D_PER_T); ++i) {
+                    q_reg[hg][i] = float(q_ptr[i]);
+                }
+            }
+
+            const uint coop_r = tid >> 5;
+            const uint coop_c = tid & 31u;
+            const uint coop_d0 = coop_c * uint(D_COOP);
+            if (int(coop_r) < sub_n) {
+                const int slot = sub + int(coop_r);
+                bool ok = false;
+                if (slot < swa_slots) {
+                    const int kp = swa_origin + slot;
+                    if (kp >= swa_valid_start && kp <= abs_pos) {
+                        ok = true;
+                        const uint row_idx = (use_ring != 0) ? uint(kp % ring_size) : uint(kp - swa_base);
+                        const auto row = swa_src + size_t(row_idx) * SWA_STRIDE;
+                        const auto scales = row + HEAD_DIM;
+                        const float sc = dsv41_ue8m0_to_f32(scales[coop_d0 / uint(SWA_GS)]);
+                        for (uint i = 0u; i < uint(D_COOP); ++i) {
+                            const uint d = coop_d0 + i;
+                            kv_tile[coop_r][d] = bfloat(dsv41_e4m3fn_to_f32(row[d]) * sc);
+                        }
+                    }
+                } else {
+                    const int g = row_idxs[slot - swa_slots];
+                    if (g >= 0) {
+                        ok = true;
+                        const auto row = global_main + size_t(g) * MAIN_STRIDE;
+                        const auto scales = row + (HEAD_DIM / 2);
+                        const float sc = dsv41_e4m3fn_to_f32(scales[coop_d0 / uint(GLOBAL_GS)]);
+                        for (uint i = 0u; i < uint(D_COOP); i += 2u) {
+                            const uint d = coop_d0 + i;
+                            const uchar pk = row[d >> 1];
+                            kv_tile[coop_r][d] = bfloat(dsv41_e2m1fn_to_f32(pk & 0xFu) * sc);
+                            kv_tile[coop_r][d + 1u] = bfloat(dsv41_e2m1fn_to_f32((pk >> 4) & 0xFu) * sc);
+                        }
+                    }
+                }
+                // A masked row keeps -0 in every channel. Its weight is +0, and adding the -0
+                // product leaves any accumulator bit-identical, as skipping the row does.
+                device bfloat* kv_row = kv + (size_t(vf_lane) * size_t(score_stride) + size_t(slot)) * HEAD_DIM;
+                for (uint i = 0u; i < uint(D_COOP); ++i) {
+                    kv_row[coop_d0 + i] = ok ? kv_tile[coop_r][coop_d0 + i] : bfloat(-0.0f);
+                }
+                if (coop_c == 0u) row_valid[coop_r] = ok ? 1u : 0u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            device float* dots = scores + (size_t(vf_lane) * NUM_HEADS + w) * size_t(score_stride) * 2u +
+                                 size_t(sub) * 2u + sg;
+            for (int r = 0; r < sub_n; ++r) {
+                // A masked slot stores -inf in both halves, so pass 2 reads (-inf + -inf) * scale,
+                // which is the -inf the stock kernel assigns to it.
+                if (row_valid[r] == 0u) {
+                    if (lane == 0u) {
+                        for (uint hg = 0u; hg < uint(NUM_HEADS / 8); ++hg) {
+                            dots[(size_t(hg) * 8u * size_t(score_stride) + size_t(r)) * 2u] = -INFINITY;
+                        }
+                    }
+                    continue;
+                }
+                const threadgroup bfloat* kv_row = &kv_tile[r][d_base];
+                float kv_reg[D_PER_T];
+                if ((D_PER_T % 4) == 0) {
+                    for (uint v = 0u; v < uint(D_PER_T) / 4u; ++v) {
+                        const float4 k4 = float4(((const threadgroup bfloat4*)kv_row)[v]);
+                        kv_reg[v * 4u + 0u] = k4.x;
+                        kv_reg[v * 4u + 1u] = k4.y;
+                        kv_reg[v * 4u + 2u] = k4.z;
+                        kv_reg[v * 4u + 3u] = k4.w;
+                    }
+                } else {
+                    for (uint i = 0u; i < uint(D_PER_T); ++i) kv_reg[i] = float(kv_row[i]);
+                }
+                for (uint hg = 0u; hg < uint(NUM_HEADS / 8); ++hg) {
+                    float p_dot = 0.0f;
+                    for (uint i = 0u; i < uint(D_PER_T); ++i) {
+                        p_dot += q_reg[hg][i] * kv_reg[i];
+                    }
+                    const float sg_sum = simd_sum(p_dot);
+                    if (lane == 0u) dots[(size_t(hg) * 8u * size_t(score_stride) + size_t(r)) * 2u] = sg_sum;
+                }
+            }
+)metal";
+
+inline constexpr const char* kSparseSplitPvBody = R"metal(
+            const uint ds = threadgroup_position_in_grid.x;
+            const uint hg = threadgroup_position_in_grid.y;
+            const uint tid = thread_index_in_threadgroup;
+            const uint w = tid >> 6;
+            const uint h = hg * 8u + w;
+            const uint j = tid & 63u;
+            const uint sg = (j >> 5);
+            const uint lane = thread_index_in_simdgroup;
+            constexpr uint DPT = uint(PV_SLICE) / 64u;
+            constexpr uint LOAD_VEC = DPT;  // uint4 loads per thread per 64-row tile
+
+            threadgroup bfloat v_tile[64][PV_SLICE];
+            threadgroup float sg_max[8][2];
+            threadgroup float blk_p_f32[8][64];
+            threadgroup bfloat blk_p_bf16[8][64];
+            threadgroup float denom[8];
+
+            const float sm_scale = rsqrt(float(HEAD_DIM));
+            const float sink_val = attn_sink[h];
+            float scores_max = -1e30f;
+            float sum_exp = 0.0f;
+            float acc[DPT];
+            for (uint i = 0u; i < DPT; ++i) acc[i] = 0.0f;
+
+            // Skipped blocks are the fully expired SWA prefix, so the walk starts after them.
+            int first = 0;
+            while (first < total_slots) {
+                const int n = min(64, total_slots - first);
+                if (!(first + n <= swa_slots && (swa_origin + first + n - 1) < swa_valid_start)) break;
+                first += 64;
+            }
+
+            const device float* dots = scores + (size_t(vf_lane) * NUM_HEADS + h) * size_t(score_stride) * 2u;
+            const uint load_r = tid >> 3;
+            const uint load_c = (tid & 7u) * 8u * DPT;
+            const device bfloat* kv_lane =
+                kv + size_t(vf_lane) * size_t(score_stride) * HEAD_DIM + ds * uint(PV_SLICE) + load_c;
+            uint4 v_next[LOAD_VEC];
+            float dot0_next = 0.0f;
+            float dot1_next = 0.0f;
+            if (first < total_slots) {
+                const device uint4* src = (const device uint4*)(kv_lane + size_t(first + int(load_r)) * HEAD_DIM);
+                for (uint i = 0u; i < LOAD_VEC; ++i) v_next[i] = src[i];
+                dot0_next = dots[size_t(first + int(j)) * 2u];
+                dot1_next = dots[size_t(first + int(j)) * 2u + 1u];
+            }
+
+            for (int blk = first; blk < total_slots; blk += 64) {
+                const int blk_n = min(64, total_slots - blk);
+                threadgroup uint4* dst = (threadgroup uint4*)(&v_tile[load_r][load_c]);
+                for (uint i = 0u; i < LOAD_VEC; ++i) dst[i] = v_next[i];
+                const float dot0 = dot0_next;
+                const float dot1 = dot1_next;
+                if (blk + 64 < total_slots) {
+                    const device uint4* src = (const device uint4*)(kv_lane + size_t(blk + 64 + int(load_r)) * HEAD_DIM);
+                    for (uint i = 0u; i < LOAD_VEC; ++i) v_next[i] = src[i];
+                    dot0_next = dots[size_t(blk + 64 + int(j)) * 2u];
+                    dot1_next = dots[size_t(blk + 64 + int(j)) * 2u + 1u];
+                }
+
+                const float score_j = (int(j) < blk_n) ? ((dot0 + dot1) * sm_scale) : -INFINITY;
+                const float local_max = simd_max(score_j);
+                if (lane == 0u) sg_max[w][sg] = local_max;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const float block_max = max(sg_max[w][0], sg_max[w][1]);
+                const float scores_max_prev = scores_max;
+                scores_max = max(scores_max_prev, block_max);
+                const float scores_scale = exp(scores_max_prev - scores_max);
+
+                const float p_f32 = exp(score_j - scores_max);
+                blk_p_f32[w][j] = p_f32;
+                blk_p_bf16[w][j] = bfloat(p_f32);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // One thread per head keeps the denominator in the stock slot order.
+                if (j == 0u) {
+                    float blk_sum_p = 0.0f;
+                    for (int k = 0; k < 64; ++k) {
+                        blk_sum_p += blk_p_f32[w][k];
+                    }
+                    sum_exp = sum_exp * scores_scale + blk_sum_p;
+                }
+                for (uint i = 0u; i < DPT; ++i) acc[i] *= scores_scale;
+
+                for (int r = 0; r < blk_n; ++r) {
+                    const float p_b = float(blk_p_bf16[w][r]);
+                    for (uint i = 0u; i < DPT; ++i) {
+                        acc[i] += p_b * float(v_tile[r][j * DPT + i]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (j == 0u) {
+                sum_exp += exp(sink_val - scores_max);
+                denom[w] = sum_exp;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float total = denom[w];
+            device bfloat* o_ptr = out + (size_t(vf_lane) * NUM_HEADS + h) * HEAD_DIM + ds * uint(PV_SLICE) + j * DPT;
+            for (uint i = 0u; i < DPT; ++i) {
+                o_ptr[i] = bfloat(acc[i] / total);
+            }
+)metal";
+
+inline std::string sparse_split_select(const char* name, int lanes) {
+    std::string expr = name + std::to_string(lanes - 1);
+    for (int n = lanes - 2; n >= 0; --n) {
+        expr = "(vf_lane == " + std::to_string(n) + "u ? " + name + std::to_string(n) + " : " + expr + ")";
+    }
+    return std::string("            const auto ") + name + " = " + expr + ";\n";
+}
+
+inline const mx::fast::CustomKernelFunction& sparse_split_kernel(bool pv, int lanes) {
+    static const auto kernels = [] {
+        std::array<std::vector<mx::fast::CustomKernelFunction>, 2> result;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int n = 1; n <= kSparseSplitMaxLanes; ++n) {
+                std::vector<std::string> inputs;
+                std::string source = "            const uint vf_lane = threadgroup_position_in_grid.z;\n";
+                if (pass == 0) {
+                    for (const char* name : {"q", "swa_src", "global_main", "topk_idxs"}) {
+                        for (int i = 0; i < n; ++i) inputs.push_back(name + std::to_string(i));
+                        source += sparse_split_select(name, n);
+                    }
+                } else {
+                    inputs.push_back("scores");
+                    inputs.push_back("kv");
+                    inputs.push_back("attn_sink");
+                }
+                inputs.push_back("params");
+                source += kSparseSplitLaneSetup;
+                source += (pass == 0) ? kSparseSplitQkBody : kSparseSplitPvBody;
+                const std::string name = std::string(pass == 0 ? "vf_dsv41_sparse_split_qk" : "vf_dsv41_sparse_split_pv") +
+                                         std::to_string(n);
+                const std::vector<std::string> outputs = pass == 0 ? std::vector<std::string>{"scores", "kv"}
+                                                                   : std::vector<std::string>{"out"};
+                result[static_cast<size_t>(pass)].push_back(
+                    mx::fast::metal_kernel(name, inputs, outputs, source, quant::kQuantMetalHeader));
+            }
+        }
+        return result;
+    }();
+    return kernels[pv ? 1 : 0][static_cast<size_t>(lanes - 1)];
+}
+
+// Single-row decode attention for every lane in two dispatches. Returns [lanes, H, D] bf16.
+inline Array sparse_attn_split_gpu(const std::vector<SparseAttnLane>& lanes,
+                                   const Array& attn_sink,
+                                   int swa_gs,
+                                   int global_gs) {
+    if (lanes.empty()) throw std::invalid_argument("sparse_attn_split_gpu requires lanes");
+    if (lanes.size() > static_cast<size_t>(kSparseSplitMaxLanes)) {
+        std::vector<Array> parts;
+        for (size_t i = 0; i < lanes.size(); i += kSparseSplitMaxLanes) {
+            const size_t end = std::min(lanes.size(), i + static_cast<size_t>(kSparseSplitMaxLanes));
+            const std::vector<SparseAttnLane> chunk(lanes.begin() + static_cast<std::ptrdiff_t>(i),
+                                                    lanes.begin() + static_cast<std::ptrdiff_t>(end));
+            parts.push_back(sparse_attn_split_gpu(chunk, attn_sink, swa_gs, global_gs));
+        }
+        return mx::concatenate(parts, 0);
+    }
+    const int n = static_cast<int>(lanes.size());
+    const int num_heads = lanes[0].q.shape(1);
+    const int head_dim = lanes[0].q.shape(2);
+    const int swa_stride = lanes[0].swa_src.shape(1);
+    const int main_stride = lanes[0].global_main.shape(1);
+    if (!sparse_attn_split_supported(num_heads, head_dim, swa_gs, global_gs)) {
+        throw std::invalid_argument("sparse_attn_split_gpu does not support this geometry");
+    }
+
+    std::vector<int32_t> pvals(1 + static_cast<size_t>(n) * kSparseSplitLaneParams);
+    int max_blocks = 1;
+    for (int i = 0; i < n; ++i) {
+        const auto& l = lanes[static_cast<size_t>(i)];
+        if (l.q.shape(0) != 1 || l.q.shape(1) != num_heads || l.q.shape(2) != head_dim ||
+            l.swa_src.shape(1) != swa_stride || l.global_main.shape(1) != main_stride ||
+            l.topk_idxs.shape(0) != 1) {
+            throw std::invalid_argument("sparse_attn_split_gpu lanes must share one single-row geometry");
+        }
+        const int topk_k = l.topk_idxs.shape(1);
+        const int swa_slots = (l.start_pos == 0) ? std::min(1, l.window_size) : l.window_size;
+        const int total_slots = swa_slots + (l.has_global ? topk_k : 0);
+        max_blocks = std::max(max_blocks, (total_slots + 63) / 64);
+        int32_t* lp = pvals.data() + 1 + static_cast<size_t>(i) * kSparseSplitLaneParams;
+        lp[0] = l.start_pos;
+        lp[1] = l.window_size;
+        lp[2] = l.ring_size;
+        lp[3] = l.swa_valid_start;
+        lp[4] = l.swa_base;
+        lp[5] = l.use_ring ? 1 : 0;
+        lp[6] = l.has_global ? 1 : 0;
+        lp[7] = topk_k;
+    }
+    const int score_stride = max_blocks * 64;
+    pvals[0] = score_stride;
+    auto pbuf = mx::allocator::malloc(pvals.size() * sizeof(int32_t));
+    std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), pvals.size() * sizeof(int32_t));
+    Array params(std::move(pbuf), {static_cast<int>(pvals.size())}, mx::int32);
+
+    std::vector<Array> topk_inputs;
+    // MLX binds very small inputs in the constant address space, so short top-k rows get -1 padding
+    // to keep every lane pointer in device memory. topk_k in params still bounds each lane.
+    for (int i = 0; i < n; ++i) {
+        const Array& topk = lanes[static_cast<size_t>(i)].topk_idxs;
+        const int topk_k = topk.shape(1);
+        topk_inputs.push_back(topk_k >= 64 ? mx::contiguous(topk)
+                                           : mx::concatenate({topk, mx::full({1, 64 - topk_k}, -1, mx::int32)}, 1));
+    }
+
+    // Pass 2 gives each thread two output channels when the head splits into 128-channel slices.
+    // Pass 1 takes 8-slot tiles for one lane and 16-slot tiles for more, so a single lane still
+    // spreads over every GPU core and wider batches decode each row for fewer threadgroups.
+    const int pv_slice = (head_dim % 128) == 0 ? 128 : 64;
+    const int qk_tile = n == 1 ? 8 : 16;
+    const std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl{
+        {"HEAD_DIM", head_dim}, {"NUM_HEADS", num_heads}, {"D_PER_T", head_dim / 64},
+        {"D_COOP", head_dim / 32}, {"SWA_STRIDE", swa_stride}, {"MAIN_STRIDE", main_stride},
+        {"SWA_GS", swa_gs}, {"GLOBAL_GS", global_gs}, {"PV_SLICE", pv_slice}, {"QK_TILE", qk_tile}};
+
+    std::vector<Array> qk_inputs;
+    for (int i = 0; i < n; ++i) qk_inputs.push_back(mx::contiguous(lanes[static_cast<size_t>(i)].q));
+    for (int i = 0; i < n; ++i) qk_inputs.push_back(mx::contiguous(lanes[static_cast<size_t>(i)].swa_src));
+    for (int i = 0; i < n; ++i) qk_inputs.push_back(mx::contiguous(lanes[static_cast<size_t>(i)].global_main));
+    qk_inputs.insert(qk_inputs.end(), topk_inputs.begin(), topk_inputs.end());
+    qk_inputs.push_back(params);
+    auto qk = sparse_split_kernel(false, n)(
+        qk_inputs, {{n, num_heads, score_stride, 2}, {n, score_stride, head_dim}}, {mx::float32, mx::bfloat16},
+        {static_cast<uint32_t>(score_stride / qk_tile) * 512u, 1u, static_cast<uint32_t>(n)},
+        {512u, 1u, 1u}, tmpl, std::nullopt, false, {});
+
+    return sparse_split_kernel(true, n)(
+        {qk[0], qk[1], mx::contiguous(mx::astype(attn_sink, mx::float32)), params},
+        {{n, num_heads, head_dim}}, {mx::bfloat16},
+        {static_cast<uint32_t>(head_dim / pv_slice) * 512u, static_cast<uint32_t>(num_heads / 8),
+         static_cast<uint32_t>(n)},
+        {512u, 1u, 1u}, tmpl, std::nullopt, false, {})[0];
+}
+
+// Execute per-lane RoPE, SWA ring write, compressor and indexer, and return the sparse attention
+// inputs. Shared input projections (wq_a, wq_b, wkv, indexer.wq_b, indexer.weights_proj) and output
 // projections (wo_a, wo_b) are hoisted across all cohort lanes in run_layer_cohort.
-inline Array attention_forward_lane(const Array& x_norm,
-                                    const Array& q_in,
-                                    const Array& wkv_in,
-                                    const std::optional<Array>& iq_in,
-                                    const std::optional<Array>& iw_in,
-                                    int start_pos,
-                                    int layer,
-                                    Session& session,
-                                    LaneSharedAttn& shared,
-                                    const Weights& weights,
-                                    const std::string& layer_prefix,
-                                    bool exact_lanes,
-                                    bool skip_owner_compress = false,
-                                    int swa_valid_start = 0) {
+inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
+                                             const Array& q_in,
+                                             const Array& wkv_in,
+                                             const std::optional<Array>& iq_in,
+                                             const std::optional<Array>& iw_in,
+                                             int start_pos,
+                                             int layer,
+                                             Session& session,
+                                             LaneSharedAttn& shared,
+                                             const Weights& weights,
+                                             const std::string& layer_prefix,
+                                             bool exact_lanes,
+                                             bool skip_owner_compress = false,
+                                             int swa_valid_start = 0) {
     const Config& cfg = session.config;
     const int seqlen = x_norm.shape(0);
+    swa_valid_start = std::max(swa_valid_start, shared.swa_valid_start);
     const std::string p = layer_prefix + ".attn";
     const Array inv_freqs = rope::layer_inv_freqs_gpu(cfg, layer);
 
@@ -1968,6 +2388,10 @@ inline Array attention_forward_lane(const Array& x_norm,
             swa_src = swa_packed;
         }
         ring.write_rows_gpu(start_pos, swa_packed);
+    }
+
+    if (auto* profile = decode_profile) {
+        profile->roots(DecodePhase::swa, {q, swa_src, ring.ring_array()});
     }
 
     // CSA2 compressed KV and Indexer on GPU.
@@ -2050,14 +2474,52 @@ inline Array attention_forward_lane(const Array& x_norm,
                             : mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
     Array topk_arg = has_global ? *shared.topk_idxs : mx::full({seqlen, 1}, -1, mx::int32);
 
-    // Sparse attention on GPU.
-    Array o = sparse_attn_gpu(q, swa_src, global_main, topk_arg, weights.get(p + ".attn_sink"),
-                              start_pos, cfg.window_size, ring.ring_size(), swa_valid_start,
-                              swa_base, can_use_ring, has_global,
-                              cfg.swa_main_group_size, cfg.global_kv_group_size);
+    if (auto* profile = decode_profile) {
+        if (cfg.is_index_source(layer)) {
+            profile->roots(DecodePhase::indexer, {topk_arg});
+            if (layer == cfg.candidate_source_layer && shared.cand_mask) {
+                profile->roots(DecodePhase::indexer, {*shared.cand_mask});
+            }
+        }
+    }
 
-    // Output inverse RoPE (-angle) on o[..., -rope_head_dim:] before cohort wo_a.
-    return rope::apply_partial_traditional_gpu(o, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
+    return SparseAttnLane{std::move(q), std::move(swa_src), std::move(global_main), std::move(topk_arg),
+                          inv_freqs, start_pos, cfg.window_size, ring.ring_size(), swa_valid_start,
+                          swa_base, can_use_ring, has_global};
+}
+
+// Output inverse RoPE (-angle) on o[..., -rope_head_dim:] before cohort wo_a.
+inline Array attention_finish_lane(const Array& o, const SparseAttnLane& lane, const Config& cfg) {
+    auto result = rope::apply_partial_traditional_gpu(o, lane.inv_freqs, lane.start_pos, 1, cfg.rope_head_dim, true);
+    if (auto* profile = decode_profile) profile->roots(DecodePhase::sparse, {result});
+    return result;
+}
+
+inline Array attention_forward_lane(const Array& x_norm,
+                                    const Array& q_in,
+                                    const Array& wkv_in,
+                                    const std::optional<Array>& iq_in,
+                                    const std::optional<Array>& iw_in,
+                                    int start_pos,
+                                    int layer,
+                                    Session& session,
+                                    LaneSharedAttn& shared,
+                                    const Weights& weights,
+                                    const std::string& layer_prefix,
+                                    bool exact_lanes,
+                                    bool skip_owner_compress = false,
+                                    int swa_valid_start = 0,
+                                    bool single_row_mqa8 = false) {
+    const Config& cfg = session.config;
+    const auto lane = attention_prepare_lane(x_norm, q_in, wkv_in, iq_in, iw_in, start_pos, layer, session,
+                                             shared, weights, layer_prefix, exact_lanes, skip_owner_compress,
+                                             swa_valid_start);
+    Array o = sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
+                              weights.get(layer_prefix + ".attn.attn_sink"), lane.start_pos, lane.window_size,
+                              lane.ring_size, lane.swa_valid_start, lane.swa_base, lane.use_ring,
+                              lane.has_global, cfg.swa_main_group_size, cfg.global_kv_group_size,
+                              single_row_mqa8);
+    return attention_finish_lane(o, lane, cfg);
 }
 
 // Cohort output projection: act_quant + grouped wo_a + wo_b across all lanes once per layer.
@@ -2075,6 +2537,9 @@ inline Array attention_output_proj_cohort(const Array& o_all,
 
     Array o_proj(0.0f);
     if (weights.has(attn_prefix + ".wo_a.scales")) {
+        if (auto* profile = decode_profile) {
+            profile->projection(weights, attn_prefix + ".wo_a", o_g, "stock_qmv");
+        }
         const auto qparams = weights.quant(attn_prefix + ".wo_a");
         const auto qmode = weights.mode(attn_prefix + ".wo_a");
         const auto* mname = mode_name(qmode);
@@ -2099,15 +2564,26 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           qparams.group_size, qparams.bits, mname);
         }
     } else {
-        auto woa = mx::reshape(weights.get(attn_prefix + ".wo_a.weight"),
-                               {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
+        const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
+        if (exact_lanes) {
+            if (auto shared = bf16_gemv::project_grouped_wgn(o, w_raw)) {
+                if (auto* profile = decode_profile) {
+                    profile->projection(weights, attn_prefix + ".wo_a", o_g, "dsv41_bf16_gemv");
+                }
+                return decode_linear(weights, *shared, attn_prefix + ".wo_b", exact_lanes);
+            }
+        }
+        if (auto* profile = decode_profile) {
+            profile->projection(weights, attn_prefix + ".wo_a", o_g, "matmul");
+        }
+        auto woa = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, group_in_dim});
         o_proj = exact_lanes
                      ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2),
                                               mx::expand_dims(mx::transpose(woa, {0, 2, 1}), 1)), 2)
                      : mx::matmul(o_g, mx::transpose(woa, {0, 2, 1}));
     }
     o_proj = mx::reshape(mx::transpose(o_proj, {1, 0, 2}), {total_n, cfg.o_groups * cfg.o_lora_rank});
-    return weights.linear(o_proj, attn_prefix + ".wo_b", exact_lanes);
+    return decode_linear(weights, o_proj, attn_prefix + ".wo_b", exact_lanes);
 }
 
 }  // namespace vf::dsv41

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flash_compile_island.hpp"
 #include "flash_hc_bulk.hpp"
 #include "gguf_repack.hpp"
 #include "text_weights.hpp"
@@ -686,16 +687,25 @@ inline Array apply(const Weights& weights, const std::string& prefix, const Arra
     const int tokens = hidden.shape(0);
     const int channels = hidden.shape(1);
     const int hidden_size = channels / streams;
-    auto keys = grouped_rms(key_proj, weights.get(prefix + "norm_key.weight"));
-    auto queries = grouped_rms(hidden, weights.get(prefix + "norm_query.weight"));
-    auto similarity = mx::reshape(keys * queries, {tokens, streams, hidden_size});
-    auto gate = mx::sum(similarity, -1, true);
-    // Keep the gate scalars in the activation dtype, as in the MLX reference.
-    gate = gate / Array(std::sqrt(static_cast<float>(hidden_size)), gate.dtype());
-    gate = mx::sign(gate) * mx::sqrt(mx::maximum(mx::abs(gate), Array(1e-6f, gate.dtype())));
-    auto gated = mx::reshape(mx::sigmoid(gate) * mx::expand_dims(values, 1), hidden.shape());
-
-    auto normed = grouped_rms(gated, weights.get(prefix + "norm_conv.weight"));
+    const auto& norm_key = weights.get(prefix + "norm_key.weight");
+    const auto& norm_query = weights.get(prefix + "norm_query.weight");
+    const auto& norm_conv = weights.get(prefix + "norm_conv.weight");
+    auto [gated, normed] = [&] {
+        if (flash_compile_island::enabled() &&
+            flash_compile_island::supported(hidden, key_proj, values, norm_key, norm_query, norm_conv)) {
+            return flash_compile_island::ple_gate(hidden, key_proj, values, norm_key, norm_query, norm_conv);
+        }
+        auto keys = grouped_rms(key_proj, norm_key);
+        auto queries = grouped_rms(hidden, norm_query);
+        auto similarity = mx::reshape(keys * queries, {tokens, streams, hidden_size});
+        auto gate = mx::sum(similarity, -1, true);
+        // Keep the gate scalars in the activation dtype, as in the MLX reference.
+        gate = gate / Array(std::sqrt(static_cast<float>(hidden_size)), gate.dtype());
+        gate = mx::sign(gate) * mx::sqrt(mx::maximum(mx::abs(gate), Array(1e-6f, gate.dtype())));
+        auto gated = mx::reshape(mx::sigmoid(gate) * mx::expand_dims(values, 1), hidden.shape());
+        auto normed = grouped_rms(gated, norm_conv);
+        return std::pair{std::move(gated), std::move(normed)};
+    }();
     auto history = cache.conv_tail ? *cache.conv_tail
                                    : mx::zeros({conv_history, channels}, normed.dtype());
     auto window = mx::concatenate({history, normed}, 0);

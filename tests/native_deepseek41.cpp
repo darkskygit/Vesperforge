@@ -5,7 +5,7 @@
 //   clang++ -std=c++20 -O2 -I native -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" \
 //     native/deepseek41.cpp tests/native_deepseek41.cpp \
-//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -o /tmp/native_deepseek41
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_deepseek41
 //   /tmp/native_deepseek41
 
 #include "deepseek41.hpp"
@@ -18,11 +18,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -902,6 +904,291 @@ void test_gate_a_official_oracle() {
     std::printf("[Gate A] PASS\n");
 }
 
+void test_cone_chunk_grid() {
+    // Keep the unused buffers from one parity case from accumulating across the matrix.
+    const auto cache_limit = mx::set_cache_limit(size_t{128} << 20);
+    // Preserve all 40 layers, the owner topology and the production cone radius.
+    // Narrow synthetic tensors keep the entire matrix runnable on one GPU.
+    auto cfg = Config::production_40();
+    cfg.hidden_size = 64;
+    cfg.vocab_size = 256;
+    cfg.num_heads = 8;
+    cfg.head_dim = 64;
+    cfg.rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 32;
+    cfg.moe_experts = 8;
+    cfg.moe_topk = 2;
+    cfg.moe_inter_dim = 64;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 16;
+    cfg.candidate_topk_blocks = 32;
+    cfg.max_position_embeddings = 16384;
+    const auto model = build_mini_model(cfg, 3501u);
+    const auto run = [&](const Model& model, int chunk, int rows, int width, int evicted = 0, bool rotate = false) {
+        const auto& cfg = model.config;
+        const SnapshotIdentity identity{3501u, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        std::vector<Session> stock, cone;
+        stock.reserve(width);
+        cone.reserve(width);
+        std::vector<Session*> stock_lanes, cone_lanes;
+        for (int lane = 0; lane < width; ++lane) {
+            stock_lanes.push_back(&stock.emplace_back(cfg));
+            cone_lanes.push_back(&cone.emplace_back(cfg));
+        }
+
+        std::vector<Array> stock_logits, cone_logits;
+        for (int start = 0; start < rows; start += chunk) {
+            const int end = std::min(start + chunk, rows);
+            const bool final = end == rows;
+            std::vector<PrefillSegment> segments;
+            for (int lane = 0; lane < width; ++lane) {
+                const int len = end - start - (final ? std::min(end - start - 1, lane * 3) : 0);
+                std::vector<int32_t> tokens(len);
+                std::vector<uint8_t> images(len);
+                for (int t = 0; t < len; ++t) {
+                    tokens[t] = ((start + t) * 17 + lane * 31 + 7) % cfg.vocab_size;
+                    images[t] = ((start + t + lane) % 29 == 0) ? 1 : 0;
+                }
+                segments.push_back({.tokens = std::move(tokens), .is_image = std::move(images),
+                                    .flush_cone = final, .emit_logits = final});
+            }
+            EngramBatchInput engram;
+            std::vector<Array> embeddings;
+            const int rotation = rotate ? (start / chunk + (final ? 1 : 0)) % width : 0;
+            if (rotate) {
+                const int dim = cfg.engram_n_cols * cfg.engram_head_dim;
+                for (int lane = 0; lane < width; ++lane) {
+                    const int count = static_cast<int>(segments[lane].tokens.size());
+                    embeddings.push_back(synth_array({count, dim}, mx::bfloat16,
+                                                     4201u + start + lane * 1579, 0.25f));
+                }
+                std::rotate(embeddings.begin(), embeddings.begin() + rotation, embeddings.end());
+                const auto make_input = [](const std::vector<Array>& rows) -> EngramLayerInput {
+                    auto packed = mx::concatenate(rows, 0);
+                    auto mask = mx::not_equal(mx::remainder(mx::arange(packed.shape(0), mx::int32), Array(3)),
+                                             Array(0));
+                    return {std::move(packed), std::nullopt, std::nullopt, std::move(mask)};
+                };
+                auto input = make_input(embeddings);
+                engram.by_layer.emplace(cfg.engram_layers.front(), input);
+                engram.provider = [&embeddings, input = std::move(input)](int, int,
+                    std::span<const size_t> caller_by_lane) -> std::optional<EngramLayerInput> {
+                    if (caller_by_lane.empty()) return input;
+                    std::vector<Array> rows;
+                    std::vector<Array> masks;
+                    std::vector<int> starts{0};
+                    for (const auto& lane : embeddings) starts.push_back(starts.back() + lane.shape(0));
+                    for (size_t caller : caller_by_lane) {
+                        rows.push_back(embeddings[caller]);
+                        masks.push_back(mx::slice(*input.token_mask, {starts[caller]}, {starts[caller + 1]}));
+                    }
+                    return EngramLayerInput{mx::concatenate(rows, 0), std::nullopt, std::nullopt,
+                                             mx::concatenate(masks, 0)};
+                };
+                std::rotate(segments.begin(), segments.begin() + rotation, segments.end());
+                std::rotate(stock_lanes.begin(), stock_lanes.begin() + rotation, stock_lanes.end());
+                std::rotate(cone_lanes.begin(), cone_lanes.begin() + rotation, cone_lanes.end());
+            }
+            const auto* input = rotate ? &engram : nullptr;
+            forward_prefill_cohort(model, stock_lanes, segments, input, vf::precision::exact, false, stock_logits);
+            forward_prefill_cohort(model, cone_lanes, segments, input, vf::precision::exact, true, cone_logits);
+            if (rotation != 0) {
+                std::rotate(stock_logits.begin(), stock_logits.end() - rotation, stock_logits.end());
+                std::rotate(cone_logits.begin(), cone_logits.end() - rotation, cone_logits.end());
+                std::rotate(stock_lanes.begin(), stock_lanes.end() - rotation, stock_lanes.end());
+                std::rotate(cone_lanes.begin(), cone_lanes.end() - rotation, cone_lanes.end());
+            }
+            if (!final) {
+                for (const auto& session : cone) {
+                    require_true(session.cone.active != nullptr, "stable cohort flushed before the end");
+                }
+            }
+        }
+
+        std::vector<Session> restored;
+        restored.reserve(width);
+        std::vector<Session*> restored_lanes;
+        for (int lane = 0; lane < width; ++lane) {
+            require_true(compare_exact_f32(stock_logits[lane], cone_logits[lane], "40-layer cone prefill").equal,
+                         "cone changed final logits");
+            require_true(cone[lane].cone.evicted_chunks == static_cast<uint64_t>(evicted) &&
+                         cone[lane].cone.skipped_upper_rows == static_cast<uint64_t>(evicted * chunk),
+                         "cone did not skip the expected whole prefill chunks");
+            require_true(!cone[lane].cone.active, "final logits left deferred state");
+            const auto blocks = export_blocks(cone[lane], identity);
+            const auto anchor = export_anchor(cone[lane], identity);
+            require_true(blocks == export_blocks(stock[lane], identity) &&
+                         anchor == export_anchor(stock[lane], identity),
+                         "cone changed saved prefill state");
+            restored_lanes.push_back(&restored.emplace_back(cfg));
+            import_snapshot(restored.back(), blocks, anchor, identity);
+        }
+
+        std::vector<PrefillSegment> suffix;
+        for (int lane = 0; lane < width; ++lane) {
+            suffix.push_back({.tokens = {3, 29, 51 + lane}, .is_image = {}});
+        }
+        std::vector<Array> restored_logits;
+        forward_prefill_cohort(model, stock_lanes, suffix, nullptr, vf::precision::exact, false, stock_logits);
+        forward_prefill_cohort(model, cone_lanes, suffix, nullptr, vf::precision::exact, true, cone_logits);
+        forward_prefill_cohort(model, restored_lanes, suffix, nullptr, vf::precision::exact, true, restored_logits);
+        for (int lane = 0; lane < width; ++lane) {
+            require_true(compare_exact_f32(stock_logits[lane], cone_logits[lane], "40-layer cone suffix").equal &&
+                         compare_exact_f32(stock_logits[lane], restored_logits[lane], "40-layer restored suffix").equal,
+                         "cone changed suffix logits after snapshot restore");
+        }
+
+        for (int step = 0; step < 2; ++step) {
+            std::vector<int32_t> tokens;
+            for (int lane = 0; lane < width; ++lane) tokens.push_back(step * 11 + lane * 19 + 3);
+            Array expected(0.0f), actual(0.0f), resumed(0.0f);
+            forward_decode_batch(model, stock_lanes, tokens, nullptr, nullptr, vf::precision::exact, expected);
+            forward_decode_batch(model, cone_lanes, tokens, nullptr, nullptr, vf::precision::exact, actual);
+            forward_decode_batch(model, restored_lanes, tokens, nullptr, nullptr, vf::precision::exact, resumed);
+            require_true(compare_exact_f32(expected, actual, "40-layer cone decode").equal &&
+                         compare_exact_f32(expected, resumed, "40-layer restored cone decode").equal,
+                         "cone changed subsequent decode logits");
+        }
+        for (int lane = 0; lane < width; ++lane) {
+            const auto expected = export_anchor(stock[lane], identity);
+            require_true(expected == export_anchor(cone[lane], identity) &&
+                         expected == export_anchor(restored[lane], identity),
+                         "cone changed subsequent decode state");
+        }
+        std::printf("[Cone] layers=%d chunk=%d rows=%d width=%d%s evicted_chunks=%d skipped_upper_rows_per_lane=%d 0-ULP\n",
+                    cfg.num_layers, chunk, rows, width, rotate ? " rotating" : "", evicted, evicted * chunk);
+        std::fflush(stdout);
+    };
+
+    for (int chunk : {512, 1024, 2048}) {
+        for (int width : {1, 2, 3, 4}) run(model, chunk, chunk + 17, width);
+    }
+    for (int rows : {2541, 2668, 2669}) run(model, 2048, rows, 1);
+    for (int width : {1, 4}) {
+        run(model, 512, 6 * 512 + 17, width);
+        run(model, 512, 8 * 512 + 17, width, 2);
+    }
+    run(model, 512, 8 * 512 + 17, 4, 2, true);
+    run(model, 1024, 8192 + 17, 1, 5);
+
+    // Dropping a pending lane must leave enough state to replay its peers'
+    // original grids. A lagging lane can also force an early grouped flush.
+    for (bool lagging : {false, true}) {
+        auto mini = Config::mini_4();
+        mini.prefill_chunk_rows = 8;
+        const auto lifecycle_model = build_mini_model(mini, 3503u);
+        std::array<Session, 4> stock{Session(mini), Session(mini), Session(mini), Session(mini)};
+        std::array<std::optional<Session>, 4> cone;
+        std::vector<Session*> stocks, cones;
+        for (size_t lane = 0; lane < cone.size(); ++lane) {
+            stocks.push_back(&stock[lane]);
+            cones.push_back(&cone[lane].emplace(mini));
+        }
+        std::vector<Array> expected, actual;
+        for (int step = 0; step < (lagging ? 4 : 8); ++step) {
+            std::vector<PrefillSegment> segments;
+            for (int lane = 0; lane < 4; ++lane) {
+                const int len = lagging && lane == 1 ? 1 : 8;
+                std::vector<int32_t> tokens(len);
+                for (int t = 0; t < len; ++t) tokens[t] = step * 7 + lane * 19 + t;
+                segments.push_back({.tokens = std::move(tokens), .is_image = {}, .flush_cone = false,
+                                    .emit_logits = false});
+            }
+            forward_prefill_cohort(lifecycle_model, stocks, segments, nullptr, vf::precision::exact, false, expected);
+            forward_prefill_cohort(lifecycle_model, cones, segments, nullptr, vf::precision::exact, true, actual);
+        }
+        for (const auto& lane : cone) {
+            require_true(static_cast<bool>(lane->cone.active) == !lagging,
+                         "cohort did not flush only when a slow lane kept the ring pinned");
+            require_true(lane->cone.evicted_chunks == (lagging ? 0u : 5u),
+                         "unexpected whole chunk eviction before the cohort changes");
+        }
+        stocks.erase(stocks.begin() + 1);
+        cones.erase(cones.begin() + 1);
+        cone[1].reset();
+        std::vector<PrefillSegment> tail;
+        for (int lane = 0; lane < 3; ++lane) {
+            tail.push_back({.tokens = {11 + lane, 43 + lane, 72 + lane}, .is_image = {}});
+        }
+        forward_prefill_cohort(lifecycle_model, stocks, tail, nullptr, vf::precision::exact, false, expected);
+        forward_prefill_cohort(lifecycle_model, cones, tail, nullptr, vf::precision::exact, true, actual);
+        for (size_t lane = 0; lane < cones.size(); ++lane) {
+            require_true(compare_exact_f32(expected[lane], actual[lane], "cone cohort change").equal,
+                         "changing cone cohort lanes changed logits");
+        }
+        std::printf("[Cone] %s fallback 0-ULP\n", lagging ? "lagging lane" : "cancelled lane");
+    }
+
+    // A cohort keeps one nonzero id while any lane holds it. Flushing one lane
+    // leaves its peers on the old id, and the next shared chunk starts a new id.
+    {
+        auto mini = Config::mini_4();
+        mini.prefill_chunk_rows = 8;
+        const auto id_model = build_mini_model(mini, 3504u);
+        std::array<Session, 4> lanes{Session(mini), Session(mini), Session(mini), Session(mini)};
+        std::vector<Session*> group;
+        for (auto& lane : lanes) group.push_back(&lane);
+        std::vector<Array> logits;
+        const auto step = [&](int base) {
+            std::vector<PrefillSegment> segments;
+            for (int lane = 0; lane < 4; ++lane) {
+                std::vector<int32_t> tokens(8);
+                for (int t = 0; t < 8; ++t) tokens[t] = base + lane * 13 + t;
+                segments.push_back({.tokens = std::move(tokens), .is_image = {}, .flush_cone = false,
+                                    .emit_logits = false});
+            }
+            forward_prefill_cohort(id_model, group, segments, nullptr, vf::precision::exact, true, logits);
+        };
+        require_true(cone_cohort_id(lanes[0]) == 0, "fresh session reported a cohort");
+        step(3);
+        const uint64_t first = cone_cohort_id(lanes[0]);
+        step(29);
+        for (const auto& lane : lanes) {
+            require_true(first != 0 && cone_cohort_id(lane) == first, "cohort lanes disagree on the cohort id");
+        }
+        flush_cone_tail(id_model, lanes[0], vf::precision::exact);
+        require_true(cone_cohort_id(lanes[0]) == 0, "flushed lane still reports its cohort");
+        for (size_t lane = 1; lane < lanes.size(); ++lane) {
+            require_true(cone_cohort_id(lanes[lane]) == first, "flushing one lane released its peers");
+        }
+        step(57);
+        const uint64_t second = cone_cohort_id(lanes[0]);
+        for (const auto& lane : lanes) {
+            require_true(second != 0 && second != first && cone_cohort_id(lane) == second,
+                         "a new shared chunk did not start a new cohort id");
+        }
+        std::printf("[Cone] cohort ids first=%llu second=%llu\n", static_cast<unsigned long long>(first),
+                    static_cast<unsigned long long>(second));
+    }
+
+    // A full-logit call first materializes older deferred state, then runs its
+    // own entire trunk and emits one logit row per token.
+    auto mini = Config::mini_4();
+    const auto mini_model = build_mini_model(mini, 3502u);
+    for (int width : {1, 4}) run(mini_model, 7, 52, width, 4);
+    Session stock(mini), cone(mini);
+    std::vector<Session*> stock_lane{&stock}, cone_lane{&cone};
+    std::vector<Array> stock_logits, cone_logits;
+    const std::vector<PrefillSegment> first{
+        {.tokens = {9, 17, 23, 32, 71}, .is_image = {}, .flush_cone = false, .emit_logits = false},
+    };
+    const std::vector<PrefillSegment> second{
+        {.tokens = {21, 45, 64}, .is_image = {}, .full_logits = true},
+    };
+    forward_prefill_cohort(mini_model, stock_lane, first, nullptr, vf::precision::exact, false, stock_logits);
+    forward_prefill_cohort(mini_model, cone_lane, first, nullptr, vf::precision::exact, true, cone_logits);
+    require_true(cone.cone.active != nullptr, "expected deferred cone before full-logit call");
+    forward_prefill_cohort(mini_model, stock_lane, second, nullptr, vf::precision::exact, false, stock_logits);
+    forward_prefill_cohort(mini_model, cone_lane, second, nullptr, vf::precision::exact, true, cone_logits);
+    require_true(!cone.cone.active && cone_logits[0].shape(0) == 3 &&
+                 compare_exact_f32(stock_logits[0], cone_logits[0], "full-logit cone bypass").equal,
+                 "full-logit call did not preserve the stock trunk");
+    mx::set_cache_limit(cache_limit);
+}
+
 // ============================================================================
 // Gate (b): 4-layer mini CED 2+2: unchunked vs chunked vs DS_CONE vs ragged W=2/3/4 vs snapshot (0 ULP)
 // ============================================================================
@@ -1020,8 +1307,9 @@ void test_gate_b_mini_ced_parity() {
                     vf::precision::exact, use_cone, logits);
                 require_true(logits[0].ndim() == 0, "nonterminal prefill emitted logits");
                 require_true(s.cursor == (block + 1) * 7, "nonterminal prefill lost its cursor");
-                for (const auto& ring : s.swa_rings) {
-                    require_true(ring.ring_array().is_available(), "SWA ring was not materialized");
+                const int layers = s.cone.active ? cfg.candidate_source_layer : cfg.num_layers;
+                for (int l = 0; l < layers; ++l) {
+                    require_true(s.swa_rings[l].ring_array().is_available(), "SWA ring was not materialized");
                 }
                 for (const auto& pool : s.global_pools) {
                     if (const auto* slab = pool.page_ptr(0)) {
@@ -1035,11 +1323,8 @@ void test_gate_b_mini_ced_parity() {
                                      "ratio-2 tail was not materialized");
                     }
                 }
-                if (use_cone && !flush) {
-                    require_true(s.cone.active, "nonterminal prefill flushed the cone");
-                    require_true(s.cone.h_bf16->is_available() && s.cone.pre_mix_f32->is_available(),
-                                 "midpoint ring was not materialized");
-                }
+                require_true(static_cast<bool>(s.cone.active) == (use_cone && !flush),
+                             "nonterminal prefill changed its flush boundary");
             }
             require_true(!s.cone.active, "anchor still has an active cone");
             bool rejected = false;
@@ -1050,7 +1335,7 @@ void test_gate_b_mini_ced_parity() {
         }
     }
 
-    // The stock tail has one row while the deferred decoder replays the full cone.
+    // Preserve the one-row projection grid in the last deferred chunk.
     {
         Session stock(cfg), cone(cfg);
         auto stock_logits = prefill_chunks(stock, 17, false);
@@ -1280,6 +1565,7 @@ void test_gate_b_mini_ced_parity() {
         }
     }
 
+    test_cone_chunk_grid();
     std::printf("[Gate B] PASS\n");
 }
 
@@ -2184,12 +2470,130 @@ void test_gate_f_production_gpu_and_quant() {
     std::printf("[Gate F] PASS\n");
 }
 
+void test_single_row_mqa8(bool benchmark) {
+    const auto cfg = Config::production_40();
+    const auto q = synth_array({1, cfg.num_heads, cfg.head_dim}, mx::bfloat16, 3301u, 0.4f);
+    const auto sink = synth_array({cfg.num_heads}, mx::float32, 3302u, 0.4f);
+    const auto ring = quant::pack_fp8_ue8m0_gpu(
+        synth_array({cfg.swa_ring_size, cfg.head_dim}, mx::bfloat16, 3303u, 0.5f),
+        cfg.swa_main_group_size);
+    for (int context : {8192, 65536}) {
+        const int pos = context - 1;
+        for (int ratio : {0, 1, 2}) {
+            if (benchmark && ratio == 0) continue;
+            const int available = ratio == 0 ? 1 : context / ratio;
+            const auto pool = quant::pack_fp4_e4m3_gpu(
+                synth_array({available, cfg.head_dim}, mx::bfloat16, 3304u, 0.5f),
+                cfg.global_kv_group_size);
+            mx::eval(q, sink, ring, pool);
+            for (int count : {1, 63, 64, 65, 512}) {
+                if (benchmark && count != 512) continue;
+                std::vector<int32_t> ids(static_cast<size_t>(count));
+                for (int j = 0; j < count; ++j) {
+                    ids[j] = (j % 17 == 0) ? -1 : ((j * 137 + pos / 3) % available);
+                }
+                Array topk(ids.begin(), {1, count}, mx::int32);
+                const auto run = [&](bool mqa8, int valid_start) {
+                    return sparse_attn_gpu(q, ring, pool, topk, sink, pos, cfg.window_size,
+                                           cfg.swa_ring_size, valid_start, 0, true, ratio != 0,
+                                           cfg.swa_main_group_size, cfg.global_kv_group_size, mqa8);
+                };
+                for (int live_swa : {1, 63, 64, 65, cfg.window_size}) {
+                    require_true(compare_exact_bf16(run(false, pos + 1 - live_swa),
+                                                    run(true, pos + 1 - live_swa),
+                                                    "single-row MQA8").equal,
+                                 "single-row MQA8 diverged");
+                }
+                if (benchmark) {
+                    std::array<std::vector<double>, 2> samples;
+                    for (int j = -4; j < 13; ++j) {
+                        for (int k = 0; k < 2; ++k) {
+                            const int mode = (j + k + 4) % 2;
+                            const auto start = std::chrono::steady_clock::now();
+                            mx::eval(run(mode != 0, 0));
+                            if (j >= 0) {
+                                samples[mode].push_back(std::chrono::duration<double, std::micro>(
+                                    std::chrono::steady_clock::now() - start).count());
+                            }
+                        }
+                    }
+                    for (auto& sample : samples) std::sort(sample.begin(), sample.end());
+                    std::printf("context=%d ratio=%d stock_us=%.2f mqa8_us=%.2f speedup=%.3fx\n",
+                                context, ratio, samples[0][6], samples[1][6],
+                                samples[0][6] / samples[1][6]);
+                }
+            }
+        }
+    }
+    std::printf("[MQA8] SWA and ratio 1/2 attention 0-ULP\n");
+}
+
+// Decode logits must not change when the switch `env` turns on. Both runs turn `control_env` off,
+// so the control run uses the 64-thread per-head kernel.
+void require_decode_switch_exact(const char* env, const char* control_env, const char* label) {
+    const auto cfg = Config::mini_4();
+    const auto model = build_mini_model(cfg, 3401u);
+    for (int width : {1, 4}) {
+        std::vector<Array> stock_logits;
+        for (bool candidate : {false, true}) {
+            setenv(control_env, "0", 1);
+            setenv(env, candidate ? "1" : "0", 1);
+            std::vector<Session> storage;
+            storage.reserve(width);
+            std::vector<Session*> sessions;
+            std::vector<PrefillSegment> segments;
+            for (int i = 0; i < width; ++i) {
+                storage.emplace_back(cfg);
+                sessions.push_back(&storage.back());
+                std::vector<int32_t> tokens(18 + i);
+                for (size_t j = 0; j < tokens.size(); ++j) {
+                    tokens[j] = (j * 19 + i * 23) % cfg.vocab_size;
+                }
+                segments.push_back({.tokens = std::move(tokens), .is_image = {}, .emit_logits = false});
+            }
+            std::vector<Array> logits;
+            forward_prefill_cohort(model, sessions, segments, nullptr, vf::precision::exact, false, logits);
+            for (int step = 0; step < 3; ++step) {
+                std::vector<int32_t> tokens;
+                for (int i = 0; i < width; ++i) tokens.push_back(step * 31 + i * 17 + 5);
+                Array out(0.0f);
+                forward_decode_batch(model, sessions, tokens, nullptr, nullptr, vf::precision::exact, out);
+                mx::eval(out);
+                if (candidate) {
+                    require_true(compare_exact_f32(stock_logits[step], out, label).equal,
+                                 std::string(label) + " changed decode logits");
+                } else {
+                    stock_logits.push_back(out);
+                }
+            }
+        }
+    }
+    unsetenv(env);
+    unsetenv(control_env);
+    std::printf("[%s] decode trunk width 1 and 4 logits 0-ULP\n", label);
+}
+
+void test_mqa8_decode_batch() {
+    require_decode_switch_exact("VESPERFORGE_DSV41_MQA8_DECODE", "VESPERFORGE_DSV41_SPLIT_ATTN", "MQA8");
+}
+
+void test_split_attn_decode_batch() {
+    require_decode_switch_exact("VESPERFORGE_DSV41_SPLIT_ATTN", "VESPERFORGE_DSV41_MQA8_DECODE", "split attention");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-mqa8") {
+            test_single_row_mqa8(true);
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
+        test_single_row_mqa8(false);
+        test_mqa8_decode_batch();
+        test_split_attn_decode_batch();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

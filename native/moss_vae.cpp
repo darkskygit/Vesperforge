@@ -42,7 +42,11 @@ Array middle_attention(const Weights& w, const Array& x) {
 
 } // namespace
 
-Array decode_image(const Weights& w, const Array& latent) {
+DecodedImage clip_decoded_image(const Array& unclipped) {
+    return {mx::clip(unclipped, Array(0.0f), Array(1.0f)), mx::all(mx::isfinite(unclipped))};
+}
+
+DecodedImage decode_image(const Weights& w, const Array& latent) {
     const int h = latent.shape(1);
     const int width = latent.shape(2);
     const auto unnormalized = mx::astype(latent, mx::float32)
@@ -66,8 +70,7 @@ Array decode_image(const Weights& w, const Array& latent) {
             x = conv(w, mx::repeat(mx::repeat(x, 2, 1), 2, 2), key + ".upsample.conv");
         }
     }
-    return mx::clip((conv(w, silu(group_norm(w, x, "decoder.norm_out")), "decoder.conv_out") + 1.0f) / 2.0f,
-                    Array(0.0f), Array(1.0f));
+    return clip_decoded_image((conv(w, silu(group_norm(w, x, "decoder.norm_out")), "decoder.conv_out") + 1.0f) / 2.0f);
 }
 
 } // namespace vf::moss

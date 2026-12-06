@@ -1,11 +1,136 @@
 #include "deepseek41.hpp"
 
+#include <mlx/backend/metal/device.h>
+#include <mlx/primitives.h>
+
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <future>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <deque>
 
 namespace vf::dsv41 {
+
+namespace {
+
+class DecodePhaseEnd : public mx::UnaryPrimitive {
+public:
+    DecodePhaseEnd(mx::Stream stream, const std::shared_ptr<std::promise<double>>& end)
+        : UnaryPrimitive(stream), end_(end) {}
+
+    void eval_cpu(const std::vector<Array>& inputs, Array& output) override {
+        output.copy_shared_buffer(inputs.front());
+        end_->set_value(0);
+    }
+
+    void eval_gpu(const std::vector<Array>& inputs, Array& output) override {
+        output.copy_shared_buffer(inputs.front());
+        mx::metal::get_command_encoder(stream()).get_command_buffer()->addCompletedHandler(
+            [end = end_](MTL::CommandBuffer* buffer) { end->set_value(buffer->GPUEndTime()); });
+    }
+
+    const char* name() const override { return "DeepSeekDecodePhaseEnd"; }
+
+private:
+    std::shared_ptr<std::promise<double>> end_;
+};
+
+}  // namespace
+
+struct DecodeProfile::GpuSpan {
+    std::future<double> begin;
+    std::future<double> end;
+};
+
+DecodeProfile::DecodeProfile(int width) : width_(width) {
+    decode_profile = this;
+}
+
+DecodeProfile::~DecodeProfile() {
+    decode_profile = nullptr;
+}
+
+void DecodeProfile::roots(DecodePhase phase, std::initializer_list<Array> arrays) {
+    auto& roots = roots_[static_cast<size_t>(phase)];
+    roots.insert(roots.end(), arrays);
+}
+
+void DecodeProfile::submit(DecodePhase phase, std::vector<Array> arrays) {
+    std::erase_if(arrays, [](const Array& a) { return a.status() != Array::Status::unscheduled; });
+    if (arrays.empty()) return;
+    if (mx::default_device() != mx::Device::gpu) return;
+
+    const auto encode_start = Clock::now();
+    const auto stream = mx::default_stream(mx::Device::gpu);
+    auto begin = std::make_shared<std::promise<double>>();
+    auto end = std::make_shared<std::promise<double>>();
+    spans_.emplace_back(phase, std::make_shared<GpuSpan>(GpuSpan{begin->get_future(), end->get_future()}));
+    mx::metal::get_command_encoder(stream).get_command_buffer()->addCompletedHandler(
+        [begin](MTL::CommandBuffer* buffer) { begin->set_value(buffer->GPUStartTime()); });
+
+    auto shape = arrays.front().shape();
+    const auto dtype = arrays.front().dtype();
+    Array boundary(std::move(shape), dtype, std::make_shared<DecodePhaseEnd>(stream, end),
+                   std::move(arrays));
+    // Submit groups of roots without a CPU wait between phases.
+    mx::async_eval(boundary);
+    encode_ms_ += std::chrono::duration<double, std::milli>(Clock::now() - encode_start).count();
+}
+
+void DecodeProfile::submit_layer() {
+    for (size_t i = 0; i < roots_.size(); ++i) {
+        submit(static_cast<DecodePhase>(i), std::exchange(roots_[i], {}));
+    }
+}
+
+void DecodeProfile::projection(const Weights& weights, const std::string& key,
+                               const Array& x, const char* routing) {
+    const auto& weight = weights.get(key + ".weight");
+    const bool packed = weights.has(key + ".scales");
+    const auto quant = packed ? weights.quant(key) : Quant{0, 0};
+    std::ostringstream weight_dtype, input_dtype;
+    weight_dtype << weight.dtype();
+    input_dtype << x.dtype();
+    ++projections_[{key, weight_dtype.str() + "/" + input_dtype.str(),
+                    packed ? mode_name(weights.mode(key)) : "dense", routing,
+                    x.shape(-1), weight.shape(-2), quant.bits, quant.group_size}];
+}
+
+void DecodeProfile::finish(const Array& logits) {
+    submit(DecodePhase::readout, {logits});
+    const auto before_wait = Clock::now();
+    mx::eval(logits);
+    const double wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+    const double cpu_ms = std::chrono::duration<double, std::milli>(before_wait - start_).count();
+    constexpr std::array names{"engram", "dense", "swa", "indexer", "sparse",
+                               "ffn_prep", "moe_routed", "moe_shared", "ffn_post", "readout"};
+    std::array<double, names.size()> times{};
+    for (const auto& [phase, span] : spans_) {
+        const double begin = span->begin.get();
+        const double end = span->end.get();
+        if (begin > 0 && end >= begin) times[static_cast<size_t>(phase)] += (end - begin) * 1000;
+    }
+    std::ostringstream log;
+    log << "dsv41 profile width=" << width_ << " wall_segmented_ms=" << wall_ms
+        << " cpu_build_ms=" << std::max(0.0, cpu_ms - encode_ms_ - engram_wait_ms)
+        << " cpu_encode_ms=" << encode_ms_ << " engram_wait_ms=" << engram_wait_ms;
+    for (size_t i = 0; i < names.size(); ++i) {
+        log << " gpu_span_" << names[i] << "_ms=" << times[i];
+    }
+    log << '\n';
+    for (const auto& [shape, calls] : projections_) {
+        const auto& [key, dtype, mode, routing, k, n, bits, group] = shape;
+        log << "dsv41 projection " << key << " dtype=" << dtype << " mode=" << mode
+            << " K=" << k << " N=" << n << " bits=" << bits << " group_size=" << group
+            << " path=" << routing << " calls=" << calls << '\n';
+    }
+    std::fputs(log.str().c_str(), stderr);
+}
 
 uint64_t Model::weight_bytes() const {
     std::unordered_set<uintptr_t> seen_ids;
@@ -27,6 +152,27 @@ uint64_t Model::weight_bytes() const {
     return total;
 }
 
+// A pending cohort owns the decoder state needed by its original grids. A lane
+// can be cancelled or reset before its peers flush, so it holds no Session pointers.
+struct ConeCohort {
+    struct Lane {
+        Session decoder;
+        ConeMidpointBuffer midpoint;
+    };
+    struct LaneChunk {
+        int start;
+        int end;
+        bool has_image_mask;
+    };
+
+    ConeCohort(uint64_t id, size_t width) : id(id), lanes(width) {}
+
+    // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
+    uint64_t id;
+    std::vector<Lane> lanes;
+    std::deque<std::vector<LaneChunk>> chunks;
+};
+
 namespace {
 
 // Readout at Layer (num_layers - 1) exit:
@@ -40,7 +186,7 @@ Array final_readout(const Model& model,
     const Config& cfg = model.config;
     auto collapsed = hc_pre(h, final_pre_mix);
     auto normed = rms_norm(collapsed, model.weights.get(model.key("norm.weight")), cfg.norm_eps);
-    auto logits = model.weights.linear(normed, model.key("head"), exact_lanes);
+    auto logits = decode_linear(model.weights, normed, model.key("head"), exact_lanes);
     return logits.dtype() == mx::float32 ? logits : mx::astype(logits, mx::float32);
 }
 
@@ -56,15 +202,25 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          const EngramBatchInput* engram_inputs,
                                          bool exact_lanes,
                                          bool skip_owner_compress,
-                                         int swa_valid_start = 0) {
+                                         int swa_valid_start = 0,
+                                         bool single_row_mqa8 = false,
+                                         std::span<const size_t> caller_by_lane = {},
+                                         bool split_attn = false) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
 
     if (cfg.has_engram(layer) && engram_inputs != nullptr) {
         const int eng_idx = cfg.engram_layer_index(layer);
-        if (auto eng_in = engram_inputs->resolve(layer, eng_idx)) {
+        const auto wait_start = decode_profile ? DecodeProfile::Clock::now() : DecodeProfile::Clock::time_point{};
+        auto eng_in = engram_inputs->resolve(layer, eng_idx, caller_by_lane, lane_lengths);
+        if (auto* profile = decode_profile) {
+            profile->engram_wait_ms += std::chrono::duration<double, std::milli>(
+                DecodeProfile::Clock::now() - wait_start).count();
+        }
+        if (eng_in) {
             h = apply_engram(h, *eng_in, model.weights, lp, cfg, exact_lanes);
+            if (auto* profile = decode_profile) profile->roots(DecodePhase::engram, {h});
             if (engram_inputs->consumed) {
                 engram_inputs->consumed(eng_idx);
             }
@@ -79,30 +235,39 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     const std::string ap = lp + ".attn";
     const int total_n = x_attn.shape(0);
-    auto qr_all = rms_norm(model.weights.linear(x_attn, ap + ".wq_a", exact_lanes),
+    auto qr_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wq_a", exact_lanes),
                            model.weights.get(ap + ".q_norm.weight"), cfg.norm_eps);
-    auto q_all = mx::reshape(model.weights.linear(qr_all, ap + ".wq_b", exact_lanes),
+    auto q_all = mx::reshape(decode_linear(model.weights, qr_all, ap + ".wq_b", exact_lanes),
                              {total_n, cfg.num_heads, cfg.head_dim});
-    auto wkv_all = rms_norm(model.weights.linear(x_attn, ap + ".wkv", exact_lanes),
+    auto wkv_all = rms_norm(decode_linear(model.weights, x_attn, ap + ".wkv", exact_lanes),
                             model.weights.get(ap + ".kv_norm.weight"), cfg.norm_eps);
+
+    if (auto* profile = decode_profile) {
+        profile->roots(DecodePhase::dense, {q_all, wkv_all, attn_mix.pre, attn_mix.post, attn_mix.comb});
+    }
 
     const int ratio = cfg.compress_ratio(layer);
     std::optional<Array> iq_all;
     std::optional<Array> iw_all;
     if (ratio > 0 && cfg.is_index_source(layer)) {
         const std::string idx_p = ap + ".indexer";
-        iq_all = mx::reshape(model.weights.linear(qr_all, idx_p + ".wq_b", exact_lanes),
+        iq_all = mx::reshape(decode_linear(model.weights, qr_all, idx_p + ".wq_b", exact_lanes),
                              {total_n, cfg.index_n_heads, cfg.index_head_dim});
         const float w_scale = 1.0f / std::sqrt(static_cast<float>(cfg.index_head_dim) *
                                                static_cast<float>(cfg.index_n_heads));
         iw_all = mx::astype(
-            mx::multiply(model.weights.linear(x_attn, idx_p + ".weights_proj", exact_lanes),
+            mx::multiply(decode_linear(model.weights, x_attn, idx_p + ".weights_proj", exact_lanes),
                          Array(w_scale, mx::bfloat16)),
             mx::bfloat16);
     }
 
     std::vector<Array> o_parts;
     o_parts.reserve(sessions.size());
+    split_attn = split_attn && total_n == static_cast<int>(sessions.size()) &&
+                 std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; }) &&
+                 sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
+                                             cfg.global_kv_group_size);
+    std::vector<SparseAttnLane> split_lanes;
     int offset = 0;
     for (size_t i = 0; i < sessions.size(); ++i) {
         const int len = lane_lengths[i];
@@ -119,25 +284,45 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          {offset + len, cfg.index_n_heads, cfg.index_head_dim});
             iw_lane = single ? *iw_all : mx::slice(*iw_all, {offset, 0}, {offset + len, cfg.index_n_heads});
         }
+        if (split_attn) {
+            split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                         start_positions[i], layer, *sessions[i],
+                                                         shared_attns[i], model.weights, lp,
+                                                         exact_lanes, skip_owner_compress, swa_valid_start));
+            offset += len;
+            continue;
+        }
         auto o_lane = attention_forward_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
                                              start_positions[i], layer, *sessions[i],
                                              shared_attns[i], model.weights, lp,
-                                             exact_lanes, skip_owner_compress, swa_valid_start);
+                                             exact_lanes, skip_owner_compress, swa_valid_start,
+                                             single_row_mqa8);
         o_parts.push_back(std::move(o_lane));
         offset += len;
+    }
+    if (split_attn) {
+        const Array o_split = sparse_attn_split_gpu(split_lanes, model.weights.get(ap + ".attn_sink"),
+                                                    cfg.swa_main_group_size, cfg.global_kv_group_size);
+        for (size_t i = 0; i < split_lanes.size(); ++i) {
+            const int row = static_cast<int>(i);
+            const Array o_lane = split_lanes.size() == 1
+                ? o_split
+                : mx::slice(o_split, {row, 0, 0}, {row + 1, cfg.num_heads, cfg.head_dim});
+            o_parts.push_back(attention_finish_lane(o_lane, split_lanes[i], cfg));
+        }
     }
     Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
     Array attn_out = attention_output_proj_cohort(o_all, model.weights, ap, cfg, exact_lanes);
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
+    if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_prep, {h});
 
     return block_ffn_cohort(h, attn_mix.pre, lane_lengths, lane_image_masks,
                             model.weights, lp, cfg, exact_lanes);
 }
 
 void append_state_roots(const Session& session, std::vector<Array>& roots) {
-    for (const auto& ring : session.swa_rings) {
-        roots.push_back(ring.ring_array());
-    }
+    const int layers = session.cone.active ? session.config.candidate_source_layer : session.config.num_layers;
+    for (int l = 0; l < layers; ++l) roots.push_back(session.swa_rings[l].ring_array());
     for (const auto& pool : session.global_pools) {
         if (const auto* slab = pool.page_ptr(0)) {
             roots.push_back(slab->main_bytes);
@@ -150,164 +335,276 @@ void append_state_roots(const Session& session, std::vector<Array>& roots) {
             roots.push_back(*pending.score_f32);
         }
     }
-    if (session.cone.active) {
-        roots.push_back(*session.cone.h_bf16);
-        roots.push_back(*session.cone.pre_mix_f32);
-    }
 }
 
-// Pure GPU decoder cone replay (midpoint .. num_layers - 1).
-// Respects valid_start and swa_synced_at_valid_start so resuming DS_CONE after
-// import_snapshot or non-cone prefill/decode never reads uninitialized midpoint rows.
-Array replay_cone_decoder(const Model& model, Session& session, bool emit_logits) {
+std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions) {
+    static std::atomic<uint64_t> next_id{1};
+    auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed), sessions.size());
+    const int mid = cfg.candidate_source_layer;
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        auto& lane = cohort->lanes[i];
+        lane.decoder.config = cfg;
+        lane.decoder.swa_rings.resize(cfg.num_layers);
+        lane.decoder.global_pools.resize(cfg.kv_sources.size());
+        lane.midpoint = ConeMidpointBuffer(cfg.cone_rows + cfg.prefill_chunk_rows, cfg.hc_mult, cfg.hidden_size);
+    }
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        auto& session = *sessions[i];
+        auto& decoder = cohort->lanes[i].decoder;
+        std::move(session.swa_rings.begin() + mid, session.swa_rings.end(), decoder.swa_rings.begin() + mid);
+        session.cone.active = cohort;
+        session.cone.lane = i;
+    }
+    return cohort;
+}
+
+void adopt_cone(Session& session) {
+    auto& decoder = session.cone.active->lanes[session.cone.lane].decoder;
+    const int mid = session.config.candidate_source_layer;
+    std::move(decoder.swa_rings.begin() + mid, decoder.swa_rings.end(), session.swa_rings.begin() + mid);
+    session.cone.active.reset();
+}
+
+std::optional<size_t> expired_cone_chunks(const Config& cfg, const ConeCohort& cohort,
+                                         const std::vector<int>& heads) {
+    size_t expired = 0;
+    for (const auto& chunk : cohort.chunks) {
+        bool all_expired = true;
+        for (size_t i = 0; i < heads.size(); ++i) {
+            all_expired &= chunk[i].end <= heads[i] - cfg.cone_rows;
+        }
+        if (!all_expired) break;
+        ++expired;
+    }
+    if (expired < cohort.chunks.size()) {
+        for (size_t i = 0; i < heads.size(); ++i) {
+            if (heads[i] - cohort.chunks[expired][i].start > cohort.lanes[i].midpoint.capacity) {
+                // A stalled lane still needs an earlier shared grid.
+                return std::nullopt;
+            }
+        }
+    }
+    return expired;
+}
+
+// Replay the exact original grids. A lane with an evicted prefix masks its
+// missing SWA rows until its causal cone has propagated through the upper trunk.
+void replay_cone_decoder(const Model& model, ConeCohort& cohort,
+                         const std::vector<PrefillSegment>* segments = nullptr,
+                         std::vector<Array>* out_logits = nullptr,
+                         std::span<const size_t> caller_by_lane = {}) {
+    if (cohort.chunks.empty()) return;
     const Config& cfg = model.config;
     const int mid = cfg.candidate_source_layer;
-    const int end_pos = session.cone.head_pos;
-    if (end_pos <= 0) {
-        throw std::logic_error("cannot flush empty cone buffer");
+    const size_t width = cohort.lanes.size();
+    std::vector<Session*> sessions;
+    std::vector<int> swa_valid_starts(width, 0);
+    for (size_t i = 0; i < width; ++i) {
+        auto& decoder = cohort.lanes[i].decoder;
+        sessions.push_back(&decoder);
+        const int start = cohort.chunks.front()[i].start;
+        if (decoder.swa_rings[mid].length() != start) swa_valid_starts[i] = start;
     }
-    const int replay_start = std::max(session.cone.valid_start, end_pos - cfg.cone_rows);
-    const int replay_len = end_pos - replay_start;
-    if (replay_len <= 0) {
-        throw std::logic_error("cone midpoint buffer has no unflushed rows");
-    }
-    const bool use_synced_swa =
-        (replay_start == session.cone.valid_start && session.cone.swa_synced_at_valid_start);
-    const int hc = cfg.hc_mult;
-    const int dim = cfg.hidden_size;
 
-    Array h(0.0f);
-    Array pre_mix(0.0f);
-    std::vector<uint8_t> img_mask;
-    session.cone.read_range_gpu(replay_start, replay_len, h, pre_mix, img_mask);
+    for (const auto& chunk : cohort.chunks) {
+        std::vector<Array> h_parts, pre_parts;
+        std::vector<int> starts, lengths;
+        std::vector<std::vector<uint8_t>> image_masks(width);
+        std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
+        std::vector<LaneSharedAttn> shared(width);
+        for (size_t i = 0; i < width; ++i) {
+            const auto& rows = chunk[i];
+            const int len = rows.end - rows.start;
+            starts.push_back(rows.start);
+            lengths.push_back(len);
+            h_parts.emplace_back(0.0f);
+            pre_parts.emplace_back(0.0f);
+            cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), image_masks[i]);
+            if (rows.has_image_mask) masks[i] = &image_masks[i];
+            shared[i].swa_valid_start = swa_valid_starts[i];
+        }
 
-    if (!use_synced_swa) {
+        auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
+        auto pre_mix = width == 1 ? std::move(pre_parts.front()) : mx::concatenate(pre_parts, 0);
+        h_parts.clear();
+        pre_parts.clear();
+
+        const auto append_rings = [&](std::vector<Array>& roots) {
+            for (const auto* session : sessions) {
+                for (int l = mid; l < cfg.num_layers; ++l) roots.push_back(session->swa_rings[l].ring_array());
+            }
+        };
         for (int l = mid; l < cfg.num_layers; ++l) {
-            session.swa_rings[static_cast<size_t>(l)].set_length_unchecked(replay_start);
+            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
+                                                       masks, shared, nullptr, false, l == mid);
+            h = std::move(h_next);
+            pre_mix = std::move(pre_next);
+            if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
+                std::vector<Array> roots{h, pre_mix};
+                append_rings(roots);
+                mx::async_eval(std::move(roots));
+            }
         }
-    }
-    const int swa_valid_start = use_synced_swa ? 0 : replay_start;
 
-    std::vector<Session*> one_sess{&session};
-    std::vector<int> starts{replay_start};
-    std::vector<int> lens{replay_len};
-    std::vector<const std::vector<uint8_t>*> masks{&img_mask};
-    std::vector<LaneSharedAttn> shared(1);
-
-    for (int l = mid; l < cfg.num_layers; ++l) {
-        const bool skip_compress = (l == mid);
-        auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, one_sess, starts, lens,
-                                                   masks, shared, nullptr, false,
-                                                   skip_compress, swa_valid_start);
-        h = std::move(h_next);
-        pre_mix = std::move(pre_next);
-        if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
-            std::vector<Array> step_roots{h, pre_mix};
-            append_state_roots(session, step_roots);
-            mx::async_eval(step_roots);
+        std::vector<Array> roots;
+        if (segments && &chunk == &cohort.chunks.back()) {
+            int end = 0;
+            for (size_t i = 0; i < width; ++i) {
+                end += lengths[i];
+                const size_t caller = caller_by_lane.empty() ? i : caller_by_lane[i];
+                if (!(*segments)[caller].emit_logits) continue;
+                auto last_h = mx::slice(h, {end - 1, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size});
+                auto last_pre = mx::slice(pre_mix, {end - 1, 0}, {end, cfg.hc_mult});
+                (*out_logits)[caller] = final_readout(model, last_h, last_pre, false);
+                roots.push_back((*out_logits)[caller]);
+            }
         }
+        append_rings(roots);
+        mx::eval(std::move(roots));
     }
-
-    session.cone.flushed_pos = end_pos;
-    session.cone.valid_start = end_pos;
-    session.cone.swa_synced_at_valid_start = true;
-    session.cone.active = false;
-
-    if (!emit_logits) {
-        return Array(0.0f);
+    cohort.chunks.clear();
+    for (auto& lane : cohort.lanes) {
+        lane.midpoint = {};
+        lane.decoder.global_pools.clear();
     }
-    auto last_h = mx::slice(h, {replay_len - 1, 0, 0}, {replay_len, hc, dim});
-    auto last_pre = mx::slice(pre_mix, {replay_len - 1, 0}, {replay_len, hc});
-    return final_readout(model, last_h, last_pre, false);
 }
 
 }  // namespace
 
+uint64_t cone_cohort_id(const Session& session) {
+    return session.cone.active ? session.cone.active->id : 0;
+}
+
 void flush_cone_tail(const Model& model, Session& session, vf::precision::Plan plan) {
     vf::precision::check(plan);
-    replay_cone_decoder(model, session, false);
-    std::vector<Array> roots;
-    append_state_roots(session, roots);
-    mx::eval(roots);
+    if (session.cone.active) {
+        replay_cone_decoder(model, *session.cone.active);
+        adopt_cone(session);
+    }
 }
 
 void forward_prefill_cohort(const Model& model,
-                            std::vector<Session*>& sessions,
+                            std::vector<Session*>& caller_sessions,
                             const std::vector<PrefillSegment>& segments,
                             const EngramBatchInput* engram_inputs,
                             vf::precision::Plan plan,
                             bool use_cone,
                             std::vector<Array>& out_logits) {
     vf::precision::check(plan);
-    if (sessions.size() != segments.size()) {
+    if (caller_sessions.size() != segments.size()) {
         throw std::invalid_argument("sessions and segments counts must match");
     }
     out_logits.clear();
-    out_logits.resize(sessions.size(), Array(0.0f));
-    if (sessions.empty()) return;
+    out_logits.resize(caller_sessions.size(), Array(0.0f));
+    if (caller_sessions.empty()) return;
 
     const Config& cfg = model.config;
     constexpr bool exact_lanes = false;
 
-    std::vector<int> start_positions(sessions.size(), 0);
-    std::vector<int> lane_lengths(sessions.size(), 0);
-    std::vector<const std::vector<uint8_t>*> lane_image_masks(sessions.size(), nullptr);
-    std::vector<int32_t> flat_tokens;
+    int total_n = 0;
     bool any_full_logits = false;
-
-    for (size_t i = 0; i < sessions.size(); ++i) {
+    for (size_t i = 0; i < caller_sessions.size(); ++i) {
         const int len = static_cast<int>(segments[i].tokens.size());
-        sessions[i]->check_capacity(len);
-        start_positions[i] = sessions[i]->cursor;
-        lane_lengths[i] = len;
-        if (!segments[i].is_image.empty()) {
-            if (static_cast<int>(segments[i].is_image.size()) != len) {
-                throw std::invalid_argument("segment is_image mask length mismatch");
-            }
-            lane_image_masks[i] = &segments[i].is_image;
+        caller_sessions[i]->check_capacity(len);
+        if (!segments[i].is_image.empty() && static_cast<int>(segments[i].is_image.size()) != len) {
+            throw std::invalid_argument("segment is_image mask length mismatch");
         }
-        flat_tokens.insert(flat_tokens.end(), segments[i].tokens.begin(), segments[i].tokens.end());
+        total_n += len;
         any_full_logits = any_full_logits || segments[i].full_logits;
     }
-
-    const int total_n = static_cast<int>(flat_tokens.size());
     if (total_n == 0) return;
 
-    const bool cone_enabled = use_cone && !any_full_logits &&
-                              cfg.candidate_source_layer > 0 &&
-                              cfg.candidate_source_layer < cfg.num_layers;
-
-    auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
-    std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
-    Array tok_arr(std::move(tok_buf), {total_n}, mx::int32);
-
-    auto emb = model.weights.embedding(tok_arr, model.key("embed"));
-    if (emb.dtype() != mx::bfloat16) {
-        emb = mx::astype(emb, mx::bfloat16);
+    const int mid = cfg.candidate_source_layer;
+    for (auto* session : caller_sessions) {
+        if (session->cone.active && session->cone.active->chunks.empty()) adopt_cone(*session);
     }
-    Array h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_n, cfg.hc_mult, cfg.hidden_size});
-    Array pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
+    auto cohort = caller_sessions.front()->cone.active;
+    bool cone_enabled = use_cone && !any_full_logits &&
+        mid > 0 && mid < cfg.num_layers && cfg.is_kv_source(mid) && cfg.compress_ratio(mid) == 1 &&
+        cfg.cone_rows >= cfg.default_cone_rows() &&
+        std::none_of(cfg.kv_sources.begin(), cfg.kv_sources.end(), [mid](int layer) { return layer > mid; }) &&
+        std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [mid](int layer) { return layer >= mid; });
 
-    std::vector<LaneSharedAttn> shared_attns(sessions.size());
-    std::vector<Array> roots;
-
+    std::optional<size_t> expired = 0;
+    std::vector<size_t> caller_by_lane;
+    if (cone_enabled) {
+        const size_t width = caller_sessions.size();
+        cone_enabled = !cohort || cohort->lanes.size() == width;
+        if (cohort) caller_by_lane.resize(width, width);
+        std::vector<int> heads(width);
+        for (size_t caller = 0; cone_enabled && caller < width; ++caller) {
+            const auto& session = *caller_sessions[caller];
+            const int len = static_cast<int>(segments[caller].tokens.size());
+            cone_enabled = session.cone.active == cohort && !session.active_turn &&
+                !session.active_step && len > 0 && len <= cfg.prefill_chunk_rows;
+            if (cone_enabled && cohort) {
+                const size_t lane = session.cone.lane;
+                cone_enabled = lane < width && caller_by_lane[lane] == width;
+                if (cone_enabled) {
+                    caller_by_lane[lane] = caller;
+                    heads[lane] = session.cursor + len;
+                }
+            }
+        }
+        if (cone_enabled && cohort) {
+            expired = expired_cone_chunks(cfg, *cohort, heads);
+            cone_enabled = expired.has_value();
+        }
+    }
     if (!cone_enabled) {
-        for (int l = 0; l < cfg.num_layers; ++l) {
+        caller_by_lane.clear();
+        for (auto* session : caller_sessions) flush_cone_tail(model, *session, plan);
+    }
+    if (std::is_sorted(caller_by_lane.begin(), caller_by_lane.end())) caller_by_lane.clear();
+
+    // Normalize a continuing cohort to the lane order of its first chunk.
+    const auto caller_index = [&](size_t lane) {
+        return caller_by_lane.empty() ? lane : caller_by_lane[lane];
+    };
+    std::vector<Session*> ordered_sessions;
+    for (size_t caller : caller_by_lane) ordered_sessions.push_back(caller_sessions[caller]);
+    auto& sessions = caller_by_lane.empty() ? caller_sessions : ordered_sessions;
+    std::vector<int> start_positions(sessions.size()), lane_lengths(sessions.size());
+    std::vector<const std::vector<uint8_t>*> lane_image_masks(sessions.size());
+    std::vector<int32_t> flat_tokens;
+    flat_tokens.reserve(static_cast<size_t>(total_n));
+    for (size_t lane = 0; lane < sessions.size(); ++lane) {
+        const auto& segment = segments[caller_index(lane)];
+        start_positions[lane] = sessions[lane]->cursor;
+        lane_lengths[lane] = static_cast<int>(segment.tokens.size());
+        lane_image_masks[lane] = segment.is_image.empty() ? nullptr : &segment.is_image;
+        flat_tokens.insert(flat_tokens.end(), segment.tokens.begin(), segment.tokens.end());
+    }
+
+    const auto run_trunk = [&](int layers) {
+        auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
+        std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
+        Array tok_arr(std::move(tok_buf), {total_n}, mx::int32);
+
+        auto emb = model.weights.embedding(tok_arr, model.key("embed"));
+        if (emb.dtype() != mx::bfloat16) emb = mx::astype(emb, mx::bfloat16);
+        auto h = mx::broadcast_to(mx::expand_dims(emb, 1), {total_n, cfg.hc_mult, cfg.hidden_size});
+        auto pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
+        std::vector<LaneSharedAttn> shared_attns(sessions.size());
+        for (int l = 0; l < layers; ++l) {
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
-                                                       engram_inputs, exact_lanes, false);
+                                                       engram_inputs, exact_lanes, false, 0, false, caller_by_lane);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
-            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+            if (((l + 1) % 8) == 0 && l + 1 < layers) {
                 std::vector<Array> step_roots{h, pre_mix};
-                for (const Session* s : sessions) {
-                    append_state_roots(*s, step_roots);
-                }
-                mx::async_eval(step_roots);
+                for (const Session* session : sessions) append_state_roots(*session, step_roots);
+                mx::async_eval(std::move(step_roots));
             }
         }
+        return std::pair{std::move(h), std::move(pre_mix)};
+    };
 
+    if (!cone_enabled) {
+        auto [h, pre_mix] = run_trunk(cfg.num_layers);
+        std::vector<Array> roots;
         int offset = 0;
         for (size_t i = 0; i < sessions.size(); ++i) {
             const int len = lane_lengths[i];
@@ -317,11 +614,6 @@ void forward_prefill_cohort(const Model& model,
                 sessions[i]->push_engram_history(segments[i].tokens[static_cast<size_t>(t)], img);
             }
             sessions[i]->cursor += len;
-            sessions[i]->cone.head_pos = sessions[i]->cursor;
-            sessions[i]->cone.flushed_pos = sessions[i]->cursor;
-            sessions[i]->cone.valid_start = sessions[i]->cursor;
-            sessions[i]->cone.swa_synced_at_valid_start = true;
-            sessions[i]->cone.active = false;
 
             if (segments[i].emit_logits) {
                 const int first = segments[i].full_logits ? offset : offset + len - 1;
@@ -337,57 +629,61 @@ void forward_prefill_cohort(const Model& model,
         return;
     }
 
-    // DS_CONE path: encoder layers 0 .. mid - 1 + GPU cone ring push + Layer mid compress.
-    const int mid = cfg.candidate_source_layer;
-    for (int l = 0; l < mid; ++l) {
-        auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
-                                                   start_positions, lane_lengths,
-                                                   lane_image_masks, shared_attns,
-                                                   engram_inputs, exact_lanes, false);
-        h = std::move(h_next);
-        pre_mix = std::move(pre_next);
-        if (((l + 1) % 8) == 0 && l + 1 < mid) {
-            std::vector<Array> step_roots{h, pre_mix};
-            for (const Session* s : sessions) {
-                append_state_roots(*s, step_roots);
+    {
+        auto [h, pre_mix] = run_trunk(mid);
+        if (!cohort) cohort = start_cone(cfg, sessions);
+        for (size_t dropped = 0; dropped < *expired; ++dropped) {
+            const auto& chunk = cohort->chunks.front();
+            for (size_t i = 0; i < sessions.size(); ++i) {
+                ++sessions[i]->cone.evicted_chunks;
+                sessions[i]->cone.skipped_upper_rows += chunk[i].end - chunk[i].start;
             }
-            mx::async_eval(step_roots);
+            cohort->chunks.pop_front();
         }
+
+        const std::string lp = model.layer_key(mid);
+        auto x_norm = rms_norm(hc_pre(h, pre_mix), model.weights.get(lp + ".attn_norm.weight"), cfg.norm_eps);
+        const int owner = cfg.kv_source_index(mid);
+        std::vector<ConeCohort::LaneChunk> chunk;
+        std::vector<Array> roots;
+        int offset = 0;
+        for (size_t i = 0; i < sessions.size(); ++i) {
+            auto& session = *sessions[i];
+            auto& replay = cohort->lanes[i];
+            const int start = start_positions[i];
+            const int len = lane_lengths[i];
+            const int end = offset + len;
+            const auto* image_mask = lane_image_masks[i];
+            auto lane_h = sessions.size() == 1 ? h
+                : mx::slice(h, {offset, 0, 0}, {end, cfg.hc_mult, cfg.hidden_size});
+            auto lane_pre = sessions.size() == 1 ? pre_mix
+                : mx::slice(pre_mix, {offset, 0}, {end, cfg.hc_mult});
+            auto lane_x = sessions.size() == 1 ? x_norm
+                : mx::slice(x_norm, {offset, 0}, {end, cfg.hidden_size});
+            replay.midpoint.push_rows_gpu(start, lane_h, lane_pre, image_mask);
+            compress_and_append_owner(lane_x, start, mid, session, model.weights, lp + ".attn", exact_lanes);
+            replay.decoder.global_pools[owner] = session.global_pools[owner];
+
+            for (int t = 0; t < len; ++t) {
+                const bool image = image_mask && (*image_mask)[static_cast<size_t>(t)] != 0;
+                session.push_engram_history(segments[caller_index(i)].tokens[static_cast<size_t>(t)], image);
+            }
+            session.cursor += len;
+            chunk.push_back({start, session.cursor, image_mask != nullptr});
+            roots.push_back(*replay.midpoint.h_bf16);
+            roots.push_back(*replay.midpoint.pre_mix_f32);
+            append_state_roots(session, roots);
+            offset = end;
+        }
+        cohort->chunks.push_back(std::move(chunk));
+        mx::eval(std::move(roots));
     }
-
-    const std::string mid_lp = model.layer_key(mid);
-    auto x_mid_norm = rms_norm(hc_pre(h, pre_mix),
-                               model.weights.get(mid_lp + ".attn_norm.weight"), cfg.norm_eps);
-
-    int offset = 0;
-    for (size_t i = 0; i < sessions.size(); ++i) {
-        const int len = lane_lengths[i];
-        if (len <= 0) continue;
-        auto h_lane = (sessions.size() == 1) ? h : mx::slice(h, {offset, 0, 0}, {offset + len, cfg.hc_mult, cfg.hidden_size});
-        auto p_lane = (sessions.size() == 1) ? pre_mix : mx::slice(pre_mix, {offset, 0}, {offset + len, cfg.hc_mult});
-        sessions[i]->cone.push_rows_gpu(start_positions[i], h_lane, p_lane, lane_image_masks[i]);
-
-        for (int t = 0; t < len; ++t) {
-            const bool img = lane_image_masks[i] != nullptr && (*lane_image_masks[i])[static_cast<size_t>(t)] != 0;
-            sessions[i]->push_engram_history(segments[i].tokens[static_cast<size_t>(t)], img);
-        }
-
-        auto x_lane = (sessions.size() == 1) ? x_mid_norm : mx::slice(x_mid_norm, {offset, 0}, {offset + len, cfg.hidden_size});
-        compress_and_append_owner(x_lane, start_positions[i], mid, *sessions[i],
-                                  model.weights, mid_lp + ".attn", exact_lanes);
-
-        sessions[i]->cursor += len;
-        sessions[i]->cone.active = true;
-        offset += len;
-
-        if (segments[i].flush_cone) {
-            out_logits[i] = replay_cone_decoder(model, *sessions[i], segments[i].emit_logits);
-        }
-        if (!segments[i].flush_cone || !segments[i].emit_logits) {
-            append_state_roots(*sessions[i], roots);
-        }
+    if (std::any_of(segments.begin(), segments.end(), [](const PrefillSegment& segment) {
+            return segment.flush_cone;
+        })) {
+        replay_cone_decoder(model, *cohort, &segments, &out_logits, caller_by_lane);
+        for (auto* session : sessions) adopt_cone(*session);
     }
-    mx::eval(roots);
 }
 
 void forward_decode_batch(const Model& model,
@@ -408,6 +704,12 @@ void forward_decode_batch(const Model& model,
     }
 
     const Config& cfg = model.config;
+    // Set VESPERFORGE_DSV41_MQA8_DECODE=0 to compare against the single-head kernel.
+    const char* mqa8_env = std::getenv("VESPERFORGE_DSV41_MQA8_DECODE");
+    const bool single_row_mqa8 = mqa8_env == nullptr || std::strcmp(mqa8_env, "0") != 0;
+    // Set VESPERFORGE_DSV41_SPLIT_ATTN=0 to compare against the one-dispatch-per-lane kernel.
+    const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
+    const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
     const bool exact_lanes = (plan == vf::precision::exact) && w > 1;
 
     std::vector<int> start_positions(static_cast<size_t>(w), 0);
@@ -427,6 +729,13 @@ void forward_decode_batch(const Model& model,
         }
     }
 
+    // VESPERFORGE_DSV41_PROFILE=1 submits coarse GPU phases and reports their
+    // command-buffer spans. Use the regular path for end-to-end latency.
+    std::optional<DecodeProfile> profile;
+    if (const char* env = std::getenv("VESPERFORGE_DSV41_PROFILE"); env && std::strcmp(env, "1") == 0) {
+        profile.emplace(w);
+    }
+
     auto tok_buf = mx::allocator::malloc(tokens.size() * sizeof(int32_t));
     std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), tokens.size() * sizeof(int32_t));
     Array tok_arr(std::move(tok_buf), {w}, mx::int32);
@@ -443,10 +752,13 @@ void forward_decode_batch(const Model& model,
         auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
                                                    start_positions, lane_lengths,
                                                    lane_image_masks, shared_attns,
-                                                   engram_inputs, exact_lanes, false);
+                                                   engram_inputs, exact_lanes, false, 0, single_row_mqa8,
+                                                   {}, split_attn);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
-        if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+        if (profile) {
+            profile->submit_layer();
+        } else if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
             std::vector<Array> step_roots{h, pre_mix};
             for (const Session* s : sessions) {
                 append_state_roots(*s, step_roots);
@@ -460,13 +772,107 @@ void forward_decode_batch(const Model& model,
                          (*is_image)[static_cast<size_t>(i)] != 0;
         sessions[static_cast<size_t>(i)]->push_engram_history(tokens[static_cast<size_t>(i)], img);
         sessions[static_cast<size_t>(i)]->cursor += 1;
-        sessions[static_cast<size_t>(i)]->cone.head_pos = sessions[static_cast<size_t>(i)]->cursor;
-        sessions[static_cast<size_t>(i)]->cone.flushed_pos = sessions[static_cast<size_t>(i)]->cursor;
-        sessions[static_cast<size_t>(i)]->cone.valid_start = sessions[static_cast<size_t>(i)]->cursor;
-        sessions[static_cast<size_t>(i)]->cone.swa_synced_at_valid_start = true;
     }
 
     out_logits = final_readout(model, h, pre_mix, exact_lanes);
+    if (profile) profile->finish(out_logits);
 }
 
 }  // namespace vf::dsv41
+
+namespace {
+
+// C ABI shared with DeepSeek41Geometry in the checkpoint loader.
+struct DeepSeek41Geometry {
+    uint32_t num_layers;
+    uint32_t q_heads;
+    uint32_t kv_heads;
+    uint32_t head_dim;
+    uint32_t rope_head_dim;
+    uint32_t hidden_size;
+    uint32_t q_lora_rank;
+    uint32_t o_lora_rank;
+    uint32_t o_groups;
+    uint32_t num_experts;
+    uint32_t topk;
+    uint32_t moe_intermediate;
+    uint32_t shared_experts;
+    uint32_t swa_window;
+    uint32_t swa_ring_rows;
+    uint32_t swa_row_bytes;
+    uint32_t slab_row_bytes;
+    uint32_t ratio1_owners;
+    uint32_t ratio2_owners;
+    uint32_t hc_mult;
+    uint32_t hc_sinkhorn_iters;
+    uint32_t index_heads;
+    uint32_t index_head_dim;
+    uint32_t index_topk;
+    uint32_t candidate_source_layer;
+    uint32_t candidate_topk_blocks;
+    uint32_t candidate_block_size;
+    uint32_t cone_tail_rows;
+    uint32_t prefill_chunk_rows;
+    uint32_t engram_cols;
+    uint32_t engram_head_dim;
+    uint32_t beta_fast;
+    uint32_t beta_slow;
+    std::array<uint32_t, 4> kv_sources;
+    std::array<uint32_t, 8> index_sources;
+    std::array<uint32_t, 40> compress_ratios;
+};
+
+}  // namespace
+
+extern "C" bool vf_dsv41_geometry(int32_t layers, DeepSeek41Geometry* out) noexcept {
+    try {
+        const auto cfg = vf::dsv41::Config::checkpoint(layers);
+        const auto ratio1 = std::count_if(cfg.kv_sources.begin(), cfg.kv_sources.end(),
+                                         [&](int layer) { return cfg.compress_ratio(layer) == 1; });
+        const auto ratio2 = cfg.kv_sources.size() - ratio1;
+        *out = {
+            .num_layers = static_cast<uint32_t>(cfg.num_layers),
+            .q_heads = static_cast<uint32_t>(cfg.num_heads),
+            .kv_heads = static_cast<uint32_t>(cfg.num_kv_heads),
+            .head_dim = static_cast<uint32_t>(cfg.head_dim),
+            .rope_head_dim = static_cast<uint32_t>(cfg.rope_head_dim),
+            .hidden_size = static_cast<uint32_t>(cfg.hidden_size),
+            .q_lora_rank = static_cast<uint32_t>(cfg.q_lora_rank),
+            .o_lora_rank = static_cast<uint32_t>(cfg.o_lora_rank),
+            .o_groups = static_cast<uint32_t>(cfg.o_groups),
+            .num_experts = static_cast<uint32_t>(cfg.moe_experts),
+            .topk = static_cast<uint32_t>(cfg.moe_topk),
+            .moe_intermediate = static_cast<uint32_t>(cfg.moe_inter_dim),
+            .shared_experts = static_cast<uint32_t>(cfg.shared_experts),
+            .swa_window = static_cast<uint32_t>(cfg.window_size),
+            .swa_ring_rows = static_cast<uint32_t>(cfg.swa_ring_size),
+            .swa_row_bytes = static_cast<uint32_t>(cfg.packed_swa_bytes_per_row()),
+            .slab_row_bytes = static_cast<uint32_t>(cfg.packed_global_kv_bytes_per_row() + cfg.packed_index_k_bytes_per_row()),
+            .ratio1_owners = static_cast<uint32_t>(ratio1),
+            .ratio2_owners = static_cast<uint32_t>(ratio2),
+            .hc_mult = static_cast<uint32_t>(cfg.hc_mult),
+            .hc_sinkhorn_iters = static_cast<uint32_t>(cfg.hc_sinkhorn_iters),
+            .index_heads = static_cast<uint32_t>(cfg.index_n_heads),
+            .index_head_dim = static_cast<uint32_t>(cfg.index_head_dim),
+            .index_topk = static_cast<uint32_t>(cfg.index_topk),
+            .candidate_source_layer = static_cast<uint32_t>(cfg.candidate_source_layer),
+            .candidate_topk_blocks = static_cast<uint32_t>(cfg.candidate_topk_blocks),
+            .candidate_block_size = static_cast<uint32_t>(cfg.candidate_block_size),
+            .cone_tail_rows = static_cast<uint32_t>(cfg.cone_rows),
+            .prefill_chunk_rows = static_cast<uint32_t>(cfg.prefill_chunk_rows),
+            .engram_cols = static_cast<uint32_t>(cfg.engram_n_cols),
+            .engram_head_dim = static_cast<uint32_t>(cfg.engram_head_dim),
+            .beta_fast = static_cast<uint32_t>(cfg.beta_fast),
+            .beta_slow = static_cast<uint32_t>(cfg.beta_slow),
+            .kv_sources = {},
+            .index_sources = {},
+            .compress_ratios = {},
+        };
+        std::copy(cfg.kv_sources.begin(), cfg.kv_sources.end(), out->kv_sources.begin());
+        std::copy(cfg.index_sources.begin(), cfg.index_sources.end(), out->index_sources.begin());
+        std::copy(cfg.compress_ratios.begin(), cfg.compress_ratios.end(), out->compress_ratios.begin());
+        return true;
+    } catch (...) {
+        return false;
+    }
+}

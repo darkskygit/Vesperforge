@@ -44,15 +44,20 @@ Array rotate(const Array& x, const Array& cosine, const Array& sine, const DitCo
 }
 
 Array self_attention(const Weights& w, const Array& qkv, const std::string& name,
-                     const Array& cos, const Array& sin, const DitConfig& cfg) {
+                     const Array& cos, const Array& sin, const DitConfig& cfg,
+                     bool fp16_sdpa = false, std::vector<Array>* sdpa_ok_flags = nullptr) {
     const int n = qkv.shape(0);
     const int h = cfg.hidden;
     const auto q = mx::reshape(interval(qkv, 0, h), {n, cfg.heads, cfg.head_dim});
     const auto k = mx::reshape(interval(qkv, h, 2 * h), q.shape());
     const auto v = mx::reshape(interval(qkv, 2 * h, 3 * h), q.shape());
-    return attention_heads(rotate(rms(w, q, name + ".q_norm"), cos, sin, cfg),
-                           rotate(rms(w, k, name + ".k_norm"), cos, sin, cfg),
-                           v, 1.0f / std::sqrt(static_cast<float>(cfg.head_dim)));
+    const auto q_rot = rotate(rms(w, q, name + ".q_norm"), cos, sin, cfg);
+    const auto k_rot = rotate(rms(w, k, name + ".k_norm"), cos, sin, cfg);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    if (fp16_sdpa) {
+        return fp16_nax::sdpa_prescaled_f16(q_rot, k_rot, v, scale, sdpa_ok_flags);
+    }
+    return attention_heads(q_rot, k_rot, v, scale);
 }
 
 Array situ(const Array& x, const Array& gate) {
@@ -190,13 +195,30 @@ Array image_projection(const Weights& w, const Array& latent, int pixels, mx::Dt
 
 Array block_projection(const Weights& w, const Array& x, const std::string& name,
                        ProjectionMode mode, bool is_o_proj, const DenoiseOptions& options,
-                       DenoiseStats* stats) {
+                       DenoiseStats* stats,
+                       const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
+                       std::vector<Array>* proj_status_flags = nullptr) {
     if (mode == ProjectionMode::fp32
-        || (mode == ProjectionMode::nax_f32 && options.nax_keep_o_fp32 && is_o_proj)) {
+        || (mode == ProjectionMode::nax_f32 && options.nax_keep_o_fp32 && is_o_proj)
+        || (mode == ProjectionMode::fp16_nax && options.fp16_keep_o_fp32 && is_o_proj)) {
         return linear(w, x, name);
     }
     if (x.dtype() != mx::float32) {
         throw std::runtime_error("Mixed-precision MOSS expects an FP32 projection boundary");
+    }
+    if (mode == ProjectionMode::fp16_nax) {
+        const auto weight_name = name + ".weight";
+        const fp16_nax::PrescaledTensor* cached = nullptr;
+        if (fp16_cache) {
+            auto it = fp16_cache->find(weight_name);
+            if (it != fp16_cache->end()) {
+                cached = &it->second;
+            }
+        }
+        const auto output = fp16_nax::project_fp16_nax(
+            x, w.get(weight_name), cached, proj_status_flags);
+        const auto bias = name + ".bias";
+        return w.has(bias) ? output + mx::astype(w.get(bias), mx::float32) : output;
     }
     if (mode == ProjectionMode::nax_f32) {
         const auto output = nax_proj::project(x, w.get(name + ".weight"));
@@ -223,14 +245,17 @@ std::pair<Array, std::optional<Array>> block(
     const Weights& w, const DitConfig& cfg, const Array& x, int layer, const Modulation& m,
     const DenoiseOptions& options, DenoiseStats* stats, ProjectionMode projection_mode,
     Attend attend, std::optional<Array> pre_norm1 = std::nullopt,
-    const std::string* next_norm1 = nullptr) {
+    const std::string* next_norm1 = nullptr,
+    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
+    std::vector<Array>* proj_status_flags = nullptr) {
     const auto name = "layers." + std::to_string(layer);
     const bool bf16 = options.bf16_trunk;
     const auto a = pre_norm1
         ? std::move(*pre_norm1)
         : trunk(detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options), bf16);
     const auto project = [&](const Array& input, const char* suffix, bool is_o_proj = false) {
-        return block_projection(w, input, name + suffix, projection_mode, is_o_proj, options, stats);
+        return block_projection(w, input, name + suffix, projection_mode, is_o_proj,
+                                options, stats, fp16_cache, proj_status_flags);
     };
     const auto qkv = project(a, ".proj.qkv");
     const auto attn_proj = project(trunk(attend(qkv, name), bf16), ".proj.o", true);
@@ -410,6 +435,7 @@ DitStepCursor begin_dit_step(
     float guidance,
     int skip_layer,
     ProjectionMode proj_mode,
+    bool fp16_sdpa,
     bool paired,
     bool record_residual,
     bool dump_step0) {
@@ -424,6 +450,7 @@ DitStepCursor begin_dit_step(
     cursor.skip_layer = skip_layer;
     cursor.pending_async = 0;
     cursor.projection_mode = proj_mode;
+    cursor.fp16_sdpa = fp16_sdpa;
     cursor.latent = latent;
     cursor.image = std::move(image);
     cursor.mod.emplace(std::move(m));
@@ -459,7 +486,10 @@ bool advance_dit_blocks(
     DenoiseStats* stats,
     DitStepCursor& cursor,
     int max_blocks,
-    int& executed_blocks) {
+    int& executed_blocks,
+    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache,
+    std::vector<Array>* proj_status_flags,
+    std::vector<Array>* sdpa_ok_flags) {
     (void)pixels;
     executed_blocks = 0;
     if (!cursor.active) {
@@ -480,10 +510,13 @@ bool advance_dit_blocks(
             auto [x_next, next_a] = block(
                 w, cfg, cursor.x, i, *cursor.mod, options, stats, cursor.projection_mode,
                 [&](const Array& qkv, const std::string& name) {
-                    return self_attention(w, qkv, name, cos_pos, sin_pos, cfg);
+                    return self_attention(w, qkv, name, cos_pos, sin_pos, cfg,
+                                          cursor.fp16_sdpa, sdpa_ok_flags);
                 },
                 std::move(cursor.pre_norm1),
-                next_norm1_name.empty() ? nullptr : &next_norm1_name);
+                next_norm1_name.empty() ? nullptr : &next_norm1_name,
+                fp16_cache,
+                proj_status_flags);
             cursor.x = std::move(x_next);
             cursor.pre_norm1 = std::move(next_a);
             ++executed_blocks;
@@ -493,8 +526,13 @@ bool advance_dit_blocks(
                 auto [positive, unused] = block(
                     w, cfg, rows(cursor.x, 0, cursor.split), i, *cursor.mod, options, stats, cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
-                        return self_attention(w, qkv, name, cos_pos, sin_pos, cfg);
-                    });
+                        return self_attention(w, qkv, name, cos_pos, sin_pos, cfg,
+                                              cursor.fp16_sdpa, sdpa_ok_flags);
+                    },
+                    std::nullopt,
+                    nullptr,
+                    fp16_cache,
+                    proj_status_flags);
                 (void)unused;
                 cursor.x = mx::concatenate({positive, rows(cursor.x, cursor.split, cursor.total)}, 0);
                 if (stats) {
@@ -507,13 +545,18 @@ bool advance_dit_blocks(
                 auto [x_next, next_a] = block(
                     w, cfg, cursor.x, i, *cursor.mod, options, stats, cursor.projection_mode,
                     [&](const Array& qkv, const std::string& name) {
-                        const auto pos = self_attention(w, rows(qkv, 0, cursor.split), name, cos_pos, sin_pos, cfg);
+                        const auto pos = self_attention(
+                            w, rows(qkv, 0, cursor.split), name, cos_pos, sin_pos, cfg,
+                            cursor.fp16_sdpa, sdpa_ok_flags);
                         const auto neg = self_attention(
-                            w, rows(qkv, cursor.split, cursor.total), name, *cos_neg, *sin_neg, cfg);
+                            w, rows(qkv, cursor.split, cursor.total), name, *cos_neg, *sin_neg, cfg,
+                            cursor.fp16_sdpa, sdpa_ok_flags);
                         return mx::concatenate({pos, neg}, 0);
                     },
                     std::move(cursor.pre_norm1),
-                    next_norm1_name.empty() ? nullptr : &next_norm1_name);
+                    next_norm1_name.empty() ? nullptr : &next_norm1_name,
+                    fp16_cache,
+                    proj_status_flags);
                 cursor.x = std::move(x_next);
                 cursor.pre_norm1 = std::move(next_a);
                 if (stats) {
@@ -702,7 +745,7 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
         auto [x_next, next_a] = block(
             w_, cfg, x, i, m, options_, stats, projection_mode,
             [&](const Array& qkv, const std::string& name) {
-                return self_attention(w_, qkv, name, cos_, sin_, cfg);
+                return self_attention(w_, qkv, name, cos_, sin_, cfg, options_.fp16_sdpa);
             },
             std::move(pre_norm1),
             next_norm1_name.empty() ? nullptr : &next_norm1_name);
@@ -757,7 +800,7 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
             auto [positive, unused] = block(
                 w_, cfg, rows(x, 0, split), i, m, options_, stats, projection_mode,
                 [&](const Array& qkv, const std::string& name) {
-                    return self_attention(w_, qkv, name, cos_, sin_, cfg);
+                    return self_attention(w_, qkv, name, cos_, sin_, cfg, options_.fp16_sdpa);
                 });
             (void)unused;
             x = mx::concatenate({positive, rows(x, split, total)}, 0);
@@ -771,8 +814,10 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
             auto [x_next, next_a] = block(
                 w_, cfg, x, i, m, options_, stats, projection_mode,
                 [&](const Array& qkv, const std::string& name) {
-                    const auto pos = self_attention(w_, rows(qkv, 0, split), name, cos_, sin_, cfg);
-                    const auto neg = self_attention(w_, rows(qkv, split, total), name, negative.cos_, negative.sin_, cfg);
+                    const auto pos = self_attention(
+                        w_, rows(qkv, 0, split), name, cos_, sin_, cfg, options_.fp16_sdpa);
+                    const auto neg = self_attention(
+                        w_, rows(qkv, split, total), name, negative.cos_, negative.sin_, cfg, options_.fp16_sdpa);
                     return mx::concatenate({pos, neg}, 0);
                 },
                 std::move(pre_norm1),
@@ -919,7 +964,7 @@ MossModel::MossModel(
       cfg_(DitConfig::from_weights(dit_weights_)),
       options_(options),
       precast_f32_(precast_f32),
-      resident_block_fp32_(precast_f32 && supports_bf16),
+      resident_block_fp32_(precast_f32 && !options.fp16_proj && supports_bf16),
       supports_bf16_(supports_bf16) {}
 
 MossModel::MossModel(
@@ -949,10 +994,30 @@ void MossModel::compute_config() {
 
 void MossModel::finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing) {
     compute_config();
-    resident_block_fp32_ = precast_f32_ && !use_d1c && !use_nax_f32_out && supports_bf16_;
+    resident_block_fp32_ = precast_f32_ && !use_d1c && !use_nax_f32_out && !options_.fp16_proj && supports_bf16_;
     if (resident_block_fp32_) {
         materialize_dit_weights_for_config(dit_weights_, cfg_, timing);
     }
+}
+
+const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* MossModel::fp16_weight_cache(bool enabled) const {
+    if (!enabled || !precast_f32_) {
+        return nullptr;
+    }
+    std::vector<Array> to_eval;
+    for (const auto& [name, weight] : dit_weights_.tensors) {
+        if (!is_block_weight_name(name) || fp16_weight_cache_.contains(name)) {
+            continue;
+        }
+        auto prescaled = fp16_nax::prescale_2d(weight);
+        to_eval.push_back(prescaled.fp16);
+        to_eval.push_back(prescaled.meta);
+        fp16_weight_cache_.emplace(name, std::move(prescaled));
+    }
+    if (!to_eval.empty()) {
+        mx::eval(to_eval);
+    }
+    return &fp16_weight_cache_;
 }
 
 const Weights& MossModel::vae_weights() const {
@@ -970,6 +1035,7 @@ void MossModel::set_vae_weights(Weights vae_weights) {
 }
 
 void MossModel::release_dit_weights() {
+    fp16_weight_cache_.clear();
     dit_weights_.tensors.clear();
 }
 
@@ -981,6 +1047,7 @@ void MossModel::restore_pristine_tensor(
     const std::string& name,
     const NativeTensorBytes& bytes,
     bool is_block) {
+    fp16_weight_cache_.erase(name);
     Array base = array_from_bytes_on_gpu(bytes);
     if (is_block && resident_block_fp32_) {
         Array w32 = mx::astype(base, mx::float32);
@@ -998,8 +1065,15 @@ void MossModel::apply_lora_to_tensor(
     const NativeLoraTensorOp* ops,
     size_t op_count,
     bool is_block) {
+    fp16_weight_cache_.erase(name);
     Array base = array_from_bytes_on_gpu(pristine_bytes);
-    const mx::Dtype target_dtype = (is_block && resident_block_fp32_) ? mx::float32 : base.dtype();
+    // A fused block weight keeps FP32 only where the exact plan on this route keeps FP32 block weights. On every
+    // other route it rounds back to the checkpoint dtype, so the stock replay and the FP32 edge steps of an FP16 run
+    // read the same bits as an exact run.
+    const bool exact_keeps_fp32 = precast_f32_ && supports_bf16_;
+    const mx::Dtype target_dtype = (is_block && exact_keeps_fp32 && (resident_block_fp32_ || options_.fp16_proj))
+        ? mx::float32
+        : base.dtype();
     Array fused = fuse_tensor_fp32_on_gpu(base, ops, op_count, target_dtype);
     dit_weights_.tensors.insert_or_assign(name, std::move(fused));
 }
@@ -1031,6 +1105,8 @@ MossRun::MossRun(
       paired_cfg_(paired && negative_encoded != nullptr),
       use_d1c_(use_d1c),
       use_nax_f32_out_(use_nax_f32_out),
+      use_fp16_proj_(model.options().fp16_proj && !use_d1c),
+      use_fp16_sdpa_(model.options().fp16_sdpa),
       fp32_edge_steps_(fp32_edge_steps),
       cache_delta_(cache_delta),
       cache_enabled_(use_d1c && cache_delta >= 0.0f
@@ -1039,7 +1115,9 @@ MossRun::MossRun(
       release_dit_on_finish_(release_dit_on_finish),
       timing_(timing),
       pos_ctx_(build_denoiser_context(model.dit_weights(), model.config(), positive_encoded, height_lat, width_lat)),
-      latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})) {
+      initial_noise_nchw_(initial_noise_nchw),
+      latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})),
+      prev_latent_(latent_) {
     if (total_steps_ == 0) {
         throw std::invalid_argument("MossRun requires at least 2 sigmas");
     }
@@ -1141,12 +1219,77 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         const bool edge_ok = i >= fp32_edge_steps_ && total_steps_ - i > fp32_edge_steps_;
         const bool d1c = use_d1c_ && edge_ok;
         const bool nax_step = use_nax_f32_out_ && edge_ok;
-        const ProjectionMode proj_mode = nax_step ? ProjectionMode::nax_f32
+        const bool fp16_proj_step = use_fp16_proj_ && !d1c && edge_ok;
+        const bool fp16_sdpa_step = use_fp16_sdpa_ && !step_disable_fp16_sdpa_ && edge_ok;
+        const ProjectionMode proj_mode = fp16_proj_step ? ProjectionMode::fp16_nax
+            : nax_step ? ProjectionMode::nax_f32
             : d1c ? ProjectionMode::bf16_d1c : ProjectionMode::fp32;
         const bool collect = cache_enabled_ && d1c && i >= cache_warmup_steps - cache_samples
             && total_steps_ - i > cache_cooldown_steps;
 
+        auto trigger_stock_replay = [&]() {
+            stock_replayed_ = true;
+            use_fp16_proj_ = false;
+            use_fp16_sdpa_ = false;
+            step_disable_fp16_sdpa_ = false;
+            use_d1c_ = false;
+            use_nax_f32_out_ = false;
+            step_index_ = 0;
+            full_steps_ = 0;
+            cached_steps_ = 0;
+            probe_fallbacks_ = 0;
+            bf16_steps_ = 0;
+            fp16_proj_steps_ = 0;
+            fp16_sdpa_steps_ = 0;
+            stats_.fp16_proj_calls = 0;
+            stats_.fp16_proj_fallbacks = 0;
+            stats_.fp16_sdpa_calls = 0;
+            stats_.fp16_sdpa_fallbacks = 0;
+            ++nonfinite_fallbacks_;
+            step_seconds_.clear();
+            current_step_accum_seconds_ = 0.0;
+            residual_samples_.clear();
+            flow_cond_0_.reset();
+            flow_uncond_0_.reset();
+            prev_flow_cond_0_.reset();
+            prev_flow_uncond_0_.reset();
+            cursor_ = DitStepCursor{};
+            neg_cursor_.reset();
+            step_proj_status_flags_.clear();
+            step_sdpa_ok_flags_.clear();
+            image_.reset();
+            latent_ = mx::transpose(initial_noise_nchw_, {0, 2, 3, 1});
+            prev_latent_ = latent_;
+        };
+        auto finalize_step_image = [&]() -> bool {
+            const bool may_replay = fp16_ever_used_ && !stock_replayed_;
+            if (release_dit_on_finish_ && !may_replay) {
+                model_.release_dit_weights();
+            }
+            auto decoded = decode_image(model_.vae_weights(), latent_);
+            if (may_replay) {
+                mx::eval(decoded.image, decoded.finite);
+            } else {
+                mx::eval(decoded.image);
+            }
+            image_.emplace(std::move(decoded.image));
+            if (may_replay && !decoded.finite.item<bool>()) {
+                trigger_stock_replay();
+                return false;
+            }
+            if (release_dit_on_finish_ && may_replay) {
+                model_.release_dit_weights();
+            }
+            done_ = true;
+            return true;
+        };
+
         if (!cursor_.active) {
+            prev_latent_ = latent_;
+            prev_flow_cond_0_ = flow_cond_0_;
+            prev_flow_uncond_0_ = flow_uncond_0_;
+            step_proj_status_flags_.clear();
+            step_sdpa_ok_flags_.clear();
             const auto step_start = Clock::now();
             const float sigma = sigmas_[i];
             const float next_sigma = sigmas_[i + 1];
@@ -1186,12 +1329,9 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 std::fprintf(stderr, "MOSS step %zu/%zu\n", i + 1, total_steps_);
                 ++step_index_;
                 if (step_index_ == total_steps_) {
-                    if (release_dit_on_finish_) {
-                        model_.release_dit_weights();
+                    if (!finalize_step_image()) {
+                        continue;
                     }
-                    image_.emplace(decode_image(model_.vae_weights(), latent_));
-                    mx::eval(*image_);
-                    done_ = true;
                     break;
                 }
                 continue;
@@ -1211,6 +1351,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     guidance_,
                     skip_unconditional_,
                     proj_mode,
+                    fp16_sdpa_step,
                     true,
                     collect,
                     record_dump_ && i == 0);
@@ -1228,6 +1369,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     guidance_,
                     -1,
                     proj_mode,
+                    fp16_sdpa_step,
                     false,
                     collect,
                     record_dump_ && i == 0);
@@ -1235,6 +1377,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             current_step_accum_seconds_ = std::chrono::duration<double>(Clock::now() - step_start).count();
         }
 
+        const auto* fp16_cache = model_.fp16_weight_cache(fp16_proj_step);
         const auto chunk_start = Clock::now();
         int executed = 0;
         const int step_budget = budget > static_cast<size_t>(std::numeric_limits<int>::max())
@@ -1253,7 +1396,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 timing_ ? &stats_ : nullptr,
                 cursor_,
                 step_budget,
-                executed);
+                executed,
+                fp16_cache,
+                fp16_proj_step ? &step_proj_status_flags_ : nullptr,
+                fp16_sdpa_step ? &step_sdpa_ok_flags_ : nullptr);
             budget -= static_cast<size_t>(executed);
             total_executed += static_cast<size_t>(executed);
             current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - chunk_start).count();
@@ -1275,6 +1421,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                     guidance_,
                     skip_unconditional_,
                     proj_mode,
+                    fp16_sdpa_step,
                     false,
                     collect,
                     false));
@@ -1296,7 +1443,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 timing_ ? &stats_ : nullptr,
                 *neg_cursor_,
                 step_budget,
-                executed);
+                executed,
+                fp16_cache,
+                fp16_proj_step ? &step_proj_status_flags_ : nullptr,
+                fp16_sdpa_step ? &step_sdpa_ok_flags_ : nullptr);
             budget -= static_cast<size_t>(executed);
             total_executed += static_cast<size_t>(executed);
             current_step_accum_seconds_ += std::chrono::duration<double>(Clock::now() - chunk_start).count();
@@ -1307,6 +1457,9 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         }
 
         const auto finish_start = Clock::now();
+        Array candidate_latent(0.0f);
+        std::optional<Array> measured_residual;
+        std::optional<Array> neg_measured_residual;
         if (!paired_cfg_ && neg_cursor_) {
             const auto pos_output_rows = rows(cursor_.x, 0, pixels_);
             const auto neg_output_rows = rows(neg_cursor_->x, 0, pixels_);
@@ -1335,11 +1488,10 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
             }
             const auto flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
-            latent_ = latent_ + (sigmas_[i + 1] - sigmas_[i]) * flow;
+            candidate_latent = latent_ + (sigmas_[i + 1] - sigmas_[i]) * flow;
             if (collect) {
-                record_residual(i, pos_output_rows - cursor_.image, neg_output_rows - neg_cursor_->image);
-            } else {
-                mx::eval(latent_);
+                measured_residual.emplace(pos_output_rows - cursor_.image);
+                neg_measured_residual.emplace(neg_output_rows - neg_cursor_->image);
             }
             neg_cursor_.reset();
         } else {
@@ -1356,13 +1508,72 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             if (out.flow_uncond_0) {
                 flow_uncond_0_ = std::move(out.flow_uncond_0);
             }
-            latent_ = std::move(out.next_latent);
-            if (collect && out.measured_residual) {
-                record_residual(i, std::move(*out.measured_residual), std::nullopt);
-            } else {
-                mx::eval(latent_);
+            candidate_latent = std::move(out.next_latent);
+            measured_residual = std::move(out.measured_residual);
+        }
+
+        if (!step_sdpa_ok_flags_.empty()) {
+            const Array all_sdpa_ok = mx::all(mx::concatenate(step_sdpa_ok_flags_, 0));
+            mx::eval(candidate_latent, all_sdpa_ok);
+            if (!all_sdpa_ok.item<bool>()) {
+                stats_.fp16_sdpa_fallbacks += step_sdpa_ok_flags_.size();
+                step_sdpa_ok_flags_.clear();
+                step_proj_status_flags_.clear();
+                latent_ = prev_latent_;
+                flow_cond_0_ = prev_flow_cond_0_;
+                flow_uncond_0_ = prev_flow_uncond_0_;
+                cursor_ = DitStepCursor{};
+                neg_cursor_.reset();
+                step_disable_fp16_sdpa_ = true;
+                current_step_accum_seconds_ = 0.0;
+                continue;
             }
         }
+
+        if ((fp16_proj_step || fp16_sdpa_step) && !stock_replayed_) {
+            const Array finite_flag = mx::all(mx::isfinite(candidate_latent));
+            if (!step_proj_status_flags_.empty()) {
+                const Array proj_flags = mx::concatenate(step_proj_status_flags_, 0);
+                mx::eval(candidate_latent, finite_flag, proj_flags);
+                if (!finite_flag.item<bool>()) {
+                    trigger_stock_replay();
+                    continue;
+                }
+                const int* pf = proj_flags.data<int32_t>();
+                const size_t n_flags = proj_flags.size();
+                size_t ok_calls = 0;
+                for (size_t k = 0; k < n_flags; ++k) {
+                    ok_calls += (pf[k] != 0);
+                }
+                stats_.fp16_proj_calls += ok_calls;
+                stats_.fp16_proj_fallbacks += (n_flags - ok_calls);
+                if (ok_calls > 0) {
+                    ++fp16_proj_steps_;
+                    fp16_ever_used_ = true;
+                }
+            } else {
+                mx::eval(candidate_latent, finite_flag);
+                if (!finite_flag.item<bool>()) {
+                    trigger_stock_replay();
+                    continue;
+                }
+            }
+            if (!step_sdpa_ok_flags_.empty()) {
+                stats_.fp16_sdpa_calls += step_sdpa_ok_flags_.size();
+                ++fp16_sdpa_steps_;
+                fp16_ever_used_ = true;
+            }
+        }
+
+        latent_ = std::move(candidate_latent);
+        if (collect && measured_residual) {
+            record_residual(i, std::move(*measured_residual), std::move(neg_measured_residual));
+        } else if (!fp16_proj_step && !fp16_sdpa_step) {
+            mx::eval(latent_);
+        }
+        step_proj_status_flags_.clear();
+        step_sdpa_ok_flags_.clear();
+        step_disable_fp16_sdpa_ = false;
 
         ++full_steps_;
         bf16_steps_ += (d1c || nax_step);
@@ -1377,12 +1588,9 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         ++step_index_;
 
         if (step_index_ == total_steps_) {
-            if (release_dit_on_finish_) {
-                model_.release_dit_weights();
+            if (!finalize_step_image()) {
+                continue;
             }
-            image_.emplace(decode_image(model_.vae_weights(), latent_));
-            mx::eval(*image_);
-            done_ = true;
             break;
         }
     }

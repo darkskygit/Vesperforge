@@ -29,6 +29,7 @@
 #endif
 #include "vision.h"
 #include "mlx/config.h"
+#include "mlx/io/load.h"
 #include "flash_decode_eval.hpp"
 #include "precision.hpp"
 #include "session_transaction.hpp"
@@ -37,7 +38,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -792,7 +795,15 @@ inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
 dsv41::EngramBatchInput deepseek_engram(
     const Model& model, std::span<const DeepSeekEngramLane> lanes) {
     const bool deferred = std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return lane.next_rows != 0; });
-    return {{}, [&model, lanes](int, int table) -> std::optional<dsv41::EngramLayerInput> {
+    return {{}, [&model, caller_lanes = lanes](int, int table, std::span<const size_t> caller_by_lane)
+            -> std::optional<dsv41::EngramLayerInput> {
+        auto lanes = caller_lanes;
+        std::vector<DeepSeekEngramLane> ordered;
+        if (!caller_by_lane.empty()) {
+            ordered.reserve(caller_by_lane.size());
+            for (size_t caller : caller_by_lane) ordered.push_back(caller_lanes[caller]);
+            lanes = ordered;
+        }
         const auto& cfg = model.deepseek->config;
         int rows = 0;
         for (const auto& lane : lanes) {
@@ -867,8 +878,7 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     } else {
         std::vector<Array> result;
         const bool emit = seed != nullptr;
-        const bool flush = emit || session.active_turn || session.active_step ||
-            (session.cursor + tokens.size()) % 8192 == 0;
+        const bool flush = emit || session.active_turn || session.active_step;
         dsv41::forward_prefill_cohort(*state.model.deepseek, sessions,
             {{.tokens = tokens, .is_image = std::move(image_mask), .flush_cone = flush, .emit_logits = emit}},
                                      &engram, precision::exact, state.model.deepseek_cone, result);
@@ -1520,8 +1530,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
             auto& session = *state->deepseek;
             sessions.push_back(&session);
             const bool emit = (segment.flags & vf_cohort_emit_seed) != 0;
-            const bool flush = emit || session.active_turn || session.active_step ||
-                (session.cursor + segment.rows) % 8192 == 0;
+            const bool flush = emit || session.active_turn || session.active_step;
             inputs.push_back({.tokens = {tokens.begin(), tokens.end()}, .flush_cone = flush, .emit_logits = emit});
             inputs.back().is_image = deepseek_image_mask(model, inputs.back().tokens);
             auto lane = deepseek_lane(session, inputs.back().tokens);
@@ -3896,15 +3905,10 @@ int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
                        bool cone, int32_t image_token, void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         vf::mx::set_default_device(vf::mx::Device::gpu);
-        auto cfg = count == 4 ? vf::dsv41::Config::mini_4() : vf::dsv41::Config::production_40();
-        if (count == 4) {
-            cfg.engram_layers = {0, 1};
-            cfg.engram_n_cols = 24;
-            cfg.engram_head_dim = 256;
-        }
-        if (max_context <= 0 || count != static_cast<size_t>(cfg.num_layers)) {
+        if (max_context <= 0 || (count != 4 && count != 40)) {
             throw std::invalid_argument("invalid DeepSeek model geometry");
         }
+        auto cfg = vf::dsv41::Config::checkpoint(static_cast<int>(count));
         cfg.max_position_embeddings = max_context;
         cfg.compress_ratios.assign(ratios, ratios + count);
         auto model = std::make_unique<vf::Model>(false, false);
@@ -3916,12 +3920,89 @@ int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
     });
 }
 
-int vf_dsv41_load_shard(void* handle, const char* path, const char* const* names,
+int vf_dsv41_load_shard(void* handle, int fd, const char* path, const char* const* names,
                         const char* const* keys, size_t count, char* error,
                         size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
+        class DeepSeekFdReader final : public vf::mx::io::Reader {
+        public:
+            DeepSeekFdReader(int source_fd, std::string label) : label_(std::move(label)) {
+                fd_ = ::dup(source_fd);
+                if (fd_ < 0) {
+                    throw std::runtime_error("failed to duplicate shard descriptor for " + label_);
+                }
+                struct stat st {};
+                if (::fstat(fd_, &st) != 0) {
+                    ::close(fd_);
+                    fd_ = -1;
+                    throw std::runtime_error("failed to stat shard descriptor for " + label_);
+                }
+                size_ = static_cast<size_t>(st.st_size);
+            }
+
+            ~DeepSeekFdReader() override {
+                if (fd_ >= 0) {
+                    ::close(fd_);
+                }
+            }
+
+            bool is_open() const override { return fd_ >= 0; }
+            bool good() const override { return fd_ >= 0; }
+            size_t tell() override { return pos_; }
+
+            void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg) override {
+                int64_t base = 0;
+                if (way == std::ios_base::cur) {
+                    base = static_cast<int64_t>(pos_);
+                } else if (way == std::ios_base::end) {
+                    base = static_cast<int64_t>(size_);
+                }
+                const int64_t next = base + off;
+                if (next < 0) {
+                    throw std::runtime_error("negative seek offset for " + label_);
+                }
+                pos_ = static_cast<size_t>(next);
+            }
+
+            void read(char* data, size_t n) override {
+                read(data, n, pos_);
+                pos_ += n;
+            }
+
+            void read(char* data, size_t n, size_t offset) override {
+                size_t done = 0;
+                while (done < n) {
+                    const size_t chunk = std::min(n - done, static_cast<size_t>(INT32_MAX));
+                    const ssize_t got =
+                        ::pread(fd_, data + done, chunk, static_cast<off_t>(offset + done));
+                    if (got < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        throw std::runtime_error("failed to read shard descriptor for " + label_);
+                    }
+                    if (got == 0) {
+                        throw std::runtime_error("unexpected EOF reading shard descriptor for " + label_);
+                    }
+                    done += static_cast<size_t>(got);
+                }
+            }
+
+            std::string label() const override { return "fd:" + label_; }
+
+        private:
+            int fd_ = -1;
+            size_t size_ = 0;
+            size_t pos_ = 0;
+            std::string label_;
+        };
+
         auto& weights = static_cast<vf::Model*>(handle)->deepseek->weights;
-        auto [source, metadata] = vf::mx::load_safetensors(path, vf::mx::Device::cpu);
+        auto [source, metadata] = fd >= 0
+            ? vf::mx::load_safetensors(
+                  std::make_shared<DeepSeekFdReader>(fd, path ? std::string(path) : std::string()),
+                  vf::mx::Device::cpu)
+            : vf::mx::load_safetensors(path, vf::mx::Device::cpu);
         for (size_t i = 0; i < count; ++i) {
             auto node = source.extract(names[i]);
             if (node.empty()) {
@@ -4287,6 +4368,11 @@ int vf_text_session_reset(void* handle, char* error, size_t capacity) noexcept {
         auto& session = *static_cast<vf::Session*>(handle);
         session.reset();
     });
+}
+
+uint64_t vf_text_session_prefill_cohort_id(const void* handle) noexcept {
+    const auto& session = *static_cast<const vf::Session*>(handle);
+    return session.deepseek ? vf::dsv41::cone_cohort_id(*session.deepseek) : 0;
 }
 
 int vf_text_session_savepoint(void* handle, uint64_t* id, char* error, size_t capacity) noexcept {

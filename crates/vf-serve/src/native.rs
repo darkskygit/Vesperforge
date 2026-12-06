@@ -945,8 +945,9 @@ impl TextEngineBackend for NativeText {
             width,
         );
         let mtp = text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
-        let snapshots = self
-            .weights
+        let snapshots = layout
+            .source_weight_fingerprint()
+            .or(self.weights)
             .zip(request.context_store.session_scope(&request.scope))
             .map(|(weights, scope)| {
                 let canonical = layout.session_cache_domain(weights, plan, mtp, false);

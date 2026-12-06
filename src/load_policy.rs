@@ -366,6 +366,7 @@ pub struct DeepSeek41LaneMemory {
     slab_row_bytes: u64,
     prefill_rows: u64,
     forward_row_bytes: u64,
+    cold_read_row_bytes: u64,
 }
 
 impl DeepSeek41LaneMemory {
@@ -377,45 +378,56 @@ impl DeepSeek41LaneMemory {
 
     /// Budget the unique-row and ordered buffers for a cold read and its lookahead.
     pub fn cold_read_peak_bytes(self, lease_tokens: u64) -> u64 {
-        self.prefill_rows.min(lease_tokens) * 24 * (256 + 8) * 4
+        self.prefill_rows.min(lease_tokens) * self.cold_read_row_bytes
     }
 
     /// Peak shared cohort forward workspace contributed by this lane's prefill chunk.
     /// Covers the larger of the attention cohort stage and the MoE cohort stage
     /// (with fused hc_pre, hc_post, moe_sum and FP32 SwiGLU intermediates).
+    /// Cone replay materializes one original chunk at a time. The midpoint
+    /// ring persists across these chunks and is included separately in base.
     pub fn forward_workspace_peak_bytes(self, lease_tokens: u64) -> u64 {
         self.prefill_rows.min(lease_tokens).saturating_mul(self.forward_row_bytes)
     }
 }
 
-/// The decoder cone control is shared by the loader and admission policy (`VESPERFORGE_DSV41_CONE=1`).
+/// The decoder cone control is shared by the loader and admission policy (`VESPERFORGE_DSV41_CONE=0` disables it).
 pub fn deepseek41_cone_enabled() -> bool {
-    std::env::var_os("VESPERFORGE_DSV41_CONE").is_some_and(|v| v == "1")
+    std::env::var_os("VESPERFORGE_DSV41_CONE").is_none_or(|v| v != "0")
 }
 
 pub fn deepseek41_lane_memory(
     config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool,
 ) -> DeepSeek41LaneMemory {
-    let mini = config.num_hidden_layers == 4;
-    let (
-        hidden, num_heads, head, q_lora, o_groups, o_lora,
-        index_heads, index, window, midpoint, ratio2_owners,
-        hc, moe_topk, moe_inter,
-    ) = if mini {
-        (64, 8, 64, 64, 2, 32, 4, 64, 8, 2, 1, 4, 2, 64)
+    let geometry = config.geometry().expect("supported DeepSeek checkpoint geometry");
+    let hidden = u64::from(geometry.hidden_size);
+    let q_heads = u64::from(geometry.q_heads);
+    let kv_heads = u64::from(geometry.kv_heads);
+    let head = u64::from(geometry.head_dim);
+    let hc = u64::from(geometry.hc_mult);
+    let moe_topk = u64::from(geometry.topk);
+    let moe_inter = u64::from(geometry.moe_intermediate);
+    let index_heads = u64::from(geometry.index_heads);
+    let index = u64::from(geometry.index_head_dim);
+    let q_lora = u64::from(geometry.q_lora_rank);
+    let o_groups = u64::from(geometry.o_groups);
+    let o_lora = u64::from(geometry.o_lora_rank);
+    let ratio1_owners = u64::from(geometry.ratio1_owners);
+    let ratio2_owners = u64::from(geometry.ratio2_owners);
+    let ring_bytes = u64::from(geometry.swa_ring_rows)
+        * u64::from(geometry.swa_row_bytes) * u64::from(geometry.num_layers);
+    let pending_bytes = ratio2_owners * kv_heads * head * 2 * 4;
+    let slab_row_bytes = u64::from(geometry.slab_row_bytes);
+    let prefill_rows = u64::from(geometry.prefill_chunk_rows);
+    let cone_bytes = if cone {
+        (u64::from(geometry.cone_tail_rows) + prefill_rows) * hc * (hidden * 2 + 4)
     } else {
-        (5120, 64, 512, 1280, 8, 1024, 32, 128, 128, 20, 3, 4, 6, 2304)
+        0
     };
-    let layers = config.num_hidden_layers as u64;
-    let cone_rows = window + (layers - midpoint) * (window - 1);
-    let ring_bytes = (window + 8) * (head + head / 32) * layers;
-    let pending_bytes = ratio2_owners * head * 2 * 4;
-    let slab_row_bytes = head / 2 + head / 16 + index / 2 + index / 32;
-    let cone_bytes = if cone { cone_rows * hc * (hidden * 2 + 4) } else { 0 };
-    let attn_row_bytes = (4 * num_heads * head
+    let attn_row_bytes = (4 * q_heads * head
         + (2 * hc + 2) * hidden
         + q_lora
-        + head
+        + kv_heads * head
         + o_groups * o_lora
         + index_heads * (index + 1)) * 2;
     let moe_row_bytes = ((2 * hc + 3) * hidden
@@ -423,12 +435,15 @@ pub fn deepseek41_lane_memory(
         + moe_topk * hidden) * 2
         + (5 * moe_topk + 4) * moe_inter * 4;
     let forward_row_bytes = attn_row_bytes.max(moe_row_bytes);
+    let engram_dim = u64::from(geometry.engram_head_dim);
+    let cold_read_row_bytes = u64::from(geometry.engram_cols) * (engram_dim + engram_dim / 32) * 4;
     DeepSeek41LaneMemory {
         base: ring_bytes + pending_bytes + ratio2_owners * slab_row_bytes / 2 + cone_bytes,
-        per_token: slab_row_bytes + ratio2_owners * slab_row_bytes / 2,
+        per_token: ratio1_owners * slab_row_bytes + ratio2_owners * slab_row_bytes / 2,
         slab_row_bytes,
-        prefill_rows: crate::text::deepseek41_prefill_rows(config) as u64,
+        prefill_rows,
         forward_row_bytes,
+        cold_read_row_bytes,
     }
 }
 
@@ -768,6 +783,13 @@ mod tests {
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
+        let cone = deepseek41_lane_memory(&make_cfg(40), true);
+        assert_eq!(cone.base - prod.base, 193_242_816);
+        assert_eq!(deepseek41_lane_memory(&make_cfg(4), true).base - mini.base, 146_784);
+        for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
+            assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
+            assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
+        }
         assert_eq!(deepseek41_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
         assert_eq!(deepseek41_host_reserve(64 * GIB), HOST_RESERVE_BYTES);
         assert_eq!(deepseek41_host_reserve(48 * GIB), 12 * GIB);
