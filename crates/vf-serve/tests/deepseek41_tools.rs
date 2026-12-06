@@ -1,0 +1,1296 @@
+//! End-to-end `vf-serve` HTTP/SSE and WebSocket multi-turn tool-loop tests driven by
+//! real DeepSeek-V4.1 (`1017`) DSML byte/UTF-8 token streams and grammar constraints.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{connect_async, tungstenite::Message, tungstenite::client::IntoClientRequest};
+use vesperforge::{
+    dialect::{
+        AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
+        ToolCallItem, ToolDef, canonical_tools,
+    },
+    grammar::{Constraint, Grammar, GrammarSpec, Vocabulary},
+    precision::{Plan, PrecisionMode},
+    protocol::{SamplingSpec, SemanticEvent as E, StopReason, ThinkingRetention},
+    sampling::{Stop, StopRules},
+    stream_parser::{ParserConfig, Step, StreamParser},
+    text::{CohortPrefill, MtpStep, TextError},
+    text_engine::{Device, Facts, LaneSpec, Opened, Readout, SessionOpen},
+};
+use vf_serve::{
+    App,
+    backend::{
+        Fault, LaneBudget, Memory, Model, PreparedText, Result, TextEngineBackend, TextRequest,
+        TextRun, TextStep, Turn,
+    },
+    config::Config,
+    coordinator::{Coordinator, TextOptions},
+    governor::DualGateBudget,
+};
+
+const CONTROLS: &[&str] = &[
+    "<｜begin▁of▁sentence｜>",
+    "<｜end▁of▁sentence｜>",
+    "<｜System｜>",
+    "<｜User｜>",
+    "<｜Assistant｜>",
+    "<think>",
+    "</think>",
+];
+const CONTROL_BASE: u32 = 1000;
+
+struct DsServeTok {
+    pieces: Vec<Vec<u8>>,
+    index: HashMap<Vec<u8>, u32>,
+}
+
+impl DsServeTok {
+    fn new() -> Self {
+        let mut pieces = Vec::new();
+        let mut index = HashMap::new();
+        for b in 0..=255u8 {
+            let v = vec![b];
+            index.insert(v.clone(), pieces.len() as u32);
+            pieces.push(v);
+        }
+        for piece in [
+            "｜DSML｜",
+            "<｜DSML｜",
+            "</｜DSML｜",
+            " calls>",
+            " invoke",
+            " parameter",
+            " name=\"",
+            " string=\"true\">",
+            " string=\"false\">",
+        ] {
+            let v = piece.as_bytes().to_vec();
+            index.insert(v.clone(), pieces.len() as u32);
+            pieces.push(v);
+        }
+        Self { pieces, index }
+    }
+
+    fn control(&self, name: &str) -> Option<u32> {
+        CONTROLS
+            .iter()
+            .position(|c| *c == name)
+            .map(|i| CONTROL_BASE + i as u32)
+    }
+
+    fn eos(&self) -> u32 {
+        self.control("<｜end▁of▁sentence｜>").unwrap()
+    }
+
+    fn bytes(&self, id: u32) -> Vec<u8> {
+        if id >= CONTROL_BASE {
+            CONTROLS[(id - CONTROL_BASE) as usize].as_bytes().to_vec()
+        } else {
+            self.pieces[id as usize].clone()
+        }
+    }
+
+    fn vocab(&self) -> Arc<Vocabulary> {
+        let total = CONTROL_BASE as usize + CONTROLS.len();
+        let mut table = vec![None; total];
+        for (i, piece) in self.pieces.iter().enumerate() {
+            table[i] = Some(piece.clone());
+        }
+        Arc::new(Vocabulary::new(table))
+    }
+
+    /// Encode text into byte-level IDs (splitting multi-byte UTF-8 `｜` into individual bytes
+    /// to exercise cross-token UTF-8 and tag boundary holdback).
+    fn encode_bytes(&self, text: &str) -> Vec<u32> {
+        text.as_bytes().iter().map(|&b| b as u32).collect()
+    }
+}
+
+impl Codec for DsServeTok {
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for &b in text.as_bytes() {
+            out.push(self.index[&vec![b]]);
+        }
+        out
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&ids.iter().flat_map(|&id| self.bytes(id)).collect::<Vec<_>>())
+            .into_owned()
+    }
+}
+
+struct ObservedPrompt {
+    decoded: String,
+    replayed_turns: usize,
+    retention: Vec<ThinkingRetention>,
+}
+
+struct DsServeBackend {
+    tok: Arc<DsServeTok>,
+    dialect: Dialect,
+    vocab: Arc<Vocabulary>,
+    observed: Arc<Mutex<Vec<ObservedPrompt>>>,
+}
+
+fn text_parts(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.to_owned();
+    }
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) {
+    if let Some(s) = input.as_str() {
+        out.push(HistoryItem::User(s.to_owned()));
+        return;
+    }
+    let Some(items) = input.as_array() else { return };
+    let mut pending: Option<AssistantTurn> = None;
+    let flush = |pending: &mut Option<AssistantTurn>, out: &mut Vec<HistoryItem>| {
+        if let Some(turn) = pending.take() {
+            out.push(HistoryItem::Assistant(turn));
+        }
+    };
+    for item in items {
+        match item["type"].as_str() {
+            None | Some("message") => {
+                let role = item["role"].as_str().unwrap_or("user");
+                let text = text_parts(&item["content"]);
+                match role {
+                    "system" | "developer" => {
+                        flush(&mut pending, out);
+                        out.push(HistoryItem::System(text));
+                    }
+                    "user" => {
+                        flush(&mut pending, out);
+                        out.push(HistoryItem::User(text));
+                    }
+                    "assistant" => {
+                        pending
+                            .get_or_insert_with(AssistantTurn::default)
+                            .content
+                            .push_str(&text);
+                    }
+                    _ => {}
+                }
+            }
+            Some("reasoning") => {
+                let content_t = text_parts(&item["content"]);
+                let summary_t = text_parts(&item["summary"]);
+                let text = if !content_t.is_empty() {
+                    content_t
+                } else {
+                    summary_t
+                };
+                if !text.is_empty() {
+                    pending
+                        .get_or_insert_with(AssistantTurn::default)
+                        .reasoning
+                        .get_or_insert_with(String::new)
+                        .push_str(&text);
+                }
+            }
+            Some("function_call") => {
+                pending
+                    .get_or_insert_with(AssistantTurn::default)
+                    .tool_calls
+                    .push(ToolCallItem {
+                        call_id: item["call_id"].as_str().unwrap_or("").to_owned(),
+                        name: item["name"].as_str().unwrap_or("").to_owned(),
+                        arguments_json: item["arguments"].as_str().unwrap_or("{}").to_owned(),
+                    });
+            }
+            Some("function_call_output") => {
+                flush(&mut pending, out);
+                let output = item["output"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| item["output"].to_string());
+                out.push(HistoryItem::ToolResult {
+                    call_id: item["call_id"].as_str().unwrap_or("").to_owned(),
+                    output,
+                });
+            }
+            _ => {}
+        }
+    }
+    flush(&mut pending, out);
+}
+
+fn stored_turn_assistant(turn: &Turn) -> AssistantTurn {
+    let mut items = Vec::new();
+    append_history_items(&Value::Array(turn.output.clone()), &mut items);
+    let mut out = AssistantTurn {
+        replay: turn.replay.clone(),
+        ..AssistantTurn::default()
+    };
+    for item in items {
+        if let HistoryItem::Assistant(part) = item {
+            if let Some(r) = part.reasoning {
+                out.reasoning.get_or_insert_with(String::new).push_str(&r);
+            }
+            out.content.push_str(&part.content);
+            out.tool_calls.extend(part.tool_calls);
+        }
+    }
+    out
+}
+
+fn resolve_tools(raw_tools: &[Value], choice: &Value) -> (Vec<ToolDef>, bool, bool) {
+    let mut tools = canonical_tools(raw_tools).unwrap();
+    let mode = choice
+        .as_str()
+        .or_else(|| choice["type"].as_str())
+        .unwrap_or("auto");
+    match mode {
+        "none" => (Vec::new(), false, false),
+        "auto" => {
+            let enabled = !tools.is_empty();
+            (tools, enabled, false)
+        }
+        "required" => (tools, true, true),
+        "function" => {
+            let name = choice["name"]
+                .as_str()
+                .or_else(|| choice["function"]["name"].as_str())
+                .unwrap();
+            tools.retain(|t| t.name == name);
+            (tools, true, true)
+        }
+        _ => (tools, true, false),
+    }
+}
+
+impl TextEngineBackend for DsServeBackend {
+    fn models(&self) -> Vec<Model> {
+        vec![Model {
+            id: "deepseek-v4.1-flash".into(),
+            max_position_embeddings: 1_048_576,
+        }]
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let (tools, tools_enabled, strict_tools) =
+            resolve_tools(&request.tools, &request.tool_choice);
+        let thinking = request.reasoning["effort"].as_str() != Some("none");
+        let effort = request.reasoning["effort"].as_str();
+
+        let mut items = Vec::new();
+        if let Some(sys) = &request.instructions {
+            items.push(HistoryItem::System(sys.clone()));
+        }
+        for turn in &request.history {
+            append_history_items(&turn.input, &mut items);
+            items.push(HistoryItem::Assistant(stored_turn_assistant(turn)));
+        }
+        append_history_items(&request.input, &mut items);
+
+        let options = RenderOptions {
+            tools: tools.clone(),
+            thinking,
+            ..RenderOptions::default()
+        };
+        let plan = self
+            .dialect
+            .assemble_with_effort(&items, &options, effort, self.tok.as_ref())
+            .map_err(|e| Fault::new("invalid_request", e.to_string()))?;
+
+        self.observed.lock().unwrap().push(ObservedPrompt {
+            decoded: self.tok.decode(&plan.ids),
+            replayed_turns: plan.replayed_turns,
+            retention: plan.retention.clone(),
+        });
+
+        let reasoning_prefix = if plan.starts_in_reasoning {
+            plan.ids
+                .iter()
+                .rposition(|&id| id == self.dialect.ids.think_open)
+                .map(|at| plan.ids[at..].to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let eos = vec![self.tok.eos()];
+        let stop_rules = StopRules::from_spec(&request.sampling, &eos);
+        let terminal = stop_rules.terminal_ids();
+        let grammar = if strict_tools {
+            Some(Arc::new(
+                Grammar::compile(
+                    &GrammarSpec::ToolCalls {
+                        tools: tools.clone(),
+                        parallel: request.parallel_tool_calls,
+                        starts_in_reasoning: plan.starts_in_reasoning,
+                    },
+                    Some(&self.dialect),
+                    self.vocab.clone(),
+                    &terminal,
+                )
+                .map_err(|e| Fault::new("invalid_request", e.to_string()))?,
+            ))
+        } else {
+            None
+        };
+        let constraint = grammar.map(Constraint::new);
+        let parser = StreamParser::new(ParserConfig {
+            dialect: self.dialect.clone(),
+            tools,
+            starts_in_reasoning: plan.starts_in_reasoning,
+            reasoning_prefix,
+            parallel_tool_calls: request.parallel_tool_calls,
+            tools_enabled,
+            call_id_prefix: format!("call_{}", request.id),
+        });
+        let prompt_len = plan.ids.len() as u64;
+        let limit = request.sampling.max_output_tokens.unwrap_or(2048);
+
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: plan.ids,
+                    context: None,
+                    stop_ids: terminal,
+                    mode: PrecisionMode::Auto,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots: None,
+                },
+                readout: Readout {
+                    mask: constraint.as_ref().map(Constraint::mask),
+                    spec: request.sampling,
+                },
+                limit,
+            },
+            budget: LaneBudget {
+                base: 64 << 20,
+                per_token: 1024,
+                step_tokens: 16,
+                max_tokens: prompt_len + limit,
+                deepseek41: None,
+            },
+            run: Box::new(DsRun {
+                tok: self.tok.clone(),
+                parser,
+                constraint,
+                stop_rules,
+                id: request.id,
+                input_tokens: prompt_len,
+                limit,
+                tokens: Vec::new(),
+            }),
+        })
+    }
+}
+
+struct DsRun {
+    tok: Arc<DsServeTok>,
+    parser: StreamParser,
+    constraint: Option<Constraint>,
+    stop_rules: StopRules,
+    id: String,
+    input_tokens: u64,
+    limit: u64,
+    tokens: Vec<u32>,
+}
+
+impl DsRun {
+    fn finish(&mut self, stop_token: Option<u32>, reason: StopReason, mut events: Vec<E>) -> Result<TextStep> {
+        let outcome = self.parser.finish(stop_token, reason);
+        events.extend(self.parser.take_events());
+        assert!(outcome.errors.is_empty(), "DSML parse errors: {:?}", outcome.errors);
+        Ok(TextStep::Finished {
+            events,
+            terminal: E::Completed {
+                output_tokens: self.tokens.len() as u64,
+                stop_reason: outcome.stop_reason,
+                replay_segments: outcome.replay,
+                tip_block_key: None,
+            },
+        })
+    }
+}
+
+impl TextRun for DsRun {
+    fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {
+        let started = E::ResponseStarted {
+            response_id: self.id.clone(),
+            input_tokens: self.input_tokens,
+            cached_tokens: opened.cached_tokens as u64,
+        };
+        Ok(match self.accept(token)? {
+            TextStep::Decode(evs) => TextStep::Decode([vec![started], evs].concat()),
+            TextStep::Finished { events, terminal } => TextStep::Finished {
+                events: [vec![started], events].concat(),
+                terminal,
+            },
+        })
+    }
+
+    fn accept(&mut self, token: u32) -> Result<TextStep> {
+        let produced = self.tokens.len() as u64;
+        if let Some(Stop::Token(stop_id)) = self.stop_rules.check(token, produced) {
+            return self.finish(Some(stop_id), StopReason::EndTurn, Vec::new());
+        }
+        if let Some(constraint) = self.constraint.as_mut() {
+            constraint
+                .advance(token)
+                .map_err(|e| Fault::new("grammar_violation", e.to_string()))?;
+        }
+        self.tokens.push(token);
+        let raw = self.tok.bytes(token);
+        let step = self.parser.push(token, &raw);
+        let events = self.parser.take_events();
+        if step == Step::StopAfterFirstCall {
+            return self.finish(None, StopReason::ToolCalls, events);
+        }
+        if self.tokens.len() as u64 >= self.limit {
+            return self.finish(None, StopReason::MaxOutputTokens, events);
+        }
+        Ok(TextStep::Decode(events))
+    }
+
+    fn mask(&self) -> Option<Arc<vesperforge::grammar::TokenMask>> {
+        self.constraint.as_ref().map(Constraint::mask)
+    }
+
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        Err(fault)
+    }
+
+    fn interrupt(&mut self) -> E {
+        E::Interrupted {
+            output_tokens: self.tokens.len() as u64,
+            rolled_back_to_turn_start: true,
+        }
+    }
+}
+
+struct ScriptedLane {
+    tokens: Vec<u32>,
+    pos: usize,
+    prefilled: bool,
+}
+
+struct DsDevice {
+    tok: Arc<DsServeTok>,
+    think_close: u32,
+    lanes: Vec<Option<ScriptedLane>>,
+}
+
+impl DsDevice {
+    fn script_for_prompt(&self, prompt: &[u32]) -> Vec<u32> {
+        let text = self.tok.decode(prompt);
+        let mut seq = Vec::new();
+        if text.contains("<tool_result>") {
+            // Turn 2: extract returned nonce/value from <tool_result> and echo it consistently.
+            let start = text.find("<tool_result>").unwrap() + "<tool_result>".len();
+            let end = text[start..].find("</tool_result>").unwrap() + start;
+            let result_body = &text[start..end];
+            seq.extend(self.tok.encode_bytes(&format!("Verified result: {result_body}")));
+            seq.push(self.think_close);
+            seq.extend(self.tok.encode_bytes(&format!("Tool returned: {result_body}")));
+            seq.push(self.tok.eos());
+        } else if text.contains("both tools") {
+            // Parallel two-invoke DSML output split byte-by-byte (including `｜` UTF-8).
+            seq.extend(self.tok.encode_bytes("Need both tools."));
+            seq.push(self.think_close);
+            let dsml = concat!(
+                "<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"get_weather\">\n",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "<｜DSML｜ invoke name=\"lookup_note\">\n",
+                "<｜DSML｜ parameter name=\"tag\" string=\"true\">ops</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls>",
+            );
+            seq.extend(self.tok.encode_bytes(dsml));
+            seq.push(self.tok.eos());
+        } else {
+            // Turn 1: single DSML call constrained by grammar (no free prose before <｜DSML｜ calls>).
+            seq.extend(self.tok.encode_bytes("Check weather for Paris."));
+            seq.push(self.think_close);
+            let dsml = concat!(
+                "<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"get_weather\">\n",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+                "<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls>",
+            );
+            seq.extend(self.tok.encode_bytes(dsml));
+            seq.push(self.tok.eos());
+        }
+        seq
+    }
+}
+
+impl Device for DsDevice {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+        let tokens = self.script_for_prompt(&open.prompt);
+        if slot >= self.lanes.len() {
+            self.lanes.resize_with(slot + 1, || None);
+        }
+        self.lanes[slot] = Some(ScriptedLane {
+            tokens,
+            pos: 0,
+            prefilled: false,
+        });
+        Ok(Opened::default())
+    }
+
+    fn close(&mut self, slot: usize) {
+        self.lanes[slot] = None;
+    }
+
+    fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+        Ok(())
+    }
+
+    fn facts(&self, _: usize) -> Facts {
+        Facts {
+            plan: Plan::EXACT,
+            mode: PrecisionMode::Auto,
+            context_left: 1_000_000,
+            mtp_ready: false,
+            capture_due: false,
+        }
+    }
+
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+        let lane = self.lanes[slot].as_mut().unwrap();
+        lane.prefilled = true;
+        let tok = lane.tokens[lane.pos];
+        lane.pos += 1;
+        if let Some(mask) = &readout.mask {
+            assert!(mask.allows(tok), "first DSML token {tok} masked out by grammar");
+        }
+        Ok(Some(tok))
+    }
+
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        let default_readout = Readout {
+            spec: SamplingSpec::default(),
+            mask: None,
+        };
+        slots
+            .iter()
+            .map(|&slot| {
+                let tok = self.prefill(slot, &default_readout)?;
+                Ok(CohortPrefill {
+                    chunks: vec![1],
+                    seed: tok,
+                })
+            })
+            .collect()
+    }
+
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        let default_readout = Readout {
+            spec: SamplingSpec::default(),
+            mask: None,
+        };
+        lanes
+            .iter()
+            .map(|&(slot, _)| self.decode_one(slot, 0, &default_readout))
+            .collect()
+    }
+
+    fn decode_one(
+        &mut self,
+        slot: usize,
+        _: u32,
+        readout: &Readout,
+    ) -> std::result::Result<u32, TextError> {
+        let lane = self.lanes[slot].as_mut().unwrap();
+        let tok = lane.tokens[lane.pos];
+        lane.pos += 1;
+        if let Some(mask) = &readout.mask {
+            assert!(
+                mask.allows(tok),
+                "DSML token {tok} ({:?}) masked out at pos {}",
+                String::from_utf8_lossy(&self.tok.bytes(tok)),
+                lane.pos - 1
+            );
+        }
+        Ok(tok)
+    }
+
+    fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+        unreachable!()
+    }
+
+    fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+        unreachable!()
+    }
+
+    fn capture(&mut self, _: usize, _: bool) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        Some(1024)
+    }
+
+    fn streamed_table_bytes(&self) -> u64 {
+        0
+    }
+
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        0
+    }
+
+    fn evict(&mut self) -> u64 {
+        0
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+fn sse_events(body: &str) -> Vec<Value> {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn vf_serve_dsml_http_sse_and_ws_multiturn_tool_loop_preserves_think() {
+    let tok = Arc::new(DsServeTok::new());
+    let ids = ControlIds::resolve(
+        DialectKind::DeepSeek41,
+        |name| tok.control(name),
+        &[tok.eos()],
+    )
+    .unwrap();
+    let dialect = Dialect::new(DialectKind::DeepSeek41, ids.clone()).unwrap();
+    let vocab = tok.vocab();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+
+    let backend = Arc::new(DsServeBackend {
+        tok: tok.clone(),
+        dialect,
+        vocab,
+        observed: observed.clone(),
+    });
+    let dev_tok = tok.clone();
+    let think_close = ids.think_close;
+    let budget = DualGateBudget {
+        metal_cap_bytes: 1 << 30,
+        policy_cap_bytes: 2 << 30,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let device = Coordinator::with_text(
+        budget,
+        Duration::from_millis(50),
+        || 1 << 30,
+        Memory::default(),
+        Memory::default(),
+        TextOptions {
+            stall_limit: Duration::from_secs(10),
+        },
+        move || {
+            Ok(Box::new(DsDevice {
+                tok: dev_tok.clone(),
+                think_close,
+                lanes: Vec::new(),
+            }))
+        },
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("serve.db"),
+        websocket: true,
+        ..Config::default()
+    };
+    let app = App::new(
+        config,
+        Some("dsml-test-token"),
+        backend,
+        Arc::new(vf_serve::native::NoImages),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::builder().timeout(Duration::from_secs(10)).build().unwrap();
+
+    let tools = json!([
+        {
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string"},
+                    "days": {"type": "integer"}
+                },
+                "required": ["city", "days"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "type": "function",
+            "name": "lookup_note",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tag": {"type": "string"}
+                },
+                "required": ["tag"],
+                "additionalProperties": false
+            }
+        }
+    ]);
+
+    // 1. Turn 1 over HTTP /v1/responses SSE (tool_choice = "required").
+    let sse1 = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("dsml-test-token")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "What is the weather in Paris?",
+            "tools": tools,
+            "tool_choice": "required",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ev1 = sse_events(&sse1);
+    for (i, ev) in ev1.iter().enumerate() {
+        assert_eq!(ev["sequence_number"], i);
+    }
+    assert!(ev1.iter().any(|e| e["type"] == "response.reasoning_summary_text.delta"));
+    let args_streamed: String = ev1
+        .iter()
+        .filter(|e| e["type"] == "response.function_call_arguments.delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect();
+    let done_ev = ev1
+        .iter()
+        .find(|e| e["type"] == "response.function_call_arguments.done")
+        .unwrap();
+    assert_eq!(args_streamed, done_ev["arguments"].as_str().unwrap());
+    let parsed_args: Value = serde_json::from_str(&args_streamed).unwrap();
+    assert_eq!(parsed_args, json!({"city": "Paris", "days": 2}));
+
+    let completed1 = ev1.last().unwrap();
+    assert_eq!(completed1["type"], "response.completed");
+    let resp1_id = completed1["response"]["id"].as_str().unwrap().to_owned();
+    let call_item = completed1["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    let call_id = call_item["call_id"].as_str().unwrap().to_owned();
+
+    // Local tool execution produces deterministic value fed back into Turn 2.
+    let tool_output = format!(
+        "{}:19C;days={};nonce=dsml-9421",
+        parsed_args["city"].as_str().unwrap(),
+        parsed_args["days"]
+    );
+
+    // 2. Turn 2 over HTTP /v1/responses SSE via previous_response_id + function_call_output.
+    let sse2 = client
+        .post(format!("{base}/v1/responses"))
+        .bearer_auth("dsml-test-token")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "previous_response_id": resp1_id,
+            "input": [{
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": tool_output
+            }],
+            "tools": tools,
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ev2 = sse_events(&sse2);
+    for (i, ev) in ev2.iter().enumerate() {
+        assert_eq!(ev["sequence_number"], i);
+    }
+    let completed2 = ev2.last().unwrap();
+    assert_eq!(completed2["type"], "response.completed");
+    let answer_text = completed2["response"]["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "message")
+        .unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(answer_text.contains("Paris:19C;days=2;nonce=dsml-9421"), "{answer_text}");
+
+    {
+        let obs = observed.lock().unwrap();
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[1].replayed_turns, 1, "Turn 1 must replay verbatim");
+        assert_eq!(obs[1].retention, vec![ThinkingRetention::Keep]);
+        assert!(obs[1].decoded.contains("<think>Check weather for Paris.</think>"));
+        assert!(obs[1].decoded.contains("<｜User｜><tool_result>Paris:19C;days=2;nonce=dsml-9421</tool_result><｜Assistant｜><think>"));
+    }
+
+    // 3. WebSocket parallel multi-tool loop (store: false) with reversed tool outputs.
+    let mut ws_req = format!("ws{}/v1/responses", &base[4..])
+        .into_client_request()
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Authorization", "Bearer dsml-test-token".parse().unwrap());
+    let (mut ws, _) = connect_async(ws_req).await.unwrap();
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "deepseek-v4.1-flash",
+            "input": "Call both tools now",
+            "tools": tools,
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "reasoning": {"effort": "high"},
+            "store": false
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let ws_resp1 = loop {
+        let Some(Ok(Message::Text(txt))) = ws.next().await else {
+            panic!("ws closed early");
+        };
+        let ev: Value = serde_json::from_str(&txt).unwrap();
+        if ev["type"] == "response.completed" {
+            break ev["response"].clone();
+        }
+    };
+    let ws_calls: Vec<&Value> = ws_resp1["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call")
+        .collect();
+    assert_eq!(ws_calls.len(), 2);
+    assert_eq!(ws_calls[0]["name"], "get_weather");
+    assert_eq!(ws_calls[1]["name"], "lookup_note");
+
+    // Feed tool outputs in reverse order: dialect must reorder to [c0, c1] and keep <think>.
+    ws.send(Message::Text(
+        json!({
+            "type": "response.create",
+            "model": "deepseek-v4.1-flash",
+            "previous_response_id": ws_resp1["id"],
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": ws_calls[1]["call_id"],
+                    "output": "note=ops-ok"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": ws_calls[0]["call_id"],
+                    "output": "Paris:19C"
+                }
+            ],
+            "tools": tools,
+            "reasoning": {"effort": "high"},
+            "store": false
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_resp2 = loop {
+        let Some(Ok(Message::Text(txt))) = ws.next().await else {
+            panic!("ws closed early");
+        };
+        let ev: Value = serde_json::from_str(&txt).unwrap();
+        if ev["type"] == "response.completed" {
+            break ev["response"].clone();
+        }
+    };
+    let ws_msg = ws_resp2["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "message")
+        .unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ws_msg.contains("Paris:19C"), "{ws_msg}");
+    ws.close(None).await.unwrap();
+
+    {
+        let obs = observed.lock().unwrap();
+        assert_eq!(obs.len(), 4);
+        assert_eq!(obs[3].replayed_turns, 1);
+        assert_eq!(obs[3].retention, vec![ThinkingRetention::Keep]);
+        assert!(obs[3].decoded.contains("<think>Need both tools.</think>"));
+        assert!(obs[3].decoded.contains("<｜User｜><tool_result>Paris:19C</tool_result>\n\n<tool_result>note=ops-ok</tool_result><｜Assistant｜><think>"));
+    }
+
+    // 4. /v1/chat/completions SSE streaming with DSML parallel tool calls.
+    let chat_sse = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("dsml-test-token")
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "stream": true,
+            "messages": [{"role": "user", "content": "Call both tools"}],
+            "tools": [
+                {"type": "function", "function": {"name": "get_weather", "parameters": tools[0]["parameters"]}},
+                {"type": "function", "function": {"name": "lookup_note", "parameters": tools[1]["parameters"]}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(chat_sse.contains("data: [DONE]"));
+    let chunks = sse_events(&chat_sse);
+    let streamed_reasoning: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["reasoning_content"].as_str())
+        .collect();
+    assert_eq!(streamed_reasoning, "Need both tools.");
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["tool_calls"].is_array())
+    );
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "tool_calls")
+    );
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[path = "../../../tests/support/deepseek41.rs"]
+mod checkpoint_fixture;
+
+#[test]
+fn native_checkpoint_admission_and_tool_result_prefill() {
+    use vf_serve::{backend::{ContextScope, NoContextStore}, config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek-fixture".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    }).unwrap();
+    let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&fixture.0, false).unwrap();
+    let minimum = native.minimum_resident_memory();
+    assert_eq!(minimum.wired, manifest.resident_bytes(false));
+    assert_eq!(
+        minimum.peak - minimum.wired,
+        vesperforge::load_policy::deepseek41_engram_cache_bytes(&manifest),
+    );
+    let mut device = native.start_device(None, Some(8 << 20), 4).unwrap();
+
+    let request = TextRequest {
+        scope: ContextScope::Durable,
+        context_store: Arc::new(NoContextStore),
+        id: "continued".into(),
+        model: native.models().remove(0),
+        input: json!([{"type": "function_call_output", "call_id": "lookup-1", "output": "token12"}]),
+        instructions: Some("token9".into()),
+        reasoning: json!({"effort": "high"}),
+        history: vec![Turn {
+            input: json!([{"type":"message", "role":"user", "content":"token10"}]),
+            output: vec![
+                json!({"type":"function_call", "call_id":"lookup-1", "name":"lookup", "arguments":"{}"}),
+            ],
+            replay: Vec::new(),
+            tip: None,
+        }],
+        tools: vec![json!({"type":"function", "name":"lookup",
+                          "parameters":{"type":"object", "properties":{}}})],
+        tool_choice: json!("auto"),
+        parallel_tool_calls: true,
+        sampling: SamplingSpec::default(),
+        generate: true,
+    };
+    let PreparedText { lane, budget, mut run } = native.prepare(request).unwrap();
+    assert_eq!(budget.per_token, 105);
+    let lane_memory = vesperforge::load_policy::deepseek41_lane_memory(
+        &manifest.config, vesperforge::load_policy::deepseek41_cone_enabled(),
+    );
+    assert_eq!(budget.base, lane_memory.base);
+    assert!(budget.memory(32).unwrap().peak > budget.memory(32).unwrap().wired);
+    let opened = device.open(0, lane.open).unwrap();
+    let seed = device.prefill(0, &lane.readout).unwrap().unwrap();
+    run.start(opened, seed).unwrap();
+}
+
+#[test]
+fn native_deepseek41_alias_without_jinja_binds_dsml_tools() {
+    use vf_serve::{
+        backend::{ContextScope, NoContextStore},
+        config::TextModelConfig,
+        native::NativeText,
+    };
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let cfg_path = fixture.0.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["model_type"] = json!("deepseek41");
+    cfg["text_config"]["model_type"] = json!("deepseek41");
+    std::fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    std::fs::remove_file(fixture.0.join("chat_template.jinja")).unwrap();
+
+    let tok_path = fixture.0.join("tokenizer.json");
+    let mut tok: Value = serde_json::from_slice(&std::fs::read(&tok_path).unwrap()).unwrap();
+    {
+        let vocab = tok["model"]["vocab"].as_object_mut().unwrap();
+        for (old, new_tok, id) in [
+            ("token20", "<｜DSML｜ calls>\n", 20),
+            ("token21", "<｜DSML｜ invoke name=\"lookup\">\n", 21),
+            (
+                "token22",
+                "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+                22,
+            ),
+            ("token23", "</｜DSML｜ invoke>\n", 23),
+        ] {
+            vocab.remove(old);
+            vocab.insert(new_tok.to_owned(), json!(id));
+        }
+    }
+    std::fs::write(&tok_path, serde_json::to_vec(&tok).unwrap()).unwrap();
+
+    assert!(!fixture.0.join("chat_template.jinja").exists());
+    let tok_cfg: Value =
+        serde_json::from_slice(&std::fs::read(fixture.0.join("tokenizer_config.json")).unwrap())
+            .unwrap();
+    assert!(tok_cfg.get("chat_template").is_none());
+
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek41-alias".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    })
+    .unwrap();
+    let mut device = native.start_device(None, Some(8 << 20), 4).unwrap();
+    let request = TextRequest {
+        scope: ContextScope::Durable,
+        context_store: Arc::new(NoContextStore),
+        id: "alias-tool-turn".into(),
+        model: native.models().remove(0),
+        input: json!("token10"),
+        instructions: Some("token9".into()),
+        reasoning: json!({"effort": "high"}),
+        history: Vec::new(),
+        tools: vec![json!({
+            "type": "function",
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"]
+            }
+        })],
+        tool_choice: json!("auto"),
+        parallel_tool_calls: true,
+        sampling: SamplingSpec::default(),
+        generate: true,
+    };
+    let PreparedText { lane, mut run, .. } = native.prepare(request).unwrap();
+    let opened = device.open(0, lane.open).unwrap();
+    let _seed = device.prefill(0, &lane.readout).unwrap().unwrap();
+
+    let mut events = Vec::new();
+    let collect = |step: TextStep, events: &mut Vec<E>| -> bool {
+        match step {
+            TextStep::Decode(evs) => {
+                events.extend(evs);
+                false
+            }
+            TextStep::Finished { events: evs, terminal } => {
+                events.extend(evs);
+                events.push(terminal);
+                true
+            }
+        }
+    };
+    assert!(!collect(run.start(opened, 6).unwrap(), &mut events));
+    for id in [20u32, 21, 22, 23, 8] {
+        assert!(!collect(run.accept(id).unwrap(), &mut events));
+    }
+    assert!(collect(run.accept(1).unwrap(), &mut events));
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            E::ToolCallDone { name, arguments_json, .. }
+                if name == "lookup" && arguments_json == r#"{"city":"Paris"}"#
+        )),
+        "expected DSML ToolCallDone event, got: {events:?}"
+    );
+}
+
+
+fn production_deepseek_lane_budget(cone: bool) -> LaneBudget {
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let config = std::fs::read(fixture.0.join("config.json")).unwrap();
+    let mut config: Value = serde_json::from_slice(&config).unwrap();
+    let text = &mut config["text_config"];
+    text["num_hidden_layers"] = json!(40);
+    let config = serde_json::from_value(text.clone()).unwrap();
+    let deepseek = vesperforge::load_policy::deepseek41_lane_memory(&config, cone);
+    LaneBudget {
+        base: deepseek.base,
+        per_token: deepseek.per_token,
+        step_tokens: 4096,
+        max_tokens: 16384,
+        deepseek41: Some(deepseek),
+    }
+}
+
+#[test]
+fn four_deepseek_cones_require_their_wired_memory() {
+    use vf_serve::governor::AdmissionDeny;
+
+    let stock = production_deepseek_lane_budget(false).memory(8192).unwrap();
+    let cone = production_deepseek_lane_budget(true).memory(8192).unwrap();
+    assert_eq!(cone.wired - stock.wired, 109_323_968);
+    assert_eq!(cone.peak - stock.peak, 109_323_968);
+    let mut caps = DualGateBudget {
+        metal_cap_bytes: 4 * stock.wired + 1,
+        policy_cap_bytes: 4 * cone.peak,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let admit = |caps: &DualGateBudget, memory: Memory| {
+        caps.check_admission(4 * memory.wired, 4 * memory.peak, 4 * memory.peak, u64::MAX)
+    };
+    assert!(admit(&caps, stock).is_ok());
+    assert_eq!(
+        admit(&caps, cone),
+        Err(AdmissionDeny::DeviceWiredExceeded { projected: 4 * cone.wired, cap: caps.metal_cap_bytes }),
+    );
+    caps.metal_cap_bytes = 4 * cone.wired;
+    assert!(admit(&caps, cone).is_ok());
+}
+
+#[test]
+fn slab_growth_rechecks_host_peak_when_the_lease_expands() {
+    use vf_serve::governor::AdmissionDeny;
+
+    let lane = production_deepseek_lane_budget(false);
+    let last = lane.memory(4096).unwrap();
+    let next = lane.memory(8192).unwrap();
+    let clock = 1 << 30;
+    assert_eq!(lane.per_token, 890);
+    assert_eq!(next.peak - last.peak - (next.wired - last.wired), 4096 * 356);
+    let mut caps = DualGateBudget {
+        metal_cap_bytes: next.wired,
+        policy_cap_bytes: last.peak + (next.wired - last.wired) + clock,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let admit = |caps: &DualGateBudget, memory: Memory| {
+        caps.check_admission(memory.wired, memory.peak + clock, memory.peak, u64::MAX)
+    };
+    assert!(admit(&caps, last).is_ok());
+    assert_eq!(
+        admit(&caps, next),
+        Err(AdmissionDeny::PolicyPeakExceeded { projected: next.peak + clock, cap: caps.policy_cap_bytes }),
+    );
+    caps.policy_cap_bytes = next.peak + clock;
+    assert!(admit(&caps, next).is_ok());
+}
+
+#[test]
+fn cohort_forward_workspace_rejects_under_two_gib_headroom_for_four_2048_lanes() {
+    use vf_serve::governor::AdmissionDeny;
+
+    let lane = production_deepseek_lane_budget(false);
+    let m = lane.memory(2048).unwrap();
+    // Empirically measured 8-layer production cohort forward peak at M=8192 is 3,220.19 MiB
+    // (after fused hc_pre, hc_post, moe_sum). Budget must strictly exceed the measured peak
+    // while fitting inside a 5 GiB independent workspace headroom.
+    let measured_8l_floor: u64 = 3221 << 20;
+    let headroom_2_gib: u64 = 2 << 30;
+    let headroom_5_gib: u64 = 5 << 30;
+    assert!(4 * m.peak > measured_8l_floor, "4-lane peak must exceed measured 8-layer MLX peak");
+    assert!(4 * m.peak < headroom_5_gib, "4-lane peak should stay within 5 GiB independent bound");
+
+    let mut caps = DualGateBudget {
+        metal_cap_bytes: 4 * m.wired,
+        policy_cap_bytes: headroom_2_gib,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let admit = |caps: &DualGateBudget| {
+        caps.check_admission(4 * m.wired, 4 * m.peak, 4 * m.peak, u64::MAX)
+    };
+    assert_eq!(
+        admit(&caps),
+        Err(AdmissionDeny::PolicyPeakExceeded { projected: 4 * m.peak, cap: headroom_2_gib }),
+    );
+    caps.policy_cap_bytes = headroom_5_gib;
+    assert!(admit(&caps).is_ok());
+}

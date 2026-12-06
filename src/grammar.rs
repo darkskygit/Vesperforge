@@ -87,6 +87,7 @@ const FLAG_NO_NEWLINE: u8 = 1;
 const FLAG_JSON_STRING_SAFE: u8 = 2;
 /// The token's bytes are complete, valid UTF-8.
 const FLAG_UTF8: u8 = 4;
+const FLAG_NO_LT: u8 = 8;
 
 /// Strict UTF-8 decoding state in one byte: the low two bits count the continuation bytes
 /// still due, the rest names the range the next one must fall in (`0`: `80..BF`, `1`:
@@ -172,6 +173,9 @@ impl Vocabulary {
             if !token.contains(&b'\n') {
                 flag |= FLAG_NO_NEWLINE;
             }
+            if !token.contains(&b'<') {
+                flag |= FLAG_NO_LT;
+            }
             if std::str::from_utf8(token).is_ok() {
                 flag |= FLAG_UTF8;
                 if token.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
@@ -237,7 +241,7 @@ enum Node {
     Any,
     Object { props: Vec<(Vec<u8>, u32)>, required: u64, additional: Option<u32> },
     Array { items: u32 },
-    Str { enums: Option<Vec<Vec<u8>>> },
+    Str { enums: Option<Vec<Vec<u8>>>, dsml: Vec<Vec<u8>> },
     Number { integer: bool },
     Lits(Vec<Vec<u8>>),
     Union(Vec<u32>),
@@ -269,7 +273,7 @@ impl Schemas {
                 Node::Any,
                 Node::Object { props: Vec::new(), required: 0, additional: Some(ANY) },
                 Node::Array { items: ANY },
-                Node::Str { enums: None },
+                Node::Str { enums: None, dsml: Vec::new() },
                 Node::Number { integer: false },
                 Node::Lits(vec![b"true".to_vec(), b"false".to_vec()]),
                 Node::Lits(vec![b"null".to_vec()]),
@@ -367,7 +371,7 @@ impl Schemas {
     fn literals(&mut self, values: &[Value]) -> u32 {
         if values.iter().all(Value::is_string) {
             let enums = values.iter().map(|v| json_body(v.as_str().expect("string"))).collect();
-            return self.push(Node::Str { enums: Some(enums) });
+            return self.push(Node::Str { enums: Some(enums), dsml: Vec::new() });
         }
         let lits = values.iter().map(|v| crate::dialect::canonical_json(v).into_bytes()).collect();
         self.push(Node::Lits(lits))
@@ -533,7 +537,7 @@ impl Schemas {
             Node::Array { .. } if b == b'[' && depth <= MAX_DEPTH => {
                 Some((Frame::Arr { node, items: 0, after_value: false, ws: 0 }, false))
             }
-            Node::Str { enums } if b == b'"' => {
+            Node::Str { enums, .. } if b == b'"' => {
                 Some((Frame::Str { node, buf: enums.as_ref().map(|_| Vec::new()), esc: Esc::None, utf8: 0 }, false))
             }
             Node::Number { integer } if b == b'-' || b.is_ascii_digit() => {
@@ -696,7 +700,7 @@ impl Schemas {
                 match b {
                     b'"' => match buf {
                         Some(buf) => {
-                            let Node::Str { enums: Some(enums) } = &self.nodes[*node as usize] else { unreachable!() };
+                            let Node::Str { enums: Some(enums), .. } = &self.nodes[*node as usize] else { unreachable!() };
                             if enums.iter().any(|e| e == buf) { Step::Pop } else { Step::Reject }
                         }
                         None => Step::Pop,
@@ -766,7 +770,7 @@ impl Schemas {
     fn str_push(&self, node: u32, buf: &mut Option<Vec<u8>>, b: u8) -> Step {
         if let Some(buf) = buf {
             buf.push(b);
-            let Node::Str { enums: Some(enums) } = &self.nodes[node as usize] else { unreachable!() };
+            let Node::Str { enums: Some(enums), .. } = &self.nodes[node as usize] else { unreachable!() };
             if !enums.iter().any(|e| e.starts_with(buf)) {
                 return Step::Reject;
             }
@@ -824,6 +828,16 @@ const QWEN_PARAM: &[u8] = b"<parameter=";
 const QWEN_FUNC_END: &[u8] = b"</function>";
 const QWEN_VALUE_END: &[u8] = b"\n</parameter>";
 
+const DSML_CALLS_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c calls>\n";
+const DSML_CALLS_END: &[u8] = b"</\xef\xbd\x9cDSML\xef\xbd\x9c calls>";
+const DSML_INVOKE_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c invoke name=\"";
+const DSML_INVOKE_END: &[u8] = b"</\xef\xbd\x9cDSML\xef\xbd\x9c invoke>";
+const DSML_PARAM_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c parameter name=\"";
+const DSML_PARAM_END: &[u8] = b"</\xef\xbd\x9cDSML\xef\xbd\x9c parameter>";
+const DSML_ATTR_STR_TRUE: &[u8] = b" string=\"true\">";
+const DSML_ATTR_STR_FALSE: &[u8] = b" string=\"false\">";
+const DSML_THINK_END: &[u8] = b"</think>";
+
 /// Automaton state; equal states share one cached mask.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GrammarState {
@@ -848,6 +862,22 @@ pub enum GrammarState {
     GStr { tool: u16, seen: u64, param: u16, utf8: u8 },
     GJson { tool: u16, seen: u64, stack: Vec<Frame> },
     GBetween { tool: u16, seen: u64 },
+    DReason { pos: u8 },
+    DCallsHead { pos: u8 },
+    DInvokeHead { pos: u8 },
+    DName { buf: Vec<u8> },
+    DNameClose { tool: u16 },
+    DNameNl { tool: u16 },
+    DTag { tool: u16, seen: u64, buf: Vec<u8>, allow_nl: bool },
+    DKey { tool: u16, seen: u64, buf: Vec<u8> },
+    DAttr { tool: u16, seen: u64, param: u16, pos: u8 },
+    DStr { tool: u16, seen: u64, k: u8, utf8: u8 },
+    DEnum { tool: u16, seen: u64, node: u32, first: usize, last: usize, offset: usize },
+    DJson { tool: u16, seen: u64, stack: Vec<Frame> },
+    DEnd { tool: u16, seen: u64, pos: u8 },
+    DParamNl { tool: u16, seen: u64 },
+    DInvokeNl,
+    DAfterInvoke { buf: Vec<u8> },
     After { ws: u8 },
     Dead,
 }
@@ -919,6 +949,25 @@ impl Grammar {
                     let mut mask = 0u64;
                     for (i, name) in names.iter().enumerate() {
                         let node = schemas.compile(&props[name.as_str()], true, 1)?;
+                        if dialect.kind == DialectKind::DeepSeek41
+                            && let Node::Str { enums: Some(enums), dsml } = &mut schemas.nodes[node as usize]
+                        {
+                            for escaped in enums {
+                                let mut quoted = vec![b'"'];
+                                quoted.extend(escaped.iter());
+                                quoted.push(b'"');
+                                let value = serde_json::from_slice::<String>(&quoted).expect("serialized string");
+                                let mut bytes = value.into_bytes();
+                                if !bytes.windows(DSML_PARAM_END.len()).any(|part| part == DSML_PARAM_END) {
+                                    bytes.extend_from_slice(DSML_PARAM_END);
+                                    dsml.push(bytes);
+                                }
+                            }
+                            if dsml.is_empty() {
+                                return Err(error(format!("parameter {name} has no representable DSML string values")));
+                            }
+                            dsml.sort_unstable();
+                        }
                         if required.contains(&name.as_str()) {
                             mask |= 1 << i;
                         }
@@ -941,7 +990,13 @@ impl Grammar {
     pub fn start(&self) -> GrammarState {
         match &self.tool_mode {
             None => GrammarState::Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], trailing: 0 },
-            Some(_) if self.starts_in_reasoning => GrammarState::Reasoning,
+            Some((dialect, _, _)) if self.starts_in_reasoning => {
+                if dialect.kind == DialectKind::DeepSeek41 {
+                    GrammarState::DReason { pos: 0 }
+                } else {
+                    GrammarState::Reasoning
+                }
+            }
             Some(_) => GrammarState::Before { ws: 0 },
         }
     }
@@ -965,7 +1020,20 @@ impl Grammar {
     fn open_call(&self) -> GrammarState {
         match self.dialect().kind {
             DialectKind::Glm53 => GrammarState::GName { buf: Vec::new() },
-            _ => GrammarState::QHead { pos: 0 },
+            DialectKind::DeepSeek41 => GrammarState::DCallsHead { pos: 0 },
+            DialectKind::Qwen4 | DialectKind::Qwen38 => GrammarState::QHead { pos: 0 },
+        }
+    }
+
+    fn dsml_value_state(&self, tool: u16, seen: u64, param: u16) -> GrammarState {
+        let (_, node, string) = self.tools()[tool as usize].params[param as usize];
+        let seen = seen | 1 << param;
+        match &self.schemas.nodes[node as usize] {
+            Node::Str { dsml, .. } if !dsml.is_empty() => {
+                GrammarState::DEnum { tool, seen, node, first: 0, last: dsml.len(), offset: 0 }
+            }
+            _ if string => GrammarState::DStr { tool, seen, k: 0, utf8: 0 },
+            _ => GrammarState::DJson { tool, seen, stack: vec![Frame::Value { node, ws: 0 }] },
         }
     }
 
@@ -995,9 +1063,19 @@ impl Grammar {
         };
         let satisfied = |tool: u16, seen: u64| tools[tool as usize].required & !seen == 0;
         match state {
-            GrammarState::Reasoning if id == ids.think_close => Some(GrammarState::Before { ws: 0 }),
-            GrammarState::Before { .. } if id == ids.tool_open => Some(self.open_call()),
-            GrammarState::After { .. } if id == ids.tool_open && *parallel => Some(self.open_call()),
+            GrammarState::Reasoning | GrammarState::DReason { .. } if id == ids.think_close => {
+                Some(GrammarState::Before { ws: 0 })
+            }
+            GrammarState::Before { .. }
+                if dialect.kind != DialectKind::DeepSeek41 && id == ids.tool_open =>
+            {
+                Some(self.open_call())
+            }
+            GrammarState::After { .. }
+                if dialect.kind != DialectKind::DeepSeek41 && id == ids.tool_open && *parallel =>
+            {
+                Some(self.open_call())
+            }
             GrammarState::After { .. } if is_stop => Some(GrammarState::Dead),
             GrammarState::AwaitClose if id == ids.tool_close => Some(GrammarState::After { ws: 0 }),
             GrammarState::GName { buf } => {
@@ -1054,14 +1132,31 @@ impl Grammar {
                 }
             }
             S::Reasoning => Some(S::Reasoning),
-            S::Before { ws: count } | S::After { ws: count } => {
-                if !ws(b) || *count >= MAX_WS {
-                    return None;
+            S::DReason { pos } => {
+                let pos = *pos as usize;
+                if DSML_THINK_END[pos] == b {
+                    if pos + 1 == DSML_THINK_END.len() {
+                        Some(S::Before { ws: 0 })
+                    } else {
+                        Some(S::DReason { pos: pos as u8 + 1 })
+                    }
+                } else {
+                    Some(S::DReason { pos: u8::from(b == b'<') })
                 }
-                Some(match state {
-                    S::Before { .. } => S::Before { ws: count + 1 },
-                    _ => S::After { ws: count + 1 },
-                })
+            }
+            S::Before { ws: count } => {
+                if ws(b) && *count < MAX_WS {
+                    return Some(S::Before { ws: count + 1 });
+                }
+                if self.tool_mode.as_ref().is_some_and(|(d, _, _)| d.kind == DialectKind::DeepSeek41)
+                    && b == DSML_CALLS_OPEN[0]
+                {
+                    return Some(S::DCallsHead { pos: 1 });
+                }
+                None
+            }
+            S::After { ws: count } => {
+                (ws(b) && *count < MAX_WS).then(|| S::After { ws: count + 1 })
             }
             S::QHead { pos } => {
                 (QWEN_HEAD[*pos as usize] == b).then(|| {
@@ -1167,6 +1262,171 @@ impl Grammar {
                     Fed::Replay | Fed::Reject => None,
                 }
             }
+            S::DCallsHead { pos } => {
+                (DSML_CALLS_OPEN[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == DSML_CALLS_OPEN.len() {
+                        S::DInvokeHead { pos: 0 }
+                    } else {
+                        S::DCallsHead { pos: pos + 1 }
+                    }
+                })
+            }
+            S::DInvokeHead { pos } => {
+                (DSML_INVOKE_OPEN[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == DSML_INVOKE_OPEN.len() {
+                        S::DName { buf: Vec::new() }
+                    } else {
+                        S::DInvokeHead { pos: pos + 1 }
+                    }
+                })
+            }
+            S::DName { buf } => {
+                let tools = self.tools();
+                if b == b'"' {
+                    let tool = tools.iter().position(|t| t.name == *buf)? as u16;
+                    return Some(S::DNameClose { tool });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                tools.iter().any(|t| t.name.starts_with(&next)).then_some(S::DName { buf: next })
+            }
+            S::DNameClose { tool } => (b == b'>').then_some(S::DNameNl { tool: *tool }),
+            S::DNameNl { tool } => {
+                (b == b'\n').then(|| S::DTag { tool: *tool, seen: 0, buf: Vec::new(), allow_nl: true })
+            }
+            S::DTag { tool, seen, buf, allow_nl } => {
+                let wire = &self.tools()[*tool as usize];
+                let can_param = wire.params.iter().enumerate().any(|(i, _)| seen >> i & 1 == 0);
+                let can_end = wire.required & !seen == 0;
+                if buf.is_empty() && *allow_nl && can_end && b == b'\n' {
+                    return Some(S::DTag { tool: *tool, seen: *seen, buf: Vec::new(), allow_nl: false });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                if can_param && DSML_PARAM_OPEN.starts_with(&next) {
+                    return Some(if next == DSML_PARAM_OPEN {
+                        S::DKey { tool: *tool, seen: *seen, buf: Vec::new() }
+                    } else {
+                        S::DTag { tool: *tool, seen: *seen, buf: next, allow_nl: false }
+                    });
+                }
+                if can_end && DSML_INVOKE_END.starts_with(&next) {
+                    return Some(if next == DSML_INVOKE_END {
+                        S::DInvokeNl
+                    } else {
+                        S::DTag { tool: *tool, seen: *seen, buf: next, allow_nl: false }
+                    });
+                }
+                None
+            }
+            S::DKey { tool, seen, buf } => {
+                let wire = &self.tools()[*tool as usize];
+                if b == b'"' {
+                    let param = wire
+                        .params
+                        .iter()
+                        .enumerate()
+                        .position(|(i, (name, _, _))| name == buf && seen >> i & 1 == 0)?
+                        as u16;
+                    return Some(S::DAttr { tool: *tool, seen: *seen, param, pos: 0 });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                wire.params
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (name, _, _))| seen >> i & 1 == 0 && name.starts_with(&next))
+                    .then_some(S::DKey { tool: *tool, seen: *seen, buf: next })
+            }
+            S::DAttr { tool, seen, param, pos } => {
+                let (_, _, is_string) = self.tools()[*tool as usize].params[*param as usize];
+                let expected = if is_string { DSML_ATTR_STR_TRUE } else { DSML_ATTR_STR_FALSE };
+                (expected[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == expected.len() {
+                        self.dsml_value_state(*tool, *seen, *param)
+                    } else {
+                        S::DAttr { tool: *tool, seen: *seen, param: *param, pos: pos + 1 }
+                    }
+                })
+            }
+            S::DStr { tool, seen, k, utf8 } => {
+                let k = *k as usize;
+                if *utf8 == 0 && DSML_PARAM_END[k] == b {
+                    return Some(if k + 1 == DSML_PARAM_END.len() {
+                        S::DParamNl { tool: *tool, seen: *seen }
+                    } else {
+                        S::DStr { tool: *tool, seen: *seen, k: k as u8 + 1, utf8: 0 }
+                    });
+                }
+                let utf8 = utf8_step(*utf8, b)?;
+                Some(S::DStr {
+                    tool: *tool,
+                    seen: *seen,
+                    k: u8::from(utf8 == 0 && b == b'<'),
+                    utf8,
+                })
+            }
+            S::DEnum { tool, seen, node, first, last, offset } => {
+                let Node::Str { dsml, .. } = &self.schemas.nodes[*node as usize] else { unreachable!() };
+                let candidates = &dsml[*first..*last];
+                let start = candidates.partition_point(|value| value[*offset] < b);
+                let count = candidates[start..].partition_point(|value| value[*offset] == b);
+                if count == 0 {
+                    return None;
+                }
+                let offset = offset + 1;
+                if offset == candidates[start].len() {
+                    Some(S::DParamNl { tool: *tool, seen: *seen })
+                } else {
+                    let first = first + start;
+                    Some(S::DEnum { tool: *tool, seen: *seen, node: *node, first, last: first + count, offset })
+                }
+            }
+            S::DJson { tool, seen, stack } => {
+                let mut stack = stack.clone();
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok if stack.is_empty() => Some(S::DEnd { tool: *tool, seen: *seen, pos: 0 }),
+                    Fed::Ok => Some(S::DJson { tool: *tool, seen: *seen, stack }),
+                    Fed::Replay => self.step_byte(&S::DEnd { tool: *tool, seen: *seen, pos: 0 }, b),
+                    Fed::Reject => None,
+                }
+            }
+            S::DEnd { tool, seen, pos } => {
+                (DSML_PARAM_END[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == DSML_PARAM_END.len() {
+                        S::DParamNl { tool: *tool, seen: *seen }
+                    } else {
+                        S::DEnd { tool: *tool, seen: *seen, pos: pos + 1 }
+                    }
+                })
+            }
+            S::DParamNl { tool, seen } => (b == b'\n').then(|| S::DTag {
+                tool: *tool,
+                seen: *seen,
+                buf: Vec::new(),
+                allow_nl: false,
+            }),
+            S::DInvokeNl => (b == b'\n').then(|| S::DAfterInvoke { buf: Vec::new() }),
+            S::DAfterInvoke { buf } => {
+                let parallel = self.tool_mode.as_ref().is_some_and(|(_, _, p)| *p);
+                let mut next = buf.clone();
+                next.push(b);
+                if parallel && DSML_INVOKE_OPEN.starts_with(&next) {
+                    return Some(if next == DSML_INVOKE_OPEN {
+                        S::DName { buf: Vec::new() }
+                    } else {
+                        S::DAfterInvoke { buf: next }
+                    });
+                }
+                if DSML_CALLS_END.starts_with(&next) {
+                    return Some(if next == DSML_CALLS_END {
+                        S::After { ws: 0 }
+                    } else {
+                        S::DAfterInvoke { buf: next }
+                    });
+                }
+                None
+            }
         }
     }
 
@@ -1187,10 +1447,18 @@ impl Grammar {
     fn fast_class(&self, state: &GrammarState) -> Option<u8> {
         match state {
             GrammarState::Reasoning => Some(0),
+            GrammarState::DReason { pos: 0 } => Some(FLAG_NO_LT),
             GrammarState::GStr { utf8: 0, .. } => Some(FLAG_UTF8),
             GrammarState::QStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_NEWLINE | FLAG_UTF8),
-            GrammarState::Json { stack, .. } | GrammarState::QJson { stack, .. } | GrammarState::GJson { stack, .. }
-                if Schemas::plain_string_top(stack) => Some(FLAG_JSON_STRING_SAFE),
+            GrammarState::DStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
+            GrammarState::Json { stack, .. }
+            | GrammarState::QJson { stack, .. }
+            | GrammarState::GJson { stack, .. }
+            | GrammarState::DJson { stack, .. }
+                if Schemas::plain_string_top(stack) =>
+            {
+                Some(FLAG_JSON_STRING_SAFE)
+            }
             _ => None,
         }
     }

@@ -12,9 +12,10 @@ use std::{
     os::fd::AsRawFd,
     os::unix::fs::MetadataExt,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -27,9 +28,9 @@ pub(crate) const MAX_COALESCE_GAP: usize = 32 * 1024;
 pub(crate) const MAX_COALESCED_READ: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamableTableBytes {
-    pub(crate) disk: u64,
-    pub(crate) resident: u64,
+pub struct StreamableTableBytes {
+    pub disk: u64,
+    pub resident: u64,
 }
 
 impl StreamableTableBytes {
@@ -48,10 +49,11 @@ pub(crate) const STREAM_SAFETY_STEP_BYTES: u64 = 16 << 30;
 pub(crate) const PROBE_THROTTLE_NS: u64 = 50_000_000;
 
 const PARALLEL_TOKENS: usize = 32;
-const MAX_PLE_ROW_BYTES: usize = 160 / 32 * 34;
+thread_local! {
+    static CACHE_ROW_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 const CACHE_WAYS: usize = 8;
 const MAX_CACHE_SHARDS: usize = 128;
-const CACHE_META_BYTES_PER_SLOT: usize = 16;
 const PREFETCH_THREADS: usize = 4;
 const MAX_INFLIGHT_PREFETCHES: usize = 32;
 const MAX_PREFETCH_TOKENS: usize = 16;
@@ -208,6 +210,12 @@ impl NocacheFile {
     fn pread_exact(&self, offset: usize, buf: &mut [u8]) -> io::Result<usize> {
         let mut total = 0;
         while total < buf.len() {
+            let position = offset
+                .checked_add(total)
+                .and_then(|position| libc::off_t::try_from(position).ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "streaming offset overflows")
+                })?;
             // SAFETY: buf[total..] is writable and valid for buf.len() - total bytes,
             // and pread is thread-safe without modifying the descriptor cursor.
             let rc = unsafe {
@@ -215,7 +223,7 @@ impl NocacheFile {
                     self.file.as_raw_fd(),
                     buf[total..].as_mut_ptr().cast(),
                     buf.len() - total,
-                    (offset + total) as libc::off_t,
+                    position,
                 )
             };
             if rc < 0 {
@@ -522,10 +530,27 @@ fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct RowKey {
+    table_id: u32,
+    row: u64,
+}
+
+impl RowKey {
+    const EMPTY: Self = Self {
+        table_id: u32::MAX,
+        row: u64::MAX,
+    };
+
+    fn hash(self) -> u64 {
+        mix64(self.row ^ u64::from(self.table_id).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+}
+
 struct CacheShard {
     sets: usize,
     row_bytes: usize,
-    tags: Box<[u64]>,
+    tags: Box<[RowKey]>,
     refs: Box<[u8]>,
     hands: Box<[u8]>,
     data: Box<[u8]>,
@@ -537,22 +562,14 @@ impl CacheShard {
         Self {
             sets,
             row_bytes,
-            tags: vec![u64::MAX; slots].into_boxed_slice(),
+            tags: vec![RowKey::EMPTY; slots].into_boxed_slice(),
             refs: vec![0; slots].into_boxed_slice(),
             hands: vec![0; sets].into_boxed_slice(),
             data: vec![0; slots * row_bytes].into_boxed_slice(),
         }
     }
 
-    #[cfg(test)]
-    fn allocated_bytes(&self) -> usize {
-        self.tags.len() * std::mem::size_of::<u64>()
-            + self.refs.len()
-            + self.hands.len()
-            + self.data.len()
-    }
-
-    fn get(&mut self, set_idx: usize, key: u64, dst: &mut [u8]) -> bool {
+    fn get(&mut self, set_idx: usize, key: RowKey, dst: &mut [u8]) -> bool {
         let base = set_idx * CACHE_WAYS;
         for way in 0..CACHE_WAYS {
             let slot = base + way;
@@ -566,7 +583,7 @@ impl CacheShard {
         false
     }
 
-    fn put(&mut self, set_idx: usize, key: u64, src: &[u8]) -> bool {
+    fn put(&mut self, set_idx: usize, key: RowKey, src: &[u8]) -> bool {
         let base = set_idx * CACHE_WAYS;
         for way in 0..CACHE_WAYS {
             let slot = base + way;
@@ -579,7 +596,7 @@ impl CacheShard {
         }
         for way in 0..CACHE_WAYS {
             let slot = base + way;
-            if self.tags[slot] == u64::MAX {
+            if self.tags[slot] == RowKey::EMPTY {
                 self.tags[slot] = key;
                 self.refs[slot] = 1;
                 let off = slot * self.row_bytes;
@@ -610,54 +627,46 @@ struct PaddedShard(Mutex<CacheShard>);
 struct HotRowCache {
     shards: Box<[PaddedShard]>,
     row_bytes: usize,
+    allocated_bytes: usize,
 }
 
 impl HotRowCache {
     fn new(max_bytes: usize, row_bytes: usize) -> Option<Self> {
-        if max_bytes == 0 || row_bytes == 0 {
+        let set_cost = row_bytes
+            .checked_add(std::mem::size_of::<RowKey>() + 1)?
+            .checked_mul(CACHE_WAYS)?
+            .checked_add(1)?;
+        let overhead = std::mem::size_of::<Self>();
+        let shard_cost = std::mem::size_of::<PaddedShard>();
+        let available = max_bytes.checked_sub(overhead)?;
+        let num_shards = (available / set_cost.checked_add(shard_cost)?).min(MAX_CACHE_SHARDS);
+        if num_shards == 0 {
             return None;
         }
-        let slot_cost = row_bytes + CACHE_META_BYTES_PER_SLOT;
-        let total_slots = max_bytes / slot_cost;
-        let total_sets = total_slots / CACHE_WAYS;
-        if total_sets == 0 {
-            return None;
-        }
-        let num_shards = total_sets.clamp(1, MAX_CACHE_SHARDS);
-        let sets_per_shard = (total_sets / num_shards).max(1);
+        let sets_per_shard = (available / num_shards - shard_cost) / set_cost;
         let shards = (0..num_shards)
             .map(|_| PaddedShard(Mutex::new(CacheShard::new(sets_per_shard, row_bytes))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Some(Self { shards, row_bytes })
+        let allocated_bytes = overhead + num_shards * (shard_cost + sets_per_shard * set_cost);
+        Some(Self {
+            shards,
+            row_bytes,
+            allocated_bytes,
+        })
     }
 
-    #[cfg(test)]
-    fn allocated_bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.0.lock().unwrap().allocated_bytes())
-            .sum()
-    }
-
-    fn locate(&self, key: u64, sets: usize) -> (usize, usize) {
-        let h = mix64(key);
-        let shard = (h as usize) % self.shards.len();
-        let set = ((h >> 24) as usize) % sets;
-        (shard, set)
-    }
-
-    fn get(&self, key: u64, dst: &mut [u8]) -> bool {
+    fn get(&self, key: RowKey, dst: &mut [u8]) -> bool {
         debug_assert_eq!(dst.len(), self.row_bytes);
-        let h = mix64(key);
+        let h = key.hash();
         let shard_idx = (h as usize) % self.shards.len();
         let mut shard = self.shards[shard_idx].0.lock().unwrap();
         let set_idx = ((h >> 24) as usize) % shard.sets;
         shard.get(set_idx, key, dst)
     }
 
-    fn contains(&self, key: u64) -> bool {
-        let h = mix64(key);
+    fn contains(&self, key: RowKey) -> bool {
+        let h = key.hash();
         let shard_idx = (h as usize) % self.shards.len();
         let shard = self.shards[shard_idx].0.lock().unwrap();
         let set_idx = ((h >> 24) as usize) % shard.sets;
@@ -665,14 +674,12 @@ impl HotRowCache {
         (0..CACHE_WAYS).any(|way| shard.tags[base + way] == key)
     }
 
-    fn put(&self, key: u64, src: &[u8]) -> bool {
+    fn put(&self, key: RowKey, src: &[u8]) -> bool {
         debug_assert_eq!(src.len(), self.row_bytes);
-        let (_, _) = (key, src);
-        let h = mix64(key);
+        let h = key.hash();
         let shard_idx = (h as usize) % self.shards.len();
         let mut shard = self.shards[shard_idx].0.lock().unwrap();
         let set_idx = ((h >> 24) as usize) % shard.sets;
-        let _ = self.locate(key, shard.sets);
         shard.put(set_idx, key, src)
     }
 }
@@ -708,7 +715,7 @@ impl LazyHotCache {
         self.inner
             .get()
             .and_then(Option::as_ref)
-            .map_or(0, HotRowCache::allocated_bytes)
+            .map_or(0, |cache| cache.allocated_bytes)
     }
 }
 
@@ -785,12 +792,12 @@ struct PrefetchResult {
     next_history: [u32; 2],
 }
 
-struct PrefetchSlot {
-    done: Mutex<Option<io::Result<PrefetchResult>>>,
+struct PrefetchSlot<T = PrefetchResult> {
+    done: Mutex<Option<io::Result<T>>>,
     cvar: Condvar,
 }
 
-impl PrefetchSlot {
+impl<T> PrefetchSlot<T> {
     fn new() -> Self {
         Self {
             done: Mutex::new(None),
@@ -798,19 +805,423 @@ impl PrefetchSlot {
         }
     }
 
-    fn complete(&self, res: io::Result<PrefetchResult>) {
+    fn complete(&self, res: io::Result<T>) {
         let mut guard = self.done.lock().unwrap();
         *guard = Some(res);
         self.cvar.notify_all();
     }
 
-    fn wait(&self) -> io::Result<PrefetchResult> {
+    fn wait(&self) -> io::Result<T> {
         let mut guard = self.done.lock().unwrap();
         while guard.is_none() {
             guard = self.cvar.wait(guard).unwrap();
         }
         guard.take().unwrap()
     }
+}
+
+/// A fixed-size part of each logical row, stored in a strided file range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowExtent {
+    pub path: PathBuf,
+    pub base: u64,
+    pub stride: u64,
+    pub bytes: usize,
+}
+
+impl RowExtent {
+    fn offset(&self, row: u64) -> Option<u64> {
+        row.checked_mul(self.stride)?.checked_add(self.base)
+    }
+}
+
+/// Extents appear in the order in which their bytes are returned to the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowTableSpec {
+    pub table_id: u32,
+    pub rows: u64,
+    pub extents: Vec<RowExtent>,
+}
+
+struct OpenRowTable {
+    spec: RowTableSpec,
+    files: Vec<Arc<NocacheFile>>,
+    width: usize,
+    request: Mutex<RowRequest>,
+}
+
+#[derive(Default)]
+struct RowRequest {
+    generation: Option<u64>,
+    cancelled: Arc<AtomicBool>,
+    pending: Option<RowPrefetch>,
+}
+
+impl RowRequest {
+    fn select(&mut self, generation: u64) -> io::Result<Arc<AtomicBool>> {
+        if self.generation.is_none_or(|current| current < generation) {
+            self.cancelled.store(true, Ordering::Release);
+            self.generation = Some(generation);
+            self.cancelled = Arc::default();
+            self.pending = None;
+        }
+        if self.generation != Some(generation) || self.cancelled.load(Ordering::Acquire) {
+            return Err(stale_rows());
+        }
+        Ok(self.cancelled.clone())
+    }
+}
+
+struct RowPrefetch {
+    rows: Vec<u64>,
+    slot: Option<Arc<PrefetchSlot<Vec<u8>>>>,
+}
+
+struct RowCache {
+    width: usize,
+    state: RwLock<RowCacheState>,
+}
+
+struct RowCacheState {
+    limit: usize,
+    cache: Option<HotRowCache>,
+    initialized: bool,
+}
+
+impl RowCache {
+    fn ensure_initialized(&self) {
+        if !self.state.read().unwrap().initialized {
+            let mut state = self.state.write().unwrap();
+            if !state.initialized {
+                state.cache = HotRowCache::new(state.limit, self.width);
+                state.initialized = true;
+            }
+        }
+    }
+}
+
+/// Reads logical rows directly from the checkpoint with a shared Clock cache.
+pub struct RowTableReader {
+    tables: HashMap<u32, Arc<OpenRowTable>>,
+    cache: Arc<RowCache>,
+    counters: Arc<StreamCounters>,
+}
+
+fn invalid_rows() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid row table or range")
+}
+
+fn stale_rows() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "row generation expired")
+}
+
+impl RowTableReader {
+    pub const DEFAULT_CACHE_BYTES: u64 = 1 << 30;
+
+    pub fn open(specs: &[RowTableSpec]) -> io::Result<Self> {
+        Self::with_cache_budget(specs, Self::DEFAULT_CACHE_BYTES)
+    }
+
+    pub fn with_cache_budget(specs: &[RowTableSpec], bytes: u64) -> io::Result<Self> {
+        let mut pool = FilePool::default();
+        let mut tables = HashMap::new();
+        let mut width = 0;
+        for spec in specs {
+            if spec.rows == 0 || spec.extents.is_empty() || tables.contains_key(&spec.table_id) {
+                return Err(invalid_rows());
+            }
+            let mut row_bytes = 0usize;
+            let mut files = Vec::with_capacity(spec.extents.len());
+            for extent in &spec.extents {
+                let file = File::open(&extent.path)?;
+                let len = file.metadata()?.len();
+                let end = extent
+                    .offset(spec.rows - 1)
+                    .and_then(|offset| offset.checked_add(extent.bytes as u64))
+                    .ok_or_else(invalid_rows)?;
+                if extent.bytes == 0
+                    || extent.bytes as u64 > extent.stride
+                    || extent.bytes > MAX_COALESCED_READ - PAGE_SIZE
+                    || end > len
+                    || len > libc::off_t::MAX as u64
+                {
+                    return Err(invalid_rows());
+                }
+                files.push(pool.open(file, usize::try_from(len).map_err(|_| invalid_rows())?)?);
+                row_bytes = row_bytes
+                    .checked_add(extent.bytes)
+                    .ok_or_else(invalid_rows)?;
+            }
+            width = width.max(row_bytes);
+            tables.insert(
+                spec.table_id,
+                Arc::new(OpenRowTable {
+                    spec: spec.clone(),
+                    files,
+                    width: row_bytes,
+                    request: Mutex::default(),
+                }),
+            );
+        }
+        Ok(Self {
+            tables,
+            cache: Arc::new(RowCache {
+                width,
+                state: RwLock::new(RowCacheState {
+                    limit: usize::try_from(bytes).map_err(|_| invalid_rows())?,
+                    cache: None,
+                    initialized: false,
+                }),
+            }),
+            counters: Arc::default(),
+        })
+    }
+
+    pub fn cache_bytes(&self) -> u64 {
+        self.cache
+            .state
+            .read()
+            .unwrap()
+            .cache
+            .as_ref()
+            .map_or(0, |cache| cache.allocated_bytes as u64)
+    }
+
+    /// Cache limit and allocated host bytes, read from the same cache state.
+    pub(crate) fn cache_memory(&self) -> (u64, u64) {
+        let state = self.cache.state.read().unwrap();
+        let allocated = state.cache.as_ref().map_or(0, |cache| cache.allocated_bytes as u64);
+        (state.limit as u64, allocated)
+    }
+
+    /// Release allocated cache storage and cap future allocations at the target.
+    /// Returns the bytes released by this call.
+    pub fn evict_to(&self, target_bytes: u64) -> u64 {
+        let mut state = self.cache.state.write().unwrap();
+        state.limit = state
+            .limit
+            .min(usize::try_from(target_bytes).unwrap_or(usize::MAX));
+        let allocated = state
+            .cache
+            .as_ref()
+            .map_or(0, |cache| cache.allocated_bytes);
+        if allocated > state.limit {
+            state.cache = None;
+            state.initialized = false;
+            return allocated as u64;
+        }
+        0
+    }
+
+    /// Number of underlying nocache reads, including coalesced reads.
+    pub fn pread_calls(&self) -> u64 {
+        self.counters.nocache_pread_calls.load(Ordering::Relaxed)
+    }
+
+    fn table_for_rows(&self, table_id: u32, rows: &[u64]) -> io::Result<&Arc<OpenRowTable>> {
+        let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        if rows.len().checked_mul(table.width).is_none()
+            || rows.iter().any(|&row| row >= table.spec.rows)
+        {
+            return Err(invalid_rows());
+        }
+        Ok(table)
+    }
+
+    /// Record the next chunk's rows without launching I/O.
+    pub fn prefetch_deferred(
+        &self,
+        table_id: u32,
+        generation: u64,
+        rows: &[u64],
+    ) -> io::Result<()> {
+        let table = self.table_for_rows(table_id, rows)?;
+        let mut request = table.request.lock().unwrap();
+        request.select(generation)?;
+        if let Some(pending) = &request.pending {
+            if pending.rows != rows {
+                return Err(invalid_rows());
+            }
+        } else {
+            request.pending = Some(RowPrefetch {
+                rows: rows.to_vec(),
+                slot: None,
+            });
+        }
+        Ok(())
+    }
+
+    /// Launch a deferred prefetch when the current chunk has consumed its second table.
+    pub fn start_deferred(&self, table_id: u32, generation: u64) -> io::Result<()> {
+        let table = self.tables.get(&table_id).ok_or_else(invalid_rows)?;
+        let mut request = table.request.lock().unwrap();
+        if request.generation != Some(generation) {
+            return Err(stale_rows());
+        }
+        let cancelled = request.select(generation)?;
+        let Some(pending) = &mut request.pending else {
+            return Ok(());
+        };
+        if pending.slot.is_none() {
+            let slot = Arc::new(PrefetchSlot::new());
+            pending.slot = Some(slot.clone());
+            let rows = pending.rows.clone();
+            let (table, cache, counters) =
+                (table.clone(), self.cache.clone(), self.counters.clone());
+            PrefetchPool::global().spawn(move || {
+                let result = read_table_rows(&table, &cache, &counters, &rows, &cancelled);
+                slot.complete(result);
+            });
+        }
+        Ok(())
+    }
+
+    pub fn prefetch(&self, table_id: u32, generation: u64, rows: &[u64]) -> io::Result<()> {
+        self.prefetch_deferred(table_id, generation, rows)?;
+        self.start_deferred(table_id, generation)
+    }
+
+    /// Cancel all requests for the table through the supplied generation.
+    pub fn cancel(&self, table_id: u32, generation: u64) {
+        if let Some(table) = self.tables.get(&table_id) {
+            let mut request = table.request.lock().unwrap();
+            if request
+                .generation
+                .is_none_or(|current| current <= generation)
+            {
+                request.cancelled.store(true, Ordering::Release);
+                request.generation = Some(generation);
+                request.pending = None;
+            }
+        }
+    }
+
+    /// Return concatenated rows in the original order, including duplicates.
+    pub fn fetch_rows_ordered(
+        &self,
+        table_id: u32,
+        generation: u64,
+        rows: &[u64],
+    ) -> io::Result<Vec<u8>> {
+        let table = self.table_for_rows(table_id, rows)?;
+        let (cancelled, slot) = {
+            let mut request = table.request.lock().unwrap();
+            let cancelled = request.select(generation)?;
+            let slot = request
+                .pending
+                .take()
+                .and_then(|pending| (pending.rows == rows).then_some(pending.slot).flatten());
+            (cancelled, slot)
+        };
+        let result = match slot {
+            Some(slot) => slot.wait(),
+            None => read_table_rows(table, &self.cache, &self.counters, rows, &cancelled),
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Err(stale_rows());
+        }
+        result
+    }
+}
+
+impl Drop for RowTableReader {
+    fn drop(&mut self) {
+        for table in self.tables.values() {
+            table
+                .request
+                .lock()
+                .unwrap()
+                .cancelled
+                .store(true, Ordering::Release);
+        }
+    }
+}
+
+fn read_table_rows(
+    table: &OpenRowTable,
+    cache: &RowCache,
+    counters: &StreamCounters,
+    rows: &[u64],
+    cancelled: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(stale_rows());
+    }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut indices = HashMap::new();
+    let mut unique = Vec::new();
+    let scatter: Vec<_> = rows
+        .iter()
+        .map(|&row| {
+            *indices.entry(row).or_insert_with(|| {
+                let index = unique.len();
+                unique.push(row);
+                index
+            })
+        })
+        .collect();
+
+    cache.ensure_initialized();
+    let mut staging = vec![0; unique.len() * table.width];
+    let mut scratch = vec![0; cache.width];
+    let mut pieces = Vec::new();
+    let mut misses = Vec::new();
+    let key = |row| RowKey {
+        table_id: table.spec.table_id,
+        row,
+    };
+    {
+        let guard = cache.state.read().unwrap();
+        for (index, &row) in unique.iter().enumerate() {
+            let start = index * table.width;
+            if guard
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.get(key(row), &mut scratch))
+            {
+                staging[start..start + table.width].copy_from_slice(&scratch[..table.width]);
+                continue;
+            }
+            misses.push((index, row));
+            let mut dst_offset = start;
+            for (extent, file) in table.spec.extents.iter().zip(&table.files) {
+                let byte_start = extent
+                    .offset(row)
+                    .and_then(|offset| usize::try_from(offset).ok())
+                    .ok_or_else(invalid_rows)?;
+                pieces.push(ReadPiece {
+                    file_id: file.id(),
+                    file,
+                    byte_start,
+                    byte_len: extent.bytes,
+                    dst_offset,
+                });
+                dst_offset += extent.bytes;
+            }
+        }
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err(stale_rows());
+    }
+    execute_coalesced_reads_with_gap(&mut pieces, &mut staging, counters, MAX_COALESCE_GAP)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(stale_rows());
+    }
+    if let Some(cache) = &cache.state.read().unwrap().cache {
+        for (index, row) in misses {
+            let start = index * table.width;
+            scratch[..table.width].copy_from_slice(&staging[start..start + table.width]);
+            cache.put(key(row), &scratch);
+        }
+    }
+    let mut ordered = Vec::with_capacity(rows.len() * table.width);
+    for index in scatter {
+        let start = index * table.width;
+        ordered.extend_from_slice(&staging[start..start + table.width]);
+    }
+    Ok(ordered)
 }
 
 struct EngramLayerTable {
@@ -821,16 +1232,23 @@ struct EngramLayerTable {
 }
 
 impl EngramLayerTable {
-    fn row_key(&self, shard: usize, row: usize) -> u64 {
-        ((self.layer_idx as u64) << 40) | ((shard as u64) << 28) | (row as u64)
+    fn row_key(&self, shard: usize, row: usize) -> RowKey {
+        RowKey {
+            table_id: (self.layer_idx * ple::SHARDS + shard) as u32,
+            row: row as u64,
+        }
     }
 
     fn byte_len(&self) -> u64 {
         self.ranges.iter().map(TensorRange::byte_len).sum()
     }
 
-    fn read_pieces<'a>(&'a self, unique_rows: &[(usize, usize, u64)]) -> Vec<ReadPiece<'a>> {
-        let components = if self.layout.gguf_encoding().is_some() { 1 } else { 3 };
+    fn read_pieces<'a>(&'a self, unique_rows: &[(usize, usize, RowKey)]) -> Vec<ReadPiece<'a>> {
+        let components = if self.layout.gguf_encoding().is_some() {
+            1
+        } else {
+            3
+        };
         let row_bytes = self.layout.total_row_bytes();
         let mut pieces = Vec::with_capacity(unique_rows.len() * components);
         for (uid, &(shard, row, _)) in unique_rows.iter().enumerate() {
@@ -1072,10 +1490,18 @@ impl EngramStreamEngine {
             let row = index % layer.rows;
             let key = layer.row_key(shard, row);
             if let Some(cache) = cache {
-                let mut buf = [0; MAX_PLE_ROW_BYTES];
-                if cache.get(key, &mut buf[..cache.row_bytes]) {
+                let hit = CACHE_ROW_SCRATCH.with(|scratch| {
+                    let mut scratch = scratch.borrow_mut();
+                    scratch.resize(cache.row_bytes, 0);
+                    if cache.get(key, &mut scratch) {
+                        scatter(slot, &scratch);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if hit {
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                    scatter(slot, &buf);
                     return None;
                 }
                 self.counters.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -1136,7 +1562,7 @@ impl EngramStreamEngine {
             )?;
 
             if let Some(cache) = cache {
-                let mut buf = [0; MAX_PLE_ROW_BYTES];
+                let mut buf = vec![0; cache.row_bytes];
                 for (uid, &(_, _, key)) in unique_rows.iter().enumerate() {
                     let row = &staging[uid * row_total..(uid + 1) * row_total];
                     let evicted = if cache.row_bytes == row_total {
@@ -1216,7 +1642,7 @@ impl EngramStreamEngine {
             let mut misses = Vec::new();
             let mut unique_map = HashMap::new();
             let mut unique_rows = Vec::new();
-            let mut row_buf = [0u8; MAX_PLE_ROW_BYTES];
+            let mut row_buf = vec![0u8; cache.map_or(0, |cache| cache.row_bytes)];
             for (slot_idx, &(shard, row)) in slots.iter().enumerate() {
                 let key = layer.row_key(shard, row);
                 if let Some(c) = cache {
@@ -1248,7 +1674,7 @@ impl EngramStreamEngine {
                     return;
                 }
                 if let Some(c) = cache {
-                    let mut cache_buf = [0u8; MAX_PLE_ROW_BYTES];
+                    let mut cache_buf = vec![0u8; c.row_bytes];
                     for (uid, &(_, _, key)) in unique_rows.iter().enumerate() {
                         let row_slice =
                             &staging[uid * total_row_bytes..(uid + 1) * total_row_bytes];
@@ -1505,7 +1931,13 @@ impl GlmStreamEmbed {
                 ));
             }
             if let Some(c) = cache {
-                if c.get(row as u64, &mut row_buf) {
+                if c.get(
+                    RowKey {
+                        table_id: 0,
+                        row: row as u64,
+                    },
+                    &mut row_buf,
+                ) {
                     self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
                     copy_to_uninit(
                         &row_buf[..GLM_W_BYTES],
@@ -1563,8 +1995,16 @@ impl GlmStreamEmbed {
             if let Some(c) = cache {
                 for (uid, &row) in unique_tokens.iter().enumerate() {
                     let src = &staging[uid * GLM_ROW_BYTES..(uid + 1) * GLM_ROW_BYTES];
-                    if c.put(row as u64, src) {
-                        self.counters.cache_evictions.fetch_add(1, Ordering::Relaxed);
+                    if c.put(
+                        RowKey {
+                            table_id: 0,
+                            row: row as u64,
+                        },
+                        src,
+                    ) {
+                        self.counters
+                            .cache_evictions
+                            .fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -1586,7 +2026,10 @@ impl GlmStreamEmbed {
                 // SAFETY: Each miss targets a distinct token position.
                 unsafe {
                     w_shared.write_at(pos * GLM_W_BYTES, &src[..GLM_W_BYTES]);
-                    s_shared.write_at(pos * GLM_G_BYTES, &src[GLM_W_BYTES..GLM_W_BYTES + GLM_G_BYTES]);
+                    s_shared.write_at(
+                        pos * GLM_G_BYTES,
+                        &src[GLM_W_BYTES..GLM_W_BYTES + GLM_G_BYTES],
+                    );
                     b_shared.write_at(
                         pos * GLM_G_BYTES,
                         &src[GLM_W_BYTES + GLM_G_BYTES..GLM_ROW_BYTES],
@@ -1777,7 +2220,13 @@ mod tests {
         let mut evictions = 0usize;
         for i in 0..512u64 {
             let row = [i as u8; 80];
-            if cache.put(i, &row) {
+            if cache.put(
+                RowKey {
+                    table_id: 0,
+                    row: i,
+                },
+                &row,
+            ) {
                 evictions += 1;
             }
         }
@@ -1785,7 +2234,13 @@ mod tests {
         let mut out = [0u8; 80];
         let mut hits = 0usize;
         for i in 0..512u64 {
-            if cache.get(i, &mut out) {
+            if cache.get(
+                RowKey {
+                    table_id: 0,
+                    row: i,
+                },
+                &mut out,
+            ) {
                 assert_eq!(out, [i as u8; 80]);
                 hits += 1;
             }

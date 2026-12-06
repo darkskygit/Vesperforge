@@ -69,11 +69,13 @@ Chat history is supplied through `messages` on each call. The synchronous
 
 ## Dialects and replay
 
-The four text dialects interpret control tokens by token ID. The active
+The text dialects interpret control tokens by token ID. The active
 template decides whether historical reasoning is kept, dropped or rendered as
 an empty pair relative to the last real user query. Content and tool call
 segments may replay server-issued token IDs only when the item hash verifies
 structural equivalence. Tool schemas are canonicalized before rendering.
+DeepSeek-V4.1 uses DSML tool syntax and maps the request's reasoning effort
+into the prompt. Tool-result turns preserve relevant assistant reasoning.
 
 The constrained path masks tokens by grammar state and applies
 position-keyed sampling. The token selection key includes the seed, absolute

@@ -219,6 +219,10 @@ impl TextBatch {
         Self { engine: TextEngine::new(device), hosts: BTreeMap::new(), stall_limit }
     }
 
+    pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.engine.host_cache_memory()
+    }
+
     pub(crate) fn resident_weight_bytes(&self) -> Option<u64> {
         self.engine.resident_weight_bytes()
     }
@@ -345,18 +349,20 @@ impl TextBatch {
             return Ok(());
         }
         let reserve = host.budget.reserve(next);
-        let bytes = host
-            .budget
-            .per_token
-            .checked_mul(reserve - host.reserved)
-            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
-        let more = Memory { wired: bytes, peak: bytes };
+        let project = |tokens| host.budget.memory(tokens)
+            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"));
+        let current = project(host.reserved)?;
+        let projected = project(reserve)?;
+        let more = Memory {
+            wired: projected.wired - current.wired,
+            peak: projected.peak - current.peak,
+        };
         if let Err(err) = host.lease.grow(more) {
             let freed = self.engine.evict();
-            if freed == 0 {
+            let released_host = host.lease.update_host_cache_memory(self.engine.host_cache_memory());
+            if freed == 0 && !released_host {
                 return Err(err);
             }
-            let host = self.hosts.get_mut(&id).expect("lane host");
             host.lease.release_resident(freed);
             host.lease.grow(more)?;
         }

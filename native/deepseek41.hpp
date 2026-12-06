@@ -1,0 +1,78 @@
+#pragma once
+
+// Public C++ interface for the DeepSeek-V4.1 native model graph, paged state,
+// versioned snapshots, and shared-weight W=1..4 prefill cohort / batched decode.
+
+#include "deepseek41_block.hpp"
+#include "deepseek41_snapshot.hpp"
+#include "precision.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace vf::dsv41 {
+
+struct Model {
+    Config config;
+    Weights weights;
+    std::string prefix = "language_model";
+
+    Model() = default;
+    Model(Config cfg, Weights w, std::string pfx = "language_model")
+        : config(std::move(cfg)), weights(std::move(w)), prefix(std::move(pfx)) {
+        config.validate();
+    }
+
+    // Deduplicated total resident byte size of all loaded model tensors.
+    uint64_t weight_bytes() const;
+
+    std::string key(const std::string& suffix) const {
+        return prefix.empty() ? suffix : (prefix + "." + suffix);
+    }
+
+    std::string layer_key(int layer) const {
+        return key("layers." + std::to_string(layer));
+    }
+};
+
+// One prefill segment for a single session lane in a ragged cohort.
+struct PrefillSegment {
+    std::vector<int32_t> tokens;
+    std::vector<uint8_t> is_image;  // empty means all text (non-image)
+    // When use_cone is enabled, set flush_cone = true on the final prompt chunk
+    // or on a canonical anchor boundary (such as 8192) to complete the decoder cone.
+    bool flush_cone = true;
+    // When true, returns logits for every token in the segment (forces full 0..L-1 path).
+    bool full_logits = false;
+    bool emit_logits = true;
+};
+
+// Prefill a ragged cohort of W >= 1 sessions sharing weights in one pass.
+// `out_logits` receives one [1, vocab_size] (or [len, vocab_size] if full_logits)
+// FP32 array per session that emits logits. Other entries hold a scalar placeholder.
+void forward_prefill_cohort(const Model& model,
+                            std::vector<Session*>& sessions,
+                            const std::vector<PrefillSegment>& segments,
+                            const EngramBatchInput* engram_inputs,
+                            vf::precision::Plan plan,
+                            bool use_cone,
+                            std::vector<Array>& out_logits);
+
+// Decode one token per session across W >= 1 active sessions sharing weights.
+// Preserves 0-ULP parity against W = 1 when plan is exact.
+void forward_decode_batch(const Model& model,
+                          std::vector<Session*>& sessions,
+                          const std::vector<int32_t>& tokens,
+                          const std::vector<uint8_t>* is_image,
+                          const EngramBatchInput* engram_inputs,
+                          vf::precision::Plan plan,
+                          Array& out_logits);
+
+// Flush any pending DS_CONE midpoint tail on a session (for example at a canonical
+// anchor boundary before exporting a snapshot).
+void flush_cone_tail(const Model& model,
+                      Session& session,
+                      vf::precision::Plan plan);
+
+}  // namespace vf::dsv41

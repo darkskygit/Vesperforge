@@ -17,6 +17,7 @@
 // Two nested levels are supported: the prompt frontier and one step (MTP draft or rewind).
 
 #include "attention.hpp"
+#include "deepseek41.hpp"
 #include "glm53.hpp"
 #include "ple.hpp"
 #include "qwen35.hpp"
@@ -227,5 +228,28 @@ private:
     std::vector<Frame> frames_;
     uint64_t next_id_ = 0;
 };
+
+inline uint64_t savepoint(dsv41::Session& state, const dsv41::Model& model) {
+    if (state.cone.active) {
+        dsv41::flush_cone_tail(model, state, precision::exact);
+    }
+    return state.active_turn ? state.save_step_mark() : state.save_turn_mark();
+}
+
+inline void rollback(dsv41::Session& state, uint64_t id) {
+    if (state.active_turn && state.active_turn->id == id) {
+        state.rollback_turn(id);
+    } else {
+        state.rollback_step(id);
+    }
+}
+
+inline void commit(dsv41::Session& state, uint64_t id) {
+    if (state.active_turn && state.active_turn->id == id) {
+        state.commit_turn(id);
+    } else {
+        state.commit_step(id);
+    }
+}
 
 }  // namespace vf::transaction

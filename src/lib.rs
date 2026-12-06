@@ -1,5 +1,7 @@
 pub mod bench_memory;
 pub mod context_store;
+pub mod deepseek41_engram;
+pub mod deepseek41_loader;
 pub mod dialect;
 mod engram_stream;
 pub mod gguf;

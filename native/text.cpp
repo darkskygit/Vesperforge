@@ -1,3 +1,5 @@
+#include "deepseek41.hpp"
+#include "deepseek41_quant.hpp"
 #include "cohort_types.hpp"
 #include "flash_geometry.hpp"
 #include "flash_batch_attention.hpp"
@@ -95,8 +97,27 @@ struct Layer {
     bool has_ple;
 };
 
+struct DeepSeekEngramLane {
+    const int32_t* tokens;
+    size_t rows;
+    const int32_t* history;
+    const uint8_t* history_image;
+    const uint32_t* next_tokens = nullptr;
+    size_t next_rows = 0;
+};
+
+using DeepSeekEngramRead = bool (*)(const void*, uint32_t, const DeepSeekEngramLane*,
+                                  size_t, uint8_t*, uint8_t*, uint8_t*, char*, size_t);
+
 struct Model {
     mutable Weights weights;
+    std::optional<dsv41::Model> deepseek;
+    const void* deepseek_reader = nullptr;
+    DeepSeekEngramRead deepseek_read = nullptr;
+    bool (*deepseek_start_deferred)(const void*) = nullptr;
+    bool deepseek_cone = false;
+    int32_t deepseek_image_token = -1;
+    dsv41::SnapshotIdentity deepseek_identity;
     ple_detail::MappedSource ple;
     std::vector<ple_detail::MappedSource> ple_by_layer;
     ple_detail::MappedSource ple_standby;
@@ -177,6 +198,7 @@ struct Session {
     bool limit_snapshot_capacity = false;
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
+    std::optional<dsv41::Session> deepseek;
     transaction::Stack<SessionMark> savepoints;
     // Same-process plan comparison (tools/lossy_gate.py): device scores captured by the
     // next single-lane readout, and recurrent-state probes.
@@ -236,12 +258,18 @@ struct Session {
         if (glm_mtp_state) {
             glm_mtp_state->cache.set_context_limit(new_limit);
         }
+        if (deepseek) {
+            deepseek->set_context_limit(new_limit);
+        }
         context_len = new_limit;
         limit_snapshot_capacity = true;
     }
 
     void reset() {
         savepoints.clear();
+        if (model.deepseek) {
+            deepseek.emplace(model.deepseek->config, context_len);
+        }
         captured = {};
         probes.clear();
         auto next_layers = std::vector<Cache>(model.layers.size());
@@ -283,10 +311,19 @@ struct Session {
         return mark;
     }
 
-    uint64_t savepoint() { return savepoints.push(capture_trunk()); }
+    uint64_t savepoint() {
+        if (deepseek) {
+            return transaction::savepoint(*deepseek, *model.deepseek);
+        }
+        return savepoints.push(capture_trunk());
+    }
 
     // A rollback moves the trunk off the head's timeline: the head stops drafting.
     void rollback(uint64_t id) {
+        if (deepseek) {
+            transaction::rollback(*deepseek, id);
+            return;
+        }
         restore_trunk(id);
         leave_mtp();
     }
@@ -309,7 +346,13 @@ struct Session {
 
     void restore_trunk(uint64_t id) { restore_trunk(savepoints.rollback_to(id)); }
 
-    void commit(uint64_t id) { savepoints.commit(id); }
+    void commit(uint64_t id) {
+        if (deepseek) {
+            transaction::commit(*deepseek, id);
+            return;
+        }
+        savepoints.commit(id);
+    }
 };
 
 struct VisionSpan {
@@ -746,6 +789,98 @@ inline uint32_t read_scores(const Array& scores, std::span<float> logits) {
     return read_scores(scores, logits, [](const auto&... outputs) { mx::eval(outputs...); });
 }
 
+dsv41::EngramBatchInput deepseek_engram(
+    const Model& model, std::span<const DeepSeekEngramLane> lanes) {
+    const bool deferred = std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return lane.next_rows != 0; });
+    return {{}, [&model, lanes](int, int table) -> std::optional<dsv41::EngramLayerInput> {
+        const auto& cfg = model.deepseek->config;
+        int rows = 0;
+        for (const auto& lane : lanes) {
+            rows += static_cast<int>(lane.rows);
+        }
+        const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        std::vector<uint8_t> weights(static_cast<size_t>(rows) * width);
+        std::vector<uint8_t> scales(weights.size() / 32);
+        std::vector<uint8_t> mask(rows);
+        std::array<char, 512> error{};
+        if (!model.deepseek_read(model.deepseek_reader, table, lanes.data(), lanes.size(),
+                                 weights.data(), scales.data(), mask.data(), error.data(), error.size())) {
+            throw std::runtime_error(error.data());
+        }
+        return dsv41::EngramLayerInput{
+            .fp8_weights = Array(weights.data(), {rows, width}, mx::uint8),
+            .ue8m0_scales = Array(scales.data(), {rows, width / 32}, mx::uint8),
+            .token_mask = Array(mask.data(), {rows}, mx::bool_),
+        };
+    }, [&model, deferred](int table) {
+        if (deferred && table == 1 && !model.deepseek_start_deferred(model.deepseek_reader)) {
+            throw std::runtime_error("could not start deferred DeepSeek Engram reads");
+        }
+    }};
+}
+
+void deepseek_validate(const Session& state, std::span<const uint32_t> tokens,
+                       const int32_t* positions, bool packed_positions) {
+    const auto& session = *state.deepseek;
+    const auto vocab = static_cast<uint32_t>(session.config.vocab_size);
+    session.check_capacity(static_cast<int>(tokens.size()));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] >= vocab || (positions &&
+            positions[i * (packed_positions ? 3 : 1)] != session.cursor + static_cast<int>(i))) {
+            throw std::invalid_argument("invalid DeepSeek token or position");
+        }
+    }
+}
+
+DeepSeekEngramLane deepseek_lane(const dsv41::Session& session, std::span<const int32_t> tokens) {
+    return {tokens.data(), tokens.size(), session.eng_hist.data(), session.eng_hist_image.data()};
+}
+
+std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int32_t> tokens) {
+    std::vector<uint8_t> mask;
+    if (std::find(tokens.begin(), tokens.end(), model.deepseek_image_token) != tokens.end()) {
+        mask.reserve(tokens.size());
+        for (int32_t token : tokens) {
+            mask.push_back(token == model.deepseek_image_token);
+        }
+    }
+    return mask;
+}
+
+void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
+                      std::span<float> logits, uint32_t* seed, bool decoding) {
+    if (ids.empty() || (decoding && ids.size() != 1)) {
+        throw std::invalid_argument("invalid DeepSeek forward length");
+    }
+    deepseek_validate(state, ids, positions, true);
+    auto& session = *state.deepseek;
+    std::vector<dsv41::Session*> sessions{&session};
+    std::vector<int32_t> tokens(ids.begin(), ids.end());
+    const auto lane = deepseek_lane(session, tokens);
+    const auto engram = deepseek_engram(state.model, {&lane, 1});
+    Array scores(0.0f);
+    auto image_mask = deepseek_image_mask(state.model, tokens);
+    if (decoding) {
+        dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
+                                   image_mask.empty() ? nullptr : &image_mask, &engram,
+                                   precision::exact, scores);
+    } else {
+        std::vector<Array> result;
+        const bool emit = seed != nullptr;
+        const bool flush = emit || session.active_turn || session.active_step ||
+            (session.cursor + tokens.size()) % 8192 == 0;
+        dsv41::forward_prefill_cohort(*state.model.deepseek, sessions,
+            {{.tokens = tokens, .is_image = std::move(image_mask), .flush_cone = flush, .emit_logits = emit}},
+                                     &engram, precision::exact, state.model.deepseek_cone, result);
+        scores = std::move(result.front());
+    }
+    if (seed) {
+        *seed = read_scores(scores, logits);
+    } else if (decoding) {
+        mx::eval(scores);
+    }
+}
+
 void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* position_ids,
              std::span<const VisionSpan> vision, std::span<float> logits, size_t vocab_size,
              uint32_t* token_id, bool decoding = false,
@@ -753,6 +888,16 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
              glm_schedule::Decode* glm_decode = nullptr,
              bool allow_fast_weights = true) {
     const auto& model = session.model;
+    if (model.deepseek) {
+        if (precision::current().effective() != precision::exact) {
+            throw std::invalid_argument("DeepSeek requires an exact precision plan");
+        }
+        if (!vision.empty()) {
+            throw std::invalid_argument("DeepSeek text sessions require text tokens");
+        }
+        deepseek_forward(session, tokens, position_ids, logits, token_id, decoding);
+        return;
+    }
     const auto& weights = model.weights;
     const int rows = static_cast<int>(tokens.size());
     const bool use_fast_weights = precision::detail::active
@@ -1344,10 +1489,61 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
     return x;
 }
 
+struct DeepSeekLookahead {
+    const uint32_t* tokens;
+    size_t rows;
+};
+
 void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segments,
-                    std::span<uint32_t> seeds) {
+                    std::span<uint32_t> seeds, std::span<const DeepSeekLookahead> lookahead = {}) {
     if (segments.empty() || segments.size() > 16) {
         throw std::invalid_argument("invalid prefill cohort size");
+    }
+    if (model.deepseek) {
+        if (precision::current().effective() != precision::exact || segments.size() > 4) {
+            throw std::invalid_argument("DeepSeek cohorts support up to four sessions");
+        }
+        std::vector<dsv41::Session*> sessions;
+        std::vector<dsv41::PrefillSegment> inputs;
+        std::vector<DeepSeekEngramLane> lanes;
+        inputs.reserve(segments.size());
+        for (const auto& segment : segments) {
+            auto* state = static_cast<Session*>(segment.session);
+            if (!state || &state->model != &model || !segment.tokens || !segment.rows ||
+                segment.rows > 8192 || (segment.flags & ~vf_cohort_emit_seed) ||
+                ((segment.flags & vf_cohort_emit_seed) && seeds.empty()) ||
+                std::find(sessions.begin(), sessions.end(), &*state->deepseek) != sessions.end()) {
+                throw std::invalid_argument("invalid DeepSeek prefill segment");
+            }
+            const std::span tokens(segment.tokens, segment.rows);
+            deepseek_validate(*state, tokens, segment.positions, true);
+            auto& session = *state->deepseek;
+            sessions.push_back(&session);
+            const bool emit = (segment.flags & vf_cohort_emit_seed) != 0;
+            const bool flush = emit || session.active_turn || session.active_step ||
+                (session.cursor + segment.rows) % 8192 == 0;
+            inputs.push_back({.tokens = {tokens.begin(), tokens.end()}, .flush_cone = flush, .emit_logits = emit});
+            inputs.back().is_image = deepseek_image_mask(model, inputs.back().tokens);
+            auto lane = deepseek_lane(session, inputs.back().tokens);
+            if (!lookahead.empty()) {
+                lane.next_tokens = lookahead[lanes.size()].tokens;
+                lane.next_rows = lookahead[lanes.size()].rows;
+                if (lane.next_rows > 8192 || (lane.next_rows && !lane.next_tokens)) {
+                    throw std::invalid_argument("invalid DeepSeek prefill lookahead");
+                }
+            }
+            lanes.push_back(lane);
+        }
+        const auto engram = deepseek_engram(model, lanes);
+        std::vector<Array> scores;
+        dsv41::forward_prefill_cohort(*model.deepseek, sessions, inputs, &engram,
+                                     precision::exact, model.deepseek_cone, scores);
+        for (size_t i = 0; i < segments.size(); ++i) {
+            if (segments[i].flags & vf_cohort_emit_seed) {
+                seeds[i] = read_scores(scores[i], {});
+            }
+        }
+        return;
     }
     if (model.glm && segments.size() > 1 &&
         std::all_of(segments.begin(), segments.end(), [](const VfCohortSegment& seg) {
@@ -1486,6 +1682,36 @@ void prefill_lanes(std::span<const PrefillLane> lanes, int rows, std::span<uint3
                             next.empty() ? 0 : vf_cohort_emit_seed});
     }
     prefill_cohort(lanes.front().session->model, segments, next);
+}
+
+void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
+                           std::span<float> margins, const Model& model) {
+    if (precision::current().effective() != precision::exact || lanes.empty() || lanes.size() > 4) {
+        throw std::invalid_argument("invalid DeepSeek decode plan or width");
+    }
+    std::vector<dsv41::Session*> sessions;
+    std::vector<int32_t> tokens;
+    std::vector<DeepSeekEngramLane> inputs;
+    tokens.reserve(lanes.size());
+    for (const auto& lane : lanes) {
+        const auto* state = lane.session;
+        if (!state || &state->model != &model ||
+            std::find(sessions.begin(), sessions.end(), &*state->deepseek) != sessions.end()) {
+            throw std::invalid_argument("invalid DeepSeek decode lane");
+        }
+        deepseek_validate(*state, {&lane.token, 1}, &lane.position, false);
+        sessions.push_back(&*lane.session->deepseek);
+        tokens.push_back(static_cast<int32_t>(lane.token));
+        inputs.push_back(deepseek_lane(*sessions.back(), {&tokens.back(), 1}));
+    }
+    const auto engram = deepseek_engram(model, inputs);
+    Array scores(0.0f);
+    const auto image_mask = deepseek_image_mask(model, tokens);
+    dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
+                               image_mask.empty() ? nullptr : &image_mask, &engram,
+                               precision::exact, scores);
+    read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
+                      model.deepseek->config.vocab_size, "DeepSeek");
 }
 
 void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -3666,10 +3892,108 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
     });
 }
 
+int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
+                       bool cone, int32_t image_token, void** output, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::mx::set_default_device(vf::mx::Device::gpu);
+        auto cfg = count == 4 ? vf::dsv41::Config::mini_4() : vf::dsv41::Config::production_40();
+        if (count == 4) {
+            cfg.engram_layers = {0, 1};
+            cfg.engram_n_cols = 24;
+            cfg.engram_head_dim = 256;
+        }
+        if (max_context <= 0 || count != static_cast<size_t>(cfg.num_layers)) {
+            throw std::invalid_argument("invalid DeepSeek model geometry");
+        }
+        cfg.max_position_embeddings = max_context;
+        cfg.compress_ratios.assign(ratios, ratios + count);
+        auto model = std::make_unique<vf::Model>(false, false);
+        model->max_context = max_context;
+        model->deepseek.emplace(std::move(cfg), vf::Weights{}, "");
+        model->deepseek_cone = cone;
+        model->deepseek_image_token = image_token;
+        *output = model.release();
+    });
+}
+
+int vf_dsv41_load_shard(void* handle, const char* path, const char* const* names,
+                        const char* const* keys, size_t count, char* error,
+                        size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(handle)->deepseek->weights;
+        auto [source, metadata] = vf::mx::load_safetensors(path, vf::mx::Device::cpu);
+        for (size_t i = 0; i < count; ++i) {
+            auto node = source.extract(names[i]);
+            if (node.empty()) {
+                throw std::runtime_error(std::string("missing DeepSeek tensor ") + names[i]);
+            }
+            vf::insert_tensor(weights, keys[i], std::move(node.mapped()));
+        }
+    });
+}
+
+int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
+                      const uint8_t* exponents, bool* adopted, char* error,
+                      size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        *adopted = false;
+        const auto adopt = [&] {
+            auto& model = *static_cast<vf::Model*>(handle)->deepseek;
+            const auto& cfg = model.config;
+            const auto prefix = model.layer_key(layer) + ".attn.wo_a";
+            const auto& source = model.weights.get(prefix + ".weight");
+            const int rows = cfg.o_groups * cfg.o_lora_rank;
+            const int cols = cfg.num_heads / cfg.o_groups * cfg.head_dim;
+            if (source.shape() != vf::mx::Shape{rows, cols}) {
+                throw std::invalid_argument("invalid DeepSeek attention output shape");
+            }
+            auto packed = vf::mx::view(vf::Array(codes, {rows, cols}, vf::mx::uint8), vf::mx::uint32);
+            auto scales = vf::Array(exponents, {rows, cols / 32}, vf::mx::uint8);
+            auto packed_grouped = vf::mx::reshape(packed, {cfg.o_groups, cfg.o_lora_rank, cols / 4});
+            auto scales_grouped = vf::mx::reshape(scales, {cfg.o_groups, cfg.o_lora_rank, cols / 32});
+            auto reference = vf::mx::reshape(source, {cfg.o_groups, cfg.o_lora_rank, cols});
+            auto view = vf::dsv41::Woa8View{packed_grouped, scales_grouped};
+            const auto matches = [&](int width, bool exact_rows) {
+                const vf::mx::Shape shape{cfg.o_groups, width, cols};
+                auto pattern = vf::mx::arange(static_cast<int>(cfg.o_groups * width * cols));
+                auto phases = vf::mx::multiply(vf::mx::astype(pattern, vf::mx::float32), vf::Array(0.113f));
+                auto probe = vf::mx::astype(vf::mx::reshape(vf::mx::sin(phases), shape), vf::mx::bfloat16);
+                probe = vf::dsv41::quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
+                return view.matches_stock(probe, reference, {}, exact_rows);
+            };
+            for (int width : {1, 2, 3, 4}) {
+                if (!matches(width, true)) return;
+            }
+            for (int width : {1, 16, 64}) {
+                if (!matches(width, false)) return;
+            }
+            vf::mx::eval(packed, scales);
+            model.weights.tensors.insert_or_assign(prefix + ".weight", std::move(packed));
+            model.weights.tensors.insert_or_assign(prefix + ".scales", std::move(scales));
+            model.weights.overrides.emplace(prefix, vf::Quant{32, 8});
+            model.weights.modes.emplace(prefix, vf::quant_mode(3));
+            *adopted = true;
+        };
+        adopt();
+        vf::mx::clear_cache();
+    });
+}
+
+void vf_dsv41_finish(void* handle, const void* reader, vf::DeepSeekEngramRead read,
+                     bool (*start_deferred)(const void*), uint64_t weight_digest, uint64_t config_digest) noexcept {
+    auto& model = *static_cast<vf::Model*>(handle);
+    model.deepseek_reader = reader;
+    model.deepseek_read = read;
+    model.deepseek_start_deferred = start_deferred;
+    model.deepseek_identity.weight_digest = weight_digest;
+    model.deepseek_identity.config_digest = config_digest;
+}
+
 int vf_text_quantization(void* model, const char* name, int group_size, int bits, int mode,
                          char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        auto& weights = static_cast<vf::Model*>(model)->weights;
+        auto& state = *static_cast<vf::Model*>(model);
+        auto& weights = state.deepseek ? state.deepseek->weights : state.weights;
         weights.overrides.insert_or_assign(name, vf::Quant{group_size, bits});
         weights.modes.insert_or_assign(name, vf::quant_mode(mode));
     });
@@ -3757,7 +4081,11 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     if (!handle) {
         return 0;
     }
-    const auto& weights = static_cast<const vf::Model*>(handle)->weights;
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    if (model.deepseek) {
+        return model.deepseek->weight_bytes();
+    }
+    const auto& weights = model.weights;
     std::unordered_set<std::uintptr_t> seen_ids;
     std::unordered_set<const void*> seen_buffers;
     uint64_t total = 0;
@@ -3779,6 +4107,28 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
 int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& model = *static_cast<vf::Model*>(handle);
+        if (model.deepseek) {
+            const auto& deepseek = *model.deepseek;
+            const auto& cfg = deepseek.config;
+            const auto& weights = deepseek.weights;
+            vf::check_projection(weights, deepseek.key("embed"), cfg.hidden_size, cfg.vocab_size);
+            vf::check_projection(weights, deepseek.key("head"), cfg.hidden_size, cfg.vocab_size);
+            vf::check_shape(weights, deepseek.key("norm.weight"), {cfg.hidden_size});
+            for (int layer = 0; layer < cfg.num_layers; ++layer) {
+                const auto base = deepseek.layer_key(layer);
+                vf::check_projection(weights, base + ".attn.wq_a", cfg.hidden_size, cfg.q_lora_rank);
+                vf::check_projection(weights, base + ".attn.wq_b", cfg.q_lora_rank, cfg.num_heads * cfg.head_dim);
+                vf::check_projection(weights, base + ".attn.wkv", cfg.hidden_size, cfg.head_dim);
+                vf::check_projection(weights, base + ".attn.wo_a",
+                    cfg.num_heads / cfg.o_groups * cfg.head_dim, cfg.o_groups * cfg.o_lora_rank);
+                vf::check_projection(weights, base + ".attn.wo_b", cfg.o_groups * cfg.o_lora_rank, cfg.hidden_size);
+                const auto experts = base + ".ffn.experts";
+                vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
+                vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
+                vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size, cfg.moe_experts);
+            }
+            return;
+        }
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),
             [](const auto& entry) { return entry.first.ends_with(".fast.weight"); });
@@ -4204,7 +4554,16 @@ extern "C" int vf_text_decode_batch_p(const vf::DecodeLane* lanes, size_t count,
     return vf::call(error, capacity, [&] {
         vf::precision::Scope scope(vf::call_context(vf::lane_model(lanes, count), plan,
                                                     vf::precision::Phase::decode, health, count));
-        vf::decode_qwen27_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0});
+        const auto* model = vf::lane_model(lanes, count);
+        if (model && model->deepseek) {
+            if (!next) {
+                throw std::invalid_argument("missing DeepSeek decode output");
+            }
+            vf::decode_deepseek_lanes({lanes, count}, {next, count},
+                                     {margins, margins ? count : 0}, *model);
+        } else {
+            vf::decode_qwen27_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0});
+        }
     });
 }
 
@@ -4225,6 +4584,22 @@ extern "C" int vf_text_cohort_prefill_p(const VfCohortSegment* segments, size_t 
         vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill,
                                                     nullptr, 0));
         vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0});
+    });
+}
+
+extern "C" int vf_dsv41_cohort_prefill_p(
+    const VfCohortSegment* segments, const vf::DeepSeekLookahead* lookahead, size_t count,
+    uint32_t* seeds, uint32_t plan, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!segments || !lookahead || !count || !segments[0].session) {
+            throw std::invalid_argument("missing DeepSeek prefill cohort");
+        }
+        const auto& model = static_cast<vf::Session*>(segments[0].session)->model;
+        if (!model.deepseek) {
+            throw std::invalid_argument("DeepSeek cohort needs a DeepSeek model");
+        }
+        vf::precision::Scope scope(vf::call_context(&model, plan, vf::precision::Phase::prefill, nullptr, 0));
+        vf::prefill_cohort(model, {segments, count}, {seeds, seeds ? count : 0}, {lookahead, count});
     });
 }
 
@@ -4993,10 +5368,15 @@ extern "C" int vf_text_session_snapshot_export(
             throw std::invalid_argument("invalid snapshot export arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor,
-            [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
-                return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
-            });
+        const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
+            return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
+        };
+        if (session.deepseek) {
+            vf::snapshot::export_deepseek(*session.deepseek, *session.model.deepseek,
+                session.model.deepseek_identity, length, {ends, count}, anchor, write);
+        } else {
+            vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor, write);
+        }
     });
 }
 
@@ -5015,6 +5395,11 @@ extern "C" int vf_text_session_snapshot_import(
         records.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             records.emplace_back(blocks[i], sizes[i]);
+        }
+        if (session.deepseek) {
+            vf::snapshot::import_deepseek(*session.deepseek, session.model.deepseek_identity,
+                                         length, records, {anchor, anchor_size});
+            return;
         }
         session.reset();
         try {

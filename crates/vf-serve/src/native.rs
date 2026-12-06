@@ -83,6 +83,21 @@ mod tokenizer {
                 append("<|im_start|>assistant\n<think></think>", true)?;
                 return Ok(ids);
             }
+            if let ChatTemplate::DeepSeek41 = self.template {
+                let rendered = render_deepseek41_1017(messages, None, Some(false), None, true, true)?;
+                let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
+                let mut tokens = self
+                    .tokenizer
+                    .encode(&rendered, recognize_special)?
+                    .get_ids()
+                    .to_vec();
+                if let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>") {
+                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
+                        tokens.remove(0);
+                    }
+                }
+                return Ok(tokens);
+            }
             let ChatTemplate::Jinja(template, path) = &self.template else {
                 unreachable!()
             };
@@ -221,6 +236,8 @@ pub struct NativeText {
     vocab_size: usize,
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
+    deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
+    host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
     checkpoint_bytes: u64,
@@ -330,6 +347,7 @@ impl NativeText {
             .into_iter()
             .flatten()
             .find_map(DialectKind::from_model_type)
+            .or_else(|| DialectKind::detect(raw["text_config"]["model_type"].as_str(), chat.template_source()))
             .and_then(|kind| {
                 let ids = ControlIds::resolve(
                     kind,
@@ -347,7 +365,18 @@ impl NativeText {
             },
             &EnvKnobs::from_env(),
         );
-        let checkpoint_bytes = if let Some(gguf) = &gguf {
+        let deepseek = if vesperforge::deepseek41_loader::DeepSeek41Config::recognizes(&raw) {
+            Some(vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&checkpoint, false)
+                .map_err(|error| {
+                    eprintln!("Checkpoint resident weight estimation failed: {error}");
+                    unavailable()
+                })?)
+        } else {
+            None
+        };
+        let checkpoint_bytes = if let Some(manifest) = &deepseek {
+            manifest.device_projection_bytes(false, false, 0)
+        } else if let Some(gguf) = &gguf {
             let mut load = policy.load;
             loop {
                 let mtp = vesperforge::text::resolves_mtp(&checkpoint, &raw, load, Some(gguf));
@@ -374,19 +403,10 @@ impl NativeText {
                 host,
             ) {
                 Ok(Some(bytes)) => bytes,
-                Ok(None) => std::fs::read_dir(&checkpoint)
-                    .map_err(|_| unavailable())?
-                    .try_fold(0_u64, |total, entry| {
-                        let entry = entry.map_err(|_| unavailable())?;
-                        if entry
-                            .path()
-                            .extension()
-                            .is_some_and(|ext| ext == "safetensors")
-                        {
-                            let size = entry.path().metadata().map_err(|_| unavailable())?.len();
-                            return total.checked_add(size).ok_or_else(unavailable);
-                        }
-                        Ok(total)
+                Ok(None) => vesperforge::text::safetensors_checkpoint_bytes(&checkpoint, &raw, &*accepts)
+                    .map_err(|error| {
+                        eprintln!("Checkpoint resident weight estimation failed: {error}");
+                        unavailable()
                     })?,
                 Err(error) => {
                     eprintln!("Checkpoint conversion size estimation failed: {error}");
@@ -397,8 +417,19 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes =
-            vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes);
+        let streamable_table_bytes = if deepseek.is_some() {
+            0
+        } else {
+            vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
+        };
+        let deepseek41_lane_memory = deepseek.as_ref().map(|manifest| {
+            load_policy::deepseek41_lane_memory(&manifest.config, load_policy::deepseek41_cone_enabled())
+        });
+        let (lane_base_bytes, lane_bytes_per_token) = deepseek41_lane_memory.map_or(
+            (config.lane_base_bytes, config.lane_bytes_per_token),
+            |lane| (lane.base, lane.per_token),
+        );
+        let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
         let weights =
             session_cache::weights_fingerprint_in_cache(&checkpoint, config.quant_cache_dir.as_deref())
                 .ok();
@@ -413,8 +444,10 @@ impl NativeText {
             dialect,
             vocab: OnceLock::new(),
             vocab_size,
-            lane_base_bytes: config.lane_base_bytes,
-            lane_bytes_per_token: config.lane_bytes_per_token,
+            lane_base_bytes,
+            lane_bytes_per_token,
+            deepseek41_lane_memory,
+            host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
             checkpoint_bytes,
@@ -427,7 +460,7 @@ impl NativeText {
     pub fn resident_memory(&self) -> Memory {
         self.loaded_resident.get().copied().unwrap_or(Memory {
             wired: self.checkpoint_bytes,
-            peak: self.checkpoint_bytes,
+            peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes),
         })
     }
 
@@ -436,7 +469,7 @@ impl NativeText {
             let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes);
             Memory {
                 wired: bytes,
-                peak: bytes,
+                peak: bytes.saturating_add(self.host_cache_bytes),
             }
         })
     }
@@ -465,11 +498,19 @@ impl NativeText {
         unsafe extern "C" {
             fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
         }
+        let checkpoint = Checkpoint::probe(&self.checkpoint);
         let policy = load_policy::resolve(
             &LoadPolicyInput::serve_with_precision(self.precision),
-            &Checkpoint::probe(&self.checkpoint),
+            &checkpoint,
             &EnvKnobs::from_env(),
         );
+        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
+        if checkpoint.deepseek41 && wired_limit.is_none() {
+            load_policy::configure_deepseek41_wired(&self.checkpoint, streams).map_err(|error| {
+                eprintln!("Checkpoint memory admission failed: {error}");
+                unavailable()
+            })?;
+        }
         let wired_limit = wired_limit.or_else(|| {
             load_policy::default_wired_bytes(&self.checkpoint, policy.wired_candidates_gib)
         });
@@ -483,7 +524,6 @@ impl NativeText {
                 "MLX rejected an allocator limit",
             ));
         }
-        let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let mut load = policy.load;
         let model = loop {
             match load.load_batch(&self.checkpoint, streams, |_| Ok(())) {
@@ -501,7 +541,10 @@ impl NativeText {
             }
         };
         let resident = model.resident_weight_bytes();
-        let _ = self.loaded_resident.set(Memory { wired: resident, peak: resident });
+        let _ = self.loaded_resident.set(Memory {
+            wired: resident,
+            peak: resident.saturating_add(self.host_cache_bytes),
+        });
         let _ = self.layout.set((model.layout(), streams));
         Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
     }
@@ -784,7 +827,10 @@ impl TextEngineBackend for NativeText {
                     ..RenderOptions::default()
                 };
                 let plan = dialect
-                    .assemble(&items, &options, &ChatCodec(&self.chat))
+                    .assemble_with_effort(
+                        &items, &options, request.reasoning["effort"].as_str().filter(|&effort| effort != "off"),
+                        &ChatCodec(&self.chat),
+                    )
                     .map_err(|e| crate::text_api::invalid(e.to_string()))?;
                 let prefix = if plan.starts_in_reasoning {
                     plan.ids
@@ -889,6 +935,7 @@ impl TextEngineBackend for NativeText {
             per_token: self.lane_bytes_per_token,
             step_tokens: self.lane_reserve_tokens,
             max_tokens: size,
+            deepseek41: self.deepseek41_lane_memory,
         };
         let plan = text_engine::lane_plan(
             layout.kind(),
@@ -987,6 +1034,9 @@ impl Device for OwnedDevice {
     fn facts(&self, slot: usize) -> Facts {
         self.with_dependent(|_, device| device.facts(slot))
     }
+    fn prefill_can_batch(&self, slot: usize) -> bool {
+        self.with_dependent(|_, device| device.prefill_can_batch(slot))
+    }
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         self.with_dependent_mut(|_, device| device.prefill(slot, readout))
     }
@@ -1007,6 +1057,9 @@ impl Device for OwnedDevice {
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
+    }
+    fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.with_dependent(|_, device| device.host_cache_memory())
     }
     fn resident_weight_bytes(&self) -> Option<u64> {
         self.with_dependent(|_, device| device.resident_weight_bytes())
@@ -1922,6 +1975,124 @@ mod gguf_tests {
         }
     }
 
+    fn write_minimal_tokenizer(ckpt: &std::path::Path) {
+        std::fs::write(ckpt.join("tokenizer_config.json"), "{}").unwrap();
+        std::fs::write(ckpt.join("chat_template.jinja"), "{{ messages[0].content }}").unwrap();
+        std::fs::write(
+            ckpt.join("tokenizer.json"),
+            serde_json::to_vec(&json!({
+                "version": "1.0",
+                "truncation": null,
+                "padding": null,
+                "added_tokens": [],
+                "normalizer": null,
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": null,
+                "model": {
+                    "type": "WordLevel",
+                    "vocab": { "hello": 0 },
+                    "unk_token": "hello"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_text_preflight_counts_only_indexed_and_accepted_safetensors() {
+        use crate::coordinator::{Coordinator, TextOptions};
+        use crate::governor::DualGateBudget;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ckpt = dir.path();
+        std::fs::write(
+            ckpt.join("config.json"),
+            json!({
+                "model_type": "qwen3_5",
+                "max_position_embeddings": 4096,
+                "vocab_size": 16,
+                "eos_token_id": 0
+            }).to_string(),
+        ).unwrap();
+        write_minimal_tokenizer(ckpt);
+
+        let text = "language_model.model.embed_tokens.weight";
+        let vision = "vision_tower.projection.weight";
+        let text_bytes = 4096_u64;
+        let extra_bytes = 1 << 20;
+        let write_shard = |filename: &str, tensors: &[(&str, u64)]| {
+            let mut offset = 0;
+            let mut header = serde_json::Map::new();
+            for &(name, len) in tensors {
+                header.insert(name.to_owned(), json!({
+                    "dtype": "BF16", "shape": [len / 2], "data_offsets": [offset, offset + len]
+                }));
+                offset += len;
+            }
+            let mut header = Value::Object(header).to_string().into_bytes();
+            header.resize(header.len().next_multiple_of(8), b' ');
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.resize(bytes.len() + offset as usize, 0);
+            std::fs::write(ckpt.join(filename), bytes).unwrap();
+        };
+        let inspect = |expected: u64, cap: u64| {
+            let native = NativeText::load(TextModelConfig {
+                id: "safetensors-test".to_owned(),
+                checkpoint: ckpt.to_path_buf(),
+                lane_base_bytes: 1,
+                lane_bytes_per_token: 1,
+                lane_reserve_tokens: 4096,
+                precision: PrecisionMode::Auto,
+                convert_target: None,
+                quant_cache_dir: None,
+            }).unwrap();
+            let min = native.minimum_resident_memory();
+            assert_eq!((min.wired, min.peak), (expected, expected));
+            Coordinator::with_text(
+                DualGateBudget {
+                    metal_cap_bytes: 16 << 30,
+                    policy_cap_bytes: cap,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 4,
+                },
+                Duration::from_millis(50),
+                || 16 << 30,
+                native.resident_memory(),
+                min,
+                TextOptions { stall_limit: Duration::from_secs(5) },
+                move || {
+                    assert!(expected <= cap, "preflight must reject before loading weights");
+                    Ok(Box::new(CalibrationDummyDevice(Some(expected))))
+                },
+            )
+        };
+
+        // No index: only the accepted contents of model.safetensors count.
+        write_shard("model.safetensors", &[(text, text_bytes)]);
+        assert!(inspect(text_bytes, text_bytes).is_ok());
+        write_shard("sidecar.safetensors", &[(text, extra_bytes)]);
+        write_shard("model.safetensors", &[(text, text_bytes), (vision, extra_bytes)]);
+        assert!(inspect(text_bytes, text_bytes).is_ok());
+
+        // With an index: only the referenced and accepted tensors count.
+        let index = ckpt.join("model.safetensors.index.json");
+        write_shard("text.safetensors", &[(text, text_bytes)]);
+        std::fs::write(&index, json!({"weight_map": {(text): "text.safetensors"}}).to_string()).unwrap();
+        assert!(inspect(text_bytes, text_bytes).is_ok());
+        write_shard("vision.safetensors", &[(vision, extra_bytes)]);
+        std::fs::write(&index, json!({
+            "weight_map": {(text): "text.safetensors", (vision): "vision.safetensors"}
+        }).to_string()).unwrap();
+        assert!(inspect(text_bytes, text_bytes).is_ok());
+
+        let err = inspect(text_bytes, text_bytes - 1).err().expect("text exceeds the cap");
+        assert!(err.to_string().contains("memory headroom"), "{err}");
+    }
+
     #[test]
     fn hf_fp8_bf16_resident_accounting_and_post_load_calibration_enforce_policy_cap() {
         use crate::coordinator::{Coordinator, TextOptions};
@@ -1945,28 +2116,7 @@ mod gguf_tests {
             .unwrap(),
         )
         .unwrap();
-        std::fs::write(ckpt.join("tokenizer_config.json"), "{}").unwrap();
-        std::fs::write(ckpt.join("chat_template.jinja"), "{{ messages[0].content }}").unwrap();
-        std::fs::write(
-            ckpt.join("tokenizer.json"),
-            serde_json::to_vec(&json!({
-                "version": "1.0",
-                "truncation": null,
-                "padding": null,
-                "added_tokens": [],
-                "normalizer": null,
-                "pre_tokenizer": null,
-                "post_processor": null,
-                "decoder": null,
-                "model": {
-                    "type": "WordLevel",
-                    "vocab": { "hello": 0 },
-                    "unk_token": "hello"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        write_minimal_tokenizer(ckpt);
 
         let kept_bytes = vec![0u8; 16 * 64 * 2]; // BF16 embed_tokens: 2,048 B
         let fp8_elems = 512usize * 512; // 262,144 elements (262,144 B FP8 -> 524,288 B BF16)

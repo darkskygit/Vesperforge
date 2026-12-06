@@ -1,0 +1,249 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    io::{Seek, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct Shard {
+    header: BTreeMap<String, Value>,
+    data: Vec<u8>,
+}
+
+impl Shard {
+    fn tensor(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        bytes: impl Iterator<Item = u8>,
+    ) {
+        let start = self.data.len();
+        self.data.extend(bytes);
+        self.header.insert(
+            name.to_owned(),
+            json!({
+                "dtype": dtype,
+                "shape": shape,
+                "data_offsets": [start, self.data.len()],
+            }),
+        );
+    }
+
+    fn bf16(&mut self, name: &str, shape: &[usize], bits: impl Fn(usize) -> u16) {
+        self.tensor(
+            name,
+            "BF16",
+            shape,
+            (0..shape.iter().product()).flat_map(|i| bits(i).to_le_bytes()),
+        );
+    }
+
+    fn mxfp8(&mut self, name: &str, rows: usize, cols: usize) {
+        self.tensor(
+            &format!("{name}.weight"),
+            "U32",
+            &[rows, cols / 4],
+            (0..rows * cols).map(|i| {
+                if (i / cols + i % cols) % 7 == 0 {
+                    0x28
+                } else {
+                    0
+                }
+            }),
+        );
+        self.tensor(
+            &format!("{name}.scales"),
+            "U8",
+            &[rows, cols / 32],
+            std::iter::repeat_n(127, rows * cols / 32),
+        );
+    }
+
+    fn expert(&mut self, name: &str, bits: usize) {
+        self.tensor(
+            &format!("{name}.weight"),
+            "U32",
+            &[8, 64, 2 * bits],
+            (0..8 * 64 * 8 * bits).map(|i| (i * 43 + bits) as u8),
+        );
+        self.bf16(&format!("{name}.scales"), &[8, 64, 1], |_| 0x3b80);
+        self.bf16(&format!("{name}.biases"), &[8, 64, 1], |_| 0xbb80);
+    }
+
+    fn write(&self, path: &Path) -> u64 {
+        let mut header = serde_json::to_vec(&self.header).unwrap();
+        header.resize(header.len().next_multiple_of(8), b' ');
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header).unwrap();
+        let data_start = file.stream_position().unwrap();
+        file.write_all(&self.data).unwrap();
+        data_start
+    }
+}
+
+pub struct Fixture(pub PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Fixture {
+    pub fn new() -> (Self, u64) {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("vf-deepseek-session-{}-{id}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Self(root);
+        let root = &fixture.0;
+        fs::create_dir(root.join("engram")).unwrap();
+        fs::write(root.join("config.json"), json!({
+            "model_type": "deepseek_v41",
+            "text_config": {
+                "model_type": "deepseek_v41_text", "vocab_size": 256,
+                "num_hidden_layers": 4, "max_position_embeddings": 2048,
+                "index_n_heads": 4, "compress_ratios": [0, 2, 1, 1], "eos_token_id": 1,
+                "engram_vocab_size": 256, "engram_compressed_vocab_size": 256,
+                "engram_num_embeddings": [128, 128], "engram_layer_ids": [0, 1],
+                "engram_head_dim": 256, "engram_n_heads": 8, "engram_max_ngram_size": 4,
+                "engram_pad_token_id": 2,
+                "rope_scaling": {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 64}
+            }
+        }).to_string()).unwrap();
+        let mut tokens: Vec<_> = (0..256).map(|i| format!("token{i}")).collect();
+        for (id, token) in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<pad>",
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<think>",
+            "</think>",
+            "<｜System｜>",
+            "</｜DSML｜ calls>",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tokens[id] = token.into();
+        }
+        let vocab: BTreeMap<_, _> = tokens
+            .into_iter()
+            .enumerate()
+            .map(|(i, token)| (token, i))
+            .collect();
+        fs::write(root.join("tokenizer.json"), json!({
+            "version": "1.0", "pre_tokenizer": {"type": "WhitespaceSplit"}, "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "token255"}
+        }).to_string()).unwrap();
+        fs::write(
+            root.join("tokenizer_config.json"),
+            r#"{"eos_token":"<｜end▁of▁sentence｜>"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("chat_template.jinja"),
+            include_str!("../fixtures/deepseek41/chat_template_1017.jinja"),
+        )
+        .unwrap();
+
+        let mut trunk = Shard::default();
+        let mut engram = Shard::default();
+        let p = "language_model";
+        trunk.bf16(&format!("{p}.embed.weight"), &[256, 64], |i| {
+            0x3d00 + ((i * 13 + i / 64) % 31) as u16
+        });
+        trunk.bf16(&format!("{p}.head.weight"), &[256, 64], |i| {
+            0x3e00 + ((i * 7 + i / 64) % 61) as u16
+        });
+        trunk.bf16(&format!("{p}.norm.weight"), &[64], |_| 0x3f80);
+        for layer in 0..4 {
+            let prefix = format!("{p}.layers.{layer}");
+            let attn = format!("{prefix}.attn");
+            for stage in ["attn", "ffn"] {
+                trunk.bf16(&format!("{prefix}.{stage}_norm.weight"), &[64], |_| 0x3f80);
+                trunk.bf16(&format!("{prefix}.hc_{stage}_fn"), &[24, 256], |i| {
+                    0x3a00 + (i % 33) as u16
+                });
+                trunk.bf16(&format!("{prefix}.hc_{stage}_base"), &[24], |i| {
+                    0x3c00 + i as u16
+                });
+                trunk.bf16(&format!("{prefix}.hc_{stage}_scale"), &[3], |_| 0x3d80);
+            }
+            trunk.bf16(&format!("{attn}.attn_sink"), &[8], |_| 0x3d00);
+            trunk.bf16(&format!("{attn}.q_norm.weight"), &[64], |_| 0x3f80);
+            trunk.bf16(&format!("{attn}.kv_norm.weight"), &[64], |_| 0x3f80);
+            for (suffix, rows) in [("wq_a", 64), ("wq_b", 512), ("wkv", 64), ("wo_b", 64)] {
+                trunk.mxfp8(&format!("{attn}.{suffix}"), rows, 64);
+            }
+            trunk.bf16(&format!("{attn}.wo_a.weight"), &[64, 256], |i| {
+                if i % 256 == i / 256 { 0x3e80 } else { 0 }
+            });
+            if (1..=2).contains(&layer) {
+                trunk.bf16(&format!("{attn}.compressor.norm.weight"), &[64], |_| 0x3f80);
+                trunk.mxfp8(&format!("{attn}.compressor.wkv"), 64, 64);
+                if layer == 1 {
+                    trunk.mxfp8(&format!("{attn}.compressor.wgate"), 64, 64);
+                }
+                trunk.mxfp8(&format!("{attn}.indexer.wk"), 64, 64);
+                trunk.bf16(&format!("{attn}.indexer.k_norm.weight"), &[64], |_| 0x3f80);
+            }
+            if layer > 0 {
+                trunk.mxfp8(&format!("{attn}.indexer.wq_b"), 256, 64);
+                trunk.mxfp8(&format!("{attn}.indexer.weights_proj"), 4, 64);
+            }
+            if layer < 2 {
+                let name = format!("{prefix}.engram");
+                trunk.mxfp8(&format!("{name}.wkv"), 320, 6144);
+                for norm in ["q_weight", "k_weight"] {
+                    trunk.bf16(&format!("{name}.{norm}"), &[4, 64], |_| 0x3f80);
+                }
+                engram.tensor(
+                    &format!("{name}.embed.weight"),
+                    "F8_E4M3",
+                    &[128, 256],
+                    (0..128 * 256).map(|i| if (i + i / 256) % 7 == 0 { 0x28 } else { 0 }),
+                );
+                engram.tensor(
+                    &format!("{name}.embed.scale"),
+                    "F8_E8M0",
+                    &[128, 8],
+                    std::iter::repeat_n(127, 128 * 8),
+                );
+            }
+            let ffn = format!("{prefix}.ffn");
+            trunk.bf16(&format!("{ffn}.gate.weight"), &[8, 64], |i| {
+                0x3a00 + (i % 143) as u16
+            });
+            trunk.bf16(&format!("{ffn}.gate.bias"), &[8], |i| {
+                0x3b00 + 19 * i as u16
+            });
+            trunk.bf16(&format!("{ffn}.gate.bias_vl"), &[8], |_| 0);
+            for w in ["w1", "w3", "w2"] {
+                trunk.expert(&format!("{ffn}.experts.{w}"), 2 + layer % 2);
+                trunk.mxfp8(&format!("{ffn}.shared_experts.{w}"), 64, 64);
+            }
+        }
+        trunk.write(&root.join("model.safetensors"));
+        let weight_map: BTreeMap<_, _> = trunk
+            .header
+            .keys()
+            .map(|k| (k, "model.safetensors"))
+            .collect();
+        fs::write(
+            root.join("model.safetensors.index.json"),
+            json!({"weight_map": weight_map}).to_string(),
+        )
+        .unwrap();
+        let offset = engram.write(&root.join("engram/1.safetensors"));
+        (fixture, offset)
+    }
+}

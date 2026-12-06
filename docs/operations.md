@@ -76,6 +76,18 @@ Saturated lanes return 429. Memory pressure returns 503. Both carry
 `Retry-After`. A request admitted at one fence can still fail if native
 execution returns an allocation or model error.
 
+The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
+tensors, each lane's SWA rings, and about 890 bytes per leased token for
+global buffers. With `VESPERFORGE_DSV41_CONE=1`, each production lane also
+reserves 109,323,968 bytes (104.26 MiB) for decoder replay.
+
+The host peak includes the old slab that can coexist with its replacement
+during lease growth and the cold Engram read and lookahead buffers for each
+lane. The model shares one host Clock cache across lanes. Its budget comes from
+`VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` (1024 MiB by default), capped at twice
+the Engram table size on disk. Evicting the Clock cache releases the host
+reservation.
+
 ## Probes and shutdown
 
 - `GET /healthz` reports HTTP process liveness.

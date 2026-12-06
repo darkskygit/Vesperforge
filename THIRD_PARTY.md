@@ -18,6 +18,8 @@ source.
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile, and the segmented / double-buffered sorted NAX gather schedules (64/96/128-row tiles, 128-deep K steps, tile-on-x layout) for the GLM-5.3 prefill gate/up and down projections; license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
+| `tests/fixtures/deepseek41/chat_template_0909.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
+| `tests/fixtures/deepseek41/chat_template_1017.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 
 Every file under `native/vendor/` starts with `SPDX-License-Identifier:
 Apache-2.0` and records the SHA-256 of the upstream source it was taken from.
@@ -74,6 +76,7 @@ oMLX `0.8.4` (app build `3980`, commit
 | Hyper-connections and MoE, `native/text.cpp`, `native/text_weights.hpp` | `qwen4_exp/language.py`, `qwen3_5_moe/language.py`, MLX-LM `switch_layers.py` |
 | Q/K preparation, `native/flash_qk_prep.hpp` | oMLX `attn_fused.py` (Apache-2.0) |
 | MOSS-Image, `native/moss*.cpp` | ComfyUI `comfy/ldm/moss_image/model.py`, `comfy/text_encoders/moss_image.py`, `comfy/text_encoders/qwen35.py`, FLUX.2 latent unpacking in `comfy/ldm/models/autoencoder.py`; SGM Uniform Euler schedule with flow shift 5. Model and training configuration by [OpenMOSS](https://github.com/OpenMOSS/MOSS-Image) |
+| DeepSeek-V4.1-Flash model graph, sparse attention, MoE, Engram and DSML parser, `native/deepseek41*.{hpp,cpp}`, `src/deepseek41_*.rs`, `src/stream_parser.rs` | `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7` (MIT), `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02` (MIT) and Apple MLX `0.32.5` (MIT) |
 
 ### Source hashes
 
@@ -105,6 +108,13 @@ Paths relative to oMLX
 | `vendor/mlx_vlm/models/qwen4_exp/attn_fused.py` | `6ff5d5c5246c945df74a6f7fc04e8c309652848af9632e3b4148149faea3c893` |
 | `vendor/mlx_vlm/models/qwen4_exp/qsa_fast.py` | `72e5dba28c36cd6a4d25682cbb96acd3097111465e7d4c797be0a28fabbc96e3` |
 | `vendor/mlx_vlm/models/qwen4_exp/qsa_nax.py` | `a9329b45bcff249297c902b83c919488aeda4a820125ce983bae99d1373b8857` |
+
+Chat templates copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8a7`, MIT) and `deepseek-ai/DeepSeek-V4.1-Flash-1017` (`08c8657f02`, MIT):
+
+| Path | SHA-256 |
+| --- | --- |
+| `tests/fixtures/deepseek41/chat_template_0909.jinja` | `d959d804d5101b79a49b6ff1bf3c54cd5affa9a5a78c503d925f3090040b31c3` |
+| `tests/fixtures/deepseek41/chat_template_1017.jinja` | `95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d` |
 
 ### Vendored kernels
 

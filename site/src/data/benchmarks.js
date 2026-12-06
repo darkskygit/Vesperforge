@@ -25,6 +25,7 @@ export const engines = {
 const ABORTED = { aborted: true };
 
 const STOPS_1M = ["8K", "32K", "64K", "128K", "256K", "512K", "1M"];
+const STOPS_200K_DSV41 = ["8K", "32K", "64K", "128K", "200K"];
 const STOPS_GGUF = ["8K", "128K", "1M"];
 const STOPS_M5MAX_QWEN4 = ["8K", "32K", "128K", "256K"];
 const STOPS_M5MAX_Q27 = ["8K", "64K", "200K"];
@@ -56,16 +57,16 @@ function headlineRuns(scaling, extraRuns = {}) {
 
 const QWEN4_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "oMLX Lightning (speculative decoding enabled) was measured at 8K, 128K, 512K and 1M. inferd (exact, BF16 KV) ran with --agents 4 --context 1048576 --spill off at 8K, 128K and 1M, pre-allocating a 186.6 GiB pool at startup (physical footprint directly measured at 8K and 128K W=1 and 8K W=4, unprobed longer cells left blank). Dotted spans bridge unmeasured stops.",
+  note: "All seven single-session Vesperforge stops run on the same release binary with default 6-gram copy drafting, so decode speed varies slightly with real prompt-tail repetition across depths. oMLX Lightning (speculative decoding enabled) was measured at 8K, 128K, 512K and 1M. inferd (exact, BF16 KV) ran with --agents 4 --context 1048576 --spill off at 8K, 128K and 1M, pre-allocating a 186.6 GiB pool at startup (physical footprint directly measured at 8K and 128K W=1 and 8K W=4, unprobed longer cells left blank). Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 9287.2, decode: 212.0, memory: 34.6 },
-      { ctx: "32K", prefill: 9627.5, decode: 223.6, memory: 35.6 },
-      { ctx: "64K", prefill: 9424.3, decode: 220.5, memory: 37.9 },
-      { ctx: "128K", prefill: 8951.6, decode: 184.0, memory: 44.0 },
-      { ctx: "256K", prefill: 8158.4, decode: 222.4, memory: 46.8 },
-      { ctx: "512K", prefill: 6939.4, decode: 155.8, memory: 52.4 },
-      { ctx: "1M", prefill: 5367.3, decode: 185.2, memory: 64.0 },
+      { ctx: "8K", prefill: 9194.9, decode: 201.2, memory: 34.6 },
+      { ctx: "32K", prefill: 9608.9, decode: 192.4, memory: 35.6 },
+      { ctx: "64K", prefill: 9421.2, decode: 194.5, memory: 37.9 },
+      { ctx: "128K", prefill: 8947.7, decode: 172.2, memory: 43.8 },
+      { ctx: "256K", prefill: 8155.4, decode: 215.6, memory: 46.7 },
+      { ctx: "512K", prefill: 6939.7, decode: 160.3, memory: 52.5 },
+      { ctx: "1M", prefill: 5367.3, decode: 191.7, memory: 64.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 7481.3, decode: 122.4, memory: 36.1 },
@@ -137,16 +138,16 @@ const QWEN4_ULTRA_SCALING = {
 
 const FLASH_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
+  note: "All seven single-session Vesperforge stops run on the same release binary with default 6-gram copy drafting. oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 5164.6, decode: 123.5, memory: 103.2 },
-      { ctx: "32K", prefill: 5105.6, decode: 123.4, memory: 104.9 },
-      { ctx: "64K", prefill: 5018.9, decode: 125.3, memory: 107.1 },
-      { ctx: "128K", prefill: 4844.7, decode: 118.8, memory: 111.6 },
-      { ctx: "256K", prefill: 4557.8, decode: 112.2, memory: 115.1 },
-      { ctx: "512K", prefill: 4082.0, decode: 98.1, memory: 121.8 },
-      { ctx: "1M", prefill: 3433.3, decode: 129.5, memory: 133.9 },
+      { ctx: "8K", prefill: 4912.4, decode: 120.1, memory: 103.2 },
+      { ctx: "32K", prefill: 5085.6, decode: 123.9, memory: 104.9 },
+      { ctx: "64K", prefill: 5010.8, decode: 124.5, memory: 107.1 },
+      { ctx: "128K", prefill: 4842.3, decode: 118.7, memory: 111.0 },
+      { ctx: "256K", prefill: 4556.1, decode: 111.5, memory: 115.1 },
+      { ctx: "512K", prefill: 4080.7, decode: 103.0, memory: 121.4 },
+      { ctx: "1M", prefill: 3431.0, decode: 129.2, memory: 134.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 4943.9, decode: 117.3, memory: 103.3 },
@@ -194,6 +195,29 @@ const FLASH_ULTRA_SCALING = {
       null,
       null,
       { ctx: "1M", aborted: true },
+    ],
+  },
+};
+
+const DSV41_ULTRA_SCALING = {
+  stops: STOPS_200K_DSV41,
+  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags and 0.0 MiB host swap delta. Four-session scaling was measured at 8K and 200K (dotted span bridges intermediate stops), and lane 0 output matches single-session output byte for byte at both depths. oMLX 0.8.4 did not serve this checkpoint.",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 745.7, decode: 18.6, memory: 207.0 },
+      { ctx: "32K", prefill: 764.6, decode: 18.7, memory: 207.3 },
+      { ctx: "64K", prefill: 755.3, decode: 18.0, memory: 207.6 },
+      { ctx: "128K", prefill: 718.2, decode: 17.3, memory: 207.8 },
+      { ctx: "200K", prefill: 671.8, decode: 16.6, memory: 208.5 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 859.5, decode: 42.7, memory: 211.0 },
+      null,
+      null,
+      null,
+      { ctx: "200K", prefill: 697.5, decode: 31.8, memory: 216.5 },
     ],
   },
 };
@@ -386,6 +410,17 @@ export const machines = [
             omlx: { prefill: 1949.7, decode: 23.7, memory: 193.1 },
           },
         },
+      },
+      {
+        id: "deepseek41",
+        name: "DeepSeek-V4.1-Flash",
+        kind: "Mixture of experts",
+        inputs: "Text",
+        weights: "SafeTensors (MLX affine 2, 3, 4, 5, 6, 8-bit, mxfp8/mxfp4/nvfp4, BF16/FP16)",
+        context: "200K",
+        contextNote: "8K to 200K engineering sessions (3.0-bit MLX checkpoint)",
+        scaling: DSV41_ULTRA_SCALING,
+        runs: headlineRuns(DSV41_ULTRA_SCALING),
       },
       {
         id: "q27",

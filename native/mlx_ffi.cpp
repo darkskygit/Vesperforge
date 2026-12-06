@@ -67,7 +67,7 @@ extern "C" void vf_bench_flash_phase(bool decode, bool begin) noexcept {
     }
 }
 
-extern "C" bool vf_glm_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
+extern "C" bool vf_text_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
     try {
         mlx::core::synchronize(mlx::core::default_stream(mlx::core::Device::gpu));
         *previous = mlx::core::set_wired_limit(requested);
@@ -75,6 +75,10 @@ extern "C" bool vf_glm_wired_exchange(uint64_t requested, uint64_t* previous) no
     } catch (...) {
         return false;
     }
+}
+
+extern "C" bool vf_glm_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
+    return vf_text_wired_exchange(requested, previous);
 }
 
 namespace {

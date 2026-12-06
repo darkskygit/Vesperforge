@@ -1720,6 +1720,9 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             })
         })
         .transpose()?;
+    if checkpoint.deepseek41 {
+        load_policy::configure_deepseek41_wired(&path, options.streams)?;
+    }
     let mut model = policy.load.load_batch(&path, options.streams, configure_cache)?;
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;

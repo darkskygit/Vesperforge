@@ -14,7 +14,7 @@
 use std::{
     collections::BTreeMap,
     ffi::{CString, c_char, c_void},
-    fs,
+    fs::{self, File},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::{
     moss_lora::{PristineSource, Sha256, SafetensorsTensorMeta, hex_sha256},
     quant_config::{Mode, QuantSpec, Quantization, Source, with_expert_banks},
+    weight_digest::{self, RegionKey},
 };
 
 /// MLX keeps at most this many freed bytes cached while a checkpoint converts.
@@ -252,28 +253,15 @@ fn canonical(name: &str, accepts: &dyn Fn(&str) -> bool) -> Option<String> {
 /// before native MLX execution. Native MLX checkpoints return `false` with zero payload I/O.
 pub(crate) fn needs_hf_normalization(
     path: &Path,
+    quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
     is_glm: bool,
 ) -> Result<bool, String> {
-    let (reader, _) = Reader::open(path)?;
-    let tensors = reader.tensors();
-    for (&name, located) in &tensors {
-        if !accepts(name) && canonical(name, accepts).is_some() {
-            return Ok(true);
-        }
-        if name.contains(".experts.gate_up_proj") || name.contains(".experts.down_proj") {
-            return Ok(true);
-        }
-        if !is_glm
-            && name.ends_with("conv1d.weight")
-            && located.meta.shape.len() == 3
-            && located.meta.shape[1] == 1
-            && located.meta.shape[2] > 1
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(normalization_candidate(quant) && Reader::open(path)?.needs_hf_normalization(accepts, is_glm))
+}
+
+fn normalization_candidate(quant: &Quantization) -> bool {
+    quant.defaults.is_none() && quant.overrides.is_empty()
 }
 
 /// Tensors that only quantized activations use. MLX runs BF16 activations.
@@ -285,14 +273,20 @@ fn activation_scale(name: &str) -> bool {
 
 struct Reader {
     shards: Vec<PristineSource>,
+    files: Vec<String>,
+    versions: Vec<RegionKey>,
 }
 
 impl Reader {
-    fn open(path: &Path) -> Result<(Self, Vec<String>), String> {
-        let index = path.join("model.safetensors.index.json");
-        let mut files: Vec<String> = if index.exists() {
-            let raw: Value = serde_json::from_slice(&fs::read(&index).map_err(|e| e.to_string())?)
-                .map_err(|err| format!("{}: {err}", index.display()))?;
+    fn open(path: &Path) -> Result<Self, String> {
+        let index = read_index(path)?;
+        Self::from_index(path, index.as_deref())
+    }
+
+    fn from_index(path: &Path, index: Option<&[u8]>) -> Result<Self, String> {
+        let files = if let Some(index) = index {
+            let raw: Value = serde_json::from_slice(index)
+                .map_err(|err| format!("{}: {err}", path.join("model.safetensors.index.json").display()))?;
             let map = raw
                 .get("weight_map")
                 .and_then(Value::as_object)
@@ -305,19 +299,50 @@ impl Reader {
         } else {
             vec!["model.safetensors".into()]
         };
-        for file in &files {
-            let shard = Path::new(file);
+        let mut shards = Vec::with_capacity(files.len());
+        let mut versions = Vec::with_capacity(files.len());
+        for name in &files {
+            let shard = Path::new(name);
             if shard.components().count() != 1
                 || shard.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
             {
-                return Err(format!("invalid checkpoint shard name {file:?}"));
+                return Err(format!("invalid checkpoint shard name {name:?}"));
+            }
+            let shard = path.join(shard);
+            let file = File::open(&shard).map_err(|err| format!("{}: {err}", shard.display()))?;
+            versions.push(file_version(&file, &shard)?);
+            shards.push(PristineSource::from_file(shard, file).map_err(|err| err.to_string())?);
+        }
+        Ok(Self { shards, files, versions })
+    }
+
+    fn regions(&self) -> Vec<(&File, u64, u64)> {
+        self.shards.iter().map(|source| {
+            let header = source.header();
+            (source.file(), header.data_start, header.file_len)
+        }).collect()
+    }
+
+    fn verify_versions(&self) -> Result<(), String> {
+        for (source, version) in self.shards.iter().zip(&self.versions) {
+            if file_version(source.file(), source.path())? != *version {
+                return Err(format!("{}: checkpoint shard changed during conversion", source.path().display()));
             }
         }
-        let shards = files
-            .iter()
-            .map(|file| PristineSource::open(path.join(file)).map_err(|err| err.to_string()))
-            .collect::<Result<_, _>>()?;
-        Ok((Self { shards }, std::mem::take(&mut files)))
+        Ok(())
+    }
+
+    fn needs_hf_normalization(&self, accepts: &dyn Fn(&str) -> bool, is_glm: bool) -> bool {
+        self.tensors().iter().any(|(&name, located)| {
+            (!accepts(name) && canonical(name, accepts).is_some())
+                || name.contains(".experts.gate_up_proj")
+                || name.contains(".experts.down_proj")
+                || (!is_glm
+                    && name.ends_with("conv1d.weight")
+                    && located.meta.shape.len() == 3
+                    && located.meta.shape[1] == 1
+                    && located.meta.shape[2] > 1)
+        })
     }
 
     fn tensors(&self) -> BTreeMap<&str, Located<'_>> {
@@ -361,6 +386,20 @@ impl Reader {
         self.shards[located.shard].read_tensor_into(name, &mut bytes).map_err(|err| err.to_string())?;
         Ok(f32::from_le_bytes(bytes))
     }
+}
+
+fn read_index(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let index = path.join("model.safetensors.index.json");
+    match fs::read(&index) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{}: {err}", index.display())),
+    }
+}
+
+fn file_version(file: &File, path: &Path) -> Result<RegionKey, String> {
+    let meta = file.metadata().map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok(RegionKey::from_metadata(&meta, 0, meta.len()))
 }
 
 fn dtype_code(raw: &str) -> Option<i32> {
@@ -622,17 +661,13 @@ impl Drop for CacheLimit {
 pub(crate) type Layouts = BTreeMap<String, QuantSpec>;
 
 fn run(
-    path: &Path,
+    reader: &Reader,
     quant: &Quantization,
-    accepts: &dyn Fn(&str) -> bool,
+    plan: Plan,
     target: Target,
-    host_bytes: u64,
     sink: &mut dyn FnMut(&Batch, bool) -> Result<(), String>,
-) -> Result<(Layouts, Target), String> {
-    let (reader, _) = Reader::open(path)?;
+) -> Result<Layouts, String> {
     let tensors = reader.tensors();
-    let plan = plan(quant, &tensors, accepts)?;
-    let target = target.pick(&plan.sizes, host_bytes);
     let _limit = CacheLimit::set(CACHE_LIMIT)?;
     let batch = Batch::new()?;
     let mut layouts = Layouts::new();
@@ -722,10 +757,10 @@ fn run(
         }
         sink(&batch, done + 1 == total)?;
     }
-    Ok((with_expert_banks(layouts)?, target))
+    with_expert_banks(layouts)
 }
 
-/// Provable header-only lower bound on the post-conversion resident weight bytes of a packed
+/// Provable header-only lower bound on the post-conversion resident weight bytes of a
 /// Hugging Face SafeTensors checkpoint, filtered by the same `accepts` predicate and target
 /// selection model as conversion.
 /// Returns `Ok(None)` when the checkpoint does not require load-time conversion.
@@ -737,10 +772,18 @@ pub fn estimated_resident_bytes(
     host_bytes: u64,
 ) -> Result<Option<u64>, String> {
     let quant = Quantization::from_config(raw_config)?;
-    if !quant.source.needs_conversion() {
+    let reader = if quant.source.needs_conversion() {
+        Reader::open(path)?
+    } else if normalization_candidate(&quant) {
+        let reader = Reader::open(path)?;
+        let is_glm = raw_config.get("model_type").and_then(Value::as_str) == Some("glm5_next");
+        if !reader.needs_hf_normalization(accepts, is_glm) {
+            return Ok(None);
+        }
+        reader
+    } else {
         return Ok(None);
-    }
-    let (reader, _) = Reader::open(path)?;
+    };
     let tensors = reader.tensors();
     let plan = plan(&quant, &tensors, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
@@ -764,7 +807,10 @@ pub(crate) fn stream(
         batch.clear();
         Ok(())
     };
-    let (layouts, picked) = run(path, quant, accepts, target, host_bytes, &mut sink)?;
+    let reader = Reader::open(path)?;
+    let plan = plan(quant, &reader.tensors(), accepts)?;
+    let picked = target.pick(&plan.sizes, host_bytes);
+    let layouts = run(&reader, quant, plan, picked, &mut sink)?;
     Ok((layouts, picked, loaded_bytes))
 }
 
@@ -824,69 +870,70 @@ fn hash_job(hasher: &mut Sha256, job: &Job) {
     }
 }
 
-/// The cache directory for `path`, `quant`, `accepts` and `target`: a SHA-256 over the
-/// conversion recipe, quantization settings, tensor selection plan, checkpoint configuration,
-/// shard headers and full shard payload digests.
+/// Source files and conversion plan bound to one cache key.
+struct CacheInput<'a> {
+    reader: Reader,
+    config: Value,
+    quant: &'a Quantization,
+    plan: Plan,
+    picked: Target,
+    digests: Vec<[u8; 32]>,
+    key: String,
+}
+
+impl<'a> CacheInput<'a> {
+    fn open(
+        path: &Path,
+        quant: &'a Quantization,
+        accepts: &dyn Fn(&str) -> bool,
+        target: Target,
+        host_bytes: u64,
+        cache: &Path,
+    ) -> Result<Self, String> {
+        let config_bytes = fs::read(path.join("config.json")).map_err(|err| err.to_string())?;
+        let config: Value = serde_json::from_slice(&config_bytes).map_err(|err| err.to_string())?;
+        if !config.is_object() || Quantization::from_config(&config)? != *quant {
+            return Err("checkpoint quantization config changed before conversion".into());
+        }
+        let index = read_index(path)?;
+        let reader = Reader::from_index(path, index.as_deref())?;
+        let plan = plan(quant, &reader.tensors(), accepts)?;
+        let digests = weight_digest::digest_files(&reader.regions(), Some(cache))
+            .map_err(|err| err.to_string())?;
+        reader.verify_versions()?;
+        let key = cache_key(&reader, &config_bytes, index.as_deref(), &plan, &digests, accepts, target, host_bytes);
+        let picked = target.pick(&plan.sizes, host_bytes);
+        Ok(Self { reader, config, quant, plan, picked, digests, key })
+    }
+}
+
 fn cache_key(
-    path: &Path,
-    quant: &Quantization,
+    reader: &Reader,
+    config: &[u8],
+    index: Option<&[u8]>,
+    plan: &Plan,
+    digests: &[[u8; 32]],
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
     host_bytes: u64,
-    cache: Option<&Path>,
-) -> Result<String, String> {
+) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"vf-quant-cache-v3\0");
+    hasher.update(b"vf-quant-cache-v4\0");
     hasher.update(target.name().as_bytes());
     hasher.update(&[0]);
     if target == Target::Auto {
         hasher.update(&host_bytes.to_le_bytes());
     }
-    match quant.defaults {
-        Some(spec) => {
-            hasher.update(&[1]);
-            crate::session_cache::hash_quant_spec(&mut hasher, spec);
-        }
-        None => hasher.update(&[0]),
-    }
-    crate::session_cache::hash_quant_source(&mut hasher, &quant.source);
-    hasher.update(&(quant.overrides.len() as u64).to_le_bytes());
-    for (prefix, spec) in &quant.overrides {
-        hash_optional_str(&mut hasher, Some(prefix));
-        match spec {
-            Some(spec) => {
-                hasher.update(&[1]);
-                crate::session_cache::hash_quant_spec(&mut hasher, *spec);
-            }
-            None => hasher.update(&[0]),
-        }
-    }
-    let config = fs::read(path.join("config.json")).map_err(|err| err.to_string())?;
     hasher.update(&(config.len() as u64).to_le_bytes());
-    hasher.update(&config);
-    let index_path = path.join("model.safetensors.index.json");
-    if index_path.is_file() {
-        let index = fs::read(&index_path).map_err(|err| err.to_string())?;
+    hasher.update(config);
+    if let Some(index) = index {
         hasher.update(&[1]);
         hasher.update(&(index.len() as u64).to_le_bytes());
-        hasher.update(&index);
+        hasher.update(index);
     } else {
         hasher.update(&[0]);
     }
-    let (reader, files) = Reader::open(path)?;
-    let tensors = reader.tensors();
-    let shard_paths: Vec<PathBuf> = files.iter().map(|file| path.join(file)).collect();
-    let regions: Vec<_> = shard_paths
-        .iter()
-        .zip(&reader.shards)
-        .map(|(shard_path, source)| {
-            let header = source.header();
-            crate::weight_digest::Region::new(shard_path, header.data_start, header.file_len)
-        })
-        .collect();
-    let shard_digests = crate::weight_digest::digest_regions(&regions, cache)
-        .map_err(|err| err.to_string())?;
-    for ((file, source), digest) in files.iter().zip(&reader.shards).zip(shard_digests) {
+    for ((file, source), digest) in reader.files.iter().zip(&reader.shards).zip(digests) {
         hasher.update(file.as_bytes());
         hasher.update(&[0]);
         let header = source.header();
@@ -905,9 +952,8 @@ fn cache_key(
             hasher.update(&[u8::from(accepts(name))]);
             hash_optional_str(&mut hasher, canonical(name, accepts).as_deref());
         }
-        hasher.update(&digest);
+        hasher.update(digest);
     }
-    let plan = plan(quant, &tensors, accepts)?;
     hasher.update(&plan.sizes.kept.to_le_bytes());
     hasher.update(&plan.sizes.decoded.to_le_bytes());
     hasher.update(&(plan.jobs.len() as u64).to_le_bytes());
@@ -915,7 +961,7 @@ fn cache_key(
         hasher.update(&(*shard as u64).to_le_bytes());
         hash_job(&mut hasher, job);
     }
-    Ok(hex_sha256(&hasher.finalize()))
+    hex_sha256(&hasher.finalize())
 }
 
 fn sync_file(path: &Path) -> Result<(), String> {
@@ -1082,7 +1128,12 @@ pub fn cached(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let key = cache_key(path, quant, accepts, target, host_bytes, Some(cache))?;
+    let input = CacheInput::open(path, quant, accepts, target, host_bytes, cache)?;
+    cache_input(input, cache)
+}
+
+fn cache_input(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
+    let CacheInput { reader, config, quant, plan, picked, digests, key } = input;
     let done = cache.join(&key);
     if done.join("READY").is_file() {
         return Ok(done);
@@ -1119,14 +1170,17 @@ pub fn cached(
         batch.clear();
         Ok(())
     };
-    let (layouts, picked) = run(path, quant, accepts, target, host_bytes, &mut flush)?;
-    let raw: Value = serde_json::from_slice(
-        &fs::read(path.join("config.json")).map_err(|err| err.to_string())?,
-    )
-    .map_err(|err| err.to_string())?;
+    let layouts = run(&reader, quant, plan, picked, &mut flush)?;
+    // The digest checks the payload. The file version also catches a write that was
+    // undone after conversion read the changed bytes.
+    let verified = weight_digest::verify_files(&reader.regions()).map_err(|err| err.to_string())?;
+    if verified != digests {
+        return Err("checkpoint shard payload changed during conversion".into());
+    }
+    reader.verify_versions()?;
     let index = json!({"metadata": {"conversion_target": picked.name()}, "weight_map": weight_map});
     write_synced(&work.join("model.safetensors.index.json"), index.to_string().as_bytes())?;
-    let config = converted_config(&raw, &layouts);
+    let config = converted_config(&config, &layouts);
     write_synced(&work.join("config.json"), config.to_string().as_bytes())?;
     write_synced(&work.join("READY"), key.as_bytes())?;
     if done.join("READY").is_file() {
@@ -1580,8 +1634,12 @@ mod tests {
             ]];
             write_checkpoint(&dir, json!({}), shards);
             let accepts_mtp = |name: &str| accepts(name) || name.starts_with("language_model.mtp.");
-            assert!(needs_hf_normalization(&dir, &accepts_mtp, false).unwrap());
+            assert!(needs_hf_normalization(&dir, &Quantization::default(), &accepts_mtp, false).unwrap());
             assert_eq!(canonical("mtp.fc.weight", &accepts_mtp).as_deref(), Some("language_model.mtp.fc.weight"));
+            assert_eq!(
+                estimated_resident_bytes(&dir, &json!({}), &accepts_mtp, Target::Bf16, 64 * GIB).unwrap(),
+                Some((32 + 2 * 16 * 64 + 64 * 128) * 2),
+            );
 
             let fp8_dir = scratch("hf-fp8-3d");
             let fp8_shards = vec![vec![
@@ -1738,6 +1796,69 @@ mod tests {
         }
 
         #[test]
+        fn quant_convert_cold_cache_never_publishes_replaced_shard_under_original_key() {
+            let dir = scratch("replace-source");
+            let cache = scratch("replace-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let name = "language_model.model.embed_tokens.weight";
+            let original = halves(&[0x3f80, 0x4000]);
+            let replacement = halves(&[0x4040, 0x4080]);
+            let cfg = json!({"model_type": "synthetic", "max_position_embeddings": 4096});
+            write_checkpoint(&dir, cfg, vec![vec![tensor(name, "BF16", &[1, 2], original.clone())]]);
+            let quant = Quantization::default();
+            let input = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let done = cache.join(&input.key);
+
+            let next = dir.join("replacement.safetensors");
+            write_shard(&next, &[tensor(name, "BF16", &[1, 2], replacement.clone())]);
+            fs::rename(next, dir.join("model-00001-of-00001.safetensors")).unwrap();
+            match cache_input(input, &cache) {
+                Ok(published) => {
+                    assert_eq!(published, done);
+                    assert_eq!(read_cache(&published)[name].2, original);
+                }
+                Err(error) => {
+                    assert!(error.contains("checkpoint shard changed"), "{error}");
+                    assert!(!done.exists());
+                }
+            }
+
+            let current = cached(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            assert_ne!(current, done);
+            assert_eq!(read_cache(&current)[name].2, replacement);
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+        }
+
+        #[test]
+        fn quant_convert_cold_cache_rejects_in_place_shard_write_and_cleans_staging() {
+            use std::os::unix::fs::FileExt;
+
+            let dir = scratch("overwrite-source");
+            let cache = scratch("overwrite-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let name = "language_model.model.embed_tokens.weight";
+            write_checkpoint(&dir, json!({}), vec![vec![
+                tensor(name, "BF16", &[1, 2], halves(&[0x3f80, 0x4000])),
+            ]]);
+            let quant = Quantization::default();
+            let input = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let done = cache.join(&input.key);
+
+            let source = &input.reader.shards[0];
+            let writer = fs::OpenOptions::new().write(true).open(source.path()).unwrap();
+            writer.write_all_at(&halves(&[0x4040, 0x4080]), source.header().data_start).unwrap();
+            writer.sync_all().unwrap();
+
+            let err = cache_input(input, &cache).unwrap_err();
+            assert!(err.contains("checkpoint shard payload changed"), "{err}");
+            assert!(!done.exists());
+            assert!(fs::read_dir(&cache).unwrap().all(|entry| !entry.unwrap().path().is_dir()));
+            fs::remove_dir_all(dir).unwrap();
+            fs::remove_dir_all(cache).unwrap();
+        }
+
+        #[test]
         fn quant_convert_cache_key_catches_interior_byte_edit_and_mtime_rollback() {
             use std::io::{Seek, SeekFrom};
             use std::os::unix::fs::MetadataExt;
@@ -1763,7 +1884,7 @@ mod tests {
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
             )
             .unwrap();
-            let baseline = cache_key(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, Some(&cache)).unwrap();
+            let baseline = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
 
             let shard_path = dir.join("model-00001-of-00001.safetensors");
             let header = crate::moss_lora::SafetensorsHeader::read(&shard_path).unwrap();
@@ -1784,7 +1905,7 @@ mod tests {
             assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
             assert_ne!((after.ctime(), after.ctime_nsec()), old_ctime);
 
-            let edited = cache_key(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, Some(&cache)).unwrap();
+            let edited = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
             assert_ne!(edited, baseline);
 
             let _ = fs::remove_dir_all(&dir);
@@ -1951,7 +2072,7 @@ mod tests {
                 assert!(est_q8 <= loaded_q8, "case={case} q8 pre-load lower bound must never exceed adopted");
 
                 // Auto selection sees ONLY accepted tensors and never double-counts kept + decoded.
-                let (reader, _) = Reader::open(&dir).unwrap();
+                let reader = Reader::open(&dir).unwrap();
                 let tensors = reader.tensors();
                 let filtered = plan(&quant, &tensors, &*model_accepts).unwrap();
                 let upper = Target::Bf16.estimated_bytes(&filtered.sizes);

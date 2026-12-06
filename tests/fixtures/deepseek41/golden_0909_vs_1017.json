@@ -1,0 +1,46 @@
+{
+  "effort_none": {
+    "messages": [
+      { "role": "user", "content": "Hello" }
+    ],
+    "reasoning_effort": "none",
+    "rendered_1017": "<｜begin▁of▁sentence｜><｜User｜>Hello<｜Assistant｜></think>",
+    "error_0909_contains": "Invalid reasoning effort"
+  },
+  "effort_medium": {
+    "messages": [
+      { "role": "user", "content": "Hello" }
+    ],
+    "reasoning_effort": "medium",
+    "rendered_0909": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 62 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>",
+    "rendered_1017": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Hello<｜Assistant｜><think>"
+  },
+  "effort_minimal_xhigh_max": {
+    "minimal": 50,
+    "low": 50,
+    "medium": 75,
+    "high": 75,
+    "xhigh": 75,
+    "max": 100
+  },
+  "multiturn_tool_loop": {
+    "messages": [
+      { "role": "user", "content": "Old question" },
+      { "role": "assistant", "reasoning_content": "Old thought", "content": "Old answer" },
+      { "role": "user", "content": "Check weather in Paris and Tokyo" },
+      {
+        "role": "assistant",
+        "reasoning_content": "Need both cities",
+        "content": "",
+        "tool_calls": [
+          { "id": "c1", "function": { "name": "weather", "arguments": { "city": "Paris" } } },
+          { "id": "c2", "function": { "name": "weather", "arguments": { "city": "Tokyo", "days": 2 } } }
+        ]
+      },
+      { "role": "tool", "tool_call_id": "c2", "content": "Tokyo: 18C" },
+      { "role": "tool", "tool_call_id": "c1", "content": "Paris: 12C" }
+    ],
+    "rendered_0909": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Old question<｜Assistant｜></think>Old answer<｜end▁of▁sentence｜><｜User｜>Check weather in Paris and Tokyo<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 12C</tool_result>\n\n<tool_result>Tokyo: 18C</tool_result><｜Assistant｜><think>",
+    "rendered_1017": "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>Old question<｜Assistant｜></think>Old answer<｜end▁of▁sentence｜><｜User｜>Check weather in Paris and Tokyo<｜Assistant｜><think>Need both cities</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>Paris: 12C</tool_result>\n\n<tool_result>Tokyo: 18C</tool_result><｜Assistant｜><think>"
+  }
+}

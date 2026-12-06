@@ -708,9 +708,17 @@ impl PristineSource {
             path: path.clone(),
             source,
         })?;
+        Self::from_file(path, file)
+    }
+
+    pub(crate) fn from_file(path: PathBuf, file: File) -> Result<Self, LoraError> {
         enable_nocache(&file, &path)?;
         let header = SafetensorsHeader::read_from_fd(&file, &path)?;
         Ok(Self { path, file, header })
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
     }
 
     pub fn path(&self) -> &Path {

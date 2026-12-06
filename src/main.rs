@@ -412,6 +412,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
+    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
     let policy = load_policy::resolve(
         &LoadPolicyInput {
             entry: Entry::Prompt,
@@ -420,7 +421,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
-        &gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf),
+        &checkpoint,
         &EnvKnobs::from_env(),
     );
     let wired = match wired {
@@ -431,6 +432,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         None => None,
     };
     let wired = wired.map(glm_wired::Budget::enter).transpose()?;
+    if checkpoint.deepseek41 {
+        load_policy::configure_deepseek41_wired(&model_path, 1)?;
+    }
     if let Some(bytes) = policy.cache_limit_bytes {
         load_policy::exchange_cache_limit(bytes)?;
     }

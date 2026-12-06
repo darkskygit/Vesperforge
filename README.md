@@ -52,6 +52,7 @@ everywhere.
 | Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, sharded), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
+| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), `mxfp8`/`mxfp4`/`nvfp4`, or `BF16`/`FP16` SafeTensors |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
@@ -91,12 +92,14 @@ notes.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 5,367.3 | 185.18 | 64.04 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 1 | 5,367.3 | 191.65 | 63.95 | 5,325.7 | 90.57 | 96.53 |
 | Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
-| Qwen3.8-Flash-Next | 1M | 1 | 3,433.3 | 129.50 | 133.94 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 1 | 3,431.0 | 129.22 | 133.95 | 3,408.0 | 65.41 | 163.46 |
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| DeepSeek-V4.1-Flash | 200K | 1 | 671.8 | 16.62 | 208.52 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 4 | 697.5 | 31.83 (32.00) | 216.45 | — | — | — |
 | Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |
 | Qwen3.8-27B | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 | 833.1 | 5.21 (21.90) | 105.61 |
 
@@ -129,7 +132,7 @@ cells were not separately probed (`—`).
 
 | Checkpoint | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --- | --: | --: | --: | --: |
-| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,367.3 | 185.2 | 64.0 |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,367.3 | 191.7 | 64.0 |
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 1 | 4,989.7 | 43.1 | 83.6 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 1 | 2,205.3 | 157.0 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 1 | 2,222.2 | 158.0 | — |
@@ -301,7 +304,7 @@ ephemeral state and `response.interrupt`), `POST /v1/chat/completions`,
 concurrent batched text scheduling (shared ragged cohort prefill, `2W` MTP
 decode verification, per-lane non-finite isolation on plain decode and
 Flash/Qwen4 MTP, and incremental lane memory reservation), streaming parallel
-tool calls across all four text dialects,
+tool calls across all five text dialects (including DeepSeek DSML),
 JSON Schema constrained decoding, `POST /v1/images/generations`,
 `POST /vf/v1/images/upscale` and asynchronous `/vf/v1/image-jobs`. See
 [`docs/text-api.md`](docs/text-api.md), [`docs/runtime.md`](docs/runtime.md)

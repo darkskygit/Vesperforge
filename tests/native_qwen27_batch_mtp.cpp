@@ -1,7 +1,7 @@
 // Synthetic GPU parity and timing for the Qwen27 verification ABI.
 // Compile text.cpp through this translation unit to inspect the logical cache state:
 //   clang++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_batch_mtp.cpp \
+//     -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_qwen27_batch_mtp.cpp \
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -framework Foundation -framework Metal -o native_qwen27_batch_mtp
 // Run again with VESPERFORGE_HOST_VERIFY_READOUT=1 to cover host readout.

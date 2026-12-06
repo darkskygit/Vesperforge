@@ -10,7 +10,7 @@
 //   (no command runs both)
 //
 // c++ -std=c++20 -O2 -Inative -Itests -isystem "$MLX_ROOT/include" \
-//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_sampling_readout.cpp \
+//   -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_sampling_readout.cpp \
 //   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -framework Foundation \
 //   -framework Metal -o target/native_sampling_readout
 

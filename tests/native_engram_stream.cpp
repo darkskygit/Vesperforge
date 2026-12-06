@@ -1,7 +1,7 @@
 // Deterministic parity and mid-run live eviction tests for PLE/Engram and GLM streaming (GPU).
 //
 // c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
-//   tests/native_engram_stream.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//   native/deepseek41.cpp tests/native_engram_stream.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //   -framework Foundation -framework Metal -o target/native_engram_stream
 // target/native_engram_stream
 

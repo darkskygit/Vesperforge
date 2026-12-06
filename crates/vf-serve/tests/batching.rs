@@ -102,6 +102,7 @@ impl TextEngineBackend for Backend {
                 per_token: number("bytes", 0),
                 step_tokens: number("step", 16),
                 max_tokens: prompt as u64 + limit,
+                deepseek41: None,
             },
             run: Box::new(Echo {
                 id: request.id,

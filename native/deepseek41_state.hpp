@@ -1,0 +1,944 @@
+#pragma once
+
+// DeepSeek-V4.1 configuration, GPU-paged CSA2 global KV/index pools, GPU-paged
+// COW sliding-window rings, ratio-2 pending GPU state, GPU cone midpoint buffer,
+// and two-level TurnMark / StepMark transaction state.
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vf::dsv41 {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+inline constexpr int kDefaultGlobalPageRows = 4096;
+inline constexpr int kDefaultRingSlack = 8;
+inline constexpr int kEngramHistoryLen = 3;
+
+struct Config {
+    int vocab_size = 129280;
+    int hidden_size = 5120;
+    int num_layers = 40;
+    int num_heads = 64;
+    int head_dim = 512;
+    int rope_head_dim = 64;
+    int q_lora_rank = 1280;
+    int o_groups = 8;
+    int o_lora_rank = 1024;
+    int window_size = 128;
+
+    int moe_experts = 384;
+    int moe_topk = 6;
+    int moe_inter_dim = 2304;
+    int shared_experts = 1;
+    float route_scale = 1.5f;
+    float gate_temp = 1.0f;
+    bool norm_topk_prob = true;
+    float swiglu_limit = 10.0f;
+
+    int hc_mult = 4;
+    int hc_sinkhorn_iters = 20;
+    float hc_eps = 1e-6f;
+    float norm_eps = 1e-20f;
+
+    int index_n_heads = 32;
+    int index_head_dim = 128;
+    int index_topk = 512;
+    int candidate_source_layer = 20;
+    int candidate_topk_blocks = 2048;
+    int candidate_block_size = 8;
+
+    float rope_theta = 10000.0f;
+    float compress_rope_theta = 160000.0f;
+    int original_max_position_embeddings = 65536;
+    float rope_factor = 16.0f;
+    int beta_fast = 32;
+    int beta_slow = 1;
+
+    int max_position_embeddings = 1048576;
+
+    // Topology vectors (parameterized so 40-layer production and 4-layer mini share one code path).
+    std::vector<int> compress_ratios;
+    std::vector<int> kv_sources;
+    std::vector<int> index_sources;
+    std::vector<int> engram_layers;
+    int engram_n_cols = 24;
+    int engram_head_dim = 256;
+    int engram_pad_id = 2;
+
+    // Paged storage geometry and cone midpoint rows.
+    int global_page_rows = kDefaultGlobalPageRows;
+    int swa_ring_size = 136;  // window_size + 8 slack for zero-copy verify
+    int cone_rows = 2668;     // window_size + (num_layers - candidate_source_layer) * (window_size - 1)
+
+    int swa_main_group_size = 32;
+    int global_kv_group_size = 16;
+    int index_k_group_size = 32;
+
+    static Config production_40() {
+        Config c;
+        c.compress_ratios.assign(40, 1);
+        c.compress_ratios[0] = 0;
+        c.compress_ratios[1] = 0;
+        for (int l = 2; l < 20; ++l) {
+            c.compress_ratios[l] = 2;
+        }
+        c.kv_sources = {2, 8, 14, 20};
+        c.index_sources = {2, 8, 14, 20, 24, 28, 32, 36};
+        c.engram_layers = {1, 14};
+        c.candidate_source_layer = 20;
+        c.swa_ring_size = c.window_size + kDefaultRingSlack;
+        c.cone_rows = 2668;
+        return c;
+    }
+
+    static Config mini_4() {
+        Config c;
+        c.vocab_size = 256;
+        c.hidden_size = 64;
+        c.num_layers = 4;
+        c.num_heads = 8;
+        c.head_dim = 64;
+        c.rope_head_dim = 32;
+        c.q_lora_rank = 64;
+        c.o_groups = 2;
+        c.o_lora_rank = 32;
+        c.window_size = 8;
+        c.moe_experts = 8;
+        c.moe_topk = 2;
+        c.moe_inter_dim = 64;
+        c.shared_experts = 1;
+        c.route_scale = 1.5f;
+        c.swiglu_limit = 10.0f;
+        c.hc_mult = 4;
+        c.hc_sinkhorn_iters = 20;
+        c.hc_eps = 1e-6f;
+        c.norm_eps = 1e-20f;
+        c.index_n_heads = 4;
+        c.index_head_dim = 64;
+        c.index_topk = 8;
+        c.candidate_source_layer = 2;
+        c.candidate_topk_blocks = 4;
+        c.candidate_block_size = 4;
+        c.rope_theta = 10000.0f;
+        c.compress_rope_theta = 160000.0f;
+        c.original_max_position_embeddings = 64;
+        c.rope_factor = 4.0f;
+        c.beta_fast = 32;
+        c.beta_slow = 1;
+        c.max_position_embeddings = 2048;
+        // Layer 0: SWA only (ratio 0)
+        // Layer 1: ratio 2 owner + Engram
+        // Layer 2: ratio 1 owner + candidate source (midpoint)
+        // Layer 3: ratio 1 reindex consumer using Layer 2's pool and candidates
+        c.compress_ratios = {0, 2, 1, 1};
+        c.kv_sources = {1, 2};
+        c.index_sources = {1, 2, 3};
+        c.engram_layers = {1};
+        c.engram_n_cols = 4;
+        c.engram_head_dim = 32;
+        c.engram_pad_id = 2;
+        c.global_page_rows = 32;
+        c.swa_ring_size = 16;
+        c.cone_rows = 22;
+        return c;
+    }
+
+    int compress_ratio(int layer) const {
+        if (layer < 0 || layer >= static_cast<int>(compress_ratios.size())) {
+            throw std::out_of_range("layer index out of range for compress_ratios");
+        }
+        return compress_ratios[layer];
+    }
+
+    bool is_kv_source(int layer) const {
+        return std::find(kv_sources.begin(), kv_sources.end(), layer) != kv_sources.end();
+    }
+
+    bool is_index_source(int layer) const {
+        return std::find(index_sources.begin(), index_sources.end(), layer) != index_sources.end();
+    }
+
+    bool has_engram(int layer) const {
+        return std::find(engram_layers.begin(), engram_layers.end(), layer) != engram_layers.end();
+    }
+
+    int kv_source_index(int layer) const {
+        int owner = -1;
+        for (int idx = 0; idx < static_cast<int>(kv_sources.size()); ++idx) {
+            if (kv_sources[idx] <= layer) {
+                owner = idx;
+            }
+        }
+        return owner;
+    }
+
+    int engram_layer_index(int layer) const {
+        for (int idx = 0; idx < static_cast<int>(engram_layers.size()); ++idx) {
+            if (engram_layers[idx] == layer) {
+                return idx;
+            }
+        }
+        return -1;
+    }
+
+    int packed_global_kv_bytes_per_row() const {
+        return head_dim / 2 + head_dim / global_kv_group_size;
+    }
+
+    int packed_index_k_bytes_per_row() const {
+        return index_head_dim / 2 + index_head_dim / index_k_group_size;
+    }
+
+    int packed_swa_bytes_per_row() const {
+        return head_dim + head_dim / swa_main_group_size;
+    }
+
+    void validate() const {
+        if (num_layers <= 0 || hidden_size <= 0 || num_heads <= 0 || head_dim <= 0) {
+            throw std::invalid_argument("invalid model dimensions");
+        }
+        if (static_cast<int>(compress_ratios.size()) < num_layers) {
+            throw std::invalid_argument("compress_ratios shorter than num_layers");
+        }
+        if (head_dim % global_kv_group_size != 0 || head_dim % swa_main_group_size != 0 ||
+            index_head_dim % index_k_group_size != 0) {
+            throw std::invalid_argument("head dimensions must align with quantization group sizes");
+        }
+        if (rope_head_dim <= 0 || rope_head_dim > head_dim || rope_head_dim > index_head_dim ||
+            (rope_head_dim % 2) != 0) {
+            throw std::invalid_argument("invalid rope_head_dim");
+        }
+        if (num_heads % o_groups != 0) {
+            throw std::invalid_argument("num_heads must be divisible by o_groups");
+        }
+        if (swa_ring_size < window_size) {
+            throw std::invalid_argument("swa_ring_size must be at least window_size");
+        }
+        if (global_page_rows <= 0 || max_position_embeddings <= 0) {
+            throw std::invalid_argument("invalid paging or position limit");
+        }
+    }
+};
+
+// GPU-resident growing contiguous slab for one CSA2 KV owner layer ([2, 8, 14, 20]).
+// Starts at 0 rows (never preallocates max_position_embeddings) and grows on demand
+// (page_rows -> 2x -> 4x -> 8x -> 16x, then +16x steps, clamped to max_rows_).
+// main_view(count) and index_view(count) are always O(1) zero-copy mx::slice calls.
+struct GlobalKvSlab {
+    Array main_bytes;
+    Array index_bytes;
+    int capacity_rows = 0;
+
+    GlobalKvSlab(int cap_rows, int main_stride, int index_stride)
+        : main_bytes(mx::zeros({cap_rows, main_stride}, mx::uint8)),
+          index_bytes(mx::zeros({cap_rows, index_stride}, mx::uint8)),
+          capacity_rows(cap_rows) {}
+};
+
+class PagedGlobalPool {
+public:
+    PagedGlobalPool() = default;
+    PagedGlobalPool(int ratio, int page_rows, int main_stride, int index_stride, int max_rows)
+        : ratio_(ratio),
+          page_rows_(page_rows),
+          main_stride_(main_stride),
+          index_stride_(index_stride),
+          max_rows_(max_rows) {}
+
+    int ratio() const { return ratio_; }
+    int length() const { return length_; }
+    int page_rows() const { return page_rows_; }
+    int capacity_rows() const { return slab_ ? slab_->capacity_rows : 0; }
+    int main_stride() const { return main_stride_; }
+    int index_stride() const { return index_stride_; }
+    int max_rows() const { return max_rows_; }
+    void set_max_rows(int rows) { max_rows_ = rows; }
+    size_t page_count() const { return slab_ ? 1u : 0u; }
+
+    const GlobalKvSlab* page_ptr(size_t idx) const {
+        return (idx == 0 && slab_) ? slab_.get() : nullptr;
+    }
+
+    int next_capacity(int needed) const {
+        const int step_cap = page_rows_ * 16;  // 65536 for page_rows=4096
+        int cap = capacity_rows();
+        if (cap == 0) {
+            cap = page_rows_;
+        }
+        while (cap < needed) {
+            if (cap < step_cap) {
+                cap *= 2;
+            } else {
+                cap += step_cap;
+            }
+        }
+        if (max_rows_ > 0 && cap > max_rows_) {
+            cap = max_rows_;
+        }
+        return cap;
+    }
+
+    void ensure_capacity(int needed) {
+        if (needed <= capacity_rows()) {
+            return;
+        }
+        const int new_cap = next_capacity(needed);
+        auto next = std::make_shared<GlobalKvSlab>(new_cap, main_stride_, index_stride_);
+        if (slab_ && length_ > 0) {
+            next->main_bytes = mx::slice_update(
+                next->main_bytes, mx::slice(slab_->main_bytes, {0, 0}, {length_, main_stride_}),
+                {0, 0}, {length_, main_stride_});
+            next->index_bytes = mx::slice_update(
+                next->index_bytes, mx::slice(slab_->index_bytes, {0, 0}, {length_, index_stride_}),
+                {0, 0}, {length_, index_stride_});
+            // Materialize the copy before releasing the old slab so only one owner's
+            // previous slab coexists with its replacement at a time.
+            mx::eval({next->main_bytes, next->index_bytes});
+        }
+        slab_ = std::move(next);
+    }
+
+    // Lazy GPU append: writes [count, main_stride] and [count, index_stride] uint8 arrays
+    // into the contiguous GPU slab via slice_update with zero CPU copies.
+    void append_gpu(const Array& main_src, const Array& index_src) {
+        const int count = main_src.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        const int64_t end = static_cast<int64_t>(length_) + static_cast<int64_t>(count);
+        if (max_rows_ > 0 && end > max_rows_) {
+            throw std::length_error("CSA2 global pool append exceeds session context limit");
+        }
+        ensure_capacity(static_cast<int>(end));
+        slab_->main_bytes = mx::slice_update(slab_->main_bytes, main_src,
+                                             {length_, 0}, {static_cast<int>(end), main_stride_});
+        slab_->index_bytes = mx::slice_update(slab_->index_bytes, index_src,
+                                              {length_, 0}, {static_cast<int>(end), index_stride_});
+        length_ = static_cast<int>(end);
+    }
+
+    void append_host_rows(const uint8_t* main_src, const uint8_t* index_src, int count) {
+        if (count <= 0) {
+            return;
+        }
+        const size_t m_bytes = static_cast<size_t>(count) * static_cast<size_t>(main_stride_);
+        const size_t i_bytes = static_cast<size_t>(count) * static_cast<size_t>(index_stride_);
+        auto m_buf = mx::allocator::malloc(m_bytes);
+        auto i_buf = mx::allocator::malloc(i_bytes);
+        std::memcpy(m_buf.buffer().raw_ptr(), main_src, m_bytes);
+        std::memcpy(i_buf.buffer().raw_ptr(), index_src, i_bytes);
+        append_gpu(Array(std::move(m_buf), {count, main_stride_}, mx::uint8),
+                   Array(std::move(i_buf), {count, index_stride_}, mx::uint8));
+    }
+
+    // O(1) zero-copy GPU slice of rows [0 .. count) (never concatenates pages).
+    Array main_view(int count) const {
+        if (count <= 0 || !slab_) {
+            return mx::zeros({1, main_stride_}, mx::uint8);
+        }
+        return mx::slice(slab_->main_bytes, {0, 0}, {count, main_stride_});
+    }
+
+    Array index_view(int count) const {
+        if (count <= 0 || !slab_) {
+            return mx::zeros({1, index_stride_}, mx::uint8);
+        }
+        return mx::slice(slab_->index_bytes, {0, 0}, {count, index_stride_});
+    }
+
+    std::pair<Array, Array> read_range_eval(int row_start, int count) const {
+        if (count <= 0 || !slab_) {
+            return {mx::zeros({0, main_stride_}, mx::uint8), mx::zeros({0, index_stride_}, mx::uint8)};
+        }
+        Array m = mx::contiguous(mx::slice(slab_->main_bytes, {row_start, 0},
+                                           {row_start + count, main_stride_}));
+        Array i = mx::contiguous(mx::slice(slab_->index_bytes, {row_start, 0},
+                                           {row_start + count, index_stride_}));
+        mx::eval({m, i});
+        return {m, i};
+    }
+
+    // O(1) zero-copy truncation: lowers logical length only, leaving GPU slab intact.
+    void truncate(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("CSA2 global pool rollback past current length");
+        }
+        length_ = new_length;
+    }
+
+    size_t allocated_bytes() const {
+        return static_cast<size_t>(capacity_rows()) *
+               static_cast<size_t>(main_stride_ + index_stride_);
+    }
+
+private:
+    int ratio_ = 1;
+    int page_rows_ = kDefaultGlobalPageRows;
+    int main_stride_ = 288;
+    int index_stride_ = 68;
+    int max_rows_ = 0;
+    int length_ = 0;
+    std::shared_ptr<GlobalKvSlab> slab_;
+};
+
+// Single-page COW GPU sliding-window ring buffer (RING = 136 default, 71.8 KiB).
+// ring_array() returns the GPU buffer directly with zero concatenation.
+// Outer TurnMark captures the shared_ptr handle in O(1). Subsequent writes COW-copy
+// the single page only while an outer mark is active.
+struct SwaRingPage {
+    Array packed_bytes;  // [ring_size, swa_stride] uint8 on GPU
+    int slots = 0;
+
+    SwaRingPage(int num_slots, int stride)
+        : packed_bytes(mx::zeros({num_slots, stride}, mx::uint8)), slots(num_slots) {}
+    SwaRingPage(const SwaRingPage& other)
+        : packed_bytes(mx::copy(other.packed_bytes)), slots(other.slots) {}
+};
+
+struct SwaRingMark {
+    int length = 0;
+    std::shared_ptr<SwaRingPage> page;
+};
+
+class PagedSwaRing {
+public:
+    PagedSwaRing() = default;
+    PagedSwaRing(int ring_size, int window_size, int stride)
+        : ring_size_(ring_size),
+          window_size_(window_size),
+          stride_(stride),
+          page_(std::make_shared<SwaRingPage>(ring_size, stride)) {}
+
+    int ring_size() const { return ring_size_; }
+    int window_size() const { return window_size_; }
+    int stride() const { return stride_; }
+    int length() const { return length_; }
+    size_t page_count() const { return page_ ? 1u : 0u; }
+
+    const SwaRingPage* page_identity(size_t idx) const {
+        return (idx == 0 && page_) ? page_.get() : nullptr;
+    }
+
+    void write_rows_gpu(int start_pos, const Array& packed_rows) {
+        const int count = packed_rows.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        if (page_.use_count() > 1) {
+            page_ = std::make_shared<SwaRingPage>(*page_);
+        }
+        const int keep = std::min(count, ring_size_);
+        const int src_base = count - keep;
+        const int pos_base = start_pos + src_base;
+
+        int written = 0;
+        while (written < keep) {
+            const int slot = (pos_base + written) % ring_size_;
+            const int take = std::min(keep - written, ring_size_ - slot);
+            auto chunk = (src_base + written == 0 && take == count)
+                             ? packed_rows
+                             : mx::slice(packed_rows, {src_base + written, 0},
+                                         {src_base + written + take, stride_});
+            page_->packed_bytes = mx::slice_update(page_->packed_bytes, chunk,
+                                                   {slot, 0}, {slot + take, stride_});
+            written += take;
+        }
+        if (start_pos + count > length_) {
+            length_ = start_pos + count;
+        }
+    }
+
+    void write_host_rows(int start_pos, const uint8_t* src, int count) {
+        if (count <= 0) {
+            return;
+        }
+        const size_t bytes = static_cast<size_t>(count) * static_cast<size_t>(stride_);
+        auto buf = mx::allocator::malloc(bytes);
+        std::memcpy(buf.buffer().raw_ptr(), src, bytes);
+        write_rows_gpu(start_pos, Array(std::move(buf), {count, stride_}, mx::uint8));
+    }
+
+    // Zero-copy direct GPU array (zero concatenation).
+    Array ring_array() const {
+        return page_->packed_bytes;
+    }
+
+    Array read_chronological_eval() const {
+        const int valid = std::min(length_, window_size_);
+        if (valid <= 0) {
+            return mx::zeros({0, stride_}, mx::uint8);
+        }
+        const int start_pos = length_ - valid;
+        const Array& full = page_->packed_bytes;
+        const int s0 = start_pos % ring_size_;
+        Array out = (s0 + valid <= ring_size_)
+                        ? mx::slice(full, {s0, 0}, {s0 + valid, stride_})
+                        : mx::concatenate({mx::slice(full, {s0, 0}, {ring_size_, stride_}),
+                                           mx::slice(full, {0, 0}, {s0 + valid - ring_size_, stride_})}, 0);
+        out = mx::contiguous(out);
+        mx::eval(out);
+        return out;
+    }
+
+    SwaRingMark capture_cow() const {
+        return {length_, page_};
+    }
+
+    void restore_cow(const SwaRingMark& mark) {
+        if (mark.length < 0 || mark.length > length_) {
+            throw std::logic_error("SWA ring COW rollback past current length");
+        }
+        length_ = mark.length;
+        page_ = mark.page;
+    }
+
+    void truncate_zero_copy(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("SWA ring step rollback past current length");
+        }
+        if (length_ - new_length > (ring_size_ - window_size_)) {
+            throw std::logic_error("SWA ring zero-copy rollback exceeds ring slack");
+        }
+        length_ = new_length;
+    }
+
+    void set_length_unchecked(int new_length) {
+        length_ = new_length;
+    }
+
+private:
+    int ring_size_ = 136;
+    int window_size_ = 128;
+    int stride_ = 528;
+    int length_ = 0;
+    std::shared_ptr<SwaRingPage> page_;
+};
+
+// Odd-token pending GPU FP32 state for a ratio-2 compressor owner ([2, 8, 14]).
+struct Ratio2Pending {
+    bool has_pending = false;
+    int pending_pos = -1;
+    std::optional<Array> kv_f32;     // [1, head_dim] float32 on GPU
+    std::optional<Array> score_f32;  // [1, head_dim] float32 on GPU
+};
+
+struct Ratio2TapeEntry {
+    int pos = -1;
+    Array kv_f32;     // [1, head_dim] float32 on GPU
+    Array score_f32;  // [1, head_dim] float32 on GPU
+};
+
+// Per-lane deterministic RNG state (SplitMix64-backed, saved/restored with marks).
+struct LaneRng {
+    uint64_t state = 0x9e3779b97f4a7c15ULL;
+    uint64_t step_count = 0;
+
+    uint64_t next_u64() {
+        ++step_count;
+        uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    float next_unit_float() {
+        return static_cast<float>(next_u64() >> 40) * (1.0f / 16777216.0f);
+    }
+};
+
+// GPU midpoint cone ring buffer for DS_CONE exact prefill.
+// Holds trailing `cone_rows` of Layer-midpoint input hidden state h [capacity, hc, dim] BF16,
+// previous FFN pre_mix [capacity, hc] FP32, and image_mask [capacity] uint8 on GPU.
+struct ConeMidpointBuffer {
+    int capacity = 0;
+    int hc_mult = 4;
+    int hidden_size = 0;
+    int head_pos = 0;
+    int flushed_pos = 0;
+    int valid_start = 0;
+    bool swa_synced_at_valid_start = true;
+    bool active = false;
+
+    std::optional<Array> h_bf16;       // [capacity, hc_mult, hidden_size] bfloat16
+    std::optional<Array> pre_mix_f32;  // [capacity, hc_mult] float32
+    std::vector<uint8_t> image_mask;   // [capacity] (tiny host metadata, <= 3 KB)
+
+    ConeMidpointBuffer() = default;
+    ConeMidpointBuffer(int cap, int hc, int dim)
+        : capacity(cap), hc_mult(hc), hidden_size(dim), image_mask(static_cast<size_t>(cap), 0) {}
+
+    void ensure_allocated() {
+        if (!h_bf16) {
+            h_bf16 = mx::zeros({capacity, hc_mult, hidden_size}, mx::bfloat16);
+            pre_mix_f32 = mx::zeros({capacity, hc_mult}, mx::float32);
+        }
+    }
+
+    // Lazy GPU ring push of [count, hc, dim] and [count, hc] starting at `start_pos`.
+    void push_rows_gpu(int start_pos, const Array& h_rows, const Array& pre_rows,
+                       const std::vector<uint8_t>* img_mask) {
+        const int count = h_rows.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        ensure_allocated();
+        const int keep = std::min(count, capacity);
+        const int src_base = count - keep;
+        const int pos_base = start_pos + src_base;
+
+        int written = 0;
+        while (written < keep) {
+            const int abs_pos = pos_base + written;
+            const int slot = abs_pos % capacity;
+            const int take = std::min(keep - written, capacity - slot);
+            auto h_part = mx::slice(h_rows, {src_base + written, 0, 0},
+                                    {src_base + written + take, hc_mult, hidden_size});
+            auto p_part = mx::slice(pre_rows, {src_base + written, 0},
+                                    {src_base + written + take, hc_mult});
+            h_bf16 = mx::slice_update(*h_bf16, h_part, {slot, 0, 0}, {slot + take, hc_mult, hidden_size});
+            pre_mix_f32 = mx::slice_update(*pre_mix_f32, p_part, {slot, 0}, {slot + take, hc_mult});
+            for (int i = 0; i < take; ++i) {
+                const int src_i = src_base + written + i;
+                image_mask[static_cast<size_t>(slot + i)] =
+                    (img_mask != nullptr && src_i < static_cast<int>(img_mask->size()))
+                        ? (*img_mask)[static_cast<size_t>(src_i)]
+                        : 0;
+            }
+            written += take;
+        }
+        head_pos = std::max(head_pos, start_pos + count);
+    }
+
+    // Lazy GPU chronological read of [replay_start .. head_pos).
+    void read_range_gpu(int replay_start, int replay_len,
+                        Array& out_h, Array& out_pre, std::vector<uint8_t>& out_img) const {
+        const int s0 = replay_start % capacity;
+        if (s0 + replay_len <= capacity) {
+            out_h = mx::slice(*h_bf16, {s0, 0, 0}, {s0 + replay_len, hc_mult, hidden_size});
+            out_pre = mx::slice(*pre_mix_f32, {s0, 0}, {s0 + replay_len, hc_mult});
+        } else {
+            const int first = capacity - s0;
+            const int second = replay_len - first;
+            out_h = mx::concatenate({mx::slice(*h_bf16, {s0, 0, 0}, {capacity, hc_mult, hidden_size}),
+                                     mx::slice(*h_bf16, {0, 0, 0}, {second, hc_mult, hidden_size})}, 0);
+            out_pre = mx::concatenate({mx::slice(*pre_mix_f32, {s0, 0}, {capacity, hc_mult}),
+                                       mx::slice(*pre_mix_f32, {0, 0}, {second, hc_mult})}, 0);
+        }
+        out_img.resize(static_cast<size_t>(replay_len));
+        for (int i = 0; i < replay_len; ++i) {
+            out_img[static_cast<size_t>(i)] = image_mask[static_cast<size_t>((replay_start + i) % capacity)];
+        }
+    }
+};
+
+// Outer transaction savepoint (supports rolling back past RING=136 via COW SWA GPU pages).
+struct TurnMark {
+    uint64_t id = 0;
+    int cursor = 0;
+    std::vector<int> global_lengths;           // append-only integer lengths only
+    std::vector<SwaRingMark> swa_marks;        // COW page handles per layer
+    std::vector<Ratio2Pending> ratio2_pending; // per kv_source owner
+    std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
+    std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
+    LaneRng rng;
+    int cone_head_pos = 0;
+    int cone_flushed_pos = 0;
+    int cone_valid_start = 0;
+    bool cone_swa_synced = true;
+    bool cone_active = false;
+};
+
+// Inner step savepoint (zero-copy rollback within RING slack, with GPU ratio-2 odd tape).
+struct StepMark {
+    uint64_t id = 0;
+    int start_cursor = 0;
+    std::vector<int> global_lengths;
+    std::vector<int> swa_lengths;
+    std::vector<Ratio2Pending> ratio2_mark0;
+    std::vector<std::vector<Ratio2TapeEntry>> ratio2_tape;
+    std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
+    std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
+    LaneRng rng;
+};
+
+struct Session {
+    Config config;
+    int cursor = 0;
+    int context_limit = 0;
+
+    std::vector<PagedGlobalPool> global_pools;
+    std::vector<PagedSwaRing> swa_rings;
+    std::vector<Ratio2Pending> ratio2_pending;
+    std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
+    std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
+    LaneRng rng;
+    ConeMidpointBuffer cone;
+
+    std::optional<TurnMark> active_turn;
+    std::optional<StepMark> active_step;
+    uint64_t next_mark_id = 1;
+
+    Session() = default;
+
+    explicit Session(const Config& cfg, int max_ctx = 0, uint64_t rng_seed = 0x9e3779b97f4a7c15ULL)
+        : config(cfg),
+          context_limit(max_ctx > 0 ? std::min(max_ctx, cfg.max_position_embeddings)
+                                    : cfg.max_position_embeddings) {
+        config.validate();
+        rng.state = rng_seed;
+        rng.step_count = 0;
+
+        const int main_stride = config.packed_global_kv_bytes_per_row();
+        const int idx_stride = config.packed_index_k_bytes_per_row();
+        const int swa_stride = config.packed_swa_bytes_per_row();
+
+        global_pools.reserve(config.kv_sources.size());
+        ratio2_pending.resize(config.kv_sources.size());
+        for (size_t i = 0; i < config.kv_sources.size(); ++i) {
+            const int layer = config.kv_sources[i];
+            const int ratio = config.compress_ratio(layer);
+            const int max_rows = (context_limit + ratio - 1) / ratio;
+            global_pools.emplace_back(ratio, config.global_page_rows, main_stride, idx_stride, max_rows);
+        }
+
+        swa_rings.reserve(static_cast<size_t>(config.num_layers));
+        for (int l = 0; l < config.num_layers; ++l) {
+            swa_rings.emplace_back(config.swa_ring_size, config.window_size, swa_stride);
+        }
+
+        cone = ConeMidpointBuffer(config.cone_rows, config.hc_mult, config.hidden_size);
+    }
+
+    void set_context_limit(int limit) {
+        if (limit <= 0 || limit < cursor || limit > config.max_position_embeddings) {
+            throw std::invalid_argument("invalid DeepSeek session context limit");
+        }
+        context_limit = limit;
+        for (auto& pool : global_pools) {
+            pool.set_max_rows(limit / pool.ratio() + (limit % pool.ratio() != 0));
+        }
+    }
+
+    void check_capacity(int add_tokens) const {
+        if (add_tokens < 0) {
+            throw std::invalid_argument("negative token append");
+        }
+        const int64_t end = static_cast<int64_t>(cursor) + add_tokens;
+        if (active_step && end - active_step->start_cursor > config.swa_ring_size - config.window_size) {
+            throw std::length_error("DeepSeek step exceeds the rollback window");
+        }
+        if (end > context_limit) {
+            throw std::length_error("append exceeds session max_position_embeddings limit");
+        }
+    }
+
+    void push_engram_history(int32_t token_id, bool is_image) {
+        eng_hist[0] = eng_hist[1];
+        eng_hist[1] = eng_hist[2];
+        eng_hist[2] = token_id;
+        eng_hist_image[0] = eng_hist_image[1];
+        eng_hist_image[1] = eng_hist_image[2];
+        eng_hist_image[2] = is_image ? 1 : 0;
+    }
+
+    uint64_t save_turn_mark() {
+        if (active_turn.has_value()) {
+            throw std::logic_error("turn mark already active");
+        }
+        if (cone.active) {
+            throw std::logic_error("cannot save turn mark while cone midpoint buffer is active");
+        }
+        TurnMark mark;
+        mark.id = next_mark_id++;
+        mark.cursor = cursor;
+        mark.global_lengths.reserve(global_pools.size());
+        for (const auto& pool : global_pools) {
+            mark.global_lengths.push_back(pool.length());
+        }
+        mark.swa_marks.reserve(swa_rings.size());
+        for (const auto& ring : swa_rings) {
+            mark.swa_marks.push_back(ring.capture_cow());
+        }
+        mark.ratio2_pending = ratio2_pending;
+        mark.eng_hist = eng_hist;
+        mark.eng_hist_image = eng_hist_image;
+        mark.rng = rng;
+        mark.cone_head_pos = cone.head_pos;
+        mark.cone_flushed_pos = cone.flushed_pos;
+        mark.cone_valid_start = cone.valid_start;
+        mark.cone_swa_synced = cone.swa_synced_at_valid_start;
+        mark.cone_active = cone.active;
+        active_turn = std::move(mark);
+        return active_turn->id;
+    }
+
+    void rollback_turn(uint64_t mark_id) {
+        if (!active_turn.has_value() || active_turn->id != mark_id) {
+            throw std::invalid_argument("unknown or inactive turn mark");
+        }
+        active_step.reset();
+        const TurnMark& mark = *active_turn;
+        cursor = mark.cursor;
+        for (size_t i = 0; i < global_pools.size(); ++i) {
+            global_pools[i].truncate(mark.global_lengths[i]);
+        }
+        for (size_t l = 0; l < swa_rings.size(); ++l) {
+            swa_rings[l].restore_cow(mark.swa_marks[l]);
+        }
+        ratio2_pending = mark.ratio2_pending;
+        eng_hist = mark.eng_hist;
+        eng_hist_image = mark.eng_hist_image;
+        rng = mark.rng;
+        cone.head_pos = mark.cone_head_pos;
+        cone.flushed_pos = mark.cone_flushed_pos;
+        cone.valid_start = mark.cone_valid_start;
+        cone.swa_synced_at_valid_start = mark.cone_swa_synced;
+        cone.active = mark.cone_active;
+    }
+
+    void commit_turn(uint64_t mark_id) {
+        if (!active_turn.has_value() || active_turn->id != mark_id) {
+            throw std::invalid_argument("unknown or inactive turn mark");
+        }
+        active_step.reset();
+        active_turn.reset();
+    }
+
+    uint64_t save_step_mark() {
+        if (active_step.has_value()) {
+            throw std::logic_error("step mark already active");
+        }
+        if (cone.active) {
+            throw std::logic_error("cannot save step mark while cone midpoint buffer is active");
+        }
+        StepMark mark;
+        mark.id = next_mark_id++;
+        mark.start_cursor = cursor;
+        mark.global_lengths.reserve(global_pools.size());
+        for (const auto& pool : global_pools) {
+            mark.global_lengths.push_back(pool.length());
+        }
+        mark.swa_lengths.reserve(swa_rings.size());
+        for (const auto& ring : swa_rings) {
+            mark.swa_lengths.push_back(ring.length());
+        }
+        mark.ratio2_mark0 = ratio2_pending;
+        mark.ratio2_tape.resize(global_pools.size());
+        mark.eng_hist = eng_hist;
+        mark.eng_hist_image = eng_hist_image;
+        mark.rng = rng;
+        active_step = std::move(mark);
+        return active_step->id;
+    }
+
+    void record_ratio2_tape_gpu(size_t owner_idx, int abs_pos, const Array& kv_row,
+                                const Array& score_row) {
+        if (!active_step.has_value() || (abs_pos % 2) != 0) {
+            return;
+        }
+        auto& tape = active_step->ratio2_tape[owner_idx];
+        for (auto& entry : tape) {
+            if (entry.pos == abs_pos) {
+                entry.kv_f32 = kv_row;
+                entry.score_f32 = score_row;
+                return;
+            }
+        }
+        tape.push_back({abs_pos, kv_row, score_row});
+    }
+
+    void rollback_step(uint64_t mark_id, int accepted_tokens = 0,
+                       const int32_t* accepted_ids = nullptr,
+                       const uint8_t* accepted_is_image = nullptr,
+                       const LaneRng* post_accept_rng = nullptr) {
+        if (!active_step.has_value() || active_step->id != mark_id) {
+            throw std::invalid_argument("unknown or inactive step mark");
+        }
+        StepMark& mark = *active_step;
+        const int produced = cursor - mark.start_cursor;
+        if (accepted_tokens < 0 || accepted_tokens > produced) {
+            throw std::out_of_range("accepted_tokens out of step range");
+        }
+        const int new_cursor = mark.start_cursor + accepted_tokens;
+        cursor = new_cursor;
+
+        for (size_t i = 0; i < global_pools.size(); ++i) {
+            const int ratio = global_pools[i].ratio();
+            const int target_len = new_cursor / ratio;
+            global_pools[i].truncate(target_len);
+            if (ratio == 2) {
+                if ((new_cursor % 2) == 0) {
+                    ratio2_pending[i].has_pending = false;
+                    ratio2_pending[i].pending_pos = -1;
+                    ratio2_pending[i].kv_f32.reset();
+                    ratio2_pending[i].score_f32.reset();
+                } else if (accepted_tokens == 0) {
+                    ratio2_pending[i] = mark.ratio2_mark0[i];
+                } else {
+                    const int odd_pos = new_cursor - 1;
+                    bool found = false;
+                    for (const auto& entry : mark.ratio2_tape[i]) {
+                        if (entry.pos == odd_pos) {
+                            ratio2_pending[i].has_pending = true;
+                            ratio2_pending[i].pending_pos = odd_pos;
+                            ratio2_pending[i].kv_f32 = entry.kv_f32;
+                            ratio2_pending[i].score_f32 = entry.score_f32;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        throw std::logic_error("missing ratio-2 tape entry for odd rollback position");
+                    }
+                }
+                auto& tape = mark.ratio2_tape[i];
+                tape.erase(std::remove_if(tape.begin(), tape.end(),
+                                          [new_cursor](const Ratio2TapeEntry& entry) {
+                                              return entry.pos >= new_cursor;
+                                          }),
+                           tape.end());
+            }
+        }
+
+        for (size_t l = 0; l < swa_rings.size(); ++l) {
+            swa_rings[l].truncate_zero_copy(new_cursor);
+        }
+
+        eng_hist = mark.eng_hist;
+        eng_hist_image = mark.eng_hist_image;
+        if (accepted_tokens > 0 && accepted_ids != nullptr) {
+            for (int i = 0; i < accepted_tokens; ++i) {
+                const bool img = accepted_is_image != nullptr && accepted_is_image[i] != 0;
+                push_engram_history(accepted_ids[i], img);
+            }
+        }
+        rng = post_accept_rng ? *post_accept_rng : mark.rng;
+        cone.head_pos = new_cursor;
+        cone.flushed_pos = new_cursor;
+        cone.valid_start = new_cursor;
+        cone.swa_synced_at_valid_start = true;
+    }
+
+    void commit_step(uint64_t mark_id) {
+        if (!active_step.has_value() || active_step->id != mark_id) {
+            throw std::invalid_argument("unknown or inactive step mark");
+        }
+        active_step.reset();
+    }
+};
+
+}  // namespace vf::dsv41

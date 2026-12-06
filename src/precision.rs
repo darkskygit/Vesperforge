@@ -183,6 +183,7 @@ pub enum ModelKind {
     FlashNext,
     Qwen4Moe35B,
     Glm53,
+    DeepSeek41,
     Moss,
 }
 

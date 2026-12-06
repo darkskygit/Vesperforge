@@ -1,0 +1,791 @@
+#pragma once
+
+// DeepSeek-V4.1 GPU-native Transformer block:
+//   - Metal kernel for mHC split + Sinkhorn-20 (#pragma clang fp reassociate(off) contract(off))
+//   - Pure GPU FP32 sqrt(softplus) MoE router (per-request slicing + uint64 sortable-key tie-break)
+//   - Asymmetric clamped SwiGLU (routed and shared experts)
+//   - Zero CPU loops, zero mx::eval() in forward path.
+
+#include "deepseek41_attention.hpp"
+#include "deepseek41_engram.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace vf::dsv41 {
+
+struct HcMixes {
+    Array pre;   // [N, hc_mult] float32 on GPU
+    Array post;  // [N, hc_mult] float32 on GPU
+    Array comb;  // [N, hc_mult, hc_mult] float32 on GPU
+};
+
+inline Array make_identity_pre_mix(int n_tokens, int hc_mult) {
+    auto one_hot = mx::zeros({1, hc_mult}, mx::float32);
+    one_hot = mx::slice_update(one_hot, mx::ones({1, 1}, mx::float32), {0, 0}, {1, 1});
+    return mx::broadcast_to(one_hot, {n_tokens, hc_mult});
+}
+
+// GPU Metal kernel for mHC split + Sinkhorn-20 matching official model.py:950-957 and kernel.py:426-460.
+inline HcMixes hc_split_sinkhorn(const Array& proj,
+                                 const Array& rsqrt_val,
+                                 const Array& hc_scale,
+                                 const Array& hc_base,
+                                 int n,
+                                 const Config& cfg) {
+    const int hc = cfg.hc_mult;
+    const int mix_hc = (2 + hc) * hc;
+    auto proj_c = mx::contiguous(proj.dtype() == mx::float32 ? proj : mx::astype(proj, mx::float32));
+    auto rsqrt_c = mx::contiguous(
+        mx::reshape(rsqrt_val.dtype() == mx::float32 ? rsqrt_val : mx::astype(rsqrt_val, mx::float32), {n}));
+    auto scale_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
+    auto base_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
+
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_hc_split_sinkhorn",
+        {"proj", "rsqrt_val", "hc_scale", "hc_base", "n_tokens", "eps_arr"},
+        {"pre_out", "post_out", "comb_out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint t = thread_position_in_grid.x;
+        if (t >= uint(n_tokens)) return;
+        const float eps = eps_arr;
+        const float rs = rsqrt_val[t];
+        const auto m = proj + size_t(t) * MIX_HC;
+        device float* pre_t = pre_out + size_t(t) * HC;
+        device float* post_t = post_out + size_t(t) * HC;
+        device float* comb_t = comb_out + size_t(t) * (HC * HC);
+
+        for (int j = 0; j < HC; ++j) {
+            const float vp = (m[j] * rs) * hc_scale[0] + hc_base[j];
+            pre_t[j] = (1.0f / (1.0f + exp(-vp))) + eps;
+            const float vq = (m[j + HC] * rs) * hc_scale[1] + hc_base[j + HC];
+            post_t[j] = 2.0f * (1.0f / (1.0f + exp(-vq)));
+        }
+
+        float mat[HC * HC];
+        for (int j = 0; j < HC; ++j) {
+            for (int k = 0; k < HC; ++k) {
+                const int idx = j * HC + k + 2 * HC;
+                mat[j * HC + k] = (m[idx] * rs) * hc_scale[2] + hc_base[idx];
+            }
+        }
+
+        // Row softmax + eps (official kernel.py:436-443)
+        for (int j = 0; j < HC; ++j) {
+            float rmax = mat[j * HC];
+            for (int k = 1; k < HC; ++k) rmax = max(rmax, mat[j * HC + k]);
+            float sum = 0.0f;
+            for (int k = 0; k < HC; ++k) {
+                const float e = exp(mat[j * HC + k] - rmax);
+                mat[j * HC + k] = e;
+                sum += e;
+            }
+            for (int k = 0; k < HC; ++k) {
+                mat[j * HC + k] = mat[j * HC + k] / sum + eps;
+            }
+        }
+
+        // Initial 1 column normalization (official kernel.py:446-448)
+        float csum[HC];
+        for (int k = 0; k < HC; ++k) {
+            float s = 0.0f;
+            for (int j = 0; j < HC; ++j) s += mat[j * HC + k];
+            csum[k] = s;
+        }
+        for (int j = 0; j < HC; ++j) {
+            for (int k = 0; k < HC; ++k) {
+                mat[j * HC + k] /= (csum[k] + eps);
+            }
+        }
+
+        // (ITERS - 1) iterations of (row normalize, col normalize) (official kernel.py:450-458)
+        float rsum[HC];
+        for (int it = 0; it < ITERS - 1; ++it) {
+            for (int j = 0; j < HC; ++j) {
+                float s = 0.0f;
+                for (int k = 0; k < HC; ++k) s += mat[j * HC + k];
+                rsum[j] = s;
+            }
+            for (int j = 0; j < HC; ++j) {
+                for (int k = 0; k < HC; ++k) {
+                    mat[j * HC + k] /= (rsum[j] + eps);
+                }
+            }
+            for (int k = 0; k < HC; ++k) {
+                float s = 0.0f;
+                for (int j = 0; j < HC; ++j) s += mat[j * HC + k];
+                csum[k] = s;
+            }
+            for (int j = 0; j < HC; ++j) {
+                for (int k = 0; k < HC; ++k) {
+                    mat[j * HC + k] /= (csum[k] + eps);
+                }
+            }
+        }
+
+        for (int i = 0; i < HC * HC; ++i) {
+            comb_t[i] = mat[i];
+        }
+        )metal");
+
+    auto res = kernel({proj_c, rsqrt_c, scale_f32, base_f32, Array(n, mx::int32), Array(cfg.hc_eps, mx::float32)},
+                      {{n, hc}, {n, hc}, {n, hc, hc}},
+                      {mx::float32, mx::float32, mx::float32},
+                      {((n + 63) / 64) * 64, 1, 1}, {64, 1, 1},
+                      {{"HC", hc}, {"MIX_HC", mix_hc}, {"ITERS", cfg.hc_sinkhorn_iters}},
+                      std::nullopt, false, {});
+    return {res[0], res[1], res[2]};
+}
+
+// Canonical stock MLX row-independent mHC projection + RMS norm + Sinkhorn-20.
+inline HcMixes hc_mixes_stock(const Array& x,
+                              const Array& hc_fn,
+                              const Array& hc_scale,
+                              const Array& hc_base,
+                              const Config& cfg) {
+    const int n = x.shape(0);
+    const int k_dim = cfg.hc_mult * cfg.hidden_size;
+    auto x_flat = mx::reshape(mx::astype(x, mx::float32), {n, k_dim});
+    auto var = mx::mean(mx::square(x_flat), -1, true);
+    auto rsqrt_val = mx::reshape(mx::rsqrt(mx::add(var, Array(cfg.norm_eps, mx::float32))), {n});
+    auto fn_f32 = hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32);
+    auto fn_t = mx::transpose(fn_f32);
+    auto proj = mx::squeeze(mx::matmul(mx::expand_dims(x_flat, 1), mx::expand_dims(fn_t, 0)), 1);
+    return hc_split_sinkhorn(proj, rsqrt_val, hc_scale, hc_base, n, cfg);
+}
+
+// Stock-0-ULP fused mHC projection + RMS norm + Sinkhorn-20 (matches hc_mixes_stock bit-for-bit
+// for all N >= 1 when K_DIM is divisible by 4096, without materializing FP32 x_flat).
+inline HcMixes hc_mixes(const Array& x,
+                        const Array& hc_fn,
+                        const Array& hc_scale,
+                        const Array& hc_base,
+                        const Config& cfg,
+                        bool exact_lanes) {
+    (void)exact_lanes;
+    const int n = x.shape(0);
+    const int hc = cfg.hc_mult;
+    const int dim = cfg.hidden_size;
+    const int k_dim = hc * dim;
+    const int mix_hc = (2 + hc) * hc;
+    if ((k_dim % 4096) != 0) {
+        return hc_mixes_stock(x, hc_fn, hc_scale, hc_base, cfg);
+    }
+
+    auto x_bf = mx::contiguous(x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16));
+    auto fn_f32 = mx::contiguous(hc_fn.dtype() == mx::float32 ? hc_fn : mx::astype(hc_fn, mx::float32));
+
+    // Matches MLX stock mean(square) (1024-virtual-thread simd_sum + inv_k + precise::rsqrt)
+    // and stock M=1 GEMV (256-thread x4 stride + Metal FMA + simd_shuffle_down + partial[0..7]) at 0 ULP.
+    static const auto proj_kernel = mx::fast::metal_kernel(
+        "vf_dsv41_hc_proj_norm_v4",
+        {"x", "hc_fn", "n_tokens", "norm_eps"},
+        {"proj_out", "rsqrt_out"},
+        R"metal(
+        const uint lid = thread_position_in_threadgroup.x;
+        const uint simd_lid = thread_index_in_simdgroup;
+        const uint simd_gid = simdgroup_index_in_threadgroup;
+        const uint cg = threadgroup_position_in_grid.x;
+        const uint row_tile = threadgroup_position_in_grid.y;
+
+        const uint t0 = row_tile * 4u;
+        const uint n = uint(n_tokens);
+        if (t0 >= n) return;
+        const uint c0 = cg * 8u;
+        const bool do_rsqrt = (cg == 0u);
+        constexpr uint KSZ = uint(K_DIM);
+        const uint k4 = KSZ >> 2;
+        const uint k4_0 = 32u * simd_gid + simd_lid;
+
+        const device bfloat4* x4 = (const device bfloat4*)x;
+        const device float4* fn4 = (const device float4*)hc_fn;
+
+        threadgroup float partial[8][8];
+        threadgroup float local_sums[32];
+
+        if (do_rsqrt) {
+            const uint rows = min(4u, n - t0);
+            const float inv_k = 1.0f / float(KSZ);
+            for (uint r_i = 0u; r_i < rows; ++r_i) {
+                const device bfloat4* xr4 = x4 + size_t(t0 + r_i) * k4;
+                for (uint v = 0u; v < 4u; ++v) {
+                    const uint vt = v * 256u + lid;
+                    float acc = 0.0f;
+                    for (uint r = 0u; r < k4; r += 1024u) {
+                        const float4 xv = float4(xr4[r + vt]);
+                        acc += xv.x * xv.x;
+                        acc += xv.y * xv.y;
+                        acc += xv.z * xv.z;
+                        acc += xv.w * xv.w;
+                    }
+                    acc = simd_sum(acc);
+                    if (simd_lid == 0u) local_sums[v * 8u + simd_gid] = acc;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (simd_gid == 0u) {
+                    float acc = simd_sum(local_sums[simd_lid]);
+                    if (simd_lid == 0u) {
+                        rsqrt_out[t0 + r_i] = metal::precise::rsqrt(acc * inv_k + norm_eps);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        const bool v0 = (c0 + 0u) < uint(MIX_HC);
+        const bool v1 = (c0 + 1u) < uint(MIX_HC);
+        const bool v2 = (c0 + 2u) < uint(MIX_HC);
+        const bool v3 = (c0 + 3u) < uint(MIX_HC);
+        const bool v4 = (c0 + 4u) < uint(MIX_HC);
+        const bool v5 = (c0 + 5u) < uint(MIX_HC);
+        const bool v6 = (c0 + 6u) < uint(MIX_HC);
+        const bool v7 = (c0 + 7u) < uint(MIX_HC);
+
+        #define DSV41_ACC4(a, xv, wv) do { \
+            (a) += (wv).x * (xv).x; \
+            (a) += (wv).y * (xv).y; \
+            (a) += (wv).z * (xv).z; \
+            (a) += (wv).w * (xv).w; \
+        } while (0)
+
+        #define DSV41_EMIT_ROW(tok, a0, a1, a2, a3, a4, a5, a6, a7) do { \
+            float rr0 = (a0), rr1 = (a1), rr2 = (a2), rr3 = (a3); \
+            float rr4 = (a4), rr5 = (a5), rr6 = (a6), rr7 = (a7); \
+            for (ushort sn = 16; sn >= 1; sn >>= 1) { \
+                rr0 += simd_shuffle_down(rr0, sn); rr1 += simd_shuffle_down(rr1, sn); \
+                rr2 += simd_shuffle_down(rr2, sn); rr3 += simd_shuffle_down(rr3, sn); \
+                rr4 += simd_shuffle_down(rr4, sn); rr5 += simd_shuffle_down(rr5, sn); \
+                rr6 += simd_shuffle_down(rr6, sn); rr7 += simd_shuffle_down(rr7, sn); \
+            } \
+            if (simd_lid == 0u) { \
+                partial[0][simd_gid] = rr0; partial[1][simd_gid] = rr1; \
+                partial[2][simd_gid] = rr2; partial[3][simd_gid] = rr3; \
+                partial[4][simd_gid] = rr4; partial[5][simd_gid] = rr5; \
+                partial[6][simd_gid] = rr6; partial[7][simd_gid] = rr7; \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+            if (simd_gid == 0u && simd_lid < 8u && (c0 + simd_lid) < uint(MIX_HC)) { \
+                float tot = partial[simd_lid][0]; \
+                for (uint s = 1u; s < 8u; ++s) tot += partial[simd_lid][s]; \
+                proj_out[size_t(tok) * uint(MIX_HC) + (c0 + simd_lid)] = tot; \
+            } \
+            threadgroup_barrier(mem_flags::mem_threadgroup); \
+        } while (0)
+
+        if (t0 + 4u <= n) {
+            float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+            float a04 = 0.0f, a05 = 0.0f, a06 = 0.0f, a07 = 0.0f;
+            float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+            float a14 = 0.0f, a15 = 0.0f, a16 = 0.0f, a17 = 0.0f;
+            float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+            float a24 = 0.0f, a25 = 0.0f, a26 = 0.0f, a27 = 0.0f;
+            float a30 = 0.0f, a31 = 0.0f, a32 = 0.0f, a33 = 0.0f;
+            float a34 = 0.0f, a35 = 0.0f, a36 = 0.0f, a37 = 0.0f;
+
+            const device bfloat4* xp0 = x4 + size_t(t0 + 0u) * k4;
+            const device bfloat4* xp1 = x4 + size_t(t0 + 1u) * k4;
+            const device bfloat4* xp2 = x4 + size_t(t0 + 2u) * k4;
+            const device bfloat4* xp3 = x4 + size_t(t0 + 3u) * k4;
+
+            for (uint k = k4_0; k < k4; k += 256u) {
+                const float4 w0 = v0 ? fn4[size_t(c0 + 0u) * k4 + k] : float4(0.0f);
+                const float4 w1 = v1 ? fn4[size_t(c0 + 1u) * k4 + k] : float4(0.0f);
+                const float4 w2 = v2 ? fn4[size_t(c0 + 2u) * k4 + k] : float4(0.0f);
+                const float4 w3 = v3 ? fn4[size_t(c0 + 3u) * k4 + k] : float4(0.0f);
+                const float4 w4 = v4 ? fn4[size_t(c0 + 4u) * k4 + k] : float4(0.0f);
+                const float4 w5 = v5 ? fn4[size_t(c0 + 5u) * k4 + k] : float4(0.0f);
+                const float4 w6 = v6 ? fn4[size_t(c0 + 6u) * k4 + k] : float4(0.0f);
+                const float4 w7 = v7 ? fn4[size_t(c0 + 7u) * k4 + k] : float4(0.0f);
+
+                const float4 xv0 = float4(xp0[k]);
+                DSV41_ACC4(a00, xv0, w0); DSV41_ACC4(a01, xv0, w1);
+                DSV41_ACC4(a02, xv0, w2); DSV41_ACC4(a03, xv0, w3);
+                DSV41_ACC4(a04, xv0, w4); DSV41_ACC4(a05, xv0, w5);
+                DSV41_ACC4(a06, xv0, w6); DSV41_ACC4(a07, xv0, w7);
+
+                const float4 xv1 = float4(xp1[k]);
+                DSV41_ACC4(a10, xv1, w0); DSV41_ACC4(a11, xv1, w1);
+                DSV41_ACC4(a12, xv1, w2); DSV41_ACC4(a13, xv1, w3);
+                DSV41_ACC4(a14, xv1, w4); DSV41_ACC4(a15, xv1, w5);
+                DSV41_ACC4(a16, xv1, w6); DSV41_ACC4(a17, xv1, w7);
+
+                const float4 xv2 = float4(xp2[k]);
+                DSV41_ACC4(a20, xv2, w0); DSV41_ACC4(a21, xv2, w1);
+                DSV41_ACC4(a22, xv2, w2); DSV41_ACC4(a23, xv2, w3);
+                DSV41_ACC4(a24, xv2, w4); DSV41_ACC4(a25, xv2, w5);
+                DSV41_ACC4(a26, xv2, w6); DSV41_ACC4(a27, xv2, w7);
+
+                const float4 xv3 = float4(xp3[k]);
+                DSV41_ACC4(a30, xv3, w0); DSV41_ACC4(a31, xv3, w1);
+                DSV41_ACC4(a32, xv3, w2); DSV41_ACC4(a33, xv3, w3);
+                DSV41_ACC4(a34, xv3, w4); DSV41_ACC4(a35, xv3, w5);
+                DSV41_ACC4(a36, xv3, w6); DSV41_ACC4(a37, xv3, w7);
+            }
+            DSV41_EMIT_ROW(t0 + 0u, a00, a01, a02, a03, a04, a05, a06, a07);
+            DSV41_EMIT_ROW(t0 + 1u, a10, a11, a12, a13, a14, a15, a16, a17);
+            DSV41_EMIT_ROW(t0 + 2u, a20, a21, a22, a23, a24, a25, a26, a27);
+            DSV41_EMIT_ROW(t0 + 3u, a30, a31, a32, a33, a34, a35, a36, a37);
+        } else {
+            for (uint tok = t0; tok < n; ++tok) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+                const device bfloat4* xp = x4 + size_t(tok) * k4;
+                for (uint k = k4_0; k < k4; k += 256u) {
+                    const float4 xv = float4(xp[k]);
+                    if (v0) DSV41_ACC4(a0, xv, fn4[size_t(c0 + 0u) * k4 + k]);
+                    if (v1) DSV41_ACC4(a1, xv, fn4[size_t(c0 + 1u) * k4 + k]);
+                    if (v2) DSV41_ACC4(a2, xv, fn4[size_t(c0 + 2u) * k4 + k]);
+                    if (v3) DSV41_ACC4(a3, xv, fn4[size_t(c0 + 3u) * k4 + k]);
+                    if (v4) DSV41_ACC4(a4, xv, fn4[size_t(c0 + 4u) * k4 + k]);
+                    if (v5) DSV41_ACC4(a5, xv, fn4[size_t(c0 + 5u) * k4 + k]);
+                    if (v6) DSV41_ACC4(a6, xv, fn4[size_t(c0 + 6u) * k4 + k]);
+                    if (v7) DSV41_ACC4(a7, xv, fn4[size_t(c0 + 7u) * k4 + k]);
+                }
+                DSV41_EMIT_ROW(tok, a0, a1, a2, a3, a4, a5, a6, a7);
+            }
+        }
+        #undef DSV41_EMIT_ROW
+        #undef DSV41_ACC4
+        )metal");
+
+    const uint32_t num_cg = static_cast<uint32_t>((mix_hc + 7) / 8);
+    const uint32_t num_rt = static_cast<uint32_t>((n + 3) / 4);
+    auto proj_res = proj_kernel(
+        {x_bf, fn_f32, Array(n, mx::int32), Array(cfg.norm_eps, mx::float32)},
+        {{n, mix_hc}, {n}},
+        {mx::float32, mx::float32},
+        {num_cg * 256u, num_rt, 1u},
+        {256u, 1u, 1u},
+        {{"K_DIM", k_dim}, {"MIX_HC", mix_hc}},
+        std::nullopt, false, {});
+    return hc_split_sinkhorn(proj_res[0], proj_res[1], hc_scale, hc_base, n, cfg);
+}
+
+inline Array hc_pre_stock(const Array& x, const Array& pre_mix) {
+    auto y = mx::sum(mx::multiply(mx::expand_dims(pre_mix, -1), mx::astype(x, mx::float32)), 1);
+    return mx::astype(y, x.dtype());
+}
+
+inline Array hc_pre(const Array& x, const Array& pre_mix) {
+    if (x.dtype() != mx::bfloat16 || pre_mix.dtype() != mx::float32 ||
+        x.ndim() != 3 || pre_mix.ndim() != 2 || x.shape(0) <= 0) {
+        return hc_pre_stock(x, pre_mix);
+    }
+    const int n = x.shape(0);
+    const int hc = x.shape(1);
+    const int dim = x.shape(2);
+    if (pre_mix.shape(0) != n || pre_mix.shape(1) != hc) {
+        return hc_pre_stock(x, pre_mix);
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_hc_pre",
+        {"x", "pre_mix"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        if (d >= uint(DIM)) return;
+        const size_t x_base = size_t(t) * uint(HC) * uint(DIM) + d;
+        const size_t p_base = size_t(t) * uint(HC);
+        float acc = 0.0f;
+        for (uint j = 0u; j < uint(HC); ++j) {
+            acc += pre_mix[p_base + j] * float(x[x_base + size_t(j) * uint(DIM)]);
+        }
+        out[size_t(t) * uint(DIM) + d] = bfloat(acc);
+        )metal");
+    const uint32_t gx = ((static_cast<uint32_t>(dim) + 255u) / 256u) * 256u;
+    return kernel({mx::contiguous(x), mx::contiguous(pre_mix)},
+                  {{n, dim}}, {mx::bfloat16},
+                  {gx, static_cast<uint32_t>(n), 1u}, {256u, 1u, 1u},
+                  {{"HC", hc}, {"DIM", dim}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array hc_post_stock(const Array& x, const Array& residual, const Array& post, const Array& comb) {
+    auto x_f32 = mx::astype(x, mx::float32);
+    auto r_f32 = mx::astype(residual, mx::float32);
+    auto term1 = mx::multiply(mx::expand_dims(post, -1), mx::expand_dims(x_f32, 1));
+    auto term2 = mx::sum(mx::multiply(mx::expand_dims(comb, -1), mx::expand_dims(r_f32, 2)), 1);
+    return mx::astype(mx::add(term1, term2), x.dtype());
+}
+
+inline Array hc_post(const Array& x, const Array& residual, const Array& post, const Array& comb) {
+    if (x.dtype() != mx::bfloat16 || residual.dtype() != mx::bfloat16 ||
+        post.dtype() != mx::float32 || comb.dtype() != mx::float32 ||
+        x.ndim() != 2 || residual.ndim() != 3 || post.ndim() != 2 || comb.ndim() != 3 ||
+        x.shape(0) <= 0) {
+        return hc_post_stock(x, residual, post, comb);
+    }
+    const int n = residual.shape(0);
+    const int hc = residual.shape(1);
+    const int dim = residual.shape(2);
+    if (x.shape(0) != n || x.shape(1) != dim ||
+        post.shape(0) != n || post.shape(1) != hc ||
+        comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
+        return hc_post_stock(x, residual, post, comb);
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_hc_post",
+        {"x", "residual", "post", "comb"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        const uint k = thread_position_in_grid.z;
+        if (d >= uint(DIM)) return;
+        const float term1 = post[size_t(t) * uint(HC) + k] * float(x[size_t(t) * uint(DIM) + d]);
+        const size_t r_base = size_t(t) * uint(HC) * uint(DIM) + d;
+        const size_t c_base = size_t(t) * uint(HC) * uint(HC) + k;
+        float term2 = 0.0f;
+        for (uint j = 0u; j < uint(HC); ++j) {
+            term2 += comb[c_base + j * uint(HC)] * float(residual[r_base + size_t(j) * uint(DIM)]);
+        }
+        out[(size_t(t) * uint(HC) + k) * uint(DIM) + d] = bfloat(term1 + term2);
+        )metal");
+    const uint32_t gx = ((static_cast<uint32_t>(dim) + 255u) / 256u) * 256u;
+    return kernel({mx::contiguous(x), mx::contiguous(residual), mx::contiguous(post), mx::contiguous(comb)},
+                  {{n, hc, dim}}, {mx::bfloat16},
+                  {gx, static_cast<uint32_t>(n), static_cast<uint32_t>(hc)}, {256u, 1u, 1u},
+                  {{"HC", hc}, {"DIM", dim}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array swiglu_clamped(const Array& gate_raw, const Array& up_raw, float limit) {
+    auto gate = mx::astype(gate_raw, mx::float32);
+    auto up = mx::astype(up_raw, mx::float32);
+    if (limit > 0.0f) {
+        up = mx::clip(up, Array(-limit, mx::float32), Array(limit, mx::float32));
+        gate = mx::minimum(gate, Array(limit, mx::float32));
+    }
+    return mx::multiply(mx::multiply(gate, mx::sigmoid(gate)), up);
+}
+
+// GPU MoE gate selection (zero CPU sync, zero host copies).
+struct GateSelection {
+    Array indices;  // [N, topk] uint32 on GPU
+    Array weights;  // [N, topk] float32 on GPU
+};
+
+// GPU Metal kernel: convert FP32 selection scores [N, E] to unique sortable uint64 keys [N, E]
+// so mx::argpartition / mx::argsort breaks ties deterministically to smaller expert indices.
+inline Array scores_to_sort_keys_gpu(const Array& scores) {
+    const int rows = scores.shape(0);
+    const int cols = scores.shape(1);
+    const int total = rows * cols;
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_scores_to_keys",
+        {"scores", "params"},
+        {"keys"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        const uint total = uint(params[0]);
+        const uint cols = uint(params[1]);
+        if (gid >= total) return;
+        const uint c = gid % cols;
+        keys[gid] = dsv41_score_to_sort_key(scores[gid], c);
+        )metal",
+        quant::kQuantMetalHeader);
+    std::array<int32_t, 2> pvals{total, cols};
+    auto pbuf = mx::allocator::malloc(sizeof(pvals));
+    std::memcpy(pbuf.buffer().raw_ptr(), pvals.data(), sizeof(pvals));
+    return kernel({mx::contiguous(scores), Array(std::move(pbuf), {2}, mx::int32)},
+                  {{rows, cols}}, {mx::uint64},
+                  {((total + 127) / 128) * 128, 1, 1}, {128, 1, 1},
+                  {}, std::nullopt, false, {})[0];
+}
+
+// Pure GPU FP32 MoE router matching official model.py:811-829.
+// Runs per-request (never tiled across requests) to guarantee 0-ULP routing across W=1..4.
+inline GateSelection moe_gate_per_request(const Array& x,
+                                          const std::vector<uint8_t>* image_mask,
+                                          const Weights& weights,
+                                          const std::string& gate_prefix,
+                                          const Config& cfg,
+                                          bool exact_lanes) {
+    const int n = x.shape(0);
+    const int n_exp = cfg.moe_experts;
+    const int topk = cfg.moe_topk;
+
+    auto logits = linear_f32_quant_aware(x, weights, gate_prefix, exact_lanes);
+    if (cfg.gate_temp != 1.0f) {
+        logits = mx::divide(logits, Array(cfg.gate_temp, mx::float32));
+    }
+    // PyTorch F.softplus(v, beta=1, threshold=20): v if v > 20 else log1p(exp(v)).
+    auto sp = mx::where(mx::greater(logits, Array(20.0f, mx::float32)),
+                        logits,
+                        mx::log1p(mx::exp(mx::minimum(logits, Array(20.0f, mx::float32)))));
+    auto scores = mx::sqrt(sp);
+
+    auto bias = mx::astype(weights.get(gate_prefix + ".bias"), mx::float32);
+    Array sel_scores(0.0f);
+    if (image_mask != nullptr && !image_mask->empty() && weights.has(gate_prefix + ".bias_vl")) {
+        auto mbuf = mx::allocator::malloc(static_cast<size_t>(n));
+        auto* mp = static_cast<bool*>(mbuf.buffer().raw_ptr());
+        for (int i = 0; i < n; ++i) {
+            mp[i] = (i < static_cast<int>(image_mask->size()) && (*image_mask)[static_cast<size_t>(i)] != 0);
+        }
+        Array mask_arr(std::move(mbuf), {n, 1}, mx::bool_);
+        auto bias_vl = mx::astype(weights.get(gate_prefix + ".bias_vl"), mx::float32);
+        auto eff_bias = mx::where(mask_arr, mx::expand_dims(bias_vl, 0), mx::expand_dims(bias, 0));
+        sel_scores = mx::add(scores, eff_bias);
+    } else {
+        sel_scores = mx::add(scores, mx::expand_dims(bias, 0));
+    }
+
+    auto keys = scores_to_sort_keys_gpu(sel_scores);
+    Array top_idx(0);
+    if (topk < n_exp) {
+        auto part = mx::argpartition(keys, topk, -1);
+        auto k_keys = mx::take_along_axis(keys, mx::slice(part, {0, 0}, {n, topk}), -1);
+        auto ord = mx::argsort(k_keys, -1);
+        top_idx = mx::take_along_axis(mx::slice(part, {0, 0}, {n, topk}), ord, -1);
+    } else {
+        top_idx = mx::argsort(keys, -1);
+    }
+    auto top_idx_u32 = mx::astype(top_idx, mx::uint32);
+    auto raw_w = mx::take_along_axis(scores, top_idx, -1);  // [N, topk] f32
+    if (cfg.norm_topk_prob && topk > 1) {
+        auto denom = mx::add(mx::sum(raw_w, -1, true), Array(1e-20f, mx::float32));
+        raw_w = mx::divide(raw_w, denom);
+    }
+    raw_w = mx::multiply(raw_w, Array(cfg.route_scale, mx::float32));
+    return {top_idx_u32, raw_w};
+}
+
+inline Array moe_sum_routed_shared_stock(const Array& down, const Array& shared_out) {
+    const int n = down.shape(0);
+    const int topk = down.shape(1);
+    const int dim = down.shape(2);
+    auto down_f32 = mx::astype(down, mx::float32);
+    Array y_acc = mx::zeros({n, dim}, mx::float32);
+    for (int k = 0; k < topk; ++k) {
+        auto dk = mx::squeeze(mx::slice(down_f32, {0, k, 0}, {n, k + 1, dim}), 1);
+        y_acc = mx::add(y_acc, dk);
+    }
+    y_acc = mx::add(y_acc, mx::astype(shared_out, mx::float32));
+    return mx::astype(y_acc, shared_out.dtype());
+}
+
+inline Array moe_sum_routed_shared(const Array& down, const Array& shared_out) {
+    if (down.dtype() != mx::bfloat16 || shared_out.dtype() != mx::bfloat16 ||
+        down.ndim() != 3 || shared_out.ndim() != 2 || down.shape(0) <= 0) {
+        return moe_sum_routed_shared_stock(down, shared_out);
+    }
+    const int n = down.shape(0);
+    const int topk = down.shape(1);
+    const int dim = down.shape(2);
+    if (shared_out.shape(0) != n || shared_out.shape(1) != dim) {
+        return moe_sum_routed_shared_stock(down, shared_out);
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_moe_sum",
+        {"down", "shared_out"},
+        {"out"},
+        R"metal(
+        #pragma clang fp reassociate(off) contract(off)
+        const uint d = thread_position_in_grid.x;
+        const uint t = thread_position_in_grid.y;
+        if (d >= uint(DIM)) return;
+        const size_t d_base = size_t(t) * uint(TOPK) * uint(DIM) + d;
+        float acc = 0.0f;
+        for (uint k = 0u; k < uint(TOPK); ++k) {
+            acc += float(down[d_base + size_t(k) * uint(DIM)]);
+        }
+        acc += float(shared_out[size_t(t) * uint(DIM) + d]);
+        out[size_t(t) * uint(DIM) + d] = bfloat(acc);
+        )metal");
+    const uint32_t gx = ((static_cast<uint32_t>(dim) + 255u) / 256u) * 256u;
+    return kernel({mx::contiguous(down), mx::contiguous(shared_out)},
+                  {{n, dim}}, {mx::bfloat16},
+                  {gx, static_cast<uint32_t>(n), 1u}, {256u, 1u, 1u},
+                  {{"TOPK", topk}, {"DIM", dim}},
+                  std::nullopt, false, {})[0];
+}
+
+// GPU Metal kernel: build row_map and inverse permutation for sorted MoE routing in one pass.
+inline std::pair<Array, Array> moe_route_maps_gpu(const Array& order, int topk) {
+    const int routes = order.shape(0);
+    if (routes <= 0 || topk <= 0) {
+        return {mx::floor_divide(order, Array(topk, mx::uint32)), mx::argsort(order)};
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_moe_route_maps",
+        {"order"},
+        {"row_map", "inv"},
+        R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i < uint(N)) {
+            const uint o = order[i];
+            row_map[i] = o / uint(K);
+            inv[o] = i;
+        }
+        )metal");
+    auto order_u32 = mx::contiguous(order.dtype() == mx::uint32 ? order : mx::astype(order, mx::uint32));
+    const uint32_t gx = static_cast<uint32_t>(((routes + 255) / 256) * 256);
+    auto out = kernel({order_u32}, {{routes}, {routes}}, {mx::uint32, mx::uint32},
+                      {gx, 1u, 1u}, {256u, 1u, 1u},
+                      {{"N", routes}, {"K", topk}},
+                      std::nullopt, false, {});
+    return {std::move(out[0]), std::move(out[1])};
+}
+
+// GPU Metal kernel: fused clamped SwiGLU * route_weight -> BF16 (avoids 4 FP32 intermediates).
+inline Array swiglu_clamped_weighted_bf16_gpu(const Array& gate_raw,
+                                              const Array& up_raw,
+                                              const Array& route_w,
+                                              float limit) {
+    if (gate_raw.dtype() != mx::bfloat16 || up_raw.dtype() != mx::bfloat16 ||
+        route_w.dtype() != mx::float32 || gate_raw.ndim() != 3 || up_raw.ndim() != 3 ||
+        gate_raw.shape(1) != 1 || gate_raw.shape(0) <= 0) {
+        auto act = swiglu_clamped(gate_raw, up_raw, limit);
+        return mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(route_w, -1), -1)),
+                          gate_raw.dtype());
+    }
+    const int routes = gate_raw.shape(0);
+    const int inter = gate_raw.shape(2);
+    const size_t total_elems = static_cast<size_t>(routes) * static_cast<size_t>(inter);
+    if (total_elems > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        auto act = swiglu_clamped(gate_raw, up_raw, limit);
+        return mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(route_w, -1), -1)),
+                          gate_raw.dtype());
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_swiglu_weighted_bf16",
+        {"gate", "up", "route_w", "limit_arr", "total_arr"},
+        {"out"},
+        R"metal(
+        const uint gid = thread_position_in_grid.x;
+        if (gid >= total_arr) return;
+        const uint r = gid / uint(INTER);
+        float g = float(gate[gid]);
+        float u = float(up[gid]);
+        const float lim = limit_arr;
+        if (lim > 0.0f) {
+            u = clamp(u, -lim, lim);
+            g = min(g, lim);
+        }
+        const float y = 1.0f / (1.0f + metal::precise::exp(fabs(g)));
+        const float sig = (g < 0.0f) ? y : (1.0f - y);
+        const float act = (g * sig) * u;
+        out[gid] = bfloat(act * route_w[r]);
+        )metal");
+    const uint32_t total_u32 = static_cast<uint32_t>(total_elems);
+    const uint32_t gx = ((total_u32 + 255u) / 256u) * 256u;
+    return kernel({mx::contiguous(gate_raw), mx::contiguous(up_raw), mx::contiguous(route_w),
+                   Array(limit, mx::float32), Array(total_u32, mx::uint32)},
+                  {{routes, 1, inter}}, {mx::bfloat16},
+                  {gx, 1u, 1u}, {256u, 1u, 1u},
+                  {{"INTER", inter}},
+                  std::nullopt, false, {})[0];
+}
+
+// Pure GPU MoE FFN across a packed cohort (shared weights across W lanes, zero mx::eval()).
+// Sort routed experts by ascending expert id, apply FP32 routing weights before BF16 cast and w2,
+// accumulate routed experts sequentially in FP32, then add shared_experts output last.
+inline Array moe_forward_routed(const Array& x,
+                                const GateSelection& sel,
+                                const Weights& weights,
+                                const std::string& ffn_prefix,
+                                const Config& cfg,
+                                bool exact_lanes,
+                                int min_lane_len = -1) {
+    const int n = x.shape(0);
+    const int eff_min_lane = (min_lane_len >= 0) ? min_lane_len : n;
+    const int topk = sel.indices.shape(1);
+    const int dim = x.shape(1);
+
+    auto ord = mx::argsort(sel.indices, -1);
+    auto sorted_idx = mx::take_along_axis(sel.indices, ord, -1);
+    auto sorted_w = mx::take_along_axis(sel.weights, ord, -1);  // [N, topk] f32
+
+    const std::string ep = ffn_prefix + ".experts";
+    Array down(0.0f);
+    if (!exact_lanes && eff_min_lane >= 64) {
+        // Group tokens by expert id for sorted NAX gather_qmm during prefill. Gating on
+        // min_lane_len >= 64 keeps equal-length cohorts and exact cohorts (>= 128 rows/lane) on
+        // the same stock MLX gather_qmm path on both sides of 63/64 (mixed auto cohorts with a
+        // < 64 lane fall back to unsorted). Uses mx::take instead of lhs_indices for NAX safety.
+        auto flat_idx = mx::reshape(sorted_idx, {-1});
+        auto order = mx::argsort(flat_idx);
+        auto ids = mx::take(flat_idx, order, 0);
+        auto [row_map, inv] = moe_route_maps_gpu(order, topk);
+        auto x_sorted = mx::expand_dims(mx::take(x, row_map, 0), 1);
+        auto g = weights.expert(x_sorted, ids, ep + ".w1", true);
+        auto u = weights.expert(x_sorted, ids, ep + ".w3", true);
+        auto w_sorted = mx::take(mx::reshape(sorted_w, {-1}), order, 0);
+        auto weighted_act = swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit);
+        auto down_sorted = weights.expert(weighted_act, ids, ep + ".w2", true);
+        down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
+    } else {
+        auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+        auto g = weights.expert(x_exp, sorted_idx, ep + ".w1");
+        auto u = weights.expert(x_exp, sorted_idx, ep + ".w3");
+        auto act = swiglu_clamped(g, u, cfg.swiglu_limit);
+        auto weighted_act = mx::multiply(act, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1));
+        down = mx::squeeze(weights.expert(mx::astype(weighted_act, x.dtype()), sorted_idx, ep + ".w2"), 2);
+    }
+
+    const std::string sp = ffn_prefix + ".shared_experts";
+    auto sh_g = weights.linear(x, sp + ".w1", exact_lanes);
+    auto sh_u = weights.linear(x, sp + ".w3", exact_lanes);
+    auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, cfg.swiglu_limit), x.dtype());
+    auto shared_out = weights.linear(sh_act, sp + ".w2", exact_lanes);
+    return moe_sum_routed_shared(down, shared_out);
+}
+
+inline std::pair<Array, Array> block_ffn_cohort(const Array& h,
+                                                const Array& attn_pre,
+                                                const std::vector<int>& lane_lengths,
+                                                const std::vector<const std::vector<uint8_t>*>& lane_image_masks,
+                                                const Weights& weights,
+                                                const std::string& lp,
+                                                const Config& cfg,
+                                                bool exact_lanes) {
+    auto ffn_mix = hc_mixes(h, weights.get(lp + ".hc_ffn_fn"),
+                            weights.get(lp + ".hc_ffn_scale"),
+                            weights.get(lp + ".hc_ffn_base"), cfg, exact_lanes);
+    auto x_ffn = rms_norm(hc_pre(h, attn_pre), weights.get(lp + ".ffn_norm.weight"), cfg.norm_eps);
+
+    std::vector<Array> idx_parts;
+    std::vector<Array> w_parts;
+    int offset = 0;
+    for (size_t i = 0; i < lane_lengths.size(); ++i) {
+        const int len = lane_lengths[i];
+        if (len <= 0) continue;
+        auto x_lane = (lane_lengths.size() == 1)
+                          ? x_ffn
+                          : mx::slice(x_ffn, {offset, 0}, {offset + len, cfg.hidden_size});
+        auto sel = moe_gate_per_request(x_lane, lane_image_masks[i], weights,
+                                        lp + ".ffn.gate", cfg, exact_lanes);
+        idx_parts.push_back(std::move(sel.indices));
+        w_parts.push_back(std::move(sel.weights));
+        offset += len;
+    }
+
+    GateSelection combined{
+        idx_parts.size() == 1 ? idx_parts[0] : mx::concatenate(idx_parts, 0),
+        w_parts.size() == 1 ? w_parts[0] : mx::concatenate(w_parts, 0),
+    };
+    int min_lane_len = std::numeric_limits<int>::max();
+    for (int len : lane_lengths) {
+        if (len > 0 && len < min_lane_len) min_lane_len = len;
+    }
+    if (min_lane_len == std::numeric_limits<int>::max()) min_lane_len = 0;
+    auto ffn_out = moe_forward_routed(x_ffn, combined, weights, lp + ".ffn", cfg, exact_lanes,
+                                      min_lane_len);
+    auto h_next = hc_post(ffn_out, h, ffn_mix.post, ffn_mix.comb);
+    return {h_next, ffn_mix.pre};
+}
+
+}  // namespace vf::dsv41

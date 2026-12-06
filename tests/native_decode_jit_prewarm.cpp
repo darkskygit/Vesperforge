@@ -1,7 +1,7 @@
 // Decode cold-JIT elimination & GLM dual-row sparse prewarm gate.
 // Build on macOS (Apple Silicon) with MLX:
 //   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_decode_jit_prewarm.cpp \
+//     -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_decode_jit_prewarm.cpp \
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -framework Metal -framework Foundation -framework Accelerate \
 //     -o target/native_decode_jit_prewarm

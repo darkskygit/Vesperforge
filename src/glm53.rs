@@ -318,7 +318,6 @@ impl Geometry {
             || self.swiglu_limit != 10.0
             || linear.gate_lower_bound != -5.0
             || self.max_position_embeddings == 0
-            || (!gguf && self.max_position_embeddings > 1_048_576)
         {
             return Err(TextError::other(
                 "unsupported GLM-5.3-Flash checkpoint geometry".into(),
@@ -423,5 +422,62 @@ fn nextn_weights_require_explicit_opt_in() {
             &format!("{prefix}.layers.46.eh_proj"),
             true
         ));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn geometry_accepts_contexts_beyond_one_meg() {
+    let make = |context: usize| Geometry {
+        model_type: "glm5_next_text".into(),
+        vocab_size: 154_880,
+        max_position_embeddings: context,
+        hidden_size: 4096,
+        num_hidden_layers: 45,
+        num_attention_heads: 64,
+        n_routed_experts: 288,
+        n_shared_experts: 1,
+        num_experts_per_tok: 8,
+        hc_mult: 4,
+        hc_sinkhorn_iters: 20,
+        first_k_dense_replace: 3,
+        q_lora_rank: 1536,
+        kv_lora_rank: 512,
+        qk_nope_head_dim: 256,
+        qk_rope_head_dim: 0,
+        v_head_dim: 256,
+        index_n_heads: 32,
+        index_head_dim: 128,
+        index_topk: 2048,
+        index_kpool: 4,
+        index_kpool_always_select_tail: true,
+        index_kpool_compress: true,
+        n_group: 1,
+        norm_topk_prob: true,
+        mla_use_nope: true,
+        mhc: true,
+        tie_word_embeddings: false,
+        routed_scaling_factor: 2.5,
+        rms_norm_eps: 1e-5,
+        hc_eps: 1e-6,
+        swiglu_limit: 10.0,
+        layer_types: (0..45)
+            .map(|i| if i % 4 == 3 { "deepseek_sparse_attention" } else { "linear_attention" }.into())
+            .collect(),
+        mlp_layer_types: (0..45)
+            .map(|i| if i < 3 { "dense" } else { "sparse" }.into())
+            .collect(),
+        indexer_types: vec!["full".into(); 45],
+        linear_attn_config: Linear {
+            num_heads: 64,
+            head_dim: 128,
+            short_conv_kernel_size: 4,
+            gate_lower_bound: -5.0,
+        },
+    };
+    assert!(make(0).check().is_err());
+    for context in [1_048_576, 2_097_152, 4_194_304] {
+        make(context).check().expect("positive context allowed");
+        make(context).check_gguf().expect("positive GGUF context allowed");
     }
 }

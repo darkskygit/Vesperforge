@@ -113,8 +113,8 @@ enum ValueKind {
     /// Streamed as a JSON string.
     String,
     /// Held, then emitted as JSON (falls back to a string when it is not JSON and the
-    /// schema does not forbid strings).
-    Held { string_allowed: bool },
+    /// schema does not forbid strings, unless `require_json` is set).
+    Held { string_allowed: bool, require_json: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +158,14 @@ struct CallState {
 
 const QWEN_VALUE_END: &str = "\n</parameter>";
 const INVOKE_VALUE_END: &str = "</parameter>";
+const DSML_CALLS_OPEN: &str = "<｜DSML｜ calls>";
+const DSML_CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+const DSML_INVOKE_OPEN: &str = "<｜DSML｜ invoke";
+const DSML_INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+const DSML_PARAM_OPEN: &str = "<｜DSML｜ parameter";
+const DSML_PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
+const DSML_ORPHAN_OPEN: &str = "<parameter name=\"";
+const DSML_ORPHAN_NATIVE_OPEN: &str = "<｜DSML｜ parameter name=\"";
 
 fn parse_attr_tag<'a>(trimmed: &'a str, tag: &str, attr: &str) -> Result<Option<(&'a str, &'a str)>, ()> {
     if trimmed.len() < tag.len() {
@@ -195,6 +203,79 @@ fn parse_attr_tag<'a>(trimmed: &'a str, tag: &str, attr: &str) -> Result<Option<
     Ok(Some((val, after_gt)))
 }
 
+/// Parse `<｜DSML｜ parameter name="..." string="true|false">` (attributes in either order).
+fn parse_dsml_param_tag(trimmed: &str) -> Result<Option<(&str, bool, &str)>, ()> {
+    if trimmed.len() < DSML_PARAM_OPEN.len() {
+        return if DSML_PARAM_OPEN.starts_with(trimmed) { Ok(None) } else { Err(()) };
+    }
+    if !trimmed.starts_with(DSML_PARAM_OPEN) {
+        return Err(());
+    }
+    let mut rest = &trimmed[DSML_PARAM_OPEN.len()..];
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    if !rest.starts_with(char::is_whitespace) {
+        return Err(());
+    }
+    let mut name: Option<&str> = None;
+    let mut is_string: Option<bool> = None;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        if let Some(after_gt) = rest.strip_prefix('>') {
+            return match (name, is_string) {
+                (Some(n), Some(s)) => Ok(Some((n, s, after_gt))),
+                _ => Err(()),
+            };
+        }
+        let attr_name = if rest.starts_with("name") {
+            "name"
+        } else if rest.starts_with("string") {
+            "string"
+        } else if "name".starts_with(rest) || "string".starts_with(rest) {
+            return Ok(None);
+        } else {
+            return Err(());
+        };
+        rest = rest[attr_name.len()..].trim_start();
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let Some(after_eq) = rest.strip_prefix('=') else { return Err(()) };
+        let after_eq = after_eq.trim_start();
+        let Some(quote) = after_eq.chars().next() else { return Ok(None) };
+        if quote != '"' && quote != '\'' {
+            return Err(());
+        }
+        let body = &after_eq[quote.len_utf8()..];
+        let Some(close_q) = body.find(quote) else { return Ok(None) };
+        let val = &body[..close_q];
+        rest = &body[close_q + quote.len_utf8()..];
+        match attr_name {
+            "name" => {
+                if name.is_some() {
+                    return Err(());
+                }
+                name = Some(val);
+            }
+            "string" => {
+                if is_string.is_some() {
+                    return Err(());
+                }
+                is_string = match val {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => return Err(()),
+                };
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum SegBuilder {
     Reasoning,
@@ -212,6 +293,241 @@ pub struct ParseOutcome {
     pub stop_reason: StopReason,
     /// Framing errors (an unfinished or malformed call is reported, never completed).
     pub errors: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DsmlProseFilter {
+    cdata: bool,
+    code: Option<(char, usize, bool)>,
+    indent: i8,
+    escaped: bool,
+}
+
+impl DsmlProseFilter {
+    fn note_emitted(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let bytes = text.as_bytes();
+        let mut backslashes = bytes.len();
+        while backslashes > 0 && bytes[backslashes - 1] == b'\\' {
+            backslashes -= 1;
+        }
+        let trailing_bs = bytes.len() - backslashes;
+        self.escaped = (self.escaped && backslashes == 0) ^ (trailing_bs % 2 == 1);
+        if let Some(nl) = text.rfind('\n') {
+            self.indent = 0;
+            let tail = &text[nl + 1..];
+            if tail.len() <= 3 && tail.bytes().all(|b| b == b' ') {
+                self.indent = tail.len() as i8;
+            } else {
+                self.indent = -1;
+            }
+        } else if self.indent >= 0 {
+            let width = self.indent as usize + text.len();
+            if width <= 3 && text.bytes().all(|b| b == b' ') {
+                self.indent = width as i8;
+            } else {
+                self.indent = -1;
+            }
+        }
+    }
+
+    fn handle_run(&mut self, ch: char, len: usize, at_indent: bool) {
+        if let Some((open_ch, open_len, fenced)) = self.code {
+            if ch == open_ch && ((fenced && at_indent && len >= open_len) || (!fenced && len == open_len)) {
+                self.code = None;
+            }
+        } else if at_indent && len >= 3 {
+            self.code = Some((ch, len, true));
+        } else if ch == '`' {
+            self.code = Some((ch, len, false));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrphanMatch {
+    Complete(usize),
+    Partial,
+    Mismatch,
+}
+
+fn skip_ws(s: &str, mut pos: usize) -> usize {
+    while pos < s.len() {
+        let ch = s[pos..].chars().next().unwrap();
+        if !ch.is_whitespace() {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+fn parse_orphan_name(s: &str, pos: usize) -> Result<Option<usize>, ()> {
+    let rest = &s[pos..];
+    for (rel, ch) in rest.char_indices() {
+        if ch == '"' {
+            return if rel == 0 { Err(()) } else { Ok(Some(pos + rel + 1)) };
+        }
+        if matches!(ch, '<' | '>' | '\r' | '\n') {
+            return Err(());
+        }
+    }
+    Ok(None)
+}
+
+fn parse_orphan_flags(s: &str, pos: usize) -> Result<Option<usize>, ()> {
+    let rest = &s[pos..];
+    const T: &str = " string=\"true\">";
+    const F: &str = " string=\"false\">";
+    if let Some(after) = rest.strip_prefix(T) {
+        let _ = after;
+        return Ok(Some(pos + T.len()));
+    }
+    if let Some(after) = rest.strip_prefix(F) {
+        let _ = after;
+        return Ok(Some(pos + F.len()));
+    }
+    if T.starts_with(rest) || F.starts_with(rest) {
+        return Ok(None);
+    }
+    Err(())
+}
+
+fn dsml_check_orphan(text: &str) -> OrphanMatch {
+    let mut pos;
+    let mut from_native;
+    if text.starts_with(DSML_ORPHAN_OPEN) {
+        pos = DSML_ORPHAN_OPEN.len();
+        from_native = false;
+    } else if text.starts_with(DSML_ORPHAN_NATIVE_OPEN) {
+        pos = DSML_ORPHAN_NATIVE_OPEN.len();
+        from_native = true;
+    } else if DSML_ORPHAN_OPEN.starts_with(text) || DSML_ORPHAN_NATIVE_OPEN.starts_with(text) {
+        return OrphanMatch::Partial;
+    } else {
+        return OrphanMatch::Mismatch;
+    }
+
+    let Ok(Some(next)) = parse_orphan_name(text, pos) else {
+        return if parse_orphan_name(text, pos).is_err() {
+            OrphanMatch::Mismatch
+        } else {
+            OrphanMatch::Partial
+        };
+    };
+    pos = next;
+
+    if from_native {
+        match parse_orphan_flags(text, pos) {
+            Ok(Some(next)) => pos = next,
+            Ok(None) => return OrphanMatch::Partial,
+            Err(()) => return OrphanMatch::Mismatch,
+        }
+    } else {
+        if pos >= text.len() {
+            return OrphanMatch::Partial;
+        }
+        if text.as_bytes()[pos] == b'>' {
+            pos += 1;
+        } else {
+            match parse_orphan_flags(text, pos) {
+                Ok(Some(next)) => pos = next,
+                Ok(None) => return OrphanMatch::Partial,
+                Err(()) => return OrphanMatch::Mismatch,
+            }
+        }
+        let ws_end = skip_ws(text, pos);
+        if ws_end < text.len() {
+            if text[ws_end..].starts_with(DSML_ORPHAN_NATIVE_OPEN) {
+                pos = ws_end + DSML_ORPHAN_NATIVE_OPEN.len();
+                let Ok(Some(next)) = parse_orphan_name(text, pos) else {
+                    return if parse_orphan_name(text, pos).is_err() {
+                        OrphanMatch::Mismatch
+                    } else {
+                        OrphanMatch::Partial
+                    };
+                };
+                pos = next;
+                match parse_orphan_flags(text, pos) {
+                    Ok(Some(next)) => pos = next,
+                    Ok(None) => return OrphanMatch::Partial,
+                    Err(()) => return OrphanMatch::Mismatch,
+                }
+                from_native = true;
+            } else if DSML_ORPHAN_NATIVE_OPEN.starts_with(&text[ws_end..]) {
+                return OrphanMatch::Partial;
+            }
+        } else {
+            return OrphanMatch::Partial;
+        }
+    }
+
+    loop {
+        let rest = &text[pos..];
+        let mut earliest: Option<(usize, &str)> = None;
+        for marker in [DSML_PARAM_CLOSE, "</parameter>", DSML_ORPHAN_OPEN, "<![CDATA["] {
+            if let Some(idx) = rest.find(marker)
+                && earliest.is_none_or(|(best, _)| idx < best)
+            {
+                earliest = Some((idx, marker));
+            }
+        }
+        let Some((idx, marker)) = earliest else {
+            return OrphanMatch::Partial;
+        };
+        if marker != DSML_PARAM_CLOSE {
+            return OrphanMatch::Mismatch;
+        }
+        pos += idx + DSML_PARAM_CLOSE.len();
+        pos = skip_ws(text, pos);
+        if pos >= text.len() {
+            return OrphanMatch::Partial;
+        }
+        if from_native {
+            if text[pos..].starts_with(DSML_ORPHAN_NATIVE_OPEN) {
+                pos += DSML_ORPHAN_NATIVE_OPEN.len();
+                let Ok(Some(next)) = parse_orphan_name(text, pos) else {
+                    return if parse_orphan_name(text, pos).is_err() {
+                        OrphanMatch::Mismatch
+                    } else {
+                        OrphanMatch::Partial
+                    };
+                };
+                pos = next;
+                match parse_orphan_flags(text, pos) {
+                    Ok(Some(next)) => pos = next,
+                    Ok(None) => return OrphanMatch::Partial,
+                    Err(()) => return OrphanMatch::Mismatch,
+                }
+                continue;
+            }
+            if DSML_ORPHAN_NATIVE_OPEN.starts_with(&text[pos..]) {
+                return OrphanMatch::Partial;
+            }
+        }
+        break;
+    }
+
+    if text[pos..].starts_with(DSML_INVOKE_CLOSE) {
+        pos += DSML_INVOKE_CLOSE.len();
+    } else if DSML_INVOKE_CLOSE.starts_with(&text[pos..]) {
+        return OrphanMatch::Partial;
+    } else {
+        return OrphanMatch::Mismatch;
+    }
+    pos = skip_ws(text, pos);
+    if pos >= text.len() {
+        return OrphanMatch::Partial;
+    }
+    if text[pos..].starts_with(DSML_CALLS_CLOSE) {
+        OrphanMatch::Complete(pos + DSML_CALLS_CLOSE.len())
+    } else if DSML_CALLS_CLOSE.starts_with(&text[pos..]) {
+        OrphanMatch::Partial
+    } else {
+        OrphanMatch::Mismatch
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +549,13 @@ pub struct StreamParser {
     /// Whitespace IDs after a closed call; they go to whichever segment follows.
     loose: Vec<u32>,
     events: Vec<SemanticEvent>,
+    /// DeepSeek-V4.1 streaming text/tag buffer and orphan filter state.
+    dsml_buf: String,
+    dsml_pending_ids: Vec<u32>,
+    dsml_calls_open: bool,
+    dsml_call_buf: String,
+    dsml_prose: DsmlProseFilter,
+    orphan_removed: usize,
 }
 
 fn json_string(text: &str) -> String {
@@ -263,6 +586,12 @@ impl StreamParser {
             segs: Vec::new(),
             loose: Vec::new(),
             events: Vec::new(),
+            dsml_buf: String::new(),
+            dsml_pending_ids: Vec::new(),
+            dsml_calls_open: false,
+            dsml_call_buf: String::new(),
+            dsml_prose: DsmlProseFilter::default(),
+            orphan_removed: 0,
             cfg,
         };
         if mode == Mode::Reasoning {
@@ -285,6 +614,9 @@ impl StreamParser {
     pub fn push(&mut self, id: u32, bytes: &[u8]) -> Step {
         if self.mode == Mode::Done {
             return Step::StopAfterFirstCall;
+        }
+        if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
+            return self.dsml_push(id, bytes);
         }
         let ids = self.cfg.dialect.ids.clone();
         if id == ids.think_open && matches!(self.mode, Mode::Content | Mode::AfterCall)
@@ -378,14 +710,26 @@ impl StreamParser {
     /// End the generation. `stop_token` is the terminating ID when one ended it (it becomes
     /// the `End` segment); `reason` is the caller's view of why generation stopped.
     pub fn finish(&mut self, stop_token: Option<u32>, reason: StopReason) -> ParseOutcome {
-        self.flush_text();
+        if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
+            self.dsml_finish();
+        } else {
+            self.flush_text();
+        }
         self.held_space.clear();
         if let Some(call) = self.call.take() {
+            let close_tag = if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
+                DSML_INVOKE_CLOSE
+            } else {
+                "</tool_call>"
+            };
             self.errors.push(format!(
-                "tool call {} ended before </tool_call>{}",
+                "tool call {} ended before {close_tag}{}",
                 call.call_id,
                 call.broken.map(|b| format!(" ({b})")).unwrap_or_default()
             ));
+        }
+        if self.orphan_removed > 0 && self.calls.is_empty() {
+            self.errors.push("orphaned DSML tool call markup".into());
         }
         if !self.loose.is_empty() {
             let loose = std::mem::take(&mut self.loose);
@@ -573,17 +917,24 @@ impl StreamParser {
         if types == ["string"] || (types.is_empty() && is_enum_of_strings) {
             ValueKind::String
         } else {
-            ValueKind::Held { string_allowed: types.is_empty() || types.contains(&"string") }
+            ValueKind::Held {
+                string_allowed: types.is_empty() || types.contains(&"string"),
+                require_json: false,
+            }
         }
     }
 
     fn open_value(&mut self, key: String) {
+        let kind = self.value_kind(&key);
+        self.open_value_with_kind(key, kind);
+    }
+
+    fn open_value_with_kind(&mut self, key: String, kind: ValueKind) {
         let duplicate = self.call.as_ref().expect("open call").keys.contains(&key);
         if duplicate {
             self.break_call(format!("duplicate argument `{key}`"));
             return;
         }
-        let kind = self.value_kind(&key);
         let first = self.call.as_ref().expect("open call").keys.is_empty();
         let mut delta = String::from(if first { "{" } else { "," });
         delta.push_str(&json_string(&key));
@@ -618,9 +969,9 @@ impl StreamParser {
         call.stage = CallStage::BetweenArgs;
         let delta = match call.value_kind {
             ValueKind::String => "\"".to_string(),
-            ValueKind::Held { string_allowed } => match serde_json::from_str::<Value>(call.value.trim()) {
-                Ok(value) if !(value.is_string() && !string_allowed) => value.to_string(),
-                _ if string_allowed => json_string(&call.value),
+            ValueKind::Held { string_allowed, require_json } => match serde_json::from_str::<Value>(call.value.trim()) {
+                Ok(value) if require_json || !(value.is_string() && !string_allowed) => value.to_string(),
+                _ if !require_json && string_allowed => json_string(&call.value),
                 _ => {
                     let why = format!("argument `{}` is not valid JSON for its schema", call.key);
                     self.break_call(why);
@@ -958,6 +1309,544 @@ impl StreamParser {
         } else {
             self.mode = Mode::Done;
             Step::StopAfterFirstCall
+        }
+    }
+
+    // -- DeepSeek-V4.1 DSML streaming parser ---------------------------------------------
+
+    fn flush_dsml_ids_to_current(&mut self) {
+        if self.dsml_pending_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.dsml_pending_ids);
+        for id in ids {
+            self.record(id);
+        }
+    }
+
+    fn dsml_emit_prose(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.mode == Mode::AfterCall {
+            if text.chars().all(char::is_whitespace) {
+                self.held_space.push_str(text);
+                self.loose.extend(std::mem::take(&mut self.dsml_pending_ids));
+                return;
+            }
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+        }
+        self.flush_dsml_ids_to_current();
+        self.dsml_prose.note_emitted(text);
+        self.emit_visible(text);
+    }
+
+    fn enter_dsml_calls(&mut self) {
+        self.held_space.clear();
+        self.open_seg(SegBuilder::ToolCall);
+        self.flush_dsml_ids_to_current();
+        self.dsml_calls_open = true;
+        self.dsml_call_buf = std::mem::take(&mut self.dsml_buf);
+        self.mode = Mode::Call;
+    }
+
+    fn dsml_push(&mut self, id: u32, bytes: &[u8]) -> Step {
+        let ids = self.cfg.dialect.ids.clone();
+        if self.mode == Mode::Call {
+            if ids.is_control(id) {
+                if self.call.is_some() {
+                    self.record(id);
+                    self.break_call(format!("unexpected control token {id} inside a DSML tool call"));
+                } else {
+                    self.loose.push(id);
+                    self.errors.push(format!("unexpected control token {id} inside DSML envelope"));
+                }
+                return Step::Continue;
+            }
+            if self.call.is_some() {
+                self.record(id);
+                let text = self.text_utf8.push(bytes);
+                let call = self.call.as_mut().expect("open call");
+                call.buf.push_str(&text);
+            } else {
+                self.loose.push(id);
+                let text = self.text_utf8.push(bytes);
+                self.dsml_call_buf.push_str(&text);
+            }
+            let step = self.dsml_call_loop();
+            if step == Step::StopAfterFirstCall {
+                return Step::StopAfterFirstCall;
+            }
+            if !self.dsml_calls_open && !self.dsml_buf.is_empty() {
+                return self.dsml_text_loop();
+            }
+            return Step::Continue;
+        }
+
+        if id == ids.think_open
+            && matches!(self.mode, Mode::Content | Mode::AfterCall)
+            && self.content.is_empty()
+            && self.calls.is_empty()
+            && self.call.is_none()
+        {
+            let leftover = std::mem::take(&mut self.dsml_buf);
+            self.dsml_emit_prose(&leftover);
+            self.flush_dsml_ids_to_current();
+            self.mode = Mode::Reasoning;
+            self.open_seg(SegBuilder::Reasoning);
+            self.record(id);
+            return Step::Continue;
+        }
+        if id == ids.think_close && self.mode == Mode::Reasoning {
+            let leftover = std::mem::take(&mut self.dsml_buf);
+            self.flush_dsml_ids_to_current();
+            self.emit_reasoning(&leftover);
+            self.record(id);
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+            return Step::Continue;
+        }
+        if ids.is_control(id) {
+            self.flush_dsml_ids_to_current();
+            self.record(id);
+            return Step::Continue;
+        }
+
+        self.dsml_pending_ids.push(id);
+        let text = self.text_utf8.push(bytes);
+        self.dsml_buf.push_str(&text);
+        self.dsml_text_loop()
+    }
+
+    fn dsml_text_loop(&mut self) -> Step {
+        while !self.dsml_buf.is_empty() {
+            if self.mode == Mode::Reasoning {
+                let Some(lt) = self.dsml_buf.find('<') else {
+                    let text = std::mem::take(&mut self.dsml_buf);
+                    self.flush_dsml_ids_to_current();
+                    self.emit_reasoning(&text);
+                    break;
+                };
+                if lt > 0 {
+                    let prefix = self.dsml_buf[..lt].to_owned();
+                    self.dsml_buf.drain(..lt);
+                    self.flush_dsml_ids_to_current();
+                    self.emit_reasoning(&prefix);
+                }
+                if self.dsml_buf.starts_with("</think>") {
+                    self.dsml_buf.drain(.."</think>".len());
+                    self.flush_dsml_ids_to_current();
+                    self.mode = Mode::Content;
+                    self.open_seg(SegBuilder::Content);
+                    continue;
+                }
+                if "</think>".starts_with(&self.dsml_buf) {
+                    break;
+                }
+                self.dsml_buf.drain(..1);
+                self.flush_dsml_ids_to_current();
+                self.emit_reasoning("<");
+                continue;
+            }
+
+            if self.mode == Mode::AfterCall && self.dsml_buf.chars().all(char::is_whitespace) {
+                let ws = std::mem::take(&mut self.dsml_buf);
+                self.held_space.push_str(&ws);
+                self.loose.extend(std::mem::take(&mut self.dsml_pending_ids));
+                break;
+            }
+
+            if self.dsml_prose.cdata {
+                if let Some(close) = self.dsml_buf.find("]]>") {
+                    let end = close + 3;
+                    let chunk = self.dsml_buf[..end].to_owned();
+                    self.dsml_buf.drain(..end);
+                    self.dsml_prose.cdata = false;
+                    self.dsml_emit_prose(&chunk);
+                    continue;
+                }
+                let mut keep = 0;
+                for len in (1..3).rev() {
+                    if self.dsml_buf.len() >= len
+                        && self.dsml_buf.is_char_boundary(self.dsml_buf.len() - len)
+                        && "]]>".starts_with(&self.dsml_buf[self.dsml_buf.len() - len..])
+                    {
+                        keep = len;
+                        break;
+                    }
+                }
+                let emit = self.dsml_buf[..self.dsml_buf.len() - keep].to_owned();
+                self.dsml_buf.drain(..emit.len());
+                self.dsml_emit_prose(&emit);
+                break;
+            }
+
+            if self.dsml_prose.code.is_some() {
+                let (fence_ch, _, fenced) = self.dsml_prose.code.unwrap();
+                if let Some(pos) = self.dsml_buf.find(fence_ch) {
+                    if pos > 0 {
+                        let chunk = self.dsml_buf[..pos].to_owned();
+                        self.dsml_buf.drain(..pos);
+                        self.dsml_emit_prose(&chunk);
+                    }
+                    let run_len = self.dsml_buf.bytes().take_while(|&b| b == fence_ch as u8).count();
+                    if run_len == self.dsml_buf.len() {
+                        break;
+                    }
+                    let at_indent = self.dsml_prose.indent >= 0;
+                    let run = self.dsml_buf[..run_len].to_owned();
+                    if fenced && at_indent {
+                        // Fenced closer must reach newline before exiting fenced block.
+                        let after = &self.dsml_buf[run_len..];
+                        let ws_only = after.trim_start_matches([' ', '\t', '\r']);
+                        if ws_only.is_empty() {
+                            break;
+                        }
+                        if ws_only.starts_with('\n') {
+                            self.dsml_prose.handle_run(fence_ch, run_len, true);
+                        }
+                    } else if !fenced {
+                        self.dsml_prose.handle_run(fence_ch, run_len, at_indent);
+                    }
+                    self.dsml_buf.drain(..run_len);
+                    self.dsml_emit_prose(&run);
+                    continue;
+                }
+                let text = std::mem::take(&mut self.dsml_buf);
+                self.dsml_emit_prose(&text);
+                break;
+            }
+
+            let trigger = self.dsml_buf.find(['<', '`', '~']);
+            let Some(pos) = trigger else {
+                let text = std::mem::take(&mut self.dsml_buf);
+                self.dsml_emit_prose(&text);
+                break;
+            };
+            if pos > 0 {
+                let prefix = self.dsml_buf[..pos].to_owned();
+                self.dsml_buf.drain(..pos);
+                self.dsml_emit_prose(&prefix);
+            }
+
+            let first = self.dsml_buf.chars().next().unwrap();
+            if first == '`' || first == '~' {
+                if first == '`' && self.dsml_prose.escaped {
+                    self.dsml_buf.drain(..1);
+                    self.dsml_emit_prose("`");
+                    continue;
+                }
+                let run_len = self.dsml_buf.bytes().take_while(|&b| b == first as u8).count();
+                if run_len == self.dsml_buf.len() {
+                    break;
+                }
+                let at_indent = self.dsml_prose.indent >= 0;
+                self.dsml_prose.handle_run(first, run_len, at_indent);
+                let run = self.dsml_buf[..run_len].to_owned();
+                self.dsml_buf.drain(..run_len);
+                self.dsml_emit_prose(&run);
+                continue;
+            }
+
+            if self.content.is_empty() && self.calls.is_empty() && self.call.is_none() {
+                if self.dsml_buf.starts_with("<think>") {
+                    self.dsml_buf.drain(..7);
+                    self.flush_dsml_ids_to_current();
+                    self.mode = Mode::Reasoning;
+                    self.open_seg(SegBuilder::Reasoning);
+                    continue;
+                }
+                if "<think>".starts_with(&self.dsml_buf) {
+                    break;
+                }
+            }
+
+            if self.cfg.tools_enabled {
+                if self.dsml_buf.starts_with(DSML_CALLS_OPEN) {
+                    self.dsml_buf.drain(..DSML_CALLS_OPEN.len());
+                    self.enter_dsml_calls();
+                    let step = self.dsml_call_loop();
+                    if step == Step::StopAfterFirstCall {
+                        return Step::StopAfterFirstCall;
+                    }
+                    if self.dsml_calls_open {
+                        break;
+                    }
+                    continue;
+                }
+                if DSML_CALLS_OPEN.starts_with(&self.dsml_buf) {
+                    break;
+                }
+                if self.dsml_buf.starts_with("<![CDATA[") {
+                    self.dsml_prose.cdata = true;
+                    self.dsml_buf.drain(..9);
+                    self.dsml_emit_prose("<![CDATA[");
+                    continue;
+                }
+                if "<![CDATA[".starts_with(&self.dsml_buf) {
+                    break;
+                }
+                match dsml_check_orphan(&self.dsml_buf) {
+                    OrphanMatch::Complete(end) => {
+                        self.dsml_buf.drain(..end);
+                        self.orphan_removed += 1;
+                        self.dsml_prose.indent = -1;
+                        self.flush_dsml_ids_to_current();
+                        continue;
+                    }
+                    OrphanMatch::Partial => break,
+                    OrphanMatch::Mismatch => {}
+                }
+                if "<｜DSML｜".starts_with(&self.dsml_buf) || "</｜DSML｜".starts_with(&self.dsml_buf) {
+                    break;
+                }
+            }
+
+            self.dsml_buf.drain(..1);
+            self.dsml_emit_prose("<");
+        }
+        Step::Continue
+    }
+
+    fn dsml_call_loop(&mut self) -> Step {
+        loop {
+            if self.call.is_some() {
+                let broken_end = {
+                    let call = self.call.as_ref().expect("open call");
+                    if call.broken.is_some() {
+                        Some(call.buf.find(DSML_INVOKE_CLOSE).map(|end| {
+                            call.buf[end + DSML_INVOKE_CLOSE.len()..].to_owned()
+                        }))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(found) = broken_end {
+                    let Some(rest) = found else {
+                        return Step::Continue;
+                    };
+                    let failed = self.call.take().expect("open call");
+                    let why = failed.broken.unwrap_or_else(|| "malformed DSML tool call".into());
+                    self.errors.push(format!("tool call {}: {why}", failed.call_id));
+                    self.dsml_call_buf = rest;
+                    continue;
+                }
+                let stage = self.call.as_ref().expect("open call").stage.clone();
+                match stage {
+                    CallStage::BetweenArgs => {
+                        let trimmed = self.call.as_ref().expect("open call").buf.trim_start().to_owned();
+                        if trimmed.is_empty() {
+                            self.call.as_mut().expect("open call").buf.clear();
+                            return Step::Continue;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix(DSML_INVOKE_CLOSE) {
+                            self.dsml_call_buf = rest.to_owned();
+                            let keys_empty = {
+                                let call = self.call.as_mut().expect("open call");
+                                call.buf.clear();
+                                call.keys.is_empty()
+                            };
+                            let closing = if keys_empty { "{}" } else { "}" }.to_owned();
+                            self.args_delta(closing);
+                            let finished = self.call.take().expect("open call");
+                            let name = finished.name.expect("added call has a name");
+                            debug_assert!(
+                                serde_json::from_str::<Value>(&finished.arguments).is_ok_and(|v| v.is_object())
+                            );
+                            self.events.push(SemanticEvent::ToolCallDone {
+                                item_index: finished.item_index,
+                                call_id: finished.call_id.clone(),
+                                name: name.clone(),
+                                arguments_json: finished.arguments.clone(),
+                            });
+                            let item = ToolCallItem {
+                                call_id: finished.call_id,
+                                name,
+                                arguments_json: finished.arguments,
+                            };
+                            if let Some(last) = self.segs.last_mut() {
+                                last.2 = Some(item.clone());
+                            }
+                            self.calls.push(item);
+                            if !self.cfg.parallel_tool_calls {
+                                self.dsml_calls_open = false;
+                                self.mode = Mode::Done;
+                                return Step::StopAfterFirstCall;
+                            }
+                            continue;
+                        }
+                        if DSML_INVOKE_CLOSE.starts_with(&trimmed) {
+                            self.call.as_mut().expect("open call").buf = trimmed;
+                            return Step::Continue;
+                        }
+                        match parse_dsml_param_tag(&trimmed) {
+                            Ok(Some((key, is_string, rest))) => {
+                                let key = key.trim().to_owned();
+                                self.call.as_mut().expect("open call").buf = rest.to_owned();
+                                let kind = if is_string {
+                                    ValueKind::String
+                                } else {
+                                    ValueKind::Held {
+                                        string_allowed: true,
+                                        require_json: true,
+                                    }
+                                };
+                                self.open_value_with_kind(key, kind);
+                            }
+                            Ok(None) => {
+                                self.call.as_mut().expect("open call").buf = trimmed;
+                                return Step::Continue;
+                            }
+                            Err(()) => {
+                                self.break_call("malformed DSML parameter tag".into());
+                            }
+                        }
+                    }
+                    CallStage::Value { .. } => {
+                        let buf = std::mem::take(&mut self.call.as_mut().expect("open call").buf);
+                        if let Some(end) = buf.find(DSML_PARAM_CLOSE) {
+                            let value = buf[..end].to_owned();
+                            let rest = buf[end + DSML_PARAM_CLOSE.len()..].to_owned();
+                            self.value_text(&value);
+                            self.close_value();
+                            if let Some(c) = self.call.as_mut() {
+                                c.buf = rest;
+                            }
+                            continue;
+                        }
+                        let mut keep = 0;
+                        for len in (1..DSML_PARAM_CLOSE.len()).rev() {
+                            if buf.len() >= len
+                                && buf.is_char_boundary(buf.len() - len)
+                                && DSML_PARAM_CLOSE.starts_with(&buf[buf.len() - len..])
+                            {
+                                keep = len;
+                                break;
+                            }
+                        }
+                        let emit = buf[..buf.len() - keep].to_owned();
+                        let held = buf[buf.len() - keep..].to_owned();
+                        self.value_text(&emit);
+                        if let Some(c) = self.call.as_mut() {
+                            c.buf = held;
+                        }
+                        return Step::Continue;
+                    }
+                    _ => unreachable!("DSML call stages"),
+                }
+            } else {
+                let trimmed = self.dsml_call_buf.trim_start().to_owned();
+                if trimmed.is_empty() {
+                    self.dsml_call_buf.clear();
+                    return Step::Continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix(DSML_CALLS_CLOSE) {
+                    let rest = rest.to_owned();
+                    self.dsml_call_buf.clear();
+                    self.dsml_calls_open = false;
+                    let loose = std::mem::take(&mut self.loose);
+                    if !loose.is_empty()
+                        && let Some((_, ids, _)) = self.segs.last_mut()
+                    {
+                        ids.extend(loose);
+                    }
+                    self.dsml_buf = rest;
+                    self.mode = Mode::AfterCall;
+                    return Step::Continue;
+                }
+                if DSML_CALLS_CLOSE.starts_with(&trimmed) {
+                    self.dsml_call_buf = trimmed;
+                    return Step::Continue;
+                }
+                match parse_attr_tag(&trimmed, DSML_INVOKE_OPEN, "name=") {
+                    Ok(Some((name, rest))) => {
+                        let name = name.trim().to_owned();
+                        let rest = rest.to_owned();
+                        self.dsml_call_buf.clear();
+                        if self.segs.last().is_some_and(|(k, _, item)| matches!(k, SegBuilder::ToolCall) && item.is_some()) {
+                            self.open_seg(SegBuilder::ToolCall);
+                        } else if !self.loose.is_empty() {
+                            let loose = std::mem::take(&mut self.loose);
+                            if let Some((_, ids, _)) = self.segs.last_mut() {
+                                ids.extend(loose);
+                            }
+                        }
+                        let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.calls.len());
+                        self.call = Some(CallState {
+                            stage: CallStage::BetweenArgs,
+                            framing: QwenFraming::Invoke { wrapped: true },
+                            utf8: Utf8Pending::default(),
+                            buf: rest,
+                            name: None,
+                            call_id,
+                            item_index: u32::MAX,
+                            added: false,
+                            key: String::new(),
+                            keys: Vec::new(),
+                            value_kind: ValueKind::String,
+                            value: String::new(),
+                            arguments: String::new(),
+                            broken: None,
+                        });
+                        self.add_call(name);
+                    }
+                    Ok(None) => {
+                        self.dsml_call_buf = trimmed;
+                        return Step::Continue;
+                    }
+                    Err(()) => {
+                        self.dsml_call_buf.clear();
+                        self.errors.push("malformed DSML invoke header".into());
+                        self.dsml_calls_open = false;
+                        self.mode = Mode::AfterCall;
+                        return Step::Continue;
+                    }
+                }
+            }
+        }
+    }
+
+    fn dsml_finish(&mut self) {
+        if self.mode == Mode::Call {
+            let tail = self.text_utf8.finish();
+            if !tail.is_empty() {
+                if let Some(call) = self.call.as_mut() {
+                    call.buf.push_str(&tail);
+                } else {
+                    self.dsml_call_buf.push_str(&tail);
+                }
+            }
+            let _ = self.dsml_call_loop();
+            if self.call.is_none()
+                && self.dsml_calls_open
+                && !self.dsml_call_buf.trim().is_empty()
+            {
+                let leftover = std::mem::take(&mut self.dsml_call_buf);
+                self.errors.push(format!("trailing incomplete DSML framing: {}", leftover.trim()));
+            }
+            if !self.dsml_calls_open && !self.dsml_buf.is_empty() {
+                let _ = self.dsml_text_loop();
+            }
+            return;
+        }
+        let tail = self.text_utf8.finish();
+        self.dsml_buf.push_str(&tail);
+        let _ = self.dsml_text_loop();
+        if !self.dsml_buf.is_empty() {
+            let leftover = std::mem::take(&mut self.dsml_buf);
+            match self.mode {
+                Mode::Reasoning => {
+                    self.flush_dsml_ids_to_current();
+                    self.emit_reasoning(&leftover);
+                }
+                Mode::Content | Mode::AfterCall => {
+                    self.dsml_emit_prose(&leftover);
+                }
+                _ => {}
+            }
+        } else {
+            self.flush_dsml_ids_to_current();
         }
     }
 }

@@ -1,0 +1,2207 @@
+// DeepSeek-V4.1 native model graph, paged COW state, DS_CONE, selector topology,
+// and standalone mini DSpark contract parity suite.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp tests/native_deepseek41.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -o /tmp/native_deepseek41
+//   /tmp/native_deepseek41
+
+#include "deepseek41.hpp"
+#include "deepseek41_reference.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::dsv41;
+
+struct BitDiff {
+    bool equal = true;
+    int first_row = -1;
+    int first_col = -1;
+    uint32_t a_bits = 0;
+    uint32_t b_bits = 0;
+    int max_ulp = 0;
+};
+
+BitDiff compare_exact_f32(const Array& a_in, const Array& b_in, const std::string& label) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::float32));
+    auto b = mx::contiguous(mx::astype(b_in, mx::float32));
+    mx::eval(a);
+    mx::eval(b);
+    BitDiff diff;
+    if (a.shape() != b.shape()) {
+        diff.equal = false;
+        std::fprintf(stderr, "FAIL [%s]: shape mismatch\n", label.c_str());
+        return diff;
+    }
+    const size_t n = a.size();
+    const int cols = a.ndim() > 1 ? a.shape(-1) : static_cast<int>(n);
+    const float* pa = a.data<float>();
+    const float* pb = b.data<float>();
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t ba = std::bit_cast<uint32_t>(pa[i]);
+        const uint32_t bb = std::bit_cast<uint32_t>(pb[i]);
+        if (ba != bb) {
+            const int ulp = static_cast<int>(ba > bb ? (ba - bb) : (bb - ba));
+            if (diff.equal) {
+                diff.equal = false;
+                diff.first_row = static_cast<int>(i / static_cast<size_t>(std::max(cols, 1)));
+                diff.first_col = static_cast<int>(i % static_cast<size_t>(std::max(cols, 1)));
+                diff.a_bits = ba;
+                diff.b_bits = bb;
+            }
+            diff.max_ulp = std::max(diff.max_ulp, ulp);
+        }
+    }
+    if (!diff.equal) {
+        std::fprintf(stderr,
+                     "FAIL [%s]: first diff row=%d col=%d a=0x%08x b=0x%08x max_ulp=%d\n",
+                     label.c_str(), diff.first_row, diff.first_col,
+                     diff.a_bits, diff.b_bits, diff.max_ulp);
+    }
+    return diff;
+}
+
+BitDiff compare_exact_bf16(const Array& a_in, const Array& b_in, const std::string& label) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    auto b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval(a);
+    mx::eval(b);
+    BitDiff diff;
+    if (a.shape() != b.shape()) {
+        diff.equal = false;
+        std::fprintf(stderr, "FAIL [%s]: shape mismatch\n", label.c_str());
+        return diff;
+    }
+    const size_t n = a.size();
+    const int cols = a.ndim() > 1 ? a.shape(-1) : static_cast<int>(n);
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) {
+            const int ulp = static_cast<int>(pa[i] > pb[i] ? (pa[i] - pb[i]) : (pb[i] - pa[i]));
+            if (diff.equal) {
+                diff.equal = false;
+                diff.first_row = static_cast<int>(i / static_cast<size_t>(std::max(cols, 1)));
+                diff.first_col = static_cast<int>(i % static_cast<size_t>(std::max(cols, 1)));
+                diff.a_bits = pa[i];
+                diff.b_bits = pb[i];
+            }
+            diff.max_ulp = std::max(diff.max_ulp, ulp);
+        }
+    }
+    if (!diff.equal) {
+        std::fprintf(stderr,
+                     "FAIL [%s]: first diff row=%d col=%d a=0x%04x b=0x%04x max_ulp=%d\n",
+                     label.c_str(), diff.first_row, diff.first_col,
+                     diff.a_bits, diff.b_bits, diff.max_ulp);
+    }
+    return diff;
+}
+
+void require_true(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::fprintf(stderr, "ASSERTION FAILED: %s\n", msg.c_str());
+        throw std::runtime_error(msg);
+    }
+}
+
+Array synth_array(const mx::Shape& shape, mx::Dtype dtype, uint32_t seed, float scale) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> vals(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        float u = static_cast<float>(static_cast<int32_t>(x)) * (1.0f / 2147483648.0f);
+        vals[i] = u * scale;
+    }
+    auto buf = mx::allocator::malloc(n * sizeof(float));
+    std::memcpy(buf.buffer().raw_ptr(), vals.data(), n * sizeof(float));
+    Array f32(std::move(buf), shape, mx::float32);
+    return dtype == mx::float32 ? f32 : mx::astype(f32, dtype);
+}
+
+// Build a deterministic synthetic 4-layer mini DeepSeek-V4.1 model (CED 2+2 topology).
+Model build_mini_model(const Config& cfg, uint32_t seed = 42u) {
+    Weights w;
+    uint32_t s = seed;
+    auto add = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt, float scale = 0.08f) {
+        insert_tensor(w, name, synth_array(shape, dt, s += 137u, scale));
+    };
+    auto add_ones = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt) {
+        insert_tensor(w, name, mx::ones(shape, dt));
+    };
+
+    const std::string pfx = "language_model";
+    add(pfx + ".embed.weight", {cfg.vocab_size, cfg.hidden_size}, mx::bfloat16, 0.15f);
+    add_ones(pfx + ".norm.weight", {cfg.hidden_size}, mx::float32);
+    add(pfx + ".head.weight", {cfg.vocab_size, cfg.hidden_size}, mx::float32, 0.12f);
+
+    const int mix_hc = (2 + cfg.hc_mult) * cfg.hc_mult;
+    const int hc_dim = cfg.hc_mult * cfg.hidden_size;
+    const int heads_per_group = cfg.num_heads / cfg.o_groups;
+
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const std::string lp = pfx + ".layers." + std::to_string(l);
+        add_ones(lp + ".attn_norm.weight", {cfg.hidden_size}, mx::float32);
+        add_ones(lp + ".ffn_norm.weight", {cfg.hidden_size}, mx::float32);
+
+        add(lp + ".hc_attn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+        add(lp + ".hc_ffn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+        add(lp + ".hc_attn_base", {mix_hc}, mx::float32, 0.1f);
+        add(lp + ".hc_ffn_base", {mix_hc}, mx::float32, 0.1f);
+        add(lp + ".hc_attn_scale", {3}, mx::float32, 0.25f);
+        add(lp + ".hc_ffn_scale", {3}, mx::float32, 0.25f);
+
+        // Attention weights
+        const std::string ap = lp + ".attn";
+        add(ap + ".attn_sink", {cfg.num_heads}, mx::float32, 0.5f);
+        add(ap + ".wq_a.weight", {cfg.q_lora_rank, cfg.hidden_size}, mx::bfloat16);
+        add_ones(ap + ".q_norm.weight", {cfg.q_lora_rank}, mx::float32);
+        add(ap + ".wq_b.weight", {cfg.num_heads * cfg.head_dim, cfg.q_lora_rank}, mx::bfloat16);
+        add(ap + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::bfloat16);
+        add_ones(ap + ".kv_norm.weight", {cfg.head_dim}, mx::float32);
+        add(ap + ".wo_a.weight", {cfg.o_groups * cfg.o_lora_rank, heads_per_group * cfg.head_dim}, mx::bfloat16);
+        add(ap + ".wo_b.weight", {cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank}, mx::bfloat16);
+
+        const int ratio = cfg.compress_ratio(l);
+        if (ratio > 0 && cfg.is_kv_source(l)) {
+            const std::string cp = ap + ".compressor";
+            add_ones(cp + ".norm.weight", {cfg.head_dim}, mx::float32);
+            if (ratio == 1) {
+                add(cp + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::bfloat16);
+            } else {
+                add(cp + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::float32);
+                add(cp + ".wgate.weight", {cfg.head_dim, cfg.hidden_size}, mx::float32);
+            }
+            const std::string ip = ap + ".indexer";
+            add(ip + ".wk.weight", {cfg.index_head_dim, cfg.head_dim}, mx::bfloat16);
+            add_ones(ip + ".k_norm.weight", {cfg.index_head_dim}, mx::float32);
+        }
+        if (ratio > 0 && cfg.is_index_source(l)) {
+            const std::string ip = ap + ".indexer";
+            add(ip + ".wq_b.weight", {cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank}, mx::bfloat16);
+            add(ip + ".weights_proj.weight", {cfg.index_n_heads, cfg.hidden_size}, mx::bfloat16);
+        }
+
+        // Engram layer weights
+        if (cfg.has_engram(l)) {
+            const std::string ep = lp + ".engram";
+            add(ep + ".wkv.weight",
+                {(cfg.hc_mult + 1) * cfg.hidden_size, cfg.engram_n_cols * cfg.engram_head_dim},
+                mx::bfloat16, 0.08f);
+            add(ep + ".q_weight", {cfg.hc_mult, cfg.hidden_size}, mx::float32, 0.8f);
+            add(ep + ".k_weight", {cfg.hc_mult, cfg.hidden_size}, mx::float32, 0.8f);
+        }
+
+        // MoE weights (3D stacked experts.{w1,w3,w2} + shared_experts + gate)
+        const std::string fp = lp + ".ffn";
+        add(fp + ".gate.weight", {cfg.moe_experts, cfg.hidden_size}, mx::float32, 0.1f);
+        add(fp + ".gate.bias", {cfg.moe_experts}, mx::float32, 0.05f);
+        add(fp + ".gate.bias_vl", {cfg.moe_experts}, mx::float32, 0.05f);
+
+        const std::string ep = fp + ".experts";
+        add(ep + ".w1.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(ep + ".w3.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(ep + ".w2.weight", {cfg.moe_experts, cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+
+        const std::string shp = fp + ".shared_experts";
+        add(shp + ".w1.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(shp + ".w3.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(shp + ".w2.weight", {cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+    }
+
+    return Model(cfg, std::move(w), pfx);
+}
+
+// ============================================================================
+// Gate (a): Official small-tensor oracle golden verification
+// ============================================================================
+void test_gate_a_official_oracle() {
+    std::printf("[Gate A] Official small-tensor oracle parity...\n");
+    Config cfg = Config::mini_4();
+
+    // 1. mHC Sinkhorn-20 + hc_pre BF16 rounding + hc_post comb[j, k] orientation
+    {
+        const int hc = cfg.hc_mult;
+        const int dim = cfg.hidden_size;
+        const int mix_hc = (2 + hc) * hc;
+        auto x = synth_array({1, hc, dim}, mx::bfloat16, 11u, 0.5f);
+        auto fn = synth_array({mix_hc, hc * dim}, mx::float32, 22u, 0.1f);
+        auto sc = synth_array({3}, mx::float32, 33u, 0.4f);
+        auto bs = synth_array({mix_hc}, mx::float32, 44u, 0.2f);
+        auto mixes = hc_mixes(x, fn, sc, bs, cfg, true);
+
+        auto x_f32 = mx::contiguous(mx::astype(x, mx::float32));
+        auto fn_c = mx::contiguous(fn);
+        auto sc_c = mx::contiguous(sc);
+        auto bs_c = mx::contiguous(bs);
+        mx::eval(x_f32);
+        mx::eval(fn_c);
+        mx::eval(sc_c);
+        mx::eval(bs_c);
+        std::vector<float> xv(x_f32.data<float>(), x_f32.data<float>() + hc * dim);
+        std::vector<float> fnv(fn_c.data<float>(), fn_c.data<float>() + mix_hc * hc * dim);
+        std::vector<float> scv(sc_c.data<float>(), sc_c.data<float>() + 3);
+        std::vector<float> bsv(bs_c.data<float>(), bs_c.data<float>() + mix_hc);
+
+        auto ref_m = ref::hc_mixes_ref(xv, fnv, scv, bsv, hc, dim,
+                                       cfg.hc_sinkhorn_iters, cfg.norm_eps, cfg.hc_eps);
+        auto pre_c = mx::contiguous(mixes.pre);
+        auto post_c = mx::contiguous(mixes.post);
+        auto comb_c = mx::contiguous(mixes.comb);
+        mx::eval(pre_c);
+        mx::eval(post_c);
+        mx::eval(comb_c);
+
+        for (int j = 0; j < hc; ++j) {
+            require_true(std::fabs(pre_c.data<float>()[j] - ref_m.pre[j]) <= 1e-6f, "mHC pre mismatch");
+            require_true(std::fabs(post_c.data<float>()[j] - ref_m.post[j]) <= 1e-6f, "mHC post mismatch");
+        }
+        for (int j = 0; j < hc * hc; ++j) {
+            require_true(std::fabs(comb_c.data<float>()[j] - ref_m.comb[j]) <= 1e-6f, "mHC Sinkhorn comb mismatch");
+        }
+        // Verify doubly-stochastic row/col sums near 1.0
+        for (int j = 0; j < hc; ++j) {
+            float rs = 0.0f, cs = 0.0f;
+            for (int k = 0; k < hc; ++k) {
+                rs += comb_c.data<float>()[j * hc + k];
+                cs += comb_c.data<float>()[k * hc + j];
+            }
+            require_true(std::fabs(rs - 1.0f) < 1e-4f && std::fabs(cs - 1.0f) < 1e-4f,
+                         "mHC Sinkhorn not doubly stochastic");
+        }
+
+        // hc_pre and hc_post parity
+        auto pre_out = hc_pre(x, mixes.pre);
+        auto pre_ref_v = ref::hc_pre_ref(xv, ref_m.pre, hc, dim);
+        auto pre_out_c = mx::contiguous(mx::astype(pre_out, mx::float32));
+        mx::eval(pre_out_c);
+        for (int d = 0; d < dim; ++d) {
+            require_true(std::fabs(pre_out_c.data<float>()[d] - pre_ref_v[d]) <= 1e-2f, "hc_pre mismatch");
+        }
+        auto sub = synth_array({1, dim}, mx::bfloat16, 55u, 0.3f);
+        auto post_out = hc_post(sub, x, mixes.post, mixes.comb);
+        auto sub_f32 = mx::contiguous(mx::astype(sub, mx::float32));
+        mx::eval(sub_f32);
+        std::vector<float> subv(sub_f32.data<float>(), sub_f32.data<float>() + dim);
+        auto post_ref_v = ref::hc_post_ref(subv, xv, ref_m.post, ref_m.comb, hc, dim);
+        auto post_out_c = mx::contiguous(mx::astype(post_out, mx::float32));
+        mx::eval(post_out_c);
+        for (int i = 0; i < hc * dim; ++i) {
+            require_true(std::fabs(post_out_c.data<float>()[i] - post_ref_v[i]) <= 1e-2f, "hc_post mismatch");
+        }
+    }
+
+    // 1b. Production and mini geometry fused hc_mixes, hc_pre, hc_post, moe_sum vs canonical stock MLX 0-ULP
+    {
+        auto bits_eq_f32 = [](const Array& a, const Array& b, const char* msg) {
+            auto ac = mx::contiguous(a);
+            auto bc = mx::contiguous(b);
+            mx::eval({ac, bc});
+            require_true(ac.size() == bc.size(), msg);
+            const auto* pa = reinterpret_cast<const uint32_t*>(ac.data<float>());
+            const auto* pb = reinterpret_cast<const uint32_t*>(bc.data<float>());
+            for (size_t i = 0; i < ac.size(); ++i) {
+                require_true(pa[i] == pb[i], msg);
+            }
+        };
+        auto bits_eq_bf16 = [](const Array& a, const Array& b, const char* msg) {
+            auto ac = mx::contiguous(a);
+            auto bc = mx::contiguous(b);
+            mx::eval({ac, bc});
+            require_true(ac.size() == bc.size(), msg);
+            const auto* pa = reinterpret_cast<const uint16_t*>(ac.data<mx::bfloat16_t>());
+            const auto* pb = reinterpret_cast<const uint16_t*>(bc.data<mx::bfloat16_t>());
+            for (size_t i = 0; i < ac.size(); ++i) {
+                require_true(pa[i] == pb[i], msg);
+            }
+        };
+
+        for (const Config& tcfg : std::vector<Config>{Config::mini_4(), Config::production_40()}) {
+            const int hc = tcfg.hc_mult;
+            const int dim = tcfg.hidden_size;
+            const int topk = tcfg.moe_topk;
+            const int mix_hc = (2 + hc) * hc;
+            auto fn = synth_array({mix_hc, hc * dim}, mx::float32, 701u, 0.1f);
+            auto sc = synth_array({3}, mx::float32, 702u, 0.4f);
+            auto bs = synth_array({mix_hc}, mx::float32, 703u, 0.2f);
+            auto x_big = synth_array({128, hc, dim}, mx::bfloat16, 704u, 0.5f);
+            auto sub_big = synth_array({128, dim}, mx::bfloat16, 705u, 0.3f);
+            auto dn_big = synth_array({128, topk, dim}, mx::bfloat16, 706u, 0.4f);
+            mx::eval({fn, sc, bs, x_big, sub_big, dn_big});
+
+            HcMixes ref_full = hc_mixes_stock(x_big, fn, sc, bs, tcfg);
+            Array ref_pre_full = hc_pre_stock(x_big, ref_full.pre);
+            Array ref_post_full = hc_post_stock(sub_big, x_big, ref_full.post, ref_full.comb);
+            Array ref_moe_full = moe_sum_routed_shared_stock(dn_big, sub_big);
+            mx::eval({ref_full.pre, ref_full.post, ref_full.comb,
+                      ref_pre_full, ref_post_full, ref_moe_full});
+
+            for (std::pair<int, int> span : std::vector<std::pair<int, int>>{
+                     {0, 1}, {0, 3}, {0, 4}, {0, 17}, {0, 128}, {37, 45}}) {
+                const int s0 = span.first;
+                const int s1 = span.second;
+                auto xs = mx::slice(x_big, {s0, 0, 0}, {s1, hc, dim});
+                auto subs = mx::slice(sub_big, {s0, 0}, {s1, dim});
+                auto dns = mx::slice(dn_big, {s0, 0, 0}, {s1, topk, dim});
+                auto fused = hc_mixes(xs, fn, sc, bs, tcfg, true);
+                auto stock = hc_mixes_stock(xs, fn, sc, bs, tcfg);
+                auto f_pre = hc_pre(xs, fused.pre);
+                auto s_pre = hc_pre_stock(xs, stock.pre);
+                auto f_post = hc_post(subs, xs, fused.post, fused.comb);
+                auto s_post = hc_post_stock(subs, xs, stock.post, stock.comb);
+                auto f_moe = moe_sum_routed_shared(dns, subs);
+                auto s_moe = moe_sum_routed_shared_stock(dns, subs);
+
+                // Bit-exact vs stock on same span
+                bits_eq_f32(fused.pre, stock.pre, "fused hc_mixes pre must match stock MLX at 0-ULP");
+                bits_eq_f32(fused.post, stock.post, "fused hc_mixes post must match stock MLX at 0-ULP");
+                bits_eq_f32(fused.comb, stock.comb, "fused hc_mixes comb must match stock MLX at 0-ULP");
+                bits_eq_bf16(f_pre, s_pre, "fused hc_pre BF16 must match stock MLX at 0-ULP");
+                bits_eq_bf16(f_post, s_post, "fused hc_post BF16 must match stock MLX at 0-ULP");
+                bits_eq_bf16(f_moe, s_moe, "fused moe_sum BF16 must match stock MLX at 0-ULP");
+
+                // Cross-width bit-exact vs M=128 canonical stock grid
+                bits_eq_f32(fused.pre, mx::slice(ref_full.pre, {s0, 0}, {s1, hc}),
+                            "fused hc_mixes pre cross-width 0-ULP mismatch");
+                bits_eq_f32(fused.post, mx::slice(ref_full.post, {s0, 0}, {s1, hc}),
+                            "fused hc_mixes post cross-width 0-ULP mismatch");
+                bits_eq_f32(fused.comb, mx::slice(ref_full.comb, {s0, 0, 0}, {s1, hc, hc}),
+                            "fused hc_mixes comb cross-width 0-ULP mismatch");
+                bits_eq_bf16(f_pre, mx::slice(ref_pre_full, {s0, 0}, {s1, dim}),
+                             "fused hc_pre cross-width 0-ULP mismatch");
+                bits_eq_bf16(f_post, mx::slice(ref_post_full, {s0, 0, 0}, {s1, hc, dim}),
+                             "fused hc_post cross-width 0-ULP mismatch");
+                bits_eq_bf16(f_moe, mx::slice(ref_moe_full, {s0, 0}, {s1, dim}),
+                             "fused moe_sum cross-width 0-ULP mismatch");
+            }
+        }
+
+        // Verify fused hc_post eliminates the 2560 MiB [N, 4, 4, 5120] FP32 broadcast at M=8192
+        // (4 lanes x 2048 rows) and fused moe_sum eliminates the [N, 6, 5120] FP32 cast.
+        {
+            const Config pcfg = Config::production_40();
+            const int m8 = 8192;
+            auto h8 = mx::zeros({m8, pcfg.hc_mult, pcfg.hidden_size}, mx::bfloat16);
+            auto sub8 = mx::zeros({m8, pcfg.hidden_size}, mx::bfloat16);
+            auto post8 = mx::ones({m8, pcfg.hc_mult}, mx::float32);
+            auto comb8 = mx::ones({m8, pcfg.hc_mult, pcfg.hc_mult}, mx::float32);
+            auto dn8 = mx::zeros({m8, pcfg.moe_topk, pcfg.hidden_size}, mx::bfloat16);
+            mx::eval({h8, sub8, post8, comb8, dn8});
+            mx::clear_cache();
+            const size_t base_post = mx::get_active_memory();
+            mx::reset_peak_memory();
+            auto out_post = hc_post(sub8, h8, post8, comb8);
+            mx::eval(out_post);
+            const size_t peak_post = mx::get_peak_memory();
+            const size_t delta_post = peak_post > base_post ? (peak_post - base_post) : 0;
+            // Output [8192, 4, 5120] BF16 is 320 MiB, while stock broadcast exceeded 4960 MiB.
+            require_true(delta_post <= (512ULL << 20), "fused hc_post must not materialize FP32 broadcast");
+
+            out_post = Array(0.0f);
+            mx::clear_cache();
+            const size_t base_moe = mx::get_active_memory();
+            mx::reset_peak_memory();
+            auto out_moe = moe_sum_routed_shared(dn8, sub8);
+            mx::eval(out_moe);
+            const size_t peak_moe = mx::get_peak_memory();
+            const size_t delta_moe = peak_moe > base_moe ? (peak_moe - base_moe) : 0;
+            // Output [8192, 5120] BF16 is 80 MiB, while stock FP32 sum exceeded 1144 MiB.
+            require_true(delta_moe <= (192ULL << 20), "fused moe_sum must not materialize FP32 routed sum");
+        }
+    }
+
+    // 2. Final readout uses learned last-FFN pre_mix (NOT hardcoded [1, 0, 0, 0])
+    {
+        Model m = build_mini_model(cfg, 77u);
+        Session s1(cfg);
+        std::vector<Session*> sv{&s1};
+        std::vector<PrefillSegment> segs{{{1, 2, 3, 4}, {}, true, false}};
+        std::vector<Array> lg;
+        forward_prefill_cohort(m, sv, segs, nullptr, vf::precision::exact, false, lg);
+        // Perturb last layer's hc_ffn_base (which ONLY affects final pre_mix at last layer exit!)
+        // and verify logits actually change, proving final readout uses learned pre_mix.
+        Model m2 = build_mini_model(cfg, 77u);
+        const std::string last_base = m2.layer_key(cfg.num_layers - 1) + ".hc_ffn_base";
+        m2.weights.tensors.at(last_base) = mx::add(m2.weights.tensors.at(last_base), Array(3.0f, mx::float32));
+        Session s2(cfg);
+        std::vector<Session*> sv2{&s2};
+        std::vector<Array> lg2;
+        forward_prefill_cohort(m2, sv2, segs, nullptr, vf::precision::exact, false, lg2);
+        auto d = mx::max(mx::abs(mx::subtract(lg[0], lg2[0]))).item<float>();
+        require_true(d > 1e-3f, "final readout must depend on last layer learned pre_mix");
+    }
+
+    // 3. Partial traditional RoPE + YaRN + output inverse RoPE round-trip
+    {
+        auto inv_freqs = rope::compute_inv_freqs(64, 160000.0f, 65536, 16.0f, 32, 1);
+        require_true(inv_freqs.size() == 32, "YaRN inv_freqs size");
+        auto x = synth_array({3, 4, 128}, mx::bfloat16, 88u, 1.0f);
+        std::vector<int> pos{0, 65535, 1048575};
+        auto rot = rope::apply_partial_traditional(x, pos, inv_freqs, 64, false);
+        // Untouched first 64 dims must be 0-ULP bit-identical.
+        require_true(compare_exact_bf16(mx::slice(x, {0, 0, 0}, {3, 4, 64}),
+                                        mx::slice(rot, {0, 0, 0}, {3, 4, 64}),
+                                        "RoPE nope prefix").equal,
+                     "RoPE modified nope channels");
+        auto inv = rope::apply_partial_traditional(rot, pos, inv_freqs, 64, true);
+        auto err = mx::max(mx::abs(mx::subtract(mx::astype(x, mx::float32),
+                                                mx::astype(inv, mx::float32)))).item<float>();
+        require_true(err < 0.05f, "RoPE inverse round-trip error too large");
+    }
+
+    // 4. Asymmetric SwiGLU clamp (gate clamped only from above at +10, up clamped [-10, +10])
+    {
+        std::vector<float> g_vals{-25.0f, -15.0f, -1.0f, 0.0f, 5.0f, 15.0f, 30.0f};
+        std::vector<float> u_vals{-25.0f, -10.0f, -3.0f, 0.0f, 4.0f, 10.0f, 25.0f};
+        auto g_buf = mx::allocator::malloc(g_vals.size() * sizeof(float));
+        auto u_buf = mx::allocator::malloc(u_vals.size() * sizeof(float));
+        std::memcpy(g_buf.buffer().raw_ptr(), g_vals.data(), g_vals.size() * sizeof(float));
+        std::memcpy(u_buf.buffer().raw_ptr(), u_vals.data(), u_vals.size() * sizeof(float));
+        Array ga(std::move(g_buf), {7}, mx::float32);
+        Array ua(std::move(u_buf), {7}, mx::float32);
+        auto out = mx::contiguous(swiglu_clamped(ga, ua, 10.0f));
+        mx::eval(out);
+        for (size_t i = 0; i < g_vals.size(); ++i) {
+            const float expected = ref::swiglu_scalar_ref(g_vals[i], u_vals[i], 10.0f);
+            require_true(std::fabs(out.data<float>()[i] - expected) <= 1e-6f, "SwiGLU clamp mismatch");
+        }
+        // Negative gate -25 must NOT be clamped to -10 (silu(-25) != silu(-10)).
+        require_true(std::fabs(out.data<float>()[0]) < 1e-7f, "negative gate was wrongly clamped");
+    }
+
+    // 4b. FP32 Router sqrt(softplus(logit)) + bias/bias_vl + unbiased * 1.5 normalization (GPU)
+    {
+        Model m = build_mini_model(cfg, 105u);
+        auto x = synth_array({2, cfg.hidden_size}, mx::bfloat16, 106u, 0.5f);
+        std::vector<uint8_t> img_mask{0, 1};
+        auto sel = moe_gate_per_request(x, &img_mask, m.weights,
+                                        m.layer_key(0) + ".ffn.gate", cfg, true);
+        auto idx1 = mx::contiguous(sel.indices);
+        auto w1 = mx::contiguous(sel.weights);
+        mx::eval({idx1, w1});
+        require_true(idx1.shape(0) == 2 && idx1.shape(1) == cfg.moe_topk, "router indices shape");
+        for (int t = 0; t < 2; ++t) {
+            float wsum = 0.0f;
+            for (int k = 0; k < cfg.moe_topk; ++k) {
+                wsum += w1.data<float>()[t * cfg.moe_topk + k];
+            }
+            require_true(std::fabs(wsum - cfg.route_scale) < 1e-5f,
+                         "router normalized top-k weights must sum to route_scale");
+        }
+        // Changing bias_vl must affect image token (t=1) without changing text token (t=0).
+        const std::string bvl_key = m.layer_key(0) + ".ffn.gate.bias_vl";
+        m.weights.tensors.at(bvl_key) = mx::add(m.weights.tensors.at(bvl_key), Array(10.0f, mx::float32));
+        auto sel2 = moe_gate_per_request(x, &img_mask, m.weights,
+                                         m.layer_key(0) + ".ffn.gate", cfg, true);
+        auto idx2 = mx::contiguous(sel2.indices);
+        auto w2 = mx::contiguous(sel2.weights);
+        mx::eval({idx2, w2});
+        for (int k = 0; k < cfg.moe_topk; ++k) {
+            require_true(idx1.data<uint32_t>()[k] == idx2.data<uint32_t>()[k] &&
+                             std::bit_cast<uint32_t>(w1.data<float>()[k]) ==
+                                 std::bit_cast<uint32_t>(w2.data<float>()[k]),
+                         "bias_vl must not affect non-image text token");
+        }
+    }
+
+    // 4c. MoE routing weight before w2 and ascending expert id accumulation (0-ULP vs reference)
+    {
+        Config mcfg = Config::mini_4();
+        mcfg.hidden_size = 64;
+        mcfg.moe_inter_dim = 64;
+        mcfg.moe_experts = 16;
+        mcfg.moe_topk = 1;
+        mcfg.swiglu_limit = 10.0f;
+
+        // Scalar golden: activation ~1.1, routing weight 0.6, w2 = 1.296875 -> exact BF16 0.85546875 (0x3f5b).
+        Weights gw;
+        std::vector<float> x_v(64, 0.0f);
+        x_v[0] = 1.0f;
+        std::vector<float> w1_v(64 * 64, 0.0f);
+        w1_v[0] = 10.0f;
+        std::vector<float> w3_v(64 * 64, 0.0f);
+        w3_v[0] = ref::bf16_round(0.11f);
+        std::vector<float> w2_v(64 * 64, 0.0f);
+        w2_v[0] = 1.296875f;
+        auto make_bf16 = [](const std::vector<float>& vals, const mx::Shape& sh) {
+            auto buf = mx::allocator::malloc(vals.size() * sizeof(float));
+            std::memcpy(buf.buffer().raw_ptr(), vals.data(), vals.size() * sizeof(float));
+            return mx::astype(Array(std::move(buf), sh, mx::float32), mx::bfloat16);
+        };
+        insert_tensor(gw, "ffn.experts.w1.weight", make_bf16(w1_v, {1, 64, 64}));
+        insert_tensor(gw, "ffn.experts.w3.weight", make_bf16(w3_v, {1, 64, 64}));
+        insert_tensor(gw, "ffn.experts.w2.weight", make_bf16(w2_v, {1, 64, 64}));
+        insert_tensor(gw, "ffn.shared_experts.w1.weight", mx::zeros({64, 64}, mx::bfloat16));
+        insert_tensor(gw, "ffn.shared_experts.w3.weight", mx::zeros({64, 64}, mx::bfloat16));
+        insert_tensor(gw, "ffn.shared_experts.w2.weight", mx::zeros({64, 64}, mx::bfloat16));
+
+        auto x_arr = make_bf16(x_v, {1, 64});
+        uint32_t idx0 = 0;
+        float w0 = 0.6f;
+        auto ibuf = mx::allocator::malloc(sizeof(uint32_t));
+        auto wbuf = mx::allocator::malloc(sizeof(float));
+        std::memcpy(ibuf.buffer().raw_ptr(), &idx0, sizeof(uint32_t));
+        std::memcpy(wbuf.buffer().raw_ptr(), &w0, sizeof(float));
+        GateSelection gsel{Array(std::move(ibuf), {1, 1}, mx::uint32),
+                           Array(std::move(wbuf), {1, 1}, mx::float32)};
+        auto out_g = mx::contiguous(moe_forward_routed(x_arr, gsel, gw, "ffn", mcfg, true));
+        mx::eval(out_g);
+        const uint16_t got_bits = reinterpret_cast<const uint16_t*>(out_g.data<mx::bfloat16_t>())[0];
+        const uint16_t expect_bits = ref::bf16_bits(0.85546875f);
+        require_true(got_bits == expect_bits, "MoE routing weight before w2 scalar golden must equal 0.85546875");
+
+        std::vector<float> z64(64 * 64, 0.0f);
+        auto ref_g = ref::moe_forward_routed_ref(
+            x_v, {0u}, {0.6f}, w1_v, w3_v, w2_v, z64, z64, z64, 64, 64, mcfg.swiglu_limit);
+        require_true(ref::bf16_bits(ref_g[0]) == expect_bits, "MoE scalar reference must equal 0.85546875");
+
+        // Nontrivial topk=6 multi-expert weights with two different index orderings: 0-ULP vs reference.
+        mcfg.moe_topk = 6;
+        Weights mw;
+        auto ew1 = synth_array({16, 64, 64}, mx::bfloat16, 211u, 0.12f);
+        auto ew3 = synth_array({16, 64, 64}, mx::bfloat16, 212u, 0.12f);
+        auto ew2 = synth_array({16, 64, 64}, mx::bfloat16, 213u, 0.12f);
+        auto sw1 = synth_array({64, 64}, mx::bfloat16, 214u, 0.12f);
+        auto sw3 = synth_array({64, 64}, mx::bfloat16, 215u, 0.12f);
+        auto sw2 = synth_array({64, 64}, mx::bfloat16, 216u, 0.12f);
+        auto xm = synth_array({1, 64}, mx::bfloat16, 217u, 0.5f);
+        insert_tensor(mw, "ffn.experts.w1.weight", ew1);
+        insert_tensor(mw, "ffn.experts.w3.weight", ew3);
+        insert_tensor(mw, "ffn.experts.w2.weight", ew2);
+        insert_tensor(mw, "ffn.shared_experts.w1.weight", sw1);
+        insert_tensor(mw, "ffn.shared_experts.w3.weight", sw3);
+        insert_tensor(mw, "ffn.shared_experts.w2.weight", sw2);
+
+        std::vector<uint32_t> ids_a{13u, 2u, 11u, 0u, 7u, 5u};
+        std::vector<float> wts_a{0.31f, 0.19f, 0.27f, 0.14f, 0.36f, 0.23f};
+        std::vector<uint32_t> ids_b{5u, 7u, 0u, 11u, 2u, 13u};
+        std::vector<float> wts_b{0.23f, 0.36f, 0.14f, 0.27f, 0.19f, 0.31f};
+        auto make_sel = [](const std::vector<uint32_t>& ids, const std::vector<float>& wts) {
+            auto ib = mx::allocator::malloc(ids.size() * sizeof(uint32_t));
+            auto wb = mx::allocator::malloc(wts.size() * sizeof(float));
+            std::memcpy(ib.buffer().raw_ptr(), ids.data(), ids.size() * sizeof(uint32_t));
+            std::memcpy(wb.buffer().raw_ptr(), wts.data(), wts.size() * sizeof(float));
+            return GateSelection{Array(std::move(ib), {1, static_cast<int>(ids.size())}, mx::uint32),
+                                 Array(std::move(wb), {1, static_cast<int>(wts.size())}, mx::float32)};
+        };
+        auto out_a = moe_forward_routed(xm, make_sel(ids_a, wts_a), mw, "ffn", mcfg, true);
+        auto out_b = moe_forward_routed(xm, make_sel(ids_b, wts_b), mw, "ffn", mcfg, true);
+        require_true(compare_exact_bf16(out_a, out_b, "MoE topk=6 permutation invariance").equal,
+                     "MoE output must be invariant to routed index order");
+
+        auto to_f32_vec = [](const Array& arr) {
+            auto c = mx::contiguous(mx::astype(arr, mx::float32));
+            mx::eval(c);
+            return std::vector<float>(c.data<float>(), c.data<float>() + c.size());
+        };
+        auto ref_m = ref::moe_forward_routed_ref(
+            to_f32_vec(xm), ids_a, wts_a,
+            to_f32_vec(ew1), to_f32_vec(ew3), to_f32_vec(ew2),
+            to_f32_vec(sw1), to_f32_vec(sw3), to_f32_vec(sw2),
+            64, 64, mcfg.swiglu_limit);
+        auto out_a_c = mx::contiguous(out_a);
+        mx::eval(out_a_c);
+        const auto* got_a = reinterpret_cast<const uint16_t*>(out_a_c.data<mx::bfloat16_t>());
+        for (int d = 0; d < 64; ++d) {
+            require_true(got_a[d] == ref::bf16_bits(ref_m[static_cast<size_t>(d)]),
+                         "MoE topk=6 GPU output must match scalar reference at 0-ULP");
+        }
+    }
+
+    // 4d. Sparse attention 64-position blocking and BF16 P rounding before P x V
+    {
+        // Fixed 64-dim two-position golden: q=[1,0,...], kv0=[0,...], kv1=[-7,1,0,...], sink=0 -> 0.171875 (0x3e30).
+        std::vector<float> q_v(64, 0.0f);
+        q_v[0] = 1.0f;
+        std::vector<float> kv_v(2 * 64, 0.0f);
+        kv_v[64 + 0] = -7.0f;
+        kv_v[64 + 1] = 1.0f;
+        auto make_bf16 = [](const std::vector<float>& vals, const mx::Shape& sh) {
+            auto buf = mx::allocator::malloc(vals.size() * sizeof(float));
+            std::memcpy(buf.buffer().raw_ptr(), vals.data(), vals.size() * sizeof(float));
+            return mx::astype(Array(std::move(buf), sh, mx::float32), mx::bfloat16);
+        };
+        auto q_arr = make_bf16(q_v, {1, 1, 64});
+        auto kv_arr = make_bf16(kv_v, {2, 64});
+        auto swa_packed = quant::pack_fp8_ue8m0_gpu(kv_arr, 32);
+        auto dummy_global = mx::zeros({1, 36}, mx::uint8);
+        auto dummy_topk = mx::full({1, 1}, -1, mx::int32);
+        auto sink_arr = mx::zeros({1}, mx::float32);
+        auto out_gold = mx::contiguous(sparse_attn_gpu(
+            q_arr, swa_packed, dummy_global, dummy_topk, sink_arr,
+            1, 64, 64, 0, 0, false, false, 32, 16));
+        mx::eval(out_gold);
+        const uint16_t got_dim1 = reinterpret_cast<const uint16_t*>(out_gold.data<mx::bfloat16_t>())[1];
+        require_true(got_dim1 == 0x3e30u, "sparse_attn_gpu golden dim 1 must equal 0.171875 (0x3e30)");
+
+        std::vector<std::vector<float>> swa_ref_rows(2, std::vector<float>(64, 0.0f));
+        swa_ref_rows[1][0] = -7.0f;
+        swa_ref_rows[1][1] = 1.0f;
+        std::vector<int32_t> swa_slots_2(64, -1);
+        swa_slots_2[62] = 0;
+        swa_slots_2[63] = 1;
+        auto ref_gold = ref::sparse_attn_blocked64_ref(q_v, swa_ref_rows, swa_slots_2, {}, {}, 0.0f);
+        const auto* got_gold = reinterpret_cast<const uint16_t*>(out_gold.data<mx::bfloat16_t>());
+        for (int d = 0; d < 64; ++d) {
+            require_true(got_gold[d] == ref::bf16_bits(ref_gold[static_cast<size_t>(d)]),
+                         "sparse_attn_gpu two-position golden must match reference at 0-ULP");
+        }
+
+        // Unified SWA+Global single-block golden (start_pos=0, seqlen=1, ratio=1, head_dim=64):
+        // q=(1,0,...), SWA=(0,3,0,...), Global=(4,0,6,...), sink=0.5 -> dim 1 = 0.6953125 (0x3f32).
+        {
+            std::vector<float> swa1_v(64, 0.0f);
+            swa1_v[1] = 3.0f;
+            std::vector<float> glob1_v(64, 0.0f);
+            glob1_v[0] = 4.0f;
+            glob1_v[2] = 6.0f;
+            auto swa1_pk = quant::pack_fp8_ue8m0_gpu(make_bf16(swa1_v, {1, 64}), 32);
+            auto glob1_pk = quant::pack_fp4_e4m3_gpu(make_bf16(glob1_v, {1, 64}), 16);
+            int32_t g0 = 0;
+            auto tk1_buf = mx::allocator::malloc(sizeof(int32_t));
+            std::memcpy(tk1_buf.buffer().raw_ptr(), &g0, sizeof(int32_t));
+            Array tk1_arr(std::move(tk1_buf), {1, 1}, mx::int32);
+            float s05 = 0.5f;
+            auto sbuf = mx::allocator::malloc(sizeof(float));
+            std::memcpy(sbuf.buffer().raw_ptr(), &s05, sizeof(float));
+            Array sink05(std::move(sbuf), {1}, mx::float32);
+
+            auto out_u = mx::contiguous(sparse_attn_gpu(
+                q_arr, swa1_pk, glob1_pk, tk1_arr, sink05,
+                0, 128, 136, 0, 0, false, true, 32, 16));
+            mx::eval(out_u);
+            const auto* got_u = reinterpret_cast<const uint16_t*>(out_u.data<mx::bfloat16_t>());
+            const uint16_t expect_dim1 = ref::bf16_bits(0.6953125f);
+            require_true(got_u[1] == expect_dim1,
+                         "sparse_attn_gpu unified SWA+Global golden dim 1 must equal 0.6953125 (0x3f32)");
+
+            auto ref_u = ref::sparse_attn_blocked64_ref(
+                q_v, {swa1_v}, {0}, {glob1_v}, {0}, 0.5f);
+            require_true(ref::bf16_bits(ref_u[1]) == expect_dim1,
+                         "sparse_attn_blocked64_ref unified golden dim 1 must equal 0.6953125");
+            for (int d = 0; d < 64; ++d) {
+                require_true(got_u[d] == ref::bf16_bits(ref_u[static_cast<size_t>(d)]),
+                             "sparse_attn_gpu unified golden must match reference at 0-ULP");
+            }
+        }
+
+        // Mixed SWA+Global across 63/64/65 SWA-slot boundaries (start_pos=0 prefill with -1 padding)
+        // plus decode-style start_pos=74 with leading -1 ring placeholders: 0-ULP vs reference.
+        auto deq_swa = [](const Array& swa_pk, int rows) {
+            const int stride = swa_pk.shape(1);
+            std::vector<std::vector<float>> out(static_cast<size_t>(rows), std::vector<float>(64, 0.0f));
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* row = swa_pk.data<uint8_t>() + static_cast<size_t>(r) * stride;
+                const uint8_t* sc = row + 64;
+                for (int d = 0; d < 64; ++d) {
+                    const float s = std::ldexp(1.0f, static_cast<int>(sc[d / 32]) - 127);
+                    out[static_cast<size_t>(r)][static_cast<size_t>(d)] =
+                        ref::bf16_round(quant::e4m3fn_to_f32(row[d]) * s);
+                }
+            }
+            return out;
+        };
+        auto deq_glob = [](const Array& glob_pk, int rows) {
+            const int stride = glob_pk.shape(1);
+            std::vector<std::vector<float>> out(static_cast<size_t>(rows), std::vector<float>(64, 0.0f));
+            std::vector<mx::bfloat16_t> tmp(64);
+            for (int r = 0; r < rows; ++r) {
+                quant::unpack_fp4_e4m3_row(glob_pk.data<uint8_t>() + static_cast<size_t>(r) * stride,
+                                           64, 16, tmp.data());
+                for (int d = 0; d < 64; ++d) {
+                    out[static_cast<size_t>(r)][static_cast<size_t>(d)] = static_cast<float>(tmp[static_cast<size_t>(d)]);
+                }
+            }
+            return out;
+        };
+
+        const int glob_n = 80;
+        const int topk_k = 70;
+        auto glob_raw = synth_array({glob_n, 64}, mx::bfloat16, 303u, 0.6f);
+        auto glob_pk = mx::contiguous(quant::pack_fp4_e4m3_gpu(glob_raw, 16));
+        auto sink_mix = synth_array({2}, mx::float32, 304u, 0.4f);
+        mx::eval({glob_pk, sink_mix});
+        auto glob_deq = deq_glob(glob_pk, glob_n);
+
+        // 63 / 64 / 65 SWA-slot boundary prefill (start_pos = 0, seqlen = swa_s, window = 128).
+        for (int swa_s : {63, 64, 65}) {
+            auto q_b = synth_array({swa_s, 2, 64}, mx::bfloat16, static_cast<uint32_t>(310 + swa_s), 0.6f);
+            auto swa_raw_b = synth_array({swa_s, 64}, mx::bfloat16, static_cast<uint32_t>(410 + swa_s), 0.6f);
+            auto swa_pk_b = mx::contiguous(quant::pack_fp8_ue8m0_gpu(swa_raw_b, 32));
+            std::vector<int32_t> tk_all(static_cast<size_t>(swa_s * topk_k), -1);
+            for (int t = 0; t < swa_s; ++t) {
+                for (int i = 0; i < topk_k; ++i) {
+                    if (((t + i) % 7) != 3) {
+                        tk_all[static_cast<size_t>(t * topk_k + i)] = (i * 11 + t * 3 + 5) % glob_n;
+                    }
+                }
+            }
+            auto tk_buf = mx::allocator::malloc(tk_all.size() * sizeof(int32_t));
+            std::memcpy(tk_buf.buffer().raw_ptr(), tk_all.data(), tk_all.size() * sizeof(int32_t));
+            Array tk_arr(std::move(tk_buf), {swa_s, topk_k}, mx::int32);
+
+            auto out_b = mx::contiguous(sparse_attn_gpu(
+                q_b, swa_pk_b, glob_pk, tk_arr, sink_mix,
+                0, 128, 136, 0, 0, false, true, 32, 16));
+            auto q_bf = mx::contiguous(mx::astype(q_b, mx::float32));
+            mx::eval({out_b, swa_pk_b, q_bf});
+            auto swa_deq_b = deq_swa(swa_pk_b, swa_s);
+
+            const auto* got_b = reinterpret_cast<const uint16_t*>(out_b.data<mx::bfloat16_t>());
+            for (int t : {0, 1, swa_s / 2, swa_s - 1}) {
+                std::vector<int32_t> swa_slots(static_cast<size_t>(swa_s), -1);
+                for (int s = 0; s <= t; ++s) swa_slots[static_cast<size_t>(s)] = s;
+                std::vector<int32_t> tk_row(tk_all.begin() + t * topk_k, tk_all.begin() + (t + 1) * topk_k);
+                for (int hd = 0; hd < 2; ++hd) {
+                    const float* qp = q_bf.data<float>() + (t * 2 + hd) * 64;
+                    std::vector<float> qh(qp, qp + 64);
+                    auto ref_h = ref::sparse_attn_blocked64_ref(
+                        qh, swa_deq_b, swa_slots, glob_deq, tk_row, sink_mix.data<float>()[hd]);
+                    const uint16_t* gp = got_b + (t * 2 + hd) * 64;
+                    for (int d = 0; d < 64; ++d) {
+                        require_true(gp[d] == ref::bf16_bits(ref_h[static_cast<size_t>(d)]),
+                                     "sparse_attn_gpu 63/64/65 boundary must match unified reference at 0-ULP");
+                    }
+                }
+            }
+        }
+
+        // Decode-style start_pos=74 with window=128 (53 leading -1 ring slots + 75 SWA + 70 Global).
+        const int swa_n = 75;
+        auto q_mix = synth_array({1, 2, 64}, mx::bfloat16, 301u, 0.6f);
+        auto swa_raw = synth_array({swa_n, 64}, mx::bfloat16, 302u, 0.6f);
+        auto swa_pk = mx::contiguous(quant::pack_fp8_ue8m0_gpu(swa_raw, 32));
+        std::vector<int32_t> tk_vec(static_cast<size_t>(topk_k), -1);
+        for (int i = 0; i < topk_k; ++i) {
+            if ((i % 7) != 3) {
+                tk_vec[static_cast<size_t>(i)] = (i * 11 + 5) % glob_n;
+            }
+        }
+        auto tk_buf = mx::allocator::malloc(tk_vec.size() * sizeof(int32_t));
+        std::memcpy(tk_buf.buffer().raw_ptr(), tk_vec.data(), tk_vec.size() * sizeof(int32_t));
+        Array tk_arr(std::move(tk_buf), {1, topk_k}, mx::int32);
+
+        auto out_mix = mx::contiguous(sparse_attn_gpu(
+            q_mix, swa_pk, glob_pk, tk_arr, sink_mix,
+            swa_n - 1, 128, 136, 0, 0, false, true, 32, 16));
+        auto q_mix_f = mx::contiguous(mx::astype(q_mix, mx::float32));
+        mx::eval({out_mix, swa_pk, q_mix_f});
+        auto swa_deq = deq_swa(swa_pk, swa_n);
+        std::vector<int32_t> swa_slots_dec(128, -1);
+        for (int r = 0; r < swa_n; ++r) {
+            swa_slots_dec[static_cast<size_t>(128 - swa_n + r)] = r;
+        }
+        const auto* got_mix = reinterpret_cast<const uint16_t*>(out_mix.data<mx::bfloat16_t>());
+        for (int hd = 0; hd < 2; ++hd) {
+            std::vector<float> qh(q_mix_f.data<float>() + hd * 64, q_mix_f.data<float>() + (hd + 1) * 64);
+            auto ref_h = ref::sparse_attn_blocked64_ref(
+                qh, swa_deq, swa_slots_dec, glob_deq, tk_vec, sink_mix.data<float>()[hd]);
+            for (int d = 0; d < 64; ++d) {
+                require_true(got_mix[hd * 64 + d] == ref::bf16_bits(ref_h[static_cast<size_t>(d)]),
+                             "sparse_attn_gpu mixed SWA+Global cross-64-block output must match reference at 0-ULP");
+            }
+        }
+    }
+
+    // 5. FP4 PackedKV byte widths (288 B main + 68 B index = 356 B -> 890 B/tok) & GPU vs CPU 0-ULP
+    {
+        Config prod = Config::production_40();
+        require_true(prod.packed_global_kv_bytes_per_row() == 288, "prod main KV stride must be 288 B");
+        require_true(prod.packed_index_k_bytes_per_row() == 68, "prod index K stride must be 68 B");
+        require_true(prod.packed_swa_bytes_per_row() == 528, "prod SWA stride must be 528 B");
+        require_true(3 * (288 + 68) / 2 + (288 + 68) == 890, "prod bytes/tok must be 890");
+
+        std::vector<mx::bfloat16_t> row(512);
+        for (int i = 0; i < 512; ++i) row[i] = mx::bfloat16_t(std::sin(i * 0.13f) * 3.0f);
+        std::vector<uint8_t> packed_cpu(288);
+        std::vector<mx::bfloat16_t> unpacked(512);
+        quant::pack_fp4_e4m3_row(row.data(), 512, 16, packed_cpu.data());
+        quant::unpack_fp4_e4m3_row(packed_cpu.data(), 512, 16, unpacked.data());
+        std::vector<uint8_t> packed2(288);
+        quant::pack_fp4_e4m3_row(unpacked.data(), 512, 16, packed2.data());
+        require_true(packed_cpu == packed2, "FP4 E4M3 pack/unpack not idempotent");
+
+        // GPU Metal kernel pack_fp4_e4m3_gpu must match CPU reference 0-ULP byte-for-byte!
+        auto rbuf = mx::allocator::malloc(512 * sizeof(mx::bfloat16_t));
+        std::memcpy(rbuf.buffer().raw_ptr(), row.data(), 512 * sizeof(mx::bfloat16_t));
+        auto packed_gpu = mx::contiguous(quant::pack_fp4_e4m3_gpu(Array(std::move(rbuf), {1, 512}, mx::bfloat16), 16));
+        mx::eval(packed_gpu);
+        require_true(std::memcmp(packed_gpu.data<uint8_t>(), packed_cpu.data(), 288) == 0,
+                     "GPU pack_fp4_e4m3_gpu diverged from CPU reference");
+    }
+
+    // 6. Engram exact IEEE copysign (+0.0 vs -0.0), eps=1e-20 per-stream RMSNorm, and token_mask == false
+    {
+        // Verify exact IEEE copysign on +0.0f and -0.0f
+        std::array<float, 2> zeros{+0.0f, -0.0f};
+        auto zbuf = mx::allocator::malloc(2 * sizeof(float));
+        std::memcpy(zbuf.buffer().raw_ptr(), zeros.data(), 2 * sizeof(float));
+        Array za(std::move(zbuf), {2}, mx::float32);
+        auto mag = mx::sqrt(mx::maximum(mx::abs(za), Array(1e-6f, mx::float32)));
+        auto cs = mx::contiguous(mx::sigmoid(detail::ieee_copysign_f32(mag, za)));
+        mx::eval(cs);
+        require_true(cs.data<float>()[0] > 0.5f && cs.data<float>()[1] < 0.5f,
+                     "Engram IEEE copysign failed on +0.0 vs -0.0");
+
+        // Verify token_mask == false forces g_c = 0.0 (pass-through 0-ULP)
+        Model m = build_mini_model(cfg, 99u);
+        auto h = synth_array({2, cfg.hc_mult, cfg.hidden_size}, mx::bfloat16, 123u, 0.5f);
+        auto emb = synth_array({2, cfg.engram_n_cols * cfg.engram_head_dim}, mx::bfloat16, 456u, 0.5f);
+        auto mbuf = mx::allocator::malloc(2);
+        static_cast<bool*>(mbuf.buffer().raw_ptr())[0] = true;
+        static_cast<bool*>(mbuf.buffer().raw_ptr())[1] = false;
+        EngramLayerInput ein;
+        ein.embeddings_bf16 = emb;
+        ein.token_mask = Array(std::move(mbuf), {2}, mx::bool_);
+        auto out = apply_engram(h, ein, m.weights, m.layer_key(1), cfg, true);
+        // Row 1 (token_mask == false) must equal input h row 1 bit-for-bit!
+        require_true(compare_exact_bf16(mx::slice(h, {1, 0, 0}, {2, cfg.hc_mult, cfg.hidden_size}),
+                                        mx::slice(out, {1, 0, 0}, {2, cfg.hc_mult, cfg.hidden_size}),
+                                        "Engram token_mask=false passthrough").equal,
+                     "Engram token_mask=false modified hidden state");
+        // Row 0 (token_mask == true) must match scalar reference.
+        auto kv = m.weights.linear(mx::slice(emb, {0, 0}, {1, cfg.engram_n_cols * cfg.engram_head_dim}),
+                                   m.layer_key(1) + ".engram.wkv", true);
+        auto kv_f = mx::contiguous(mx::astype(kv, mx::float32));
+        auto h0_f = mx::contiguous(mx::astype(mx::slice(h, {0, 0, 0}, {1, cfg.hc_mult, cfg.hidden_size}), mx::float32));
+        auto qw_f = mx::contiguous(mx::astype(m.weights.get(m.layer_key(1) + ".engram.q_weight"), mx::float32));
+        auto kw_f = mx::contiguous(mx::astype(m.weights.get(m.layer_key(1) + ".engram.k_weight"), mx::float32));
+        auto out0_f = mx::contiguous(mx::astype(mx::slice(out, {0, 0, 0}, {1, cfg.hc_mult, cfg.hidden_size}), mx::float32));
+        mx::eval(kv_f); mx::eval(h0_f); mx::eval(qw_f); mx::eval(kw_f); mx::eval(out0_f);
+        const int hcd = cfg.hc_mult * cfg.hidden_size;
+        auto ref_e = ref::engram_ref(
+            std::vector<float>(h0_f.data<float>(), h0_f.data<float>() + hcd),
+            std::vector<float>(kv_f.data<float>(), kv_f.data<float>() + hcd),
+            std::vector<float>(kv_f.data<float>() + hcd, kv_f.data<float>() + hcd + cfg.hidden_size),
+            std::vector<float>(qw_f.data<float>(), qw_f.data<float>() + hcd),
+            std::vector<float>(kw_f.data<float>(), kw_f.data<float>() + hcd),
+            cfg.hc_mult, cfg.hidden_size, cfg.norm_eps, true);
+        for (int i = 0; i < hcd; ++i) {
+            require_true(std::fabs(out0_f.data<float>()[i] - ref_e[i]) <= 1e-2f, "Engram row 0 ref mismatch");
+        }
+    }
+    std::printf("[Gate A] PASS\n");
+}
+
+// ============================================================================
+// Gate (b): 4-layer mini CED 2+2: unchunked vs chunked vs DS_CONE vs ragged W=2/3/4 vs snapshot (0 ULP)
+// ============================================================================
+void test_gate_b_mini_ced_parity() {
+    std::printf("[Gate B] Mini 4-layer CED 2+2 0-ULP parity (chunks, DS_CONE, ragged W=2/3/4, snapshot)...\n");
+    Config cfg = Config::mini_4();
+    Model model = build_mini_model(cfg, 2026u);
+    require_true(model.weight_bytes() > 0, "weight_bytes must be positive");
+
+    // 35-token prompt (> cone_rows=22, > window_size=8, odd length to exercise ratio-2 odd tail!)
+    const int prompt_len = 35;
+    std::vector<int32_t> prompt(prompt_len);
+    for (int i = 0; i < prompt_len; ++i) {
+        prompt[i] = (i * 17 + 5) % cfg.vocab_size;
+    }
+
+    // 1. Reference: unchunked single-shot full 4-layer prefill + 4 decode steps.
+    Session ref_sess(cfg);
+    std::vector<Session*> ref_sv{&ref_sess};
+    std::vector<Array> ref_prefill_lg;
+    forward_prefill_cohort(model, ref_sv, {{prompt, {}, true, false}}, nullptr,
+                           vf::precision::exact, false, ref_prefill_lg);
+    std::vector<Array> ref_decode_lg;
+    for (int step = 0; step < 4; ++step) {
+        Array lg(0.0f);
+        forward_decode_batch(model, ref_sv, {(step * 31 + 9) % cfg.vocab_size}, nullptr, nullptr,
+                             vf::precision::exact, lg);
+        ref_decode_lg.push_back(lg);
+    }
+
+    const auto prefill_chunks = [&](Session& session, int chunk, bool use_cone) {
+        std::vector<Session*> sessions{&session};
+        Array last(0.0f);
+        for (int off = 0; off < prompt_len; off += chunk) {
+            const int end = std::min(off + chunk, prompt_len);
+            const bool final = end == prompt_len;
+            std::vector<Array> logits;
+            forward_prefill_cohort(model, sessions,
+                {{{prompt.begin() + off, prompt.begin() + end}, {}, final, false, final}},
+                nullptr, vf::precision::exact, use_cone, logits);
+            last = logits[0];
+        }
+        mx::eval(last);
+        return last;
+    };
+
+    // Compare fixed grids bitwise. Very narrow matrices can select a different MLX
+    // reduction than a wide prefill, so their reference uses the same chunk grid.
+    for (int chunk : {1, 2, 3, 5, 7, 8, 16}) {
+        Session s(cfg);
+        Session same_grid(cfg);
+        std::vector<Session*> sv{&s}, rv{&same_grid};
+        auto last_lg = prefill_chunks(s, chunk, false);
+        auto expected = prefill_chunks(same_grid, chunk, false);
+        const auto label = "chunk=" + std::to_string(chunk);
+        require_true(compare_exact_f32(expected, last_lg, label + " fixed-grid prefill").equal,
+                     "repeated prefill grid diverged");
+        if (chunk > 2) {
+            require_true(compare_exact_f32(ref_prefill_lg[0], last_lg, label + " wide prefill").equal,
+                         "wide chunked prefill diverged");
+        }
+        for (int step = 0; step < 4; ++step) {
+            Array actual(0.0f), reference(0.0f);
+            const auto token = (step * 31 + 9) % cfg.vocab_size;
+            forward_decode_batch(model, sv, {token}, nullptr, nullptr, vf::precision::exact, actual);
+            forward_decode_batch(model, rv, {token}, nullptr, nullptr, vf::precision::exact, reference);
+            require_true(compare_exact_f32(reference, actual, label + " fixed-grid decode").equal,
+                         "decode after a repeated prefill grid diverged");
+            if (chunk > 2) {
+                require_true(compare_exact_f32(ref_decode_lg[step], actual, label + " wide decode").equal,
+                             "decode after wide chunked prefill diverged");
+            }
+        }
+    }
+
+    // 3. DS_CONE chunked prefill (chunk=5, chunk=8, chunk=13) -> 0-ULP vs full 4-layer!
+    for (int chunk : {5, 8, 13}) {
+        Session s(cfg);
+        std::vector<Session*> sv{&s};
+        Array last_lg(0.0f);
+        for (int off = 0; off < prompt_len; off += chunk) {
+            const int end = std::min(off + chunk, prompt_len);
+            const bool is_last = (end == prompt_len);
+            std::vector<int32_t> seg(prompt.begin() + off, prompt.begin() + end);
+            std::vector<Array> lg;
+            forward_prefill_cohort(model, sv, {{seg, {}, is_last, false}}, nullptr,
+                                   vf::precision::exact, true, lg);
+            if (is_last) last_lg = lg[0];
+        }
+        require_true(compare_exact_f32(ref_prefill_lg[0], last_lg,
+                                       "DS_CONE chunk=" + std::to_string(chunk) + " prefill").equal,
+                     "DS_CONE prefill diverged from full");
+        for (int step = 0; step < 4; ++step) {
+            Array lg(0.0f);
+            forward_decode_batch(model, sv, {(step * 31 + 9) % cfg.vocab_size}, nullptr, nullptr,
+                                 vf::precision::exact, lg);
+            require_true(compare_exact_f32(ref_decode_lg[step], lg,
+                                           "DS_CONE chunk=" + std::to_string(chunk) + " decode " + std::to_string(step)).equal,
+                         "DS_CONE decode diverged from full");
+        }
+    }
+
+    // Nonterminal chunks can run without the vocabulary head or a logits fence.
+    {
+        auto no_head = model;
+        no_head.weights.tensors.erase(model.key("head.weight"));
+        for (bool use_cone : {false, true}) {
+            Session s(cfg);
+            std::vector<Session*> sessions{&s};
+            std::vector<Array> logits;
+            for (int block = 0; block < 5; ++block) {
+                const auto start = prompt.begin() + block * 7;
+                const bool flush = block == 4;
+                forward_prefill_cohort(no_head, sessions,
+                    {{{start, start + 7}, {}, flush, false, false}}, nullptr,
+                    vf::precision::exact, use_cone, logits);
+                require_true(logits[0].ndim() == 0, "nonterminal prefill emitted logits");
+                require_true(s.cursor == (block + 1) * 7, "nonterminal prefill lost its cursor");
+                for (const auto& ring : s.swa_rings) {
+                    require_true(ring.ring_array().is_available(), "SWA ring was not materialized");
+                }
+                for (const auto& pool : s.global_pools) {
+                    if (const auto* slab = pool.page_ptr(0)) {
+                        require_true(slab->main_bytes.is_available() && slab->index_bytes.is_available(),
+                                     "global KV slab was not materialized");
+                    }
+                }
+                for (const auto& pending : s.ratio2_pending) {
+                    if (pending.has_pending) {
+                        require_true(pending.kv_f32->is_available() && pending.score_f32->is_available(),
+                                     "ratio-2 tail was not materialized");
+                    }
+                }
+                if (use_cone && !flush) {
+                    require_true(s.cone.active, "nonterminal prefill flushed the cone");
+                    require_true(s.cone.h_bf16->is_available() && s.cone.pre_mix_f32->is_available(),
+                                 "midpoint ring was not materialized");
+                }
+            }
+            require_true(!s.cone.active, "anchor still has an active cone");
+            bool rejected = false;
+            try { s.set_context_limit(s.cursor - 1); } catch (const std::invalid_argument&) {
+                rejected = true;
+            }
+            require_true(rejected && s.context_limit >= s.cursor, "lease shrank below the cursor");
+        }
+    }
+
+    // The stock tail has one row while the deferred decoder replays the full cone.
+    {
+        Session stock(cfg), cone(cfg);
+        auto stock_logits = prefill_chunks(stock, 17, false);
+        auto cone_logits = prefill_chunks(cone, 17, true);
+        require_true(compare_exact_f32(stock_logits, cone_logits, "DS_CONE one-row tail").equal,
+                     "one-row tail diverged from deferred replay");
+    }
+
+    // 4. Ragged W = 2, 3, 4 shared-weight prefill cohort + batched decode -> 0-ULP vs W = 1!
+    for (int W : {2, 3, 4}) {
+        std::vector<std::vector<int32_t>> lane_prompts(static_cast<size_t>(W));
+        std::vector<Session> w1_sessions;
+        std::vector<Array> w1_prefill;
+        std::vector<Array> w1_decode;
+        for (int lane = 0; lane < W; ++lane) {
+            // Keep per-lane rows above MLX's narrow-M split-K threshold (16) while mixing odd/even lengths.
+            const int len = 17 + lane * 4;
+            lane_prompts[lane].resize(len);
+            for (int t = 0; t < len; ++t) {
+                lane_prompts[lane][t] = ((lane + 1) * 29 + t * 13) % cfg.vocab_size;
+            }
+            w1_sessions.emplace_back(cfg);
+            std::vector<Session*> sv{&w1_sessions.back()};
+            std::vector<Array> lg;
+            forward_prefill_cohort(model, sv, {{lane_prompts[lane], {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, lg);
+            w1_prefill.push_back(lg[0]);
+            Array dlg(0.0f);
+            forward_decode_batch(model, sv, {(lane * 7 + 3) % cfg.vocab_size}, nullptr, nullptr,
+                                 vf::precision::exact, dlg);
+            w1_decode.push_back(dlg);
+        }
+
+        // Now run all W lanes together in one ragged cohort + one batched decode.
+        std::vector<Session> batch_sessions;
+        std::vector<Session*> bptrs;
+        std::vector<PrefillSegment> bsegs;
+        std::vector<int32_t> dtoks;
+        for (int lane = 0; lane < W; ++lane) {
+            batch_sessions.emplace_back(cfg);
+        }
+        for (int lane = 0; lane < W; ++lane) {
+            bptrs.push_back(&batch_sessions[lane]);
+            bsegs.push_back({lane_prompts[lane], {}, true, false});
+            dtoks.push_back((lane * 7 + 3) % cfg.vocab_size);
+        }
+        std::vector<Array> batch_prefill;
+        forward_prefill_cohort(model, bptrs, bsegs, nullptr, vf::precision::exact, false, batch_prefill);
+        for (int lane = 0; lane < W; ++lane) {
+            require_true(compare_exact_f32(w1_prefill[lane], batch_prefill[lane],
+                                           "ragged W=" + std::to_string(W) + " lane=" + std::to_string(lane) + " prefill").equal,
+                         "ragged cohort prefill diverged from W=1");
+        }
+        Array batch_decode(0.0f);
+        forward_decode_batch(model, bptrs, dtoks, nullptr, nullptr, vf::precision::exact, batch_decode);
+        for (int lane = 0; lane < W; ++lane) {
+            auto row = mx::slice(batch_decode, {lane, 0}, {lane + 1, cfg.vocab_size});
+            require_true(compare_exact_f32(w1_decode[lane], row,
+                                           "ragged W=" + std::to_string(W) + " lane=" + std::to_string(lane) + " decode").equal,
+                         "batched decode diverged from W=1");
+        }
+    }
+
+    // 4b. W=4 equal-length (128, 256) and ragged (>=128) cohort prefill + decode 0-ULP on full logits and live state
+    const std::array<std::pair<std::string, std::array<int, 4>>, 3> w4_cases{{
+        {"W4-equal-128", {128, 128, 128, 128}},
+        {"W4-equal-256", {256, 256, 256, 256}},
+        {"W4-ragged>=128", {128, 133, 140, 151}},
+    }};
+    for (const auto& [tag, lens] : w4_cases) {
+        std::vector<std::vector<int32_t>> lane_prompts(4);
+        std::vector<Session> w1_sessions;
+        std::vector<Array> w1_prefill;
+        std::vector<Array> w1_decode;
+        for (int lane = 0; lane < 4; ++lane) {
+            lane_prompts[static_cast<size_t>(lane)].resize(static_cast<size_t>(lens[static_cast<size_t>(lane)]));
+            for (int t = 0; t < lens[static_cast<size_t>(lane)]; ++t) {
+                lane_prompts[static_cast<size_t>(lane)][static_cast<size_t>(t)] =
+                    ((lane + 3) * 37 + t * 11) % cfg.vocab_size;
+            }
+            w1_sessions.emplace_back(cfg);
+            std::vector<Session*> sv{&w1_sessions.back()};
+            std::vector<Array> lg;
+            forward_prefill_cohort(model, sv, {{lane_prompts[static_cast<size_t>(lane)], {}, true, true}},
+                                   nullptr, vf::precision::exact, false, lg);
+            w1_prefill.push_back(lg[0]);
+            Array dlg(0.0f);
+            forward_decode_batch(model, sv, {(lane * 13 + 5) % cfg.vocab_size}, nullptr, nullptr,
+                                 vf::precision::exact, dlg);
+            w1_decode.push_back(dlg);
+        }
+
+        std::vector<Session> batch_sessions;
+        std::vector<Session*> bptrs;
+        std::vector<PrefillSegment> bsegs;
+        std::vector<int32_t> dtoks;
+        for (int lane = 0; lane < 4; ++lane) {
+            batch_sessions.emplace_back(cfg);
+        }
+        for (int lane = 0; lane < 4; ++lane) {
+            bptrs.push_back(&batch_sessions[static_cast<size_t>(lane)]);
+            bsegs.push_back({lane_prompts[static_cast<size_t>(lane)], {}, true, true});
+            dtoks.push_back((lane * 13 + 5) % cfg.vocab_size);
+        }
+        std::vector<Array> batch_prefill;
+        forward_prefill_cohort(model, bptrs, bsegs, nullptr, vf::precision::exact, false, batch_prefill);
+        for (int lane = 0; lane < 4; ++lane) {
+            require_true(compare_exact_f32(w1_prefill[static_cast<size_t>(lane)],
+                                           batch_prefill[static_cast<size_t>(lane)],
+                                           tag + " lane=" + std::to_string(lane) + " full logits").equal,
+                         "hoisted cohort prefill full logits diverged from W=1");
+        }
+        Array batch_decode(0.0f);
+        forward_decode_batch(model, bptrs, dtoks, nullptr, nullptr, vf::precision::exact, batch_decode);
+        for (int lane = 0; lane < 4; ++lane) {
+            auto row = mx::slice(batch_decode, {lane, 0}, {lane + 1, cfg.vocab_size});
+            require_true(compare_exact_f32(w1_decode[static_cast<size_t>(lane)], row,
+                                           tag + " lane=" + std::to_string(lane) + " decode").equal,
+                         "hoisted cohort decode diverged from W=1");
+            const auto& s_ref = w1_sessions[static_cast<size_t>(lane)];
+            const auto& s_got = batch_sessions[static_cast<size_t>(lane)];
+            require_true(s_ref.cursor == s_got.cursor, "cohort cursor mismatch");
+            for (size_t l = 0; l < s_ref.swa_rings.size(); ++l) {
+                auto a = mx::contiguous(s_ref.swa_rings[l].ring_array());
+                auto b = mx::contiguous(s_got.swa_rings[l].ring_array());
+                mx::eval({a, b});
+                require_true(std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0,
+                             "cohort SWA ring state diverged from W=1");
+            }
+            for (size_t oi = 0; oi < s_ref.global_pools.size(); ++oi) {
+                const int gl = s_ref.global_pools[oi].length();
+                require_true(gl == s_got.global_pools[oi].length(), "cohort global pool length mismatch");
+                if (gl > 0) {
+                    auto ma = mx::contiguous(s_ref.global_pools[oi].main_view(gl));
+                    auto mb = mx::contiguous(s_got.global_pools[oi].main_view(gl));
+                    auto ia = mx::contiguous(s_ref.global_pools[oi].index_view(gl));
+                    auto ib = mx::contiguous(s_got.global_pools[oi].index_view(gl));
+                    mx::eval({ma, mb, ia, ib});
+                    require_true(std::memcmp(ma.data<uint8_t>(), mb.data<uint8_t>(), ma.nbytes()) == 0 &&
+                                     std::memcmp(ia.data<uint8_t>(), ib.data<uint8_t>(), ia.nbytes()) == 0,
+                                 "cohort global pool state diverged from W=1");
+                }
+                require_true(s_ref.ratio2_pending[oi].has_pending == s_got.ratio2_pending[oi].has_pending,
+                             "cohort ratio2 pending flag mismatch");
+                if (s_ref.ratio2_pending[oi].has_pending) {
+                    require_true(compare_exact_f32(*s_ref.ratio2_pending[oi].kv_f32,
+                                                   *s_got.ratio2_pending[oi].kv_f32,
+                                                   tag + " ratio2 pending kv").equal &&
+                                     compare_exact_f32(*s_ref.ratio2_pending[oi].score_f32,
+                                                       *s_got.ratio2_pending[oi].score_f32,
+                                                       tag + " ratio2 pending score").equal,
+                                 "cohort ratio2 pending state diverged from W=1");
+                }
+            }
+        }
+    }
+
+    // 5. Snapshot export/import (including odd cursor + >256-token block + corrupt rejection) -> 0-ULP!
+    {
+        // Use a 261-token prompt (1 full 256-token block + 5 odd tail tokens) to test both blocks & anchor.
+        std::vector<int32_t> long_p(261);
+        for (int i = 0; i < 261; ++i) long_p[i] = (i * 19 + 3) % cfg.vocab_size;
+        Session s_orig(cfg);
+        std::vector<Session*> sv{&s_orig};
+        std::vector<Array> lg_init;
+        forward_prefill_cohort(model, sv, {{long_p, {}, true, false}}, nullptr,
+                               vf::precision::exact, true, lg_init);
+
+        SnapshotIdentity id{0x123456789ABCDEF0ULL, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+        auto blocks = export_blocks(s_orig, id);
+        auto anchor = export_anchor(s_orig, id);
+        require_true(blocks.size() == 1, "expected 1 full 256-token snapshot block");
+
+        Session s_restored(cfg);
+        import_snapshot(s_restored, blocks, anchor, id);
+
+        // Corrupt anchor must throw AND leave s_restored completely uncorrupted!
+        auto bad_anchor = anchor;
+        bad_anchor[bad_anchor.size() / 2] ^= 0xFFu;
+        bool threw = false;
+        try {
+            import_snapshot(s_restored, blocks, bad_anchor, id);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, "corrupt snapshot anchor must be rejected");
+        require_true(s_restored.cursor == 261, "failed import must not mutate live session");
+
+        // Wrong identity must throw
+        SnapshotIdentity bad_id = id;
+        bad_id.weight_digest ^= 1ULL;
+        threw = false;
+        try {
+            import_snapshot(s_restored, blocks, anchor, bad_id);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        require_true(threw, "mismatched snapshot identity must be rejected");
+
+        // Verify import_snapshot (261 tok) followed by use_cone=true short suffix (< cone_rows)
+        // matches non-cone continuation at 0 ULP!
+        Session s_cone_after_snap(cfg);
+        import_snapshot(s_cone_after_snap, blocks, anchor, id);
+        Session s_full_after_snap(cfg);
+        import_snapshot(s_full_after_snap, blocks, anchor, id);
+        std::vector<int32_t> short_suffix{21, 22, 23, 24, 25};
+        std::vector<Session*> sv_cs{&s_cone_after_snap};
+        std::vector<Session*> sv_fs{&s_full_after_snap};
+        std::vector<Array> lg_cs, lg_fs;
+        forward_prefill_cohort(model, sv_cs, {{short_suffix, {}, true, false}}, nullptr,
+                               vf::precision::exact, true, lg_cs);
+        forward_prefill_cohort(model, sv_fs, {{short_suffix, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, lg_fs);
+        require_true(compare_exact_f32(lg_fs[0], lg_cs[0], "snapshot + DS_CONE short suffix").equal,
+                     "DS_CONE short suffix after import_snapshot diverged");
+
+        // Decode 3 more tokens on both s_orig and s_restored -> 0-ULP match!
+        std::vector<Session*> sv_orig{&s_orig};
+        std::vector<Session*> sv_rest{&s_restored};
+        for (int step = 0; step < 3; ++step) {
+            const int32_t tok = (step * 41 + 11) % cfg.vocab_size;
+            Array l1(0.0f), l2(0.0f);
+            forward_decode_batch(model, sv_orig, {tok}, nullptr, nullptr, vf::precision::exact, l1);
+            forward_decode_batch(model, sv_rest, {tok}, nullptr, nullptr, vf::precision::exact, l2);
+            require_true(compare_exact_f32(l1, l2, "snapshot decode step " + std::to_string(step)).equal,
+                         "restored snapshot diverged");
+        }
+    }
+
+    std::printf("[Gate B] PASS\n");
+}
+
+// ============================================================================
+// Gate (c): Nested TurnMark COW past RING=136, ratio-2 odd/even tape, 4-lane lifecycle
+// ============================================================================
+void test_gate_c_transactions_and_cow() {
+    std::printf("[Gate C] Nested TurnMark COW past RING=136, ratio-2 odd/even boundaries, 4-lane lifecycle...\n");
+
+    // 1. Nested TurnMark crossing RING=136 overwrite COW verification
+    {
+        Config cfg = Config::mini_4();
+        cfg.window_size = 128;
+        cfg.swa_ring_size = 136;
+        cfg.cone_rows = 256;
+        Model model = build_mini_model(cfg, 303u);
+
+        Session s(cfg, 1024, 0xCAFEBABE12345678ULL);
+        std::vector<Session*> sv{&s};
+        std::vector<int32_t> seed_toks(20);
+        for (int i = 0; i < 20; ++i) seed_toks[i] = (i * 7 + 1) % cfg.vocab_size;
+        std::vector<Array> init_lg;
+        forward_prefill_cohort(model, sv, {{seed_toks, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, init_lg);
+
+        // Save outer TurnMark at cursor = 20 and record page identities.
+        const uint64_t turn_id = s.save_turn_mark();
+        std::vector<const SwaRingPage*> saved_pages;
+        for (size_t p = 0; p < s.swa_rings[0].page_count(); ++p) {
+            saved_pages.push_back(s.swa_rings[0].page_identity(p));
+        }
+
+        // Advance 145 tokens (strictly past RING = 136!), triggering full ring wrap and COW.
+        std::vector<int32_t> overwrite_toks(145);
+        for (int i = 0; i < 145; ++i) overwrite_toks[i] = (i * 11 + 13) % cfg.vocab_size;
+        std::vector<Array> ov_lg;
+        forward_prefill_cohort(model, sv, {{overwrite_toks, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, ov_lg);
+        require_true(s.cursor == 165, "cursor should advance past RING=136");
+        // Verify COW replaced the active page pointers while writing.
+        require_true(s.swa_rings[0].page_identity(0) != saved_pages[0],
+                     "SWA ring write past TurnMark must trigger COW");
+
+        // Record grown global slab identity right before rollback. Rollback must not reallocate it.
+        const auto pre_rb_slab = s.global_pools[0].page_ptr(0);
+
+        // Rollback outer TurnMark -> old page handles & contents restored intact!
+        s.rollback_turn(turn_id);
+        require_true(s.cursor == 20, "cursor after TurnMark rollback");
+        for (size_t p = 0; p < saved_pages.size(); ++p) {
+            require_true(s.swa_rings[0].page_identity(p) == saved_pages[p],
+                         "TurnMark rollback must restore original COW page handles");
+        }
+        require_true(s.global_pools[0].page_ptr(0) == pre_rb_slab,
+                     "append-only global pool slab must not be copied on rollback");
+
+        // Compare subsequent decode logits against a clean reference session that never advanced past 20.
+        Session s_ref(cfg, 1024, 0xCAFEBABE12345678ULL);
+        std::vector<Session*> sv_ref{&s_ref};
+        std::vector<Array> ref_init_lg;
+        forward_prefill_cohort(model, sv_ref, {{seed_toks, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, ref_init_lg);
+        for (int step = 0; step < 3; ++step) {
+            const int32_t tok = (step * 23 + 5) % cfg.vocab_size;
+            Array l_cow(0.0f), l_ref(0.0f);
+            forward_decode_batch(model, sv, {tok}, nullptr, nullptr, vf::precision::exact, l_cow);
+            forward_decode_batch(model, sv_ref, {tok}, nullptr, nullptr, vf::precision::exact, l_ref);
+            require_true(compare_exact_f32(l_ref, l_cow, "post-COW decode " + std::to_string(step)).equal,
+                         "post-COW rollback decode diverged");
+        }
+        s.commit_turn(turn_id);
+    }
+
+    // 2. Ratio-2 odd/even step rollback boundaries (q = 0, 1, partial=2, partial=3, full=4)
+    {
+        Config cfg = Config::mini_4();
+        Model model = build_mini_model(cfg, 404u);
+        for (int start_len : {6, 7}) {  // even start (6) and odd start (7)
+            for (int accept_q : {0, 1, 2, 3, 4}) {
+                std::vector<int32_t> base(start_len);
+                for (int i = 0; i < start_len; ++i) base[i] = (i * 5 + 2) % cfg.vocab_size;
+                std::vector<int32_t> cand{11, 22, 33, 44};
+
+                // Speculative session: prefill base -> save_step_mark -> run 4 verify tokens -> rollback to accept_q
+                Session s_spec(cfg);
+                std::vector<Session*> sv_spec{&s_spec};
+                std::vector<Array> tmp_lg;
+                forward_prefill_cohort(model, sv_spec, {{base, {}, true, false}}, nullptr,
+                                       vf::precision::exact, false, tmp_lg);
+                const uint64_t step_id = s_spec.save_step_mark();
+                forward_prefill_cohort(model, sv_spec, {{cand, {}, true, false}}, nullptr,
+                                       vf::precision::exact, false, tmp_lg);
+                s_spec.rollback_step(step_id, accept_q, cand.data(), nullptr, nullptr);
+                s_spec.commit_step(step_id);
+
+                // Clean reference session: prefill base ++ cand[0..accept_q)
+                Session s_ref(cfg);
+                std::vector<Session*> sv_ref{&s_ref};
+                std::vector<int32_t> ref_toks = base;
+                ref_toks.insert(ref_toks.end(), cand.begin(), cand.begin() + accept_q);
+                forward_prefill_cohort(model, sv_ref, {{ref_toks, {}, true, false}}, nullptr,
+                                       vf::precision::exact, false, tmp_lg);
+
+                // Verify next 2 decode steps match 0-ULP!
+                for (int d = 0; d < 2; ++d) {
+                    const int32_t tok = (d * 19 + 7) % cfg.vocab_size;
+                    Array l1(0.0f), l2(0.0f);
+                    forward_decode_batch(model, sv_spec, {tok}, nullptr, nullptr, vf::precision::exact, l1);
+                    forward_decode_batch(model, sv_ref, {tok}, nullptr, nullptr, vf::precision::exact, l2);
+                    require_true(compare_exact_f32(l2, l1,
+                                                   "ratio2 start=" + std::to_string(start_len) +
+                                                       " q=" + std::to_string(accept_q) +
+                                                       " step=" + std::to_string(d)).equal,
+                                 "ratio-2 step rollback diverged");
+                }
+            }
+        }
+
+        // 2b. Reused StepMark: branch A crosses odd frontier, rollback to mark, then branch B crosses
+        //     same odd frontier and rolls back to odd cursor -> 0-ULP vs clean branch B, zero stale tape.
+        {
+            std::vector<int32_t> base{2, 7, 12, 17, 22, 27};  // even start cursor = 6
+            std::vector<int32_t> branch_a{11, 22, 33};
+            std::vector<int32_t> branch_b{41, 42, 43};
+
+            Session s_reuse(cfg);
+            std::vector<Session*> sv_reuse{&s_reuse};
+            std::vector<Array> tmp_lg;
+            forward_prefill_cohort(model, sv_reuse, {{base, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, tmp_lg);
+            const uint64_t step_id = s_reuse.save_step_mark();
+
+            forward_prefill_cohort(model, sv_reuse, {{branch_a, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, tmp_lg);
+            s_reuse.rollback_step(step_id, 0, nullptr, nullptr, nullptr);
+            for (const auto& tape : s_reuse.active_step->ratio2_tape) {
+                require_true(tape.empty(), "rollback_step(0) must erase stale ratio2_tape entries");
+            }
+
+            forward_prefill_cohort(model, sv_reuse, {{branch_b, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, tmp_lg);
+            s_reuse.rollback_step(step_id, 1, branch_b.data(), nullptr, nullptr);  // odd cursor = 7
+            for (size_t i = 0; i < s_reuse.global_pools.size(); ++i) {
+                if (s_reuse.global_pools[i].ratio() == 2) {
+                    for (const auto& entry : s_reuse.active_step->ratio2_tape[i]) {
+                        require_true(entry.pos < s_reuse.cursor,
+                                     "rollback_step must truncate ratio2_tape entries at or past new_cursor");
+                    }
+                }
+            }
+            s_reuse.commit_step(step_id);
+
+            Session s_clean(cfg);
+            std::vector<Session*> sv_clean{&s_clean};
+            std::vector<int32_t> clean_toks = base;
+            clean_toks.push_back(branch_b[0]);
+            forward_prefill_cohort(model, sv_clean, {{clean_toks, {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, tmp_lg);
+
+            for (int d = 0; d < 2; ++d) {
+                const int32_t tok = (d * 29 + 13) % cfg.vocab_size;
+                Array l1(0.0f), l2(0.0f);
+                forward_decode_batch(model, sv_reuse, {tok}, nullptr, nullptr, vf::precision::exact, l1);
+                forward_decode_batch(model, sv_clean, {tok}, nullptr, nullptr, vf::precision::exact, l2);
+                require_true(compare_exact_f32(l2, l1, "reused StepMark branch B step " + std::to_string(d)).equal,
+                             "reused StepMark branch B diverged from clean run");
+            }
+        }
+    }
+
+    // 3. 4-lane lifecycle: lane 0 finishes, lane 1 cancels via turn rollback, lane 2 odd tail, lane 3 wraps ring
+    {
+        Config cfg = Config::mini_4();
+        Model model = build_mini_model(cfg, 505u);
+        std::array<Session, 4> lanes{Session(cfg), Session(cfg), Session(cfg), Session(cfg)};
+        std::array<Session, 4> refs{Session(cfg), Session(cfg), Session(cfg), Session(cfg)};
+        std::vector<std::vector<int32_t>> prompts{
+            {1, 2, 3, 4},                                      // lane 0: short, finishes
+            {5, 6, 7, 8, 9, 10},                               // lane 1: cancelled via turn rollback
+            {11, 12, 13, 14, 15, 16, 17},                      // lane 2: odd tail (len 7)
+            {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35}  // lane 3: > RING=16
+        };
+
+        std::vector<Session*> bptrs{&lanes[0], &lanes[1], &lanes[2], &lanes[3]};
+        std::vector<PrefillSegment> bsegs;
+        for (int i = 0; i < 4; ++i) bsegs.push_back({prompts[i], {}, true, false});
+        std::vector<Array> blg;
+        forward_prefill_cohort(model, bptrs, bsegs, nullptr, vf::precision::exact, false, blg);
+
+        for (int i = 0; i < 4; ++i) {
+            std::vector<Session*> rv{&refs[i]};
+            std::vector<Array> rlg;
+            forward_prefill_cohort(model, rv, {{prompts[i], {}, true, false}}, nullptr,
+                                   vf::precision::exact, false, rlg);
+            require_true(compare_exact_f32(rlg[0], blg[i], "4-lane init lane " + std::to_string(i)).equal,
+                         "4-lane init mismatch");
+        }
+
+        // Lane 1 saves turn mark, decodes alongside lanes 2 & 3 (lane 0 finished), then cancels.
+        const uint64_t l1_mark = lanes[1].save_turn_mark();
+        std::vector<Session*> active{&lanes[1], &lanes[2], &lanes[3]};
+        Array d_out(0.0f);
+        forward_decode_batch(model, active, {41, 42, 43}, nullptr, nullptr, vf::precision::exact, d_out);
+        lanes[1].rollback_turn(l1_mark);
+        lanes[1].commit_turn(l1_mark);
+
+        // Verify lane 1 matches refs[1] before decode, while lanes 2 & 3 match refs[2..3] after decode.
+        Array l1_after(0.0f), r1_after(0.0f);
+        std::vector<Session*> sv1{&lanes[1]}, rv1{&refs[1]};
+        forward_decode_batch(model, sv1, {55}, nullptr, nullptr, vf::precision::exact, l1_after);
+        forward_decode_batch(model, rv1, {55}, nullptr, nullptr, vf::precision::exact, r1_after);
+        require_true(compare_exact_f32(r1_after, l1_after, "4-lane cancelled lane 1 resume").equal,
+                     "cancelled lane 1 diverged");
+
+        for (int idx : {2, 3}) {
+            std::vector<Session*> rv{&refs[idx]};
+            Array rlg(0.0f);
+            forward_decode_batch(model, rv, {40 + idx}, nullptr, nullptr, vf::precision::exact, rlg);
+            auto brow = mx::slice(d_out, {idx - 1, 0}, {idx, cfg.vocab_size});
+            require_true(compare_exact_f32(rlg, brow, "4-lane active lane " + std::to_string(idx)).equal,
+                         "active lane diverged");
+        }
+    }
+
+    std::printf("[Gate C] PASS\n");
+}
+
+// ============================================================================
+// Gate (d): Standalone 40-layer [2,8,14,20] / [24,28,32,36] selector topology fixture
+// ============================================================================
+void test_gate_d_40layer_selector_topology() {
+    std::printf("[Gate D] 40-layer [2,8,14,20]/[24,28,32,36] selector topology, >64-bit mask, +inf pin, ties...\n");
+    Config prod = Config::production_40();
+    prod.validate();
+
+    // Verify exact 40-layer owner & reindex mapping
+    require_true(prod.kv_sources == std::vector<int>({2, 8, 14, 20}), "prod kv_sources");
+    require_true(prod.index_sources == std::vector<int>({2, 8, 14, 20, 24, 28, 32, 36}), "prod index_sources");
+    for (int l = 2; l <= 7; ++l) require_true(prod.kv_source_index(l) == 0 && prod.compress_ratio(l) == 2, "L2..7");
+    for (int l = 8; l <= 13; ++l) require_true(prod.kv_source_index(l) == 1 && prod.compress_ratio(l) == 2, "L8..13");
+    for (int l = 14; l <= 19; ++l) require_true(prod.kv_source_index(l) == 2 && prod.compress_ratio(l) == 2, "L14..19");
+    for (int l = 20; l <= 39; ++l) require_true(prod.kv_source_index(l) == 3 && prod.compress_ratio(l) == 1, "L20..39");
+
+    // 1. 513 candidates with ties -> exact Top-512 breaks ties to smaller indices and sorts ascending.
+    {
+        std::vector<float> scores(513, 1.0f);
+        scores[512] = 0.5f;  // strictly smaller, must be dropped
+        scores[0] = 2.0f;    // strictly larger
+        auto top = select_topk_positions(scores.data(), 513, 512, nullptr);
+        require_true(top.size() == 512, "513 candidates must pick 512");
+        require_true(top.front() == 0 && top.back() == 511, "deterministic tie-break + ascending sort");
+        for (size_t i = 1; i < top.size(); ++i) {
+            require_true(top[i - 1] < top[i], "selected indices must be strictly ascending");
+        }
+    }
+
+    // 2. Multi-word mask (>64 blocks) & 2049 blocks with newest partial block pinned to +inf!
+    // 2049 blocks * 8 = 16392, use compress_len = 16387 (2049 blocks, last partial block has 3 entries: 16384..16386).
+    {
+        const int comp_len = 2048 * 8 + 3;  // 16387 -> 2049 blocks, last = 2048
+        std::vector<float> scores(comp_len, 10.0f);
+        // Make the newest partial block (block 2048) have terrible score -999.0f!
+        scores[16384] = -999.0f;
+        scores[16385] = -999.0f;
+        scores[16386] = -999.0f;
+        // Make block 2047 have score 5.0f (lowest among older full blocks)
+        for (int p = 2047 * 8; p < 2048 * 8; ++p) scores[p] = 5.0f;
+
+        auto mask = select_candidate_blocks(scores.data(), comp_len, comp_len, 2048, 8);
+        require_true(mask.uses_multi_word(), "2049 blocks must use multi-word mask path");
+        require_true(mask.test_block(2048), "newest partial block 2048 MUST be pinned +inf");
+        require_true(!mask.test_block(2047), "lowest older full block 2047 must be evicted");
+        require_true(mask.test_block(0) && mask.test_block(64) && mask.test_block(2046),
+                     "high-scoring blocks across 64-bit word boundaries must be kept");
+
+        // Reindex layer (24/28/32/36) selects Top-512 strictly inside Layer 20's candidate mask.
+        std::vector<float> reindex_scores(comp_len, 1.0f);
+        for (int p = 2047 * 8; p < 2048 * 8; ++p) reindex_scores[p] = 999.0f;  // outside candidates!
+        auto re_top = select_topk_positions(reindex_scores.data(), comp_len, 512, &mask);
+        require_true(re_top.size() == 512, "reindex top-512 size");
+        for (int32_t idx : re_top) {
+            require_true(mask.test_position(idx), "reindex selected position outside Layer 20 candidates");
+            require_true(idx < 2047 * 8 || idx >= 2048 * 8, "evicted block 2047 leaked into reindex");
+        }
+    }
+
+    // 3. Single-word fast path (<= 64 blocks) parity
+    {
+        const int comp_len = 60 * 8 + 2;  // 61 blocks <= 64
+        std::vector<float> scores(comp_len, 1.0f);
+        scores[comp_len - 1] = -500.0f;
+        scores[comp_len - 2] = -500.0f;
+        auto mask = select_candidate_blocks(scores.data(), comp_len, comp_len, 16, 8);
+        require_true(!mask.uses_multi_word(), "61 blocks must use single-word fast path");
+        require_true(mask.test_block(60), "newest partial block 60 pinned in single-word fast path");
+    }
+
+    // 4. GPU scatter pack_candidate_bitmask_gpu bitwise parity across multi-word boundaries
+    {
+        const int q_len = 4;
+        const int num_blocks = 2049;
+        const int k_blk = 2048;
+        const int mask_words = (num_blocks + 31) / 32;
+        std::vector<int32_t> top_b(static_cast<size_t>(q_len) * k_blk, -1);
+        std::vector<float> b_sc(static_cast<size_t>(q_len) * num_blocks, 1.0f);
+        std::vector<uint32_t> expected(static_cast<size_t>(q_len) * mask_words, 0u);
+        for (int t = 0; t < q_len; ++t) {
+            for (int b = 0; b < num_blocks; ++b) {
+                if ((b + t) % 19 == 0) {
+                    b_sc[static_cast<size_t>(t) * num_blocks + b] = -std::numeric_limits<float>::infinity();
+                }
+            }
+            for (int k = 0; k < k_blk; ++k) {
+                int32_t b = (k % 23 == 0) ? -1 : ((k * 3 + t * 7) % num_blocks);
+                top_b[static_cast<size_t>(t) * k_blk + k] = b;
+                if (b >= 0 && b < num_blocks &&
+                    b_sc[static_cast<size_t>(t) * num_blocks + b] > -std::numeric_limits<float>::infinity()) {
+                    expected[static_cast<size_t>(t) * mask_words + (static_cast<uint32_t>(b) >> 5)] |=
+                        (1u << (static_cast<uint32_t>(b) & 31u));
+                }
+            }
+        }
+        auto tb_buf = mx::allocator::malloc(top_b.size() * sizeof(int32_t));
+        auto bs_buf = mx::allocator::malloc(b_sc.size() * sizeof(float));
+        std::memcpy(tb_buf.buffer().raw_ptr(), top_b.data(), top_b.size() * sizeof(int32_t));
+        std::memcpy(bs_buf.buffer().raw_ptr(), b_sc.data(), b_sc.size() * sizeof(float));
+        auto got = mx::contiguous(pack_candidate_bitmask_gpu(
+            Array(std::move(tb_buf), {q_len, k_blk}, mx::int32),
+            Array(std::move(bs_buf), {q_len, num_blocks}, mx::float32),
+            num_blocks));
+        mx::eval(got);
+        require_true(got.shape(0) == q_len && got.shape(1) == mask_words, "pack_candidate_bitmask_gpu shape");
+        require_true(std::memcmp(got.data<uint32_t>(), expected.data(),
+                                 expected.size() * sizeof(uint32_t)) == 0,
+                     "pack_candidate_bitmask_gpu diverged from CPU reference");
+    }
+
+    std::printf("[Gate D] PASS\n");
+}
+
+// ============================================================================
+// Gate (e): Standalone 3-layer mini DSpark contract oracle
+// ============================================================================
+void test_gate_e_dspark_contract_oracle() {
+    std::printf("[Gate E] Standalone 3-layer mini DSpark contract oracle...\n");
+    ref::MiniDsparkConfig dcfg;
+    require_true(dcfg.num_stages == 3 && dcfg.noise_token_id == 128799 &&
+                     dcfg.dring_size == 256 && dcfg.markov_rank == 256,
+                 "DSpark contract constants");
+
+    ref::MiniDsparkOracle oracle(dcfg);
+    auto make_taps = [&](int pos) {
+        std::array<std::vector<float>, 3> taps;
+        for (int l = 0; l < 3; ++l) {
+            taps[l].resize(static_cast<size_t>(dcfg.hc_mult) * dcfg.dim);
+            for (size_t i = 0; i < taps[l].size(); ++i) {
+                taps[l][i] = ref::bf16_round(std::sin(static_cast<float>(pos * 31 + l * 17 + i) * 0.11f));
+            }
+        }
+        return taps;
+    };
+
+    // Seed 12 committed target positions into DR=256 ring.
+    for (int p = 0; p < 12; ++p) {
+        oracle.ingest_target_tap(p, make_taps(p));
+    }
+
+    // 1. Verify non-causal W x W bidirectional mask differs from causal mask (proving bidirectional active).
+    auto res_bidir = oracle.propose(7, true);
+    auto res_causal = oracle.propose(7, false);
+    require_true(res_bidir.draft_tokens.size() == 5, "DSpark block_size=5");
+    float max_mask_diff = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        for (int v = 0; v < dcfg.vocab_size; ++v) {
+            max_mask_diff = std::max(max_mask_diff, std::fabs(res_bidir.logits[i][v] - res_causal.logits[i][v]));
+        }
+    }
+    require_true(max_mask_diff > 1e-4f, "bidirectional W x W block mask must differ from causal");
+
+    // 2. Verify Stage 2 learned pre_mix collapse (changing pre_mix changes logits).
+    auto oracle_alt = oracle;
+    oracle_alt.stage2_pre_mix = {1.0f, 0.0f, 0.0f, 0.0f};
+    auto res_alt = oracle_alt.propose(7, true);
+    float max_pre_diff = 0.0f;
+    for (int v = 0; v < dcfg.vocab_size; ++v) {
+        max_pre_diff = std::max(max_pre_diff, std::fabs(res_bidir.logits[0][v] - res_alt.logits[0][v]));
+    }
+    require_true(max_pre_diff > 1e-4f, "DSpark Stage 2 readout must use learned pre_mix");
+
+    // 3. Verify early-stop confidence threshold truncates draft block cleanly.
+    const float thr = res_bidir.confidence[2] + 100.0f;
+    auto res_stop = oracle.propose(7, true, thr);
+    require_true(res_stop.draft_tokens.size() == 0, "early-stop threshold must truncate drafts");
+
+    // 4. Verify zero-copy eager verify ingest + reject rollback (DR=256):
+    //    Eagerly ingest 6 verify rows (positions 12..17), then reject back to position 14 (2 accepted).
+    //    Next proposal must match a clean oracle that only ingested 0..13 bit-for-bit!
+    auto oracle_clean = oracle;
+    for (int p = 12; p < 18; ++p) {
+        oracle.ingest_target_tap(p, make_taps(p));
+    }
+    oracle.rollback_to(14);
+    for (int p = 12; p < 14; ++p) {
+        oracle_clean.ingest_target_tap(p, make_taps(p));
+    }
+    auto res_rb = oracle.propose(9, true);
+    auto res_cl = oracle_clean.propose(9, true);
+    require_true(res_rb.draft_tokens == res_cl.draft_tokens, "DSpark reject rollback draft tokens mismatch");
+    for (int i = 0; i < 5; ++i) {
+        for (int v = 0; v < dcfg.vocab_size; ++v) {
+            require_true(std::bit_cast<uint32_t>(res_rb.logits[i][v]) ==
+                             std::bit_cast<uint32_t>(res_cl.logits[i][v]),
+                         "DSpark reject rollback logits must be 0-ULP identical");
+        }
+    }
+
+    std::printf("[Gate E] PASS\n");
+}
+
+// ============================================================================
+// Gate (f): Production-geometry GPU execution (hidden=5120, heads=64, head_dim=512,
+//           index_n_heads=32, index_head_dim=128, pool_len=16384 via real PagedGlobalPool
+//           and PagedSwaRing) + quantized MXFP8 compressor / wo_a + mixed-bit 2/3-bit
+//           affine gs=64 experts.{w1,w3,w2} + BF16 head readout & active-cone guards
+// ============================================================================
+void test_gate_f_production_gpu_and_quant() {
+    std::printf("[Gate F] Production-geometry GPU operators (5120d, 64h, 16384 pool) + MXFP8/affine2/3...\n");
+
+    // 1. Production-geometry single-layer GPU Indexer + Sparse Attention + mHC + Router
+    //    using real PagedGlobalPool (grown 4096 -> 8192 -> 16384) and PagedSwaRing (zero concat).
+    {
+        Config prod = Config::production_40();
+        const int pool_len = 16384;
+        const int n_heads = prod.num_heads;          // 64
+        const int head_dim = prod.head_dim;          // 512
+        const int idx_heads = prod.index_n_heads;    // 32
+        const int idx_dim = prod.index_head_dim;     // 128
+        const int swa_stride = prod.packed_swa_bytes_per_row();        // 528
+        const int main_stride = prod.packed_global_kv_bytes_per_row(); // 288
+        const int idx_stride = prod.packed_index_k_bytes_per_row();    // 68
+
+        // Populate real PagedGlobalPool across multiple slab growths (4096 -> 8192 -> 16384)
+        PagedGlobalPool pool(1, prod.global_page_rows, main_stride, idx_stride, prod.max_position_embeddings);
+        for (int off = 0; off < pool_len; off += 4096) {
+            pool.append_gpu(mx::zeros({4096, main_stride}, mx::uint8),
+                            mx::zeros({4096, idx_stride}, mx::uint8));
+        }
+        require_true(pool.length() == pool_len && pool.capacity_rows() == 16384,
+                     "PagedGlobalPool slab growth to 16384");
+
+        PagedSwaRing ring(prod.swa_ring_size, prod.window_size, swa_stride);
+        ring.write_rows_gpu(pool_len - prod.swa_ring_size,
+                            mx::zeros({prod.swa_ring_size, swa_stride}, mx::uint8));
+        auto main_pool = pool.main_view(pool_len);
+        auto idx_pool = pool.index_view(pool_len);
+        auto swa_ring = ring.ring_array();
+        auto sink = synth_array({n_heads}, mx::float32, 701u, 0.3f);
+        auto empty_cm = mx::zeros({1, 1}, mx::uint32);
+
+        const int mix_hc = (2 + prod.hc_mult) * prod.hc_mult;
+        auto hc_fn = synth_array({mix_hc, prod.hc_mult * prod.hidden_size}, mx::float32, 702u, 0.02f);
+        auto hc_sc = synth_array({3}, mx::float32, 703u, 0.25f);
+        auto hc_bs = synth_array({mix_hc}, mx::float32, 704u, 0.1f);
+        Weights rw;
+        insert_tensor(rw, "gate.weight", synth_array({prod.moe_experts, prod.hidden_size}, mx::bfloat16, 705u, 0.05f));
+        insert_tensor(rw, "gate.bias", synth_array({prod.moe_experts}, mx::float32, 706u, 0.05f));
+        mx::eval({main_pool, idx_pool, swa_ring, sink, hc_fn, hc_sc, hc_bs,
+                  rw.get("gate.weight"), rw.get("gate.bias")});
+
+        auto run_prod_case = [&](int seqlen, const char* label) {
+            auto h = synth_array({seqlen, prod.hc_mult, prod.hidden_size}, mx::bfloat16, 710u + seqlen, 0.2f);
+            auto q = synth_array({seqlen, n_heads, head_dim}, mx::bfloat16, 720u + seqlen, 0.2f);
+            auto iq = synth_array({seqlen, idx_heads, idx_dim}, mx::bfloat16, 730u + seqlen, 0.2f);
+            auto iw = synth_array({seqlen, idx_heads}, mx::bfloat16, 740u + seqlen, 0.1f);
+            mx::eval({h, q, iq, iw});
+
+            auto exec_once = [&]() {
+                auto mv = pool.main_view(pool_len);
+                auto iv = pool.index_view(pool_len);
+                auto rv = ring.ring_array();
+                auto mix = hc_mixes(h, hc_fn, hc_sc, hc_bs, prod, false);
+                auto x_in = hc_pre(h, mix.pre);
+                auto gsel = moe_gate_per_request(x_in, nullptr, rw, "gate", prod, false);
+                auto [sc, keys] = indexer_score_and_keys_gpu(
+                    iq, iw, iv, empty_cm, pool_len - seqlen, 1,
+                    prod.candidate_block_size, 1, false, prod.index_k_group_size);
+                auto topk = select_topk_gpu(sc, keys, prod.index_topk);
+                auto attn_out = sparse_attn_gpu(
+                    q, rv, mv, topk, sink,
+                    pool_len - seqlen, prod.window_size, prod.swa_ring_size, 0,
+                    0, true, true, prod.swa_main_group_size, prod.global_kv_group_size);
+                mx::eval({mix.comb, gsel.indices, gsel.weights, topk, attn_out});
+                return attn_out;
+            };
+            (void)exec_once();
+            const auto t0 = std::chrono::steady_clock::now();
+            auto attn_out = exec_once();
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            require_true(attn_out.shape(0) == seqlen && attn_out.shape(1) == n_heads &&
+                             attn_out.shape(2) == head_dim,
+                         "production GPU output shape");
+            auto finite = mx::all(mx::isfinite(mx::astype(attn_out, mx::float32))).item<bool>();
+            require_true(finite, "production GPU output must be finite");
+            std::printf("  [Gate F] %s (seqlen=%d, pool=%d): %.2f ms\n", label, seqlen, pool_len, ms);
+        };
+
+        run_prod_case(1, "prod W=1 decode");
+        run_prod_case(256, "prod prefill");
+
+        // Timing probe for O(seqlen * topk) scatter pack_candidate_bitmask_gpu at 128K and 1M geometry.
+        for (int num_words : {512, 4096}) {
+            const int seqlen = 16;
+            const int k_blk = 2048;
+            const int num_blocks = num_words * 32;
+            std::vector<int32_t> tb(static_cast<size_t>(seqlen) * k_blk);
+            for (int t = 0; t < seqlen; ++t) {
+                for (int k = 0; k < k_blk; ++k) {
+                    tb[static_cast<size_t>(t) * k_blk + k] = (k * (num_blocks / k_blk) + t) % num_blocks;
+                }
+            }
+            auto tb_buf = mx::allocator::malloc(tb.size() * sizeof(int32_t));
+            std::memcpy(tb_buf.buffer().raw_ptr(), tb.data(), tb.size() * sizeof(int32_t));
+            Array tb_arr(std::move(tb_buf), {seqlen, k_blk}, mx::int32);
+            Array bs_arr = mx::ones({seqlen, num_blocks}, mx::float32);
+            mx::eval({tb_arr, bs_arr});
+            auto warm = pack_candidate_bitmask_gpu(tb_arr, bs_arr, num_blocks);
+            mx::eval(warm);
+            const auto p0 = std::chrono::steady_clock::now();
+            auto res = pack_candidate_bitmask_gpu(tb_arr, bs_arr, num_blocks);
+            mx::eval(res);
+            const auto p1 = std::chrono::steady_clock::now();
+            const double pms = std::chrono::duration<double, std::milli>(p1 - p0).count();
+            require_true(res.shape(0) == seqlen && res.shape(1) == num_words,
+                         "pack_candidate_bitmask_gpu prod shape");
+            std::printf("  [Gate F] pack_cand_mask_gpu (seqlen=%d, num_words=%d, topk=%d): %.3f ms\n",
+                        seqlen, num_words, k_blk, pms);
+        }
+    }
+
+    // 2. Quantized MXFP8 compressor/wo_a + mixed-bit 2-bit/3-bit affine gs=64 experts.{w1,w3,w2}
+    //    + BF16 head readout + active-cone TurnMark/StepMark guards
+    {
+        Config cfg = Config::mini_4();
+        Model m = build_mini_model(cfg, 808u);
+        m.weights.tensors.at(m.key("head.weight")) =
+            mx::astype(m.weights.get(m.key("head.weight")), mx::bfloat16);
+
+        const std::string lp1 = m.layer_key(1);
+        auto quantize_to_mxfp8 = [&](const std::string& pfx) {
+            auto w_bf16 = mx::astype(m.weights.get(pfx + ".weight"), mx::bfloat16);
+            auto packed = mx::quantize(w_bf16, 32, 8, "mxfp8");
+            m.weights.tensors.at(pfx + ".weight") = packed[0];
+            m.weights.tensors.emplace(pfx + ".scales", packed[1]);
+            m.weights.overrides[pfx] = {32, 8};
+            m.weights.modes[pfx] = QuantMode::mxfp8;
+        };
+        auto quantize_to_affine = [&](const std::string& pfx, int bits) {
+            auto w_bf16 = mx::astype(m.weights.get(pfx + ".weight"), mx::bfloat16);
+            auto packed = mx::quantize(w_bf16, 64, bits, "affine");
+            m.weights.tensors.at(pfx + ".weight") = packed[0];
+            m.weights.tensors.emplace(pfx + ".scales", packed[1]);
+            m.weights.tensors.emplace(pfx + ".biases", packed[2]);
+            m.weights.overrides[pfx] = {64, bits};
+            m.weights.modes[pfx] = QuantMode::affine;
+        };
+        quantize_to_mxfp8(lp1 + ".attn.compressor.wkv");
+        quantize_to_mxfp8(lp1 + ".attn.compressor.wgate");
+        quantize_to_mxfp8(lp1 + ".attn.wo_a");
+        // Mixed-bit affine gs=64 experts: 2-bit w1/w3 + 3-bit w2
+        quantize_to_affine(lp1 + ".ffn.experts.w1", 2);
+        quantize_to_affine(lp1 + ".ffn.experts.w3", 2);
+        quantize_to_affine(lp1 + ".ffn.experts.w2", 3);
+
+        Session s(cfg);
+        std::vector<Session*> sv{&s};
+        std::vector<int32_t> toks{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+        std::vector<Array> lg;
+        forward_prefill_cohort(m, sv, {{toks, {}, true, false}}, nullptr,
+                               vf::precision::exact, false, lg);
+        mx::eval(lg[0]);
+        require_true(lg[0].dtype() == mx::float32 && lg[0].shape(1) == cfg.vocab_size,
+                     "BF16 head readout must return FP32 logits");
+        require_true(mx::all(mx::isfinite(lg[0])).item<bool>(),
+                     "MXFP8 compressor/wo_a + affine2/3 experts logits must be finite");
+
+        // Verify both save_turn_mark() and save_step_mark() reject active unflushed cone.
+        Session s_cone(cfg);
+        std::vector<Session*> svc{&s_cone};
+        std::vector<Array> clg;
+        forward_prefill_cohort(m, svc, {{{1, 2, 3, 4, 5}, {}, false, false}}, nullptr,
+                               vf::precision::exact, true, clg);
+        bool turn_threw = false;
+        try { (void)s_cone.save_turn_mark(); } catch (const std::logic_error&) { turn_threw = true; }
+        require_true(turn_threw, "save_turn_mark must reject active unflushed cone");
+        bool step_threw = false;
+        try { (void)s_cone.save_step_mark(); } catch (const std::logic_error&) { step_threw = true; }
+        require_true(step_threw, "save_step_mark must reject active unflushed cone");
+    }
+
+    // 3. 0-ULP parity for fast MQA16/MQA8 sparse attention, NAX tiled indexer, fused weighted SwiGLU,
+    //    and sorted grouped MoE prefill (W=1 vs W=4 lane equality).
+    {
+        Config prod = Config::production_40();
+        const int pool_len = 512;
+        PagedGlobalPool pool(1, prod.global_page_rows, prod.packed_global_kv_bytes_per_row(),
+                             prod.packed_index_k_bytes_per_row(), prod.max_position_embeddings);
+        auto kv_raw = synth_array({pool_len, prod.head_dim}, mx::bfloat16, 901u, 0.5f);
+        auto ik_raw = synth_array({pool_len, prod.index_head_dim}, mx::bfloat16, 902u, 0.5f);
+        pool.append_gpu(quant::pack_fp4_e4m3_gpu(kv_raw, prod.global_kv_group_size),
+                        quant::pack_fp4_ue8m0_gpu(ik_raw, prod.index_k_group_size));
+        PagedSwaRing ring(prod.swa_ring_size, prod.window_size, prod.packed_swa_bytes_per_row());
+        ring.write_rows_gpu(0, quant::pack_fp8_ue8m0_gpu(
+            synth_array({prod.swa_ring_size, prod.head_dim}, mx::bfloat16, 903u, 0.5f),
+            prod.swa_main_group_size));
+        auto mv = pool.main_view(pool_len);
+        auto iv = pool.index_view(pool_len);
+        auto rv = ring.ring_array();
+        auto sink = synth_array({prod.num_heads}, mx::float32, 904u, 0.4f);
+
+        // MQA16 (seqlen=16) and MQA8 (seqlen=4) must match 1-head (seqlen=1) at 0-ULP.
+        auto q16 = synth_array({16, prod.num_heads, prod.head_dim}, mx::bfloat16, 905u, 0.3f);
+        auto topk16 = mx::broadcast_to(mx::expand_dims(mx::arange(0, 512, mx::int32), 0), {16, 512});
+        auto o_mqa16 = sparse_attn_gpu(q16, rv, mv, topk16, sink, 480, prod.window_size,
+                                       prod.swa_ring_size, 0, 0, true, true,
+                                       prod.swa_main_group_size, prod.global_kv_group_size);
+        auto o_mqa8 = sparse_attn_gpu(mx::slice(q16, {0, 0, 0}, {4, prod.num_heads, prod.head_dim}),
+                                      rv, mv, mx::slice(topk16, {0, 0}, {4, 512}), sink, 480,
+                                      prod.window_size, prod.swa_ring_size, 0, 0, true, true,
+                                      prod.swa_main_group_size, prod.global_kv_group_size);
+        std::vector<Array> ref_slices;
+        for (int t = 0; t < 16; ++t) {
+            ref_slices.push_back(sparse_attn_gpu(
+                mx::slice(q16, {t, 0, 0}, {t + 1, prod.num_heads, prod.head_dim}), rv, mv,
+                mx::slice(topk16, {t, 0}, {t + 1, 512}), sink, 480 + t, prod.window_size,
+                prod.swa_ring_size, 0, 0, true, true,
+                prod.swa_main_group_size, prod.global_kv_group_size));
+        }
+        auto o_ref16 = mx::concatenate(ref_slices, 0);
+        require_true(mx::array_equal(mx::view(mx::contiguous(o_mqa16), mx::uint16),
+                                     mx::view(mx::contiguous(o_ref16), mx::uint16)).item<bool>(),
+                     "mqa16 sparse_attn_gpu must match 1-head kernel at 0-ULP");
+        require_true(mx::array_equal(mx::view(mx::contiguous(o_mqa8), mx::uint16),
+                                     mx::view(mx::contiguous(mx::slice(o_ref16, {0, 0, 0}, {4, prod.num_heads, prod.head_dim})), mx::uint16)).item<bool>(),
+                     "mqa8 sparse_attn_gpu must match 1-head kernel at 0-ULP");
+
+        // NAX tiled indexer (max_vis=512, with and without candidate mask) must match scalar kernel.
+        auto iq8 = quant::fp4_ue8m0_bf16_gpu(synth_array({8, prod.index_n_heads, prod.index_head_dim}, mx::bfloat16, 906u, 0.3f), 32);
+        auto iw8 = synth_array({8, prod.index_n_heads}, mx::bfloat16, 907u, 0.2f);
+        auto empty_cm = mx::zeros({1, 1}, mx::uint32);
+        auto pre_k = dequant_index_k_bf16_gpu(iv, prod.index_head_dim, prod.index_k_group_size);
+        auto [sc_fast, k_fast] = indexer_score_and_keys_gpu(iq8, iw8, iv, empty_cm, 500, 1, 8, 1, false, 32, &pre_k);
+        auto iv200 = mx::slice(iv, {0, 0}, {200, iv.shape(1)});
+        auto [sc_ref, k_ref] = indexer_score_and_keys_gpu(iq8, iw8, iv200, empty_cm, 500, 1, 8, 1, false, 32);
+        require_true(mx::array_equal(mx::view(mx::contiguous(mx::slice(sc_fast, {0, 0}, {8, 200})), mx::uint32),
+                                     mx::view(mx::contiguous(sc_ref), mx::uint32)).item<bool>(),
+                     "NAX indexer scores must match scalar kernel at 0-ULP");
+        require_true(mx::array_equal(mx::contiguous(mx::slice(k_fast, {0, 0}, {8, 200})),
+                                     mx::contiguous(k_ref)).item<bool>(),
+                     "NAX indexer sort keys must match scalar kernel at 0-ULP");
+        // With candidate bitmask active (alternating blocks masked out)
+        auto cm8 = mx::full({8, 2}, static_cast<uint32_t>(0x55555555u), mx::uint32);
+        auto [sc_cm_fast, k_cm_fast] = indexer_score_and_keys_gpu(iq8, iw8, iv, cm8, 500, 1, 8, 2, true, 32, &pre_k);
+        auto [sc_cm_ref, k_cm_ref] = indexer_score_and_keys_gpu(iq8, iw8, iv200, cm8, 500, 1, 8, 2, true, 32);
+        require_true(mx::array_equal(mx::view(mx::contiguous(mx::slice(sc_cm_fast, {0, 0}, {8, 200})), mx::uint32),
+                                     mx::view(mx::contiguous(sc_cm_ref), mx::uint32)).item<bool>(),
+                     "NAX indexer with candidate mask must match scalar kernel at 0-ULP");
+        require_true(mx::array_equal(mx::contiguous(mx::slice(k_cm_fast, {0, 0}, {8, 200})),
+                                     mx::contiguous(k_cm_ref)).item<bool>(),
+                     "NAX indexer candidate-masked keys must match scalar kernel at 0-ULP");
+
+        // NAX indexer multi-chunk K_offset + causal boundary + non-trivial candidate mask + low-32 key bits
+        // covering both k_chunk=8192 (q_len=33, max_vis=8200) and k_chunk=16384 (q_len=2, max_vis=16392)
+        // on both shared pre-dequantized K and chunked on-the-fly dequantization paths.
+        {
+            const int k_total = 16392;
+            PagedGlobalPool big_pool(1, prod.global_page_rows, prod.packed_global_kv_bytes_per_row(),
+                                     prod.packed_index_k_bytes_per_row(), prod.max_position_embeddings);
+            auto big_kv = mx::zeros({k_total, prod.head_dim}, mx::bfloat16);
+            auto big_ik = synth_array({k_total, prod.index_head_dim}, mx::bfloat16, 920u, 0.5f);
+            big_pool.append_gpu(quant::pack_fp4_e4m3_gpu(big_kv, prod.global_kv_group_size),
+                                quant::pack_fp4_ue8m0_gpu(big_ik, prod.index_k_group_size));
+            auto iv_big = big_pool.index_view(k_total);
+            auto pre_big = dequant_index_k_bf16_gpu(iv_big, prod.index_head_dim, prod.index_k_group_size);
+
+            struct ChunkCase {
+                int q_len;
+                int k_chunk;
+                int max_vis;
+            };
+            const std::array<ChunkCase, 2> cases{{{33, 8192, 8200}, {2, 16384, 16392}}};
+            for (const auto& cc : cases) {
+                auto iq_c = quant::fp4_ue8m0_bf16_gpu(
+                    synth_array({cc.q_len, prod.index_n_heads, prod.index_head_dim}, mx::bfloat16,
+                                921u + static_cast<uint32_t>(cc.q_len), 0.3f), 32);
+                auto iw_c = synth_array({cc.q_len, prod.index_n_heads}, mx::bfloat16,
+                                        922u + static_cast<uint32_t>(cc.q_len), 0.2f);
+                auto iv_c = mx::slice(iv_big, {0, 0}, {cc.max_vis, iv_big.shape(1)});
+                auto pre_c = mx::slice(pre_big, {0, 0}, {cc.max_vis, prod.index_head_dim});
+                const int bsz = prod.candidate_block_size;  // 8
+                const int chunk_words = cc.k_chunk / (bsz * 32);  // 32 or 64 exact words
+                const int mask_words = (cc.max_vis + bsz * 32 - 1) / (bsz * 32);
+                // Non-trivial mask: word 0 is 0 (masked out) while chunk-2 word chunk_words has bit 0 set
+                // (unmasked for g = k_chunk..k_chunk+7) and bit 1 clear, catching any k_offset=0 bug.
+                std::vector<uint32_t> cm_host(static_cast<size_t>(cc.q_len) * static_cast<size_t>(mask_words), 0u);
+                for (int t = 0; t < cc.q_len; ++t) {
+                    cm_host[static_cast<size_t>(t) * static_cast<size_t>(mask_words) + static_cast<size_t>(chunk_words)] = 0x55555555u;
+                }
+                auto cm_buf = mx::allocator::malloc(cm_host.size() * sizeof(uint32_t));
+                std::memcpy(cm_buf.buffer().raw_ptr(), cm_host.data(), cm_host.size() * sizeof(uint32_t));
+                Array cm_c(std::move(cm_buf), {cc.q_len, mask_words}, mx::uint32);
+
+                // q_start_pos = k_chunk -> t=0 has comp_len = k_chunk+1 (g=k_chunk visible, g=k_chunk+1 first invisible).
+                const int q_start = cc.k_chunk;
+                auto [sc_pre, k_pre] = indexer_score_and_keys_gpu(
+                    iq_c, iw_c, iv_c, cm_c, q_start, 1, bsz, mask_words, true, 32, &pre_c);
+                auto [sc_chk, k_chk] = indexer_score_and_keys_gpu(
+                    iq_c, iw_c, iv_c, cm_c, q_start, 1, bsz, mask_words, true, 32, nullptr);
+
+                require_true(mx::array_equal(mx::view(mx::contiguous(sc_pre), mx::uint32),
+                                             mx::view(mx::contiguous(sc_chk), mx::uint32)).item<bool>(),
+                             "NAX indexer shared pre_k vs chunked dequant scores must match at 0-ULP");
+                require_true(mx::array_equal(mx::contiguous(k_pre), mx::contiguous(k_chk)).item<bool>(),
+                             "NAX indexer shared pre_k vs chunked dequant keys must match at 0-ULP");
+
+                // Independent scalar reference on chunk-2 tail [k_chunk..max_vis) (8 rows < 256 -> scalar Metal kernel).
+                const int tail_n = cc.max_vis - cc.k_chunk;
+                auto iv_tail = mx::slice(iv_c, {cc.k_chunk, 0}, {cc.max_vis, iv_c.shape(1)});
+                auto cm_tail = mx::slice(cm_c, {0, chunk_words}, {cc.q_len, mask_words});
+                auto [sc_ref_t, k_ref_t] = indexer_score_and_keys_gpu(
+                    iq_c, iw_c, iv_tail, cm_tail, 0, 1, bsz, mask_words - chunk_words, true, 32, nullptr);
+
+                auto sc_got_t = mx::contiguous(mx::slice(sc_pre, {0, cc.k_chunk}, {cc.q_len, cc.max_vis}));
+                auto k_got_t = mx::contiguous(mx::slice(k_pre, {0, cc.k_chunk}, {cc.q_len, cc.max_vis}));
+                auto sc_ref_c = mx::contiguous(sc_ref_t);
+                auto k_ref_c = mx::contiguous(k_ref_t);
+                mx::eval({sc_got_t, k_got_t, sc_ref_c, k_ref_c});
+
+                require_true(mx::array_equal(mx::view(sc_got_t, mx::uint32),
+                                             mx::view(sc_ref_c, mx::uint32)).item<bool>(),
+                             "NAX indexer chunk-2 scores must match scalar kernel at 0-ULP");
+                const float* sc_p = sc_got_t.data<float>();
+                const uint64_t* kg_p = k_got_t.data<uint64_t>();
+                const uint64_t* kr_p = k_ref_c.data<uint64_t>();
+                // t=0: g=k_chunk visible (finite), g=k_chunk+1 first invisible (-inf).
+                require_true(std::isfinite(sc_p[0]),
+                             "NAX indexer chunk-2 cross-boundary key g=k_chunk must be finite/visible");
+                require_true(sc_p[1] == -std::numeric_limits<float>::infinity(),
+                             "NAX indexer chunk-2 first invisible key g=k_chunk+1 must be -inf");
+                // t=1: g=k_chunk and g=k_chunk+1 visible, g=k_chunk+2 invisible.
+                require_true(std::isfinite(sc_p[tail_n]) && std::isfinite(sc_p[tail_n + 1]) &&
+                                 sc_p[tail_n + 2] == -std::numeric_limits<float>::infinity(),
+                             "NAX indexer chunk-2 t=1 causal frontier mismatch");
+                // Every key in chunk 2 must match scalar upper-32 score bits and carry exact absolute low-32 index.
+                for (int t = 0; t < cc.q_len; ++t) {
+                    for (int j = 0; j < tail_n; ++j) {
+                        const uint64_t got = kg_p[t * tail_n + j];
+                        const uint64_t ref = kr_p[t * tail_n + j];
+                        const uint64_t expect = (ref & 0xFFFFFFFF00000000ULL) | static_cast<uint64_t>(cc.k_chunk + j);
+                        require_true(got == expect,
+                                     "NAX indexer chunk-2 uint64 sort key mismatch (high score or low-32 k_offset)");
+                    }
+                }
+                // Word-0 masked-out column g=0 must be -inf with low-32 index 0.
+                auto sc_g0 = mx::contiguous(mx::slice(sc_pre, {0, 0}, {1, 1}));
+                auto k_g0 = mx::contiguous(mx::slice(k_pre, {0, 0}, {1, 1}));
+                mx::eval({sc_g0, k_g0});
+                require_true(sc_g0.data<float>()[0] == -std::numeric_limits<float>::infinity() &&
+                                 (k_g0.data<uint64_t>()[0] & 0xFFFFFFFFULL) == 0ULL,
+                             "NAX indexer masked-out chunk-1 key g=0 must be -inf with idx 0");
+            }
+        }
+
+        // Fused weighted SwiGLU BF16 vs stock path at 0-ULP (including exact Sigmoid rounding boundary).
+        {
+            Array cg = mx::array({2.0f}, mx::bfloat16);
+            Array cu = mx::array({1.0f}, mx::bfloat16);
+            const float cw_f = std::bit_cast<float>(0x3e000251u);
+            Array cw = mx::array({cw_f}, mx::float32);
+            auto c_fused = swiglu_clamped_weighted_bf16_gpu(mx::reshape(cg, {1, 1, 1}),
+                                                            mx::reshape(cu, {1, 1, 1}), cw, 10.0f);
+            auto c_stock = mx::astype(mx::multiply(swiglu_clamped(mx::reshape(cg, {1, 1, 1}),
+                                                                  mx::reshape(cu, {1, 1, 1}), 10.0f),
+                                                   mx::reshape(cw, {1, 1, 1})),
+                                      mx::bfloat16);
+            auto cf_u = mx::contiguous(mx::view(c_fused, mx::uint16));
+            auto cs_u = mx::contiguous(mx::view(c_stock, mx::uint16));
+            mx::eval({cf_u, cs_u});
+            require_true(cf_u.data<uint16_t>()[0] == 0x3e62u && cs_u.data<uint16_t>()[0] == 0x3e62u,
+                         "fused weighted SwiGLU must match pinned MLX Sigmoid at 0x3e000251 -> 0x3e62");
+        }
+        auto sg = synth_array({128, 1, 256}, mx::bfloat16, 908u, 4.0f);
+        auto su = synth_array({128, 1, 256}, mx::bfloat16, 909u, 4.0f);
+        auto sw = synth_array({128}, mx::float32, 910u, 0.5f);
+        auto sw_fused = swiglu_clamped_weighted_bf16_gpu(sg, su, sw, prod.swiglu_limit);
+        auto sw_stock = mx::astype(mx::multiply(swiglu_clamped(sg, su, prod.swiglu_limit),
+                                                mx::expand_dims(mx::expand_dims(sw, -1), -1)),
+                                   mx::bfloat16);
+        require_true(mx::array_equal(mx::view(mx::contiguous(sw_fused), mx::uint16),
+                                     mx::view(mx::contiguous(sw_stock), mx::uint16)).item<bool>(),
+                     "fused weighted SwiGLU must match stock at 0-ULP");
+
+        // Sorted grouped MoE prefill with affine 2-bit w1/w3 + 3-bit w2 (gs=64) experts:
+        // 1) N=63 matches stock MLX unsorted graph at 0-ULP,
+        // 2) N=64 matches stock MLX sorted graph at 0-ULP (fused route_maps + weighted SwiGLU),
+        // 3) equal-length W=1 vs W=4 (4 distinct lanes) matches at 0-ULP on both sides of 63/64
+        //    (L=63 stays unsorted for both W=1 and W=4 via min_lane_len, L=64 stays sorted).
+        Config mcfg = Config::mini_4();
+        Model mm = build_mini_model(mcfg, 911u);
+        const std::string lp0 = mm.layer_key(0);
+        auto quantize_aff_exp = [&](const std::string& pfx, int bits) {
+            auto w = mm.weights.get(pfx + ".weight");
+            auto q = mx::quantize(w, 64, bits, "affine");
+            mx::eval(q);
+            mm.weights.tensors.insert_or_assign(pfx + ".weight", q[0]);
+            mm.weights.tensors.insert_or_assign(pfx + ".scales", q[1]);
+            mm.weights.tensors.insert_or_assign(pfx + ".biases", q[2]);
+            mm.weights.overrides[pfx] = {64, bits};
+            mm.weights.modes[pfx] = QuantMode::affine;
+        };
+        quantize_aff_exp(lp0 + ".ffn.experts.w1", 2);
+        quantize_aff_exp(lp0 + ".ffn.experts.w3", 2);
+        quantize_aff_exp(lp0 + ".ffn.experts.w2", 3);
+
+        auto stock_moe = [&](const Array& x, const GateSelection& sel, bool sorted) {
+            const int n = x.shape(0), topk = sel.indices.shape(1), dim = x.shape(1);
+            auto ord = mx::argsort(sel.indices, -1);
+            auto s_idx = mx::take_along_axis(sel.indices, ord, -1);
+            auto s_w = mx::take_along_axis(sel.weights, ord, -1);
+            Array dn(0.0f);
+            if (sorted) {
+                auto flat = mx::reshape(s_idx, {-1});
+                auto order = mx::argsort(flat);
+                auto ids = mx::take(flat, order, 0);
+                auto inv = mx::argsort(order);
+                auto rm = mx::floor_divide(order, Array(static_cast<uint32_t>(topk), mx::uint32));
+                auto xs = mx::expand_dims(mx::take(x, rm, 0), 1);
+                auto g = mm.weights.expert(xs, ids, lp0 + ".ffn.experts.w1", true);
+                auto u = mm.weights.expert(xs, ids, lp0 + ".ffn.experts.w3", true);
+                auto sws = mx::take(mx::reshape(s_w, {-1}), order, 0);
+                auto act = mx::astype(mx::multiply(swiglu_clamped(g, u, mcfg.swiglu_limit),
+                                                   mx::expand_dims(mx::expand_dims(sws, -1), -1)),
+                                      x.dtype());
+                dn = mx::reshape(mx::take(mx::squeeze(mm.weights.expert(act, ids, lp0 + ".ffn.experts.w2", true), 1), inv, 0),
+                                 {n, topk, dim});
+            } else {
+                auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+                auto g = mm.weights.expert(x_exp, s_idx, lp0 + ".ffn.experts.w1", false);
+                auto u = mm.weights.expert(x_exp, s_idx, lp0 + ".ffn.experts.w3", false);
+                auto act = mx::astype(mx::multiply(swiglu_clamped(g, u, mcfg.swiglu_limit),
+                                                   mx::expand_dims(mx::expand_dims(s_w, -1), -1)),
+                                      x.dtype());
+                dn = mx::squeeze(mm.weights.expert(act, s_idx, lp0 + ".ffn.experts.w2", false), 2);
+            }
+            auto sh_g = mm.weights.linear(x, lp0 + ".ffn.shared_experts.w1", false);
+            auto sh_u = mm.weights.linear(x, lp0 + ".ffn.shared_experts.w3", false);
+            auto sh_act = mx::astype(swiglu_clamped(sh_g, sh_u, mcfg.swiglu_limit), x.dtype());
+            auto sh_out = mm.weights.linear(sh_act, lp0 + ".ffn.shared_experts.w2", false);
+            return moe_sum_routed_shared(dn, sh_out);
+        };
+
+        auto x64 = synth_array({64, mcfg.hidden_size}, mx::bfloat16, 912u, 0.2f);
+        auto x63 = mx::slice(x64, {0, 0}, {63, mcfg.hidden_size});
+        auto sel64 = moe_gate_per_request(x64, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+        GateSelection sel63{
+            mx::slice(sel64.indices, {0, 0}, {63, mcfg.moe_topk}),
+            mx::slice(sel64.weights, {0, 0}, {63, mcfg.moe_topk}),
+        };
+        auto y63_got = moe_forward_routed(x63, sel63, mm.weights, lp0 + ".ffn", mcfg, false);
+        auto y63_ref = stock_moe(x63, sel63, false);
+        auto y64_got = moe_forward_routed(x64, sel64, mm.weights, lp0 + ".ffn", mcfg, false);
+        auto y64_ref = stock_moe(x64, sel64, true);
+        require_true(mx::array_equal(mx::view(mx::contiguous(y63_got), mx::uint16),
+                                     mx::view(mx::contiguous(y63_ref), mx::uint16)).item<bool>(),
+                     "affine 2/3-bit MoE N=63 must match stock unsorted MLX graph at 0-ULP");
+        require_true(mx::array_equal(mx::view(mx::contiguous(y64_got), mx::uint16),
+                                     mx::view(mx::contiguous(y64_ref), mx::uint16)).item<bool>(),
+                     "affine 2/3-bit MoE N=64 must match stock sorted MLX graph at 0-ULP");
+
+        for (int L : {63, 64}) {
+            auto lx0 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 930u + static_cast<uint32_t>(L), 0.2f);
+            auto lx1 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 940u + static_cast<uint32_t>(L), 0.2f);
+            auto lx2 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 950u + static_cast<uint32_t>(L), 0.2f);
+            auto lx3 = synth_array({L, mcfg.hidden_size}, mx::bfloat16, 960u + static_cast<uint32_t>(L), 0.2f);
+            auto ls0 = moe_gate_per_request(lx0, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls1 = moe_gate_per_request(lx1, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls2 = moe_gate_per_request(lx2, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ls3 = moe_gate_per_request(lx3, nullptr, mm.weights, lp0 + ".ffn.gate", mcfg, false);
+            auto ly1 = moe_forward_routed(lx0, ls0, mm.weights, lp0 + ".ffn", mcfg, false, L);
+            auto lx4 = mx::concatenate({lx0, lx1, lx2, lx3}, 0);
+            GateSelection ls4{
+                mx::concatenate({ls0.indices, ls1.indices, ls2.indices, ls3.indices}, 0),
+                mx::concatenate({ls0.weights, ls1.weights, ls2.weights, ls3.weights}, 0),
+            };
+            auto ly4 = moe_forward_routed(lx4, ls4, mm.weights, lp0 + ".ffn", mcfg, false, L);
+            require_true(mx::array_equal(mx::view(mx::contiguous(ly1), mx::uint16),
+                                         mx::view(mx::contiguous(mx::slice(ly4, {0, 0}, {L, mcfg.hidden_size})), mx::uint16)).item<bool>(),
+                         "affine 2/3-bit MoE W=1 vs W=4 distinct lanes must match at 0-ULP on both sides of 63/64");
+        }
+    }
+
+    std::printf("[Gate F] PASS\n");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        const auto t0 = std::chrono::steady_clock::now();
+        test_gate_a_official_oracle();
+        test_gate_b_mini_ced_parity();
+        test_gate_c_transactions_and_cow();
+        test_gate_d_40layer_selector_topology();
+        test_gate_e_dspark_contract_oracle();
+        test_gate_f_production_gpu_and_quant();
+        const auto t1 = std::chrono::steady_clock::now();
+        const double secs = std::chrono::duration<double>(t1 - t0).count();
+        std::printf("ALL DEEPSEEK41 GATES PASSED (%.2fs)\n", secs);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "DEEPSEEK41 GATE FAILED: %s\n", e.what());
+        return 1;
+    }
+}

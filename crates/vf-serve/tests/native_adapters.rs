@@ -150,7 +150,7 @@ impl TextEngineBackend for ContextProbeBackend {
                 readout: Readout { spec: request.sampling, mask: None },
                 limit: 1,
             },
-            budget: LaneBudget { base: 64 << 20, per_token: 1 << 10, step_tokens: 16, max_tokens: 257 },
+            budget: LaneBudget { base: 64 << 20, per_token: 1 << 10, step_tokens: 16, max_tokens: 257, deepseek41: None },
             run: Box::new(SingleStepRun { id: request.id, tip: record_id.key.0 }),
         })
     }

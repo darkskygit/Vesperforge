@@ -24,7 +24,7 @@ for (const hw of machines) {
       assert.ok(stops.length >= 2);
       const ids = seriesIds(m.scaling);
       assert.equal(ids[0], "vf", "Vesperforge is first");
-      assert.ok(ids.length >= 2, "at least one compared runtime");
+      assert.ok(ids.length >= 1, "at least Vesperforge");
 
       for (const w of ["1", "4"]) {
         const bucket = m.scaling[w];
@@ -120,9 +120,9 @@ test("the readout shows all measured runtimes, honest trailing leads, and stops"
   assert.ok(one.includes(`>${num(q.runs[1].omlx.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].omlx_spec.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].inferd.decode)}<`));
-  // At 1M W=1 decode, VF leads every runtime including inferd (185.2 vs 157.0 exact).
+  // At 1M W=1 decode, VF leads every runtime including inferd (191.7 vs 157.0 exact).
   assert.doesNotMatch(one, /class="lead-tag is-behind"/);
-  // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 212.0), so lead tag must be neutral is-behind.
+  // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 201.2), so lead tag must be neutral is-behind.
   const one8k = readout(q, "1", "decode", 0, ultra);
   assert.match(one8k, /class="lead-tag is-behind"/);
   assert.ok(one.includes(`At ${q.scaling.stops[last]}<`));

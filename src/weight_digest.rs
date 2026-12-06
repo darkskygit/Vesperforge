@@ -50,7 +50,7 @@ pub(crate) struct RegionKey {
 }
 
 impl RegionKey {
-    fn from_metadata(meta: &fs::Metadata, start: u64, end: u64) -> Self {
+    pub(crate) fn from_metadata(meta: &fs::Metadata, start: u64, end: u64) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -339,6 +339,11 @@ pub(crate) fn digest_files(
     cache_dir: Option<&Path>,
 ) -> io::Result<Vec<[u8; 32]>> {
     digest_files_with_options(files, resolve_cache_dir(cache_dir).as_deref(), verify_from_env())
+}
+
+/// Recompute digests from disk without consulting or updating the cache.
+pub(crate) fn verify_files(files: &[(&File, u64, u64)]) -> io::Result<Vec<[u8; 32]>> {
+    digest_files_with_options(files, None, true)
 }
 
 fn digest_regions_with_options(

@@ -19,6 +19,7 @@
 //! | `qwen4_exp` | Qwen3.8-Flash-Next | [`DialectKind::Qwen38`] |
 //! | `qwen3_5` | Qwen3.8-27B | [`DialectKind::Qwen38`] |
 //! | `glm5_next` | GLM-5.3-Flash | [`DialectKind::Glm53`] |
+//! | `deepseek_v41` | DeepSeek-V4.1-Flash | [`DialectKind::DeepSeek41`] |
 //!
 //! Nothing here limits context length: every position and length is a `usize`.
 
@@ -57,6 +58,10 @@ pub enum DialectKind {
     /// GLM-5.3: `<arg_key>/<arg_value>` control tokens, no turn-end token after assistant
     /// turns, observations restored to call order, generation starts inside think.
     Glm53,
+    /// DeepSeek-V4.1 (`1017`): DSML tool-call framing (`<｜DSML｜ calls>`), `<tool_result>`
+    /// blocks inside `<｜User｜>`, `<｜System｜>` / `<｜User｜>` / `<｜Assistant｜>` roles,
+    /// `<｜end▁of▁sentence｜>` turn end, and `<｜begin▁of▁sentence｜>` prompt prefix.
+    DeepSeek41,
 }
 
 impl DialectKind {
@@ -66,8 +71,30 @@ impl DialectKind {
             "qwen4_moe" | "qwen4_moe_text" => Some(Self::Qwen4),
             "qwen4_exp" | "qwen4_exp_text" | "qwen3_5" | "qwen3_5_text" => Some(Self::Qwen38),
             "glm5_next" => Some(Self::Glm53),
+            "deepseek_v41" | "deepseek_v41_text" | "deepseek_v41_flash" | "deepseek41" => {
+                Some(Self::DeepSeek41)
+            }
             _ => None,
         }
+    }
+
+    /// Detect a dialect from chat-template markers when `model_type` is absent.
+    pub fn from_template(template: &str) -> Option<Self> {
+        if template.contains("<｜DSML｜ calls>")
+            || template.contains("｜DSML｜")
+            || template.contains("<!effort=")
+        {
+            Some(Self::DeepSeek41)
+        } else {
+            None
+        }
+    }
+
+    /// Detect a dialect from optional `model_type` and chat template text.
+    pub fn detect(model_type: Option<&str>, template: Option<&str>) -> Option<Self> {
+        model_type
+            .and_then(Self::from_model_type)
+            .or_else(|| template.and_then(Self::from_template))
     }
 }
 
@@ -107,11 +134,15 @@ impl ControlIds {
         stop: &[u32],
     ) -> Result<Self, DialectError> {
         let need = |token: &str| lookup(token).ok_or_else(|| error(format!("tokenizer lacks control token {token}")));
+        let (tool_open, tool_close) = match kind {
+            DialectKind::DeepSeek41 => (u32::MAX, u32::MAX),
+            _ => (need("<tool_call>")?, need("</tool_call>")?),
+        };
         let mut ids = Self {
             think_open: need("<think>")?,
             think_close: need("</think>")?,
-            tool_open: need("<tool_call>")?,
-            tool_close: need("</tool_call>")?,
+            tool_open,
+            tool_close,
             arg_key_open: None,
             arg_key_close: None,
             arg_value_open: None,
@@ -141,6 +172,17 @@ impl ControlIds {
                 ids.role_observation = Some(need("<|observation|>")?);
                 ids.prompt_prefix = vec![need("[gMASK]")?, need("<sop>")?];
             }
+            DialectKind::DeepSeek41 => {
+                ids.role_system = Some(need("<｜System｜>")?);
+                ids.role_user = Some(need("<｜User｜>")?);
+                ids.role_assistant = Some(need("<｜Assistant｜>")?);
+                ids.turn_end = Some(
+                    lookup("<｜end▁of▁sentence｜>")
+                        .or_else(|| stop.first().copied())
+                        .ok_or_else(|| error("tokenizer lacks control token <｜end▁of▁sentence｜>"))?,
+                );
+                ids.prompt_prefix = vec![need("<｜begin▁of▁sentence｜>")?];
+            }
         }
         if ids.stop.is_empty() {
             return Err(error("a dialect needs at least one stop token"));
@@ -150,7 +192,10 @@ impl ControlIds {
 
     /// Whether `id` is any structural control token of this dialect.
     pub fn is_control(&self, id: u32) -> bool {
-        [self.think_open, self.think_close, self.tool_open, self.tool_close].contains(&id)
+        id == self.think_open
+            || id == self.think_close
+            || (self.tool_open != u32::MAX && id == self.tool_open)
+            || (self.tool_close != u32::MAX && id == self.tool_close)
             || [
                 self.arg_key_open, self.arg_key_close, self.arg_value_open, self.arg_value_close,
                 self.turn_start, self.turn_end, self.role_system, self.role_user,
@@ -494,15 +539,43 @@ pub struct Dialect {
 
 impl Dialect {
     pub fn new(kind: DialectKind, ids: ControlIds) -> Result<Self, DialectError> {
-        if kind == DialectKind::Glm53
-            && (ids.arg_key_open.is_none() || ids.arg_value_open.is_none() || ids.role_assistant.is_none())
-        {
-            return Err(error("GLM dialect needs arg_key/arg_value and role control tokens"));
-        }
-        if kind != DialectKind::Glm53 && (ids.turn_start.is_none() || ids.turn_end.is_none()) {
-            return Err(error("Qwen dialects need <|im_start|> and <|im_end|>"));
+        match kind {
+            DialectKind::Glm53 => {
+                if ids.arg_key_open.is_none() || ids.arg_value_open.is_none() || ids.role_assistant.is_none() {
+                    return Err(error("GLM dialect needs arg_key/arg_value and role control tokens"));
+                }
+            }
+            DialectKind::Qwen4 | DialectKind::Qwen38 => {
+                if ids.turn_start.is_none() || ids.turn_end.is_none() {
+                    return Err(error("Qwen dialects need <|im_start|> and <|im_end|>"));
+                }
+            }
+            DialectKind::DeepSeek41 => {
+                if ids.role_system.is_none()
+                    || ids.role_user.is_none()
+                    || ids.role_assistant.is_none()
+                    || ids.turn_end.is_none()
+                    || ids.prompt_prefix.is_empty()
+                {
+                    return Err(error("DeepSeek41 dialect needs BOS, role, and turn-end control tokens"));
+                }
+            }
         }
         Ok(Self { kind, ids })
+    }
+
+    /// Map a DeepSeek-V4.1 `1017` `reasoning_effort` string (`none`/`minimal`/`low`/`medium`/
+    /// `high`/`xhigh`/`max` or integer `1..=100`) to its numeric reasoning budget.
+    pub fn effort_budget(effort: &str) -> Result<u8, DialectError> {
+        match effort {
+            "none" | "medium" | "high" | "xhigh" => Ok(75),
+            "minimal" | "low" => Ok(50),
+            "max" => Ok(100),
+            other => match other.parse::<u8>() {
+                Ok(n) if (1..=100).contains(&n) => Ok(n),
+                _ => Err(error(format!("invalid reasoning_effort: {other}"))),
+            },
+        }
     }
 
     /// Reasoning retention of an assistant turn.
@@ -511,7 +584,7 @@ impl Dialect {
             (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
             (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
                 DialectKind::Glm53 => ThinkingRetention::EmptyPair,
-                DialectKind::Qwen4 | DialectKind::Qwen38 => ThinkingRetention::Drop,
+                DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 => ThinkingRetention::Drop,
             },
         }
     }
@@ -553,11 +626,51 @@ impl Dialect {
                 out.text("...");
                 out.ctrl(self.ids.tool_close);
             }
+            DialectKind::DeepSeek41 => {
+                out.text("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+                for (i, tool) in tools.iter().enumerate() {
+                    if i > 0 {
+                        out.text("\n");
+                    }
+                    out.text(&template_json(&tool.canonical));
+                }
+                out.text("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+            }
         }
+    }
+
+    fn dsml_invoke(&self, out: &mut Pieces<'_>, call: &ToolCallItem) -> Result<(), DialectError> {
+        let value: Value = serde_json::from_str(&call.arguments_json)
+            .map_err(|e| error(format!("tool call {} arguments: {e}", call.call_id)))?;
+        let args = value.as_object().ok_or_else(|| error("tool arguments must be a JSON object"))?;
+        let mut keys: Vec<&String> = args.keys().collect();
+        keys.sort();
+        out.text(&format!("<｜DSML｜ invoke name=\"{}\">\n", call.name));
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                out.text("\n");
+            }
+            let arg = &args[key.as_str()];
+            let (is_str, rendered) = match arg {
+                Value::String(text) => ("true", text.clone()),
+                other => ("false", template_json(other)),
+            };
+            out.text(&format!(
+                "<｜DSML｜ parameter name=\"{key}\" string=\"{is_str}\">{rendered}</｜DSML｜ parameter>"
+            ));
+        }
+        out.text("\n</｜DSML｜ invoke>");
+        Ok(())
     }
 
     /// Render one tool call in its canonical wire form (control IDs plus text).
     fn tool_call(&self, out: &mut Pieces<'_>, call: &ToolCallItem) -> Result<(), DialectError> {
+        if self.kind == DialectKind::DeepSeek41 {
+            out.text("<｜DSML｜ calls>\n");
+            self.dsml_invoke(out, call)?;
+            out.text("\n</｜DSML｜ calls>");
+            return Ok(());
+        }
         let value: Value = serde_json::from_str(&call.arguments_json)
             .map_err(|e| error(format!("tool call {} arguments: {e}", call.call_id)))?;
         let args = value.as_object().ok_or_else(|| error("tool arguments must be a JSON object"))?;
@@ -587,6 +700,7 @@ impl Dialect {
                     out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
                 }
             }
+            DialectKind::DeepSeek41 => unreachable!(),
         }
         out.ctrl(self.ids.tool_close);
         Ok(())
@@ -619,13 +733,23 @@ impl Dialect {
                     out.text("\n");
                 }
             }
+            DialectKind::DeepSeek41 => {
+                let id = match role {
+                    "system" => self.ids.role_system,
+                    "user" => self.ids.role_user,
+                    _ => self.ids.role_assistant,
+                };
+                out.ctrl(id.expect("DeepSeek41 ids"));
+            }
         }
     }
 
     fn end_turn(&self, out: &mut Pieces<'_>) {
         if let Some(end) = self.ids.turn_end {
             out.ctrl(end);
-            out.text("\n");
+            if self.kind != DialectKind::DeepSeek41 {
+                out.text("\n");
+            }
         }
     }
 
@@ -636,37 +760,75 @@ impl Dialect {
         options: &RenderOptions,
         codec: &dyn Codec,
     ) -> Result<PromptPlan, DialectError> {
+        self.assemble_with_effort(history, options, None, codec)
+    }
+
+    /// Render the prompt with an explicit DeepSeek-V4.1 `1017` `reasoning_effort` value.
+    pub fn assemble_with_effort(
+        &self,
+        history: &[HistoryItem],
+        options: &RenderOptions,
+        reasoning_effort: Option<&str>,
+        codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
         let mut out = Pieces::new(codec);
         let mut plan = PromptPlan::default();
         out.ids.extend_from_slice(&self.ids.prompt_prefix);
+
+        let budget = match reasoning_effort {
+            Some(effort) if self.kind == DialectKind::DeepSeek41 => Self::effort_budget(effort)?,
+            _ => 75,
+        };
+        let ds_thinking = options.thinking && reasoning_effort != Some("none");
 
         // System turn (the first system item, if any) with the tool block.
         let system = history.iter().find_map(|item| match item {
             HistoryItem::System(text) => Some(text.as_str()),
             _ => None,
         });
-        if system.is_some() || !options.tools.is_empty() {
-            self.role(&mut out, "system");
-            match self.kind {
-                DialectKind::Glm53 => {
-                    if !options.tools.is_empty() {
-                        self.tools_block(&mut out, &options.tools);
+        match self.kind {
+            DialectKind::DeepSeek41 => {
+                if ds_thinking || system.is_some() || !options.tools.is_empty() {
+                    self.role(&mut out, "system");
+                    if ds_thinking {
+                        out.text(&format!(
+                            "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                        ));
                     }
                     if let Some(system) = system {
                         out.text(system);
                     }
-                }
-                _ => {
-                    if let Some(system) = system {
-                        out.text(system.trim());
-                        if !options.tools.is_empty() {
-                            out.text("\n\n");
-                        }
-                    }
                     if !options.tools.is_empty() {
+                        out.text("\n\n");
                         self.tools_block(&mut out, &options.tools);
                     }
-                    self.end_turn(&mut out);
+                }
+            }
+            _ => {
+                if system.is_some() || !options.tools.is_empty() {
+                    self.role(&mut out, "system");
+                    match self.kind {
+                        DialectKind::Glm53 => {
+                            if !options.tools.is_empty() {
+                                self.tools_block(&mut out, &options.tools);
+                            }
+                            if let Some(system) = system {
+                                out.text(system);
+                            }
+                        }
+                        _ => {
+                            if let Some(system) = system {
+                                out.text(system.trim());
+                                if !options.tools.is_empty() {
+                                    out.text("\n\n");
+                                }
+                            }
+                            if !options.tools.is_empty() {
+                                self.tools_block(&mut out, &options.tools);
+                            }
+                            self.end_turn(&mut out);
+                        }
+                    }
                 }
             }
         }
@@ -681,7 +843,9 @@ impl Dialect {
                 HistoryItem::User(text) => {
                     self.role(&mut out, "user");
                     out.text(text);
-                    self.end_turn(&mut out);
+                    if self.kind != DialectKind::DeepSeek41 {
+                        self.end_turn(&mut out);
+                    }
                 }
                 HistoryItem::Assistant(turn) => {
                     let after_last_user = last_user.is_none_or(|user| i > user);
@@ -719,7 +883,14 @@ impl Dialect {
 
         plan.turn_start = out.len();
         self.role(&mut out, "assistant");
-        if options.thinking || self.kind == DialectKind::Glm53 {
+        if self.kind == DialectKind::DeepSeek41 {
+            if ds_thinking {
+                out.ctrl(self.ids.think_open);
+                plan.starts_in_reasoning = true;
+            } else {
+                out.ctrl(self.ids.think_close);
+            }
+        } else if options.thinking || self.kind == DialectKind::Glm53 {
             out.ctrl(self.ids.think_open);
             if self.kind == DialectKind::Qwen38 {
                 out.text("\n");
@@ -762,6 +933,17 @@ impl Dialect {
                     out.text("</tool_response>");
                 }
             }
+            DialectKind::DeepSeek41 => {
+                self.role(out, "user");
+                for (i, (_, output)) in results.iter().enumerate() {
+                    if i > 0 {
+                        out.text("\n\n");
+                    }
+                    out.text("<tool_result>");
+                    out.text(output);
+                    out.text("</tool_result>");
+                }
+            }
         }
     }
 
@@ -785,7 +967,11 @@ impl Dialect {
                     _ => self.render_reasoning(out, reasoning_text),
                 }
             }
-            ThinkingRetention::Keep | ThinkingRetention::Drop => {}
+            ThinkingRetention::Keep | ThinkingRetention::Drop => {
+                if self.kind == DialectKind::DeepSeek41 {
+                    out.ctrl(self.ids.think_close);
+                }
+            }
             ThinkingRetention::EmptyPair => {
                 out.ctrl(self.ids.think_open);
                 out.ctrl(self.ids.think_close);
@@ -799,7 +985,9 @@ impl Dialect {
                     ReplaySegKind::Content | ReplaySegKind::ToolCall { .. } => out.replay(&seg.token_ids),
                     ReplaySegKind::End if self.ids.turn_end.is_some() => {
                         out.replay(&seg.token_ids);
-                        out.text("\n");
+                        if self.kind != DialectKind::DeepSeek41 {
+                            out.text("\n");
+                        }
                     }
                     ReplaySegKind::End => {}
                 }
@@ -819,15 +1007,28 @@ impl Dialect {
             out.text("\n\n");
         }
         out.text(content);
-        for (i, call) in turn.tool_calls.iter().enumerate() {
-            if self.kind == DialectKind::Qwen38 {
-                if i > 0 {
-                    out.text("\n");
-                } else if !content.trim().is_empty() {
-                    out.text("\n\n");
+        if self.kind == DialectKind::DeepSeek41 {
+            if !turn.tool_calls.is_empty() {
+                out.text("\n\n<｜DSML｜ calls>\n");
+                for (i, call) in turn.tool_calls.iter().enumerate() {
+                    if i > 0 {
+                        out.text("\n");
+                    }
+                    self.dsml_invoke(out, call)?;
                 }
+                out.text("\n</｜DSML｜ calls>");
             }
-            self.tool_call(out, call)?;
+        } else {
+            for (i, call) in turn.tool_calls.iter().enumerate() {
+                if self.kind == DialectKind::Qwen38 {
+                    if i > 0 {
+                        out.text("\n");
+                    } else if !content.trim().is_empty() {
+                        out.text("\n\n");
+                    }
+                }
+                self.tool_call(out, call)?;
+            }
         }
         self.end_turn(out);
         Ok(false)
@@ -905,11 +1106,19 @@ mod tests {
     }
 
     #[test]
-    fn model_types_map_to_four_dialects() {
+    fn model_types_and_templates_map_to_dialects() {
         assert_eq!(DialectKind::from_model_type("qwen4_moe"), Some(DialectKind::Qwen4));
         assert_eq!(DialectKind::from_model_type("qwen4_exp"), Some(DialectKind::Qwen38));
         assert_eq!(DialectKind::from_model_type("qwen3_5"), Some(DialectKind::Qwen38));
         assert_eq!(DialectKind::from_model_type("glm5_next"), Some(DialectKind::Glm53));
+        assert_eq!(DialectKind::from_model_type("deepseek_v41"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_model_type("deepseek_v41_text"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_model_type("deepseek_v41_flash"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_model_type("deepseek41"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::detect(Some("deepseek41"), None), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_template("<｜DSML｜ calls>"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_template("<!effort=75!>"), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::detect(None, Some("<｜DSML｜ calls>")), Some(DialectKind::DeepSeek41));
         assert_eq!(DialectKind::from_model_type("llama"), None);
     }
 }

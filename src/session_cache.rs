@@ -621,6 +621,23 @@ pub fn weights_fingerprint_in_cache(
     checkpoint: &Path,
     cache_dir: Option<&Path>,
 ) -> io::Result<[u8; 32]> {
+    weights_fingerprint_with_manifest(checkpoint, cache_dir, None)
+}
+
+pub(crate) fn deepseek_weights_fingerprint(
+    checkpoint: &Path,
+    cache_dir: Option<&Path>,
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    engram_digest: [u8; 32],
+) -> io::Result<[u8; 32]> {
+    weights_fingerprint_with_manifest(checkpoint, cache_dir, Some((manifest, engram_digest)))
+}
+
+fn weights_fingerprint_with_manifest(
+    checkpoint: &Path,
+    cache_dir: Option<&Path>,
+    deepseek: Option<(&crate::deepseek41_loader::DeepSeek41Manifest, [u8; 32])>,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(b"vesperforge/weights/v3\0");
     if crate::gguf::is_gguf(checkpoint) {
@@ -657,17 +674,46 @@ pub fn weights_fingerprint_in_cache(
     } else {
         hasher.update(&[0]);
     }
-    let mut shards: Vec<_> = fs::read_dir(checkpoint)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
-        .collect();
+    let recognized = serde_json::from_slice(&config).ok()
+        .is_some_and(|raw| crate::deepseek41_loader::DeepSeek41Config::recognizes(&raw));
+    let invalid = |err| io::Error::new(io::ErrorKind::InvalidData, err);
+    let inspected = if deepseek.is_none() && recognized {
+        let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(checkpoint, false)
+            .map_err(invalid)?;
+        let path = checkpoint.join("tokenizer.json");
+        let engram = crate::deepseek41_engram::DeepSeek41EngramHasher::from_tokenizer(
+            &path, manifest.config.vocab_size, manifest.config.engram_compressed_vocab_size,
+        ).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
+        Some((manifest, engram.table_digest()))
+    } else {
+        None
+    };
+    let manifest = deepseek.or_else(|| inspected.as_ref().map(|(m, digest)| (m, *digest)));
+    if let Some((_, digest)) = manifest {
+        hasher.update(&digest);
+    }
+    let deepseek = manifest.is_some();
+    let root = if deepseek { fs::canonicalize(checkpoint)? } else { checkpoint.to_path_buf() };
+    let mut shards: Vec<_> = if let Some((manifest, _)) = manifest {
+        manifest.adopted_files()
+    } else {
+        fs::read_dir(checkpoint)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect()
+    };
     shards.sort();
     let mut headers = Vec::with_capacity(shards.len());
     for path in &shards {
         let mut file = File::open(path)?;
         let size = file.metadata()?.len();
-        hasher.update(path.file_name().unwrap_or_default().as_encoded_bytes());
+        let name = if deepseek {
+            path.strip_prefix(&root).unwrap_or(path).as_os_str()
+        } else {
+            path.file_name().unwrap_or_default()
+        };
+        hasher.update(name.as_encoded_bytes());
         hasher.update(&[0]);
         hasher.update(&size.to_le_bytes());
         let mut header_len_buf = [0; 8];

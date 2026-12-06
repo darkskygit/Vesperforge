@@ -43,6 +43,7 @@ pub struct Checkpoint {
     pub flash_next: bool,
     /// GLM with the NextN (`layers.45.eh_proj`) head in its weight index.
     pub glm_nextn: bool,
+    pub deepseek41: bool,
 }
 
 impl Checkpoint {
@@ -55,8 +56,10 @@ impl Checkpoint {
         let read = |name: &str| -> Option<Value> {
             serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
         };
-        let model_type = read("config.json").and_then(|config| config["model_type"].as_str().map(str::to_owned));
-        let glm = model_type.as_deref() == Some("glm5_next");
+        let config = read("config.json").unwrap_or_default();
+        let deepseek41 = crate::deepseek41_loader::DeepSeek41Config::recognizes(&config);
+        let model_type = config["model_type"].as_str();
+        let glm = model_type == Some("glm5_next");
         let glm_nextn = glm
             && read("model.safetensors.index.json").is_some_and(|index| {
                 [
@@ -67,7 +70,7 @@ impl Checkpoint {
                 .iter()
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
-        Self { glm, flash_next: model_type.as_deref() == Some("qwen4_exp"), glm_nextn }
+        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41 }
     }
 
     pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
@@ -76,6 +79,7 @@ impl Checkpoint {
             glm,
             flash_next: checkpoint.is_flash_next(),
             glm_nextn: glm && checkpoint.has_mtp(),
+            deepseek41: false,
         }
     }
 }
@@ -255,6 +259,17 @@ pub struct ResolvedLoadPolicy {
 }
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
+    if checkpoint.deepseek41 {
+        return ResolvedLoadPolicy {
+            auto_mtp: false,
+            flash_mtp: false,
+            glm_mtp: false,
+            glm_sparse_nax: false,
+            load: ModelLoad::Plain,
+            wired_candidates_gib: &[],
+            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+        };
+    }
     let auto = input.precision == PrecisionMode::Auto && !env.candidate_plan;
     let (defaults, auto_mtp, flash_mtp, glm_mtp, load_mtp) = match input.entry {
         Entry::Batch { streams } => {
@@ -343,6 +358,136 @@ pub fn select_wired_bytes(candidates_gib: &[u64], limits: [u64; 4], checkpoint_b
         .find(|&requested| checkpoint_bytes <= requested && wired_admits(requested, limits))
 }
 
+/// Per-lane DeepSeek buffers for the checkpoint's supported native geometry.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepSeek41LaneMemory {
+    pub base: u64,
+    pub per_token: u64,
+    slab_row_bytes: u64,
+    prefill_rows: u64,
+    forward_row_bytes: u64,
+}
+
+impl DeepSeek41LaneMemory {
+    /// The new slab fits within the lease. An old ratio-1 slab can retain up to
+    /// one row less than the new limit when earlier leases clamped its capacity.
+    pub fn slab_growth_peak_bytes(self, lease_tokens: u64) -> u64 {
+        lease_tokens.saturating_sub(1).saturating_mul(self.slab_row_bytes)
+    }
+
+    /// Budget the unique-row and ordered buffers for a cold read and its lookahead.
+    pub fn cold_read_peak_bytes(self, lease_tokens: u64) -> u64 {
+        self.prefill_rows.min(lease_tokens) * 24 * (256 + 8) * 4
+    }
+
+    /// Peak shared cohort forward workspace contributed by this lane's prefill chunk.
+    /// Covers the larger of the attention cohort stage and the MoE cohort stage
+    /// (with fused hc_pre, hc_post, moe_sum and FP32 SwiGLU intermediates).
+    pub fn forward_workspace_peak_bytes(self, lease_tokens: u64) -> u64 {
+        self.prefill_rows.min(lease_tokens).saturating_mul(self.forward_row_bytes)
+    }
+}
+
+/// The decoder cone control is shared by the loader and admission policy (`VESPERFORGE_DSV41_CONE=1`).
+pub fn deepseek41_cone_enabled() -> bool {
+    std::env::var_os("VESPERFORGE_DSV41_CONE").is_some_and(|v| v == "1")
+}
+
+pub fn deepseek41_lane_memory(
+    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool,
+) -> DeepSeek41LaneMemory {
+    let mini = config.num_hidden_layers == 4;
+    let (
+        hidden, num_heads, head, q_lora, o_groups, o_lora,
+        index_heads, index, window, midpoint, ratio2_owners,
+        hc, moe_topk, moe_inter,
+    ) = if mini {
+        (64, 8, 64, 64, 2, 32, 4, 64, 8, 2, 1, 4, 2, 64)
+    } else {
+        (5120, 64, 512, 1280, 8, 1024, 32, 128, 128, 20, 3, 4, 6, 2304)
+    };
+    let layers = config.num_hidden_layers as u64;
+    let cone_rows = window + (layers - midpoint) * (window - 1);
+    let ring_bytes = (window + 8) * (head + head / 32) * layers;
+    let pending_bytes = ratio2_owners * head * 2 * 4;
+    let slab_row_bytes = head / 2 + head / 16 + index / 2 + index / 32;
+    let cone_bytes = if cone { cone_rows * hc * (hidden * 2 + 4) } else { 0 };
+    let attn_row_bytes = (4 * num_heads * head
+        + (2 * hc + 2) * hidden
+        + q_lora
+        + head
+        + o_groups * o_lora
+        + index_heads * (index + 1)) * 2;
+    let moe_row_bytes = ((2 * hc + 3) * hidden
+        + (3 * moe_topk + 2) * moe_inter
+        + moe_topk * hidden) * 2
+        + (5 * moe_topk + 4) * moe_inter * 4;
+    let forward_row_bytes = attn_row_bytes.max(moe_row_bytes);
+    DeepSeek41LaneMemory {
+        base: ring_bytes + pending_bytes + ratio2_owners * slab_row_bytes / 2 + cone_bytes,
+        per_token: slab_row_bytes + ratio2_owners * slab_row_bytes / 2,
+        slab_row_bytes,
+        prefill_rows: crate::text::deepseek41_prefill_rows(config) as u64,
+        forward_row_bytes,
+    }
+}
+
+/// Set VESPERFORGE_DSV41_ENGRAM_CACHE_MIB to change the shared Clock budget from 1024 MiB.
+pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSeek41Manifest) -> u64 {
+    std::env::var("VESPERFORGE_DSV41_ENGRAM_CACHE_MIB").ok()
+        .and_then(|v| v.parse::<u64>().ok()).and_then(|v| v.checked_mul(1 << 20))
+        .unwrap_or(crate::engram_stream::RowTableReader::DEFAULT_CACHE_BYTES)
+        .min(manifest.streamable_table_bytes().disk.saturating_mul(2))
+}
+
+fn deepseek41_wired_floor(manifest: &crate::deepseek41_loader::DeepSeek41Manifest, streams: usize) -> u64 {
+    let lane = deepseek41_lane_memory(&manifest.config, deepseek41_cone_enabled());
+    manifest.device_projection_bytes(false, false, lane.base.saturating_mul(streams as u64))
+}
+
+fn static_wired_cap(limits: [u64; 4]) -> u64 {
+    let [recommended, _, _, override_limit] = limits;
+    if override_limit == 0 { recommended } else { recommended.min(override_limit) }
+}
+
+/// Plan a wired pool from the adopted weights and current host headroom.
+pub fn deepseek41_wired_limit(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest, limits: [u64; 4], streams: usize,
+) -> Option<u64> {
+    let [_, reclaimable, pressure, _] = limits;
+    let available = static_wired_cap(limits).saturating_sub(1)
+        .min(reclaimable.saturating_sub(HOST_RESERVE_BYTES));
+    (pressure == 1 && available >= deepseek41_wired_floor(manifest, streams)).then_some(available)
+}
+
+/// Apply the host-admitted DeepSeek wired pool before loading weights.
+pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
+    let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, false)
+        .map_err(TextError::other)?;
+    let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
+    let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    if deepseek41_wired_floor(&manifest, streams) >= static_wired_cap(limits) {
+        return Err(unavailable());
+    }
+    // A process can exit before IOGPU finishes unpinning its wired pool.
+    for _ in 0..120 {
+        if deepseek41_wired_limit(&manifest, limits, streams).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(updated) = crate::bench_memory::wired_limits() {
+            limits = updated;
+        }
+    }
+    let bytes = deepseek41_wired_limit(&manifest, limits, streams).ok_or_else(unavailable)?;
+    let mut previous = 0;
+    if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
+        Ok(())
+    } else {
+        Err(TextError::other("MLX rejected the DeepSeek wired limit".into()))
+    }
+}
+
 /// Default wired budget for `path` in bytes, or `None` when no candidate fits this host.
 /// Filters against Metal/system static caps first so smaller hosts return immediately, then
 /// waits up to 30 s for the GPU driver to unpin a previous large process's pool.
@@ -388,6 +533,7 @@ pub fn default_wired_bytes(path: &Path, candidates_gib: &[u64]) -> Option<u64> {
 }
 
 unsafe extern "C" {
+    fn vf_text_wired_exchange(requested: u64, previous: *mut u64) -> bool;
     fn vf_bench_exchange_cache_limit(bytes: u64, previous: *mut u64) -> bool;
 }
 
@@ -405,10 +551,10 @@ pub fn exchange_cache_limit(bytes: u64) -> Result<u64, TextError> {
 mod tests {
     use super::*;
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput { entry, precision: PrecisionMode::Auto, mtp: false, glm_sparse_nax: false, comparison: false }
@@ -581,5 +727,41 @@ mod tests {
         assert_eq!(select_wired_bytes(GLM_WIRED_GIB, [raised, 230 * GIB, 2, raised], 150 * GIB), None);
         assert_eq!(select_wired_bytes(GLM_WIRED_GIB, roomy, 190 * GIB), None);
         assert!(wired_admits(192 * GIB, [raised, 192 * GIB + HOST_RESERVE_BYTES, 1, raised]));
+    }
+
+    #[test]
+    fn deepseek41_lane_memory_matches_execution_geometry() {
+        let make_cfg = |layers: usize| -> crate::deepseek41_loader::DeepSeek41Config {
+            serde_json::from_value(serde_json::json!({
+                "model_type": "deepseek_v4_1",
+                "num_hidden_layers": layers,
+                "vocab_size": if layers == 4 { 256 } else { 129280 },
+                "max_position_embeddings": if layers == 4 { 2048 } else { 1048576 },
+                "index_n_heads": if layers == 4 { 4 } else { 32 },
+                "engram_vocab_size": if layers == 4 { 256 } else { 16_000_000 },
+                "engram_compressed_vocab_size": if layers == 4 { 64 } else { 129280 },
+                "engram_num_embeddings": [64, 64],
+                "engram_layer_ids": if layers == 4 { serde_json::json!([0, 1]) } else { serde_json::json!([1, 14]) },
+                "engram_head_dim": 256,
+                "engram_n_heads": 8,
+                "engram_max_ngram_size": 4,
+                "engram_pad_token_id": 2,
+                "compress_ratios": if layers == 4 { vec![0, 2, 1, 1] } else { vec![0; 40] },
+                "rope_scaling": {
+                    "rope_type": "yarn",
+                    "factor": if layers == 4 { 4.0 } else { 16.0 },
+                    "original_max_position_embeddings": if layers == 4 { 64 } else { 65536 },
+                    "beta_fast": 32,
+                    "beta_slow": 1
+                }
+            })).unwrap()
+        };
+        let mini = deepseek41_lane_memory(&make_cfg(4), false);
+        assert_eq!(mini.per_token, 105);
+        assert_eq!(mini.forward_workspace_peak_bytes(1), 6_280);
+        let prod = deepseek41_lane_memory(&make_cfg(40), false);
+        assert_eq!(prod.per_token, 890);
+        assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
+        assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
     }
 }

@@ -169,9 +169,13 @@ pub trait Device {
     /// Raise the capacity limit of an open slot after its lease grows.
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
+    /// Whether a greedy lane can join a cohort at its current chunk boundary.
+    fn prefill_can_batch(&self, slot: usize) -> bool {
+        self.facts(slot).mode == PrecisionMode::Auto
+    }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
-    /// Run one ragged cohort step of two to four greedy `auto` lanes.
+    /// Run one cohort step of two to four greedy lanes.
     fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>>;
     /// Decode one greedy token for each lane. A lane with non-finite logits fails.
     fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>>;
@@ -189,6 +193,10 @@ pub trait Device {
     /// Actual resident weight bytes loaded into device memory after subtracting tables
     /// streamed at load time, when known by the device implementation.
     fn resident_weight_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// Host cache limit and currently allocated bytes, if a separate cache is present.
+    fn host_cache_memory(&self) -> Option<(u64, u64)> {
         None
     }
     /// Checkpoint bytes that the loader streams from disk.
@@ -344,6 +352,10 @@ impl TextEngine {
         self.lane(lane).map(|lane| lane.prompt + lane.produced)
     }
 
+    pub fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.device.host_cache_memory()
+    }
+
     pub fn resident_weight_bytes(&self) -> Option<u64> {
         self.device.resident_weight_bytes()
     }
@@ -492,13 +504,14 @@ impl TextEngine {
         let lead = rotated(ready, self.prefill_cursor).next().expect("a prefilling lane");
         self.prefill_cursor = lead + 1;
         let facts = self.device.facts(lead);
-        let cohort = self.slot(lead).greedy && facts.mode == PrecisionMode::Auto;
+        let cohort = self.slot(lead).greedy && self.device.prefill_can_batch(lead);
         let group: Vec<usize> = if cohort {
             rotated(ready, lead)
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
                     self.lanes[slot].as_ref().expect("open lane").greedy
-                        && other.mode == PrecisionMode::Auto
+                        && other.mode == facts.mode
+                        && self.device.prefill_can_batch(slot)
                         && other.plan.for_prefill() == facts.plan.for_prefill()
                 })
                 .take(MAX_BATCH)
@@ -519,7 +532,7 @@ impl TextEngine {
         for (slot, outcome) in lanes_with(&group, outcomes) {
             match outcome {
                 Ok(CohortPrefill { chunks, seed }) => {
-                    self.slot(slot).ragged |= !chunks.is_empty();
+                    self.slot(slot).ragged |= facts.mode == PrecisionMode::Auto && !chunks.is_empty();
                     if let Some(token) = seed {
                         self.start(slot, token, events);
                     }
@@ -765,6 +778,11 @@ impl Device for ModelDevice<'_> {
         }
     }
 
+    fn prefill_can_batch(&self, slot: usize) -> bool {
+        let session = &self.lane(slot).session;
+        session.precision_mode() == PrecisionMode::Auto || session.exact_prefill_can_batch()
+    }
+
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
         self.lane_mut(slot).session.prefill_step_sampled(&readout.spec, readout.mask_words())
     }
@@ -858,6 +876,10 @@ impl Device for ModelDevice<'_> {
             stored
         };
         if write_anchor { tip.map(|key| key.0) } else { None }
+    }
+
+    fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.model.host_cache_memory()
     }
 
     fn resident_weight_bytes(&self) -> Option<u64> {

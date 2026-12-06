@@ -32,6 +32,7 @@ struct Entry {
 #[derive(Default)]
 struct Reserved {
     resident: Memory,
+    host_cache_allocated: u64,
     wired: u64,
     peak: u64,
     active_peak: u64,
@@ -66,11 +67,13 @@ impl Shared {
                 now_footprint.saturating_sub(footprint).min(now_active.saturating_sub(active))
             })
             .min(reserved.active_peak);
+        let pending_cache = reserved.resident.peak.saturating_sub(reserved.resident.wired)
+            .saturating_sub(reserved.host_cache_allocated);
         self.budget
             .check_admission(
                 reserved.resident.wired.checked_add(wired).ok_or_else(memory_fault)?,
                 reserved.resident.peak.checked_add(peak).ok_or_else(memory_fault)?,
-                peak - materialized,
+                (peak - materialized).checked_add(pending_cache).ok_or_else(memory_fault)?,
                 (self.available)(),
             )
             .map_err(|_| memory_fault())?;
@@ -85,7 +88,17 @@ impl Shared {
 
     fn set_resident(&self, bytes: u64) {
         let mut reserved = self.reserved.lock().unwrap();
-        reserved.resident = Memory { wired: bytes, peak: bytes };
+        let host_cache = reserved.resident.peak.saturating_sub(reserved.resident.wired);
+        reserved.resident = Memory { wired: bytes, peak: bytes.saturating_add(host_cache) };
+    }
+
+    fn set_host_cache_memory(&self, (limit, allocated): (u64, u64)) -> bool {
+        let mut reserved = self.reserved.lock().unwrap();
+        let peak = reserved.resident.wired.saturating_add(limit);
+        let reclaimed = peak < reserved.resident.peak;
+        reserved.resident.peak = peak;
+        reserved.host_cache_allocated = allocated;
+        reclaimed
     }
 
     fn release_resident(&self, bytes: u64) {
@@ -126,6 +139,10 @@ impl Lease {
         self.memory.wired += more.wired;
         self.memory.peak += more.peak;
         Ok(())
+    }
+
+    pub(crate) fn update_host_cache_memory(&self, memory: Option<(u64, u64)>) -> bool {
+        memory.is_some_and(|memory| self.shared.set_host_cache_memory(memory))
     }
 
     /// Deduct streamable resident bytes freed by an eviction from the shared baseline.
@@ -231,10 +248,18 @@ impl Coordinator {
                                     text.as_ref().map_or(0, TextBatch::streamed_table_bytes);
                                 health.release_resident(streamed);
                             }
+                            if let Some(memory) = text.as_ref().and_then(TextBatch::host_cache_memory) {
+                                health.set_host_cache_memory(memory);
+                            }
                             let admission = {
                                 let state = health.reserved.lock().unwrap();
+                                let pending_cache = state
+                                    .resident
+                                    .peak
+                                    .saturating_sub(state.resident.wired)
+                                    .saturating_sub(state.host_cache_allocated);
                                 budget.check_admission(
-                                    state.resident.wired, state.resident.peak, 0, (health.available)(),
+                                    state.resident.wired, state.resident.peak, pending_cache, (health.available)(),
                                 ).map_err(|_| memory_fault())
                             };
                             let ready = admission.is_ok();
@@ -382,6 +407,9 @@ fn run(
                 let batch = text.as_mut().expect("runnable text batch");
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
                 batch.tick(|bytes| shared.release_resident(bytes));
+                if let Some(memory) = batch.host_cache_memory() {
+                    shared.set_host_cache_memory(memory);
+                }
                 text_since = Instant::now();
             }
             None if closed => return,

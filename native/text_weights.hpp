@@ -1,5 +1,6 @@
 #pragma once
 
+#include "deepseek41_quant.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>

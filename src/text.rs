@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    os::unix::fs::FileExt,
     env,
     ffi::{CString, OsStr, c_char, c_int, c_void},
     fmt, fs,
@@ -13,6 +14,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    deepseek41_engram::DeepSeek41EngramHasher,
+    deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, RowTableReader},
     engram_stream::{self, EngramStreamEngine, GlmStreamEmbed, StreamMode},
     gguf,
     glm_embed,
@@ -28,6 +31,12 @@ use crate::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const PREFILL_CHUNK: usize = 256;
+const DEEPSEEK_PREFILL_CHUNK: usize = 2048;
+const DEEPSEEK_EXACT_COHORT_MIN_ROWS: usize = 128;
+
+pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
+    if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { DEEPSEEK_PREFILL_CHUNK }
+}
 // An explicit bounded schedule (`512` / `1024`) narrows chunks after this prefix.
 const FLASH_WIDE_PREFILL_PREFIX: usize = 8 * 1024;
 const FLASH_GROUPED_PREFILL_MIN: usize = 1024;
@@ -315,6 +324,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
             }
             MtpBatchRoute::Glm { flags }
         }
+        ModelKind::DeepSeek41 => return Err(TextError::other("DeepSeek has no draft head".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
@@ -342,6 +352,142 @@ pub struct VisionSpan<'a> {
     pub embedding: &'a ImageEmbedding,
 }
 
+struct DeepSeekEngram {
+    hasher: DeepSeek41EngramHasher,
+    rows: RowTableReader,
+    generation: AtomicU64,
+    row_counts: [u64; 2],
+    prefill_rows: usize,
+}
+
+impl DeepSeekEngram {
+    fn hash(&self, table: usize, tokens: &[u32], history: [Option<u32>; 3]) -> impl Iterator<Item = u64> {
+        let rows = self.hasher.hash_rows(crate::deepseek41_engram::LAYER_IDS[table], tokens, history, &[]);
+        let production = self.row_counts == crate::deepseek41_engram::TABLE_ROWS;
+        rows.into_iter().flatten().map(move |row| {
+            if production { row } else { row % self.row_counts[table] }
+        })
+    }
+
+    fn cancel(&self) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        for table in 0..2 {
+            self.rows.cancel(table, generation);
+        }
+    }
+
+    fn open(path: &Path, manifest: &DeepSeek41Manifest) -> Result<Self, TextError> {
+        let tokenizer_path = path.join("tokenizer.json");
+        let hasher = DeepSeek41EngramHasher::from_tokenizer(
+            &tokenizer_path, manifest.config.vocab_size, manifest.config.engram_compressed_vocab_size,
+        ).map_err(|err| file_error(&tokenizer_path, err))?;
+        let budget = crate::load_policy::deepseek41_engram_cache_bytes(manifest);
+        let rows = RowTableReader::with_cache_budget(&manifest.engram_table_specs(), budget)
+            .map_err(|err| file_error(path, err))?;
+        let prefill_rows = deepseek41_prefill_rows(&manifest.config);
+        Ok(Self { hasher, rows, generation: AtomicU64::new(0), row_counts: manifest.config.engram_num_embeddings, prefill_rows })
+    }
+}
+
+#[repr(C)]
+struct DeepSeekEngramLane {
+    tokens: *const i32,
+    rows: usize,
+    history: *const i32,
+    history_image: *const u8,
+    next_tokens: *const u32,
+    next_rows: usize,
+}
+
+type DeepSeekEngramRead = unsafe extern "C" fn(
+    *const c_void, u32, *const DeepSeekEngramLane, usize, *mut u8, *mut u8, *mut u8,
+    *mut c_char, usize,
+) -> bool;
+
+unsafe extern "C" fn deepseek_engram_read(
+    reader: *const c_void, table: u32, lanes: *const DeepSeekEngramLane, count: usize,
+    weights: *mut u8, scales: *mut u8, mask: *mut u8, error: *mut c_char, capacity: usize,
+) -> bool {
+    // The native graph consumes both tables in layer order on its device owner thread.
+    let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
+    let lanes = unsafe { std::slice::from_raw_parts(lanes, count) };
+    let generation = if table == 0 {
+        engram.generation.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        engram.generation.load(Ordering::Relaxed)
+    };
+    let result = std::panic::catch_unwind(|| -> std::io::Result<()> {
+        let mut rows = Vec::new();
+        let mut next_rows = Vec::new();
+        for lane in lanes {
+            let tokens = unsafe { std::slice::from_raw_parts(lane.tokens.cast::<u32>(), lane.rows) };
+            let history: [i32; 3] = unsafe { *lane.history.cast() };
+            let images: [u8; 3] = unsafe { *lane.history_image.cast() };
+            let mut history = std::array::from_fn(|i| {
+                (history[i] >= 0 && images[i] == 0).then_some(history[i] as u32)
+            });
+            rows.extend(engram.hash(table as usize, tokens, history));
+            if table == 0 && lane.next_rows > 0 {
+                for &token in &tokens[tokens.len().saturating_sub(3)..] {
+                    history.rotate_left(1);
+                    history[2] = Some(token);
+                }
+                let next = unsafe { std::slice::from_raw_parts(lane.next_tokens, lane.next_rows) };
+                next_rows.extend(engram.hash(0, next, history));
+            }
+        }
+        let fetched = engram.rows.fetch_rows_ordered(table, generation, &rows)?;
+        let weights = unsafe { std::slice::from_raw_parts_mut(weights, rows.len() * 256) };
+        let scales = unsafe { std::slice::from_raw_parts_mut(scales, rows.len() * 8) };
+        for (row, payload) in fetched.chunks_exact(264).enumerate() {
+            weights[row * 256..][..256].copy_from_slice(&payload[..256]);
+            scales[row * 8..][..8].copy_from_slice(&payload[256..]);
+        }
+        let mask = unsafe { std::slice::from_raw_parts_mut(mask, rows.len() / 24) };
+        for (slot, token) in mask.iter_mut().zip(lanes.iter().flat_map(|lane| unsafe {
+            std::slice::from_raw_parts(lane.tokens, lane.rows)
+        })) {
+            *slot = u8::from(*token != crate::deepseek41_engram::IMAGE_ID as i32);
+        }
+        if !next_rows.is_empty() {
+            let next = generation + 1;
+            engram.rows.prefetch_deferred(0, next, &next_rows)?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(Ok(())) => true,
+        failure => {
+            engram.cancel();
+            let message = match failure {
+                Ok(Err(err)) => err.to_string(),
+                _ => "DeepSeek Engram reader panicked".into(),
+            };
+            if capacity > 0 {
+                let bytes = message.as_bytes();
+                let len = bytes.len().min(capacity - 1);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), error.cast(), len);
+                    *error.add(len) = 0;
+                }
+            }
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn deepseek_engram_start_deferred(reader: *const c_void) -> bool {
+    let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
+    let generation = engram.generation.load(Ordering::Relaxed) + 1;
+    match std::panic::catch_unwind(|| engram.rows.start_deferred(0, generation)) {
+        Ok(Ok(())) => true,
+        _ => {
+            engram.cancel();
+            false
+        }
+    }
+}
+
 pub struct TextModel {
     native: NonNull<c_void>,
     routing: KernelRouting,
@@ -351,6 +497,7 @@ pub struct TextModel {
     kind: ModelKind,
     ple_tables: Option<Box<EngramStreamEngine>>,
     glm_embedding: Option<Box<GlmStreamEmbed>>,
+    deepseek_engram: Option<Box<DeepSeekEngram>>,
     stream_mode: StreamMode,
     low_watermark_bytes: u64,
     has_standby_tables: bool,
@@ -422,9 +569,8 @@ impl TextModel {
             || env::var_os("VESPERFORGE_QWEN27_PREFILL_BATCH").is_none_or(|v| v != "0")
     }
 
-    /// Run one ordered cohort and report each session's chunks and optional seed. An `exact`
-    /// session keeps chunk shapes independent of its siblings: when it leads it runs alone,
-    /// otherwise the `auto` sessions run together and the `exact` ones wait.
+    /// Run one ordered cohort and report each session's chunks and optional seed.
+    /// DeepSeek exact lanes share a step when all selected chunks use large-row kernels.
     pub fn prefill_cohort(
         &self,
         sessions: &mut [&mut TextSession<'_>],
@@ -439,7 +585,9 @@ impl TextModel {
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
             return self.prefill_cohort_lanes(sessions);
         }
-        let run: Vec<usize> = if exact(&*sessions[0]) {
+        let run: Vec<usize> = if sessions[0].exact_prefill_can_batch() {
+            (0..sessions.len()).filter(|&lane| sessions[lane].exact_prefill_can_batch()).collect()
+        } else if exact(sessions[0]) {
             vec![0]
         } else {
             (0..sessions.len()).filter(|&lane| !exact(&*sessions[lane])).collect()
@@ -464,6 +612,7 @@ impl TextModel {
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
+            ModelKind::DeepSeek41 => (1, 8192, DEEPSEEK_PREFILL_CHUNK),
             ModelKind::Glm53 => {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
                 ((4096 / seg).max(1), 4096, seg)
@@ -491,7 +640,11 @@ impl TextModel {
             .max()
             .unwrap_or(0);
         self.maybe_evict_resident_tables(false, projected_tokens)?;
-        let layout = if matches!(
+        let layout = if self.kind == ModelKind::DeepSeek41 {
+            pending.iter().enumerate().map(|(lane, p)| {
+                (lane, p.deepseek_chunk(p.cursor))
+            }).collect()
+        } else if matches!(
             self.kind(),
             ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53
         )
@@ -518,10 +671,25 @@ impl TextModel {
         }).collect();
         let mut seeds = vec![0; segments.len()];
         let result = native_call(|error, capacity| unsafe {
-            vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
-                                    plan.for_prefill().bits(), error, capacity)
+            if self.kind == ModelKind::DeepSeek41 {
+                let lookahead: Vec<_> = layout.iter().map(|(lane, range)| {
+                    let p = pending[*lane];
+                    DeepSeekLookahead {
+                        tokens: p.tokens[range.end..].as_ptr(),
+                        rows: p.deepseek_chunk(range.end).len(),
+                    }
+                }).collect();
+                vf_dsv41_cohort_prefill_p(segments.as_ptr(), lookahead.as_ptr(), segments.len(),
+                                         seeds.as_mut_ptr(), plan.for_prefill().bits(), error, capacity)
+            } else {
+                vf_text_cohort_prefill_p(segments.as_ptr(), segments.len(), seeds.as_mut_ptr(),
+                                        plan.for_prefill().bits(), error, capacity)
+            }
         });
         if let Err(error) = result {
+            if let Some(engram) = &self.deepseek_engram {
+                engram.cancel();
+            }
             // A failed native step may have advanced some caches. Require a new prefill.
             for session in sessions {
                 session.pending_prefill = None;
@@ -705,6 +873,10 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
+        if DeepSeek41Config::recognizes(&raw) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::load_deepseek41(path, mode.streams(), cache);
+        }
         let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
         if is_glm {
             if matches!(mode, LoadMode::FlashBatch) {
@@ -762,6 +934,7 @@ impl TextModel {
             kind: family.kind(),
             ple_tables: None,
             glm_embedding: None,
+            deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()),
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
@@ -830,6 +1003,122 @@ impl TextModel {
     }
 
     /// Load a GLM checkpoint with long indexed NAX prefill enabled.
+    fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
+        let mut manifest = DeepSeek41Manifest::inspect(path, false)
+            .map_err(|err| file_error(path, err))?;
+        if let Some(limits) = crate::bench_memory::wired_limits()
+            && crate::load_policy::deepseek41_wired_limit(&manifest, limits, streams).is_none()
+        {
+            return Err(TextError::other("DeepSeek checkpoint exceeds available unified memory".into()));
+        }
+        manifest.config.validate_native_geometry().map_err(|err| file_error(path, err))?;
+        let max_context = manifest.config.max_position_embeddings;
+        let native_context = i32::try_from(max_context)
+            .map_err(|_| TextError::context_limit("DeepSeek context exceeds native index range".into()))?;
+        let ratios: Vec<i32> = manifest.config.compress_ratios[..manifest.config.num_hidden_layers]
+            .iter().map(|&ratio| i32::try_from(ratio))
+            .collect::<Result<_, _>>().map_err(|err| file_error(path, err))?;
+        let engram = Box::new(DeepSeekEngram::open(path, &manifest)?);
+        let engram_digest = engram.hasher.table_digest();
+        let source = crate::session_cache::deepseek_weights_fingerprint(path, cache, &manifest, engram_digest)
+            .map_err(|err| file_error(path, err))?;
+
+        // Set VESPERFORGE_DSV41_CONE=1 to opt into decoder-cone replay.
+        let cone = crate::load_policy::deepseek41_cone_enabled();
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
+                               crate::deepseek41_engram::IMAGE_ID as i32, &mut native, err, cap)
+        })?;
+        let mut model = Self {
+            native: NonNull::new(native).expect("successful DeepSeek model creation"),
+            routing: KernelRouting::from_env(),
+            vocab_size: manifest.config.vocab_size,
+            max_context,
+            spatial_merge_size: 2,
+            kind: ModelKind::DeepSeek41,
+            ple_tables: None,
+            glm_embedding: None,
+            deepseek_engram: Some(engram),
+            stream_mode: StreamMode::Always,
+            low_watermark_bytes: engram_stream::low_watermark_bytes(),
+            has_standby_tables: false,
+            resident_tables_evicted: AtomicBool::new(true),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: manifest.streamable_table_bytes().disk,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams,
+            mtp: false,
+            effective_weight_fingerprint: [0; 32],
+        };
+        let mut shards = BTreeMap::<_, Vec<_>>::new();
+        for (key, tensor) in manifest.tensors() {
+            shards.entry(&tensor.path).or_default().push((key, &tensor.name));
+            if let Some(projection) = key.strip_suffix(".scales")
+                && let Some(spec) = manifest.quantization(projection)
+            {
+                let name = cstring(projection.as_bytes())?;
+                native_call(|err, cap| unsafe {
+                    vf_text_quantization(native, name.as_ptr(), spec.group_size, spec.bits, spec.mode.code(), err, cap)
+                })?;
+            }
+        }
+        for (file, tensors) in shards {
+            let filename = cstring(file.as_os_str().as_bytes())?;
+            let names = tensors.iter().map(|(_, name)| cstring(name.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+            let keys = tensors.iter().map(|(key, _)| cstring(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+            let names_ptr: Vec<_> = names.iter().map(|v| v.as_ptr()).collect();
+            let keys_ptr: Vec<_> = keys.iter().map(|v| v.as_ptr()).collect();
+            native_call(|err, cap| unsafe {
+                vf_dsv41_load_shard(native, filename.as_ptr(), names_ptr.as_ptr(), keys_ptr.as_ptr(), keys.len(), err, cap)
+            })?;
+        }
+
+        // Set VESPERFORGE_DSV41_WOA8=0 to keep the original BF16 attention output projections.
+        let mut adopted = Vec::new();
+        if env::var_os("VESPERFORGE_DSV41_WOA8").is_none_or(|v| v != "0") {
+            for layer in 0..manifest.config.num_hidden_layers {
+                let key = format!("layers.{layer}.attn.wo_a.weight");
+                let Some(tensor) = manifest.tensors().get(&key) else { continue };
+                let mut bytes = vec![0; tensor.bytes() as usize];
+                fs::File::open(&tensor.path)
+                    .and_then(|file| file.read_exact_at(&mut bytes, tensor.range.start))
+                    .map_err(|err| file_error(&tensor.path, err))?;
+                let Some(encoded) = manifest.woa8_reencode_layer(layer, &bytes, tensor.shape[0], tensor.shape[1]) else {
+                    continue;
+                };
+                let mut stock_matches = false;
+                native_call(|err, cap| unsafe {
+                    vf_dsv41_try_woa8(native, layer as i32, encoded.weight_codes().as_ptr(),
+                                     encoded.scale_codes().as_ptr(), &mut stock_matches, err, cap)
+                })?;
+                if manifest.adopt_woa8_layer(&encoded, stock_matches) {
+                    adopted.push(layer as u8);
+                }
+            }
+        }
+        let mut effective = crate::moss_lora::Sha256::new();
+        effective.update(b"vesperforge/deepseek41/effective-weights/v2");
+        effective.update(&source);
+        effective.update(&engram_digest);
+        effective.update(&[u8::from(cone)]);
+        effective.update(&adopted);
+        model.effective_weight_fingerprint = effective.finalize();
+        let digest = |bytes: &[u8]| u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let engram = model.deepseek_engram.as_deref().expect("DeepSeek Engram reader");
+        unsafe {
+            vf_dsv41_finish(native, (engram as *const DeepSeekEngram).cast(), deepseek_engram_read,
+                deepseek_engram_start_deferred, digest(&source), digest(&model.effective_weight_fingerprint));
+        }
+        native_call(|err, cap| unsafe { vf_text_model_check(native, err, cap) })?;
+        let resident = unsafe { vf_text_model_weight_bytes(native) };
+        model.loaded_weight_bytes = resident.saturating_add(model.streamed_table_bytes);
+        Ok(model)
+    }
+
     pub fn load_glm_sparse_nax(path: impl AsRef<Path>) -> Result<Self, TextError> {
         Self::load_glm_sparse_nax_with(path, |_| Ok(()))
     }
@@ -895,6 +1184,7 @@ impl TextModel {
             kind: ModelKind::Glm53,
             ple_tables: None,
             glm_embedding: None,
+            deepseek_engram: None,
             stream_mode: StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()),
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
@@ -1046,14 +1336,13 @@ impl TextModel {
         let source_quant = quant;
         let defaults = quant.native_defaults();
         let hf_convert = quant.source.needs_conversion()
-            || (quant.defaults.is_none()
-                && quant.overrides.is_empty()
-                && quant_convert::needs_hf_normalization(
-                    path,
-                    &accepts,
-                    model.glm_prefill_width.is_some(),
-                )
-                .map_err(|err| file_error(path, err))?);
+            || quant_convert::needs_hf_normalization(
+                path,
+                quant,
+                &accepts,
+                model.glm_prefill_width.is_some(),
+            )
+            .map_err(|err| file_error(path, err))?;
         let (path, quant) = if hf_convert {
             let options = quant_convert::options();
             let host = host_memory_bytes().unwrap_or(0);
@@ -1092,12 +1381,7 @@ impl TextModel {
             .map(|(plan, head_width)| ple::eligible_layers(plan, head_width, quant))
             .unwrap_or_default();
 
-        let index_path = path.join("model.safetensors.index.json");
-        if index_path
-            .try_exists()
-            .map_err(|err| file_error(&index_path, err))?
-        {
-            let (metadata, mut shards) = read_indexed_shards(path, &accepts)?;
+        if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, &accepts, needs_index)? {
             let layouts = quant
                 .packed_layouts(shards.iter().flat_map(|(_, names)| names).map(String::as_str))
                 .map_err(TextError::other)?;
@@ -1170,10 +1454,6 @@ impl TextModel {
                     model.load_shard(&shard, &names)?;
                 }
             }
-        } else if needs_index {
-            return Err(TextError::other(
-                "GLM checkpoint requires a SafeTensors shard index".into(),
-            ));
         } else {
             let shard = path.join("model.safetensors");
             let header = crate::moss_lora::SafetensorsHeader::read(&shard)
@@ -1316,9 +1596,9 @@ impl TextModel {
         memory_pressure: impl FnOnce() -> Option<(u64, u64)>,
         metal_headroom: impl FnOnce() -> Option<(u64, u64)>,
     ) -> Result<(), TextError> {
-        if !self.has_standby_tables
+        if self.deepseek_engram.is_none() && (!self.has_standby_tables
             || self.resident_tables_evicted.load(Ordering::Acquire)
-            || self.stream_mode != StreamMode::Auto
+            || self.stream_mode != StreamMode::Auto)
         {
             return Ok(());
         }
@@ -1340,7 +1620,7 @@ impl TextModel {
         let host_tight = memory_pressure().is_some_and(
             |(reclaimable, pressure)| {
                 engram_stream::should_evict_at_runtime(
-                    self.stream_mode,
+                    if self.deepseek_engram.is_some() { StreamMode::Auto } else { self.stream_mode },
                     reclaimable,
                     pressure,
                     self.low_watermark_bytes,
@@ -1367,6 +1647,9 @@ impl TextModel {
     }
 
     pub fn evict_resident_tables_bytes(&self) -> Result<u64, TextError> {
+        if let Some(engram) = &self.deepseek_engram {
+            return Ok(engram.rows.evict_to(0));
+        }
         if !self.has_standby_tables || self.resident_tables_evicted.swap(true, Ordering::AcqRel) {
             return Ok(0);
         }
@@ -1385,6 +1668,10 @@ impl TextModel {
             self.resident_tables_evicted.store(false, Ordering::Release);
         }
         result.map(|()| evicted)
+    }
+
+    pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.deepseek_engram.as_ref().map(|engram| engram.rows.cache_memory())
     }
 
     /// Actual resident weight bytes loaded into device memory after subtracting tables
@@ -1502,9 +1789,10 @@ impl TextModel {
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
     ) -> Result<Vec<u32>, TextError> {
-        if !(self.is_flash_next() || self.kind == ModelKind::Qwen27 || self.is_glm()) || !(1..=4).contains(&lanes.len()) {
+        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41) || self.is_glm())
+            || !(1..=4).contains(&lanes.len()) {
             return Err(TextError::other(
-                "batch decode needs 1 to 4 Flash-Next, Qwen 27B or GLM sessions".into(),
+                "batch decode needs one to four sessions of a supported model".into(),
             ));
         }
         let glm_schedule = lanes[0].0.glm_decode_schedule;
@@ -1556,7 +1844,7 @@ impl TextModel {
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
                 )
             } else {
-                let decode = if self.kind == ModelKind::Qwen27 { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
@@ -1672,6 +1960,8 @@ impl TextModel {
             )
         } else if self.kind == ModelKind::Qwen27 {
             qwen27_prefill_chunk(env::var_os("VESPERFORGE_QWEN27_PREFILL_CHUNK").as_deref())
+        } else if let Some(engram) = &self.deepseek_engram {
+            PrefillChunks::Full(engram.prefill_rows)
         } else if let Some(width) = self.glm_prefill_width {
             PrefillChunks::Full(width)
         } else {
@@ -1908,6 +2198,10 @@ struct TextPrefill {
 }
 
 impl TextPrefill {
+    fn deepseek_chunk(&self, cursor: usize) -> std::ops::Range<usize> {
+        cursor..self.segment_end(cursor).min(self.schedule.end(cursor, self.tokens.len()))
+    }
+
     /// Where a cohort segment that starts at `cursor` must end at the latest.
     fn segment_end(&self, cursor: usize) -> usize {
         match self.stop {
@@ -2168,6 +2462,9 @@ impl TextSession<'_> {
     /// A rollback also recovers a session whose last forward call failed.
     pub fn rollback(&mut self, id: SavepointId) -> Result<(), TextError> {
         let index = self.savepoint_index(id)?;
+        if let Some(engram) = &self.model.deepseek_engram {
+            engram.cancel();
+        }
         native_call(|err, cap| unsafe {
             vf_text_session_rollback(self.native.as_ptr(), id.0, err, cap)
         })?;
@@ -2488,6 +2785,13 @@ impl TextSession<'_> {
         })
     }
 
+    pub(crate) fn exact_prefill_can_batch(&self) -> bool {
+        self.precision_mode == PrecisionMode::Exact && self.model.kind == ModelKind::DeepSeek41
+            && self.pending_prefill.as_ref().is_some_and(|p| {
+                p.deepseek_chunk(p.cursor).len() >= DEEPSEEK_EXACT_COHORT_MIN_ROWS
+            })
+    }
+
     /// Evaluate one chunk. The last chunk returns the greedy seed.
     pub fn prefill_step_greedy(&mut self) -> Result<Option<u32>, TextError> {
         self.prefill_step_readout(None)
@@ -2500,6 +2804,12 @@ impl TextSession<'_> {
     }
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
+        if self.model.kind == ModelKind::DeepSeek41 && margin.is_none() {
+            if self.pending_prefill.is_none() {
+                return Err(TextError::other("no text prefill is in progress".into()));
+            }
+            return self.model.prefill_cohort_lanes(&mut [self]).map(|outcomes| outcomes[0].seed);
+        }
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let end = p.schedule.end(p.cursor, p.tokens.len());
@@ -2538,6 +2848,9 @@ impl TextSession<'_> {
     }
 
     fn reset_prefill(&mut self) -> Result<(), TextError> {
+        if let Some(engram) = &self.model.deepseek_engram {
+            engram.cancel();
+        }
         self.ready = false;
         self.pending_prefill = None;
         self.savepoints.clear();
@@ -2984,6 +3297,9 @@ impl<'a> TextSession<'a> {
 
 impl Drop for TextSession<'_> {
     fn drop(&mut self) {
+        if self.pending_prefill.is_some() && let Some(engram) = &self.model.deepseek_engram {
+            engram.cancel();
+        }
         unsafe { vf_text_session_free(self.native.as_ptr()) }
     }
 }
@@ -3380,10 +3696,45 @@ struct Index {
     weight_map: BTreeMap<String, String>,
 }
 
+type IndexedShards = (Option<Box<IndexMetadata>>, Vec<(PathBuf, Vec<String>)>);
+
+fn read_text_checkpoint_index(
+    path: &Path,
+    accepts: &dyn Fn(&str) -> bool,
+    needs_index: bool,
+) -> Result<Option<IndexedShards>, TextError> {
+    let index = path.join("model.safetensors.index.json");
+    if index.try_exists().map_err(|err| file_error(&index, err))? {
+        read_indexed_shards(path, accepts).map(Some)
+    } else if needs_index {
+        Err(TextError::other("GLM checkpoint requires a SafeTensors shard index".into()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Sum the accepted tensor payloads of an unconverted SafeTensors checkpoint.
+pub fn safetensors_checkpoint_bytes(
+    path: &Path,
+    raw: &serde_json::Value,
+    accepts: &dyn Fn(&str) -> bool,
+) -> Result<u64, TextError> {
+    if DeepSeek41Config::recognizes(raw) {
+        return DeepSeek41Manifest::inspect(path, false)
+            .map(|manifest| manifest.device_projection_bytes(false, false, 0))
+            .map_err(|err| file_error(path, err));
+    }
+    let needs_index = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
+    match read_text_checkpoint_index(path, accepts, needs_index)? {
+        Some((_, shards)) => accepted_checkpoint_bytes(&shards),
+        None => single_accepted_bytes(&path.join("model.safetensors"), accepts),
+    }
+}
+
 fn read_indexed_shards(
     path: &Path,
     accepts: impl Fn(&str) -> bool,
-) -> Result<(Option<Box<IndexMetadata>>, Vec<(PathBuf, Vec<String>)>), TextError> {
+) -> Result<IndexedShards, TextError> {
     let index: Index = read_json(&path.join("model.safetensors.index.json"))?;
     let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (name, shard) in index.weight_map {
@@ -3568,6 +3919,16 @@ pub fn indexed_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
     if gguf::is_gguf(path) {
         return gguf::Checkpoint::open(path)?.file_bytes();
     }
+    if fs::read(path.join("config.json")).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .is_some_and(|raw| DeepSeek41Config::recognizes(&raw))
+    {
+        let manifest = DeepSeek41Manifest::inspect(path, false).map_err(|err| file_error(path, err))?;
+        return manifest.adopted_files().iter().try_fold(0u64, |bytes, file| {
+            let size = fs::metadata(file).map_err(|err| file_error(file, err))?.len();
+            bytes.checked_add(size).ok_or_else(|| TextError::other("The checkpoint is too large".into()))
+        });
+    }
     let index_path = path.join("model.safetensors.index.json");
     if index_path
         .try_exists()
@@ -3713,6 +4074,12 @@ struct NativeCohortSegment {
     positions: *const i32,
     rows: u32,
     flags: u32,
+}
+
+#[repr(C)]
+struct DeepSeekLookahead {
+    tokens: *const u32,
+    rows: usize,
 }
 
 #[repr(C)]
@@ -3912,12 +4279,33 @@ unsafe extern "C" {
         segments: *const NativeCohortSegment, count: usize, seeds: *mut u32, plan: u32,
         error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_dsv41_cohort_prefill_p(
+        segments: *const NativeCohortSegment, lookahead: *const DeepSeekLookahead, count: usize,
+        seeds: *mut u32, plan: u32, error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_qwen27_prefill_batch_p(
         lanes: *const NativePrefillLane, count: usize, rows: i32, next: *mut u32, plan: u32,
         error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_model_set_max_context(model: *mut c_void, max_context: usize);
     fn vf_text_model_free(model: *mut c_void);
+    fn vf_dsv41_model_new(
+        max_context: i32, ratios: *const i32, layers: usize, cone: bool, image_token: i32,
+        output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_load_shard(
+        model: *mut c_void, path: *const c_char, names: *const *const c_char,
+        keys: *const *const c_char, count: usize, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_try_woa8(
+        model: *mut c_void, layer: i32, codes: *const u8, exponents: *const u8,
+        adopted: *mut bool, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_dsv41_finish(
+        model: *mut c_void, reader: *const c_void, read: DeepSeekEngramRead,
+        start_deferred: unsafe extern "C" fn(*const c_void) -> bool, weight_digest: u64, config_digest: u64,
+    );
+
     fn vf_glm_set_stream_embedding(
         model: *mut c_void,
         stream_tables: *const c_void,
@@ -4732,6 +5120,7 @@ mod tests {
                 kind: ModelKind::Qwen4Moe35B,
                 ple_tables: None,
                 glm_embedding: None,
+                deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
                 has_standby_tables: !at_load,
@@ -4805,6 +5194,7 @@ mod tests {
                 kind: ModelKind::Qwen4Moe35B,
                 ple_tables: None,
                 glm_embedding: None,
+                deepseek_engram: None,
                 stream_mode: StreamMode::Auto,
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
                 has_standby_tables: false,
@@ -5205,6 +5595,7 @@ mod tests {
             kind: ModelKind::Qwen4Moe35B,
             ple_tables: None,
             glm_embedding: None,
+            deepseek_engram: None,
             stream_mode: StreamMode::Auto,
             low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
             has_standby_tables: false,

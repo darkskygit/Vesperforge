@@ -155,17 +155,17 @@ same checkpoints and prompts, `0.0 MiB` swap delta):
 
 | Model | Ctx | W | Vesperforge TG | oMLX default TG | oMLX MTP TG | Vesperforge GiB | oMLX default GiB | oMLX MTP GiB |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 8K | 1 | 212.0 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
-| Qwen4-35B-A3B | 128K | 1 | 184.0 | 140.5 | 83.7 | 44.0 | 40.5 | 41.4 |
-| Qwen4-35B-A3B | 512K | 1 | 155.8 | 108.7 | 71.8 | 52.4 | 59.0 | 54.8 |
-| Qwen4-35B-A3B | 1M | 1 | 185.2 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
+| Qwen4-35B-A3B | 8K | 1 | 201.2 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
+| Qwen4-35B-A3B | 128K | 1 | 172.2 | 140.5 | 83.7 | 43.8 | 40.5 | 41.4 |
+| Qwen4-35B-A3B | 512K | 1 | 160.3 | 108.7 | 71.8 | 52.5 | 59.0 | 54.8 |
+| Qwen4-35B-A3B | 1M | 1 | 191.7 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
 | Qwen4-35B-A3B | 8K | 4 | 385.6 | 110.3 | 90.5 | 37.1 | 36.4 | 38.0 |
 | Qwen4-35B-A3B | 128K | 4 | 346.2 | 78.7 | 55.5 | 53.2 | 55.6 | 56.0 |
 | Qwen4-35B-A3B | 512K | 4 | 293.3 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
 | Qwen4-35B-A3B | 1M | 4 | 249.6 | >218 (aborted) | 11.9 | 131.6 | >218 | 183.2 |
-| Qwen3.8-Flash-Next | 8K | 1 | 123.5 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
-| Qwen3.8-Flash-Next | 128K | 1 | 118.8 | 94.8 | 86.3 | 111.6 | 107.9 | 109.9 |
-| Qwen3.8-Flash-Next | 1M | 1 | 129.5 | 65.4 | 33.5 | 133.9 | 163.5 | 152.7 |
+| Qwen3.8-Flash-Next | 8K | 1 | 120.1 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
+| Qwen3.8-Flash-Next | 128K | 1 | 118.7 | 94.8 | 86.3 | 111.0 | 107.9 | 109.9 |
+| Qwen3.8-Flash-Next | 1M | 1 | 129.2 | 65.4 | 33.5 | 134.0 | 163.5 | 152.7 |
 | Qwen3.8-Flash-Next | 8K | 4 | 204.4 | 58.9 | 42.1 | 106.0 | 103.2 | 105.3 |
 | Qwen3.8-Flash-Next | 128K | 4 | 196.1 | 47.0 | 38.8 | 121.5 | 124.6 | 126.1 |
 | Qwen3.8-Flash-Next | 1M | 4 | 158.2 | >218 (aborted) | >218 (aborted) | 180.4 | >218 | >218 |
@@ -202,9 +202,9 @@ extrapolated.
 
 | Ctx | W | Vesperforge PP | `inferd` exact PP | `inferd` fast PP | Vesperforge TG | `inferd` exact TG | `inferd` fast TG | Vesperforge GiB | `inferd` exact GiB | `inferd` fast GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **9,287.2** | 5,263.3 | 6,232.5 | 212.0 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
-| 128K | 1 | **8,951.6** | 5,979.4 | 6,000.8 | **184.0** | 146.1 | 178.7 | **44.0** | 186.6 | 181.0 |
-| 1M | 1 | **5,367.3** | 2,205.3 | 2,222.2 | **185.2** | 157.0 | 158.0 | **64.0** | — | — |
+| 8K | 1 | **9,194.9** | 5,263.3 | 6,232.5 | 201.2 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
+| 128K | 1 | **8,947.7** | 5,979.4 | 6,000.8 | **172.2** | 146.1 | **178.7** | **43.8** | 186.6 | 181.0 |
+| 1M | 1 | **5,367.3** | 2,205.3 | 2,222.2 | **191.7** | 157.0 | 158.0 | **64.0** | — | — |
 | 8K | 4 | **9,756.8** | 8,847.3 | 9,250.3 | **385.6** | 153.8 | 163.6 | **37.1** | 186.7 | 181.2 |
 | 128K | 4 | **8,960.6** | 7,021.6 | 6,994.5 | **346.2** | 6.84 | 6.82 | **53.2** | — | — |
 | 1M | 4 | **4,836.2** | 2,944.5 | 2,883.4 | **249.6** | 2.50 | 3.51 | **131.6** | — | — |
@@ -212,12 +212,12 @@ extrapolated.
 Trade-offs observed on the same checkpoint:
 
 - **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1`
-  session decode (`311.1` exact / `337.4` fast vs Vesperforge `212.0 tok/s`).
-  At `128K` and `1M W=1`, Vesperforge leads both prefill (`1.49x` at `128K`,
-  `2.43x` at `1M`) and decode (`184.0` vs `146.1` exact / `178.7` fast at
-  `128K`, and `185.2` vs `157.0` exact / `158.0` fast at `1M`) while growing
-  memory on demand (`34.6` to `64.0 GiB` vs `186.6 GiB` static startup
-  allocation).
+  session decode (`311.1` exact / `337.4` fast vs Vesperforge `201.2 tok/s`) and
+  `128K W=1` fast 8-bit KV decode (`178.7` vs `172.2 tok/s`), while Vesperforge
+  leads `128K` exact (`172.2` vs `146.1 tok/s`) and leads both prefill (`1.49x`
+  at `128K`, `2.43x` at `1M`) and `1M W=1` decode (`191.7` vs `157.0` exact /
+  `158.0` fast) while growing memory on demand (`34.6` to `64.0 GiB` vs
+  `186.6 GiB` static startup allocation).
 - **Concurrent (`W=4`):** Vesperforge batches prefill and `2W` MTP decode across
   all four streams, leading prefill at every stop (`9,756.8` / `8,960.6` /
   `4,836.2 tok/s`) and delivering `2.51x` (`8K`), `50.6x` (`128K`) and `99.8x`
@@ -435,9 +435,15 @@ numerical parity on the multi-row verification kernels:
 
 ## Wide-row sparse verification, coalesced streaming and admission hardening (`0.0.6`)
 
-Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta. Whole-model
-runs verify matching output-text `SHA-256` digests against their `0.0.5` and
-stock controls, while the native C++20 operator suites
+Measured on `Apple M5 Ultra (256 GiB)`. The three `1M` repetitions, raw
+`128K` runs, four-family verification and deployment each recorded a swap
+delta of `0.0 MiB` (`525.19` to `525.19 MiB`). The restored `.seg 128K` and
+`code_edit` trials recorded a delta of `-8.00 MiB` (`533.19` to `525.19 MiB`).
+The `16K` streaming A/B trials recorded `525.19 MiB` at the start and
+observed no swap growth. The final reading is unavailable.
+
+Whole-model runs verify matching output-text `SHA-256` digests against their
+`0.0.5` and stock controls, while the native C++20 operator suites
 (`tests/native_flash_batch_mtp.cpp` and `tests/native_qwen27_batch_mtp.cpp`)
 verify `0 ULP` numerical parity and direct-ABI `max_rows < 2` rejection without
 mutating any session frontier:
@@ -486,6 +492,63 @@ mutating any session frontier:
   any lane across Rust and native C ABI MTP entry points, and verifies all four
   text families at `W=4` plus same-build `W=1` exact lane-0 parity on
   `Qwen3.8-27B` (`09dfa5d3bd626fef`) and `GLM-5.3-Flash` (`fcd90e991bdca312`).
+
+## DeepSeek-V4.1-Flash, same-version 1M curves and five-family verification (`0.0.7`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with the `0.0.7` release binary (`0.0 MiB`
+swap delta across all 27 cells, `509.19` to `509.19 MiB`). Whole-model runs
+verify output-text `SHA-256` digests, while all five native C++20 GPU suites
+(`tests/native_deepseek41.cpp` Gates A to F, `tests/native_glm_cohort_prefill.cpp`,
+`tests/native_glm_batch_mtp.cpp`, `tests/native_flash_batch_mtp.cpp` and
+`tests/native_qwen27_batch_mtp.cpp`) pass at `0 ULP`.
+
+- **Same-version `W=1` `8K` to `1M` curves (`Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`):**
+  All seven stops on each model ran on the same `0.0.7` binary (`PP`, `TG` and
+  peak `phys_footprint` bound to one receipt, `0.0 MiB` swap delta). Non-monotonic
+  decode rate across stops reflects real prompt-dependent 6-gram copy-draft hit
+  rates across distinct multi-turn engineering session tails:
+  - `Qwen4-35B-A3B` (`8K / 32K / 64K / 128K / 256K / 512K / 1M W=1`):
+    PP `9,194.9 / 9,608.9 / 9,421.2 / 8,947.7 / 8,155.4 / 6,939.7 / 5,367.3 tok/s`,
+    TG `201.2 / 192.4 / 194.5 / 172.2 / 215.6 / 160.3 / 191.7 tok/s`,
+    peak memory `34.6 / 35.6 / 37.9 / 43.8 / 46.7 / 52.5 / 64.0 GiB` (`1M` digest `e78b386b58f1f1c3`).
+  - `Qwen3.8-Flash-Next` (`8K / 32K / 64K / 128K / 256K / 512K / 1M W=1`):
+    PP `4,912.4 / 5,085.6 / 5,010.8 / 4,842.3 / 4,556.1 / 4,080.7 / 3,431.0 tok/s`,
+    TG `120.1 / 123.9 / 124.5 / 118.7 / 111.5 / 103.0 / 129.2 tok/s`,
+    peak memory `103.2 / 104.9 / 107.1 / 111.0 / 115.1 / 121.4 / 134.0 GiB` (`1M` digest `0a5e6a543513a874`).
+- **`DeepSeek-V4.1-Flash` (`iQ-MLX-3.0bpw`, 40-layer no-draft checkpoint, default flags):**
+  Full native GPU model graph (`FP4` packed KV at `890 B/tok`, `1M+` capacity,
+  MQA shared-KV attention, NAX tiled indexer, sorted grouped MoE prefill,
+  `ContextStore` `8192`-aligned snapshots, built-in `1017` template and DSML
+  streaming tool parser). Installed `oMLX 0.8.4` returned `HTTP 404` and did not
+  discover or serve this checkpoint. Warmed steady-state results (`0.0 MiB` swap delta):
+
+| Ctx | W | Prefill tok/s | TG tok/s | Peak GiB | Output digest (lane 0) |
+| --- | --: | --: | --: | --: | --- |
+| 8K | 1 | 745.7 | 18.57 | 207.03 | `ee7bc498fed8247e` |
+| 32K | 1 | 764.6 | 18.67 | 207.30 | `44422a2c5ae04e04` |
+| 64K | 1 | 755.3 | 17.97 | 207.61 | `5d0f90b1e605934b` |
+| 128K | 1 | 718.2 | 17.33 | 207.83 | `1a3eb1002aa2f041` |
+| 200K | 1 | 671.8 | 16.62 | 208.52 | `b6b58f4e8529a8c2` |
+| 8K | 4 | 859.5 | 42.68 (42.65) | 211.03 | `ee7bc498fed8247e` (matches `W=1`) |
+| 200K | 4 | 697.5 | 31.83 (32.00) | 216.45 | `b6b58f4e8529a8c2` (matches `W=1`) |
+
+  - `ContextStore` cold/warm `.seg` restore on a `33,805`-token prompt restored
+    `32,768` tokens (`96.9%`) with byte-identical output (`07379f1346870102`,
+    `0.0 MiB` swap delta).
+  - Live `vesperforge-serve` HTTP `/v1/responses` DSML tool-call verification
+    passed end to end.
+  - Opt-in `VESPERFORGE_DSV41_CONE=1` measured `+14.00%` `W=1` prefill
+    (`363.9` to `414.8 tok/s`) and `+25.54%` `W=4` prefill (`663.4` to
+    `832.8 tok/s`, `-1.52 GiB`) at `16K` with matching output digests and remains
+    opt-in while chunked cone replay and admission accounting land in the next release.
+- **Unified five-family `W=4` and exact-parity verification (`0.0 MiB` swap delta):**
+  All five families ran through the unified `W=4` runner recording exact
+  `native_tg_active`, per-lane timestamps and per-cell swap deltas: `Qwen4-35B-A3B`
+  `8K W=4` (`352.4` union / `358.8` active, `37.14 GiB`), `Qwen3.8-Flash-Next`
+  `8K W=4` (`191.9` / `194.2` active, `106.48 GiB`), and same-build `W=4 lane 0 == W=1`
+  exact parity on `Qwen3.8-27B` (`55.1` / `74.8` active, `19.45 GiB`, `09dfa5d3bd626fef`),
+  `GLM-5.3-Flash` (`51.1` / `69.7` active, `175.14 GiB`, `fcd90e991bdca312`) and
+  `DeepSeek-V4.1-Flash` (`42.9` / `42.9` active, `206.15 GiB`, `58d0002760264696`).
 
 ## Third-party attribution
 

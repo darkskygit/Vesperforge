@@ -40,6 +40,7 @@ fn main() {
         .flag(include.join("metal_cpp").as_os_str())
         .files([
             "native/text.cpp",
+            "native/deepseek41.cpp",
             "native/vision.cpp",
             "native/mlx_ffi.cpp",
             "native/moss.cpp",
@@ -80,6 +81,12 @@ fn main() {
             "_vf_text_session_new",
             "_vf_text_set_ple_source",
             "_vf_glm_set_mmap_embedding",
+            "_vf_text_wired_exchange",
+            "_vf_dsv41_model_new",
+            "_vf_dsv41_cohort_prefill_p",
+            "_vf_dsv41_load_shard",
+            "_vf_dsv41_try_woa8",
+            "_vf_dsv41_finish",
         ] {
             println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
         }

@@ -44,6 +44,24 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   - On SafeTensors checkpoints, `Qwen4-35B-A3B` (`11.9 GiB` PLE), `Qwen3.8-Flash-Next` (`29.0 GiB` PLE), multi-layer Engram tables, and `GLM-5.3-Flash` `embed_tokens` (`~0.75 GiB`) stay 100% memory-resident (`0%` overhead) while live macOS `reclaimable_bytes`, XNU `vm_pressure`, and Metal GPU working-set headroom allow. When memory tightens at load time or mid-run, Vesperforge switches or hot-evicts resident tables in place without dropping active sessions into `F_NOCACHE` async lookahead + coalesced `pread` + bounded Clock hot-row cache disk streaming (`0 ULP`, controlled by `VESPERFORGE_ENGRAM_STREAM=auto|always|never` and `VESPERFORGE_ENGRAM_CACHE_MIB`). GGUF PLE tables in IQ4_NL and the supported 32-weight affine encodings use the same streaming policy and read the original GGUF blocks.
   - Large indexed checkpoints (`GLM-5.3-Flash` and `Qwen3.8-Flash-Next`) automatically negotiate `192 / 188 / 184 / 176 GiB` Metal wired budgets on `>= 256 GiB` hosts (waiting up to `15s` for XNU `IOGPU` asynchronous unpinning after prior heavy processes) so active weights and KV caches remain wired without triggering macOS swap.
 
+DeepSeek-V4.1-Flash batches decode across up to four lanes. Prefill uses
+matrix multiplication at each lane's scheduled chunk boundaries. The
+`auto` plan can combine those chunks in a shared-weight prefill cohort.
+`exact` combines chunks of at least 128 tokens per lane and runs shorter
+chunks individually. The default prefill evaluates the entire text trunk. `VESPERFORGE_DSV41_CONE=1`
+enables midpoint replay and flushes its tail before a canonical anchor,
+decode or a savepoint. DeepSeek anchors store the SWA rings, unfinished
+ratio-2 rows, Engram history and RNG state. Global attention blocks and
+anchors both carry a version and checkpoint identity. The identity covers
+the Engram token compression map and row hash.
+
+The checkpoint manifest selects one copy of each Engram projection.
+The external tables stream directly from the two SafeTensors extents and
+share an evictable cache. `VESPERFORGE_DSV41_ENGRAM_CACHE_MIB` sets its
+budget, which defaults to 1024 MiB. `VESPERFORGE_DSV41_WOA8=0` keeps the
+BF16 output weights for comparison. Each packed replacement must preserve
+the original BF16 values and the stock output probe bit for bit.
+
 ## 5. Apple M5 Roofline Reference
 
 | Chip | CPU / GPU Cores | Rated Bandwidth | Sustained MLX `1R+1W` | BF16 / Q4 NAX Peak | FP32 (TF32) NAX Peak | Sync Fence Penalty |

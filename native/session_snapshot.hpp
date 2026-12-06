@@ -25,6 +25,7 @@
 //           'V' i64 value
 
 #include "attention.hpp"
+#include "deepseek41.hpp"
 #include "glm53.hpp"
 #include "ple.hpp"
 #include "qwen35.hpp"
@@ -47,6 +48,40 @@ inline constexpr int64_t block_tokens = 256;
 inline constexpr uint32_t block_magic = 0x42534656;   // "VFSB"
 inline constexpr uint32_t anchor_magic = 0x41534656;  // "VFSA"
 inline constexpr uint32_t version = 1;
+
+template<class Sink>
+void export_deepseek(dsv41::Session& state, const dsv41::Model& model,
+                     const dsv41::SnapshotIdentity& identity, uint64_t length,
+                     std::span<const uint64_t> ends, bool anchor, Sink&& sink) {
+    if (static_cast<uint64_t>(state.cursor) != length) {
+        throw std::invalid_argument("DeepSeek snapshot length mismatch");
+    }
+    if (state.cone.active) {
+        dsv41::flush_cone_tail(model, state, precision::exact);
+    }
+    for (uint64_t end : ends) {
+        if (!end || end > length || end % dsv41::kSnapshotBlockTokens) {
+            throw std::invalid_argument("invalid DeepSeek snapshot block end");
+        }
+        auto record = dsv41::export_block(state, identity, static_cast<int>(end));
+        if (!sink(false, end, record)) {
+            return;
+        }
+    }
+    if (anchor) {
+        auto record = dsv41::export_anchor(state, identity);
+        sink(true, length, record);
+    }
+}
+
+inline void import_deepseek(dsv41::Session& state, const dsv41::SnapshotIdentity& identity,
+                            uint64_t length, std::span<const std::span<const uint8_t>> blocks,
+                            std::span<const uint8_t> anchor) {
+    if (state.active_turn || state.active_step || length > static_cast<uint64_t>(state.context_limit)) {
+        throw std::invalid_argument("DeepSeek snapshot does not fit this session");
+    }
+    dsv41::import_snapshot(state, blocks, anchor, identity, static_cast<int>(length));
+}
 
 inline void require(bool condition, const std::string& message) {
     if (!condition) {

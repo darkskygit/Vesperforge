@@ -481,6 +481,7 @@ fn qwen4_prompt(
 enum ChatTemplate {
     Jinja(String, PathBuf),
     Qwen4,
+    DeepSeek41,
 }
 
 pub struct Chat {
@@ -489,9 +490,33 @@ pub struct Chat {
     template: ChatTemplate,
     image_token: &'static str,
     gguf_tokens: Option<(Option<String>, String)>,
+    is_deepseek41: bool,
+}
+
+#[allow(dead_code)]
+fn is_deepseek41_model_type(model_type: Option<&str>) -> bool {
+    matches!(
+        model_type,
+        Some("deepseek_v41" | "deepseek_v41_text" | "deepseek_v41_flash" | "deepseek41")
+    )
+}
+
+#[allow(dead_code)]
+fn is_deepseek41_template(template: &str) -> bool {
+    template.contains("<｜DSML｜ calls>")
+        || template.contains("｜DSML｜")
+        || template.contains("<!effort=")
 }
 
 impl Chat {
+    #[allow(dead_code)]
+    pub fn template_source(&self) -> Option<&str> {
+        match &self.template {
+            ChatTemplate::Jinja(source, _) => Some(source),
+            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 => None,
+        }
+    }
+
     pub fn load(model: &Path) -> CliResult<Self> {
         if gguf::is_gguf(model) {
             return Self::from_gguf(model, &Checkpoint::open(model)?);
@@ -527,12 +552,20 @@ impl Chat {
                     .map_err(|error| format!("Load {}: {error}", path.display()))?,
             )
         };
+        let is_deepseek41_cfg = is_deepseek41_model_type(config["model_type"].as_str())
+            || is_deepseek41_model_type(config["text_config"]["model_type"].as_str());
         let template = match root_template {
             Some(template) => template,
             None if native && qwen4 => ChatTemplate::Qwen4,
+            None if is_deepseek41_cfg => ChatTemplate::DeepSeek41,
             None => load_template(&compat_config_path, &compat_config)?
                 .ok_or_else(|| format!("No chat template in {}", model.display()))?,
         };
+        let is_deepseek41 = is_deepseek41_cfg
+            || matches!(
+                &template,
+                ChatTemplate::Jinja(src, _) if is_deepseek41_template(src)
+            );
         let eos_token_ids = eos_token_ids(
             &generation_config,
             &config,
@@ -545,22 +578,32 @@ impl Chat {
             eos_token_ids,
             template,
             gguf_tokens: None,
-            image_token: if config["model_type"] == "glm5_next" {
+            image_token: if is_deepseek41 {
+                "<｜deepseek_image｜>"
+            } else if config["model_type"] == "glm5_next" {
                 "<|image|>"
             } else {
                 "<|image_pad|>"
             },
+            is_deepseek41,
         })
     }
 
     pub(crate) fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
         let tokens = checkpoint.strings("tokenizer.ggml.tokens")?;
         let tokenizer = ChatTokenizer::from_gguf(checkpoint, &tokens)?;
+        let is_deepseek41_cfg = is_deepseek41_model_type(Some(checkpoint.architecture()));
         let template = match checkpoint.get("tokenizer.chat_template").as_str() {
             Some(template) => ChatTemplate::Jinja(template.to_owned(), path.to_owned()),
             None if matches!(tokenizer, ChatTokenizer::Tiktoken(_)) => ChatTemplate::Qwen4,
+            None if is_deepseek41_cfg => ChatTemplate::DeepSeek41,
             None => return Err("GGUF has no embedded chat template".into()),
         };
+        let is_deepseek41 = is_deepseek41_cfg
+            || matches!(
+                &template,
+                ChatTemplate::Jinja(src, _) if is_deepseek41_template(src)
+            );
         let eos_token_ids = checkpoint.eos_ids()?;
         let bos_id = checkpoint.get("tokenizer.ggml.bos_token_id").as_u64();
         let bos = bos_id.and_then(|id| tokens.get(id as usize)).map(|token| token.to_string());
@@ -570,7 +613,14 @@ impl Chat {
             eos_token_ids,
             template,
             gguf_tokens: Some((bos, eos)),
-            image_token: if checkpoint.is_glm() { "<|image|>" } else { "<|image_pad|>" },
+            image_token: if is_deepseek41 {
+                "<｜deepseek_image｜>"
+            } else if checkpoint.is_glm() {
+                "<|image|>"
+            } else {
+                "<|image_pad|>"
+            },
+            is_deepseek41,
         })
     }
 
@@ -586,23 +636,107 @@ impl Chat {
         image_count: usize,
         thinking: bool,
     ) -> CliResult<(String, Vec<u32>)> {
+        self.prompt_with_effort(user, system, image_count, Some(thinking), None)
+    }
+
+    #[allow(dead_code)]
+    pub fn prompt_with_effort(
+        &self,
+        user: &str,
+        system: Option<&str>,
+        image_count: usize,
+        thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
+    ) -> CliResult<(String, Vec<u32>)> {
         let (prompt, tokens) = match &self.template {
-            ChatTemplate::Jinja(template, path) => {
-                let prompt =
-                    self.render_jinja(template, path, user, system, image_count, thinking)?;
+            ChatTemplate::DeepSeek41 => {
+                let mut messages = Vec::new();
+                if let Some(system) = system {
+                    messages.push(json!({ "role": "system", "content": system }));
+                }
+                let content = if image_count == 0 {
+                    json!(user)
+                } else {
+                    let mut parts = vec![json!({ "type": "image" }); image_count];
+                    parts.push(json!({ "type": "text", "text": user }));
+                    json!(parts)
+                };
+                messages.push(json!({ "role": "user", "content": content }));
+                let effort = reasoning_effort.map(|s| json!(s));
+                let prompt = render_deepseek41_1017(
+                    &messages,
+                    None,
+                    thinking,
+                    effort.as_ref(),
+                    true,
+                    true,
+                )?;
                 let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
                 let encoded = self.tokenizer.encode(&prompt, recognize_special)?;
-                let tokens = match encoded {
+                let mut tokens = match encoded {
                     EncodedIds::Tiktoken(ids) => ids,
                     hf => hf.get_ids().to_vec(),
                 };
+                if let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>") {
+                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
+                        tokens.remove(0);
+                    }
+                }
+                (prompt, tokens)
+            }
+            ChatTemplate::Jinja(template, path) => {
+                let prompt = if self.is_deepseek41 {
+                    let mut messages = Vec::new();
+                    if let Some(system) = system {
+                        messages.push(json!({ "role": "system", "content": system }));
+                    }
+                    let content = if image_count == 0 {
+                        json!(user)
+                    } else {
+                        let mut parts = vec![json!({ "type": "image" }); image_count];
+                        parts.push(json!({ "type": "text", "text": user }));
+                        json!(parts)
+                    };
+                    messages.push(json!({ "role": "user", "content": content }));
+                    let effort = reasoning_effort.map(|s| json!(s));
+                    render_deepseek41_1017(
+                        &messages,
+                        None,
+                        thinking,
+                        effort.as_ref(),
+                        true,
+                        true,
+                    )?
+                } else {
+                    self.render_jinja(
+                        template,
+                        path,
+                        user,
+                        system,
+                        image_count,
+                        thinking.unwrap_or(true),
+                    )?
+                };
+                let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
+                let encoded = self.tokenizer.encode(&prompt, recognize_special)?;
+                let mut tokens = match encoded {
+                    EncodedIds::Tiktoken(ids) => ids,
+                    hf => hf.get_ids().to_vec(),
+                };
+                if self.is_deepseek41
+                    && let Some(bos_id) = self.tokenizer.token_to_id("<｜begin▁of▁sentence｜>")
+                {
+                    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
+                        tokens.remove(0);
+                    }
+                }
                 (prompt, tokens)
             }
             ChatTemplate::Qwen4 => {
                 let ChatTokenizer::Tiktoken(tokenizer) = &self.tokenizer else {
                     unreachable!("native Qwen4 template requires its tiktoken vocabulary");
                 };
-                qwen4_prompt(tokenizer, user, system, image_count, thinking)?
+                qwen4_prompt(tokenizer, user, system, image_count, thinking.unwrap_or(true))?
             }
         };
         if tokens.is_empty() {
@@ -651,6 +785,9 @@ impl Chat {
     fn render_jinja_messages(
         &self, template: &str, path: &Path, messages: &[Value], thinking: bool,
     ) -> CliResult<String> {
+        if self.is_deepseek41 {
+            return render_deepseek41_1017(messages, None, Some(thinking), None, true, true);
+        }
         let mut environment = Environment::new();
         environment.set_auto_escape_callback(|_| AutoEscape::None);
         environment.set_trim_blocks(true);
@@ -678,6 +815,464 @@ impl Chat {
             template.render(context)?
         })
     }
+}
+
+#[allow(dead_code)]
+const DS41_IMG: &str = "<｜deepseek_image｜>";
+
+#[allow(dead_code)]
+fn ds41_joined_text(blocks: &[Value]) -> CliResult<String> {
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => {
+                let text = block["text"].as_str().unwrap_or("");
+                if text.contains(DS41_IMG) {
+                    return Err(format!(
+                        "Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks."
+                    ).into());
+                }
+                parts.push(text.to_owned());
+            }
+            Some("image" | "image_url") => parts.push(DS41_IMG.to_owned()),
+            _ => {}
+        }
+    }
+    Ok(parts.join("\n\n"))
+}
+
+#[allow(dead_code)]
+fn ds41_qualified_name(name: &str, ns: Option<&Value>) -> CliResult<String> {
+    let mut ns_str = ns.and_then(|v| {
+        if v.is_object() {
+            v["name"].as_str()
+        } else {
+            v.as_str()
+        }
+    });
+    let mut tool_name = name;
+    if let Some((prefix, rest)) = name.split_once("::") {
+        if let Some(explicit) = ns_str
+            && explicit != prefix
+        {
+            return Err(format!("Conflicting tool namespaces: {explicit} != {prefix}").into());
+        }
+        ns_str = Some(prefix);
+        tool_name = rest;
+    }
+    if tool_name.contains("::") {
+        return Err(format!("Tool name must not contain '::': {tool_name}").into());
+    }
+    if let Some(ns_val) = ns_str
+        && ns_val.contains("::")
+    {
+        return Err(format!("Tool namespace must not contain '::': {ns_val}").into());
+    }
+    Ok(match ns_str {
+        None => tool_name.to_owned(),
+        Some(ns_val) => format!("{ns_val}::{tool_name}"),
+    })
+}
+
+#[allow(dead_code)]
+fn ds41_render_tools(tools: &[Value]) -> CliResult<String> {
+    let mut schemas = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let fn_obj = tool.get("function").unwrap_or(tool);
+        let ns = tool.get("namespace").filter(|v| !v.is_null()).or_else(|| fn_obj.get("namespace"));
+        let mut schema = serde_json::Map::new();
+        if let Some(map) = fn_obj.as_object() {
+            for (k, v) in map {
+                if k != "namespace" {
+                    schema.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let raw_name = fn_obj["name"].as_str().unwrap_or("");
+        schema.insert("name".into(), Value::String(ds41_qualified_name(raw_name, ns)?));
+        if let Some(desc) = ns.and_then(|v| v.as_object()).and_then(|m| m.get("description")).and_then(Value::as_str)
+            && !desc.is_empty()
+        {
+            let fn_desc = fn_obj["description"].as_str().unwrap_or("");
+            schema.insert("description".into(), Value::String(format!("{desc}\n{fn_desc}")));
+        }
+        schemas.push(vesperforge::dialect::template_json(&Value::Object(schema)));
+    }
+    Ok(format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+        schemas.join("\n")
+    ))
+}
+
+#[allow(dead_code)]
+pub fn render_deepseek41_1017(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    thinking: Option<bool>,
+    reasoning_effort: Option<&Value>,
+    drop_thinking: bool,
+    add_generation_prompt: bool,
+) -> CliResult<String> {
+    let effort = match reasoning_effort {
+        None | Some(Value::Null) => json!("high"),
+        Some(v) => v.clone(),
+    };
+    let budget: u8 = if let Some(s) = effort.as_str() {
+        match s {
+            "none" | "medium" | "high" | "xhigh" => 75,
+            "minimal" | "low" => 50,
+            "max" => 100,
+            other => {
+                return Err(format!(
+                    "Invalid reasoning effort: {other}, should be int within [1,100] or one of \"low\", \"high\", \"max\""
+                ).into());
+            }
+        }
+    } else if let Some(n) = effort.as_i64()
+        && (1..=100).contains(&n)
+    {
+        n as u8
+    } else {
+        return Err(format!(
+            "Invalid reasoning effort: {effort}, should be int within [1,100] or one of \"low\", \"high\", \"max\""
+        ).into());
+    };
+    let thinking_mode = match thinking {
+        Some(flag) => flag,
+        None => effort.as_str() != Some("none"),
+    };
+
+    // 1. Merge tool results and consecutive user turns into user messages with content_blocks.
+    let mut merged: Vec<Value> = Vec::new();
+    for msg in messages {
+        let role = msg["role"].as_str().unwrap_or("");
+        let mut content = msg.get("content").cloned().unwrap_or(Value::Null);
+        if role == "user" && !msg["content_blocks"].is_null() {
+            content = msg["content_blocks"].clone();
+        } else if role == "tool"
+            && msg["content_blocks"].as_array().is_some_and(|a| !a.is_empty())
+            && !content.is_string()
+        {
+            content = msg["content_blocks"].clone();
+        }
+        if let Some(s) = content.as_str()
+            && s.contains(DS41_IMG)
+        {
+            return Err(format!(
+                "Message content contains image special token {DS41_IMG}. Images should be provided as image content blocks."
+            ).into());
+        }
+        let rc = msg.get("reasoning_content").filter(|v| !v.is_null()).or_else(|| msg.get("thinking").filter(|v| !v.is_null()));
+        if let Some(s) = rc.and_then(Value::as_str)
+            && s.contains(DS41_IMG)
+        {
+            return Err(format!("reasoning_content contains image special token {DS41_IMG}").into());
+        }
+
+        if role == "tool" {
+            let block_content = if let Some(arr) = content.as_array() {
+                ds41_joined_text(arr)?
+            } else {
+                content.as_str().unwrap_or("").to_owned()
+            };
+            let tblock = json!({
+                "type": "tool_result",
+                "tool_use_id": msg["tool_call_id"].as_str().unwrap_or(""),
+                "content": block_content,
+            });
+            let can_append = merged.last().is_some_and(|prev| prev["role"] == "user");
+            if can_append {
+                let prev = merged.last_mut().unwrap();
+                prev["content_blocks"].as_array_mut().unwrap().push(tblock);
+            } else {
+                merged.push(json!({ "role": "user", "content_blocks": [tblock] }));
+            }
+        } else if role == "user" {
+            let blocks: Vec<Value> = if let Some(arr) = content.as_array() {
+                arr.clone()
+            } else {
+                vec![json!({ "type": "text", "text": content.as_str().unwrap_or("") })]
+            };
+            let can_append = merged.last().is_some_and(|prev| prev["role"] == "user" && prev["task"].is_null());
+            if can_append {
+                let prev = merged.last_mut().unwrap();
+                prev["content_blocks"].as_array_mut().unwrap().extend(blocks);
+            } else {
+                let mut m = msg.clone();
+                m["content_blocks"] = Value::Array(blocks);
+                merged.push(m);
+            }
+        } else {
+            merged.push(msg.clone());
+        }
+    }
+
+    if let Some(tool_list) = tools.filter(|t| !t.is_empty()) {
+        if merged.first().is_some_and(|m| m["role"] == "system") {
+            let first = &mut merged[0];
+            if first["tools"].as_array().is_none_or(Vec::is_empty) {
+                first["tools"] = Value::Array(tool_list.to_vec());
+            }
+        } else {
+            merged.insert(0, json!({ "role": "system", "content": "", "tools": tool_list }));
+        }
+    }
+
+    // 2. Reorder tool results to match the preceding assistant turn's tool_calls[i].id order.
+    let mut ordered_msgs: Vec<Value> = Vec::with_capacity(merged.len());
+    let mut last_ids: Vec<String> = Vec::new();
+    for mut m in merged {
+        let role = m["role"].as_str().unwrap_or("");
+        if role == "assistant"
+            && let Some(tcs) = m["tool_calls"].as_array()
+            && !tcs.is_empty()
+        {
+            last_ids = tcs
+                .iter()
+                .map(|tc| {
+                    tc["id"]
+                        .as_str()
+                        .or_else(|| tc["function"]["id"].as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect();
+            ordered_msgs.push(m);
+        } else if role == "user"
+            && let Some(blocks) = m["content_blocks"].as_array()
+            && !blocks.is_empty()
+        {
+            let mut trs: Vec<(usize, Value)> = Vec::new();
+            for b in blocks {
+                if b["type"] == "tool_result" {
+                    let use_id = b["tool_use_id"].as_str().unwrap_or("");
+                    let order = last_ids
+                        .iter()
+                        .position(|id| !id.is_empty() && id == use_id)
+                        .unwrap_or(0);
+                    trs.push((order, b.clone()));
+                }
+            }
+            if trs.len() > 1 {
+                trs.sort_by_key(|(ord, _)| *ord);
+                let mut tr_iter = trs.into_iter().map(|(_, b)| b);
+                let rebuilt: Vec<Value> = blocks
+                    .iter()
+                    .map(|b| {
+                        if b["type"] == "tool_result" {
+                            tr_iter.next().unwrap()
+                        } else {
+                            b.clone()
+                        }
+                    })
+                    .collect();
+                m["content_blocks"] = Value::Array(rebuilt);
+            }
+            ordered_msgs.push(m);
+        } else {
+            ordered_msgs.push(m);
+        }
+    }
+
+    // 3. Find last real user turn (tool_result-only user turns do not advance last_user).
+    let mut last_user: isize = -1;
+    let mut has_tools = false;
+    for (idx, m) in ordered_msgs.iter().enumerate() {
+        let role = m["role"].as_str().unwrap_or("");
+        let starts_turn = if role == "system" && idx > 0 {
+            true
+        } else if role == "user" {
+            match m["content_blocks"].as_array() {
+                None => true,
+                Some(blocks) if blocks.is_empty() => true,
+                Some(blocks) => blocks
+                    .iter()
+                    .any(|b| matches!(b["type"].as_str(), Some("text" | "image" | "image_url"))),
+            }
+        } else {
+            false
+        };
+        if starts_turn {
+            last_user = idx as isize;
+        }
+        if m["tools"].as_array().is_some_and(|t| !t.is_empty()) {
+            has_tools = true;
+        }
+    }
+    let effective_drop = drop_thinking && !has_tools;
+
+    // 4. Render prompt with single BOS.
+    let mut out = String::from("<｜begin▁of▁sentence｜>");
+    for (idx, m) in ordered_msgs.iter().enumerate() {
+        let role = m["role"].as_str().unwrap_or("");
+        let content_str = if let Some(arr) = m["content"].as_array() {
+            ds41_joined_text(arr)?
+        } else {
+            m["content"].as_str().unwrap_or("").to_owned()
+        };
+
+        if idx == 0 {
+            if thinking_mode || role == "system" {
+                out.push_str("<｜System｜>");
+            }
+            if thinking_mode {
+                out.push_str(&format!(
+                    "Reasoning Effort: {budget} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+                ));
+            }
+        }
+
+        match role {
+            "system" => {
+                if idx > 0 {
+                    out.push_str("<｜System｜>");
+                }
+                out.push_str(&content_str);
+                if let Some(tlist) = m["tools"].as_array().filter(|t| !t.is_empty()) {
+                    out.push_str("\n\n");
+                    out.push_str(&ds41_render_tools(tlist)?);
+                }
+                if !m["response_format"].is_null() {
+                    out.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                    out.push_str(&vesperforge::dialect::template_json(&m["response_format"]));
+                }
+            }
+            "user" => {
+                out.push_str("<｜User｜>");
+                let mut parts = Vec::new();
+                if let Some(blocks) = m["content_blocks"].as_array() {
+                    for b in blocks {
+                        match b["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                let text = b["text"].as_str().unwrap_or("");
+                                if text.contains(DS41_IMG) {
+                                    return Err(format!(
+                                        "Text block contains image placeholder {DS41_IMG}. Images should be separate content blocks."
+                                    ).into());
+                                }
+                                parts.push(text.to_owned());
+                            }
+                            "image" | "image_url" => parts.push(DS41_IMG.to_owned()),
+                            "tool_result" => {
+                                let tc = if let Some(arr) = b["content"].as_array() {
+                                    let mut sub = Vec::new();
+                                    for s in arr {
+                                        match s["type"].as_str().unwrap_or("") {
+                                            "text" => sub.push(s["text"].as_str().unwrap_or("").to_owned()),
+                                            "image" | "image_url" => sub.push(DS41_IMG.to_owned()),
+                                            other => sub.push(format!("[Unsupported {other}]")),
+                                        }
+                                    }
+                                    sub.join("\n\n")
+                                } else {
+                                    b["content"].as_str().unwrap_or("").to_owned()
+                                };
+                                parts.push(format!("<tool_result>{tc}</tool_result>"));
+                            }
+                            other => parts.push(format!("[Unsupported {other}]")),
+                        }
+                    }
+                }
+                out.push_str(&parts.join("\n\n"));
+            }
+            "latest_reminder" => {
+                out.push_str("<｜latest_reminder｜>");
+                out.push_str(&content_str);
+            }
+            "assistant" => {
+                let prev_has_task = idx > 0 && !ordered_msgs[idx - 1]["task"].is_null();
+                if thinking_mode && !prev_has_task && (!effective_drop || idx as isize > last_user) {
+                    let rc = m
+                        .get("reasoning_content")
+                        .filter(|v| !v.is_null())
+                        .or_else(|| m.get("thinking").filter(|v| !v.is_null()))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    out.push_str(rc);
+                    out.push_str("</think>");
+                }
+                out.push_str(&content_str);
+                if let Some(tcs) = m["tool_calls"].as_array().filter(|t| !t.is_empty()) {
+                    let mut invokes = Vec::with_capacity(tcs.len());
+                    for tc in tcs {
+                        let fn_obj = &tc["function"];
+                        let raw_args = &fn_obj["arguments"];
+                        if raw_args.is_string() {
+                            return Err("Tool call arguments must be a dict, not a JSON string".into());
+                        }
+                        let args_obj;
+                        let args_map = if let Some(map) = raw_args.as_object() {
+                            map
+                        } else {
+                            args_obj = json!({ "arguments": raw_args });
+                            args_obj.as_object().unwrap()
+                        };
+                        let mut params = Vec::with_capacity(args_map.len());
+                        for (k, v) in args_map {
+                            let (is_str, val) = match v {
+                                Value::String(s) => ("true", s.clone()),
+                                other => ("false", vesperforge::dialect::template_json(other)),
+                            };
+                            params.push(format!(
+                                "<｜DSML｜ parameter name=\"{k}\" string=\"{is_str}\">{val}</｜DSML｜ parameter>"
+                            ));
+                        }
+                        let ns = tc
+                            .get("namespace")
+                            .filter(|v| !v.is_null())
+                            .or_else(|| fn_obj.get("namespace"));
+                        let name = ds41_qualified_name(fn_obj["name"].as_str().unwrap_or(""), ns)?;
+                        invokes.push(format!(
+                            "<｜DSML｜ invoke name=\"{name}\">\n{}\n</｜DSML｜ invoke>",
+                            params.join("\n")
+                        ));
+                    }
+                    out.push_str("\n\n<｜DSML｜ calls>\n");
+                    out.push_str(&invokes.join("\n"));
+                    out.push_str("\n</｜DSML｜ calls>");
+                }
+                if !m["wo_eos"].as_bool().unwrap_or(false) {
+                    out.push_str("<｜end▁of▁sentence｜>");
+                }
+            }
+            other => return Err(format!("Unknown role: {other}").into()),
+        }
+
+        let is_last = idx + 1 == ordered_msgs.len();
+        let next_is_assistant = !is_last
+            && matches!(
+                ordered_msgs[idx + 1]["role"].as_str(),
+                Some("assistant" | "latest_reminder")
+            );
+        if is_last || next_is_assistant {
+            if let Some(task) = m["task"].as_str() {
+                let task_token = match task {
+                    "action" => "<｜action｜>",
+                    "query" => "<｜query｜>",
+                    "authority" => "<｜authority｜>",
+                    "domain" => "<｜domain｜>",
+                    "title" => "<｜title｜>",
+                    "read_url" => "<｜read_url｜>",
+                    other => return Err(format!("Invalid task: '{other}'").into()),
+                };
+                if task == "action" {
+                    out.push_str("<｜Assistant｜>");
+                    out.push_str(if thinking_mode { "<think>" } else { "</think>" });
+                }
+                out.push_str(task_token);
+            } else if (role == "user" || (role == "system" && idx > 0))
+                && (add_generation_prompt || !is_last)
+            {
+                out.push_str("<｜Assistant｜>");
+                if thinking_mode && (!effective_drop || idx as isize >= last_user) {
+                    out.push_str("<think>");
+                } else {
+                    out.push_str("</think>");
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn normalize_jinja_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
@@ -968,6 +1563,125 @@ mod tests {
             );
             assert!(chat.is_eos(248046));
             assert!(chat.is_eos(248044));
+            Ok(())
+        })();
+        fs::remove_dir_all(&path).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn deepseek41_1017_auto_detects_effort_and_preserves_tool_loop_thinking() {
+        let path =
+            std::env::temp_dir().join(format!("vesperforge-ds41-chat-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let result = (|| -> CliResult<_> {
+            fs::write(
+                path.join("config.json"),
+                r#"{"model_type":"deepseek_v41","eos_token_id":1}"#,
+            )?;
+            fs::write(path.join("tokenizer_config.json"), "{}")?;
+            fs::write(
+                path.join("chat_template.jinja"),
+                "<｜begin▁of▁sentence｜><｜DSML｜ calls>",
+            )?;
+            let vocab = [
+                ("hi".to_owned(), 0),
+                ("<unk>".to_owned(), 1),
+            ]
+            .into_iter()
+            .collect();
+            let mut tokenizer = Tokenizer::new(
+                WordLevel::builder()
+                    .vocab(vocab)
+                    .unk_token("<unk>".to_owned())
+                    .build()?,
+            );
+            tokenizer.add_special_tokens(&[
+                AddedToken::from("<｜begin▁of▁sentence｜>", true),
+                AddedToken::from("<｜end▁of▁sentence｜>", true),
+            ]);
+            tokenizer.add_tokens(&[
+                AddedToken::from("<｜System｜>", false),
+                AddedToken::from("<｜User｜>", false),
+                AddedToken::from("<｜Assistant｜>", false),
+                AddedToken::from("<think>", false),
+                AddedToken::from("</think>", false),
+                AddedToken::from("｜DSML｜", false),
+                AddedToken::from("<｜deepseek_image｜>", false),
+            ]);
+            tokenizer.save(path.join("tokenizer.json"), false)?;
+            let chat = Chat::load(&path)?;
+            assert!(chat.is_deepseek41);
+            assert_eq!(chat.image_token, "<｜deepseek_image｜>");
+            let bos_id = chat.tokenizer.token_to_id("<｜begin▁of▁sentence｜>").unwrap();
+
+            let (none_prompt, none_ids) =
+                chat.prompt_with_effort("hi", None, 0, None, Some("none"))?;
+            assert_eq!(
+                none_prompt,
+                "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>"
+            );
+            assert_eq!(none_ids.iter().filter(|&&id| id == bos_id).count(), 1);
+            assert_eq!(
+                none_ids,
+                vec![
+                    bos_id,
+                    chat.tokenizer.token_to_id("<｜User｜>").unwrap(),
+                    chat.tokenizer.token_to_id("hi").unwrap(),
+                    chat.tokenizer.token_to_id("<｜Assistant｜>").unwrap(),
+                    chat.tokenizer.token_to_id("</think>").unwrap(),
+                ]
+            );
+
+            for (effort, want) in [
+                ("minimal", 50),
+                ("low", 50),
+                ("medium", 75),
+                ("high", 75),
+                ("xhigh", 75),
+                ("max", 100),
+            ] {
+                let (p, _) = chat.prompt_with_effort("hi", None, 0, None, Some(effort))?;
+                assert!(p.contains(&format!("Reasoning Effort: {want} ")), "{effort}: {p}");
+                assert!(p.ends_with("<｜User｜>hi<｜Assistant｜><think>"), "{effort}: {p}");
+            }
+
+            let history = vec![
+                json!({"role": "user", "content": "Old"}),
+                json!({"role": "assistant", "reasoning_content": "OldR", "content": "OldA"}),
+                json!({"role": "user", "content": "Check"}),
+                json!({
+                    "role": "assistant",
+                    "reasoning_content": "LoopR",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "w", "arguments": {"city": "Paris"}}},
+                        {"id": "c2", "function": {"name": "w", "arguments": {"city": "Tokyo", "days": 2}}}
+                    ]
+                }),
+                json!({"role": "tool", "tool_call_id": "c2", "content": "Tokyo: 18C"}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "Paris: 12C"}),
+            ];
+            let rendered = render_deepseek41_1017(&history, None, None, None, true, true)?;
+            assert!(!rendered.contains("OldR"));
+            assert!(rendered.contains("<｜Assistant｜><think>LoopR</think>"));
+            assert!(rendered.contains(
+                "<｜User｜><tool_result>Paris: 12C</tool_result>\n\n<tool_result>Tokyo: 18C</tool_result><｜Assistant｜><think>"
+            ));
+
+            // Checkpoints without an embedded Jinja chat_template fall back to the built-in 1017 renderer.
+            let _ = fs::remove_file(path.join("chat_template.jinja"));
+            fs::write(
+                path.join("tokenizer_config.json"),
+                r#"{"eos_token":"<｜end▁of▁sentence｜>","tokenizer_class":"PreTrainedTokenizerFast"}"#,
+            )?;
+            let chat_no_jinja = Chat::load(&path)?;
+            assert!(chat_no_jinja.is_deepseek41);
+            assert!(chat_no_jinja.template_source().is_none());
+            let (no_jinja_prompt, no_jinja_ids) =
+                chat_no_jinja.prompt_with_effort("hi", None, 0, None, Some("none"))?;
+            assert_eq!(no_jinja_prompt, none_prompt);
+            assert_eq!(no_jinja_ids, none_ids);
             Ok(())
         })();
         fs::remove_dir_all(&path).unwrap();
