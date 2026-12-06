@@ -59,6 +59,16 @@ fn checkpoint_streaming_batch_and_snapshot_share_one_model() {
         load_policy::deepseek41_wired_limit(&manifest, [bytes, cap + reserve, 1, 0], 4),
         None
     );
+    // Smaller hosts scale the wired reserve below 16 GiB while keeping headroom.
+    let small_cap = 8 << 30;
+    assert_eq!(
+        load_policy::deepseek41_wired_limit(&manifest, [small_cap, 5 << 30, 1, 0], 4),
+        Some(3 << 30)
+    );
+    assert_eq!(
+        load_policy::deepseek41_wired_limit(&manifest, [small_cap, 2 << 30, 1, 0], 4),
+        None
+    );
     let cache = root.join("fingerprints");
     let source = session_cache::weights_fingerprint_in_cache(root, Some(&cache)).unwrap();
     let file = root.join("engram/1.safetensors");

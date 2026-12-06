@@ -450,13 +450,18 @@ fn static_wired_cap(limits: [u64; 4]) -> u64 {
     if override_limit == 0 { recommended } else { recommended.min(override_limit) }
 }
 
+fn deepseek41_host_reserve(recommended: u64) -> u64 {
+    HOST_RESERVE_BYTES.min(recommended / 4)
+}
+
 /// Plan a wired pool from the adopted weights and current host headroom.
 pub fn deepseek41_wired_limit(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest, limits: [u64; 4], streams: usize,
 ) -> Option<u64> {
-    let [_, reclaimable, pressure, _] = limits;
+    let [recommended, reclaimable, pressure, _] = limits;
+    let reserve = deepseek41_host_reserve(recommended);
     let available = static_wired_cap(limits).saturating_sub(1)
-        .min(reclaimable.saturating_sub(HOST_RESERVE_BYTES));
+        .min(reclaimable.saturating_sub(reserve));
     (pressure == 1 && available >= deepseek41_wired_floor(manifest, streams)).then_some(available)
 }
 
@@ -763,5 +768,9 @@ mod tests {
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
         assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
+        assert_eq!(deepseek41_host_reserve(240 * GIB), HOST_RESERVE_BYTES);
+        assert_eq!(deepseek41_host_reserve(64 * GIB), HOST_RESERVE_BYTES);
+        assert_eq!(deepseek41_host_reserve(48 * GIB), 12 * GIB);
+        assert_eq!(deepseek41_host_reserve(8 * GIB), 2 * GIB);
     }
 }
