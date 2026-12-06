@@ -1,0 +1,1698 @@
+//! GGUF metadata and tensor ranges. Tensor data is read separately during model loading.
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, c_char, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek};
+use std::os::fd::AsRawFd;
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{FileExt, MetadataExt},
+};
+use std::path::{Path, PathBuf};
+
+use crate::text::TextError;
+
+pub fn is_gguf(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+struct Header {
+    reader: BufReader<File>,
+    length: u64,
+}
+
+impl Header {
+    fn bytes<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        self.reader.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes()?))
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.bytes()?))
+    }
+
+    fn count(&mut self, item_size: u64) -> io::Result<u64> {
+        let count = self.u64()?;
+        if count > (self.length - self.reader.stream_position()?) / item_size {
+            return Err(invalid("GGUF count extends past end of file"));
+        }
+        Ok(count)
+    }
+
+    fn string(&mut self) -> io::Result<String> {
+        let size = self.count(1)?;
+        let mut bytes = Vec::new();
+        if self.reader.by_ref().take(size).read_to_end(&mut bytes)? as u64 != size {
+            return Err(invalid("truncated GGUF string"));
+        }
+        String::from_utf8(bytes).map_err(|_| invalid("invalid UTF-8 in GGUF string"))
+    }
+
+    fn value(&mut self, kind: u32, allow_array: bool) -> io::Result<Value> {
+        Ok(match kind {
+            0 => json!(u8::from_le_bytes(self.bytes()?)),
+            1 => json!(i8::from_le_bytes(self.bytes()?)),
+            2 => json!(u16::from_le_bytes(self.bytes()?)),
+            3 => json!(i16::from_le_bytes(self.bytes()?)),
+            4 => json!(self.u32()?),
+            5 => json!(i32::from_le_bytes(self.bytes()?)),
+            6 => json!(f32::from_le_bytes(self.bytes()?)),
+            7 => match self.bytes()? {
+                [0] => Value::Bool(false),
+                [1] => Value::Bool(true),
+                _ => return Err(invalid("invalid GGUF boolean")),
+            },
+            8 => Value::String(self.string()?),
+            9 if allow_array => {
+                let element = self.u32()?;
+                let width = match element {
+                    0 | 1 | 7 => 1,
+                    2 | 3 => 2,
+                    4..=6 => 4,
+                    8 | 10..=12 => 8,
+                    _ => return Err(invalid("invalid GGUF array type")),
+                };
+                let count = self.count(width)?;
+                let values = (0..count)
+                    .map(|_| self.value(element, false))
+                    .collect::<io::Result<Vec<_>>>()?;
+                Value::Array(values)
+            }
+            10 => json!(self.u64()?),
+            11 => json!(i64::from_le_bytes(self.bytes()?)),
+            12 => json!(f64::from_le_bytes(self.bytes()?)),
+            _ => return Err(invalid(format!("unsupported GGUF metadata type {kind}"))),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum Encoding {
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q4K = 12,
+    Q5K = 13,
+    Q6K = 14,
+    Iq4Nl = 20,
+    I32 = 26,
+    Bf16 = 30,
+}
+
+impl Encoding {
+    fn new(kind: u32) -> io::Result<Self> {
+        Ok(match kind {
+            0 => Self::F32,
+            1 => Self::F16,
+            2 => Self::Q4_0,
+            3 => Self::Q4_1,
+            6 => Self::Q5_0,
+            7 => Self::Q5_1,
+            8 => Self::Q8_0,
+            12 => Self::Q4K,
+            13 => Self::Q5K,
+            14 => Self::Q6K,
+            20 => Self::Iq4Nl,
+            26 => Self::I32,
+            30 => Self::Bf16,
+            _ => {
+                let label = match kind {
+                    10 => Some("Q2_K"),
+                    11 => Some("Q3_K"),
+                    16 => Some("IQ2_XXS"),
+                    17 => Some("IQ2_XS"),
+                    18 => Some("IQ3_XXS"),
+                    19 => Some("IQ1_S"),
+                    21 => Some("IQ3_S"),
+                    22 => Some("IQ2_S"),
+                    23 => Some("IQ4_XS"),
+                    29 => Some("IQ1_M"),
+                    34 => Some("TQ1_0"),
+                    35 => Some("TQ2_0"),
+                    39 => Some("MXFP4"),
+                    _ => None,
+                };
+                return Err(invalid(match label {
+                    Some(name) => format!("unsupported GGUF tensor type {kind} ({name})"),
+                    None => format!("unsupported GGUF tensor type {kind}"),
+                }));
+            }
+        })
+    }
+
+    fn block(self) -> (u64, u64) {
+        match self {
+            Self::F32 | Self::I32 => (1, 4),
+            Self::F16 | Self::Bf16 => (1, 2),
+            Self::Q4_0 | Self::Iq4Nl => (32, 18),
+            Self::Q4_1 => (32, 20),
+            Self::Q5_0 => (32, 22),
+            Self::Q5_1 => (32, 24),
+            Self::Q8_0 => (32, 34),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
+            Self::Q6K => (256, 210),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Tensor {
+    pub(crate) name: String,
+    pub(crate) dims: Vec<i32>,
+    pub(crate) encoding: Encoding,
+    pub(crate) offset: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct Shard {
+    pub(crate) file: File,
+    pub(crate) tensors: Vec<Tensor>,
+    data_offset: u64,
+}
+
+pub struct Checkpoint {
+    metadata: BTreeMap<String, Value>,
+    pub(crate) shards: Vec<Shard>,
+}
+
+impl Checkpoint {
+    pub fn open(path: &Path) -> Result<Self, TextError> {
+        Self::read(path).map_err(|error| TextError(format!("{}: {error}", path.display())))
+    }
+
+    pub fn get(&self, key: &str) -> &Value {
+        self.metadata.get(key).unwrap_or(&Value::Null)
+    }
+
+    pub fn architecture(&self) -> &str {
+        self.get("general.architecture")
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut metadata = BTreeMap::new();
+        let mut shards = Vec::new();
+        let mut names = BTreeSet::new();
+        let paths = shard_paths(path)?;
+        for (index, path) in paths.iter().enumerate() {
+            let (shard, entries) = read_shard(path)?;
+            if paths.len() > 1
+                && (entries.get("split.no").and_then(Value::as_u64) != Some(index as u64)
+                    || entries.get("split.count").and_then(Value::as_u64)
+                        != Some(paths.len() as u64))
+            {
+                return Err(invalid(format!(
+                    "invalid GGUF split metadata in {}",
+                    path.display()
+                )));
+            }
+            if let (Some(expected), Some(actual)) = (
+                metadata.get("general.architecture"),
+                entries.get("general.architecture"),
+            ) && expected != actual
+            {
+                return Err(invalid("GGUF shards declare different architectures"));
+            }
+            for (key, value) in entries {
+                metadata.entry(key).or_insert(value);
+            }
+            for tensor in &shard.tensors {
+                if !names.insert(tensor.name.clone()) {
+                    return Err(invalid(format!("duplicate GGUF tensor {}", tensor.name)));
+                }
+            }
+            shards.push(shard);
+        }
+        let checkpoint = Self { metadata, shards };
+        if checkpoint.architecture().is_empty() {
+            return Err(invalid("GGUF has no architecture"));
+        }
+        if checkpoint
+            .get("split.count")
+            .as_u64()
+            .is_some_and(|count| count > 1 && count != paths.len() as u64)
+            || checkpoint
+                .get("split.tensors.count")
+                .as_u64()
+                .is_some_and(|count| count != names.len() as u64)
+        {
+            return Err(invalid("GGUF shard set is incomplete"));
+        }
+        Ok(checkpoint)
+    }
+}
+
+pub(crate) fn shard_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some((numbered, count)) = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|name| name.rsplit_once("-of-"))
+    else {
+        return Ok(vec![path.to_owned()]);
+    };
+    let Some((base, index)) = numbered
+        .rsplit_once('-')
+        .filter(|(_, index)| index.len() == 5 && count.len() == 5)
+    else {
+        return Ok(vec![path.to_owned()]);
+    };
+    let (index, count) = index
+        .parse::<u16>()
+        .ok()
+        .zip(count.parse::<u16>().ok())
+        .filter(|&(index, count)| index > 0 && index <= count)
+        .ok_or_else(|| invalid("invalid GGUF shard filename"))?;
+    if count == 1 {
+        debug_assert_eq!(index, 1);
+        return Ok(vec![path.to_owned()]);
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("gguf");
+    Ok((1..=count)
+        .map(|i| path.with_file_name(format!("{base}-{i:05}-of-{count:05}.{extension}")))
+        .collect())
+}
+
+fn read_shard(path: &Path) -> io::Result<(Shard, BTreeMap<String, Value>)> {
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut header = Header {
+        reader: BufReader::new(file),
+        length,
+    };
+    if header.bytes()? != *b"GGUF" {
+        return Err(invalid("invalid GGUF magic"));
+    }
+    match header.u32()? {
+        2 | 3 => {}
+        0x0300_0000 => return Err(invalid("big-endian GGUF is unsupported")),
+        version => return Err(invalid(format!("unsupported GGUF version {version}"))),
+    }
+    let count = header.count(33)?;
+    let entries = header.count(13)?;
+    let mut metadata = BTreeMap::new();
+    for _ in 0..entries {
+        let key = header.string()?;
+        let kind = header.u32()?;
+        if metadata.insert(key, header.value(kind, true)?).is_some() {
+            return Err(invalid("duplicate GGUF metadata key"));
+        }
+    }
+    let align = match metadata.get("general.alignment") {
+        None => 32,
+        Some(value) => value
+            .as_u64()
+            .filter(|a| a.is_power_of_two() && *a <= u32::MAX.into())
+            .ok_or_else(|| invalid("invalid GGUF alignment"))?,
+    };
+    let mut tensors = Vec::new();
+    for _ in 0..count {
+        let name = header.string()?;
+        let rank = header.u32()?;
+        if !(1..=4).contains(&rank) || name.is_empty() || name.as_bytes().contains(&0) {
+            return Err(invalid("invalid GGUF tensor name or rank"));
+        }
+        let mut dims = (0..rank)
+            .map(|_| {
+                i32::try_from(header.u64()?)
+                    .ok()
+                    .filter(|&dim| dim > 0)
+                    .ok_or_else(|| invalid("invalid GGUF tensor dimension"))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let encoding = Encoding::new(header.u32()?)?;
+        let offset = header.u64()?;
+        let (block, block_bytes) = encoding.block();
+        let columns = dims[0] as u64;
+        if columns % block != 0 || offset % align != 0 {
+            return Err(invalid(format!("misaligned GGUF tensor {name}")));
+        }
+        let bytes = dims[1..]
+            .iter()
+            .try_fold(columns / block * block_bytes, |bytes, &dim| {
+                bytes
+                    .checked_mul(dim as u64)
+                    .ok_or_else(|| invalid("GGUF tensor size overflow"))
+            })?;
+        dims.reverse();
+        tensors.push(Tensor {
+            name,
+            dims,
+            encoding,
+            offset,
+            bytes,
+        });
+    }
+    let data = header
+        .reader
+        .stream_position()?
+        .checked_add(align - 1)
+        .ok_or_else(|| invalid("GGUF data offset overflow"))?
+        & !(align - 1);
+    tensors.sort_unstable_by_key(|tensor| tensor.offset);
+    let mut end = data;
+    for tensor in &mut tensors {
+        tensor.offset = data
+            .checked_add(tensor.offset)
+            .filter(|&offset| offset >= end)
+            .ok_or_else(|| invalid("overlapping GGUF tensor ranges"))?;
+        end = tensor
+            .offset
+            .checked_add(tensor.bytes)
+            .filter(|&end| end <= length)
+            .ok_or_else(|| invalid(format!("truncated GGUF tensor {}", tensor.name)))?;
+    }
+    Ok((
+        Shard {
+            file: header.reader.into_inner(),
+            tensors,
+            data_offset: data,
+        },
+        metadata,
+    ))
+}
+
+impl Checkpoint {
+    pub fn is_glm(&self) -> bool {
+        matches!(self.architecture(), "glm5-next" | "glm5_next")
+    }
+
+    pub fn is_flash_next(&self) -> bool {
+        matches!(self.architecture(), "qwen4exp" | "qwen4_exp")
+            && self.arch("embedding_length").as_u64() == Some(2560)
+    }
+
+    pub fn strings(&self, key: &str) -> Result<Vec<&str>, TextError> {
+        self.get(key)
+            .as_array()
+            .ok_or_else(|| TextError(format!("GGUF is missing {key}")))?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| TextError(format!("GGUF {key} must contain strings")))
+            })
+            .collect()
+    }
+
+    pub fn eos_ids(&self) -> Result<Vec<u32>, TextError> {
+        let vocab = self.vocab_size()?;
+        let mut ids = Vec::new();
+        for key in ["eos_token_id", "eot_token_id", "eom_token_id"] {
+            if let Some(value) = self.metadata.get(&format!("tokenizer.ggml.{key}")) {
+                let id = value
+                    .as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .filter(|&id| (id as usize) < vocab)
+                    .ok_or_else(|| TextError(format!("invalid GGUF {key}")))?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return Err(TextError("GGUF has no EOS token".into()));
+        }
+        Ok(ids)
+    }
+
+    fn vocab_size(&self) -> Result<usize, TextError> {
+        self.get("tokenizer.ggml.tokens")
+            .as_array()
+            .map(Vec::len)
+            .filter(|&len| len != 0 && len <= i32::MAX as usize)
+            .ok_or_else(|| TextError("invalid GGUF vocabulary".into()))
+    }
+
+    fn arch(&self, key: &str) -> &Value {
+        self.get(&format!("{}.{key}", self.architecture()))
+    }
+
+    fn uint(&self, key: &str) -> Result<i32, TextError> {
+        self.arch(key)
+            .as_u64()
+            .and_then(|n| i32::try_from(n).ok())
+            .ok_or_else(|| {
+                TextError(format!(
+                    "invalid or missing GGUF {}.{key}",
+                    self.architecture()
+                ))
+            })
+    }
+
+    fn uint_or(&self, key: &str, default: i32) -> Result<i32, TextError> {
+        if self.arch(key).is_null() {
+            Ok(default)
+        } else {
+            self.uint(key)
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.shards
+            .iter()
+            .any(|shard| shard.tensors.iter().any(|tensor| tensor.name == name))
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.shards.iter().any(|shard| {
+            shard
+                .tensors
+                .iter()
+                .any(|tensor| tensor.name.ends_with(".nextn.eh_proj.weight"))
+        })
+    }
+
+    fn trunk_layers(&self) -> Result<i32, TextError> {
+        let count = self.uint("block_count")?;
+        let draft = self.uint_or("nextn_predict_layers", i32::from(self.has_mtp()))?;
+        if count <= draft || draft > 1 {
+            return Err(TextError(
+                "unsupported GGUF block count or draft depth".into(),
+            ));
+        }
+        Ok(count - draft)
+    }
+
+    fn layers(&self, count: i32, sparse: &'static str) -> Result<Vec<&'static str>, TextError> {
+        let recurrent = self.arch("attention.recurrent_layers").as_array();
+        let kv = self.arch("attention.head_count_kv").as_array();
+        if recurrent
+            .or(kv)
+            .is_some_and(|values| values.len() < count as usize)
+        {
+            return Err(TextError(
+                "GGUF layer table is shorter than its block count".into(),
+            ));
+        }
+        let interval = self.uint_or("full_attention_interval", 4)?;
+        if interval == 0 {
+            return Err(TextError("GGUF attention interval is zero".into()));
+        }
+        Ok((0..count)
+            .map(|layer| {
+                let linear = recurrent
+                    .map(|values| values[layer as usize].as_bool() == Some(true))
+                    .or_else(|| kv.map(|values| values[layer as usize].as_u64() == Some(0)))
+                    .unwrap_or((layer + 1) % interval != 0);
+                if linear { "linear_attention" } else { sparse }
+            })
+            .collect())
+    }
+
+    fn rms_epsilon(&self, want: f64) -> Result<f64, TextError> {
+        let key = self.arch("attention.layer_norm_rms_epsilon");
+        if let Some(value) = key.as_f64()
+            && (value - want).abs() <= want * f64::from(f32::EPSILON)
+        {
+            return Ok(want);
+        }
+        Err(TextError("unsupported GGUF RMSNorm epsilon".into()))
+    }
+
+    /// Build the text engine configuration from GGUF metadata.
+    pub fn config(&self) -> Result<Value, TextError> {
+        let architecture = self.architecture();
+        let width = self.uint("embedding_length")?;
+        let layers = self.trunk_layers()?;
+        let context = self.uint("context_length")?;
+        if context == 0 {
+            return Err(TextError("GGUF context length is zero".into()));
+        }
+        let vocab = self.vocab_size()?;
+        let eos = self.eos_ids()?;
+        let heads = self.uint("attention.head_count")?;
+        let tied = !self.has("output.weight");
+        let norm_topk = self.arch("expert_weights_norm").as_bool().unwrap_or(true);
+        let quantization = json!({"group_size": 32, "bits": 4, "mode": "affine"});
+        if self.is_glm() {
+            let layers_types = self.layers(layers, "deepseek_sparse_attention")?;
+            let dense = self.uint("leading_dense_block_count")?;
+            let mlp_layers = (0..layers)
+                .map(|layer| if layer < dense { "dense" } else { "sparse" })
+                .collect::<Vec<_>>();
+            let head_layout = self.arch("attention.indexer.types").as_array();
+            let indexer_types = (0..layers as usize)
+                .map(|layer| {
+                    if head_layout
+                        .and_then(|types| types.get(layer))
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                    {
+                        "shared"
+                    } else {
+                        "full"
+                    }
+                })
+                .collect::<Vec<_>>();
+            let swiglu = self
+                .arch("swiglu_clamp_exp")
+                .get(0)
+                .and_then(Value::as_f64)
+                .unwrap_or(10.0);
+            let f64_or = |key: &str, expected: f64| {
+                self.arch(key).as_f64().map_or(expected, |value| {
+                    if (value - expected).abs() <= expected.abs() * f64::from(f32::EPSILON) {
+                        expected
+                    } else {
+                        value
+                    }
+                })
+            };
+            let mut text = json!({
+                    "model_type": "glm5_next_text", "max_position_embeddings": context, "vocab_size": vocab,
+                    "hidden_size": width, "num_hidden_layers": layers, "num_attention_heads": heads,
+                    "n_routed_experts": self.uint("expert_count")?, "n_shared_experts": self.uint("expert_shared_count")?,
+                    "num_experts_per_tok": self.uint("expert_used_count")?,
+                    "hc_mult": self.uint("hyper_connection.count")?,
+                    "hc_sinkhorn_iters": self.uint("hyper_connection.sinkhorn_iterations")?,
+                    "first_k_dense_replace": dense, "q_lora_rank": self.uint("attention.q_lora_rank")?,
+                    "kv_lora_rank": self.uint("attention.kv_lora_rank")?,
+            });
+            let attention = json!({
+                    "qk_nope_head_dim": self.uint("attention.key_length_mla")?,
+                    "qk_rope_head_dim": self.uint("rope.dimension_count")?,
+                    "v_head_dim": self.uint("attention.value_length_mla")?,
+                    "index_n_heads": self.uint("attention.indexer.head_count")?,
+                    "index_head_dim": self.uint("attention.indexer.key_length")?,
+                    "index_topk": self.uint("attention.indexer.top_k")?, "index_kpool": self.uint("attention.indexer.kpool")?,
+                    "index_kpool_always_select_tail": self.arch("attention.indexer.kpool_select_tail").as_bool().unwrap_or(true),
+                    "index_kpool_compress": true, "n_group": self.uint_or("expert_group_count", 1)?,
+            });
+            let misc = json!({
+                    "norm_topk_prob": norm_topk, "mla_use_nope": true, "mhc": true, "tie_word_embeddings": tied,
+                    "routed_scaling_factor": f64_or("expert_weights_scale", 2.5), "rms_norm_eps": self.rms_epsilon(1e-5)?,
+                    "hc_eps": f64_or("hyper_connection.epsilon", 1e-6), "swiglu_limit": swiglu,
+                    "layer_types": layers_types, "mlp_layer_types": mlp_layers, "indexer_types": indexer_types,
+                    "linear_attn_config": {
+                        "num_heads": heads, "head_dim": self.uint("kda.head_dim")?,
+                        "short_conv_kernel_size": self.uint("ssm.conv_kernel")?,
+                        "gate_lower_bound": f64_or("kda.gate_lower_bound", -5.0),
+                    },
+            });
+            let text = text.as_object_mut().unwrap();
+            text.extend(attention.as_object().unwrap().clone());
+            text.extend(misc.as_object().unwrap().clone());
+            return Ok(json!({"model_type":"glm5_next", "text_config":text,
+                             "quantization":quantization, "eos_token_id":eos}));
+        }
+
+        let family = match architecture {
+            "qwen35" | "qwen3_5" => "qwen3_5",
+            "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" | "qwen4" => {
+                if width == 2048 {
+                    "qwen4_moe"
+                } else {
+                    "qwen4_exp"
+                }
+            }
+            _ => {
+                return Err(TextError(format!(
+                    "unsupported GGUF architecture {architecture}"
+                )));
+            }
+        };
+        let moe = family != "qwen3_5";
+        let rotary = self.uint("rope.dimension_count")?;
+        let dim = self.uint_or("attention.key_length", rotary.saturating_mul(4))?;
+        let value_heads = self.uint("ssm.time_step_rank")?;
+        if dim == 0 || value_heads == 0 || heads == 0 {
+            return Err(TextError("invalid GGUF head dimensions".into()));
+        }
+        let rope_kind = self
+            .arch("rope.scaling.type")
+            .as_str()
+            .filter(|&kind| kind != "none");
+        let sections = match self
+            .arch("rope.dimension_sections")
+            .as_array()
+            .map(Vec::as_slice)
+        {
+            Some([a, b, c]) | Some([a, b, c, Value::Number(_)]) => {
+                [a.clone(), b.clone(), c.clone()]
+            }
+            None => [json!(11), json!(11), json!(10)],
+            _ => return Err(TextError("invalid GGUF rotary sections".into())),
+        };
+        let mut text = json!({
+            "model_type": format!("{family}_text"), "max_position_embeddings": context,
+            "vocab_size": vocab, "hidden_size": width, "num_hidden_layers": layers,
+            "num_attention_heads": heads, "num_key_value_heads": self.uint("attention.head_count_kv")?,
+            "head_dim": dim, "linear_num_key_heads": self.uint("ssm.group_count")?,
+            "linear_num_value_heads": value_heads, "linear_key_head_dim": self.uint("ssm.state_size")?,
+            "linear_value_head_dim": self.uint("ssm.inner_size")? / value_heads,
+            "linear_conv_kernel_dim": self.uint("ssm.conv_kernel")?, "norm_topk_prob": norm_topk,
+            "layer_types": self.layers(layers, "full_attention")?, "rms_norm_eps": self.rms_epsilon(1e-6)?,
+            "tie_word_embeddings": tied, "intermediate_size": self.arch("feed_forward_length"),
+            "full_attention_interval": self.uint_or("full_attention_interval", 4)?,
+            "attn_output_gate": true, "output_gate_type": "swish",
+        });
+        text["rope_parameters"] = json!({
+                "rope_theta": self.arch("rope.freq_base"), "partial_rotary_factor": f64::from(rotary) / f64::from(dim),
+                "mrope_interleaved": true, "mrope_section": sections, "rope_type": rope_kind,
+                "factor": self.arch("rope.scaling.factor"),
+                "original_max_position_embeddings": self.arch("rope.scaling.original_context_length"),
+        });
+        if moe {
+            let ple = self.ple_layers()?;
+            let compress = self.arch("attention.compress_ratios");
+            let ratio = compress
+                .as_array()
+                .and_then(|values| values.iter().find_map(|v| v.as_u64().filter(|&n| n != 0)))
+                .unwrap_or(4);
+            let extra = json!({
+                "hc_count": self.uint("hyper_connection.count")?, "hc_lowrank": self.uint("hyper_connection.low_rank")?,
+                "num_experts": self.uint("expert_count")?, "num_experts_per_tok": self.uint("expert_used_count")?,
+                "moe_intermediate_size": self.uint("expert_feed_forward_length")?,
+                "shared_expert_intermediate_size": self.uint_or("expert_shared_feed_forward_length",
+                    self.uint("expert_feed_forward_length")?)?,
+                "ple_layer_ids": ple.iter().map(|i| i + 1).collect::<Vec<_>>(),
+                "ngram_size": self.uint("ple.ngram_size")?, "heads_per_ngram": self.uint("ple.heads_per_ngram")?,
+                "ngram_vocab_size_base": if width == 2048 { 10_000_000 } else { 20_000_000 },
+                "ple_embed_dim": width, "ple_conv_kernel_size": self.uint("ple.conv_kernel")?,
+                "split_ngram_parts": 128, "make_ngram_vocab_size_divisible_by": if width == 2048 { 512 } else { 128 },
+                "indexer_budget": self.uint("attention.indexer.top_k")?, "indexer_compress_ratio": ratio,
+                "indexer_head_dim": self.uint("attention.indexer.key_length")?, "indexer_kv_heads": 1,
+                "indexer_n_heads": self.uint("attention.indexer.head_count")?,
+            });
+            text.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+        }
+        Ok(
+            json!({"model_type": family, "text_config": text, "quantization": quantization, "eos_token_id": eos}),
+        )
+    }
+
+    fn ple_layers(&self) -> Result<Vec<i32>, TextError> {
+        if self.arch("ple.layers").is_null() {
+            return Ok(Vec::new());
+        }
+        self.arch("ple.layers")
+            .as_array()
+            .ok_or_else(|| TextError("invalid GGUF PLE layer list".into()))?
+            .iter()
+            .map(|layer| {
+                layer
+                    .as_u64()
+                    .and_then(|layer| i32::try_from(layer).ok())
+                    .filter(|&layer| layer < i32::MAX)
+                    .ok_or_else(|| TextError("invalid GGUF PLE layer".into()))
+            })
+            .collect()
+    }
+
+    fn ple_head_count(&self) -> Result<usize, TextError> {
+        let orders = self
+            .uint("ple.ngram_size")?
+            .checked_sub(1)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| TextError("invalid GGUF ple.ngram_size".into()))?;
+        let per_order = self.uint("ple.heads_per_ngram")?;
+        orders
+            .checked_mul(per_order)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| TextError("invalid GGUF PLE head count".into()))
+    }
+
+    pub(crate) fn file_bytes(&self) -> Result<u64, TextError> {
+        self.shards.iter().try_fold(0u64, |sum, shard| {
+            let length = shard
+                .file
+                .metadata()
+                .map_err(|err| TextError(err.to_string()))?
+                .len();
+            sum.checked_add(length)
+                .ok_or_else(|| TextError("GGUF checkpoint is too large".into()))
+        })
+    }
+
+    /// Estimate the bytes occupied by the checkpoint after repacking.
+    pub fn resident_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .flat_map(|shard| &shard.tensors)
+            .map(|tensor| {
+                let (elements, bytes) = tensor.encoding.block();
+                let blocks = tensor.bytes / bytes;
+                let output_block_bytes = match tensor.encoding {
+                    Encoding::F32 | Encoding::I32 => 4,
+                    Encoding::F16 | Encoding::Bf16 => 2,
+                    Encoding::Q4_0 | Encoding::Q4_1 => 20,
+                    Encoding::Q5_0 | Encoding::Q5_1 => 24,
+                    Encoding::Q8_0 => 36,
+                    Encoding::Q4K => 20 * 8,
+                    Encoding::Q5K => 24 * 8,
+                    Encoding::Q6K => elements + 16,
+                    Encoding::Iq4Nl => 18,
+                };
+                blocks.saturating_mul(output_block_bytes)
+            })
+            .fold(0, u64::saturating_add)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Transform {
+    flags: u32,
+    first_row: i32,
+    first_column: i32,
+    rotary: i32,
+    head_stride: i32,
+    gdn_keys: i32,
+    gdn_values_per_key: i32,
+    gdn_head_width: i32,
+    gdn_skip: i32,
+}
+
+const CENTERED: u32 = 1;
+const FLOAT32: u32 = 2;
+const LOG_NEGATE: u32 = 4;
+const CONVOLUTION: u32 = 8;
+const GDN_COLUMNS: u32 = 16;
+
+struct Import {
+    name: String,
+    dims: Vec<i32>,
+    transform: Transform,
+}
+
+impl Import {
+    fn new(name: impl Into<String>, tensor: &Tensor) -> Self {
+        Self {
+            name: name.into(),
+            dims: tensor.dims.clone(),
+            transform: Transform::default(),
+        }
+    }
+
+    fn rows(&mut self, first: i32, count: i32) {
+        let row_axis = self.dims.len() - 2;
+        self.dims[row_axis] = count;
+        self.transform.first_row = first;
+    }
+}
+
+impl Checkpoint {
+    fn import_specs(
+        &self,
+        tensor: &Tensor,
+        layers: i32,
+        mtp: bool,
+    ) -> Result<Vec<Import>, TextError> {
+        let specs = self.import_specs_inner(tensor, layers, mtp)?;
+        if !specs.is_empty()
+            && tensor.encoding == Encoding::Iq4Nl
+            && !matches!(
+                tensor.name.as_str(),
+                "token_embd.weight" | "per_layer_token_embd.weight"
+            )
+        {
+            return Err(TextError(format!(
+                "unsupported GGUF IQ4_NL tensor {} (IQ4_NL is only supported for embedding lookup tables)",
+                tensor.name
+            )));
+        }
+        Ok(specs)
+    }
+
+    fn import_specs_inner(
+        &self,
+        tensor: &Tensor,
+        layers: i32,
+        mtp: bool,
+    ) -> Result<Vec<Import>, TextError> {
+        let glm = self.is_glm();
+        let qwen = !glm;
+        let flash = qwen && !matches!(self.architecture(), "qwen35" | "qwen3_5");
+        let trunk = if glm {
+            "model.language_model"
+        } else {
+            "language_model.model"
+        };
+        let head = if glm {
+            "lm_head.weight"
+        } else {
+            "language_model.lm_head.weight"
+        };
+        let mut root = match tensor.name.as_str() {
+            "token_embd.weight" => {
+                vec![Import::new(format!("{trunk}.embed_tokens.weight"), tensor)]
+            }
+            "output.weight" => vec![Import::new(head, tensor)],
+            "output_norm.weight" if !flash => {
+                vec![Import::new(format!("{trunk}.norm.weight"), tensor)]
+            }
+            "output_hc_norm.weight" | "output_hc_down.weight" | "output_hc_up.weight" if flash => {
+                let leaf = match tensor.name.as_str() {
+                    "output_hc_norm.weight" => "hc_norm.weight",
+                    "output_hc_down.weight" => "input_mix_weight_down.weight",
+                    _ => "input_mix_weight_up.weight",
+                };
+                vec![Import::new(
+                    format!("{trunk}.hyper_connection_mixer.{leaf}"),
+                    tensor,
+                )]
+            }
+            "output_hc_fn.weight" | "output_hc_base.weight" | "output_hc_scale.weight" if glm => {
+                vec![Import::new(
+                    format!("{trunk}.{}", tensor.name.strip_suffix(".weight").unwrap()),
+                    tensor,
+                )]
+            }
+            "per_layer_token_embd.weight" if flash => {
+                let ple = self.ple_layers()?;
+                if ple.len() != 1 || tensor.dims.len() != 2 || tensor.dims[0] % 128 != 0 {
+                    return Err(TextError("invalid GGUF PLE table shape".into()));
+                }
+                let layer = ple[0];
+                let size = tensor.dims[0] / 128;
+                (0..128).map(|shard| {
+                    let mut spec = Import::new(format!(
+                        "{trunk}.layers.{layer}.ple.ple_embedding.ngram_embedding.shards.{shard}.weight"
+                    ), tensor);
+                    spec.rows(shard * size, size);
+                    spec
+                }).collect()
+            }
+            "rope_freqs.weight" | "output_norm.weight" => Vec::new(),
+            name if name.starts_with("blk.") => {
+                return self.layer_imports(tensor, trunk, layers, mtp, flash);
+            }
+            _ => Vec::new(),
+        };
+        for spec in &mut root {
+            if flash && spec.name.ends_with(".hc_norm.weight") {
+                spec.transform.flags |= CENTERED;
+            }
+            if glm && tensor.name.starts_with("output_hc_") {
+                spec.transform.flags |= FLOAT32;
+            }
+        }
+        Ok(root)
+    }
+
+    fn layer_imports(
+        &self,
+        tensor: &Tensor,
+        trunk: &str,
+        layers: i32,
+        mtp: bool,
+        flash: bool,
+    ) -> Result<Vec<Import>, TextError> {
+        let (layer, leaf) = tensor
+            .name
+            .strip_prefix("blk.")
+            .and_then(|name| name.split_once('.'))
+            .and_then(|(layer, leaf)| Some((layer.parse::<i32>().ok()?, leaf)))
+            .filter(|(layer, _)| *layer >= 0)
+            .ok_or_else(|| TextError(format!("invalid GGUF layer tensor {}", tensor.name)))?;
+        let draft = layer >= layers;
+        if draft && (!mtp || layer != layers) {
+            return Ok(Vec::new());
+        }
+
+        let glm = self.is_glm();
+        let mtp_root = if flash { "mtp" } else { "language_model.mtp" };
+        let prefix = if draft && !glm {
+            format!("{mtp_root}.layers.0")
+        } else {
+            format!("{trunk}.layers.{layer}")
+        };
+        let shared = if glm {
+            "shared_experts"
+        } else {
+            "shared_expert"
+        };
+        let simple = match leaf {
+            "attn_norm.weight" => "input_layernorm.weight",
+            "attn_post_norm.weight" | "ffn_norm.weight" => "post_attention_layernorm.weight",
+            "attn_q.weight" => "self_attn.q_proj.weight",
+            "attn_k.weight" => "self_attn.k_proj.weight",
+            "attn_v.weight" => "self_attn.v_proj.weight",
+            "attn_output.weight" => "self_attn.o_proj.weight",
+            "attn_q_norm.weight" => "self_attn.q_norm.weight",
+            "attn_k_norm.weight" => "self_attn.k_norm.weight",
+            "attn_q_a.weight" => "self_attn.q_a_proj.weight",
+            "attn_q_b.weight" => "self_attn.q_b_proj.weight",
+            "attn_kv_a_mqa.weight" => "self_attn.kv_a_proj_with_mqa.weight",
+            "attn_kv_b.weight" => "self_attn.kv_b_proj.weight",
+            "attn_k_b.weight" => "self_attn.k_b_proj.weight",
+            "attn_v_b.weight" => "self_attn.v_b_proj.weight",
+            "attn_q_a_norm.weight" => "self_attn.q_a_layernorm.weight",
+            "attn_kv_a_norm.weight" => "self_attn.kv_a_layernorm.weight",
+            "indexer.proj.weight" => "self_attn.indexer.weights_proj.weight",
+            "indexer.attn_k.weight" => "self_attn.indexer.wk.weight",
+            "indexer.attn_q_b.weight" => "self_attn.indexer.wq_b.weight",
+            "indexer.k_norm.weight" if glm => "self_attn.indexer.k_norm.weight",
+            "indexer.k_norm.bias" if glm => "self_attn.indexer.k_norm.bias",
+            "indexer.k_norm.weight" => "self_attn.indexer.k_layernorm.weight",
+            "indexer.q_norm.weight" => "self_attn.indexer.q_layernorm.weight",
+            "indexer.q_proj.weight" => "self_attn.indexer.q_part.weight",
+            "indexer.k_proj.weight" => "self_attn.indexer.k_part.weight",
+            "indexer.index_qk_proj.weight" => "self_attn.indexer.index_qk_proj.weight",
+            "indexer_compressor_gate.weight" => "self_attn.indexer.index_kpool_compress_gate",
+            "indexer_compressor_ape.weight" => "self_attn.indexer.index_kpool_compress_ape",
+            "ffn_gate.weight" => "mlp.gate_proj.weight",
+            "ffn_up.weight" => "mlp.up_proj.weight",
+            "ffn_down.weight" => "mlp.down_proj.weight",
+            "ffn_gate_inp.weight" => "mlp.gate.weight",
+            "ffn_exp_probs_b.bias" | "ffn_exp_probs_b.weight" => "mlp.gate.e_score_correction_bias",
+            "ffn_gate_exps.weight" => "mlp.switch_mlp.gate_proj.weight",
+            "ffn_up_exps.weight" => "mlp.switch_mlp.up_proj.weight",
+            "ffn_down_exps.weight" => "mlp.switch_mlp.down_proj.weight",
+            "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
+            "hc_attn_norm.weight" => "attn_hyper_connection.hc_norm.weight",
+            "hc_attn_down.weight" => "attn_hyper_connection.input_mix_weight_down.weight",
+            "hc_attn_up.weight" => "attn_hyper_connection.input_mix_weight_up.weight",
+            "hc_attn_inject.weight" => "attn_hyper_connection.block_inject_weight.weight",
+            "hc_ffn_norm.weight" => "mlp_hyper_connection.hc_norm.weight",
+            "hc_ffn_down.weight" => "mlp_hyper_connection.input_mix_weight_down.weight",
+            "hc_ffn_up.weight" => "mlp_hyper_connection.input_mix_weight_up.weight",
+            "hc_ffn_inject.weight" => "mlp_hyper_connection.block_inject_weight.weight",
+            "ple_key.weight" => "ple.key_proj.weight",
+            "ple_value.weight" => "ple.value_proj.weight",
+            "ple_norm_key.weight" => "ple.norm_key.weight",
+            "ple_norm_query.weight" => "ple.norm_query.weight",
+            "ple_norm_conv.weight" => "ple.norm_conv.weight",
+            "ple_conv1d.weight" => "ple.conv1d.weight",
+            "ssm_q.weight" if glm => "self_attn.q_proj.weight",
+            "ssm_k.weight" if glm => "self_attn.k_proj.weight",
+            "ssm_v.weight" if glm => "self_attn.v_proj.weight",
+            "ssm_conv1d_q.weight" => "self_attn.q_conv1d.weight",
+            "ssm_conv1d_k.weight" => "self_attn.k_conv1d.weight",
+            "ssm_conv1d_v.weight" => "self_attn.v_conv1d.weight",
+            "ssm_f_a.weight" => "self_attn.f_a_proj.weight",
+            "ssm_f_b.weight" => "self_attn.f_b_proj.weight",
+            "ssm_g_a.weight" => "self_attn.g_a_proj.weight",
+            "ssm_g_b.weight" => "self_attn.g_b_proj.weight",
+            "ssm_beta.weight" if glm => "self_attn.b_proj.weight",
+            "ssm_beta.weight" => "linear_attn.in_proj_b.weight",
+            "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
+            "ssm_dt.bias" | "ssm_dt.weight" if glm => "self_attn.dt_bias",
+            "ssm_dt.bias" | "ssm_dt.weight" => "linear_attn.dt_bias",
+            "ssm_a" | "ssm_a.weight" if glm => "self_attn.A_log",
+            "ssm_a" | "ssm_a.weight" => "linear_attn.A_log",
+            "ssm_norm.weight" if glm => "self_attn.o_norm.weight",
+            "ssm_norm.weight" => "linear_attn.norm.weight",
+            "ssm_out.weight" if glm => "self_attn.o_proj.weight",
+            "ssm_out.weight" => "linear_attn.out_proj.weight",
+            "ssm_conv1d.weight" => "linear_attn.conv1d.weight",
+            "attn_qkv.weight" => "linear_attn.in_proj_qkv.weight",
+            "attn_gate.weight" => "linear_attn.in_proj_z.weight",
+            "nextn.eh_proj.weight" if glm => "eh_proj.weight",
+            "nextn.enorm.weight" if glm => "enorm.weight",
+            "nextn.hnorm.weight" if glm => "hnorm.weight",
+            "nextn.shared_head_norm.weight" if glm => "shared_head.norm.weight",
+            _ => "",
+        };
+        let part_rows = |name: &str, first: i32, count: i32| -> Result<Import, TextError> {
+            let mut spec = Import::new(format!("{prefix}.{name}"), tensor);
+            if tensor.dims.len() < 2
+                || first < 0
+                || count <= 0
+                || first
+                    .checked_add(count)
+                    .is_none_or(|end| end > tensor.dims[tensor.dims.len() - 2])
+            {
+                return Err(TextError(format!(
+                    "invalid GGUF fused projection {}",
+                    tensor.name
+                )));
+            }
+            spec.rows(first, count);
+            Ok(spec)
+        };
+        let mut imports = if !simple.is_empty() {
+            vec![Import::new(format!("{prefix}.{simple}"), tensor)]
+        } else if let Some(projection) = leaf
+            .strip_prefix("ffn_")
+            .and_then(|leaf| leaf.strip_suffix("_shexp.weight"))
+            && matches!(projection, "gate" | "up" | "down")
+        {
+            vec![Import::new(
+                format!("{prefix}.mlp.{shared}.{projection}_proj.weight"),
+                tensor,
+            )]
+        } else if glm
+            && matches!(
+                leaf,
+                "hc_attn_fn.weight"
+                    | "hc_attn_base.weight"
+                    | "hc_attn_scale.weight"
+                    | "hc_ffn_fn.weight"
+                    | "hc_ffn_base.weight"
+                    | "hc_ffn_scale.weight"
+            )
+        {
+            vec![Import::new(
+                format!("{prefix}.{}", leaf.strip_suffix(".weight").unwrap()),
+                tensor,
+            )]
+        } else if matches!(leaf, "attn_qkv_gate.weight" | "ssm_in.weight") && !glm {
+            let keys = self.uint("ssm.group_count")?;
+            let dim = self.uint("ssm.state_size")?;
+            let qk = keys
+                .checked_mul(dim)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+            let values = self.uint("ssm.inner_size")?;
+            let qkv = qk
+                .checked_add(values)
+                .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+            vec![
+                part_rows("linear_attn.in_proj_qkv.weight", 0, qkv)?,
+                part_rows("linear_attn.in_proj_z.weight", qkv, values)?,
+            ]
+        } else if leaf == "ssm_beta_alpha.weight" && !glm {
+            let heads = self.uint("ssm.time_step_rank")?;
+            vec![
+                part_rows("linear_attn.in_proj_b.weight", 0, heads)?,
+                part_rows("linear_attn.in_proj_a.weight", heads, heads)?,
+            ]
+        } else if matches!(
+            leaf,
+            "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight"
+        ) {
+            let low = self.uint("hyper_connection.low_rank")?;
+            let hc = self.uint("hyper_connection.count")?;
+            let site = if leaf.starts_with("hc_attn") {
+                "attn_hyper_connection"
+            } else {
+                "mlp_hyper_connection"
+            };
+            vec![
+                part_rows(&format!("{site}.input_mix_weight_down.weight"), 0, low)?,
+                part_rows(&format!("{site}.block_inject_weight.weight"), low, hc)?,
+            ]
+        } else if leaf == "ffn_gate_up_exps.weight" && tensor.dims.len() == 3 {
+            // Each expert keeps its own gate and up rows.
+            let inner = tensor.dims[1] / 2;
+            if tensor.dims[1] % 2 != 0 {
+                return Err(TextError(format!(
+                    "invalid GGUF gate-up shape for {}",
+                    tensor.name
+                )));
+            }
+            vec![
+                part_rows("mlp.switch_mlp.gate_proj.weight", 0, inner)?,
+                part_rows("mlp.switch_mlp.up_proj.weight", inner, inner)?,
+            ]
+        } else if draft && !glm {
+            match leaf {
+                "nextn.eh_proj.weight"
+                    if flash
+                        && tensor.dims.len() == 2
+                        && tensor.dims[0].checked_mul(2) == Some(tensor.dims[1]) =>
+                {
+                    let mut embed = Import::new(format!("{mtp_root}.fc_embedding.weight"), tensor);
+                    let mut hidden = Import::new(format!("{mtp_root}.fc_hidden.weight"), tensor);
+                    embed.dims[1] = tensor.dims[0];
+                    hidden.dims[1] = tensor.dims[0];
+                    hidden.transform.first_column = tensor.dims[0];
+                    vec![embed, hidden]
+                }
+                "nextn.eh_proj.weight" => {
+                    vec![Import::new(format!("{mtp_root}.fc.weight"), tensor)]
+                }
+                "nextn.enorm.weight" => vec![Import::new(
+                    format!("{mtp_root}.pre_fc_norm_embedding.weight"),
+                    tensor,
+                )],
+                "nextn.hnorm.weight" => vec![Import::new(
+                    format!("{mtp_root}.pre_fc_norm_hidden.weight"),
+                    tensor,
+                )],
+                "nextn.shared_head_norm.weight" => {
+                    vec![Import::new(format!("{mtp_root}.norm.weight"), tensor)]
+                }
+                "nextn.hc_head_norm.weight" => vec![Import::new(
+                    format!("{mtp_root}.hyper_connection_mixer.hc_norm.weight"),
+                    tensor,
+                )],
+                "nextn.hc_head_down.weight" => vec![Import::new(
+                    format!("{mtp_root}.hyper_connection_mixer.input_mix_weight_down.weight"),
+                    tensor,
+                )],
+                "nextn.hc_head_up.weight" => vec![Import::new(
+                    format!("{mtp_root}.hyper_connection_mixer.input_mix_weight_up.weight"),
+                    tensor,
+                )],
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        for spec in &mut imports {
+            self.transform(spec, tensor, flash)?;
+        }
+        Ok(imports)
+    }
+
+    fn transform(&self, spec: &mut Import, tensor: &Tensor, flash: bool) -> Result<(), TextError> {
+        let glm = self.is_glm();
+        let name = spec.name.as_str();
+        let transform = &mut spec.transform;
+        if name.ends_with(".A_log") {
+            transform.flags |= FLOAT32 | LOG_NEGATE;
+        }
+        if name.ends_with(".dt_bias")
+            || (glm
+                && (name.contains(".hc_")
+                    || name.contains(".index_kpool_compress_")
+                    || name.ends_with(".e_score_correction_bias")))
+        {
+            transform.flags |= FLOAT32;
+        }
+        if name.ends_with(".shared_expert_gate.weight") && tensor.dims.len() == 1 {
+            spec.dims = vec![1, tensor.dims[0]];
+        }
+        if name.ends_with("conv1d.weight") {
+            match tensor.dims.as_slice() {
+                [rows, width] if glm => spec.dims = vec![*rows, 1, *width],
+                [rows, width] => spec.dims = vec![*rows, *width, 1],
+                [1, rows, 1, width] if glm => spec.dims = vec![*rows, 1, *width],
+                _ => {
+                    return Err(TextError(format!(
+                        "invalid GGUF convolution shape for {}",
+                        tensor.name
+                    )));
+                }
+            }
+            transform.flags |= CONVOLUTION;
+        }
+        if glm {
+            return Ok(());
+        }
+        if flash
+            && (name.ends_with("norm.weight") && !name.ends_with(".linear_attn.norm.weight")
+                || [
+                    ".ple.norm_key.weight",
+                    ".ple.norm_query.weight",
+                    ".ple.norm_conv.weight",
+                    ".pre_fc_norm_embedding.weight",
+                    ".pre_fc_norm_hidden.weight",
+                ]
+                .iter()
+                .any(|leaf| name.ends_with(leaf)))
+        {
+            transform.flags |= CENTERED;
+        }
+        if self.arch("rope.interleaved").as_bool() == Some(true) && name.contains(".self_attn.") {
+            let leaf = name.rsplit_once(".self_attn.").unwrap().1;
+            let width = match leaf {
+                "q_proj.weight" | "k_proj.weight" | "q_norm.weight" | "k_norm.weight" => self
+                    .uint_or(
+                        "attention.key_length",
+                        self.uint("rope.dimension_count")?.saturating_mul(4),
+                    )?,
+                "indexer.q_part.weight"
+                | "indexer.k_part.weight"
+                | "indexer.index_qk_proj.weight"
+                | "indexer.q_layernorm.weight"
+                | "indexer.k_layernorm.weight" => self.uint("attention.indexer.key_length")?,
+                _ => 0,
+            };
+            if width != 0 {
+                transform.rotary = self.uint("rope.dimension_count")?;
+                transform.head_stride = if leaf == "q_proj.weight" {
+                    width.saturating_mul(2)
+                } else {
+                    width
+                };
+            }
+        }
+        if name.contains(".linear_attn.") {
+            let keys = self.uint("ssm.group_count")?;
+            let values = self.uint("ssm.time_step_rank")?;
+            if keys <= 0 || values <= 0 || values % keys != 0 {
+                return Err(TextError("invalid GGUF GDN head grouping".into()));
+            }
+            if keys != values {
+                let part = name.rsplit_once(".linear_attn.").unwrap().1;
+                let width = self.uint("ssm.inner_size")? / values;
+                let (dim, skip) = match part {
+                    "in_proj_qkv.weight" | "conv1d.weight" => {
+                        let skip = self
+                            .uint("ssm.state_size")?
+                            .checked_mul(keys)
+                            .and_then(|n| n.checked_mul(2))
+                            .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+                        (width, skip)
+                    }
+                    "in_proj_z.weight" => (width, 0),
+                    "in_proj_a.weight" | "in_proj_b.weight" | "A_log" | "dt_bias" => (1, 0),
+                    "out_proj.weight" => {
+                        transform.flags |= GDN_COLUMNS;
+                        (width, 0)
+                    }
+                    _ => (0, 0),
+                };
+                if dim != 0 {
+                    transform.gdn_keys = keys;
+                    transform.gdn_values_per_key = values / keys;
+                    transform.gdn_head_width = dim;
+                    transform.gdn_skip = skip;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "C" {
+    fn vf_gguf_load_tensor(
+        model: *mut c_void,
+        fd: i32,
+        offset: u64,
+        encoding: u32,
+        input: *const i32,
+        input_rank: usize,
+        output: *const i32,
+        output_rank: usize,
+        transform: *const Transform,
+        name: *const c_char,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_gguf_join(
+        model: *mut c_void,
+        target: *const c_char,
+        first: *const c_char,
+        second: *const c_char,
+        mla: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_gguf_tie_output(
+        model: *mut c_void,
+        head: *const c_char,
+        embedding: *const c_char,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_gguf_cache(
+        model: *mut c_void,
+        path: *const c_char,
+        load: bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_gguf_load_i64(
+        model: *mut c_void,
+        name: *const c_char,
+        values: *const i64,
+        length: i32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+}
+
+impl Checkpoint {
+    pub(crate) fn load_weights(&self, model: *mut c_void, mtp: bool) -> Result<(), TextError> {
+        use crate::text::native_call;
+        let previous = crate::load_policy::exchange_cache_limit(512 << 20)?;
+        struct CacheLimit(u64);
+        impl Drop for CacheLimit {
+            fn drop(&mut self) {
+                let _ = crate::load_policy::exchange_cache_limit(self.0);
+            }
+        }
+        let _cache = CacheLimit(previous);
+        let layers = self.trunk_layers()?;
+        let glm = self.is_glm();
+        let flash = !glm && !matches!(self.architecture(), "qwen35" | "qwen3_5");
+        let trunk = if glm {
+            "model.language_model"
+        } else {
+            "language_model.model"
+        };
+        let head = CString::new(if glm {
+            "lm_head"
+        } else {
+            "language_model.lm_head"
+        })
+        .unwrap();
+        let embedding = CString::new(format!("{trunk}.embed_tokens")).unwrap();
+
+        for shard in &self.shards {
+            let fd = shard.file.as_raw_fd();
+            // SAFETY: The open file outlives all synchronous imports.
+            #[cfg(target_os = "macos")]
+            if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } == -1 {
+                return Err(TextError(format!(
+                    "disable cache for GGUF shard: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+            for tensor in &shard.tensors {
+                for spec in self.import_specs(tensor, layers, mtp)? {
+                    let name = CString::new(spec.name)
+                        .map_err(|_| TextError("invalid GGUF tensor name".into()))?;
+                    native_call(|error, cap| unsafe {
+                        vf_gguf_load_tensor(
+                            model,
+                            fd,
+                            tensor.offset,
+                            tensor.encoding as u32,
+                            tensor.dims.as_ptr(),
+                            tensor.dims.len(),
+                            spec.dims.as_ptr(),
+                            spec.dims.len(),
+                            &spec.transform,
+                            name.as_ptr(),
+                            error,
+                            cap,
+                        )
+                    })
+                    .map_err(|err| TextError(format!("GGUF tensor {}: {err}", tensor.name)))?;
+                }
+            }
+        }
+
+        let join = |prefix: &str, output, first, second| {
+            let names = [output, first, second]
+                .map(|name| CString::new(format!("{prefix}{name}")).unwrap());
+            native_call(|error, cap| unsafe {
+                vf_gguf_join(
+                    model,
+                    names[0].as_ptr(),
+                    names[1].as_ptr(),
+                    names[2].as_ptr(),
+                    glm,
+                    error,
+                    cap,
+                )
+            })
+        };
+        if flash || glm {
+            for layer in 0..layers + i32::from(mtp) {
+                let prefix = if flash && layer == layers {
+                    "mtp.layers.0.self_attn.".to_owned()
+                } else {
+                    format!("{trunk}.layers.{layer}.self_attn.")
+                };
+                if glm {
+                    join(&prefix, "kv_b_proj", "k_b_proj", "v_b_proj")?;
+                } else {
+                    join(
+                        &prefix,
+                        "indexer.index_qk_proj",
+                        "indexer.q_part",
+                        "indexer.k_part",
+                    )?;
+                }
+            }
+        }
+        if flash {
+            let ple_layers = self.ple_layers()?;
+            if !ple_layers.is_empty() {
+                let ple_heads = self.ple_head_count()?;
+                for layer in ple_layers {
+                    for (key, name, length) in [
+                        ("ple.layer_multipliers", "layer_multipliers", 3),
+                        ("ple.head_vocab_sizes", "ngram_heads_vocab_sizes", ple_heads),
+                        ("ple.head_offsets", "ngram_heads_offsets", ple_heads),
+                    ] {
+                        let values = self
+                            .arch(key)
+                            .as_array()
+                            .filter(|array| array.len() == length)
+                            .ok_or_else(|| TextError(format!("incorrect GGUF {key} length")))?
+                            .iter()
+                            .map(|value| {
+                                value
+                                    .as_i64()
+                                    .ok_or_else(|| TextError(format!("invalid GGUF {key}")))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let name = CString::new(format!(
+                            "{trunk}.layers.{layer}.ple.ple_embedding.{name}"
+                        ))
+                        .unwrap();
+                        native_call(|error, cap| unsafe {
+                            vf_gguf_load_i64(
+                                model,
+                                name.as_ptr(),
+                                values.as_ptr(),
+                                length as i32,
+                                error,
+                                cap,
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        native_call(|error, cap| unsafe {
+            vf_gguf_tie_output(model, head.as_ptr(), embedding.as_ptr(), error, cap)
+        })
+    }
+}
+
+impl Checkpoint {
+    pub(crate) fn cache_path(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
+        let mut hash = crate::moss_lora::Sha256::new();
+        hash.update(b"vesperforge-gguf-affine-v2");
+        hash.update(&[u8::from(mtp)]);
+        let mut slab = [0; 64 << 10];
+        for shard in &self.shards {
+            let metadata = shard
+                .file
+                .metadata()
+                .map_err(|err| TextError(err.to_string()))?;
+            for stamp in [
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime() as u64,
+                metadata.mtime_nsec() as u64,
+                metadata.ctime() as u64,
+                metadata.ctime_nsec() as u64,
+                shard.data_offset,
+            ] {
+                hash.update(&stamp.to_le_bytes());
+            }
+            let mut offset = 0;
+            while offset < shard.data_offset {
+                let count = (shard.data_offset - offset).min(slab.len() as u64) as usize;
+                shard
+                    .file
+                    .read_exact_at(&mut slab[..count], offset)
+                    .map_err(|err| TextError(err.to_string()))?;
+                hash.update(&slab[..count]);
+                offset += count as u64;
+            }
+        }
+        let key = hash
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use std::fmt::Write;
+                write!(hex, "{byte:02x}").unwrap();
+                hex
+            });
+        Ok(dir.join(format!("{key}.safetensors")))
+    }
+}
+
+pub(crate) fn load_cache(model: *mut c_void, path: &Path) -> Result<(), TextError> {
+    cache_io(model, path, true)
+}
+
+pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().expect("GGUF cache directory");
+    fs::create_dir_all(parent).map_err(|err| TextError(err.to_string()))?;
+    let temporary = loop {
+        let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".gguf-{}-{serial}.safetensors", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(_) => break candidate,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(TextError(err.to_string())),
+        }
+    };
+    let result = cache_io(model, &temporary, false).and_then(|()| {
+        File::open(&temporary)
+            .and_then(|file| file.sync_all())
+            .and_then(|()| fs::rename(&temporary, path))
+            .map_err(|err| TextError(err.to_string()))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn cache_io(model: *mut c_void, path: &Path, read: bool) -> Result<(), TextError> {
+    let path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| TextError("GGUF cache path contains a NUL byte".into()))?;
+    crate::text::native_call(|error, cap| unsafe {
+        vf_gguf_cache(model, path.as_ptr(), read, error, cap)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn mock_checkpoint(arch: &str) -> Checkpoint {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("general.architecture".into(), json!(arch));
+        metadata.insert(format!("{arch}.ssm.group_count"), json!(16));
+        metadata.insert(format!("{arch}.ssm.time_step_rank"), json!(32));
+        metadata.insert(format!("{arch}.ssm.inner_size"), json!(4096));
+        metadata.insert(format!("{arch}.ssm.state_size"), json!(128));
+        Checkpoint { shards: Vec::new(), metadata }
+    }
+
+    fn mock_tensor(name: &str, dims: &[i32]) -> Tensor {
+        Tensor { name: name.into(), dims: dims.to_vec(), encoding: Encoding::F32, offset: 0, bytes: 0 }
+    }
+
+    #[test]
+    fn qwen27_gguf_norms_are_never_centered_and_flash_mtp_norms_are_centered() {
+        let q27 = mock_checkpoint("qwen35");
+        for (name, dims) in [
+            ("output_norm.weight", &[5120][..]),
+            ("blk.0.attn_norm.weight", &[5120][..]),
+            ("blk.0.attn_post_norm.weight", &[5120][..]),
+            ("blk.0.ffn_norm.weight", &[5120][..]),
+            ("blk.0.attn_q_norm.weight", &[256][..]),
+            ("blk.0.attn_k_norm.weight", &[256][..]),
+            ("blk.64.nextn.enorm.weight", &[5120][..]),
+            ("blk.64.nextn.hnorm.weight", &[5120][..]),
+            ("blk.64.nextn.shared_head_norm.weight", &[5120][..]),
+        ] {
+            let specs = q27.import_specs(&mock_tensor(name, dims), 64, true).unwrap();
+            assert!(!specs.is_empty(), "expected import spec for {name}");
+            for spec in specs {
+                assert_eq!(
+                    spec.transform.flags & CENTERED,
+                    0,
+                    "qwen35 {name} -> {} must keep 1+w without CENTERED",
+                    spec.name
+                );
+            }
+        }
+
+        let flash = mock_checkpoint("qwen4exp");
+        for (name, expect_centered) in [
+            ("output_hc_norm.weight", true),
+            ("blk.0.attn_norm.weight", true),
+            ("blk.0.ssm_norm.weight", false),
+            ("blk.48.nextn.enorm.weight", true),
+            ("blk.48.nextn.hnorm.weight", true),
+            ("blk.48.nextn.hc_head_norm.weight", true),
+        ] {
+            let specs = flash.import_specs(&mock_tensor(name, &[2048]), 48, true).unwrap();
+            assert!(!specs.is_empty(), "expected import spec for {name}");
+            for spec in specs {
+                assert_eq!(
+                    (spec.transform.flags & CENTERED) != 0,
+                    expect_centered,
+                    "flash {name} -> {} CENTERED mismatch",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_gguf_supports_iq4_nl_lookup_tables_16_ple_heads_and_1d_shared_gate() {
+        let mut q4 = mock_checkpoint("qwen4exp");
+        q4.metadata.insert("qwen4exp.ple.layers".into(), json!([1]));
+        q4.metadata.insert("qwen4exp.ple.ngram_size".into(), json!(3));
+        q4.metadata.insert("qwen4exp.ple.heads_per_ngram".into(), json!(8));
+        assert_eq!(q4.ple_head_count().unwrap(), 16);
+
+        let token_embd = Tensor {
+            name: "token_embd.weight".into(),
+            dims: vec![248320, 2048],
+            encoding: Encoding::Iq4Nl,
+            offset: 0,
+            bytes: 248320 * (2048 / 32) * 18,
+        };
+        let specs = q4.import_specs(&token_embd, 40, false).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "language_model.model.embed_tokens.weight");
+
+        let ple_embd = Tensor {
+            name: "per_layer_token_embd.weight".into(),
+            dims: vec![160003584, 128],
+            encoding: Encoding::Iq4Nl,
+            offset: 0,
+            bytes: 160003584 * (128 / 32) * 18,
+        };
+        let ple_specs = q4.import_specs(&ple_embd, 40, false).unwrap();
+        assert_eq!(ple_specs.len(), 128);
+        assert_eq!(ple_specs[0].dims, vec![1250028, 128]);
+        assert_eq!(ple_specs[127].transform.first_row, 127 * 1250028);
+
+        let gemm_iq4 = Tensor {
+            name: "blk.0.ffn_gate_exps.weight".into(),
+            dims: vec![256, 512, 2048],
+            encoding: Encoding::Iq4Nl,
+            offset: 0,
+            bytes: 0,
+        };
+        assert!(q4.import_specs(&gemm_iq4, 40, false).is_err());
+
+        let out_iq4 = Tensor {
+            name: "output.weight".into(),
+            dims: vec![248320, 2048],
+            encoding: Encoding::Iq4Nl,
+            offset: 0,
+            bytes: 0,
+        };
+        assert!(q4.import_specs(&out_iq4, 40, false).is_err());
+
+        // Skipped draft tensors (mtp = false) or unknown tensors in IQ4_NL are ignored cleanly.
+        let skipped_draft_iq4 = Tensor {
+            name: "blk.40.ffn_gate_exps.weight".into(),
+            dims: vec![256, 512, 2048],
+            encoding: Encoding::Iq4Nl,
+            offset: 0,
+            bytes: 0,
+        };
+        assert!(q4.import_specs(&skipped_draft_iq4, 40, false).unwrap().is_empty());
+        assert!(q4.import_specs(&skipped_draft_iq4, 40, true).is_err());
+
+        let shared_gate = mock_tensor("blk.0.ffn_gate_inp_shexp.weight", &[2048]);
+        let gate_specs = q4.import_specs(&shared_gate, 40, false).unwrap();
+        assert_eq!(gate_specs.len(), 1);
+        assert_eq!(gate_specs[0].name, "language_model.model.layers.0.mlp.shared_expert_gate.weight");
+        assert_eq!(gate_specs[0].dims, vec![1, 2048]);
+    }
+}

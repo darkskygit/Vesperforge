@@ -5,6 +5,7 @@
 #include "flash_hc_v2.hpp"
 #include "flash_prefill_pipeline.hpp"
 #include "text_weights.hpp"
+#include "gguf_repack.hpp"
 #include "flash_decode_moe.hpp"
 #include "text_readout.hpp"
 #include "sampling_readout.hpp"
@@ -29,6 +30,7 @@
 #include "flash_decode_eval.hpp"
 #include "precision.hpp"
 #include "session_transaction.hpp"
+#include "session_snapshot.hpp"
 #include "plan_compare.hpp"
 
 #include <algorithm>
@@ -96,7 +98,11 @@ struct Layer {
 struct Model {
     mutable Weights weights;
     ple_detail::MappedSource ple;
+    std::vector<ple_detail::MappedSource> ple_by_layer;
+    ple_detail::MappedSource ple_standby;
+    std::vector<ple_detail::MappedSource> ple_standby_by_layer;
     glm_mmap_embed::Source glm_embedding;
+    glm_mmap_embed::Source glm_embedding_standby;
     std::vector<Layer> layers;
     uint32_t eos;
     int top_k;
@@ -123,6 +129,13 @@ struct Model {
 
     int width() const { return dense_27b ? qwen35::hidden_size : flash_geom.hidden_size; }
     int stream_count() const { return dense_27b ? 1 : streams; }
+
+    const ple_detail::MappedSource& ple_source(size_t layer_idx) const {
+        if (layer_idx < ple_by_layer.size() && ple_by_layer[layer_idx]) {
+            return ple_by_layer[layer_idx];
+        }
+        return ple;
+    }
 };
 
 struct Cache {
@@ -748,6 +761,16 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         return;
     }
     auto x = embedding(weights, tokens, vision, embedding_name, model.stream_count());
+    if ((decoding || rows <= 16) && !model.dense_27b) {
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            if (model.layers[i].has_ple) {
+                if (const auto& src = model.ple_source(i); src && src.prefetch) {
+                    ple_detail::prefetch(weights, model.layers[i].prefix, tokens, model.eos,
+                                         session.layers[i].ple, src);
+                }
+            }
+        }
+    }
     Array positions(position_ids, {rows, 3}, mx::int32);
     const bool fused_decode_moe = decoding && rows == 1 && !model.dense_27b &&
         mx::default_device() == mx::Device::gpu && [] {
@@ -845,7 +868,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
         } else {
             if (layer.has_ple) {
                 flush_hc();
-                x = x + ple(weights, prefix, x, tokens, model.eos, state.ple, model.ple, decoding);
+                x = x + ple(weights, prefix, x, tokens, model.eos, state.ple, model.ple_source(i), decoding);
             }
             const auto attention_prefix = prefix + ".attn_hyper_connection";
             const auto mlp_prefix = prefix + ".mlp_hyper_connection";
@@ -1234,7 +1257,7 @@ Array prefill_flash_cohort(const Model& model, Array x, std::span<const CohortVi
             additions.reserve(views.size());
             for (const auto& view : views) {
                 additions.push_back(ple(weights, layer.prefix, view.slice(x), view.tokens, model.eos,
-                                        view.session.layers[i].ple, model.ple, false));
+                                        view.session.layers[i].ple, model.ple_source(i), false));
             }
             x = x + mx::concatenate(std::move(additions), 0);
         }
@@ -1940,6 +1963,15 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("Flash MTP verification requires BF16 activations");
     }
+    const int layers = static_cast<int>(model.layers.size());
+    for (int i = 0; i < layers; ++i) {
+        if (model.layers[i].has_ple) {
+            if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                ple_detail::prefetch(w, model.layers[i].prefix, {ids, 2}, model.eos,
+                                     session.layers[i].ple, src);
+            }
+        }
+    }
     const int32_t position_rows[] = {position, position, position,
                                      position + 1, position + 1, position + 1};
     const Array positions(position_rows, {2, 3}, mx::int32);
@@ -1950,7 +1982,6 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
     HcResidual hc_residual;
-    const int layers = static_cast<int>(model.layers.size());
     flash_decode_eval::Pending pending(layers, false);
     std::vector<std::optional<transaction::AttentionMark>> after_first(layers);
     std::vector<std::optional<transaction::PleMark>> ple_after_first(layers);
@@ -1964,27 +1995,24 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
             // Row 1 hashes the history that row 0 leaves.
             const auto ple_prefix = prefix + ".ple.";
             const auto embedding_prefix = ple_prefix + "ple_embedding";
-            if (!state.ple.hash_tables) {
-                state.ple.hash_tables =
-                    ple_detail::read_hash_tables(w, embedding_prefix, model.ple.shard_rows);
-                state.ple.token_history = {model.eos, model.eos};
-            }
+            const auto& ple_src = model.ple_source(static_cast<size_t>(i));
+            ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
             const auto history = state.ple.token_history;
             ple_detail::Step first{Array(0.0f), history};
             ple_detail::Step second{Array(0.0f), history};
             std::optional<Array> embedded;
-            if (model.ple || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
+            if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
                 // Both tokens in one gather/pack and one dequantize (elementwise,
                 // so each row equals its one-token gather). Row 1 hashes the history row 0 leaves.
-                auto both = ple_detail::prepare(w, ple_prefix, {ids, 2}, model.eos, state.ple, model.ple, true);
+                auto both = ple_detail::prepare(w, ple_prefix, {ids, 2}, model.eos, state.ple, ple_src, true);
                 first.token_history = {history[1], ids[0]};
                 second.token_history = both.token_history;
                 embedded = std::move(both.embedded);
                 ++ple_pair_gathers;
             } else {
-                first = ple_detail::prepare(w, ple_prefix, {ids, 1}, model.eos, state.ple, model.ple, true);
+                first = ple_detail::prepare(w, ple_prefix, {ids, 1}, model.eos, state.ple, ple_src, true);
                 state.ple.token_history = first.token_history;
-                second = ple_detail::prepare(w, ple_prefix, {ids + 1, 1}, model.eos, state.ple, model.ple, true);
+                second = ple_detail::prepare(w, ple_prefix, {ids + 1, 1}, model.eos, state.ple, ple_src, true);
                 embedded = mx::concatenate({first.embedded, second.embedded}, 0);
             }
             state.ple.token_history = history;
@@ -2233,6 +2261,17 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("Flash MTP verification requires BF16 activations");
     }
+    const int layers = static_cast<int>(model.layers.size());
+    for (int i = 0; i < layers; ++i) {
+        if (model.layers[i].has_ple) {
+            if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                for (size_t n = 0; n < width; ++n) {
+                    ple_detail::prefetch(w, model.layers[i].prefix, {ids.data() + 2 * n, 2},
+                                         model.eos, lanes[n].session->layers[i].ple, src);
+                }
+            }
+        }
+    }
     const auto* moe_setting = std::getenv("VESPERFORGE_FLASH_DECODE_MOE");
     const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
     const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
@@ -2240,7 +2279,6 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
     HcResidual hc_residual;
-    const int layers = static_cast<int>(model.layers.size());
     flash_decode_eval::Pending pending(layers, false);
     // Row-0 marks per (layer, lane).
     std::vector<std::optional<transaction::AttentionMark>> after_first(layers * width);
@@ -2257,31 +2295,28 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             flush_hc_residual(x, hc_residual);
             const auto ple_prefix = prefix + ".ple.";
             const auto embedding_prefix = ple_prefix + "ple_embedding";
+            const auto& ple_src = model.ple_source(static_cast<size_t>(i));
             std::vector<ple_detail::Step> firsts, seconds;
             std::vector<Array> embedded;
             for (size_t n = 0; n < width; ++n) {
                 auto& state = lanes[n].session->layers[i];
                 const uint32_t* pair = ids.data() + 2 * n;
-                if (!state.ple.hash_tables) {
-                    state.ple.hash_tables =
-                        ple_detail::read_hash_tables(w, embedding_prefix, model.ple.shard_rows);
-                    state.ple.token_history = {model.eos, model.eos};
-                }
+                ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
                 const auto history = state.ple.token_history;
                 ple_detail::Step first{Array(0.0f), history};
                 ple_detail::Step second{Array(0.0f), history};
-                if (model.ple || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
+                if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
                     auto both = ple_detail::prepare(w, ple_prefix, {pair, 2}, model.eos, state.ple,
-                                                    model.ple, true);
+                                                    ple_src, true);
                     first.token_history = {history[1], pair[0]};
                     second.token_history = both.token_history;
                     embedded.push_back(std::move(both.embedded));
                     ++ple_pair_gathers;
                 } else {
-                    first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, model.ple, true);
+                    first = ple_detail::prepare(w, ple_prefix, {pair, 1}, model.eos, state.ple, ple_src, true);
                     state.ple.token_history = first.token_history;
                     second = ple_detail::prepare(w, ple_prefix, {pair + 1, 1}, model.eos, state.ple,
-                                                 model.ple, true);
+                                                 ple_src, true);
                     embedded.push_back(mx::concatenate({first.embedded, second.embedded}, 0));
                 }
                 state.ple.token_history = history;
@@ -2549,6 +2584,16 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
     const int layers = static_cast<int>(model.layers.size());
+    for (int i = 0; i < layers; ++i) {
+        if (model.layers[i].has_ple) {
+            if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                for (size_t lane = 0; lane < width; ++lane) {
+                    ple_detail::prefetch(w, model.layers[i].prefix, {tokens.data() + lane, 1},
+                                         model.eos, lanes[lane].session->layers[i].ple, src);
+                }
+            }
+        }
+    }
     flash_decode_eval::Pending pending(layers, false);
     const auto map_lanes = [width](const Array& rows, auto&& apply) {
         std::vector<Array> results;
@@ -2575,12 +2620,15 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         }
         if (layer.has_ple && share_attention) {
             x = x + flash_batch_attention::ple_project(w, prefix, x, {tokens.data(), width},
-                                                       model.eos, active, model.ple, exact_attention);
+                                                       model.eos, active,
+                                                       model.ple_source(static_cast<size_t>(i)),
+                                                       exact_attention);
             ++flash_batch_counts.shared_ple_by_width[width];
         } else if (layer.has_ple) {
+            const auto& ple_src = model.ple_source(static_cast<size_t>(i));
             x = x + map_lanes(x, [&](size_t lane, const Array& row) {
                 auto& state = lanes[lane].session->layers[i];
-                return ple(w, prefix, row, {tokens.data() + lane, 1}, model.eos, state.ple, model.ple, true);
+                return ple(w, prefix, row, {tokens.data() + lane, 1}, model.eos, state.ple, ple_src, true);
             });
         }
         const auto attn = [&](const Array& mixed) {
@@ -2648,9 +2696,21 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     ++flash_batch_counts.ticks_by_width[width];
 }
 
-void check_projection(const Weights& weights, const std::string& name, int input, int output, int count = 0) {
+void check_projection(const Weights& weights, const std::string& name, int input, int output,
+                      int count = 0, bool allow_iq4_nl = false) {
     const auto& w = weights.get(name + ".weight");
     auto shape = count == 0 ? mx::Shape{output, input} : mx::Shape{count, output, input};
+    if (weights.is_iq4_nl(name)) {
+        if (!allow_iq4_nl || count != 0 || w.dtype() != mx::uint8 || weights.has(name + ".scales") ||
+            input <= 0 || input % iq4_nl::block_elements != 0) {
+            throw std::runtime_error("invalid IQ4_NL checkpoint tensor for " + name);
+        }
+        shape.back() = (input / iq4_nl::block_elements) * iq4_nl::block_bytes;
+        if (w.shape() != shape) {
+            throw std::runtime_error("invalid checkpoint projection shape for " + name);
+        }
+        return;
+    }
     if (weights.has(name + ".scales")) {
         if (w.dtype() != mx::uint32) {
             throw std::runtime_error("invalid packed checkpoint dtype for " + name);
@@ -2660,7 +2720,12 @@ void check_projection(const Weights& weights, const std::string& name, int input
             throw std::runtime_error("invalid affine quantization geometry for " + name);
         }
         shape.back() = input / q.group_size;
-        if (weights.get(name + ".scales").shape() != shape || weights.get(name + ".biases").shape() != shape) {
+        const auto& scales = weights.get(name + ".scales");
+        // Microscaling float modes carry U8 exponent scales and no biases.
+        const bool offsets = weights.affine(name)
+            ? weights.get(name + ".biases").shape() == shape
+            : scales.dtype() == mx::uint8 && !weights.has(name + ".biases");
+        if (scales.shape() != shape || !offsets) {
             throw std::runtime_error("invalid affine quantization scale or bias shape for " + name);
         }
         shape.back() = input * q.bits / 32;
@@ -2753,7 +2818,7 @@ void check_ple(const Weights& w, const std::string& layer, const ple_detail::Map
     }
     for (int shard = 0; shard < ple_detail::shards; ++shard) {
         check_projection(w, ngram + ".ngram_embedding.shards." + std::to_string(shard),
-                         g.ple_head_width, hash.shard_rows);
+                         g.ple_head_width, hash.shard_rows, 0, true);
     }
 }
 
@@ -2867,7 +2932,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
         if (layer.has_ple && !ple_seen) {
             ple_seen = true;
             const auto ple_prefix = prefix + ".ple.";
-            const auto embedded = mx::zeros({rows, model.ple.head_width * ple_detail::heads}, dtype);
+            const auto embedded = mx::zeros({rows, geom.ple_head_width * ple_detail::heads}, dtype);
             const auto keys = w.linear(embedded, ple_prefix + "key_proj", exact);
             const auto values = w.linear(embedded, ple_prefix + "value_proj", exact);
             PleCache ple_cache;
@@ -3060,6 +3125,9 @@ void prewarm_qwen27_decode(const Model& model) {
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, true);
+        if (model.mtp_requested) {
+            (void)vf::qwen27_pair_sdpa::available();
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "vesperforge: Qwen27 decode prewarm failed: %s\n", error.what());
     }
@@ -3171,7 +3239,8 @@ precision::Phase phase_of(uint32_t phase) {
 }
 
 extern "C" {
-int vf_glm_model_new(int group_size, int bits, void** output, char* error, size_t capacity) noexcept {
+int vf_glm_model_new(int group_size, int bits, int mode, void** output, char* error,
+                     size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         vf::mx::set_default_device(vf::mx::Device::gpu);
         // Keep freed expert staging buffers from accumulating beside the packed weights.
@@ -3183,6 +3252,7 @@ int vf_glm_model_new(int group_size, int bits, void** output, char* error, size_
         auto model = std::make_unique<vf::Model>(false, false);
         model->glm.emplace();
         model->weights.defaults = {group_size, bits};
+        model->weights.default_mode = vf::quant_mode(mode);
         *output = model.release();
     });
 }
@@ -3215,7 +3285,8 @@ int vf_glm_model_prefill_options(void* handle, bool sort_experts, bool own_conv_
 }
 
 int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t top_k,
-                      bool normalize_top_k, int group_size, int bits, bool yarn_4x, bool dense_27b,
+                      bool normalize_top_k, int group_size, int bits, int mode, bool yarn_4x,
+                      bool dense_27b,
                       void** output,
                       char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -3226,6 +3297,7 @@ int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t t
         model->top_k = static_cast<int>(top_k);
         model->normalize_top_k = normalize_top_k;
         model->weights.defaults = {group_size, bits};
+        model->weights.default_mode = vf::quant_mode(mode);
         for (size_t i = 0; i < layers; ++i) {
             model->layers.push_back({
                 "language_model.model.layers." + std::to_string(i),
@@ -3246,16 +3318,163 @@ void vf_glm_set_mmap_embedding(void* handle, const uint8_t* weight, const uint8_
     static_cast<vf::Model*>(handle)->glm_embedding = {weight, scales, biases};
 }
 
-void vf_text_set_ple_source(void* model, const void* tables, size_t shard_rows,
-                            vf::ple_detail::PackRows pack) noexcept {
-    auto& m = *static_cast<vf::Model*>(model);
-    m.ple = {tables, shard_rows, pack, m.flash_geom.ple_head_width};
+void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
+                                 vf::glm_mmap_embed::StreamLookup stream_lookup,
+                                 bool active) noexcept {
+    auto& m = *static_cast<vf::Model*>(handle);
+    m.glm_embedding_standby = {nullptr, nullptr, nullptr, stream_tables, stream_lookup};
+    if (active) {
+        m.glm_embedding = m.glm_embedding_standby;
+    }
 }
 
-int vf_text_quantization(void* model, const char* name, int group_size, int bits,
+void vf_text_set_ple_source(void* model, const void* tables, size_t shard_rows,
+                            vf::ple_detail::PackRows pack, int group_size = 32) noexcept {
+    auto& m = *static_cast<vf::Model*>(model);
+    m.ple = {tables, shard_rows, pack, m.flash_geom.ple_head_width, group_size, 4, nullptr};
+}
+
+void vf_text_set_ple_stream_layer(void* model, size_t layer_idx, const void* tables,
+                                  size_t shard_rows, int head_width, int group_size, int bits,
+                                  vf::ple_detail::PackRows pack,
+                                  vf::ple_detail::PrefetchRows prefetch,
+                                  bool active) noexcept {
+    auto& m = *static_cast<vf::Model*>(model);
+    const vf::ple_detail::MappedSource src{tables, shard_rows, pack, head_width, group_size, bits, prefetch};
+    if (m.ple_standby_by_layer.size() <= layer_idx) {
+        m.ple_standby_by_layer.resize(layer_idx + 1);
+    }
+    m.ple_standby_by_layer[layer_idx] = src;
+    if (!m.ple_standby) {
+        m.ple_standby = src;
+    }
+    if (active) {
+        if (m.ple_by_layer.size() <= layer_idx) {
+            m.ple_by_layer.resize(layer_idx + 1);
+        }
+        m.ple_by_layer[layer_idx] = src;
+        if (!m.ple) {
+            m.ple = src;
+        }
+    }
+}
+
+uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
+    if (!handle) {
+        return 0;
+    }
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    const auto& tensors = model.weights.tensors;
+    uint64_t total = 0;
+    auto add_if_present = [&](const std::string& name) {
+        if (auto it = tensors.find(name); it != tensors.end()) {
+            total += static_cast<uint64_t>(it->second.nbytes());
+        }
+    };
+    if (model.glm) {
+        const auto base = std::string(vf::glm53::trunk) + "embed_tokens";
+        for (const char* comp : {".weight", ".scales", ".biases"}) {
+            add_if_present(base + comp);
+        }
+        return total;
+    }
+    for (const auto& layer : model.layers) {
+        if (!layer.has_ple) {
+            continue;
+        }
+        const auto shard_prefix = layer.prefix + ".ple.ple_embedding.ngram_embedding.shards.";
+        for (int shard = 0; shard < vf::ple_detail::shards; ++shard) {
+            const auto key = shard_prefix + std::to_string(shard);
+            for (const char* comp : {".weight", ".scales", ".biases"}) {
+                add_if_present(key + comp);
+            }
+        }
+    }
+    return total;
+}
+
+int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
+                                  char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle) {
+            throw std::invalid_argument("null model handle for table eviction");
+        }
+        auto& model = *static_cast<vf::Model*>(handle);
+        if (vf::mx::default_device() == vf::mx::Device::gpu) {
+            vf::mx::synchronize(vf::mx::default_stream(vf::mx::Device::gpu));
+        } else {
+            vf::mx::synchronize();
+        }
+        if (model.glm && model.glm_embedding_standby) {
+            model.glm_embedding = model.glm_embedding_standby;
+        }
+        if (model.ple_standby) {
+            model.ple = model.ple_standby;
+        }
+        if (!model.ple_standby_by_layer.empty()) {
+            if (model.ple_by_layer.size() < model.ple_standby_by_layer.size()) {
+                model.ple_by_layer.resize(model.ple_standby_by_layer.size());
+            }
+            for (size_t i = 0; i < model.ple_standby_by_layer.size(); ++i) {
+                if (model.ple_standby_by_layer[i]) {
+                    model.ple_by_layer[i] = model.ple_standby_by_layer[i];
+                }
+            }
+        }
+        ++model.weights.resident_ple_epoch;
+
+        auto& tensors = model.weights.tensors;
+        uint64_t freed = 0;
+        auto erase_if_present = [&](const std::string& name) {
+            if (auto it = tensors.find(name); it != tensors.end()) {
+                freed += static_cast<uint64_t>(it->second.nbytes());
+                tensors.erase(it);
+            }
+        };
+        if (model.glm && model.glm_embedding) {
+            const auto base = std::string(vf::glm53::trunk) + "embed_tokens";
+            for (const char* comp : {".weight", ".scales", ".biases"}) {
+                erase_if_present(base + comp);
+            }
+        }
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            if (!model.layers[i].has_ple || !model.ple_source(i)) {
+                continue;
+            }
+            const auto shard_prefix =
+                model.layers[i].prefix + ".ple.ple_embedding.ngram_embedding.shards.";
+            for (int shard = 0; shard < vf::ple_detail::shards; ++shard) {
+                const auto key = shard_prefix + std::to_string(shard);
+                for (const char* comp : {".weight", ".scales", ".biases"}) {
+                    erase_if_present(key + comp);
+                }
+            }
+        }
+        vf::mx::clear_cache();
+        if (evicted_bytes) {
+            *evicted_bytes = freed;
+        }
+    });
+}
+
+int vf_text_quantization(void* model, const char* name, int group_size, int bits, int mode,
                          char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        static_cast<vf::Model*>(model)->weights.overrides.emplace(name, vf::Quant{group_size, bits});
+        auto& weights = static_cast<vf::Model*>(model)->weights;
+        weights.overrides.insert_or_assign(name, vf::Quant{group_size, bits});
+        weights.modes.insert_or_assign(name, vf::quant_mode(mode));
+    });
+}
+
+// Move tensors that the load-time converter produced into the model.
+int vf_text_adopt_tensors(void* model, void* batch, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(model)->weights;
+        auto& source = static_cast<vf::TensorBatch*>(batch)->tensors;
+        for (auto& [name, tensor] : source) {
+            vf::insert_tensor(weights, name, std::move(tensor));
+        }
+        source.clear();
     });
 }
 
@@ -3270,17 +3489,58 @@ int vf_text_load_shard(void* model, const char* path, const char* const* names, 
                 if (node.empty()) {
                     throw std::runtime_error(std::string("missing indexed tensor ") + names[i] + " in " + path);
                 }
-                if (!weights.insert(std::move(node)).inserted) {
-                    throw std::runtime_error(std::string("duplicate text tensor ") + names[i]);
-                }
+                vf::insert_tensor(static_cast<vf::Model*>(model)->weights, names[i],
+                                  std::move(node.mapped()));
             }
         } else {
             for (auto& [name, array] : source) {
                 if (vf::text_name(name, static_cast<vf::Model*>(model)->mtp_requested)) {
-                    weights.emplace(name, std::move(array));
+                    weights.emplace(name, vf::ingest_tensor(std::move(array)));
                 }
             }
         }
+    });
+}
+
+int vf_gguf_load_tensor(void* handle, int fd, uint64_t offset, uint32_t encoding,
+                        const int32_t* input, size_t input_rank, const int32_t* output,
+                        size_t output_rank, const vf::gguf::Transform* transform,
+                        const char* name, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto head = std::string_view(name);
+        auto packed = vf::gguf::repack(fd, offset, vf::mx::Shape(input, input + input_rank),
+            vf::mx::Shape(output, output + output_rank), vf::gguf::Encoding(encoding),
+            head == "lm_head.weight" || head == "language_model.lm_head.weight", *transform);
+        vf::gguf::insert(static_cast<vf::Model*>(handle)->weights, name, std::move(packed));
+    });
+}
+
+int vf_gguf_join(void* handle, const char* target, const char* first, const char* second,
+                 bool mla, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(handle)->weights;
+        vf::gguf::combine(weights, target, first, second, mla);
+    });
+}
+
+int vf_gguf_tie_output(void* handle, const char* head, const char* embedding,
+                       char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::gguf::tie_output(static_cast<vf::Model*>(handle)->weights, head, embedding);
+    });
+}
+
+int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
+                    int length, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::gguf::insert(static_cast<vf::Model*>(handle)->weights, name,
+                        {vf::Array(values, {length}, vf::mx::int64), {}, {}, 0, 0});
+    });
+}
+
+int vf_gguf_cache(void* handle, const char* path, bool load, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::gguf::cache_weights(static_cast<vf::Model*>(handle)->weights, path, load);
     });
 }
 
@@ -3290,10 +3550,15 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),
             [](const auto& entry) { return entry.first.ends_with(".fast.weight"); });
+        // The MTP heads read affine biases directly, so they need affine or float weights.
+        if (model.mtp_requested && !weights.all_affine()) {
+            throw std::runtime_error("MTP needs affine or unquantized weights");
+        }
         if (model.glm) {
             const auto prefix = std::string(vf::glm53::trunk);
             if (!model.glm_embedding) {
-                vf::check_projection(weights, prefix + "embed_tokens", vf::glm53::hidden, vf::glm53::vocabulary);
+                vf::check_projection(weights, prefix + "embed_tokens", vf::glm53::hidden,
+                                     vf::glm53::vocabulary, 0, true);
             }
             vf::check_projection(weights, "lm_head", vf::glm53::hidden, vf::glm53::vocabulary);
             vf::check_shape(weights, prefix + "norm.weight", {vf::glm53::hidden});
@@ -3303,6 +3568,7 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             return;
         }
+        vf::normalize_qwen_weights(weights, model.dense_27b);
         if (!model.dense_27b) {
             // Without an explicit vf_flash_geometry_config (C callers, tests), recognize
             // Qwen4-35B-A3B by its 4 x 2048 final mixer norm.
@@ -3319,10 +3585,21 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             if (!model.flash_geom.is_80b() && !model.flash_geom.is_a3b()) {
                 throw std::runtime_error("unsupported Flash geometry");
             }
-            model.ple.head_width = model.flash_geom.ple_head_width;
+            if (model.ple) {
+                model.ple.head_width = model.flash_geom.ple_head_width;
+            }
+            if (model.ple_standby) {
+                model.ple_standby.head_width = model.flash_geom.ple_head_width;
+            }
+            for (auto& src : model.ple_by_layer) {
+                if (src) src.head_width = model.flash_geom.ple_head_width;
+            }
+            for (auto& src : model.ple_standby_by_layer) {
+                if (src) src.head_width = model.flash_geom.ple_head_width;
+            }
         }
         const int width = model.width();
-        vf::check_projection(weights, vf::embedding_name, width, vf::vocabulary);
+        vf::check_projection(weights, vf::embedding_name, width, vf::vocabulary, 0, true);
         vf::check_projection(weights, vf::head_name, width, vf::vocabulary);
         if (model.dense_27b) {
             vf::check_shape(weights, vf::qwen35::norm_name, {width});
@@ -3347,15 +3624,19 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         }
         const auto& geom = model.flash_geom;
         vf::check_hc(weights, vf::mixer_name, false, geom);
-        bool has_ple = false;
-        for (const auto& layer : model.layers) {
+        bool has_resident_ple = false;
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            const auto& layer = model.layers[i];
             const auto& prefix = layer.prefix;
             vf::check_hc(weights, prefix + ".attn_hyper_connection", true, geom);
             vf::check_hc(weights, prefix + ".mlp_hyper_connection", true, geom);
             vf::check_attention(weights, layer, width, false, geom);
             if (layer.has_ple) {
-                vf::check_ple(weights, prefix, model.ple, geom);
-                has_ple = true;
+                const auto& ple_src = model.ple_source(i);
+                vf::check_ple(weights, prefix, ple_src, geom);
+                if (!ple_src) {
+                    has_resident_ple = true;
+                }
             }
             vf::check_flash_moe(weights, prefix, geom.experts, geom);
         }
@@ -3366,16 +3647,16 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
         }
         // Make the resident PLE shards host-addressable at load, so the first request's second
-        // decode token does not pay their one-time evaluation. One PLE layer per Flash model.
-        if (has_ple && !model.ple && vf::ple_detail::packed_row_enabled() &&
+        // decode token does not pay their one-time evaluation.
+        if (has_resident_ple && vf::ple_detail::packed_row_enabled() &&
             vf::mx::default_device() == vf::mx::Device::gpu) {
-            for (const auto& layer : model.layers) {
-                if (layer.has_ple) {
+            for (size_t i = 0; i < model.layers.size(); ++i) {
+                if (model.layers[i].has_ple && !model.ple_source(i)) {
                     // Evaluates the shard tensors once; sessions then only index them.
                     std::optional<vf::ple_detail::HostShardCache> shards;
                     vf::ple_detail::ensure_host_shards(
-                        weights, layer.prefix + ".ple.ple_embedding.ngram_embedding.shards.", shards);
-                    break;
+                        weights, model.layers[i].prefix + ".ple.ple_embedding.ngram_embedding.shards.",
+                        shards);
                 }
             }
         }
@@ -4446,4 +4727,47 @@ extern "C" void vf_fused_kernel_counts(uint64_t* out) noexcept {
     out[9] = vf::ple_pair_gathers;
     out[10] = vf::verify_device_readouts;
     out[11] = vf::glm_hc_prefill::counts.stock_tree;
+}
+
+// Snapshot export at `length` tokens: one sink call per block end in `ends` (kind 0), then
+// the anchor (kind 1) when asked. A sink that returns false stops the export.
+extern "C" int vf_text_session_snapshot_export(
+    void* handle, uint64_t length, const uint64_t* ends, size_t count, bool anchor,
+    bool (*sink)(void* user, uint32_t kind, uint64_t end, const uint8_t* data, size_t size), void* user,
+    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !sink || (count && !ends)) {
+            throw std::invalid_argument("invalid snapshot export arguments");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        vf::snapshot::export_session(session, static_cast<int64_t>(length), {ends, count}, anchor,
+            [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
+                return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
+            });
+    });
+}
+
+// Reset the session and rebuild it at `length` tokens from `count` block records (in order)
+// and one anchor. A failed import leaves a reset session.
+extern "C" int vf_text_session_snapshot_import(
+    void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
+    const uint8_t* anchor, size_t anchor_size, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !anchor || (count && (!blocks || !sizes))) {
+            throw std::invalid_argument("invalid snapshot import arguments");
+        }
+        auto& session = *static_cast<vf::Session*>(handle);
+        std::vector<std::span<const uint8_t>> records;
+        records.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            records.emplace_back(blocks[i], sizes[i]);
+        }
+        session.reset();
+        try {
+            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size});
+        } catch (...) {
+            session.reset();
+            throw;
+        }
+    });
 }

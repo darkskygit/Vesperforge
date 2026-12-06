@@ -67,13 +67,20 @@ fn main() {
     for (binary, symbol) in [
         ("vesperforge", "_vf_glm_wired_limits"),
         ("vesperforge", "_vf_vision_encode"),
+        ("vesperforge", "_vf_gguf_load_tensor"),
         ("vesperforge-bench", "_vf_bench_memory"),
         ("vesperforge-check", "_vf_vision_encode"),
     ] {
         println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
     }
     for binary in ["vesperforge", "vesperforge-bench", "vesperforge-check", "vesperforge-quality"] {
-        for symbol in ["_vf_text_decode", "_vf_text_forward", "_vf_text_session_new"] {
+        for symbol in [
+            "_vf_text_decode",
+            "_vf_text_forward",
+            "_vf_text_session_new",
+            "_vf_text_set_ple_source",
+            "_vf_glm_set_mmap_embedding",
+        ] {
             println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
         }
     }

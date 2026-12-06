@@ -197,15 +197,35 @@ fn metal_size(selector: &std::ffi::CStr) -> Option<u64> {
         .then(|| unsafe { objc_msgSend(device, sel_registerName(selector.as_ptr())) })
 }
 
-#[doc(hidden)]
-pub fn wired_limits() -> Option<[u64; 4]> {
-    let recommended = metal_size(c"recommendedMaxWorkingSetSize")?;
-    let system = system_vm(host())?;
+fn available_bytes(system: &libc::vm_statistics64) -> u64 {
     let free_and_inactive = u64::from(system.free_count) + u64::from(system.inactive_count);
     let free_and_file_cache = u64::from(system.free_count.saturating_sub(system.speculative_count))
         + u64::from(system.external_page_count);
-    let available = free_and_inactive.max(free_and_file_cache) * page_size();
+    free_and_inactive.max(free_and_file_cache) * page_size()
+}
+
+/// Fast live host memory headroom and XNU VM pressure level `(reclaimable_bytes, pressure)`.
+pub fn live_memory_pressure() -> Option<(u64, u64)> {
+    let system = system_vm(host())?;
+    let available = available_bytes(&system);
     let pressure = int_sysctl(c"kern.memorystatus_vm_pressure_level")? as u64;
+    (available > 0).then_some((available, pressure))
+}
+
+/// Fast live MLX GPU allocation `(active + cache, recommended_max_working_set_bytes)`.
+pub fn live_metal_headroom() -> Option<(u64, u64)> {
+    static RECOMMENDED: OnceLock<Option<u64>> = OnceLock::new();
+    let recommended = (*RECOMMENDED.get_or_init(|| metal_size(c"recommendedMaxWorkingSetSize")))?;
+    let (mut active, mut peak, mut cache) = (0_u64, 0_u64, 0_u64);
+    // SAFETY: vf_mlx_memory synchronously writes the three MLX allocator counters.
+    unsafe { vf_mlx_memory(&mut active, &mut peak, &mut cache) };
+    (recommended > 0).then_some((active.saturating_add(cache), recommended))
+}
+
+#[doc(hidden)]
+pub fn wired_limits() -> Option<[u64; 4]> {
+    let recommended = metal_size(c"recommendedMaxWorkingSetSize")?;
+    let (available, pressure) = live_memory_pressure()?;
     let override_mb = int_sysctl(c"iogpu.wired_limit_mb")?.max(0) as u64;
     (recommended > 0 && available > 0).then_some([
         recommended,

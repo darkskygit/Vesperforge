@@ -7,11 +7,15 @@ use std::path::{Path, PathBuf};
 
 use minijinja::{AutoEscape, Environment, ErrorKind, context};
 use serde_json::{Value, json};
+use tokenizers::models::bpe::{BPE, Vocab};
+use tokenizers::pre_tokenizers::{byte_level::ByteLevel, sequence::Sequence};
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{
-    Encoding, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer,
+    AddedToken, Encoding, OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer,
     SplitDelimiterBehavior, Tokenizer,
 };
+
+use vesperforge::gguf::{self, Checkpoint};
 
 pub type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -42,6 +46,73 @@ impl EncodedIds {
 }
 
 impl ChatTokenizer {
+    fn from_gguf(checkpoint: &Checkpoint, tokens: &[&str]) -> CliResult<Self> {
+        if checkpoint.get("tokenizer.ggml.model") != "gpt2" {
+            return Err("GGUF tokenizer must use byte-level BPE".into());
+        }
+        let pre = checkpoint.get("tokenizer.ggml.pre").as_str().unwrap_or("gpt-2");
+        if tokens.len() == QWEN4_BASE_TOKENS + QWEN4_SPECIAL_SLOTS
+            && (pre == "qwen4" || matches!(checkpoint.architecture(), "qwen4" | "qwen4moe" | "qwen4exp"))
+        {
+            return Ok(Self::Tiktoken(Qwen4Tiktoken::from_gguf(tokens, QWEN4_BASE_TOKENS)?));
+        }
+        let vocab: Vocab = tokens.iter().enumerate().map(|(id, token)| (token.to_string(), id as u32)).collect();
+        if vocab.len() != tokens.len() {
+            return Err("Duplicate token in GGUF vocabulary".into());
+        }
+        let merges = checkpoint.strings("tokenizer.ggml.merges")?
+            .into_iter()
+            .map(|merge| merge.split_once(' ').filter(|(left, right)| {
+                !left.is_empty() && !right.is_empty() && !right.contains(' ')
+            }).map(|(left, right)| (left.to_owned(), right.to_owned())).ok_or("Invalid GGUF BPE merge"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .ignore_merges(matches!(pre, "qwen4" | "glm4" | "glm5"))
+            .build()?;
+        let mut tokenizer = Tokenizer::new(bpe);
+        let mut byte_level = ByteLevel::new(
+            checkpoint.get("tokenizer.ggml.add_space_prefix").as_bool().unwrap_or(false),
+            false,
+            true,
+        );
+        match pre {
+            "gpt-2" | "gpt2" | "default" => {
+                tokenizer.with_pre_tokenizer(Some(byte_level));
+            }
+            "qwen35" | "qwen4" | "qwen2" | "glm4" | "glm5" | "chatglm-bpe" => {
+                let pattern = match pre {
+                    "qwen35" | "qwen4" => QWEN4_PATTERN.to_owned(),
+                    _ => {
+                        let digits = if pre == "qwen2" { r"\p{N}" } else { r"\p{N}{1,3}" };
+                        format!(r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^
+\p{{L}}\p{{N}}]?\p{{L}}+|{digits}| ?[^\s\p{{L}}\p{{N}}]+[
+]*|\s*[
+]+|\s+(?!\S)|\s+")
+                    }
+                };
+                byte_level = byte_level.use_regex(false);
+                let split = Split::new(SplitPattern::Regex(pattern), SplitDelimiterBehavior::Isolated, false)?;
+                tokenizer.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), byte_level.into()])));
+            }
+            _ => return Err(format!("Unsupported GGUF pre-tokenizer {pre}").into()),
+        }
+        tokenizer.with_decoder(Some(byte_level));
+        if !checkpoint.get("tokenizer.ggml.token_type").is_null() {
+            let types = checkpoint.get("tokenizer.ggml.token_type").as_array()
+                .filter(|types| types.len() == tokens.len())
+                .ok_or("Invalid GGUF token type table")?;
+            let mut special = Vec::new();
+            for (token, kind) in tokens.iter().zip(types) {
+                if matches!(kind.as_i64(), Some(3 | 4)) {
+                    special.push(AddedToken::from(*token, true));
+                }
+            }
+            tokenizer.add_special_tokens(&special);
+        }
+        Ok(Self::Hf(tokenizer))
+    }
+
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> CliResult<EncodedIds> {
         Ok(match self {
             Self::Hf(tokenizer) => EncodedIds::Hf(tokenizer.encode(text, add_special_tokens)?),
@@ -205,6 +276,47 @@ impl Qwen4Tiktoken {
             special,
             split,
         })
+    }
+
+    fn from_gguf(vocabulary: &[&str], base_count: usize) -> CliResult<Self> {
+        let mut byte_mapping = [None; 512];
+        for code in ByteLevel::alphabet() {
+            let bytes = vesperforge::grammar::byte_level_decode(&code.to_string()).unwrap();
+            byte_mapping[code as usize] = Some(bytes[0]);
+        }
+        let mut ranks = HashMap::with_capacity(base_count);
+        let mut tokens = Vec::with_capacity(vocabulary.len());
+        let mut special = HashMap::with_capacity(vocabulary.len() - base_count);
+        for (rank, &token) in vocabulary.iter().enumerate() {
+            if token.is_empty() {
+                return Err(format!("Empty GGUF token at rank {rank}").into());
+            }
+            let bytes = if rank < base_count {
+                let bytes = token.chars()
+                    .map(|code| byte_mapping.get(code as usize).copied().flatten())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| format!("Invalid byte-level GGUF token at rank {rank}"))?;
+                if ranks.insert(bytes.clone(), rank as u32).is_some() {
+                    return Err(format!("Duplicate GGUF token at rank {rank}").into());
+                }
+                bytes
+            } else {
+                if special.insert(token.to_owned(), rank as u32).is_some() {
+                    return Err(format!("Duplicate GGUF special token at rank {rank}").into());
+                }
+                token.as_bytes().to_vec()
+            };
+            tokens.push(bytes);
+        }
+        if (0..=u8::MAX).any(|byte| !ranks.contains_key(&[byte][..])) {
+            return Err("GGUF tiktoken vocabulary is missing a byte token".into());
+        }
+        let split = Split::new(
+            SplitPattern::Regex(QWEN4_PATTERN.to_owned()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )?;
+        Ok(Self { ranks, tokens, special, split })
     }
 
     fn token_bytes(&self, id: u32, skip_special: bool) -> CliResult<&[u8]> {
@@ -376,10 +488,14 @@ pub struct Chat {
     pub eos_token_ids: Vec<u32>,
     template: ChatTemplate,
     image_token: &'static str,
+    gguf_tokens: Option<(Option<String>, String)>,
 }
 
 impl Chat {
     pub fn load(model: &Path) -> CliResult<Self> {
+        if gguf::is_gguf(model) {
+            return Self::from_gguf(model, &Checkpoint::open(model)?);
+        }
         let tokenizer_config_path = model.join("tokenizer_config.json");
         let tokenizer_config = read_optional_json(&tokenizer_config_path)?;
         let generation_config = read_optional_json(&model.join("generation_config.json"))?;
@@ -428,11 +544,33 @@ impl Chat {
             tokenizer,
             eos_token_ids,
             template,
+            gguf_tokens: None,
             image_token: if config["model_type"] == "glm5_next" {
                 "<|image|>"
             } else {
                 "<|image_pad|>"
             },
+        })
+    }
+
+    pub(crate) fn from_gguf(path: &Path, checkpoint: &Checkpoint) -> CliResult<Self> {
+        let tokens = checkpoint.strings("tokenizer.ggml.tokens")?;
+        let tokenizer = ChatTokenizer::from_gguf(checkpoint, &tokens)?;
+        let template = match checkpoint.get("tokenizer.chat_template").as_str() {
+            Some(template) => ChatTemplate::Jinja(template.to_owned(), path.to_owned()),
+            None if matches!(tokenizer, ChatTokenizer::Tiktoken(_)) => ChatTemplate::Qwen4,
+            None => return Err("GGUF has no embedded chat template".into()),
+        };
+        let eos_token_ids = checkpoint.eos_ids()?;
+        let bos_id = checkpoint.get("tokenizer.ggml.bos_token_id").as_u64();
+        let bos = bos_id.and_then(|id| tokens.get(id as usize)).map(|token| token.to_string());
+        let eos = tokens[eos_token_ids[0] as usize].to_owned();
+        Ok(Self {
+            tokenizer,
+            eos_token_ids,
+            template,
+            gguf_tokens: Some((bos, eos)),
+            image_token: if checkpoint.is_glm() { "<|image|>" } else { "<|image_pad|>" },
         })
     }
 
@@ -494,20 +632,6 @@ impl Chat {
         image_count: usize,
         thinking: bool,
     ) -> CliResult<String> {
-        let mut environment = Environment::new();
-        environment.set_auto_escape_callback(|_| AutoEscape::None);
-        environment.set_trim_blocks(true);
-        environment.set_lstrip_blocks(true);
-        environment
-            .set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        environment.add_function("raise_exception", |message: String| {
-            Err::<String, _>(minijinja::Error::new(ErrorKind::InvalidOperation, message))
-        });
-
-        let name = path.to_string_lossy();
-        environment.add_template(&name, template)?;
-        let template = environment.get_template(&name)?;
-
         let mut messages = Vec::new();
         if let Some(system) = system {
             messages.push(json!({ "role": "system", "content": system }));
@@ -521,13 +645,87 @@ impl Chat {
         };
         messages.push(json!({ "role": "user", "content": content }));
 
-        Ok(template.render(context! {
+        self.render_jinja_messages(template, path, &messages, thinking)
+    }
+
+    fn render_jinja_messages(
+        &self, template: &str, path: &Path, messages: &[Value], thinking: bool,
+    ) -> CliResult<String> {
+        let mut environment = Environment::new();
+        environment.set_auto_escape_callback(|_| AutoEscape::None);
+        environment.set_trim_blocks(true);
+        environment.set_lstrip_blocks(true);
+        environment
+            .set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        environment.add_function("raise_exception", |message: String| {
+            Err::<String, _>(minijinja::Error::new(ErrorKind::InvalidOperation, message))
+        });
+
+        let name = path.to_string_lossy();
+        let normalized = normalize_jinja_generation_tags(template);
+        environment.add_template(&name, &normalized)?;
+        let template = environment.get_template(&name)?;
+
+        let context = context! {
             messages => messages,
             add_generation_prompt => true,
             add_vision_id => false,
             enable_thinking => thinking,
-        })?)
+        };
+        Ok(if let Some((bos_token, eos_token)) = &self.gguf_tokens {
+            template.render(context! { bos_token, eos_token, ..context })?
+        } else {
+            template.render(context)?
+        })
     }
+}
+
+fn normalize_jinja_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
+    if !template.contains("generation") {
+        return std::borrow::Cow::Borrowed(template);
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{%") {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        let Some(close) = after_open.find("%}") else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let inner = &after_open[..close];
+        let (lead, body) = match inner.as_bytes().first() {
+            Some(b'-' | b'+') => (&inner[..1], &inner[1..]),
+            _ => ("", inner),
+        };
+        let (body, trail) = match body.as_bytes().last() {
+            Some(b'-' | b'+') => (&body[..body.len() - 1], &body[body.len() - 1..]),
+            _ => (body, ""),
+        };
+        match body.trim() {
+            "generation" => {
+                out.push_str("{%");
+                out.push_str(lead);
+                out.push_str(" if true ");
+                out.push_str(trail);
+                out.push_str("%}");
+            }
+            "endgeneration" => {
+                out.push_str("{%");
+                out.push_str(lead);
+                out.push_str(" endif ");
+                out.push_str(trail);
+                out.push_str("%}");
+            }
+            _ => {
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+        }
+        rest = &after_open[close + 2..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 fn read_optional_json(path: &Path) -> CliResult<Value> {
@@ -702,6 +900,21 @@ mod tests {
             .collect();
         assert_eq!(streamed, "é�a");
         assert!(tokenizer.decode(&[536], true).is_err());
+    }
+
+    #[test]
+    fn jinja_generation_tags_preserve_whitespace_and_render() {
+        let raw = "prefix\n        {%- generation -%}\nhello {{ name }}\n        {%- endgeneration -%}\n# generation literal";
+        let normalized = normalize_jinja_generation_tags(raw);
+        assert!(normalized.contains("{%- if true -%}"));
+        assert!(normalized.contains("{%- endif -%}"));
+        assert!(normalized.contains("# generation literal"));
+        let mut env = Environment::new();
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.add_template("t", &normalized).unwrap();
+        let rendered = env.get_template("t").unwrap().render(context! { name => "world" }).unwrap();
+        assert_eq!(rendered, "prefixhello world# generation literal");
     }
 
     #[test]

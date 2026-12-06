@@ -122,7 +122,9 @@ struct HostShardEntry {
 struct HostShardCache {
     const Weights* owner = nullptr;
     std::string prefix;
+    uint64_t epoch = 0;
     bool valid = false;
+    bool iq4_nl = false;
     int head_width = ple_detail::head_width;
     int bits = 0;
     int group_size = 0;
@@ -166,12 +168,16 @@ inline const HostShardCache* ensure_host_shards(const Weights& weights,
                                                 const std::string& shard_prefix,
                                                 std::optional<HostShardCache>& slot) {
     if (slot && slot->owner == &weights && slot->prefix == shard_prefix) {
-        return slot->valid ? &*slot : nullptr;
+        if (slot->epoch == weights.resident_ple_epoch) {
+            return slot->valid ? &*slot : nullptr;
+        }
+        slot.reset();
     }
 
     HostShardCache cache;
     cache.owner = &weights;
     cache.prefix = shard_prefix;
+    cache.epoch = weights.resident_ple_epoch;
 
     std::array<const Array*, shards> w_ptrs{};
     std::array<const Array*, shards> s_ptrs{};
@@ -180,12 +186,45 @@ inline const HostShardCache* ensure_host_shards(const Weights& weights,
 
     for (int shard = 0; shard < shards; ++shard) {
         const auto key = shard_prefix + std::to_string(shard);
-        if (!weights.has(key + ".weight") || !weights.has(key + ".scales") ||
-            !weights.has(key + ".biases")) {
+        if (!weights.has(key + ".weight")) {
+            slot = std::move(cache);
+            return nullptr;
+        }
+        const bool shard_iq4 = weights.is_iq4_nl(key);
+        if (shard == 0) {
+            cache.iq4_nl = shard_iq4;
+        } else if (shard_iq4 != cache.iq4_nl) {
             slot = std::move(cache);
             return nullptr;
         }
         const auto& w = weights.get(key + ".weight");
+        if (shard_iq4) {
+            if (weights.has(key + ".scales") || weights.has(key + ".biases") ||
+                w.ndim() != 2 || w.dtype() != mx::uint8 ||
+                w.shape(0) <= 0 || w.shape(1) <= 0 ||
+                w.shape(1) % iq4_nl::block_bytes != 0 ||
+                !supported_head_width((w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements)) {
+                slot = std::move(cache);
+                return nullptr;
+            }
+            const int width = (w.shape(1) / iq4_nl::block_bytes) * iq4_nl::block_elements;
+            if (shard == 0) {
+                cache.head_width = width;
+                cache.packed_cols = w.shape(1);
+            } else if (w.shape(1) != cache.packed_cols) {
+                slot = std::move(cache);
+                return nullptr;
+            }
+            if (!w.is_available() || w.has_primitive()) {
+                pending_eval.push_back(w);
+            }
+            w_ptrs[shard] = &w;
+            continue;
+        }
+        if (!weights.has(key + ".scales") || !weights.has(key + ".biases")) {
+            slot = std::move(cache);
+            return nullptr;
+        }
         const auto& s = weights.get(key + ".scales");
         const auto& b = weights.get(key + ".biases");
         const auto q = weights.quant(key);
@@ -252,6 +291,13 @@ inline const HostShardCache* ensure_host_shards(const Weights& weights,
         auto& entry = cache.entries[shard];
         entry.rows = w_ptrs[shard]->shape(0);
         entry.weight = extract(*w_ptrs[shard], entry.weight_row_bytes);
+        if (cache.iq4_nl) {
+            if (!entry.weight) {
+                slot = std::move(cache);
+                return nullptr;
+            }
+            continue;
+        }
         entry.scales = extract(*s_ptrs[shard], entry.scale_row_bytes);
         entry.biases = extract(*b_ptrs[shard], entry.bias_row_bytes);
         if (!entry.weight || !entry.scales || !entry.biases) {
@@ -300,6 +346,21 @@ inline std::optional<Array> host_packed_rows(const Weights& weights, const std::
     }
 
     const int count = pos;
+    if (cache->iq4_nl) {
+        const size_t total_values = static_cast<size_t>(count) * static_cast<size_t>(cache->head_width);
+        Array out(mx::allocator::malloc(total_values * sizeof(mx::bfloat16_t)),
+                  {static_cast<int>(tokens.size()), heads * cache->head_width}, mx::bfloat16);
+        auto* dst = out.data<mx::bfloat16_t>();
+        for (int i = 0; i < count; ++i) {
+            const auto& entry = cache->entries[locs[i].shard];
+            const size_t row = static_cast<size_t>(locs[i].row);
+            iq4_nl::dequantize_row_cpu(entry.weight + row * entry.weight_row_bytes,
+                                       cache->head_width,
+                                       dst + static_cast<size_t>(i) * static_cast<size_t>(cache->head_width));
+        }
+        history = next_history;
+        return out;
+    }
     const size_t packed_row_bytes = static_cast<size_t>(cache->packed_cols) * sizeof(uint32_t);
     const size_t group_row_bytes = static_cast<size_t>(cache->group_cols) * cache->scales_dtype.size();
 
@@ -429,19 +490,26 @@ typedef bool (*VfPlePackRows)(const void* tables, const vf::ple_detail::Hash* ha
                               const uint32_t* tokens, size_t count, uint32_t eos,
                               uint32_t* history_two, uint8_t* weight, uint8_t* scales,
                               uint8_t* biases);
+typedef void (*VfPlePrefetchRows)(const void* tables, const vf::ple_detail::Hash* hash,
+                                  const uint32_t* tokens, size_t count, uint32_t eos,
+                                  const uint32_t* history_two);
 }
 
 namespace vf {
 namespace ple_detail {
 
 using PackRows = VfPlePackRows;
+using PrefetchRows = VfPlePrefetchRows;
 
 struct MappedSource {
     const void* tables = nullptr;
     size_t shard_rows = 0;
     PackRows pack = nullptr;
-    // Row width the packer emits: 160 (Flash-Next 80B) or 128 (Qwen4-35B-A3B), Q4_g32.
+    // Row geometry: width 160 or 128, Q4_g32 or Q4_g64.
     int head_width = ple_detail::head_width;
+    int group_size = 32;
+    int bits = 4;
+    PrefetchRows prefetch = nullptr;
 
     explicit operator bool() const { return pack != nullptr; }
 };
@@ -450,11 +518,12 @@ inline thread_local uint64_t mapped_calls = 0;
 
 inline Array mapped_embeddings(const MappedSource& source, std::span<const uint32_t> tokens,
                                uint32_t eos, const Hash& hash, std::array<uint32_t, 2>& history) {
-    constexpr int bits = 4;
-    constexpr int group_size = 32;
+    const int bits = source.bits > 0 ? source.bits : 4;
+    const int group_size = source.group_size > 0 ? source.group_size : 32;
     const int head_width = source.head_width;
-    if (!supported_head_width(head_width)) {
-        throw std::runtime_error("unsupported mapped PLE row width");
+    if (!supported_head_width(head_width) || bits != 4 || (group_size != 32 && group_size != 64) ||
+        head_width % group_size != 0) {
+        throw std::runtime_error("unsupported mapped PLE row layout");
     }
     const int packed_width = head_width * bits / 32;
     const int groups = head_width / group_size;
@@ -534,14 +603,30 @@ struct Step {
     std::array<uint32_t, 2> token_history;
 };
 
-inline Step prepare(const Weights& weights, const std::string& prefix,
-                    std::span<const uint32_t> token_ids, uint32_t eos_id, PleCache& cache,
-                    const MappedSource& source, bool decoding) {
-    const auto embedding_prefix = prefix + "ple_embedding";
+inline void ensure_hash_tables(const Weights& weights, const std::string& embedding_prefix,
+                               uint32_t eos_id, PleCache& cache, const MappedSource& source) {
     if (!cache.hash_tables) {
         cache.hash_tables = read_hash_tables(weights, embedding_prefix, source.shard_rows);
         cache.token_history = {eos_id, eos_id};
     }
+}
+
+inline void prefetch(const Weights& weights, const std::string& layer_prefix,
+                     std::span<const uint32_t> tokens, uint32_t eos_id, PleCache& cache,
+                     const MappedSource& source) {
+    if (!source || !source.prefetch || tokens.empty() || tokens.size() > 16) {
+        return;
+    }
+    ensure_hash_tables(weights, layer_prefix + ".ple.ple_embedding", eos_id, cache, source);
+    source.prefetch(source.tables, &*cache.hash_tables, tokens.data(), tokens.size(), eos_id,
+                    cache.token_history.data());
+}
+
+inline Step prepare(const Weights& weights, const std::string& prefix,
+                    std::span<const uint32_t> token_ids, uint32_t eos_id, PleCache& cache,
+                    const MappedSource& source, bool decoding) {
+    const auto embedding_prefix = prefix + "ple_embedding";
+    ensure_hash_tables(weights, embedding_prefix, eos_id, cache, source);
     auto token_history = cache.token_history;
     auto embedded = source
         ? mapped_embeddings(source, token_ids, eos_id, *cache.hash_tables, token_history)

@@ -1,14 +1,10 @@
-//! Read-only storage for checkpoint tensors gathered on the host.
+//! Read-only SafeTensors header parsing and range validation for host streaming.
 
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, Read},
-    mem::MaybeUninit,
     ops::Range,
-    os::fd::AsRawFd,
-    ptr::NonNull,
-    sync::Arc,
 };
 
 use serde::Deserialize;
@@ -69,77 +65,11 @@ impl Header {
         }
         Ok(self.data_start + start..self.data_start + end)
     }
-}
 
-pub(crate) struct Mapping {
-    base: NonNull<u8>,
-    len: usize,
-}
-
-// The mappings are privately owned and read-only. We don't expose references
-// into them. Checkpoint files must stay immutable while a model is loaded
-// (replacing a path with rename is fine, overwriting/truncating its inode isn't).
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
-
-impl Mapping {
-    pub(crate) fn open(file: &File, len: usize) -> io::Result<Self> {
-        if len > isize::MAX as usize || file.metadata()?.len() != len as u64 {
-            return Err(invalid("invalid safetensors mapping length"));
-        }
-        // SAFETY: The open regular file supplies the range validated by Header.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if base == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        let Some(base) = NonNull::new(base.cast::<u8>()) else {
-            // SAFETY: mmap succeeded, but address zero cannot back a Rust pointer.
-            unsafe { libc::munmap(base, len) };
-            return Err(invalid("null safetensors mapping"));
-        };
-        // SAFETY: The advice applies only to this live private mapping.
-        unsafe { libc::madvise(base.as_ptr().cast(), len, libc::MADV_RANDOM) };
-        Ok(Self { base, len })
-    }
-}
-
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        // SAFETY: This is the exact mapping, released after its last owner.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
-    }
-}
-
-pub(crate) struct Tensor {
-    pub(crate) file: Arc<Mapping>,
-    pub(crate) start: usize,
-}
-
-impl Tensor {
-    pub(crate) fn as_ptr(&self) -> *const u8 {
-        self.file.base.as_ptr().wrapping_add(self.start)
-    }
-
-    // Caller selects a component with row width N and a row below the
-    // validated shard size. The output buffer must be separate.
-    pub(crate) unsafe fn copy_row<const N: usize>(
-        &self,
-        row: usize,
-        output: &mut [MaybeUninit<u8>; N],
-    ) {
-        // SAFETY: Loader validated the entire component range.
-        unsafe {
-            let input = self.as_ptr().add(row * N);
-            std::ptr::copy_nonoverlapping(input, output.as_mut_ptr().cast::<u8>(), N);
-        }
+    pub(crate) fn span_bytes(&self, entry: &Entry) -> Option<u64> {
+        let [start, end] = entry.data_offsets;
+        let len = end.checked_sub(start)?;
+        let absolute_end = self.data_start.checked_add(end)?;
+        (absolute_end <= self.file_len).then_some(len as u64)
     }
 }

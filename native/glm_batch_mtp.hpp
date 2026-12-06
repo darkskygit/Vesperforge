@@ -170,16 +170,16 @@ inline std::string batch_kda_step_pair_source(int sequences) {
             if constexpr (FB == 0 && BITS != 6) {
               const uint quad = tid / 4;
               const uint quad_lid = tid % 4;
-              const T f = vf_kda_gate_qmv<T, BITS, true>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
-              const T g = vf_kda_gate_qmv<T, BITS, true>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
+              const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
+              const T g = vf_kda_gate_qmv<T, BITS, true, GG>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
               if (quad_lid == 0) {
                 forget[quad] = f;
                 gate[quad] = g;
               }
             } else {
               for (uint r = sg; r < 128; r += 16) {
-                const T f = vf_kda_gate_qmv<T, BITS, false>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
-                const T g = vf_kda_gate_qmv<T, BITS, false>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
+                const T f = vf_kda_gate_qmv<T, BITS, false, FG>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
+                const T g = vf_kda_gate_qmv<T, BITS, false, GG>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
                 if (lane == 0) {
                   forget[r] = f;
                   gate[r] = g;
@@ -284,79 +284,10 @@ inline std::string batch_kda_step_pair_source(int sequences) {
 )metal";
 }
 
-inline const glm_kda_decode::KernelFunction& batch_kda_project_kernel() {
-    static const auto kernel = mx::fast::metal_kernel(
-        "vf_glm_kda_decode_project_tiled",
-        {"x", "qw", "qs", "qb", "kw", "ks", "kb", "vw", "vs", "vb",
-         "aw", "as", "ab", "gw", "gs", "gb", "bw", "bs", "bb"},
-        {"combined", "fa", "ga", "beta"},
-        R"metal(
-        const int row_tile = int(threadgroup_position_in_grid.y);
-        const int z = int(threadgroup_position_in_grid.z);
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint lane = thread_index_in_simdgroup;
-        const device T* xr = x + size_t(row_tile) * ROWS * 4096;
-        const size_t y_row = size_t(row_tile) * ROWS;
-        if (z < 1024) {
-          vf_kda_tile<B0, T, ROWS>(xr, qw, qs, qb, combined + y_row * 24576, 24576, z, sg, lane);
-        } else if (z < 2048) {
-          vf_kda_tile<B1, T, ROWS>(xr, kw, ks, kb, combined + y_row * 24576 + 8192, 24576, z - 1024, sg, lane);
-        } else if (z < 3072) {
-          vf_kda_tile<B2, T, ROWS>(xr, vw, vs, vb, combined + y_row * 24576 + 16384, 24576, z - 2048, sg, lane);
-        } else if (z < 3088) {
-          vf_kda_tile<B3, T, ROWS>(xr, aw, as, ab, fa + y_row * 128, 128, z - 3072, sg, lane);
-        } else if (z < 3104) {
-          vf_kda_tile<B4, T, ROWS>(xr, gw, gs, gb, ga + y_row * 128, 128, z - 3088, sg, lane);
-        } else {
-          vf_kda_tile<B5, T, ROWS>(xr, bw, bs, bb, beta + y_row * 64, 64, z - 3104, sg, lane);
-        }
-        )metal",
-        std::string("#define ROW_EXACT_UNROLL\n") +
-            glm_kda_decode::row_exact_header(4) +
-            glm_kda_decode::row_exact_header(6) +
-            glm_kda_decode::row_exact_header(8) + R"metal(
-        template<int Bits, typename T, int Rows>
-        METAL_FUNC void vf_kda_tile(
-            const device T* x, const device uint32_t* w, const device T* scales,
-            const device T* biases, device T* y, int stride, int tile, uint sg, uint lane) {
-          if constexpr (Bits == 4) {
-            q4::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-          } else if constexpr (Bits == 6) {
-            q6::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-          } else {
-            q8::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
-          }
-        }
-        )metal",
-        true);
-    return kernel;
-}
-
 inline glm_kda_decode::Inputs batch_kda_project(
     const Array& x, const std::array<glm_kda_decode::Projection, 6>& p) {
-    namespace kda = glm_kda_decode;
     const int rows = x.shape(0);
-    if (rows <= 4) {
-        return kda::project(x, p);
-    }
-    const int rows_per_tile = (rows == 6) ? 2 : 4;
-    const int row_tiles = rows / rows_per_tile;
-    std::vector<Array> inputs{mx::contiguous(x)};
-    inputs.reserve(19);
-    for (const auto& proj : p) {
-        inputs.insert(inputs.end(), {proj.weight, proj.scales, proj.biases});
-    }
-    auto out = batch_kda_project_kernel()(
-        inputs,
-        {{rows, kda::channels}, {rows, kda::dim}, {rows, kda::dim}, {rows, kda::heads}},
-        {x.dtype(), x.dtype(), x.dtype(), x.dtype()},
-        {32, 2 * row_tiles, 3112}, {32, 2, 1},
-        {{"T", x.dtype()}, {"ROWS", rows_per_tile},
-         {"B0", p[0].quant.bits}, {"B1", p[1].quant.bits},
-         {"B2", p[2].quant.bits}, {"B3", p[3].quant.bits},
-         {"B4", p[4].quant.bits}, {"B5", p[5].quant.bits}},
-        std::nullopt, false, {});
-    return {out[0], out[1], out[2], out[3]};
+    return glm_kda_decode::project(x, p, rows > 4 ? (rows == 6 ? 2 : 4) : rows);
 }
 
 inline const glm_kda_decode::KernelFunction& batch_kda_step_pair_kernel() {
@@ -447,7 +378,8 @@ inline Array batch_kda_pairs(Weights& w, glm53::Parameters& params, int layer,
                                 {512 * kda::heads, 2, 1}, {512, 1, 1},
                                 {{"T", projected.combined.dtype()},
                                  {"FB", bound->fb_mode},
-                                 {"BITS", desc.fb.quant.bits}},
+                                 {"BITS", desc.fb.quant.bits}, {"FG", desc.fb.quant.group_size},
+                                 {"GG", desc.gb.quant.group_size}},
                                 std::nullopt, false, {});
                             for (int c = 0; c < 2; ++c) {
                                 auto& state = lanes[base + c].cache[layer];
@@ -1200,8 +1132,14 @@ inline void prewarm_batch_shapes(Weights& w) {
         const auto p = layer_name(i) + ".self_attn.";
         if (const auto bound = bind_kda_decode(w, scratch, i, p)) {
             glm_kda_decode::pair_ready(bound->inputs, bound->layer, bound->fb_mode);
-            const int sig = (bound->layer.fb.quant.bits << 12) | (bound->fb_mode << 8) |
-                bound->inputs[0].quant.bits;
+            int sig = bound->fb_mode;
+            const auto add = [&](Quant q) {
+                sig = (sig << 3) | (q.bits == 4 ? 0 : q.bits == 6 ? 1 : 2) |
+                    (q.group_size == 32 ? 4 : 0);
+            };
+            for (const auto& projection : bound->inputs) add(projection.quant);
+            add(bound->layer.fb.quant);
+            add(bound->layer.gb.quant);
             if (std::find(seen_kda_bits.begin(), seen_kda_bits.end(), sig) != seen_kda_bits.end()) {
                 continue;
             }
@@ -1248,7 +1186,8 @@ inline void prewarm_batch_shapes(Weights& w) {
                     {512 * glm_kda_decode::heads, seqs, 1}, {512, 1, 1},
                     {{"T", proj.combined.dtype()},
                      {"FB", bound->fb_mode},
-                     {"BITS", desc.fb.quant.bits}},
+                     {"BITS", desc.fb.quant.bits}, {"FG", desc.fb.quant.group_size},
+                                 {"GG", desc.gb.quant.group_size}},
                     std::nullopt, false, {});
                 mx::eval(std::move(out));
             }

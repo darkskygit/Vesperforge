@@ -43,6 +43,22 @@
   --hatch-ground: oklch(0.215 0.004 250);
   --hatch-line: oklch(0.440 0.005 250);
 
+  /* Context charts: the wash under Vesperforge's line, the halo of a selected point, the zone where a run stopped. */
+  --scale-wash-top: oklch(0.665 0.165 254 / 0.26);
+  --scale-wash-bottom: oklch(0.665 0.165 254 / 0);
+  --scale-halo-self: oklch(0.665 0.165 254 / 0.30);
+  --scale-halo-other: oklch(0.480 0.005 250 / 0.35);
+  --series-1: oklch(0.620 0.006 250);
+  --series-2: oklch(0.600 0.048 205);
+  --series-3: oklch(0.690 0.088 68);
+  --series-4: oklch(0.620 0.075 38);
+  --scale-halo-1: oklch(0.620 0.006 250 / 0.34);
+  --scale-halo-2: oklch(0.600 0.048 205 / 0.34);
+  --scale-halo-3: oklch(0.690 0.088 68 / 0.34);
+  --scale-halo-4: oklch(0.620 0.075 38 / 0.34);
+  --scale-zone: oklch(0.205 0.004 250);
+  --scale-limit: oklch(0.520 0.005 250);
+
   --code-bg: oklch(0.118 0.003 250);
   --focus: oklch(0.760 0.130 252);
   --selection: oklch(0.665 0.165 254 / 0.35);
@@ -82,6 +98,21 @@
   --bar-other: oklch(0.700 0.005 250);
   --hatch-ground: oklch(0.950 0.003 250);
   --hatch-line: oklch(0.720 0.005 250);
+
+  --scale-wash-top: oklch(0.535 0.185 254 / 0.16);
+  --scale-wash-bottom: oklch(0.535 0.185 254 / 0);
+  --scale-halo-self: oklch(0.535 0.185 254 / 0.22);
+  --scale-halo-other: oklch(0.700 0.005 250 / 0.35);
+  --series-1: oklch(0.540 0.006 250);
+  --series-2: oklch(0.490 0.065 208);
+  --series-3: oklch(0.550 0.108 62);
+  --series-4: oklch(0.510 0.095 36);
+  --scale-halo-1: oklch(0.540 0.006 250 / 0.30);
+  --scale-halo-2: oklch(0.490 0.065 208 / 0.30);
+  --scale-halo-3: oklch(0.550 0.108 62 / 0.30);
+  --scale-halo-4: oklch(0.510 0.095 36 / 0.30);
+  --scale-zone: oklch(0.968 0.003 250);
+  --scale-limit: oklch(0.640 0.005 250);
 
   --code-bg: oklch(0.972 0.003 250);
   --focus: oklch(0.465 0.175 254);

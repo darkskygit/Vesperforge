@@ -6,8 +6,11 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
-import numpy as np
-from PIL import Image
+try:
+    import numpy as np
+    from PIL import Image
+except ImportError as exc:
+    raise unittest.SkipTest(f"optional image evaluation dependencies missing: {exc}")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from moss_compare import compare, edge_roi, visual_gate, visual_metrics

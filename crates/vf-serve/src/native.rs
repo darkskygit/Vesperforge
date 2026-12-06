@@ -16,10 +16,12 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
+    session_cache::{self, CacheScope, Domain, SessionCache},
     dialect::{
         self, AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
         ToolCallItem, ToolDef,
     },
+    gguf,
     grammar::{Constraint, Grammar, GrammarSpec, TokenMask, Vocabulary},
     image_job::{
         CapabilityError, ControlInput, ControlKind, EncodeFormat, ImageFrame, ImageInput,
@@ -79,20 +81,7 @@ mod tokenizer {
             let ChatTemplate::Jinja(template, path) = &self.template else {
                 unreachable!()
             };
-            let mut env = Environment::new();
-            env.set_auto_escape_callback(|_| AutoEscape::None);
-            env.set_trim_blocks(true);
-            env.set_lstrip_blocks(true);
-            env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-            env.add_function("raise_exception", |message: String| {
-                Err::<String, _>(minijinja::Error::new(ErrorKind::InvalidOperation, message))
-            });
-            let name = path.to_string_lossy();
-            env.add_template(&name, template)?;
-            let rendered = env.get_template(&name)?.render(context! {
-                messages => messages, add_generation_prompt => true,
-                add_vision_id => false, enable_thinking => false,
-            })?;
+            let rendered = self.render_jinja_messages(template, path, messages, false)?;
             let recognize_special = matches!(self.tokenizer, ChatTokenizer::Tiktoken(_));
             Ok(self
                 .tokenizer
@@ -123,7 +112,7 @@ impl Codec for ChatCodec<'_> {
 // Dual-track F_NOCACHE context cache adapter.
 
 pub struct NativeContextStore {
-    durable: ContextStore,
+    cache: Arc<SessionCache>,
     policy: EphemeralColdPolicy,
     ephemeral: Mutex<HashMap<String, Arc<EphemeralStore>>>,
 }
@@ -135,21 +124,21 @@ impl NativeContextStore {
         } else {
             EphemeralColdPolicy::MemoryOnly
         };
-        let durable = ContextStore::open(dir).map_err(|error| {
+        let cache = SessionCache::open(dir).map_err(|error| {
             Fault::new(
                 "storage_unavailable",
                 format!("Context store initialization failed: {error}"),
             )
         })?;
         Ok(Self {
-            durable,
+            cache: Arc::new(cache),
             policy,
             ephemeral: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn durable(&self) -> &ContextStore {
-        &self.durable
+        self.cache.store()
     }
 
     pub fn scope_ephemeral(&self, id: &str) -> Result<Arc<EphemeralStore>> {
@@ -157,7 +146,7 @@ impl NativeContextStore {
         if let Some(existing) = guard.get(id) {
             return Ok(existing.clone());
         }
-        let created = Arc::new(self.durable.ephemeral(self.policy).map_err(|error| {
+        let created = Arc::new(self.durable().ephemeral(self.policy).map_err(|error| {
             Fault::new(
                 "storage_unavailable",
                 format!("Ephemeral context store failed: {error}"),
@@ -172,10 +161,20 @@ impl ContextStoreBackend for NativeContextStore {
     fn contains_tip(&self, scope: &ContextScope, key: &[u8; 32]) -> bool {
         let block = BlockKey(*key);
         match scope {
-            ContextScope::Durable => self.durable.lease(block).is_some(),
+            ContextScope::Durable => self.durable().lease(block).is_some(),
             ContextScope::Ephemeral(id) => {
                 let store = self.ephemeral.lock().unwrap().get(id).cloned();
                 store.is_some_and(|store| store.restore(block).ok().flatten().is_some())
+            }
+        }
+    }
+
+    fn session_scope(&self, scope: &ContextScope) -> Option<CacheScope> {
+        match scope {
+            ContextScope::Durable => Some(CacheScope::durable(self.cache.clone())),
+            ContextScope::Ephemeral(id) => {
+                let store = self.scope_ephemeral(id).ok()?;
+                Some(CacheScope::ephemeral(self.cache.clone(), store))
             }
         }
     }
@@ -209,6 +208,7 @@ pub fn open_context_store(
 
 pub struct NativeText {
     checkpoint: PathBuf,
+    weights: Option<[u8; 32]>,
     model: Model,
     chat: Arc<tokenizer::Chat>,
     dialect: Option<Dialect>,
@@ -262,14 +262,37 @@ impl NativeText {
                 "A model ID and nonzero lane estimates are required",
             ));
         }
+        let target = match config.convert_target.as_deref() {
+            None => vesperforge::quant_convert::Target::Auto,
+            Some(target) => target
+                .parse()
+                .map_err(|error: String| Fault::new("invalid_config", &error))?,
+        };
+        vesperforge::quant_convert::set_options(vesperforge::quant_convert::Options {
+            target,
+            cache: config.quant_cache_dir.clone(),
+        });
         let checkpoint = config
             .checkpoint
             .canonicalize()
             .map_err(|_| unavailable())?;
-        let raw: Value = std::fs::read(checkpoint.join("config.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .ok_or_else(unavailable)?;
+        let gguf = gguf::is_gguf(&checkpoint)
+            .then(|| gguf::Checkpoint::open(&checkpoint))
+            .transpose()
+            .map_err(|error| {
+                eprintln!("GGUF initialization failed: {error}");
+                unavailable()
+            })?;
+        let raw: Value = match &gguf {
+            Some(gguf) => gguf.config().map_err(|error| {
+                eprintln!("GGUF configuration failed: {error}");
+                unavailable()
+            })?,
+            None => std::fs::read(checkpoint.join("config.json"))
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+                .ok_or_else(unavailable)?,
+        };
         let max_position_embeddings = raw["text_config"]["max_position_embeddings"]
             .as_u64()
             .or_else(|| raw["max_position_embeddings"].as_u64())
@@ -280,15 +303,18 @@ impl NativeText {
             .or_else(|| raw["vocab_size"].as_u64())
             .filter(|&n| n > 0)
             .unwrap_or(262_144) as usize;
-        let chat = Arc::new(tokenizer::Chat::load(&checkpoint).map_err(|error| {
+        let chat = match &gguf {
+            Some(gguf) => tokenizer::Chat::from_gguf(&checkpoint, gguf),
+            None => tokenizer::Chat::load(&checkpoint),
+        };
+        let chat = Arc::new(chat.map_err(|error| {
             eprintln!("Tokenizer initialization failed: {error}");
             unavailable()
         })?);
-        let model_type = raw["text_config"]["model_type"]
-            .as_str()
-            .or_else(|| raw["model_type"].as_str());
-        let dialect = model_type
-            .and_then(DialectKind::from_model_type)
+        let dialect = [raw["text_config"]["model_type"].as_str(), raw["model_type"].as_str()]
+            .into_iter()
+            .flatten()
+            .find_map(DialectKind::from_model_type)
             .and_then(|kind| {
                 let ids = ControlIds::resolve(
                     kind,
@@ -298,25 +324,31 @@ impl NativeText {
                 .ok()?;
                 Dialect::new(kind, ids).ok()
             });
-        let checkpoint_bytes = std::fs::read_dir(&checkpoint)
-            .map_err(|_| unavailable())?
-            .try_fold(0_u64, |total, entry| {
-                let entry = entry.map_err(|_| unavailable())?;
-                if entry
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext == "safetensors")
-                {
-                    let size = entry.path().metadata().map_err(|_| unavailable())?.len();
-                    return total.checked_add(size).ok_or_else(unavailable);
-                }
-                Ok(total)
-            })?;
+        let checkpoint_bytes = if let Some(gguf) = &gguf {
+            gguf.resident_bytes()
+        } else {
+            std::fs::read_dir(&checkpoint)
+                .map_err(|_| unavailable())?
+                .try_fold(0_u64, |total, entry| {
+                    let entry = entry.map_err(|_| unavailable())?;
+                    if entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "safetensors")
+                    {
+                        let size = entry.path().metadata().map_err(|_| unavailable())?.len();
+                        return total.checked_add(size).ok_or_else(unavailable);
+                    }
+                    Ok(total)
+                })?
+        };
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
+        let weights = session_cache::weights_fingerprint(&checkpoint).ok();
         Ok(Self {
             checkpoint,
+            weights,
             model: Model {
                 id: config.id,
                 max_position_embeddings,
@@ -647,13 +679,8 @@ impl TextEngineBackend for NativeText {
         let (tools, tools_enabled, strict_tools) =
             resolve_tool_choice(parsed_tools, &request.tool_choice)?;
         let thinking = reasoning_enabled(&request.reasoning);
-        let tip_hit = request
-            .history
-            .last()
-            .and_then(|last| last.tip.as_ref())
-            .is_some_and(|tip| request.context_store.contains_tip(&request.scope, tip));
 
-        let (ids, starts_in_reasoning, reasoning_prefix, cached_tokens) =
+        let (ids, starts_in_reasoning, reasoning_prefix) =
             if let Some(dialect) = &self.dialect {
                 let mut items = Vec::new();
                 if let Some(instructions) = &request.instructions {
@@ -681,12 +708,7 @@ impl TextEngineBackend for NativeText {
                 } else {
                     Vec::new()
                 };
-                let cached = if tip_hit {
-                    plan.turn_start as u64
-                } else {
-                    plan.replayed_tokens as u64
-                };
-                (plan.ids, plan.starts_in_reasoning, prefix, cached)
+                (plan.ids, plan.starts_in_reasoning, prefix)
             } else {
                 if tools_enabled {
                     return Err(unsupported(
@@ -705,7 +727,7 @@ impl TextEngineBackend for NativeText {
                 let ids = self.chat.transcript(&transcript).map_err(|_| {
                     crate::text_api::invalid("The checkpoint could not render the input")
                 })?;
-                (ids, false, Vec::new(), 0)
+                (ids, false, Vec::new())
             };
 
         let count = ids.len() as u64;
@@ -784,6 +806,7 @@ impl TextEngineBackend for NativeText {
         let chat = self.chat.clone();
         let explicit_limit = !request.generate || request.sampling.max_output_tokens.is_some();
         let sampling = request.sampling;
+        let cache = self.weights.zip(request.context_store.session_scope(&request.scope));
         Ok(Prepared {
             memory: Memory {
                 wired: memory,
@@ -798,6 +821,10 @@ impl TextEngineBackend for NativeText {
                         .map(|(_, model)| model.clone())
                         .ok_or_else(unavailable)
                 })?;
+                let mut snapshots = None;
+                let mut tip = None;
+                let mut cached_tokens = 0;
+                let prompt = ids.clone();
                 let session = OwnedSession::try_new(model, |model| {
                     let mut session = if explicit_limit {
                         model.session(size as usize)?
@@ -808,7 +835,20 @@ impl TextEngineBackend for NativeText {
                     if model.mtp_loaded() && !special {
                         let _ = session.enable_mtp();
                     }
-                    session.start_text_prefill(ids)?;
+                    if let Some((weights, scope)) = cache {
+                        let domain = Domain::new(weights, session.snapshot_identity());
+                        let boundaries = session.prefill_boundaries(ids.len());
+                        if let Some(restored) = scope.find(&domain, &ids, &boundaries)
+                            && restored.start(&mut session, ids.clone()).is_ok()
+                        {
+                            cached_tokens = restored.end as u64;
+                            tip = Some(restored.tip);
+                        }
+                        snapshots = Some((scope, domain));
+                    }
+                    if cached_tokens == 0 {
+                        session.start_text_prefill(ids)?;
+                    }
                     Ok::<_, vesperforge::text::TextError>(session)
                 })
                 .map_err(|_| unavailable())?;
@@ -827,6 +867,9 @@ impl TextEngineBackend for NativeText {
                     id: request.id,
                     input_tokens: count,
                     cached_tokens,
+                    snapshots,
+                    prompt,
+                    tip,
                     limit,
                     next: None,
                     anchor: None,
@@ -877,7 +920,11 @@ struct NativeRun {
     stop_rules: StopRules,
     id: String,
     input_tokens: u64,
+    /// Prompt tokens restored from a snapshot instead of prefilled.
     cached_tokens: u64,
+    snapshots: Option<(CacheScope, Domain)>,
+    prompt: Vec<u32>,
+    tip: Option<BlockKey>,
     limit: u64,
     next: Option<u32>,
     anchor: Option<SavepointId>,
@@ -919,7 +966,7 @@ impl NativeRun {
                 output_tokens,
                 stop_reason,
                 replay_segments: replay,
-                tip_block_key: None,
+                tip_block_key: self.tip.map(|key| key.0),
             },
         })
     }
@@ -928,6 +975,15 @@ impl NativeRun {
 impl TextRun for NativeRun {
     fn advance(&mut self) -> Result<TextStep> {
         if self.next.is_none() {
+            if let Some((scope, domain)) = &self.snapshots {
+                let prompt = &self.prompt;
+                let captured = self.session.with_dependent_mut(|_, session| {
+                    scope.capture(domain, session, prompt)
+                });
+                if captured.is_some() {
+                    self.tip = captured;
+                }
+            }
             let mask = self.current_mask();
             let sampling = self.sampling.clone();
             self.next = self
@@ -1559,5 +1615,108 @@ pub fn host_available_bytes() -> u64 {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod gguf_tests {
+    use super::*;
+
+    #[test]
+    fn serve_initializes_gguf_metadata_and_embedded_transcript() {
+        fn string(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+
+        let numbers = [
+            ("qwen35.embedding_length", 5120u32),
+            ("qwen35.block_count", 64),
+            ("qwen35.context_length", 2_097_152),
+            ("qwen35.attention.head_count", 24),
+            ("qwen35.attention.head_count_kv", 4),
+            ("qwen35.rope.dimension_count", 64),
+            ("qwen35.ssm.group_count", 16),
+            ("qwen35.ssm.state_size", 128),
+            ("qwen35.ssm.inner_size", 6144),
+            ("qwen35.ssm.time_step_rank", 48),
+            ("qwen35.ssm.conv_kernel", 4),
+            ("tokenizer.ggml.eos_token_id", 1),
+        ];
+        let strings = [
+            ("general.architecture", "qwen35"),
+            ("tokenizer.ggml.model", "gpt2"),
+            ("tokenizer.chat_template", "{{ messages[0].content }}{{ eos_token }}"),
+        ];
+        let floats = [
+            ("qwen35.attention.layer_norm_rms_epsilon", 1e-6f32),
+            ("qwen35.rope.freq_base", 1e7),
+        ];
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(((numbers.len() + strings.len() + floats.len() + 3) as u64).to_le_bytes());
+        for (key, value) in numbers {
+            string(&mut bytes, key);
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        for (key, value) in strings {
+            string(&mut bytes, key);
+            bytes.extend(8u32.to_le_bytes());
+            string(&mut bytes, value);
+        }
+        for (key, value) in floats {
+            string(&mut bytes, key);
+            bytes.extend(6u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        let vocabulary = [
+            "a", "<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+            "<|im_start|>", "<|im_end|>",
+        ];
+        for (key, values) in [
+            ("tokenizer.ggml.tokens", vocabulary.as_slice()),
+            ("tokenizer.ggml.merges", [].as_slice()),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend(9u32.to_le_bytes());
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend((values.len() as u64).to_le_bytes());
+            for value in values {
+                string(&mut bytes, value);
+            }
+        }
+        string(&mut bytes, "tokenizer.ggml.token_type");
+        bytes.extend(9u32.to_le_bytes());
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend((vocabulary.len() as u64).to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        for _ in vocabulary.iter().skip(1) {
+            bytes.extend(3u32.to_le_bytes());
+        }
+        string(&mut bytes, "token_embd.weight");
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(256u64.to_le_bytes());
+        bytes.extend(1u64.to_le_bytes());
+        bytes.extend(12u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.resize(bytes.len().next_multiple_of(32) + 144, 0);
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = dir.path().join("test.gguf");
+        std::fs::write(&checkpoint, bytes).unwrap();
+        let model = NativeText::load(TextModelConfig {
+            id: "test".to_owned(),
+            checkpoint,
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            convert_target: None,
+            quant_cache_dir: None,
+        }).unwrap();
+        assert_eq!(model.models()[0].max_position_embeddings, 2_097_152);
+        assert_eq!(model.resident_memory().wired, 160);
+        assert!(model.dialect.is_some());
+        let messages = [json!({"role": "user", "content": "a"})];
+        assert_eq!(model.chat.transcript(&messages).unwrap(), [0, 1]);
     }
 }

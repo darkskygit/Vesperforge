@@ -16,12 +16,12 @@
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 7.7x faster decode than oMLX." />
+    <meta property="og:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Vesperforge" />
     <meta name="twitter:description" content="Frontier models at full speed, on the Mac on your desk." />
     <meta name="twitter:image" content="https://vesperforge.dev/og.png" />
-    <meta name="twitter:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 7.7x faster decode than oMLX." />
+    <meta name="twitter:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
     <link rel="canonical" href="https://vesperforge.dev/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -38,6 +38,11 @@
           <rect class="hatch-ground" width="6" height="6" />
           <line class="hatch-line" x1="0" y1="0" x2="0" y2="6" />
         </pattern>
+        <!-- The wash under Vesperforge's line in the context charts (.scale-area); colors from tokens. -->
+        <linearGradient id="scale-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop class="scale-fill-top" offset="0" />
+          <stop class="scale-fill-bottom" offset="1" />
+        </linearGradient>
       </defs>
     </svg>
 
@@ -146,7 +151,7 @@
               </li>
               <li class="point">
                 <h3 class="title">Verified precision</h3>
-                <p class="body">Exact arithmetic by default, with blind-tested fast plans only where certified. Pass <code class="inline">--precision exact</code> to lock pure reference execution everywhere.</p>
+                <p class="body">Bit-exact fused kernels everywhere except one blind-tested fast plan for four-stream Qwen3.8-27B up to 64K. Pass <code class="inline">--precision exact</code> to lock reference arithmetic everywhere.</p>
               </li>
               <li class="point">
                 <h3 class="title">Open source</h3>
@@ -183,7 +188,7 @@
             <!-- render:memory-map -->
           </figure>
 
-          <ul class="reasons" aria-label="Why Vesperforge outruns stock MLX servers">
+          <ul class="reasons" aria-label="Why Vesperforge outruns oMLX">
             <li class="reason">
               <h3 class="title">Shared weights, batched speculative verify</h3>
               <p class="body">Active sessions read each weight once per step and verify two-token speculative drafts together in one pass, instead of queuing requests or turning off speculative decoding under load.</p>
@@ -208,10 +213,10 @@
               <p class="eyebrow"><span class="eyebrow-num">03</span>Benchmarks</p>
               <h2 class="headline">Measured on the same Mac.</h2>
             </div>
-            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings. Real multi-turn engineering sessions at full length, not short synthetic prompts.</p>
+            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings across 256 GB M5 Ultra and 64 GB M5 Max. Real multi-turn engineering sessions, not short synthetic prompts.</p>
           </div>
 
-          <div class="panel bench" data-tabs>
+          <div class="panel bench">
             <!-- render:benchmarks -->
           </div>
           <p class="fine bench-note"><!-- render:bench-note --></p>
@@ -236,12 +241,12 @@
               <p class="eyebrow"><span class="eyebrow-num">04</span>Models</p>
               <h2 class="headline">Open models, ready to run.</h2>
             </div>
-            <p class="lead section-lead">Language models load MLX-format quantized checkpoints; images load ComfyUI weights, with LoRA adapters. Upscalers take the standard Real-ESRGAN and Real-CUGAN files, no conversion.</p>
+            <p class="lead section-lead">Language models load MLX SafeTensors, Hugging Face quantized SafeTensors (FP8, AWQ, GPTQ, FP4, BF16, FP16) and GGUF files directly. Images load ComfyUI weights with LoRA adapters, and upscalers load standard Real-ESRGAN and Real-CUGAN files.</p>
           </div>
           <div class="models">
             <!-- render:models -->
           </div>
-          <p class="fine models-note">Fused Metal kernels accelerate the primary 4-bit and 8-bit mixed profiles, while other valid MLX affine settings fall back automatically to stock MLX operators. HuggingFace FP8, AWQ, GPTQ and GGUF files are not loaded directly in 0.0.2.</p>
+          <p class="fine models-note">Fused Metal kernels accelerate 4-bit and 8-bit profiles across 32, 64 and 128 group sizes, while other valid MLX affine settings fall back automatically to Apple MLX operators. Hugging Face SafeTensors and GGUF files repack before inference with zero runtime overhead, and <code class="inline">--quant-cache</code> saves the repacked shards for instant reload.</p>
         </div>
       </section>
 
@@ -274,7 +279,7 @@ brew install vesperforge</code></pre></div>
               <div class="step-text">
                 <span class="step-num">02</span>
                 <h3 class="title">Ask a model</h3>
-                <p class="body">Point <code class="inline">--model</code> at a checkpoint folder. Add <code class="inline">--image</code> to attach pictures.</p>
+                <p class="body">Point <code class="inline">--model</code> at a checkpoint folder or a <code class="inline">.gguf</code> file. Add <code class="inline">--image</code> to attach pictures.</p>
               </div>
               <div class="code">
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-run" aria-label="Copy the run command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
@@ -293,7 +298,7 @@ brew install vesperforge</code></pre></div>
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-serve" aria-label="Copy the server command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
                 <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
 
-$</pre><pre class="code-pre"><code id="cmd-serve">printf '%s\n' '[text_model]' 'id = "qwen4"' 'checkpoint = "./Qwen4-35B-A3B"' \
+$</pre><pre class="code-pre"><code id="cmd-serve">printf '%s\n' '[text_model]' 'id = "qwen4"' "checkpoint = \"$HOME/models/Qwen4-35B-A3B\"" \
   'lane_base_bytes = 21474836480' 'lane_bytes_per_token = 139264' > serve.toml
 vesperforge-serve --config serve.toml</code></pre></div>
               </div>
@@ -339,7 +344,9 @@ vesperforge-serve --config serve.toml</code></pre></div>
         <div class="footer-end">
           <nav aria-label="Footer" class="footer-nav">
             <a href="https://github.com/darkskygit/Vesperforge">GitHub</a>
+            <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md">Benchmarks</a>
             <a href="https://github.com/darkskygit/Vesperforge/tree/main/docs">Docs</a>
+            <a href="https://github.com/darkskygit/Vesperforge/blob/main/THIRD_PARTY.md">Credits</a>
             <a href="https://github.com/darkskygit/Vesperforge/blob/main/LICENSE">License</a>
           </nav>
           <div role="radiogroup" aria-label="Theme" class="theme-switch theme-switch-foot">

@@ -349,7 +349,7 @@ void* make_model(const Geo& g, bool mtp) {
         plan.push_back(static_cast<uint8_t>((is_qsa(i) ? 0 : 1) | (i == ple_index ? 2 : 0)));
     }
     void* handle = nullptr;
-    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, g.top_k, true, 64, 8, false, false, &handle,
+    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, g.top_k, true, 64, 8, 0, false, false, &handle,
                          error_buffer, sizeof(error_buffer)), "model");
     auto& model = *static_cast<vf::Model*>(handle);
     vf_text_flash_batch_defaults(handle);

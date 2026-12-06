@@ -442,7 +442,7 @@ pre,
 
 /* Transitions start after the first paint (site.js sets data-ready), and only with motion allowed. */
 @media (prefers-reduced-motion: no-preference) {
-  :root[data-ready] :is(.btn, .theme-switch button, .topnav a, .tab, .copy, .text-link, .footer-nav a, .summary-icon) {
+  :root[data-ready] :is(.btn, .theme-switch button, .topnav a, .hw-btn, .tab, .seg, .stop, .copy, .text-link, .footer-nav a, .summary-icon) {
     transition-property: background-color, color, box-shadow, text-decoration-color, transform;
     transition-duration: var(--t-fast);
     transition-timing-function: var(--ease);
@@ -809,7 +809,7 @@ pre,
 
 .bar-row {
   display: grid;
-  grid-template-columns: 7rem minmax(0, 1fr) 4.25rem;
+  grid-template-columns: 7.75rem minmax(0, 1fr) 4.25rem;
   align-items: center;
   gap: var(--s-3);
 }
@@ -1109,7 +1109,7 @@ pre,
 .map-row,
 .map-axis {
   display: grid;
-  grid-template-columns: 7.5rem minmax(0, 1fr) 11.5rem;
+  grid-template-columns: 8.5rem minmax(0, 1fr) 11.5rem;
   align-items: center;
   gap: var(--s-4);
 }
@@ -1266,6 +1266,64 @@ pre,
 
 /* [03] Benchmarks */
 
+.hw-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: calc(var(--r-panel) - 1px) calc(var(--r-panel) - 1px) 0 0;
+  background: var(--ground-sunk);
+}
+
+.hw-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-control);
+  background: var(--panel);
+}
+
+.hw-btn {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: calc(var(--r-control) - 3px);
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.hw-chip {
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: var(--w-medium);
+}
+
+.hw-spec {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--ink-4);
+}
+
+.hw-btn:hover {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+
+.hw-btn[aria-checked="true"] {
+  background: var(--panel-raise);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink);
+}
+
+.hw-btn[aria-checked="true"] .hw-spec {
+  color: var(--accent-text);
+}
+
 .tabs {
   display: flex;
   gap: var(--s-1);
@@ -1331,7 +1389,8 @@ pre,
 @media (min-width: 960px) {
   .tabs {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
   }
 }
 
@@ -1427,6 +1486,13 @@ pre,
   white-space: nowrap;
 }
 
+/* Vesperforge trails here: the same tag, without the accent. */
+.lead-tag.is-behind {
+  border-color: var(--line);
+  background: var(--panel-raise);
+  color: var(--ink-3);
+}
+
 .metric-scale {
   font-family: var(--mono);
   font-size: 11px;
@@ -1486,8 +1552,30 @@ pre,
   }
 
   .bar-row {
-    grid-template-columns: 6.25rem minmax(0, 1fr) 3.75rem;
+    grid-template-columns: 7rem minmax(0, 1fr) 3.75rem;
     gap: 10px;
+  }
+
+  .hw-bar {
+    padding: 10px 12px;
+  }
+
+  .hw-switch {
+    display: flex;
+    width: 100%;
+  }
+
+  .hw-btn {
+    flex: 1 1 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+    padding: 7px 10px;
+  }
+
+  .hw-spec {
+    font-size: 10.5px;
   }
 
   .tab {
@@ -1501,6 +1589,679 @@ pre,
 
   .metric-title {
     font-size: 15px;
+  }
+}
+
+/* ------------------------------------------------------------------ context charts */
+/*
+ * Any model measured at several context lengths (src/scaling.js): one metric at a time, one session
+ * beside four, a shared cursor. Every metric and stop is in the markup: data-show on .scale picks
+ * the metric and .is-at marks the stop, so the first paint is complete and the script only flips
+ * attributes. Nothing here counts the stops.
+ */
+
+.scale-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3) var(--s-6);
+  padding: 24px 32px 0;
+}
+
+.segs,
+.stops {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line-soft);
+  /* 8px frame, 3px inset: 5px inside. */
+  border-radius: var(--r-control);
+  background: var(--ground-sunk);
+}
+
+.seg,
+.stop {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: calc(var(--r-control) - 3px);
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.stop {
+  padding-inline: 9px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.seg-unit {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-4);
+}
+
+.seg:hover,
+.stop:hover {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+
+.seg[aria-checked="true"],
+.stop[aria-checked="true"] {
+  background: var(--panel-raise);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink);
+}
+
+.stop[aria-checked="true"] {
+  color: var(--accent-text);
+}
+
+.stops-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-3);
+}
+
+.stops-label {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.04em;
+  color: var(--ink-4);
+}
+
+.scale-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-5);
+  padding: 18px 32px 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-3);
+}
+
+.scale-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.scale-legend .is-self {
+  color: var(--ink);
+}
+
+.legend-line {
+  width: 16px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--series-1);
+}
+
+.is-self > .legend-line {
+  background: var(--accent);
+}
+
+.tone-1 > .legend-line {
+  background: var(--series-1);
+}
+
+.tone-2 > .legend-line {
+  background: repeating-linear-gradient(to right, var(--series-2) 0 5px, transparent 5px 8px);
+}
+
+.tone-3 > .legend-line {
+  background: var(--series-3);
+}
+
+.tone-4 > .legend-line {
+  background: repeating-linear-gradient(to right, var(--series-4) 0 3px, transparent 3px 6px);
+}
+
+.legend-limit {
+  width: 16px;
+  height: 0;
+  border-top: 1px dashed var(--scale-limit);
+}
+
+.legend-stop {
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1;
+  color: var(--ink-3);
+}
+
+.legend-zone {
+  width: 12px;
+  height: 12px;
+  border: 1px dashed var(--hatch-line);
+  border-radius: 2px;
+  background: var(--scale-zone);
+}
+
+.scale-charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 36px 48px;
+  padding: 20px 32px 28px;
+}
+
+.scale-chart {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  min-width: 0;
+  padding-top: 20px;
+  border-top: 1px solid var(--line-soft);
+}
+
+/* The readout: title and lead, the two figures, then Vesperforge's other two figures at the stop. */
+.scale-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scale-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-4);
+}
+
+.scale-title {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: var(--w-medium);
+  color: var(--ink);
+}
+
+.scale-figures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: baseline;
+  gap: 6px var(--s-5);
+}
+
+.scale-fig {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--s-2);
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.scale-fig.is-self {
+  grid-column: 1 / -1;
+  padding-bottom: 2px;
+}
+
+.scale-fig-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-3);
+}
+
+.fig-swatch {
+  flex: none;
+  width: 14px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--series-1);
+}
+
+.fig-swatch.is-self {
+  background: var(--accent);
+}
+
+.fig-swatch.tone-1 {
+  background: var(--series-1);
+}
+
+.fig-swatch.tone-2 {
+  background: repeating-linear-gradient(to right, var(--series-2) 0 5px, transparent 5px 8px);
+}
+
+.fig-swatch.tone-3 {
+  background: var(--series-3);
+}
+
+.fig-swatch.tone-4 {
+  background: repeating-linear-gradient(to right, var(--series-4) 0 3px, transparent 3px 6px);
+}
+
+.scale-fig-num {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 14px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+.scale-fig.is-self .scale-fig-num {
+  margin-left: var(--s-1);
+  font-size: 22px;
+  line-height: 28px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+
+.scale-fig-unit {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-4);
+}
+
+.scale-fig:not(.is-self) .scale-fig-unit {
+  min-width: 2.35rem;
+}
+
+.scale-fig.is-self .scale-fig-name {
+  color: var(--ink);
+}
+
+.scale-fig.is-stopped .scale-fig-num,
+.scale-fig.is-untested .scale-fig-num {
+  color: var(--ink-4);
+}
+
+.scale-also {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--s-4);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-4);
+}
+
+.scale-also-at {
+  color: var(--accent-text);
+}
+
+.scale-also-item {
+  display: inline-flex;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.scale-also-num {
+  color: var(--ink-2);
+}
+
+/* The plot: value labels on the left, the canvas, the context stops under it. */
+.scale-plot {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: 184px auto;
+  column-gap: var(--s-2);
+}
+
+.scale-y {
+  position: relative;
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 2.5rem;
+}
+
+/* Zero-height labels spread bottom to top: the k-th of n sits on k / (n - 1) of the height. */
+.scale-ticks {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: space-between;
+  align-items: flex-end;
+}
+
+.scale-ticks .tick {
+  display: flex;
+  align-items: center;
+  height: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+/* 10px each side so the end points and their labels are not cut. */
+.scale-canvas {
+  position: relative;
+  grid-column: 2;
+  grid-row: 1;
+  margin-inline: 10px;
+}
+
+.scale-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.scale-svg * {
+  vector-effect: non-scaling-stroke;
+}
+
+.scale-gridline {
+  stroke: var(--line-soft);
+  stroke-width: 1;
+}
+
+.scale-gridline.is-base {
+  stroke: var(--line);
+}
+
+.scale-area {
+  fill: url(#scale-fill);
+}
+
+.scale-fill-top {
+  stop-color: var(--scale-wash-top);
+}
+
+.scale-fill-bottom {
+  stop-color: var(--scale-wash-bottom);
+}
+
+.scale-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.scale-line.is-self {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.scale-line.is-other,
+.scale-line.tone-1 {
+  stroke: var(--series-1);
+}
+
+.scale-line.tone-2 {
+  stroke: var(--series-2);
+  stroke-dasharray: 5 3;
+}
+
+.scale-line.tone-3 {
+  stroke: var(--series-3);
+}
+
+.scale-line.tone-4 {
+  stroke: var(--series-4);
+  stroke-dasharray: 3 3;
+}
+
+/* Faint dotted bridge between non-adjacent measured stops so unmeasured gaps never imply interpolation. */
+.scale-line.scale-line-gap {
+  stroke-width: 1.2;
+  stroke-dasharray: 2 5;
+  opacity: 0.48;
+}
+
+.scale-stop-mark {
+  fill: none;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+.scale-stop-mark.tone-1 {
+  stroke: var(--series-1);
+}
+
+.scale-stop-mark.tone-2 {
+  stroke: var(--series-2);
+}
+
+.scale-stop-mark.tone-3 {
+  stroke: var(--series-3);
+}
+
+.scale-stop-mark.tone-4 {
+  stroke: var(--series-4);
+}
+
+/* Dots and the selected point are zero-length paths: the round cap is the dot. */
+.scale-dots,
+.ring-halo,
+.ring-dot {
+  fill: none;
+  stroke-linecap: round;
+}
+
+.scale-dots {
+  stroke-width: 5;
+}
+
+.scale-dots.is-self,
+.ring-dot.is-self {
+  stroke: var(--accent);
+}
+
+.scale-dots.is-other,
+.ring-dot.is-other,
+.scale-dots.tone-1,
+.ring-dot.tone-1 {
+  stroke: var(--series-1);
+}
+
+.scale-dots.tone-2,
+.ring-dot.tone-2 {
+  stroke: var(--series-2);
+}
+
+.scale-dots.tone-3,
+.ring-dot.tone-3 {
+  stroke: var(--series-3);
+}
+
+.scale-dots.tone-4,
+.ring-dot.tone-4 {
+  stroke: var(--series-4);
+}
+
+.ring-halo {
+  stroke-width: 17;
+}
+
+.ring-halo.is-self {
+  stroke: var(--scale-halo-self);
+}
+
+.ring-halo.is-other,
+.ring-halo.tone-1 {
+  stroke: var(--scale-halo-1);
+}
+
+.ring-halo.tone-2 {
+  stroke: var(--scale-halo-2);
+}
+
+.ring-halo.tone-3 {
+  stroke: var(--scale-halo-3);
+}
+
+.ring-halo.tone-4 {
+  stroke: var(--scale-halo-4);
+}
+
+.ring-dot {
+  stroke-width: 9;
+}
+
+.scale-limit {
+  stroke: var(--scale-limit);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.scale-cursor {
+  stroke: var(--ink-4);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.scale-ring,
+.scale-cursor {
+  display: none;
+}
+
+.scale-ring.is-at,
+.scale-cursor.is-at {
+  display: inline;
+}
+
+.scale[data-show="decode"] :is(.scale-layer, .scale-ticks):not([data-metric="decode"]),
+.scale[data-show="prefill"] :is(.scale-layer, .scale-ticks):not([data-metric="prefill"]),
+.scale[data-show="memory"] :is(.scale-layer, .scale-ticks):not([data-metric="memory"]) {
+  display: none;
+}
+
+/* Where the other runtime stopped (drawn in the SVG), and its word in the top corner. */
+.scale-zone {
+  fill: var(--scale-zone);
+}
+
+.scale-zone-edge {
+  stroke: var(--hatch-line);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.scale-zone-label {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--ink-4);
+  pointer-events: none;
+}
+
+/* Zero-width labels spread left to right, centered on their stops. */
+.scale-x {
+  display: flex;
+  justify-content: space-between;
+  grid-column: 2;
+  grid-row: 2;
+  margin: 8px 10px 0;
+}
+
+.scale-x .tick {
+  display: flex;
+  justify-content: center;
+  width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-4);
+  white-space: nowrap;
+}
+
+.scale-x .tick.is-at {
+  color: var(--accent-text);
+}
+
+.scale-note {
+  padding: 0 32px 24px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-4);
+}
+
+@media (max-width: 959.98px) {
+  .scale-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 639.98px) {
+  .scale-controls {
+    padding: 20px 18px 0;
+  }
+
+  .scale-legend {
+    padding: 14px 18px 0;
+  }
+
+  .scale-charts {
+    padding: 16px 18px 24px;
+    gap: 28px;
+  }
+
+  .scale-note {
+    padding: 0 18px 20px;
+  }
+
+  /* The switches take the full width, each choice an even share of it. */
+  .segs,
+  .stops-wrap,
+  .stops {
+    display: flex;
+    width: 100%;
+  }
+
+  .stops-label {
+    display: none;
+  }
+
+  .seg,
+  .stop {
+    flex: 1 1 0;
+    justify-content: center;
+    min-width: 0;
+    padding-inline: 4px;
+  }
+
+  .seg {
+    flex: 1 1 auto;
+    font-size: 12px;
+    padding-inline: 8px;
+  }
+
+  .seg-unit {
+    display: none;
+  }
+
+  .scale-plot {
+    grid-template-rows: 160px auto;
+  }
+
+  /* One figure per line on narrow phones so long runtime names never crowd values. */
+  .scale-figures {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 4px;
+  }
+
+  .scale-fig.is-self .scale-fig-num {
+    margin-left: auto;
+  }
+
+  .scale-also {
+    font-size: 11px;
+  }
+
+  .scale-also-at {
+    flex-basis: 100%;
   }
 }
 
@@ -1615,6 +2376,19 @@ pre,
 
 .full-table tr.group-start {
   border-top: 1px solid var(--line-soft);
+}
+
+.full-table tr.hw-row th {
+  padding-block: 11px 10px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--ground-sunk);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-3);
 }
 
 /* [04] Models */

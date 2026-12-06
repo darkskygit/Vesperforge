@@ -45,6 +45,12 @@ pub struct TextModelConfig {
     pub checkpoint: PathBuf,
     pub lane_base_bytes: u64,
     pub lane_bytes_per_token: u64,
+    /// Layout for Hugging Face FP8 and activation-order GPTQ weights: auto, bf16, q8 or oq4.
+    #[serde(default)]
+    pub convert_target: Option<String>,
+    /// Directory that keeps converted Hugging Face checkpoints as MLX shards.
+    #[serde(default)]
+    pub quant_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]

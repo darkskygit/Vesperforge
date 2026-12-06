@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError as exc:
+    raise unittest.SkipTest(f"optional numpy dependency missing: {exc}")
 
 from tools import repack_hot_overlay as overlay
 

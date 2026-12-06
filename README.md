@@ -9,14 +9,18 @@ generation and super-resolution natively on Apple unified memory. One
 interpreter or virtual environment.
 
 On a single 256 GB Mac Studio, Vesperforge prefills 1M-token prompts at over
-`5,300 tok/s`, serves four concurrent 1M-token or 200K-token sessions up to
-`7.7×` faster than stock MLX servers, and stays tens of gigabytes inside memory
-where other runtimes abort. Arithmetic is bit-exact by default: every default
-fused kernel matches the reference graph bit for bit (`0 ULP`), and optional
-lossy plans are gated by blind real-session benchmarks with instant exact
-rollback.
+`5,300 tok/s`, delivers up to `8.3×` higher four-stream `200K`-token concurrent
+decode throughput than [oMLX](https://github.com/jundot/omlx), and stays tens of
+gigabytes inside unified memory where other runtimes abort. Built on
+[Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
+from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
+Vesperforge runs bit-exact fused kernels (`0 ULP`) across all models and contexts
+by default (`--precision auto`), except one blind-tested certification plan in
+`src/precision.rs` (`AUTO_CERTIFIED`: `Qwen3.8-27B` four-stream decode up to
+`64K`). Pass `--precision exact` to enforce `0 ULP` reference execution
+everywhere.
 
-## Why it outruns stock MLX servers
+## Why it outruns oMLX
 
 - **Shared-weight batching with `2W` speculative verification.** Concurrent
   sessions read each weight matrix once per decode step and verify two-token
@@ -31,28 +35,42 @@ rollback.
   ragged cohorts without padding, schedule longest remaining work first so
   concurrent streams converge together, and interleave chunk by chunk with
   active generation so a 1M-token prompt never stalls live streams.
-- **Zero double-residency memory management.** Large embedding tables stay
-  resident or map read-only from disk based on host RAM and stream count, and
-  spilled multi-turn context blocks bypass the OS page cache so unified memory
-  never holds two copies. Subsystem details live in
+- **Zero double-residency memory management.** On SafeTensors checkpoints,
+  large embedding and Engram tables stay resident while memory headroom allows,
+  and automatically stream from disk via `F_NOCACHE` async lookahead or evict
+  mid-run without dropping active sessions when unified memory tightens (GGUF
+  PLE tables remain resident). Multi-turn context snapshots stream chunk by
+  chunk into `F_NOCACHE` segment files so unified memory never holds a second
+  copy in the OS page cache. Subsystem details live in
   [`docs/architecture.md`](docs/architecture.md) and [`docs/`](docs).
 
 ## Supported models
 
-| Model | Type | Context / resolution | Inputs | Weights (SafeTensors) |
+| Model | Type | Context / resolution | Inputs | Weights (SafeTensors & GGUF) |
 | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, mixed such as `oQ4e-mtp`) or MLX `BF16` |
-| Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, mixed such as `oQ4e-mtp`) or MLX `BF16` |
-| GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, sharded) |
-| Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2`–`8`-bit (`g32/64/128`, uniform or mixed) or `BF16` |
+| Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
+| Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
+| GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, sharded), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
+| Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
 
-Fused Metal and M5 NAX kernels accelerate the primary `4-bit` and `8-bit` mixed
-profiles, while other valid MLX `affine` settings fall back automatically to
-stock MLX operators. Unquantized `GLM-5.3-Flash` or `FP16` language weights,
-HuggingFace `FP8` / `AWQ` / `GPTQ` / `MXFP4` checkpoints and GGUF files are not
-loaded directly in `v0.0.2`.
+Fused Metal and M5 NAX kernels accelerate `4-bit` and `8-bit` profiles across
+`g32`, `g64` and `g128` group sizes, while other valid MLX `affine` settings
+fall back automatically to stock MLX operators. The `"quantization"` entries of
+`config.json` apply to the longest matching module prefix, and `false` keeps a
+module unquantized. MLX `mxfp4`, `nvfp4` and `mxfp8` layers run as stored, and
+unquantized `BF16` and `FP16` checkpoints load directly. Hugging Face
+SafeTensors (`AWQ`, `GPTQ`, `FP8`, packed `NVFP4`/`MXFP4`) and single-file or
+split-shard `.gguf` (`v2`/`v3`: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`,
+`Q5_K`, `Q6_K`, plus native `IQ4_NL` embedding/PLE row lookup decoded directly
+into `BF16` through the exact 16-entry LUT without re-quantizing, with embedded
+tokenizer and Jinja chat template) convert before inference into native MLX
+layouts with no per-token runtime conversion overhead. `Q6_K` re-quantizes to
+`Q8_g64`/`Q6_g32`, and fused MoE decode kernels activate where checkpoint layer
+layouts match. Unsupported `IQ4_XS`/`IQ3`/`IQ2`/`IQ1` matrix types fail fast
+with their GGML type name. Pass `--quant-cache DIR` (or `quant_cache_dir` in
+`serve.toml`) to reuse converted shards across runs.
 
 ## Performance
 
@@ -64,8 +82,11 @@ engineering sessions. `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
 is the number of concurrent streams, and decode (`TG`) at `W=4` is total tokens
 over the union of decode windows, with the active-step rate in parentheses.
 Memory is peak process physical footprint. Same checkpoints, prompts and greedy
-settings for every runtime, against oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
-`vllm-metal` (`0.34.0`), `SGLang-MLX` and ComfyUI.
+settings for every runtime, against oMLX (`0.8.5` at 1M, `0.8.4` at 200K, using
+its default server settings without Lightning MTP), `vllm-metal` (`0.34.0`),
+`SGLang-MLX` and ComfyUI. See [`docs/benchmarks.md`](docs/benchmarks.md) for
+reproduction commands, full `8K` to `1M` scaling curves and oMLX Lightning MTP
+notes.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
@@ -75,8 +96,8 @@ settings for every runtime, against oMLX (`0.8.5` at 1M, `0.8.4` at 200K),
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| Qwen3.8-27B | 200K | 1 | 868.8 | 36.64 | 30.42 | 862.0 | 26.62 | 33.95 |
-| Qwen3.8-27B | 200K | 4 | 834.7 | 39.89 (39.84) | 75.35 | 833.1 | 5.21 (21.90) | 105.61 |
+| Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |
+| Qwen3.8-27B | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 | 833.1 | 5.21 (21.90) | 105.61 |
 
 Same-machine `vllm-metal` and `SGLang-MLX` comparison on Qwen3.8-27B at 200K
 (Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash are not supported by
@@ -84,10 +105,10 @@ either upstream runtime on Apple silicon):
 
 | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --: | --: | --: | --: |
-| Vesperforge | 200K | 1 | 868.8 | 36.64 | 30.42 |
+| Vesperforge | 200K | 1 | 870.6 | 39.90 | 30.42 |
 | `vllm-metal` `0.34.0` | 200K | 1 | 646.5 | 27.41 | 71.74 |
 | `SGLang-MLX` | 200K | 1 | 815.5 | 29.41 | 58.12 |
-| Vesperforge | 200K | 4 | 834.7 | 39.89 (39.84) | 75.35 |
+| Vesperforge | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 |
 | `vllm-metal` `0.34.0` | 200K | 4 | 548.1 | 0.44 (1.60) | 97.82 |
 | `SGLang-MLX` | 200K | 4 | — | — | >218 (aborted) |
 
@@ -96,8 +117,49 @@ either upstream runtime on Apple silicon):
 | MOSS-Image, 50 steps | 1024×1024 | 1 | 83.72 | 32.56 | 90.09 | 33.04 |
 | MOSS-Image, 50 steps | 1024×1024 | 4 | 83.88 | 32.56 | 90.20 | 34.81 |
 
-All rows run the release binaries with default flags (`--precision auto`)
-and no environment overrides.
+Additional like-for-like runtimes on Apple M5 Ultra (256 GiB) at `1M` context
+(`Qwen4-35B-A3B` `oQ4e-mtp` across `Vesperforge`, `oMLX Lightning` with
+speculative decoding enabled and `inferd 0.7.0` under `--agents 4 --context
+1048576 --spill off`, plus `Vesperforge` vs `llama.cpp b13019` on the exact
+same three-shard `ggml-org` `Q4_K_M` GGUF). Direct `proc_pid_rusage` probing of
+`inferd 0.7.0` at `8K` and `128K` measured a static startup pool of `186.6` to
+`186.7 GiB` (`exact`) and `181.0` to `181.2 GiB` (`fast`), while `1M` memory
+cells were not separately probed (`—`).
+
+| Checkpoint | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
+| --- | --- | --- | --: | --: | --: | --: |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,363.7 | 136.2 | 64.0 |
+| Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 1 | 4,989.7 | 43.1 | 83.6 |
+| Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 1 | 2,205.3 | 157.0 | — |
+| Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 1 | 2,222.2 | 158.0 | — |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 4 | 4,836.2 | 249.6 (261.1) | 131.6 |
+| Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 4 | 4,903.6 | 11.9 (17.5) | 183.2 |
+| Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 4 | 2,944.5 | 2.5 | — |
+| Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 4 | 2,883.4 | 3.5 | — |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | Vesperforge | 1M | 1 | 5,099.8 | 61.6 | — |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | `llama.cpp b13019` Metal | 1M | 1 | 1,580.5 | 33.5 | 56.5 |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | Vesperforge | 1M | 4 | 4,648.0 | 158.3 (160.2) | 124.0 |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | `llama.cpp b13019` Metal | 1M | 4 | stalled | stalled | 122.7 (0% GPU) |
+
+Cross-hardware comparison on Apple M5 Max (64 GiB unified memory, `0.0 MiB`
+Vesperforge swap delta, `52 GiB` safety guard). On `Qwen4-35B-A3B`, automatic
+`F_NOCACHE` disk streaming saves `7.5` to `13.5 GiB` against oMLX default (up
+to `14.2 GiB` vs oMLX Lightning) while prefill ran at `3,269` to `3,843 tok/s`
+against oMLX `5,163` to `5,443 tok/s`:
+
+| Model | Ctx | W | Vesperforge PP / TG / GiB | oMLX PP / TG / GiB | Other runtime PP / TG / GiB |
+| --- | --- | --: | --: | --: | --: |
+| Qwen4-35B-A3B | 256K | 1 | 3,269.4 / 104.0 / 35.3 | 5,162.8 / 96.7 / 45.3 | oMLX Lightning: 4,914.6 / 91.9 / 45.3 |
+| Qwen4-35B-A3B | 128K | 4 | 3,843.1 / 229.2 / 41.1 | 5,443.4 / 46.7 / 52.0 | oMLX Lightning: >52 (aborted) |
+| Qwen3.8-27B | 200K | 1 | 482.4 / 18.1 / 28.2 | 486.0 / 16.9 / 31.3 | — |
+| Qwen3.8-27B | 64K | 4 | 679.8 / 40.1 / 32.8 | 670.8 / 9.2 / 42.9 | `inferd` exact: 916.9 / 1.7 / 51.4 (`fast`: stopped at 51.4) |
+| MOSS-Image, 50 steps | 1024×1024 | 1 / 4 | 163.3s / 14.9 GiB, 169.5s / 14.1 GiB | — | — |
+
+All rows run the release binaries with default flags (`--precision auto`) and
+no environment overrides. Full `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL`
+GGUF results and reproduction steps live in
+[`docs/benchmarks.md`](docs/benchmarks.md) and interactively on
+[vesperforge.dev](https://vesperforge.dev/).
 
 ## Install
 
@@ -156,6 +218,9 @@ may be repeated in order, `--prompt-file -` reads the prompt from stdin,
 `--system` sets a system message, `--thinking` enables the checkpoint's
 reasoning mode and `--dry-run` renders and tokenizes without loading weights.
 `--json` prints one result object with timings, memory and route counters.
+`--context-cache DIR` restores the longest cached prefix of a text prompt from
+`DIR` and stores the new prefix there, so a repeated or extended prompt skips
+the prefill of its cached part with the same output bits.
 
 ### Concurrent streams
 
@@ -182,6 +247,8 @@ counts. Batch requests are text-only.
 | `--precision` | `auto` (default), `exact`, `fast` | `exact` runs only bit-exact kernels. `auto` adds plans listed in `AUTO_CERTIFIED` in `src/precision.rs`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag; while an exact request is active, new `auto` requests also run exact. |
 | `--sentinel` | `off`, `shadow` (default), `active` | Watches each lane for non-finite logits, repeated-token loops and a broken output `"contract"` (`"json"` or `{"json_schema": …}`). `shadow` counts; `active` replays a lossy lane with the exact plan from its prompt frontier if nothing was streamed yet, otherwise marks it `fallback_recommended`. |
 | `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). `--mtp-probe` reports the head's hit rate without using it. |
+| `--convert-target` | `auto` (default), `bf16`, `q8`, `oq4` | Layout of Hugging Face `FP8` and activation-order `GPTQ` weights. `auto` picks the widest layout whose weights fit in half of the host memory. `oq4` packs routed experts at `4-bit` and the other weights at `8-bit`. |
+| `--quant-cache` | directory | Keeps converted Hugging Face checkpoints as MLX shards and loads them from there next time. |
 
 Model-specific switches are `VESPERFORGE_*` environment variables; the
 defaults are the qualified configuration and each switch exists to select
@@ -239,15 +306,15 @@ configuration.
 
 ## Verification
 
-- `tests/native_*.cpp` — operator parity suites. Each fused Metal kernel is
+- `tests/native_*.cpp`: operator parity suites. Each fused Metal kernel is
   compared against the stock MLX graph on synthetic weights (`0 ULP` unless the
-  header says otherwise); build commands are in each file's header.
-- `cargo test` — Rust unit tests, including the precision-certification tables.
-- `python3 -B -m unittest discover -s tests -p 'test_*.py'` — harness tests.
-- `tools/lossy_gate.py` and `tools/session_bench_eval.py` — the two offline gates a
-  lossy plan must pass before it may enter `auto`: KL, flip, ΔNLL, drift,
+  header says otherwise). Build commands are in each file header.
+- `cargo test`: Rust unit tests, including the precision-certification tables.
+- `python3 -B -m unittest discover -s tests -p 'test_*.py'`: harness tests.
+- `tools/lossy_gate.py` and `tools/session_bench_eval.py`: the two offline gates a
+  lossy plan must pass before it may enter `auto` (KL, flip, ΔNLL, drift,
   width-invariance and needle checks, then a paired non-inferiority benchmark
-  on held-out real sessions.
+  on held-out real sessions).
 
 ## Repository layout
 
@@ -258,7 +325,7 @@ configuration.
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |
-| `docs/` | Subsystem architecture and protocol specifications (`architecture.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
+| `docs/` | Subsystem architecture, benchmark methodology and protocol specifications (`architecture.md`, `benchmarks.md`, `text-api.md`, `context-store.md`, `images.md`, `runtime.md`, `operations.md`) |
 | `tests/` | Native operator parity suites, Rust integration tests and Python harness tests |
 | `tools/` | Validation, quality and benchmark harnesses; `release.sh` release packaging |
 | `Formula/` | Homebrew formula for the prebuilt release |

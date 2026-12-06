@@ -52,7 +52,7 @@ const AES: u32 = 0;
 const CTR: u32 = 4;
 const CTR_BIG_ENDIAN: u32 = 2;
 
-pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut digest = [0; 32];
     let len = u32::try_from(bytes.len()).expect("SHA-256 input fits within a segment");
     // SAFETY: input and output live for the call and have the declared sizes.

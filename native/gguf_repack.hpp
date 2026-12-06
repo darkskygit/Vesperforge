@@ -1,0 +1,515 @@
+#pragma once
+
+#include "text_weights.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <sstream>
+#include <system_error>
+#include <unistd.h>
+#include <vector>
+
+namespace vf::gguf {
+namespace mx = mlx::core;
+using Array = mx::array;
+
+enum class Encoding : uint32_t {
+    f32 = 0, f16 = 1, q4_0 = 2, q4_1 = 3, q5_0 = 6, q5_1 = 7, q8_0 = 8,
+    q4_k = 12, q5_k = 13, q6_k = 14, iq4_nl = 20, i32 = 26, bf16 = 30,
+};
+
+struct Layout {
+    int columns;
+    int bytes;
+    int bits;
+};
+
+inline Layout layout(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::f32: case Encoding::i32: return {1, 4, 0};
+    case Encoding::f16: case Encoding::bf16: return {1, 2, 0};
+    case Encoding::q4_0: return {32, 18, 4};
+    case Encoding::q4_1: return {32, 20, 4};
+    case Encoding::q5_0: return {32, 22, 5};
+    case Encoding::q5_1: return {32, 24, 5};
+    case Encoding::q8_0: return {32, 34, 8};
+    case Encoding::q4_k: return {256, 144, 4};
+    case Encoding::q5_k: return {256, 176, 5};
+    case Encoding::q6_k: return {256, 210, 6};
+    case Encoding::iq4_nl: return {32, 18, 0};
+    }
+    throw std::invalid_argument("unsupported GGUF encoding");
+}
+
+inline constexpr auto read_half = R"metal(
+    inline float gguf_half(uchar low, uchar high) {
+        return float(as_type<half>(ushort(uint(low) | (uint(high) << 8))));
+    }
+)metal";
+
+inline std::vector<Array> affine(const Array& raw, int groups, Encoding encoding, Layout format) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_gguf_affine", {"raw", "groups"}, {"weight", "scales", "biases"}, R"metal(
+        const uint group = thread_position_in_grid.x;
+        if (group >= uint(groups)) return;
+        constexpr uint per_block = BlockColumns / 32;
+        const uint sub = group % per_block;
+        const auto block = raw + (group / per_block) * BlockBytes;
+        const float d = gguf_half(block[0], block[1]);
+        float s = d, b = 0.0f;
+        if constexpr (per_block == 8) {
+            const auto table = block + 4;
+            const uint multiplier = sub < 4 ? table[sub] & 63
+                : (table[sub + 4] & 15) | ((table[sub - 4] >> 6) << 4);
+            const uint minimum = sub < 4 ? table[sub + 4] & 63
+                : (table[sub + 4] >> 4) | ((table[sub] >> 6) << 4);
+            s *= float(multiplier);
+            b = -gguf_half(block[2], block[3]) * float(minimum);
+        } else if constexpr (Type == 3 || Type == 7) {
+            b = gguf_half(block[2], block[3]);
+        } else {
+            b = -d * float(1u << (Bits - 1));
+        }
+        scales[group] = bfloat(s);
+        biases[group] = bfloat(b);
+
+        uint packed[Bits] = {};
+        for (uint lane = 0; lane < 32; ++lane) {
+            uint q;
+            if constexpr (per_block == 8) {
+                const auto low = block + (Bits == 5 ? 48 : 16);
+                q = (low[(sub / 2) * 32 + lane] >> ((sub % 2) * 4)) & 15;
+                if constexpr (Bits == 5) q |= ((block[16 + lane] >> sub) & 1) << 4;
+            } else if constexpr (Bits == 8) {
+                q = block[2 + lane] ^ 128;
+            } else {
+                constexpr uint header = Type == 3 || Type == 7 ? 4 : 2;
+                const auto low = block + header + (Bits == 5 ? 4 : 0);
+                q = (low[lane % 16] >> ((lane / 16) * 4)) & 15;
+                if constexpr (Bits == 5) {
+                    q |= ((block[header + lane / 8] >> (lane % 8)) & 1) << 4;
+                }
+            }
+            const uint bit = lane * Bits;
+            const uint shift = bit % 32;
+            packed[bit / 32] |= q << shift;
+            if (shift + Bits > 32) packed[bit / 32 + 1] |= q >> (32 - shift);
+        }
+        for (uint word = 0; word < Bits; ++word) weight[group * Bits + word] = packed[word];
+        )metal", read_half);
+    return kernel({raw, Array(groups)}, {{groups, format.bits}, {groups}, {groups}},
+                  {mx::uint32, mx::bfloat16, mx::bfloat16}, {groups, 1, 1}, {256, 1, 1},
+                  {{"BlockColumns", format.columns}, {"BlockBytes", format.bytes},
+                   {"Bits", format.bits}, {"Type", int(encoding)}}, std::nullopt, false, {});
+}
+
+inline Array dense(const Array& raw, int rows, int columns, Encoding encoding, bool centered,
+                   mx::Dtype dtype) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_gguf_dense", {"raw", "elements"}, {"out"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(elements)) return;
+        if constexpr (Type == 26) {
+            const auto p = raw + i * 4;
+            const uint bits = uint(p[0]) | (uint(p[1]) << 8) |
+                (uint(p[2]) << 16) | (uint(p[3]) << 24);
+            out[i] = as_type<int>(bits);
+            return;
+        }
+        float value;
+        if constexpr (Type == 14) {
+            const auto p = raw + (i / 256) * 210;
+            const uint within = i % 128, plane = within / 32, lane = within % 32, half_block = (i % 256) / 128;
+            const uint low = (p[half_block * 64 + (plane % 2) * 32 + lane] >> ((plane / 2) * 4)) & 15;
+            const uint high = (p[128 + half_block * 32 + lane] >> (plane * 2)) & 3;
+            const int q = int(low | (high << 4)) - 32;
+            const int scale = int(as_type<char>(p[192 + (i % 256) / 16]));
+            value = gguf_half(p[208], p[209]) * float(scale) * float(q);
+        } else if constexpr (Type == 0) {
+            const auto p = raw + i * 4;
+            value = as_type<float>(uint(p[0]) | (uint(p[1]) << 8) |
+                                    (uint(p[2]) << 16) | (uint(p[3]) << 24));
+        } else if constexpr (Type == 30) {
+            value = as_type<float>((uint(raw[i * 2]) << 16) | (uint(raw[i * 2 + 1]) << 24));
+        } else {
+            value = gguf_half(raw[i * 2], raw[i * 2 + 1]);
+        }
+        if constexpr (Centered) value -= 1.0f;
+        out[i] = T(value);
+        )metal", read_half);
+    return kernel({raw, Array(rows * columns)}, {{rows, columns}}, {dtype},
+                  {rows * columns, 1, 1}, {256, 1, 1},
+                  {{"T", dtype}, {"Type", int(encoding)}, {"Centered", centered}}, std::nullopt, false, {})[0];
+}
+
+inline Array resident(const mx::Shape& shape, mx::Dtype dtype) {
+    size_t elements = 1;
+    for (int dim : shape) {
+        if (dim <= 0 || elements > std::numeric_limits<size_t>::max() / size_t(dim)) {
+            throw std::invalid_argument("invalid GGUF array shape");
+        }
+        elements *= dim;
+    }
+    if (elements > std::numeric_limits<size_t>::max() / dtype.size()) {
+        throw std::invalid_argument("GGUF array size overflows");
+    }
+    return Array(mx::allocator::malloc(elements * dtype.size()), shape, dtype);
+}
+
+inline void read_at(int fd, uint64_t offset, uint8_t* dst, size_t total) {
+    for (size_t n = 0; n < total;) {
+        const auto size = pread(fd, dst + n, total - n, off_t(offset + n));
+        if (size < 0) {
+            if (errno == EINTR) continue;
+            throw std::system_error(errno, std::generic_category(), "read GGUF tensor");
+        }
+        if (size == 0) throw std::runtime_error("truncated GGUF tensor");
+        n += size;
+    }
+}
+
+inline void read_at(int fd, uint64_t offset, std::vector<uint8_t>& slab) {
+    read_at(fd, offset, slab.data(), slab.size());
+}
+
+struct Transform {
+    uint32_t flags = 0;
+    int first_row = 0;
+    int first_column = 0;
+    int rotary = 0;
+    int head_stride = 0;
+    int gdn_keys = 0;
+    int gdn_values_per_key = 0;
+    int gdn_head_width = 0;
+    int gdn_skip = 0;
+
+    size_t value_head(size_t tiled) const {
+        return tiled % gdn_keys * gdn_values_per_key + tiled / gdn_keys;
+    }
+};
+
+inline void copy_rows(Array& dst, const Array& src, size_t first, int rows,
+                      size_t src_stride, size_t dst_stride, size_t column_offset,
+                      Transform transform) {
+    auto* output = dst.data<uint8_t>();
+    const auto* input = src.data<uint8_t>();
+    const bool swap_columns = transform.flags & 16;
+    const bool swap_rows = transform.gdn_keys && !swap_columns;
+    if (!transform.rotary && !swap_rows && !swap_columns &&
+        src_stride == dst_stride && column_offset == 0) {
+        std::memcpy(output + first * dst_stride, input, size_t(rows) * dst_stride);
+        return;
+    }
+    for (int i = 0; i < rows; ++i) {
+        const size_t row = first + i;
+        size_t target = row;
+        if (transform.rotary) {
+            const size_t channel = row % transform.head_stride;
+            const size_t half = transform.rotary / 2;
+            if (channel < size_t(transform.rotary)) {
+                target = row - channel + channel / 2 + (channel % 2) * half;
+            }
+        } else if (swap_rows && row >= size_t(transform.gdn_skip)) {
+            const size_t v = row - transform.gdn_skip;
+            target = transform.gdn_skip + transform.value_head(v / transform.gdn_head_width)
+                * transform.gdn_head_width + v % transform.gdn_head_width;
+        }
+        const auto* from = input + size_t(i) * src_stride + column_offset;
+        auto* to = output + target * dst_stride;
+        if (swap_columns) {
+            const size_t heads = size_t(transform.gdn_keys) * transform.gdn_values_per_key;
+            const auto step = dst_stride / heads;
+            for (size_t h = 0; h < heads; ++h) {
+                std::memcpy(to + transform.value_head(h) * step, from + h * step, step);
+            }
+        } else {
+            std::memcpy(to, from, dst_stride);
+        }
+    }
+}
+
+inline size_t num_rows(const mx::Shape& shape) {
+    size_t rows = 1;
+    for (size_t i = 0; i + 1 < shape.size(); ++i) {
+        const auto dim = shape[i];
+        if (dim <= 0 || rows > std::numeric_limits<size_t>::max() / size_t(dim)) {
+            throw std::invalid_argument("invalid GGUF array shape");
+        }
+        rows *= dim;
+    }
+    return rows;
+}
+
+struct Packed {
+    Array weight;
+    std::optional<Array> scales;
+    std::optional<Array> biases;
+    int group = 0;
+    int bits = 0;
+    bool iq4_nl = false;
+};
+
+inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape output,
+                     Encoding encoding, bool output_head, Transform transform = {}) {
+    const auto format = layout(encoding);
+    const int columns = input.back();
+    const bool vector = input.size() == 1;
+    const bool is_iq4_nl = encoding == Encoding::iq4_nl;
+    const bool quantized = format.bits != 0;
+    if (columns <= 0 || columns % format.columns != 0 || (vector && (quantized || is_iq4_nl))) {
+        throw std::invalid_argument("invalid GGUF row width");
+    }
+    const size_t row_bytes = size_t(columns / format.columns) * format.bytes;
+    if (is_iq4_nl) {
+        if (output_head || input.size() != 2 || output.size() != 2 ||
+            transform.flags != 0 || transform.first_column != 0 || output.back() != columns ||
+            transform.rotary != 0 || transform.gdn_keys != 0) {
+            throw std::invalid_argument("invalid GGUF IQ4_NL tensor layout");
+        }
+        const size_t source_rows = num_rows(input);
+        const size_t rows = num_rows(output);
+        if (transform.first_row < 0 || size_t(transform.first_row) > source_rows ||
+            rows > source_rows - size_t(transform.first_row)) {
+            throw std::invalid_argument("invalid GGUF IQ4_NL tensor slice");
+        }
+        constexpr size_t max_bytes = 64u << 20;
+        if (row_bytes > max_bytes || row_bytes > size_t(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("GGUF IQ4_NL row exceeds staging buffer");
+        }
+        Packed packed{resident({output[0], int(row_bytes)}, mx::uint8), {}, {}, 0, 0, true};
+        const size_t chunk_rows = max_bytes / row_bytes;
+        auto* dst = packed.weight.data<uint8_t>();
+        for (size_t first = 0; first < rows;) {
+            const size_t count = std::min(chunk_rows, rows - first);
+            read_at(fd, offset + (first + size_t(transform.first_row)) * row_bytes,
+                    dst + first * row_bytes, count * row_bytes);
+            first += count;
+        }
+        return packed;
+    }
+    const bool q6 = encoding == Encoding::q6_k;
+    const int bits = q6 ? (output_head ? 6 : 8) : format.bits;
+    const int group = quantized ? (q6 && !output_head ? 64 : 32) : 0;
+    const auto dtype = encoding == Encoding::i32 ? mx::int32
+        : transform.flags & 2 ? mx::float32 : mx::bfloat16;
+    const size_t source_rows = num_rows(input);
+    const bool experts = input.size() == 3 && output.size() == 3;
+    const bool expert_slice = experts && input[1] != output[1];
+    const bool convolution = (transform.flags & 8) != 0;
+    const size_t rows = convolution ? source_rows : num_rows(output);
+    const int out_columns = convolution ? columns : output.back();
+    if (transform.first_row < 0 || size_t(transform.first_row) > source_rows ||
+        rows > source_rows - size_t(transform.first_row) ||
+        (expert_slice && size_t(output[1]) + transform.first_row > size_t(input[1])) || out_columns <= 0 ||
+        transform.first_column < 0 || transform.first_column > columns ||
+        out_columns > columns - transform.first_column ||
+        (quantized && (out_columns % group || transform.first_column % group))) {
+        throw std::invalid_argument("invalid GGUF tensor slice");
+    }
+    const auto reordered_elements = vector ? size_t(out_columns) : rows;
+    if (transform.rotary && (transform.head_stride <= 0 || transform.rotary > transform.head_stride ||
+        transform.rotary % 2 || reordered_elements % transform.head_stride)) {
+        throw std::invalid_argument("invalid GGUF rotary transform");
+    }
+    if (transform.gdn_keys) {
+        const auto v = size_t(transform.gdn_keys) * transform.gdn_values_per_key * transform.gdn_head_width;
+        if (transform.gdn_head_width <= 0 || transform.gdn_values_per_key <= 0 ||
+            (transform.flags & 16 ? v != size_t(out_columns) || (quantized && transform.gdn_head_width % group)
+                                  : v + transform.gdn_skip != reordered_elements)) {
+            throw std::invalid_argument("invalid GGUF recurrent head transform");
+        }
+    }
+    constexpr size_t max_bytes = 64u << 20;
+    if (row_bytes > max_bytes || size_t(columns) * 2 > max_bytes) {
+        throw std::invalid_argument("GGUF row exceeds the staging buffer");
+    }
+    auto packed_shape = output;
+    if (quantized) packed_shape.back() = int64_t(out_columns) * bits / 32;
+    Packed packed{resident(packed_shape, quantized ? mx::uint32 : dtype), {}, {}, group, bits};
+    if (quantized) {
+        output.back() = out_columns / group;
+        packed.scales = resident(output, mx::bfloat16);
+        packed.biases = resident(output, mx::bfloat16);
+    }
+
+    const size_t chunk_rows = max_bytes / std::max(row_bytes, size_t(columns) * 2);
+    std::vector<uint8_t> slab;
+    for (size_t first = 0; first < rows;) {
+        const size_t row_in_expert = experts ? first % output[1] : 0;
+        size_t remaining = rows - first;
+        if (experts) {
+            const auto experts_per_read = expert_slice ? 1 : 32;
+            remaining = std::min(remaining, size_t(output[1]) * experts_per_read - row_in_expert);
+        }
+        const int count = int(std::min(chunk_rows, remaining));
+        const size_t source = expert_slice ? first / output[1] * input[1] + row_in_expert : first;
+        slab.resize(count * row_bytes);
+        read_at(fd, offset + (source + transform.first_row) * row_bytes, slab);
+        const auto raw = Array(slab.data(), {int(slab.size())}, mx::uint8);
+        if (quantized) {
+            const auto values = q6 ? mx::quantize(dense(raw, count, columns, encoding, false, dtype),
+                                                 group, bits)
+                                   : affine(raw, count * (columns / 32), encoding, format);
+            mx::eval(values);
+            copy_rows(packed.weight, values[0], first, count, size_t(columns) * bits / 8,
+                      size_t(out_columns) * bits / 8, size_t(transform.first_column) * bits / 8, transform);
+            for (size_t plane = 1; plane <= 2; ++plane) {
+                auto& output = plane == 1 ? *packed.scales : *packed.biases;
+                copy_rows(output, values[plane], first, count, size_t(columns / group) * 2,
+                          size_t(out_columns / group) * 2, size_t(transform.first_column / group) * 2, transform);
+            }
+        } else {
+            auto values = dense(raw, count, columns, encoding, transform.flags & 1, dtype);
+            if (transform.flags & 4) values = mx::log(mx::negative(values));
+            mx::eval(values);
+            const auto element = dtype.size();
+            if (vector) {
+                copy_rows(packed.weight, values, 0, out_columns, element, element, 0, transform);
+            } else {
+                copy_rows(packed.weight, values, first, count, size_t(columns) * element,
+                          size_t(out_columns) * element, size_t(transform.first_column) * element, transform);
+            }
+        }
+        first += count;
+    }
+    return packed;
+}
+
+inline void insert(Weights& weights, std::string name, Packed packed) {
+    const auto base = name.ends_with(".weight") ? name.substr(0, name.size() - 7) : name;
+    if (!weights.tensors.emplace(name, std::move(packed.weight)).second) {
+        throw std::runtime_error("duplicate GGUF tensor " + name);
+    }
+    if (packed.iq4_nl) {
+        weights.iq4_nl.insert(base);
+    }
+    if (packed.scales && packed.biases) {
+        weights.tensors.emplace(base + ".scales", std::move(*packed.scales));
+        weights.tensors.emplace(base + ".biases", std::move(*packed.biases));
+        weights.overrides.emplace(base, Quant{packed.group, packed.bits});
+    }
+}
+
+inline Array as_dense(const Weights& weights, const std::string& base) {
+    if (weights.is_iq4_nl(base)) {
+        throw std::runtime_error("cannot densify IQ4_NL tensor " + base);
+    }
+    const auto& weight = weights.get(base + ".weight");
+    if (!weights.has(base + ".scales")) return weight;
+    const auto params = weights.quant(base);
+    return mx::dequantize(weight, weights.get(base + ".scales"), weights.get(base + ".biases"),
+                          params.group_size, params.bits);
+}
+
+inline void combine(Weights& weights, const std::string& target,
+                    const std::string& first, const std::string& second, bool mla) {
+    if (!weights.has(first + ".weight") && !weights.has(second + ".weight")) return;
+    const auto q1 = weights.quant(first), q2 = weights.quant(second);
+    const bool same_affine = !mla && q1.group_size == q2.group_size && q1.bits == q2.bits &&
+        weights.has(first + ".scales") && weights.has(second + ".scales");
+    Packed packed{Array(0), {}, {}, 0, 0};
+    if (same_affine) {
+        auto join = [&](const char* leaf) {
+            return mx::concatenate({weights.get(first + leaf), weights.get(second + leaf)}, 0);
+        };
+        packed = {join(".weight"), join(".scales"), join(".biases"), q1.group_size, q1.bits};
+        mx::eval(packed.weight, *packed.scales, *packed.biases);
+    } else {
+        auto a = as_dense(weights, first);
+        auto b = as_dense(weights, second);
+        if (mla) {
+            a = mx::swapaxes(a, -1, -2);
+            if (a.ndim() != 3 || a.shape() != b.shape()) {
+                throw std::runtime_error("invalid GGUF MLA projection shapes");
+            }
+            auto dense = mx::reshape(mx::concatenate({a, b}, 1), {-1, a.shape(-1)});
+            auto arrays = mx::quantize(dense, 64, 8);
+            mx::eval(arrays);
+            packed = {arrays[0], arrays[1], arrays[2], 64, 8};
+        } else {
+            packed.weight = mx::concatenate({a, b}, 0);
+            mx::eval(packed.weight);
+        }
+    }
+    insert(weights, target + ".weight", std::move(packed));
+    for (const auto* base : {&first, &second}) {
+        for (const auto* leaf : {".weight", ".scales", ".biases"}) weights.tensors.erase(*base + leaf);
+        weights.overrides.erase(*base);
+    }
+}
+
+inline void tie_output(Weights& weights, const std::string& head, const std::string& embedding) {
+    if (weights.has(head + ".weight")) return;
+    if (weights.is_iq4_nl(embedding)) {
+        throw std::runtime_error("GGUF tied output head with IQ4_NL embedding is not supported");
+    }
+    Packed packed{weights.get(embedding + ".weight"), {}, {}, 0, 0};
+    if (weights.has(embedding + ".scales")) {
+        packed.scales = weights.get(embedding + ".scales");
+        packed.biases = weights.get(embedding + ".biases");
+        const auto quant = weights.quant(embedding);
+        packed.group = quant.group_size;
+        packed.bits = quant.bits;
+    }
+    insert(weights, head + ".weight", std::move(packed));
+}
+inline void cache_weights(Weights& weights, const char* path, bool load) {
+    if (!load) {
+        std::ostringstream specs;
+        for (const auto& [key, q] : weights.overrides) {
+            specs << q.group_size << ' ' << q.bits << ' ' << key << '\n';
+        }
+        std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", specs.str()}};
+        if (!weights.iq4_nl.empty()) {
+            std::ostringstream iq4;
+            for (const auto& key : weights.iq4_nl) {
+                iq4 << key << '\n';
+            }
+            meta.emplace("vesperforge_iq4_nl", iq4.str());
+        }
+        mx::save_safetensors(path, weights.tensors, meta);
+        return;
+    }
+    auto [tensors, metadata] = mx::load_safetensors(path, mx::Device::cpu);
+    const auto specs = metadata.find("vesperforge_affine");
+    if (specs == metadata.end()) throw std::runtime_error("invalid GGUF weight cache");
+    std::istringstream entries(specs->second);
+    std::unordered_map<std::string, Quant> overrides;
+    std::string key;
+    Quant q{};
+    while (entries >> q.group_size >> q.bits >> key) {
+        if ((q.group_size != 32 && q.group_size != 64) ||
+            (q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
+            !tensors.contains(key + ".weight") || !tensors.contains(key + ".scales") ||
+            !tensors.contains(key + ".biases") || !overrides.emplace(key, q).second) {
+            throw std::runtime_error("invalid GGUF cache affine tensor");
+        }
+    }
+    if (!entries.eof()) throw std::runtime_error("invalid GGUF cache quantization table");
+    std::unordered_set<std::string> iq4_nl;
+    if (const auto iq4_meta = metadata.find("vesperforge_iq4_nl"); iq4_meta != metadata.end()) {
+        std::istringstream iq4_entries(iq4_meta->second);
+        std::string iq4_key;
+        while (iq4_entries >> iq4_key) {
+            auto it = tensors.find(iq4_key + ".weight");
+            if (it == tensors.end() || overrides.contains(iq4_key) ||
+                it->second.ndim() != 2 || it->second.dtype() != mx::uint8 ||
+                it->second.shape(1) <= 0 || it->second.shape(1) % iq4_nl::block_bytes != 0 ||
+                !iq4_nl.insert(iq4_key).second) {
+                throw std::runtime_error("invalid GGUF cache IQ4_NL tensor");
+            }
+        }
+        if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
+    }
+    weights.tensors = std::move(tensors);
+    weights.overrides = std::move(overrides);
+    weights.iq4_nl = std::move(iq4_nl);
+}
+}  // namespace vf::gguf

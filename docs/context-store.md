@@ -37,6 +37,26 @@ Temporary requests use a separate context scope. A backend can keep the
 scope memory-only or spill encrypted segments with a process-memory key.
 Scope release evicts temporary state. Process exit destroys the key.
 
+## Text session snapshots
+
+A text session snapshot at `L` tokens is a key chain of 256-token attention
+records and one anchor record. An attention record holds the rows its tokens
+added to every append-only buffer: K/V, the pooled index bank, latent rows,
+pools and the MTP head caches. The anchor holds the rest of the state at `L`:
+recurrent states, convolution tails, unfinished blocks, PLE token history,
+logical lengths, buffer capacities and the MTP head inputs. An anchor larger
+than one payload splits into parts keyed by part index. The key domain covers
+a weights fingerprint, the prefill precision plan, the prefill chunk schedule
+and whether the MTP head runs.
+
+A prefill captures a snapshot at the start of its last chunk. A later prompt
+restores the deepest snapshot that ends at one of its own chunk boundaries and
+prefills the rest. Both runs then evaluate the same chunks, so the restored
+output equals a prefill from zero bit for bit. Decoded rows never enter a
+snapshot, because a decode step uses other kernels than the prefill chunk
+that a later prompt runs over the same tokens. A response's tip block key is
+the anchor key of its prompt. `cached_tokens` counts only restored tokens.
+
 ## Metadata and retention
 
 A dedicated thread owns the bundled SQLite connection in WAL mode with

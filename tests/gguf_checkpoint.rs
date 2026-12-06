@@ -1,0 +1,274 @@
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+use vesperforge::gguf::Checkpoint;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("vesperforge-gguf-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+enum Metadata<'a> {
+    Text(&'a str),
+    Texts(&'a [String]),
+    U32(u32),
+    U32s(&'a [u32]),
+}
+
+fn u32(out: &mut Vec<u8>, n: u32) {
+    out.extend(n.to_le_bytes());
+}
+
+fn u64(out: &mut Vec<u8>, n: u64) {
+    out.extend(n.to_le_bytes());
+}
+
+fn text(out: &mut Vec<u8>, s: &str) {
+    u64(out, s.len() as u64);
+    out.extend(s.as_bytes());
+}
+
+type Tensor<'a> = (&'a str, &'a [u64], u32, &'a [u8]);
+
+fn gguf(path: &Path, version: u32, metadata: &[(&str, Metadata<'_>)], tensors: &[Tensor<'_>]) {
+    let mut bytes = b"GGUF".to_vec();
+    u32(&mut bytes, version);
+    u64(&mut bytes, tensors.len() as u64);
+    u64(&mut bytes, metadata.len() as u64);
+    for (key, value) in metadata {
+        text(&mut bytes, key);
+        match value {
+            Metadata::Text(s) => {
+                u32(&mut bytes, 8);
+                text(&mut bytes, s);
+            }
+            Metadata::Texts(items) => {
+                u32(&mut bytes, 9);
+                u32(&mut bytes, 8);
+                u64(&mut bytes, items.len() as u64);
+                for item in *items {
+                    text(&mut bytes, item);
+                }
+            }
+            Metadata::U32(n) => {
+                u32(&mut bytes, 4);
+                u32(&mut bytes, *n);
+            }
+            Metadata::U32s(items) => {
+                u32(&mut bytes, 9);
+                u32(&mut bytes, 4);
+                u64(&mut bytes, items.len() as u64);
+                for item in *items {
+                    u32(&mut bytes, *item);
+                }
+            }
+        }
+    }
+    let mut offset = 0usize;
+    for (name, dims, kind, data) in tensors {
+        text(&mut bytes, name);
+        u32(&mut bytes, dims.len() as u32);
+        for dim in *dims {
+            u64(&mut bytes, *dim);
+        }
+        u32(&mut bytes, *kind);
+        u64(&mut bytes, offset as u64);
+        offset += data.len().next_multiple_of(32);
+    }
+    bytes.resize(bytes.len().next_multiple_of(32), 0);
+    for (_, _, _, data) in tensors {
+        bytes.extend_from_slice(data);
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn alphabet() -> Vec<String> {
+    let mut spare = 256;
+    (0..=255)
+        .map(|byte| {
+            let code = if matches!(byte, 33..=126 | 161..=172 | 174..=255) {
+                byte
+            } else {
+                let code = spare;
+                spare += 1;
+                code
+            };
+            char::from_u32(code).unwrap().to_string()
+        })
+        .collect()
+}
+
+fn dry_run(path: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+        .args([
+            "--model",
+            path.to_str().unwrap(),
+            "--prompt",
+            "hello",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn cli_renders_embedded_bpe_and_tiktoken_without_sidecars() {
+    let root = Fixture::new("tokenizer");
+    let mut vocab = alphabet();
+    vocab.extend(["he", "hel", "hell", "hello"].map(str::to_owned));
+    let merges = ["h e", "he l", "hel l", "hell o"].map(str::to_owned);
+    for (arch, pre, eos, file) in [
+        ("glm5-next", "glm5", 260, "glm.gguf"),
+        ("qwen4exp", "qwen4", 248_044, "qwen.gguf"),
+    ] {
+        let mut tokens = vocab.clone();
+        while tokens.len() < eos {
+            tokens.push(format!("<rank{}>", tokens.len()));
+        }
+        tokens.push("<eos>".into());
+        let size = if pre == "qwen4" {
+            248_320
+        } else {
+            tokens.len()
+        };
+        while tokens.len() < size {
+            tokens.push(format!("<special{}>", tokens.len()));
+        }
+        let mut kinds = vec![1; tokens.len()];
+        kinds[eos..].fill(3);
+        let path = root.0.join(file);
+        gguf(
+            &path,
+            3,
+            &[
+                ("general.architecture", Metadata::Text(arch)),
+                ("tokenizer.ggml.model", Metadata::Text("gpt2")),
+                ("tokenizer.ggml.pre", Metadata::Text(pre)),
+                ("tokenizer.ggml.tokens", Metadata::Texts(&tokens)),
+                ("tokenizer.ggml.merges", Metadata::Texts(&merges)),
+                ("tokenizer.ggml.token_type", Metadata::U32s(&kinds)),
+                ("tokenizer.ggml.eos_token_id", Metadata::U32(eos as u32)),
+                (
+                    "tokenizer.chat_template",
+                    Metadata::Text("{{ messages[0].content }}{{ eos_token }}"),
+                ),
+            ],
+            &[
+                ("token_embd.weight", &[256, 1], 12, &[0; 144]),
+                ("blk.0.ffn_gate_exps.weight", &[256, 1, 1], 13, &[0; 176]),
+                ("output.weight", &[256, 1], 14, &[0; 210]),
+                ("blk.0.ffn_up_exps.weight", &[32, 1, 1], 8, &[0; 34]),
+                ("output_norm.weight", &[1], 0, &1.0f32.to_le_bytes()),
+            ],
+        );
+        let result = dry_run(&path);
+        assert_eq!(result["prompt"], "hello<eos>");
+        assert_eq!(result["token_ids"], serde_json::json!([259, eos]));
+        assert_eq!(result["eos_token_ids"], serde_json::json!([eos]));
+    }
+}
+
+#[test]
+fn validates_v2_shard_set_and_truncated_tensor_range() {
+    let root = Fixture::new("shards");
+    let paths = [
+        root.0.join("sample-00001-of-00002.gguf"),
+        root.0.join("sample-00002-of-00002.gguf"),
+    ];
+    for (shard, path) in paths.iter().enumerate() {
+        gguf(
+            path,
+            2,
+            &[
+                ("general.architecture", Metadata::Text("qwen35")),
+                ("split.no", Metadata::U32(shard as u32)),
+                ("split.count", Metadata::U32(2)),
+                ("split.tensors.count", Metadata::U32(2)),
+            ],
+            &[(
+                if shard == 0 {
+                    "token_embd.weight"
+                } else {
+                    "output.weight"
+                },
+                &[256, 1],
+                12,
+                &[0; 144],
+            )],
+        );
+    }
+    assert_eq!(
+        Checkpoint::open(&paths[1]).unwrap().architecture(),
+        "qwen35"
+    );
+    let file = fs::OpenOptions::new().write(true).open(&paths[0]).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 32).unwrap();
+    let error = Checkpoint::open(&paths[1]).err().unwrap();
+    assert!(
+        error.to_string().contains("truncated GGUF tensor"),
+        "{error}"
+    );
+}
+
+#[test]
+fn glm_split_probe_detects_nextn_and_counts_all_files() {
+    let root = Fixture::new("policy");
+    let paths = [
+        root.0.join("sample-00001-of-00002.gguf"),
+        root.0.join("sample-00002-of-00002.gguf"),
+    ];
+    for (shard, path) in paths.iter().enumerate() {
+        let name = if shard == 0 {
+            "token_embd.weight"
+        } else {
+            "blk.45.nextn.eh_proj.weight"
+        };
+        gguf(
+            path,
+            3,
+            &[
+                ("general.architecture", Metadata::Text("glm5-next")),
+                ("split.no", Metadata::U32(shard as u32)),
+                ("split.count", Metadata::U32(2)),
+            ],
+            &[(name, &[256, 1], 12, &[0; 144])],
+        );
+    }
+    let probe = vesperforge::load_policy::Checkpoint::probe(&paths[0]);
+    assert!(probe.glm && probe.glm_nextn && !probe.flash_next);
+    let actual = paths
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().len())
+        .sum::<u64>();
+    assert_eq!(
+        vesperforge::text::indexed_checkpoint_bytes(&paths[1]).unwrap(),
+        actual
+    );
+    assert_eq!(
+        vesperforge::text::glm_checkpoint_bytes(&paths[0]).unwrap(),
+        actual
+    );
+}

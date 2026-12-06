@@ -6,7 +6,7 @@ import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
 import { gain, num, ogReadouts } from "../src/render.js";
 import { MARK, MARKS, markPath } from "../src/brand.js";
-import { models, hero } from "../src/data/benchmarks.js";
+import { models, machines, hero } from "../src/data/benchmarks.js";
 
 /** An ASSETS binding that answers every request with one status and content type. */
 function assets(status, type) {
@@ -73,14 +73,16 @@ test("leads are computed, not typed", () => {
   assert.equal(num(90), "90.0");
 });
 
-test("every model has one- and four-session runs led by Vesperforge", () => {
+test("every machine and model has one- and four-session runs led by Vesperforge", () => {
   assert.ok(models.find((m) => m.id === hero.model));
-  for (const m of models) {
-    for (const w of ["1", "4"]) {
-      const run = m.runs[w];
-      assert.ok(run, `${m.name} W=${w}`);
-      assert.equal(Object.keys(run)[0], "vf", `${m.name} W=${w}: Vesperforge first`);
-      assert.ok(!run.vf.aborted);
+  for (const hw of machines) {
+    for (const m of hw.models) {
+      for (const w of ["1", "4"]) {
+        const run = m.runs[w];
+        assert.ok(run, `${hw.chip} ${m.name} W=${w}`);
+        assert.equal(Object.keys(run)[0], "vf", `${hw.chip} ${m.name} W=${w}: Vesperforge first`);
+        assert.ok(!run.vf.aborted);
+      }
     }
   }
 });
@@ -97,16 +99,22 @@ for (const page of ["index.html", "404.html"]) {
   });
 }
 
-test("the page shows the numbers from the data file", () => {
+test("the page shows the numbers from every machine in the data file", () => {
   const html = readFileSync(new URL("index.html", dist), "utf8");
-  for (const m of models) {
-    assert.ok(html.includes(`id="panel-${m.id}"`), m.id);
-    for (const run of Object.values(m.runs)) for (const r of Object.values(run)) {
-      for (const v of [r.decode, r.memory, r.seconds, r.prefill]) if (typeof v === "number") assert.ok(html.includes(`>${num(v)}<`), `${m.name}: ${num(v)}`);
+  let totalPanels = 0;
+  for (const [hi, hw] of machines.entries()) {
+    assert.ok(html.includes(`data-hw="${hw.id}"`), hw.id);
+    for (const m of hw.models) {
+      totalPanels++;
+      const pid = hi === 0 ? `panel-${m.id}` : `panel-${hw.id}-${m.id}`;
+      assert.ok(html.includes(`id="${pid}"`), pid);
+      for (const run of Object.values(m.runs)) for (const r of Object.values(run)) {
+        for (const v of [r.decode, r.memory, r.seconds, r.prefill]) if (typeof v === "number") assert.ok(html.includes(`>${num(v)}<`), `${hw.id}/${m.name}: ${num(v)}`);
+      }
     }
   }
-  assert.equal((html.match(/role="tabpanel"/g) ?? []).length, models.length);
-  assert.equal((html.match(/role="tabpanel"[^>]*hidden/g) ?? []).length, models.length - 1);
+  assert.equal((html.match(/role="tabpanel"/g) ?? []).length, totalPanels);
+  assert.equal((html.match(/role="tabpanel"[^>]*hidden/g) ?? []).length, totalPanels - machines.length);
 });
 
 test("the commands copy without a prompt", () => {
@@ -116,7 +124,7 @@ test("the commands copy without a prompt", () => {
   for (const id of ids) {
     const m = html.match(new RegExp(`<code id="${id}">([\\s\\S]*?)</code>`));
     assert.ok(m, id);
-    assert.ok(!m[1].includes("$"), id);
+    assert.doesNotMatch(m[1], /^\s*\$/m, `${id}: a $ prompt`);
     assert.ok(!m[1].includes("<"), id);
   }
 });

@@ -1,0 +1,592 @@
+// clang++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" tests/native_gguf_repack.cpp -L"$MLX_ROOT/lib" -lmlx -o target/native_gguf_repack
+#include "gguf_repack.hpp"
+#include "flash_prefill_seg.hpp"
+#include "glm_batch_mtp.hpp"
+#include "ple.hpp"
+
+#include <array>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace mx = mlx::core;
+namespace gguf = vf::gguf;
+using gguf::Array;
+using gguf::Encoding;
+
+void require(bool ok, const std::string& label) {
+    if (!ok) throw std::runtime_error(label);
+    std::printf("PASS %s\n", label.c_str());
+}
+
+bool same(const Array& a, const Array& b) {
+    return a.shape() == b.shape() && a.dtype() == b.dtype() &&
+        mx::array_equal(mx::view(a, a.itemsize() == 2 ? mx::uint16 : mx::uint32),
+                        mx::view(b, b.itemsize() == 2 ? mx::uint16 : mx::uint32)).item<bool>();
+}
+
+gguf::Packed load(const std::vector<uint8_t>& bytes, mx::Shape input, Encoding type,
+                  bool head = false, gguf::Transform transform = {}, mx::Shape output = {}) {
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    if (!file || std::fwrite(bytes.data(), 1, bytes.size(), file.get()) != bytes.size() ||
+        std::fflush(file.get()) != 0) {
+        throw std::runtime_error("could not write synthetic GGUF tensor");
+    }
+    if (output.empty()) output = input;
+    return gguf::repack(fileno(file.get()), 0, input, output, type, head, transform);
+}
+
+unsigned code(const Array& packed, size_t index, unsigned bits) {
+    const auto* words = packed.data<uint32_t>();
+    const auto offset = index * bits;
+    const auto shift = offset % 32;
+    uint32_t value = words[offset / 32] >> shift;
+    if (shift + bits > 32) value |= words[offset / 32 + 1] << (32 - shift);
+    return value & ((1u << bits) - 1);
+}
+
+void linear_blocks() {
+    for (auto type : {Encoding::q4_0, Encoding::q4_1, Encoding::q5_0, Encoding::q5_1, Encoding::q8_0}) {
+        const auto format = gguf::layout(type);
+        std::vector<uint8_t> bytes(format.bytes, 0);
+        bytes[1] = 0x38;  // 0.5
+        const bool offset = type == Encoding::q4_1 || type == Encoding::q5_1;
+        const int high = offset ? 4 : 2;
+        const int low = high + (format.bits == 5 ? 4 : 0);
+        if (offset) bytes[3] = 0xbc;  // -1
+        std::array<unsigned, 32> expected{};
+        for (unsigned i = 0; i < expected.size(); ++i) {
+            const auto q = (i * 53 + (i / 8) * 7) & ((1u << format.bits) - 1);
+            expected[i] = q;
+            if (format.bits == 8) bytes[2 + i] = q ^ 128;
+            else {
+                bytes[low + i % 16] |= (q & 15) << (4 * (i / 16));
+                if (format.bits == 5) bytes[high + i / 8] |= (q >> 4) << (i % 8);
+            }
+        }
+        const auto model = load(bytes, {1, 32}, type);
+        bool ok = model.group == 32 && model.bits == format.bits &&
+            model.scales->data<mx::bfloat16_t>()[0] == mx::bfloat16_t(0.5f) &&
+            model.biases->data<mx::bfloat16_t>()[0] == mx::bfloat16_t(offset ? -1.f : -0.5f * (1 << (format.bits - 1)));
+        for (size_t i = 0; i < expected.size(); ++i) ok &= code(model.weight, i, format.bits) == expected[i];
+        require(ok, "linear GGUF grid type " + std::to_string(int(type)));
+    }
+}
+
+void superblocks() {
+    constexpr int rows = 4;
+    for (auto type : {Encoding::q4_k, Encoding::q5_k}) {
+        const auto format = gguf::layout(type);
+        std::vector<uint8_t> raw(rows * format.bytes, 0);
+        std::vector<unsigned> codes;
+        std::vector<mx::bfloat16_t> s, b;
+        constexpr std::array scales{4u, 27u, 38u, 59u, 51u, 28u, 43u, 19u};
+        constexpr std::array mins{55u, 13u, 62u, 16u, 18u, 47u, 24u, 61u};
+        for (int row = 0; row < rows; ++row) {
+            auto* super = raw.data() + row * format.bytes;
+            super[0] = 0x55;
+            super[1] = 0x35; // 0.333251953125
+            super[2] = 0x66;
+            super[3] = 0x2e; // 0.0999755859375
+            for (unsigned group = 0; group < 8; ++group) {
+                const unsigned scale = scales[(group + row) % 8], min = mins[(group + row) % 8];
+                s.emplace_back(0.333251953125f * scale);
+                b.emplace_back(-0.0999755859375f * min);
+                if (group < 4) {
+                    super[4 + group] |= scale;
+                    super[8 + group] |= min;
+                } else {
+                    super[group] |= (scale >> 4) << 6;
+                    super[group + 4] |= (min >> 4) << 6;
+                    super[8 + group] = (scale & 15) | ((min & 15) << 4);
+                }
+                for (unsigned lane = 0; lane < 32; ++lane) {
+                    const auto q = (lane * 13 + group * 7 + row) & ((1u << format.bits) - 1);
+                    codes.push_back(q);
+                    const int low = format.bits == 4 ? 16 : 48;
+                    super[low + (group / 2) * 32 + lane] |= (q & 15) << (4 * (group % 2));
+                    if (format.bits == 5) super[16 + lane] |= (q >> 4) << group;
+                }
+            }
+        }
+        auto packed = load(raw, {rows, 256}, type);
+        bool ok = same(*packed.scales, Array(s.data(), {rows, 8}, mx::bfloat16)) &&
+            same(*packed.biases, Array(b.data(), {rows, 8}, mx::bfloat16));
+        for (size_t i = 0; i < codes.size(); ++i) ok &= code(packed.weight, i, format.bits) == codes[i];
+        require(ok, "K-quant integer grid and rounded affine type " + std::to_string(int(type)));
+    }
+
+    std::vector<uint8_t> raw(rows * 210, 0);
+    std::vector<float> expected;
+    for (int row = 0; row < rows; ++row) {
+        auto* super = raw.data() + row * 210;
+        super[209] = 0x30;  // 0.125
+        for (int group = 0; group < 16; ++group) super[192 + group] = uint8_t(group - 8);
+        for (unsigned i = 0; i < 256; ++i) {
+            const unsigned q = (i * 53 + i / 32 + row) & 63;
+            const unsigned quarter = (i % 128) / 32, lane = i % 32;
+            super[(i / 128) * 64 + (quarter % 2) * 32 + lane] |= (q & 15) << (4 * (quarter / 2));
+            super[128 + (i / 128) * 32 + lane] |= (q >> 4) << (2 * quarter);
+            expected.push_back((int(q) - 32) * (int(i / 16) - 8) * 0.125f);
+        }
+    }
+    const auto dense = mx::astype(Array(expected.data(), {rows, 256}, mx::float32), mx::bfloat16);
+    for (bool head : {false, true}) {
+        const auto model = load(raw, {rows, 256}, Encoding::q6_k, head);
+        const auto stock = mx::quantize(dense, head ? 32 : 64, head ? 6 : 8);
+        require(same(model.weight, stock[0]) && same(*model.scales, stock[1]) &&
+            same(*model.biases, stock[2]), head ? "Q6_K to Q6_g32" : "Q6_K to Q8_g64");
+    }
+}
+
+void row_layouts() {
+    const std::array<float, 8> source{1, 3, 5, 7, 9, 11, 13, 15};
+    const auto* bytes = reinterpret_cast<const uint8_t*>(source.data());
+    const std::vector<uint8_t> raw(bytes, bytes + sizeof(source));
+    const auto result = load(raw, {8}, Encoding::f32, false, {.flags = 1, .rotary = 4, .head_stride = 8});
+    const auto want = Array({0.f, 4.f, 2.f, 6.f, 8.f, 10.f, 12.f, 14.f}, {8}, mx::bfloat16);
+    require(same(result.weight, want), "centered RMSNorm and partial interleaved rotary gather");
+    const std::vector<uint8_t> encoded_f16{0x00, 0x3c, 0x00, 0x40};
+    const std::vector<uint8_t> encoded_bf16{0x80, 0x3f, 0x00, 0x40};
+    const auto floats = Array({1.f, 2.f}, {2}, mx::bfloat16);
+    require(same(load(encoded_f16, {2}, Encoding::f16).weight, floats) &&
+        same(load(encoded_bf16, {2}, Encoding::bf16).weight, floats), "F16 and BF16");
+    auto matrix = load(raw, {4, 2}, Encoding::f32, false, {.gdn_keys = 2, .gdn_values_per_key = 2,
+                       .gdn_head_width = 1});
+    require(same(matrix.weight, Array({1.f, 3.f, 9.f, 11.f, 5.f, 7.f, 13.f, 15.f}, {4, 2}, mx::bfloat16)),
+            "GDN inverse head order");
+    const std::vector<uint8_t> experts = [&] {
+        std::vector<uint8_t> data(33 * 2 * 18, 0);
+        for (size_t i = 0; i < 33 * 2; ++i) {
+            data[i * 18 + 1] = 0x38;
+            data[i * 18 + 2] = i % 16;
+        }
+        return data;
+    }();
+    const auto part = load(experts, {33, 2, 32}, Encoding::q4_0, false, {.first_row = 1}, {33, 1, 32});
+    bool ok = true;
+    for (size_t i = 0; i < 33; ++i) ok &= code(part.weight, 32 * i, 4) == (i * 2 + 1) % 16;
+    require(ok, "multi-chunk expert slice keeps each expert's row order");
+}
+
+void iq4_nl_lookup() {
+    // 256 rows x 128 cols (4 blocks/row, 72 bytes/row), sliced into 128 PLE shards of 2 rows each.
+    constexpr int total_rows = 256;
+    constexpr int cols = 128;
+    constexpr int blocks_per_row = cols / 32;
+    constexpr int row_bytes = blocks_per_row * 18;
+    std::vector<uint8_t> raw(total_rows * row_bytes, 0);
+    std::vector<mx::bfloat16_t> expected(total_rows * cols);
+    constexpr std::array<uint16_t, 6> scales_f16{
+        0x3c00, // 1.0
+        0xb800, // -0.5
+        0x2e66, // ~0.1
+        0x0001, // smallest subnormal
+        0x0000, // +0.0
+        0x3555, // ~0.33325
+    };
+    for (int r = 0; r < total_rows; ++r) {
+        for (int b = 0; b < blocks_per_row; ++b) {
+            uint8_t* dst = raw.data() + size_t(r) * row_bytes + size_t(b) * 18;
+            const uint16_t bits = scales_f16[(r * 5 + b) % scales_f16.size()];
+            dst[0] = uint8_t(bits & 0xff);
+            dst[1] = uint8_t(bits >> 8);
+            mx::float16_t half_d;
+            std::memcpy(&half_d, &bits, 2);
+            const float d = static_cast<float>(half_d);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t lo = uint8_t((r + b * 3 + j) & 15);
+                const uint8_t hi = uint8_t((r * 7 + b + j * 5 + 3) & 15);
+                dst[2 + j] = uint8_t(lo | (hi << 4));
+                expected[size_t(r) * cols + size_t(b) * 32 + j] =
+                    mx::bfloat16_t(d * float(vf::iq4_nl::kvalues[lo]));
+                expected[size_t(r) * cols + size_t(b) * 32 + j + 16] =
+                    mx::bfloat16_t(d * float(vf::iq4_nl::kvalues[hi]));
+            }
+        }
+    }
+
+    // 1. Direct token_embd GPU lookup vs reference BF16 (0-ULP bit exact)
+    vf::Weights weights;
+    auto full = load(raw, {total_rows, cols}, Encoding::iq4_nl);
+    require(full.iq4_nl && full.weight.dtype() == mx::uint8 &&
+            full.weight.shape() == mx::Shape{total_rows, row_bytes},
+            "IQ4_NL repack keeps raw 18-byte blocks verbatim");
+    gguf::insert(weights, "token_embd.weight", std::move(full));
+    const auto ids = Array({0, 17, 129, 255, 42}, {5}, mx::int32);
+    const auto gpu_rows = weights.embedding(ids, "token_embd");
+    const auto ref_table = Array(expected.data(), {total_rows, cols}, mx::bfloat16);
+    require(same(gpu_rows, mx::take(ref_table, ids, 0)),
+            "IQ4_NL Metal embedding lookup matches exact LUT 0-ULP");
+
+    // 2. Tied lm_head and GEMM projections reject IQ4_NL cleanly
+    bool tied_rejected = false;
+    try {
+        gguf::tie_output(weights, "lm_head", "token_embd");
+    } catch (const std::runtime_error&) {
+        tied_rejected = true;
+    }
+    require(tied_rejected, "IQ4_NL tied output head rejected");
+    bool linear_rejected = false;
+    try {
+        (void)weights.linear(mx::zeros({1, cols}, mx::bfloat16), "token_embd");
+    } catch (const std::runtime_error&) {
+        linear_rejected = true;
+    }
+    require(linear_rejected, "IQ4_NL linear GEMM rejected");
+
+    // 3. 128-shard PLE host_packed_rows (CPU) vs prefill GPU path (0-ULP parity)
+    for (int s = 0; s < vf::ple_detail::shards; ++s) {
+        auto shard = load(raw, {total_rows, cols}, Encoding::iq4_nl, false,
+                          {.first_row = s * 2}, {2, cols});
+        gguf::insert(weights, "ple.shards." + std::to_string(s) + ".weight", std::move(shard));
+    }
+    vf::ple_detail::HashTables tables{};
+    tables.multipliers = {1315423911LL, 2654435761LL, 97531LL};
+    for (int h = 0; h < vf::ple_detail::heads; ++h) {
+        tables.sizes[h] = 16;
+        tables.offsets[h] = h * 16;
+    }
+    tables.shard_rows = 2;
+    std::array<uint32_t, 2> h_gpu{0, 0}, h_cpu{0, 0};
+    const std::array<uint32_t, 2> tok_pair{11, 29};
+    const auto gpu_ple = vf::ple_detail::embeddings(weights, "ple.shards.", tok_pair, 0, tables,
+                                                    h_gpu, false, nullptr);
+    std::optional<vf::ple_detail::HostShardCache> slot;
+    const auto cpu_ple = vf::ple_detail::host_packed_rows(weights, "ple.shards.", tok_pair, 0,
+                                                          tables, h_cpu, slot);
+    require(cpu_ple.has_value() && h_gpu == h_cpu && same(*cpu_ple, gpu_ple),
+            "IQ4_NL PLE host CPU decode matches GPU prefill 0-ULP");
+
+    // 4. --quant-cache round-trip preserves IQ4_NL metadata and 0-ULP lookup
+    const auto cache_path = std::filesystem::temp_directory_path() /
+        ("vesperforge-iq4nl-cache-" + std::to_string(getpid()) + ".safetensors");
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::filesystem::remove(p); }
+    } guard{cache_path};
+    gguf::cache_weights(weights, cache_path.c_str(), false);
+    vf::Weights reloaded;
+    gguf::cache_weights(reloaded, cache_path.c_str(), true);
+    require(reloaded.is_iq4_nl("token_embd") &&
+            reloaded.is_iq4_nl("ple.shards.0") &&
+            reloaded.is_iq4_nl("ple.shards.127") &&
+            same(reloaded.embedding(ids, "token_embd"), gpu_rows),
+            "IQ4_NL quant-cache round-trip preserves metadata and 0-ULP values");
+
+    // 5. Exhaustive non-NaN fp16 scales (63,490 values) x 16 LUT entries x lo/hi nibble planes (2,031,680 elements)
+    std::vector<uint8_t> exhaustive_raw;
+    std::vector<mx::bfloat16_t> exhaustive_cpu;
+    int valid_halves = 0;
+    for (int h = 0; h < 65536; ++h) {
+        if ((h & 0x7c00) == 0x7c00 && (h & 0x03ff) != 0) continue; // NaN payload is implementation-defined in MSL
+        const size_t base = exhaustive_raw.size();
+        exhaustive_raw.resize(base + 18);
+        uint8_t* blk = exhaustive_raw.data() + base;
+        blk[0] = uint8_t(h & 0xff);
+        blk[1] = uint8_t(h >> 8);
+        for (int j = 0; j < 16; ++j) {
+            // Cover both lo nibble = j and hi nibble = (15 - j) for every fp16 scale.
+            blk[2 + j] = uint8_t(j | ((15 - j) << 4));
+        }
+        const size_t out_base = exhaustive_cpu.size();
+        exhaustive_cpu.resize(out_base + 32);
+        vf::iq4_nl::dequantize_row_cpu(blk, 32, exhaustive_cpu.data() + out_base);
+        ++valid_halves;
+    }
+    const auto gpu_all = vf::iq4_nl::dequantize_rows(
+        Array(exhaustive_raw.data(), {valid_halves, 18}, mx::uint8));
+    const auto cpu_all = Array(exhaustive_cpu.data(), {valid_halves, 32}, mx::bfloat16);
+    require(same(gpu_all, cpu_all),
+            "IQ4_NL exhaustive 2,031,680-element GPU vs CPU bit-exact parity (all 63,490 non-NaN fp16 scales)");
+}
+
+vf::glm_decode_moe::Projection packed(mx::Shape shape, int k, int bits, int group, int seed) {
+    shape.push_back(k * bits / 32);
+    auto words = mx::random::bits(shape, 4, mx::random::key(seed));
+    shape.back() = k / group;
+    auto scales = mx::astype(mx::random::uniform(Array(0.003f), Array(0.005f), shape, mx::float32,
+        mx::random::key(seed + 1)), mx::bfloat16);
+    auto biases = mx::astype(mx::multiply(mx::astype(scales, mx::float32), Array(-0.5f * (1 << bits))),
+        mx::bfloat16);
+    mx::eval(words, scales, biases);
+    return {words, scales, biases};
+}
+
+Array inputs(mx::Shape shape, int seed) {
+    return mx::astype(mx::random::normal(shape, mx::float32, 0.f, 0.17f, mx::random::key(seed)), mx::bfloat16);
+}
+
+void decode_moe() {
+    namespace moe = vf::glm_decode_moe;
+    constexpr int n = moe::width, k = moe::intermediate;
+    const moe::Plan plan{
+        packed({8, k}, n, 4, 32, 1), packed({8, k}, n, 4, 32, 3),
+        packed({8, n}, k, 4, 32, 5), packed({k}, n, 8, 32, 7),
+        packed({k}, n, 8, 32, 9), packed({n}, k, 8, 32, 11), 32, 32};
+    for (int rows : {1, 2, 4}) {
+        const auto x = inputs({rows, n}, rows + 47);
+        const auto ids = mx::broadcast_to(mx::arange(8, mx::uint32), {rows, 8});
+        const auto scores = mx::full({rows, 8}, Array(0.125f));
+        auto routed = [&](const Array& signal, const moe::Projection& p) {
+            return mx::gather_qmm(signal, p.packed, p.scales, p.biases, std::nullopt, ids,
+                                  true, 32, 4);
+        };
+        auto shared = [&](const Array& signal, const moe::Projection& p) {
+            std::vector<Array> single;
+            for (int row = 0; row < signal.shape(0); ++row) {
+                const auto lane = mx::slice(signal, {row, 0}, {row + 1, signal.shape(1)});
+                single.push_back(mx::quantized_matmul(lane, p.packed, p.scales, p.biases, true, 32, 8));
+            }
+            return mx::concatenate(single, 0);
+        };
+        const auto x4 = mx::expand_dims(x, std::vector<int>{1, 2});
+        const auto gated = vf::glm_prefill_moe::clamped_swiglu(routed(x4, plan.gate), routed(x4, plan.up));
+        const auto one_shared = vf::glm_prefill_moe::clamped_swiglu(shared(x, plan.shared_gate), shared(x, plan.shared_up));
+        const auto stock_acts = mx::concatenate({mx::squeeze(gated, -2), mx::expand_dims(one_shared, 1)}, 1);
+        const auto acts = moe::activate(plan, x, ids);
+        require(same(mx::reshape(acts, {rows, 9, k}), stock_acts), "GLM MoE G32 activation W=" + std::to_string(rows));
+        const auto down = mx::reshape(routed(gated, plan.down), {rows, 8, n});
+        const auto reduced = mx::astype(mx::sum(mx::astype(down, mx::float32) * mx::expand_dims(scores, -1), 1), mx::bfloat16);
+        require(same(moe::combine(plan, acts, ids, scores), reduced + shared(one_shared, plan.shared_down)),
+                "GLM MoE G32 output W=" + std::to_string(rows));
+    }
+}
+
+void kda_projection() {
+    namespace kda = vf::glm_kda_decode;
+    const auto q = packed({kda::width}, kda::hidden, 4, 32, 101);
+    const auto k = packed({kda::width}, kda::hidden, 8, 32, 103);
+    const auto v = packed({kda::width}, kda::hidden, 4, 64, 105);
+    const auto fa = packed({kda::dim}, kda::hidden, 4, 32, 107);
+    const auto ga = packed({kda::dim}, kda::hidden, 8, 32, 109);
+    const auto beta = packed({kda::heads}, kda::hidden, 6, 32, 111);
+    const std::array<kda::Projection, 6> weights{{
+        {q.packed, q.scales, q.biases, {32, 4}}, {k.packed, k.scales, k.biases, {32, 8}},
+        {v.packed, v.scales, v.biases, {64, 4}}, {fa.packed, fa.scales, fa.biases, {32, 4}},
+        {ga.packed, ga.scales, ga.biases, {32, 8}}, {beta.packed, beta.scales, beta.biases, {32, 6}}}};
+    for (int rows : {1, 2, 4, 6, 8}) {
+        const auto x = inputs({rows, kda::hidden}, 123 + rows);
+        const auto fused = vf::glm_mtp::detail::batch_kda_project(x, weights);
+        auto stock = [&](size_t i) {
+            const auto& p = weights[i];
+            std::vector<Array> single;
+            for (int row = 0; row < rows; ++row) {
+                const auto lane = mx::slice(x, {row, 0}, {row + 1, kda::hidden});
+                single.push_back(mx::quantized_matmul(lane, p.weight, p.scales,
+                    p.biases, true, p.quant.group_size, p.quant.bits));
+            }
+            return mx::concatenate(single, 0);
+        };
+        require(same(fused.combined, mx::concatenate({stock(0), stock(1), stock(2)}, 1)) &&
+            same(fused.fa, stock(3)) && same(fused.ga, stock(4)) && same(fused.beta, stock(5)),
+            "GLM KDA G32 projections rows=" + std::to_string(rows));
+        if (rows <= 4) {
+            const auto ref = stock(0);
+            const auto actual = vf::row_exact_qmv::project(x, q.packed, q.scales, q.biases, 32, 4);
+            if (rows >= 2) require(actual && same(*actual, ref), "row-exact G32 W=" + std::to_string(rows));
+        }
+    }
+}
+
+void kda_temporal_pair() {
+    namespace kda = vf::glm_kda_decode;
+    const auto f = packed({kda::width}, kda::dim, 8, 32, 150);
+    const auto g = packed({kda::width}, kda::dim, 8, 32, 151);
+    const auto signal = inputs({4, kda::channels}, 152);
+    const auto fa = inputs({4, kda::dim}, 153);
+    const auto ga = inputs({4, kda::dim}, 154);
+    const auto beta = inputs({4, kda::heads}, 155);
+    const auto conv_weight = inputs({kda::channels, 4, 1}, 156);
+    const auto norm = inputs({kda::dim}, 157);
+    const auto a_log = mx::zeros({kda::heads}, mx::float32);
+    const auto dt_bias = mx::zeros({kda::width}, mx::float32);
+    const auto conv = inputs({3, kda::channels}, 158);
+    const auto state = mx::zeros({kda::heads, kda::dim, kda::dim}, mx::float32);
+    std::vector<Array> mixed, conv_first, conv_last, state_first, state_last;
+    auto row = [](const Array& x, int i) { return mx::slice(x, {i, 0}, {i + 1, x.shape(1)}); };
+    for (int lane = 0; lane < 2; ++lane) {
+        auto history = conv;
+        auto recurrent = state;
+        for (int token = 0; token < 2; ++token) {
+            const int i = 2 * lane + token;
+            const auto forget = mx::quantized_matmul(row(fa, i), f.packed, f.scales, f.biases, true, 32, 8);
+            const auto gate = mx::quantized_matmul(row(ga, i), g.packed, g.scales, g.biases, true, 32, 8);
+            auto stock = vf::glm_g6::kda(row(signal, i), history, conv_weight, recurrent, forget, gate,
+                                         row(beta, i), a_log, dt_bias, norm);
+            mixed.push_back(std::move(stock[0]));
+            history = stock[1];
+            recurrent = stock[2];
+            (token == 0 ? conv_first : conv_last).push_back(history);
+            (token == 0 ? state_first : state_last).push_back(recurrent);
+        }
+    }
+    const auto ref = mx::concatenate(mixed, 0);
+    bool exact = false;
+    for (int mode : {0, 1}) {
+        const auto fused = vf::glm_mtp::detail::batch_kda_step_pair_kernel()(
+            {signal, fa, ga, beta, f.packed, f.scales, f.biases, g.packed, g.scales, g.biases,
+             conv_weight, a_log, dt_bias, norm, conv, conv, state, state},
+            {{4, kda::width}, conv.shape(), conv.shape(), conv.shape(), conv.shape(),
+             state.shape(), state.shape(), state.shape(), state.shape()},
+            {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16,
+             mx::float32, mx::float32, mx::float32, mx::float32},
+            {512 * kda::heads, 2, 1}, {512, 1, 1},
+            {{"T", mx::bfloat16}, {"FB", mode}, {"BITS", 8}, {"FG", 32}, {"GG", 32}},
+            std::nullopt, false, {});
+        exact = same(fused[0], ref);
+        for (int lane = 0; lane < 2; ++lane) {
+            exact &= same(fused[1 + lane], conv_first[lane]) && same(fused[3 + lane], conv_last[lane]) &&
+                same(fused[5 + lane], state_first[lane]) && same(fused[7 + lane], state_last[lane]);
+        }
+        if (exact) break;
+    }
+    require(exact, "GLM KDA G32 temporal pair output, convolution and rollback state");
+}
+
+#ifdef VF_GGUF_TEST_ABI
+extern "C" {
+int vf_text_model_new(const uint8_t*, size_t, uint32_t, size_t, bool, int, int, int, bool, bool,
+                      void**, char*, size_t) noexcept;
+void vf_text_model_free(void*) noexcept;
+int vf_gguf_load_tensor(void*, int, uint64_t, uint32_t, const int32_t*, size_t,
+                        const int32_t*, size_t, const gguf::Transform*, const char*,
+                        char*, size_t) noexcept;
+int vf_gguf_cache(void*, const char*, bool, char*, size_t) noexcept;
+}
+
+void abi_cache() {
+    const auto make_model = [] {
+        std::array<char, 512> error{};
+        void* raw = nullptr;
+        if (vf_text_model_new(nullptr, 0, 0, 0, true, 32, 4, 0, false, true, &raw, error.data(),
+                              error.size()) != 0) throw std::runtime_error(error.data());
+        return std::unique_ptr<void, decltype(&vf_text_model_free)>(raw, vf_text_model_free);
+    };
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    if (!file) throw std::runtime_error("could not open GGUF test file");
+    const std::array<float, 2> values{1.25f, 1.5f};
+    if (std::fwrite(values.data(), sizeof(float), values.size(), file.get()) != values.size() ||
+        std::fflush(file.get()) != 0) throw std::runtime_error("could not write GGUF test file");
+    auto model = make_model();
+    constexpr std::array<int32_t, 1> dims{2};
+    const gguf::Transform transform{.flags = 1};
+    std::array<char, 512> error{};
+    const auto check = [&](int status) {
+        if (status != 0) throw std::runtime_error(error.data());
+    };
+    check(vf_gguf_load_tensor(model.get(), fileno(file.get()), 0, uint32_t(Encoding::f32),
+                              dims.data(), dims.size(), dims.data(), dims.size(), &transform,
+                              "language_model.model.norm.weight", error.data(), error.size()));
+    constexpr std::array projections{
+        std::pair{"gate", Encoding::q4_k}, std::pair{"up", Encoding::q5_k},
+        std::pair{"down", Encoding::q8_0}, std::pair{"language_model.lm_head", Encoding::q6_k}};
+    constexpr std::array<int32_t, 2> matrix{256, 256};
+    std::unordered_map<std::string, Array> reference_weights;
+    std::array<vf::Quant, projections.size()> quant{};
+    uint64_t offset = sizeof(values);
+    for (size_t i = 0; i < projections.size(); ++i) {
+        const auto [base, encoding] = projections[i];
+        const auto layout = gguf::layout(encoding);
+        std::vector<uint8_t> raw(matrix[0] * matrix[1] / layout.columns * layout.bytes);
+        for (size_t n = 0; n < raw.size(); n += layout.bytes) {
+            for (int byte = 0; byte < layout.bytes; ++byte) {
+                raw[n + byte] = uint8_t((n + byte) * 53 + n / 7);
+            }
+            if (encoding == Encoding::q6_k) {
+                raw[n + 208] = 0;
+                raw[n + 209] = 0x18;
+            } else {
+                raw[n] = 0;
+                raw[n + 1] = 0x18;
+                if (encoding != Encoding::q8_0) {
+                    raw[n + 2] = 0;
+                    raw[n + 3] = 0x18;
+                }
+            }
+        }
+        if (std::fwrite(raw.data(), 1, raw.size(), file.get()) != raw.size() ||
+            std::fflush(file.get()) != 0) throw std::runtime_error("could not append GGUF projection");
+        const auto name = std::string(base) + ".weight";
+        const gguf::Transform identity{};
+        check(vf_gguf_load_tensor(model.get(), fileno(file.get()), offset, uint32_t(encoding),
+            matrix.data(), matrix.size(), matrix.data(), matrix.size(), &identity, name.c_str(),
+            error.data(), error.size()));
+        offset += raw.size();
+        const auto ref = load(raw, {256, 256}, encoding, encoding == Encoding::q6_k);
+        reference_weights.emplace(name, ref.weight);
+        reference_weights.emplace(std::string(base) + ".scales", *ref.scales);
+        reference_weights.emplace(std::string(base) + ".biases", *ref.biases);
+        quant[i] = {ref.group, ref.bits};
+    }
+    const auto cache_path = std::filesystem::temp_directory_path() /
+        ("vesperforge-gguf-abi-" + std::to_string(getpid()) + ".safetensors");
+    struct Scratch {
+        std::filesystem::path path;
+        ~Scratch() { std::filesystem::remove(path); }
+    } cache{cache_path}, restored{cache_path.string() + ".restored.safetensors"},
+      reference{cache_path.string() + ".reference.safetensors"};
+    check(vf_gguf_cache(model.get(), cache.path.c_str(), false, error.data(), error.size()));
+    auto second = make_model();
+    check(vf_gguf_cache(second.get(), cache.path.c_str(), true, error.data(), error.size()));
+    check(vf_gguf_cache(second.get(), restored.path.c_str(), false, error.data(), error.size()));
+    auto [arrays, meta] = mx::load_safetensors(restored.path);
+    require(same(arrays.at("language_model.model.norm.weight"), Array({0.25f, 0.5f}, {2}, mx::bfloat16)),
+            "C ABI imports centered weight and reloads the affine cache");
+    mx::save_safetensors(reference.path.string(), reference_weights);
+    auto [expected, unused] = mx::load_safetensors(reference.path.string());
+    for (const auto& [name, value] : expected) {
+        if (!same(arrays.at(name), value)) throw std::runtime_error("cache tensor differs for " + name);
+    }
+    const auto forward = [&](const auto& weights, const Array& signal) {
+        auto linear = [&](int i, const Array& x) {
+            const std::string base(projections[i].first);
+            return mx::quantized_matmul(x, weights.at(base + ".weight"), weights.at(base + ".scales"),
+                weights.at(base + ".biases"), true, quant[i].group_size, quant[i].bits);
+        };
+        auto activated = vf::glm_prefill_moe::clamped_swiglu(linear(0, signal), linear(1, signal));
+        return linear(3, linear(2, activated));
+    };
+    const auto prompt = inputs({8, 256}, 201);
+    const auto first = forward(arrays, prompt);
+    const auto ref = forward(expected, prompt);
+    require(same(first, ref), "GGUF C ABI prefill equals affine SafeTensors");
+    const auto embeddings = inputs({256, 256}, 202);
+    const auto next = mx::take(embeddings, mx::argmax(mx::slice(first, {7, 0}, {8, 256}), 1), 0);
+    const auto expected_next = mx::take(embeddings, mx::argmax(mx::slice(ref, {7, 0}, {8, 256}), 1), 0);
+    require(same(forward(arrays, next), forward(expected, expected_next)),
+            "GGUF C ABI next-token decode equals affine SafeTensors");
+}
+#endif
+
+int main(int argc, char**) {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        linear_blocks();
+        superblocks();
+        row_layouts();
+        iq4_nl_lookup();
+#ifdef VF_GGUF_TEST_ABI
+        abi_cache();
+#endif
+        if (argc > 1) return 0;
+        require(mx::metal::is_nax_available(), "NAX available");
+        const auto stream = mx::new_stream(mx::Device::gpu);
+        namespace gp = vf::glm_prefill_moe;
+        require(vf::flash_prefill_moe::exact_probe(stream, 2048, 512, 32), "Flash split gate/up G32");
+        require(vf::flash_prefill_seg::probe(gp::seg128, gp::seg128, 2048, 512, stream, 32, 32),
+                "Flash segmented gate/up and down G32");
+        require(gp::exact_probe(stream, 32), "GLM split gate/up G32");
+        require(gp::seg_probe(gp::seg128, stream, 32), "GLM segmented gate/up and down G32");
+        decode_moe();
+        kda_projection();
+        kda_temporal_pair();
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "FAIL %s\n", error.what());
+        return 1;
+    }
+}

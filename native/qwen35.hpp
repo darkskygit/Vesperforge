@@ -1,6 +1,7 @@
 #pragma once
 
 #include "attention.hpp"
+#include "qwen27_pair_sdpa.hpp"
 
 #include <array>
 #include <atomic>
@@ -100,13 +101,44 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
 }
 
 // Two consecutive rows of one session, as the MTP verification feeds them.
-// Both K/V rows enter the cache with one slice_update per buffer. By default
-// each row then runs the single-query SDPA of plain decode over its own causal
-// prefix, so row r reads exactly the `length + r + 1` keys a one-token step
-// reads. `causal` runs one two-query causal SDPA over `length + 2` keys
-// instead; tests/native_qwen27_pair_sdpa.cpp checks that it is bitwise equal
-// on the target GPU. The caller sets `cache.length` once it knows how many
-// rows to commit.
+// Both K/V rows enter the cache with one slice_update per buffer. When
+// `causal` is true, two-pass lengths with matching partition plans use the
+// single-pass-KV Split-K pair kernel with fused output gating. Boundary
+// lengths where row 0 and row 1 cross a stock partition-count threshold fall
+// back to two single-query calls so every length stays bitwise equal to plain
+// decode. The caller sets `cache.length` once it knows how many rows to commit.
+inline Array full_state_pair_attend(const Array& q, const Array& qg, const Cache& cache,
+                                    int past, bool causal) {
+    constexpr int rows = 2;
+    if (causal) {
+        if (auto fused = qwen27_pair_sdpa::attend_gated(
+                q, qg, *cache.keys, *cache.values, past)) {
+            return *fused;
+        }
+        if (qwen27_pair_sdpa::causal_stock_exact(past)) {
+            auto keys = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, past + rows, head_dim});
+            auto values = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, past + rows, head_dim});
+            auto out = mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
+                mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "causal");
+            return full_gate_output(mx::squeeze(out, 0), qg);
+        }
+    }
+    std::vector<Array> attended;
+    attended.reserve(rows);
+    for (int row = 0; row < rows; ++row) {
+        const int end = past + row + 1;
+        auto query = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim});
+        auto keys = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, end, head_dim});
+        auto values = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, end, head_dim});
+        auto out = mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
+            mx::expand_dims(values, 0), 1.0f / 16.0f, -1, "");
+        attended.push_back(mx::squeeze(out, 0));
+    }
+    return full_gate_output(mx::concatenate(std::move(attended), 1), qg);
+}
+
 inline Array full_state_pair(const Weights& weights, const std::string& name,
                              const FullInputs& inputs, const Array& positions, Cache& cache,
                              const attention_detail::RotaryEmbedding& rotary,
@@ -115,8 +147,9 @@ inline Array full_state_pair(const Weights& weights, const std::string& name,
     if (inputs.qg.shape(0) != rows || positions.shape(0) != rows) {
         throw std::invalid_argument("paired attention needs two rows");
     }
-    auto parts = mx::split(mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim}), 2, -1);
-    auto q = attention_detail::rope(norm(weights, parts[0], name + ".q_norm.weight"),
+    auto qg_3d = mx::reshape(inputs.qg, {rows, query_heads, 2 * head_dim});
+    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {rows, query_heads, head_dim});
+    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
                                     positions, rotary);
     auto k = mx::reshape(inputs.k, {rows, kv_heads, head_dim});
     k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
@@ -124,27 +157,71 @@ inline Array full_state_pair(const Weights& weights, const std::string& name,
     const int past = cache.length;
     append_kv(cache.keys, mx::transpose(k, {1, 0, 2}), past, cache.max_capacity);
     append_kv(cache.values, mx::transpose(v, {1, 0, 2}), past, cache.max_capacity);
+    return full_state_pair_attend(q, inputs.qg, cache, past, causal);
+}
 
-    const auto attend = [&](const Array& query, int end, const char* mask) {
-        auto keys = mx::slice(*cache.keys, {0, 0, 0}, {kv_heads, end, head_dim});
-        auto values = mx::slice(*cache.values, {0, 0, 0}, {kv_heads, end, head_dim});
-        auto out = mx::fast::scaled_dot_product_attention(
-            mx::expand_dims(mx::transpose(query, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
-            mx::expand_dims(values, 0), 1.0f / 16.0f, -1, mask);
-        return mx::transpose(mx::squeeze(out, 0), {1, 0, 2});
-    };
-    if (causal) {
-        return mx::reshape(attend(q, past + rows, "causal") * mx::sigmoid(parts[1]),
-                           {rows, query_width});
+struct PairLane {
+    Cache* cache;
+    bool causal;
+};
+
+// Batched two-row MTP attention for 1 to 4 independent sessions. Runs Q/K norms
+// and RoPE once across all 2W rows, updates each lane's KV cache, and launches
+// a single batched Split-K pair SDPA + fused gate grid whenever all lanes share
+// the same two-pass partition count.
+inline Array full_state_pair_batch(const Weights& weights, const std::string& name,
+                                   const FullInputs& inputs, const Array& positions,
+                                   std::span<const PairLane> lanes,
+                                   const attention_detail::RotaryEmbedding& rotary) {
+    const int width = static_cast<int>(lanes.size());
+    const int total_rows = 2 * width;
+    if (width < 1 || width > qwen27_pair_sdpa::max_lanes ||
+        inputs.qg.shape(0) != total_rows || positions.shape(0) != total_rows) {
+        throw std::invalid_argument("batched paired attention needs 1 to 4 two-row lanes");
     }
-    std::vector<Array> attended;
-    attended.reserve(rows);
-    for (int row = 0; row < rows; ++row) {
-        auto query = mx::slice(q, {row, 0, 0}, {row + 1, query_heads, head_dim});
-        attended.push_back(attend(query, past + row + 1, ""));
+    auto qg_3d = mx::reshape(inputs.qg, {total_rows, query_heads, 2 * head_dim});
+    auto q_raw = mx::slice(qg_3d, {0, 0, 0}, {total_rows, query_heads, head_dim});
+    auto q = attention_detail::rope(norm(weights, q_raw, name + ".q_norm.weight"),
+                                    positions, rotary);
+    auto k = mx::reshape(inputs.k, {total_rows, kv_heads, head_dim});
+    k = attention_detail::rope(norm(weights, k, name + ".k_norm.weight"), positions, rotary);
+    auto v = mx::reshape(inputs.v, {total_rows, kv_heads, head_dim});
+    auto k_hm = mx::transpose(k, {1, 0, 2});
+    auto v_hm = mx::transpose(v, {1, 0, 2});
+
+    std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
+    std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{};
+    std::array<const Array*, qwen27_pair_sdpa::max_lanes> vs{};
+    bool all_causal = true;
+    for (int n = 0; n < width; ++n) {
+        auto& cache = *lanes[n].cache;
+        pasts[n] = cache.length;
+        append_kv(cache.keys, mx::slice(k_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim}),
+                  pasts[n], cache.max_capacity);
+        append_kv(cache.values, mx::slice(v_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim}),
+                  pasts[n], cache.max_capacity);
+        ks[n] = &*cache.keys;
+        vs[n] = &*cache.values;
+        all_causal &= lanes[n].causal;
     }
-    auto joined = mx::concatenate(std::move(attended), 0);
-    return mx::reshape(joined * mx::sigmoid(parts[1]), {rows, query_width});
+
+    if (all_causal) {
+        if (auto fused = qwen27_pair_sdpa::attend_gated_batch(
+                q, inputs.qg, {ks.data(), lanes.size()}, {vs.data(), lanes.size()},
+                {pasts.data(), lanes.size()})) {
+            return *fused;
+        }
+    }
+
+    std::vector<Array> states;
+    states.reserve(width);
+    for (int n = 0; n < width; ++n) {
+        auto q_lane = mx::slice(q, {2 * n, 0, 0}, {2 * n + 2, query_heads, head_dim});
+        auto qg_lane = mx::slice(inputs.qg, {2 * n, 0}, {2 * n + 2, 2 * query_width});
+        states.push_back(full_state_pair_attend(q_lane, qg_lane, *lanes[n].cache,
+                                                pasts[n], lanes[n].causal));
+    }
+    return mx::concatenate(std::move(states), 0);
 }
 
 inline Array full_attention(const Weights& weights, const std::string& name, const Array& x,

@@ -59,6 +59,11 @@ pub enum ContextScope {
 pub trait ContextStoreBackend: Send + Sync + 'static {
     fn contains_tip(&self, scope: &ContextScope, key: &[u8; 32]) -> bool;
 
+    /// The session snapshots a request in `scope` reads and writes, when the backend keeps them.
+    fn session_scope(&self, _scope: &ContextScope) -> Option<vesperforge::session_cache::CacheScope> {
+        None
+    }
+
     /// Enqueue eviction of an ephemeral scope. This must not block the transport.
     fn release_scope(&self, scope: &ContextScope);
 }

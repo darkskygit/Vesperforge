@@ -47,6 +47,11 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn probe(path: &Path) -> Self {
+        if crate::gguf::is_gguf(path) {
+            return crate::gguf::Checkpoint::open(path).map_or_else(|_| Self::default(), |checkpoint| {
+                Self::from_gguf(&checkpoint)
+            });
+        }
         let read = |name: &str| -> Option<Value> {
             serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
         };
@@ -63,6 +68,15 @@ impl Checkpoint {
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
         Self { glm, flash_next: model_type.as_deref() == Some("qwen4_exp"), glm_nextn }
+    }
+
+    pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
+        let glm = checkpoint.is_glm();
+        Self {
+            glm,
+            flash_next: checkpoint.is_flash_next(),
+            glm_nextn: glm && checkpoint.has_mtp(),
+        }
     }
 }
 
@@ -354,7 +368,12 @@ pub fn default_wired_for_checkpoint(
             limits = updated;
         }
     }
-    let checkpoint = crate::text::indexed_checkpoint_bytes(path)?;
+    let checkpoint = if crate::gguf::is_gguf(path) {
+        let checkpoint = crate::gguf::Checkpoint::open(path)?;
+        checkpoint.file_bytes()?.max(checkpoint.resident_bytes())
+    } else {
+        crate::text::indexed_checkpoint_bytes(path)?
+    };
     Ok(select_wired_bytes(candidates_gib, limits, checkpoint).map(|req| (req, checkpoint)))
 }
 

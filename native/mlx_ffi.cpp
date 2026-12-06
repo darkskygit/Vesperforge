@@ -1,8 +1,11 @@
+#include "quant_repack.hpp"
+
 #include <mlx/memory.h>
 #include <mlx/stream.h>
 #include <os/signpost.h>
 
 #include <cstdint>
+#include <cstdio>
 
 extern "C" void vf_mlx_memory(uint64_t* active, uint64_t* peak, uint64_t* cache) noexcept {
     try {
@@ -71,5 +74,238 @@ extern "C" bool vf_glm_wired_exchange(uint64_t requested, uint64_t* previous) no
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+namespace {
+
+namespace qr = vf::quant_repack;
+
+template<class Operation>
+int quant_call(char* error, size_t capacity, Operation&& operation) noexcept {
+    try {
+        operation();
+        return 0;
+    } catch (const std::exception& failure) {
+        std::snprintf(error, capacity, "%s", failure.what());
+    } catch (...) {
+        std::snprintf(error, capacity, "unknown conversion error");
+    }
+    return 1;
+}
+
+qr::Batch& batch(void* handle) {
+    return static_cast<qr::Batch&>(*static_cast<vf::TensorBatch*>(handle));
+}
+
+// SafeTensors dtype codes shared with src/quant_convert.rs.
+vf::mx::Dtype stored_dtype(int code) {
+    switch (code) {
+    case 0: return vf::mx::uint8;
+    case 1: return vf::mx::int8;
+    case 2: return vf::mx::int32;
+    case 3: return vf::mx::uint32;
+    case 4: return vf::mx::float16;
+    case 5: return vf::mx::bfloat16;
+    case 6: return vf::mx::float32;
+    case 7: return vf::mx::int64;
+    }
+    throw std::runtime_error("unsupported SafeTensors dtype code " + std::to_string(code));
+}
+
+} // namespace
+
+extern "C" void* vf_quant_batch_new() noexcept {
+    try {
+        return static_cast<vf::TensorBatch*>(new qr::Batch());
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+extern "C" void vf_quant_batch_free(void* handle) noexcept {
+    delete &batch(handle);
+}
+
+// Allocate a staged tensor and return its bytes for the reader to fill.
+extern "C" int vf_quant_stage(void* handle, const char* name, int dtype, const int64_t* shape,
+                              size_t ndim, uint8_t** data, char* error, size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        vf::mx::Shape dims;
+        for (size_t i = 0; i < ndim; ++i) {
+            if (shape[i] < 0 || shape[i] > INT32_MAX) {
+                throw std::runtime_error(std::string("invalid tensor shape for ") + name);
+            }
+            dims.push_back(static_cast<int>(shape[i]));
+        }
+        auto array = qr::host_array(dims, stored_dtype(dtype));
+        *data = array.data<uint8_t>();
+        batch(handle).staged.insert_or_assign(name, std::move(array));
+    });
+}
+
+// Move a staged tensor to the output under its MLX name.
+extern "C" int vf_quant_keep(void* handle, const char* staged, const char* output, char* error,
+                             size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        auto& b = batch(handle);
+        b.put(output, vf::ingest_tensor(b.source(staged)));
+        b.staged.erase(staged);
+    });
+}
+
+// `<prefix>.qweight`, `.qzeros` and `.scales` in AutoAWQ GEMM layout, or GEMV layout when
+// `gemv` is set. GEMV words already hold 8 consecutive inputs of one output row.
+extern "C" int vf_quant_awq(void* handle, const char* prefix, const char* output, int bits,
+                            int group_size, bool gemv, char* error, size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        auto& b = batch(handle);
+        const std::string p = prefix;
+        const std::string out = output;
+        const auto& qweight = b.source(p + ".qweight");
+        const auto& scales = b.source(p + ".scales");
+        const auto& qzeros = b.source(p + ".qzeros");
+        std::pair<vf::Array, vf::Array> offsets{vf::Array(0.0f), vf::Array(0.0f)};
+        if (gemv) {
+            const int n = qweight.ndim() == 2 ? qweight.shape(0) : 0;
+            const int k = n ? qweight.shape(1) * 8 : 0;
+            const int groups = group_size > 0 ? k / group_size : 0;
+            if (bits != 4 || n == 0 || groups == 0 || k % group_size != 0 || scales.ndim() != 2 ||
+                qzeros.ndim() != 2 || scales.shape(0) != n || qzeros.shape(0) != n ||
+                scales.shape(1) < groups || qzeros.shape(1) * 8 < groups) {
+                throw std::runtime_error("invalid AWQ GEMV tensors for " + p);
+            }
+            b.put(out + ".weight", vf::mx::view(qweight, vf::mx::uint32));
+            offsets = qr::awq_gemv_offsets(scales, qzeros, groups);
+        } else {
+            if (bits != 4 || qweight.ndim() != 2 || scales.ndim() != 2 ||
+                qweight.shape(1) * 8 != scales.shape(1) ||
+                qweight.shape(0) != scales.shape(0) * group_size) {
+                throw std::runtime_error("invalid AWQ tensors for " + p);
+            }
+            b.put(out + ".weight", qr::awq_weight(qweight, qweight.shape(0), scales.shape(1)));
+            offsets = qr::affine_offsets(scales, qzeros, 4, true, 0);
+        }
+        auto& [s, z] = offsets;
+        b.put(out + ".scales", std::move(s));
+        b.put(out + ".biases", std::move(z));
+        for (const auto* part : {".qweight", ".qzeros", ".scales"}) {
+            b.staged.erase(p + part);
+        }
+    });
+}
+
+// `<prefix>.qweight`, `.qzeros`, `.scales` and optional `.g_idx` in GPTQ layout. Contiguous
+// groups repack bit for bit. Activation-order groups become dense BF16, packed again with
+// `dense_group`/`dense_bits` when `dense_bits` is nonzero.
+extern "C" int vf_quant_gptq(void* handle, const char* prefix, const char* output, int bits,
+                             bool v2, int dense_group, int dense_bits, bool* contiguous,
+                             char* error, size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        auto& b = batch(handle);
+        const std::string p = prefix;
+        const std::string out = output;
+        const auto& qweight = b.source(p + ".qweight");
+        const auto& scales = b.source(p + ".scales");
+        const auto& qzeros = b.source(p + ".qzeros");
+        if ((bits != 2 && bits != 4 && bits != 8) || qweight.ndim() != 2 || scales.ndim() != 2 ||
+            qweight.shape(1) != scales.shape(1)) {
+            throw std::runtime_error("invalid GPTQ tensors for " + p);
+        }
+        const int k = qweight.shape(0) * 32 / bits;
+        const int groups = scales.shape(0);
+        if (k % groups != 0) {
+            throw std::runtime_error("invalid GPTQ group count for " + p);
+        }
+        const int group_size = k / groups;
+        const int offset = v2 ? 0 : 1;
+        *contiguous = true;
+        auto g_idx = b.staged.find(p + ".g_idx");
+        if (g_idx != b.staged.end()) {
+            const auto& ids = g_idx->second;
+            if (ids.size() != static_cast<size_t>(k)) {
+                throw std::runtime_error("invalid GPTQ g_idx for " + p);
+            }
+            const auto* id = ids.data<int32_t>();
+            for (int i = 0; i < k && *contiguous; ++i) {
+                *contiguous = id[i] == i / group_size;
+            }
+        }
+        if (*contiguous) {
+            b.put(out + ".weight", qr::gptq_weight(qweight));
+            auto [s, z] = qr::affine_offsets(scales, qzeros, bits, false, offset);
+            b.put(out + ".scales", std::move(s));
+            b.put(out + ".biases", std::move(z));
+        } else {
+            auto dense = qr::gptq_dense(qweight, scales, qzeros, g_idx->second, bits, offset);
+            b.put_dense(out, std::move(dense), dense_group, dense_bits);
+        }
+        for (const auto* part : {".qweight", ".qzeros", ".scales", ".g_idx"}) {
+            b.staged.erase(p + part);
+        }
+    });
+}
+
+// `<prefix>.weight` (E4M3 codes) and `<prefix>.weight_scale` staged by the reader.
+extern "C" int vf_quant_fp8(void* handle, const char* prefix, const char* output, int block_n,
+                            int block_k, int group_size, int bits, char* error,
+                            size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        auto& b = batch(handle);
+        const std::string p = prefix;
+        const auto& weight = b.source(p + ".weight");
+        const auto& scale = b.source(p + ".weight_scale");
+        if (weight.dtype() != vf::mx::uint8 || (weight.ndim() != 2 && weight.ndim() != 3)) {
+            throw std::runtime_error("invalid FP8 weight for " + p);
+        }
+        const auto [n, k] = qr::fp8_block(weight, scale, block_n, block_k);
+        b.put_dense(output, qr::fp8_dense(weight, scale, n, k), group_size, bits);
+        b.staged.erase(p + ".weight");
+        b.staged.erase(p + ".weight_scale");
+    });
+}
+
+// `<prefix>.weight` U8 FP4 codes and `<prefix>.scales` U8 group scales. A nonzero
+// `global_scale` is the MLX NVFP4 tensor amplitude.
+extern "C" int vf_quant_fp4(void* handle, const char* prefix, const char* output,
+                            float global_scale, char* error, size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        auto& b = batch(handle);
+        const std::string p = prefix;
+        const std::string out = output;
+        b.put(out + ".weight", qr::fp4_words(b.source(p + ".weight")));
+        b.put(out + ".scales", vf::mx::view(b.source(p + ".scales"), vf::mx::uint8));
+        if (global_scale != 0.0f) {
+            b.put(out + ".global_scale", vf::mx::array(global_scale));
+        }
+        b.staged.erase(p + ".weight");
+        b.staged.erase(p + ".scales");
+    });
+}
+
+// Write the converted tensors as one MLX SafeTensors file.
+extern "C" int vf_quant_save(void* handle, const char* path, char* error, size_t capacity) noexcept {
+    return quant_call(error, capacity, [&] {
+        vf::mx::save_safetensors(path, batch(handle).tensors);
+    });
+}
+
+extern "C" uint64_t vf_quant_output_bytes(void* handle) noexcept {
+    uint64_t bytes = 0;
+    for (const auto& [_, tensor] : batch(handle).tensors) {
+        bytes += tensor.nbytes();
+    }
+    return bytes;
+}
+
+// Drop converted and staged tensors and return freed buffers to the system.
+extern "C" void vf_quant_clear(void* handle) noexcept {
+    try {
+        auto& b = batch(handle);
+        b.tensors.clear();
+        b.staged.clear();
+        vf::mx::clear_cache();
+    } catch (...) {
+        // Clearing only releases memory.
     }
 }

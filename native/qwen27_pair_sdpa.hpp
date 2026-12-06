@@ -1,0 +1,561 @@
+#pragma once
+
+// Two-pass Split-K causal pair GQA SDPA with fused sigmoid gate for Qwen3.8-27B
+// MTP verification (24 query heads, 4 KV heads, GQA 6, head_dim 256, BF16).
+//
+// Each MTP verification step attends two consecutive query rows (lengths past+1
+// and past+2) over the same KV prefix. Splitting into two single-query calls
+// reads the full KV cache twice, and MLX stock two-query causal SDPA schedules
+// the two rows across separate threadgroups and breaks 0-ULP at partition-count
+// boundaries. This kernel keeps both query rows in registers inside one 6-simdgroup
+// threadgroup (one simdgroup per GQA query head), loads each K/V vector once with
+// 128-bit coalesced reads, matches MLX 0.32.5 sdpa_vector_2pass partition counts
+// and online-softmax reduction order at 0 ULP, and fuses the output sigmoid gate
+// into the reduction pass. Multi-stream batches (W = 1..4) sharing the same
+// partition count launch in a single grid.
+//
+// Environment controls:
+//   VESPERFORGE_QWEN_PAIR_SDPA_KERNEL=0  fall back to stock SDPA for A/B checks
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <mutex>
+#include <span>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+namespace vf::qwen27_pair_sdpa {
+namespace mx = mlx::core;
+using Array = mx::array;
+
+inline constexpr int query_heads = 24;
+inline constexpr int kv_heads = 4;
+inline constexpr int gqa_factor = query_heads / kv_heads;
+inline constexpr int head_dim = 256;
+inline constexpr int query_width = query_heads * head_dim;
+inline constexpr int max_lanes = 4;
+inline constexpr int two_pass_min_len = 1024;
+
+struct Counts {
+    uint64_t calls = 0;
+    uint64_t batch_calls = 0;
+    uint64_t lanes = 0;
+};
+inline thread_local Counts counts;
+
+inline bool env_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_QWEN_PAIR_SDPA_KERNEL");
+    if (!value) {
+        return true;
+    }
+    const std::string_view setting(value);
+    return setting != "0";
+}
+
+inline char gpu_arch_tail() {
+    static const char tail = []() -> char {
+        try {
+            const auto& info = mx::device_info();
+            const auto it = info.find("architecture");
+            const auto* arch = it == info.end() ? nullptr : std::get_if<std::string>(&it->second);
+            if (arch && !arch->empty()) {
+                return arch->back();
+            }
+        } catch (...) {
+        }
+        return '\0';
+    }();
+    return tail;
+}
+
+// Match MLX 0.32.5 sdpa_vector / sdpa_vector_2pass partition count for q_len=1,
+// gqa_factor=6 (q_groups=6). Returns 1 for single-pass lengths (< 1024).
+inline int stock_plan_blocks(int kv_len, char arch_tail = gpu_arch_tail()) {
+    if (kv_len < two_pass_min_len) {
+        return 1;
+    }
+    if (arch_tail == 'd') {
+        if (kv_len >= 65536) {
+            return 1024;
+        }
+        if (kv_len >= 16384) {
+            return 512;
+        }
+        return 128;
+    }
+    if (arch_tail == 's') {
+        if (kv_len <= 1024) {
+            return 64;
+        }
+        if (kv_len <= 8192) {
+            return 128;
+        }
+        if (kv_len <= 32768) {
+            return 256;
+        }
+        if (kv_len <= 65536) {
+            return 512;
+        }
+        return 1024;
+    }
+    return 64;
+}
+
+// Return the shared two-pass partition count when both causal lengths (past+1
+// and past+2) map to the same MLX two-pass schedule, or 0 otherwise.
+inline int shared_two_pass_blocks(int past, char arch_tail = gpu_arch_tail()) {
+    if (past < 0) {
+        return 0;
+    }
+    const int b0 = stock_plan_blocks(past + 1, arch_tail);
+    const int b1 = stock_plan_blocks(past + 2, arch_tail);
+    if (b0 != b1 || b0 < 32) {
+        return 0;
+    }
+    return b0;
+}
+
+// True when stock MLX causal two-query SDPA matches split single-query decode
+// at 0 ULP (both rows use the same 1-pass or 2-pass partition plan).
+inline bool causal_stock_exact(int past, char arch_tail = gpu_arch_tail()) {
+    if (past < 0) {
+        return false;
+    }
+    if (std::getenv("MLX_SDPA_BLOCKS")) {
+        return past + 1 >= two_pass_min_len || past + 2 < two_pass_min_len;
+    }
+    return stock_plan_blocks(past + 1, arch_tail) == stock_plan_blocks(past + 2, arch_tail);
+}
+
+inline constexpr auto kernel_header = R"metal(
+struct alignas(16) Bf16x8 {
+    vec<bfloat16_t, 4> a;
+    vec<bfloat16_t, 4> b;
+};
+)metal";
+
+inline constexpr auto partials_source = R"metal(
+    const int block = int(threadgroup_position_in_grid.x);
+    const int z = int(threadgroup_position_in_grid.z);
+    const int stream = (LANES > 1) ? (z / 4) : 0;
+    const int kv_head = (LANES > 1) ? (z % 4) : z;
+    const int g = int(thread_position_in_threadgroup.y);
+    const int head = kv_head * 6 + g;
+    const int lane = int(thread_index_in_simdgroup);
+    const int col = lane * 8;
+    const int past = int(params[stream]);
+    const int len0 = past + 1;
+    const int len1 = past + 2;
+
+    const size_t q_base0 = (size_t(stream * 2) * 24u + size_t(head)) * 256u + size_t(col);
+    const size_t q_base1 = (size_t(stream * 2 + 1) * 24u + size_t(head)) * 256u + size_t(col);
+    const Bf16x8 q0l = *(const device Bf16x8*)(queries + q_base0);
+    const Bf16x8 q1l = *(const device Bf16x8*)(queries + q_base1);
+
+    float q0[8];
+    float q1[8];
+    float o0[8] = {0};
+    float o1[8] = {0};
+    for (int j = 0; j < 4; ++j) {
+        q0[j] = 0.0625f * float(q0l.a[j]);
+        q0[j + 4] = 0.0625f * float(q0l.b[j]);
+        q1[j] = 0.0625f * float(q1l.a[j]);
+        q1[j + 4] = 0.0625f * float(q1l.b[j]);
+    }
+    float max0 = Limits<float>::finite_min;
+    float sum0 = 0.f;
+    float max1 = Limits<float>::finite_min;
+    float sum1 = 0.f;
+
+    const device bfloat16_t* k_base = k0 + size_t(kv_head) * size_t(k0_strides[0]) + size_t(col);
+    const device bfloat16_t* v_base = v0 + size_t(kv_head) * size_t(v0_strides[0]) + size_t(col);
+    size_t ks1 = size_t(k0_strides[1]);
+    size_t vs1 = size_t(v0_strides[1]);
+    if (LANES > 1 && stream == 1) {
+        k_base = k1 + size_t(kv_head) * size_t(k1_strides[0]) + size_t(col);
+        v_base = v1 + size_t(kv_head) * size_t(v1_strides[0]) + size_t(col);
+        ks1 = size_t(k1_strides[1]);
+        vs1 = size_t(v1_strides[1]);
+    } else if (LANES > 2 && stream == 2) {
+        k_base = k2 + size_t(kv_head) * size_t(k2_strides[0]) + size_t(col);
+        v_base = v2 + size_t(kv_head) * size_t(v2_strides[0]) + size_t(col);
+        ks1 = size_t(k2_strides[1]);
+        vs1 = size_t(v2_strides[1]);
+    } else if (LANES > 3 && stream == 3) {
+        k_base = k3 + size_t(kv_head) * size_t(k3_strides[0]) + size_t(col);
+        v_base = v3 + size_t(kv_head) * size_t(v3_strides[0]) + size_t(col);
+        ks1 = size_t(k3_strides[1]);
+        vs1 = size_t(v3_strides[1]);
+    }
+
+    int slot = block;
+    for (; slot < len0; slot += BLOCKS) {
+        const Bf16x8 kl = *(const device Bf16x8*)(k_base + size_t(slot) * ks1);
+        const Bf16x8 vl = *(const device Bf16x8*)(v_base + size_t(slot) * vs1);
+        float sc0 = 0.f;
+        float sc1 = 0.f;
+        for (int j = 0; j < 4; ++j) {
+            const float kf = float(kl.a[j]);
+            sc0 += q0[j] * kf;
+            sc1 += q1[j] * kf;
+        }
+        for (int j = 0; j < 4; ++j) {
+            const float kf = float(kl.b[j]);
+            sc0 += q0[j + 4] * kf;
+            sc1 += q1[j + 4] * kf;
+        }
+        sc0 = simd_sum(sc0);
+        sc1 = simd_sum(sc1);
+
+        const float next0 = max(max0, sc0);
+        const float keep0 = fast::exp(max0 - next0);
+        const float add0 = fast::exp(sc0 - next0);
+        max0 = next0;
+        sum0 = sum0 * keep0 + add0;
+
+        const float next1 = max(max1, sc1);
+        const float keep1 = fast::exp(max1 - next1);
+        const float add1 = fast::exp(sc1 - next1);
+        max1 = next1;
+        sum1 = sum1 * keep1 + add1;
+
+        for (int j = 0; j < 4; ++j) {
+            const float vf = float(vl.a[j]);
+            o0[j] = o0[j] * keep0 + add0 * vf;
+            o1[j] = o1[j] * keep1 + add1 * vf;
+        }
+        for (int j = 0; j < 4; ++j) {
+            const float vf = float(vl.b[j]);
+            o0[j + 4] = o0[j + 4] * keep0 + add0 * vf;
+            o1[j + 4] = o1[j + 4] * keep1 + add1 * vf;
+        }
+    }
+    if (slot < len1) {
+        const Bf16x8 kl = *(const device Bf16x8*)(k_base + size_t(slot) * ks1);
+        const Bf16x8 vl = *(const device Bf16x8*)(v_base + size_t(slot) * vs1);
+        float sc1 = 0.f;
+        for (int j = 0; j < 4; ++j) {
+            sc1 += q1[j] * float(kl.a[j]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            sc1 += q1[j + 4] * float(kl.b[j]);
+        }
+        sc1 = simd_sum(sc1);
+        const float next1 = max(max1, sc1);
+        const float keep1 = fast::exp(max1 - next1);
+        const float add1 = fast::exp(sc1 - next1);
+        max1 = next1;
+        sum1 = sum1 * keep1 + add1;
+        for (int j = 0; j < 4; ++j) {
+            o1[j] = o1[j] * keep1 + add1 * float(vl.a[j]);
+        }
+        for (int j = 0; j < 4; ++j) {
+            o1[j + 4] = o1[j + 4] * keep1 + add1 * float(vl.b[j]);
+        }
+    }
+
+    const size_t p0 = (size_t(stream * 2) * 24u + size_t(head)) * size_t(BLOCKS) + size_t(block);
+    const size_t p1 = (size_t(stream * 2 + 1) * 24u + size_t(head)) * size_t(BLOCKS) + size_t(block);
+    if (lane == 0) {
+        sums[p0] = sum0;
+        maxs[p0] = max0;
+        sums[p1] = sum1;
+        maxs[p1] = max1;
+    }
+    *(device Bf16x8*)(partials + p0 * 256u + size_t(col)) = {
+        vec<bfloat16_t, 4>(bfloat16_t(o0[0]), bfloat16_t(o0[1]), bfloat16_t(o0[2]), bfloat16_t(o0[3])),
+        vec<bfloat16_t, 4>(bfloat16_t(o0[4]), bfloat16_t(o0[5]), bfloat16_t(o0[6]), bfloat16_t(o0[7]))};
+    *(device Bf16x8*)(partials + p1 * 256u + size_t(col)) = {
+        vec<bfloat16_t, 4>(bfloat16_t(o1[0]), bfloat16_t(o1[1]), bfloat16_t(o1[2]), bfloat16_t(o1[3])),
+        vec<bfloat16_t, 4>(bfloat16_t(o1[4]), bfloat16_t(o1[5]), bfloat16_t(o1[6]), bfloat16_t(o1[7]))};
+)metal";
+
+inline constexpr auto reduce_gated_source = R"metal(
+    constexpr int BN = 32;
+    constexpr int BD = 32;
+    constexpr int EPT = 8;
+    thread float o[EPT] = {0};
+    threadgroup float outputs[BN * BD];
+
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const size_t q_offset = threadgroup_position_in_grid.x;
+    const device bfloat16_t* pp =
+        partials + q_offset * size_t(BLOCKS) * 256u + size_t(simd_gid) * 256u + size_t(simd_lid) * EPT;
+    const device float* sp = sums + q_offset * size_t(BLOCKS);
+    const device float* mp = maxs + q_offset * size_t(BLOCKS);
+
+    float max_score = Limits<float>::finite_min;
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        max_score = max(max_score, mp[simd_lid + BN * b]);
+    }
+    max_score = simd_max(max_score);
+
+    float sum_exp = 0.f;
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        sum_exp += fast::exp(mp[simd_lid + BN * b] - max_score) * sp[simd_lid + BN * b];
+    }
+    sum_exp = simd_sum(sum_exp);
+
+    for (int b = 0; b < BLOCKS / BN; ++b) {
+        const float factor = fast::exp(mp[simd_gid] - max_score);
+        const Bf16x8 pl = *(const device Bf16x8*)pp;
+        for (int i = 0; i < 4; ++i) {
+            o[i] += factor * float(pl.a[i]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            o[i + 4] += factor * float(pl.b[i]);
+        }
+        mp += BN;
+        pp += size_t(BN) * 256u;
+    }
+
+    for (int i = 0; i < EPT; ++i) {
+        outputs[simd_lid * BD + simd_gid] = o[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid]);
+        o[i] = sum_exp == 0.f ? o[i] : (o[i] / sum_exp);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (simd_lid == 0) {
+        const size_t row = q_offset / 24u;
+        const size_t head = q_offset % 24u;
+        const size_t d = size_t(simd_gid) * 8u;
+        const size_t qg_off = (row * 24u + head) * 512u + 256u + d;
+        const Bf16x8 gl = *(const device Bf16x8*)(qg + qg_off);
+        vec<bfloat16_t, 4> r0;
+        vec<bfloat16_t, 4> r1;
+        for (uint i = 0; i < 4u; ++i) {
+            const bfloat16_t a0 = bfloat16_t(o[i]);
+            const bfloat16_t g0 = gl.a[i];
+            const auto sy0 = 1 / (1 + metal::precise::exp(metal::abs(g0)));
+            const bfloat16_t s0 = static_cast<bfloat16_t>((g0 < bfloat16_t(0)) ? sy0 : 1 - sy0);
+            r0[i] = static_cast<bfloat16_t>(a0 * s0);
+
+            const bfloat16_t a1 = bfloat16_t(o[i + 4]);
+            const bfloat16_t g1 = gl.b[i];
+            const auto sy1 = 1 / (1 + metal::precise::exp(metal::abs(g1)));
+            const bfloat16_t s1 = static_cast<bfloat16_t>((g1 < bfloat16_t(0)) ? sy1 : 1 - sy1);
+            r1[i] = static_cast<bfloat16_t>(a1 * s1);
+        }
+        *(device Bf16x8*)(out + row * 6144u + head * 256u + d) = {r0, r1};
+    }
+)metal";
+
+inline bool supports_kv(const Array& k, const Array& v, int past) {
+    return k.dtype() == mx::bfloat16 && v.dtype() == mx::bfloat16 &&
+           k.ndim() == 3 && v.ndim() == 3 &&
+           k.shape(0) == kv_heads && k.shape(2) == head_dim &&
+           v.shape(0) == kv_heads && v.shape(2) == head_dim &&
+           past >= 0 && k.shape(1) >= past + 2 && v.shape(1) >= past + 2 &&
+           k.strides()[2] == 1 && v.strides()[2] == 1 &&
+           (k.strides()[0] % 8) == 0 && (k.strides()[1] % 8) == 0 &&
+           (v.strides()[0] % 8) == 0 && (v.strides()[1] % 8) == 0;
+}
+
+inline Array launch_gated(const Array& q, const Array& qg,
+                          std::span<const Array* const> ks,
+                          std::span<const Array* const> vs,
+                          std::span<const int> pasts,
+                          int blocks, mx::StreamOrDevice stream = {}) {
+    static const auto pass1 = mx::fast::metal_kernel(
+        "vf_qwen27_pair_sdpa_partials",
+        {"queries", "k0", "v0", "k1", "v1", "k2", "v2", "k3", "v3", "params"},
+        {"partials", "sums", "maxs"}, partials_source, kernel_header, false);
+    static const auto pass2 = mx::fast::metal_kernel(
+        "vf_qwen27_pair_sdpa_reduce_gated",
+        {"partials", "sums", "maxs", "qg"},
+        {"out"}, reduce_gated_source, kernel_header, true);
+
+    const int width = static_cast<int>(ks.size());
+    const int total_rows = 2 * width;
+    const int total_q = total_rows * query_heads;
+
+    std::array<int32_t, max_lanes> past_buf{};
+    for (int s = 0; s < width; ++s) {
+        past_buf[s] = static_cast<int32_t>(pasts[s]);
+    }
+    auto q_c = mx::contiguous(q, false, stream);
+    auto qg_c = mx::contiguous(qg, false, stream);
+    auto params = Array(past_buf.data(), {max_lanes}, mx::int32);
+
+    const Array& k0 = *ks[0];
+    const Array& v0 = *vs[0];
+    const Array& k1 = width > 1 ? *ks[1] : k0;
+    const Array& v1 = width > 1 ? *vs[1] : v0;
+    const Array& k2 = width > 2 ? *ks[2] : k0;
+    const Array& v2 = width > 2 ? *vs[2] : v0;
+    const Array& k3 = width > 3 ? *ks[3] : k0;
+    const Array& v3 = width > 3 ? *vs[3] : v0;
+
+    auto partial = pass1(
+        {q_c, k0, v0, k1, v1, k2, v2, k3, v3, params},
+        {{total_q, blocks, head_dim}, {total_q, blocks}, {total_q, blocks}},
+        {mx::bfloat16, mx::float32, mx::float32},
+        {32 * blocks, gqa_factor, width * kv_heads}, {32, gqa_factor, 1},
+        {{"BLOCKS", blocks}, {"LANES", width}}, std::nullopt, false, stream);
+
+    return pass2(
+        {partial[0], partial[1], partial[2], qg_c},
+        {{total_rows, query_width}}, {mx::bfloat16},
+        {1024 * total_q, 1, 1}, {1024, 1, 1},
+        {{"BLOCKS", blocks}}, std::nullopt, false, stream)[0];
+}
+
+inline bool available() {
+    if (!env_enabled() || mx::default_device() != mx::Device::gpu ||
+        std::getenv("MLX_SDPA_BLOCKS")) {
+        return false;
+    }
+    static std::atomic<bool> done{false};
+    static bool passed = false;
+    if (done.load(std::memory_order_acquire)) {
+        return passed;
+    }
+    static std::mutex mutex;
+    std::lock_guard lock(mutex);
+    if (done.load(std::memory_order_relaxed)) {
+        return passed;
+    }
+    try {
+        static const auto probe_stream = mx::new_stream(mx::Device::gpu);
+        mx::StreamContext context(probe_stream);
+        constexpr int past0 = 1024;
+        constexpr int past1 = 1028;
+        const int blocks = shared_two_pass_blocks(past0);
+        if (blocks < 32 || shared_two_pass_blocks(past1) != blocks) {
+            passed = false;
+        } else {
+            auto keys = mx::random::split(mx::random::key(0x71323770u), 6);
+            auto k = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+            auto k0 = mx::astype(
+                mx::random::normal({kv_heads, past0 + 2, head_dim}, mx::float32, 0.f, 1.f, k(0), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto v0 = mx::astype(
+                mx::random::normal({kv_heads, past0 + 2, head_dim}, mx::float32, 0.f, 1.f, k(1), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto k1 = mx::astype(
+                mx::random::normal({kv_heads, past1 + 2, head_dim}, mx::float32, 0.f, 1.f, k(2), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto v1 = mx::astype(
+                mx::random::normal({kv_heads, past1 + 2, head_dim}, mx::float32, 0.f, 1.f, k(3), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto q = mx::astype(
+                mx::random::normal({4, query_heads, head_dim}, mx::float32, 0.f, 1.f, k(4), probe_stream),
+                mx::bfloat16, probe_stream);
+            auto qg = mx::astype(
+                mx::random::normal({4, 2 * query_width}, mx::float32, 0.f, 2.5f, k(5), probe_stream),
+                mx::bfloat16, probe_stream);
+            mx::eval(k0, v0, k1, v1, q, qg);
+
+            const auto stock_lane = [&](const Array& ql, const Array& qgl, const Array& kl,
+                                        const Array& vl, int past) {
+                std::vector<Array> rows;
+                rows.reserve(2);
+                for (int r = 0; r < 2; ++r) {
+                    const int end = past + r + 1;
+                    auto qr = mx::slice(ql, {r, 0, 0}, {r + 1, query_heads, head_dim}, probe_stream);
+                    auto kr = mx::slice(kl, {0, 0, 0}, {kv_heads, end, head_dim}, probe_stream);
+                    auto vr = mx::slice(vl, {0, 0, 0}, {kv_heads, end, head_dim}, probe_stream);
+                    auto out = mx::fast::scaled_dot_product_attention(
+                        mx::expand_dims(mx::transpose(qr, {1, 0, 2}, probe_stream), 0, probe_stream),
+                        mx::expand_dims(kr, 0, probe_stream),
+                        mx::expand_dims(vr, 0, probe_stream), 1.0f / 16.0f, -1, "", {}, {}, false, probe_stream);
+                    rows.push_back(mx::transpose(mx::squeeze(out, 0, probe_stream), {1, 0, 2}, probe_stream));
+                }
+                auto att = mx::concatenate(std::move(rows), 0, probe_stream);
+                auto gate = mx::slice(mx::reshape(qgl, {2, query_heads, 2 * head_dim}, probe_stream),
+                                      {0, 0, head_dim}, {2, query_heads, 2 * head_dim}, probe_stream);
+                return mx::reshape(mx::multiply(att, mx::sigmoid(gate, probe_stream), probe_stream),
+                                   {2, query_width}, probe_stream);
+            };
+
+            auto exp0 = stock_lane(mx::slice(q, {0, 0, 0}, {2, query_heads, head_dim}, probe_stream),
+                                   mx::slice(qg, {0, 0}, {2, 2 * query_width}, probe_stream),
+                                   k0, v0, past0);
+            auto exp1 = stock_lane(mx::slice(q, {2, 0, 0}, {4, query_heads, head_dim}, probe_stream),
+                                   mx::slice(qg, {2, 0}, {4, 2 * query_width}, probe_stream),
+                                   k1, v1, past1);
+            auto expected = mx::concatenate({exp0, exp1}, 0, probe_stream);
+
+            const std::array<const Array*, 2> ks_arr{&k0, &k1};
+            const std::array<const Array*, 2> vs_arr{&v0, &v1};
+            const std::array<int, 2> pasts_arr{past0, past1};
+            auto actual_batch = launch_gated(q, qg, ks_arr, vs_arr, pasts_arr, blocks, probe_stream);
+
+            const std::array<const Array*, 1> k0_arr{&k0};
+            const std::array<const Array*, 1> v0_arr{&v0};
+            const std::array<int, 1> p0_arr{past0};
+            auto actual_single = launch_gated(
+                mx::slice(q, {0, 0, 0}, {2, query_heads, head_dim}, probe_stream),
+                mx::slice(qg, {0, 0}, {2, 2 * query_width}, probe_stream),
+                k0_arr, v0_arr, p0_arr, blocks, probe_stream);
+
+            const bool batch_ok = mx::array_equal(mx::view(actual_batch, mx::uint16, probe_stream),
+                                                  mx::view(expected, mx::uint16, probe_stream),
+                                                  probe_stream)
+                                      .item<bool>();
+            const bool single_ok = mx::array_equal(mx::view(actual_single, mx::uint16, probe_stream),
+                                                   mx::view(exp0, mx::uint16, probe_stream),
+                                                   probe_stream)
+                                       .item<bool>();
+            passed = batch_ok && single_ok;
+        }
+    } catch (...) {
+        passed = false;
+    }
+    done.store(true, std::memory_order_release);
+    return passed;
+}
+
+inline std::optional<Array> attend_gated_batch(const Array& q, const Array& qg,
+                                               std::span<const Array* const> ks,
+                                               std::span<const Array* const> vs,
+                                               std::span<const int> pasts) {
+    const int width = static_cast<int>(ks.size());
+    if (width < 1 || width > max_lanes ||
+        static_cast<int>(vs.size()) != width || static_cast<int>(pasts.size()) != width) {
+        return std::nullopt;
+    }
+    const int total_rows = 2 * width;
+    if (q.dtype() != mx::bfloat16 || qg.dtype() != mx::bfloat16 ||
+        q.shape() != mx::Shape{total_rows, query_heads, head_dim} ||
+        qg.shape() != mx::Shape{total_rows, 2 * query_width} ||
+        !available()) {
+        return std::nullopt;
+    }
+    const int blocks = shared_two_pass_blocks(pasts[0]);
+    if (blocks < 32) {
+        return std::nullopt;
+    }
+    for (int s = 0; s < width; ++s) {
+        if (!ks[s] || !vs[s] || !supports_kv(*ks[s], *vs[s], pasts[s]) ||
+            shared_two_pass_blocks(pasts[s]) != blocks) {
+            return std::nullopt;
+        }
+    }
+    ++counts.calls;
+    if (width > 1) {
+        ++counts.batch_calls;
+    }
+    counts.lanes += static_cast<uint64_t>(width);
+    return launch_gated(q, qg, ks, vs, pasts, blocks);
+}
+
+inline std::optional<Array> attend_gated(const Array& q, const Array& qg,
+                                         const Array& k, const Array& v, int past) {
+    const std::array<const Array*, 1> ks{&k};
+    const std::array<const Array*, 1> vs{&v};
+    const std::array<int, 1> pasts{past};
+    return attend_gated_batch(q, qg, ks, vs, pasts);
+}
+
+} // namespace vf::qwen27_pair_sdpa

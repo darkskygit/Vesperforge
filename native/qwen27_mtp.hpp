@@ -58,9 +58,9 @@ struct Options {
     int draft_vocab = 0;
     // Feed the head the trunk's pre-norm hidden (PR 990) instead of post-norm.
     bool pre_norm_hidden = false;
-    // Verify full attention with one two-query causal SDPA instead of two
-    // one-query calls. Enable only where tests/native_qwen27_pair_sdpa.cpp
-    // reports bitwise equality.
+    // Verify full attention with the single-pass-KV Split-K causal pair kernel
+    // instead of two one-query calls. Verified bitwise equal to plain decode
+    // by tests/native_qwen27_pair_sdpa.cpp.
     bool causal_pair_sdpa = true;
 
     static Options from_env() {

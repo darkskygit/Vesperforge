@@ -41,8 +41,10 @@ acknowledgement requires confirmation from the backend.
 ## Backend boundary
 
 `TextEngineBackend` and `ImageEngineBackend` prepare device-local runs.
-`ContextStoreBackend` tracks optional durable or connection-scoped cache tips.
+`ContextStoreBackend` tracks optional durable or connection-scoped cache tips
+and hands the checkpoint adapter the session snapshots of a request's scope.
 The standalone checkpoint adapter uses real sliced prefill, greedy decode and
-native savepoints. Tool parsing, constrained sampling, multimodal execution,
-persistent GPU prefix reuse and bounded native image processing require
-backends that implement those capabilities.
+native savepoints, and restores prompt prefixes from snapshots on disk
+(`docs/context-store.md`). Tool parsing, constrained sampling, multimodal
+execution, persistent GPU prefix reuse and bounded native image processing
+require backends that implement those capabilities.

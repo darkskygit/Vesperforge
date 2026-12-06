@@ -32,6 +32,8 @@ struct Plan {
     Projection shared_gate;
     Projection shared_up;
     Projection shared_down;
+    int routed_group = 64;
+    int shared_group = 64;
 };
 
 // Fused bindings derived from the weights, keyed by the call's precision plan.
@@ -61,16 +63,19 @@ inline bool batch_shared_enabled(int width) {
 inline std::optional<Plan> make_plan(const Weights& w, const std::string& name) {
     const auto routed = name + ".switch_mlp.";
     const auto shared = name + ".shared_experts.";
-    auto gate = projection(w, routed + "gate_proj", width, intermediate, 4, 64, experts, true);
-    auto up = projection(w, routed + "up_proj", width, intermediate, 4, 64, experts, true);
-    auto down = projection(w, routed + "down_proj", intermediate, width, 4, 64, experts, true);
-    auto shared_gate = projection(w, shared + "gate_proj", width, intermediate, 8, 64, 0, false);
-    auto shared_up = projection(w, shared + "up_proj", width, intermediate, 8, 64, 0, false);
-    auto shared_down = projection(w, shared + "down_proj", intermediate, width, 8, 64, 0, false);
+    const int rg = w.quant(routed + "gate_proj").group_size;
+    const int sg = w.quant(shared + "gate_proj").group_size;
+    if ((rg != 32 && rg != 64) || (sg != 32 && sg != 64)) return std::nullopt;
+    auto gate = projection(w, routed + "gate_proj", width, intermediate, 4, rg, experts, true);
+    auto up = projection(w, routed + "up_proj", width, intermediate, 4, rg, experts, true);
+    auto down = projection(w, routed + "down_proj", intermediate, width, 4, rg, experts, true);
+    auto shared_gate = projection(w, shared + "gate_proj", width, intermediate, 8, sg, 0, false);
+    auto shared_up = projection(w, shared + "up_proj", width, intermediate, 8, sg, 0, false);
+    auto shared_down = projection(w, shared + "down_proj", intermediate, width, 8, sg, 0, false);
     if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down) {
         return std::nullopt;
     }
-    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down};
+    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down, rg, sg};
 }
 
 // Router top-k replayed inside the gate/up kernel (the vf_glm_router_select loop of
@@ -138,7 +143,7 @@ inline std::string gate_up_source(bool select) {
         const device T* input = x + token * H;
         float values[2 * R];
         if (slot == K) {
-            flash_qmv<8, 64, H, R, R>(sgw, sgs, sgb, suw, sus, sub, input, row, lane, values);
+            flash_qmv<8, SG, H, R, R>(sgw, sgs, sgb, suw, sus, sub, input, row, lane, values);
         } else {
 )metal";
     if (select) {
@@ -166,7 +171,7 @@ inline std::string gate_up_source(bool select) {
 )metal";
     }
     body += R"metal(
-            flash_qmv<4, 64, H, R, R>(gw, gs, gb, uw, us, ub, input, expert_row, lane, values);
+            flash_qmv<4, RG, H, R, R>(gw, gs, gb, uw, us, ub, input, expert_row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -223,7 +228,7 @@ inline Activated activate_rows(const Plan& plan, const Array& x, const Array* id
                                 : mx::Shape{32, 2 * lanes * slots, intermediate / tile};
     const std::vector<std::pair<std::string, mx::fast::TemplateArg>> args{
         {"T", x.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
-        {"W", lanes}, {"SLOTS", slots}, {"R", rows}};
+        {"W", lanes}, {"SLOTS", slots}, {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}};
     if (!select) {
         auto out = plain(inputs, {shape}, {x.dtype()}, {grid[0], grid[1], grid[2]}, {32, 2, 1},
                          args, std::nullopt, false, {});
@@ -262,7 +267,7 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
         float values[R];
         for (int j = 0; j < K; ++j) {
             const uint expert_row = ids[token * K + j] * H + row;
-            flash_qmv<4, 64, I, R, 0>(dw, ds, db, dw, ds, db, activation + j * I, expert_row,
+            flash_qmv<4, RG, I, R, 0>(dw, ds, db, dw, ds, db, activation + j * I, expert_row,
                                       lane, values);
             {
                 #pragma clang fp contract(off)
@@ -274,7 +279,7 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
             }
         }
         if constexpr (SHARED) {
-            flash_qmv<8, 64, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + K * I, row, lane, values);
+            flash_qmv<8, SG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation + K * I, row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -299,7 +304,7 @@ inline Array combine_zero_barrier(const Plan& plan, const Array& activated, cons
                   {32, grid_y, grid_z}, {32, 2, 1},
                   {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
                    {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}},
+                   {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}},
                   std::nullopt, false, {})[0];
 }
 
@@ -327,10 +332,10 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
         threadgroup T projected[(K + 1) * R];
         float values[R];
         if (slot == K) {
-            flash_qmv<8, 64, I, R, 0>(sw, ss, sb, sw, ss, sb, activation, row, lane, values);
+            flash_qmv<8, SG, I, R, 0>(sw, ss, sb, sw, ss, sb, activation, row, lane, values);
         } else {
             const uint expert_row = ids[token * K + slot] * H + row;
-            flash_qmv<4, 64, I, R, 0>(dw, ds, db, dw, ds, db, activation, expert_row, lane, values);
+            flash_qmv<4, RG, I, R, 0>(dw, ds, db, dw, ds, db, activation, expert_row, lane, values);
         }
         if (lane == 0) {
             for (uint r = 0; r < R; ++r) {
@@ -365,7 +370,7 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
                   {32, grid_y, grid_z}, {32, slots, 1},
                   {{"T", activated.dtype()}, {"H", width}, {"I", intermediate}, {"K", top_k},
                    {"W", lanes}, {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"R", rows}},
+                   {"R", rows}, {"RG", plan.routed_group}, {"SG", plan.shared_group}},
                   std::nullopt, false, {})[0];
 }
 
@@ -423,19 +428,15 @@ struct V2Counts {
 };
 inline thread_local V2Counts v2_counts;
 
-inline V2Status& v2_slot() {
-    static V2Status status;
-    return status;
-}
+struct V2Probe {
+    V2Status status;
+    std::mutex mutex;
+    std::atomic<bool> done{false};
+};
 
-inline std::mutex& v2_mutex() {
-    static std::mutex mutex;
-    return mutex;
-}
-
-inline std::atomic<bool>& v2_done() {
-    static std::atomic<bool> done{false};
-    return done;
+inline V2Probe& v2_probe(const Plan& plan) {
+    static std::array<V2Probe, 4> probes;
+    return probes[(plan.routed_group == 32) * 2 + (plan.shared_group == 32)];
 }
 
 inline bool v2_same(const Array& lhs, const Array& rhs) {
@@ -450,18 +451,20 @@ inline bool v2_same(const Array& lhs, const Array& rhs) {
 // two-launch decode router.
 template<class Score, class Select>
 const V2Status& v2_status(const Plan& plan, Score&& score, Select&& select) {
-    auto& status = v2_slot();
-    if (v2_done().load(std::memory_order_acquire)) {
+    auto& probe = v2_probe(plan);
+    auto& status = probe.status;
+    if (probe.done.load(std::memory_order_acquire)) {
         return status;
     }
-    std::lock_guard lock(v2_mutex());
+    std::lock_guard lock(probe.mutex);
     if (status.probed) {
         return status;
     }
     status.probed = true;
     struct Publish {
-        ~Publish() { v2_done().store(true, std::memory_order_release); }
-    } publish;
+        std::atomic<bool>& done;
+        ~Publish() { done.store(true, std::memory_order_release); }
+    } publish{probe.done};
     static const auto probe_stream = mx::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     ++v2_counts.probes;

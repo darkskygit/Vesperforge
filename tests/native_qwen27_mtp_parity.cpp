@@ -43,10 +43,10 @@ struct MtpStep {
 
 extern "C" {
 int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t top_k,
-                      bool normalize_top_k, int group_size, int bits, bool yarn_4x, bool dense_27b,
-                      void** output, char* error, size_t capacity) noexcept;
+                      bool normalize_top_k, int group_size, int bits, int mode, bool yarn_4x,
+                      bool dense_27b, void** output, char* error, size_t capacity) noexcept;
 void vf_text_model_free(void* model) noexcept;
-int vf_text_quantization(void* model, const char* name, int group_size, int bits,
+int vf_text_quantization(void* model, const char* name, int group_size, int bits, int mode,
                          char* error, size_t capacity) noexcept;
 int vf_text_load_shard(void* model, const char* path, const char* const* names, size_t count,
                        char* error, size_t capacity) noexcept;
@@ -201,10 +201,10 @@ struct Model {
         for (int i = 0; i < layers; ++i) {
             plan[i] = i % 4 == 3 ? 0 : 1;
         }
-        check(vf_text_model_new(plan, layers, 0, 0, false, group, 4, false, true, &handle,
+        check(vf_text_model_new(plan, layers, 0, 0, false, group, 4, 0, false, true, &handle,
                                 error, sizeof error), "model");
         for (const auto& [name, bits] : overrides) {
-            check(vf_text_quantization(handle, name.c_str(), group, bits, error, sizeof error),
+            check(vf_text_quantization(handle, name.c_str(), group, bits, 0, error, sizeof error),
                   "quantization");
         }
         check(vf_text_mtp_request(handle, error, sizeof error), "mtp request");

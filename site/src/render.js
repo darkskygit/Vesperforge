@@ -3,22 +3,13 @@
 // puts each where index.html has `<!-- render:name -->`, so the page paints complete with no script
 // and no layout shift. Bars are SVG rects sized by attribute: the CSP allows no style attributes.
 
-import { machine, engines, abortGiB, models, upscalers, hero } from "./data/benchmarks.js";
+import { machine, machines, engines, abortGiB, models, upscalers, hero } from "./data/benchmarks.js";
 import { brandMark, MARK, OG_THEME } from "./brand.js";
 
-const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+import { esc, num, gain, leadTag } from "./format.js";
+import { scalePanel } from "./scaling.js";
 
-/** 128.8, 5,361.4: one decimal, grouped thousands. */
-export const num = (n) => n.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-
-const MINUS = "−";
-
-/** How much better `self` is than `other`: "+42%", "2.9×" past double, "−34%" when lower wins. */
-export function gain(self, other, lowerWins) {
-  if (lowerWins) return `${MINUS}${Math.round((1 - self / other) * 100)}%`;
-  const r = self / other;
-  return r >= 2 ? `${num(r)}×` : `+${Math.round((r - 1) * 100)}%`;
-}
+export { num, gain };
 
 const pct = (v, max) => `${Math.max(0.6, Math.min(100, (v / max) * 100)).toFixed(2)}%`;
 
@@ -27,34 +18,42 @@ const svgBar = (width, cls) =>
 
 const modelById = (id) => models.find((m) => m.id === id);
 
+const catalogModels = () => models.filter((m) => !m.variantOf);
+
+/** Unique DOM id prefix: primary machine keeps short `#tab-<id>` / `#panel-<id>`. */
+const domId = (hw, m, kind, hwIndex) => (hwIndex === 0 ? `${kind}-${m.id}` : `${kind}-${hw.id}-${m.id}`);
+
 /** The metrics a panel draws, in reading order. */
-function metricsFor(model) {
+function metricsFor(model, hw) {
   if (model.image) {
     return [
       { key: "seconds", streams: 1, title: "Time per image", sub: "Single image", unit: "s", lowerWins: true },
       { key: "seconds", streams: 4, title: "Time per image", sub: "Four-image queue", unit: "s", lowerWins: true },
-      { key: "memory", streams: 1, title: "Peak memory", sub: "Single image", unit: "GiB", lowerWins: true, scale: machine.memoryGiB },
-      { key: "memory", streams: 4, title: "Peak memory", sub: "Four-image queue", unit: "GiB", lowerWins: true, scale: machine.memoryGiB },
+      { key: "memory", streams: 1, title: "Peak memory", sub: "Single image", unit: "GiB", lowerWins: true, scale: hw.memoryGiB },
+      { key: "memory", streams: 4, title: "Peak memory", sub: "Four-image queue", unit: "GiB", lowerWins: true, scale: hw.memoryGiB },
     ];
   }
   return [
     { key: "decode", streams: 1, title: "Generation speed", sub: "One session", unit: "tok/s" },
     { key: "decode", streams: 4, title: "Generation speed", sub: "Four sessions at once", unit: "tok/s" },
-    { key: "memory", streams: 1, title: "Peak memory", sub: "One session", unit: "GiB", lowerWins: true, scale: machine.memoryGiB },
-    { key: "memory", streams: 4, title: "Peak memory", sub: "Four sessions at once", unit: "GiB", lowerWins: true, scale: machine.memoryGiB },
+    { key: "prefill", streams: 1, title: "Prefill speed", sub: "One session", unit: "tok/s" },
+    { key: "prefill", streams: 4, title: "Prefill speed", sub: "Four sessions at once", unit: "tok/s" },
+    { key: "memory", streams: 1, title: "Peak memory", sub: "One session", unit: "GiB", lowerWins: true, scale: hw.memoryGiB },
+    { key: "memory", streams: 4, title: "Peak memory", sub: "Four sessions at once", unit: "GiB", lowerWins: true, scale: hw.memoryGiB },
   ];
 }
 
 /** One metric: a bar per runtime, Vesperforge first, and its lead over the best other runtime. */
-function metricBlock(model, m) {
+function metricBlock(model, m, hw) {
   const run = model.runs[m.streams];
   const ids = Object.keys(run);
-  const values = ids.map((id) => (run[id].aborted ? null : run[id][m.key]));
+  const values = ids.map((id) => (run[id].aborted || (run[id].stalled && m.key !== "memory") ? null : run[id][m.key]));
   const max = m.scale ?? Math.max(...values.filter((v) => v != null));
   const self = run.vf[m.key];
-  const others = ids.filter((id) => id !== "vf" && !run[id].aborted).map((id) => run[id][m.key]);
+  const others = ids.filter((id) => id !== "vf" && !run[id].aborted && !run[id].stalled && run[id][m.key] != null).map((id) => run[id][m.key]);
+  const anyStopped = ids.some((id) => id !== "vf" && (run[id].aborted || run[id].stalled));
   const best = others.length ? (m.lowerWins ? Math.min(...others) : Math.max(...others)) : null;
-  const lead = best == null ? `<span class="lead-tag">Others stopped</span>` : `<span class="lead-tag">${gain(self, best, m.lowerWins)}</span>`;
+  const lead = best != null ? leadTag(self, best, m.lowerWins) : anyStopped ? `<span class="lead-tag">Others stopped</span>` : "";
 
   const rows = ids
     .map((id) => {
@@ -62,15 +61,21 @@ function metricBlock(model, m) {
       const name = esc(engines[id].name);
       const selfCls = engines[id].self ? " is-self" : "";
       if (r.aborted) {
-        const bar = m.key === "memory" ? svgBar(pct(abortGiB, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
-        return `<div class="bar-row is-stopped"><span class="bar-name">${name}</span>${bar}<span class="bar-value">${m.key === "memory" ? `&gt;${abortGiB}` : "Stopped"}</span></div>`;
+        const bar = m.key === "memory" ? svgBar(pct(r.memory ?? hw.abortGiB, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
+        const val = m.key === "memory" ? (r.memory != null ? num(r.memory) : `&gt;${hw.abortGiB}`) : "Stopped";
+        return `<div class="bar-row is-stopped"><span class="bar-name">${name}</span>${bar}<span class="bar-value">${val}</span></div>`;
+      }
+      if (r.stalled) {
+        const bar = m.key === "memory" && r.memory != null ? svgBar(pct(r.memory, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
+        const val = m.key === "memory" && r.memory != null ? num(r.memory) : "Stalled";
+        return `<div class="bar-row is-stopped"><span class="bar-name">${name}</span>${bar}<span class="bar-value">${val}</span></div>`;
       }
       const v = r[m.key];
       return `<div class="bar-row${selfCls}"><span class="bar-name">${name}</span>${svgBar(pct(v, max), "bar-fill")}<span class="bar-value">${num(v)}</span></div>`;
     })
     .join("");
 
-  const notes = [m.lowerWins && "Lower is better", m.scale && `Bar scale: ${machine.memoryGiB} GB unified memory`].filter(Boolean);
+  const notes = [m.lowerWins && "Lower is better", m.scale && `Bar scale: ${hw.memoryGiB} GB unified memory`].filter(Boolean);
   const scaleNote = notes.length ? `<span class="metric-scale">${notes.join(". ")}</span>` : "";
   return `<figure class="metric">
   <figcaption class="metric-head"><span class="metric-title">${esc(m.title)}<span class="metric-unit">${esc(m.unit)}</span></span><span class="metric-sub">${esc(m.sub)}</span>${lead}</figcaption>
@@ -78,55 +83,84 @@ function metricBlock(model, m) {
 </figure>`;
 }
 
-const stoppedNote = (model) =>
+const stoppedNote = (model, hw) =>
   Object.values(model.runs).some((run) => Object.values(run).some((r) => r.aborted))
-    ? `<p class="panel-note"><span class="note-swatch" aria-hidden="true"></span>Stopped: the runtime passed ${abortGiB} GiB of memory and was halted before it could finish.</p>`
+    ? `<p class="panel-note"><span class="note-swatch" aria-hidden="true"></span>Stopped: the runtime passed ${hw.abortGiB} GiB of memory and was halted before it could finish.</p>`
     : "";
 
-/** The model tabs and their panels; the first is open without script. */
+/**
+ * Hardware switcher plus per-machine model tabs and panels. First machine and its first model are
+ * open without script. Any model with `scaling` renders interactive charts; the rest get bars.
+ */
 export function benchmarks() {
-  const tabs = models
+  const hwButtons = machines
     .map(
-      (m, i) =>
-        `<button type="button" role="tab" class="tab" id="tab-${m.id}" aria-controls="panel-${m.id}" aria-selected="${i === 0}"${i ? ` tabindex="-1"` : ""}><span class="tab-name">${esc(m.name)}</span><span class="tab-ctx">${esc(m.context)}</span></button>`,
+      (hw, hi) =>
+        `<button type="button" role="radio" class="hw-btn" data-hw="${esc(hw.id)}" aria-checked="${hi === 0}"${hi ? ` tabindex="-1"` : ""}><span class="hw-chip">${esc(hw.chip)}</span><span class="hw-spec">${esc(hw.spec)}</span></button>`,
     )
     .join("");
-  const panels = models
-    .map(
-      (m, i) => `<div class="bench-panel" role="tabpanel" id="panel-${m.id}" aria-labelledby="tab-${m.id}" tabindex="0"${i ? " hidden" : ""}>
+
+  const hwPanels = machines
+    .map((hw, hi) => {
+      const tabs = hw.models
+        .map(
+          (m, i) =>
+            `<button type="button" role="tab" class="tab" id="${domId(hw, m, "tab", hi)}" aria-controls="${domId(hw, m, "panel", hi)}" aria-selected="${i === 0}"${i ? ` tabindex="-1"` : ""}><span class="tab-name">${esc(m.name)}</span><span class="tab-ctx">${esc(m.context)}</span></button>`,
+        )
+        .join("");
+      const panels = hw.models
+        .map(
+          (m, i) => `<div class="bench-panel" role="tabpanel" id="${domId(hw, m, "panel", hi)}" aria-labelledby="${domId(hw, m, "tab", hi)}" tabindex="0"${i ? " hidden" : ""}>
   <div class="panel-head"><h3 class="panel-title">${esc(m.name)}</h3><p class="panel-ctx">${esc(m.contextNote)}</p></div>
-  <div class="metrics">${metricsFor(m).map((x) => metricBlock(m, x)).join("")}</div>
-  ${stoppedNote(m)}
+  ${m.scaling ? scalePanel(m, hw) : `<div class="metrics">${metricsFor(m, hw).map((x) => metricBlock(m, x, hw)).join("")}</div>`}
+  ${m.scaling ? "" : stoppedNote(m, hw)}
 </div>`,
-    )
+        )
+        .join("");
+      return `<div class="hw-panel" data-hw-panel="${esc(hw.id)}" data-tabs${hi ? " hidden" : ""}><div class="tabs" role="tablist" aria-label="${esc(hw.chip)} models">${tabs}</div>${panels}</div>`;
+    })
     .join("");
-  return `<div class="tabs" role="tablist" aria-label="Models">${tabs}</div>${panels}`;
+
+  return `<div class="hw-bar"><div role="radiogroup" aria-label="Hardware" class="hw-switch" data-hw-switch>${hwButtons}</div></div>${hwPanels}`;
 }
 
 const cell = (v) => (v == null ? `<td class="na">n/a</td>` : `<td>${num(v)}</td>`);
 
-/** Every measurement in one table, prefill included: one row group per model and session count. */
+/** Every measurement across all machines in one table, prefill included. */
 export function fullTable() {
-  const body = models
-    .flatMap((m) =>
-      Object.entries(m.runs).flatMap(([streams, run]) => {
-        const ids = Object.keys(run);
-        const unit = m.image ? (streams === "1" ? "1 image" : `${streams}-image queue`) : streams === "1" ? "1 session" : `${streams} sessions`;
-        return ids.map((id, i) => {
-          const r = run[id];
-          const first = i === 0 ? ` class="group-start"` : "";
-          const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(m.context)}, ${unit}</span></th>` : "";
-          const who = `<td class="t-engine${engines[id].self ? " is-self" : ""}">${esc(engines[id].name)}</td>`;
-          if (r.aborted) return `<tr${first}>${label}${who}<td class="na" colspan="3">Stopped above ${abortGiB} GiB</td></tr>`;
-          const speed = m.image ? `<td class="na">n/a</td>${cell(r.seconds)}` : `${cell(r.prefill)}${cell(r.decode)}`;
-          return `<tr${first}>${label}${who}${speed}${cell(r.memory)}</tr>`;
-        });
-      }),
-    )
+  const sections = machines
+    .map((hw) => {
+      const rows = hw.models
+        .flatMap((m) =>
+          Object.entries(m.runs).flatMap(([streams, run]) => {
+            const ids = Object.keys(run);
+            const ctxLabel = m.contextByStream?.[streams] ?? m.context;
+            const unit = m.image ? (streams === "1" ? "1 image" : `${streams}-image queue`) : streams === "1" ? "1 session" : `${streams} sessions`;
+            return ids.map((id, i) => {
+              const r = run[id];
+              const first = i === 0 ? ` class="group-start"` : "";
+              const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(ctxLabel)}, ${unit}</span></th>` : "";
+              const who = `<td class="t-engine${engines[id].self ? " is-self" : ""}">${esc(engines[id].name)}</td>`;
+              if (r.aborted) {
+                const msg = r.memory != null ? `Stopped at ${num(r.memory)} GiB` : `Stopped above ${hw.abortGiB} GiB`;
+                return `<tr${first}>${label}${who}<td class="na" colspan="3">${msg}</td></tr>`;
+              }
+              if (r.stalled) return `<tr${first}>${label}${who}<td class="na" colspan="2">Stalled (0% GPU)</td>${cell(r.memory)}</tr>`;
+              const speed = m.image ? `<td class="na">n/a</td>${cell(r.seconds)}` : `${cell(r.prefill)}${cell(r.decode)}`;
+              return `<tr${first}>${label}${who}${speed}${cell(r.memory)}</tr>`;
+            });
+          }),
+        )
+        .join("");
+      return `<tbody>
+    <tr class="hw-row"><th scope="colgroup" colspan="5">${esc(hw.name)}, ${esc(hw.chip)}, ${hw.memoryGiB} GB</th></tr>
+    ${rows}
+  </tbody>`;
+    })
     .join("");
   return `<table class="full-table">
   <thead><tr><th scope="col">Model</th><th scope="col">Runtime</th><th scope="col">Prefill<span class="t-sub">tok/s</span></th><th scope="col">Generation<span class="t-sub">tok/s, or s per image</span></th><th scope="col">Peak memory<span class="t-sub">GiB</span></th></tr></thead>
-  <tbody>${body}</tbody>
+  ${sections}
 </table>`;
 }
 
@@ -153,17 +187,21 @@ export function heroReadout() {
 <p class="readout-foot"><span>${esc(machine.name)}, ${esc(machine.chip)}, ${machine.memoryGiB} GB</span><a href="#benchmarks" class="text-link">All results</a></p>`;
 }
 
-/** Four sessions at 1M tokens on one Mac: where Vesperforge settles and where the others stopped. */
+/** Four sessions at 1M tokens on one Mac: where Vesperforge settles and where the others settle or stop. */
 export function memoryMap() {
   const m = modelById("qwen4");
   const total = machine.memoryGiB;
   const ticks = [0, 64, 128, 192, 256]
     .map((t) => `<span class="map-tick" data-at="${t}">${t}</span>`)
     .join("");
-  const vf = m.runs[4].vf.memory;
+  const four = m.runs[4];
+  const rows = [
+    `<div class="map-row is-self"><span class="map-name">${esc(engines.vf.name)}</span>${svgBar(pct(four.vf.memory, total), "bar-fill")}<span class="map-value">${num(four.vf.memory)} GiB</span></div>`,
+    `<div class="map-row"><span class="map-name">${esc(engines.omlx_spec.name)}</span>${svgBar(pct(four.omlx_spec.memory, total), "bar-fill")}<span class="map-value">${num(four.omlx_spec.memory)} GiB</span></div>`,
+    `<div class="map-row is-stopped"><span class="map-name">${esc(engines.omlx.name)}</span>${svgBar(pct(abortGiB, total), "bar-fill bar-stopped")}<span class="map-value">Stopped above ${abortGiB} GiB</span></div>`,
+  ].join("\n  ");
   return `<div class="map-rows">
-  <div class="map-row is-self"><span class="map-name">Vesperforge</span>${svgBar(pct(vf, total), "bar-fill")}<span class="map-value">${num(vf)} GiB</span></div>
-  <div class="map-row is-stopped"><span class="map-name">oMLX</span>${svgBar(pct(abortGiB, total), "bar-fill bar-stopped")}<span class="map-value">Stopped above ${abortGiB} GiB</span></div>
+  ${rows}
 </div>
 <div class="map-axis" aria-hidden="true"><span class="map-axis-spacer"></span><span class="map-ticks">${ticks}</span><span class="map-axis-spacer map-axis-end"></span></div>
 <p class="map-caption">${esc(m.name)}, four sessions of 1M tokens each, on a ${total} GB ${esc(machine.name)}.</p>`;
@@ -171,27 +209,28 @@ export function memoryMap() {
 
 /** The model list: what runs, what it takes, and where it was measured. */
 export function modelList() {
-  const rows = [...models.map((m) => ({ name: m.name, kind: m.kind, inputs: m.inputs, weights: m.weights, context: m.image ? m.context : `${m.context} tokens` })), upscalers]
+  const rows = [...catalogModels().map((m) => ({ name: m.name, kind: m.kind, inputs: m.inputs, weights: m.weights, context: m.image ? m.context : `${m.context} tokens` })), upscalers]
     .map(
       (m) =>
         `<li class="model-row"><span class="model-name">${esc(m.name)}</span><span class="model-kind">${esc(m.kind)}</span><span class="model-inputs">${esc(m.inputs)}</span><span class="model-weights">${esc(m.weights)}</span><span class="model-ctx">${esc(m.context)}</span></li>`,
     )
     .join("");
-  return `<div class="model-row model-row-head" aria-hidden="true"><span>Model</span><span>Kind</span><span>Inputs</span><span>Weights (SafeTensors)</span><span>Tested at</span></div><ul class="model-list" aria-label="Supported models">${rows}</ul>`;
+  return `<div class="model-row model-row-head" aria-hidden="true"><span>Model</span><span>Kind</span><span>Inputs</span><span>Weights</span><span>Tested at</span></div><ul class="model-list" aria-label="Supported models">${rows}</ul>`;
 }
 
 /** The model names, for the strip under the hero. */
 export function modelStrip() {
-  return [...models.map((m) => m.name), "Real-ESRGAN", "Real-CUGAN"].map((n) => `<li>${esc(n)}</li>`).join("");
+  return [...catalogModels().map((m) => m.name), "Real-ESRGAN", "Real-CUGAN"].map((n) => `<li>${esc(n)}</li>`).join("");
 }
 
 /** How the numbers were taken, under the panels. */
 export function benchNote() {
+  const hosts = machines.map((hw) => `${esc(hw.name)}, ${esc(hw.chip)}, ${hw.memoryGiB} GB`).join(" and ");
   const others = Object.values(engines)
     .filter((e) => !e.self)
     .map((e) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
     .join(", ");
-  return `${esc(machine.name)}, ${esc(machine.chip)}, ${machine.memoryGiB} GB. Release binaries with default flags against ${others}. Peak memory is the process's physical footprint; four-session speed is total tokens over the time all four were generating.`;
+  return `Measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint, and four-session speed is total tokens over the union of active decode windows. <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
 }
 
 /**
@@ -202,7 +241,7 @@ export function ogReadouts() {
   const m = modelById(hero.model);
   const one = m.runs[1];
   const four = m.runs[4];
-  const batchRatios = models
+  const batchRatios = catalogModels()
     .filter((x) => !x.image && x.runs[4]?.omlx && !x.runs[4].omlx.aborted)
     .map((x) => ({ model: x, ratio: x.runs[4].vf.decode / x.runs[4].omlx.decode }))
     .sort((a, b) => a.ratio - b.ratio);

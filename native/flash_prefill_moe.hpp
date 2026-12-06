@@ -52,8 +52,8 @@ inline bool requested() {
 }
 
 inline bool matches(const Packed& packed, int experts, int hidden = flash_prefill_moe::hidden,
-                    int intermediate = flash_prefill_moe::intermediate) {
-    const mx::Shape affine_shape{experts, intermediate, hidden / 64};
+                    int intermediate = flash_prefill_moe::intermediate, int group = 64) {
+    const mx::Shape affine_shape{experts, intermediate, hidden / group};
     return packed.weight.dtype() == mx::uint32 &&
            packed.weight.shape() == mx::Shape{experts, intermediate, hidden / 8} &&
            packed.scales.dtype() == mx::bfloat16 && packed.scales.shape() == affine_shape &&
@@ -106,8 +106,14 @@ inline std::string metal_header() {
     return source;
 }
 
+inline std::string grouped_source(std::string source) {
+    constexpr std::string_view affine = "AffineQ<T, 64, 4>";
+    source.replace(source.find(affine), affine.size(), "AffineQ<T, GS, 4>");
+    return source;
+}
+
 inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
-                             const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}) {
+                             const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}, int group = 64) {
     static const auto scan = mx::fast::metal_kernel(
         "vf_flash_prefill_moe_tiles", {"idx", "params"}, {"tiles", "tile_count"},
         omlx_moe::scan_source, omlx_moe::scan_header);
@@ -115,7 +121,7 @@ inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packe
         "vf_flash_prefill_moe_gate_up", {"x", "gate", "gate_scales", "gate_biases", "up",
                                         "up_scales", "up_biases", "tiles", "tile_count",
                                         "params", "row_map"}, {"y"},
-        omlx_moe::gate_up_source, metal_header());
+        grouped_source(omlx_moe::gate_up_source), metal_header());
 
     const auto routes = ids.shape(0);
     const auto experts = gate.weight.shape(0);
@@ -132,10 +138,10 @@ inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packe
          tiles[0], tiles[1], Array({intermediate * 2, hidden}), row_map},
         {{routes, 1, intermediate}}, {tokens.dtype()},
         {intermediate * 2 / 64 * 32, max_tiles * 2, 2}, {32, 2, 2},
-        {{"T", tokens.dtype()}}, std::nullopt, false, stream)[0];
+        {{"T", tokens.dtype()}, {"GS", group}}, std::nullopt, false, stream)[0];
 }
 
-inline bool qualified(int hidden, int intermediate);
+inline bool qualified(int hidden, int intermediate, int group = 64);
 
 inline std::optional<Array> activate(const Weights& weights, const std::string& prefix,
                                       const Array& tokens, const Array& ids, const Array& row_map) {
@@ -143,8 +149,9 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const auto up = prefix + ".up_proj";
     const auto gate_quant = weights.quant(gate);
     const auto up_quant = weights.quant(up);
-    if (gate_quant.bits != 4 || gate_quant.group_size != 64 || up_quant.bits != 4 ||
-        up_quant.group_size != 64 || !weights.has(gate + ".scales") || !weights.has(up + ".scales")) {
+    const int group = gate_quant.group_size;
+    if (gate_quant.bits != 4 || (group != 32 && group != 64) || up_quant.bits != 4 ||
+        up_quant.group_size != group || !weights.has(gate + ".scales") || !weights.has(up + ".scales")) {
         return std::nullopt;
     }
 
@@ -159,45 +166,45 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const int inner = g.weight.shape(1);
     const int width = g.weight.shape(2) * 8;
     if (!supported_geometry(width, inner) || tokens.ndim() != 2 || tokens.shape(1) != width ||
-        !matches(g, experts, width, inner) || !matches(u, experts, width, inner) ||
-        !qualified(width, inner)) {
+        !matches(g, experts, width, inner, group) || !matches(u, experts, width, inner, group) ||
+        !qualified(width, inner, group)) {
         return std::nullopt;
     }
-    auto result = mapped_gate_up(tokens, g, u, ids, row_map);
+    auto result = mapped_gate_up(tokens, g, u, ids, row_map, {}, group);
     ++usage.calls;
     usage.routed_rows += ids.shape(0);
     return result;
 }
 
 inline Array reference(const Array& tokens, const Packed& gate, const Packed& up,
-                        const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}) {
+                        const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}, int group = 64) {
     auto sorted = mx::expand_dims(mx::take(tokens, row_map, 0, stream), 1, stream);
     auto qmm = [&](const Packed& packed) {
         return mx::gather_qmm(sorted, packed.weight, packed.scales, packed.biases, std::nullopt,
-                              ids, true, 64, 4, "affine", std::nullopt, true, stream);
+                              ids, true, group, 4, "affine", std::nullopt, true, stream);
     };
     const auto g = qmm(gate);
     return mx::multiply(mx::multiply(g, mx::sigmoid(g, stream), stream), qmm(up), stream);
 }
 
 inline bool exact_probe(mx::Stream stream, int hidden = flash_prefill_moe::hidden,
-                        int intermediate = flash_prefill_moe::intermediate) {
+                        int intermediate = flash_prefill_moe::intermediate, int group = 64) {
     constexpr int experts = 8;
     constexpr int token_rows = 97;
     auto pack = [&](uint32_t basis) {
         auto words = mx::arange(experts * intermediate * (hidden / 8), mx::uint32, stream);
         words = mx::multiply(words, Array(1664525u), stream);
         words = mx::add(words, Array(basis), stream);
-        auto groups = mx::arange(experts * intermediate * (hidden / 64), mx::int32, stream);
+        auto groups = mx::arange(experts * intermediate * (hidden / group), mx::int32, stream);
         groups = mx::astype(mx::remainder(groups, Array(31), stream), mx::float32, stream);
         auto scale = mx::multiply(mx::add(groups, Array(1.0f), stream), Array(0.002f), stream);
         auto bias = mx::multiply(scale, Array(-7.5f), stream);
         return std::array{
             mx::reshape(words, {experts, intermediate, hidden / 8}, stream),
             mx::reshape(mx::astype(scale, mx::bfloat16, stream),
-                        {experts, intermediate, hidden / 64}, stream),
+                        {experts, intermediate, hidden / group}, stream),
             mx::reshape(mx::astype(bias, mx::bfloat16, stream),
-                        {experts, intermediate, hidden / 64}, stream)
+                        {experts, intermediate, hidden / group}, stream)
         };
     };
     const auto gate = pack(33253u);
@@ -222,31 +229,39 @@ inline bool exact_probe(mx::Stream stream, int hidden = flash_prefill_moe::hidde
     const Array row_map(rows.data(), shape, mx::uint32);
     const Packed packed_gate{gate[0], gate[1], gate[2]};
     const Packed packed_up{up[0], up[1], up[2]};
-    auto actual = mapped_gate_up(x, packed_gate, packed_up, ids, row_map, stream);
-    auto expected = reference(x, packed_gate, packed_up, ids, row_map, stream);
+    auto actual = mapped_gate_up(x, packed_gate, packed_up, ids, row_map, stream, group);
+    auto expected = reference(x, packed_gate, packed_up, ids, row_map, stream, group);
     auto equal = mx::equal(mx::view(actual, mx::uint16, stream),
                            mx::view(expected, mx::uint16, stream), stream);
     return mx::all(equal, false, stream).item<bool>();
 }
 
-inline bool probe_geometry(int hidden, int intermediate) {
+inline bool probe_geometry(int hidden, int intermediate, int group) {
     try {
-        return exact_probe(mx::new_stream(mx::default_device()), hidden, intermediate);
+        return exact_probe(mx::new_stream(mx::default_device()), hidden, intermediate, group);
     } catch (const std::exception&) {
         return false;
     }
 }
 
 // The kernel matched the stock gathered QMM bit for bit at this geometry on this device.
-inline bool qualified(int hidden, int intermediate) {
+inline bool qualified(int hidden, int intermediate, int group) {
     if (!supported_geometry(hidden, intermediate)) {
         return false;
     }
     if (hidden == 2560) {
-        static const bool wide = probe_geometry(2560, 640);
+        if (group == 32) {
+            static const bool wide32 = probe_geometry(2560, 640, 32);
+            return wide32;
+        }
+        static const bool wide = probe_geometry(2560, 640, 64);
         return wide;
     }
-    static const bool narrow = probe_geometry(2048, 512);
+    if (group == 32) {
+        static const bool narrow32 = probe_geometry(2048, 512, 32);
+        return narrow32;
+    }
+    static const bool narrow = probe_geometry(2048, 512, 64);
     return narrow;
 }
 

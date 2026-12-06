@@ -13,8 +13,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     const auto embed_vocab = static_cast<uint32_t>(
         w.get(std::string(embedding_name) + ".weight").shape(0));
     std::array<uint32_t, 2 * max_lanes> ids{};
-    std::vector<Array> positions;
-    positions.reserve(width);
+    std::array<int32_t, 6 * max_lanes> position_rows{};
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
         if (!lane.session || &lane.session->model != &model ||
@@ -37,8 +36,13 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         ids[2 * n + 1] = lane.draft1;
         if (width > 1) {
             const auto p = lane.position;
-            const int32_t pair[] = {p, p, p, p + 1, p + 1, p + 1};
-            positions.emplace_back(pair, mx::Shape{2, 3}, mx::int32);
+            const size_t base = 6 * n;
+            position_rows[base] = p;
+            position_rows[base + 1] = p;
+            position_rows[base + 2] = p;
+            position_rows[base + 3] = p + 1;
+            position_rows[base + 4] = p + 1;
+            position_rows[base + 5] = p + 1;
         }
     }
     if (width == 1) {
@@ -49,6 +53,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     }
 
     const int rows = static_cast<int>(2 * width);
+    const Array all_positions(position_rows.data(), mx::Shape{rows, 3}, mx::int32);
     auto x = embedding(w, {ids.data(), 2 * width}, {}, embedding_name, model.stream_count());
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("MTP verification requires BF16 activations");
@@ -108,15 +113,16 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             }
             const auto name = layer.prefix + ".self_attn";
             const auto projected = qwen35::full_inputs(w, name, input, true);
+            std::array<qwen35::PairLane, max_lanes> pair_lanes{};
             for (size_t n = 0; n < width; ++n) {
                 auto& session = *lanes[n].session;
                 auto& cache = session.layers[i].dense;
                 saved[i * width + n].length = cache.length;
-                states.push_back(qwen35::full_state_pair(
-                    w, name, projected.lane(static_cast<int>(n), 2), positions[n], cache,
-                    model.rotary, session.mtp->options.causal_pair_sdpa));
+                pair_lanes[n] = {&cache, session.mtp->options.causal_pair_sdpa};
             }
-            return w.linear(mx::concatenate(std::move(states), 0), name + ".o_proj", true);
+            auto state = qwen35::full_state_pair_batch(
+                w, name, projected, all_positions, {pair_lanes.data(), width}, model.rotary);
+            return w.linear(state, name + ".o_proj", true);
         }, true);
         for (const auto& lane : lanes) {
             pending.keep(lane.session->layers[i].dense);
@@ -188,7 +194,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         const auto& hidden = head.options.pre_norm_hidden ? x : normed;
         drafts.push_back({&head, {qwen27_mtp::rows(hidden, row, row + count),
                                   Array(step.tokens, {count}, mx::uint32),
-                                  mx::slice(positions[n], {0, 0}, {count, 3})}});
+                                  mx::slice(all_positions, {row, 0}, {row + count, 3})}});
         head.pending = qwen27_mtp::own_row(hidden, row + count - 1);
         head.pending_position = lane.position + count - 1;
         head.consumed = true;

@@ -21,6 +21,23 @@ readout, the memory map, the benchmark panels and the full table at build time (
 replaces each `<!-- render:name -->` in `index.html`), so the page paints complete without script.
 The leads (`+42%`, `2.9×`) are computed from the values; change a value and rebuild.
 
+A `machines` array holds each hardware profile (256 GB M5 Ultra and 64 GB M5 Max) with its own
+unified memory ceiling, safety guard and model list. The benchmark panel switches between machines
+and models without script layout shift, and the expandable full table renders every machine in its
+own `<tbody>`.
+
+A model with `scaling` (measured at several context lengths: `stops`, then per-runtime point
+arrays containing `{ ctx, prefill, decode, memory }`, `{ ctx, aborted: true, memory? }`,
+`{ ctx, stalled: true, memory }`, or `null` for unmeasured intermediate stops) gets interactive
+multi-runtime charts instead of bars (`src/scaling.js`): one metric at a time (generation, prefill,
+peak memory), one session beside four, a shared cursor that follows the pointer or stop buttons,
+faint dotted connectors across unmeasured spans, and explicit `×` stop markers where a runtime
+halted. Each panel opens at `defaultAt(scaling)` (the last stop measured across both streams), and
+`runs` pulls each stream's headline row from its last measured Vesperforge stop. Nothing in the
+code names a model or counts stops: fill in `scaling` for another model and rebuild. Every metric
+and stop is in the built page; `src/site.js` only flips `data-show`, `aria-checked`, `hidden` and
+`.is-at` and redraws the readouts.
+
 ## Design
 
 - Colors are OKLCH tokens in `src/tokens.css`, dark by default with a light theme;

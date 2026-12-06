@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
     dialect::{self, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions},
+    gguf,
     grammar::{self, Constraint, Grammar, GrammarSpec, Vocabulary},
     load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput},
     precision::{self, Plan, PrecisionMode, VfHealth},
@@ -288,16 +289,15 @@ struct TextCore {
 }
 
 impl TextCore {
-    fn load(path: &Path, chat: &Chat, vocab_size: usize, stream_flag: bool) -> Self {
-        let model_type = std::fs::read_to_string(path.join("config.json")).ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            .and_then(|config| {
-                config["text_config"]["model_type"]
-                    .as_str()
-                    .or_else(|| config["model_type"].as_str())
-                    .map(str::to_owned)
-            });
-        let dialect = model_type.as_deref().and_then(DialectKind::from_model_type).and_then(|kind| {
+    fn load(path: &Path, gguf: Option<&Value>, chat: &Chat, vocab_size: usize, stream_flag: bool) -> Self {
+        let directory = gguf.is_none().then(|| {
+            std::fs::read_to_string(path.join("config.json")).ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        }).flatten();
+        let dialect = gguf.or(directory.as_ref()).and_then(|config| {
+            [config["text_config"]["model_type"].as_str(), config["model_type"].as_str()]
+                .into_iter().flatten().find_map(DialectKind::from_model_type)
+        }).and_then(|kind| {
             let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), &chat.eos_token_ids).ok()?;
             Dialect::new(kind, ids).ok()
         });
@@ -1695,12 +1695,17 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let comparison = private_pipe::open("VESPERFORGE_BATCH_COMPARE_FD")?;
     let token_sink = private_pipe::open("VESPERFORGE_BATCH_TOKEN_FD")?;
     let mut input = Input::open(&options.requests, options.streams)?;
-    let chat = Chat::load(&path)?;
+    let gguf = gguf::is_gguf(&path).then(|| gguf::Checkpoint::open(&path)).transpose()?;
+    let gguf_config = gguf.as_ref().map(gguf::Checkpoint::config).transpose()?;
+    let chat = match &gguf {
+        Some(checkpoint) => Chat::from_gguf(&path, checkpoint)?,
+        None => Chat::load(&path)?,
+    };
     let swap_before = memory()[13];
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
     let mut cache = FlashBatchCache::default();
-    let checkpoint = Checkpoint::probe(&path);
+    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
     let policy = load_policy::resolve(
         &LoadPolicyInput {
             entry: Entry::Batch { streams: options.streams },
@@ -1754,7 +1759,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         observe_margins,
         observe_seeds,
         glm_terminal_requires_eos: model.is_glm(),
-        core: TextCore::load(&path, &chat, model.vocab_size(), options.stream),
+        core: TextCore::load(&path, gguf_config.as_ref(), &chat, model.vocab_size(), options.stream),
         chat: &chat,
         output,
         comparison,

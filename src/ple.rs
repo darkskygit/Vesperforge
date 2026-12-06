@@ -1,31 +1,28 @@
-//! Read-only storage and row gathering for the Flash-Next affine PLE table.
+//! Read-only metadata, hash geometry and streaming loader for PLE and Engram tables.
 
-use std::{
-    ffi::c_void,
-    fs::File,
-    io,
-    mem::MaybeUninit,
-    panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
-    sync::Arc,
-};
+use std::{ffi::c_void, fs::File, io, path::Path};
 
-use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::mapped_safetensors::{Entry, Header, Mapping, Tensor, invalid};
+use crate::{
+    engram_stream::{
+        DEFAULT_PLE_CACHE_MIB, EngramStreamBuilder, FilePool, TensorRange, cache_limit_bytes,
+    },
+    mapped_safetensors::{Entry, Header, invalid},
+};
+#[cfg(test)]
+use crate::engram_stream::EngramStreamEngine;
 
 pub(crate) const SHARDS: usize = 128;
-const HEADS: usize = 16;
+pub(crate) const HEADS: usize = 16;
 const HEADS_PER_ORDER: usize = 8;
-const PARALLEL_TOKENS: usize = 32;
 const COMPONENTS: [(&str, &str, usize); 3] = [
     ("weight", "U32", 4),
     ("scales", "BF16", 2),
     ("biases", "BF16", 2),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Layout {
     Q4G32Width160,
     Q4G32Width128,
@@ -42,19 +39,41 @@ impl Layout {
         }
     }
 
-    fn columns(self) -> [usize; 3] {
+    pub(crate) fn head_width(self) -> usize {
+        match self {
+            Self::Q4G32Width160 => 160,
+            Self::Q4G32Width128 | Self::Q4G64Width128 => 128,
+        }
+    }
+
+    pub(crate) fn group_size(self) -> i32 {
+        match self {
+            Self::Q4G32Width160 | Self::Q4G32Width128 => 32,
+            Self::Q4G64Width128 => 64,
+        }
+    }
+
+    pub(crate) fn bits(self) -> i32 {
+        4
+    }
+
+    pub(crate) fn columns(self) -> [usize; 3] {
         match self {
             Self::Q4G32Width160 => [20, 5, 5],
             Self::Q4G32Width128 => [16, 4, 4],
             Self::Q4G64Width128 => [16, 2, 2],
         }
     }
-}
 
-pub(crate) struct Tables {
-    shards: Box<[[Tensor; 3]]>,
-    rows: usize,
-    layout: Layout,
+    pub(crate) fn row_bytes(self) -> [usize; 3] {
+        let cols = self.columns();
+        std::array::from_fn(|i| cols[i] * COMPONENTS[i].2)
+    }
+
+    pub(crate) fn total_row_bytes(self) -> usize {
+        let [w, s, b] = self.row_bytes();
+        w + s + b
+    }
 }
 
 pub(crate) fn prefix(layer: usize) -> String {
@@ -73,7 +92,7 @@ fn key(prefix: &str, name: &str) -> Option<(usize, usize)> {
     Some((index, field))
 }
 
-type Candidates<'a> = Vec<(usize, usize, &'a str)>;
+pub(crate) type Candidates<'a> = Vec<(usize, usize, &'a str)>;
 
 pub(crate) fn indexed_names<'a>(prefix: &str, names: &'a [String]) -> Candidates<'a> {
     names
@@ -90,7 +109,7 @@ pub(crate) fn is_tensor(prefix: &str, name: &str) -> bool {
 }
 
 pub(crate) struct Loader {
-    shards: Vec<[Option<Tensor>; 3]>,
+    shards: Vec<[Option<TensorRange>; 3]>,
     rows: Option<usize>,
     layout: Layout,
 }
@@ -106,16 +125,26 @@ impl Loader {
         }
     }
 
-    pub(crate) fn indexed(&mut self, path: &Path, candidates: Candidates<'_>) -> io::Result<bool> {
+    pub(crate) fn indexed(
+        &mut self,
+        path: &Path,
+        candidates: Candidates<'_>,
+        files: &mut FilePool,
+    ) -> io::Result<bool> {
         if candidates.is_empty() {
             return Ok(true);
         }
         let mut file = File::open(path)?;
         let header = Header::read(&mut file)?;
-        self.add(&file, &header, candidates)
+        self.add(file, &header, candidates, files)
     }
 
-    pub(crate) fn single(&mut self, path: &Path, prefix: &str) -> io::Result<Option<Vec<String>>> {
+    pub(crate) fn single(
+        &mut self,
+        path: &Path,
+        prefix: &str,
+        files: &mut FilePool,
+    ) -> io::Result<Option<Vec<String>>> {
         let mut file = File::open(path)?;
         let header = Header::read(&mut file)?;
         let candidates = header
@@ -126,7 +155,7 @@ impl Loader {
                 Some((index, field, name.as_str()))
             })
             .collect();
-        if self.add(&file, &header, candidates)? {
+        if self.add(file, &header, candidates, files)? {
             Ok(Some(header.entries.into_keys().collect()))
         } else {
             Ok(None)
@@ -135,9 +164,10 @@ impl Loader {
 
     fn add(
         &mut self,
-        file: &File,
+        file: File,
         header: &Header,
         candidates: Candidates<'_>,
+        files: &mut FilePool,
     ) -> io::Result<bool> {
         if candidates.is_empty() {
             return Ok(true);
@@ -166,33 +196,58 @@ impl Loader {
             let range = header
                 .range(&entry, bytes)
                 .map_err(|err| invalid(format!("{name}: {err}")))?;
-            tensors.push((shard, component, range));
+            tensors.push((shard, component, range, row_bytes, *rows));
         }
-        tensors.sort_unstable_by_key(|(_, _, range)| range.start);
+        tensors.sort_unstable_by_key(|(_, _, range, _, _)| range.start);
         if tensors
             .windows(2)
             .any(|pair| pair[0].2.end > pair[1].2.start)
         {
             return Err(invalid("overlapping PLE tensor ranges"));
         }
-        let file = Arc::new(Mapping::open(file, header.file_len)?);
-        for (shard, component, range) in tensors {
-            self.shards[shard][component] = Some(Tensor {
+        let file = files.open(file, header.file_len)?;
+        for (shard, component, range, row_bytes, rows) in tensors {
+            self.shards[shard][component] = Some(TensorRange {
                 file: file.clone(),
                 start: range.start,
+                row_bytes,
+                rows,
             });
         }
         Ok(true)
     }
 
-    pub(crate) fn finish(self) -> Option<Tables> {
+    pub(crate) fn finish_into(
+        self,
+        layer_idx: usize,
+        builder: &mut EngramStreamBuilder,
+    ) -> Option<u64> {
         let rows = self.rows?;
         let shards = self
             .shards
             .into_iter()
             .map(|[w, s, b]| Some([w?, s?, b?]))
             .collect::<Option<Box<_>>>()?;
-        Some(Tables { shards, rows, layout: self.layout })
+        let table_bytes: u64 = shards
+            .iter()
+            .flat_map(|comps| comps.iter())
+            .map(TensorRange::byte_len)
+            .sum();
+        builder.add_layer(layer_idx, self.layout, rows, shards);
+        Some(table_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_standalone(
+        self,
+        layer_idx: usize,
+        files: FilePool,
+        cache_bytes: usize,
+    ) -> Option<Box<EngramStreamEngine>> {
+        let mut builder = EngramStreamBuilder::new(cache_bytes);
+        *builder.files_mut() = files;
+        self.finish_into(layer_idx, &mut builder)?;
+        builder.finish()
     }
 }
 
@@ -204,7 +259,7 @@ pub(crate) struct Hash {
 }
 
 impl Hash {
-    fn indices(
+    pub(crate) fn indices(
         &self,
         token: u32,
         previous: u32,
@@ -230,137 +285,8 @@ impl Hash {
     }
 }
 
-impl Tables {
-    pub(crate) fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub(crate) fn pack_rows(&self) -> PackRows {
-        match self.layout {
-            Layout::Q4G32Width160 => pack_rows::<80, 10>,
-            Layout::Q4G32Width128 => pack_rows::<64, 8>,
-            Layout::Q4G64Width128 => pack_rows::<64, 4>,
-        }
-    }
-
-    fn pack<const W: usize, const G: usize>(
-        &self,
-        hash: &Hash,
-        tokens: &[u32],
-        eos: u32,
-        history: &mut [u32; 2],
-        weight: &mut [MaybeUninit<u8>],
-        scales: &mut [MaybeUninit<u8>],
-        biases: &mut [MaybeUninit<u8>],
-    ) {
-        let initial = *history;
-        let pack_token = |idx: usize,
-                          ((weight, scales), biases): (
-            (&mut [MaybeUninit<u8>], &mut [MaybeUninit<u8>]),
-            &mut [MaybeUninit<u8>],
-        )| {
-            let previous = if idx == 0 {
-                initial[1]
-            } else {
-                tokens[idx - 1]
-            };
-            let older = if idx < 2 {
-                initial[idx]
-            } else {
-                tokens[idx - 2]
-            };
-            let rows = hash.indices(tokens[idx], previous, older, eos);
-            let output = weight
-                .as_chunks_mut::<W>()
-                .0
-                .iter_mut()
-                .zip(scales.as_chunks_mut::<G>().0)
-                .zip(biases.as_chunks_mut::<G>().0);
-            for (index, ((weight, scales), biases)) in rows.zip(output) {
-                let shard = index / self.rows;
-                let row = index % self.rows;
-                let [w, s, b] = &self.shards[shard];
-                // SAFETY: The remainder bounds row. Loader enforces the size
-                // and order of the three components. MLX owns the outputs.
-                unsafe {
-                    w.copy_row(row, weight);
-                    s.copy_row(row, scales);
-                    b.copy_row(row, biases);
-                }
-            }
-        };
-        if tokens.len() >= PARALLEL_TOKENS {
-            weight
-                .par_chunks_exact_mut(HEADS * W)
-                .zip(scales.par_chunks_exact_mut(HEADS * G))
-                .zip(biases.par_chunks_exact_mut(HEADS * G))
-                .with_min_len(8)
-                .enumerate()
-                .for_each(|(idx, output)| pack_token(idx, output));
-        } else {
-            for (idx, output) in weight
-                .chunks_exact_mut(HEADS * W)
-                .zip(scales.chunks_exact_mut(HEADS * G))
-                .zip(biases.chunks_exact_mut(HEADS * G))
-                .enumerate()
-            {
-                pack_token(idx, output);
-            }
-        }
-        match tokens {
-            [token] => *history = [initial[1], *token],
-            [.., previous, last] => *history = [*previous, *last],
-            [] => {}
-        }
-    }
-}
-
-/// # Safety
-/// Called only by ple.hpp. It keeps tables alive and supplies checked hash
-/// metadata, aligned tokens/history, and three distinct writable MLX buffers
-/// sized for count * HEADS elements of the respective byte widths.
-unsafe extern "C" fn pack_rows<const W: usize, const G: usize>(
-    tables: *const c_void,
-    hash: *const Hash,
-    tokens: *const u32,
-    count: usize,
-    eos: u32,
-    history: *mut u32,
-    weight: *mut u8,
-    scales: *mut u8,
-    biases: *mut u8,
-) -> bool {
-    if tables.is_null()
-        || hash.is_null()
-        || history.is_null()
-        || (count > 0
-            && (tokens.is_null() || weight.is_null() || scales.is_null() || biases.is_null()))
-    {
-        return false;
-    }
-    // In particular, a Rayon worker startup failure must stay on the Rust
-    // side of the ABI. The native caller discards all three outputs on error.
-    catch_unwind(AssertUnwindSafe(|| {
-        if count == 0 {
-            return;
-        }
-        // SAFETY: The matching native call owns the buffers for this synchronous
-        // call. MaybeUninit permits passing MLX's freshly allocated storage.
-        unsafe {
-            let tables = &*tables.cast::<Tables>();
-            let history = &mut *history.cast::<[u32; 2]>();
-            tables.pack::<W, G>(
-                &*hash,
-                std::slice::from_raw_parts(tokens, count),
-                eos,
-                history,
-                std::slice::from_raw_parts_mut(weight.cast(), count * HEADS * W),
-                std::slice::from_raw_parts_mut(scales.cast(), count * HEADS * G),
-                std::slice::from_raw_parts_mut(biases.cast(), count * HEADS * G),
-            );
-        }
-    }))
-    .is_ok()
+pub(crate) fn default_cache_bytes() -> usize {
+    cache_limit_bytes(DEFAULT_PLE_CACHE_MIB)
 }
 
 pub(crate) type PackRows = unsafe extern "C" fn(
@@ -375,6 +301,9 @@ pub(crate) type PackRows = unsafe extern "C" fn(
     *mut u8,
 ) -> bool;
 
+pub(crate) type PrefetchRows =
+    unsafe extern "C" fn(*const c_void, *const Hash, *const u32, usize, u32, *const u32);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,11 +316,6 @@ mod tests {
 
     const ROWS: usize = 11;
     const LEGACY: Layout = Layout::Q4G32Width160;
-
-    fn row_lengths(layout: Layout) -> [usize; 3] {
-        let columns = layout.columns();
-        std::array::from_fn(|i| columns[i] * COMPONENTS[i].2)
-    }
 
     struct Fixture(PathBuf);
 
@@ -425,11 +349,12 @@ mod tests {
         }
     }
 
-    fn byte(shard: usize, component: usize, row: usize, column: usize) -> u8 {
-        (43 * shard + 71 * component + 31 * row + 7 * column + (row ^ column)) as u8
+    fn byte(layer: usize, shard: usize, component: usize, row: usize, column: usize) -> u8 {
+        (17 * layer + 43 * shard + 71 * component + 31 * row + 7 * column + (row ^ column)) as u8
     }
 
     fn fixture_tensors(
+        layer: usize,
         prefix: &str,
         shards: Range<usize>,
         components: Range<usize>,
@@ -444,7 +369,9 @@ mod tests {
                 let bytes = width * element_bytes;
                 let start = data.len();
                 for row in 0..ROWS {
-                    data.extend((0..bytes).map(|column| byte(shard, component, row, column)));
+                    data.extend(
+                        (0..bytes).map(|column| byte(layer, shard, component, row, column)),
+                    );
                 }
                 header.insert(
                     format!("{prefix}{shard}.{suffix}"),
@@ -472,9 +399,13 @@ mod tests {
         }
     }
 
-    fn reference(hash: &Hash, tokens: &[u32], eos: u32, layout: Layout) -> [Vec<u8>; 3] {
-        // Equivalent to the original unsigned C++ hash, then the in-flight
-        // host-pack scatter from shard-bucket order back to token/head order.
+    fn reference(
+        layer: usize,
+        hash: &Hash,
+        tokens: &[u32],
+        eos: u32,
+        layout: Layout,
+    ) -> [Vec<u8>; 3] {
         let mut buckets = vec![Vec::new(); SHARDS];
         let mut history = [eos, eos];
         for (position, &token) in tokens.iter().enumerate() {
@@ -493,14 +424,14 @@ mod tests {
             }
             history = [previous, token];
         }
-        let row_lengths = row_lengths(layout);
+        let row_lengths = layout.row_bytes();
         let mut output = row_lengths.map(|bytes| vec![0; tokens.len() * HEADS * bytes]);
         for (shard, rows) in buckets.iter().enumerate() {
             for &(position, row) in rows {
                 for (component, bytes) in row_lengths.into_iter().enumerate() {
                     for column in 0..bytes {
                         output[component][position * bytes + column] =
-                            byte(shard, component, row, column);
+                            byte(layer, shard, component, row, column);
                     }
                 }
             }
@@ -508,20 +439,48 @@ mod tests {
         output
     }
 
-    fn packed(tables: &Tables, tokens: &[u32], eos: u32, chunks: &[usize]) -> [Vec<u8>; 3] {
+    fn packed(
+        engine: &EngramStreamEngine,
+        binding_idx: usize,
+        tokens: &[u32],
+        eos: u32,
+        chunks: &[usize],
+        use_prefetch: bool,
+    ) -> [Vec<u8>; 3] {
         let hash = hash();
-        let [weight_bytes, scale_bytes, bias_bytes] = row_lengths(tables.layout);
-        let mut output =
-            row_lengths(tables.layout).map(|bytes| vec![0xa5; tokens.len() * HEADS * bytes]);
+        let binding = &engine.bindings()[binding_idx];
+        let layout = Layout::for_geometry(
+            binding.head_width as usize,
+            binding.group_size,
+            binding.bits,
+        )
+        .unwrap();
+        let [weight_bytes, scale_bytes, bias_bytes] = layout.row_bytes();
+        let mut output = layout
+            .row_bytes()
+            .map(|bytes| vec![0xa5; tokens.len() * HEADS * bytes]);
         let mut start = 0;
         let mut history = [eos, eos];
         for &count in chunks {
             let part = &tokens[start..start + count];
+            if use_prefetch && count > 0 && count <= 16 {
+                // SAFETY: Valid binding pointer and aligned inputs for the slice.
+                unsafe {
+                    (binding.prefetch)(
+                        binding.tables,
+                        &hash,
+                        part.as_ptr(),
+                        count,
+                        eos,
+                        history.as_ptr(),
+                    );
+                }
+            }
             let [w, s, b] = &mut output;
             // SAFETY: Complete, separate buffers for the declared positions.
             unsafe {
-                assert!((tables.pack_rows())(
-                    (tables as *const Tables).cast(),
+                assert!((binding.pack)(
+                    binding.tables,
                     &hash,
                     part.as_ptr(),
                     count,
@@ -551,9 +510,10 @@ mod tests {
     fn check_host_packer(layout: Layout) {
         let tmp = Fixture::new();
         let prefix = prefix(1);
+        let mut files = FilePool::default();
         let mut loader = Loader::new(layout);
         for (part, components) in [0..1, 1..3].into_iter().enumerate() {
-            let (header, bytes) = fixture_tensors(&prefix, 0..SHARDS, components, layout);
+            let (header, bytes) = fixture_tensors(1, &prefix, 0..SHARDS, components, layout);
             let names = header
                 .as_object()
                 .unwrap()
@@ -563,12 +523,15 @@ mod tests {
             let path = tmp.write(part, header, &bytes);
             assert!(
                 loader
-                    .indexed(&path, indexed_names(&prefix, &names))
+                    .indexed(&path, indexed_names(&prefix, &names), &mut files)
                     .unwrap()
             );
         }
-        let tables = loader.finish().unwrap();
-        assert_eq!(tables.rows(), ROWS);
+        let engine = loader.finish_standalone(1, files, 4 << 20).unwrap();
+        assert!(!engine.is_cache_allocated());
+        assert_eq!(engine.cache_allocated_bytes(), 0);
+        assert_eq!(engine.bindings()[0].shard_rows, ROWS);
+
         let eos = 248_044;
         let mut tokens = (0..1093u32)
             .map(|t| (t * 39_813) % 248_320)
@@ -576,23 +539,81 @@ mod tests {
         for index in [0, 2, 3, 4, 7, 38, 71, tokens.len() - 1] {
             tokens[index] = eos;
         }
-        let expected = reference(&hash(), &tokens, eos, layout);
-        assert_eq!(packed(&tables, &tokens, eos, &[tokens.len()]), expected);
+        let expected = reference(1, &hash(), &tokens, eos, layout);
+        assert_eq!(packed(&engine, 0, &tokens, eos, &[tokens.len()], false), expected);
+        assert!(engine.is_cache_allocated());
+        assert!(engine.cache_allocated_bytes() > 0 && engine.cache_allocated_bytes() <= (4 << 20));
+        let stats_after_first = engine.stats();
+        assert!(stats_after_first.nocache_pread_calls > 0);
+        assert!(stats_after_first.coalesced_batches > 0);
+
+        // Second pass on the exact same tokens hits the bounded hot cache with zero pread syscalls.
         assert_eq!(
-            packed(&tables, &tokens, eos, &[0, 1, 2, 4, 31, 32, 1023, 0]),
+            packed(&engine, 0, &tokens, eos, &[0, 1, 2, 4, 31, 32, 1023, 0], false),
             expected
         );
+        let stats_after_second = engine.stats();
         assert_eq!(
-            packed(&tables, &tokens, eos, &vec![1; tokens.len()]),
+            stats_after_second.nocache_pread_calls,
+            stats_after_first.nocache_pread_calls
+        );
+        assert!(stats_after_second.cache_hits > stats_after_first.cache_hits);
+
+        // Async prefetch path across 1-token chunks matches bit-for-bit.
+        assert_eq!(
+            packed(&engine, 0, &tokens, eos, &vec![1; tokens.len()], true),
             expected
         );
+    }
+
+    #[test]
+    fn supports_multilayer_engram_and_async_prefetch_hits() {
+        let tmp = Fixture::new();
+        let mut builder = EngramStreamBuilder::new(1 << 20);
+        for layer in [1usize, 5usize] {
+            let pfx = prefix(layer);
+            let (header, bytes) =
+                fixture_tensors(layer, &pfx, 0..SHARDS, 0..3, Layout::Q4G64Width128);
+            let names = header
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            let path = tmp.write(layer, header, &bytes);
+            let mut loader = Loader::new(Layout::Q4G64Width128);
+            assert!(
+                loader
+                    .indexed(&path, indexed_names(&pfx, &names), builder.files_mut())
+                    .unwrap()
+            );
+            assert!(loader.finish_into(layer, &mut builder).is_some());
+        }
+        let engine = builder.finish().unwrap();
+        assert!(!engine.is_cache_allocated());
+        let bindings = engine.bindings();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].layer_idx, 1);
+        assert_eq!(bindings[1].layer_idx, 5);
+        assert_eq!(bindings[0].group_size, 64);
+
+        let eos = 248_044;
+        let tokens: Vec<u32> = (0..16u32).map(|i| (i * 199 + 7) % 248_320).collect();
+        for (idx, &layer) in [1usize, 5usize].iter().enumerate() {
+            let expected = reference(layer, &hash(), &tokens, eos, Layout::Q4G64Width128);
+            let got = packed(&engine, idx, &tokens, eos, &[1, 2, 4, 9], true);
+            assert_eq!(got, expected);
+        }
+        let stats = engine.stats();
+        assert!(stats.prefetches_launched > 0);
+        assert_eq!(stats.prefetches_hit, stats.prefetches_launched);
     }
 
     #[test]
     fn separates_only_canonical_embedding_components_in_single_file() {
         let tmp = Fixture::new();
         let prefix = prefix(1);
-        let (mut header, bytes) = fixture_tensors(&prefix, 0..SHARDS, 0..3, LEGACY);
+        let (mut header, bytes) = fixture_tensors(1, &prefix, 0..SHARDS, 0..3, LEGACY);
         let retained = [
             format!("{prefix}1.extra"),
             format!("{prefix}001.weight"),
@@ -607,54 +628,71 @@ mod tests {
         }
         header["__metadata__"] = serde_json::json!({"format":"mlx"});
         let path = tmp.write(0, header, &bytes);
+        let mut files = FilePool::default();
         let mut loader = Loader::new(LEGACY);
-        let keys = loader.single(&path, &prefix).unwrap().unwrap();
+        let keys = loader.single(&path, &prefix, &mut files).unwrap().unwrap();
         let kept = keys
             .iter()
             .filter(|key| !is_tensor(&prefix, key))
             .collect::<Vec<_>>();
         assert_eq!(kept.len(), retained.len());
         assert!(retained.iter().all(|name| kept.contains(&name)));
-        assert!(loader.finish().is_some());
+        assert!(loader.finish_standalone(1, files, 0).is_some());
     }
 
     #[test]
     fn rejects_bad_offsets_and_truncation_and_preserves_other_layouts() {
         let tmp = Fixture::new();
         let prefix = prefix(1);
-        let (header, bytes) = fixture_tensors(&prefix, 0..1, 0..3, LEGACY);
+        let (header, bytes) = fixture_tensors(1, &prefix, 0..1, 0..3, LEGACY);
         let name = format!("{prefix}0.weight");
         let mut truncated = header.clone();
         truncated[&name]["data_offsets"] = serde_json::json!([usize::MAX - ROWS * 80, usize::MAX]);
         let path = tmp.write(0, truncated, &bytes);
-        assert!(Loader::new(LEGACY).single(&path, &prefix).is_err());
+        let mut files = FilePool::default();
+        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
 
         let path = tmp.write(1, header.clone(), &bytes[..bytes.len() - 1]);
-        assert!(Loader::new(LEGACY).single(&path, &prefix).is_err());
+        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
 
         let mut overlap = header.clone();
         overlap[format!("{prefix}0.biases")]["data_offsets"] =
             overlap[format!("{prefix}0.scales")]["data_offsets"].clone();
         let path = tmp.write(2, overlap, &bytes);
-        assert!(Loader::new(LEGACY).single(&path, &prefix).is_err());
+        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
 
         let width128 = Layout::Q4G32Width128;
         let path = tmp.write(5, header.clone(), &bytes);
-        assert!(Loader::new(width128).single(&path, &prefix).unwrap().is_none());
+        assert!(
+            Loader::new(width128)
+                .single(&path, &prefix, &mut files)
+                .unwrap()
+                .is_none()
+        );
         assert!(Layout::for_geometry(128, 64, 8).is_none());
 
         let mut f16 = header.clone();
         f16[format!("{prefix}0.scales")]["dtype"] = serde_json::json!("F16");
         let path = tmp.write(3, f16, &bytes);
-        assert!(Loader::new(LEGACY).single(&path, &prefix).unwrap().is_none());
+        assert!(
+            Loader::new(LEGACY)
+                .single(&path, &prefix, &mut files)
+                .unwrap()
+                .is_none()
+        );
 
         let path = tmp.write(4, header, &bytes);
         let mut loader = Loader::new(LEGACY);
-        assert!(loader.single(&path, &prefix).unwrap().is_some());
-        assert!(loader.finish().is_none());
+        assert!(loader.single(&path, &prefix, &mut files).unwrap().is_some());
+        assert!(loader.finish_standalone(1, files, 0).is_none());
 
         let invalid_header = tmp.0.join("invalid.safetensors");
         std::fs::write(&invalid_header, u64::MAX.to_le_bytes()).unwrap();
-        assert!(Loader::new(LEGACY).single(&invalid_header, &prefix).is_err());
+        let mut files = FilePool::default();
+        assert!(
+            Loader::new(LEGACY)
+                .single(&invalid_header, &prefix, &mut files)
+                .is_err()
+        );
     }
 }

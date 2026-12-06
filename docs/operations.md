@@ -26,6 +26,15 @@ To serve native greedy text, configure `[text_model]` with `id`, `checkpoint`,
 `lane_base_bytes` and `lane_bytes_per_token`. Size the lane estimates for the
 selected model and plan, including transient buffers. The adapter reserves
 checkpoint shard bytes once and loads the checkpoint on the device thread.
+Hugging Face FP8, AWQ, GPTQ, packed FP4 and single-file or split-shard `.gguf`
+checkpoints (`Q4_0` to `Q5_K` and `Q8_0` repacked to MLX affine before inference,
+`Q6_K` re-quantized to `Q8_g64`/`Q6_g32`, plus native `IQ4_NL` embedding/PLE
+lookup tables decoded directly into `BF16` without re-quantizing) avoid
+per-token runtime conversion overhead (fused MoE decode kernels activate where
+checkpoint layer bit-widths match). `convert_target`
+(`auto`, `bf16`, `q8` or `oq4`) sets the layout of SafeTensors weights that
+decode to floating point, and `quant_cache_dir` keeps converted shards for the
+next start.
 Measure lane costs through prefill and decode at the deployment’s context sizes.
 
 Transport limits include `max_request_bytes`, `max_history_bytes`,

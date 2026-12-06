@@ -3,8 +3,11 @@
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <vector>
 #include <cstdlib>
 #include <optional>
@@ -12,10 +15,31 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace vf {
 namespace mx = mlx::core;
 using Array = mx::array;
+
+// Packed weight encodings. The codes match `quant_config::Mode` in Rust.
+enum class QuantMode : int { affine = 0, mxfp4 = 1, nvfp4 = 2, mxfp8 = 3 };
+
+inline const char* mode_name(QuantMode mode) {
+    switch (mode) {
+    case QuantMode::mxfp4: return "mxfp4";
+    case QuantMode::nvfp4: return "nvfp4";
+    case QuantMode::mxfp8: return "mxfp8";
+    case QuantMode::affine: break;
+    }
+    return "affine";
+}
+
+inline QuantMode quant_mode(int code) {
+    if (code < 0 || code > 3) {
+        throw std::runtime_error("invalid quantization mode " + std::to_string(code));
+    }
+    return static_cast<QuantMode>(code);
+}
 
 struct Quant {
     int group_size;
@@ -37,15 +61,21 @@ struct AffineProjection {
 
 namespace narrow_row_qmv {
 
-inline Array stock(const Array& x, const Array& weight, const Array& scales, const Array& biases,
-                   Quant params, mx::StreamOrDevice stream = {}) {
+inline Array stock(const Array& x, const Array& weight, const Array& scales,
+                   const std::optional<Array>& biases, Quant params,
+                   QuantMode mode = QuantMode::affine,
+                   const std::optional<Array>& global_scale = std::nullopt,
+                   mx::StreamOrDevice stream = {}) {
+    std::optional<Array> bias_rows;
+    if (biases) {
+        bias_rows = mx::expand_dims(*biases, 0, stream);
+    }
     auto rows = mx::gather_qmm(mx::expand_dims(x, -2, stream),
                                mx::expand_dims(weight, 0, stream),
-                               mx::expand_dims(scales, 0, stream),
-                               mx::expand_dims(biases, 0, stream),
+                               mx::expand_dims(scales, 0, stream), bias_rows,
                                std::nullopt, mx::zeros({x.shape(0)}, mx::uint32, stream),
-                               true, params.group_size, params.bits, "affine", std::nullopt,
-                               false, stream);
+                               true, params.group_size, params.bits, mode_name(mode),
+                               global_scale, false, stream);
     return mx::squeeze(rows, -2, stream);
 }
 
@@ -126,7 +156,8 @@ inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream) {
     const auto scales = mx::reshape(mx::astype(scale, dtype, stream), {n, k / 64}, stream);
     const auto biases = mx::reshape(mx::astype(mx::multiply(scale, Array(-7.25f), stream),
                                               dtype, stream), {n, k / 64}, stream);
-    const auto ref = stock(x, packed, scales, biases, {64, bits}, stream);
+    const auto ref = stock(x, packed, scales, biases, {64, bits}, QuantMode::affine, std::nullopt,
+                           stream);
     const auto fast = project(x, packed, scales, biases, bits, stream);
     return mx::array_equal(mx::view(ref, mx::uint16, stream), mx::view(fast, mx::uint16, stream),
                            false, stream).item<bool>();
@@ -156,12 +187,101 @@ inline bool qualified(int k, int n, int bits, mx::Dtype dtype) {
 
 } // namespace narrow_row_qmv
 
+// Native GGML IQ4_NL (type 20) 16-entry non-linear LUT row decoder into BF16 for embedding tables.
+// Keeps the 18-byte 32-weight block verbatim (zero re-quantization, zero memory bloat).
+namespace iq4_nl {
+
+inline constexpr int block_elements = 32;
+inline constexpr int block_bytes = 18;
+inline constexpr int8_t kvalues[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113,
+};
+
+inline void dequantize_row_cpu(const uint8_t* raw, int cols, mx::bfloat16_t* dst) {
+    const int blocks = cols / block_elements;
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* block = raw + size_t(b) * block_bytes;
+        mx::float16_t half_d;
+        std::memcpy(&half_d, block, sizeof(half_d));
+        const float d = static_cast<float>(half_d);
+        mx::bfloat16_t* out = dst + size_t(b) * block_elements;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = block[2 + j];
+            out[j] = mx::bfloat16_t(d * float(kvalues[byte & 15u]));
+            out[j + 16] = mx::bfloat16_t(d * float(kvalues[byte >> 4]));
+        }
+    }
+}
+
+inline Array dequantize_rows(const Array& raw_rows) {
+    if (raw_rows.ndim() < 1 || raw_rows.dtype() != mx::uint8) {
+        throw std::runtime_error("invalid IQ4_NL raw row array");
+    }
+    const int row_bytes = raw_rows.shape(-1);
+    if (row_bytes <= 0 || row_bytes % block_bytes != 0) {
+        throw std::runtime_error("invalid IQ4_NL row byte width");
+    }
+    const int cols = (row_bytes / block_bytes) * block_elements;
+    auto out_shape = raw_rows.shape();
+    out_shape.back() = cols;
+    const size_t total_rows = raw_rows.size() / static_cast<size_t>(row_bytes);
+    if (total_rows == 0) {
+        return mx::zeros(out_shape, mx::bfloat16);
+    }
+    const size_t total_elements = total_rows * static_cast<size_t>(cols);
+    if (total_elements > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::runtime_error("IQ4_NL lookup batch exceeds 32-bit element limit");
+    }
+    auto contiguous = mx::contiguous(mx::reshape(raw_rows, {static_cast<int>(total_rows), row_bytes}));
+    if (mx::default_device() == mx::Device::cpu) {
+        mx::eval(contiguous);
+        Array out(mx::allocator::malloc(total_elements * sizeof(mx::bfloat16_t)),
+                  {static_cast<int>(total_rows), cols}, mx::bfloat16);
+        const auto* src = contiguous.data<uint8_t>();
+        auto* dst = out.data<mx::bfloat16_t>();
+        for (size_t r = 0; r < total_rows; ++r) {
+            dequantize_row_cpu(src + r * static_cast<size_t>(row_bytes), cols,
+                               dst + r * static_cast<size_t>(cols));
+        }
+        return mx::reshape(std::move(out), out_shape);
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_iq4_nl_dequant", {"raw", "elements"}, {"out"}, R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i >= uint(elements)) return;
+        const uint block_idx = i >> 5;
+        const uint within = i & 31u;
+        const auto block = raw + size_t(block_idx) * 18;
+        const float d = float(as_type<half>(ushort(uint(block[0]) | (uint(block[1]) << 8))));
+        const uchar byte = block[2 + (within & 15u)];
+        const uint idx = (within < 16u) ? (byte & 15u) : (byte >> 4);
+        constexpr int8_t lut[16] = {
+            -127, -104, -83, -65, -49, -35, -22, -10,
+               1,   13,  25,  38,  53,  69,  89, 113
+        };
+        out[i] = bfloat(d * float(lut[idx]));
+        )metal");
+    const int elements = static_cast<int>(total_elements);
+    auto flat = kernel({contiguous, Array(elements)}, {{static_cast<int>(total_rows), cols}},
+                       {mx::bfloat16}, {elements, 1, 1}, {256, 1, 1}, {}, std::nullopt, false, {})[0];
+    return mx::reshape(std::move(flat), out_shape);
+}
+
+} // namespace iq4_nl
+
 struct Weights {
     std::unordered_map<std::string, Array> tensors;
     std::unordered_map<std::string, Quant> overrides;
     Quant defaults{64, 4};
+    // Microscaling float modes store U8 scales and no biases. Absent entries are affine.
+    std::unordered_map<std::string, QuantMode> modes;
+    // Embedding lookup tables stored verbatim as raw GGML IQ4_NL bytes (`mx::uint8`).
+    std::unordered_set<std::string> iq4_nl;
+    QuantMode default_mode = QuantMode::affine;
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;
+    uint64_t resident_ple_epoch = 0;
 
     const Array& get(const std::string& name) const {
         auto it = tensors.find(name);
@@ -175,9 +295,45 @@ struct Weights {
         return tensors.contains(name);
     }
 
+    // The loader resolves every packed tensor to its own entry (longest prefix and
+    // expert bank aliases included), so the lookup stays exact.
     Quant quant(const std::string& prefix) const {
         auto it = overrides.find(prefix);
         return it == overrides.end() ? defaults : it->second;
+    }
+
+    QuantMode mode(const std::string& prefix) const {
+        auto it = modes.find(prefix);
+        return it == modes.end() ? default_mode : it->second;
+    }
+
+    bool affine(const std::string& prefix) const {
+        return mode(prefix) == QuantMode::affine;
+    }
+
+    bool is_iq4_nl(const std::string& prefix) const {
+        return iq4_nl.contains(prefix);
+    }
+
+    bool all_affine() const {
+        return default_mode == QuantMode::affine &&
+            std::all_of(modes.begin(), modes.end(),
+                        [](const auto& entry) { return entry.second == QuantMode::affine; });
+    }
+
+    std::optional<Array> biases(const std::string& prefix) const {
+        if (affine(prefix)) {
+            return get(prefix + ".biases");
+        }
+        return std::nullopt;
+    }
+
+    std::optional<Array> global_scale(const std::string& prefix) const {
+        auto it = tensors.find(prefix + ".global_scale");
+        if (it == tensors.end()) {
+            return std::nullopt;
+        }
+        return it->second;
     }
 
     bool has_fast(const std::string& prefix) const {
@@ -217,12 +373,18 @@ struct Weights {
     }
 
     Array linear(const Array& x, const std::string& prefix, bool exact_lanes = false) const {
+        if (is_iq4_nl(prefix)) {
+            throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
+        }
         const bool fast = x.ndim() == 2 && x.shape(0) <= 4 && has_fast(prefix);
         if (!fast && !has(prefix + ".scales")) {
             const auto transposed = mx::transpose(get(prefix + ".weight"));
             return exact_lanes
                 ? mx::squeeze(mx::matmul(mx::expand_dims(x, 1), mx::expand_dims(transposed, 0)), 1)
                 : mx::matmul(x, transposed);
+        }
+        if (!fast && !affine(prefix)) {
+            return float_linear(x, prefix, exact_lanes);
         }
         const auto [weight, scales, biases, params] = fast ? fast_projection(prefix)
             : AffineProjection{get(prefix + ".weight"), get(prefix + ".scales"),
@@ -248,9 +410,42 @@ struct Weights {
         return mx::squeeze(lanes, 1);
     }
 
+    // Microscaling float projections: MLX applies an NVFP4 global scale only in
+    // gather_qmm, so such a projection runs as a one-expert gather.
+    Array float_linear(const Array& x, const std::string& prefix, bool exact_lanes) const {
+        const auto params = quant(prefix);
+        const auto& weight = get(prefix + ".weight");
+        const auto& scales = get(prefix + ".scales");
+        if (const auto global = global_scale(prefix)) {
+            const auto rows = mx::reshape(x, {-1, x.shape(-1)});
+            auto y = narrow_row_qmv::stock(rows, weight, scales, std::nullopt, params, mode(prefix),
+                                           global);
+            auto shape = x.shape();
+            shape.back() = weight.shape(0);
+            return mx::reshape(y, shape);
+        }
+        const auto* name = mode_name(mode(prefix));
+        if (!exact_lanes) {
+            return mx::quantized_matmul(x, weight, scales, std::nullopt, true,
+                                        params.group_size, params.bits, name);
+        }
+        auto lanes = mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(weight, 0),
+                                         mx::expand_dims(scales, 0), std::nullopt, true,
+                                         params.group_size, params.bits, name);
+        return mx::squeeze(lanes, 1);
+    }
+
     Array linear_rows(const Array& x, const std::string& prefix) const {
+        if (is_iq4_nl(prefix)) {
+            throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
+        }
         if (x.shape(0) == 1 || !has(prefix + ".scales")) {
             return linear(x, prefix);
+        }
+        if (!affine(prefix)) {
+            return narrow_row_qmv::stock(x, get(prefix + ".weight"), get(prefix + ".scales"),
+                                         std::nullopt, quant(prefix), mode(prefix),
+                                         global_scale(prefix));
         }
         const auto& weight = get(prefix + ".weight");
         const auto& scales = get(prefix + ".scales");
@@ -275,6 +470,9 @@ struct Weights {
 
     Array expert(const Array& x, const Array& indices, const std::string& prefix,
                  bool sorted_indices = false) const {
+        if (is_iq4_nl(prefix)) {
+            throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
+        }
         const auto& weight = get(prefix + ".weight");
         if (!has(prefix + ".scales")) {
             return mx::gather_mm(x, mx::swapaxes(weight, -1, -2),
@@ -282,13 +480,16 @@ struct Weights {
         }
         auto params = quant(prefix);
         return mx::gather_qmm(x, weight, get(prefix + ".scales"),
-                             get(prefix + ".biases"), std::nullopt, indices, true,
-                             params.group_size, params.bits, "affine", std::nullopt,
-                             sorted_indices);
+                             biases(prefix), std::nullopt, indices, true,
+                             params.group_size, params.bits, mode_name(mode(prefix)),
+                             global_scale(prefix), sorted_indices);
     }
 
     Array expert_mapped(const Array& x, const Array& lhs_indices, const Array& rhs_indices,
                         const std::string& prefix, bool sorted_indices = false) const {
+        if (is_iq4_nl(prefix)) {
+            throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
+        }
         const auto& weight = get(prefix + ".weight");
         if (!has(prefix + ".scales")) {
             return mx::gather_mm(x, mx::swapaxes(weight, -1, -2),
@@ -296,22 +497,222 @@ struct Weights {
         }
         auto params = quant(prefix);
         return mx::gather_qmm(x, weight, get(prefix + ".scales"),
-                             get(prefix + ".biases"), lhs_indices, rhs_indices, true,
-                             params.group_size, params.bits, "affine", std::nullopt,
-                             sorted_indices);
+                             biases(prefix), lhs_indices, rhs_indices, true,
+                             params.group_size, params.bits, mode_name(mode(prefix)),
+                             global_scale(prefix), sorted_indices);
     }
 
     Array embedding(const Array& ids, const std::string& prefix) const {
         auto rows = mx::take(get(prefix + ".weight"), ids, 0);
+        if (is_iq4_nl(prefix)) {
+            return iq4_nl::dequantize_rows(rows);
+        }
         if (!has(prefix + ".scales")) {
             return rows;
         }
         auto params = quant(prefix);
-        return mx::dequantize(rows, mx::take(get(prefix + ".scales"), ids, 0),
-                              mx::take(get(prefix + ".biases"), ids, 0),
-                              params.group_size, params.bits);
+        if (affine(prefix)) {
+            return mx::dequantize(rows, mx::take(get(prefix + ".scales"), ids, 0),
+                                  mx::take(get(prefix + ".biases"), ids, 0),
+                                  params.group_size, params.bits);
+        }
+        // Float modes store U8 scales, so the rows take the activation dtype.
+        return mx::dequantize(rows, mx::take(get(prefix + ".scales"), ids, 0), std::nullopt,
+                              params.group_size, params.bits, mode_name(mode(prefix)),
+                              global_scale(prefix), mx::bfloat16);
     }
 };
+
+// Tensors that the load-time converter hands to a model.
+struct TensorBatch {
+    std::unordered_map<std::string, Array> tensors;
+};
+
+// Every kernel reads BF16 activations, so FP16 tensors become BF16 once at load.
+// The cast rounds each value to the nearest BF16. F32 tensors and packed words stay.
+inline Array ingest_tensor(Array tensor) {
+    if (tensor.dtype() == mx::float16) {
+        tensor = mx::astype(tensor, mx::bfloat16);
+        mx::eval(tensor);
+    }
+    return tensor;
+}
+
+inline void insert_tensor(Weights& weights, const std::string& name, Array tensor) {
+    if (!weights.tensors.emplace(name, ingest_tensor(std::move(tensor))).second) {
+        throw std::runtime_error("duplicate text tensor " + name);
+    }
+}
+
+// Stack Hugging Face routed experts `<mlp>.experts.<e>.<proj>.<part>` into the
+// `<mlp>.switch_mlp.<proj>.<part>` banks that MLX checkpoints store. Each bank is
+// evaluated before its per-expert tensors are released, so one bank is the transient.
+inline void stack_expert_banks(Weights& weights) {
+    struct Bank {
+        std::vector<std::pair<int, std::string>> experts;
+    };
+    std::unordered_map<std::string, Bank> banks;
+    for (const auto& [name, tensor] : weights.tensors) {
+        const auto at = name.find(".experts.");
+        if (at == std::string::npos) {
+            continue;
+        }
+        const auto index_begin = at + 9;
+        const auto index_end = name.find('.', index_begin);
+        if (index_end == std::string::npos || index_end == index_begin) {
+            continue;
+        }
+        const auto index = std::string_view(name).substr(index_begin, index_end - index_begin);
+        if (!std::all_of(index.begin(), index.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+            continue;
+        }
+        const auto tail = name.substr(index_end + 1);
+        if (std::count(tail.begin(), tail.end(), '.') != 1) {
+            continue;
+        }
+        banks[name.substr(0, at) + ".switch_mlp." + tail].experts.emplace_back(
+            std::stoi(std::string(index)), name);
+    }
+    for (auto& [packed, bank] : banks) {
+        std::sort(bank.experts.begin(), bank.experts.end());
+        std::vector<Array> arrays;
+        arrays.reserve(bank.experts.size());
+        for (size_t i = 0; i < bank.experts.size(); ++i) {
+            if (bank.experts[i].first != static_cast<int>(i)) {
+                throw std::runtime_error("missing routed expert " + std::to_string(i) + " for " + packed);
+            }
+            arrays.push_back(weights.get(bank.experts[i].second));
+        }
+        auto stacked = mx::stack(arrays, 0);
+        arrays.clear();
+        mx::eval(stacked);
+        for (const auto& [_, name] : bank.experts) {
+            weights.tensors.erase(name);
+        }
+        if (!weights.tensors.emplace(packed, std::move(stacked)).second) {
+            throw std::runtime_error("duplicate text tensor " + packed);
+        }
+    }
+
+    // Also unpack 3D Hugging Face fused expert tensors:
+    //   `<mlp>.experts.gate_up_proj[.<part>]` [E, 2*I, ...] -> `switch_mlp.{gate_proj,up_proj}.<part>`
+    //   `<mlp>.experts.down_proj[.<part>]`    [E, H, ...]   -> `switch_mlp.down_proj.<part>`
+    struct FusedSplit {
+        std::string source;
+        std::string gate_out;
+        std::string up_out;
+    };
+    struct FusedRename {
+        std::string source;
+        std::string target;
+    };
+    std::vector<FusedSplit> splits;
+    std::vector<FusedRename> renames;
+    for (const auto& [name, tensor] : weights.tensors) {
+        if (tensor.ndim() != 3) {
+            continue;
+        }
+        const auto at = name.find(".experts.");
+        if (at == std::string::npos) {
+            continue;
+        }
+        const auto head = name.substr(0, at);
+        const auto rest = std::string_view(name).substr(at + 9);
+        auto part_of = [](std::string_view suffix) -> std::optional<std::string> {
+            if (suffix.empty()) return std::string("weight");
+            if (suffix == ".weight" || suffix == ".scales" || suffix == ".biases") {
+                return std::string(suffix.substr(1));
+            }
+            return std::nullopt;
+        };
+        if (rest.starts_with("gate_up_proj")) {
+            if (auto part = part_of(rest.substr(12))) {
+                splits.push_back({
+                    name,
+                    head + ".switch_mlp.gate_proj." + *part,
+                    head + ".switch_mlp.up_proj." + *part,
+                });
+            }
+        } else if (rest.starts_with("down_proj")) {
+            if (auto part = part_of(rest.substr(9))) {
+                renames.push_back({name, head + ".switch_mlp.down_proj." + *part});
+            }
+        }
+    }
+    for (const auto& op : splits) {
+        const auto& src = weights.get(op.source);
+        if (src.shape(1) % 2 != 0) {
+            throw std::runtime_error("fused expert gate_up_proj has odd row count: " + op.source);
+        }
+        const int half = src.shape(1) / 2;
+        auto gate = mx::contiguous(mx::slice(src, {0, 0, 0}, {src.shape(0), half, src.shape(2)}));
+        auto up = mx::contiguous(mx::slice(src, {0, half, 0}, {src.shape(0), src.shape(1), src.shape(2)}));
+        mx::eval({gate, up});
+        weights.tensors.erase(op.source);
+        if (!weights.tensors.emplace(op.gate_out, std::move(gate)).second) {
+            throw std::runtime_error("duplicate text tensor " + op.gate_out);
+        }
+        if (!weights.tensors.emplace(op.up_out, std::move(up)).second) {
+            throw std::runtime_error("duplicate text tensor " + op.up_out);
+        }
+    }
+    for (const auto& op : renames) {
+        auto tensor = std::move(weights.tensors.at(op.source));
+        weights.tensors.erase(op.source);
+        if (!weights.tensors.emplace(op.target, std::move(tensor)).second) {
+            throw std::runtime_error("duplicate text tensor " + op.target);
+        }
+    }
+}
+
+// Normalize non-GLM Hugging Face SafeTensors conventions into MLX layout:
+// 1. Per-expert and 3D fused routed experts -> `switch_mlp.{gate_proj,up_proj,down_proj}`;
+// 2. PyTorch depthwise `conv1d.weight` [C, 1, K] (K > 1) -> MLX [C, K, 1];
+// 3. Zero-centered Hugging Face `Qwen3.8-27B` (`dense_27b`) RMSNorm weights (`mean < 0.5`)
+//    -> MLX `1.0f + w` gamma convention (leaving GDN `.linear_attn.norm.weight` untouched).
+inline void normalize_qwen_weights(Weights& weights, bool dense_27b) {
+    stack_expert_banks(weights);
+    for (auto& [name, tensor] : weights.tensors) {
+        if (name.ends_with("conv1d.weight") && tensor.ndim() == 3 &&
+            tensor.shape(1) == 1 && tensor.shape(2) > 1) {
+            tensor = mx::contiguous(mx::transpose(tensor, {0, 2, 1}));
+            mx::eval(tensor);
+        }
+    }
+    if (!dense_27b) {
+        return;
+    }
+    const auto probe_name = weights.has("language_model.model.layers.0.input_layernorm.weight")
+        ? std::string("language_model.model.layers.0.input_layernorm.weight")
+        : std::string("language_model.model.norm.weight");
+    if (!weights.has(probe_name)) {
+        return;
+    }
+    const float probe_mean = mx::mean(mx::astype(weights.get(probe_name), mx::float32)).item<float>();
+    if (probe_mean >= 0.5f) {
+        return;
+    }
+    static constexpr std::string_view dense_norm_suffixes[] = {
+        ".input_layernorm.weight",
+        ".post_attention_layernorm.weight",
+        ".model.norm.weight",
+        ".self_attn.q_norm.weight",
+        ".self_attn.k_norm.weight",
+        ".mtp.pre_fc_norm_embedding.weight",
+        ".mtp.pre_fc_norm_hidden.weight",
+        ".mtp.norm.weight",
+    };
+    for (auto& [name, tensor] : weights.tensors) {
+        const bool unfold = std::any_of(
+            std::begin(dense_norm_suffixes),
+            std::end(dense_norm_suffixes),
+            [&](std::string_view suffix) { return name.ends_with(suffix); });
+        if (unfold) {
+            tensor = mx::astype(mx::astype(tensor, mx::float32) + 1.0f, tensor.dtype());
+            mx::eval(tensor);
+        }
+    }
+}
 
 // The API entry point sets the phase explicitly. A one-row prefill stays exact.
 class DecodeHotWeightsScope {

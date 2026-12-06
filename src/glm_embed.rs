@@ -1,10 +1,15 @@
-//! Checkpoint-backed packed rows for the GLM token lookup.
+//! Checkpoint-backed F_NOCACHE streaming rows for the GLM token lookup.
 
-use std::{fs::File, io, path::Path, sync::Arc};
+use std::{fs::File, io, path::Path};
 
 use serde::Deserialize;
 
-use crate::mapped_safetensors::{Entry, Header, Mapping, Tensor, invalid};
+use crate::{
+    engram_stream::{
+        DEFAULT_GLM_CACHE_MIB, FilePool, GlmStreamEmbed, TensorRange, cache_limit_bytes,
+    },
+    mapped_safetensors::{Entry, Header, invalid},
+};
 
 pub(crate) const PREFIX: &str = "model.language_model.embed_tokens";
 pub(crate) const NAMES: [&str; 3] = [
@@ -16,39 +21,23 @@ pub(crate) const NAMES: [&str; 3] = [
 const ROWS: usize = 154_880;
 const LAYOUT: [(&str, usize, usize); 3] = [("U32", 1024, 4), ("BF16", 64, 2), ("BF16", 64, 2)];
 
-pub(crate) fn mmap_enabled(mtp: bool) -> bool {
-    if let Some(value) = std::env::var_os("VESPERFORGE_GLM_MMAP_EMBED") {
-        return value != "0";
-    }
-    if !mtp {
-        return true;
-    }
-
-    let mut bytes = 0_u64;
-    let mut length = std::mem::size_of_val(&bytes);
-    // SAFETY: hw.memsize writes at most length bytes into the provided u64.
-    let status = unsafe {
-        libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&mut bytes as *mut u64).cast(),
-            &mut length,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    status != 0 || length != std::mem::size_of_val(&bytes) || bytes < 192 * (1 << 30)
+pub(crate) fn default_cache_bytes() -> usize {
+    cache_limit_bytes(DEFAULT_GLM_CACHE_MIB)
 }
 
-pub(crate) struct Table([Tensor; 3]);
-
-impl Table {
-    pub(crate) fn pointers(&self) -> [*const u8; 3] {
-        self.0.each_ref().map(Tensor::as_ptr)
-    }
+pub(crate) struct Loader {
+    files: FilePool,
+    components: [Option<TensorRange>; 3],
 }
 
-#[derive(Default)]
-pub(crate) struct Loader([Option<Tensor>; 3]);
+impl Default for Loader {
+    fn default() -> Self {
+        Self {
+            files: FilePool::default(),
+            components: [None, None, None],
+        }
+    }
+}
 
 impl Loader {
     pub(crate) fn add(&mut self, path: &Path, names: &[String]) -> io::Result<bool> {
@@ -70,36 +59,48 @@ impl Loader {
                 .ok_or_else(|| invalid(format!("missing indexed tensor {name}")))?;
             let entry = Entry::deserialize(entry)?;
             let (dtype, width, item_size) = LAYOUT[i];
+            let row_bytes = width * item_size;
             if entry.dtype != dtype || entry.shape != [ROWS, width] {
                 return Ok(false);
             }
             ranges.push((
                 i,
+                row_bytes,
                 header
-                    .range(&entry, ROWS * width * item_size)
+                    .range(&entry, ROWS * row_bytes)
                     .map_err(|err| invalid(format!("{name}: {err}")))?,
             ));
         }
-        ranges.sort_unstable_by_key(|(_, range)| range.start);
+        ranges.sort_unstable_by_key(|(_, _, range)| range.start);
         if ranges
             .windows(2)
-            .any(|pair| pair[0].1.end > pair[1].1.start)
+            .any(|pair| pair[0].2.end > pair[1].2.start)
         {
             return Err(invalid("overlapping GLM embedding tensor ranges"));
         }
-        let file = Arc::new(Mapping::open(&file, header.file_len)?);
-        for (i, range) in ranges {
-            self.0[i] = Some(Tensor {
+        let file = self.files.open(file, header.file_len)?;
+        for (i, row_bytes, range) in ranges {
+            self.components[i] = Some(TensorRange {
                 file: file.clone(),
                 start: range.start,
+                row_bytes,
+                rows: ROWS,
             });
         }
         Ok(true)
     }
 
-    pub(crate) fn finish(self) -> Option<Table> {
-        let [weight, scales, biases] = self.0;
-        Some(Table([weight?, scales?, biases?]))
+    pub(crate) fn finish(self) -> Option<Box<GlmStreamEmbed>> {
+        self.finish_with_cache(default_cache_bytes())
+    }
+
+    pub(crate) fn finish_with_cache(self, cache_bytes: usize) -> Option<Box<GlmStreamEmbed>> {
+        let [weight, scales, biases] = self.components;
+        Some(GlmStreamEmbed::new(
+            self.files,
+            [weight?, scales?, biases?],
+            cache_bytes,
+        ))
     }
 }
 
@@ -108,6 +109,7 @@ mod tests {
     use super::*;
     use std::{
         io::{Seek, SeekFrom, Write},
+        mem::MaybeUninit,
         path::PathBuf,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -132,7 +134,8 @@ mod tests {
             let bytes = ROWS * row_bytes;
             let header = serde_json::to_vec(&serde_json::json!({
                 (NAMES[component]): { "dtype": dtype, "shape": [ROWS, width], "data_offsets": [0, bytes] }
-            })).unwrap();
+            }))
+            .unwrap();
             file.write_all(&(header.len() as u64).to_le_bytes())
                 .unwrap();
             file.write_all(&header).unwrap();
@@ -141,7 +144,7 @@ mod tests {
                 .unwrap();
             if !truncated {
                 file.write_all(&[0x80 + component as u8]).unwrap();
-                file.seek(SeekFrom::Start(start + (bytes - row_bytes) as u64))
+                file.seek(SeekFrom::Start(start + (ROWS - 1) as u64 * row_bytes as u64))
                     .unwrap();
                 file.write_all(&[0xe0 + component as u8]).unwrap();
             }
@@ -156,21 +159,39 @@ mod tests {
     }
 
     #[test]
-    fn maps_indexed_components_across_shards() {
+    fn streams_indexed_components_across_shards_with_hot_cache() {
         let mut loader = Loader::default();
         for (i, (dtype, _, _)) in LAYOUT.iter().enumerate() {
             let file = FileFixture::new(i, dtype, false);
             assert!(loader.add(&file.0, &[NAMES[i].into()]).unwrap());
         }
-        let table = loader.finish().unwrap();
-        for (i, base) in table.pointers().into_iter().enumerate() {
-            let (_, width, size) = LAYOUT[i];
-            // SAFETY: table owns the mapping and the fixture has ROWS elements.
-            unsafe {
-                assert_eq!(*base, 0x80 + i as u8);
-                assert_eq!(*base.add((ROWS - 1) * width * size), 0xe0 + i as u8);
-            }
+        let table = loader.finish_with_cache(1 << 20).unwrap();
+        assert!(!table.is_cache_allocated());
+        assert_eq!(table.cache_allocated_bytes(), 0);
+        let tokens = [0u32, (ROWS - 1) as u32, 0u32];
+        let mut w = vec![MaybeUninit::uninit(); tokens.len() * 4096];
+        let mut s = vec![MaybeUninit::uninit(); tokens.len() * 128];
+        let mut b = vec![MaybeUninit::uninit(); tokens.len() * 128];
+        table.lookup(&tokens, &mut w, &mut s, &mut b).unwrap();
+        assert!(table.is_cache_allocated());
+        assert!(table.cache_allocated_bytes() > 0 && table.cache_allocated_bytes() <= (1 << 20));
+        // SAFETY: lookup initialized every byte of w, s, and b.
+        unsafe {
+            assert_eq!(w[0].assume_init(), 0x80);
+            assert_eq!(w[4096].assume_init(), 0xe0);
+            assert_eq!(w[2 * 4096].assume_init(), 0x80);
+            assert_eq!(s[0].assume_init(), 0x81);
+            assert_eq!(s[128].assume_init(), 0xe1);
+            assert_eq!(b[0].assume_init(), 0x82);
+            assert_eq!(b[128].assume_init(), 0xe2);
         }
+        let first = table.stats();
+        assert!(first.nocache_pread_calls > 0);
+        // Repeat lookup hits the hot cache with zero syscalls.
+        table.lookup(&tokens, &mut w, &mut s, &mut b).unwrap();
+        let second = table.stats();
+        assert_eq!(second.nocache_pread_calls, first.nocache_pread_calls);
+        assert!(second.cache_hits >= first.cache_hits + 3);
     }
 
     #[test]

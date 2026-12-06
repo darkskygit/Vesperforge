@@ -31,6 +31,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vf::glm_kda_decode {
@@ -76,7 +77,7 @@ inline thread_local Counts counts;
 
 inline bool projection_supported(const Projection& p, int n, int k) {
     const int bits = p.quant.bits, group = p.quant.group_size;
-    if ((bits != 4 && bits != 6 && bits != 8) || group != 64 || p.weight.dtype() != mx::uint32 ||
+    if ((bits != 4 && bits != 6 && bits != 8) || (group != 32 && group != 64) || p.weight.dtype() != mx::uint32 ||
         p.scales.dtype() != mx::bfloat16 || p.biases.dtype() != mx::bfloat16) {
         return false;
     }
@@ -100,16 +101,18 @@ inline bool gates_supported(const Projection& fb, const Projection& gb) {
         projection_supported(fb, width, dim) && projection_supported(gb, width, dim);
 }
 
-inline std::string row_exact_header(int bits, bool fast = true) {
+inline std::string row_exact_header(int bits, int group, bool fast, bool qualify_name) {
     std::string code = omlx_row_exact_qmv::header;
     const auto set = [&code](std::string_view key, int value) {
         code.replace(code.find(key), key.size(), std::to_string(value));
     };
     set("__BITS__", bits);
-    set("__GS__", 64);
+    set("__GS__", group);
     set("__FAST__", fast);
-    if (!fast) return "\nnamespace q" + std::to_string(bits) + " {\n" + code + "\n}\n";
-    return "\nnamespace q" + std::to_string(bits) + " {\n" + code + R"metal(
+    const auto prefix = "\nnamespace q" + std::to_string(bits)
+        + (qualify_name ? "g" + std::to_string(group) : "") + " {\n";
+    if (!fast) return prefix + code + "\n}\n";
+    return prefix + code + R"metal(
 // row_exact_tile (FAST) with an output row stride, so q|k|v land in one buffer.
 template <typename T, int ROWS, int RPS>
 METAL_FUNC void tile(
@@ -179,6 +182,10 @@ METAL_FUNC void tile(
 )metal";
 }
 
+inline std::string row_exact_header(int bits, bool fast = true) {
+    return row_exact_header(bits, 64, fast, false);
+}
+
 inline const KernelFunction& project_kernel() {
     static const auto kernel = mx::fast::metal_kernel(
         "vf_glm_kda_decode_project_mixed",
@@ -187,42 +194,58 @@ inline const KernelFunction& project_kernel() {
         {"combined", "fa", "ga", "beta"},
         R"metal(
         // Tiles of 8 output rows: q, k, v 1024 each; f_a, g_a 16 each; b 8.
+        const int row = int(threadgroup_position_in_grid.y) * ROWS;
+        const device T* xr = x + size_t(row) * 4096;
         const int z = int(threadgroup_position_in_grid.z);
         const uint sg = simdgroup_index_in_threadgroup;
         const uint lane = thread_index_in_simdgroup;
         if (z < 1024) {
-          vf_kda_tile<B0, T, ROWS>(x, qw, qs, qb, combined, 24576, z, sg, lane);
+          vf_kda_tile<B0, G0, T, ROWS>(xr, qw, qs, qb, combined + size_t(row) * 24576, 24576, z, sg, lane);
         } else if (z < 2048) {
-          vf_kda_tile<B1, T, ROWS>(x, kw, ks, kb, combined + 8192, 24576, z - 1024, sg, lane);
+          vf_kda_tile<B1, G1, T, ROWS>(xr, kw, ks, kb, combined + size_t(row) * 24576 + 8192, 24576, z - 1024, sg, lane);
         } else if (z < 3072) {
-          vf_kda_tile<B2, T, ROWS>(x, vw, vs, vb, combined + 16384, 24576, z - 2048, sg, lane);
+          vf_kda_tile<B2, G2, T, ROWS>(xr, vw, vs, vb, combined + size_t(row) * 24576 + 16384, 24576, z - 2048, sg, lane);
         } else if (z < 3088) {
-          vf_kda_tile<B3, T, ROWS>(x, aw, as, ab, fa, 128, z - 3072, sg, lane);
+          vf_kda_tile<B3, G3, T, ROWS>(xr, aw, as, ab, fa + size_t(row) * 128, 128, z - 3072, sg, lane);
         } else if (z < 3104) {
-          vf_kda_tile<B4, T, ROWS>(x, gw, gs, gb, ga, 128, z - 3088, sg, lane);
+          vf_kda_tile<B4, G4, T, ROWS>(xr, gw, gs, gb, ga + size_t(row) * 128, 128, z - 3088, sg, lane);
         } else {
-          vf_kda_tile<B5, T, ROWS>(x, bw, bs, bb, beta, 64, z - 3104, sg, lane);
+          vf_kda_tile<B5, G5, T, ROWS>(xr, bw, bs, bb, beta + size_t(row) * 64, 64, z - 3104, sg, lane);
         }
         )metal", std::string("#define ROW_EXACT_UNROLL\n") +
-            row_exact_header(4) + row_exact_header(6) + row_exact_header(8) + R"metal(
-        template<int Bits, typename T, int Rows>
+            row_exact_header(4, 32, true, true) + row_exact_header(6, 32, true, true) + row_exact_header(8, 32, true, true) +
+            row_exact_header(4, 64, true, true) + row_exact_header(6, 64, true, true) + row_exact_header(8, 64, true, true) + R"metal(
+        template<int Bits, int Group, typename T, int Rows>
         METAL_FUNC void vf_kda_tile(
             const device T* x, const device uint32_t* w, const device T* scales,
             const device T* biases, device T* y, int stride, int tile, uint sg, uint lane) {
           if constexpr (Bits == 4) {
-            q4::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            if constexpr (Group == 32) {
+              q4g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q4g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            }
           } else if constexpr (Bits == 6) {
-            q6::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            if constexpr (Group == 32) {
+              q6g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q6g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            }
           } else {
-            q8::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            if constexpr (Group == 32) {
+              q8g32::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            } else {
+              q8g64::tile<T, Rows, 4>(x, w, scales, biases, y, stride, tile, sg, lane);
+            }
           }
         }
         )metal", true);
     return kernel;
 }
 
-inline Inputs project(const Array& x, const std::array<Projection, 6>& p) {
+inline Inputs project(const Array& x, const std::array<Projection, 6>& p, int tile_rows = 0) {
     const int rows = x.shape(0);
+    tile_rows = tile_rows == 0 ? rows : tile_rows;
     std::vector<Array> inputs{mx::contiguous(x)};
     inputs.reserve(19);
     for (const auto& projection : p) {
@@ -230,11 +253,11 @@ inline Inputs project(const Array& x, const std::array<Projection, 6>& p) {
     }
     auto out = project_kernel()(inputs, {{rows, channels}, {rows, dim}, {rows, dim}, {rows, heads}},
                                 {x.dtype(), x.dtype(), x.dtype(), x.dtype()},
-                                {32, 2, 3112}, {32, 2, 1},
-                                {{"T", x.dtype()}, {"ROWS", rows},
-                                 {"B0", p[0].quant.bits}, {"B1", p[1].quant.bits},
-                                 {"B2", p[2].quant.bits}, {"B3", p[3].quant.bits},
-                                 {"B4", p[4].quant.bits}, {"B5", p[5].quant.bits}},
+                                {32, 2 * (rows / tile_rows), 3112}, {32, 2, 1},
+                                {{"T", x.dtype()}, {"ROWS", tile_rows},
+                                 {"B0", p[0].quant.bits}, {"G0", p[0].quant.group_size}, {"B1", p[1].quant.bits}, {"G1", p[1].quant.group_size},
+                                 {"B2", p[2].quant.bits}, {"G2", p[2].quant.group_size}, {"B3", p[3].quant.bits}, {"G3", p[3].quant.group_size},
+                                 {"B4", p[4].quant.bits}, {"G4", p[4].quant.group_size}, {"B5", p[5].quant.bits}, {"G5", p[5].quant.group_size}},
                                 std::nullopt, false, {});
     return {out[0], out[1], out[2], out[3]};
 }
@@ -248,7 +271,7 @@ inline T vf_glm_sigmoid(T x) {
 
 // MLX K=128 affine QMV: four lanes of 32 values for Q4/Q8 quad,
 // or generic simdgroup order for Q6 (one 3-byte pack per lane).
-template <typename T, int Bits, bool Quad>
+template <typename T, int Bits, bool Quad, int Group = 64>
 inline T vf_kda_gate_qmv(const device uint32_t* w, const device T* scales,
                          const device T* biases, const device T* x, uint out_row, uint lane) {
   constexpr int values = Quad ? 32 : (Bits == 4 ? 8 : 4);
@@ -256,8 +279,8 @@ inline T vf_kda_gate_qmv(const device uint32_t* w, const device T* scales,
   float result = 0;
   if (Quad || key < 128) {
     const device uint8_t* wl = (const device uint8_t*)w + (out_row * 128 + key) * Bits / 8;
-    const device T* sl = scales + out_row * 2 + key / 64;
-    const device T* bl = biases + out_row * 2 + key / 64;
+    const device T* sl = scales + out_row * (128 / Group) + key / Group;
+    const device T* bl = biases + out_row * (128 / Group) + key / Group;
     const device T* xl = x + key;
     float xs[values];
     if constexpr (Bits == 4) {
@@ -316,16 +339,16 @@ inline std::string step_source(int lanes, bool pair = false) {
             if constexpr (FB == 0 && BITS != 6) {
               const uint quad = tid / 4;
               const uint quad_lid = tid % 4;
-              const T f = vf_kda_gate_qmv<T, BITS, true>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
-              const T g = vf_kda_gate_qmv<T, BITS, true>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
+              const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
+              const T g = vf_kda_gate_qmv<T, BITS, true, GG>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
               if (quad_lid == 0) {
                 forget[quad] = f;
                 gate[quad] = g;
               }
             } else {
               for (uint r = sg; r < 128; r += 16) {
-                const T f = vf_kda_gate_qmv<T, BITS, false>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
-                const T g = vf_kda_gate_qmv<T, BITS, false>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
+                const T f = vf_kda_gate_qmv<T, BITS, false, FG>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
+                const T g = vf_kda_gate_qmv<T, BITS, false, GG>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
                 if (lane == 0) {
                   forget[r] = f;
                   gate[r] = g;
@@ -519,7 +542,8 @@ inline Result step(const Inputs& in, std::span<const Lane> lanes, const Layer& l
     }
     auto out = step_kernel(sequences, pair)(inputs, shapes, dtypes, {512 * heads, sequences, 1},
                                  {512, 1, 1}, {{"T", in.combined.dtype()}, {"FB", fb_mode},
-                                 {"BITS", layer.fb.quant.bits}, {"TOKENS", pair ? 2 : 1}},
+                                 {"BITS", layer.fb.quant.bits}, {"FG", layer.fb.quant.group_size},
+                                 {"GG", layer.gb.quant.group_size}, {"TOKENS", pair ? 2 : 1}},
                                  std::nullopt, false, {});
     Result result{out[0], {}, {}};
     for (int row = 0; row < rows; ++row) {
@@ -574,12 +598,17 @@ struct Probe {
 };
 
 inline Probe& probe_for(const std::array<Projection, 6>& p, const Layer& layer) {
-    // Each affine G64 bit width has one ternary digit, including both gates.
-    static std::array<Probe, 3 * 3 * 3 * 3 * 3 * 3 * 3 * 3> probes;
-    auto append = [](int key, int bits) { return 3 * key + (bits == 4 ? 0 : bits == 6 ? 1 : 2); };
-    int key = 0;
-    for (const auto& projection : p) key = append(key, projection.quant.bits);
-    return probes[append(append(key, layer.fb.quant.bits), layer.gb.quant.bits)];
+    static std::mutex mutex;
+    static std::unordered_map<unsigned, Probe> probes;
+    auto append = [](unsigned key, Quant quant) {
+        const unsigned bits = quant.bits == 4 ? 0 : quant.bits == 6 ? 1 : 2;
+        return (key << 3) | bits | (quant.group_size == 32 ? 4 : 0);
+    };
+    unsigned key = 0;
+    for (const auto& projection : p) key = append(key, projection.quant);
+    key = append(append(key, layer.fb.quant), layer.gb.quant);
+    std::lock_guard lock(mutex);
+    return probes.try_emplace(key).first->second;
 }
 
 // Stock(x [rows, 4096], lanes) -> {mixed [rows, 8192], conv per lane, state per lane}

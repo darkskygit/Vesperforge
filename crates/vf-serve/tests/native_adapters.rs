@@ -505,3 +505,180 @@ async fn native_context_store_and_native_images_end_to_end_over_loopback() {
     app.begin_shutdown();
     server.abort();
 }
+
+struct TextServer {
+    base: String,
+    app: Arc<App>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+/// A server over the real checkpoint, with or without a context store in `context`.
+async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, context: Option<&std::path::Path>)
+    -> TextServer {
+    let text = Arc::new(
+        vf_serve::native::NativeText::load(vf_serve::config::TextModelConfig {
+            id: "text".into(),
+            checkpoint: checkpoint.to_path_buf(),
+            lane_base_bytes: 1 << 30,
+            lane_bytes_per_token: 1 << 20,
+            convert_target: None,
+            quant_cache_dir: None,
+        })
+        .unwrap(),
+    );
+    let init = text.clone();
+    let budget = DualGateBudget {
+        metal_cap_bytes: 512 << 30,
+        policy_cap_bytes: 512 << 30,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let device = Coordinator::with_device(
+        budget,
+        Duration::from_millis(200),
+        || 512 << 30,
+        text.resident_memory(),
+        move || init.start_device(None, None),
+    )
+    .unwrap();
+    let config = Config { database: database.to_path_buf(), websocket: true, ..Config::default() };
+    let store = vf_serve::native::open_context_store(context, true).unwrap();
+    let app = App::with_context(config, Some("native-e2e-token"), text, Arc::new(vf_serve::native::NoImages),
+        device, store)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    TextServer { base, app, server }
+}
+
+impl TextServer {
+    async fn respond(&self, body: Value) -> Value {
+        Client::new()
+            .post(format!("{}/v1/responses", self.base))
+            .bearer_auth("native-e2e-token")
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    /// Drop every in-memory session, the device thread and the context store (its writer
+    /// drains the queued records to disk first).
+    async fn stop(self) {
+        self.app.begin_shutdown();
+        self.server.abort();
+        let _ = self.server.await;
+        self.app.drained().await;
+        drop(self.app);
+    }
+}
+
+fn cached(response: &Value) -> u64 {
+    response["usage"]["input_tokens_details"]["cached_tokens"].as_u64().unwrap()
+}
+
+fn strip_item_ids(output: &Value) -> Value {
+    let mut items = output.as_array().unwrap().clone();
+    for item in &mut items {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("id");
+        }
+    }
+    Value::Array(items)
+}
+
+/// Needs a real checkpoint in `VESPERFORGE_TEST_TEXT_MODEL` (the loader accepts only the
+/// real model geometry). Turn 1 writes its prompt snapshot. A new server without any live
+/// session restores turn 2's history from the `.seg` files alone, prefills only the rest and
+/// answers with the same tokens as a server without a context store. A `store: false`
+/// WebSocket chain restores from its encrypted temporary segments the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_text_restores_history_from_disk_after_restart() {
+    let Some(checkpoint) = std::env::var_os("VESPERFORGE_TEST_TEXT_MODEL") else {
+        eprintln!("skipped: set VESPERFORGE_TEST_TEXT_MODEL to a checkpoint directory");
+        return;
+    };
+    let checkpoint = std::path::PathBuf::from(checkpoint);
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("serve.db");
+    let context = dir.path().join("context");
+    let long: String = (0..2500).map(|i| format!("Entry {i} has value {}. ", i * 7 % 13)).collect();
+    let first = json!({"model": "text", "input": long, "max_output_tokens": 8, "temperature": 0});
+
+    let server = text_server(&checkpoint, &database, Some(&context)).await;
+    let r1 = server.respond(first.clone()).await;
+    assert!(matches!(r1["status"].as_str(), Some("completed" | "incomplete")), "{r1}");
+    assert_eq!(cached(&r1), 0);
+    server.stop().await;
+    assert!(std::fs::read_dir(&context).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with("context-")
+    }));
+
+    let second = json!({
+        "model": "text", "input": "Which value does entry 5 have?", "previous_response_id": r1["id"],
+        "max_output_tokens": 16, "temperature": 0,
+    });
+    let server = text_server(&checkpoint, &database, Some(&context)).await;
+    let restored = server.respond(second.clone()).await;
+    server.stop().await;
+    let server = text_server(&checkpoint, &database, None).await;
+    let reference = server.respond(second).await;
+
+    assert!(matches!(restored["status"].as_str(), Some("completed" | "incomplete")), "{restored}");
+    assert_eq!(strip_item_ids(&restored["output"]), strip_item_ids(&reference["output"]));
+    assert_eq!(restored["usage"]["input_tokens"], reference["usage"]["input_tokens"]);
+    assert_eq!(cached(&reference), 0);
+    let input = restored["usage"]["input_tokens"].as_u64().unwrap();
+    assert!(cached(&restored) > 0 && cached(&restored) < input, "restored {} of {input}", cached(&restored));
+
+    // The same chain over one WebSocket with store:false in a fresh empty context directory,
+    // proving turn 2 restores exclusively from encrypted ephemeral-*.seg segments.
+    server.stop().await;
+    let ws_context = dir.path().join("context-ws");
+    let server = text_server(&checkpoint, &database, Some(&ws_context)).await;
+    let mut request = format!("ws{}/v1/responses", &server.base[4..]).into_client_request().unwrap();
+    request.headers_mut().insert("Authorization", "Bearer native-e2e-token".parse().unwrap());
+    let (mut ws, _) = connect_async(request).await.unwrap();
+    let mut completed = Vec::new();
+    for body in [
+        json!({"type": "response.create", "model": "text", "input": long, "store": false,
+               "max_output_tokens": 8, "temperature": 0}),
+        json!({"type": "response.create", "model": "text", "input": "Which value does entry 5 have?",
+               "store": false, "max_output_tokens": 16, "temperature": 0}),
+    ] {
+        let mut body = body;
+        if let Some(previous) = completed.last() {
+            body["previous_response_id"] = json!(previous_id(previous));
+        }
+        ws.send(Message::Text(body.to_string().into())).await.unwrap();
+        loop {
+            let Message::Text(text) = ws.next().await.unwrap().unwrap() else { continue };
+            let event: Value = serde_json::from_str(&text).unwrap();
+            if matches!(event["type"].as_str(), Some("response.completed" | "response.incomplete")) {
+                completed.push(event["response"].clone());
+                break;
+            }
+            assert_ne!(event["type"], "response.failed", "{event}");
+        }
+    }
+    assert_eq!(strip_item_ids(&completed[1]["output"]), strip_item_ids(&reference["output"]));
+    assert!(cached(&completed[1]) > 0, "ephemeral ws restored 0 of {}", completed[1]["usage"]);
+    assert!(count_ephemeral_segments(&ws_context) > 0);
+    assert!(!std::fs::read_dir(&ws_context).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with("context-")
+    }));
+    ws.close(None).await.unwrap();
+    server.stop().await;
+}
+
+fn previous_id(response: &Value) -> String {
+    response["id"].as_str().unwrap().to_owned()
+}

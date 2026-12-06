@@ -116,6 +116,13 @@ public:
 
     const std::optional<Array>& storage() const { return data; }
 
+    // Snapshot import: adopt a rebuilt buffer whose first `rows` rows are the logical rows.
+    void assign(std::optional<Array> buffer, int rows, bool float32) {
+        data = std::move(buffer);
+        length = rows;
+        promoted = float32;
+    }
+
     int capacity() const {
         return data ? std::max(max_capacity, static_cast<int>(data->shape(0))) : max_capacity;
     }
@@ -702,7 +709,9 @@ inline void stack_experts(Weights& w, int layer) {
     for (const auto* projection : {"gate_proj", "up_proj", "down_proj"}) {
         for (const auto* part : {".weight", ".scales", ".biases"}) {
             const auto packed_key = prefix + "switch_mlp." + projection + part;
-            if (w.has(packed_key)) {
+            // Unquantized checkpoints stack only `.weight`.
+            if (w.has(packed_key) || (std::string_view(part) != ".weight" &&
+                                      !w.has(prefix + "experts.0." + projection + part))) {
                 continue;
             }
             std::vector<std::string> keys;
@@ -2000,8 +2009,10 @@ inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weig
     if (!key_weight) {
         const auto kv = p + "kv_b_proj";
         const auto quant = w.quant(kv);
-        auto dense = mx::dequantize(w.get(kv+".weight"),w.get(kv+".scales"),w.get(kv+".biases"),
-                                    quant.group_size,quant.bits);
+        auto dense = w.has(kv+".scales")
+            ? mx::dequantize(w.get(kv+".weight"),w.get(kv+".scales"),w.get(kv+".biases"),
+                             quant.group_size,quant.bits)
+            : w.get(kv+".weight");
         dense = mx::reshape(dense,{heads,2*q_dim,rank});
         key_weight = mx::contiguous(mx::slice(dense,{0,0,0},{heads,q_dim,rank}));
         value_weight = mx::contiguous(mx::slice(dense,{0,q_dim,0},{heads,2*q_dim,rank}));

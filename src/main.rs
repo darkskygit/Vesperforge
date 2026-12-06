@@ -10,13 +10,16 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use chat::{Chat, CliResult};
 use serde_json::json;
 use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInput};
 use vesperforge::precision::{self, PrecisionMode};
+use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
+use vesperforge::session_cache::{self, CacheScope, Domain, SessionCache};
 use vesperforge::text::{TextError, TextSession};
 use vesperforge::vision::{self, Vision};
 
@@ -29,7 +32,7 @@ Options:
   --prompt TEXT      User message
   --prompt-file PATH Read a UTF-8 user message from a file, or use - for stdin
   --system TEXT      System message
-  --model PATH       Checkpoint directory (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
+  --model PATH       Checkpoint directory or GGUF file (default: ~/models/Qwen3.8-Flash-Next-oQ4e-mtp)
   --image PATH       Attach an image (repeat to attach multiple images)
   --max-tokens N     Maximum generated tokens (default: until EOS in --prompt, 128 in --requests)
   --glm-sparse-nax    Enable GLM long indexed NAX prefill (default for GLM under --precision auto)
@@ -45,6 +48,13 @@ Options:
                      more streams; VESPERFORGE_GLM_MTP=1 enables GLM NextN in batch runs)
   --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                      reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
+  --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
+                     convert while the model loads: auto, bf16, q8 or oq4 (default: auto,
+                     the widest layout whose weights fit in half of the host memory)
+  --quant-cache DIR  Keep converted Hugging Face or GGUF checkpoints in DIR and
+                     load them from there next time
+  --context-cache DIR Restore the longest cached prompt prefix from DIR and store this
+                     prompt's prefix there (text prompts only)
   --json             Write one JSON result to stdout
   --dry-run          Render and tokenize the prompt without loading weights or images
   --requests PATH    Run text JSONL requests, or use - for stdin
@@ -72,6 +82,7 @@ struct Options {
     dry_run: bool,
     precision: PrecisionMode,
     mtp: MtpMode,
+    context_cache: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,6 +216,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     let mut precision = PrecisionMode::default();
     let mut sentinel = None;
     let mut mtp = None;
+    let mut convert = quant_convert::Options::default();
+    let mut context_cache = None;
     let mut args = args.into_iter();
 
     while let Some(flag) = args.next() {
@@ -252,7 +265,10 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             "--sentinel" => sentinel = Some(text()?.parse::<SentinelMode>()?),
             "--mtp" => mtp = Some(MtpMode::Draft),
             "--mtp-probe" => mtp = Some(MtpMode::Probe),
+            "--convert-target" => convert.target = text()?.parse()?,
+            "--quant-cache" => convert.cache = Some(PathBuf::from(value()?)),
             "--thinking" => thinking = true,
+            "--context-cache" => context_cache = Some(PathBuf::from(value()?)),
             "--json" => json = true,
             "--dry-run" => dry_run = true,
             "-h" | "--help" => return Ok(Command::Help),
@@ -261,12 +277,14 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         }
     }
 
+    // Conversion settings apply to every model this process loads.
+    quant_convert::set_options(convert);
     if let Some(requests) = requests {
         if mtp == Some(MtpMode::Probe) {
             return Err("--mtp-probe applies to a single --prompt run".into());
         }
         if prompt.is_some() || prompt_file.is_some() || system.is_some() || !images.is_empty()
-            || thinking || dry_run
+            || thinking || dry_run || context_cache.is_some()
         {
             return Err("Batch mode accepts text prompt settings in the JSONL requests".into());
         }
@@ -299,6 +317,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     if mtp != MtpMode::Off && !images.is_empty() {
         return Err("--mtp requires a text-only prompt".into());
     }
+    if context_cache.is_some() && !images.is_empty() {
+        return Err("--context-cache requires a text-only prompt".into());
+    }
     let prompt = match (prompt, prompt_file) {
         (Some(text), None) => PromptInput::Text(text),
         (None, Some(file)) => PromptInput::File(file),
@@ -318,6 +339,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         dry_run,
         precision,
         mtp,
+        context_cache,
     }))
 }
 
@@ -351,11 +373,19 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Err("The user message must contain text or be accompanied by --image".into());
     }
     let model_path = model_path(options.model)?;
+    let gguf = vesperforge::gguf::is_gguf(&model_path)
+        .then(|| vesperforge::gguf::Checkpoint::open(&model_path)).transpose()?;
+    if gguf.is_some() && !options.images.is_empty() {
+        return Err("GGUF text checkpoints do not accept --image".into());
+    }
 
     let wired = options.glm_wired_gib
         .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
         .transpose()?;
-    let chat = Chat::load(&model_path)?;
+    let chat = match &gguf {
+        Some(checkpoint) => Chat::from_gguf(&model_path, checkpoint)?,
+        None => Chat::load(&model_path)?,
+    };
     let (prompt, token_ids) = chat.prompt(
         &user,
         options.system.as_deref(),
@@ -390,7 +420,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
-        &Checkpoint::probe(&model_path),
+        &gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf),
         &EnvKnobs::from_env(),
     );
     let wired = match wired {
@@ -420,7 +450,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let prompt_tokens = multimodal
         .as_ref()
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
-    let model = policy.load.load_single(&model_path)?;
+    let model = if let Some(checkpoint) = &gguf {
+        let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
+        vesperforge::text::TextModel::load_gguf_prompt(
+            &model_path, checkpoint, None, sparse_nax, options.mtp != MtpMode::Off,
+        )?
+    } else {
+        policy.load.load_single(&model_path)?
+    };
     let (mut session, max_tokens, plan_context) = match options.max_tokens {
         Some(limit) => {
             let context_len = context_len(prompt_tokens, limit)?;
@@ -444,13 +481,21 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         session.enable_mtp()?;
     }
     let mut decoder = Decoder::new(options.mtp);
+    let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
+        .map_err(|error| format!("Open the context cache: {error}"))?
+        .map(Arc::new);
 
     let start = Instant::now();
-    let mut next_token = match multimodal {
-        Some(prompt) => session.prefill_with_vision(&prompt.token_ids, &prompt.spans)?,
-        None => session.prefill(&token_ids)?,
-    }
-    .token_id;
+    let mut cached_tokens = 0;
+    let mut next_token = match (multimodal, &cache) {
+        (Some(prompt), _) => session.prefill_with_vision(&prompt.token_ids, &prompt.spans)?.token_id,
+        (None, Some(cache)) => {
+            let (token, restored) = cached_prefill(&mut session, cache, &model_path, &token_ids)?;
+            cached_tokens = restored;
+            token
+        }
+        (None, None) => session.prefill(&token_ids)?.token_id,
+    };
     let prefill_seconds = start.elapsed().as_secs_f64();
 
     let start = Instant::now();
@@ -481,10 +526,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let generation_seconds = start.elapsed().as_secs_f64();
     let generated_tokens = generated.len();
     let wired_receipt = wired.map(glm_wired::Scope::finish).transpose()?;
+    if let Some(cache) = cache.and_then(Arc::into_inner) {
+        cache.finish().map_err(|error| format!("Write the context cache: {error}"))?;
+    }
     if options.json {
         let mut result = json!({
             "text": text,
             "prompt_tokens": prompt_tokens,
+            "cached_tokens": cached_tokens,
             "generated_tokens": generated_tokens,
             "stop_reason": stop_reason,
             "prefill_seconds": prefill_seconds,
@@ -506,7 +555,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             writeln!(output)?;
         }
         eprintln!(
-            "{prompt_tokens} prompt tokens, {generated_tokens} generated tokens ({stop_reason}), prefill {prefill_seconds:.3}s, generation {generation_seconds:.3}s"
+            "{prompt_tokens} prompt tokens ({cached_tokens} cached), {generated_tokens} generated tokens ({stop_reason}), prefill {prefill_seconds:.3}s, generation {generation_seconds:.3}s"
         );
         if options.mtp != MtpMode::Off {
             eprintln!("mtp {}", decoder.report(&session));
@@ -514,6 +563,36 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// Restore the deepest cached prefix of `tokens`, prefill the rest one chunk at a time and
+/// store a snapshot at the start of the last chunk. Return the greedy seed token and the
+/// number of restored tokens.
+fn cached_prefill(
+    session: &mut TextSession<'_>,
+    cache: &Arc<SessionCache>,
+    model_path: &Path,
+    tokens: &[u32],
+) -> CliResult<(u32, usize)> {
+    let weights = session_cache::weights_fingerprint(model_path)?;
+    let domain = Domain::new(weights, session.snapshot_identity());
+    let scope = CacheScope::durable(cache.clone());
+    let boundaries = session.prefill_boundaries(tokens.len());
+    let mut restored = 0;
+    if let Some(snapshot) = scope.find(&domain, tokens, &boundaries) {
+        snapshot.start(session, tokens.to_vec())?;
+        restored = snapshot.end;
+    } else {
+        session.start_text_prefill(tokens.to_vec())?;
+    }
+    loop {
+        if session.snapshot_boundary().is_some() {
+            scope.capture(&domain, session, tokens);
+        }
+        if let Some((token, _)) = session.prefill_step_greedy_with_margin()? {
+            return Ok((token, restored));
+        }
+    }
 }
 
 fn main() -> ExitCode {

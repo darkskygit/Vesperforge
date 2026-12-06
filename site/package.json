@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test worker/index.test.mjs",
+    "test": "node --test worker/index.test.mjs src/scaling.test.mjs",
     "check": "node scripts/check.mjs",
     "og": "node scripts/render-og.mjs",
     "serve": "node scripts/serve.mjs",

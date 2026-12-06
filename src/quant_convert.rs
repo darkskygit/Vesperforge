@@ -1,0 +1,1228 @@
+//! Load-time conversion of Hugging Face packed checkpoints (`fp8`, `awq`, `gptq`, packed
+//! `nvfp4` and `mxfp4`) into MLX tensors.
+//!
+//! The reader opens every shard with `F_NOCACHE` and reads one projection at a time through
+//! a bounded page-aligned slab straight into MLX host-visible memory, so neither the page
+//! cache nor a second copy of the checkpoint grows during the load. Each projection is
+//! converted on the GPU and handed on before the next one is read. Experts stored one by one
+//! convert one by one, and the model stacks each bank after the load.
+//!
+//! With a cache directory the converted tensors land in MLX SafeTensors shards. Each shard
+//! is written to a `.part` file, synced and renamed, and a `READY` marker commits the
+//! directory. Later loads read that directory as a plain MLX checkpoint.
+
+use std::{
+    collections::BTreeMap,
+    ffi::{CString, c_char, c_void},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Mutex,
+};
+
+use serde_json::{Value, json};
+
+use crate::{
+    moss_lora::{PristineSource, Sha256, SafetensorsTensorMeta, hex_sha256},
+    quant_config::{Mode, QuantSpec, Quantization, Source, with_expert_banks},
+};
+
+/// MLX keeps at most this many freed bytes cached while a checkpoint converts.
+const CACHE_LIMIT: u64 = 512 << 20;
+/// A cache shard is written once its converted tensors reach this size.
+const CACHE_SHARD_BYTES: u64 = 2 << 30;
+/// MLX NVFP4 global scales are the tensor amplitude: `F8E4M3_MAX * F4E2M1_MAX` times the
+/// per-tensor scale that ModelOpt stores.
+const NVFP4_AMPLITUDE: f32 = 448.0 * 6.0;
+
+/// Layout for weights that the converter must decode to floating point (`fp8`, and
+/// `gptq` with activation-order groups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// Pick the widest layout whose weights fit in half of the host memory.
+    Auto,
+    /// Keep BF16.
+    Bf16,
+    /// MLX affine 8-bit, group 64.
+    Q8,
+    /// MLX affine 4-bit, group 64, for routed experts and 8-bit, group 64, elsewhere.
+    Oq4,
+}
+
+impl FromStr for Target {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "bf16" => Ok(Self::Bf16),
+            "q8" => Ok(Self::Q8),
+            "oq4" => Ok(Self::Oq4),
+            _ => Err(format!("unknown conversion target {value:?}: use auto, bf16, q8 or oq4")),
+        }
+    }
+}
+
+impl Target {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8",
+            Self::Oq4 => "oq4",
+        }
+    }
+
+    /// The layout of one decoded weight with `columns` inputs. Rows whose width does not
+    /// fill whole 64-wide groups stay BF16.
+    fn spec(self, prefix: &str, columns: usize) -> Option<QuantSpec> {
+        if columns % 64 != 0 {
+            return None;
+        }
+        match self {
+            Self::Auto | Self::Bf16 => None,
+            Self::Q8 => Some(QuantSpec::affine(64, 8)),
+            Self::Oq4 if prefix.contains(".experts.") || prefix.contains(".switch_mlp.") => {
+                Some(QuantSpec::affine(64, 4))
+            }
+            Self::Oq4 => Some(QuantSpec::affine(64, 8)),
+        }
+    }
+
+    /// Resolve `Auto` from the resident size of each candidate layout.
+    fn pick(self, sizes: &Sizes, host_bytes: u64) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        let budget = host_bytes / 2;
+        if sizes.kept + sizes.decoded * 2 <= budget {
+            Self::Bf16
+        } else if sizes.kept + sizes.decoded + sizes.decoded / 16 <= budget {
+            Self::Q8
+        } else {
+            Self::Oq4
+        }
+    }
+}
+
+/// Conversion settings from the command line or the daemon configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub target: Target,
+    pub cache: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { target: Target::Auto, cache: None }
+    }
+}
+
+static OPTIONS: Mutex<Options> = Mutex::new(Options { target: Target::Auto, cache: None });
+
+/// Set how later model loads convert Hugging Face packed checkpoints.
+pub fn set_options(options: Options) {
+    *OPTIONS.lock().unwrap_or_else(|err| err.into_inner()) = options;
+}
+
+pub(crate) fn options() -> Options {
+    OPTIONS.lock().unwrap_or_else(|err| err.into_inner()).clone()
+}
+
+/// Weight bytes before the decode target is known.
+#[derive(Default)]
+struct Sizes {
+    /// Tensors that keep their size (packed AWQ, GPTQ and FP4, norms, embeddings).
+    kept: u64,
+    /// Elements of weights that decode to floating point.
+    decoded: u64,
+}
+
+enum Job {
+    Keep { source: String, output: String },
+    Awq { prefix: String, output: String },
+    Gptq { prefix: String, output: String },
+    Fp8 { prefix: String, weight: String, output: String, scale: String },
+    Fp4 { prefix: String, output: String, weight: String, scales: String, global: Option<Global> },
+}
+
+/// How a checkpoint stores the NVFP4 tensor scale.
+enum Global {
+    /// ModelOpt `weight_scale_2`: the dequantized weight is `code * scale * value`.
+    Multiply(String),
+    /// compressed-tensors `weight_global_scale`: the weight is `code * scale / value`.
+    Divide(String),
+}
+
+struct Located<'a> {
+    shard: usize,
+    meta: &'a SafetensorsTensorMeta,
+}
+
+/// The MLX name of a Hugging Face tensor that the model accepts, if any.
+fn canonical(name: &str, accepts: &dyn Fn(&str) -> bool) -> Option<String> {
+    if accepts(name) {
+        return Some(name.to_owned());
+    }
+    let candidates = [
+        name.strip_prefix("model.language_model.").map(|rest| format!("language_model.model.{rest}")),
+        name.strip_prefix("model.mtp.").map(|rest| format!("language_model.mtp.{rest}")),
+        name.strip_prefix("model.").map(|rest| format!("language_model.model.{rest}")),
+        name.starts_with("lm_head").then(|| format!("language_model.{name}")),
+        name.starts_with("mtp.").then(|| format!("language_model.{name}")),
+    ];
+    candidates.into_iter().flatten().find(|candidate| accepts(candidate))
+}
+
+/// Header-only check for unquantized Hugging Face SafeTensors checkpoints whose tensor names
+/// (`model.language_model.*`, `model.layers.*`, `lm_head.*`, `mtp.*`), 3D fused routed experts
+/// (`experts.{gate_up_proj,down_proj}`) or PyTorch `[C, 1, K]` conv1d weights need translation
+/// before native MLX execution. Native MLX checkpoints return `false` with zero payload I/O.
+pub(crate) fn needs_hf_normalization(
+    path: &Path,
+    accepts: &dyn Fn(&str) -> bool,
+    is_glm: bool,
+) -> Result<bool, String> {
+    let (reader, _) = Reader::open(path)?;
+    let tensors = reader.tensors();
+    for (&name, located) in &tensors {
+        if !accepts(name) && canonical(name, accepts).is_some() {
+            return Ok(true);
+        }
+        if name.contains(".experts.gate_up_proj") || name.contains(".experts.down_proj") {
+            return Ok(true);
+        }
+        if !is_glm
+            && name.ends_with("conv1d.weight")
+            && located.meta.shape.len() == 3
+            && located.meta.shape[1] == 1
+            && located.meta.shape[2] > 1
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Tensors that only quantized activations use. MLX runs BF16 activations.
+fn activation_scale(name: &str) -> bool {
+    [".input_scale", ".k_scale", ".v_scale", ".input_global_scale", ".input_zero_point"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+struct Reader {
+    shards: Vec<PristineSource>,
+}
+
+impl Reader {
+    fn open(path: &Path) -> Result<(Self, Vec<String>), String> {
+        let index = path.join("model.safetensors.index.json");
+        let mut files: Vec<String> = if index.exists() {
+            let raw: Value = serde_json::from_slice(&fs::read(&index).map_err(|e| e.to_string())?)
+                .map_err(|err| format!("{}: {err}", index.display()))?;
+            let map = raw
+                .get("weight_map")
+                .and_then(Value::as_object)
+                .ok_or("index has no weight_map")?;
+            let mut files: Vec<String> =
+                map.values().filter_map(|file| file.as_str().map(str::to_owned)).collect();
+            files.sort();
+            files.dedup();
+            files
+        } else {
+            vec!["model.safetensors".into()]
+        };
+        for file in &files {
+            let shard = Path::new(file);
+            if shard.components().count() != 1
+                || shard.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
+            {
+                return Err(format!("invalid checkpoint shard name {file:?}"));
+            }
+        }
+        let shards = files
+            .iter()
+            .map(|file| PristineSource::open(path.join(file)).map_err(|err| err.to_string()))
+            .collect::<Result<_, _>>()?;
+        Ok((Self { shards }, std::mem::take(&mut files)))
+    }
+
+    fn tensors(&self) -> BTreeMap<&str, Located<'_>> {
+        let mut all = BTreeMap::new();
+        for (shard, source) in self.shards.iter().enumerate() {
+            for (name, meta) in &source.header().tensors {
+                all.insert(name.as_str(), Located { shard, meta });
+            }
+        }
+        all
+    }
+
+    /// Read `name` into a staged MLX tensor called `staged`.
+    fn stage(&self, batch: &Batch, tensors: &BTreeMap<&str, Located<'_>>, name: &str, staged: &str)
+        -> Result<(), String> {
+        let located = tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        let code = dtype_code(&located.meta.raw_dtype)
+            .ok_or_else(|| format!("unsupported dtype {} for {name}", located.meta.raw_dtype))?;
+        let shape: Vec<i64> = located.meta.shape.iter().map(|&dim| dim as i64).collect();
+        let bytes = (located.meta.file_offset_end - located.meta.file_offset_start) as usize;
+        let staged = cstring(staged)?;
+        let mut data = std::ptr::null_mut();
+        call(|err, cap| unsafe {
+            vf_quant_stage(batch.0, staged.as_ptr(), code, shape.as_ptr(), shape.len(), &mut data, err, cap)
+        })?;
+        // SAFETY: MLX allocated `bytes` writable host-visible bytes for this staged tensor
+        // and keeps them until the batch converts or clears it.
+        let out = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
+        self.shards[located.shard]
+            .read_tensor_into(name, out)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn scalar(&self, tensors: &BTreeMap<&str, Located<'_>>, name: &str) -> Result<f32, String> {
+        let located = tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if located.meta.raw_dtype != "F32" || located.meta.shape.iter().product::<usize>() != 1 {
+            return Err(format!("{name} must hold one F32 value"));
+        }
+        let mut bytes = [0u8; 4];
+        self.shards[located.shard].read_tensor_into(name, &mut bytes).map_err(|err| err.to_string())?;
+        Ok(f32::from_le_bytes(bytes))
+    }
+}
+
+fn dtype_code(raw: &str) -> Option<i32> {
+    Some(match raw {
+        "U8" | "F8_E4M3" | "BOOL" => 0,
+        "I8" => 1,
+        "I32" => 2,
+        "U32" => 3,
+        "F16" => 4,
+        "BF16" => 5,
+        "F32" => 6,
+        "I64" => 7,
+        _ => return None,
+    })
+}
+
+/// The conversion plan for one checkpoint.
+struct Plan {
+    jobs: Vec<(usize, Job)>,
+    sizes: Sizes,
+}
+
+fn plan(
+    quant: &Quantization,
+    tensors: &BTreeMap<&str, Located<'_>>,
+    accepts: &dyn Fn(&str) -> bool,
+) -> Result<Plan, String> {
+    let has = |name: &str| tensors.contains_key(name);
+    let mut consumed = std::collections::BTreeSet::new();
+    let mut jobs = Vec::new();
+    let mut sizes = Sizes::default();
+    let bytes = |name: &str| {
+        tensors.get(name).map_or(0, |t| t.meta.file_offset_end - t.meta.file_offset_start)
+    };
+    let output = |prefix: &str| {
+        canonical(&format!("{prefix}.weight"), accepts)
+            .map(|name| name.trim_end_matches(".weight").to_owned())
+    };
+    for (&name, located) in tensors {
+        let shard = located.shard;
+        let job = match &quant.source {
+            Source::Awq { .. } | Source::Gptq { .. } => name.strip_suffix(".qweight").and_then(|prefix| {
+                let out = output(prefix)?;
+                let mut members = vec![format!("{prefix}.qweight"), format!("{prefix}.qzeros"),
+                                       format!("{prefix}.scales")];
+                members.push(format!("{prefix}.g_idx"));
+                sizes.kept += members.iter().map(|m| bytes(m)).sum::<u64>();
+                consumed.extend(members);
+                Some(match quant.source {
+                    Source::Awq { .. } => Job::Awq { prefix: prefix.into(), output: out },
+                    _ => {
+                        if has(&format!("{prefix}.g_idx")) {
+                            sizes.decoded += (bytes(&format!("{prefix}.qweight")) * 8)
+                                / gptq_bits(&quant.source) as u64;
+                        }
+                        Job::Gptq { prefix: prefix.into(), output: out }
+                    }
+                })
+            }),
+            Source::Fp8 { .. } if located.meta.raw_dtype == "F8_E4M3" => {
+                let fp8_target = name.strip_suffix(".weight").map(|prefix| (prefix, false)).or_else(|| {
+                    (name.ends_with(".experts.gate_up_proj") || name.ends_with(".experts.down_proj"))
+                        .then_some((name, true))
+                });
+                fp8_target.and_then(|(prefix, bare)| {
+                    let out = output(prefix)?;
+                    let suffixes: &[&str] = if bare {
+                        &["_scale_inv", "_scale", ".weight_scale_inv", ".weight_scale"]
+                    } else {
+                        &[".weight_scale_inv", ".weight_scale"]
+                    };
+                    let scale = suffixes
+                        .iter()
+                        .map(|suffix| format!("{prefix}{suffix}"))
+                        .find(|scale| has(scale))?;
+                    sizes.decoded += located.meta.shape.iter().product::<usize>() as u64;
+                    consumed.insert(name.to_owned());
+                    consumed.insert(scale.clone());
+                    Some(Job::Fp8 { prefix: prefix.into(), weight: name.into(), output: out, scale })
+                })
+            }
+            Source::PackedFp4(_) => fp4_job(name, tensors, accepts).map(|(job, members)| {
+                sizes.kept += members.iter().map(|m| bytes(m)).sum::<u64>();
+                consumed.extend(members);
+                job
+            }),
+            _ => None,
+        };
+        if let Some(job) = job {
+            jobs.push((shard, job));
+        }
+    }
+    for (&name, located) in tensors {
+        if consumed.contains(name) || activation_scale(name) {
+            continue;
+        }
+        if located.meta.raw_dtype == "F8_E4M3" {
+            return Err(format!("FP8 tensor {name} has no scale"));
+        }
+        let Some(output) = canonical(name, accepts) else {
+            continue;
+        };
+        sizes.kept += bytes(name);
+        jobs.push((located.shard, Job::Keep { source: name.to_owned(), output }));
+    }
+    // Read each shard front to back.
+    jobs.sort_by_key(|(shard, _)| *shard);
+    Ok(Plan { jobs, sizes })
+}
+
+/// The scale rows of a packed projection must match the configured group size.
+fn check_groups(
+    tensors: &BTreeMap<&str, Located<'_>>,
+    prefix: &str,
+    columns: usize,
+    group_size: i32,
+) -> Result<(), String> {
+    let groups = tensors
+        .get(format!("{prefix}.scales").as_str())
+        .and_then(|scales| scales.meta.shape.first().copied())
+        .ok_or_else(|| format!("missing tensor {prefix}.scales"))?;
+    if groups == 0 || columns != groups * group_size as usize {
+        return Err(format!("{prefix} does not use group size {group_size}"));
+    }
+    Ok(())
+}
+
+fn gptq_bits(source: &Source) -> i32 {
+    match source {
+        Source::Gptq { bits, .. } => *bits,
+        _ => 4,
+    }
+}
+
+fn fp4_job(
+    name: &str,
+    tensors: &BTreeMap<&str, Located<'_>>,
+    accepts: &dyn Fn(&str) -> bool,
+) -> Option<(Job, Vec<String>)> {
+    let has = |name: &str| tensors.contains_key(name);
+    let (prefix, weight) = if let Some(prefix) = name.strip_suffix(".weight_packed") {
+        (prefix, name.to_owned())
+    } else {
+        let prefix = name.strip_suffix(".weight")?;
+        (tensors.get(name)?.meta.raw_dtype == "U8").then_some((prefix, name.to_owned()))?
+    };
+    let scales = format!("{prefix}.weight_scale");
+    if !has(&scales) {
+        return None;
+    }
+    let output = canonical(&format!("{prefix}.weight"), accepts)?
+        .trim_end_matches(".weight")
+        .to_owned();
+    let global = [
+        (format!("{prefix}.weight_scale_2"), true),
+        (format!("{prefix}.weight_global_scale"), false),
+    ]
+    .into_iter()
+    .find(|(name, _)| has(name))
+    .map(|(name, multiply)| if multiply { Global::Multiply(name) } else { Global::Divide(name) });
+    let mut members = vec![weight.clone(), scales.clone()];
+    if let Some(Global::Multiply(name) | Global::Divide(name)) = &global {
+        members.push(name.clone());
+    }
+    Some((Job::Fp4 { prefix: prefix.into(), output, weight, scales, global }, members))
+}
+
+/// One staging area for the native converter.
+struct Batch(*mut c_void);
+
+impl Batch {
+    fn new() -> Result<Self, String> {
+        let handle = unsafe { vf_quant_batch_new() };
+        if handle.is_null() {
+            return Err("could not allocate a conversion batch".into());
+        }
+        Ok(Self(handle))
+    }
+
+    fn clear(&self) {
+        unsafe { vf_quant_clear(self.0) };
+    }
+
+    fn bytes(&self) -> u64 {
+        unsafe { vf_quant_output_bytes(self.0) }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        unsafe { vf_quant_batch_free(self.0) };
+    }
+}
+
+/// Restores the MLX cache limit when the conversion ends.
+struct CacheLimit(u64);
+
+impl CacheLimit {
+    fn set(limit: u64) -> Result<Self, String> {
+        crate::load_policy::exchange_cache_limit(limit)
+            .map(Self)
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl Drop for CacheLimit {
+    fn drop(&mut self) {
+        // The load continues with the caller's limit even if MLX refuses it here.
+        let _ = crate::load_policy::exchange_cache_limit(self.0);
+    }
+}
+
+/// Layouts of the converted packed tensors, stacked expert banks included.
+pub(crate) type Layouts = BTreeMap<String, QuantSpec>;
+
+fn run(
+    path: &Path,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    sink: &mut dyn FnMut(&Batch, bool) -> Result<(), String>,
+) -> Result<(Layouts, Target), String> {
+    let (reader, _) = Reader::open(path)?;
+    let tensors = reader.tensors();
+    let plan = plan(quant, &tensors, accepts)?;
+    let target = target.pick(&plan.sizes, host_bytes);
+    let _limit = CacheLimit::set(CACHE_LIMIT)?;
+    let batch = Batch::new()?;
+    let mut layouts = Layouts::new();
+    let total = plan.jobs.len();
+    for (done, (_, job)) in plan.jobs.into_iter().enumerate() {
+        match job {
+            Job::Keep { source, output } => {
+                reader.stage(&batch, &tensors, &source, &source)?;
+                let (source, output) = (cstring(&source)?, cstring(&output)?);
+                call(|err, cap| unsafe {
+                    vf_quant_keep(batch.0, source.as_ptr(), output.as_ptr(), err, cap)
+                })?;
+            }
+            Job::Awq { prefix, output } => {
+                for part in ["qweight", "qzeros", "scales"] {
+                    let name = format!("{prefix}.{part}");
+                    reader.stage(&batch, &tensors, &name, &name)?;
+                }
+                let Source::Awq { bits, group_size, gemv } = quant.source else { unreachable!() };
+                if !gemv {
+                    let rows = tensors[format!("{prefix}.qweight").as_str()].meta.shape[0];
+                    check_groups(&tensors, &prefix, rows, group_size)?;
+                }
+                let (p, o) = (cstring(&prefix)?, cstring(&output)?);
+                call(|err, cap| unsafe {
+                    vf_quant_awq(batch.0, p.as_ptr(), o.as_ptr(), bits, group_size, gemv, err, cap)
+                })?;
+                layouts.insert(output, QuantSpec::affine(group_size, bits));
+            }
+            Job::Gptq { prefix, output } => {
+                for part in ["qweight", "qzeros", "scales", "g_idx"] {
+                    let name = format!("{prefix}.{part}");
+                    if part != "g_idx" || tensors.contains_key(name.as_str()) {
+                        reader.stage(&batch, &tensors, &name, &name)?;
+                    }
+                }
+                let Source::Gptq { bits, group_size, v2 } = quant.source else { unreachable!() };
+                let columns = tensors[format!("{prefix}.qweight").as_str()].meta.shape[0] * 32
+                    / bits as usize;
+                check_groups(&tensors, &prefix, columns, group_size)?;
+                let dense = target.spec(&output, columns);
+                let (dg, db) = dense.map_or((0, 0), |spec| (spec.group_size, spec.bits));
+                let (p, o) = (cstring(&prefix)?, cstring(&output)?);
+                let mut contiguous = true;
+                call(|err, cap| unsafe {
+                    vf_quant_gptq(batch.0, p.as_ptr(), o.as_ptr(), bits, v2, dg, db, &mut contiguous, err, cap)
+                })?;
+                if contiguous {
+                    layouts.insert(output, QuantSpec::affine(group_size, bits));
+                } else if let Some(spec) = dense {
+                    layouts.insert(output, spec);
+                }
+            }
+            Job::Fp8 { prefix, weight, output, scale } => {
+                reader.stage(&batch, &tensors, &weight, &format!("{prefix}.weight"))?;
+                reader.stage(&batch, &tensors, &scale, &format!("{prefix}.weight_scale"))?;
+                let Source::Fp8 { block } = quant.source else { unreachable!() };
+                let [bn, bk] = block.unwrap_or([128, 128]);
+                let columns = *tensors[weight.as_str()].meta.shape.last().unwrap_or(&0);
+                let spec = target.spec(&output, columns);
+                let (g, b) = spec.map_or((0, 0), |spec| (spec.group_size, spec.bits));
+                let (p, o) = (cstring(&prefix)?, cstring(&output)?);
+                call(|err, cap| unsafe {
+                    vf_quant_fp8(batch.0, p.as_ptr(), o.as_ptr(), bn, bk, g, b, err, cap)
+                })?;
+                if let Some(spec) = spec {
+                    layouts.insert(output, spec);
+                }
+            }
+            Job::Fp4 { prefix, output, weight, scales, global } => {
+                reader.stage(&batch, &tensors, &weight, &format!("{prefix}.weight"))?;
+                reader.stage(&batch, &tensors, &scales, &format!("{prefix}.scales"))?;
+                let amplitude = match &global {
+                    None => 0.0,
+                    Some(Global::Multiply(name)) => reader.scalar(&tensors, name)? * NVFP4_AMPLITUDE,
+                    Some(Global::Divide(name)) => NVFP4_AMPLITUDE / reader.scalar(&tensors, name)?,
+                };
+                let Source::PackedFp4(mode) = quant.source else { unreachable!() };
+                if mode == Mode::Mxfp4 && global.is_some() {
+                    return Err(format!("MXFP4 tensor {prefix} has an NVFP4 global scale"));
+                }
+                let (p, o) = (cstring(&prefix)?, cstring(&output)?);
+                call(|err, cap| unsafe { vf_quant_fp4(batch.0, p.as_ptr(), o.as_ptr(), amplitude, err, cap) })?;
+                let spec = quant.defaults.ok_or("packed FP4 checkpoint without a layout")?;
+                layouts.insert(output, spec);
+            }
+        }
+        sink(&batch, done + 1 == total)?;
+    }
+    Ok((with_expert_banks(layouts)?, target))
+}
+
+/// Convert `path` while loading and hand each converted projection to `adopt`.
+pub(crate) fn stream(
+    path: &Path,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
+) -> Result<Layouts, String> {
+    let mut sink = |batch: &Batch, _last: bool| {
+        adopt(batch.as_ptr())?;
+        batch.clear();
+        Ok(())
+    };
+    run(path, quant, accepts, target, host_bytes, &mut sink).map(|(layouts, _)| layouts)
+}
+
+/// The cache directory for `path` and `target`: a SHA-256 over the conversion recipe, the
+/// checkpoint configuration and each shard's name, length and header. Payload bytes are not
+/// hashed, so the key costs one header read per shard.
+fn cache_key(path: &Path, target: Target, host_bytes: u64) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vf-quant-cache-v1\0");
+    hasher.update(target.name().as_bytes());
+    if target == Target::Auto {
+        hasher.update(&host_bytes.to_le_bytes());
+    }
+    let config = fs::read(path.join("config.json")).map_err(|err| err.to_string())?;
+    hasher.update(&(config.len() as u64).to_le_bytes());
+    hasher.update(&config);
+    let (reader, files) = Reader::open(path)?;
+    for (file, source) in files.iter().zip(&reader.shards) {
+        hasher.update(file.as_bytes());
+        hasher.update(&[0]);
+        let header = source.header();
+        hasher.update(&header.file_len.to_le_bytes());
+        for (name, meta) in &header.tensors {
+            hasher.update(name.as_bytes());
+            hasher.update(meta.raw_dtype.as_bytes());
+            for dim in &meta.shape {
+                hasher.update(&(*dim as u64).to_le_bytes());
+            }
+            hasher.update(&meta.file_offset_start.to_le_bytes());
+        }
+    }
+    Ok(hex_sha256(&hasher.finalize()))
+}
+
+fn sync_file(path: &Path) -> Result<(), String> {
+    fs::File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let part = path.with_extension("part");
+    let mut file = fs::File::create(&part).map_err(|err| format!("{}: {err}", part.display()))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| format!("{}: {err}", part.display()))?;
+    fs::rename(&part, path).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+/// The MLX `config.json` of a converted checkpoint.
+fn converted_config(raw: &Value, layouts: &Layouts) -> Value {
+    let mut config = raw.clone();
+    let object = config.as_object_mut().expect("config.json is an object");
+    object.remove("quantization_config");
+    object.remove("quantization");
+    if !layouts.is_empty() {
+        // Every packed tensor names its own layout, so the defaults never apply.
+        let mut quantization = serde_json::Map::new();
+        quantization.insert("group_size".into(), json!(64));
+        quantization.insert("bits".into(), json!(4));
+        for (prefix, spec) in layouts {
+            quantization.insert(
+                prefix.clone(),
+                json!({"group_size": spec.group_size, "bits": spec.bits, "mode": spec.mode.as_str()}),
+            );
+        }
+        object.insert("quantization".into(), Value::Object(quantization));
+    }
+    config
+}
+
+/// Return the MLX checkpoint directory for `path`, converting it into `cache` first when
+/// no committed conversion exists there.
+pub(crate) fn cached(
+    path: &Path,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    cache: &Path,
+) -> Result<PathBuf, String> {
+    let key = cache_key(path, target, host_bytes)?;
+    let done = cache.join(&key);
+    if done.join("READY").is_file() {
+        return Ok(done);
+    }
+    let work = cache.join(format!("{key}.partial"));
+    if work.exists() {
+        fs::remove_dir_all(&work).map_err(|err| format!("{}: {err}", work.display()))?;
+    }
+    fs::create_dir_all(&work).map_err(|err| format!("{}: {err}", work.display()))?;
+    let mut weight_map = BTreeMap::new();
+    let mut shard = 0usize;
+    let mut flush = |batch: &Batch, last: bool| -> Result<(), String> {
+        if batch.bytes() < CACHE_SHARD_BYTES && !last {
+            return Ok(());
+        }
+        if batch.bytes() == 0 {
+            return Ok(());
+        }
+        shard += 1;
+        let name = format!("model-{shard:05}.safetensors");
+        let file = work.join(&name);
+        // MLX appends `.safetensors` to a path without that suffix.
+        let part = work.join(format!("model-{shard:05}.part.safetensors"));
+        let target = cstring(&part.to_string_lossy())?;
+        call(|err, cap| unsafe { vf_quant_save(batch.0, target.as_ptr(), err, cap) })?;
+        sync_file(&part)?;
+        fs::rename(&part, &file).map_err(|err| format!("{}: {err}", file.display()))?;
+        for tensor in crate::moss_lora::SafetensorsHeader::read(&file)
+            .map_err(|err| err.to_string())?
+            .tensors
+            .into_keys()
+        {
+            weight_map.insert(tensor, Value::String(name.clone()));
+        }
+        batch.clear();
+        Ok(())
+    };
+    let (layouts, picked) = run(path, quant, accepts, target, host_bytes, &mut flush)?;
+    let raw: Value = serde_json::from_slice(
+        &fs::read(path.join("config.json")).map_err(|err| err.to_string())?,
+    )
+    .map_err(|err| err.to_string())?;
+    let index = json!({"metadata": {"conversion_target": picked.name()}, "weight_map": weight_map});
+    write_synced(&work.join("model.safetensors.index.json"), index.to_string().as_bytes())?;
+    let config = converted_config(&raw, &layouts);
+    write_synced(&work.join("config.json"), config.to_string().as_bytes())?;
+    write_synced(&work.join("READY"), key.as_bytes())?;
+    if done.exists() {
+        fs::remove_dir_all(&done).map_err(|err| format!("{}: {err}", done.display()))?;
+    }
+    fs::rename(&work, &done).map_err(|err| format!("{}: {err}", done.display()))?;
+    Ok(done)
+}
+
+fn cstring(value: &str) -> Result<CString, String> {
+    CString::new(value).map_err(|_| format!("name contains NUL: {value:?}"))
+}
+
+fn call(f: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), String> {
+    let mut error = [0u8; 1024];
+    if f(error.as_mut_ptr().cast(), error.len()) == 0 {
+        return Ok(());
+    }
+    let end = error.iter().position(|&byte| byte == 0).unwrap_or(error.len());
+    Err(String::from_utf8_lossy(&error[..end]).into_owned())
+}
+
+unsafe extern "C" {
+    fn vf_quant_batch_new() -> *mut c_void;
+    fn vf_quant_batch_free(batch: *mut c_void);
+    fn vf_quant_stage(
+        batch: *mut c_void, name: *const c_char, dtype: i32, shape: *const i64, ndim: usize,
+        data: *mut *mut u8, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_quant_keep(
+        batch: *mut c_void, staged: *const c_char, output: *const c_char, error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_quant_awq(
+        batch: *mut c_void, prefix: *const c_char, output: *const c_char, bits: i32,
+        group_size: i32, gemv: bool, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_quant_gptq(
+        batch: *mut c_void, prefix: *const c_char, output: *const c_char, bits: i32, v2: bool,
+        dense_group: i32, dense_bits: i32, contiguous: *mut bool, error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_quant_fp8(
+        batch: *mut c_void, prefix: *const c_char, output: *const c_char, block_n: i32,
+        block_k: i32, group_size: i32, bits: i32, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_quant_fp4(
+        batch: *mut c_void, prefix: *const c_char, output: *const c_char, global_scale: f32,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_quant_save(batch: *mut c_void, path: *const c_char, error: *mut c_char, capacity: usize) -> i32;
+    fn vf_quant_output_bytes(batch: *mut c_void) -> u64;
+    fn vf_quant_clear(batch: *mut c_void);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quant_target_picks_the_widest_layout_that_fits_half_the_host() {
+        let gib = 1u64 << 30;
+        let sizes = Sizes { kept: 4 * gib, decoded: 27 * gib };
+        assert_eq!(Target::Auto.pick(&sizes, 256 * gib), Target::Bf16);
+        assert_eq!(Target::Auto.pick(&sizes, 96 * gib), Target::Q8);
+        assert_eq!(Target::Auto.pick(&sizes, 32 * gib), Target::Oq4);
+        assert_eq!(Target::Q8.pick(&sizes, 256 * gib), Target::Q8);
+    }
+
+    #[test]
+    fn quant_target_specs_follow_the_recipe() {
+        assert_eq!(Target::Bf16.spec("a.q_proj", 4096), None);
+        assert_eq!(Target::Q8.spec("a.q_proj", 4096), Some(QuantSpec::affine(64, 8)));
+        assert_eq!(Target::Q8.spec("a.q_proj", 100), None);
+        assert_eq!(Target::Oq4.spec("a.mlp.experts.3.up_proj", 512), Some(QuantSpec::affine(64, 4)));
+        assert_eq!(Target::Oq4.spec("a.mlp.shared_experts.up_proj", 512), Some(QuantSpec::affine(64, 8)));
+        assert!("int4".parse::<Target>().is_err());
+        assert_eq!("oq4".parse::<Target>(), Ok(Target::Oq4));
+    }
+
+    #[test]
+    fn quant_canonical_names_map_hugging_face_prefixes() {
+        let accepts = |name: &str| name.starts_with("language_model.");
+        assert_eq!(
+            canonical("model.layers.0.mlp.down_proj.weight", &accepts).as_deref(),
+            Some("language_model.model.layers.0.mlp.down_proj.weight")
+        );
+        assert_eq!(
+            canonical("model.language_model.norm.weight", &accepts).as_deref(),
+            Some("language_model.model.norm.weight")
+        );
+        assert_eq!(canonical("lm_head.weight", &accepts).as_deref(), Some("language_model.lm_head.weight"));
+        assert_eq!(canonical("visual.blocks.0.weight", &accepts), None);
+        assert!(activation_scale("model.layers.0.self_attn.q_proj.input_scale"));
+    }
+
+    #[test]
+    fn quant_converted_config_lists_every_packed_layout() {
+        let raw = json!({"model_type": "x", "quantization_config": {"quant_method": "fp8"}});
+        let mut layouts = Layouts::new();
+        layouts.insert("language_model.lm_head".into(), QuantSpec::affine(64, 8));
+        let config = converted_config(&raw, &layouts);
+        assert!(config.get("quantization_config").is_none());
+        let q = Quantization::from_config(&config).unwrap();
+        assert_eq!(q.resolve("language_model.lm_head"), Some(QuantSpec::affine(64, 8)));
+        let bf16 = converted_config(&raw, &Layouts::new());
+        assert_eq!(Quantization::from_config(&bf16).unwrap(), Quantization::default());
+    }
+
+    /// Synthetic Hugging Face checkpoints that convert end to end through the cache.
+    mod end_to_end {
+        use super::super::*;
+        use crate::moss_lora::{bf16_to_f32, f16_to_f32};
+
+        struct Tensor {
+            name: String,
+            dtype: &'static str,
+            shape: Vec<usize>,
+            data: Vec<u8>,
+        }
+
+        fn tensor(name: &str, dtype: &'static str, shape: &[usize], data: Vec<u8>) -> Tensor {
+            Tensor { name: name.into(), dtype, shape: shape.to_vec(), data }
+        }
+
+        fn write_shard(path: &Path, tensors: &[Tensor]) {
+            let mut header = serde_json::Map::new();
+            let mut offset = 0usize;
+            for t in tensors {
+                header.insert(t.name.clone(), json!({"dtype": t.dtype, "shape": t.shape,
+                    "data_offsets": [offset, offset + t.data.len()]}));
+                offset += t.data.len();
+            }
+            let mut json = Value::Object(header).to_string().into_bytes();
+            while json.len() % 8 != 0 {
+                json.push(b' ');
+            }
+            let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(json);
+            for t in tensors {
+                bytes.extend(&t.data);
+            }
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn write_checkpoint(dir: &Path, config: Value, shards: Vec<Vec<Tensor>>) {
+            let _ = fs::remove_dir_all(dir);
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            let mut map = serde_json::Map::new();
+            for (i, shard) in shards.iter().enumerate() {
+                let name = format!("model-{:05}-of-{:05}.safetensors", i + 1, shards.len());
+                write_shard(&dir.join(&name), shard);
+                for t in shard {
+                    map.insert(t.name.clone(), Value::String(name.clone()));
+                }
+            }
+            fs::write(dir.join("model.safetensors.index.json"),
+                      json!({"weight_map": map}).to_string()).unwrap();
+        }
+
+        struct Random(u64);
+        impl Random {
+            fn next(&mut self) -> u32 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (self.0 >> 33) as u32
+            }
+        }
+
+        fn bf16_bits(value: f32) -> u16 {
+            let bits = value.to_bits();
+            ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+        }
+
+        fn words(values: &[u32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        fn halves(values: &[u16]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        fn floats(values: &[f32]) -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        }
+
+        /// Read every converted tensor of a committed cache directory.
+        fn read_cache(dir: &Path) -> BTreeMap<String, (String, Vec<usize>, Vec<u8>)> {
+            assert!(dir.join("READY").is_file());
+            let index: Value = serde_json::from_slice(&fs::read(dir.join("model.safetensors.index.json")).unwrap()).unwrap();
+            let mut out = BTreeMap::new();
+            for (name, file) in index["weight_map"].as_object().unwrap() {
+                let source = PristineSource::open(dir.join(file.as_str().unwrap())).unwrap();
+                let tensor = source.read_tensor(name).unwrap();
+                let meta = &source.header().tensors[name];
+                out.insert(name.clone(), (meta.raw_dtype.clone(), tensor.shape, tensor.data));
+            }
+            out
+        }
+
+        fn scratch(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!("vf-quant-{name}-{}", std::process::id()))
+        }
+
+        fn accepts(name: &str) -> bool {
+            name.starts_with("language_model.")
+        }
+
+        const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn quant_convert_end_to_end_awq_experts_across_shards_and_float16() {
+            let (n, k, group) = (64usize, 256usize, 64usize);
+            let mut random = Random(7);
+            let slot = [0u32, 4, 1, 5, 2, 6, 3, 7];
+            let mut expected = Vec::new();
+            let mut shards = Vec::new();
+            for expert in 0..2 {
+                let codes: Vec<u32> = (0..n * k).map(|_| random.next() & 15).collect();
+                let zeros: Vec<u32> = (0..n * k / group).map(|_| [0, 1, 2, 4, 8][random.next() as usize % 5]).collect();
+                let scales: Vec<u16> = (0..n * k / group).map(|i| bf16_bits(0.002 + i as f32 * 1e-5)).collect();
+                let mut qweight = vec![0u32; k * n / 8];
+                for col in 0..k {
+                    for row in 0..n {
+                        qweight[col * n / 8 + row / 8] |= codes[row * k + col] << (4 * slot[row % 8]);
+                    }
+                }
+                let mut qzeros = vec![0u32; k / group * n / 8];
+                for g in 0..k / group {
+                    for row in 0..n {
+                        qzeros[g * n / 8 + row / 8] |= zeros[g * n + row] << (4 * slot[row % 8]);
+                    }
+                }
+                let mut mlx = vec![0u32; n * k / 8];
+                for row in 0..n {
+                    for col in 0..k {
+                        mlx[(row * k + col) / 8] |= codes[row * k + col] << (4 * (col % 8));
+                    }
+                }
+                let mut biases = vec![0u16; n * k / group];
+                let mut mlx_scales = vec![0u16; n * k / group];
+                for g in 0..k / group {
+                    for row in 0..n {
+                        let s = bf16_to_f32(scales[g * n + row]);
+                        mlx_scales[row * (k / group) + g] = scales[g * n + row];
+                        biases[row * (k / group) + g] = bf16_bits(-s * zeros[g * n + row] as f32);
+                    }
+                }
+                expected.push((words(&mlx), halves(&mlx_scales), halves(&biases)));
+                let p = format!("model.layers.0.mlp.experts.{expert}.down_proj");
+                shards.push(vec![
+                    tensor(&format!("{p}.qweight"), "I32", &[k, n / 8], words(&qweight)),
+                    tensor(&format!("{p}.qzeros"), "I32", &[k / group, n / 8], words(&qzeros)),
+                    tensor(&format!("{p}.scales"), "BF16", &[k / group, n], halves(&scales)),
+                ]);
+            }
+            let norm: Vec<u16> = (0..64).map(|i| 0x3c00 + i * 37).collect();
+            shards[1].push(tensor("model.norm.weight", "F16", &[64], halves(&norm)));
+            shards[1].push(tensor("visual.patch.weight", "F16", &[4], halves(&norm[..4])));
+            let dir = scratch("awq");
+            write_checkpoint(&dir, json!({"model_type": "synthetic", "quantization_config":
+                {"quant_method": "awq", "bits": 4, "group_size": group, "version": "gemm"}}), shards);
+            let raw: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+            let quant = Quantization::from_config(&raw).unwrap();
+            let cache = scratch("awq-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let out = cached(&dir, &quant, &accepts, Target::Auto, 64 * GIB, &cache).unwrap();
+            let tensors = read_cache(&out);
+            for (expert, (weight, scales, biases)) in expected.iter().enumerate() {
+                let p = format!("language_model.model.layers.0.mlp.experts.{expert}.down_proj");
+                assert_eq!(&tensors[&format!("{p}.weight")].2, weight);
+                assert_eq!(tensors[&format!("{p}.weight")].1, vec![n, k / 8]);
+                assert_eq!(&tensors[&format!("{p}.scales")].2, scales);
+                assert_eq!(&tensors[&format!("{p}.biases")].2, biases);
+            }
+            let (dtype, _, data) = &tensors["language_model.model.norm.weight"];
+            assert_eq!(dtype, "BF16");
+            let converted: Vec<u16> = data.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            let rounded: Vec<u16> = norm.iter().map(|&h| bf16_bits(f16_to_f32(h))).collect();
+            assert_eq!(converted, rounded);
+            assert!(!tensors.keys().any(|name| name.contains("visual")));
+            let config: Value = serde_json::from_slice(&fs::read(out.join("config.json")).unwrap()).unwrap();
+            let cached_quant = Quantization::from_config(&config).unwrap();
+            let bank = "language_model.model.layers.0.mlp.switch_mlp.down_proj";
+            assert_eq!(cached_quant.resolve(bank), Some(QuantSpec::affine(64, 4)));
+
+            // A second load reuses the committed directory without converting again.
+            let shard = fs::read_dir(&out).unwrap().map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "safetensors")).unwrap();
+            let before = fs::metadata(&shard).unwrap().modified().unwrap();
+            let again = cached(&dir, &quant, &accepts, Target::Auto, 64 * GIB, &cache).unwrap();
+            assert_eq!(again, out);
+            assert_eq!(fs::metadata(&shard).unwrap().modified().unwrap(), before);
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        fn fp8_value(code: u8) -> f32 {
+            let exponent = (code >> 3) & 15;
+            let mantissa = (code & 7) as f32;
+            let value = if exponent == 0 {
+                mantissa / 512.0
+            } else {
+                (1.0 + mantissa / 8.0) * 2f32.powi(exponent as i32 - 7)
+            };
+            if code & 0x80 != 0 { -value } else { value }
+        }
+
+        #[test]
+        fn quant_convert_end_to_end_fp8_blocks_to_each_target() {
+            let (n, k) = (192usize, 256usize);
+            let mut random = Random(11);
+            let codes: Vec<u8> = (0..n * k).map(|_| {
+                let code = random.next() as u8;
+                if code & 0x7f == 0x7f { code ^ 1 } else { code }
+            }).collect();
+            let scales: Vec<f32> = (0..4).map(|i| 0.01 + i as f32 * 0.003).collect();
+            let shards = vec![vec![
+                tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[n, k], codes.clone()),
+                tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[2, 2], floats(&scales)),
+                tensor("model.layers.0.self_attn.q_proj.input_scale", "F32", &[1], floats(&[1.0])),
+                tensor("lm_head.weight", "BF16", &[4, 64], halves(&[0x3f80; 256])),
+            ]];
+            let dir = scratch("fp8");
+            write_checkpoint(&dir, json!({"model_type": "synthetic", "quantization_config":
+                {"quant_method": "fp8", "weight_block_size": [128, 128]}}), shards);
+            let raw: Value = serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+            let quant = Quantization::from_config(&raw).unwrap();
+            let prefix = "language_model.model.layers.0.self_attn.q_proj";
+            let cache = scratch("fp8-cache");
+            let _ = fs::remove_dir_all(&cache);
+            for (target, expect) in [
+                (Target::Bf16, None),
+                (Target::Q8, Some(QuantSpec::affine(64, 8))),
+                (Target::Oq4, Some(QuantSpec::affine(64, 8))),
+            ] {
+                let out = cached(&dir, &quant, &accepts, target, 64 * GIB, &cache).unwrap();
+                let tensors = read_cache(&out);
+                assert!(!tensors.keys().any(|name| name.ends_with("input_scale")));
+                let config: Value = serde_json::from_slice(&fs::read(out.join("config.json")).unwrap()).unwrap();
+                let layout = Quantization::from_config(&config).unwrap();
+                match expect {
+                    None => {
+                        let (dtype, shape, data) = &tensors[&format!("{prefix}.weight")];
+                        assert_eq!((dtype.as_str(), shape.as_slice()), ("BF16", [n, k].as_slice()));
+                        for (i, pair) in data.chunks(2).enumerate() {
+                            let (row, col) = (i / k, i % k);
+                            let scale = scales[(row / 128) * 2 + col / 128];
+                            let want = bf16_bits(fp8_value(codes[i]) * scale);
+                            assert_eq!(u16::from_le_bytes([pair[0], pair[1]]), want, "element {i}");
+                        }
+                        assert_eq!(layout, Quantization::default());
+                    }
+                    Some(spec) => {
+                        assert_eq!(tensors[&format!("{prefix}.weight")].1, vec![n, k * spec.bits as usize / 32]);
+                        assert!(tensors.contains_key(&format!("{prefix}.biases")));
+                        assert_eq!(layout.resolve(prefix), Some(spec));
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn quant_convert_end_to_end_streams_gptq_and_nvfp4_into_batches() {
+            let (n, k, group) = (32usize, 128usize, 32usize);
+            let mut random = Random(5);
+            let qweight: Vec<u32> = (0..k / 8 * n).map(|_| random.next()).collect();
+            let qzeros: Vec<u32> = (0..k / group * n / 8).map(|_| 0x7777_7777).collect();
+            let scales: Vec<u16> = (0..k / group * n).map(|_| 0x3c00).collect();
+            let shuffled: Vec<u32> = (0..k as u32).map(|i| (i * 7 % k as u32) / group as u32).collect();
+            let packed: Vec<u8> = (0..n * k / 2).map(|_| random.next() as u8).collect();
+            let fp4_scales: Vec<u8> = (0..n * k / 16).map(|_| 0x38).collect();
+            let shards = vec![vec![
+                tensor("model.layers.0.mlp.up_proj.qweight", "I32", &[k / 8, n], words(&qweight)),
+                tensor("model.layers.0.mlp.up_proj.qzeros", "I32", &[k / group, n / 8], words(&qzeros)),
+                tensor("model.layers.0.mlp.up_proj.scales", "F16", &[k / group, n], halves(&scales)),
+                tensor("model.layers.0.mlp.up_proj.g_idx", "I32", &[k], words(&shuffled)),
+                tensor("model.layers.0.mlp.down_proj.qweight", "I32", &[k / 8, n], words(&qweight)),
+                tensor("model.layers.0.mlp.down_proj.qzeros", "I32", &[k / group, n / 8], words(&qzeros)),
+                tensor("model.layers.0.mlp.down_proj.scales", "F16", &[k / group, n], halves(&scales)),
+            ]];
+            let dir = scratch("gptq");
+            write_checkpoint(&dir, json!({"quantization_config":
+                {"quant_method": "gptq", "bits": 4, "group_size": group, "desc_act": true}}), shards);
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
+            let mut adopted = 0;
+            let layouts = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
+                assert!(!batch.is_null());
+                adopted += 1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(adopted, 2);
+            // Activation order decodes to BF16. Ordered groups stay packed and lossless.
+            assert_eq!(layouts.get("language_model.model.layers.0.mlp.up_proj"), None);
+            assert_eq!(layouts.get("language_model.model.layers.0.mlp.down_proj"), Some(&QuantSpec::affine(32, 4)));
+
+            let fp4 = vec![vec![
+                tensor("model.layers.0.mlp.gate_proj.weight", "U8", &[n, k / 2], packed),
+                tensor("model.layers.0.mlp.gate_proj.weight_scale", "F8_E4M3", &[n, k / 16], fp4_scales),
+                tensor("model.layers.0.mlp.gate_proj.weight_scale_2", "F32", &[], floats(&[0.5])),
+            ]];
+            write_checkpoint(&dir, json!({"quantization_config":
+                {"quant_method": "modelopt", "quant_algo": "NVFP4"}}), fp4);
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
+            let cache = scratch("fp4-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let out = cached(&dir, &quant, &accepts, Target::Auto, 64 * GIB, &cache).unwrap();
+            let tensors = read_cache(&out);
+            let p = "language_model.model.layers.0.mlp.gate_proj";
+            assert_eq!(tensors[&format!("{p}.weight")].0, "U32");
+            assert_eq!(tensors[&format!("{p}.weight")].1, vec![n, k / 8]);
+            assert_eq!(tensors[&format!("{p}.scales")].0, "U8");
+            let (_, _, global) = &tensors[&format!("{p}.global_scale")];
+            assert_eq!(f32::from_le_bytes(global[..4].try_into().unwrap()), 0.5 * NVFP4_AMPLITUDE);
+            let config: Value = serde_json::from_slice(&fs::read(out.join("config.json")).unwrap()).unwrap();
+            assert_eq!(Quantization::from_config(&config).unwrap().resolve(p),
+                       Some(QuantSpec { group_size: 16, bits: 4, mode: Mode::Nvfp4 }));
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn unquantized_hf_detection_and_bare_fp8_3d_experts_plan() {
+            let dir = scratch("hf-unquant");
+            let shards = vec![vec![
+                tensor("model.language_model.layers.0.linear_attn.conv1d.weight", "BF16", &[8, 1, 4], halves(&vec![0u16; 32])),
+                tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", &[2, 16, 64], halves(&vec![0u16; 2 * 16 * 64])),
+                tensor("mtp.fc.weight", "BF16", &[64, 128], halves(&vec![0u16; 64 * 128])),
+            ]];
+            write_checkpoint(&dir, json!({}), shards);
+            let accepts_mtp = |name: &str| accepts(name) || name.starts_with("language_model.mtp.");
+            assert!(needs_hf_normalization(&dir, &accepts_mtp, false).unwrap());
+            assert_eq!(canonical("mtp.fc.weight", &accepts_mtp).as_deref(), Some("language_model.mtp.fc.weight"));
+
+            let fp8_dir = scratch("hf-fp8-3d");
+            let fp8_shards = vec![vec![
+                tensor("model.language_model.layers.0.mlp.experts.gate_up_proj", "F8_E4M3", &[2, 128, 64], vec![0u8; 2 * 128 * 64]),
+                tensor("model.language_model.layers.0.mlp.experts.gate_up_proj_scale_inv", "F32", &[2, 1, 1], floats(&[1.0, 1.0])),
+                tensor("model.language_model.layers.0.mlp.experts.down_proj", "F8_E4M3", &[2, 64, 64], vec![0u8; 2 * 64 * 64]),
+                tensor("model.language_model.layers.0.mlp.experts.down_proj_scale_inv", "F32", &[2, 1, 1], floats(&[1.0, 1.0])),
+            ]];
+            write_checkpoint(
+                &fp8_dir,
+                json!({"quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}}),
+                fp8_shards,
+            );
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(fp8_dir.join("config.json")).unwrap()).unwrap(),
+            ).unwrap();
+            let layouts = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
+            assert_eq!(
+                layouts.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj"),
+                Some(&QuantSpec::affine(64, 4))
+            );
+            assert_eq!(
+                layouts.get("language_model.model.layers.0.mlp.switch_mlp.up_proj"),
+                Some(&QuantSpec::affine(64, 4))
+            );
+            assert_eq!(
+                layouts.get("language_model.model.layers.0.mlp.switch_mlp.down_proj"),
+                Some(&QuantSpec::affine(64, 4))
+            );
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&fp8_dir);
+        }
+    }
+
+}

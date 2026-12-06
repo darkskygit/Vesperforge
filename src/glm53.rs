@@ -2,7 +2,7 @@ use std::{env, ffi::OsStr, fs, io, path::Path};
 
 use serde::Deserialize;
 
-use crate::text::{Quantization, TextError};
+use crate::text::TextError;
 
 pub(crate) const DECODE_ASYNC_INTERVAL: u32 = 8;
 
@@ -198,7 +198,6 @@ fn release_switches_keep_explicit_values() {
 #[derive(Deserialize)]
 pub(crate) struct Config {
     pub text_config: Geometry,
-    pub quantization: Quantization,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +250,14 @@ struct Linear {
 
 impl Geometry {
     pub(crate) fn check(&self) -> Result<(), TextError> {
+        self.check_geometry(false)
+    }
+
+    pub(crate) fn check_gguf(&self) -> Result<(), TextError> {
+        self.check_geometry(true)
+    }
+
+    fn check_geometry(&self, gguf: bool) -> Result<(), TextError> {
         let linear = &self.linear_attn_config;
         let geometry = [
             (self.vocab_size, 154880),
@@ -304,13 +311,14 @@ impl Geometry {
             || !self.norm_topk_prob
             || !self.mla_use_nope
             || !self.mhc
-            || self.tie_word_embeddings
+            || (!gguf && self.tie_word_embeddings)
             || self.routed_scaling_factor != 2.5
             || self.rms_norm_eps != 1e-5
             || self.hc_eps != 1e-6
             || self.swiglu_limit != 10.0
             || linear.gate_lower_bound != -5.0
-            || !(1..=1_048_576).contains(&self.max_position_embeddings)
+            || self.max_position_embeddings == 0
+            || (!gguf && self.max_position_embeddings > 1_048_576)
         {
             return Err(TextError(
                 "unsupported GLM-5.3-Flash checkpoint geometry".into(),

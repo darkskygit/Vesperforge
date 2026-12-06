@@ -44,8 +44,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 ### Exact by default
 
-- `Plan::EXACT` is bit-exact: same input, same tokens, on every width and every run. A fused kernel enters the
-  `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph.
+- `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
+  shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. A fused kernel
+  enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

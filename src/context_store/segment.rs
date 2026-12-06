@@ -861,6 +861,12 @@ impl EphemeralStore {
         (!self.target.closed.load(Acquire)).then(|| Arc::clone(&self.target))
     }
 
+    /// Whether a committed record of `key` is indexed. It does not read the record.
+    pub fn contains(&self, key: BlockKey) -> bool {
+        !self.target.closed.load(Acquire)
+            && self.target.set.lock().unwrap().as_ref().is_some_and(|set| set.index.contains_key(&key))
+    }
+
     pub fn restore(&self, key: BlockKey) -> io::Result<Option<Arc<Payload>>> {
         if self.target.closed.load(Acquire) {
             return Ok(None);

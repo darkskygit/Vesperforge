@@ -673,7 +673,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         plan.push_back(static_cast<uint8_t>((i % 4 != 3 ? 1 : 0) | (i == 1 ? 2 : 0)));
     }
     void* handle = nullptr;
-    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, g.top_k, true, 64, 8, false, false, &handle,
+    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, g.top_k, true, 64, 8, 0, false, false, &handle,
                          error_buffer, sizeof(error_buffer)), "model");
     auto& model = *static_cast<vf::Model*>(handle);
     if (fused) {
@@ -754,7 +754,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
                 mtp_stats[1], mtp_stats[2], mtp_stats[3]);
 
     // Four ragged lanes: cohort prefill + batch decode vs singles.
-    const int lengths[] = {2300, 2100, 2236, 2060};
+    const int lengths[] = {2300, 2140, 2236, 2124};
     std::vector<std::vector<uint32_t>> lane_ids;
     // Batch lanes start from single prefills (bit-identical caches); the cohort prefill
     // shares projections across lanes (other matmul tiling) and is checked by its seeds.
