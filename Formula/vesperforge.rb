@@ -1,8 +1,8 @@
 class Vesperforge < Formula
   desc "Native long-context LLM and multimodal inference engine for Apple silicon"
   homepage "https://vesperforge.dev"
-  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.4/vesperforge-0.0.4-aarch64-apple-darwin.tar.gz"
-  sha256 "dcfe5a870318f0bf2540206dc46be25e848cdcb47f14db16bdf1b2a55dbc088d"
+  url "https://github.com/darkskygit/Vesperforge/releases/download/v0.0.5/vesperforge-0.0.5-aarch64-apple-darwin.tar.gz"
+  sha256 "8675576bdfd75de07dc409ee1d2741c64d22535218e7e192e88d96c33d318a3b"
   license "AGPL-3.0-only"
 
   depends_on arch: :arm64
