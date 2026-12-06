@@ -25,7 +25,10 @@ starting at zero. Creation and in-progress events precede item additions.
 Text, reasoning and function argument deltas carry item indexes. Function
 argument completion precedes its item completion. The terminal event is
 `response.completed`, `response.incomplete` or `response.failed`. Interrupt
-terminals discard the partial output.
+terminals discard the partial output. When a memory reservation fails after
+generation starts, `response.incomplete` preserves the partial output and
+sets `incomplete_details.reason` to `memory_pressure`. The same failure
+before any output produces `response.failed` with code `memory_pressure`.
 
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and
@@ -59,6 +62,8 @@ streams, steering and realtime requests return structured errors.
 `POST /v1/chat/completions` maps messages, tools and response formatting to
 the same text request and semantic event source. Streaming chunks include
 incremental `tool_calls` and `reasoning_content` and end with `[DONE]`.
+A `memory_pressure` stop after partial output maps to `finish_reason: "length"`,
+while a failure before any output returns an error.
 Chat history is supplied through `messages` on each call. The synchronous
 `vesperforge` CLI continues to invoke checkpoint execution directly.
 

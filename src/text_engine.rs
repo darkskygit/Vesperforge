@@ -109,7 +109,7 @@ impl Snapshots {
 /// What a device needs to open a lane.
 pub struct SessionOpen {
     pub prompt: Vec<u32>,
-    /// Context to allocate up front, or `None` to grow the caches on demand.
+    /// Initial cache capacity limit, or `None` for an unbounded allocator.
     pub context: Option<usize>,
     pub stop_ids: Vec<u32>,
     pub mode: PrecisionMode,
@@ -166,6 +166,8 @@ pub struct Facts {
 pub trait Device {
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError>;
     fn close(&mut self, slot: usize);
+    /// Raise the capacity limit of an open slot after its lease grows.
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
@@ -177,13 +179,22 @@ pub trait Device {
     fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError>;
     /// Draft the token after `token` with the MTP head.
     fn mtp_draft(&mut self, slot: usize, token: u32) -> Result<u32, TextError>;
-    /// Verify one `(token, draft)` pair for each lane in one trunk pass.
-    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
+    /// `max_rows` counts the tokens the lane can still take within its limit and context.
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
     /// full write ring skips the export.
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]>;
-    /// Release streamable resident tables to make room. Returns the bytes released.
+    /// Checkpoint bytes that the loader streams from disk.
+    fn streamed_table_bytes(&self) -> u64 {
+        0
+    }
+    /// Take the bytes that stopped being resident since the last synchronization.
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        0
+    }
+    /// Release streamable tables and take all eviction bytes since the last synchronization.
     fn evict(&mut self) -> u64;
     /// Monotonic time that the scheduler charges each step with.
     fn now(&self) -> Duration;
@@ -272,7 +283,7 @@ impl TextEngine {
     /// Open a lane in a free slot.
     pub fn admit(&mut self, spec: LaneSpec) -> Result<(LaneId, Opened), TextError> {
         let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
-        let slot_id = u32::try_from(slot).map_err(|_| TextError("too many text lanes".into()))?;
+        let slot_id = u32::try_from(slot).map_err(|_| TextError::other("too many text lanes".into()))?;
         let prompt = spec.open.prompt.len() as u64;
         let opened = self.device.open(slot, spec.open)?;
         if slot == self.lanes.len() {
@@ -315,9 +326,25 @@ impl TextEngine {
         }
     }
 
-    /// Context tokens the lane holds: its prompt and the tokens it produced.
+    /// Raise the capacity limit of an open lane between device calls.
+    pub fn set_context_limit(&mut self, lane: LaneId, context_len: usize) -> Result<(), TextError> {
+        if self.lane(lane).is_none() {
+            return Err(TextError::from("cannot grow a closed lane"));
+        }
+        self.device.set_context_limit(lane.slot as usize, context_len)
+    }
+
+    /// The prompt and generated tokens that count against the lane's context.
     pub fn tokens(&self, lane: LaneId) -> Option<u64> {
         self.lane(lane).map(|lane| lane.prompt + lane.produced)
+    }
+
+    pub fn streamed_table_bytes(&self) -> u64 {
+        self.device.streamed_table_bytes()
+    }
+
+    pub fn take_evicted_table_bytes(&mut self) -> u64 {
+        self.device.take_evicted_table_bytes()
     }
 
     /// Release streamable resident tables. Call between ticks.
@@ -505,7 +532,7 @@ impl TextEngine {
         for slot in group {
             let facts = self.device.facts(slot);
             if facts.context_left == 0 {
-                self.fail(slot, TextError("the lane reached the end of its context".into()), events);
+                self.fail(slot, TextError::context_limit("the lane reached the end of its context".into()), events);
                 continue;
             }
             let lane = self.slot(slot);
@@ -513,7 +540,8 @@ impl TextEngine {
             if !lane.greedy {
                 sampled.push((slot, token));
             } else if facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
-                verify.push((slot, token));
+                let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
+                verify.push((slot, token, max_rows));
             } else {
                 lane.draft = None;
                 plain.push((slot, token));
@@ -541,15 +569,15 @@ impl TextEngine {
 
     /// A lane drafts on its own only on its first verified step. Later drafts come from the
     /// head proposal of the previous verification.
-    fn verify(&mut self, lanes: Vec<(usize, u32)>, events: &mut Vec<Event>) {
+    fn verify(&mut self, lanes: Vec<(usize, u32, usize)>, events: &mut Vec<Event>) {
         let mut pairs = Vec::with_capacity(lanes.len());
-        for (slot, token) in lanes {
+        for (slot, token, max_rows) in lanes {
             let draft = match self.slot(slot).draft.take() {
                 Some(draft) => Ok(draft),
                 None => self.device.mtp_draft(slot, token),
             };
             match draft {
-                Ok(draft) => pairs.push((slot, token, draft)),
+                Ok(draft) => pairs.push((slot, token, draft, max_rows)),
                 Err(error) => self.fail(slot, error, events),
             }
         }
@@ -557,14 +585,14 @@ impl TextEngine {
             return;
         }
         let outcomes = self.device.mtp_verify(&pairs);
-        let slots: Vec<usize> = pairs.iter().map(|&(slot, _, _)| slot).collect();
+        let slots: Vec<usize> = pairs.iter().map(|&(slot, _, _, _)| slot).collect();
         for (slot, outcome) in lanes_with(&slots, outcomes) {
             match outcome {
                 Ok(step) if step.count > 0 => {
                     self.slot(slot).draft = step.proposal();
                     self.commit(slot, step.committed(), events);
                 }
-                Ok(_) => self.fail(slot, TextError("MTP verification committed no token".into()), events),
+                Ok(_) => self.fail(slot, TextError::other("the lane produced non-finite MTP verification logits".into()), events),
                 Err(error) => self.fail(slot, error, events),
             }
         }
@@ -585,7 +613,7 @@ fn lanes_with<T>(slots: &[usize], outcomes: Vec<Result<T, TextError>>) -> Vec<(u
         .map(|&slot| {
             let outcome = outcomes
                 .next()
-                .unwrap_or_else(|| Err(TextError("the device returned no outcome for the lane".into())));
+                .unwrap_or_else(|| Err(TextError::other("the device returned no outcome for the lane".into())));
             (slot, outcome)
         })
         .collect()
@@ -665,7 +693,11 @@ impl<'m> ModelDevice<'m> {
 impl Device for ModelDevice<'_> {
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
         let mut session = match open.context {
-            Some(context) => self.model.session(context)?,
+            Some(context) => {
+                let mut session = self.model.session(context)?;
+                session.set_context_limit(context)?;
+                session
+            }
             None => self.model.session_unbounded()?,
         };
         session.set_precision_mode(open.mode);
@@ -705,6 +737,10 @@ impl Device for ModelDevice<'_> {
 
     fn close(&mut self, slot: usize) {
         self.lanes[slot] = None;
+    }
+
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError> {
+        self.lane_mut(slot).session.set_context_limit(context_len)
     }
 
     fn facts(&self, slot: usize) -> Facts {
@@ -751,7 +787,7 @@ impl Device for ModelDevice<'_> {
                     if health.is_finite() {
                         Ok(token)
                     } else {
-                        Err(TextError("the lane produced non-finite logits".into()))
+                        Err(TextError::other("the lane produced non-finite logits".into()))
                     }
                 })),
                 Err(error) => outcomes.extend(part.iter().map(|_| Err(error.clone()))),
@@ -768,17 +804,14 @@ impl Device for ModelDevice<'_> {
         self.lane_mut(slot).session.mtp_draft(token)
     }
 
-    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>> {
-        if let [(slot, token, draft)] = *lanes {
-            return vec![self.lane_mut(slot).session.mtp_verify(token, draft)];
-        }
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
         let model = self.model;
-        let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _)| slot).collect();
+        let slots: Vec<usize> = lanes.iter().map(|&(slot, _, _, _)| slot).collect();
         let mut group = self.group(&slots);
-        let mut inputs: Vec<(&mut TextSession<'_>, u32, u32)> = group
+        let mut inputs: Vec<(&mut TextSession<'_>, u32, u32, usize)> = group
             .iter_mut()
             .zip(lanes)
-            .map(|(lane, &(_, token, draft))| (&mut lane.session, token, draft))
+            .map(|(lane, &(_, token, draft, max_rows))| (&mut lane.session, token, draft, max_rows))
             .collect();
         match model.mtp_verify_batch(&mut inputs) {
             Ok(steps) => steps.into_iter().map(Ok).collect(),
@@ -818,8 +851,17 @@ impl Device for ModelDevice<'_> {
         if write_anchor { tip.map(|key| key.0) } else { None }
     }
 
+    fn streamed_table_bytes(&self) -> u64 {
+        self.model.streamed_table_bytes()
+    }
+
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        self.model.take_evicted_table_bytes()
+    }
+
     fn evict(&mut self) -> u64 {
-        self.model.evict_resident_tables_bytes().unwrap_or(0)
+        let _ = self.model.evict_resident_tables_bytes();
+        self.take_evicted_table_bytes()
     }
 
     fn now(&self) -> Duration {
@@ -840,7 +882,8 @@ mod tests {
         Decode(Vec<usize>),
         Sampled(usize),
         Draft(usize),
-        Verify(Vec<usize>),
+        /// Slot and `max_rows` of each lane.
+        Verify(Vec<(usize, usize)>),
         Capture(usize, bool),
         Close(usize),
     }
@@ -864,6 +907,10 @@ mod tests {
         calls: Rc<RefCell<Vec<Call>>>,
         clock: Duration,
         fail_decode: Option<usize>,
+        /// Tokens one verification commits within its `max_rows` (2 when unset).
+        verify_commits: Option<usize>,
+        /// Context slots each lane has left (unbounded when unset).
+        context_left: Option<usize>,
     }
 
     impl Fake {
@@ -908,12 +955,16 @@ mod tests {
             self.calls.borrow_mut().push(Call::Close(slot));
             self.lanes[slot] = None;
         }
+        fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> {
+            Ok(())
+        }
+
         fn facts(&self, slot: usize) -> Facts {
             let lane = self.lanes[slot].as_ref().unwrap();
             Facts {
                 plan: Plan::EXACT,
                 mode: lane.mode,
-                context_left: 1 << 20,
+                context_left: self.context_left.unwrap_or(1 << 20),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
                 capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
             }
@@ -933,7 +984,7 @@ mod tests {
             self.clock += Duration::from_millis(10);
             lanes.iter().map(|&(slot, _)| {
                 if self.fail_decode == Some(slot) {
-                    Err(TextError("non-finite".into()))
+                    Err(TextError::other("non-finite".into()))
                 } else {
                     Ok(self.token(slot))
                 }
@@ -949,12 +1000,17 @@ mod tests {
             self.lane(slot).drafted = true;
             Ok(7)
         }
-        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>> {
-            self.calls.borrow_mut().push(Call::Verify(lanes.iter().map(|l| l.0).collect()));
+        fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+            self.calls.borrow_mut().push(Call::Verify(lanes.iter().map(|l| (l.0, l.3)).collect()));
             self.clock += Duration::from_millis(12);
-            lanes.iter().map(|&(slot, _, _)| {
-                let tokens = [self.token(slot), self.token(slot)];
-                Ok(MtpStep { tokens, count: 2, draft: 7 })
+            let commits = self.verify_commits.unwrap_or(2);
+            lanes.iter().map(|&(slot, _, _, max_rows)| {
+                let count = commits.min(max_rows).min(crate::text::MTP_VERIFY_ROWS);
+                let mut tokens = [0; crate::text::MTP_VERIFY_ROWS];
+                for token in &mut tokens[..count] {
+                    *token = self.token(slot);
+                }
+                Ok(MtpStep { tokens, count, draft: 7 })
             }).collect()
         }
         fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
@@ -991,7 +1047,10 @@ mod tests {
     }
 
     fn engine() -> (TextEngine, Rc<RefCell<Vec<Call>>>) {
-        let device = Fake::default();
+        engine_with(Fake::default())
+    }
+
+    fn engine_with(device: Fake) -> (TextEngine, Rc<RefCell<Vec<Call>>>) {
         let calls = device.calls.clone();
         (TextEngine::new(Box::new(device)), calls)
     }
@@ -1071,13 +1130,43 @@ mod tests {
     }
 
     #[test]
+    fn verification_rows_stop_at_the_lane_limit_and_the_context_left() {
+        // (verify commits, context left, the max_rows of each verification)
+        let cases: [(usize, Option<usize>, &[usize]); 3] = [
+            (8, None, &[6]),
+            (8, Some(3), &[3, 3]),
+            (4, None, &[6, 2]),
+        ];
+        for (commits, context_left, expected) in cases {
+            let (mut engine, calls) = engine_with(Fake {
+                verify_commits: Some(commits),
+                context_left,
+                ..Fake::default()
+            });
+            let lane = engine.admit(spec(100, 7, PrecisionMode::Auto, true, true)).unwrap().0;
+            let events = run(&mut engine);
+            let rows: Vec<usize> = calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::Verify(lanes) => Some(lanes[0].1),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows, expected, "commits {commits}, context {context_left:?}");
+            assert_eq!(tokens_of(&events, lane), (1..=7).collect::<Vec<u32>>());
+        }
+    }
+
+    #[test]
     fn greedy_mtp_lanes_verify_pairs_together_and_draft_only_once() {
         let (mut engine, calls) = engine();
         let lanes: Vec<_> = (0..3).map(|_| engine.admit(spec(100, 7, PrecisionMode::Auto, true, true)).unwrap().0).collect();
         let events = run(&mut engine);
         let calls = calls.borrow();
         assert_eq!(calls.iter().filter(|call| matches!(call, Call::Draft(_))).count(), 3);
-        assert_eq!(calls.iter().filter(|call| **call == Call::Verify(vec![0, 1, 2])).count(), 3);
+        let verified = |call: &Call| matches!(call, Call::Verify(lanes) if lanes.iter().map(|l| l.0).eq([0, 1, 2]));
+        assert_eq!(calls.iter().filter(|call| verified(call)).count(), 3);
         // Three verified pairs after the first token reach the limit of seven.
         assert_eq!(calls.iter().filter(|call| **call == Call::Decode(vec![0, 1, 2])).count(), 0);
         for (slot, lane) in lanes.into_iter().enumerate() {

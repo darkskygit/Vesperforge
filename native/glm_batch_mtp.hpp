@@ -1256,10 +1256,15 @@ std::vector<Step> verify_mtp2_batch(
         if (!lanes[0].state) {
             throw std::invalid_argument("invalid GLM NextN batch lane state");
         }
-        return {verify_mtp2(w, trunk, params, lanes[0].cache, *lanes[0].state,
-                            lanes[0].tok0, lanes[0].draft1, lanes[0].position,
-                            lanes[0].context, lanes[0].eos, schedule,
-                            std::forward<Embed>(embed))};
+        try {
+            return {verify_mtp2(w, trunk, params, lanes[0].cache, *lanes[0].state,
+                                lanes[0].tok0, lanes[0].draft1, lanes[0].position,
+                                lanes[0].context, lanes[0].eos, schedule,
+                                std::forward<Embed>(embed))};
+        } catch (const NonFiniteLogits&) {
+            invalidate(*lanes[0].state);
+            return {{{0, 0}, 0, no_draft}};
+        }
     }
 
     if (mx::default_device() != mx::Device::gpu) {
@@ -1377,31 +1382,31 @@ std::vector<Step> verify_mtp2_batch(
             }
         }
 
+        std::array<bool, 4> finite{};
         std::array<uint32_t, 4> next_tok{};
         std::array<uint32_t, 4> row1_tok{};
         if (use_device_readout) {
             const auto* words = readout.data<uint32_t>();
             for (size_t n = 0; n < width; ++n) {
                 const auto* lw = words + 4 * n;
-                if (!lw[0] || !lw[2]) {
-                    throw std::runtime_error("non-finite GLM NextN verification logits");
-                }
+                finite[n] = lw[0] && lw[2];
                 next_tok[n] = lw[1];
                 row1_tok[n] = lw[3];
             }
         } else {
             const auto* values = host_scores->data<float>();
-            if (!std::all_of(values, values + total_rows * vocabulary,
-                             [](float v) { return std::isfinite(v); })) {
-                throw std::runtime_error("non-finite GLM NextN verification logits");
-            }
             const auto pick = [&](int row) {
                 const auto* start = values + row * vocabulary;
                 return static_cast<uint32_t>(std::max_element(start, start + vocabulary) - start);
             };
             for (size_t n = 0; n < width; ++n) {
-                next_tok[n] = pick(static_cast<int>(2 * n));
-                row1_tok[n] = pick(static_cast<int>(2 * n + 1));
+                const auto* pair = values + 2 * n * vocabulary;
+                finite[n] = std::all_of(pair, pair + 2 * vocabulary,
+                                       [](float v) { return std::isfinite(v); });
+                if (finite[n]) {
+                    next_tok[n] = pick(static_cast<int>(2 * n));
+                    row1_tok[n] = pick(static_cast<int>(2 * n + 1));
+                }
             }
         }
 
@@ -1416,6 +1421,14 @@ std::vector<Step> verify_mtp2_batch(
 
         for (size_t n = 0; n < width; ++n) {
             const auto& lane = lanes[n];
+            if (!finite[n]) {
+                for (int i = 0; i < layers; ++i) {
+                    transaction::restore(lane.cache[i], before[n][i]);
+                }
+                restore(*lane.state, head_before[n]);
+                invalidate(*lane.state);
+                continue;
+            }
             const auto terminal = [&](uint32_t token) {
                 return std::find(lane.eos.begin(), lane.eos.end(), token) != lane.eos.end();
             };
@@ -1460,6 +1473,10 @@ std::vector<Step> verify_mtp2_batch(
         std::vector<Step> steps;
         steps.reserve(width);
         for (size_t n = 0; n < width; ++n) {
+            if (!finite[n]) {
+                steps.push_back({{0, 0}, 0, no_draft});
+                continue;
+            }
             auto& st = *lanes[n].state;
             ++st.stats.verify_steps;
             st.stats.accepted += lane_accepted[n];

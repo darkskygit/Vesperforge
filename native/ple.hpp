@@ -506,11 +506,12 @@ struct MappedSource {
     const void* tables = nullptr;
     size_t shard_rows = 0;
     PackRows pack = nullptr;
-    // Row geometry: width 160 or 128. A zero group size denotes raw GGUF rows.
+    // Affine sources use the group size and bit width. Raw sources use a GGUF encoding.
     int head_width = ple_detail::head_width;
     int group_size = 32;
-    int bits = 4; // GGUF encoding when group_size is zero.
+    int bits = 4;
     PrefetchRows prefetch = nullptr;
+    std::optional<gguf::Encoding> gguf_encoding;
 
     explicit operator bool() const { return pack != nullptr; }
 };
@@ -537,8 +538,8 @@ inline Array mapped_embeddings(const MappedSource& source, std::span<const uint3
         ++mapped_calls;
     };
 
-    if (group_size == 0) {
-        const auto encoding = static_cast<gguf::Encoding>(bits);
+    if (source.gguf_encoding) {
+        const auto encoding = *source.gguf_encoding;
         const auto format = gguf::layout(encoding);
         const bool nonlinear = encoding == gguf::Encoding::iq4_nl;
         if (format.columns != 32 || (!nonlinear && format.bits == 0) ||

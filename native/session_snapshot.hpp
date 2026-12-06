@@ -12,8 +12,8 @@
 //
 // Import rebuilds every buffer from these bytes into a reset session. The restored session
 // then holds the same bits as the session that wrote the snapshot, so later chunks give the
-// same outputs when they run at the same boundaries. Buffers keep their capacity, because
-// kernels read the strides of the whole buffer. Derived state (the FP32 index mirror, PLE
+// same outputs when they run at the same boundaries. Buffers keep their capacity up to
+// the importing session's lease when one applies. Derived state (the FP32 index mirror, PLE
 // hash tables, fused expert bindings) is rebuilt on demand and is not stored.
 //
 // Record layout (little endian):
@@ -555,13 +555,14 @@ struct Staged {
 struct ImportOp {
     Reader anchor;
     std::vector<Staged>& staged;
+    int context_limit;
     size_t field = 0;
 
     void rows(Rows rows) {
         require(anchor.get<uint8_t>() == 'R', "the record lists another field");
         const bool present = anchor.get<uint8_t>() != 0;
         const int count = anchor.get<int32_t>();
-        const int capacity = anchor.get<int32_t>();
+        const int saved_capacity = anchor.get<int32_t>();
         const int mode = anchor.get<int32_t>();
         require(field < staged.size(), "the record has more fields than the session");
         auto& stage = staged[field++];
@@ -572,7 +573,11 @@ struct ImportOp {
         }
         require(stage.data && stage.filled == count && stage.shape[rows.axis] == count,
                 "the blocks do not cover the anchor rows");
-        require(capacity >= count, "a buffer is smaller than its rows");
+        require(saved_capacity >= count, "a buffer is smaller than its rows");
+        const int capacity = context_limit > 0
+            ? std::min(saved_capacity, 1 + (context_limit - 1) / rows.map.stride)
+            : saved_capacity;
+        require(capacity >= count, "a buffer exceeds the session context");
         auto shape = stage.shape;
         Array value(std::move(*stage.data), shape, *stage.dtype);
         stage.data.reset();
@@ -638,7 +643,8 @@ inline void stage_block(std::span<const uint8_t> record, int64_t end, int64_t le
 // Rebuild a reset session at `length` tokens from its blocks (in order) and its anchor.
 template<class S>
 void import_session(S& session, int64_t length, std::span<const std::span<const uint8_t>> blocks,
-                    std::span<const uint8_t> anchor) {
+                    std::span<const uint8_t> anchor, int context_limit = 0) {
+    require(context_limit == 0 || length <= context_limit, "the snapshot exceeds the session context");
     require(length > 0 && length % block_tokens == 0, "the length must be a positive multiple of 256");
     require(static_cast<int64_t>(blocks.size()) * block_tokens == length, "every block up to the length is needed");
     LayoutOp layout;
@@ -647,7 +653,7 @@ void import_session(S& session, int64_t length, std::span<const std::span<const 
     for (size_t k = 0; k < blocks.size(); ++k) {
         stage_block(blocks[k], static_cast<int64_t>(k + 1) * block_tokens, length, layout, staged);
     }
-    ImportOp op{Reader(anchor), staged};
+    ImportOp op{Reader(anchor), staged, context_limit};
     require(op.anchor.get<uint32_t>() == anchor_magic && op.anchor.get<uint32_t>() == version,
             "not an anchor record");
     require(op.anchor.get<uint64_t>() == static_cast<uint64_t>(length), "the anchor has another length");

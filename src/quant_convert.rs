@@ -15,7 +15,8 @@ use std::{
     collections::BTreeMap,
     ffi::{CString, c_char, c_void},
     fs,
-    io::Write,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
@@ -692,16 +693,17 @@ fn hash_job(hasher: &mut Sha256, job: &Job) {
 
 /// The cache directory for `path`, `quant`, `accepts` and `target`: a SHA-256 over the
 /// conversion recipe, quantization settings, tensor selection plan, checkpoint configuration,
-/// shard headers and deterministic weight payload bytes.
+/// shard headers and full shard payload digests.
 fn cache_key(
     path: &Path,
     quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
     host_bytes: u64,
+    cache: Option<&Path>,
 ) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"vf-quant-cache-v2\0");
+    hasher.update(b"vf-quant-cache-v3\0");
     hasher.update(target.name().as_bytes());
     hasher.update(&[0]);
     if target == Target::Auto {
@@ -740,7 +742,18 @@ fn cache_key(
     }
     let (reader, files) = Reader::open(path)?;
     let tensors = reader.tensors();
-    for (file, source) in files.iter().zip(&reader.shards) {
+    let shard_paths: Vec<PathBuf> = files.iter().map(|file| path.join(file)).collect();
+    let regions: Vec<_> = shard_paths
+        .iter()
+        .zip(&reader.shards)
+        .map(|(shard_path, source)| {
+            let header = source.header();
+            crate::weight_digest::Region::new(shard_path, header.data_start, header.file_len)
+        })
+        .collect();
+    let shard_digests = crate::weight_digest::digest_regions(&regions, cache)
+        .map_err(|err| err.to_string())?;
+    for ((file, source), digest) in files.iter().zip(&reader.shards).zip(shard_digests) {
         hasher.update(file.as_bytes());
         hasher.update(&[0]);
         let header = source.header();
@@ -759,8 +772,7 @@ fn cache_key(
             hasher.update(&[u8::from(accepts(name))]);
             hash_optional_str(&mut hasher, canonical(name, accepts).as_deref());
         }
-        crate::session_cache::hash_safetensors_shard_body(&path.join(file), header, &mut hasher)
-            .map_err(|err| err.to_string())?;
+        hasher.update(&digest);
     }
     let plan = plan(quant, &tensors, accepts)?;
     hasher.update(&plan.sizes.kept.to_le_bytes());
@@ -810,6 +822,9 @@ fn converted_config(raw: &Value, layouts: &Layouts) -> Value {
     config
 }
 
+const STAGING_MARKER: &str = ".vf-quant-staging";
+const STAGING_MAGIC: &str = "vf-quant-staging-v1";
+
 struct TempWork(Option<PathBuf>);
 
 impl TempWork {
@@ -820,7 +835,19 @@ impl TempWork {
             let seq = WORK_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = cache.join(format!("{key}.partial.{pid}.{seq}"));
             match fs::create_dir(&dir) {
-                Ok(()) => return Ok(Self(Some(dir))),
+                Ok(()) => {
+                    let guard = Self(Some(dir.clone()));
+                    let marker = dir.join(STAGING_MARKER);
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&marker)
+                        .map_err(|err| format!("{}: {err}", marker.display()))?;
+                    file.write_all(format!("{STAGING_MAGIC}\n{pid}\n{seq}\n").as_bytes())
+                        .and_then(|()| file.sync_all())
+                        .map_err(|err| format!("{}: {err}", marker.display()))?;
+                    return Ok(guard);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(format!("{}: {err}", dir.display())),
             }
@@ -844,17 +871,64 @@ impl Drop for TempWork {
     }
 }
 
-/// Remove abandoned `{key}.partial.{pid}.{seq}` staging directories whose owning process is
-/// no longer running, leaving active concurrent conversions untouched.
+fn is_valid_staging_dir_name(name: &str) -> Option<libc::pid_t> {
+    let (key, rest) = name.split_once(".partial.")?;
+    if key.len() != 64 || !key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let (pid_str, seq_str) = rest.split_once('.')?;
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || pid_str.starts_with('0')
+    {
+        return None;
+    }
+    let pid = pid_str.parse::<libc::pid_t>().ok().filter(|&p| p > 0)?;
+    if seq_str.is_empty()
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+        || (seq_str.len() > 1 && seq_str.starts_with('0'))
+        || seq_str.parse::<u64>().is_err()
+    {
+        return None;
+    }
+    Some(pid)
+}
+
+fn has_valid_staging_marker(dir: &Path) -> bool {
+    let marker = dir.join(STAGING_MARKER);
+    let Ok(meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&marker)
+    else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    buf.split(|&b| b == b'\n').next() == Some(STAGING_MAGIC.as_bytes())
+}
+
+/// Remove abandoned `{key}.partial.{pid}.{seq}` staging directories whose name, staging
+/// marker file and exited owning process confirm ownership by this converter.
 fn sweep_stale_partials(cache: &Path) {
     let Ok(entries) = fs::read_dir(cache) else { return };
     for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else { continue };
+        if !file_type.is_dir() {
+            continue;
+        }
         let name = entry.file_name();
         let Some(text) = name.to_str() else { continue };
-        let Some((_, rest)) = text.rsplit_once(".partial.") else { continue };
-        let Some((pid_str, _)) = rest.split_once('.') else { continue };
-        let Ok(pid) = pid_str.parse::<libc::pid_t>() else { continue };
-        if pid <= 0 {
+        let Some(pid) = is_valid_staging_dir_name(text) else { continue };
+        if !has_valid_staging_marker(&entry.path()) {
             continue;
         }
         let alive = unsafe { libc::kill(pid, 0) == 0 }
@@ -875,7 +949,7 @@ pub fn cached(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let key = cache_key(path, quant, accepts, target, host_bytes)?;
+    let key = cache_key(path, quant, accepts, target, host_bytes, Some(cache))?;
     let done = cache.join(&key);
     if done.join("READY").is_file() {
         return Ok(done);
@@ -928,6 +1002,7 @@ pub fn cached(
     match fs::rename(&work, &done) {
         Ok(()) => {
             work_guard.keep();
+            let _ = fs::remove_file(done.join(STAGING_MARKER));
             Ok(done)
         }
         Err(err) => {
@@ -1501,6 +1576,7 @@ mod tests {
             let published = &outputs[0];
             assert!(outputs.iter().all(|path| path == published));
             assert!(published.join("READY").is_file());
+            assert!(!published.join(STAGING_MARKER).exists());
             let published_ino = fs::metadata(published).unwrap().ino();
             let tensors = read_cache(published);
             assert!(tensors.contains_key("language_model.model.layers.0.self_attn.q_proj.weight"));
@@ -1518,6 +1594,126 @@ mod tests {
             assert_eq!(fs::metadata(&again).unwrap().ino(), published_ino);
 
             let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn quant_convert_cache_key_catches_interior_byte_edit_and_mtime_rollback() {
+            use std::io::{Seek, SeekFrom};
+            use std::os::unix::fs::MetadataExt;
+
+            // Single > 8 MiB tensor whose interior 5 MiB offset sits far from shard edges.
+            let (rows, cols) = (256usize, 40_960usize);
+            let dir = scratch("large-edit");
+            let cache = scratch("large-edit-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let cfg = json!({
+                "model_type": "synthetic",
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+            });
+            let codes = vec![0x38u8; rows * cols];
+            let scales = floats(&vec![0.01; (rows / 128) * (cols / 128)]);
+            let shards = vec![vec![
+                tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[rows, cols], codes),
+                tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[rows / 128, cols / 128], scales),
+            ]];
+            write_checkpoint(&dir, cfg, shards);
+
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let baseline = cache_key(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, Some(&cache)).unwrap();
+
+            let shard_path = dir.join("model-00001-of-00001.safetensors");
+            let header = crate::moss_lora::SafetensorsHeader::read(&shard_path).unwrap();
+            let before = fs::metadata(&shard_path).unwrap();
+            let old_mtime = before.modified().unwrap();
+            let old_ctime = (before.ctime(), before.ctime_nsec());
+
+            // Modify 1 byte at ~5 MiB inside the tensor data region and restore old mtime.
+            let target_offset = header.data_start + 5 * 1024 * 1024 + 37;
+            let mut file = fs::OpenOptions::new().read(true).write(true).open(&shard_path).unwrap();
+            file.seek(SeekFrom::Start(target_offset)).unwrap();
+            file.write_all(&[0x38 ^ 0x01]).unwrap();
+            file.flush().unwrap();
+            file.set_modified(old_mtime).unwrap();
+            drop(file);
+
+            let after = fs::metadata(&shard_path).unwrap();
+            assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
+            assert_ne!((after.ctime(), after.ctime_nsec()), old_ctime);
+
+            let edited = cache_key(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, Some(&cache)).unwrap();
+            assert_ne!(edited, baseline);
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
+        }
+
+        #[test]
+        fn sweep_stale_partials_requires_marker_strict_name_and_dead_pid() {
+            let cache = scratch("sweep-ownership");
+            let _ = fs::remove_dir_all(&cache);
+            fs::create_dir_all(&cache).unwrap();
+
+            let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+            let dead_pid = child.id() as libc::pid_t;
+            let status = child.wait().unwrap();
+            assert!(status.success());
+            let still_alive = unsafe { libc::kill(dead_pid, 0) == 0 }
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            assert!(!still_alive, "reaped child pid must report ESRCH");
+
+            let key_a = "0".repeat(64);
+            let key_b = "1".repeat(64);
+            let live_pid = std::process::id();
+
+            let owned_dead = cache.join(format!("{key_a}.partial.{dead_pid}.0"));
+            let no_marker = cache.join(format!("{key_b}.partial.{dead_pid}.0"));
+            let bad_key = cache.join(format!("not-hex-key.partial.{dead_pid}.0"));
+            let bad_seq = cache.join(format!("{key_a}.partial.{dead_pid}.badseq"));
+            let symlink_marker = cache.join(format!("{key_a}.partial.{dead_pid}.1"));
+            let wrong_magic = cache.join(format!("{key_a}.partial.{dead_pid}.2"));
+            let owned_live = cache.join(format!("{key_a}.partial.{live_pid}.0"));
+
+            for dir in [
+                &owned_dead,
+                &no_marker,
+                &bad_key,
+                &bad_seq,
+                &symlink_marker,
+                &wrong_magic,
+                &owned_live,
+            ] {
+                fs::create_dir_all(dir).unwrap();
+            }
+
+            let valid_body = format!("{STAGING_MAGIC}\n{dead_pid}\n0\n");
+            fs::write(owned_dead.join(STAGING_MARKER), &valid_body).unwrap();
+            fs::write(bad_key.join(STAGING_MARKER), &valid_body).unwrap();
+            fs::write(bad_seq.join(STAGING_MARKER), &valid_body).unwrap();
+            fs::write(wrong_magic.join(STAGING_MARKER), "other-tool-v1\n").unwrap();
+            fs::write(
+                owned_live.join(STAGING_MARKER),
+                format!("{STAGING_MAGIC}\n{live_pid}\n0\n"),
+            )
+            .unwrap();
+
+            let outside_marker = cache.join("outside-marker");
+            fs::write(&outside_marker, &valid_body).unwrap();
+            std::os::unix::fs::symlink(&outside_marker, symlink_marker.join(STAGING_MARKER)).unwrap();
+
+            sweep_stale_partials(&cache);
+
+            assert!(!owned_dead.exists(), "owned dead staging dir must be removed");
+            assert!(no_marker.is_dir(), "unmarked partial dir must stay");
+            assert!(bad_key.is_dir(), "non-hex key dir must stay");
+            assert!(bad_seq.is_dir(), "non-numeric seq dir must stay");
+            assert!(symlink_marker.is_dir(), "symlink marker dir must stay");
+            assert!(wrong_magic.is_dir(), "foreign marker dir must stay");
+            assert!(owned_live.is_dir(), "live process staging dir must stay");
+
             let _ = fs::remove_dir_all(&cache);
         }
     }

@@ -320,7 +320,7 @@ impl Geometry {
             || self.max_position_embeddings == 0
             || (!gguf && self.max_position_embeddings > 1_048_576)
         {
-            return Err(TextError(
+            return Err(TextError::other(
                 "unsupported GLM-5.3-Flash checkpoint geometry".into(),
             ));
         }
@@ -364,7 +364,7 @@ pub(crate) fn mtp_eos(
 ) -> Result<Vec<u32>, TextError> {
     let read = |name: &str| -> Result<serde_json::Value, TextError> {
         let file = path.join(name);
-        let error = |e: &dyn std::fmt::Display| TextError(format!("{}: {e}", file.display()));
+        let error = |e: &dyn std::fmt::Display| TextError::other(format!("{}: {e}", file.display()));
         match fs::read(&file) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| error(&e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
@@ -382,7 +382,7 @@ pub(crate) fn mtp_eos(
             } else {
                 serde_json::from_value(value.clone()).map(|id| vec![id])
             };
-            eos = ids.map_err(|e| TextError(format!("invalid GLM eos_token_id: {e}")))?;
+            eos = ids.map_err(|e| TextError::other(format!("invalid GLM eos_token_id: {e}")))?;
             if !eos.is_empty() {
                 break;
             }
@@ -394,17 +394,17 @@ pub(crate) fn mtp_eos(
         let token = token
             .as_str()
             .or_else(|| token["content"].as_str())
-            .ok_or_else(|| TextError("GLM NextN requires a checkpoint EOS token".into()))?;
+            .ok_or_else(|| TextError::other("GLM NextN requires a checkpoint EOS token".into()))?;
         let tokenizer = tokenizers::Tokenizer::from_file(path.join("tokenizer.json"))
-            .map_err(|e| TextError(format!("load tokenizer for GLM EOS: {e}")))?;
+            .map_err(|e| TextError::other(format!("load tokenizer for GLM EOS: {e}")))?;
         eos.push(
             tokenizer
                 .token_to_id(token)
-                .ok_or_else(|| TextError("GLM EOS token is missing from the vocabulary".into()))?,
+                .ok_or_else(|| TextError::other("GLM EOS token is missing from the vocabulary".into()))?,
         );
     }
     if eos.iter().any(|id| *id as usize >= vocab_size) {
-        return Err(TextError("GLM EOS ID exceeds checkpoint vocabulary".into()));
+        return Err(TextError::other("GLM EOS ID exceeds checkpoint vocabulary".into()));
     }
     Ok(eos)
 }

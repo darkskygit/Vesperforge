@@ -40,7 +40,7 @@ use vesperforge::{
 use vf_serve::{
     App,
     backend::{
-        ContextScope, ContextStoreBackend, LaneBudget, Memory, Model, PreparedText, Result,
+        ContextScope, ContextStoreBackend, Fault, LaneBudget, Memory, Model, PreparedText, Result,
         TextEngineBackend, TextRequest, TextRun, TextStep,
     },
     config::Config,
@@ -192,6 +192,10 @@ impl TextRun for SingleStepRun {
         })
     }
 
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        Err(fault)
+    }
+
     fn interrupt(&mut self) -> E {
         E::Interrupted {
             output_tokens: 0,
@@ -267,6 +271,7 @@ async fn native_context_store_and_native_images_end_to_end_over_loopback() {
             budget,
             Duration::from_millis(200),
             || 16 << 30,
+            Memory::default(),
             Memory::default(),
             TextOptions { stall_limit: Duration::from_secs(30) },
             || Ok(Box::new(support::Mock::new().0)),
@@ -566,6 +571,7 @@ async fn text_server(checkpoint: &std::path::Path, database: &std::path::Path, c
         Duration::from_millis(200),
         || 512 << 30,
         text.resident_memory(),
+        text.minimum_resident_memory(),
         TextOptions { stall_limit: Duration::from_secs(30) },
         move || init.start_device(None, None, 4),
     )

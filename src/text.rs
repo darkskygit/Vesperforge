@@ -186,11 +186,34 @@ fn host_memory_bytes() -> Option<u64> {
 }
 
 #[derive(Clone, Debug)]
-pub struct TextError(pub(crate) String);
+pub struct TextError {
+    kind: TextErrorKind,
+    message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextErrorKind {
+    ContextLimit,
+    Other,
+}
+
+impl TextError {
+    pub fn kind(&self) -> TextErrorKind {
+        self.kind
+    }
+
+    pub(crate) fn other(message: String) -> Self {
+        Self { kind: TextErrorKind::Other, message }
+    }
+
+    pub(crate) fn context_limit(message: String) -> Self {
+        Self { kind: TextErrorKind::ContextLimit, message }
+    }
+}
 
 impl fmt::Display for TextError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        output.write_str(&self.0)
+        output.write_str(&self.message)
     }
 }
 
@@ -198,7 +221,7 @@ impl std::error::Error for TextError {}
 
 impl From<&str> for TextError {
     fn from(message: &str) -> Self {
-        Self(message.into())
+        Self::other(message.into())
     }
 }
 
@@ -208,11 +231,15 @@ pub struct TextOutput {
     pub logits: Vec<f32>,
 }
 
+/// Most trunk rows one MTP verification step checks: the head's draft pair plus copy rows
+/// from the session's own history. A step commits at most this many tokens.
+pub const MTP_VERIFY_ROWS: usize = 8;
+
 /// Result of one MTP verification step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MtpStep {
     /// Committed tokens in output order. Only the first `count` are valid.
-    pub tokens: [u32; 2],
+    pub tokens: [u32; MTP_VERIFY_ROWS],
     pub count: usize,
     /// Head proposal for the token after the last committed one.
     pub draft: u32,
@@ -243,7 +270,7 @@ pub struct MtpStats {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NativeMtpStep {
-    tokens: [u32; 2],
+    tokens: [u32; MTP_VERIFY_ROWS],
     count: u32,
     draft: u32,
 }
@@ -271,30 +298,30 @@ struct MtpLaneFacts {
 /// consumed count (as `TextSession::mtp_verify` does); the Qwen families by the next position.
 fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchRoute, Vec<i32>), TextError> {
     if !(1..=4).contains(&lanes.len()) {
-        return Err(TextError("batched MTP verification needs 1 to 4 sessions".into()));
+        return Err(TextError::other("batched MTP verification needs 1 to 4 sessions".into()));
     }
     if lanes.iter().any(|lane| !lane.ready || !lane.exact) {
-        return Err(TextError("MTP lanes must be ready exact sessions of one model".into()));
+        return Err(TextError::other("MTP lanes must be ready exact sessions of one model".into()));
     }
-    let overflow = || TextError("text position overflow".into());
+    let overflow = || TextError::context_limit("text position overflow".into());
     let route = match kind {
         ModelKind::FlashNext | ModelKind::Qwen4Moe35B => MtpBatchRoute::Flash,
         ModelKind::Qwen27 => MtpBatchRoute::Qwen27,
         ModelKind::Glm53 => {
             let flags = lanes[0].glm_schedule
-                .ok_or_else(|| TextError("GLM NextN lanes need a decode schedule".into()))?;
+                .ok_or_else(|| TextError::other("GLM NextN lanes need a decode schedule".into()))?;
             if lanes.iter().any(|lane| lane.glm_schedule != Some(flags)) {
-                return Err(TextError("GLM NextN lanes must use one decode schedule".into()));
+                return Err(TextError::other("GLM NextN lanes must use one decode schedule".into()));
             }
             MtpBatchRoute::Glm { flags }
         }
-        ModelKind::Moss => return Err(TextError("MOSS has no text sessions".into())),
+        ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
         MtpBatchRoute::Glm { .. } => {
             let end = lane.consumed.checked_add(2).ok_or_else(overflow)?;
             if end > lane.context_len {
-                return Err(TextError(format!(
+                return Err(TextError::context_limit(format!(
                     "text input exceeds session context length {}",
                     lane.context_len
                 )));
@@ -328,6 +355,8 @@ pub struct TextModel {
     low_watermark_bytes: u64,
     has_standby_tables: bool,
     resident_tables_evicted: AtomicBool,
+    streamed_table_bytes: u64,
+    evicted_table_bytes: AtomicU64,
     last_memory_probe_ns: AtomicU64,
     last_kv_probe_bucket: AtomicU64,
     glm_prefill_width: Option<usize>,
@@ -399,11 +428,11 @@ impl TextModel {
         &self,
         sessions: &mut [&mut TextSession<'_>],
     ) -> Result<Vec<CohortPrefill>, TextError> {
-        let plan = sessions.first().ok_or_else(|| TextError("empty prefill cohort".into()))?.plan;
+        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         if sessions.len() > 4 || sessions.iter().any(|s| {
             !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
         }) {
-            return Err(TextError("cohort prefill needs up to four pending sessions with one plan".into()));
+            return Err(TextError::other("cohort prefill needs up to four pending sessions with one plan".into()));
         }
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
@@ -432,7 +461,7 @@ impl TextModel {
         &self,
         sessions: &mut [&mut TextSession<'_>],
     ) -> Result<Vec<CohortPrefill>, TextError> {
-        let plan = sessions.first().ok_or_else(|| TextError("empty prefill cohort".into()))?.plan;
+        let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::Glm53 => {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
@@ -518,7 +547,7 @@ impl TextModel {
         sessions: &mut [&mut TextSession<'_>],
     ) -> Result<Option<Vec<u32>>, TextError> {
         let Some((rows, complete)) = sessions.first().and_then(|s| s.next_prefill_chunk()) else {
-            return Err(TextError("no batch prefill chunk is available".into()));
+            return Err(TextError::other("no batch prefill chunk is available".into()));
         };
         let plan = sessions[0].plan;
         if self.kind != ModelKind::Qwen27 || !(2..=4).contains(&sessions.len()) || !(2..=1024).contains(&rows)
@@ -527,7 +556,7 @@ impl TextModel {
                     || s.plan != plan
             })
         {
-            return Err(TextError("batch prefill needs equal Dense Qwen chunks".into()));
+            return Err(TextError::other("batch prefill needs equal Dense Qwen chunks".into()));
         }
         let lanes: Vec<_> = sessions.iter().map(|s| {
             let p = s.pending_prefill.as_ref().expect("validated prefill");
@@ -662,7 +691,7 @@ impl TextModel {
     pub fn load_gguf_prompt(
         path: &Path, checkpoint: &gguf::Checkpoint, cache: Option<&Path>, sparse_nax: bool, mtp: bool,
     ) -> Result<Self, TextError> {
-        let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Any };
+        let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(1) };
         Self::load_checkpoint_source(path, mode, mtp, AutoMtp::OFF, |_| Ok(()), Some(checkpoint), cache)
     }
 
@@ -678,13 +707,13 @@ impl TextModel {
         let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
         if is_glm {
             if matches!(mode, LoadMode::FlashBatch) {
-                return Err(TextError("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
+                return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
             }
-            before_weights(false).map_err(|err| TextError(err.to_string()))?;
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
             return Self::load_glm(path, raw, matches!(mode, LoadMode::GlmSparseNax), mtp, gguf, cache);
         }
         if matches!(mode, LoadMode::GlmSparseNax) {
-            return Err(TextError("--glm-sparse-nax requires a GLM checkpoint".into()));
+            return Err(TextError::other("--glm-sparse-nax requires a GLM checkpoint".into()));
         }
         let quantization = Quantization::from_config(&raw)
             .map_err(|err| file_error(&path.join("config.json"), err))?;
@@ -705,7 +734,7 @@ impl TextModel {
             })
         }, gguf::Checkpoint::has_mtp));
         if matches!(mode, LoadMode::FlashBatch) && !flash_next {
-            return Err(TextError("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
+            return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
         }
         let eos = cfg.primary_eos()?;
         let plan = if gguf.is_some() { cfg.gguf_layer_plan(family)? } else { cfg.layer_plan(family)? };
@@ -713,7 +742,7 @@ impl TextModel {
         let flash = &text.flash;
         let quant = &quantization;
         let defaults = quant.native_defaults();
-        before_weights(flash_next).map_err(|err| TextError(err.to_string()))?;
+        before_weights(flash_next).map_err(|err| TextError::other(err.to_string()))?;
 
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
@@ -733,6 +762,7 @@ impl TextModel {
                 cap,
             )
         })?;
+        unsafe { vf_text_model_set_max_context(native, text.max_position_embeddings) };
         let model = Self {
             native: NonNull::new(native).expect("successful native model creation"),
             routing: KernelRouting::from_env(),
@@ -745,6 +775,8 @@ impl TextModel {
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
             resident_tables_evicted: AtomicBool::new(true),
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
@@ -862,7 +894,7 @@ impl TextModel {
         let width = env::var("VESPERFORGE_GLM_PREFILL_CHUNK").ok();
         let width = crate::glm53::prefill_width(width.as_deref());
         if sparse_nax && width != 1024 && width != 2048 {
-            return Err(TextError(
+            return Err(TextError::other(
                 "--glm-sparse-nax requires a GLM prefill chunk of 1024 or 2048".into(),
             ));
         }
@@ -870,6 +902,7 @@ impl TextModel {
         native_call(|err, cap| unsafe {
             vf_glm_model_new(defaults.group_size, defaults.bits, defaults.mode.code(), &mut native, err, cap)
         })?;
+        unsafe { vf_text_model_set_max_context(native, cfg.text_config.max_position_embeddings) };
         let model = Self {
             native: NonNull::new(native).expect("successful GLM model creation"),
             routing: KernelRouting::from_env(),
@@ -883,6 +916,8 @@ impl TextModel {
             low_watermark_bytes: engram_stream::low_watermark_bytes(),
             has_standby_tables: false,
             resident_tables_evicted: AtomicBool::new(true),
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             mtp,
@@ -977,6 +1012,9 @@ impl TextModel {
         if !loaded && !loaded_full {
             checkpoint.load_weights(model, self.mtp, stream_at_load)?;
         }
+        if stream_at_load {
+            self.streamed_table_bytes = checkpoint.resident_ple_bytes();
+        }
         if let Some(engine) = standby {
             if stream_at_load {
                 engine.activate();
@@ -1040,7 +1078,7 @@ impl TextModel {
                     &accepts,
                     options.target,
                     host,
-                    &mut |batch| model.adopt(batch).map_err(|err| err.0),
+                    &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
                 .map_err(|err| file_error(path, err))?;
                 model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
@@ -1094,7 +1132,7 @@ impl TextModel {
             }
             let layouts = quant
                 .packed_layouts(shards.values().flatten().map(String::as_str))
-                .map_err(TextError)?;
+                .map_err(TextError::other)?;
             let conversion_target = if hf_convert {
                 index.metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
             } else {
@@ -1167,6 +1205,9 @@ impl TextModel {
             } else {
                 false
             };
+            if stream_at_load {
+                model.streamed_table_bytes = table_bytes;
+            }
             if let Some(table) = glm_standby {
                 if stream_at_load {
                     table.activate();
@@ -1202,7 +1243,7 @@ impl TextModel {
                 }
             }
         } else if needs_index {
-            return Err(TextError(
+            return Err(TextError::other(
                 "GLM checkpoint requires a SafeTensors shard index".into(),
             ));
         } else {
@@ -1211,7 +1252,7 @@ impl TextModel {
                 .map_err(|err| file_error(&shard, err))?;
             let layouts = quant
                 .packed_layouts(header.tensors.keys().map(String::as_str).filter(|name| accepts(name)))
-                .map_err(TextError)?;
+                .map_err(TextError::other)?;
             model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
                 None,
                 defaults,
@@ -1250,6 +1291,7 @@ impl TextModel {
                         crate::bench_memory::wired_limits(),
                     );
                     if stream_at_load {
+                        model.streamed_table_bytes = table_bytes;
                         engine.activate();
                         if let Some(keys) = file_keys {
                             names.extend(keys.into_iter().filter(|name| {
@@ -1331,6 +1373,7 @@ impl TextModel {
                     binding.head_width,
                     binding.group_size,
                     binding.bits,
+                    binding.gguf_encoding.map_or(u32::MAX, |encoding| encoding as u32),
                     binding.pack,
                     binding.prefetch,
                     active,
@@ -1344,6 +1387,21 @@ impl TextModel {
         &self,
         force_probe: bool,
         projected_tokens: usize,
+    ) -> Result<(), TextError> {
+        self.probe_resident_tables(
+            force_probe,
+            projected_tokens,
+            crate::bench_memory::live_memory_pressure,
+            crate::bench_memory::live_metal_headroom,
+        )
+    }
+
+    fn probe_resident_tables(
+        &self,
+        force_probe: bool,
+        projected_tokens: usize,
+        memory_pressure: impl FnOnce() -> Option<(u64, u64)>,
+        metal_headroom: impl FnOnce() -> Option<(u64, u64)>,
     ) -> Result<(), TextError> {
         if !self.has_standby_tables
             || self.resident_tables_evicted.load(Ordering::Acquire)
@@ -1366,7 +1424,7 @@ impl TextModel {
         if bucket_grew {
             self.last_kv_probe_bucket.store(bucket, Ordering::Relaxed);
         }
-        let host_tight = crate::bench_memory::live_memory_pressure().is_some_and(
+        let host_tight = memory_pressure().is_some_and(
             |(reclaimable, pressure)| {
                 engram_stream::should_evict_at_runtime(
                     self.stream_mode,
@@ -1379,7 +1437,7 @@ impl TextModel {
         let table_bytes = self.ple_tables.as_ref().map_or(0, |p| p.table_bytes())
             + self.glm_embedding.as_ref().map_or(0, |g| g.table_bytes());
         let metal_margin = table_bytes.clamp(8 << 30, 24 << 30);
-        let metal_tight = crate::bench_memory::live_metal_headroom().is_some_and(
+        let metal_tight = metal_headroom().is_some_and(
             |(allocated, recommended)| allocated.saturating_add(metal_margin) > recommended,
         );
         if host_tight || metal_tight {
@@ -1406,10 +1464,24 @@ impl TextModel {
             glm.activate();
         }
         let mut evicted = 0u64;
-        native_call(|err, cap| unsafe {
+        let result = native_call(|err, cap| unsafe {
             vf_text_evict_resident_tables(self.native.as_ptr(), &mut evicted, err, cap)
-        })?;
-        Ok(evicted)
+        });
+        self.evicted_table_bytes.fetch_add(evicted, Ordering::Release);
+        if result.is_err() {
+            self.resident_tables_evicted.store(false, Ordering::Release);
+        }
+        result.map(|()| evicted)
+    }
+
+    /// Checkpoint bytes omitted because the tables stream from the first forward call.
+    pub fn streamed_table_bytes(&self) -> u64 {
+        self.streamed_table_bytes
+    }
+
+    /// Take the bytes released by forwards and explicit eviction since the last read.
+    pub(crate) fn take_evicted_table_bytes(&self) -> u64 {
+        self.evicted_table_bytes.swap(0, Ordering::AcqRel)
     }
 
     /// Bytes currently held resident in `weights.tensors` for streamable PLE or GLM tables.
@@ -1459,7 +1531,7 @@ impl TextModel {
     /// Enable the Flash JSONL compute profile after acquiring a scoped allocator.
     pub fn enable_flash_batch_defaults(&mut self) -> Result<(), TextError> {
         if !self.is_flash_next() {
-            return Err(TextError(
+            return Err(TextError::other(
                 "Flash batch defaults require a Flash-Next checkpoint".into(),
             ));
         }
@@ -1490,7 +1562,7 @@ impl TextModel {
         health: &mut [VfHealth],
     ) -> Result<Vec<u32>, TextError> {
         if health.len() != lanes.len() {
-            return Err(TextError("one health record per lane is required".into()));
+            return Err(TextError::other("one health record per lane is required".into()));
         }
         self.decode_batch_readout(lanes, margins, Some(health))
     }
@@ -1512,7 +1584,7 @@ impl TextModel {
         health: Option<&mut [VfHealth]>,
     ) -> Result<Vec<u32>, TextError> {
         if !(self.is_flash_next() || self.kind == ModelKind::Qwen27 || self.is_glm()) || !(1..=4).contains(&lanes.len()) {
-            return Err(TextError(
+            return Err(TextError::other(
                 "batch decode needs 1 to 4 Flash-Next, Qwen 27B or GLM sessions".into(),
             ));
         }
@@ -1522,17 +1594,17 @@ impl TextModel {
         let mut max_projected = 0usize;
         for (session, token) in lanes.iter() {
             if !std::ptr::eq(session.model, self) || !session.ready {
-                return Err(TextError("decode lanes must be ready sessions of one model".into()));
+                return Err(TextError::other("decode lanes must be ready sessions of one model".into()));
             }
             if session.plan != plan {
-                return Err(TextError("decode lanes must share one precision plan".into()));
+                return Err(TextError::other("decode lanes must share one precision plan".into()));
             }
             if session.glm_decode_schedule != glm_schedule {
-                return Err(TextError("GLM decode lanes must use one schedule".into()));
+                return Err(TextError::other("GLM decode lanes must use one schedule".into()));
             }
             session.check_ids(&[*token], session.consumed)?;
             session.next_position.checked_add(1)
-                .ok_or_else(|| TextError("text position overflow".into()))?;
+                .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
             max_projected = max_projected.max(session.consumed + 1);
             inputs.push(NativeDecodeLane {
                 session: session.native.as_ptr(),
@@ -1578,20 +1650,21 @@ impl TextModel {
         Ok(output)
     }
 
-    /// Verify one drafted pair `(token, draft)` per lane in one trunk pass of two rows per
-    /// lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B and GLM NextN). Each lane commits exactly what
-    /// `TextSession::mtp_verify` commits for it alone.
+    /// Verify one drafted pair `(token, draft, max_rows)` per lane in one trunk pass of two rows
+    /// per lane (Flash-Next, Qwen4 MoE, Qwen3.8-27B and GLM NextN). Each lane commits exactly
+    /// what `TextSession::mtp_verify` commits for it alone. `max_rows` counts the tokens the
+    /// lane can still take. A single Flash lane uses it for copy rows.
     pub fn mtp_verify_batch(
         &self,
-        lanes: &mut [(&mut TextSession<'_>, u32, u32)],
+        lanes: &mut [(&mut TextSession<'_>, u32, u32, usize)],
     ) -> Result<Vec<MtpStep>, TextError> {
         if !self.mtp {
-            return Err(TextError("batched MTP verification needs a model loaded with its MTP head".into()));
+            return Err(TextError::other("batched MTP verification needs a model loaded with its MTP head".into()));
         }
         let mut facts = Vec::with_capacity(lanes.len());
-        for (session, token, draft) in lanes.iter() {
+        for (session, token, draft, _) in lanes.iter() {
             if !std::ptr::eq(session.model, self) {
-                return Err(TextError("MTP lanes must be sessions of one model".into()));
+                return Err(TextError::other("MTP lanes must be sessions of one model".into()));
             }
             facts.push(MtpLaneFacts {
                 ready: session.ready,
@@ -1604,22 +1677,28 @@ impl TextModel {
             session.check_ids(&[*token, *draft], session.consumed)?;
         }
         let (route, positions) = mtp_batch_route(self.kind, &facts)?;
+        let rows: Vec<usize> = lanes
+            .iter()
+            .map(|(session, _, _, max_rows)| session.verify_rows(*max_rows))
+            .collect();
         let max_projected = lanes
             .iter()
-            .map(|(s, _, _)| s.consumed + 2)
+            .zip(&rows)
+            .map(|((s, _, _, _), rows)| s.consumed + rows)
             .max()
             .unwrap_or(0);
         self.maybe_evict_resident_tables(false, max_projected)?;
-        let inputs: Vec<_> = lanes.iter().zip(positions).map(|((session, token, draft), position)| {
+        let inputs: Vec<_> = lanes.iter().zip(positions).zip(&rows).map(|(((session, token, draft, _), position), rows)| {
             NativeMtpLane {
                 session: session.native.as_ptr(),
                 tok0: *token,
                 draft1: *draft,
                 position,
+                max_rows: *rows as u32,
             }
         }).collect();
-        let mut steps = vec![NativeMtpStep { tokens: [0; 2], count: 0, draft: 0 }; lanes.len()];
-        for (session, _, _) in lanes.iter_mut() {
+        let mut steps = vec![NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 }; lanes.len()];
+        for (session, _, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
         native_call(|err, cap| unsafe {
@@ -1632,7 +1711,7 @@ impl TextModel {
                 ),
             }
         })?;
-        Ok(lanes.iter_mut().zip(steps).map(|((session, _, _), step)| {
+        Ok(lanes.iter_mut().zip(steps).map(|((session, _, _, _), step)| {
             let count = step.count as usize;
             session.consumed += count;
             session.next_position += count as i32;
@@ -1692,7 +1771,7 @@ impl TextModel {
 
     pub fn session(&self, context_len: usize) -> Result<TextSession<'_>, TextError> {
         if !(1..=self.max_context).contains(&context_len) {
-            return Err(TextError(format!(
+            return Err(TextError::context_limit(format!(
                 "context length must be within 1..={}",
                 self.max_context
             )));
@@ -2129,7 +2208,7 @@ impl TextSession<'_> {
 
     /// Select the precision plan for later calls. Prefill calls drop decode-only knobs.
     pub fn set_plan(&mut self, plan: Plan) -> Result<(), TextError> {
-        self.plan = plan.validate().map_err(TextError)?;
+        self.plan = plan.validate().map_err(TextError::other)?;
         Ok(())
     }
 
@@ -2151,10 +2230,10 @@ impl TextSession<'_> {
     /// overwritten states keep their current handles, so no cache bytes are copied.
     pub fn savepoint(&mut self) -> Result<SavepointId, TextError> {
         if !self.ready || self.pending_prefill.is_some() {
-            return Err(TextError("a savepoint needs a ready session".into()));
+            return Err(TextError::other("a savepoint needs a ready session".into()));
         }
         if self.savepoints.len() >= MAX_SAVEPOINT_DEPTH {
-            return Err(TextError("session transactions nest at most two levels".into()));
+            return Err(TextError::other("session transactions nest at most two levels".into()));
         }
         let mut id = 0;
         native_call(|err, cap| unsafe {
@@ -2206,6 +2285,21 @@ impl TextSession<'_> {
         self.context_len - self.consumed
     }
 
+    /// Keep a bounded session within its lease and raise the limit as the lease grows.
+    pub fn set_context_limit(&mut self, context_len: usize) -> Result<(), TextError> {
+        if context_len < self.context_len || context_len < self.consumed || context_len > self.model.max_context {
+            return Err(TextError::context_limit(format!(
+                "context limit must be within {}..={}",
+                self.context_len, self.model.max_context
+            )));
+        }
+        native_call(|err, cap| unsafe {
+            vf_text_session_set_context_limit(self.native.as_ptr(), context_len, self.consumed, err, cap)
+        })?;
+        self.context_len = context_len;
+        Ok(())
+    }
+
     /// Keep cohort segments of the running prefill from crossing the start of its last
     /// chunk, so a snapshot of the prompt can be exported there.
     pub fn hold_snapshot_point(&mut self) {
@@ -2255,14 +2349,14 @@ impl TextSession<'_> {
     /// prefill chunks and return the greedy next token. Prefill drops decode-only knobs.
     pub fn extend_greedy(&mut self, tokens: &[u32]) -> Result<u32, TextError> {
         if !self.ready || self.pending_prefill.is_some() {
-            return Err(TextError("extending needs a ready session".into()));
+            return Err(TextError::other("extending needs a ready session".into()));
         }
         self.check_ids(tokens, self.consumed)?;
         let first = self.next_position;
         let positions: Vec<[i32; 3]> = (0..tokens.len())
             .map(|offset| i32::try_from(offset).ok().and_then(|offset| first.checked_add(offset)).map(|p| [p; 3]))
             .collect::<Option<_>>()
-            .ok_or_else(|| TextError("text position overflow".into()))?;
+            .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
         let schedule = self.prefill_schedule();
         self.ready = false;
         let mut token = 0;
@@ -2313,7 +2407,7 @@ impl TextSession<'_> {
         self.savepoints
             .iter()
             .position(|mark| mark.id == id)
-            .ok_or_else(|| TextError("unknown or released session savepoint".into()))
+            .ok_or_else(|| TextError::other("unknown or released session savepoint".into()))
     }
 
     pub fn prefill_with_vision(
@@ -2395,7 +2489,7 @@ impl TextSession<'_> {
         mut sink: impl FnMut(SnapshotRecord<'_>) -> bool,
     ) -> Result<(), TextError> {
         if self.snapshot_boundary().map(|(at, _)| at) != Some(length) {
-            return Err(TextError(
+            return Err(TextError::other(
                 "a snapshot needs a running prefill at a 256-aligned chunk boundary".into(),
             ));
         }
@@ -2431,7 +2525,7 @@ impl TextSession<'_> {
     ) -> Result<(), TextError> {
         self.check_ids(&tokens, 0)?;
         if !self.prefill_boundaries(tokens.len()).contains(&restored) {
-            return Err(TextError("a restored prefix must end at a chunk boundary".into()));
+            return Err(TextError::other("a restored prefix must end at a chunk boundary".into()));
         }
         let (positions, next_position, _) =
             prompt_positions(tokens.len(), &[], self.model.spatial_merge_size)?;
@@ -2441,7 +2535,7 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_snapshot_import(
                 self.native.as_ptr(), restored as u64, pointers.as_ptr(), sizes.as_ptr(), blocks.len(),
-                anchor.as_ptr(), anchor.len(), err, cap,
+                anchor.as_ptr(), anchor.len(), tokens.as_ptr(), err, cap,
             )
         })?;
         self.pending_prefill = Some(TextPrefill {
@@ -2487,7 +2581,7 @@ impl TextSession<'_> {
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
         let mut p = self.pending_prefill.take()
-            .ok_or_else(|| TextError("no text prefill is in progress".into()))?;
+            .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let end = p.schedule.end(p.cursor, p.tokens.len());
         if let Err(err) = self.model.maybe_evict_resident_tables(false, end) {
             self.pending_prefill = Some(p);
@@ -2647,7 +2741,7 @@ impl TextSession<'_> {
             return self.prefill_step_greedy();
         }
         let abs_pos = self.pending_prefill.as_ref()
-            .ok_or_else(|| TextError("no text prefill is in progress".into()))?
+            .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?
             .tokens.len() as u64;
         self.with_sampling(spec, abs_pos, mask, |session| session.prefill_step_readout(None))
     }
@@ -2661,7 +2755,7 @@ impl TextSession<'_> {
         if let Some(mask) = mask {
             let words = self.model.vocab_size.div_ceil(32);
             if mask.len() != words {
-                return Err(TextError(format!("sampling mask has {} words, expected {words}", mask.len())));
+                return Err(TextError::other(format!("sampling mask has {} words, expected {words}", mask.len())));
             }
             params.flags |= FLAG_MASK;
         }
@@ -2689,7 +2783,7 @@ impl TextSession<'_> {
         &mut self, token_id: u32, output: Readout<'_>, health: Option<&mut VfHealth>,
     ) -> Result<(), TextError> {
         if !self.ready {
-            return Err(TextError("prefill is required before decode".into()));
+            return Err(TextError::other("prefill is required before decode".into()));
         }
         self.check_ids(&[token_id], self.consumed)?;
         self.model
@@ -2713,10 +2807,10 @@ impl TextSession<'_> {
     /// [`TextModel::load_mtp`]. The head folds every committed trunk row.
     pub fn enable_mtp(&mut self) -> Result<(), TextError> {
         if !self.model.mtp {
-            return Err(TextError("the model was loaded without its MTP head".into()));
+            return Err(TextError::other("the model was loaded without its MTP head".into()));
         }
         if self.glm_decode_schedule.is_some() && !self.plan.is_exact() {
-            return Err(TextError("GLM NextN requires an exact precision plan".into()));
+            return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
         }
         native_call(|err, cap| unsafe { vf_text_mtp_enable(self.native.as_ptr(), err, cap) })?;
         self.mtp = true;
@@ -2731,13 +2825,13 @@ impl TextSession<'_> {
     /// Propose the token that follows `token`, the next trunk input.
     pub fn mtp_draft(&mut self, token: u32) -> Result<u32, TextError> {
         if !self.ready {
-            return Err(TextError("prefill is required before an MTP draft".into()));
+            return Err(TextError::other("prefill is required before an MTP draft".into()));
         }
         self.check_ids(&[token], self.consumed)?;
         let mut draft = 0;
         if let Some(flags) = self.glm_decode_schedule {
             if !self.plan.is_exact() {
-                return Err(TextError("GLM NextN requires an exact precision plan".into()));
+                return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
             }
             native_call(|err, cap| unsafe {
                 vf_glm_mtp_draft_p(
@@ -2758,20 +2852,27 @@ impl TextSession<'_> {
         Ok(draft)
     }
 
-    /// Verify `[token, draft]` in one trunk step. Returns the committed greedy
-    /// tokens, which equal those of one or two plain decode steps, and the
-    /// head's next proposal.
-    pub fn mtp_verify(&mut self, token: u32, draft: u32) -> Result<MtpStep, TextError> {
+    /// Rows a verification step may take: the caller's `max_rows` within the context left
+    /// and [`MTP_VERIFY_ROWS`].
+    fn verify_rows(&self, max_rows: usize) -> usize {
+        max_rows.min(self.context_left()).min(MTP_VERIFY_ROWS)
+    }
+
+    /// Verify `[token, draft]` in one trunk step. `max_rows` counts the tokens the caller can
+    /// still take. A Flash session adds copy rows within it. Returns the committed greedy
+    /// tokens, which equal those of as many plain decode steps, and the head's next proposal.
+    pub fn mtp_verify(&mut self, token: u32, draft: u32, max_rows: usize) -> Result<MtpStep, TextError> {
         if !self.ready {
-            return Err(TextError("prefill is required before MTP verification".into()));
+            return Err(TextError::other("prefill is required before MTP verification".into()));
         }
         self.check_ids(&[token, draft], self.consumed)?;
+        let rows = self.verify_rows(max_rows);
         self.model
-            .maybe_evict_resident_tables(false, self.consumed + 2)?;
-        let mut step = NativeMtpStep { tokens: [0; 2], count: 0, draft: 0 };
+            .maybe_evict_resident_tables(false, self.consumed + rows.max(2))?;
+        let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
         if let Some(flags) = self.glm_decode_schedule {
             if !self.plan.is_exact() {
-                return Err(TextError("GLM NextN requires an exact precision plan".into()));
+                return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
             }
             self.ready = false;
             native_call(|err, cap| unsafe {
@@ -2795,6 +2896,7 @@ impl TextSession<'_> {
                     token,
                     draft,
                     self.next_position,
+                    rows as u32,
                     &mut step,
                     std::ptr::null_mut(),
                     0,
@@ -2841,18 +2943,18 @@ impl TextSession<'_> {
 
     fn check_ids(&self, ids: &[u32], consumed: usize) -> Result<(), TextError> {
         if ids.is_empty() {
-            return Err(TextError(
+            return Err(TextError::other(
                 "text input must contain at least one token".into(),
             ));
         }
         if ids.len() > self.context_len - consumed {
-            return Err(TextError(format!(
+            return Err(TextError::context_limit(format!(
                 "text input exceeds session context length {}",
                 self.context_len
             )));
         }
         if let Some(id) = ids.iter().find(|&&id| id as usize >= self.model.vocab_size) {
-            return Err(TextError(format!(
+            return Err(TextError::other(format!(
                 "token ID {id} exceeds checkpoint vocabulary"
             )));
         }
@@ -2985,14 +3087,14 @@ fn prompt_positions(
         let [t, h, w] = span.embedding.grid_thw();
         let rows = span.embedding.rows();
         if t != 1 || h == 0 || w == 0 || h % merge != 0 || w % merge != 0 {
-            return Err(TextError("invalid merged vision grid".into()));
+            return Err(TextError::other("invalid merged vision grid".into()));
         }
         let (h, w) = (h / merge, w / merge);
         if h.checked_mul(w) != Some(rows)
             || span.offset < positions.len()
             || span.offset.checked_add(rows).is_none_or(|end| end > len)
         {
-            return Err(TextError(
+            return Err(TextError::other(
                 "vision spans must be ordered, disjoint and inside the prompt".into(),
             ));
         }
@@ -3194,7 +3296,7 @@ impl Config {
             ("qwen4_exp", "qwen4_exp_text") => Ok(ModelFamily::FlashNext),
             ("qwen4_moe", "qwen4_moe_text") => Ok(ModelFamily::Qwen4Moe35B),
             ("qwen3_5", "qwen3_5_text") => Ok(ModelFamily::Dense27B),
-            (_, actual) => Err(TextError(format!("unsupported text architecture {actual}"))),
+            (_, actual) => Err(TextError::other(format!("unsupported text architecture {actual}"))),
         }
     }
 
@@ -3202,12 +3304,12 @@ impl Config {
         let text = self.text_config.eos_token_id.as_ref().map_or(&[][..], EosIds::as_slice);
         let root = self.eos_token_id.as_ref().map_or(&[][..], EosIds::as_slice);
         if text.iter().chain(root).any(|&id| id as usize >= self.text_config.vocab_size) {
-            return Err(TextError("checkpoint EOS token is outside the vocabulary".into()));
+            return Err(TextError::other("checkpoint EOS token is outside the vocabulary".into()));
         }
         text.first()
             .or_else(|| root.first())
             .copied()
-            .ok_or_else(|| TextError("checkpoint has no EOS token ID".into()))
+            .ok_or_else(|| TextError::other("checkpoint has no EOS token ID".into()))
     }
 
     fn layer_plan(&self, family: ModelFamily) -> Result<Vec<u8>, TextError> {
@@ -3312,7 +3414,7 @@ impl Config {
                 ModelFamily::Qwen4Moe35B => "Qwen4-35B-A3B",
                 ModelFamily::Dense27B => "Qwen3.8-27B",
             };
-            return Err(TextError(format!("unsupported {name} checkpoint geometry")));
+            return Err(TextError::other(format!("unsupported {name} checkpoint geometry")));
         }
         cfg.layer_types
             .iter()
@@ -3321,7 +3423,7 @@ impl Config {
                 let attention = match layer.as_str() {
                     "full_attention" => 0,
                     "linear_attention" => 1,
-                    other => return Err(TextError(format!("unsupported attention type {other}"))),
+                    other => return Err(TextError::other(format!("unsupported attention type {other}"))),
                 };
                 let has_ple =
                     family != ModelFamily::Dense27B && flash.ple_layer_ids.contains(&(index + 1));
@@ -3344,6 +3446,137 @@ struct Index {
     weight_map: BTreeMap<String, String>,
 }
 
+/// Bytes of checkpoint tables that may stream from disk instead of staying resident in RAM.
+/// Used to bound pre-load startup admission without falsely rejecting streaming hosts.
+pub fn streamable_table_bytes(path: &Path) -> u64 {
+    if gguf::is_gguf(path) {
+        if StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()) == StreamMode::Never {
+            return 0;
+        }
+        return gguf::Checkpoint::open(path).map_or(0, |checkpoint| checkpoint.resident_ple_bytes());
+    }
+    let Ok(raw) = read_json::<serde_json::Value>(&path.join("config.json")) else {
+        return 0;
+    };
+    let Ok(quant) = Quantization::from_config(&raw) else {
+        return 0;
+    };
+    if quant.source.needs_conversion() {
+        return 0;
+    }
+    let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
+    if is_glm {
+        if StreamMode::from_env(env::var_os("VESPERFORGE_GLM_MMAP_EMBED").as_deref()) == StreamMode::Never {
+            return 0;
+        }
+        if quant.resolve(glm_embed::PREFIX) != Some(QuantSpec::affine(64, 8)) {
+            return 0;
+        }
+        let Ok(index) = read_json::<Index>(&path.join("model.safetensors.index.json")) else {
+            return 0;
+        };
+        let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, shard) in index.weight_map {
+            if glm_embed::NAMES.contains(&name.as_str()) {
+                shards.entry(shard).or_default().push(name);
+            }
+        }
+        let mut loader = glm_embed::Loader::default();
+        for (filename, names) in shards {
+            let Ok(shard) = checkpoint_shard(&filename) else {
+                return 0;
+            };
+            match loader.add(&path.join(shard), &names) {
+                Ok(true) => {}
+                _ => return 0,
+            }
+        }
+        return loader.finish().map_or(0, |table| table.table_bytes());
+    }
+    if StreamMode::from_env(env::var_os("VESPERFORGE_FLASH_PLE_MMAP").as_deref()) == StreamMode::Never {
+        return 0;
+    }
+    let Ok(cfg) = serde_json::from_value::<Config>(raw) else {
+        return 0;
+    };
+    let Ok(family) = cfg.family() else {
+        return 0;
+    };
+    if family == ModelFamily::Dense27B {
+        return 0;
+    }
+    let Ok(plan) = cfg.layer_plan(family) else {
+        return 0;
+    };
+    let head_width = cfg.text_config.flash.ple_head_width();
+    let ple_layers: Vec<(usize, String, ple::Layout)> = plan
+        .iter()
+        .enumerate()
+        .filter(|&(_, &flags)| flags & 2 != 0)
+        .filter_map(|(layer_idx, _)| {
+            let prefix = ple::prefix(layer_idx);
+            let shard_quant = |shard| quant.resolve(&format!("{prefix}{shard}"));
+            let spec = shard_quant(0)?;
+            if spec.mode != crate::quant_config::Mode::Affine {
+                return None;
+            }
+            let layout = ple::Layout::for_geometry(head_width, spec.group_size, spec.bits)?;
+            (1..ple::SHARDS)
+                .all(|shard| shard_quant(shard) == Some(spec))
+                .then_some((layer_idx, prefix, layout))
+        })
+        .collect();
+    if ple_layers.is_empty() {
+        return 0;
+    }
+    let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
+    let index_path = path.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        let Ok(index) = read_json::<Index>(&index_path) else {
+            return 0;
+        };
+        let mut shards: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, shard) in index.weight_map {
+            if is_text_tensor(&name) {
+                shards.entry(shard).or_default().push(name);
+            }
+        }
+        let Ok(shards) = shards
+            .into_iter()
+            .map(|(filename, names)| Ok::<_, TextError>((path.join(checkpoint_shard(&filename)?), names)))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return 0;
+        };
+        for (layer_idx, prefix, layout) in &ple_layers {
+            let mut loader = ple::Loader::new(*layout);
+            let mut compatible = true;
+            for (shard, names) in &shards {
+                let candidates = ple::indexed_names(prefix, names);
+                if !matches!(loader.indexed(shard, candidates, builder.files_mut()), Ok(true)) {
+                    compatible = false;
+                    break;
+                }
+            }
+            if compatible {
+                let _ = loader.finish_into(*layer_idx, &mut builder);
+            }
+        }
+    } else {
+        let shard = path.join("model.safetensors");
+        if !shard.is_file() {
+            return 0;
+        }
+        for (layer_idx, prefix, layout) in &ple_layers {
+            let mut loader = ple::Loader::new(*layout);
+            if matches!(loader.single(&shard, prefix, builder.files_mut()), Ok(Some(_))) {
+                let _ = loader.finish_into(*layer_idx, &mut builder);
+            }
+        }
+    }
+    builder.finish().map_or(0, |engine| engine.table_bytes())
+}
+
 fn is_text_tensor(name: &str) -> bool {
     name.starts_with("language_model.model.")
         || name.starts_with("language_model.lm_head.")
@@ -3357,7 +3590,7 @@ fn checkpoint_shard(filename: &str) -> Result<&Path, TextError> {
         [Component::Normal(_)]
     ) || shard.extension().and_then(|ext| ext.to_str()) != Some("safetensors")
     {
-        return Err(TextError(format!("invalid checkpoint shard name {filename:?}")));
+        return Err(TextError::other(format!("invalid checkpoint shard name {filename:?}")));
     }
     Ok(shard)
 }
@@ -3375,12 +3608,12 @@ pub fn indexed_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
         let index: Index = read_json(&index_path)?;
         let names = index.weight_map.values().collect::<std::collections::BTreeSet<_>>();
         if names.is_empty() {
-            return Err(TextError("The checkpoint index has no shards".into()));
+            return Err(TextError::other("The checkpoint index has no shards".into()));
         }
         return names.into_iter().try_fold(0_u64, |bytes, filename| {
             let shard = path.join(checkpoint_shard(filename)?);
             let size = fs::metadata(&shard).map_err(|err| file_error(&shard, err))?.len();
-            bytes.checked_add(size).ok_or_else(|| TextError("The checkpoint is too large".into()))
+            bytes.checked_add(size).ok_or_else(|| TextError::other("The checkpoint is too large".into()))
         });
     }
     let single = path.join("model.safetensors");
@@ -3395,11 +3628,11 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
         if checkpoint.is_glm() {
             return checkpoint.file_bytes();
         }
-        return Err(TextError("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
+        return Err(TextError::other("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
     }
     let cfg: serde_json::Value = read_json(&path.join("config.json"))?;
     if cfg.get("model_type").and_then(serde_json::Value::as_str) != Some("glm5_next") {
-        return Err(TextError("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
+        return Err(TextError::other("The --glm-wired-gib option requires a GLM-5.3 checkpoint".into()));
     }
     indexed_checkpoint_bytes(path)
 }
@@ -3465,12 +3698,12 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, TextError
 }
 
 fn file_error(path: &Path, err: impl fmt::Display) -> TextError {
-    TextError(format!("{}: {err}", path.display()))
+    TextError::other(format!("{}: {err}", path.display()))
 }
 
 fn cstring(bytes: &[u8]) -> Result<CString, TextError> {
     CString::new(bytes)
-        .map_err(|_| TextError("checkpoint path or tensor name contains a NUL byte".into()))
+        .map_err(|_| TextError::other("checkpoint path or tensor name contains a NUL byte".into()))
 }
 
 pub(crate) fn native_call(call: impl FnOnce(*mut c_char, usize) -> i32) -> Result<(), TextError> {
@@ -3482,7 +3715,7 @@ pub(crate) fn native_call(call: impl FnOnce(*mut c_char, usize) -> i32) -> Resul
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(error.len());
-    Err(TextError(
+    Err(TextError::other(
         String::from_utf8_lossy(&error[..end]).into_owned(),
     ))
 }
@@ -3534,6 +3767,7 @@ struct NativeMtpLane {
     tok0: u32,
     draft1: u32,
     position: i32,
+    max_rows: u32,
 }
 
 unsafe extern "C" {
@@ -3553,6 +3787,7 @@ unsafe extern "C" {
         token: u32,
         draft: u32,
         position: i32,
+        max_rows: u32,
         step: *mut NativeMtpStep,
         logits: *mut f32,
         vocab: usize,
@@ -3713,6 +3948,7 @@ unsafe extern "C" {
         lanes: *const NativePrefillLane, count: usize, rows: i32, next: *mut u32, plan: u32,
         error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_text_model_set_max_context(model: *mut c_void, max_context: usize);
     fn vf_text_model_free(model: *mut c_void);
     fn vf_glm_set_stream_embedding(
         model: *mut c_void,
@@ -3728,6 +3964,7 @@ unsafe extern "C" {
         head_width: c_int,
         group_size: c_int,
         bits: c_int,
+        gguf_encoding: u32,
         pack: ple::PackRows,
         prefetch: ple::PrefetchRows,
         active: bool,
@@ -3776,6 +4013,9 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_text_session_set_context_limit(
+        session: *mut c_void, new_limit: usize, consumed: usize, error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_text_session_free(session: *mut c_void);
     fn vf_text_session_reset(session: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_session_snapshot_export(
@@ -3785,7 +4025,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_text_session_snapshot_import(
         session: *mut c_void, length: u64, blocks: *const *const u8, sizes: *const usize, count: usize,
-        anchor: *const u8, anchor_size: usize, error: *mut c_char, capacity: usize,
+        anchor: *const u8, anchor_size: usize, tokens: *const u32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_savepoint(
         session: *mut c_void, id: *mut u64, error: *mut c_char, capacity: usize,
@@ -4290,6 +4530,19 @@ mod tests {
     }
 
     #[test]
+    fn flash_next_prefill_grid_at_the_large_host_threshold() {
+        for (memory, lanes, width) in [
+            ((192 << 30) - 1, 1, 2048),
+            (192 << 30, 1, 8192),
+            (192 << 30, 4, 4096),
+        ] {
+            let chunks = flash_prefill_chunk(ModelKind::FlashNext, None, Some(memory), lanes);
+            assert_eq!(chunks.end(0, 998_000), width);
+            assert_eq!(chunks.end(width, 998_000), 2 * width);
+        }
+    }
+
+    #[test]
     fn flash_prefill_limits() {
         use PrefillChunks::{Bounded, Full};
 
@@ -4417,7 +4670,11 @@ mod tests {
             mtp_batch_route(ModelKind::Glm53, &[lane(10, 99, Some(7)), lane(62, 99, Some(7))]).unwrap();
         assert_eq!(route, MtpBatchRoute::Glm { flags: 7 });
         assert_eq!(positions, [10, 62]);
-        assert!(mtp_batch_route(ModelKind::Glm53, &[lane(63, 0, Some(7))]).is_err());
+        assert_eq!(
+            mtp_batch_route(ModelKind::Glm53, &[lane(63, 0, Some(7))]).unwrap_err().kind(),
+            TextErrorKind::ContextLimit,
+        );
+        assert_eq!(TextError::from("failed to restore context").kind(), TextErrorKind::Other);
         assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, Some(7)), lane(1, 0, Some(5))]).is_err());
         assert!(mtp_batch_route(ModelKind::Glm53, &[lane(1, 0, None)]).is_err());
         // Width, readiness, exactness and position overflow.
@@ -4430,7 +4687,8 @@ mod tests {
     }
 
     #[test]
-    fn rust_ffi_live_eviction_releases_resident_ple_and_activates_nocache_stream() {
+    fn table_residency_records_load_and_runtime_streaming_once() {
+        use crate::text_engine::{Device, ModelDevice};
         use std::io::Write;
         let rows = 11usize;
         let layout = ple::Layout::Q4G32Width128;
@@ -4469,67 +4727,74 @@ mod tests {
             f.write_all(&data).unwrap();
         }
 
-        let mut builder = EngramStreamBuilder::new(1 << 20);
-        let mut loader = ple::Loader::new(layout);
-        assert!(
-            loader
-                .indexed(&path, ple::indexed_names(&prefix, &names), builder.files_mut())
-                .unwrap()
-        );
-        assert_eq!(loader.finish_into(1, &mut builder), Some(expected_bytes));
-        let engine = builder.finish().unwrap();
+        for (at_load, automatic) in [(true, false), (false, true), (false, false)] {
+            let mut builder = EngramStreamBuilder::new(1 << 20);
+            let mut loader = ple::Loader::new(layout);
+            assert!(loader.indexed(&path, ple::indexed_names(&prefix, &names), builder.files_mut()).unwrap());
+            assert_eq!(loader.finish_into(1, &mut builder), Some(expected_bytes));
+            let engine = builder.finish().unwrap();
+            let plan = [1u8, 3u8];
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe {
+                vf_text_model_new(
+                    plan.as_ptr(),
+                    plan.len(),
+                    248_044,
+                    8,
+                    true,
+                    64,
+                    4,
+                    0,
+                    false,
+                    false,
+                    &mut native,
+                    err,
+                    cap,
+                )
+            })
+            .unwrap();
+            let mut model = TextModel {
+                native: NonNull::new(native).unwrap(),
+                routing: KernelRouting::from_env(),
+                vocab_size: 248_320,
+                max_context: 4096,
+                spatial_merge_size: 2,
+                kind: ModelKind::Qwen4Moe35B,
+                ple_tables: None,
+                glm_embedding: None,
+                stream_mode: StreamMode::Auto,
+                low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+                has_standby_tables: !at_load,
+                resident_tables_evicted: AtomicBool::new(at_load),
+                streamed_table_bytes: if at_load { expected_bytes } else { 0 },
+                evicted_table_bytes: AtomicU64::new(0),
+                last_memory_probe_ns: AtomicU64::new(0),
+                last_kv_probe_bucket: AtomicU64::new(0),
+                glm_prefill_width: None,
+                streams: 1,
+                mtp: false,
+                effective_weight_fingerprint: [0; 32],
+            };
 
-        let plan = [1u8, 3u8];
-        let mut native = std::ptr::null_mut();
-        native_call(|err, cap| unsafe {
-            vf_text_model_new(
-                plan.as_ptr(),
-                plan.len(),
-                248_044,
-                8,
-                true,
-                64,
-                4,
-                0,
-                false,
-                false,
-                &mut native,
-                err,
-                cap,
-            )
-        })
-        .unwrap();
-        let mut model = TextModel {
-            native: NonNull::new(native).unwrap(),
-            routing: KernelRouting::from_env(),
-            vocab_size: 248_320,
-            max_context: 4096,
-            spatial_merge_size: 2,
-            kind: ModelKind::Qwen4Moe35B,
-            ple_tables: None,
-            glm_embedding: None,
-            stream_mode: StreamMode::Auto,
-            low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
-            has_standby_tables: true,
-            resident_tables_evicted: AtomicBool::new(false),
-            last_memory_probe_ns: AtomicU64::new(0),
-            last_kv_probe_bucket: AtomicU64::new(0),
-            glm_prefill_width: None,
-            streams: 1,
-            mtp: false,
-            effective_weight_fingerprint: [0; 32],
-        };
-        model.load_shard(&path, &names).unwrap();
-        model.set_engram_stream(engine, false);
-
-        assert_eq!(model.resident_table_bytes(), expected_bytes);
-        assert!(!model.ple_tables.as_ref().unwrap().is_cache_allocated());
-
-        let freed = model.evict_resident_tables_bytes().unwrap();
-        assert_eq!(freed, expected_bytes);
-        assert_eq!(model.resident_table_bytes(), 0);
-        assert!(model.ple_tables.as_ref().unwrap().is_cache_allocated());
-        assert!(!model.evict_resident_tables().unwrap());
+            if at_load {
+                engine.activate();
+            } else {
+                model.load_shard(&path, &names).unwrap();
+            }
+            model.set_engram_stream(engine, at_load);
+            let mut device = ModelDevice::new(&model);
+            assert_eq!(device.streamed_table_bytes(), if at_load { expected_bytes } else { 0 });
+            assert_eq!(model.resident_table_bytes(), if at_load { 0 } else { expected_bytes });
+            assert_eq!(device.take_evicted_table_bytes(), 0);
+            if automatic {
+                model.probe_resident_tables(true, 1, || Some((1, 2)), || None).unwrap();
+                assert_eq!(model.resident_table_bytes(), 0);
+            }
+            assert_eq!(device.evict(), if at_load { 0 } else { expected_bytes });
+            assert_eq!(model.resident_table_bytes(), 0);
+            assert!(model.ple_tables.as_ref().unwrap().is_cache_allocated());
+            assert_eq!(device.evict(), 0);
+        }
 
         let _ = fs::remove_file(&path);
     }
@@ -4573,6 +4838,8 @@ mod tests {
                 low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
                 has_standby_tables: false,
                 resident_tables_evicted: AtomicBool::new(true),
+                streamed_table_bytes: 0,
+                evicted_table_bytes: AtomicU64::new(0),
                 last_memory_probe_ns: AtomicU64::new(0),
                 last_kv_probe_bucket: AtomicU64::new(0),
                 glm_prefill_width: None,

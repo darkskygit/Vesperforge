@@ -202,7 +202,7 @@ pub struct Checkpoint {
 
 impl Checkpoint {
     pub fn open(path: &Path) -> Result<Self, TextError> {
-        Self::read(path).map_err(|error| TextError(format!("{}: {error}", path.display())))
+        Self::read(path).map_err(|error| TextError::other(format!("{}: {error}", path.display())))
     }
 
     pub fn get(&self, key: &str) -> &Value {
@@ -413,12 +413,12 @@ impl Checkpoint {
     pub fn strings(&self, key: &str) -> Result<Vec<&str>, TextError> {
         self.get(key)
             .as_array()
-            .ok_or_else(|| TextError(format!("GGUF is missing {key}")))?
+            .ok_or_else(|| TextError::other(format!("GGUF is missing {key}")))?
             .iter()
             .map(|value| {
                 value
                     .as_str()
-                    .ok_or_else(|| TextError(format!("GGUF {key} must contain strings")))
+                    .ok_or_else(|| TextError::other(format!("GGUF {key} must contain strings")))
             })
             .collect()
     }
@@ -432,14 +432,14 @@ impl Checkpoint {
                     .as_u64()
                     .and_then(|id| u32::try_from(id).ok())
                     .filter(|&id| (id as usize) < vocab)
-                    .ok_or_else(|| TextError(format!("invalid GGUF {key}")))?;
+                    .ok_or_else(|| TextError::other(format!("invalid GGUF {key}")))?;
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
             }
         }
         if ids.is_empty() {
-            return Err(TextError("GGUF has no EOS token".into()));
+            return Err(TextError::other("GGUF has no EOS token".into()));
         }
         Ok(ids)
     }
@@ -449,7 +449,7 @@ impl Checkpoint {
             .as_array()
             .map(Vec::len)
             .filter(|&len| len != 0 && len <= i32::MAX as usize)
-            .ok_or_else(|| TextError("invalid GGUF vocabulary".into()))
+            .ok_or_else(|| TextError::other("invalid GGUF vocabulary".into()))
     }
 
     fn arch(&self, key: &str) -> &Value {
@@ -461,7 +461,7 @@ impl Checkpoint {
             .as_u64()
             .and_then(|n| i32::try_from(n).ok())
             .ok_or_else(|| {
-                TextError(format!(
+                TextError::other(format!(
                     "invalid or missing GGUF {}.{key}",
                     self.architecture()
                 ))
@@ -495,7 +495,7 @@ impl Checkpoint {
         let count = self.uint("block_count")?;
         let draft = self.uint_or("nextn_predict_layers", i32::from(self.has_mtp()))?;
         if count <= draft || draft > 1 {
-            return Err(TextError(
+            return Err(TextError::other(
                 "unsupported GGUF block count or draft depth".into(),
             ));
         }
@@ -509,13 +509,13 @@ impl Checkpoint {
             .or(kv)
             .is_some_and(|values| values.len() < count as usize)
         {
-            return Err(TextError(
+            return Err(TextError::other(
                 "GGUF layer table is shorter than its block count".into(),
             ));
         }
         let interval = self.uint_or("full_attention_interval", 4)?;
         if interval == 0 {
-            return Err(TextError("GGUF attention interval is zero".into()));
+            return Err(TextError::other("GGUF attention interval is zero".into()));
         }
         Ok((0..count)
             .map(|layer| {
@@ -535,7 +535,7 @@ impl Checkpoint {
         {
             return Ok(want);
         }
-        Err(TextError("unsupported GGUF RMSNorm epsilon".into()))
+        Err(TextError::other("unsupported GGUF RMSNorm epsilon".into()))
     }
 
     /// Build the text engine configuration from GGUF metadata.
@@ -545,7 +545,7 @@ impl Checkpoint {
         let layers = self.trunk_layers()?;
         let context = self.uint("context_length")?;
         if context == 0 {
-            return Err(TextError("GGUF context length is zero".into()));
+            return Err(TextError::other("GGUF context length is zero".into()));
         }
         let vocab = self.vocab_size()?;
         let eos = self.eos_ids()?;
@@ -635,7 +635,7 @@ impl Checkpoint {
                 }
             }
             _ => {
-                return Err(TextError(format!(
+                return Err(TextError::other(format!(
                     "unsupported GGUF architecture {architecture}"
                 )));
             }
@@ -645,7 +645,7 @@ impl Checkpoint {
         let dim = self.uint_or("attention.key_length", rotary.saturating_mul(4))?;
         let value_heads = self.uint("ssm.time_step_rank")?;
         if dim == 0 || value_heads == 0 || heads == 0 {
-            return Err(TextError("invalid GGUF head dimensions".into()));
+            return Err(TextError::other("invalid GGUF head dimensions".into()));
         }
         let rope_kind = self
             .arch("rope.scaling.type")
@@ -660,7 +660,7 @@ impl Checkpoint {
                 [a.clone(), b.clone(), c.clone()]
             }
             None => [json!(11), json!(11), json!(10)],
-            _ => return Err(TextError("invalid GGUF rotary sections".into())),
+            _ => return Err(TextError::other("invalid GGUF rotary sections".into())),
         };
         let mut text = json!({
             "model_type": format!("{family}_text"), "max_position_embeddings": context,
@@ -718,14 +718,14 @@ impl Checkpoint {
         }
         self.arch("ple.layers")
             .as_array()
-            .ok_or_else(|| TextError("invalid GGUF PLE layer list".into()))?
+            .ok_or_else(|| TextError::other("invalid GGUF PLE layer list".into()))?
             .iter()
             .map(|layer| {
                 layer
                     .as_u64()
                     .and_then(|layer| i32::try_from(layer).ok())
                     .filter(|&layer| layer < i32::MAX)
-                    .ok_or_else(|| TextError("invalid GGUF PLE layer".into()))
+                    .ok_or_else(|| TextError::other("invalid GGUF PLE layer".into()))
             })
             .collect()
     }
@@ -735,13 +735,13 @@ impl Checkpoint {
             .uint("ple.ngram_size")?
             .checked_sub(1)
             .filter(|&n| n > 0)
-            .ok_or_else(|| TextError("invalid GGUF ple.ngram_size".into()))?;
+            .ok_or_else(|| TextError::other("invalid GGUF ple.ngram_size".into()))?;
         let per_order = self.uint("ple.heads_per_ngram")?;
         orders
             .checked_mul(per_order)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|&n| n > 0)
-            .ok_or_else(|| TextError("invalid GGUF PLE head count".into()))
+            .ok_or_else(|| TextError::other("invalid GGUF PLE head count".into()))
     }
 
     pub(crate) fn file_bytes(&self) -> Result<u64, TextError> {
@@ -749,10 +749,10 @@ impl Checkpoint {
             let length = shard
                 .file
                 .metadata()
-                .map_err(|err| TextError(err.to_string()))?
+                .map_err(|err| TextError::other(err.to_string()))?
                 .len();
             sum.checked_add(length)
-                .ok_or_else(|| TextError("GGUF checkpoint is too large".into()))
+                .ok_or_else(|| TextError::other("GGUF checkpoint is too large".into()))
         })
     }
 
@@ -848,7 +848,7 @@ impl Checkpoint {
                 "token_embd.weight" | PLE_TENSOR
             )
         {
-            return Err(TextError(format!(
+            return Err(TextError::other(format!(
                 "unsupported GGUF IQ4_NL tensor {} (IQ4_NL is only supported for embedding lookup tables)",
                 tensor.name
             )));
@@ -903,7 +903,7 @@ impl Checkpoint {
             PLE_TENSOR if flash => {
                 let ple = self.ple_layers()?;
                 if ple.len() != 1 || tensor.dims.len() != 2 || tensor.dims[0] % 128 != 0 {
-                    return Err(TextError("invalid GGUF PLE table shape".into()));
+                    return Err(TextError::other("invalid GGUF PLE table shape".into()));
                 }
                 let layer = ple[0];
                 let size = tensor.dims[0] / 128;
@@ -946,7 +946,7 @@ impl Checkpoint {
             .and_then(|name| name.split_once('.'))
             .and_then(|(layer, leaf)| Some((layer.parse::<i32>().ok()?, leaf)))
             .filter(|(layer, _)| *layer >= 0)
-            .ok_or_else(|| TextError(format!("invalid GGUF layer tensor {}", tensor.name)))?;
+            .ok_or_else(|| TextError::other(format!("invalid GGUF layer tensor {}", tensor.name)))?;
         let draft = layer >= layers;
         if draft && (!mtp || layer != layers) {
             return Ok(Vec::new());
@@ -1055,7 +1055,7 @@ impl Checkpoint {
                     .checked_add(count)
                     .is_none_or(|end| end > tensor.dims[tensor.dims.len() - 2])
             {
-                return Err(TextError(format!(
+                return Err(TextError::other(format!(
                     "invalid GGUF fused projection {}",
                     tensor.name
                 )));
@@ -1095,11 +1095,11 @@ impl Checkpoint {
             let qk = keys
                 .checked_mul(dim)
                 .and_then(|n| n.checked_mul(2))
-                .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+                .ok_or_else(|| TextError::other("GGUF GDN width overflow".into()))?;
             let values = self.uint("ssm.inner_size")?;
             let qkv = qk
                 .checked_add(values)
-                .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+                .ok_or_else(|| TextError::other("GGUF GDN width overflow".into()))?;
             vec![
                 part_rows("linear_attn.in_proj_qkv.weight", 0, qkv)?,
                 part_rows("linear_attn.in_proj_z.weight", qkv, values)?,
@@ -1129,7 +1129,7 @@ impl Checkpoint {
             // Each expert keeps its own gate and up rows.
             let inner = tensor.dims[1] / 2;
             if tensor.dims[1] % 2 != 0 {
-                return Err(TextError(format!(
+                return Err(TextError::other(format!(
                     "invalid GGUF gate-up shape for {}",
                     tensor.name
                 )));
@@ -1213,7 +1213,7 @@ impl Checkpoint {
                 [rows, width] => spec.dims = vec![*rows, *width, 1],
                 [1, rows, 1, width] if glm => spec.dims = vec![*rows, 1, *width],
                 _ => {
-                    return Err(TextError(format!(
+                    return Err(TextError::other(format!(
                         "invalid GGUF convolution shape for {}",
                         tensor.name
                     )));
@@ -1266,7 +1266,7 @@ impl Checkpoint {
             let keys = self.uint("ssm.group_count")?;
             let values = self.uint("ssm.time_step_rank")?;
             if keys <= 0 || values <= 0 || values % keys != 0 {
-                return Err(TextError("invalid GGUF GDN head grouping".into()));
+                return Err(TextError::other("invalid GGUF GDN head grouping".into()));
             }
             if keys != values {
                 let part = name.rsplit_once(".linear_attn.").unwrap().1;
@@ -1277,7 +1277,7 @@ impl Checkpoint {
                             .uint("ssm.state_size")?
                             .checked_mul(keys)
                             .and_then(|n| n.checked_mul(2))
-                            .ok_or_else(|| TextError("GGUF GDN width overflow".into()))?;
+                            .ok_or_else(|| TextError::other("GGUF GDN width overflow".into()))?;
                         (width, skip)
                     }
                     "in_proj_z.weight" => (width, 0),
@@ -1362,7 +1362,7 @@ impl Checkpoint {
         };
         let layers = self.ple_layers()?;
         let ([layer], [rows, width]) = (layers.as_slice(), tensor.dims.as_slice()) else {
-            return Err(TextError("invalid GGUF PLE table shape".into()));
+            return Err(TextError::other("invalid GGUF PLE table shape".into()));
         };
         let Some(layout) = Layout::from_gguf(*width as usize, tensor.encoding) else {
             return Ok(None);
@@ -1373,7 +1373,7 @@ impl Checkpoint {
             || self.arch("embedding_length").as_u64() != Some(*width as u64 * ple::HEADS as u64)
             || *layer >= layer_count
         {
-            return Err(TextError("invalid GGUF PLE table geometry".into()));
+            return Err(TextError::other("invalid GGUF PLE table geometry".into()));
         }
         let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
         let file = shard.file.try_clone()
@@ -1382,7 +1382,7 @@ impl Checkpoint {
                     .map_err(|_| invalid("GGUF shard is too large"))?;
                 builder.files_mut().open(file, len)
             })
-            .map_err(|err| TextError(format!("open GGUF PLE table: {err}")))?;
+            .map_err(|err| TextError::other(format!("open GGUF PLE table: {err}")))?;
         let ranges = ple::split_table_ranges(TensorRange {
             file,
             start: tensor.offset as usize,
@@ -1429,7 +1429,7 @@ impl Checkpoint {
             // SAFETY: The open file outlives all synchronous imports.
             #[cfg(target_os = "macos")]
             if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } == -1 {
-                return Err(TextError(format!(
+                return Err(TextError::other(format!(
                     "disable cache for GGUF shard: {}",
                     io::Error::last_os_error()
                 )));
@@ -1440,7 +1440,7 @@ impl Checkpoint {
                 }
                 for spec in self.import_specs(tensor, layers, mtp)? {
                     let name = CString::new(spec.name)
-                        .map_err(|_| TextError("invalid GGUF tensor name".into()))?;
+                        .map_err(|_| TextError::other("invalid GGUF tensor name".into()))?;
                     native_call(|error, cap| unsafe {
                         vf_gguf_load_tensor(
                             model,
@@ -1457,7 +1457,7 @@ impl Checkpoint {
                             cap,
                         )
                     })
-                    .map_err(|err| TextError(format!("GGUF tensor {}: {err}", tensor.name)))?;
+                    .map_err(|err| TextError::other(format!("GGUF tensor {}: {err}", tensor.name)))?;
                 }
             }
         }
@@ -1510,12 +1510,12 @@ impl Checkpoint {
                             .arch(key)
                             .as_array()
                             .filter(|array| array.len() == length)
-                            .ok_or_else(|| TextError(format!("incorrect GGUF {key} length")))?
+                            .ok_or_else(|| TextError::other(format!("incorrect GGUF {key} length")))?
                             .iter()
                             .map(|value| {
                                 value
                                     .as_i64()
-                                    .ok_or_else(|| TextError(format!("invalid GGUF {key}")))
+                                    .ok_or_else(|| TextError::other(format!("invalid GGUF {key}")))
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         let name = CString::new(format!(
@@ -1552,7 +1552,7 @@ impl Checkpoint {
             let metadata = shard
                 .file
                 .metadata()
-                .map_err(|err| TextError(err.to_string()))?;
+                .map_err(|err| TextError::other(err.to_string()))?;
             for stamp in [
                 metadata.dev(),
                 metadata.ino(),
@@ -1571,7 +1571,7 @@ impl Checkpoint {
                 shard
                     .file
                     .read_exact_at(&mut slab[..count], offset)
-                    .map_err(|err| TextError(err.to_string()))?;
+                    .map_err(|err| TextError::other(err.to_string()))?;
                 hash.update(&slab[..count]);
                 offset += count as u64;
             }
@@ -1596,7 +1596,7 @@ pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextErro
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().expect("GGUF cache directory");
-    fs::create_dir_all(parent).map_err(|err| TextError(err.to_string()))?;
+    fs::create_dir_all(parent).map_err(|err| TextError::other(err.to_string()))?;
     let temporary = loop {
         let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".gguf-{}-{serial}.safetensors", std::process::id()));
@@ -1607,14 +1607,14 @@ pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextErro
         {
             Ok(_) => break candidate,
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(TextError(err.to_string())),
+            Err(err) => return Err(TextError::other(err.to_string())),
         }
     };
     let result = cache_io(model, &temporary, false).and_then(|()| {
         File::open(&temporary)
             .and_then(|file| file.sync_all())
             .and_then(|()| fs::rename(&temporary, path))
-            .map_err(|err| TextError(err.to_string()))
+            .map_err(|err| TextError::other(err.to_string()))
     });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -1624,7 +1624,7 @@ pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextErro
 
 fn cache_io(model: *mut c_void, path: &Path, read: bool) -> Result<(), TextError> {
     let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| TextError("GGUF cache path contains a NUL byte".into()))?;
+        .map_err(|_| TextError::other("GGUF cache path contains a NUL byte".into()))?;
     crate::text::native_call(|error, cap| unsafe {
         vf_gguf_cache(model, path.as_ptr(), read, error, cap)
     })
@@ -1734,7 +1734,8 @@ mod tests {
         assert_eq!(bindings[0].shard_rows, 2);
         assert_eq!(bindings[0].head_width, 128);
         assert_eq!(bindings[0].group_size, 0);
-        assert_eq!(bindings[0].bits, Encoding::Iq4Nl as i32);
+        assert_eq!(bindings[0].bits, 0);
+        assert_eq!(bindings[0].gguf_encoding, Some(Encoding::Iq4Nl));
 
         checkpoint.shards[1].tensors[0].dims[0] = 255;
         assert!(checkpoint.prepare_ple_stream().is_err());

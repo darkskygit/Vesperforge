@@ -26,3 +26,4 @@ pub mod text;
 pub mod text_engine;
 pub mod upscale;
 pub mod vision;
+mod weight_digest;

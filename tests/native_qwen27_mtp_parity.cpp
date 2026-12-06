@@ -36,7 +36,7 @@
 namespace mx = mlx::core;
 
 struct MtpStep {
-    uint32_t tokens[2];
+    uint32_t tokens[8];
     uint32_t count;
     uint32_t draft;
 };
@@ -64,7 +64,7 @@ int vf_text_mtp_enable(void* session, char* error, size_t capacity) noexcept;
 int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft, char* error,
                       size_t capacity) noexcept;
 int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
-                        MtpStep* step, float* logits, size_t vocab, char* error,
+                        uint32_t max_rows, MtpStep* step, float* logits, size_t vocab, char* error,
                         size_t capacity) noexcept;
 void vf_text_mtp_stats(const void* session, uint64_t* out) noexcept;
 void vf_qwen27_row_exact_counts(uint64_t* out) noexcept;
@@ -300,7 +300,7 @@ Outcome run(const Model& model, const std::vector<uint32_t>& prompt, const Refer
             }
             const uint32_t draft = pick(k - 1, head, out.steps);
             MtpStep step{};
-            check(vf_text_verify_mtp2(session.handle, last, draft, session.next_position, &step,
+            check(vf_text_verify_mtp2(session.handle, last, draft, session.next_position, 2, &step,
                                       rows.data(), vocab, error, sizeof error), "verify");
             ++out.steps;
             out.accepted += step.count == 2;

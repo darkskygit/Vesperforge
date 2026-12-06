@@ -14,7 +14,7 @@ use std::{
 
 use vesperforge::{
     precision::{Plan, PrecisionMode},
-    text::{CohortPrefill, MtpStep, TextError},
+    text::{CohortPrefill, MtpStep, TextError, MTP_VERIFY_ROWS},
     text_engine::{Device, Facts, Opened, Readout, SessionOpen},
 };
 
@@ -79,6 +79,7 @@ pub struct Probe {
     pub open: Arc<AtomicUsize>,
     pub gate: Arc<Gate>,
     pub evictions: Arc<AtomicUsize>,
+    pub context_limits: Arc<Mutex<Vec<(u32, usize)>>>,
 }
 
 impl Probe {
@@ -127,6 +128,7 @@ struct Lane {
 
 impl Lane {
     fn token(&mut self) -> u32 {
+        assert!(self.prompt + self.produced as usize <= self.context);
         self.produced += 1;
         self.tag * 1000 + self.produced as u32
     }
@@ -145,6 +147,9 @@ pub struct Mock {
     fail: Option<u32>,
     /// Resident bytes freed once on the first `evict()` call.
     evict_bytes: u64,
+    streamed_bytes: u64,
+    forward_eviction: bool,
+    evicted_on_forward: u64,
     clock: Duration,
 }
 
@@ -159,8 +164,21 @@ impl Mock {
 
     pub fn with_evict(hold: Option<Hold>, fail: Option<u32>, evict_bytes: u64) -> (Self, Probe) {
         let probe = Probe::default();
-        let mock = Self { lanes: Vec::new(), probe: probe.clone(), hold, fail, evict_bytes, clock: Duration::ZERO };
+        let mock = Self {
+            lanes: Vec::new(), probe: probe.clone(), hold, fail, evict_bytes, clock: Duration::ZERO,
+            streamed_bytes: 0, forward_eviction: false, evicted_on_forward: 0,
+        };
         (mock, probe)
+    }
+
+    #[allow(dead_code)]
+    pub fn stream_at_load(&mut self, bytes: u64) {
+        self.streamed_bytes = bytes;
+    }
+
+    #[allow(dead_code)]
+    pub fn evict_on_prefill(&mut self) {
+        self.forward_eviction = true;
     }
 
     fn lane(&mut self, slot: usize) -> &mut Lane {
@@ -202,6 +220,9 @@ impl Device for Mock {
         }
         let tag = open.prompt[0];
         self.record(Call::Open(tag));
+        if let Some(context) = open.context {
+            self.probe.context_limits.lock().unwrap().push((tag, context));
+        }
         self.probe.open.fetch_add(1, Ordering::Relaxed);
         if slot >= self.lanes.len() {
             self.lanes.resize_with(slot + 1, || None);
@@ -227,6 +248,15 @@ impl Device for Mock {
         self.lanes[slot] = None;
     }
 
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError> {
+        let lane = self.lane(slot);
+        assert!(context_len > lane.context);
+        lane.context = context_len;
+        let tag = lane.tag;
+        self.probe.context_limits.lock().unwrap().push((tag, context_len));
+        Ok(())
+    }
+
     fn facts(&self, slot: usize) -> Facts {
         let lane = self.lanes[slot].as_ref().expect("open mock lane");
         Facts {
@@ -245,6 +275,10 @@ impl Device for Mock {
         self.record(Call::Prefill(self.tag(slot)));
         self.charge(50);
         let token = self.lane(slot).chunk();
+        if self.forward_eviction {
+            self.evicted_on_forward = std::mem::take(&mut self.evict_bytes);
+            self.forward_eviction = false;
+        }
         self.check(slot);
         Ok(token)
     }
@@ -299,17 +333,20 @@ impl Device for Mock {
         Ok(0)
     }
 
-    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<Result<MtpStep, TextError>> {
-        self.record(Call::Verify(lanes.iter().map(|&(slot, _, _)| self.tag(slot)).collect()));
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+        self.record(Call::Verify(lanes.iter().map(|&(slot, _, _, _)| self.tag(slot)).collect()));
         self.charge(12);
         let outcomes = lanes
             .iter()
-            .map(|&(slot, _, _)| {
+            .map(|&(slot, _, _, _)| {
                 let lane = self.lane(slot);
-                Ok(MtpStep { tokens: [lane.token(), lane.token()], count: 2, draft: 0 })
+                let mut tokens = [0; MTP_VERIFY_ROWS];
+                tokens[0] = lane.token();
+                tokens[1] = lane.token();
+                Ok(MtpStep { tokens, count: 2, draft: 0 })
             })
             .collect();
-        for &(slot, _, _) in lanes {
+        for &(slot, _, _, _) in lanes {
             self.check(slot);
         }
         outcomes
@@ -320,6 +357,14 @@ impl Device for Mock {
         let lane = self.lane(slot);
         lane.exported = Some(lane.cursor);
         Some([lane.tag as u8; 32])
+    }
+
+    fn streamed_table_bytes(&self) -> u64 {
+        self.streamed_bytes
+    }
+
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        std::mem::take(&mut self.evicted_on_forward)
     }
 
     fn evict(&mut self) -> u64 {

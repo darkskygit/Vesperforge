@@ -70,10 +70,15 @@ impl Layout {
 
     pub(crate) fn bits(self) -> i32 {
         match self {
-            // A zero group size identifies raw GGUF rows. Pass the encoding in
-            // the field used for the bit width by affine sources.
-            Self::Gguf { encoding, .. } => encoding as i32,
+            Self::Gguf { .. } => 0,
             _ => 4,
+        }
+    }
+
+    pub(crate) fn gguf_encoding(self) -> Option<Encoding> {
+        match self {
+            Self::Gguf { encoding, .. } => Some(encoding),
+            _ => None,
         }
     }
 
@@ -91,7 +96,7 @@ impl Layout {
 
     pub(crate) fn row_bytes(self) -> [usize; 3] {
         let cols = self.columns();
-        if self.group_size() == 0 {
+        if self.gguf_encoding().is_some() {
             return cols;
         }
         std::array::from_fn(|i| cols[i] * COMPONENTS[i].2)
@@ -486,10 +491,9 @@ mod tests {
         let hash = hash();
         let binding = &engine.bindings()[binding_idx];
         let width = binding.head_width as usize;
-        let layout = if binding.group_size == 0 {
-            Layout::from_gguf(width, Encoding::new(binding.bits as u32).unwrap())
-        } else {
-            Layout::for_geometry(width, binding.group_size, binding.bits)
+        let layout = match binding.gguf_encoding {
+            Some(encoding) => Layout::from_gguf(width, encoding),
+            None => Layout::for_geometry(width, binding.group_size, binding.bits),
         }.unwrap();
         let [weight_bytes, scale_bytes, bias_bytes] = layout.row_bytes();
         let mut output = layout

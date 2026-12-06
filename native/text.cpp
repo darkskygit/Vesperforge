@@ -106,6 +106,7 @@ struct Model {
     std::vector<Layer> layers;
     uint32_t eos;
     int top_k;
+    size_t max_context = std::numeric_limits<int>::max();
     bool normalize_top_k;
     attention_detail::RotaryEmbedding rotary;
     bool dense_27b;
@@ -172,7 +173,8 @@ struct SessionMark {
 
 struct Session {
     const Model& model;
-    const int context_len;
+    int context_len;
+    bool limit_snapshot_capacity = false;
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
     transaction::Stack<SessionMark> savepoints;
@@ -205,14 +207,37 @@ struct Session {
             flash_mtp->invalidate();
         }
         if (glm_mtp_state) {
-            glm_mtp_state->valid = false;
-            glm_mtp_state->pending.reset();
-            glm_mtp_state->drafted_input.reset();
+            glm_mtp::invalidate(*glm_mtp_state);
         }
     }
 
     Session(const Model& model, int context_len) : model(model), context_len(context_len) {
         reset();
+    }
+
+    void set_context_limit(int new_limit, size_t consumed) {
+        if (context_len <= 0 || new_limit < context_len || new_limit <= 0 ||
+            static_cast<size_t>(new_limit) < consumed || static_cast<size_t>(new_limit) > model.max_context) {
+            throw std::invalid_argument("invalid session context limit");
+        }
+        for (auto& cache : layers) {
+            cache.attention.max_capacity = new_limit;
+            cache.dense.max_capacity = new_limit;
+        }
+        for (auto& cache : glm) {
+            cache.set_context_limit(new_limit);
+        }
+        if (mtp) {
+            mtp->kv.max_capacity = new_limit;
+        }
+        if (flash_mtp) {
+            flash_mtp->attention.max_capacity = new_limit;
+        }
+        if (glm_mtp_state) {
+            glm_mtp_state->cache.set_context_limit(new_limit);
+        }
+        context_len = new_limit;
+        limit_snapshot_capacity = true;
     }
 
     void reset() {
@@ -241,7 +266,7 @@ struct Session {
         }
     }
 
-    uint64_t savepoint() {
+    SessionMark capture_trunk() const {
         SessionMark mark;
         mark.layers.reserve(layers.size());
         for (const auto& cache : layers) {
@@ -255,8 +280,10 @@ struct Session {
         if (glm_mtp_state) {
             mark.glm_mtp = glm_mtp::capture(*glm_mtp_state);
         }
-        return savepoints.push(std::move(mark));
+        return mark;
     }
+
+    uint64_t savepoint() { return savepoints.push(capture_trunk()); }
 
     // A rollback moves the trunk off the head's timeline: the head stops drafting.
     void rollback(uint64_t id) {
@@ -264,8 +291,7 @@ struct Session {
         leave_mtp();
     }
 
-    void restore_trunk(uint64_t id) {
-        const auto& mark = savepoints.rollback_to(id);
+    void restore_trunk(const SessionMark& mark) {
         transaction::require(mark.layers.size() == layers.size() && mark.glm.size() == glm.size(),
                              "session layout changed after savepoint");
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -280,6 +306,8 @@ struct Session {
             glm_mtp::restore(*glm_mtp_state, *mark.glm_mtp);
         }
     }
+
+    void restore_trunk(uint64_t id) { restore_trunk(savepoints.rollback_to(id)); }
 
     void commit(uint64_t id) { savepoints.commit(id); }
 };
@@ -671,6 +699,7 @@ void flash_mtp_observe(const Model& model, std::span<const FlashFold> folds, boo
         head.pending = flash_mtp::own_row(fold.hidden, count - 1);
         head.pending_position = fold.last_position;
         head.consumed = false;
+        head.copy.append(fold.tokens);
         heads.push_back(&head);
     }
     if (total > 0) {
@@ -1587,9 +1616,13 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
 
 // One MTP verification step of a Dense Qwen session.
 struct MtpStep {
-    uint32_t tokens[2];  // Committed trunk tokens in output order.
-    uint32_t count;      // 2 when the draft matched, otherwise 1.
+    uint32_t tokens[flash_mtp::max_verify_rows];  // Committed trunk tokens in output order.
+    uint32_t count;      // Committed tokens: 1 up to the verified rows.
     uint32_t draft;      // Head proposal for the token after tokens[count - 1].
+};
+
+struct NonFiniteMtpLogits : std::runtime_error {
+    NonFiniteMtpLogits() : std::runtime_error("non-finite MTP verification logits") {}
 };
 
 uint32_t host_argmax(const float* scores, size_t vocab) {
@@ -1698,7 +1731,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         ++verify_device_readouts;
         const auto* words = readout.data<uint32_t>();
         if (!words[0] || !words[2]) {
-            throw std::runtime_error("non-finite MTP verification logits");
+            throw NonFiniteMtpLogits();
         }
         verified0 = words[1];
         verified1 = words[3];
@@ -1708,7 +1741,7 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
         pending.finish(host_scores);
         const float* row_scores = host_scores.data<float>();
         if (!std::all_of(row_scores, row_scores + 2 * vocab, [](float v) { return std::isfinite(v); })) {
-            throw std::runtime_error("non-finite MTP verification logits");
+            throw NonFiniteMtpLogits();
         }
         if (!logits.empty()) {
             std::copy_n(row_scores, logits.size(), logits.data());
@@ -1909,26 +1942,31 @@ bool flash_mtp_check() {
     return enabled;
 }
 
-// Two-row Flash verification of [tok0, draft1] at positions [p, p + 1], one session.
+// Flash verification of R = 2 .. 8 consecutive rows `ids` at positions [p, p + R), one
+// session. ids[0] is the input after the newest trunk row, ids[1] the head's draft and
+// ids[2 ..] copy rows (`CopyHistory`).
 //
 // Exactness: every row reproduces the one-token decode. Projections, the router and
 // the fused MoE take the exact-lane routes of the batch decode (`row_exact_qmv`, M=1
-// QMV lanes, router GEMV, `flash_decode_moe` width 2), whose rows match one-token
+// QMV lanes, router GEMV, `flash_decode_moe` width R), whose rows match one-token
 // arithmetic bit for bit. GDN layers advance row by row through the one-token update
-// (S0 -> S1 -> S2). QSA layers append both K/V rows with one in-place slice_update and
-// read each row's causal prefix through the one-token query, selector and indexed
-// attention (`flash_mtp::full_attention_pair`). PLE advances its token history row by
+// (S0 -> S1 -> ... -> SR). QSA layers append all K/V rows with one in-place slice_update
+// and read each row's causal prefix through the one-token query, selector and indexed
+// attention (`flash_mtp::full_attention_rows`). PLE advances its token history row by
 // row. Host argmax of FP32 scores matches the plain readout.
 //
-// Rollback: after row 0 every layer records a savepoint mark (`transaction::capture`:
-// integer lengths for K/V and index banks, handles for S1, conv and index tails, PLE
-// history). A rejected draft restores those marks in O(1), which leaves the trunk exactly
-// as one plain decode of tok0 would. No cache bytes are copied and no row is recomputed.
+// Rows commit while each verified token equals the next input and is not terminal. Row 0
+// always commits. Rollback: after each row but the last, every layer records a savepoint
+// mark (`transaction::capture`: integer lengths for K/V and index banks, handles for the
+// recurrent state, conv and index tails, PLE history). A step that keeps `count` rows
+// restores the marks after row count - 1 in O(1), which leaves the trunk exactly as
+// `count` plain decodes would. No cache bytes are copied and no row is recomputed.
 //
-// VESPERFORGE_FLASH_MTP_CHECK=1 replays the rows as plain decodes from a savepoint and
-// fails on the first difference (gate tooling; the replayed state is kept).
-void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
-                       MtpStep& result, std::span<float> logits, bool allow_fast_weights = true) {
+// VESPERFORGE_FLASH_MTP_CHECK=1 replays the committed rows as plain decodes from a
+// savepoint and fails on the first difference (gate tooling. The replayed state is kept).
+void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int32_t position,
+                           MtpStep& result, std::span<float> logits) {
+    constexpr int max_rows = flash_mtp::max_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Flash MTP verification requires Flash-Next with its head on GPU");
@@ -1941,24 +1979,26 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     if (head.pending_position + 1 != position) {
         throw std::invalid_argument("MTP verification position does not follow the head");
     }
-    if (tok0 >= static_cast<uint32_t>(vocabulary) || draft1 >= static_cast<uint32_t>(vocabulary)) {
+    const int rows = static_cast<int>(ids.size());
+    // PLE gathers the rows in pairs. Copy steps keep even widths.
+    if (rows < 2 || rows > max_rows || rows % 2 != 0) {
+        throw std::invalid_argument("Flash MTP verification needs 2, 4, 6 or 8 rows");
+    }
+    if (std::any_of(ids.begin(), ids.end(), [](uint32_t id) { return id >= static_cast<uint32_t>(vocabulary); })) {
         throw std::invalid_argument("MTP verification token exceeds the vocabulary");
     }
-    if (!logits.empty() && logits.size() != 2 * static_cast<size_t>(vocabulary)) {
-        throw std::invalid_argument("MTP verification logits need two vocabulary rows");
+    if (!logits.empty() && logits.size() != static_cast<size_t>(rows) * vocabulary) {
+        throw std::invalid_argument("MTP verification logits need one vocabulary row per input");
     }
-    std::optional<uint64_t> check;
-    if (flash_mtp_check() && session.savepoints.depth() < transaction::max_depth) {
-        check = session.savepoint();
-    }
+    const bool check = flash_mtp_check() && session.savepoints.depth() < transaction::max_depth;
+    auto before = session.capture_trunk();
 
     const auto& w = model.weights;
-    const bool use_fast_weights = precision::detail::active
-        ? ((precision::current().effective() & precision::w_mask) != 0 ||
-           std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr)
-        : allow_fast_weights;
-    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, 2, use_fast_weights);
-    const uint32_t ids[] = {tok0, draft1};
+    const bool use_fast_weights = !precision::detail::active ||
+        (precision::current().effective() & precision::w_mask) != 0 ||
+        std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr;
+    // More than four rows always take the original weights (the hot overlay serves 1-4 rows).
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
     auto x = embedding(w, ids, {}, embedding_name, streams);
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("Flash MTP verification requires BF16 activations");
@@ -1967,14 +2007,15 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     for (int i = 0; i < layers; ++i) {
         if (model.layers[i].has_ple) {
             if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
-                ple_detail::prefetch(w, model.layers[i].prefix, {ids, 2}, model.eos,
-                                     session.layers[i].ple, src);
+                ple_detail::prefetch(w, model.layers[i].prefix, ids, model.eos, session.layers[i].ple, src);
             }
         }
     }
-    const int32_t position_rows[] = {position, position, position,
-                                     position + 1, position + 1, position + 1};
-    const Array positions(position_rows, {2, 3}, mx::int32);
+    std::array<int32_t, 3 * max_rows> position_rows{};
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(position_rows.begin() + 3 * r, 3, position + r);
+    }
+    const Array positions(position_rows.data(), {rows, 3}, mx::int32);
     const auto* moe_setting = std::getenv("VESPERFORGE_FLASH_DECODE_MOE");
     const bool fuse_moe = !moe_setting || std::string_view(moe_setting) == "1";
     const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
@@ -1983,8 +2024,10 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
     HcResidual hc_residual;
     flash_decode_eval::Pending pending(layers, false);
-    std::vector<std::optional<transaction::AttentionMark>> after_first(layers);
-    std::vector<std::optional<transaction::PleMark>> ple_after_first(layers);
+    // Marks after row r (r < rows - 1) of layer i at i * (rows - 1) + r.
+    const int marks = rows - 1;
+    std::vector<std::optional<transaction::AttentionMark>> after_row(layers * marks);
+    std::vector<std::optional<transaction::PleMark>> ple_after_row(layers * marks);
 
     for (int i = 0; i < layers; ++i) {
         const auto& layer = model.layers[i];
@@ -1992,39 +2035,50 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
         auto& state = session.layers[i];
         if (layer.has_ple) {
             flush_hc_residual(x, hc_residual);
-            // Row 1 hashes the history that row 0 leaves.
+            // Row r hashes the history that row r - 1 leaves.
             const auto ple_prefix = prefix + ".ple.";
             const auto embedding_prefix = ple_prefix + "ple_embedding";
             const auto& ple_src = model.ple_source(static_cast<size_t>(i));
             ple_detail::ensure_hash_tables(w, embedding_prefix, model.eos, state.ple, ple_src);
             const auto history = state.ple.token_history;
-            ple_detail::Step first{Array(0.0f), history};
-            ple_detail::Step second{Array(0.0f), history};
-            std::optional<Array> embedded;
-            if (ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple)) {
-                // Both tokens in one gather/pack and one dequantize (elementwise,
-                // so each row equals its one-token gather). Row 1 hashes the history row 0 leaves.
-                auto both = ple_detail::prepare(w, ple_prefix, {ids, 2}, model.eos, state.ple, ple_src, true);
-                first.token_history = {history[1], ids[0]};
-                second.token_history = both.token_history;
-                embedded = std::move(both.embedded);
-                ++ple_pair_gathers;
-            } else {
-                first = ple_detail::prepare(w, ple_prefix, {ids, 1}, model.eos, state.ple, ple_src, true);
-                state.ple.token_history = first.token_history;
-                second = ple_detail::prepare(w, ple_prefix, {ids + 1, 1}, model.eos, state.ple, ple_src, true);
-                embedded = mx::concatenate({first.embedded, second.embedded}, 0);
+            const bool pack = ple_src || ple_detail::can_pack_pair(w, embedding_prefix, state.ple);
+            std::array<std::array<uint32_t, 2>, max_rows> histories{};
+            std::vector<Array> parts;
+            for (int r = 0; r < rows; r += 2) {
+                if (pack) {
+                    // Two tokens in one gather/pack and one dequantize (elementwise, so each
+                    // row equals its one-token gather).
+                    auto both = ple_detail::prepare(w, ple_prefix, ids.subspan(r, 2), model.eos, state.ple,
+                                                    ple_src, true);
+                    histories[r] = {state.ple.token_history[1], ids[r]};
+                    histories[r + 1] = both.token_history;
+                    state.ple.token_history = both.token_history;
+                    parts.push_back(std::move(both.embedded));
+                    ++ple_pair_gathers;
+                } else {
+                    for (int j = r; j < r + 2; ++j) {
+                        auto step = ple_detail::prepare(w, ple_prefix, ids.subspan(j, 1), model.eos, state.ple,
+                                                        ple_src, true);
+                        histories[j] = step.token_history;
+                        state.ple.token_history = step.token_history;
+                        parts.push_back(std::move(step.embedded));
+                    }
+                }
             }
             state.ple.token_history = history;
-            const auto keys = w.linear(*embedded, ple_prefix + "key_proj", true);
-            const auto values = w.linear(*embedded, ple_prefix + "value_proj", true);
+            const auto embedded = parts.size() == 1 ? parts.front() : mx::concatenate(parts, 0);
+            const auto keys = w.linear(embedded, ple_prefix + "key_proj", true);
+            const auto values = w.linear(embedded, ple_prefix + "value_proj", true);
             using attention_detail::projection_row;
-            auto out0 = ple_detail::apply(w, ple_prefix, projection_row(x, 0), projection_row(keys, 0),
-                                          projection_row(values, 0), state.ple, first.token_history);
-            ple_after_first[i] = transaction::capture(state.ple);
-            auto out1 = ple_detail::apply(w, ple_prefix, projection_row(x, 1), projection_row(keys, 1),
-                                          projection_row(values, 1), state.ple, second.token_history);
-            x = x + mx::concatenate({out0, out1}, 0);
+            std::vector<Array> outputs;
+            for (int r = 0; r < rows; ++r) {
+                outputs.push_back(ple_detail::apply(w, ple_prefix, projection_row(x, r), projection_row(keys, r),
+                                                    projection_row(values, r), state.ple, histories[r]));
+                if (r + 1 < rows) {
+                    ple_after_row[i * marks + r] = transaction::capture(state.ple);
+                }
+            }
+            x = x + mx::concatenate(outputs, 0);
         }
         const auto attn = [&](const Array& mixed) {
             if (layer.linear) {
@@ -2032,28 +2086,30 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
                 const auto projected = attention_detail::delta_inputs(w, name, mixed, true);
                 const bool fused = gdn::decode_enabled();
                 AttentionCache* const cache = &state.attention;
-                if (auto both = attention_detail::delta_state_rows(
-                        w, name, projected, {&cache, 1}, 2,
+                if (auto all = attention_detail::delta_state_rows(
+                        w, name, projected, {&cache, 1}, rows,
                         attention_detail::DeltaVariant::FlashNext, fused,
-                        [&](int, int, const AttentionCache& row0) {
-                            after_first[i] = transaction::capture(row0);
+                        [&](int, int r, const AttentionCache& row) {
+                            after_row[i * marks + r] = transaction::capture(row);
                         })) {
-                    return w.linear(*both, name + ".out_proj", true);
+                    return w.linear(*all, name + ".out_proj", true);
                 }
-                auto first = attention_detail::delta_state(
-                    w, name, projected.lane(0), state.attention,
-                    attention_detail::DeltaVariant::FlashNext, fused);
-                after_first[i] = transaction::capture(state.attention);
-                auto second = attention_detail::delta_state(
-                    w, name, projected.lane(1), state.attention,
-                    attention_detail::DeltaVariant::FlashNext, fused);
-                return w.linear(mx::concatenate({first, second}, 0), name + ".out_proj", true);
+                std::vector<Array> outputs;
+                for (int r = 0; r < rows; ++r) {
+                    outputs.push_back(attention_detail::delta_state(
+                        w, name, projected.lane(r), state.attention,
+                        attention_detail::DeltaVariant::FlashNext, fused));
+                    if (r + 1 < rows) {
+                        after_row[i * marks + r] = transaction::capture(state.attention);
+                    }
+                }
+                return w.linear(mx::concatenate(outputs, 0), name + ".out_proj", true);
             }
             const auto name = prefix + ".self_attn";
-            auto out = flash_mtp::full_attention_pair(
+            auto out = flash_mtp::full_attention_rows(
                 w, name, attention_detail::full_inputs(w, name, mixed, true), positions,
                 state.attention, model.rotary, attention_detail::flash_kv_reuse_enabled(),
-                [&](const AttentionCache& cache) { after_first[i] = transaction::capture(cache); });
+                [&](int r, const AttentionCache& cache) { after_row[i * marks + r] = transaction::capture(cache); });
             return w.linear(out, name + ".o_proj", true);
         };
         const auto mlp = [&](const Array& mixed) {
@@ -2091,111 +2147,202 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     auto mixed = fused_readout ? fused_readout->mixed
         : hc_mix(w, mixer_name, hc_norm(x, w.get(std::string(mixer_name) + ".hc_norm.weight")), true);
     auto scores = w.linear(mixed, head_name, true);
-    if (scores.shape() != mx::Shape{2, vocabulary}) {
+    if (scores.shape() != mx::Shape{rows, vocabulary}) {
         throw std::runtime_error("invalid Flash MTP verification logits shape");
     }
-    uint32_t verified0 = 0;
-    uint32_t verified1 = 0;
+    std::array<uint32_t, max_rows> verified{};
+    std::optional<Array> draft;
+    std::optional<Array> predicted_pending;
+    std::optional<transaction::AttentionMark> head_before;
+    const auto stats_before = head.stats;
+    const auto totals_before = flash_mtp::totals;
+    const auto restore_head = [&] {
+        if (head_before) {
+            transaction::restore(head.attention, *head_before);
+            head.stats = stats_before;
+            flash_mtp::totals = totals_before;
+        }
+    };
     if (logits.empty() && !host_verify_readout()) {
-        // Device readout: finite flags and lowest-index argmax, 16 bytes back instead of
-        // 2 x 248,320 FP32 logits and a host scan.
+        // Each device row holds a finite flag and the lowest argmax index.
         auto readout = verify_readout(scores);
-        pending.eval(readout, head_rows);
-        hot.reset();
+        // Set VESPERFORGE_MTP_SPEC_DRAFT=0 or =1 to override the default. Narrow Flash-Next
+        // models (hidden size <= 2048) enable speculative drafting by default. Wider heads pay
+        // more to re-draft on rejections than the removed host synchronization saves.
+        // The prediction serves the head's draft pair. Copy rows read the result first.
+        const auto* spec_draft = std::getenv("VESPERFORGE_MTP_SPEC_DRAFT");
+        const bool use_spec_draft = spec_draft
+            ? std::string_view(spec_draft) != "0"
+            : model.flash_geom.hidden_size <= 2048;
+        if (rows == 2 && !session.stops(ids[1]) && use_spec_draft) {
+            // The trunk graph already owns its weights. The head uses the base weights.
+            hot.reset();
+            head_before = transaction::capture(head.attention);
+            try {
+                const auto next_token = mx::reshape(mx::slice(readout, {1, 1}, {2, 2}), {1});
+                const auto next_ids = mx::concatenate({Array(&ids[1], {1}, mx::uint32), next_token});
+                predicted_pending = flash_mtp::own_row(head_rows, 1);
+                draft = flash_mtp_draft_token(model, head, head_rows, next_ids);
+                std::vector<Array> roots;
+                flash_mtp::retain(roots, head);
+                for (const auto& root : roots) {
+                    pending.keep(root);
+                }
+                pending.eval(readout, head_rows, *draft, *predicted_pending);
+            } catch (...) {
+                session.restore_trunk(before);
+                restore_head();
+                throw;
+            }
+        } else {
+            pending.eval(readout, head_rows);
+            hot.reset();
+        }
         ++verify_device_readouts;
         const auto* words = readout.data<uint32_t>();
-        if (!words[0] || !words[2]) {
-            throw std::runtime_error("non-finite Flash MTP verification logits");
+        for (int r = 0; r < rows; ++r) {
+            if (!words[2 * r]) {
+                session.restore_trunk(before);
+                restore_head();
+                throw NonFiniteMtpLogits();
+            }
+            verified[r] = words[2 * r + 1];
         }
-        verified0 = words[1];
-        verified1 = words[3];
     } else {
-        // Host readout matches the one-token path: FP32 copy, first maximum.
+        // Host readout matches the one-token path.
         auto host_scores = mx::astype(scores, mx::float32);
         pending.eval(host_scores, head_rows);
         hot.reset();
         const float* row_scores = host_scores.data<float>();
-        if (!std::all_of(row_scores, row_scores + 2 * vocabulary, [](float v) { return std::isfinite(v); })) {
-            throw std::runtime_error("non-finite Flash MTP verification logits");
+        if (!std::all_of(row_scores, row_scores + rows * vocabulary, [](float v) { return std::isfinite(v); })) {
+            session.restore_trunk(before);
+            throw NonFiniteMtpLogits();
         }
         if (!logits.empty()) {
             std::copy_n(row_scores, logits.size(), logits.data());
         }
-        verified0 = host_argmax(row_scores, vocabulary);
-        verified1 = host_argmax(row_scores + vocabulary, vocabulary);
+        for (int r = 0; r < rows; ++r) {
+            verified[r] = host_argmax(row_scores + r * vocabulary, vocabulary);
+        }
     }
-    const bool accepted = verified0 == draft1 && !session.stops(verified0);
+    // Row k + 1 holds while row k verified its input and that token does not end the request.
+    int count = 1;
+    while (count < rows && verified[count - 1] == ids[count] && !session.stops(verified[count - 1])) {
+        ++count;
+    }
+    if (count < rows && draft) {
+        restore_head();
+        head_before.reset();
+        draft.reset();
+    }
 
     if (check) {
         // Replay the committed rows as plain one-token decodes from the same state.
-        session.restore_trunk(*check);
+        session.restore_trunk(before);
         session.fold_suppressed = true;
-        std::array<uint32_t, 2> replay{};
+        std::array<uint32_t, max_rows> replay{};
         std::vector<float> plain(vocabulary);
         try {
-            const int32_t first_row[] = {position, position, position};
-            forward(session, {&tok0, 1}, first_row, {}, plain, vocabulary, &replay[0], true);
-            if (accepted) {
-                const int32_t second_row[] = {position + 1, position + 1, position + 1};
-                forward(session, {&draft1, 1}, second_row, {}, plain, vocabulary, &replay[1], true);
+            for (int r = 0; r < count; ++r) {
+                const int32_t row[] = {position + r, position + r, position + r};
+                forward(session, ids.subspan(r, 1), row, {}, plain, vocabulary, &replay[r], true);
             }
         } catch (...) {
             session.fold_suppressed = false;
+            session.restore_trunk(before);
+            restore_head();
             throw;
         }
         session.fold_suppressed = false;
-        session.commit(*check);
-        if (replay[0] != verified0 || (accepted && replay[1] != verified1)) {
-            char message[160];
-            std::snprintf(message, sizeof(message),
-                          "Flash MTP verification differs from plain decode at position %d: "
-                          "%u/%u vs %u/%u", position, verified0, verified1, replay[0], replay[1]);
-            throw std::runtime_error(message);
+        for (int r = 0; r < count; ++r) {
+            if (replay[r] != verified[r]) {
+                session.restore_trunk(before);
+                restore_head();
+                char message[160];
+                std::snprintf(message, sizeof(message),
+                              "Flash MTP verification differs from plain decode at position %d, row %d: %u vs %u",
+                              position, r, verified[r], replay[r]);
+                throw std::runtime_error(message);
+            }
         }
         ++flash_mtp::checked_steps;
-    } else if (!accepted) {
-        // Back to the state of one plain decode of tok0: swap the row-0 handles in and
-        // lower the append-only lengths. The rejected row stays beyond them unread.
+    } else if (count < rows) {
+        // Back to the state of `count` plain decodes: swap the handles of row count - 1 in and
+        // lower the append-only lengths. The rejected rows stay beyond them unread.
         for (int i = 0; i < layers; ++i) {
-            if (after_first[i]) {
-                transaction::restore(session.layers[i].attention, *after_first[i]);
+            if (const auto& mark = after_row[i * marks + count - 1]) {
+                transaction::restore(session.layers[i].attention, *mark);
             }
-            if (ple_after_first[i]) {
-                transaction::restore(session.layers[i].ple, *ple_after_first[i]);
+            if (const auto& mark = ple_after_row[i * marks + count - 1]) {
+                transaction::restore(session.layers[i].ple, *mark);
             }
         }
     }
-    after_first.clear();
-    ple_after_first.clear();
+    before.layers.clear();
+    head_before.reset();
+    after_row.clear();
+    ple_after_row.clear();
+    head.copy.append(ids.first(count));
 
     ++head.stats.verify_steps;
     ++flash_mtp::totals.verify_steps;
-    std::optional<Array> draft;
-    if (accepted) {
+    if (count > 1) {
         ++head.stats.accepted;
         ++flash_mtp::totals.accepted;
-        result.tokens[0] = draft1;
-        result.tokens[1] = verified1;
-        result.count = 2;
-        const uint32_t next_ids[] = {draft1, verified1};
-        draft = flash_mtp_draft_token(model, head, head_rows, Array(next_ids, {2}, mx::uint32));
-    } else {
-        result.tokens[0] = verified0;
-        result.tokens[1] = verified0;
-        result.count = 1;
-        draft = flash_mtp_draft_token(model, head, flash_mtp::rows(head_rows, 0, 1),
-                                      Array(&verified0, {1}, mx::uint32));
+    }
+    for (int k = 0; k < max_rows; ++k) {
+        result.tokens[k] = verified[std::min(k, count - 1)];
+    }
+    result.count = static_cast<uint32_t>(count);
+    const bool draft_ready = draft.has_value();
+    if (!draft_ready) {
+        // The head folds every committed row with the token after it and drafts past the last.
+        draft = flash_mtp_draft_token(model, head, count == rows ? head_rows : flash_mtp::rows(head_rows, 0, count),
+                                      Array(verified.data(), {count}, mx::uint32));
     }
     head.stats.committed += result.count;
     flash_mtp::totals.committed += result.count;
-    const int last = static_cast<int>(result.count) - 1;
-    head.pending = flash_mtp::own_row(head_rows, last);
+    const int last = count - 1;
+    head.pending = draft_ready ? std::move(*predicted_pending) : flash_mtp::own_row(head_rows, last);
     head.pending_position = position + last;
     head.consumed = true;
-    std::vector<Array> roots{*draft};
-    flash_mtp::retain(roots, head);
-    mx::eval(std::move(roots));
+    if (!draft_ready) {
+        std::vector<Array> roots{*draft};
+        flash_mtp::retain(roots, head);
+        mx::eval(std::move(roots));
+    }
     result.draft = draft->item<uint32_t>();
+}
+
+// Set VESPERFORGE_COPY_DRAFT=0 to verify only the head's draft pair (the stock control of an
+// A/B run). The default adds copy rows from the session's own history.
+bool copy_draft_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_COPY_DRAFT");
+    return !value || std::string_view(value) != "0";
+}
+
+// Verify [tok0, draft1] and, when the session's history continues the current 6-gram past
+// draft1, the copy rows after it (4, 6 or 8 rows in all, at most `max_rows`). `max_rows`
+// bounds the rows the caller can take: its remaining tokens and the session's context.
+void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
+                       MtpStep& result, std::span<float> logits, int max_rows = 2) {
+    std::array<uint32_t, flash_mtp::max_verify_rows> ids{tok0, draft1};
+    int rows = 2;
+    auto* head = session.flash_mtp && session.flash_mtp->valid ? &*session.flash_mtp : nullptr;
+    const int first_level = flash_mtp::CopyHistory::levels.front();
+    if (head && logits.empty() && max_rows >= first_level && copy_draft_enabled() && !session.stops(draft1)) {
+        const int limit = std::min({head->copy.level(), max_rows, flash_mtp::max_verify_rows}) - 2;
+        const int copied = head->copy.propose(tok0, draft1, limit, std::span(ids).subspan(2), [&](uint32_t token) {
+            return token >= static_cast<uint32_t>(vocabulary) || session.stops(token);
+        });
+        // Copy steps keep even row counts.
+        const int even = (2 + copied) & ~1;
+        rows = even >= first_level ? even : 2;
+    }
+    verify_flash_mtp_rows(session, {ids.data(), static_cast<size_t>(rows)}, position, result, logits);
+    if (head) {
+        head->copy.settle(rows, static_cast<int>(result.count));
+    }
 }
 
 // One verification lane: a drafted Flash session and its pair [tok0, draft1] at
@@ -2205,6 +2352,9 @@ struct MtpLane {
     uint32_t tok0;
     uint32_t draft1;
     int32_t position;
+    // Most rows the lane can commit (its remaining tokens and context). A single Flash lane
+    // with four or more adds copy rows. Wider batches and 0 or 2 verify the pair.
+    uint32_t max_rows = 0;
 };
 
 thread_local std::array<uint64_t, 5> mtp_batch_steps_by_width{};
@@ -2226,6 +2376,18 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     const auto& model = lanes.front().session->model;
     if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
         throw std::invalid_argument("Flash MTP verification requires Flash-Next with its head on GPU");
+    }
+    if (width == 1) {
+        const auto& lane = lanes.front();
+        try {
+            verify_flash_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {},
+                              static_cast<int>(std::min<uint32_t>(lane.max_rows, flash_mtp::max_verify_rows)));
+        } catch (const NonFiniteMtpLogits&) {
+            lane.session->flash_mtp->invalidate();
+            results.front() = {{0, 0}, 0, std::numeric_limits<uint32_t>::max()};
+        }
+        ++mtp_batch_steps_by_width[width];
+        return;
     }
     std::array<uint32_t, 2 * max_lanes> ids{};
     std::vector<int32_t> position_rows;
@@ -2255,8 +2417,11 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     const int rows = static_cast<int>(2 * width);
 
     const auto& w = model.weights;
+    const bool use_fast_weights = !precision::detail::active ||
+        (precision::current().effective() & precision::w_mask) != 0 ||
+        std::getenv("VESPERFORGE_FAST_HOT_WEIGHTS") != nullptr;
     // More than four rows always take the original weights (the hot overlay serves 1-4 rows).
-    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, true);
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, use_fast_weights);
     auto x = embedding(w, {ids.data(), static_cast<size_t>(rows)}, {}, embedding_name, streams);
     if (x.dtype() != mx::bfloat16) {
         throw std::runtime_error("Flash MTP verification requires BF16 activations");
@@ -2401,10 +2566,10 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             for (size_t n = 0; n < width; ++n) {
                 auto& state = lanes[n].session->layers[i];
                 const int r = static_cast<int>(2 * n);
-                outs.push_back(flash_mtp::full_attention_pair(
+                outs.push_back(flash_mtp::full_attention_rows(
                     w, name, inputs.segment(r, 2), pair_rows(positions, static_cast<int>(n)),
                     state.attention, model.rotary, attention_detail::flash_kv_reuse_enabled(),
-                    [&](const AttentionCache& cache) {
+                    [&](int, const AttentionCache& cache) {
                         after_first[i * width + n] = transaction::capture(cache);
                     }));
             }
@@ -2510,8 +2675,11 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             draft_hidden.push_back(flash_mtp::rows(lane_rows, 0, 1));
             draft_tokens.push_back(Array(&verified0, {1}, mx::uint32));
         }
+        // Unused slots repeat the last committed token, as in the single-lane result.
+        std::fill(std::begin(result.tokens) + 2, std::end(result.tokens), result.tokens[result.count - 1]);
         head_lanes[heads.size()] = n;
         heads.push_back(&head);
+        head.copy.append(std::span(ids).subspan(2 * n, result.count));
         head.stats.committed += result.count;
         flash_mtp::totals.committed += result.count;
         const int last = static_cast<int>(result.count) - 1;
@@ -3021,10 +3189,10 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
             }
             std::vector<Array> outputs;
             for (int n = 0; n < width; ++n) {
-                outputs.push_back(flash_mtp::full_attention_pair(
+                outputs.push_back(flash_mtp::full_attention_rows(
                     w, name, projected.segment(2 * n, 2),
                     mx::slice(pos, {2 * n, 0}, {2 * n + 2, 3}), caches[n],
-                    model.rotary, reuse, [](const AttentionCache&) {}));
+                    model.rotary, reuse, [](int, const AttentionCache&) {}));
             }
             return w.linear(mx::concatenate(std::move(outputs), 0), name + ".o_proj", exact);
         };
@@ -3336,6 +3504,10 @@ int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t t
     });
 }
 
+void vf_text_model_set_max_context(void* model, size_t max_context) noexcept {
+    static_cast<vf::Model*>(model)->max_context = max_context;
+}
+
 void vf_text_model_free(void* model) noexcept {
     delete static_cast<vf::Model*>(model);
 }
@@ -3358,16 +3530,19 @@ void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
 void vf_text_set_ple_source(void* model, const void* tables, size_t shard_rows,
                             vf::ple_detail::PackRows pack, int group_size = 32) noexcept {
     auto& m = *static_cast<vf::Model*>(model);
-    m.ple = {tables, shard_rows, pack, m.flash_geom.ple_head_width, group_size, 4, nullptr};
+    m.ple = {tables, shard_rows, pack, m.flash_geom.ple_head_width, group_size, 4, nullptr, std::nullopt};
 }
 
 void vf_text_set_ple_stream_layer(void* model, size_t layer_idx, const void* tables,
                                   size_t shard_rows, int head_width, int group_size, int bits,
-                                  vf::ple_detail::PackRows pack,
+                                  uint32_t gguf_encoding, vf::ple_detail::PackRows pack,
                                   vf::ple_detail::PrefetchRows prefetch,
                                   bool active) noexcept {
     auto& m = *static_cast<vf::Model*>(model);
-    const vf::ple_detail::MappedSource src{tables, shard_rows, pack, head_width, group_size, bits, prefetch};
+    const auto encoding = gguf_encoding == UINT32_MAX
+        ? std::nullopt : std::optional{static_cast<vf::gguf::Encoding>(gguf_encoding)};
+    const vf::ple_detail::MappedSource src{
+        tables, shard_rows, pack, head_width, group_size, bits, prefetch, encoding};
     if (m.ple_standby_by_layer.size() <= layer_idx) {
         m.ple_standby_by_layer.resize(layer_idx + 1);
     }
@@ -3477,10 +3652,10 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
                 }
             }
         }
-        vf::mx::clear_cache();
         if (evicted_bytes) {
             *evicted_bytes = freed;
         }
+        vf::mx::clear_cache();
     });
 }
 
@@ -3704,10 +3879,22 @@ int vf_text_session_new(const void* model, void** output, char* error, size_t ca
 int vf_text_session_new_bounded(const void* model, size_t context_len, void** output,
                                 char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (context_len == 0 || context_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        const auto& checkpoint = *static_cast<const vf::Model*>(model);
+        if (context_len == 0 || context_len > checkpoint.max_context ||
+            context_len > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::invalid_argument("invalid native session context length");
         }
-        *output = new vf::Session(*static_cast<const vf::Model*>(model), static_cast<int>(context_len));
+        *output = new vf::Session(checkpoint, static_cast<int>(context_len));
+    });
+}
+
+int vf_text_session_set_context_limit(void* handle, size_t new_limit, size_t consumed,
+                                      char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || new_limit > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("invalid session context limit");
+        }
+        static_cast<vf::Session*>(handle)->set_context_limit(static_cast<int>(new_limit), consumed);
     });
 }
 
@@ -4479,9 +4666,10 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
     });
 }
 
-// Verify [tok0, draft1]. `logits` may be null or hold 2 x vocab FP32 scores.
+// Verify [tok0, draft1]. `logits` may be null or hold 2 x vocab FP32 scores. A Flash session
+// without logits adds copy rows up to `max_rows` (the tokens the caller can still take).
 extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
-                                   vf::MtpStep* step, float* logits, size_t vocab,
+                                   uint32_t max_rows, vf::MtpStep* step, float* logits, size_t vocab,
                                    char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& state = *static_cast<vf::Session*>(session);
@@ -4489,7 +4677,8 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
                                                     vf::precision::Phase::decode, nullptr, 0));
         if (state.flash_mtp) {
             vf::verify_flash_mtp2(state, tok0, draft1, position, *step,
-                                  {logits, logits ? 2 * vocab : 0});
+                                  {logits, logits ? 2 * vocab : 0},
+                                  static_cast<int>(std::min<uint32_t>(max_rows, vf::flash_mtp::max_verify_rows)));
             return;
         }
         vf::verify_mtp2(state, tok0, draft1, position, *step, {logits, logits ? 2 * vocab : 0});
@@ -4776,10 +4965,11 @@ extern "C" int vf_text_session_snapshot_export(
 }
 
 // Reset the session and rebuild it at `length` tokens from `count` block records (in order)
-// and one anchor. A failed import leaves a reset session.
+// and one anchor. `tokens` (null or `length` ids) are the restored inputs: a Flash MTP head
+// that follows the trunk takes them as its copy history. A failed import leaves a reset session.
 extern "C" int vf_text_session_snapshot_import(
     void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
-    const uint8_t* anchor, size_t anchor_size, char* error, size_t capacity) noexcept {
+    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         if (!handle || !anchor || (count && (!blocks || !sizes))) {
             throw std::invalid_argument("invalid snapshot import arguments");
@@ -4792,7 +4982,11 @@ extern "C" int vf_text_session_snapshot_import(
         }
         session.reset();
         try {
-            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size});
+            const int limit = session.limit_snapshot_capacity ? session.context_len : 0;
+            vf::snapshot::import_session(session, static_cast<int64_t>(length), records, {anchor, anchor_size}, limit);
+            if (tokens && session.flash_mtp && session.flash_mtp->valid) {
+                session.flash_mtp->copy.append({tokens, static_cast<size_t>(length)});
+            }
         } catch (...) {
             session.reset();
             throw;

@@ -198,10 +198,12 @@ fn write_safetensors_shard(path: &Path, tensors: &[(&str, &str, &[usize], &[u8])
 
 #[test]
 fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shards() {
-    use vesperforge::session_cache::weights_fingerprint;
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
 
     let ckpt = TempDir::new();
     let store_dir = TempDir::new();
+    let digest_cache = TempDir::new();
+    let fp = |path: &Path| weights_fingerprint_in_cache(path, Some(digest_cache.path())).unwrap();
     let mut small_bytes = vec![0x11u8; 256 * 1024];
     // Large shard > 8 MiB with an interior tensor starting away from sample boundaries.
     let mut pad_a = vec![0x22u8; 4 * 1024 * 1024 + 123];
@@ -244,7 +246,7 @@ fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shar
     };
 
     write_all(&small_bytes, &pad_a, &interior);
-    let baseline = weights_fingerprint(ckpt.path()).unwrap();
+    let baseline = fp(ckpt.path());
     let domain = Domain::new(baseline, b"plan".to_vec());
     let prompt = tokens(5, 600);
     let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
@@ -256,7 +258,7 @@ fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shar
     // Local 1-byte edit in small shard (<= 8 MiB) must invalidate the fingerprint and miss.
     small_bytes[131_077] ^= 0x01;
     write_all(&small_bytes, &pad_a, &interior);
-    let small_edited = weights_fingerprint(ckpt.path()).unwrap();
+    let small_edited = fp(ckpt.path());
     assert_ne!(small_edited, baseline);
     assert!(scope.find(&Domain::new(small_edited, b"plan".to_vec()), &prompt, &[256]).is_none());
 
@@ -264,7 +266,7 @@ fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shar
     small_bytes[131_077] ^= 0x01;
     interior[0] ^= 0x01;
     write_all(&small_bytes, &pad_a, &interior);
-    let large_edited = weights_fingerprint(ckpt.path()).unwrap();
+    let large_edited = fp(ckpt.path());
     assert_ne!(large_edited, baseline);
     assert!(scope.find(&Domain::new(large_edited, b"plan".to_vec()), &prompt, &[256]).is_none());
 
@@ -272,14 +274,14 @@ fn source_weights_fingerprint_rejects_local_weight_edits_in_small_and_large_shar
     interior[0] ^= 0x01;
     pad_a[0] ^= 0x01;
     write_all(&small_bytes, &pad_a, &interior);
-    assert_ne!(weights_fingerprint(ckpt.path()).unwrap(), baseline);
+    assert_ne!(fp(ckpt.path()), baseline);
 }
 
 #[test]
 fn effective_weight_precision_switch_rejects_cross_precision_kv_restore() {
     use vesperforge::quant_config::Quantization;
     use vesperforge::quant_convert::{Target, cached};
-    use vesperforge::session_cache::{effective_weights_fingerprint, weights_fingerprint};
+    use vesperforge::session_cache::{effective_weights_fingerprint, weights_fingerprint_in_cache};
 
     let ckpt = TempDir::new();
     let quant_cache = TempDir::new();
@@ -319,7 +321,7 @@ fn effective_weight_precision_switch_rejects_cross_precision_kv_restore() {
     let raw_cfg: serde_json::Value =
         serde_json::from_slice(&std::fs::read(ckpt.path().join("config.json")).unwrap()).unwrap();
     let source_quant = Quantization::from_config(&raw_cfg).unwrap();
-    let source_weights = weights_fingerprint(ckpt.path()).unwrap();
+    let source_weights = weights_fingerprint_in_cache(ckpt.path(), Some(quant_cache.path())).unwrap();
     let accepts = |name: &str| name.starts_with("language_model.");
     let gib = 1u64 << 30;
 
@@ -366,6 +368,201 @@ fn effective_weight_precision_switch_rejects_cross_precision_kv_restore() {
         scope.find(&q8_domain, &prompt, &[256]).is_none(),
         "switching conversion precision on the same checkpoint must not restore stale KV snapshots"
     );
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+}
+
+#[test]
+fn large_safetensors_interior_one_byte_edit_invalidates_fingerprint_and_quant_cache() {
+    use std::io::{Seek, SeekFrom, Write};
+    use vesperforge::quant_config::Quantization;
+    use vesperforge::quant_convert::{Target, cached};
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
+
+    let ckpt = TempDir::new();
+    let store_dir = TempDir::new();
+    let quant_cache = TempDir::new();
+    let (rows, cols) = (256usize, 40_960usize);
+    let codes = vec![0x38u8; rows * cols];
+    let scales: Vec<u8> = vec![0.01f32; (rows / 128) * (cols / 128)]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    std::fs::write(
+        ckpt.path().join("config.json"),
+        serde_json::json!({
+            "model_type": "synthetic",
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let shard_path = ckpt.path().join("model-00001-of-00001.safetensors");
+    write_safetensors_shard(
+        &shard_path,
+        &[
+            ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[rows, cols], &codes),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale_inv",
+                "F32",
+                &[rows / 128, cols / 128],
+                &scales,
+            ),
+        ],
+    );
+    std::fs::write(
+        ckpt.path().join("model.safetensors.index.json"),
+        serde_json::json!({
+            "weight_map": {
+                "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors",
+                "model.layers.0.self_attn.q_proj.weight_scale_inv": "model-00001-of-00001.safetensors",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let raw_cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(ckpt.path().join("config.json")).unwrap()).unwrap();
+    let quant = Quantization::from_config(&raw_cfg).unwrap();
+    let accepts = |name: &str| name.starts_with("language_model.");
+    let gib = 1u64 << 30;
+
+    let baseline_fp = weights_fingerprint_in_cache(ckpt.path(), Some(quant_cache.path())).unwrap();
+    let baseline_conv =
+        cached(ckpt.path(), &quant, &accepts, Target::Bf16, 64 * gib, quant_cache.path()).unwrap();
+
+    let domain = Domain::new(baseline_fp, b"plan".to_vec());
+    let prompt = tokens(13, 600);
+    let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
+    assert!(store(&CacheScope::durable(cache.clone()), &domain, &prompt, 256).0);
+    let cache = reopen(cache, store_dir.path());
+    let scope = CacheScope::durable(cache.clone());
+    assert!(scope.find(&domain, &prompt, &[256]).is_some());
+
+    // Edit 1 byte near 5 MiB inside the 10 MiB tensor body (far from headers and shard edges).
+    let raw = std::fs::read(&shard_path).unwrap();
+    let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap());
+    let edit_offset = 8 + header_len + 5 * 1024 * 1024 + 37;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shard_path)
+        .unwrap();
+    file.seek(SeekFrom::Start(edit_offset)).unwrap();
+    file.write_all(&[0x38 ^ 0x01]).unwrap();
+    file.flush().unwrap();
+    drop(file);
+
+    let edited_fp = weights_fingerprint_in_cache(ckpt.path(), Some(quant_cache.path())).unwrap();
+    assert_ne!(edited_fp, baseline_fp);
+    assert!(scope.find(&Domain::new(edited_fp, b"plan".to_vec()), &prompt, &[256]).is_none());
+
+    let edited_conv =
+        cached(ckpt.path(), &quant, &accepts, Target::Bf16, 64 * gib, quant_cache.path()).unwrap();
+    assert_ne!(edited_conv, baseline_conv);
+
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+}
+
+#[test]
+fn large_gguf_interior_one_byte_edit_invalidates_weights_fingerprint() {
+    use std::io::{Seek, SeekFrom, Write};
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
+
+    let ckpt = TempDir::new();
+    let store_dir = TempDir::new();
+    let digest_cache = TempDir::new();
+    let gguf_path = ckpt.path().join("synthetic.gguf");
+    let mut bytes = vec![0x55u8; 10 * 1024 * 1024];
+    bytes[..4].copy_from_slice(b"GGUF");
+    std::fs::write(&gguf_path, &bytes).unwrap();
+
+    let baseline = weights_fingerprint_in_cache(&gguf_path, Some(digest_cache.path())).unwrap();
+    let domain = Domain::new(baseline, b"gguf".to_vec());
+    let prompt = tokens(17, 600);
+    let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
+    assert!(store(&CacheScope::durable(cache.clone()), &domain, &prompt, 256).0);
+    let cache = reopen(cache, store_dir.path());
+    let scope = CacheScope::durable(cache.clone());
+    assert!(scope.find(&domain, &prompt, &[256]).is_some());
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gguf_path)
+        .unwrap();
+    file.seek(SeekFrom::Start(5 * 1024 * 1024 + 17)).unwrap();
+    file.write_all(&[0x55 ^ 0x01]).unwrap();
+    file.flush().unwrap();
+    drop(file);
+
+    let edited = weights_fingerprint_in_cache(&gguf_path, Some(digest_cache.path())).unwrap();
+    assert_ne!(edited, baseline);
+    assert!(scope.find(&Domain::new(edited, b"gguf".to_vec()), &prompt, &[256]).is_none());
+
+    drop(scope);
+    Arc::into_inner(cache).unwrap().finish().unwrap();
+}
+
+#[test]
+fn mtime_rollback_after_interior_edit_still_invalidates_cached_fingerprint() {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::MetadataExt;
+    use vesperforge::session_cache::weights_fingerprint_in_cache;
+
+    let ckpt = TempDir::new();
+    let store_dir = TempDir::new();
+    let digest_cache = TempDir::new();
+    let data = vec![0x2au8; 10 * 1024 * 1024];
+    std::fs::write(
+        ckpt.path().join("config.json"),
+        serde_json::json!({"model_type": "synthetic"}).to_string(),
+    )
+    .unwrap();
+    let shard_path = ckpt.path().join("model-00001-of-00001.safetensors");
+    write_safetensors_shard(
+        &shard_path,
+        &[("model.layers.0.weight", "U8", &[data.len()], &data)],
+    );
+
+    let baseline = weights_fingerprint_in_cache(ckpt.path(), Some(digest_cache.path())).unwrap();
+    let domain = Domain::new(baseline, b"ctime".to_vec());
+    let prompt = tokens(23, 600);
+    let cache = Arc::new(SessionCache::open(store_dir.path()).unwrap());
+    assert!(store(&CacheScope::durable(cache.clone()), &domain, &prompt, 256).0);
+    let cache = reopen(cache, store_dir.path());
+    let scope = CacheScope::durable(cache.clone());
+    assert!(scope.find(&domain, &prompt, &[256]).is_some());
+
+    let before = std::fs::metadata(&shard_path).unwrap();
+    let old_mtime = before.modified().unwrap();
+    let old_mtime_pair = (before.mtime(), before.mtime_nsec());
+    let old_ctime_pair = (before.ctime(), before.ctime_nsec());
+
+    let raw = std::fs::read(&shard_path).unwrap();
+    let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap());
+    let edit_offset = 8 + header_len + 5 * 1024 * 1024 + 41;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&shard_path)
+        .unwrap();
+    file.seek(SeekFrom::Start(edit_offset)).unwrap();
+    file.write_all(&[0x2a ^ 0x01]).unwrap();
+    file.flush().unwrap();
+    file.set_modified(old_mtime).unwrap();
+    drop(file);
+
+    let after = std::fs::metadata(&shard_path).unwrap();
+    assert_eq!((after.mtime(), after.mtime_nsec()), old_mtime_pair);
+    assert_ne!((after.ctime(), after.ctime_nsec()), old_ctime_pair);
+
+    let edited = weights_fingerprint_in_cache(ckpt.path(), Some(digest_cache.path())).unwrap();
+    assert_ne!(edited, baseline);
+    assert!(scope.find(&Domain::new(edited, b"ctime".to_vec()), &prompt, &[256]).is_none());
+
     drop(scope);
     Arc::into_inner(cache).unwrap().finish().unwrap();
 }

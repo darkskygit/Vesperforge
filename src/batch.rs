@@ -1129,7 +1129,9 @@ fn decode_mtp_batch(
     let mut inputs: Vec<_> = slots.iter_mut().enumerate()
         .filter_map(|(slot, lane)| {
             let &(_, token, draft) = ready.iter().find(|(s, _, _)| *s == slot)?;
-            Some((&mut lane.as_mut().expect("ready slot").session, token, draft))
+            let lane = lane.as_mut().expect("ready slot");
+            let remaining = lane.generation.limit - lane.generation.ids.len();
+            Some((&mut lane.session, token, draft, remaining))
         })
         .collect();
     let width = inputs.len();
@@ -1175,8 +1177,9 @@ fn decode_mtp_greedy(
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
     let start = Instant::now();
+    let remaining = lane.generation.limit - lane.generation.ids.len();
     let draft = lane.mtp_draft.take().map_or_else(|| lane.session.mtp_draft(token), Ok);
-    let result = draft.and_then(|draft| lane.session.mtp_verify(token, draft));
+    let result = draft.and_then(|draft| lane.session.mtp_verify(token, draft, remaining));
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {

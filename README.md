@@ -91,9 +91,9 @@ notes.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 5,363.7 | 136.21 | 63.98 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 1 | 5,367.6 | 161.92 | 63.95 | 5,325.7 | 90.57 | 96.53 |
 | Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
-| Qwen3.8-Flash-Next | 1M | 1 | 3,431.4 | 95.69 | 133.71 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 1 | 3,430.7 | 112.92 | 133.95 | 3,408.0 | 65.41 | 163.46 |
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
@@ -129,7 +129,7 @@ cells were not separately probed (`—`).
 
 | Checkpoint | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --- | --: | --: | --: | --: |
-| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,363.7 | 136.2 | 64.0 |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,367.6 | 161.9 | 64.0 |
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 1 | 4,989.7 | 43.1 | 83.6 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 1 | 2,205.3 | 157.0 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 1 | 2,222.2 | 158.0 | — |
@@ -137,7 +137,7 @@ cells were not separately probed (`—`).
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 4 | 4,903.6 | 11.9 (17.5) | 183.2 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 4 | 2,944.5 | 2.5 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 4 | 2,883.4 | 3.5 | — |
-| Qwen4-35B-A3B (`Q4_K_M` GGUF) | Vesperforge | 1M | 1 | 5,099.8 | 61.6 | — |
+| Qwen4-35B-A3B (`Q4_K_M` GGUF) | Vesperforge | 1M | 1 | 5,077.1 | 61.3 | 62.7 |
 | Qwen4-35B-A3B (`Q4_K_M` GGUF) | `llama.cpp b13019` Metal | 1M | 1 | 1,580.5 | 33.5 | 56.5 |
 | Qwen4-35B-A3B (`Q4_K_M` GGUF) | Vesperforge | 1M | 4 | 4,648.0 | 158.3 (160.2) | 124.0 |
 | Qwen4-35B-A3B (`Q4_K_M` GGUF) | `llama.cpp b13019` Metal | 1M | 4 | stalled | stalled | 122.7 (0% GPU) |
@@ -247,7 +247,7 @@ counts. Batch requests are text-only.
 | --- | --- | --- |
 | `--precision` | `auto` (default), `exact`, `fast` | `exact` runs only bit-exact kernels. `auto` adds plans listed in `AUTO_CERTIFIED` in `src/precision.rs`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag; while an exact request is active, new `auto` requests also run exact. |
 | `--sentinel` | `off`, `shadow` (default), `active` | Watches each lane for non-finite logits, repeated-token loops and a broken output `"contract"` (`"json"` or `{"json_schema": …}`). `shadow` counts; `active` replays a lossy lane with the exact plan from its prompt frontier if nothing was streamed yet, otherwise marks it `fallback_recommended`. |
-| `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). `--mtp-probe` reports the head's hit rate without using it. |
+| `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). A single Flash-Next or Qwen4 MoE stream also verifies up to six tokens copied from a 6-gram history match anchored on the draft (`VESPERFORGE_COPY_DRAFT=0` turns this off). `--mtp-probe` reports the head's hit rate without using it. |
 | `--convert-target` | `auto` (default), `bf16`, `q8`, `oq4` | Layout of Hugging Face `FP8` and activation-order `GPTQ` weights. `auto` picks the widest layout whose weights fit in half of the host memory. `oq4` packs routed experts at `4-bit` and the other weights at `8-bit`. |
 | `--quant-cache` | directory | Keeps converted Hugging Face checkpoints as MLX shards and loads them from there next time. |
 

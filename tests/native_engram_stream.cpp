@@ -283,8 +283,8 @@ void test_iq4_nl_streamed_embeddings() {
             weights.iq4_nl.insert(key);
             dense(weights, key + ".weight", std::move(packed));
         }
-        constexpr auto encoding = static_cast<int>(vf::gguf::Encoding::iq4_nl);
-        const MappedSource standalone{&table, rows, nocache_ple_pack, width, 0, encoding, nullptr};
+        constexpr auto encoding = vf::gguf::Encoding::iq4_nl;
+        const MappedSource standalone{&table, rows, nocache_ple_pack, width, 0, 0, nullptr, encoding};
         HashTables hash{{{1000003, -2000029, 3000017}, {}, {}}, rows};
         for (int h = 0; h < heads; ++h) {
             hash.sizes[h] = 127;
@@ -307,7 +307,7 @@ void test_iq4_nl_streamed_embeddings() {
         // Evaluate the control before resident weights are removed.
         mx::eval(bulk_ref);
         const auto resident_bytes = static_cast<uint64_t>(shards) * rows * row_bytes;
-        vf_text_set_ple_stream_layer(&model, 0, &table, rows, width, 0, encoding,
+        vf_text_set_ple_stream_layer(&model, 0, &table, rows, width, 0, 0, static_cast<uint32_t>(encoding),
                                      nocache_ple_pack, nullptr, false);
         char error[256]{};
         uint64_t freed = 0;
@@ -375,8 +375,7 @@ void test_affine_gguf_streamed_embeddings() {
         }
         auto expected = mx::reshape(mx::take(values, Array(ids.begin(), {int(ids.size())}), 0),
                                     {int(tokens.size()), heads * width});
-        const MappedSource source{&table, rows, nocache_ple_pack, width, 0,
-                                  static_cast<int>(encoding), nullptr};
+        const MappedSource source{&table, rows, nocache_ple_pack, width, 0, 0, nullptr, encoding};
         const auto actual = mapped_embeddings(source, tokens, eos_token, hash, history);
         CHECK(mismatches(expected, actual) == 0 && history == expected_history,
               "GGUF type %d streamed PLE differs", static_cast<int>(encoding));
@@ -488,7 +487,7 @@ void build_flash_model(vf::Model& model, const Geo& g, std::span<const int> ple_
             ple_bytes += add_ple_layer(w, prefix, g, ple_group_size, seed + 40, backing, table.get());
             if (table) {
                 vf_text_set_ple_stream_layer(&model, static_cast<size_t>(i), table.get(),
-                                             table->shard_rows, g.ple_width, ple_group_size, 4,
+                                             table->shard_rows, g.ple_width, ple_group_size, 4, UINT32_MAX,
                                              nocache_ple_pack, nocache_ple_prefetch, false);
                 tables_out->push_back(std::move(table));
             }

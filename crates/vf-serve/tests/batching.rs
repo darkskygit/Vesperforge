@@ -4,7 +4,10 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,16 +24,16 @@ use vesperforge::{
     precision::{Plan, PrecisionMode},
     protocol::{SamplingSpec, SemanticEvent as E, StopReason},
     session_cache::{CacheScope, Domain, SessionCache},
-    text_engine::{LaneSpec, Opened, Readout, SessionOpen, Snapshots},
+    text_engine::{Device, LaneSpec, Opened, Readout, SessionOpen, Snapshots},
 };
 use vf_serve::{
     App,
     backend::{
-        ContextScope, ContextStoreBackend, LaneBudget, Memory, Model, PreparedText, Result,
+        ContextScope, ContextStoreBackend, Fault, LaneBudget, Memory, Model, PreparedText, Result,
         TextEngineBackend, TextRequest, TextRun, TextStep,
     },
     config::Config,
-    coordinator::Coordinator,
+    coordinator::{Coordinator, TextOptions},
     governor::DualGateBudget,
     native::NoImages,
 };
@@ -64,7 +67,7 @@ impl TextEngineBackend for Backend {
         let number = |key: &str, default: u64| word(key).map_or(default, |value| value.parse().unwrap());
         let tag = number("tag", 1) as u32;
         let prompt = number("prompt", CHUNK as u64) as usize;
-        let limit = number("limit", 1);
+        let limit = request.sampling.max_output_tokens.unwrap_or_else(|| number("limit", 1));
         let has = |flag: &str| input.split_whitespace().any(|word| word == flag);
         let mode = if word("mode") == Some("exact") { PrecisionMode::Exact } else { PrecisionMode::Auto };
         let spec = SamplingSpec {
@@ -97,7 +100,7 @@ impl TextEngineBackend for Backend {
             budget: LaneBudget {
                 base: 1,
                 per_token: number("bytes", 0),
-                step_tokens: 16,
+                step_tokens: number("step", 16),
                 max_tokens: prompt as u64 + limit,
             },
             run: Box::new(Echo {
@@ -162,6 +165,13 @@ impl TextRun for Echo {
         Ok(TextStep::Decode(events))
     }
 
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        if self.tokens.is_empty() {
+            return Err(fault);
+        }
+        Ok(self.end(Vec::new(), StopReason::MemoryPressure))
+    }
+
     fn interrupt(&mut self) -> E {
         E::Interrupted { output_tokens: self.tokens.len() as u64, rolled_back_to_turn_start: true }
     }
@@ -181,7 +191,7 @@ impl Harness {
     }
 
     async fn configured(hold: Option<Hold>, fail: Option<u32>, config: Config, wired: u64) -> Self {
-        Self::with_memory(hold, fail, config, wired, 0, 0).await
+        Self::with_memory(hold, fail, config, wired, 0, 0, |_| {}).await
     }
 
     async fn with_memory(
@@ -191,6 +201,7 @@ impl Harness {
         wired: u64,
         resident: u64,
         evict_bytes: u64,
+        configure_device: impl FnOnce(&mut Mock),
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let budget = DualGateBudget {
@@ -199,13 +210,16 @@ impl Harness {
             os_reserve_bytes: 0,
             max_active_lanes: 16,
         };
-        let (mock, probe) = Mock::with_evict(hold, fail, evict_bytes);
+        let (mut mock, probe) = Mock::with_evict(hold, fail, evict_bytes);
+        configure_device(&mut mock);
+        let min_resident = resident.saturating_sub(mock.streamed_table_bytes());
         let options = config.text_options();
         let device = Coordinator::with_text(
             budget,
             Duration::from_millis(1000),
             || 1 << 40,
             Memory { wired: resident, peak: resident },
+            Memory { wired: min_resident, peak: min_resident },
             options,
             move || Ok(Box::new(mock)),
         )
@@ -535,8 +549,7 @@ async fn a_slow_reader_stalls_alone_and_its_lane_expires() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn steady_short_requests_never_hold_a_long_decode_for_more_than_one_prefill_step() {
-    // Credit large enough that the long lane never stalls on its reader, which would rightly
-    // leave prefill steps to run back to back.
+    // Give the long lane enough event credit to stay runnable while the reader drains its output.
     let config = Config { max_event_count: 1 << 20, max_event_bytes: 1 << 30, ..Config::default() };
     let h = Harness::configured(None, None, config, 1 << 40).await;
     let long = h.stream("tag=1 prompt=100 limit=100000000").await;
@@ -600,16 +613,115 @@ async fn lanes_reserve_memory_in_steps_and_evict_before_failing() {
     // 233 bytes (total 433), growing to 133 tokens reaches 467, and growing to 150 tokens
     // reaches 501. Evicting 200 resident bytes drops the total to 301 so the retry succeeds
     // and the lane completes all 60 tokens.
-    let h = Harness::with_memory(None, None, Config::default(), 500, 200, 200).await;
+    let h = Harness::with_memory(None, None, Config::default(), 500, 200, 200, |_| {}).await;
     let recovered = h.respond("tag=1 prompt=100 limit=60 bytes=2").await.unwrap();
     assert_eq!(output(&recovered), text(1, 1..=60), "{recovered}");
     assert_eq!(h.probe.evictions.load(Ordering::Relaxed), 1);
-    // Once resident tables are gone (evict returns 0), a lane that outgrows 500 bytes fails.
+    // A lane that reaches the memory cap keeps the output it generated.
     let grows = h.respond("tag=2 prompt=100 limit=1000 bytes=2").await.unwrap();
-    assert_eq!(grows["status"], "failed");
-    assert_eq!(grows["error"]["code"], "memory_pressure");
+    assert_eq!(grows["status"], "incomplete");
+    assert_eq!(grows["incomplete_details"]["reason"], "memory_pressure");
+    assert!(grows["error"].is_null());
+    let tokens = grows["usage"]["output_tokens"].as_u64().unwrap();
+    assert!(tokens > 0);
+    assert_eq!(output(&grows), text(2, 1..=tokens.try_into().unwrap()));
     assert_eq!(h.probe.evictions.load(Ordering::Relaxed), 2);
     h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_window_grows_only_to_the_leased_capacity() {
+    for (prompt, max_output_tokens) in [(100, Some(100_000)), (66_000, None)] {
+        let cap = 1 + 2 * (prompt + 17) as u64;
+        let h = Harness::with_memory(None, None, Config::default(), cap, 0, 0, |_| {}).await;
+        let mut request = json!({
+            "model": "mock",
+            "input": format!("tag=1 prompt={prompt} bytes=2 step=4 limit=100000"),
+        });
+        if let Some(limit) = max_output_tokens {
+            request["max_output_tokens"] = json!(limit);
+        }
+        let response: Value = h.client.post(format!("{}/v1/responses", h.base))
+            .json(&request).send().await.unwrap().json().await.unwrap();
+        assert_eq!(response["status"], "incomplete");
+        assert_eq!(response["incomplete_details"]["reason"], "memory_pressure");
+        assert_eq!(response["usage"]["output_tokens"], 15);
+        assert_eq!(output(&response), text(1, 1..=15));
+        assert_eq!(*h.probe.context_limits.lock().unwrap(),
+            [(1, prompt + 4), (1, prompt + 9), (1, prompt + 15)]);
+        h.idle().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn growth_failure_before_first_token_fails_the_response() {
+    let h = Harness::with_memory(None, None, Config::default(), 203, 0, 0, |_| {}).await;
+    let response = h.respond("tag=1 prompt=100 limit=60 bytes=2 step=1").await.unwrap();
+    assert_eq!(response["status"], "failed");
+    assert_eq!(response["error"]["code"], "memory_pressure");
+    assert_eq!(response["usage"]["output_tokens"], 0);
+    assert!(output(&response).is_empty());
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_load_and_forward_eviction_reduce_resident_admission_bytes() {
+    // The full checkpoint exceeds the cap in the first case. The second case
+    // admits the prompt and crosses the old limit on a later decode boundary.
+    for (resident, freed, configure) in [
+        (550, 0, (|device: &mut Mock| device.stream_at_load(400)) as fn(&mut Mock)),
+        (200, 200, Mock::evict_on_prefill),
+    ] {
+        let h = Harness::with_memory(None, None, Config::default(), 500, resident, freed, configure).await;
+        let response = h.respond("tag=1 prompt=100 limit=60 bytes=2").await.unwrap();
+        assert_eq!(output(&response), text(1, 1..=60), "{response}");
+        assert_eq!(h.probe.evictions.load(Ordering::Relaxed), 0);
+        h.idle().await;
+    }
+}
+
+#[test]
+fn startup_rejects_before_loading_when_minimum_resident_exceeds_headroom() {
+    let budget = DualGateBudget {
+        metal_cap_bytes: 1 << 40,
+        policy_cap_bytes: 1 << 40,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let loaded = Arc::new(AtomicUsize::new(0));
+    let flag = loaded.clone();
+    let err = Coordinator::with_text(
+        budget,
+        Duration::from_millis(200),
+        || 100,
+        Memory { wired: 300, peak: 300 },
+        Memory { wired: 150, peak: 150 },
+        TextOptions { stall_limit: Duration::from_secs(30) },
+        move || {
+            flag.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Mock::new().0))
+        },
+    )
+    .err()
+    .expect("startup must reject before loading when lower bound exceeds OS headroom");
+    assert!(err.to_string().contains("headroom"), "{err}");
+    assert_eq!(loaded.load(Ordering::Relaxed), 0);
+
+    // When streamable tables pull the minimum resident footprint within OS headroom,
+    // startup proceeds and subtracts the streamed bytes after loading.
+    let (mut mock, _) = Mock::new();
+    mock.stream_at_load(200);
+    let device = Coordinator::with_text(
+        budget,
+        Duration::from_millis(200),
+        || 120,
+        Memory { wired: 300, peak: 300 },
+        Memory { wired: 100, peak: 100 },
+        TextOptions { stall_limit: Duration::from_secs(30) },
+        move || Ok(Box::new(mock)),
+    )
+    .expect("streaming lower bound fits within OS headroom");
+    drop(device);
 }
 
 #[tokio::test(flavor = "multi_thread")]

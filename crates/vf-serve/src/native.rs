@@ -224,6 +224,8 @@ pub struct NativeText {
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
     checkpoint_bytes: u64,
+    streamable_table_bytes: u64,
+    loaded_resident: OnceLock<Memory>,
     /// Set once the device thread loads the model, with the lanes one batched call takes.
     layout: OnceLock<(TextLayout, usize)>,
 }
@@ -358,7 +360,11 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let weights = session_cache::weights_fingerprint(&checkpoint).ok();
+        let streamable_table_bytes =
+            vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes);
+        let weights =
+            session_cache::weights_fingerprint_in_cache(&checkpoint, config.quant_cache_dir.as_deref())
+                .ok();
         Ok(Self {
             checkpoint,
             weights,
@@ -375,15 +381,27 @@ impl NativeText {
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
             checkpoint_bytes,
+            streamable_table_bytes,
+            loaded_resident: OnceLock::new(),
             layout: OnceLock::new(),
         })
     }
 
     pub fn resident_memory(&self) -> Memory {
-        Memory {
+        self.loaded_resident.get().copied().unwrap_or(Memory {
             wired: self.checkpoint_bytes,
             peak: self.checkpoint_bytes,
-        }
+        })
+    }
+
+    pub fn minimum_resident_memory(&self) -> Memory {
+        self.loaded_resident.get().copied().unwrap_or_else(|| {
+            let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes);
+            Memory {
+                wired: bytes,
+                peak: bytes,
+            }
+        })
     }
 
     fn vocabulary(&self) -> Arc<Vocabulary> {
@@ -445,6 +463,8 @@ impl NativeText {
                 },
             }
         };
+        let resident = self.checkpoint_bytes.saturating_sub(model.streamed_table_bytes());
+        let _ = self.loaded_resident.set(Memory { wired: resident, peak: resident });
         let _ = self.layout.set((model.layout(), streams));
         Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
     }
@@ -827,7 +847,12 @@ impl TextEngineBackend for NativeText {
             })
         });
 
-        let explicit_limit = !request.generate || request.sampling.max_output_tokens.is_some();
+        let budget = LaneBudget {
+            base: self.lane_base_bytes,
+            per_token: self.lane_bytes_per_token,
+            step_tokens: self.lane_reserve_tokens,
+            max_tokens: size,
+        };
         let plan = text_engine::lane_plan(
             layout.kind(),
             layout.mtp_loaded(),
@@ -867,7 +892,7 @@ impl TextEngineBackend for NativeText {
             lane: LaneSpec {
                 open: SessionOpen {
                     prompt: ids,
-                    context: explicit_limit.then_some(size as usize),
+                    context: Some(budget.reserve(count) as usize),
                     stop_ids: terminal,
                     mode: self.precision,
                     plan,
@@ -877,12 +902,7 @@ impl TextEngineBackend for NativeText {
                 readout,
                 limit,
             },
-            budget: LaneBudget {
-                base: self.lane_base_bytes,
-                per_token: self.lane_bytes_per_token,
-                step_tokens: self.lane_reserve_tokens,
-                max_tokens: size,
-            },
+            budget,
             run: Box::new(NativeRun {
                 chat,
                 decoder,
@@ -924,6 +944,9 @@ impl Device for OwnedDevice {
     fn close(&mut self, slot: usize) {
         self.with_dependent_mut(|_, device| device.close(slot));
     }
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> std::result::Result<(), TextError> {
+        self.with_dependent_mut(|_, device| device.set_context_limit(slot, context_len))
+    }
     fn facts(&self, slot: usize) -> Facts {
         self.with_dependent(|_, device| device.facts(slot))
     }
@@ -942,11 +965,17 @@ impl Device for OwnedDevice {
     fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
         self.with_dependent_mut(|_, device| device.mtp_draft(slot, token))
     }
-    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
+    }
+    fn streamed_table_bytes(&self) -> u64 {
+        self.with_dependent(|_, device| device.streamed_table_bytes())
+    }
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        self.with_dependent_mut(|_, device| device.take_evicted_table_bytes())
     }
     fn evict(&mut self) -> u64 {
         self.with_dependent_mut(|_, device| device.evict())
@@ -1096,6 +1125,13 @@ impl TextRun for NativeRun {
 
     fn mask(&self) -> Option<Arc<TokenMask>> {
         self.constraint.as_ref().map(Constraint::mask)
+    }
+
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        if self.tokens.is_empty() {
+            return Err(fault);
+        }
+        self.finish(None, StopReason::MemoryPressure, Vec::new())
     }
 
     fn interrupt(&mut self) -> SemanticEvent {
@@ -1723,12 +1759,52 @@ mod gguf_tests {
             lane_reserve_tokens: 4096,
             precision: PrecisionMode::Auto,
             convert_target: None,
-            quant_cache_dir: None,
+            quant_cache_dir: Some(dir.path().to_path_buf()),
         }).unwrap();
         assert_eq!(model.models()[0].max_position_embeddings, 2_097_152);
         assert_eq!(model.resident_memory().wired, 160);
+        assert_eq!(model.minimum_resident_memory().wired, 160);
         assert!(model.dialect.is_some());
         let messages = [json!({"role": "user", "content": "a"})];
         assert_eq!(model.chat.transcript(&messages).unwrap(), [0, 1]);
+
+        let decoder = Decoder::new(model.chat.clone(), |chat| {
+            let mut stream = chat.tokenizer.decode_stream(true);
+            Box::new(move |id| stream.step(id))
+        });
+        let mut run = NativeRun {
+            chat: model.chat.clone(),
+            decoder,
+            parser: None,
+            constraint: None,
+            stop_rules: StopRules::default(),
+            id: "resp_mem".to_owned(),
+            input_tokens: 2,
+            cached_tokens: 0,
+            tip: None,
+            limit: 8,
+            tokens: Vec::new(),
+            text: String::new(),
+        };
+        let Err(err) = run.finish_on_memory_pressure(Fault::new("memory_pressure", "cap")) else {
+            panic!("zero-token memory pressure must fail");
+        };
+        assert_eq!(err.code, "memory_pressure");
+
+        let opened = Opened { cached_tokens: 0, tip: None, ragged: false };
+        assert!(matches!(run.start(opened, 1).unwrap(), TextStep::Decode(_)));
+        let step = run
+            .finish_on_memory_pressure(Fault::new("memory_pressure", "cap"))
+            .unwrap();
+        match step {
+            TextStep::Finished { terminal, .. } => match terminal {
+                SemanticEvent::Completed { output_tokens, stop_reason, .. } => {
+                    assert_eq!(output_tokens, 1);
+                    assert_eq!(stop_reason, StopReason::MemoryPressure);
+                }
+                other => panic!("expected Completed, got {other:?}"),
+            },
+            TextStep::Decode(_) => panic!("expected Finished"),
+        }
     }
 }

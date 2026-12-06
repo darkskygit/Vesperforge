@@ -70,6 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wait,
                 host_available_bytes,
                 text.resident_memory(),
+                text.minimum_resident_memory(),
                 config.text_options(),
                 move || init.start_device(wired, cache, lanes),
             )?;

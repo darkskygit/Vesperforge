@@ -45,9 +45,29 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
             position_rows[base + 5] = p + 1;
         }
     }
+    const size_t layers = model.layers.size();
+    std::vector<transaction::DenseMark> before;
+    before.reserve(layers * width);
+    for (size_t i = 0; i < layers; ++i) {
+        for (const auto& lane : lanes) {
+            before.push_back(transaction::capture(lane.session->layers[i].dense));
+        }
+    }
+    const auto reject = [&](size_t n) {
+        auto& session = *lanes[n].session;
+        for (size_t i = 0; i < layers; ++i) {
+            transaction::restore(session.layers[i].dense, before[i * width + n]);
+        }
+        session.mtp->invalidate();
+        results[n] = {{0, 0}, 0, std::numeric_limits<uint32_t>::max()};
+    };
     if (width == 1) {
         const auto& lane = lanes.front();
-        verify_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {});
+        try {
+            verify_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {});
+        } catch (const NonFiniteMtpLogits&) {
+            reject(0);
+        }
         ++mtp_batch_steps_by_width[1];
         return;
     }
@@ -64,7 +84,6 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         std::optional<Array> recurrent;
         int length = 0;
     };
-    const size_t layers = model.layers.size();
     std::vector<Savepoint> saved(layers * width);
     qwen35::DecodeEvaluation pending(8, layers, 2 * width);
     const bool fused_gdn = gdn::decode_enabled();
@@ -137,16 +156,17 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         throw std::runtime_error("invalid MTP verification logits shape");
     }
     std::array<uint32_t, 2 * max_lanes> verified{};
+    std::array<bool, 2 * max_lanes> finite{};
     if (host_verify_readout()) {
         auto host = mx::astype(scores, mx::float32);
         pending.finish(host);
         const auto* values = host.data<float>();
         for (int row = 0; row < rows; ++row) {
             const auto* first = values + static_cast<size_t>(row) * vocab;
-            if (!std::all_of(first, first + vocab, [](float value) { return std::isfinite(value); })) {
-                throw std::runtime_error("non-finite MTP verification logits");
+            finite[row] = std::all_of(first, first + vocab, [](float value) { return std::isfinite(value); });
+            if (finite[row]) {
+                verified[row] = host_argmax(first, vocab);
             }
-            verified[row] = host_argmax(first, vocab);
         }
     } else {
         auto readout = verify_readout(scores);
@@ -154,20 +174,23 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         ++verify_device_readouts;
         const auto* words = readout.data<uint32_t>();
         for (int row = 0; row < rows; ++row) {
-            if (!words[2 * row]) {
-                throw std::runtime_error("non-finite MTP verification logits");
-            }
+            finite[row] = words[2 * row] != 0;
             verified[row] = words[2 * row + 1];
         }
     }
 
     std::vector<qwen27_mtp::DraftLane> drafts;
     drafts.reserve(width);
+    std::array<size_t, max_lanes> draft_lanes{};
     for (size_t n = 0; n < width; ++n) {
         const auto& lane = lanes[n];
         auto& session = *lane.session;
         auto& head = *session.mtp;
         const int row = static_cast<int>(2 * n);
+        if (!finite[row] || !finite[row + 1]) {
+            reject(n);
+            continue;
+        }
         const auto first = verified[row];
         const bool accepted = first == lane.draft1 && !session.stops(first);
         const int count = accepted ? 2 : 1;
@@ -192,6 +215,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         // The incoming head has already folded its previous pending row with tok0.
         // Fold precisely the committed verification rows, including a terminal row.
         const auto& hidden = head.options.pre_norm_hidden ? x : normed;
+        draft_lanes[drafts.size()] = n;
         drafts.push_back({&head, {qwen27_mtp::rows(hidden, row, row + count),
                                   Array(step.tokens, {count}, mx::uint32),
                                   mx::slice(all_positions, {row, 0}, {row + count, 3})}});
@@ -200,6 +224,10 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
         head.consumed = true;
     }
 
+    ++mtp_batch_steps_by_width[width];
+    if (drafts.empty()) {
+        return;
+    }
     auto proposals = qwen27_mtp::draft_lanes(w, qwen27_mtp::qwen27, model.rotary, drafts);
     std::vector<Array> roots{proposals};
     for (const auto& draft : drafts) {
@@ -207,8 +235,7 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
     }
     mx::eval(std::move(roots));
     const auto* tokens = proposals.data<uint32_t>();
-    for (size_t n = 0; n < width; ++n) {
-        results[n].draft = tokens[n];
+    for (size_t n = 0; n < drafts.size(); ++n) {
+        results[draft_lanes[n]].draft = tokens[n];
     }
-    ++mtp_batch_steps_by_width[width];
 }

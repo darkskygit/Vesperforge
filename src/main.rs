@@ -113,7 +113,7 @@ impl MtpMode {
     }
 }
 
-/// Supplies greedy tokens one at a time. With MTP the trunk commits one or two
+/// Supplies greedy tokens one at a time. With MTP the trunk commits one or more
 /// tokens per step. Every token equals the plain one-token greedy decode.
 struct Decoder {
     mode: MtpMode,
@@ -141,7 +141,7 @@ impl Decoder {
                     Some(draft) => draft,
                     None => session.mtp_draft(last)?,
                 };
-                let step = session.mtp_verify(last, draft)?;
+                let step = session.mtp_verify(last, draft, remaining)?;
                 self.draft = step.proposal();
                 self.queue.extend(&step.committed()[1..]);
                 Ok(step.tokens[0])
@@ -484,13 +484,18 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
+    let weights = if multimodal.is_none() && cache.is_some() {
+        Some(session_cache::weights_fingerprint(&model_path)?)
+    } else {
+        None
+    };
 
     let start = Instant::now();
     let mut cached_tokens = 0;
     let mut next_token = match (multimodal, &cache) {
         (Some(prompt), _) => session.prefill_with_vision(&prompt.token_ids, &prompt.spans)?.token_id,
         (None, Some(cache)) => {
-            let (token, restored) = cached_prefill(&mut session, cache, &model_path, &token_ids)?;
+            let (token, restored) = cached_prefill(&mut session, cache, weights.expect("weights fingerprint"), &token_ids)?;
             cached_tokens = restored;
             token
         }
@@ -571,10 +576,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 fn cached_prefill(
     session: &mut TextSession<'_>,
     cache: &Arc<SessionCache>,
-    model_path: &Path,
+    weights: [u8; 32],
     tokens: &[u32],
 ) -> CliResult<(u32, usize)> {
-    let weights = session_cache::weights_fingerprint(model_path)?;
     let domain = session.model().session_cache_domain(weights, session);
     let scope = CacheScope::durable(cache.clone());
     let boundaries = session.prefill_boundaries(tokens.len());

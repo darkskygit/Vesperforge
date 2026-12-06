@@ -164,6 +164,7 @@ pub enum StopReason {
     EndTurn,
     ToolCalls,
     MaxOutputTokens,
+    MemoryPressure,
     StopSequence,
 }
 

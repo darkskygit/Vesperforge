@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -416,6 +417,66 @@ void compare_lane_state(std::span<const glm::Cache> a_trunk, const glm_mtp::Stat
 constexpr uint32_t schedule_flags =
     1 | 2 | 8 | 32 | 64 | glm_schedule::Decode::early_eval_flag;
 
+void test_batch_mtp_nonfinite(SyntheticModel& model) {
+    constexpr int position = 31;
+    constexpr int context = 128;
+    constexpr uint32_t poison = glm::vocabulary - 1;
+    const auto embed = [&](std::span<const uint32_t> ids) {
+        return mx::take(*model.embed_table, Array(ids.data(), {static_cast<int>(ids.size())}, mx::uint32), 0);
+    };
+    for (const size_t width : {1, 4}) {
+        const size_t bad_lane = width - 1;
+        const float value = width == 1 ? std::numeric_limits<float>::quiet_NaN()
+                                       : std::numeric_limits<float>::infinity();
+        const auto failing_embed = [&](std::span<const uint32_t> ids) {
+            auto rows = embed(ids);
+            for (size_t n = 0; n < ids.size(); ++n) {
+                if (ids[n] == poison) {
+                    const int row = static_cast<int>(n);
+                    rows = mx::slice_update(rows, mx::full({1, glm::hidden}, value, mx::bfloat16),
+                                            {row, 0}, {row + 1, glm::hidden});
+                }
+            }
+            return rows;
+        };
+        std::vector<LaneBundle> batch, serial;
+        batch.reserve(width);
+        serial.reserve(width);
+        std::vector<glm_mtp::BatchVerifyLane> lanes;
+        for (size_t n = 0; n < width; ++n) {
+            const auto token = static_cast<uint32_t>(10 + n);
+            batch.emplace_back(position, context, 4000 + n, token);
+            serial.emplace_back(position, context, 4000 + n, token);
+            const auto draft = n == bad_lane ? poison : token + 29;
+            lanes.push_back({batch[n].trunk, &batch[n].state, token, draft, position, context, {}});
+        }
+        glm_schedule::Decode schedule(schedule_flags, 8);
+        const auto steps = glm_mtp::verify_mtp2_batch(
+            model.weights, model.trunk, model.nextn, lanes, schedule, failing_embed);
+        check(steps.size() == width, "non-finite step count");
+        for (size_t n = 0; n < width; ++n) {
+            const auto& lane = lanes[n];
+            const auto& actual = steps[n];
+            auto& control = serial[n];
+            const auto tag = "non-finite width=" + std::to_string(width) + " lane=" + std::to_string(n);
+            if (n == bad_lane) {
+                check(actual.count == 0 && actual.next_draft == glm_mtp::no_draft &&
+                      !lane.state->valid, tag + " invalidated lane");
+                glm_mtp::invalidate(control.state);
+            } else {
+                glm_schedule::Decode independent(schedule_flags, 8);
+                const auto expected = glm_mtp::verify_mtp2(
+                    model.weights, model.trunk, model.nextn, control.trunk, control.state,
+                    lane.tok0, lane.draft1, position, context, {}, independent, embed);
+                check(actual.tokens == expected.tokens && actual.count == expected.count &&
+                      actual.next_draft == expected.next_draft, tag + " output");
+            }
+            compare_lane_state(lane.cache, *lane.state, control.trunk, control.state, tag);
+        }
+        std::printf("non-finite width=%zu rollback and healthy lanes match at 0 ULP\n", width);
+    }
+}
+
 void test_batch_mtp_parity(SyntheticModel& model) {
     auto embed = [&](std::span<const uint32_t> ids) {
         Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
@@ -731,7 +792,7 @@ void bench_batch_vs_serial(SyntheticModel& model) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
         if (mx::default_device() != mx::Device::gpu) {
@@ -740,6 +801,10 @@ int main() {
         }
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
         auto model = build_synthetic_model();
+        test_batch_mtp_nonfinite(model);
+        if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
+            return 0;
+        }
         test_long_selector_bucket_reuse();
         test_batch_mtp_parity(model);
         bench_batch_vs_serial(model);

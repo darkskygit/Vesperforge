@@ -14,7 +14,7 @@ The runtime crosses the FFI boundary once per prefill cohort step, decode tick, 
 
 No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in either the scheduler or Metal kernels:
 
-- **Prefill chunking**: Full chunks (`4,096` tokens on `Qwen4-35B-A3B`, `1,024` tokens on `Qwen3.8-Flash-Next`, `GLM-5.3-Flash`, and `Qwen3.8-27B`) and 8-layer grouped evaluation remain active across the model's full `config.json` `max_position_embeddings` (`1,000,000` to `1,048,576+` tokens).
+- **Prefill chunking**: Full chunks (`4,096` tokens on `Qwen4-35B-A3B`, `1,024` tokens on `GLM-5.3-Flash`, `Qwen3.8-27B` and on `Qwen3.8-Flash-Next` on smaller hosts) and 8-layer grouped evaluation remain active across the model's full `config.json` `max_position_embeddings` (`1,000,000` to `1,048,576+` tokens).
 - **Sparse block selection and zero-mirror BF16 QSA scoring**:
   - Both `qsa_singleton` / `flash_batch_qsa` (4-token QSA blocks) and `glm53` / `glm_sparse_nax` (sparse MLA pools) generalize beyond single 64-bit bitmasks to multi-word selection masks (`262,144+` blocks/pools, `>= 1,048,576` tokens) while keeping single-word fast paths when `blocks <= 65,536`.
   - `qsa_block_keys` reads the resident `BF16` index bank directly in a single pass (matching MLX's TF32 NAX / Steel FP32 dot products at `0 ULP`) and emits one ordered `uint32` rank key per block across `W = 1..4` (`1` or `2` rows/lane), eliminating `1.34–6.44 GiB` of `FP32` index mirrors and 4-head score sheets.
@@ -33,6 +33,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 - **Batched Multi-Token Prediction (`W = 1..4`)**: Checkpoints with native `mtp.*` / NextN heads draft `W` candidate tokens and verify `2W` rows in a single trunk pass:
   - `flash_batch_qsa` batches both 1-row (`W` rows) and 2-row verify-pair (`2W` rows) sparse block selection (`pair_tokens`) and strided indexed attention (`grid.z = heads * rows`, reading packed selector rows in place without padding or slicing).
   - `GLM-5.3-Flash` `W=1` MTP fuses 2-row `hc_decode_v2`, 2-row `kda_decode_v2`, and batched `absorb_key` / `absorb_value` inside `trunk_pair`.
+  - `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` `W=1` MTP extends the draft pair with copy rows (`flash_mtp::CopyHistory`): when the last five committed inputs, the current input and the head's draft repeat an earlier span of the session (prompt, restored snapshot prefix and committed tokens, 128K window, 6-gram index), the step verifies the tokens that followed it as well, in `4`, `6` or `8` rows. The width starts at `4`, grows after a step keeps every row and drops back to `4` after a rejection. Every row runs the exact one-token route, so the output does not change. `VESPERFORGE_COPY_DRAFT=0` verifies only the pair.
   - Rejected drafts roll back in $O(1)$ via `SessionTransaction` without copying KV caches.
 
 ## 4. Transactional State, Precision Plans, and Memory Residency

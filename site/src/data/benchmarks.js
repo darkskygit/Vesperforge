@@ -59,13 +59,13 @@ const QWEN4_ULTRA_SCALING = {
   note: "oMLX Lightning (speculative decoding enabled) was measured at 8K, 128K, 512K and 1M. inferd (exact, BF16 KV) ran with --agents 4 --context 1048576 --spill off at 8K, 128K and 1M, pre-allocating a 186.6 GiB pool at startup (physical footprint directly measured at 8K and 128K W=1 and 8K W=4, unprobed longer cells left blank). Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 8747.6, decode: 177.1, memory: 34.6 },
-      { ctx: "32K", prefill: 9345.9, decode: 203.8, memory: 35.6 },
-      { ctx: "64K", prefill: 9287.1, decode: 202.0, memory: 37.9 },
-      { ctx: "128K", prefill: 8920.8, decode: 168.6, memory: 43.8 },
-      { ctx: "256K", prefill: 8139.9, decode: 166.2, memory: 46.8 },
-      { ctx: "512K", prefill: 6934.3, decode: 141.4, memory: 52.4 },
-      { ctx: "1M", prefill: 5363.7, decode: 136.2, memory: 64.0 },
+      { ctx: "8K", prefill: 9287.2, decode: 212.0, memory: 34.6 },
+      { ctx: "32K", prefill: 9627.5, decode: 223.6, memory: 35.6 },
+      { ctx: "64K", prefill: 9424.3, decode: 220.5, memory: 37.9 },
+      { ctx: "128K", prefill: 8951.6, decode: 181.5, memory: 44.0 },
+      { ctx: "256K", prefill: 8158.4, decode: 222.4, memory: 46.8 },
+      { ctx: "512K", prefill: 6939.4, decode: 155.8, memory: 52.4 },
+      { ctx: "1M", prefill: 5367.6, decode: 161.9, memory: 64.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 7481.3, decode: 122.4, memory: 36.1 },
@@ -140,13 +140,13 @@ const FLASH_ULTRA_SCALING = {
   note: "oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 5030.7, decode: 122.6, memory: 103.2 },
-      { ctx: "32K", prefill: 5038.6, decode: 127.1, memory: 104.8 },
-      { ctx: "64K", prefill: 5001.9, decode: 126.7, memory: 107.0 },
-      { ctx: "128K", prefill: 4840.3, decode: 116.1, memory: 111.4 },
-      { ctx: "256K", prefill: 4544.2, decode: 112.8, memory: 114.6 },
-      { ctx: "512K", prefill: 4080.0, decode: 96.7, memory: 121.5 },
-      { ctx: "1M", prefill: 3431.4, decode: 95.7, memory: 133.7 },
+      { ctx: "8K", prefill: 5164.6, decode: 123.5, memory: 103.2 },
+      { ctx: "32K", prefill: 5105.6, decode: 123.4, memory: 104.9 },
+      { ctx: "64K", prefill: 5018.9, decode: 125.3, memory: 107.1 },
+      { ctx: "128K", prefill: 4844.7, decode: 118.8, memory: 111.6 },
+      { ctx: "256K", prefill: 4557.8, decode: 112.2, memory: 115.1 },
+      { ctx: "512K", prefill: 4082.0, decode: 98.1, memory: 121.8 },
+      { ctx: "1M", prefill: 3430.7, decode: 112.9, memory: 134.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 4943.9, decode: 117.3, memory: 103.3 },
@@ -200,12 +200,12 @@ const FLASH_ULTRA_SCALING = {
 
 const QWEN4_GGUF_ULTRA_SCALING = {
   stops: STOPS_GGUF,
-  note: "Both runtimes load the exact same three-shard community Q4_K_M GGUF checkpoint (no speculative draft weights). llama.cpp stalled at four 1M sessions at 122.7 GiB with 0% GPU utilization. Single-session Vesperforge GGUF footprint was not captured with the same physical-footprint counter.",
+  note: "Both runtimes load the exact same three-shard community Q4_K_M GGUF checkpoint (no speculative draft weights). llama.cpp stalled at four 1M sessions at 122.7 GiB with 0% GPU utilization. With disk streaming enabled for GGUF per-layer embedding tables, single-session Vesperforge drops to 24.2 / 34.3 / 52.3 GiB and four 128K sessions drop to 39.6 GiB with bit-identical output.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 5160.2, decode: 88.6, memory: null },
-      { ctx: "128K", prefill: 8241.7, decode: 83.4, memory: null },
-      { ctx: "1M", prefill: 5099.8, decode: 61.6, memory: null },
+      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7 },
+      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9 },
+      { ctx: "1M", prefill: 5077.1, decode: 61.3, memory: 62.7 },
     ],
     llama: [
       { ctx: "8K", prefill: 2621.2, decode: 99.1, memory: 21.4 },

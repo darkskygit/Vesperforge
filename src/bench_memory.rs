@@ -204,6 +204,15 @@ fn available_bytes(system: &libc::vm_statistics64) -> u64 {
     free_and_inactive.max(free_and_file_cache) * page_size()
 }
 
+/// Process physical footprint and active MLX bytes. Allocator cache bytes are reclaimable.
+pub fn live_process_memory() -> Option<[u64; 2]> {
+    let (vm, _) = task_vm()?;
+    let (mut active, mut peak, mut cache) = (0, 0, 0);
+    // SAFETY: The shim synchronously writes the three MLX allocator counters.
+    unsafe { vf_mlx_memory(&mut active, &mut peak, &mut cache) };
+    Some([vm.phys_footprint, active])
+}
+
 /// Fast live host memory headroom and XNU VM pressure level `(reclaimable_bytes, pressure)`.
 pub fn live_memory_pressure() -> Option<(u64, u64)> {
     let system = system_vm(host())?;

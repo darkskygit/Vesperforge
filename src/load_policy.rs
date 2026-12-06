@@ -201,14 +201,11 @@ impl ModelLoad {
         }
     }
 
-    /// Load for one session at a time (prompt runs and the server).
+    /// Load for one session at a time (prompt runs and the server). Uses the
+    /// single-stream batch profile so Flash/Qwen4 checkpoints enable their
+    /// lossless fused kernels before the load-time prewarm.
     pub fn load_single(self, path: &Path) -> Result<TextModel, TextError> {
-        match self {
-            Self::GlmSparseNax { mtp: true } => TextModel::load_glm_sparse_nax_mtp(path),
-            Self::GlmSparseNax { mtp: false } => TextModel::load_glm_sparse_nax(path),
-            Self::Mtp => TextModel::load_mtp(path),
-            Self::AutoMtp { .. } | Self::Plain => TextModel::load(path),
-        }
+        self.load_batch(path, 1, |_| Ok(()))
     }
 
     /// The next weaker loader to try when this one fails: drop the head, then the NAX route.
@@ -400,7 +397,7 @@ pub fn exchange_cache_limit(bytes: u64) -> Result<u64, TextError> {
     if unsafe { vf_bench_exchange_cache_limit(bytes, &mut previous) } {
         Ok(previous)
     } else {
-        Err(TextError("MLX rejected the buffer-cache limit".into()))
+        Err(TextError::other("MLX rejected the buffer-cache limit".into()))
     }
 }
 

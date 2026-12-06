@@ -42,6 +42,16 @@ struct State {
     bool valid = true;
 };
 
+inline void invalidate(State& state) {
+    state.valid = false;
+    state.pending.reset();
+    state.drafted_input.reset();
+}
+
+struct NonFiniteLogits : std::runtime_error {
+    NonFiniteLogits() : std::runtime_error("non-finite GLM NextN verification logits") {}
+};
+
 struct Mark {
     transaction::GlmMark cache;
     std::optional<Array> pending;
@@ -1185,14 +1195,14 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
         if (use_device_readout) {
             const auto* words = readout.data<uint32_t>();
             if (!words[0] || !words[2]) {
-                throw std::runtime_error("non-finite GLM NextN verification logits");
+                throw NonFiniteLogits();
             }
             next = words[1];
             row1_pick = words[3];
         } else {
             const auto* values = host_scores->data<float>();
             if (!std::all_of(values, values + 2 * vocabulary, [](float v) { return std::isfinite(v); })) {
-                throw std::runtime_error("non-finite GLM NextN verification logits");
+                throw NonFiniteLogits();
             }
             const auto pick = [&](int row) {
                 const auto* start = values + row * vocabulary;

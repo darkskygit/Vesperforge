@@ -31,11 +31,6 @@ const ANCHOR_HEADER: usize = 8;
 /// reuse canonical block keys instead of re-exporting them under the ragged domain.
 const RAGGED_META_PART: u64 = u64::MAX;
 const RAGGED_META_BYTES: usize = 8;
-const FINGERPRINT_FULL_BYTES: u64 = 8 * 1024 * 1024;
-const FINGERPRINT_SAMPLES: u64 = 64;
-const FINGERPRINT_SAMPLE_BYTES: usize = 4096;
-const FINGERPRINT_TENSOR_HEAD_BYTES: usize = 64;
-const FINGERPRINT_MAX_TENSOR_SAMPLES: usize = 256;
 
 /// A durable context store with its write-behind ring.
 pub struct SessionCache {
@@ -327,11 +322,17 @@ impl CacheScope {
         self.load(&plan)
     }
 
-    fn read_anchor(&self, domain: &Domain, parent: BlockKey, end: usize) -> Option<Vec<u8>> {
+    fn anchor_parts(&self, domain: &Domain, parent: BlockKey, end: usize) -> Option<(Arc<Payload>, u64)> {
         let first = self.read(domain.anchor(parent, end, 0).key)?;
-        let first: &[u8] = (*first).as_ref();
-        let parts = u64::from_le_bytes(first.get(..ANCHOR_HEADER)?.try_into().ok()?);
-        let mut anchor = first[ANCHOR_HEADER..].to_vec();
+        let bytes: &[u8] = (*first).as_ref();
+        let parts = u64::from_le_bytes(bytes.get(..ANCHOR_HEADER)?.try_into().ok()?);
+        (parts > 0).then_some((first, parts))
+    }
+
+    fn read_anchor(&self, domain: &Domain, parent: BlockKey, end: usize) -> Option<Vec<u8>> {
+        let (first, parts) = self.anchor_parts(domain, parent, end)?;
+        let bytes: &[u8] = (*first).as_ref();
+        let mut anchor = bytes[ANCHOR_HEADER..].to_vec();
         for part in 1..parts {
             let part = self.read(domain.anchor(parent, end, part).key)?;
             anchor.extend_from_slice((*part).as_ref());
@@ -427,6 +428,7 @@ impl CacheScope {
         let stored = |key: BlockKey, queued: &HashMap<(usize, BlockKey), CaptureTicket>| {
             self.present(key) || queued.contains_key(&(target, key))
         };
+        let meta_id = canonical.map(|_| domain.anchor(parent, end, RAGGED_META_PART));
         let (chain, shared_prefix) = match canonical {
             Some((canon_domain, hint_prefix)) if hint_prefix >= SNAPSHOT_BLOCK => {
                 let capped = hint_prefix.min(end) / SNAPSHOT_BLOCK * SNAPSHOT_BLOCK;
@@ -436,6 +438,17 @@ impl CacheScope {
                     .iter()
                     .take_while(|block| stored(block.key, &queued))
                     .count();
+                if anchor
+                    && shared_blocks > 0
+                    && meta_id.is_some_and(|id| !stored(id.key, &queued))
+                    && self.present(tip.key)
+                    && ragged_chain.iter().all(|block| self.present(block.key))
+                    && self.anchor_parts(domain, parent, end).is_some_and(|(_, parts)| {
+                        (1..parts).all(|part| self.present(domain.anchor(parent, end, part).key))
+                    })
+                {
+                    return Some(tip.key);
+                }
                 let mut hybrid = Vec::with_capacity(ragged_chain.len());
                 hybrid.extend_from_slice(&canon_chain[..shared_blocks]);
                 hybrid.extend_from_slice(&ragged_chain[shared_blocks..]);
@@ -466,7 +479,6 @@ impl CacheScope {
             });
             return (exported && queued_blocks == missing.len()).then_some(parent);
         }
-        let meta_id = canonical.map(|_| domain.anchor(parent, end, RAGGED_META_PART));
         let meta_stored = meta_id.is_none_or(|id| shared_prefix == 0 || stored(id.key, &queued));
         if stored(tip.key, &queued) && missing.is_empty() && meta_stored {
             return Some(tip.key);
@@ -598,98 +610,38 @@ pub fn effective_weights_fingerprint(
     hasher.finalize()
 }
 
-fn hash_file_region(file: &File, start: u64, end: u64, hasher: &mut Sha256) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let span = end.saturating_sub(start);
-    hasher.update(&start.to_le_bytes());
-    hasher.update(&end.to_le_bytes());
-    if span == 0 {
-        return Ok(());
-    }
-    if span <= FINGERPRINT_FULL_BYTES {
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut offset = start;
-        while offset < end {
-            let want = (end - offset).min(buf.len() as u64) as usize;
-            file.read_exact_at(&mut buf[..want], offset)?;
-            hasher.update(&buf[..want]);
-            offset += want as u64;
-        }
-        return Ok(());
-    }
-    let mut page = [0u8; FINGERPRINT_SAMPLE_BYTES];
-    let max_offset = end.saturating_sub(FINGERPRINT_SAMPLE_BYTES as u64).max(start);
-    let range = max_offset - start;
-    for sample in 0..FINGERPRINT_SAMPLES {
-        let offset = start + range * sample / (FINGERPRINT_SAMPLES - 1);
-        let want = (end - offset).min(FINGERPRINT_SAMPLE_BYTES as u64) as usize;
-        file.read_exact_at(&mut page[..want], offset)?;
-        hasher.update(&offset.to_le_bytes());
-        hasher.update(&page[..want]);
-    }
-    Ok(())
-}
-
-/// Hash the weight payload bytes of one SafeTensors shard deterministically. Small shard
-/// bodies are hashed in full so any single-byte edit changes the digest. Larger shard bodies
-/// hash evenly spaced 4 KiB windows across the full span plus tensor head slices.
-pub(crate) fn hash_safetensors_shard_body(
-    path: &Path,
-    header: &SafetensorsHeader,
-    hasher: &mut Sha256,
-) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    let file = File::open(path)?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        // Best-effort F_NOCACHE so fingerprinting large shards does not evict page cache.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
-    }
-    hash_file_region(&file, header.data_start, header.file_len, hasher)?;
-    if header.file_len.saturating_sub(header.data_start) > FINGERPRINT_FULL_BYTES
-        && !header.tensors.is_empty()
-    {
-        let stride = header.tensors.len().div_ceil(FINGERPRINT_MAX_TENSOR_SAMPLES);
-        let mut head = [0u8; FINGERPRINT_TENSOR_HEAD_BYTES];
-        for (idx, meta) in header.tensors.values().enumerate() {
-            if idx % stride != 0 {
-                continue;
-            }
-            let want = meta
-                .file_offset_end
-                .saturating_sub(meta.file_offset_start)
-                .min(FINGERPRINT_TENSOR_HEAD_BYTES as u64) as usize;
-            if want > 0 {
-                file.read_exact_at(&mut head[..want], meta.file_offset_start)?;
-                hasher.update(&meta.file_offset_start.to_le_bytes());
-                hasher.update(&head[..want]);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A digest that names one checkpoint without reading all of its multi-gigabyte weights:
-/// `config.json`, `model.safetensors.index.json` when present, and for each safetensors or
-/// GGUF shard its name, size, header and deterministic payload digest.
+/// A digest that names one checkpoint from `config.json`, `model.safetensors.index.json`
+/// when present, and every SafeTensors or GGUF shard header and full payload SHA-256.
 pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
+    weights_fingerprint_in_cache(checkpoint, None)
+}
+
+/// Like [`weights_fingerprint`], storing the sidecar digest cache under `cache_dir` when given.
+pub fn weights_fingerprint_in_cache(
+    checkpoint: &Path,
+    cache_dir: Option<&Path>,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
-    hasher.update(b"vesperforge/weights/v2\0");
+    hasher.update(b"vesperforge/weights/v3\0");
     if crate::gguf::is_gguf(checkpoint) {
-        for path in crate::gguf::shard_paths(checkpoint)? {
-            let mut file = File::open(&path)?;
-            let size = file.metadata()?.len();
+        let paths = crate::gguf::shard_paths(checkpoint)?;
+        let mut sizes = Vec::with_capacity(paths.len());
+        for path in &paths {
+            sizes.push(fs::metadata(path)?.len());
+        }
+        let regions: Vec<_> = paths
+            .iter()
+            .zip(&sizes)
+            .map(|(path, &size)| crate::weight_digest::Region::new(path, 0, size))
+            .collect();
+        let digests = crate::weight_digest::digest_regions(&regions, cache_dir)?;
+        for ((path, size), digest) in paths.iter().zip(sizes).zip(digests) {
             hasher.update(path.file_name().unwrap_or_default().as_encoded_bytes());
             hasher.update(&[0]);
             hasher.update(&size.to_le_bytes());
-            if size > FINGERPRINT_FULL_BYTES {
-                let head = size.min(256 * 1024) as usize;
-                let mut header = vec![0; head];
-                file.read_exact(&mut header)?;
-                hasher.update(&header);
-            }
-            hash_file_region(&file, 0, size, &mut hasher)?;
+            hasher.update(&0u64.to_le_bytes());
+            hasher.update(&size.to_le_bytes());
+            hasher.update(&digest);
         }
         return Ok(hasher.finalize());
     }
@@ -711,8 +663,9 @@ pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
         .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
         .collect();
     shards.sort();
-    for path in shards {
-        let mut file = File::open(&path)?;
+    let mut headers = Vec::with_capacity(shards.len());
+    for path in &shards {
+        let mut file = File::open(path)?;
         let size = file.metadata()?.len();
         hasher.update(path.file_name().unwrap_or_default().as_encoded_bytes());
         hasher.update(&[0]);
@@ -727,9 +680,22 @@ pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
         file.read_exact(&mut json)?;
         hasher.update(&header_len.to_le_bytes());
         hasher.update(&json);
-        let parsed = SafetensorsHeader::read(&path)
+        let parsed = SafetensorsHeader::read(path)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-        hash_safetensors_shard_body(&path, &parsed, &mut hasher)?;
+        headers.push(parsed);
+    }
+    let regions: Vec<_> = shards
+        .iter()
+        .zip(&headers)
+        .map(|(path, header)| {
+            crate::weight_digest::Region::new(path, header.data_start, header.file_len)
+        })
+        .collect();
+    let digests = crate::weight_digest::digest_regions(&regions, cache_dir)?;
+    for (header, digest) in headers.iter().zip(digests) {
+        hasher.update(&header.data_start.to_le_bytes());
+        hasher.update(&header.file_len.to_le_bytes());
+        hasher.update(&digest);
     }
     Ok(hasher.finalize())
 }
@@ -737,6 +703,37 @@ pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_writer_keeps_a_complete_pure_ragged_snapshot() {
+        let dir = std::env::temp_dir().join(format!("vf-ragged-pure-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let canonical = Domain::new([7; 32], vec![0]);
+        let ragged = Domain::new([7; 32], vec![0, 1]);
+        let tokens: Vec<u32> = (0..512).collect();
+        let export = |blocks: &[u64], sink: &mut dyn FnMut(SnapshotRecord<'_>) -> bool| {
+            blocks.iter().all(|&end| sink(SnapshotRecord::Block {
+                end: end as usize, bytes: b"block",
+            })) && sink(SnapshotRecord::Anchor { end: 512, bytes: b"anchor" })
+        };
+        scope.store(&canonical, &tokens, 512, export).unwrap();
+        let tip = scope.store(&ragged, &tokens, 512, export).unwrap();
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let scope = CacheScope::durable(Arc::new(SessionCache::open(&dir).unwrap()));
+        let reused = scope.store_ragged(&canonical, &ragged, 256, &tokens, 512, |_, _| {
+            panic!("a complete ragged snapshot should not export again");
+        });
+        assert_eq!(reused, Some(tip));
+        let plan = scope.probe_ragged(&canonical, &ragged, &tokens, &[512]).unwrap();
+        assert_eq!(plan.canonical_prefix, 0);
+        assert_eq!(scope.load(&plan).unwrap().anchor(), b"anchor");
+        drop(scope);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn ragged_snapshot_reuses_canonical_prefix_and_exports_only_suffix() {
@@ -748,7 +745,7 @@ mod tests {
         let ragged = Domain::new([7; 32], vec![0, 1]);
         let tokens: Vec<u32> = (0..2048).collect();
 
-        // Turn 1: canonical prefill stores 0..1024 (4 blocks).
+        // Canonical prefill stores four blocks through token 1024.
         let mut exported_canon = Vec::new();
         assert!(scope.store(&canonical, &tokens, 1024, |missing, sink| {
             exported_canon = missing.to_vec();
@@ -759,7 +756,7 @@ mod tests {
         }).is_some());
         assert_eq!(exported_canon, [256, 512, 768, 1024]);
 
-        // Turn 2: restored canonical 0..1024 and cohort-prefilled 1024..1536 exports only the two suffix blocks.
+        // The ragged snapshot reuses four canonical blocks and exports the two suffix blocks.
         let mut exported_rag1 = Vec::new();
         assert!(scope.store_ragged(&canonical, &ragged, 1024, &tokens, 1536, |missing, sink| {
             exported_rag1 = missing.to_vec();
@@ -777,11 +774,11 @@ mod tests {
         let reopened = Arc::new(SessionCache::open(&dir).unwrap());
         let scope = CacheScope::durable(reopened.clone());
         let boundaries = [256, 512, 768, 1024, 1280, 1536, 1792, 2048];
-        // Exact lane probing canonical sees only 1024, never ragged 1536.
+        // An exact lane finds the canonical snapshot at token 1024.
         let c_plan = scope.probe(&canonical, &tokens, &boundaries).unwrap();
         assert_eq!(c_plan.end, 1024);
         assert_eq!(c_plan.canonical_prefix, 1024);
-        // Auto lane probing ragged sees 1536 with shared canonical_prefix=1024.
+        // An auto lane finds the ragged snapshot at token 1536 with a canonical prefix of 1024 tokens.
         let r_plan = scope.probe_ragged(&canonical, &ragged, &tokens, &boundaries).unwrap();
         assert_eq!(r_plan.end, 1536);
         assert_eq!(r_plan.canonical_prefix, 1024);
@@ -793,7 +790,7 @@ mod tests {
         assert_eq!(restored.blocks()[4], &[105u8; 16]);
         assert_eq!(restored.blocks()[5], &[106u8; 16]);
 
-        // Turn 3: restored ragged 0..1536 (canonical_prefix=1024) and cohort-prefilled to 2048 exports only [1792, 2048].
+        // Extending the ragged snapshot to token 2048 exports two more blocks.
         let mut exported_rag2 = Vec::new();
         assert!(scope.store_ragged(&canonical, &ragged, restored.canonical_prefix, &tokens, 2048, |missing, sink| {
             exported_rag2 = missing.to_vec();

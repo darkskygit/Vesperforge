@@ -794,7 +794,7 @@ impl EngramLayerTable {
     }
 
     fn read_pieces<'a>(&'a self, unique_rows: &[(usize, usize, u64)]) -> Vec<ReadPiece<'a>> {
-        let components = if self.layout.group_size() == 0 { 1 } else { 3 };
+        let components = if self.layout.gguf_encoding().is_some() { 1 } else { 3 };
         let row_bytes = self.layout.total_row_bytes();
         let mut pieces = Vec::with_capacity(unique_rows.len() * components);
         for (uid, &(shard, row, _)) in unique_rows.iter().enumerate() {
@@ -834,6 +834,7 @@ pub(crate) struct EngramLayerBinding {
     pub(crate) head_width: i32,
     pub(crate) group_size: i32,
     pub(crate) bits: i32,
+    pub(crate) gguf_encoding: Option<crate::gguf::Encoding>,
     pub(crate) pack: ple::PackRows,
     pub(crate) prefetch: ple::PrefetchRows,
 }
@@ -960,6 +961,7 @@ impl EngramStreamEngine {
                 head_width: ctx.layout.head_width() as i32,
                 group_size: ctx.layout.group_size(),
                 bits: ctx.layout.bits(),
+                gguf_encoding: ctx.layout.gguf_encoding(),
                 pack: pack_rows,
                 prefetch: prefetch_rows,
             })
@@ -1602,6 +1604,16 @@ unsafe extern "C" fn glm_lookup_c(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flash_next_four_lane_load_keeps_72_gib_of_reclaimable_headroom() {
+        let gib = |n: u64| n << 30;
+        for (reclaimable, stream) in [(gib(143) - 1, true), (gib(143), false)] {
+            assert_eq!(should_stream_at_load(
+                StreamMode::Auto, gib(42), gib(29), 4, Some([gib(196), reclaimable, 1, 0]),
+            ), stream);
+        }
+    }
 
     #[test]
     fn load_and_runtime_memory_policy_decisions() {

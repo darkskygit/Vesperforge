@@ -63,6 +63,8 @@ public:
 
     int size() const { return length; }
 
+    void set_max_capacity(int capacity) { max_capacity = capacity; }
+
     void append(const Array& input) {
         const auto rows = promoted ? mx::astype(input, mx::float32) : input;
         const int end = length + rows.shape(0);
@@ -143,6 +145,11 @@ private:
 struct Cache {
     explicit Cache(int context = 0)
         : latent(context), pools(context / pool_width + (context % pool_width != 0)) {}
+
+    void set_context_limit(int context) {
+        latent.set_max_capacity(context);
+        pools.set_max_capacity(context / pool_width + (context % pool_width != 0));
+    }
 
     std::optional<Array> conv, recurrent;
     Rows latent, pools;

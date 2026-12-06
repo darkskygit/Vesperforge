@@ -258,7 +258,7 @@ int run_s1(const Geo& g) {
     // One-lane verification of [g0, g1]: the draft matches, row 0 is the stop token.
     void* stopped = drafted(true);
     vf::MtpStep step{};
-    ok(vf_text_verify_mtp2(stopped, g0, g1, P, &step, nullptr, vf::vocabulary, error_buffer,
+    ok(vf_text_verify_mtp2(stopped, g0, g1, P, 2, &step, nullptr, vf::vocabulary, error_buffer,
                            sizeof(error_buffer)), "verify (stop)");
     CHECK(step.count == 1 && step.tokens[0] == g1, "stop verify committed %u rows (token %u)", step.count,
           step.tokens[0]);
@@ -267,7 +267,7 @@ int run_s1(const Geo& g) {
 
     // Control: without the stop rule the draft is accepted and the terminal input is committed.
     void* control = drafted(false);
-    ok(vf_text_verify_mtp2(control, g0, g1, P, &step, nullptr, vf::vocabulary, error_buffer,
+    ok(vf_text_verify_mtp2(control, g0, g1, P, 2, &step, nullptr, vf::vocabulary, error_buffer,
                            sizeof(error_buffer)), "verify (control)");
     CHECK(step.count == 2, "control verify committed %u rows", step.count);
     const auto polluted = continue_turn(control, next_turn, P + 1);

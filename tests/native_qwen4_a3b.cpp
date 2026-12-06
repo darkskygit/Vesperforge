@@ -729,7 +729,7 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
         const uint32_t tok0 = greedy[index];
         const uint32_t draft1 = accept ? greedy[index + 1] : (greedy[index + 1] + 1) % vocab;
         vf::MtpStep step{};
-        ok(vf_text_verify_mtp2(a, tok0, draft1, P + index, &step, nullptr, vocab, error_buffer,
+        ok(vf_text_verify_mtp2(a, tok0, draft1, P + index, 2, &step, nullptr, vocab, error_buffer,
                                sizeof(error_buffer)), "verify");
         CHECK(step.count == (accept ? 2u : 1u), "verify count %u (accept %d)", step.count, accept);
         CHECK(step.tokens[0] == greedy[index + 1], "verify token 0");
@@ -855,9 +855,10 @@ int run_e2e(const Geo& g, bool fused, const std::string& out_path) {
               vf_flash_ple_packed_count() > 0 && vf::flash_moe_epilogue::usage.combine_calls > 0,
               "a fused route was not taken");
     } else {
-        // The MTP head binds its fused expert kernels in every mode (one layer per draft);
-        // trunk MoE layers stay on the stock gathered QMM here.
-        CHECK(moe[0] <= mtp_stats[1] + 1 && vf_flash_gdn_decode_count() == 0 && vf_flash_gdn_prefill_prework_count() == 0 &&
+        // The MTP head binds its fused expert kernels in every mode: one layer for the first
+        // draft, one per verification for the predicted draft and one more when a rejected step
+        // drafts again. Trunk MoE layers stay on the stock gathered QMM here.
+        CHECK(moe[0] <= 2 * mtp_stats[1] - mtp_stats[2] + 1 && vf_flash_gdn_decode_count() == 0 && vf_flash_gdn_prefill_prework_count() == 0 &&
               vf::gdn::tb12_counts.calls == 0 && vf_flash_qk_prep_count() == 0 && singleton[0] == 0 &&
               vf_flash_qsa_indexed_decode_count() == 0 && hc[0] == 0 && qsa[2] == 0 &&
               vf::flash_prefill_moe::usage.calls == 0 && vf::flash_prefill_seg::usage.calls == 0 &&

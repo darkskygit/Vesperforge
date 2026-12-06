@@ -49,18 +49,27 @@ hold that keeps ready lanes waiting for a sibling.
   before the load-time prewarm.
 
 A lane is released, masked or stalled only between ticks, never inside a device
-call. Batched plain decode across all models and batched MTP verification on
-Flash and Qwen4 isolate non-finite logits per lane so healthy siblings continue.
-A batched device call that fails as a whole (including non-finite logits in
-Qwen3.8-27B or GLM batched MTP) fails only the lanes it carried. Engram
-eviction runs on the device thread between ticks.
+call. Batched plain decode and batched MTP verification isolate non-finite
+logits per lane on Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and
+GLM-5.3-Flash. MTP rolls the affected lane back to its frontier before
+verification and invalidates its draft. Healthy lanes keep their tokens and
+state with bit-exact parity to independent verification.
 
-A lane reserves memory for its prompt and `lane_reserve_tokens` more and
-reserves the next step before it grows past that. When the budget refuses a
-step, the scheduler first releases streamable resident tables, deducts the
-freed bytes from the resident baseline and retries before failing the lane with
-`memory_pressure`. Admission holds a lane slot and the reserved memory until
-the session is destroyed.
+A lane reserves memory for its prompt and up to `lane_reserve_tokens` more.
+Its native context starts at that reserve. The coordinator reserves space for
+the next step, including a two-row MTP pair, before raising the native limit.
+A single Flash-Next or Qwen4 MoE lane may commit up to eight tokens in one
+copy-draft step within the existing lease.
+The device and process caps use the full projections. The live OS check
+counts queued and unspent
+reservations because OS headroom already reflects process memory in use.
+Tables streamed from the start reduce the initial resident baseline. The
+coordinator also deducts tables released by forwards at device fences. If a
+growth reservation fails, the scheduler evicts streamable tables and retries
+with the revised baseline. A lane that has generated tokens keeps its partial
+output and ends with `incomplete` and reason `memory_pressure`. A lane with no
+output fails with `memory_pressure`. Admission holds the lane slot and memory
+until the session is destroyed.
 
 ## Prompt snapshots
 
@@ -69,10 +78,11 @@ comes only from chunks that ran alone on the model's grid. A lane that shared a
 cohort step writes ragged keys while reusing already-stored canonical prefix
 blocks instead of re-exporting them. An `exact` lane reads and writes canonical
 keys only. An `auto` lane probes both domains by metadata, loads only the
-deeper winner after admission and writes the domain of its own history. A lane
-that writes snapshots keeps cohort segments from crossing the start of its last
-canonical chunk, where the anchor is exported. A full write ring skips the
-export (`docs/context-store.md`).
+deeper winner after admission and writes the domain of its own history. Restore
+caps the recorded spare KV and index capacity at the current lease while
+preserving the logical rows. A lane that writes snapshots keeps cohort
+segments from crossing the start of its last canonical chunk, where it
+exports the anchor. A full write ring skips the export (`docs/context-store.md`).
 
 ## Commit frontier
 

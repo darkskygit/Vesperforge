@@ -35,7 +35,7 @@ extern "C" int vf_text_session_snapshot_export(
     char* error, size_t capacity) noexcept;
 extern "C" int vf_text_session_snapshot_import(
     void* handle, uint64_t length, const uint8_t* const* blocks, const size_t* sizes, size_t count,
-    const uint8_t* anchor, size_t anchor_size, char* error, size_t capacity) noexcept;
+    const uint8_t* anchor, size_t anchor_size, const uint32_t* tokens, char* error, size_t capacity) noexcept;
 
 namespace snapshot_test {
 
@@ -91,7 +91,7 @@ int restore(void* session, const Snapshot& snapshot) {
         sizes.push_back(block.size());
     }
     return vf_text_session_snapshot_import(session, snapshot.length, blocks.data(), sizes.data(), blocks.size(),
-                                           snapshot.anchor.data(), snapshot.anchor.size(), error, sizeof error);
+                                           snapshot.anchor.data(), snapshot.anchor.size(), nullptr, error, sizeof error);
 }
 
 std::vector<int32_t> positions(int first, int count) {
@@ -123,7 +123,8 @@ struct Trace {
 };
 
 // Prefill [start, N) in chunks on absolute boundaries. When `anchor` > 0 export at its start.
-Trace run(const Graph& g, void* session, int start, int anchor, Snapshot* snapshot, bool mtp) {
+Trace run(const Graph& g, void* session, int start, int anchor, Snapshot* snapshot, bool mtp,
+          int grow_to = 0) {
     Trace trace;
     const int n = static_cast<int>(g.prompt.size());
     std::vector<float> logits(g.vocab);
@@ -142,6 +143,9 @@ Trace run(const Graph& g, void* session, int start, int anchor, Snapshot* snapsh
     trace.logits.push_back(logits);
     trace.tokens.push_back(token);
     if (mtp) {
+        if (grow_to) {
+            check(vf_text_session_set_context_limit(session, grow_to, n, error, sizeof error), g.name + " growth");
+        }
         std::vector<float> verify(2 * g.vocab);
         const auto step = g.speculate(session, token, n, verify);
         trace.tokens.insert(trace.tokens.end(), step.begin(), step.end());
@@ -149,6 +153,10 @@ Trace run(const Graph& g, void* session, int start, int anchor, Snapshot* snapsh
         return trace;
     }
     for (int step = 0; step < 4; ++step) {
+        if (grow_to && step == 1) {
+            check(vf_text_session_set_context_limit(session, grow_to, n + step, error, sizeof error),
+                  g.name + " growth");
+        }
         token = g.decode(session, token, n + step, logits);
         trace.logits.push_back(logits);
         trace.tokens.push_back(token);
@@ -172,6 +180,19 @@ void enable_mtp(void* session, bool mtp) {
     }
 }
 
+struct CheckCapacity {
+    int limit;
+
+    void rows(vf::snapshot::Rows rows) {
+        if (rows.storage) {
+            require(rows.storage->shape(rows.axis) <= 1 + (limit - 1) / rows.map.stride,
+                    "restored KV capacity exceeds the lease");
+        }
+    }
+    void state(std::optional<Array>&) {}
+    void value(int64_t&) {}
+};
+
 void test(const Graph& g, const Graph* other) {
     const int n = static_cast<int>(g.prompt.size());
     const int anchor = (n - 1) / g.chunk * g.chunk;
@@ -191,6 +212,17 @@ void test(const Graph& g, const Graph* other) {
         require(capture(restored, anchor) == snapshot, label + ": the re-exported snapshot differs");
         const auto actual = run(g, restored, anchor, -1, nullptr, mtp);
         same(actual, expected, label);
+
+        void* leased = nullptr;
+        check(vf_text_session_new_bounded(g.model, n + 1, &leased, error, sizeof error), label + " leased session");
+        check(vf_text_session_set_context_limit(leased, n + 1, 0, error, sizeof error), label + " initial lease");
+        enable_mtp(leased, mtp);
+        check(restore(leased, snapshot), label + " leased import");
+        CheckCapacity capacity{n + 1};
+        vf::snapshot::walk(capacity, *static_cast<vf::Session*>(leased));
+        require(capture(leased, anchor).blocks == snapshot.blocks, label + " restored rows differ");
+        same(run(g, leased, anchor, -1, nullptr, mtp, n + 8), expected, label + " leased restore and growth");
+        vf_text_session_free(leased);
         std::printf("%s: %d tokens restored at %d, %zu blocks (%zu bytes) + anchor (%zu bytes), "
                     "%zu readouts equal\n", label.c_str(), n, anchor, snapshot.blocks.size(),
                     snapshot.blocks.size() * snapshot.blocks[0].size(), snapshot.anchor.size(),
@@ -317,7 +349,7 @@ std::vector<uint32_t> text_speculate(void* session, uint32_t token, int position
     uint32_t draft = 0;
     check(vf_text_mtp_draft(session, token, &draft, error, sizeof error), "draft");
     vf::MtpStep step{};
-    check(vf_text_verify_mtp2(session, token, draft, position, &step, logits.data(), logits.size() / 2,
+    check(vf_text_verify_mtp2(session, token, draft, position, 2, &step, logits.data(), logits.size() / 2,
                               error, sizeof error), "verify");
     return {draft, step.tokens[0], step.tokens[1], step.count, step.draft};
 }

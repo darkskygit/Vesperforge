@@ -12,11 +12,12 @@ commands behind the numbers in [`README.md`](../README.md) and
 - **Mid-range reference host:** Apple Mac Studio (`Mac17,14`), Apple M5 Max
   (18-core CPU, 40-core GPU), 64 GiB unified memory, macOS 27.0.1.
 
-Every published Vesperforge cell verifies `0.0 MiB` (or negative) host swap
-delta (`vm.swapusage` before and after each cell). No Vesperforge run is
+Every published Vesperforge cell verifies zero host swap increase (`<= 0.0 MiB`
+delta in `vm.swapusage` before and after each cell). No Vesperforge run is
 accepted if host swap increases. On the 64 GiB M5 Max host, every Vesperforge
-cell recorded `0.0 MiB` swap delta, while the baseline `oMLX 0.8.5` default
-`8K W=1` cell recorded `+0.50 MiB` host swap delta.
+cell recorded zero host swap increase (`<= 0.0 MiB` delta, including `-16.0 MiB`
+swap reclaimed in `Qwen3.8-27B 200K W=1`), while the baseline `oMLX 0.8.5`
+default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 
 ## Precision and fairness rules
 
@@ -154,17 +155,17 @@ same checkpoints and prompts, `0.0 MiB` swap delta):
 
 | Model | Ctx | W | Vesperforge TG | oMLX default TG | oMLX MTP TG | Vesperforge GiB | oMLX default GiB | oMLX MTP GiB |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 8K | 1 | 177.1 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
-| Qwen4-35B-A3B | 128K | 1 | 168.6 | 140.5 | 83.7 | 43.8 | 40.5 | 41.4 |
-| Qwen4-35B-A3B | 512K | 1 | 141.4 | 108.7 | 71.8 | 52.4 | 59.0 | 54.8 |
-| Qwen4-35B-A3B | 1M | 1 | 136.2 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
+| Qwen4-35B-A3B | 8K | 1 | 212.0 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
+| Qwen4-35B-A3B | 128K | 1 | 181.5 | 140.5 | 83.7 | 44.0 | 40.5 | 41.4 |
+| Qwen4-35B-A3B | 512K | 1 | 155.8 | 108.7 | 71.8 | 52.4 | 59.0 | 54.8 |
+| Qwen4-35B-A3B | 1M | 1 | 161.9 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
 | Qwen4-35B-A3B | 8K | 4 | 385.6 | 110.3 | 90.5 | 37.1 | 36.4 | 38.0 |
 | Qwen4-35B-A3B | 128K | 4 | 346.2 | 78.7 | 55.5 | 53.2 | 55.6 | 56.0 |
 | Qwen4-35B-A3B | 512K | 4 | 293.3 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
 | Qwen4-35B-A3B | 1M | 4 | 249.6 | >218 (aborted) | 11.9 | 131.6 | >218 | 183.2 |
-| Qwen3.8-Flash-Next | 8K | 1 | 122.6 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
-| Qwen3.8-Flash-Next | 128K | 1 | 116.1 | 94.8 | 86.3 | 111.4 | 107.9 | 109.9 |
-| Qwen3.8-Flash-Next | 1M | 1 | 95.7 | 65.4 | 33.5 | 133.7 | 163.5 | 152.7 |
+| Qwen3.8-Flash-Next | 8K | 1 | 123.5 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
+| Qwen3.8-Flash-Next | 128K | 1 | 118.8 | 94.8 | 86.3 | 111.6 | 107.9 | 109.9 |
+| Qwen3.8-Flash-Next | 1M | 1 | 112.9 | 65.4 | 33.5 | 134.0 | 163.5 | 152.7 |
 | Qwen3.8-Flash-Next | 8K | 4 | 204.4 | 58.9 | 42.1 | 106.0 | 103.2 | 105.3 |
 | Qwen3.8-Flash-Next | 128K | 4 | 196.1 | 47.0 | 38.8 | 121.5 | 124.6 | 126.1 |
 | Qwen3.8-Flash-Next | 1M | 4 | 158.2 | >218 (aborted) | >218 (aborted) | 180.4 | >218 | >218 |
@@ -188,7 +189,9 @@ and `tokenizer-compat/` has no `chat_template`). Because `inferd 0.7.0` does not
 return `prompt_tokens` in its `/v1/completions` response, `inferd` prefill
 throughput (`PP`) across all 12 M5 Ultra cells (`exact` and `fast` at `8K`,
 `128K` and `1M`, `W=1` and `W=4`) divides the target prompt lengths (`8,192`,
-`131,072` and `1,040,000` tokens) by prefill wall time. On a 256 GiB Mac Studio, `inferd` statically sizes its pool at `32.0 GiB`
+`131,072` and `1,040,000` tokens) by prefill wall time. When an `inferd`
+response omits `usage`, output token counts fall back to the count of
+non-empty SSE data chunks. On a 256 GiB Mac Studio, `inferd` statically sizes its pool at `32.0 GiB`
 weights plus `140 GiB` KV. Direct `proc_pid_rusage` (`ri_phys_footprint`)
 probing of `./build/inferd` plus `frontend/serve.py` under `--agents 4 --context
 1048576 --spill off` measured **`186.6` to `186.7 GiB`** (`exact`) and
@@ -199,21 +202,22 @@ extrapolated.
 
 | Ctx | W | Vesperforge PP | `inferd` exact PP | `inferd` fast PP | Vesperforge TG | `inferd` exact TG | `inferd` fast TG | Vesperforge GiB | `inferd` exact GiB | `inferd` fast GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **8,747.6** | 5,263.3 | 6,232.5 | 177.1 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
-| 128K | 1 | **8,920.8** | 5,979.4 | 6,000.8 | 168.6 | 146.1 | **178.7** | **43.8** | 186.6 | 181.0 |
-| 1M | 1 | **5,363.7** | 2,205.3 | 2,222.2 | 136.2 | **157.0** | **158.0** | **64.0** | — | — |
+| 8K | 1 | **9,287.2** | 5,263.3 | 6,232.5 | 212.0 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
+| 128K | 1 | **8,951.6** | 5,979.4 | 6,000.8 | **181.5** | 146.1 | 178.7 | **44.0** | 186.6 | 181.0 |
+| 1M | 1 | **5,367.6** | 2,205.3 | 2,222.2 | **161.9** | 157.0 | 158.0 | **64.0** | — | — |
 | 8K | 4 | **9,756.8** | 8,847.3 | 9,250.3 | **385.6** | 153.8 | 163.6 | **37.1** | 186.7 | 181.2 |
 | 128K | 4 | **8,960.6** | 7,021.6 | 6,994.5 | **346.2** | 6.84 | 6.82 | **53.2** | — | — |
 | 1M | 4 | **4,836.2** | 2,944.5 | 2,883.4 | **249.6** | 2.50 | 3.51 | **131.6** | — | — |
 
 Trade-offs observed on the same checkpoint:
 
-- **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1` decode
-  (`311.1` exact / `337.4` fast vs Vesperforge `177.1 tok/s`) and edges ahead on
-  `1M W=1` decode (`157.0` / `158.0` vs `136.2 tok/s`), while Vesperforge
-  prefills faster at every stop (`1.66x` at `8K`, `1.49x` at `128K`, `2.43x` at
-  `1M`) and grows memory on demand (`34.6` to `64.0 GiB` vs `186.6 GiB` static
-  startup allocation).
+- **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1`
+  session decode (`311.1` exact / `337.4` fast vs Vesperforge `212.0 tok/s`).
+  At `128K` and `1M W=1`, Vesperforge leads both prefill (`1.49x` at `128K`,
+  `2.43x` at `1M`) and decode (`181.5` vs `146.1` exact / `178.7` fast at
+  `128K`, and `161.9` vs `157.0` exact / `158.0` fast at `1M`) while growing
+  memory on demand (`34.6` to `64.0 GiB` vs `186.6 GiB` static startup
+  allocation).
 - **Concurrent (`W=4`):** Vesperforge batches prefill and `2W` MTP decode across
   all four streams, leading prefill at every stop (`9,756.8` / `8,960.6` /
   `4,836.2 tok/s`) and delivering `2.51x` (`8K`), `50.6x` (`128K`) and `99.8x`
@@ -231,23 +235,32 @@ and 64-token factual response, bit-exact across reloads).
 
 | Ctx | W | Vesperforge GGUF PP | `llama.cpp` PP | Vesperforge GGUF TG | `llama.cpp` TG | Vesperforge GiB | `llama.cpp` GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **5,160.2** | 2,621.2 | 88.6 | **99.1** | — | **21.4** |
-| 128K | 1 | **8,241.7** | 2,402.7 | **83.4** | 77.5 | — | **29.0** |
-| 1M | 1 | **5,099.8** | 1,580.5 | **61.6** | 33.5 | — | 56.5 |
+| 8K | 1 | **8,481.6** | 2,621.2 | 89.2 | **99.1** | 34.7 | **21.4** |
+| 128K | 1 | **7,910.9** | 2,402.7 | **81.6** | 77.5 | 44.9 | **29.0** |
+| 1M | 1 | **5,077.1** | 1,580.5 | **61.3** | 33.5 | 62.7 | **56.5** |
 | 8K | 4 | **8,258.5** | 2,606.9 | **207.9** (207.8) | 51.0 | 37.3 | **24.1** |
 | 128K | 4 | **8,263.4** | 2,362.9 | **187.7** (189.5) | 3.04 | 52.6 | **44.0** |
 | 1M | 4 | **4,648.0** | stalled | **158.3** (160.2) | stalled | **124.0** | 122.7 (0% GPU) |
 
-On the same `Q4_K_M` GGUF without MTP, Vesperforge prefills `1.97x` to `3.50x`
-faster, decodes `1.84x` faster at `1M W=1` and `61.7x` faster at `128K W=4`, and
+On the same `Q4_K_M` GGUF without MTP, Vesperforge prefills `3.17x` to `3.50x`
+faster, decodes `1.83x` faster at `1M W=1` and `61.7x` faster at `128K W=4`, and
 completes `1M W=4` (`4.19M` total tokens) at `158.3 tok/s` in `124.0 GiB` where
 `llama-server` stalled at `122.7 GiB` with `0%` GPU utilization. At `8K W=1`,
-`llama.cpp` leads decode (`99.1` vs `88.6 tok/s`) and uses lower resident memory
-at short contexts because GGUF `IQ4_NL` PLE tables remained resident in that
-`0.0.3` run (`0.0.4` adds `F_NOCACHE` disk streaming and mid-run eviction for
-GGUF PLE tables under memory pressure).
-Single-session Vesperforge GGUF physical footprint is omitted (`—`) because that
-pass sampled `ps` RSS rather than Mach `task_vm_info` `phys_footprint`.
+`llama.cpp` leads decode (`99.1` vs `89.2 tok/s`) and uses lower resident memory
+when Vesperforge keeps GGUF `IQ4_NL` PLE tables resident on a 256 GiB host.
+Enabling `VESPERFORGE_ENGRAM_STREAM=always` on the same `Q4_K_M` GGUF streams
+packed `IQ4_NL` PLE rows from disk via `F_NOCACHE` at `0 ULP` (`0.0 MiB` swap
+delta), cutting peak physical footprint by `10.4` to `10.6 GiB` across every
+tested depth (measured in a paired resident vs streaming run, where `128K W=4`
+resident footprint was `50.1 GiB` vs `52.6 GiB` in the earlier `llama.cpp`
+comparison pass):
+
+| Ctx | W | Resident GiB | Streaming GiB (`F_NOCACHE`) | Memory delta | PP delta | TG delta |
+| --- | --: | --: | --: | --: | --: | --: |
+| 8K | 1 | 34.7 | **24.2** | -10.5 GiB | -6.4% | -0.6% |
+| 128K | 1 | 44.9 | **34.3** | -10.6 GiB | -1.6% | -0.8% |
+| 128K | 4 | 50.1 | **39.6** | -10.5 GiB | -4.0% | +0.1% |
+| 1M | 1 | 62.7 | **52.3** | -10.4 GiB | -1.8% | +0.2% |
 
 ### `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_XL`, 2 shards, `--mtp`)
 
@@ -269,7 +282,8 @@ factual TLB response completed in `10.22 s`, and warm cache reload completed in
 ## Cross-hardware comparison on Apple M5 Max (64 GiB)
 
 Measured on an idle `Apple Mac Studio (Apple M5 Max, 18-core CPU, 40-core GPU,
-64 GiB unified memory, macOS 27.0.1)` with `0.0 MiB` swap delta across every
+64 GiB unified memory, macOS 27.0.1)` with zero host swap increase (`<= 0.0 MiB`
+delta, including `-16.0 MiB` in `Qwen3.8-27B 200K W=1`) across every
 Vesperforge cell (`oMLX default 8K W=1` recorded `+0.50 MiB` swap delta). A
 safety guard halts any cell exceeding `52.0 GiB` physical footprint or `64 MiB`
 host swap delta.
@@ -336,20 +350,79 @@ at `64K W=4` using `51.4 GiB`. Vesperforge sustains `40.1 tok/s` at `64K W=4`
 Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta:
 
 - **`vesperforge-serve` concurrent HTTP/SSE (`Qwen4-35B-A3B`):**
-  - `precision = "exact"`: `16K W=1` HTTP/SSE decodes at `206.2 tok/s`
-    (`1.70 s` TTFT), and `16K W=4` lane 0 matches `W=1` bit for bit.
-  - `precision = "auto"`: `16K W=4` reaches `8,592.0 PP / 203.0 tok/s` union
-    (`98.7%` of CLI `205.6 tok/s` on the same prompts, `39.7 GiB`), and
-    `128K W=4` reaches `8,584.2 PP / 268.1 tok/s` union (`49.3 GiB`). Mixed
-    concurrent batches (greedy, sampled, JSON Schema constrained and early
-    client disconnect) drain cleanly to `0` active lanes.
+  - `precision = "exact"`: `16K W=4` runs at `165.1 tok/s` union, and lane 0
+    output matches `W=1` byte for byte.
+  - `precision = "auto"`: `16K W=1` (`15,504` input and `128` output tokens)
+    decodes at `206.2 tok/s` (`1.70 s` TTFT). `16K W=4` reaches
+    `8,592.0 PP / 203.0 tok/s` union (`98.7%` of CLI `205.6 tok/s` on the same
+    prompts, `39.7 GiB`, with 16 fewer chat-template wrapper tokens per lane
+    than CLI: `62,016` vs `62,080` total input tokens), and `128K W=4` reaches
+    `8,584.2 PP / 268.1 tok/s` union (`49.3 GiB`). Mixed concurrent batches
+    (greedy, sampled, JSON Schema constrained and early client disconnect)
+    drain cleanly to `0` active lanes.
   - Cold process restart `.seg` restore: a `125,979`-token prompt restores
     `122,880` tokens (`97.5%`) from disk in `2.32 s` TTFT while a live decoding
     sibling holds `8.21 ms` median and `10.84 ms` max inter-token latency.
 - **`GLM-5.3-Flash` `200K` `--precision exact` full-length parity:** across the
   four real sessions (`[197774, 180672, 194868, 187052]` tokens, `--glm-wired-gib 184`),
-  `W=4` (`181.1 GiB`) matches standalone `W=1` bit for bit on all four lanes,
-  including lane 4 (`187,052` tokens).
+  the 0.0.4 check ran full-length `W=4` (`181.1 GiB`, `1,861.7 PP / 46.6 tok/s`)
+  and a same-build standalone `W=1` run on lane 4 (`187,052` tokens). Their
+  output text digests match byte for byte, and all four `W=4` lane output
+  digests match the previously archived `W=1` baseline.
+
+## Single-stream speculative decoding and daemon verification (`0.0.5`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with `0.0 MiB` swap delta. Every
+speculative draft-overlap and copy-draft arm matches its stock control at
+`0 ULP` (bit-identical output tokens):
+
+- **Single-stream MTP speculative drafting and 6-gram anchored copy rows:**
+  Narrow checkpoints (`hidden_size <= 2048`, such as `Qwen4-35B-A3B`) overlap
+  the accept-branch MTP draft with the trunk verification readout, eliminating
+  one host synchronization per accepted pair (`+2.9%` to `+5.0%` interleaved
+  median on `8K` code and prose, gated off by default for `hidden_size > 2048`
+  such as `Flash-Next 80B`). Single-stream `6-gram` anchored copy drafting
+  (`R in {4, 6, 8}`, `VESPERFORGE_COPY_DRAFT=0` disables) yields workload-dependent
+  `0 ULP` results measured by 3-rep interleaved `ABABAB` medians:
+  - `Qwen4-35B-A3B` (`8K W=1`, resident `34.1` to `34.9 GiB`): `+0.49%` on
+    adversarial pure narrative prose (`186.8` to `187.7 tok/s`), `+26.1%` on
+    structured JSON edits (`213.0` to `268.6 tok/s`), and `+50%` to `+69%` on
+    verbatim Rust source edits (`206.8` to `232.8 tok/s` across control runs
+    vs `349.6 tok/s` with copy drafting, verify steps `144` to `55`).
+  - `Qwen4-35B-A3B` (`8K W=1`, `VESPERFORGE_ENGRAM_STREAM=always`, `23.1` to
+    `23.2 GiB`): `+0.53%` on pure narrative prose (`176.2` to `177.1 tok/s`)
+    and `+62.9%` on verbatim source edits (`232.7` to `379.1 tok/s`).
+  - `Qwen4-35B-A3B` (`32K` to `128K W=1`, real multi-turn sessions): `+0.69%`
+    at `32K` (`222.1` to `223.6 tok/s`), `-0.02%` at `64K` (`220.6` to
+    `220.5 tok/s`), and `-1.8%` at `128K` (`184.8` to `181.5 tok/s`, where
+    fewer verify steps `76` to `67` are offset by wider multi-row step cost;
+    `181.5 tok/s` remains `+7.7%` above `0.0.4` `168.6 tok/s`).
+  - `Qwen3.8-Flash-Next` (`8K W=1`, `101.8 GiB`): `+56.3%` on verbatim source
+    edits (`139.9` to `218.7 tok/s`, verify steps `144` to `55`).
+  - Real `1M W=1` multi-turn sessions: `Qwen4-35B-A3B` reaches a 3-rep median
+    of `161.9 tok/s` (`161.0`, `161.9`, `163.5 tok/s` across three runs,
+    `5,367.6 tok/s` prefill, `64.0 GiB`, `+17.6%` over `137.7 tok/s` without
+    copy drafting), and `Qwen3.8-Flash-Next` improves from `95.7` to
+    `112.9 tok/s` (`+18.0%`, `134.0 GiB`).
+- **CLI `--prompt-file` and `--image` kernel unification:** Single-prompt CLI
+  loads now activate the same fused flash kernels (`scoped_batch_defaults`) as
+  `--requests --streams 1` and `vesperforge-serve`. Because `0.0.4` omitted
+  `flash_hc_v2` on `--prompt-file`, `0.0.5` `--prompt-file` now matches
+  `--requests --streams 1` byte for byte (`e96df837d7fe334b` on the 8K prompt,
+  `73` tokens at `157.6 tok/s` no MTP and `188.6 tok/s` `--mtp`), whereas
+  `0.0.4` `--prompt-file` took the unfused HC path (`825999a5112964a1`, `256`
+  tokens at `81.4` and `110.1 tok/s`). Pass `VESPERFORGE_FLASH_HC_V2=0` to
+  reproduce the `0.0.4` `--prompt-file` token sequence bit for bit. On
+  `Qwen3.8-Flash-Next` `--prompt --image` (single run, `14` generated tokens),
+  decode improved from `45.5` to `75.1 tok/s` (`+64.9%`, bit-identical output).
+- **Full-shard digest caching and daemon lease boundary:** On the first run
+  without a digest sidecar, macOS `CommonCrypto` `CC_SHA256` hashes a 35 GiB
+  checkpoint via `F_NOCACHE` in `5.13 s` total wall time (`0.83 s` prefill),
+  and subsequent runs reuse `.vf-weight-digests-v1` in `1.77 s` wall time. In
+  `vesperforge-serve` (`precision = "exact"`, `73`-token prompt), a
+  `4,200`-token response crossing the default `4,096`-token reservation step
+  completes in `15.49 s` (`15.90 ms` p99 and `16.79 ms` max inter-token
+  latency) with byte-identical output to an `8,192`-token static reservation.
 
 ## Third-party attribution
 

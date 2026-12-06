@@ -1072,7 +1072,7 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
     }
     const int capacity = cache.index_keys->shape(0);
     if (!cache.index_keys_f32 || cache.index_keys_f32->shape(0) < active) {
-        // Allocated once per bank capacity (the bounded bank never regrows).
+        // Reallocated when the index bank grows (for example when a server lease expands).
         cache.index_keys_f32 = mx::zeros({capacity, index_head_dim}, mx::float32);
         cache.index_f32_rows = 0;
         ++index_f32_builds;

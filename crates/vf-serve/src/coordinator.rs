@@ -26,7 +26,7 @@ enum Submission {
 struct Entry {
     work: Box<dyn Work>,
     admitted: Instant,
-    _lease: Lease,
+    lease: Lease,
 }
 
 #[derive(Default)]
@@ -34,12 +34,15 @@ struct Reserved {
     resident: Memory,
     wired: u64,
     peak: u64,
+    active_peak: u64,
+    baseline_process_memory: Option<[u64; 2]>,
     lanes: usize,
 }
 
 struct Shared {
     budget: DualGateBudget,
     available: Box<dyn Fn() -> u64 + Send + Sync>,
+    process_memory: fn() -> Option<[u64; 2]>,
     reserved: Mutex<Reserved>,
     device_failed: AtomicBool,
     pub ticks: [AtomicUsize; 3],
@@ -47,27 +50,49 @@ struct Shared {
 
 impl Shared {
     /// Reserve `memory` on top of the current reservations and `lanes` more lanes.
-    fn reserve(&self, memory: Memory, lanes: usize) -> Result<()> {
+    fn reserve(&self, memory: Memory, lanes: usize, active: bool) -> Result<()> {
         let mut reserved = self.reserved.lock().unwrap();
         if reserved.lanes + lanes > self.budget.max_active_lanes {
             return Err(Fault::new("lane_limit", "All execution lanes are occupied"));
         }
         let wired = reserved.wired.checked_add(memory.wired).ok_or_else(memory_fault)?;
         let peak = reserved.peak.checked_add(memory.peak).ok_or_else(memory_fault)?;
-        // Other reservations may not have faulted in yet. Counting all of them
-        // against live OS headroom is conservative across allocation fences.
+        // Live OS headroom already reflects active device allocations charged to this
+        // process. Keep queued leases and the unspent part of active leases pending.
+        let materialized = reserved.baseline_process_memory
+            .filter(|_| reserved.active_peak > 0)
+            .and_then(|baseline| (self.process_memory)().map(|now| (baseline, now)))
+            .map_or(0, |([footprint, active], [now_footprint, now_active])| {
+                now_footprint.saturating_sub(footprint).min(now_active.saturating_sub(active))
+            })
+            .min(reserved.active_peak);
         self.budget
             .check_admission(
                 reserved.resident.wired.checked_add(wired).ok_or_else(memory_fault)?,
                 reserved.resident.peak.checked_add(peak).ok_or_else(memory_fault)?,
-                peak,
+                peak - materialized,
                 (self.available)(),
             )
             .map_err(|_| memory_fault())?;
         reserved.wired = wired;
         reserved.peak = peak;
+        if active {
+            reserved.active_peak += memory.peak;
+        }
         reserved.lanes += lanes;
         Ok(())
+    }
+
+    fn release_resident(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.resident.wired = reserved.resident.wired.saturating_sub(bytes);
+        reserved.resident.peak = reserved.resident.peak.saturating_sub(bytes);
+        if let Some(baseline) = reserved.baseline_process_memory.as_mut() {
+            *baseline = baseline.map(|amount| amount.saturating_sub(bytes));
+        }
     }
 }
 
@@ -75,22 +100,32 @@ impl Shared {
 pub(crate) struct Lease {
     shared: Arc<Shared>,
     memory: Memory,
+    active: bool,
 }
 
 impl Lease {
+    /// Mark a lease as eligible to use process memory once work starts.
+    pub(crate) fn activate(&mut self) {
+        debug_assert!(!self.active);
+        let mut reserved = self.shared.reserved.lock().unwrap();
+        if reserved.active_peak == 0 {
+            reserved.baseline_process_memory = (self.shared.process_memory)();
+        }
+        reserved.active_peak += self.memory.peak;
+        self.active = true;
+    }
+
     /// Reserve `more` for a lane that grows.
     pub(crate) fn grow(&mut self, more: Memory) -> Result<()> {
-        self.shared.reserve(more, 0)?;
+        self.shared.reserve(more, 0, self.active)?;
         self.memory.wired += more.wired;
         self.memory.peak += more.peak;
         Ok(())
     }
 
     /// Deduct streamable resident bytes freed by an eviction from the shared baseline.
-    pub(crate) fn release_resident(&mut self, bytes: u64) {
-        let mut reserved = self.shared.reserved.lock().unwrap();
-        reserved.resident.wired = reserved.resident.wired.saturating_sub(bytes);
-        reserved.resident.peak = reserved.resident.peak.saturating_sub(bytes);
+    pub(crate) fn release_resident(&self, bytes: u64) {
+        self.shared.release_resident(bytes);
     }
 }
 
@@ -99,6 +134,9 @@ impl Drop for Lease {
         let mut reserved = self.shared.reserved.lock().unwrap();
         reserved.wired -= self.memory.wired;
         reserved.peak -= self.memory.peak;
+        if self.active {
+            reserved.active_peak -= self.memory.peak;
+        }
         reserved.lanes -= 1;
     }
 }
@@ -121,20 +159,24 @@ impl Coordinator {
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(budget, max_wait, available, Memory::default(), || Ok(None))
+        Self::start(budget, max_wait, available, Memory::default(), Memory::default(), || Ok(None))
     }
 
     /// Load the text model on the thread that runs requests. `startup` returns the device
-    /// that every text lane shares, and `resident` is the memory it holds.
+    /// that every text lane shares. `min_resident` is the pre-load lower bound after
+    /// subtracting tables that may stream from disk: startup rejects before loading weights
+    /// if even that lower bound exceeds current headroom, then reconciles against the exact
+    /// resident footprint after the loader finishes.
     pub fn with_text(
         budget: DualGateBudget,
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
         resident: Memory,
+        min_resident: Memory,
         options: TextOptions,
         startup: impl FnOnce() -> Result<Box<dyn Device>> + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(budget, max_wait, available, resident, move || {
+        Self::start(budget, max_wait, available, resident, min_resident, move || {
             startup().map(|device| Some(TextBatch::new(device, options.stall_limit)))
         })
     }
@@ -144,16 +186,24 @@ impl Coordinator {
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
         resident: Memory,
+        min_resident: Memory,
         startup: impl FnOnce() -> Result<Option<TextBatch>> + Send + 'static,
     ) -> std::io::Result<Self> {
-        budget
-            .check_admission(resident.wired, resident.peak, resident.peak, available())
-            .map_err(|_| {
-                std::io::Error::other("The resident model exceeds current memory headroom")
-            })?;
+        let lower = Memory {
+            wired: min_resident.wired.min(resident.wired),
+            peak: min_resident.peak.min(resident.peak),
+        };
+        if lower.wired > 0 || lower.peak > 0 {
+            budget
+                .check_admission(lower.wired, lower.peak, lower.peak, available())
+                .map_err(|_| {
+                    std::io::Error::other("The resident model exceeds current memory headroom")
+                })?;
+        }
         let shared = Arc::new(Shared {
             budget,
             available: Box::new(available),
+            process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved { resident, ..Reserved::default() }),
             device_failed: AtomicBool::new(false),
             ticks: Default::default(),
@@ -166,8 +216,20 @@ impl Coordinator {
             .spawn(move || {
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match startup() {
-                        Ok(text) if started.send(Ok(())).is_ok() => run(rx, &health, max_wait, text),
-                        Ok(_) => {}
+                        Ok(text) => {
+                            let streamed = text.as_ref().map_or(0, TextBatch::streamed_table_bytes);
+                            health.release_resident(streamed);
+                            let admission = {
+                                let state = health.reserved.lock().unwrap();
+                                budget.check_admission(
+                                    state.resident.wired, state.resident.peak, 0, (health.available)(),
+                                ).map_err(|_| memory_fault())
+                            };
+                            let ready = admission.is_ok();
+                            if started.send(admission.map(|_| ())).is_ok() && ready {
+                                run(rx, &health, max_wait, text);
+                            }
+                        }
                         Err(fault) => {
                             let _ = started.send(Err(fault));
                         }
@@ -199,8 +261,8 @@ impl Coordinator {
     }
 
     fn lease(&self, memory: Memory) -> Result<Lease> {
-        self.shared.reserve(memory, 1)?;
-        Ok(Lease { shared: self.shared.clone(), memory })
+        self.shared.reserve(memory, 1, false)?;
+        Ok(Lease { shared: self.shared.clone(), memory, active: false })
     }
 
     pub(crate) fn submit(
@@ -254,7 +316,7 @@ fn run(
         Submission::Work(factory, lease) => entries.push(Entry {
             work: factory(),
             admitted: Instant::now(),
-            _lease: lease,
+            lease,
         }),
         Submission::Text(lane, lease) => match text {
             Some(batch) => batch.join(*lane, lease),
@@ -296,6 +358,9 @@ fn run(
             Some((_, Some(i))) => {
                 let mut entry = entries.remove(i);
                 shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
+                if !entry.lease.active {
+                    entry.lease.activate();
+                }
                 if !entry.work.advance() {
                     entry.admitted = Instant::now();
                     entries.push(entry);
@@ -304,7 +369,7 @@ fn run(
             Some((_, None)) => {
                 let batch = text.as_mut().expect("runnable text batch");
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
-                batch.tick();
+                batch.tick(|bytes| shared.release_resident(bytes));
                 text_since = Instant::now();
             }
             None if closed => return,
@@ -329,5 +394,37 @@ pub(crate) struct CancelOnDrop(pub CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_gate_counts_only_unspent_and_queued_memory() {
+        let shared = Shared {
+            budget: DualGateBudget {
+                metal_cap_bytes: 500, policy_cap_bytes: 500,
+                os_reserve_bytes: 10, max_active_lanes: 4,
+            },
+            available: Box::new(|| 100),
+            process_memory: || Some([180, 160]),
+            reserved: Mutex::new(Reserved {
+                wired: 140, peak: 140, active_peak: 100, lanes: 2,
+                baseline_process_memory: Some([100, 100]),
+                ..Reserved::default()
+            }),
+            device_failed: AtomicBool::new(false),
+            ticks: Default::default(),
+        };
+        assert!(shared.reserve(Memory { wired: 10, peak: 10 }, 0, true).is_ok());
+        assert_eq!(shared.reserve(Memory { wired: 1, peak: 1 }, 1, false).unwrap_err().code,
+            "memory_pressure");
+
+        // A large process footprint cannot pay for memory reserved by queued leases.
+        shared.reserved.lock().unwrap().active_peak = 50;
+        assert_eq!(shared.reserve(Memory::default(), 1, false).unwrap_err().code,
+            "memory_pressure");
     }
 }

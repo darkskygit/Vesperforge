@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 const mlx::core::array& vf_vision_embedding_array(const void*) {
@@ -214,10 +215,10 @@ struct Run {
     std::vector<vf::MtpLane> lanes;
     std::vector<vf::MtpStep> steps;
 
-    Run(const vf::Model& model, int width, bool pre_norm, int prompt_length, bool mixed_options)
-        : steps(width) {
+    Run(const vf::Model& model, int width, bool pre_norm, int prompt_length, bool mixed_options,
+        int context = 2048) : steps(width) {
         for (int n = 0; n < width; ++n) {
-            auto& session = *sessions.emplace_back(std::make_unique<vf::Session>(model, 2048));
+            auto& session = *sessions.emplace_back(std::make_unique<vf::Session>(model, context));
             check(vf_text_mtp_enable(&session, error, sizeof error));
             session.mtp->options.pre_norm_hidden = pre_norm;
             if (mixed_options) {
@@ -244,7 +245,7 @@ struct Run {
         } else {
             for (size_t n = 0; n < lanes.size(); ++n) {
                 const auto& lane = lanes[n];
-                check(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position,
+                check(vf_text_verify_mtp2(lane.session, lane.tok0, lane.draft1, lane.position, 2,
                                           &steps[n], nullptr, 0, error, sizeof error));
             }
         }
@@ -288,10 +289,72 @@ void check_invalid_batch(const vf::Model& model) {
     std::puts("invalid batch rejected before changing an earlier lane");
 }
 
+void check_nonfinite_batch(vf::Model& model) {
+    const auto name = std::string(vf::embedding_name) + ".scales";
+    const auto scales = model.weights.get(name);
+    for (const int width : {1, 4}) {
+        Run batch(model, width, false, 15, false), serial(model, width, false, 15, false);
+        const int bad_lane = width - 1;
+        uint32_t poison = 0;
+        while (std::any_of(batch.lanes.begin(), batch.lanes.end(), [&](const auto& lane) {
+            return poison == lane.tok0 || poison == lane.draft1;
+        })) {
+            ++poison;
+        }
+        require(poison < vocab, "no unused token for fault injection");
+        batch.lanes[bad_lane].draft1 = poison;
+        const int row = static_cast<int>(poison);
+        const float value = width == 1 ? std::numeric_limits<float>::quiet_NaN()
+                                       : std::numeric_limits<float>::infinity();
+        const auto bad = mx::full({1, scales.shape(1)}, value, scales.dtype());
+        auto poisoned = mx::slice_update(scales, bad, {row, 0}, {row + 1, scales.shape(1)});
+        mx::eval(poisoned);
+        model.weights.tensors.insert_or_assign(name, poisoned);
+        batch.verify(true);
+        model.weights.tensors.insert_or_assign(name, scales);
+
+        for (int n = 0; n < width; ++n) {
+            const auto& lane = batch.lanes[n];
+            auto& observed = *lane.session;
+            auto& reference = *serial.sessions[n];
+            const auto& got = batch.steps[n];
+            const auto label = "non-finite width=" + std::to_string(width) + " lane=" + std::to_string(n);
+            if (n == bad_lane) {
+                require(got.count == 0 && got.draft == UINT32_MAX && !vf_text_mtp_ready(&observed), label);
+                reference.mtp->invalidate();
+                for (size_t layer = 0; layer < model.layers.size(); ++layer) {
+                    same_cache(observed.layers[layer].dense, reference.layers[layer].dense, label);
+                }
+                same_cache(observed.mtp->kv, reference.mtp->kv, label + " head");
+            } else {
+                vf::MtpStep expected{};
+                check(vf_text_verify_mtp2(&reference, lane.tok0, lane.draft1, lane.position, 2,
+                                           &expected, nullptr, 0, error, sizeof error));
+                require(got.count == expected.count && got.draft == expected.draft &&
+                        std::equal(std::begin(got.tokens), std::end(got.tokens), std::begin(expected.tokens)),
+                        label + " output");
+                same_state(observed, reference, label);
+            }
+            const uint32_t input = got.count ? got.tokens[got.count - 1] : lane.tok0;
+            const auto pos = positions(lane.position + got.count, 1);
+            std::vector<float> actual_logits(vocab), expected_logits(vocab);
+            uint32_t actual_token = 0, expected_token = 0;
+            check(vf_text_forward(&observed, &input, pos.data(), 1, nullptr, 0,
+                                  actual_logits.data(), vocab, &actual_token, error, sizeof error));
+            check(vf_text_forward(&reference, &input, pos.data(), 1, nullptr, 0,
+                                  expected_logits.data(), vocab, &expected_token, error, sizeof error));
+            require(actual_token == expected_token &&
+                    std::memcmp(actual_logits.data(), expected_logits.data(), vocab * sizeof(float)) == 0,
+                    label + " resumed logits");
+        }
+        std::printf("non-finite width=%d rollback and healthy lanes match at 0 ULP\n", width);
+    }
+}
+
 vf::MtpStep probe(const vf::MtpLane& lane, uint32_t draft) {
     auto session = *lane.session;
     vf::MtpStep step{};
-    check(vf_text_verify_mtp2(&session, lane.tok0, draft, lane.position, &step,
+    check(vf_text_verify_mtp2(&session, lane.tok0, draft, lane.position, 2, &step,
                               nullptr, 0, error, sizeof error));
     return step;
 }
@@ -307,6 +370,44 @@ void compare(const Run& batch, const Run& serial, int tick) {
         require(a.draft == b.draft, describe + " next draft");
         same_state(*batch.sessions[n], *serial.sessions[n], describe);
     }
+}
+
+void check_context_growth(vf::Model& model) {
+    constexpr int prompt = 15;
+    constexpr int initial = prompt + 2;
+    constexpr int grown = 30;
+    vf_text_model_set_max_context(&model, grown);
+    Run batch(model, 1, false, prompt, false, initial);
+    Run serial(model, 1, false, prompt, false, grown);
+    auto& session = *batch.sessions[0];
+    const auto kv_rows = [&] { return session.layers[1].dense.keys->shape(1); };
+    const auto head_rows = [&] { return session.mtp->kv.keys->shape(1); };
+    require(kv_rows() == initial && head_rows() == initial, "KV buffers start at the leased capacity");
+    batch.verify(true);
+    serial.verify(false);
+    compare(batch, serial, 0);
+    batch.advance();
+    serial.advance();
+    const int position = batch.lanes[0].position;
+    require(vf_text_session_set_context_limit(&session, initial - 1, position, error, sizeof error) != 0 &&
+            vf_text_session_set_context_limit(&session, grown + 1, position, error, sizeof error) != 0,
+            "invalid growth was accepted");
+    require(session.context_len == initial && session.mtp->kv.max_capacity == initial,
+            "invalid growth changed the session");
+
+    check(vf_text_session_set_context_limit(&session, grown, position, error, sizeof error));
+    require(kv_rows() == initial && head_rows() == initial, "raising the limit allocated buffers eagerly");
+    for (int tick = 1; tick <= 3; ++tick) {
+        batch.verify(true);
+        serial.verify(false);
+        compare(batch, serial, tick);
+        batch.advance();
+        serial.advance();
+    }
+    require(batch.lanes[0].position > initial && kv_rows() == grown && head_rows() == grown,
+            "verification must cross the old bound inside the new capacity");
+    require(vf::kv_capacity(66'000, 70'096) == 70'096, "large prompts stay within the lease");
+    std::puts("context growth crosses the old KV bound at 0 ULP");
 }
 
 int parity(const vf::Model& model, int width, bool pre_norm) {
@@ -415,7 +516,19 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--bench") {
             Fixture fixture(4, true);
             benchmark(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
+            Fixture fixture(4);
+            check_nonfinite_batch(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "context-growth") {
+            Fixture fixture(4);
+            check_context_growth(fixture.model);
         } else {
+            {
+                Fixture growth(4);
+                check_context_growth(growth.model);
+            }
+            Fixture fixture(4);
+            check_nonfinite_batch(fixture.model);
             for (int bits : {4, 8}) {
                 for (bool dense_fusion : {true, false}) {
                     Fixture fixture(bits, false, dense_fusion);

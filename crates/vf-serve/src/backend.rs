@@ -202,6 +202,8 @@ pub trait TextRun: Send {
     fn mask(&self) -> Option<Arc<TokenMask>> {
         None
     }
+    /// Finish a partially generated response when its memory lease cannot grow.
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep>;
     fn interrupt(&mut self) -> SemanticEvent;
 }
 

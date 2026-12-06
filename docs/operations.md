@@ -25,8 +25,9 @@ one API namespace and should use one database per trust boundary.
 
 To serve native greedy text, configure `[text_model]` with `id`, `checkpoint`,
 `lane_base_bytes` and `lane_bytes_per_token`. Size the lane estimates for the
-selected model and plan, including transient buffers. The adapter reserves
-checkpoint shard bytes once and loads the checkpoint on the device thread.
+selected model and plan, including transient buffers. The adapter loads the
+checkpoint on the device thread and reserves checkpoint bytes for the resident
+weights.
 Hugging Face FP8, AWQ, GPTQ, packed FP4 and single-file or split-shard `.gguf`
 checkpoints (`Q4_0` to `Q5_K` and `Q8_0` repacked to MLX affine before inference,
 `Q6_K` re-quantized to `Q8_g64`/`Q6_g32`, plus native `IQ4_NL` embedding/PLE
@@ -35,15 +36,25 @@ per-token runtime conversion overhead (fused MoE decode kernels activate where
 checkpoint layer bit-widths match). `convert_target`
 (`auto`, `bf16`, `q8` or `oq4`) sets the layout of SafeTensors weights that
 decode to floating point, and `quant_cache_dir` keeps converted shards for the
-next start. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
+next start. Full-shard SHA-256 weight digests cache in `.vf-weight-digests-v1`
+under `quant_cache_dir`, `$XDG_CACHE_HOME/vesperforge` or
+`~/Library/Caches/vesperforge`, keyed by `(dev, ino, size, mtime, ctime)`. Set
+`VESPERFORGE_VERIFY_WEIGHT_DIGEST=1` to bypass the sidecar and rehash every
+shard on filesystems with weaker metadata semantics such as exFAT or network
+mounts. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
 the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM=1`.
 A conversion cache built in streaming mode holds the other weights and still
 requires the original GGUF files. Set `VESPERFORGE_ENGRAM_STREAM=0` to keep
-the tables resident.
+the tables resident. In automatic mode, a four-lane server streams the tables
+if keeping them resident would leave less than 72 GiB of reclaimable host
+memory at load time. On hosts with at least 192 GiB of RAM, Flash-Next uses
+8192-token prefill chunks for one lane and 4096-token chunks when loaded for
+multiple lanes.
 Measure lane costs through prefill and decode at the deployment’s context sizes.
-A lane reserves its prompt and `lane_reserve_tokens` (default 4096) more, and
-reserves the next step as it grows, so a request without `max_output_tokens`
-does not reserve the whole window. `precision` (`auto`, `exact` or `fast`)
+A lane reserves its prompt and up to `lane_reserve_tokens` (default 4096) more.
+The native KV capacity follows that reservation on every growth step. This
+applies whether the request supplies `max_output_tokens` or uses the checkpoint
+window. Restoring a snapshot also keeps spare capacity within the current lease. `precision` (`auto`, `exact` or `fast`)
 applies to every lane. `max_stall_seconds` cancels a lane whose client stops
 reading events.
 

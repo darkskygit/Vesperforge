@@ -25,7 +25,7 @@ use vesperforge::{
 use vf_serve::{
     App,
     backend::{
-        Asset, ContextScope, ContextStoreBackend, ImageEngineBackend, ImageJob, ImageRun,
+        Asset, ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, ImageJob, ImageRun,
         LaneBudget, Memory, Model, Prepared, PreparedText, Result, TextEngineBackend, TextRequest,
         TextRun, TextStep,
     },
@@ -160,6 +160,10 @@ impl TextRun for TextFixture {
 
     fn accept(&mut self, _: u32) -> Result<TextStep> {
         self.advance()
+    }
+
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        Err(fault)
     }
 
     fn interrupt(&mut self) -> E {
@@ -345,6 +349,7 @@ impl Harness {
             budget,
             Duration::from_millis(150),
             move || available,
+            Memory::default(),
             Memory::default(),
             TextOptions { stall_limit: Duration::from_secs(30) },
             || Ok(Box::new(support::Mock::new().0)),

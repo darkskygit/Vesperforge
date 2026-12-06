@@ -181,6 +181,7 @@ impl Link {
 /// One text request on its way to the device thread.
 pub(crate) struct TextLane {
     prepared: PreparedText,
+    reserved: u64,
     link: Link,
 }
 
@@ -218,19 +219,25 @@ impl TextBatch {
         Self { engine: TextEngine::new(device), hosts: BTreeMap::new(), stall_limit }
     }
 
+    pub(crate) fn streamed_table_bytes(&self) -> u64 {
+        self.engine.streamed_table_bytes()
+    }
+
     pub(crate) fn idle(&self) -> bool {
         self.hosts.is_empty()
     }
 
-    pub(crate) fn join(&mut self, lane: TextLane, lease: Lease) {
-        let TextLane { prepared: PreparedText { lane, budget, run }, mut link } = lane;
-        let reserved = budget.reserve(lane.open.prompt.len() as u64);
-        match self.engine.admit(lane) {
+    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) {
+        let TextLane { prepared: PreparedText { lane, budget, run }, reserved, mut link } = lane;
+        lease.activate();
+        let outcome = self.engine.admit(lane);
+        lease.release_resident(self.engine.take_evicted_table_bytes());
+        match outcome {
             Ok((id, opened)) => {
                 let host = Host { run, link, budget, lease, reserved, opened, closed: false, stalled_since: None };
                 self.hosts.insert(id, host);
             }
-            Err(_) => link.finish(failed(unavailable())),
+            Err(error) => link.finish(failed(text_fault(error))),
         }
     }
 
@@ -252,12 +259,14 @@ impl TextBatch {
             })
     }
 
-    pub(crate) fn tick(&mut self) {
+    pub(crate) fn tick(&mut self, release_resident: impl FnOnce(u64)) {
         let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
         for id in ids {
             self.boundary(id);
         }
-        for event in self.engine.tick() {
+        let events = self.engine.tick();
+        release_resident(self.engine.take_evicted_table_bytes());
+        for event in events {
             match event {
                 text_engine::Event::Started { lane, token } => {
                     let Some(host) = self.hosts.get_mut(&lane) else { continue };
@@ -280,13 +289,7 @@ impl TextBatch {
                     eprintln!("vesperforge-serve: text lane failed: {error}");
                     if let Some(mut host) = self.hosts.remove(&lane) {
                         host.run.interrupt();
-                        let message = error.to_string();
-                        let fault = if message.contains("context") {
-                            Fault::new("context_limit", message)
-                        } else {
-                            unavailable()
-                        };
-                        host.link.finish(failed(fault));
+                        host.link.finish(failed(text_fault(error)));
                     }
                 }
             }
@@ -317,8 +320,12 @@ impl TextBatch {
         self.engine.set_stalled(id, stalled);
         if let Err(fault) = self.grow(id) {
             let host = self.hosts.get_mut(&id).expect("lane host");
-            host.run.interrupt();
-            self.end(id, failed(fault));
+            let step = if fault.code == "memory_pressure" {
+                host.run.finish_on_memory_pressure(fault)
+            } else {
+                Err(fault)
+            };
+            self.apply(id, step);
         }
     }
 
@@ -327,7 +334,8 @@ impl TextBatch {
     fn grow(&mut self, id: LaneId) -> Result<()> {
         let Some(tokens) = self.engine.tokens(id) else { return Ok(()) };
         let host = self.hosts.get_mut(&id).expect("lane host");
-        // A verified MTP pair commits two tokens in one tick.
+        // A verified MTP pair commits two tokens in one tick. Copy rows past the pair take only
+        // the context the lease already covers (the lane's context limit follows it).
         let next = tokens.saturating_add(2).min(host.budget.max_tokens);
         if next <= host.reserved {
             return Ok(());
@@ -348,6 +356,7 @@ impl TextBatch {
             host.lease.release_resident(freed);
             host.lease.grow(more)?;
         }
+        self.engine.set_context_limit(id, reserve as usize).map_err(text_fault)?;
         self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
         Ok(())
     }
@@ -388,6 +397,13 @@ impl TextBatch {
         if let Some(mut host) = self.hosts.remove(&id) {
             host.link.finish(terminal);
         }
+    }
+}
+
+fn text_fault(error: vesperforge::text::TextError) -> Fault {
+    match error.kind() {
+        vesperforge::text::TextErrorKind::ContextLimit => Fault::new("context_limit", error.to_string()),
+        vesperforge::text::TextErrorKind::Other => unavailable(),
     }
 }
 
@@ -581,9 +597,11 @@ pub(crate) async fn start(
     let (event_tx, events) = mpsc::channel(budget.max_events);
     let (term_tx, terminal) = oneshot::channel();
     let lane_budget = prepared.budget;
+    let reserved = lane_budget.reserve(prepared.lane.open.prompt.len() as u64);
     let memory = lane_budget
-        .memory(lane_budget.reserve(prepared.lane.open.prompt.len() as u64))
+        .memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+    prepared.lane.open.context = Some(reserved as usize);
     // Acquire the lane and memory lease before reading any snapshot payload from disk.
     let lease = app.device.reserve_text(memory)?;
     if prepared
@@ -610,6 +628,7 @@ pub(crate) async fn start(
         lease,
         TextLane {
             prepared,
+            reserved,
             link: Link {
                 cancel: token,
                 events: event_tx,
@@ -944,10 +963,11 @@ impl Projection {
         let (status, item_status, output, discard) = match terminal {
             SemanticEvent::Completed {
                 output_tokens,
-                stop_reason: StopReason::MaxOutputTokens,
+                stop_reason: reason @ (StopReason::MaxOutputTokens | StopReason::MemoryPressure),
                 ..
             } => {
-                self.response["incomplete_details"] = json!({"reason":"max_output_tokens"});
+                let reason = if reason == StopReason::MemoryPressure { "memory_pressure" } else { "max_output_tokens" };
+                self.response["incomplete_details"] = json!({"reason":reason});
                 ("incomplete", "incomplete", output_tokens, false)
             }
             SemanticEvent::Completed { output_tokens, .. } => {
@@ -1236,7 +1256,7 @@ pub(crate) async fn chat(
 }
 
 fn chat_reason(response: &Value, tools: bool) -> &'static str {
-    if response["incomplete_details"]["reason"] == "max_output_tokens" {
+    if matches!(response["incomplete_details"]["reason"].as_str(), Some("max_output_tokens" | "memory_pressure")) {
         "length"
     } else if tools {
         "tool_calls"
