@@ -441,12 +441,12 @@ impl Device for Mock {
         outcomes
     }
 
-    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+    fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
         self.record(Call::Capture(self.tag(slot), ragged));
         self.flush(slot);
         let lane = self.lane(slot);
         lane.exported = Some(lane.cursor);
-        Some([lane.tag as u8; 32])
+        Ok(Some([lane.tag as u8; 32]))
     }
 
     fn streamed_table_bytes(&self) -> u64 {

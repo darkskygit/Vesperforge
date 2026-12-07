@@ -2581,6 +2581,120 @@ void test_split_attn_decode_batch() {
     require_decode_switch_exact("VESPERFORGE_DSV41_SPLIT_ATTN", "VESPERFORGE_DSV41_MQA8_DECODE", "split attention");
 }
 
+void test_woa8_model_lifecycle() {
+    const auto cfg = Config::mini_4();
+    const int cols = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
+    const auto make_probe = [&](int width) {
+        auto pattern = mx::arange(cfg.o_groups * width * cols);
+        auto phases = mx::multiply(mx::astype(pattern, mx::float32), Array(0.113f));
+        auto probe = mx::astype(mx::reshape(mx::sin(phases), {width, cfg.o_groups, cols}), mx::bfloat16);
+        return quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
+    };
+
+    // Build a stock BF16 reference model whose wo_a weights are E4M3*E8M0-exact.
+    Model ref_model = build_mini_model(cfg, 3501u);
+    std::vector<Array> packed_by_layer;
+    std::vector<Array> scales_by_layer;
+    packed_by_layer.reserve(static_cast<size_t>(cfg.num_layers));
+    scales_by_layer.reserve(static_cast<size_t>(cfg.num_layers));
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const auto key = ref_model.layer_key(l) + ".attn.wo_a.weight";
+        auto q = mx::quantize(ref_model.weights.get(key), 32, 8, "mxfp8");
+        auto packed = mx::contiguous(q[0]);
+        auto scales = mx::contiguous(q[1]);
+        auto exact_bf16 = mx::contiguous(
+            mx::dequantize(packed, scales, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(packed, scales, exact_bf16);
+        ref_model.weights.tensors.insert_or_assign(key, exact_bf16);
+        packed_by_layer.push_back(std::move(packed));
+        scales_by_layer.push_back(std::move(scales));
+    }
+
+    auto run_eval = [&](const Model& model, int width) {
+        std::vector<Session> storage;
+        storage.reserve(static_cast<size_t>(width));
+        std::vector<Session*> sessions;
+        std::vector<PrefillSegment> segments;
+        for (int i = 0; i < width; ++i) {
+            storage.emplace_back(cfg);
+            sessions.push_back(&storage.back());
+            std::vector<int32_t> tokens(12 + i);
+            for (size_t j = 0; j < tokens.size(); ++j) {
+                tokens[j] = static_cast<int32_t>((j * 17 + i * 29 + 3) % cfg.vocab_size);
+            }
+            segments.push_back({.tokens = std::move(tokens), .is_image = {}, .emit_logits = true});
+        }
+        std::vector<Array> prefill_logits;
+        forward_prefill_cohort(model, sessions, segments, nullptr, vf::precision::exact, false, prefill_logits);
+        std::vector<int32_t> next_tokens;
+        for (int i = 0; i < width; ++i) {
+            next_tokens.push_back((i * 13 + 7) % cfg.vocab_size);
+        }
+        Array decode_logits(0.0f);
+        forward_decode_batch(model, sessions, next_tokens, nullptr, nullptr, vf::precision::exact, decode_logits);
+        mx::eval(prefill_logits[0], decode_logits);
+        return std::pair<Array, Array>{prefill_logits[0], decode_logits};
+    };
+
+    const auto [ref_pre1, ref_dec1] = run_eval(ref_model, 1);
+    const auto [ref_pre2, ref_dec2] = run_eval(ref_model, 2);
+
+    auto adopt_layers = [&](Model& model, const std::vector<int>& layers) {
+        for (int l : layers) {
+            const auto prefix = model.layer_key(l) + ".attn.wo_a";
+            const auto& source = model.weights.get(prefix + ".weight");
+            const auto policy = woa8_probe_policy(
+                packed_by_layer[static_cast<size_t>(l)],
+                scales_by_layer[static_cast<size_t>(l)],
+                source, cfg.o_groups, cfg.o_lora_rank, cols, make_probe);
+            require_true(policy.has_value(), "woa8_probe_policy must accept bit-exact mini_4 layer");
+            model.weights.tensors.insert_or_assign(prefix + ".weight", packed_by_layer[static_cast<size_t>(l)]);
+            model.weights.tensors.insert_or_assign(prefix + ".scales", scales_by_layer[static_cast<size_t>(l)]);
+            model.weights.overrides.insert_or_assign(prefix, vf::Quant{32, 8});
+            model.weights.modes.insert_or_assign(prefix, vf::QuantMode::mxfp8);
+            model.set_woa8_policy(l, *policy);
+        }
+    };
+
+    // 1. Partial adoption followed by early destruction (simulates mid-load failure).
+    {
+        Model partial = ref_model;
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            require_true(!partial.woa8_policy(l).has_value(), "copied stock model must have no woa8 policy");
+        }
+        adopt_layers(partial, {0, 2});
+        require_true(partial.woa8_policy(0).has_value() && !partial.woa8_policy(1).has_value() &&
+                     partial.woa8_policy(2).has_value() && !partial.woa8_policy(3).has_value(),
+                     "partial adoption policy slots mismatch");
+        const auto [pre1, dec1] = run_eval(partial, 1);
+        require_true(compare_exact_f32(ref_pre1, pre1, "woa8_partial_pre1").equal,
+                     "partial WOA8 prefill W=1 diverged");
+        require_true(compare_exact_f32(ref_dec1, dec1, "woa8_partial_dec1").equal,
+                     "partial WOA8 decode W=1 diverged");
+    }
+
+    // 2. Repeated full load/unload cycles with zero global state or manual unregistration.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        Model loaded = ref_model;
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            require_true(!loaded.woa8_policy(l).has_value(), "reloaded model must start with empty woa8 policies");
+        }
+        adopt_layers(loaded, {0, 1, 2, 3});
+        const auto [pre1, dec1] = run_eval(loaded, 1);
+        const auto [pre2, dec2] = run_eval(loaded, 2);
+        require_true(compare_exact_f32(ref_pre1, pre1, "woa8_cycle_pre1").equal,
+                     "reloaded WOA8 prefill W=1 diverged");
+        require_true(compare_exact_f32(ref_dec1, dec1, "woa8_cycle_dec1").equal,
+                     "reloaded WOA8 decode W=1 diverged");
+        require_true(compare_exact_f32(ref_pre2, pre2, "woa8_cycle_pre2").equal,
+                     "reloaded WOA8 prefill W=2 diverged");
+        require_true(compare_exact_f32(ref_dec2, dec2, "woa8_cycle_dec2").equal,
+                     "reloaded WOA8 decode W=2 diverged");
+    }
+
+    std::printf("[WOA8 lifecycle] partial load + repeated reload 0-ULP\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2594,6 +2708,7 @@ int main(int argc, char** argv) {
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();
         test_split_attn_decode_batch();
+        test_woa8_model_lifecycle();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

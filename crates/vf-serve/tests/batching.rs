@@ -82,6 +82,7 @@ impl TextEngineBackend for Backend {
             ragged: Domain::new([1; 32], vec![0, 1]),
             plan: None,
             restored: None,
+            weights: Default::default(),
         });
         Ok(PreparedText {
             lane: LaneSpec {

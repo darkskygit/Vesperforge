@@ -1,10 +1,11 @@
 //! Read-only metadata, hash geometry and streaming loader for PLE and Engram tables.
 
-use std::{ffi::c_void, fs::File, io, path::{Path, PathBuf}};
+use std::{ffi::c_void, io, path::{Path, PathBuf}};
 
 use serde::Deserialize;
 
 use crate::{
+    deepseek41_loader::PinnedShard,
     engram_stream::{
         DEFAULT_PLE_CACHE_MIB, EngramStreamBuilder, EngramStreamEngine, FilePool,
         StreamableTableBytes, TensorRange, cache_limit_bytes,
@@ -179,10 +180,12 @@ pub(crate) fn eligible_layers(
         .collect()
 }
 
+/// `open` returns the pinned descriptor of each shard path.
 pub(crate) fn load_indexed(
     layers: &[(usize, String, Layout)],
     shards: &[(PathBuf, Vec<String>)],
     cache_bytes: usize,
+    open: impl Fn(&Path) -> io::Result<PinnedShard>,
 ) -> Result<Option<(Box<EngramStreamEngine>, Vec<String>, StreamableTableBytes)>, (PathBuf, io::Error)> {
     if layers.is_empty() {
         return Ok(None);
@@ -194,7 +197,7 @@ pub(crate) fn load_indexed(
         let mut compatible = true;
         for (shard, names) in shards {
             let candidates = indexed_names(prefix, names);
-            match loader.indexed(shard, candidates, builder.files_mut()) {
+            match loader.indexed(candidates, || open(shard), builder.files_mut()) {
                 Ok(true) => {}
                 Ok(false) => {
                     compatible = false;
@@ -215,7 +218,7 @@ pub(crate) fn load_indexed(
 
 pub(crate) fn load_single(
     layers: &[(usize, String, Layout)],
-    shard: &Path,
+    shard: &PinnedShard,
     cache_bytes: usize,
 ) -> io::Result<Option<(Box<EngramStreamEngine>, Vec<String>, Vec<String>, StreamableTableBytes)>> {
     if layers.is_empty() {
@@ -263,28 +266,28 @@ impl Loader {
         }
     }
 
+    /// Add the `candidates` of one shard. `open` runs only when there is a candidate.
     pub(crate) fn indexed(
         &mut self,
-        path: &Path,
         candidates: Candidates<'_>,
+        open: impl FnOnce() -> io::Result<PinnedShard>,
         files: &mut FilePool,
     ) -> io::Result<bool> {
         if candidates.is_empty() {
             return Ok(true);
         }
-        let mut file = File::open(path)?;
-        let header = Header::read(&mut file)?;
-        self.add(file, &header, candidates, files)
+        let shard = open()?;
+        let header = Header::read(&shard.file)?;
+        self.add(&shard, &header, candidates, files)
     }
 
     pub(crate) fn single(
         &mut self,
-        path: &Path,
+        shard: &PinnedShard,
         prefix: &str,
         files: &mut FilePool,
     ) -> io::Result<Option<Vec<String>>> {
-        let mut file = File::open(path)?;
-        let header = Header::read(&mut file)?;
+        let header = Header::read(&shard.file)?;
         let candidates = header
             .entries
             .keys()
@@ -293,7 +296,7 @@ impl Loader {
                 Some((index, field, name.as_str()))
             })
             .collect();
-        if self.add(file, &header, candidates, files)? {
+        if self.add(shard, &header, candidates, files)? {
             Ok(Some(header.entries.into_keys().collect()))
         } else {
             Ok(None)
@@ -302,7 +305,7 @@ impl Loader {
 
     fn add(
         &mut self,
-        file: File,
+        pinned: &PinnedShard,
         header: &Header,
         candidates: Candidates<'_>,
         files: &mut FilePool,
@@ -343,7 +346,7 @@ impl Loader {
         {
             return Err(invalid("overlapping PLE tensor ranges"));
         }
-        let file = files.open(file, header.file_len)?;
+        let file = files.open(pinned, header.file_len)?;
         for (shard, component, range, row_bytes, rows) in tensors {
             self.shards[shard][component] = Some(TensorRange {
                 file: file.clone(),
@@ -443,6 +446,7 @@ pub(crate) type PrefetchRows =
 mod tests {
     use super::*;
     use std::{
+        fs::File,
         io::Write,
         ops::Range,
         path::PathBuf,
@@ -661,7 +665,7 @@ mod tests {
             let mut builder = EngramStreamBuilder::new(1 << 20);
             let file = builder
                 .files_mut()
-                .open(File::open(path).unwrap(), data.len())
+                .open(&PinnedShard::open(&path).unwrap(), data.len())
                 .unwrap();
             let ranges = split_table_ranges(TensorRange {
                 file,
@@ -697,6 +701,69 @@ mod tests {
     }
 
     #[test]
+    fn overwriting_a_table_fails_hot_cold_and_prefetched_rows() {
+        let gguf = Layout::from_gguf(128, Encoding::Iq4Nl).unwrap();
+        for layout in [Layout::Q4G32Width128, gguf] {
+            for case in ["hot", "cold", "prefetched"] {
+                let tmp = Fixture::new();
+                let [w_bytes, s_bytes, b_bytes] = layout.row_bytes();
+                let components: Vec<usize> =
+                    [w_bytes, s_bytes, b_bytes].into_iter().filter(|&bytes| bytes > 0).collect();
+                let mut builder = EngramStreamBuilder::new(1 << 20);
+                // One file for each component, and the edit only touches the last one.
+                let tables: Vec<_> = components
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &row_bytes)| {
+                        let path = tmp.0.join(format!("{id}.bin"));
+                        let data = vec![id as u8 + 1; SHARDS * ROWS * row_bytes];
+                        std::fs::write(&path, &data).unwrap();
+                        let file = builder.files_mut().open(&PinnedShard::open(&path).unwrap(), data.len()).unwrap();
+                        split_table_ranges(TensorRange { file, start: 0, row_bytes, rows: SHARDS * ROWS })
+                    })
+                    .collect();
+                let ranges = (0..SHARDS).flat_map(|shard| tables.iter().map(move |t| t[shard].clone())).collect();
+                builder.add_layer(1, layout, ROWS, ranges);
+                let engine = builder.finish().unwrap();
+
+                let eos = 248_044;
+                let hash = hash();
+                let binding = &engine.bindings()[0];
+                let pack = |token: u32| {
+                    let mut history = [eos, eos];
+                    let mut out = [w_bytes, s_bytes, b_bytes].map(|bytes| vec![0u8; HEADS * bytes]);
+                    let [w, s, b] = out.each_mut().map(|part| part.as_mut_ptr());
+                    // SAFETY: The buffers hold one token for the binding's layout.
+                    let ok = unsafe {
+                        (binding.pack)(binding.tables, &hash, &token, 1, eos, history.as_mut_ptr(), w, s, b)
+                    };
+                    (ok, history)
+                };
+                assert_eq!(pack(11), (true, [eos, 11]));
+                let token = if case == "hot" { 11 } else { 12 };
+                if case == "prefetched" {
+                    let history = [eos, eos];
+                    // SAFETY: The binding and its inputs are valid for this call.
+                    unsafe { (binding.prefetch)(binding.tables, &hash, &token, 1, eos, history.as_ptr()) };
+                    engine.wait_for_prefetches();
+                }
+                let before = engine.stats();
+                let path = tmp.0.join(format!("{}.bin", components.len() - 1));
+                let len = std::fs::metadata(&path).unwrap().len();
+                let file = File::options().write(true).open(&path).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, &[0xee], len - 1).unwrap();
+
+                assert_eq!(pack(token), (false, [eos, eos]), "{case} {layout:?}");
+                let after = engine.stats();
+                assert_eq!(after.nocache_pread_calls, before.nocache_pread_calls, "{case} {layout:?}");
+                assert_eq!(after.prefetches_hit, 0, "{case} {layout:?}");
+                assert_eq!(pack(11), (false, [eos, eos]), "{case} {layout:?}");
+                assert!(engine.guard().verify_all().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn matches_host_packer_across_shards_eos_and_prefill_boundaries() {
         for layout in [LEGACY, Layout::Q4G32Width128, Layout::Q4G64Width128] {
             check_host_packer(layout);
@@ -719,7 +786,7 @@ mod tests {
             let path = tmp.write(part, header, &bytes);
             assert!(
                 loader
-                    .indexed(&path, indexed_names(&prefix, &names), &mut files)
+                    .indexed(indexed_names(&prefix, &names), || PinnedShard::open(&path), &mut files)
                     .unwrap()
             );
         }
@@ -780,7 +847,7 @@ mod tests {
             let mut loader = Loader::new(Layout::Q4G64Width128);
             assert!(
                 loader
-                    .indexed(&path, indexed_names(&pfx, &names), builder.files_mut())
+                    .indexed(indexed_names(&pfx, &names), || PinnedShard::open(&path), builder.files_mut())
                     .unwrap()
             );
             assert!(loader.finish_into(layer, &mut builder).is_some());
@@ -826,7 +893,7 @@ mod tests {
         let path = tmp.write(0, header, &bytes);
         let mut files = FilePool::default();
         let mut loader = Loader::new(LEGACY);
-        let keys = loader.single(&path, &prefix, &mut files).unwrap().unwrap();
+        let keys = loader.single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).unwrap().unwrap();
         let kept = keys
             .iter()
             .filter(|key| !is_tensor(&prefix, key))
@@ -846,22 +913,22 @@ mod tests {
         truncated[&name]["data_offsets"] = serde_json::json!([usize::MAX - ROWS * 80, usize::MAX]);
         let path = tmp.write(0, truncated, &bytes);
         let mut files = FilePool::default();
-        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
+        assert!(Loader::new(LEGACY).single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).is_err());
 
         let path = tmp.write(1, header.clone(), &bytes[..bytes.len() - 1]);
-        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
+        assert!(Loader::new(LEGACY).single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).is_err());
 
         let mut overlap = header.clone();
         overlap[format!("{prefix}0.biases")]["data_offsets"] =
             overlap[format!("{prefix}0.scales")]["data_offsets"].clone();
         let path = tmp.write(2, overlap, &bytes);
-        assert!(Loader::new(LEGACY).single(&path, &prefix, &mut files).is_err());
+        assert!(Loader::new(LEGACY).single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).is_err());
 
         let width128 = Layout::Q4G32Width128;
         let path = tmp.write(5, header.clone(), &bytes);
         assert!(
             Loader::new(width128)
-                .single(&path, &prefix, &mut files)
+                .single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files)
                 .unwrap()
                 .is_none()
         );
@@ -872,14 +939,14 @@ mod tests {
         let path = tmp.write(3, f16, &bytes);
         assert!(
             Loader::new(LEGACY)
-                .single(&path, &prefix, &mut files)
+                .single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files)
                 .unwrap()
                 .is_none()
         );
 
         let path = tmp.write(4, header, &bytes);
         let mut loader = Loader::new(LEGACY);
-        assert!(loader.single(&path, &prefix, &mut files).unwrap().is_some());
+        assert!(loader.single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).unwrap().is_some());
         assert!(loader.finish_standalone(1, files, 0).is_none());
 
         let invalid_header = tmp.0.join("invalid.safetensors");
@@ -887,7 +954,7 @@ mod tests {
         let mut files = FilePool::default();
         assert!(
             Loader::new(LEGACY)
-                .single(&invalid_header, &prefix, &mut files)
+                .single(&PinnedShard::open(&invalid_header).unwrap(), &prefix, &mut files)
                 .is_err()
         );
     }

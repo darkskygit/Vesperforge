@@ -644,8 +644,8 @@ impl Device for DsDevice {
         unreachable!()
     }
 
-    fn capture(&mut self, _: usize, _: bool) -> Option<[u8; 32]> {
-        None
+    fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+        Ok(None)
     }
 
     fn resident_weight_bytes(&self) -> Option<u64> {
@@ -1393,9 +1393,6 @@ impl Device for CohortSpy {
     fn facts(&self, slot: usize) -> Facts {
         self.inner.facts(slot)
     }
-    fn prefill_can_batch(&self, slot: usize) -> bool {
-        self.inner.prefill_can_batch(slot)
-    }
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         let outcome = self.inner.prefill(slot, readout);
         self.refresh();
@@ -1424,7 +1421,7 @@ impl Device for CohortSpy {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner.mtp_verify(lanes)
     }
-    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+    fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         let tip = self.inner.capture(slot, ragged);
         self.refresh();
         tip
@@ -1449,7 +1446,7 @@ impl Device for CohortSpy {
     }
 }
 
-/// Four greedy lanes of a 1000-token prompt on the native device. Lane 0 captures a snapshot
+/// Four greedy `auto` lanes of a 1000-token prompt on the native device. Lane 0 captures a snapshot
 /// at each 256-token boundary. Snapshot blocks that the store already holds skip the export,
 /// which leaves the shared cohort in place. Exporting a block replays the cohort, so the next
 /// shared chunk starts a new one. A released lane reports the cohort its peers still hold,
@@ -1469,7 +1466,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
         lane_base_bytes: 1,
         lane_bytes_per_token: 1,
         lane_reserve_tokens: 32,
-        precision: PrecisionMode::Exact,
+        precision: PrecisionMode::Auto,
         convert_target: None,
         quant_cache_dir: Some(fixture.0.join("cache")),
     })
@@ -1490,12 +1487,13 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
                     ragged: Domain::new([7; 32], vec![2]),
                     plan: None,
                     restored: None,
+                    weights: Default::default(),
                 });
                 let open = SessionOpen {
                     prompt,
                     context: None,
                     stop_ids: Vec::new(),
-                    mode: PrecisionMode::Exact,
+                    mode: PrecisionMode::Auto,
                     plan: Plan::EXACT,
                     mtp: false,
                     snapshots,
@@ -1546,7 +1544,7 @@ fn native_cancelled_cohort_lane_reports_the_cohort_its_peers_hold() {
     assert!(cohorts.lock().unwrap().is_empty());
 }
 
-/// The daemon on the native device: four lanes share one prefill cohort and a fifth lane
+/// The daemon on the native device: four `auto` lanes share one prefill cohort and a fifth lane
 /// does not fit beside them. Cancelling one lane after the first shared chunk keeps its
 /// memory lease while its peers hold the cohort, so the fifth lane gets `memory_pressure`.
 /// Once the peers flush the cohort, the lease returns and the fifth lane runs.
@@ -1576,7 +1574,7 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
             lane_base_bytes: 1,
             lane_bytes_per_token: 1,
             lane_reserve_tokens: 32,
-            precision: PrecisionMode::Exact,
+            precision: PrecisionMode::Auto,
             convert_target: None,
             quant_cache_dir: Some(fixture.0.join("cache")),
         })
@@ -1690,4 +1688,53 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
 
     app.begin_shutdown();
     server.abort();
+}
+
+/// A streamed shard edited under a running daemon fails the next request instead of looking
+/// like a snapshot miss.
+#[test]
+fn native_prepare_fails_after_a_streamed_shard_changes() {
+    use std::os::unix::fs::FileExt;
+    use vf_serve::{
+        backend::{ContextScope, NoContextStore, TextEngineBackend},
+        config::TextModelConfig,
+        native::NativeText,
+    };
+
+    let (fixture, offset) = checkpoint_fixture::Fixture::new();
+    let native = NativeText::load(TextModelConfig {
+        id: "deepseek-changed".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 32,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: Some(fixture.0.join("cache")),
+    })
+    .unwrap();
+    let _device = native.start_device(None, Some(8 << 20), 1).unwrap();
+    let prepare = || {
+        native.prepare(TextRequest {
+            scope: ContextScope::Durable,
+            context_store: Arc::new(NoContextStore),
+            id: "changed".into(),
+            model: native.models().remove(0),
+            input: json!("token10 token11"),
+            instructions: None,
+            reasoning: Value::Null,
+            history: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: json!("auto"),
+            parallel_tool_calls: true,
+            sampling: SamplingSpec { max_output_tokens: Some(1), ..SamplingSpec::default() },
+            generate: true,
+        })
+    };
+    assert!(prepare().is_ok());
+    let shard = std::fs::File::options().write(true).open(fixture.0.join("engram/1.safetensors")).unwrap();
+    shard.write_all_at(&[0x5a], offset).unwrap();
+    let fault = prepare().err().expect("a changed shard");
+    assert_eq!(fault.code, "device_unavailable");
+    assert!(fault.message.contains("streamed weight file changed"), "{}", fault.message);
 }

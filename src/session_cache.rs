@@ -16,12 +16,13 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::context_store::ring::{CaptureStatus, CaptureTicket, Enqueue, WriteBehindRing};
 use crate::context_store::segment::{MAX_PAYLOAD_BYTES, Payload};
 use crate::context_store::{BlockKey, ContextStore, EphemeralStore, KeyDomain, RecordId};
+use crate::deepseek41_loader::{PinnedShard, RegionDigest};
 use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
@@ -345,19 +346,23 @@ impl CacheScope {
     /// this scope lacks so long prefills stream into the write-behind ring chunk by chunk without
     /// overflowing it at the end. At the start of the last chunk, also queue the anchor and return
     /// its key once every record of the snapshot is stored or queued. A full ring skips without
-    /// blocking.
-    pub fn capture(&self, domain: &Domain, session: &mut TextSession<'_>, tokens: &[u32]) -> Option<BlockKey> {
-        let (end, anchor) = session.snapshot_boundary()?;
-        let tip = self.store_parts(domain, None, tokens, end, anchor, |ends, sink| {
-            session.export_snapshot(end, ends, anchor, sink).is_ok()
-        });
-        if anchor { tip } else { None }
+    /// blocking. A changed streamed weight file is an error.
+    pub fn capture(
+        &self,
+        domain: &Domain,
+        session: &mut TextSession<'_>,
+        tokens: &[u32],
+    ) -> Result<Option<BlockKey>, TextError> {
+        let Some((_, anchor)) = session.snapshot_boundary() else { return Ok(None) };
+        let tip = self.capture_at(domain, None, session, tokens, anchor)?;
+        Ok(tip.filter(|_| anchor))
     }
 
     /// Export blocks (and, when `write_anchor` is set, the anchor) at the current snapshot
     /// boundary. When `canonical` is `Some((canonical_domain, prefix_tokens))`, leading blocks
     /// already present in `canonical_domain` are reused instead of re-exported under `domain`,
-    /// and the anchor records the shared prefix length.
+    /// and the anchor records the shared prefix length. A changed streamed weight file is an
+    /// error, also when every record is already stored.
     pub fn capture_at(
         &self,
         domain: &Domain,
@@ -365,11 +370,16 @@ impl CacheScope {
         session: &mut TextSession<'_>,
         tokens: &[u32],
         write_anchor: bool,
-    ) -> Option<BlockKey> {
-        let (end, _) = session.snapshot_boundary()?;
-        self.store_parts(domain, canonical, tokens, end, write_anchor, |ends, sink| {
+    ) -> Result<Option<BlockKey>, TextError> {
+        let model = session.model();
+        let Some((end, _)) = session.snapshot_boundary() else { return Ok(None) };
+        model.verify_streaming_weights()?;
+        let tip = self.store_parts(domain, canonical, tokens, end, write_anchor, |ends, sink| {
             session.export_snapshot(end, ends, write_anchor, sink).is_ok()
-        })
+        });
+        // The change flag stays set, so this also reports a change that stopped the export.
+        model.verify_streaming_weights()?;
+        Ok(tip)
     }
 
     /// Queue any missing attention blocks of `tokens[..end]` without an anchor, allowing long
@@ -611,6 +621,175 @@ pub fn effective_weights_fingerprint(
     hasher.finalize()
 }
 
+/// The files of one SafeTensors directory or GGUF checkpoint, opened once at load. The weight
+/// fingerprint, the native loader, conversion and the streamed tables all read these
+/// descriptors, so the fingerprint names the bytes the model loaded.
+pub(crate) struct PinnedSource {
+    root: PathBuf,
+    config: Vec<u8>,
+    index: Option<Vec<u8>>,
+    /// Each file by its name in `root`, in fingerprint order.
+    files: Vec<(PathBuf, PinnedShard)>,
+    gguf: bool,
+    fingerprint: OnceLock<[u8; 32]>,
+}
+
+impl PinnedSource {
+    /// Pin `config.json`, `model.safetensors.index.json` when present and every
+    /// `.safetensors` file of `dir`.
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        let config = fs::read(dir.join("config.json"))?;
+        let index = match fs::read(dir.join("model.safetensors.index.json")) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let mut names: Vec<PathBuf> = fs::read_dir(dir)?
+            .filter_map(Result::ok)
+            .map(|entry| PathBuf::from(entry.file_name()))
+            .filter(|name| name.extension().is_some_and(|ext| ext == "safetensors"))
+            .collect();
+        names.sort();
+        let files = names
+            .into_iter()
+            .map(|name| {
+                let shard = PinnedShard::open(&dir.join(&name))?;
+                Ok((name, shard))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(Self {
+            root: dir.to_path_buf(),
+            config,
+            index,
+            files,
+            gguf: false,
+            fingerprint: OnceLock::new(),
+        })
+    }
+
+    /// Pin the GGUF shards of `path`, reusing the descriptors of `checkpoint` when given.
+    pub(crate) fn gguf(path: &Path, checkpoint: Option<&crate::gguf::Checkpoint>) -> io::Result<Self> {
+        let paths = crate::gguf::shard_paths(path)?;
+        let files = match checkpoint {
+            Some(checkpoint) if checkpoint.shards.len() == paths.len() => {
+                checkpoint.shards.iter().map(|shard| shard.pin.clone()).collect()
+            }
+            Some(_) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "GGUF shard set changed"));
+            }
+            None => paths.iter().map(|path| PinnedShard::open(path)).collect::<io::Result<Vec<_>>>()?,
+        };
+        let names = paths.iter().map(|path| PathBuf::from(path.file_name().unwrap_or_default()));
+        Ok(Self {
+            root: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            config: Vec::new(),
+            index: None,
+            files: names.zip(files).collect(),
+            gguf: true,
+            fingerprint: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn config(&self) -> &[u8] {
+        &self.config
+    }
+
+    pub(crate) fn index(&self) -> Option<&[u8]> {
+        self.index.as_deref()
+    }
+
+    /// The pinned file that `path` names. Only its file name counts, because every shard
+    /// lives directly in the root.
+    pub(crate) fn shard(&self, path: &Path) -> io::Result<&PinnedShard> {
+        let name = path.file_name().map(Path::new);
+        self.files
+            .iter()
+            .find(|(pinned, _)| Some(pinned.as_path()) == name)
+            .map(|(_, shard)| shard)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{} is not a file of the loaded checkpoint", path.display()),
+                )
+            })
+    }
+
+    /// Fail when any file may no longer hold the bytes it held when it was pinned.
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        for (name, shard) in &self.files {
+            shard.verify().map_err(|err| {
+                io::Error::new(err.kind(), format!("{}: {err}", self.root.join(name).display()))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The weight fingerprint of the pinned files, the digest that
+    /// [`weights_fingerprint_in_cache`] computes from the paths. The first call reads every
+    /// file and records each file digest for the unlink check of the streamed tables.
+    pub(crate) fn fingerprint(&self, cache_dir: Option<&Path>) -> io::Result<[u8; 32]> {
+        if let Some(&digest) = self.fingerprint.get() {
+            return Ok(digest);
+        }
+        self.verify()?;
+        let mut hasher = Sha256::new();
+        hasher.update(b"vesperforge/weights/v3\0");
+        let regions = if self.gguf {
+            let spans: Vec<_> =
+                self.files.iter().map(|(_, shard)| (shard.file.as_ref(), 0, shard.identity.size)).collect();
+            let digests = crate::weight_digest::digest_files(&spans, cache_dir)?;
+            let mut regions = Vec::with_capacity(digests.len());
+            for ((name, shard), sha256) in self.files.iter().zip(digests) {
+                let size = shard.identity.size;
+                hasher.update(name.as_os_str().as_encoded_bytes());
+                hasher.update(&[0]);
+                hasher.update(&size.to_le_bytes());
+                hasher.update(&0u64.to_le_bytes());
+                hasher.update(&size.to_le_bytes());
+                hasher.update(&sha256);
+                regions.push(RegionDigest { start: 0, end: size, sha256, header_sha256: None });
+            }
+            regions
+        } else {
+            hash_metadata(&mut hasher, &self.config, self.index.as_deref());
+            let paths: Vec<_> = self.files.iter().map(|(name, _)| self.root.join(name)).collect();
+            let refs: Vec<(&Path, &File)> = paths
+                .iter()
+                .map(PathBuf::as_path)
+                .zip(self.files.iter().map(|(_, shard)| shard.file.as_ref()))
+                .collect();
+            hash_safetensors_files(&mut hasher, &self.root, false, &refs, cache_dir)?
+        };
+        // No digest is set yet, so this check accepts no metadata change at all.
+        self.verify()?;
+        for ((_, shard), region) in self.files.iter().zip(regions) {
+            let _ = shard.digest.set(region);
+        }
+        Ok(*self.fingerprint.get_or_init(|| hasher.finalize()))
+    }
+
+    /// The fingerprint when [`Self::fingerprint`] already ran.
+    pub(crate) fn fingerprinted(&self) -> Option<[u8; 32]> {
+        self.fingerprint.get().copied()
+    }
+}
+
+fn hash_metadata(hasher: &mut Sha256, config: &[u8], index: Option<&[u8]>) {
+    hasher.update(&(config.len() as u64).to_le_bytes());
+    hasher.update(config);
+    if let Some(index) = index {
+        hasher.update(&[1]);
+        hasher.update(&(index.len() as u64).to_le_bytes());
+        hasher.update(index);
+    } else {
+        hasher.update(&[0]);
+    }
+}
+
 /// A digest that names one checkpoint from `config.json`, `model.safetensors.index.json`
 /// when present, and every SafeTensors or GGUF shard header and full payload SHA-256.
 pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
@@ -618,15 +797,51 @@ pub fn weights_fingerprint(checkpoint: &Path) -> io::Result<[u8; 32]> {
 }
 
 /// Like [`weights_fingerprint`], storing the sidecar digest cache under `cache_dir` when given.
+/// A loaded model names its own weights with
+/// [`TextModel::fingerprint_source_weights`](crate::text::TextModel::fingerprint_source_weights).
 pub fn weights_fingerprint_in_cache(
     checkpoint: &Path,
     cache_dir: Option<&Path>,
 ) -> io::Result<[u8; 32]> {
-    weights_fingerprint_with_manifest(checkpoint, cache_dir, None)
+    if crate::gguf::is_gguf(checkpoint) {
+        return PinnedSource::gguf(checkpoint, None)?.fingerprint(cache_dir);
+    }
+    let config = fs::read(checkpoint.join("config.json"))?;
+    let recognized = serde_json::from_slice(&config)
+        .ok()
+        .is_some_and(|raw| crate::deepseek41_loader::DeepSeek41Config::recognizes(&raw));
+    if !recognized {
+        return PinnedSource::open(checkpoint)?.fingerprint(cache_dir);
+    }
+    let invalid = |err| io::Error::new(io::ErrorKind::InvalidData, err);
+    let pinned = crate::deepseek41_loader::DeepSeek41Manifest::inspect_pinned(checkpoint, false)
+        .map_err(invalid)?;
+    let path = checkpoint.join("tokenizer.json");
+    let engram = crate::deepseek41_engram::DeepSeek41EngramHasher::from_tokenizer(
+        &path,
+        pinned.manifest.config.vocab_size,
+        pinned.manifest.config.engram_compressed_vocab_size,
+    )
+    .map_err(|err| invalid(format!("{}: {err}", path.display())))?;
+    let shards: Vec<(&Path, &File)> = pinned
+        .names
+        .iter()
+        .map(|(name, resolved)| (name.as_path(), pinned.files[resolved].file.as_ref()))
+        .collect();
+    let (digest, _) = deepseek_weights_fingerprint_from_files(
+        &pinned.root,
+        cache_dir,
+        &pinned.config_bytes,
+        pinned.index_bytes.as_deref(),
+        engram.table_digest(),
+        &shards,
+    )?;
+    Ok(digest)
 }
 
 /// Compute the DeepSeek checkpoint weights digest from already-opened shard descriptors
 /// and pre-read metadata bytes so hashing and model loading share one pinned file identity.
+/// It also returns the region digest of each shard, in the order of `shards`.
 pub(crate) fn deepseek_weights_fingerprint_from_files(
     canonical_root: &Path,
     cache_dir: Option<&Path>,
@@ -634,21 +849,13 @@ pub(crate) fn deepseek_weights_fingerprint_from_files(
     index_bytes: Option<&[u8]>,
     engram_digest: [u8; 32],
     shards: &[(&Path, &File)],
-) -> io::Result<[u8; 32]> {
+) -> io::Result<([u8; 32], Vec<RegionDigest>)> {
     let mut hasher = Sha256::new();
     hasher.update(b"vesperforge/weights/v3\0");
-    hasher.update(&(config_bytes.len() as u64).to_le_bytes());
-    hasher.update(config_bytes);
-    if let Some(index) = index_bytes {
-        hasher.update(&[1]);
-        hasher.update(&(index.len() as u64).to_le_bytes());
-        hasher.update(index);
-    } else {
-        hasher.update(&[0]);
-    }
+    hash_metadata(&mut hasher, config_bytes, index_bytes);
     hasher.update(&engram_digest);
-    hash_safetensors_files(&mut hasher, canonical_root, true, shards, cache_dir)?;
-    Ok(hasher.finalize())
+    let regions = hash_safetensors_files(&mut hasher, canonical_root, true, shards, cache_dir)?;
+    Ok((hasher.finalize(), regions))
 }
 
 fn hash_safetensors_files(
@@ -657,8 +864,9 @@ fn hash_safetensors_files(
     deepseek: bool,
     shards: &[(&Path, &File)],
     cache_dir: Option<&Path>,
-) -> io::Result<()> {
+) -> io::Result<Vec<RegionDigest>> {
     let mut spans = Vec::with_capacity(shards.len());
+    let mut header_digests = Vec::with_capacity(shards.len());
     for &(path, file) in shards {
         let size = file.metadata()?.len();
         let name = if deepseek {
@@ -684,96 +892,29 @@ fn hash_safetensors_files(
         }
         hasher.update(&header_len.to_le_bytes());
         hasher.update(&json);
+        let mut header_hasher = Sha256::new();
+        header_hasher.update(&header_len_buf);
+        header_hasher.update(&json);
+        header_digests.push(header_hasher.finalize());
         let data_start = 8u64.saturating_add(header_len);
         spans.push((file, data_start, size));
     }
     let digests = crate::weight_digest::digest_files(&spans, cache_dir)?;
-    for ((_, data_start, file_len), digest) in spans.iter().zip(digests) {
-        hasher.update(&data_start.to_le_bytes());
-        hasher.update(&file_len.to_le_bytes());
-        hasher.update(&digest);
+    let mut regions = Vec::with_capacity(digests.len());
+    for (((_, start, end), header_sha256), sha256) in
+        spans.iter().zip(header_digests).zip(digests)
+    {
+        hasher.update(&start.to_le_bytes());
+        hasher.update(&end.to_le_bytes());
+        hasher.update(&sha256);
+        regions.push(RegionDigest {
+            start: *start,
+            end: *end,
+            sha256,
+            header_sha256: Some(header_sha256),
+        });
     }
-    Ok(())
-}
-
-fn weights_fingerprint_with_manifest(
-    checkpoint: &Path,
-    cache_dir: Option<&Path>,
-    deepseek: Option<(&crate::deepseek41_loader::DeepSeek41Manifest, [u8; 32])>,
-) -> io::Result<[u8; 32]> {
-    let mut hasher = Sha256::new();
-    hasher.update(b"vesperforge/weights/v3\0");
-    if crate::gguf::is_gguf(checkpoint) {
-        let paths = crate::gguf::shard_paths(checkpoint)?;
-        let mut sizes = Vec::with_capacity(paths.len());
-        for path in &paths {
-            sizes.push(fs::metadata(path)?.len());
-        }
-        let regions: Vec<_> = paths
-            .iter()
-            .zip(&sizes)
-            .map(|(path, &size)| crate::weight_digest::Region::new(path, 0, size))
-            .collect();
-        let digests = crate::weight_digest::digest_regions(&regions, cache_dir)?;
-        for ((path, size), digest) in paths.iter().zip(sizes).zip(digests) {
-            hasher.update(path.file_name().unwrap_or_default().as_encoded_bytes());
-            hasher.update(&[0]);
-            hasher.update(&size.to_le_bytes());
-            hasher.update(&0u64.to_le_bytes());
-            hasher.update(&size.to_le_bytes());
-            hasher.update(&digest);
-        }
-        return Ok(hasher.finalize());
-    }
-    let config = fs::read(checkpoint.join("config.json"))?;
-    hasher.update(&(config.len() as u64).to_le_bytes());
-    hasher.update(&config);
-    let index_path = checkpoint.join("model.safetensors.index.json");
-    if index_path.is_file() {
-        let index = fs::read(&index_path)?;
-        hasher.update(&[1]);
-        hasher.update(&(index.len() as u64).to_le_bytes());
-        hasher.update(&index);
-    } else {
-        hasher.update(&[0]);
-    }
-    let recognized = serde_json::from_slice(&config).ok()
-        .is_some_and(|raw| crate::deepseek41_loader::DeepSeek41Config::recognizes(&raw));
-    let invalid = |err| io::Error::new(io::ErrorKind::InvalidData, err);
-    let inspected = if deepseek.is_none() && recognized {
-        let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(checkpoint, false)
-            .map_err(invalid)?;
-        let path = checkpoint.join("tokenizer.json");
-        let engram = crate::deepseek41_engram::DeepSeek41EngramHasher::from_tokenizer(
-            &path, manifest.config.vocab_size, manifest.config.engram_compressed_vocab_size,
-        ).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
-        Some((manifest, engram.table_digest()))
-    } else {
-        None
-    };
-    let manifest = deepseek.or_else(|| inspected.as_ref().map(|(m, digest)| (m, *digest)));
-    if let Some((_, digest)) = manifest {
-        hasher.update(&digest);
-    }
-    let deepseek = manifest.is_some();
-    let root = if deepseek { fs::canonicalize(checkpoint)? } else { checkpoint.to_path_buf() };
-    let mut shards: Vec<_> = if let Some((manifest, _)) = manifest {
-        manifest.adopted_files()
-    } else {
-        fs::read_dir(checkpoint)?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
-            .collect()
-    };
-    shards.sort();
-    let mut opened = Vec::with_capacity(shards.len());
-    for path in &shards {
-        opened.push((path.as_path(), File::open(path)?));
-    }
-    let refs: Vec<(&Path, &File)> = opened.iter().map(|(path, file)| (*path, file)).collect();
-    hash_safetensors_files(&mut hasher, &root, deepseek, &refs, cache_dir)?;
-    Ok(hasher.finalize())
+    Ok(regions)
 }
 
 #[cfg(test)]

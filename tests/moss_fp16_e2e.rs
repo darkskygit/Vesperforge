@@ -399,6 +399,7 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         let _env = EnvGuard::set(&[
             ("VESPERFORGE_MOSS_FP16_PROJ", None),
             ("VESPERFORGE_MOSS_FP16_SDPA", None),
+            ("VESPERFORGE_MOSS_FP16_TILE", None),
             ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
         ]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], usize::MAX, &tmp.path("base.png"))
@@ -412,6 +413,7 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         let _env = EnvGuard::set(&[
             ("VESPERFORGE_MOSS_FP16_PROJ", None),
             ("VESPERFORGE_MOSS_FP16_SDPA", None),
+            ("VESPERFORGE_MOSS_FP16_TILE", None),
             ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
         ]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_def.png"))
@@ -427,6 +429,7 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         let _env = EnvGuard::set(&[
             ("VESPERFORGE_MOSS_FP16_PROJ", Some("1")),
             ("VESPERFORGE_MOSS_FP16_SDPA", Some("1")),
+            ("VESPERFORGE_MOSS_FP16_TILE", Some("64x128_8sg")),
             ("VESPERFORGE_MOSS_NAX_F32_OUT", Some("1")),
         ]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Exact, &[], DEFAULT_MOSS_MAX_BLOCKS, &tmp.path("exact_env.png"))
@@ -582,6 +585,7 @@ fn fp16_replay_and_edge_steps_match_exact_lora_fusion() {
     let text_in = 256usize;
     let checkpoints = [
         ("overflow", [f32::INFINITY, 0.0, f32::NEG_INFINITY]),
+        ("nan_overflow", [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
         ("saturated", [2.0, 0.0, -1.4]),
     ];
     for (label, bias) in checkpoints {
@@ -681,27 +685,50 @@ fn fp16_replay_and_edge_steps_match_exact_lora_fusion() {
             fp32_edge_steps,
             dump: tmp.path(&format!("{label}_{route_name}.safetensors")),
         };
-        let exact = case("exact", DenoisePrecision::Exact, 0);
-        let (exact_frame, exact_rcpt, exact_dtype, exact_fused) = run("overflow", &exact);
-        assert_eq!(exact_rcpt.precision_used, DenoisePrecision::Exact);
-        assert_eq!(exact_rcpt.nonfinite_fallbacks, 0);
-        assert_eq!(exact_dtype, SafetensorsDType::BF16);
-        assert_eq!(exact_fused[0].to_bits(), 1.0f32.to_bits(), "{route_name}");
+        for nf_ckpt in ["overflow", "nan_overflow"] {
+            let exact = Case {
+                label: if nf_ckpt == "overflow" { "exact" } else { "exact_nan" },
+                route,
+                precision: DenoisePrecision::Exact,
+                fp32_edge_steps: 0,
+                dump: tmp.path(&format!("exact_{nf_ckpt}_{route_name}.safetensors")),
+            };
+            let (exact_frame, exact_rcpt, exact_dtype, exact_fused) = run(nf_ckpt, &exact);
+            assert_eq!(exact_rcpt.precision_used, DenoisePrecision::Exact);
+            assert_eq!(exact_rcpt.nonfinite_fallbacks, 0);
+            assert_eq!(exact_dtype, SafetensorsDType::BF16);
+            assert_eq!(exact_fused[0].to_bits(), 1.0f32.to_bits(), "{route_name}");
 
-        for fp16 in [case("fp16", DenoisePrecision::Auto, 0), case("fp16_edge", DenoisePrecision::Auto, 1)] {
-            let (frame, rcpt, dtype, fused) = run("overflow", &fp16);
-            let what = format!("{route_name} {}", fp16.label);
-            assert_eq!(rcpt.nonfinite_fallbacks, 1, "{what}: +inf and -inf must trigger the stock replay");
-            assert_eq!(rcpt.precision_used, DenoisePrecision::Exact, "{what}");
-            assert_eq!(dtype, exact_dtype, "{what}");
-            assert_eq!(bits(&fused), bits(&exact_fused), "{what}: fused LoRA weight");
-            assert_eq!(
-                safetensors_tensor_bytes(&fp16.dump, "latent"),
-                safetensors_tensor_bytes(&exact.dump, "latent"),
-                "{what}: final latent"
-            );
-            assert_eq!(bits(&frame.rgb_f32), bits(&exact_frame.rgb_f32), "{what}: pixels");
-            assert_eq!(frame.rgb_u8, exact_frame.rgb_u8, "{what}: PNG pixels");
+            for fp16 in [
+                Case {
+                    label: "fp16",
+                    route,
+                    precision: DenoisePrecision::Auto,
+                    fp32_edge_steps: 0,
+                    dump: tmp.path(&format!("fp16_{nf_ckpt}_{route_name}.safetensors")),
+                },
+                Case {
+                    label: "fp16_edge",
+                    route,
+                    precision: DenoisePrecision::Auto,
+                    fp32_edge_steps: 1,
+                    dump: tmp.path(&format!("fp16_edge_{nf_ckpt}_{route_name}.safetensors")),
+                },
+            ] {
+                let (frame, rcpt, dtype, fused) = run(nf_ckpt, &fp16);
+                let what = format!("{route_name} {nf_ckpt} {}", fp16.label);
+                assert_eq!(rcpt.nonfinite_fallbacks, 1, "{what}: nonfinite pixels must trigger the stock replay");
+                assert_eq!(rcpt.precision_used, DenoisePrecision::Exact, "{what}");
+                assert_eq!(dtype, exact_dtype, "{what}");
+                assert_eq!(bits(&fused), bits(&exact_fused), "{what}: fused LoRA weight");
+                assert_eq!(
+                    safetensors_tensor_bytes(&fp16.dump, "latent"),
+                    safetensors_tensor_bytes(&exact.dump, "latent"),
+                    "{what}: final latent"
+                );
+                assert_eq!(bits(&frame.rgb_f32), bits(&exact_frame.rgb_f32), "{what}: pixels");
+                assert_eq!(frame.rgb_u8, exact_frame.rgb_u8, "{what}: PNG pixels");
+            }
         }
 
         let (frame, rcpt, _, _) = run("saturated", &case("saturated", DenoisePrecision::Auto, 0));

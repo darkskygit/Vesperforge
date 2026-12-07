@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use vesperforge::{
     context_store::{BlockKey, ContextStore, EphemeralColdPolicy, EphemeralStore},
-    session_cache::{self, CacheScope, SessionCache},
+    session_cache::{CacheScope, SessionCache},
     dialect::{
         self, AssistantTurn, Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions,
         ToolCallItem, ToolDef,
@@ -39,7 +39,7 @@ use vesperforge::{
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
     stream_parser::{ParserConfig, Step, StreamParser},
-    text::{CohortPrefill, MtpStep, TextError, TextLayout, TextModel},
+    text::{CohortPrefill, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
     text_engine::{
         self, Device, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
     },
@@ -228,7 +228,8 @@ pub fn open_context_store(
 
 pub struct NativeText {
     checkpoint: PathBuf,
-    weights: Option<[u8; 32]>,
+    /// Where the weight fingerprint keeps its digest cache.
+    digest_cache: Option<PathBuf>,
     model: Model,
     chat: Arc<tokenizer::Chat>,
     dialect: Option<Dialect>,
@@ -245,6 +246,7 @@ pub struct NativeText {
     loaded_resident: OnceLock<Memory>,
     /// Set once the device thread loads the model, with the lanes one batched call takes.
     layout: OnceLock<(TextLayout, usize)>,
+    streaming_weights: OnceLock<StreamingWeights>,
 }
 
 pub struct NoText;
@@ -269,6 +271,11 @@ impl ImageEngineBackend for NoImages {
             "No fence-capable image backend is configured",
         ))
     }
+}
+
+/// The model keeps failing until a restart loads the checkpoint again.
+pub(crate) fn weights_changed(error: &TextError) -> Fault {
+    Fault::new("device_unavailable", error.to_string())
 }
 
 fn unavailable() -> Fault {
@@ -430,12 +437,9 @@ impl NativeText {
             |lane| (lane.base, lane.per_token),
         );
         let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
-        let weights =
-            session_cache::weights_fingerprint_in_cache(&checkpoint, config.quant_cache_dir.as_deref())
-                .ok();
         Ok(Self {
             checkpoint,
-            weights,
+            digest_cache: config.quant_cache_dir.clone(),
             model: Model {
                 id: config.id,
                 max_position_embeddings,
@@ -454,6 +458,7 @@ impl NativeText {
             streamable_table_bytes,
             loaded_resident: OnceLock::new(),
             layout: OnceLock::new(),
+            streaming_weights: OnceLock::new(),
         })
     }
 
@@ -545,7 +550,13 @@ impl NativeText {
             wired: resident,
             peak: resident.saturating_add(self.host_cache_bytes),
         });
+        // Snapshots name the weights by the files this model loaded, never by the paths.
+        model.fingerprint_source_weights(self.digest_cache.as_deref()).map_err(|error| {
+            eprintln!("Checkpoint weights changed during startup: {error}");
+            unavailable()
+        })?;
         let _ = self.layout.set((model.layout(), streams));
+        let _ = self.streaming_weights.set(model.streaming_weights());
         Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
     }
 }
@@ -804,6 +815,7 @@ impl TextEngineBackend for NativeText {
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
         let (layout, width) = *self.layout.get().ok_or_else(unavailable)?;
+        let streaming = self.streaming_weights.get().ok_or_else(unavailable)?;
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
@@ -945,9 +957,10 @@ impl TextEngineBackend for NativeText {
             width,
         );
         let mtp = text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        // A changed checkpoint is an error here, never a snapshot miss.
+        streaming.verify().map_err(|error| weights_changed(&error))?;
         let snapshots = layout
             .source_weight_fingerprint()
-            .or(self.weights)
             .zip(request.context_store.session_scope(&request.scope))
             .map(|(weights, scope)| {
                 let canonical = layout.session_cache_domain(weights, plan, mtp, false);
@@ -961,7 +974,7 @@ impl TextEngineBackend for NativeText {
                     || scope.probe_ragged(&canonical, &ragged, &ids, &boundaries),
                     |plan| plan.end,
                 );
-                Snapshots { scope, canonical, ragged, plan, restored: None }
+                Snapshots { scope, canonical, ragged, plan, restored: None, weights: streaming.clone() }
             });
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
@@ -1035,9 +1048,6 @@ impl Device for OwnedDevice {
     fn facts(&self, slot: usize) -> Facts {
         self.with_dependent(|_, device| device.facts(slot))
     }
-    fn prefill_can_batch(&self, slot: usize) -> bool {
-        self.with_dependent(|_, device| device.prefill_can_batch(slot))
-    }
     fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
         self.with_dependent_mut(|_, device| device.prefill(slot, readout))
     }
@@ -1056,7 +1066,7 @@ impl Device for OwnedDevice {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
     }
-    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+    fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
     }
     fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -1962,8 +1972,12 @@ mod gguf_tests {
         ) -> Vec<std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> {
             unreachable!()
         }
-        fn capture(&mut self, _: usize, _: bool) -> Option<[u8; 32]> {
-            None
+        fn capture(
+            &mut self,
+            _: usize,
+            _: bool,
+        ) -> std::result::Result<Option<[u8; 32]>, vesperforge::text::TextError> {
+            Ok(None)
         }
         fn resident_weight_bytes(&self) -> Option<u64> {
             self.0

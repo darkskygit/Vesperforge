@@ -393,7 +393,7 @@ impl SafetensorsHeader {
         Self::read_from_fd(&file, path)
     }
 
-    fn read_from_fd(file: &File, path: &Path) -> Result<Self, LoraError> {
+    pub(crate) fn read_from_fd(file: &File, path: &Path) -> Result<Self, LoraError> {
         let meta = file.metadata().map_err(|source| LoraError::Io {
             path: path.to_path_buf(),
             source,

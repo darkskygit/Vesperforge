@@ -19,7 +19,7 @@ use vesperforge::load_policy::{self, Checkpoint, EnvKnobs, Entry, LoadPolicyInpu
 use vesperforge::precision::{self, PrecisionMode};
 use vesperforge::quant_convert;
 use vesperforge::sentinel::SentinelMode;
-use vesperforge::session_cache::{self, CacheScope, SessionCache};
+use vesperforge::session_cache::{CacheScope, SessionCache};
 use vesperforge::text::{TextError, TextSession};
 use vesperforge::vision::{self, Vision};
 
@@ -489,7 +489,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
     let weights = if multimodal.is_none() && cache.is_some() {
-        Some(session_cache::weights_fingerprint(&model_path)?)
+        Some(model.fingerprint_source_weights(None)?)
     } else {
         None
     };
@@ -587,6 +587,7 @@ fn cached_prefill(
     let scope = CacheScope::durable(cache.clone());
     let boundaries = session.prefill_boundaries(tokens.len());
     let mut restored = 0;
+    session.model().verify_streaming_weights()?;
     if let Some(snapshot) = scope.find(&domain, tokens, &boundaries) {
         snapshot.start(session, tokens.to_vec())?;
         restored = snapshot.end;
@@ -595,7 +596,7 @@ fn cached_prefill(
     }
     loop {
         if session.snapshot_boundary().is_some() {
-            scope.capture(&domain, session, tokens);
+            scope.capture(&domain, session, tokens)?;
         }
         if let Some((token, _)) = session.prefill_step_greedy_with_margin()? {
             return Ok((token, restored));

@@ -312,7 +312,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
         }
     }
     Array o_all = (o_parts.size() == 1) ? o_parts[0] : mx::concatenate(o_parts, 0);
-    Array attn_out = attention_output_proj_cohort(o_all, model.weights, ap, cfg, exact_lanes);
+    Array attn_out = attention_output_proj_cohort(o_all, model.weights, ap, cfg, exact_lanes,
+                                                  model.woa8_policy(layer));
     h = hc_post(attn_out, h, attn_mix.post, attn_mix.comb);
     if (auto* profile = decode_profile) profile->roots(DecodePhase::ffn_prep, {h});
 

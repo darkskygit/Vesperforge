@@ -202,23 +202,23 @@ const FLASH_ULTRA_SCALING = {
 
 const DSV41_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags and 0.0 MiB host swap delta on real multi-turn sessions cut at natural conversation turns. Because the four natural prompts differ in length by 1,000 to 4,700 tokens, the union-window four-session rate includes sibling prefill overlap while active decode steps run at 55.2 to 71.8 tok/s across 8K to 200K. Lane 0 matches single-session output byte for byte at 8K, 32K and 64K under default flags, and across all widths under --precision exact. oMLX 0.8.4 did not serve this checkpoint.",
+  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags and 0.0 MiB host swap delta on real multi-turn sessions cut at natural conversation turns. Because the four natural prompts differ in length by 1,000 to 4,700 tokens, the union-window four-session rate includes sibling prefill overlap while timed active decode steps (excluding warm-up requests) run at 56.4 to 77.7 tok/s across 8K to 200K. Session 1 of 4 matches its single-session output byte for byte at 8K, 32K and 64K under default flags. Under --precision exact, all four sessions match their single-session outputs byte for byte at both short prompts and 128K (130,526 to 133,059 tokens). oMLX 0.8.4 did not serve this checkpoint.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 854.6, decode: 26.8, memory: 207.6 },
-      { ctx: "32K", prefill: 1203.7, decode: 25.6, memory: 207.5 },
-      { ctx: "64K", prefill: 1271.8, decode: 24.8, memory: 208.5 },
-      { ctx: "128K", prefill: 1336.6, decode: 23.7, memory: 209.8 },
-      { ctx: "200K", prefill: 1327.0, decode: 23.4, memory: 211.5 },
+      { ctx: "8K", prefill: 872.2, decode: 28.4, memory: 206.4 },
+      { ctx: "32K", prefill: 1212.0, decode: 26.9, memory: 206.4 },
+      { ctx: "64K", prefill: 1295.4, decode: 26.0, memory: 207.4 },
+      { ctx: "128K", prefill: 1351.7, decode: 24.9, memory: 208.5 },
+      { ctx: "200K", prefill: 1333.0, decode: 24.7, memory: 210.1 },
     ],
   },
   4: {
     vf: [
-      { ctx: "8K", prefill: 952.2, decode: 31.5, memory: 211.7 },
-      { ctx: "32K", prefill: 1329.4, decode: 48.4, memory: 212.0 },
-      { ctx: "64K", prefill: 1308.7, decode: 26.7, memory: 212.3 },
-      { ctx: "128K", prefill: 1382.2, decode: 35.2, memory: 214.6 },
-      { ctx: "200K", prefill: 1358.5, decode: 50.6, memory: 216.9 },
+      { ctx: "8K", prefill: 951.7, decode: 31.5, memory: 210.6 },
+      { ctx: "32K", prefill: 1331.4, decode: 49.6, memory: 210.9 },
+      { ctx: "64K", prefill: 1393.3, decode: 26.9, memory: 211.1 },
+      { ctx: "128K", prefill: 1446.0, decode: 35.7, memory: 213.4 },
+      { ctx: "200K", prefill: 1410.6, decode: 52.1, memory: 215.4 },
     ],
   },
 };
@@ -500,7 +500,7 @@ export const machines = [
         name: "DeepSeek-V4.1-Flash",
         kind: "Mixture of experts",
         inputs: "Text",
-        weights: "SafeTensors (MLX affine 2, 3-bit g64, mxfp8/mxfp4 g32, BF16)",
+        weights: "SafeTensors (MLX affine 2, 3-bit g64, mxfp8/mxfp4 g32, BF16) with packed Engram tensors",
         context: "200K",
         contextNote: "8K to 200K engineering sessions (3.0-bit MLX checkpoint)",
         scaling: DSV41_ULTRA_SCALING,

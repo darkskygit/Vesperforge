@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import math
+import os
+import signal
+import sys
+import tempfile
+import time
 import unittest
 
 from tools import bench_guard
@@ -69,6 +74,150 @@ class BenchGuardTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             bench_guard.assert_memory_guard(220.0, 1.0)
+
+    def run_cell(self, code: str, **overrides):
+        options = {
+            "interval_s": 0.01,
+            "term_grace_s": 5.0,
+            "sample_footprint": lambda _: 100.0,
+            "sample_swap": lambda: 512.0,
+        }
+        return bench_guard.run_guarded([sys.executable, "-c", code], **(options | overrides))
+
+    def test_watchdog_reports_a_clean_cell_and_its_exit_code(self) -> None:
+        report = self.run_cell("pass")
+        self.assertTrue(report.ok)
+        self.assertEqual((report.returncode, report.swap_delta_mib, report.violations), (0, 0.0, []))
+        failed = self.run_cell("raise SystemExit(3)")
+        self.assertFalse(failed.ok)
+        self.assertEqual((failed.returncode, failed.violations), (3, []))
+
+    def test_watchdog_stops_a_running_cell_at_the_first_violation(self) -> None:
+        def sequence(values):
+            remaining = list(values)
+            return lambda *_: remaining.pop(0) if len(remaining) > 1 else remaining[0]
+
+        cases = [
+            ("footprint", {"sample_footprint": sequence([217.9, 218.01])}, "218.01 GiB exceeds cap 218.00"),
+            ("swap", {"sample_swap": sequence([512.0, 512.0, 512.25])}, "swap delta 0.25 MiB"),
+            ("unreadable", {"sample_footprint": lambda _: None}, "unavailable"),
+        ]
+        for name, overrides, message in cases:
+            with self.subTest(name):
+                started = time.monotonic()
+                report = self.run_cell("import time\ntime.sleep(60)", **overrides)
+                self.assertLess(time.monotonic() - started, 30.0)
+                self.assertEqual(report.returncode, -signal.SIGTERM)
+                self.assertFalse(report.ok)
+                self.assertIn(message, report.violations[0])
+
+    def test_watchdog_kills_a_cell_that_ignores_sigterm(self) -> None:
+        read_end, write_end = os.pipe()
+        try:
+            def after_ready(_):
+                # The cell writes one byte once it ignores SIGTERM.
+                os.read(read_end, 1)
+                return 300.0
+
+            report = self.run_cell(
+                "import os, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"os.write({write_end}, b'x')\n"
+                "time.sleep(60)",
+                sample_footprint=after_ready,
+                term_grace_s=0.2,
+                pass_fds=(write_end,),
+            )
+        finally:
+            os.close(read_end)
+            os.close(write_end)
+        self.assertEqual(report.returncode, -signal.SIGKILL)
+
+    def spawn_child_then_exit(self, child: str) -> str:
+        # The leader starts a child in its own process group, passes it the leader pid and exits 0.
+        return (
+            "import os, subprocess, sys\n"
+            f"subprocess.Popen([sys.executable, '-c', {child!r}, str(os.getpid())])\n"
+        )
+
+    def test_watchdog_waits_for_children_that_outlive_the_leader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "child-done")
+            pids: list[int] = []
+            report = self.run_cell(
+                self.spawn_child_then_exit(
+                    f"import time\ntime.sleep(0.5)\nopen({marker!r}, 'w').close()"
+                ),
+                sample_footprint=lambda pgid: pids.append(pgid) or 100.0,
+            )
+            self.assertTrue(report.ok, report.violations)
+            self.assertEqual(report.returncode, 0)
+            self.assertTrue(os.path.exists(marker))
+            self.assertFalse(bench_guard.group_alive(pids[0]))
+
+    def test_watchdog_stops_children_that_outlive_the_leader_or_a_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            orphaned = os.path.join(tmp, "orphaned")
+            # The child marks the moment the leader has exited, then keeps running.
+            child = (
+                "import os, sys, time\n"
+                "while os.getppid() == int(sys.argv[1]):\n"
+                "    time.sleep(0.01)\n"
+                f"open({orphaned!r}, 'w').close()\n"
+                "time.sleep(60)"
+            )
+            cases = [
+                ("linger", lambda: 100.0, {"orphan_grace_s": 0.2}, "outlived the leader"),
+                (
+                    "footprint",
+                    lambda: 218.5 if os.path.exists(orphaned) else 100.0,
+                    {},
+                    "218.50 GiB exceeds cap 218.00",
+                ),
+            ]
+            for name, sample, overrides, message in cases:
+                with self.subTest(name):
+                    if os.path.exists(orphaned):
+                        os.unlink(orphaned)
+                    pids: list[int] = []
+                    started = time.monotonic()
+                    report = self.run_cell(
+                        self.spawn_child_then_exit(child),
+                        sample_footprint=lambda pgid, sample=sample: pids.append(pgid) or sample(),
+                        **overrides,
+                    )
+                    self.assertLess(time.monotonic() - started, 30.0)
+                    self.assertEqual(report.returncode, 0)
+                    self.assertFalse(report.ok)
+                    self.assertIn(message, report.violations[0])
+                    self.assertFalse(bench_guard.group_alive(pids[0]))
+
+    @unittest.skipUnless(sys.platform == "darwin", "reads macOS process accounting")
+    def test_watchdog_counts_the_real_footprint_of_an_orphaned_child(self) -> None:
+        report = self.run_cell(
+            self.spawn_child_then_exit(
+                "import os, sys, time\n"
+                "while os.getppid() == int(sys.argv[1]):\n"
+                "    time.sleep(0.01)\n"
+                "block = bytearray(b'x' * (192 << 20))\n"
+                "time.sleep(1.0)"
+            ),
+            sample_footprint=bench_guard.group_phys_footprint_gib,
+        )
+        self.assertTrue(report.ok, report.violations)
+        self.assertGreater(report.peak_phys_footprint_gib, 0.125)
+
+    @unittest.skipUnless(sys.platform == "darwin", "reads macOS process accounting")
+    def test_watchdog_samples_the_real_footprint_and_swap(self) -> None:
+        self.assertGreaterEqual(bench_guard.swap_used_mib(), 0.0)
+        report = self.run_cell(
+            "import time\nblock = bytearray(b'x' * (192 << 20))\ntime.sleep(60)",
+            sample_footprint=bench_guard.group_phys_footprint_gib,
+            max_phys_footprint_gib=0.125,
+        )
+        self.assertEqual(report.returncode, -signal.SIGTERM)
+        self.assertGreater(report.peak_phys_footprint_gib, 0.125)
+        self.assertLess(report.peak_phys_footprint_gib, 2.0)
 
 
 if __name__ == "__main__":

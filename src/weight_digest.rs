@@ -20,20 +20,6 @@ const SIDECAR_HEADER: &str = "vf-weight-digest-v1";
 const MAX_MEMORY_ENTRIES: usize = 16_384;
 const MAX_SIDECAR_ENTRIES: usize = 4096;
 
-/// A byte range `[start, end)` inside one weight shard file.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Region<'a> {
-    pub path: &'a Path,
-    pub start: u64,
-    pub end: u64,
-}
-
-impl<'a> Region<'a> {
-    pub(crate) fn new(path: &'a Path, start: u64, end: u64) -> Self {
-        Self { path, start, end }
-    }
-}
-
 /// Unforgeable POSIX/APFS metadata key for a hashed byte range. Any `write()` or
 /// `utimes` call advances `st_ctime`, so restoring an older `mtime` still misses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,22 +120,129 @@ impl StreamHasher {
 #[cfg(not(target_os = "macos"))]
 type StreamHasher = Sha256;
 
+#[cfg(target_os = "macos")]
+struct AlignedBuf {
+    ptr: *mut u8,
+    layout: std::alloc::Layout,
+}
+
+#[cfg(target_os = "macos")]
+impl AlignedBuf {
+    const PAGE: u64 = 16 * 1024;
+
+    fn zeroed(size: usize) -> io::Result<Self> {
+        let len = size.max(Self::PAGE as usize).next_multiple_of(Self::PAGE as usize);
+        let layout = std::alloc::Layout::from_size_align(len, Self::PAGE as usize)
+            .map_err(|_| io::Error::other("invalid aligned buffer layout"))?;
+        // SAFETY: layout has non-zero size and power-of-two alignment.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Ok(Self { ptr, layout })
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: self.ptr owns self.layout.size() zero-initialized writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AlignedBuf {
+    fn drop(&mut self) {
+        // SAFETY: self.ptr was allocated with self.layout in AlignedBuf::zeroed.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn for_each_aligned_chunk(
+    file: &File,
+    start: u64,
+    end: u64,
+    eof_message: &'static str,
+    mut on_chunk: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    // XNU/APFS silently ignores F_NOCACHE on unaligned pread offsets or buffers.
+    // Align reads to 16 KiB pages while delivering only the exact [start..end) span.
+    let file_len = file.metadata()?.len();
+    if end > file_len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_message));
+    }
+    let aligned_start = start & !(AlignedBuf::PAGE - 1);
+    let aligned_end = end
+        .checked_add(AlignedBuf::PAGE - 1)
+        .map_or(file_len, |v| (v & !(AlignedBuf::PAGE - 1)).min(file_len));
+    let buf_len = (aligned_end - aligned_start).min(CHUNK_BYTES as u64) as usize;
+    let mut aligned = AlignedBuf::zeroed(buf_len)?;
+    let buf = aligned.as_mut_slice();
+    let mut cursor = aligned_start;
+    while cursor < aligned_end {
+        let want = ((aligned_end - cursor) as usize).min(buf.len());
+        file.read_exact_at(&mut buf[..want], cursor)?;
+        let slice_start = start.saturating_sub(cursor) as usize;
+        let slice_end = end.min(cursor + want as u64).saturating_sub(cursor) as usize;
+        if slice_start < slice_end {
+            on_chunk(&buf[slice_start..slice_end]);
+        }
+        cursor += want as u64;
+    }
+    Ok(())
+}
+
+/// Read an exact byte range using 16 KiB-aligned `F_NOCACHE` chunks on macOS.
+pub(crate) fn read_exact_aligned_at(file: &File, start: u64, dst: &mut [u8]) -> io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        enable_nocache(file);
+        let end = start
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned read overflow"))?;
+        let mut copied = 0usize;
+        for_each_aligned_chunk(file, start, end, "aligned read extends past end of file", |chunk| {
+            let take = chunk.len();
+            dst[copied..copied + take].copy_from_slice(chunk);
+            copied += take;
+        })?;
+        debug_assert_eq!(copied, dst.len());
+        return Ok(());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.read_exact_at(dst, start)
+    }
+}
+
 fn stream_region_sha256(file: &File, start: u64, end: u64) -> io::Result<[u8; 32]> {
     let mut hasher = StreamHasher::new();
     let span = end - start;
     if span == 0 {
         return Ok(hasher.finalize());
     }
-    let buf_len = (span as usize).min(CHUNK_BYTES);
-    let mut buf = vec![0u8; buf_len];
-    let mut offset = start;
-    while offset < end {
-        let want = ((end - offset) as usize).min(buf.len());
-        file.read_exact_at(&mut buf[..want], offset)?;
-        hasher.update(&buf[..want]);
-        offset += want as u64;
+    #[cfg(target_os = "macos")]
+    {
+        for_each_aligned_chunk(file, start, end, "digest region extends past end of file", |chunk| {
+            hasher.update(chunk);
+        })?;
+        return Ok(hasher.finalize());
     }
-    Ok(hasher.finalize())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let buf_len = (span as usize).min(CHUNK_BYTES);
+        let mut buf = vec![0u8; buf_len];
+        let mut offset = start;
+        while offset < end {
+            let want = ((end - offset) as usize).min(buf.len());
+            file.read_exact_at(&mut buf[..want], offset)?;
+            hasher.update(&buf[..want]);
+            offset += want as u64;
+        }
+        Ok(hasher.finalize())
+    }
 }
 
 fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -322,18 +415,10 @@ fn hash_opened_region(item: &OpenedRegion<'_>) -> io::Result<([u8; 32], bool)> {
     Ok((digest, stable))
 }
 
-/// Compute streaming full-region `SHA-256` digests for every entry in `regions` in order.
-/// Uses up to four worker threads for multi-shard checkpoints and caches digests by
-/// POSIX/APFS file metadata in memory and in an optional cache directory sidecar.
-pub(crate) fn digest_regions(
-    regions: &[Region<'_>],
-    cache_dir: Option<&Path>,
-) -> io::Result<Vec<[u8; 32]>> {
-    digest_regions_with_options(regions, resolve_cache_dir(cache_dir).as_deref(), verify_from_env())
-}
-
-/// Like [`digest_regions`], hashing already-opened file descriptors so callers share the
-/// exact metadata cache and forced verification mode without reopening by path.
+/// Compute streaming full-region `SHA-256` digests of open files, one for each
+/// `(file, start, end)` entry in order. Uses up to four worker threads for multi-shard
+/// checkpoints and caches digests by POSIX/APFS file metadata in memory and in an optional
+/// cache directory sidecar.
 pub(crate) fn digest_files(
     files: &[(&File, u64, u64)],
     cache_dir: Option<&Path>,
@@ -344,51 +429,6 @@ pub(crate) fn digest_files(
 /// Recompute digests from disk without consulting or updating the cache.
 pub(crate) fn verify_files(files: &[(&File, u64, u64)]) -> io::Result<Vec<[u8; 32]>> {
     digest_files_with_options(files, None, true)
-}
-
-fn digest_regions_with_options(
-    regions: &[Region<'_>],
-    sidecar_dir: Option<&Path>,
-    verify: bool,
-) -> io::Result<Vec<[u8; 32]>> {
-    if regions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut files = Vec::with_capacity(regions.len());
-    for region in regions {
-        if region.start > region.end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "weight digest region start {} exceeds end {} for {}",
-                    region.start,
-                    region.end,
-                    region.path.display()
-                ),
-            ));
-        }
-        let file = File::open(region.path)?;
-        let meta = file.metadata()?;
-        if region.end > meta.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "weight digest region {}..{} extends past {} bytes in {}",
-                    region.start,
-                    region.end,
-                    meta.len(),
-                    region.path.display()
-                ),
-            ));
-        }
-        files.push((file, region.start, region.end, RegionKey::from_metadata(&meta, region.start, region.end)));
-    }
-    let opened: Vec<OpenedRegion<'_>> = files
-        .iter()
-        .enumerate()
-        .map(|(idx, (file, _, _, key))| OpenedRegion { idx, file, key: *key })
-        .collect();
-    digest_opened_regions(opened, sidecar_dir, verify)
 }
 
 fn digest_files_with_options(
@@ -537,6 +577,31 @@ mod tests {
     use super::*;
     use std::io::Seek;
 
+    /// A byte range of the file at `path`.
+    #[derive(Clone, Copy)]
+    struct Region<'a> {
+        path: &'a Path,
+        start: u64,
+        end: u64,
+    }
+
+    impl<'a> Region<'a> {
+        fn new(path: &'a Path, start: u64, end: u64) -> Self {
+            Self { path, start, end }
+        }
+    }
+
+    fn digest_regions_with_options(
+        regions: &[Region<'_>],
+        sidecar_dir: Option<&Path>,
+        verify: bool,
+    ) -> io::Result<Vec<[u8; 32]>> {
+        let files = regions.iter().map(|region| File::open(region.path)).collect::<io::Result<Vec<_>>>()?;
+        let spans: Vec<_> =
+            regions.iter().zip(&files).map(|(region, file)| (file, region.start, region.end)).collect();
+        digest_files_with_options(&spans, sidecar_dir, verify)
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -675,12 +740,21 @@ mod tests {
             (0u64, 0u64),
             (0, 1),
             (3, 67),
+            (16_381, 16_384),
+            (16_381, 32_773),
             (0, payload.len() as u64),
             (17, (CHUNK_BYTES + 123) as u64),
+            ((payload.len() - 19) as u64, payload.len() as u64),
         ] {
             let mut reference = crate::moss_lora::Sha256::new();
             reference.update(&payload[start as usize..end as usize]);
             assert_eq!(stream_region_sha256(&file, start, end).unwrap(), reference.finalize());
+            let mut got = vec![0u8; (end - start) as usize];
+            read_exact_aligned_at(&file, start, &mut got).unwrap();
+            assert_eq!(got, &payload[start as usize..end as usize]);
         }
+        let mut oob = vec![0u8; 64];
+        let err = read_exact_aligned_at(&file, payload.len() as u64 - 16, &mut oob).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

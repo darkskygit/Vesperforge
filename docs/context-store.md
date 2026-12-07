@@ -49,7 +49,22 @@ than one payload splits into parts keyed by part index. The key domain covers
 the source checkpoint fingerprint, the effective post-load weight and
 conversion layout fingerprint, the prefill precision plan, the prefill chunk
 schedule, whether the MTP head runs and whether a multi-lane cohort shaped the
-state (`ragged`).
+state (`ragged`). DeepSeek-V4.1 keys also cover a prefill version, so snapshots
+from releases that shared `exact` prefill chunks between lanes are never read.
+
+The loader opens every checkpoint file once and reads the configuration, the
+backbone, the conversion input and the streamed tables through those
+descriptors. Resident tensors materialize during load before the post-load
+check, so no lazy weight read happens after fingerprinting. The source
+checkpoint fingerprint hashes the same descriptors, so it names the bytes the
+model loaded even when a path is replaced during load. A file whose metadata
+changed before the fingerprint read it fails the load or the fingerprint, and
+a SafeTensors unlink check verifies both the header and the payload.
+
+A model that streams tables from disk checks those files before it probes,
+reads, restores, exports or publishes a snapshot. A file that changed after load
+fails the request. It is never treated as a snapshot miss, and no anchor is
+published from then on.
 
 A prefill captures a snapshot at the start of its last canonical chunk. An
 `exact` lane reads and writes canonical snapshots only, so a restored session

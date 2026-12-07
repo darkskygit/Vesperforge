@@ -28,6 +28,7 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::{
+    session_cache::PinnedSource,
     moss_lora::{PristineSource, Sha256, SafetensorsTensorMeta, hex_sha256},
     quant_config::{Mode, QuantSpec, Quantization, Source, with_expert_banks},
     weight_digest::{self, RegionKey},
@@ -252,12 +253,12 @@ fn canonical(name: &str, accepts: &dyn Fn(&str) -> bool) -> Option<String> {
 /// (`experts.{gate_up_proj,down_proj}`) or PyTorch `[C, 1, K]` conv1d weights need translation
 /// before native MLX execution. Native MLX checkpoints return `false` with zero payload I/O.
 pub(crate) fn needs_hf_normalization(
-    path: &Path,
+    source: &PinnedSource,
     quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
     is_glm: bool,
 ) -> Result<bool, String> {
-    Ok(normalization_candidate(quant) && Reader::open(path)?.needs_hf_normalization(accepts, is_glm))
+    Ok(normalization_candidate(quant) && Reader::pinned(source)?.needs_hf_normalization(accepts, is_glm))
 }
 
 fn normalization_candidate(quant: &Quantization) -> bool {
@@ -279,12 +280,13 @@ struct Reader {
 
 impl Reader {
     fn open(path: &Path) -> Result<Self, String> {
-        let index = read_index(path)?;
-        Self::from_index(path, index.as_deref())
+        Self::pinned(&PinnedSource::open(path).map_err(|err| format!("{}: {err}", path.display()))?)
     }
 
-    fn from_index(path: &Path, index: Option<&[u8]>) -> Result<Self, String> {
-        let files = if let Some(index) = index {
+    /// Read the shards that the index names through the descriptors of `source`.
+    fn pinned(source: &PinnedSource) -> Result<Self, String> {
+        let path = source.root();
+        let files = if let Some(index) = source.index() {
             let raw: Value = serde_json::from_slice(index)
                 .map_err(|err| format!("{}: {err}", path.join("model.safetensors.index.json").display()))?;
             let map = raw
@@ -309,7 +311,10 @@ impl Reader {
                 return Err(format!("invalid checkpoint shard name {name:?}"));
             }
             let shard = path.join(shard);
-            let file = File::open(&shard).map_err(|err| format!("{}: {err}", shard.display()))?;
+            let file = source
+                .shard(&shard)
+                .and_then(|pinned| pinned.file.try_clone())
+                .map_err(|err| format!("{}: {err}", shard.display()))?;
             versions.push(file_version(&file, &shard)?);
             shards.push(PristineSource::from_file(shard, file).map_err(|err| err.to_string())?);
         }
@@ -385,15 +390,6 @@ impl Reader {
         let mut bytes = [0u8; 4];
         self.shards[located.shard].read_tensor_into(name, &mut bytes).map_err(|err| err.to_string())?;
         Ok(f32::from_le_bytes(bytes))
-    }
-}
-
-fn read_index(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let index = path.join("model.safetensors.index.json");
-    match fs::read(&index) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(format!("{}: {err}", index.display())),
     }
 }
 
@@ -793,7 +789,7 @@ pub fn estimated_resident_bytes(
 /// Convert `path` while loading, hand each converted projection to `adopt`, and return the
 /// converted layouts, the resolved conversion target and the total adopted tensor bytes.
 pub(crate) fn stream(
-    path: &Path,
+    source: &PinnedSource,
     quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
@@ -807,7 +803,7 @@ pub(crate) fn stream(
         batch.clear();
         Ok(())
     };
-    let reader = Reader::open(path)?;
+    let reader = Reader::pinned(source)?;
     let plan = plan(quant, &reader.tensors(), accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
     let layouts = run(&reader, quant, plan, picked, &mut sink)?;
@@ -883,25 +879,25 @@ struct CacheInput<'a> {
 
 impl<'a> CacheInput<'a> {
     fn open(
-        path: &Path,
+        source: &PinnedSource,
         quant: &'a Quantization,
         accepts: &dyn Fn(&str) -> bool,
         target: Target,
         host_bytes: u64,
         cache: &Path,
     ) -> Result<Self, String> {
-        let config_bytes = fs::read(path.join("config.json")).map_err(|err| err.to_string())?;
-        let config: Value = serde_json::from_slice(&config_bytes).map_err(|err| err.to_string())?;
+        let config_bytes = source.config();
+        let config: Value = serde_json::from_slice(config_bytes).map_err(|err| err.to_string())?;
         if !config.is_object() || Quantization::from_config(&config)? != *quant {
             return Err("checkpoint quantization config changed before conversion".into());
         }
-        let index = read_index(path)?;
-        let reader = Reader::from_index(path, index.as_deref())?;
+        let index = source.index();
+        let reader = Reader::pinned(source)?;
         let plan = plan(quant, &reader.tensors(), accepts)?;
         let digests = weight_digest::digest_files(&reader.regions(), Some(cache))
             .map_err(|err| err.to_string())?;
         reader.verify_versions()?;
-        let key = cache_key(&reader, &config_bytes, index.as_deref(), &plan, &digests, accepts, target, host_bytes);
+        let key = cache_key(&reader, config_bytes, index, &plan, &digests, accepts, target, host_bytes);
         let picked = target.pick(&plan.sizes, host_bytes);
         Ok(Self { reader, config, quant, plan, picked, digests, key })
     }
@@ -1128,7 +1124,20 @@ pub fn cached(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let input = CacheInput::open(path, quant, accepts, target, host_bytes, cache)?;
+    let source = PinnedSource::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    cached_pinned(&source, quant, accepts, target, host_bytes, cache)
+}
+
+/// Like [`cached`], reading the checkpoint through the descriptors of `source`.
+pub(crate) fn cached_pinned(
+    source: &PinnedSource,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    cache: &Path,
+) -> Result<PathBuf, String> {
+    let input = CacheInput::open(source, quant, accepts, target, host_bytes, cache)?;
     cache_input(input, cache)
 }
 
@@ -1587,7 +1596,7 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap()).unwrap();
             let mut adopted = 0;
-            let (layouts, _, loaded_bytes) = stream(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
+            let (layouts, _, loaded_bytes) = stream(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &mut |batch| {
                 assert!(!batch.is_null());
                 adopted += 1;
                 Ok(())
@@ -1634,7 +1643,7 @@ mod tests {
             ]];
             write_checkpoint(&dir, json!({}), shards);
             let accepts_mtp = |name: &str| accepts(name) || name.starts_with("language_model.mtp.");
-            assert!(needs_hf_normalization(&dir, &Quantization::default(), &accepts_mtp, false).unwrap());
+            assert!(needs_hf_normalization(&PinnedSource::open(&dir).unwrap(), &Quantization::default(), &accepts_mtp, false).unwrap());
             assert_eq!(canonical("mtp.fc.weight", &accepts_mtp).as_deref(), Some("language_model.mtp.fc.weight"));
             assert_eq!(
                 estimated_resident_bytes(&dir, &json!({}), &accepts_mtp, Target::Bf16, 64 * GIB).unwrap(),
@@ -1656,7 +1665,7 @@ mod tests {
             let quant = Quantization::from_config(
                 &serde_json::from_slice(&fs::read(fp8_dir.join("config.json")).unwrap()).unwrap(),
             ).unwrap();
-            let (layouts, _, loaded_bytes) = stream(&fp8_dir, &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
+            let (layouts, _, loaded_bytes) = stream(&PinnedSource::open(&fp8_dir).unwrap(), &quant, &accepts, Target::Oq4, 64 * GIB, &mut |_| Ok(())).unwrap();
             assert!(loaded_bytes > 0);
             assert_eq!(
                 layouts.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj"),
@@ -1806,7 +1815,7 @@ mod tests {
             let cfg = json!({"model_type": "synthetic", "max_position_embeddings": 4096});
             write_checkpoint(&dir, cfg, vec![vec![tensor(name, "BF16", &[1, 2], original.clone())]]);
             let quant = Quantization::default();
-            let input = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let input = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
             let done = cache.join(&input.key);
 
             let next = dir.join("replacement.safetensors");
@@ -1842,7 +1851,7 @@ mod tests {
                 tensor(name, "BF16", &[1, 2], halves(&[0x3f80, 0x4000])),
             ]]);
             let quant = Quantization::default();
-            let input = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let input = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
             let done = cache.join(&input.key);
 
             let source = &input.reader.shards[0];
@@ -1884,7 +1893,7 @@ mod tests {
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
             )
             .unwrap();
-            let baseline = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
+            let baseline = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
 
             let shard_path = dir.join("model-00001-of-00001.safetensors");
             let header = crate::moss_lora::SafetensorsHeader::read(&shard_path).unwrap();
@@ -1905,7 +1914,7 @@ mod tests {
             assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
             assert_ne!((after.ctime(), after.ctime_nsec()), old_ctime);
 
-            let edited = CacheInput::open(&dir, &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
+            let edited = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
             assert_ne!(edited, baseline);
 
             let _ = fs::remove_dir_all(&dir);
@@ -2062,12 +2071,12 @@ mod tests {
 
                 // Actual adopted bytes from real MLX conversion.
                 let (_, _, loaded_bf16) =
-                    stream(&dir, &quant, &*model_accepts, Target::Bf16, 64 * GIB, &mut |_| Ok(())).unwrap();
+                    stream(&PinnedSource::open(&dir).unwrap(), &quant, &*model_accepts, Target::Bf16, 64 * GIB, &mut |_| Ok(())).unwrap();
                 assert_eq!(loaded_bf16, expected_stream_bf16, "case={case} bf16 adopted bytes");
                 assert!(est_bf16 <= loaded_bf16, "case={case} pre-load lower bound must never exceed adopted");
 
                 let (_, _, loaded_q8) =
-                    stream(&dir, &quant, &*model_accepts, Target::Q8, 64 * GIB, &mut |_| Ok(())).unwrap();
+                    stream(&PinnedSource::open(&dir).unwrap(), &quant, &*model_accepts, Target::Q8, 64 * GIB, &mut |_| Ok(())).unwrap();
                 assert_eq!(loaded_q8, expected_stream_q8, "case={case} q8 adopted bytes");
                 assert!(est_q8 <= loaded_q8, "case={case} q8 pre-load lower bound must never exceed adopted");
 

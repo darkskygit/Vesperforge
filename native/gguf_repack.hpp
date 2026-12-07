@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pinned_fd_reader.hpp"
 #include "text_weights.hpp"
 
 #include <mlx/mlx.h>
@@ -8,7 +9,9 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <sstream>
@@ -477,7 +480,19 @@ inline void cache_weights(Weights& weights, const char* path, bool load) {
         mx::save_safetensors(path, weights.tensors, meta);
         return;
     }
-    auto [tensors, metadata] = mx::load_safetensors(path, mx::Device::cpu);
+    const int cache_fd = ::open(path, O_RDONLY);
+    if (cache_fd < 0) {
+        throw std::runtime_error(std::string("failed to open GGUF weight cache: ") + path);
+    }
+    std::shared_ptr<vf::PinnedFdReader> reader;
+    try {
+        reader = std::make_shared<vf::PinnedFdReader>(cache_fd, path);
+    } catch (...) {
+        ::close(cache_fd);
+        throw;
+    }
+    ::close(cache_fd);
+    auto [tensors, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
     const auto specs = metadata.find("vesperforge_affine");
     if (specs == metadata.end()) throw std::runtime_error("invalid GGUF weight cache");
     std::istringstream entries(specs->second);
@@ -507,6 +522,18 @@ inline void cache_weights(Weights& weights, const char* path, bool load) {
             }
         }
         if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
+    }
+    std::vector<Array> loaded;
+    loaded.reserve(tensors.size());
+    for (auto& [_, tensor] : tensors) {
+        if (!tensor.is_available() || tensor.has_primitive()) {
+            loaded.push_back(tensor);
+        }
+    }
+    for (size_t start = 0; start < loaded.size(); start += 64) {
+        const size_t end = std::min(start + 64, loaded.size());
+        mx::eval(std::vector<Array>(loaded.begin() + static_cast<ptrdiff_t>(start),
+                                    loaded.begin() + static_cast<ptrdiff_t>(end)));
     }
     weights.tensors = std::move(tensors);
     weights.overrides = std::move(overrides);

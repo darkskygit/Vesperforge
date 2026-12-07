@@ -10,18 +10,20 @@ use std::{
     mem::MaybeUninit,
     ops::Range,
     os::fd::AsRawFd,
-    os::unix::fs::MetadataExt,
-    panic::{AssertUnwindSafe, catch_unwind},
+    panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock, RwLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use rayon::prelude::*;
 
-use crate::ple::{self, HEADS, Hash, Layout};
+use crate::{
+    deepseek41_loader::{FileIdentity, PinnedShard, RegionDigest},
+    ple::{self, HEADS, Hash, Layout},
+};
 
 pub(crate) const PAGE_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_COALESCE_GAP: usize = 32 * 1024;
@@ -173,15 +175,29 @@ pub(crate) fn monotonic_now_ns() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
 
+fn changed_weights() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "a streamed weight file changed after load, reload the model",
+    )
+}
+
 pub(crate) struct NocacheFile {
-    file: File,
+    file: Arc<File>,
     len: usize,
     id: usize,
+    /// Metadata of the bytes this model loaded. An accepted unlink replaces it, so a later
+    /// write to the unlinked file still differs.
+    identity: Mutex<FileIdentity>,
+    /// The digest the weight fingerprint read, which an unlink must still match.
+    digest: Arc<OnceLock<RegionDigest>>,
+    #[cfg(test)]
+    checks: AtomicU64,
 }
 
 impl NocacheFile {
-    pub(crate) fn open(file: File, len: usize, id: usize) -> io::Result<Self> {
-        let metadata = file.metadata()?;
+    fn open(shard: &PinnedShard, len: usize, id: usize) -> io::Result<Self> {
+        let metadata = shard.file.metadata()?;
         if !metadata.is_file() || metadata.len() != len as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -191,12 +207,33 @@ impl NocacheFile {
         #[cfg(target_os = "macos")]
         {
             // SAFETY: F_NOCACHE with 1 disables OS page-cache retention for this fd.
-            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+            let rc = unsafe { libc::fcntl(shard.file.as_raw_fd(), libc::F_NOCACHE, 1) };
             if rc == -1 {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self { file, len, id })
+        Ok(Self {
+            file: shard.file.clone(),
+            len,
+            id,
+            identity: Mutex::new(shard.identity),
+            digest: shard.digest.clone(),
+            #[cfg(test)]
+            checks: AtomicU64::new(0),
+        })
+    }
+
+    /// Compare the open file with the loaded identity. The lock covers the `fstat` and the
+    /// digest check of an unlink, so a reader that raced with an unlink never compares an
+    /// older result with the newer identity.
+    fn verify(&self) -> io::Result<()> {
+        let mut expected = self.identity.lock().unwrap();
+        #[cfg(test)]
+        self.checks.fetch_add(1, Ordering::Relaxed);
+        *expected = expected
+            .verify(&self.file, self.digest.get())?
+            .ok_or_else(changed_weights)?;
+        Ok(())
     }
 
     pub(crate) fn id(&self) -> usize {
@@ -249,9 +286,9 @@ pub(crate) struct FilePool {
 }
 
 impl FilePool {
-    pub(crate) fn open(&mut self, file: File, len: usize) -> io::Result<Arc<NocacheFile>> {
-        let meta = file.metadata()?;
-        let key = (meta.dev(), meta.ino());
+    /// Stream from a pinned descriptor. Every table in one file shares one check.
+    pub(crate) fn open(&mut self, shard: &PinnedShard, len: usize) -> io::Result<Arc<NocacheFile>> {
+        let key = (shard.identity.dev, shard.identity.ino);
         if let Some(existing) = self.by_inode.get(&key) {
             if existing.len() != len {
                 return Err(io::Error::new(
@@ -259,13 +296,69 @@ impl FilePool {
                     "streaming file length changed",
                 ));
             }
+            existing.verify()?;
             return Ok(existing.clone());
         }
         let id = self.next_id;
         self.next_id += 1;
-        let nocache = Arc::new(NocacheFile::open(file, len, id)?);
+        let nocache = Arc::new(NocacheFile::open(shard, len, id)?);
         self.by_inode.insert(key, nocache.clone());
         Ok(nocache)
+    }
+}
+
+/// The distinct files of `files`, so that one batch checks each inode once.
+fn distinct_files<'a>(files: impl IntoIterator<Item = &'a Arc<NocacheFile>>) -> Box<[Arc<NocacheFile>]> {
+    let mut distinct: Vec<_> = files.into_iter().cloned().collect();
+    distinct.sort_unstable_by_key(|file| file.id);
+    distinct.dedup_by_key(|file| file.id);
+    distinct.into()
+}
+
+trait HotRows: Send + Sync + RefUnwindSafe {
+    /// Drop every cached row. The caller has latched the change flag and holds no cache lock.
+    fn clear(&self);
+}
+
+/// Detects edits of the files behind the streamed tables of one model. The first change
+/// latches the flag, drops the hot rows and fails every later read. Cache writes check the flag
+/// under their shard lock, so a read that was in flight cannot fill the cache again.
+pub(crate) struct StreamGuard {
+    changed: Arc<AtomicBool>,
+    files: Box<[Arc<NocacheFile>]>,
+    cache: Arc<dyn HotRows>,
+}
+
+impl StreamGuard {
+    fn new(changed: Arc<AtomicBool>, pool: FilePool, cache: Arc<dyn HotRows>) -> Arc<Self> {
+        Arc::new(Self { changed, files: pool.by_inode.into_values().collect(), cache })
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.changed.load(Ordering::Acquire) {
+            return Err(changed_weights());
+        }
+        Ok(())
+    }
+
+    fn latch(&self) {
+        if !self.changed.swap(true, Ordering::AcqRel) {
+            self.cache.clear();
+        }
+    }
+
+    /// Check the files of one batch with one `fstat` for each. Hold no cache lock here.
+    fn verify(&self, files: &[Arc<NocacheFile>]) -> io::Result<()> {
+        self.check()?;
+        for file in files {
+            file.verify().inspect_err(|_| self.latch())?;
+        }
+        self.check()
+    }
+
+    /// Check every streamed file of the model.
+    pub(crate) fn verify_all(&self) -> io::Result<()> {
+        self.verify(&self.files)
     }
 }
 
@@ -628,10 +721,11 @@ struct HotRowCache {
     shards: Box<[PaddedShard]>,
     row_bytes: usize,
     allocated_bytes: usize,
+    changed: Arc<AtomicBool>,
 }
 
 impl HotRowCache {
-    fn new(max_bytes: usize, row_bytes: usize) -> Option<Self> {
+    fn new(max_bytes: usize, row_bytes: usize, changed: Arc<AtomicBool>) -> Option<Self> {
         let set_cost = row_bytes
             .checked_add(std::mem::size_of::<RowKey>() + 1)?
             .checked_mul(CACHE_WAYS)?
@@ -653,22 +747,34 @@ impl HotRowCache {
             shards,
             row_bytes,
             allocated_bytes,
+            changed,
         })
+    }
+
+    /// Lock the shard of `hash`, or return `None` once the weights changed. A cleared shard
+    /// has no sets, and the lock orders this check after the flag that precedes a clear.
+    fn shard(&self, hash: u64) -> Option<MutexGuard<'_, CacheShard>> {
+        let shard = self.shards[(hash as usize) % self.shards.len()].0.lock().unwrap();
+        (!self.changed.load(Ordering::Acquire)).then_some(shard)
+    }
+
+    fn clear(&self) {
+        for shard in &self.shards {
+            *shard.0.lock().unwrap() = CacheShard::new(0, self.row_bytes);
+        }
     }
 
     fn get(&self, key: RowKey, dst: &mut [u8]) -> bool {
         debug_assert_eq!(dst.len(), self.row_bytes);
         let h = key.hash();
-        let shard_idx = (h as usize) % self.shards.len();
-        let mut shard = self.shards[shard_idx].0.lock().unwrap();
+        let Some(mut shard) = self.shard(h) else { return false };
         let set_idx = ((h >> 24) as usize) % shard.sets;
         shard.get(set_idx, key, dst)
     }
 
     fn contains(&self, key: RowKey) -> bool {
         let h = key.hash();
-        let shard_idx = (h as usize) % self.shards.len();
-        let shard = self.shards[shard_idx].0.lock().unwrap();
+        let Some(shard) = self.shard(h) else { return false };
         let set_idx = ((h >> 24) as usize) % shard.sets;
         let base = set_idx * CACHE_WAYS;
         (0..CACHE_WAYS).any(|way| shard.tags[base + way] == key)
@@ -677,8 +783,7 @@ impl HotRowCache {
     fn put(&self, key: RowKey, src: &[u8]) -> bool {
         debug_assert_eq!(src.len(), self.row_bytes);
         let h = key.hash();
-        let shard_idx = (h as usize) % self.shards.len();
-        let mut shard = self.shards[shard_idx].0.lock().unwrap();
+        let Some(mut shard) = self.shard(h) else { return false };
         let set_idx = ((h >> 24) as usize) % shard.sets;
         shard.put(set_idx, key, src)
     }
@@ -687,7 +792,16 @@ impl HotRowCache {
 struct LazyHotCache {
     max_bytes: usize,
     row_bytes: usize,
+    changed: Arc<AtomicBool>,
     inner: OnceLock<Option<HotRowCache>>,
+}
+
+impl HotRows for LazyHotCache {
+    fn clear(&self) {
+        if let Some(Some(cache)) = self.inner.get() {
+            cache.clear();
+        }
+    }
 }
 
 impl LazyHotCache {
@@ -695,13 +809,14 @@ impl LazyHotCache {
         Self {
             max_bytes,
             row_bytes,
+            changed: Arc::default(),
             inner: OnceLock::new(),
         }
     }
 
     fn activate(&self) -> Option<&HotRowCache> {
         self.inner
-            .get_or_init(|| HotRowCache::new(self.max_bytes, self.row_bytes))
+            .get_or_init(|| HotRowCache::new(self.max_bytes, self.row_bytes, self.changed.clone()))
             .as_ref()
     }
 
@@ -846,6 +961,7 @@ pub struct RowTableSpec {
 struct OpenRowTable {
     spec: RowTableSpec,
     files: Vec<Arc<NocacheFile>>,
+    distinct: Box<[Arc<NocacheFile>]>,
     width: usize,
     request: Mutex<RowRequest>,
 }
@@ -879,6 +995,7 @@ struct RowPrefetch {
 
 struct RowCache {
     width: usize,
+    changed: Arc<AtomicBool>,
     state: RwLock<RowCacheState>,
 }
 
@@ -893,10 +1010,18 @@ impl RowCache {
         if !self.state.read().unwrap().initialized {
             let mut state = self.state.write().unwrap();
             if !state.initialized {
-                state.cache = HotRowCache::new(state.limit, self.width);
+                state.cache = HotRowCache::new(state.limit, self.width, self.changed.clone());
                 state.initialized = true;
             }
         }
+    }
+}
+
+impl HotRows for RowCache {
+    fn clear(&self) {
+        let mut state = self.state.write().unwrap();
+        state.limit = 0;
+        state.cache = None;
     }
 }
 
@@ -904,6 +1029,7 @@ impl RowCache {
 pub struct RowTableReader {
     tables: HashMap<u32, Arc<OpenRowTable>>,
     cache: Arc<RowCache>,
+    guard: Arc<StreamGuard>,
     counters: Arc<StreamCounters>,
 }
 
@@ -923,13 +1049,14 @@ impl RowTableReader {
     }
 
     pub fn with_cache_budget(specs: &[RowTableSpec], bytes: u64) -> io::Result<Self> {
-        Self::with_cache_budget_with_opener(specs, bytes, |path| File::open(path))
+        Self::with_cache_budget_with_opener(specs, bytes, PinnedShard::open)
     }
 
+    /// `open` returns the pinned descriptor that the weight fingerprint of each file reads.
     pub(crate) fn with_cache_budget_with_opener(
         specs: &[RowTableSpec],
         bytes: u64,
-        mut open: impl FnMut(&Path) -> io::Result<File>,
+        mut open: impl FnMut(&Path) -> io::Result<PinnedShard>,
     ) -> io::Result<Self> {
         let mut pool = FilePool::default();
         let mut tables = HashMap::new();
@@ -941,8 +1068,8 @@ impl RowTableReader {
             let mut row_bytes = 0usize;
             let mut files = Vec::with_capacity(spec.extents.len());
             for extent in &spec.extents {
-                let file = open(&extent.path)?;
-                let len = file.metadata()?.len();
+                let shard = open(&extent.path)?;
+                let len = shard.file.metadata()?.len();
                 let end = extent
                     .offset(spec.rows - 1)
                     .and_then(|offset| offset.checked_add(extent.bytes as u64))
@@ -955,7 +1082,8 @@ impl RowTableReader {
                 {
                     return Err(invalid_rows());
                 }
-                files.push(pool.open(file, usize::try_from(len).map_err(|_| invalid_rows())?)?);
+                let len = usize::try_from(len).map_err(|_| invalid_rows())?;
+                files.push(pool.open(&shard, len)?);
                 row_bytes = row_bytes
                     .checked_add(extent.bytes)
                     .ok_or_else(invalid_rows)?;
@@ -965,24 +1093,33 @@ impl RowTableReader {
                 spec.table_id,
                 Arc::new(OpenRowTable {
                     spec: spec.clone(),
+                    distinct: distinct_files(&files),
                     files,
                     width: row_bytes,
                     request: Mutex::default(),
                 }),
             );
         }
+        let changed = Arc::<AtomicBool>::default();
+        let cache = Arc::new(RowCache {
+            width,
+            changed: changed.clone(),
+            state: RwLock::new(RowCacheState {
+                limit: usize::try_from(bytes).map_err(|_| invalid_rows())?,
+                cache: None,
+                initialized: false,
+            }),
+        });
         Ok(Self {
             tables,
-            cache: Arc::new(RowCache {
-                width,
-                state: RwLock::new(RowCacheState {
-                    limit: usize::try_from(bytes).map_err(|_| invalid_rows())?,
-                    cache: None,
-                    initialized: false,
-                }),
-            }),
+            guard: StreamGuard::new(changed, pool, cache.clone()),
+            cache,
             counters: Arc::default(),
         })
+    }
+
+    pub(crate) fn guard(&self) -> &Arc<StreamGuard> {
+        &self.guard
     }
 
     pub fn cache_bytes(&self) -> u64 {
@@ -1074,10 +1211,10 @@ impl RowTableReader {
             let slot = Arc::new(PrefetchSlot::new());
             pending.slot = Some(slot.clone());
             let rows = pending.rows.clone();
-            let (table, cache, counters) =
-                (table.clone(), self.cache.clone(), self.counters.clone());
+            let (table, cache, guard, counters) =
+                (table.clone(), self.cache.clone(), self.guard.clone(), self.counters.clone());
             PrefetchPool::global().spawn(move || {
-                let result = read_table_rows(&table, &cache, &counters, &rows, &cancelled);
+                let result = read_table_rows(&table, &cache, &guard, &counters, &rows, &cancelled);
                 slot.complete(result);
             });
         }
@@ -1122,8 +1259,12 @@ impl RowTableReader {
             (cancelled, slot)
         };
         let result = match slot {
-            Some(slot) => slot.wait(),
-            None => read_table_rows(table, &self.cache, &self.counters, rows, &cancelled),
+            // The files can change between the end of the prefetch and this call.
+            Some(slot) => slot.wait().and_then(|bytes| {
+                self.guard.verify(&table.distinct)?;
+                Ok(bytes)
+            }),
+            None => read_table_rows(table, &self.cache, &self.guard, &self.counters, rows, &cancelled),
         };
         if cancelled.load(Ordering::Acquire) {
             return Err(stale_rows());
@@ -1148,6 +1289,7 @@ impl Drop for RowTableReader {
 fn read_table_rows(
     table: &OpenRowTable,
     cache: &RowCache,
+    guard: &StreamGuard,
     counters: &StreamCounters,
     rows: &[u64],
     cancelled: &AtomicBool,
@@ -1171,6 +1313,7 @@ fn read_table_rows(
         })
         .collect();
 
+    guard.verify(&table.distinct)?;
     cache.ensure_initialized();
     let mut staging = vec![0; unique.len() * table.width];
     let mut scratch = vec![0; cache.width];
@@ -1181,10 +1324,10 @@ fn read_table_rows(
         row,
     };
     {
-        let guard = cache.state.read().unwrap();
+        let state = cache.state.read().unwrap();
         for (index, &row) in unique.iter().enumerate() {
             let start = index * table.width;
-            if guard
+            if state
                 .cache
                 .as_ref()
                 .is_some_and(|cache| cache.get(key(row), &mut scratch))
@@ -1213,7 +1356,10 @@ fn read_table_rows(
     if cancelled.load(Ordering::Acquire) {
         return Err(stale_rows());
     }
-    execute_coalesced_reads_with_gap(&mut pieces, &mut staging, counters, MAX_COALESCE_GAP)?;
+    if !misses.is_empty() {
+        execute_coalesced_reads_with_gap(&mut pieces, &mut staging, counters, MAX_COALESCE_GAP)?;
+        guard.verify(&table.distinct)?;
+    }
     if cancelled.load(Ordering::Acquire) {
         return Err(stale_rows());
     }
@@ -1229,6 +1375,7 @@ fn read_table_rows(
         let start = index * table.width;
         ordered.extend_from_slice(&staging[start..start + table.width]);
     }
+    guard.check()?;
     Ok(ordered)
 }
 
@@ -1237,6 +1384,7 @@ struct EngramLayerTable {
     layout: Layout,
     rows: usize,
     ranges: Box<[TensorRange]>,
+    files: Box<[Arc<NocacheFile>]>,
 }
 
 impl EngramLayerTable {
@@ -1302,7 +1450,7 @@ pub(crate) struct EngramLayerBinding {
 }
 
 pub(crate) struct EngramStreamEngine {
-    _files: Vec<Arc<NocacheFile>>,
+    guard: Arc<StreamGuard>,
     layers: Vec<Arc<EngramLayerTable>>,
     contexts: Vec<EngramLayerContext>,
     cache: Arc<LazyHotCache>,
@@ -1349,7 +1497,8 @@ impl EngramStreamBuilder {
             .map(|(_, layout, _, _)| layout.total_row_bytes())
             .max()
             .unwrap_or(0);
-        let files: Vec<_> = self.files.by_inode.into_values().collect();
+        let cache = Arc::new(LazyHotCache::new(self.cache_bytes, max_row_bytes));
+        let guard = StreamGuard::new(cache.changed.clone(), self.files, cache.clone());
         let layers: Vec<_> = self
             .layers
             .into_iter()
@@ -1358,6 +1507,7 @@ impl EngramStreamBuilder {
                     layer_idx,
                     layout,
                     rows,
+                    files: distinct_files(ranges.iter().map(|range| &range.file)),
                     ranges,
                 })
             })
@@ -1374,10 +1524,10 @@ impl EngramStreamBuilder {
             })
             .collect();
         let mut engine = Box::new(EngramStreamEngine {
-            _files: files,
+            guard,
             layers,
             contexts,
-            cache: Arc::new(LazyHotCache::new(self.cache_bytes, max_row_bytes)),
+            cache,
             inflight: Mutex::new(VecDeque::with_capacity(MAX_INFLIGHT_PREFETCHES)),
             counters: Arc::default(),
         });
@@ -1390,6 +1540,10 @@ impl EngramStreamBuilder {
 }
 
 impl EngramStreamEngine {
+    pub(crate) fn guard(&self) -> &Arc<StreamGuard> {
+        &self.guard
+    }
+
     pub(crate) fn activate(&self) {
         let _ = self.cache.activate();
     }
@@ -1411,6 +1565,17 @@ impl EngramStreamEngine {
     #[cfg(test)]
     pub(crate) fn stats(&self) -> StreamStatsSnapshot {
         self.counters.snapshot()
+    }
+
+    /// Wait until every launched prefetch holds its result.
+    #[cfg(test)]
+    pub(crate) fn wait_for_prefetches(&self) {
+        for (_, slot) in self.inflight.lock().unwrap().iter() {
+            let mut done = slot.done.lock().unwrap();
+            while done.is_none() {
+                done = slot.cvar.wait(done).unwrap();
+            }
+        }
     }
 
     pub(crate) fn bindings(&self) -> Vec<EngramLayerBinding> {
@@ -1475,6 +1640,7 @@ impl EngramStreamEngine {
         scales: &mut [MaybeUninit<u8>],
         biases: &mut [MaybeUninit<u8>],
     ) -> io::Result<()> {
+        self.guard.verify(&layer.files)?;
         let cache = self.cache.activate();
         let initial = *history;
         let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
@@ -1568,6 +1734,7 @@ impl EngramStreamEngine {
                 &mut staging,
                 &self.counters,
             )?;
+            self.guard.verify(&layer.files)?;
 
             if let Some(cache) = cache {
                 let mut buf = vec![0; cache.row_bytes];
@@ -1597,6 +1764,7 @@ impl EngramStreamEngine {
             }
         }
 
+        self.guard.check()?;
         *history = Self::advance_history(tokens, initial);
         Ok(())
     }
@@ -1609,7 +1777,7 @@ impl EngramStreamEngine {
         eos: u32,
         history: [u32; 2],
     ) {
-        if tokens.is_empty() || tokens.len() > MAX_PREFETCH_TOKENS {
+        if tokens.is_empty() || tokens.len() > MAX_PREFETCH_TOKENS || self.guard.check().is_err() {
             return;
         }
         let cache = self.cache.activate();
@@ -1639,10 +1807,15 @@ impl EngramStreamEngine {
         let [w_bytes, s_bytes, b_bytes] = layer.layout.row_bytes();
         let total_row_bytes = w_bytes + s_bytes + b_bytes;
         let cache = Arc::clone(&self.cache);
+        let guard = Arc::clone(&self.guard);
         let counters = Arc::clone(&self.counters);
         let next_history = Self::advance_history(tokens, history);
         let slot_count = slots.len();
         PrefetchPool::global().spawn(move || {
+            if let Err(err) = guard.verify(&layer.files) {
+                slot.complete(Err(err));
+                return;
+            }
             let mut weight = vec![0u8; slot_count * w_bytes];
             let mut scales = vec![0u8; slot_count * s_bytes];
             let mut biases = vec![0u8; slot_count * b_bytes];
@@ -1677,7 +1850,9 @@ impl EngramStreamEngine {
             if !unique_rows.is_empty() {
                 let mut staging = vec![0u8; unique_rows.len() * total_row_bytes];
                 let mut pieces = layer.read_pieces(&unique_rows);
-                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut staging, &counters) {
+                if let Err(err) = execute_coalesced_reads(&mut pieces, &mut staging, &counters)
+                    .and_then(|()| guard.verify(&layer.files))
+                {
                     slot.complete(Err(err));
                     return;
                 }
@@ -1707,7 +1882,7 @@ impl EngramStreamEngine {
                         .copy_from_slice(&src[w_bytes + s_bytes..total_row_bytes]);
                 }
             }
-            slot.complete(Ok(PrefetchResult {
+            slot.complete(guard.check().map(|()| PrefetchResult {
                 weight,
                 scales,
                 biases,
@@ -1737,6 +1912,8 @@ impl EngramStreamEngine {
             let key = PrefetchKey::new(layer.layer_idx, eos, *history, tokens);
             if let Some(slot) = self.take_prefetched(&key) {
                 let res = slot.wait()?;
+                // The files can change between the end of the prefetch and this call.
+                self.guard.verify(&layer.files)?;
                 self.counters.prefetches_hit.fetch_add(1, Ordering::Relaxed);
                 copy_to_uninit(&res.weight, weight);
                 copy_to_uninit(&res.scales, scales);
@@ -1863,9 +2040,9 @@ const GLM_G_BYTES: usize = 128;
 const GLM_ROW_BYTES: usize = GLM_W_BYTES + GLM_G_BYTES + GLM_G_BYTES;
 
 pub(crate) struct GlmStreamEmbed {
-    _files: Vec<Arc<NocacheFile>>,
+    guard: Arc<StreamGuard>,
     components: [TensorRange; 3],
-    cache: LazyHotCache,
+    cache: Arc<LazyHotCache>,
     counters: StreamCounters,
 }
 
@@ -1879,12 +2056,17 @@ impl GlmStreamEmbed {
         components: [TensorRange; 3],
         cache_bytes: usize,
     ) -> Box<Self> {
+        let cache = Arc::new(LazyHotCache::new(cache_bytes, GLM_ROW_BYTES));
         Box::new(Self {
-            _files: files.by_inode.into_values().collect(),
+            guard: StreamGuard::new(cache.changed.clone(), files, cache.clone()),
             components,
-            cache: LazyHotCache::new(cache_bytes, GLM_ROW_BYTES),
+            cache,
             counters: StreamCounters::default(),
         })
+    }
+
+    pub(crate) fn guard(&self) -> &Arc<StreamGuard> {
+        &self.guard
     }
 
     pub(crate) fn activate(&self) {
@@ -1924,6 +2106,7 @@ impl GlmStreamEmbed {
         if tokens.is_empty() {
             return Ok(());
         }
+        self.guard.verify_all()?;
         let cache = self.cache.activate();
         let mut misses = Vec::new();
         let mut unique_map = HashMap::new();
@@ -1999,6 +2182,7 @@ impl GlmStreamEmbed {
                 });
             }
             execute_coalesced_reads(&mut pieces, &mut staging, &self.counters)?;
+            self.guard.verify_all()?;
 
             if let Some(c) = cache {
                 for (uid, &row) in unique_tokens.iter().enumerate() {
@@ -2050,7 +2234,7 @@ impl GlmStreamEmbed {
                 misses.iter().for_each(scatter);
             }
         }
-        Ok(())
+        self.guard.check()
     }
 }
 
@@ -2269,9 +2453,8 @@ mod tests {
             let mut f = File::create(&path).unwrap();
             f.write_all(&payload).unwrap();
         }
-        let file = File::open(&path).unwrap();
         let mut pool = FilePool::default();
-        let nocache = pool.open(file, total_len).unwrap();
+        let nocache = pool.open(&PinnedShard::open(&path).unwrap(), total_len).unwrap();
 
         // Table-driven check independent of process env:
         // - gap=0 (stock contiguous control): only the first pair is adjacent -> 8 batches/preads.
@@ -2315,5 +2498,252 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    const ROWS: u64 = 4096;
+    const EXTENTS: [usize; 2] = [256, 8];
+
+    /// One row table whose two extents live in two files.
+    struct RowFiles(PathBuf);
+
+    impl RowFiles {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vf-rows-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (extent, bytes) in EXTENTS.into_iter().enumerate() {
+                let data: Vec<u8> =
+                    (0..ROWS as usize * bytes).map(|i| (i / bytes + i + extent) as u8).collect();
+                std::fs::write(dir.join(extent.to_string()), data).unwrap();
+            }
+            Self(dir)
+        }
+
+        fn path(&self, extent: usize) -> PathBuf {
+            self.0.join(extent.to_string())
+        }
+
+        fn writer(&self, extent: usize) -> File {
+            File::options().write(true).open(self.path(extent)).unwrap()
+        }
+
+        /// Change one byte of the last row without changing the length.
+        fn overwrite(&self, extent: usize) {
+            flip(&self.writer(extent), extent);
+        }
+
+        /// Replace the file of `extent` with other bytes by an atomic rename.
+        fn replace(&self, extent: usize) {
+            let staged = self.0.join("staged");
+            std::fs::write(&staged, vec![0x55; ROWS as usize * EXTENTS[extent]]).unwrap();
+            std::fs::rename(&staged, self.path(extent)).unwrap();
+        }
+
+        fn reader(&self) -> RowTableReader {
+            let extents = EXTENTS.into_iter().enumerate().map(|(extent, bytes)| RowExtent {
+                path: self.path(extent),
+                base: 0,
+                stride: bytes as u64,
+                bytes,
+            });
+            let spec = RowTableSpec { table_id: 0, rows: ROWS, extents: extents.collect() };
+            RowTableReader::with_cache_budget_with_opener(&[spec], 4 << 20, fingerprinted).unwrap()
+        }
+    }
+
+    impl Drop for RowFiles {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Pin `path` with the digest that a weight fingerprint of the whole file records.
+    pub(crate) fn fingerprinted(path: &Path) -> io::Result<PinnedShard> {
+        let shard = PinnedShard::open(path)?;
+        let end = shard.identity.size;
+        let [sha256] = crate::weight_digest::verify_files(&[(&shard.file, 0, end)])?[..] else {
+            unreachable!()
+        };
+        shard
+            .digest
+            .set(RegionDigest { start: 0, end, sha256, header_sha256: None })
+            .unwrap();
+        Ok(shard)
+    }
+
+    fn flip(file: &File, extent: usize) {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(&[0xee], (ROWS as usize * EXTENTS[extent]) as u64 - 1).unwrap();
+    }
+
+    fn checks(reader: &RowTableReader) -> u64 {
+        reader.guard.files.iter().map(|file| file.checks.load(Ordering::Relaxed)).sum()
+    }
+
+    fn assert_changed<T>(result: io::Result<T>, reader: &RowTableReader, case: &str) {
+        let err = result.err().unwrap_or_else(|| panic!("{case}: stale rows were returned"));
+        assert_eq!(err.to_string(), changed_weights().to_string(), "{case}");
+        assert_eq!(reader.cache_bytes(), 0, "{case}");
+        assert!(reader.guard.verify_all().is_err(), "{case}");
+    }
+
+    #[test]
+    fn overwriting_either_extent_fails_hot_cold_and_prefetched_rows() {
+        let files = RowFiles::new("overwrite");
+        for extent in 0..EXTENTS.len() {
+            for case in ["hot", "cold", "prefetched"] {
+                let case_name = format!("{case} extent {extent}");
+                let reader = files.reader();
+                // The edited byte belongs to the last row, so the hot rows keep their disk bytes.
+                reader.fetch_rows_ordered(0, 1, &[1, 2, 3]).unwrap();
+                assert!(reader.cache_bytes() > 0);
+                let preads = reader.pread_calls();
+                let rows: &[u64] = if case == "hot" { &[1, 2, 3] } else { &[7, 8] };
+                if case == "prefetched" {
+                    reader.prefetch(0, 2, rows).unwrap();
+                    let request = reader.tables[&0].request.lock().unwrap();
+                    let slot = request.pending.as_ref().unwrap().slot.clone().unwrap();
+                    drop(request);
+                    let mut done = slot.done.lock().unwrap();
+                    while done.is_none() {
+                        done = slot.cvar.wait(done).unwrap();
+                    }
+                    assert!(done.as_ref().unwrap().is_ok());
+                }
+                files.overwrite(extent);
+                assert_changed(reader.fetch_rows_ordered(0, 2, rows), &reader, &case_name);
+                if case != "prefetched" {
+                    assert_eq!(reader.pread_calls(), preads, "{case_name}");
+                }
+                // The failure is permanent, also for rows that were never read.
+                assert_changed(reader.fetch_rows_ordered(0, 3, &[100]), &reader, &case_name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_in_flight_during_a_change_neither_fills_the_cache_nor_delivers() {
+        let files = RowFiles::new("in-flight");
+        let reader = files.reader();
+        let cache = reader.cache.clone();
+        let blocked = cache.state.write().unwrap();
+        // The prefetch passes its first check and then waits for the cache lock.
+        reader.prefetch(0, 1, &[4, 5]).unwrap();
+        while checks(&reader) < EXTENTS.len() as u64 {
+            std::thread::yield_now();
+        }
+        for file in &reader.guard.files {
+            drop(file.identity.lock().unwrap());
+        }
+        files.overwrite(1);
+        std::thread::scope(|scope| {
+            let detector = scope.spawn(|| reader.guard.verify_all());
+            while !reader.guard.changed.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            drop(blocked);
+            assert!(detector.join().unwrap().is_err());
+        });
+        assert_changed(reader.fetch_rows_ordered(0, 1, &[4, 5]), &reader, "in flight");
+    }
+
+    #[test]
+    fn cache_writes_after_a_change_are_dropped() {
+        let lazy = LazyHotCache::new(64 << 10, 80);
+        let cache = lazy.activate().unwrap();
+        let key = |row| RowKey { table_id: 0, row };
+        let mut out = [0; 80];
+        cache.put(key(1), &[1; 80]);
+        assert!(cache.get(key(1), &mut out));
+        lazy.changed.store(true, Ordering::Release);
+        lazy.clear();
+        cache.put(key(2), &[2; 80]);
+        for row in [1, 2] {
+            assert!(!cache.contains(key(row)) && !cache.get(key(row), &mut out));
+        }
+        assert!(cache.shards.iter().all(|shard| shard.0.lock().unwrap().data.is_empty()));
+    }
+
+    #[test]
+    fn an_atomic_replacement_keeps_the_open_file_and_later_writes_to_it_fail() {
+        for (tag, restore_mtime) in [("rename", false), ("rename-mtime", true)] {
+            let files = RowFiles::new(tag);
+            let reader = files.reader();
+            let expected = reader.fetch_rows_ordered(0, 1, &[1, ROWS - 1]).unwrap();
+            let old = files.writer(0);
+            files.replace(0);
+            // Both hot and cold rows keep coming from the replaced file.
+            assert_eq!(reader.fetch_rows_ordered(0, 2, &[1, ROWS - 1]).unwrap(), expected);
+            let fresh = files.reader().fetch_rows_ordered(0, 1, &[9]).unwrap();
+            assert_ne!(reader.fetch_rows_ordered(0, 3, &[9]).unwrap(), fresh);
+
+            let modified = old.metadata().unwrap().modified().unwrap();
+            flip(&old, 0);
+            if restore_mtime {
+                old.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+            }
+            assert_changed(reader.fetch_rows_ordered(0, 4, &[1]), &reader, tag);
+        }
+    }
+
+    #[test]
+    fn an_unlink_passes_only_when_the_unlinked_bytes_match_the_fingerprint() {
+        // Between two checks, the old file gets an equal-length write that restores its mtime
+        // and is then replaced, so its metadata matches a plain atomic replacement.
+        for (tag, edit, unpinned) in
+            [("replace", false, false), ("edit-replace", true, false), ("no-digest", false, true)]
+        {
+            for case in ["hot", "cold"] {
+                let case_name = format!("{tag} {case}");
+                let files = RowFiles::new(tag);
+                let reader = if unpinned {
+                    let extents = EXTENTS.into_iter().enumerate().map(|(extent, bytes)| RowExtent {
+                        path: files.path(extent),
+                        base: 0,
+                        stride: bytes as u64,
+                        bytes,
+                    });
+                    let spec = RowTableSpec { table_id: 0, rows: ROWS, extents: extents.collect() };
+                    RowTableReader::with_cache_budget(&[spec], 4 << 20).unwrap()
+                } else {
+                    files.reader()
+                };
+                let expected = reader.fetch_rows_ordered(0, 1, &[1, 2]).unwrap();
+                let old = files.writer(1);
+                if edit {
+                    let modified = old.metadata().unwrap().modified().unwrap();
+                    flip(&old, 1);
+                    old.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+                }
+                files.replace(1);
+                let rows: &[u64] = if case == "hot" { &[1, 2] } else { &[7, 8] };
+                let result = reader.fetch_rows_ordered(0, 2, rows);
+                if edit || unpinned {
+                    assert_changed(result, &reader, &case_name);
+                    assert_changed(reader.fetch_rows_ordered(0, 3, &[1, 2]), &reader, &case_name);
+                } else {
+                    let rows = result.unwrap();
+                    if case == "hot" {
+                        assert_eq!(rows, expected, "{case_name}");
+                    }
+                    assert!(reader.guard.verify_all().is_ok(), "{case_name}");
+                    assert_eq!(reader.fetch_rows_ordered(0, 3, &[1, 2]).unwrap(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_checks_each_file_once_however_many_rows_it_reads() {
+        let files = RowFiles::new("checks");
+        let reader = files.reader();
+        let rows: Vec<u64> = (0..1024).collect();
+        let distinct = EXTENTS.len() as u64;
+        // A cold batch checks before and after its reads, a hot batch only before.
+        for (rows, expected) in [(&rows[..], 2 * distinct), (&rows[..], distinct), (&rows[..1], distinct)] {
+            let before = checks(&reader);
+            reader.fetch_rows_ordered(0, 1, rows).unwrap();
+            assert_eq!(checks(&reader) - before, expected, "{} rows", rows.len());
+        }
     }
 }

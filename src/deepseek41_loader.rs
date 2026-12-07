@@ -6,7 +6,7 @@ use std::{
     ops::Range,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use serde::Deserialize;
@@ -349,26 +349,94 @@ impl FileIdentity {
         })
     }
 
-    /// An atomic rename unlinks the old inode (nlink -> 0) and bumps ctime
-    /// without modifying its bytes. Any in-place write keeps nlink > 0 or
-    /// alters size or mtime.
-    pub(crate) fn content_unchanged(self, after: Self) -> bool {
-        self == after
-            || (after.nlink == 0
-                && self.dev == after.dev
-                && self.ino == after.ino
-                && self.size == after.size
-                && self.mtime_sec == after.mtime_sec
-                && self.mtime_nsec == after.mtime_nsec)
+    /// Whether `after` is this file once an atomic replacement unlinked it: the same inode,
+    /// size and mtime with no link left. The ctime moves with the unlink, so these fields
+    /// cannot tell an unlink from an equal-length write that restored the mtime.
+    fn unlinked(self, after: Self) -> bool {
+        self.nlink > 0
+            && after.nlink == 0
+            && self.dev == after.dev
+            && self.ino == after.ino
+            && self.size == after.size
+            && self.mtime_sec == after.mtime_sec
+            && self.mtime_nsec == after.mtime_nsec
+    }
+
+    /// Check the open `file` against `self`, the identity of the bytes a model loaded, and
+    /// return the identity to expect next, or `None` when the bytes may differ. Any metadata
+    /// change fails, except the first unlink: that one passes only when the bytes still hash
+    /// to `digest`, the digest the weight fingerprint read before the unlink.
+    pub(crate) fn verify(
+        self,
+        file: &File,
+        digest: Option<&RegionDigest>,
+    ) -> std::io::Result<Option<Self>> {
+        let current = Self::of(file)?;
+        if current == self {
+            return Ok(Some(current));
+        }
+        let Some(digest) = digest.filter(|_| self.unlinked(current)) else {
+            return Ok(None);
+        };
+        if digest.start > 0 {
+            let Some(expected_header) = digest.header_sha256 else {
+                return Ok(None);
+            };
+            let rehashed = crate::weight_digest::verify_files(&[
+                (file, 0, digest.start),
+                (file, digest.start, digest.end),
+            ])?;
+            // A write during the read moves the ctime.
+            return Ok(
+                (rehashed == [expected_header, digest.sha256] && Self::of(file)? == current)
+                    .then_some(current),
+            );
+        }
+        let rehashed = crate::weight_digest::verify_files(&[(file, 0, digest.end)])?;
+        // A write during the read moves the ctime.
+        Ok((rehashed == [digest.sha256] && Self::of(file)? == current).then_some(current))
     }
 }
 
-/// A shard descriptor pinned at inspection time and reused across fingerprinting,
-/// MLX ingestion, WOA8 re-encoding and Engram streaming.
-#[derive(Debug)]
+/// The SHA-256 of a pinned file as the weight fingerprint read it: payload bytes `start..end`
+/// plus the SafeTensors length prefix and JSON header `0..start` when `start > 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RegionDigest {
+    pub start: u64,
+    pub end: u64,
+    pub sha256: [u8; 32],
+    pub header_sha256: Option<[u8; 32]>,
+}
+
+/// A file descriptor opened once at load and shared by fingerprinting, native ingestion,
+/// conversion and streaming. `digest` is set when the weight fingerprint reads the file.
+#[derive(Clone, Debug)]
 pub(crate) struct PinnedShard {
     pub file: Arc<File>,
     pub identity: FileIdentity,
+    pub digest: Arc<OnceLock<RegionDigest>>,
+}
+
+impl PinnedShard {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
+        Self::new(File::open(path)?)
+    }
+
+    pub(crate) fn new(file: File) -> std::io::Result<Self> {
+        let identity = FileIdentity::of(&file)?;
+        Ok(Self { file: Arc::new(file), identity, digest: Arc::default() })
+    }
+
+    /// Fail when the file may no longer hold the bytes it held when it was opened.
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        match self.identity.verify(&self.file, self.digest.get())? {
+            Some(_) => Ok(()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "a weight file changed after it was opened",
+            )),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -390,8 +458,7 @@ fn read_pinned_bytes(path: &Path) -> Result<Vec<u8>, String> {
     let id = FileIdentity::of(&file).map_err(|err| err.to_string())?;
     let mut bytes = vec![0u8; id.size as usize];
     file.read_exact_at(&mut bytes, 0).map_err(|err| err.to_string())?;
-    let after = FileIdentity::of(&file).map_err(|err| err.to_string())?;
-    if !id.content_unchanged(after) {
+    if FileIdentity::of(&file).map_err(|err| err.to_string())? != id {
         return Err(format!("checkpoint metadata changed while reading {}", path.display()));
     }
     Ok(bytes)
@@ -444,12 +511,10 @@ impl DeepSeek41Manifest {
                 return Err(format!("invalid checkpoint shard {}", relative.display()));
             }
             let path = checkpoint_file(&root, &relative)?;
-            let mut file =
-                File::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
-            let identity =
-                FileIdentity::of(&file).map_err(|err| format!("{}: {err}", relative.display()))?;
-            let header =
-                Header::read(&mut file).map_err(|err| format!("{}: {err}", relative.display()))?;
+            let shard =
+                PinnedShard::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
+            let header = Header::read(&shard.file)
+                .map_err(|err| format!("{}: {err}", relative.display()))?;
             let sidecar = relative.starts_with("engram");
             let mut shard_adopted = false;
             for (name, value) in &header.entries {
@@ -494,10 +559,7 @@ impl DeepSeek41Manifest {
                 }
             }
             if shard_adopted {
-                pinned_files.entry(path).or_insert(PinnedShard {
-                    file: Arc::new(file),
-                    identity,
-                });
+                pinned_files.entry(path).or_insert(shard);
             }
         }
         if let Some(index) = &index

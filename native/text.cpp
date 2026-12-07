@@ -35,6 +35,7 @@
 #include "session_transaction.hpp"
 #include "session_snapshot.hpp"
 #include "plan_compare.hpp"
+#include "pinned_fd_reader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3920,96 +3921,44 @@ int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
     });
 }
 
+static void materialize_tensors(std::vector<vf::Array>& loaded) {
+    constexpr size_t batch_size = 64;
+    for (size_t start = 0; start < loaded.size(); start += batch_size) {
+        const size_t end = std::min(start + batch_size, loaded.size());
+        std::vector<vf::Array> chunk;
+        chunk.reserve(end - start);
+        for (size_t i = start; i < end; ++i) {
+            if (!loaded[i].is_available() || loaded[i].has_primitive()) {
+                chunk.push_back(loaded[i]);
+            }
+        }
+        if (!chunk.empty()) {
+            vf::mx::eval(chunk);
+        }
+    }
+}
+
 int vf_dsv41_load_shard(void* handle, int fd, const char* path, const char* const* names,
                         const char* const* keys, size_t count, char* error,
                         size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        class DeepSeekFdReader final : public vf::mx::io::Reader {
-        public:
-            DeepSeekFdReader(int source_fd, std::string label) : label_(std::move(label)) {
-                fd_ = ::dup(source_fd);
-                if (fd_ < 0) {
-                    throw std::runtime_error("failed to duplicate shard descriptor for " + label_);
-                }
-                struct stat st {};
-                if (::fstat(fd_, &st) != 0) {
-                    ::close(fd_);
-                    fd_ = -1;
-                    throw std::runtime_error("failed to stat shard descriptor for " + label_);
-                }
-                size_ = static_cast<size_t>(st.st_size);
-            }
-
-            ~DeepSeekFdReader() override {
-                if (fd_ >= 0) {
-                    ::close(fd_);
-                }
-            }
-
-            bool is_open() const override { return fd_ >= 0; }
-            bool good() const override { return fd_ >= 0; }
-            size_t tell() override { return pos_; }
-
-            void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg) override {
-                int64_t base = 0;
-                if (way == std::ios_base::cur) {
-                    base = static_cast<int64_t>(pos_);
-                } else if (way == std::ios_base::end) {
-                    base = static_cast<int64_t>(size_);
-                }
-                const int64_t next = base + off;
-                if (next < 0) {
-                    throw std::runtime_error("negative seek offset for " + label_);
-                }
-                pos_ = static_cast<size_t>(next);
-            }
-
-            void read(char* data, size_t n) override {
-                read(data, n, pos_);
-                pos_ += n;
-            }
-
-            void read(char* data, size_t n, size_t offset) override {
-                size_t done = 0;
-                while (done < n) {
-                    const size_t chunk = std::min(n - done, static_cast<size_t>(INT32_MAX));
-                    const ssize_t got =
-                        ::pread(fd_, data + done, chunk, static_cast<off_t>(offset + done));
-                    if (got < 0) {
-                        if (errno == EINTR) {
-                            continue;
-                        }
-                        throw std::runtime_error("failed to read shard descriptor for " + label_);
-                    }
-                    if (got == 0) {
-                        throw std::runtime_error("unexpected EOF reading shard descriptor for " + label_);
-                    }
-                    done += static_cast<size_t>(got);
-                }
-            }
-
-            std::string label() const override { return "fd:" + label_; }
-
-        private:
-            int fd_ = -1;
-            size_t size_ = 0;
-            size_t pos_ = 0;
-            std::string label_;
-        };
-
         auto& weights = static_cast<vf::Model*>(handle)->deepseek->weights;
         auto [source, metadata] = fd >= 0
             ? vf::mx::load_safetensors(
-                  std::make_shared<DeepSeekFdReader>(fd, path ? std::string(path) : std::string()),
+                  std::make_shared<vf::PinnedFdReader>(fd, path ? std::string(path) : std::string()),
                   vf::mx::Device::cpu)
             : vf::mx::load_safetensors(path, vf::mx::Device::cpu);
+        std::vector<vf::Array> loaded;
+        loaded.reserve(count);
         for (size_t i = 0; i < count; ++i) {
             auto node = source.extract(names[i]);
             if (node.empty()) {
                 throw std::runtime_error(std::string("missing DeepSeek tensor ") + names[i]);
             }
             vf::insert_tensor(weights, keys[i], std::move(node.mapped()));
+            loaded.push_back(weights.tensors.at(keys[i]));
         }
+        materialize_tensors(loaded);
     });
 }
 
@@ -4018,6 +3967,9 @@ int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
                       size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         *adopted = false;
+        if (!vf::dsv41::woa8_enabled()) {
+            return;
+        }
         const auto adopt = [&] {
             auto& model = *static_cast<vf::Model*>(handle)->deepseek;
             const auto& cfg = model.config;
@@ -4028,31 +3980,28 @@ int vf_dsv41_try_woa8(void* handle, int layer, const uint8_t* codes,
             if (source.shape() != vf::mx::Shape{rows, cols}) {
                 throw std::invalid_argument("invalid DeepSeek attention output shape");
             }
-            auto packed = vf::mx::view(vf::Array(codes, {rows, cols}, vf::mx::uint8), vf::mx::uint32);
-            auto scales = vf::Array(exponents, {rows, cols / 32}, vf::mx::uint8);
-            auto packed_grouped = vf::mx::reshape(packed, {cfg.o_groups, cfg.o_lora_rank, cols / 4});
-            auto scales_grouped = vf::mx::reshape(scales, {cfg.o_groups, cfg.o_lora_rank, cols / 32});
-            auto reference = vf::mx::reshape(source, {cfg.o_groups, cfg.o_lora_rank, cols});
-            auto view = vf::dsv41::Woa8View{packed_grouped, scales_grouped};
-            const auto matches = [&](int width, bool exact_rows) {
-                const vf::mx::Shape shape{cfg.o_groups, width, cols};
-                auto pattern = vf::mx::arange(static_cast<int>(cfg.o_groups * width * cols));
+            auto packed = vf::mx::contiguous(
+                vf::mx::view(vf::Array(codes, {rows, cols}, vf::mx::uint8), vf::mx::uint32));
+            auto scales = vf::mx::contiguous(vf::Array(exponents, {rows, cols / 32}, vf::mx::uint8));
+            const auto make_probe = [&](int width) {
+                auto pattern = vf::mx::arange(cfg.o_groups * width * cols);
                 auto phases = vf::mx::multiply(vf::mx::astype(pattern, vf::mx::float32), vf::Array(0.113f));
-                auto probe = vf::mx::astype(vf::mx::reshape(vf::mx::sin(phases), shape), vf::mx::bfloat16);
-                probe = vf::dsv41::quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
-                return view.matches_stock(probe, reference, {}, exact_rows);
+                auto probe = vf::mx::astype(
+                    vf::mx::reshape(vf::mx::sin(phases), {width, cfg.o_groups, cols}),
+                    vf::mx::bfloat16);
+                return vf::dsv41::quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
             };
-            for (int width : {1, 2, 3, 4}) {
-                if (!matches(width, true)) return;
-            }
-            for (int width : {1, 16, 64}) {
-                if (!matches(width, false)) return;
+            const auto policy = vf::dsv41::woa8_probe_policy(
+                packed, scales, source, cfg.o_groups, cfg.o_lora_rank, cols, make_probe);
+            if (!policy) {
+                return;
             }
             vf::mx::eval(packed, scales);
             model.weights.tensors.insert_or_assign(prefix + ".weight", std::move(packed));
             model.weights.tensors.insert_or_assign(prefix + ".scales", std::move(scales));
-            model.weights.overrides.emplace(prefix, vf::Quant{32, 8});
-            model.weights.modes.emplace(prefix, vf::quant_mode(3));
+            model.weights.overrides.insert_or_assign(prefix, vf::Quant{32, 8});
+            model.weights.modes.insert_or_assign(prefix, vf::quant_mode(3));
+            model.set_woa8_policy(layer, *policy);
             *adopted = true;
         };
         adopt();
@@ -4092,12 +4041,15 @@ int vf_text_adopt_tensors(void* model, void* batch, char* error, size_t capacity
     });
 }
 
-int vf_text_load_shard(void* model, const char* path, const char* const* names, size_t count,
-                       char* error, size_t capacity) noexcept {
+int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
+                       size_t count, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         auto& weights = static_cast<vf::Model*>(model)->weights.tensors;
-        auto [source, metadata] = vf::mx::load_safetensors(path, vf::mx::Device::cpu);
+        auto [source, metadata] = vf::mx::load_safetensors(
+            std::make_shared<vf::PinnedFdReader>(fd, path), vf::mx::Device::cpu);
+        std::vector<vf::Array> loaded;
         if (count > 0) {
+            loaded.reserve(count);
             for (size_t i = 0; i < count; ++i) {
                 auto node = source.extract(names[i]);
                 if (node.empty()) {
@@ -4105,14 +4057,20 @@ int vf_text_load_shard(void* model, const char* path, const char* const* names, 
                 }
                 vf::insert_tensor(static_cast<vf::Model*>(model)->weights, names[i],
                                   std::move(node.mapped()));
+                loaded.push_back(weights.at(names[i]));
             }
         } else {
+            loaded.reserve(source.size());
             for (auto& [name, array] : source) {
                 if (vf::text_name(name, static_cast<vf::Model*>(model)->mtp_requested)) {
-                    weights.emplace(name, vf::ingest_tensor(std::move(array)));
+                    auto [it, inserted] = weights.emplace(name, vf::ingest_tensor(std::move(array)));
+                    if (inserted) {
+                        loaded.push_back(it->second);
+                    }
                 }
             }
         }
+        materialize_tensors(loaded);
     });
 }
 

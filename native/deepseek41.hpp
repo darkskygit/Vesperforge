@@ -8,6 +8,7 @@
 #include "precision.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -17,15 +18,39 @@ struct Model {
     Config config;
     Weights weights;
     std::string prefix = "language_model";
+    std::vector<std::optional<Woa8Policy>> woa8_policies;
 
     Model() = default;
     Model(Config cfg, Weights w, std::string pfx = "language_model")
         : config(std::move(cfg)), weights(std::move(w)), prefix(std::move(pfx)) {
         config.validate();
+        woa8_policies.resize(static_cast<size_t>(config.num_layers));
     }
 
     // Deduplicated total resident byte size of all loaded model tensors.
     uint64_t weight_bytes() const;
+
+    void set_woa8_policy(int layer, Woa8Policy policy) {
+        if (layer < 0) {
+            return;
+        }
+        const auto idx = static_cast<size_t>(layer);
+        if (woa8_policies.size() <= idx) {
+            woa8_policies.resize(idx + 1);
+        }
+        woa8_policies[idx] = policy;
+    }
+
+    std::optional<Woa8Policy> woa8_policy(int layer) const {
+        if (layer < 0) {
+            return std::nullopt;
+        }
+        const auto idx = static_cast<size_t>(layer);
+        if (idx >= woa8_policies.size()) {
+            return std::nullopt;
+        }
+        return woa8_policies[idx];
+    }
 
     std::string key(const std::string& suffix) const {
         return prefix.empty() ? suffix : (prefix + "." + suffix);

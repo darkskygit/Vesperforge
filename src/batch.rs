@@ -85,6 +85,9 @@ struct Request {
     /// Constrain generation to the tools' wire format and argument schemas.
     #[serde(default)]
     strict_tools: bool,
+    /// Keep this request out of the `timed_*` summary fields.
+    #[serde(default)]
+    warmup: bool,
 }
 
 #[derive(Deserialize)]
@@ -373,8 +376,24 @@ impl LaneCore {
     }
 }
 
+/// A lane's share of the batched decode calls it joined, indexed by call width. Each call
+/// splits its time evenly over its lanes, so the shares of all lanes add up to the run total.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DecodeShare {
+    ticks_by_width: [usize; 5],
+    seconds_by_width: [f64; 5],
+}
+
+impl DecodeShare {
+    fn record(&mut self, width: usize, elapsed: f64) {
+        self.ticks_by_width[width] += 1;
+        self.seconds_by_width[width] += elapsed / width as f64;
+    }
+}
+
 struct Lane<'model> {
     id: String,
+    warmup: bool,
     /// Mode the request asked for (or the CLI default).
     requested: PrecisionMode,
     /// Mode it runs with after the admission merge.
@@ -388,9 +407,17 @@ struct Lane<'model> {
     prefill_seconds: f64,
     prefill_chunks: Vec<usize>,
     decode_seconds: f64,
+    decode_share: DecodeShare,
     mtp_draft: Option<u32>,
     token_window: Option<(Duration, Duration)>,
     core: LaneCore,
+}
+
+impl Lane<'_> {
+    fn record_decode(&mut self, width: usize, elapsed: f64) {
+        self.decode_seconds += elapsed;
+        self.decode_share.record(width, elapsed);
+    }
 }
 
 fn admit<'model>(
@@ -514,6 +541,7 @@ fn admit<'model>(
         .map_err(|_| "prompt_tokens")?;
     Ok(Lane {
         id: request.id,
+        warmup: request.warmup,
         requested,
         mode,
         plan,
@@ -542,6 +570,7 @@ fn admit<'model>(
         prefill_seconds: 0.0,
         prefill_chunks: Vec::new(),
         decode_seconds: 0.0,
+        decode_share: DecodeShare::default(),
         mtp_draft: None,
         token_window: None,
         core: lane_core,
@@ -557,6 +586,11 @@ struct Stats {
     decode_seconds_by_width: [f64; 5],
     max_active_sessions: usize,
     decoded: usize,
+    /// Calls that carried at least one lane outside warm-up, each at its full wall time.
+    timed_ticks: [usize; 5],
+    timed_decode_seconds_by_width: [f64; 5],
+    /// Tokens that lanes outside warm-up committed in those calls.
+    timed_decoded: usize,
     decode_seconds: f64,
     cohort_prefill_seconds: f64,
     cohort_prefill_steps: usize,
@@ -570,10 +604,25 @@ struct Stats {
 }
 
 impl Stats {
-    fn record_decode(&mut self, width: usize, elapsed: f64) {
+    /// Record one batched decode call. `timed` is set when a lane outside warm-up took part.
+    fn record_decode(&mut self, width: usize, elapsed: f64, timed: bool) {
         self.ticks[width] += 1;
         self.decode_seconds += elapsed;
         self.decode_seconds_by_width[width] += elapsed;
+        if timed {
+            self.timed_ticks[width] += 1;
+            self.timed_decode_seconds_by_width[width] += elapsed;
+        }
+    }
+
+    /// Count one committed token of a lane.
+    fn record_token(&mut self, warmup: bool) {
+        self.decoded += 1;
+        self.timed_decoded += usize::from(!warmup);
+    }
+
+    fn timed_rate(&self) -> Option<f64> {
+        token_rate(self.timed_decoded, self.timed_decode_seconds_by_width.iter().sum())
     }
 }
 
@@ -678,6 +727,7 @@ impl Run<'_> {
     ) -> CliResult<()> {
         let Lane {
             id,
+            warmup,
             requested,
             mode,
             plan,
@@ -689,6 +739,7 @@ impl Run<'_> {
             prefill_seconds,
             prefill_chunks,
             decode_seconds,
+            decode_share,
             mtp_draft: _,
             token_window,
             mut core,
@@ -713,10 +764,15 @@ impl Run<'_> {
             "input_tokens":input_tokens, "output_tokens":generation.ids.len(),
             "first_eos_index":generation.first_eos,
             "prefill_seconds":prefill_seconds, "decode_seconds":decode_seconds,
+            "decode_ticks_by_width":decode_share.ticks_by_width,
+            "decode_seconds_by_width":decode_share.seconds_by_width,
             "prefill_chunks":prefill_chunks,
             "first_token_s":first_token_s, "last_token_s":last_token_s,
             "admitted_s":admitted_at.as_secs_f64(),
         });
+        if warmup {
+            row["warmup"] = json!(true);
+        }
         // Default auto/exact rows keep their qualified receipt shape.
         if requested != PrecisionMode::Auto {
             row["precision"] = json!(requested);
@@ -1145,13 +1201,15 @@ fn decode_mtp_batch(
     // `inputs` followed slot order; `ready` is in slot order too.
     match result {
         Ok(steps) => {
-            run.stats.record_decode(width, elapsed);
+            let timed = ready.iter().any(|&(slot, _, _)| !slots[slot].as_ref().expect("ready slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
             for ((slot, _, _), step) in ready.iter().copied().zip(steps) {
                 let lane = slots[slot].as_mut().expect("ready slot");
                 lane.mtp_draft = step.proposal();
-                lane.decode_seconds += elapsed;
+                lane.record_decode(width, elapsed);
+                let warmup = lane.warmup;
                 for &token in step.committed() {
-                    run.stats.decoded += 1;
+                    run.stats.record_token(warmup);
                     run.accept(slots, slot, token, None, finished - run.started)?;
                     if slots[slot].is_none() {
                         break;
@@ -1185,10 +1243,11 @@ fn decode_mtp_greedy(
     match result {
         Ok(step) => {
             lane.mtp_draft = step.proposal();
-            lane.decode_seconds += elapsed;
-            run.stats.record_decode(1, elapsed);
+            lane.record_decode(1, elapsed);
+            let warmup = lane.warmup;
+            run.stats.record_decode(1, elapsed, !warmup);
             for &token in step.committed() {
-                run.stats.decoded += 1;
+                run.stats.record_token(warmup);
                 run.accept(slots, slot, token, None, finished - run.started)?;
                 if slots[slot].is_none() {
                     break;
@@ -1213,9 +1272,9 @@ fn decode_sampled(slots: &mut [Option<Lane<'_>>], slot: usize, run: &mut Run<'_>
     let elapsed = (finished - start).as_secs_f64();
     match result {
         Ok(next) => {
-            lane.decode_seconds += elapsed;
-            run.stats.record_decode(1, elapsed);
-            run.stats.decoded += 1;
+            lane.record_decode(1, elapsed);
+            run.stats.record_decode(1, elapsed, !lane.warmup);
+            run.stats.record_token(lane.warmup);
             run.accept(slots, slot, next, None, finished - run.started)
         }
         Err(_) => {
@@ -1262,10 +1321,12 @@ fn decode_group(
     drop(inputs);
     match result {
         Ok((tokens, margins)) => {
-            run.stats.record_decode(width, elapsed);
-            run.stats.decoded += width;
+            let timed = ready.iter().any(|&slot| !slots[slot].as_ref().expect("active slot").warmup);
+            run.stats.record_decode(width, elapsed, timed);
             for (i, (slot, token)) in ready.iter().copied().zip(tokens).enumerate() {
-                slots[slot].as_mut().expect("active slot").decode_seconds += elapsed;
+                let lane = slots[slot].as_mut().expect("active slot");
+                lane.record_decode(width, elapsed);
+                run.stats.record_token(lane.warmup);
                 if observe {
                     // One bad lane no longer fails the whole tick.
                     if !health[i].is_finite() {
@@ -1973,6 +2034,11 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         "swap_increase_bytes":m[13].saturating_sub(swap_before),
     });
     summary["decode_seconds_by_width"] = json!(stats.decode_seconds_by_width);
+    // The same figures without the calls that only ran warm-up lanes.
+    summary["timed_decode_ticks_by_width"] = json!(stats.timed_ticks);
+    summary["timed_decode_seconds_by_width"] = json!(stats.timed_decode_seconds_by_width);
+    summary["timed_decode_steps"] = json!(stats.timed_decoded);
+    summary["timed_native_tg_active"] = json!(stats.timed_rate());
     let mut bulk_hc = [0_u64; 2];
     unsafe { vf_flash_hc_bulk_counts(bulk_hc.as_mut_ptr()) };
     summary["flash_bulk_hc_calls"] = json!(bulk_hc);
@@ -2204,6 +2270,64 @@ mod tests {
         assert!(plain.precision.is_none() && plain.contract.is_none());
         assert!(serde_json::from_str::<Request>(r#"{"id":"c","prompt":"hi","precision":"lossy"}"#).is_err());
         assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"hi","plan":3}"#).is_err());
+    }
+
+    #[test]
+    fn requests_default_to_timed_and_accept_warmup() {
+        let parse = |line: &str| serde_json::from_str::<Request>(line).unwrap();
+        assert!(!parse(r#"{"id":"a","prompt_ids":[1]}"#).warmup);
+        let warm = parse(r#"{"id":"b","prompt_ids":[1],"warmup":true}"#);
+        assert!(warm.warmup && warm.valid());
+    }
+
+    #[test]
+    fn timed_decode_counts_whole_calls_and_committed_tokens() {
+        // Each call lists its wall time and, for each lane, (warmup, committed tokens).
+        type Call<'a> = (f64, &'a [(bool, usize)]);
+        let run = |calls: &[Call<'_>]| {
+            let mut stats = Stats::default();
+            let mut shares = [DecodeShare::default(); 4];
+            for &(elapsed, lanes) in calls {
+                stats.record_decode(lanes.len(), elapsed, lanes.iter().any(|&(warmup, _)| !warmup));
+                for (share, &(warmup, committed)) in shares.iter_mut().zip(lanes) {
+                    share.record(lanes.len(), elapsed);
+                    (0..committed).for_each(|_| stats.record_token(warmup));
+                }
+            }
+            (stats, shares)
+        };
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} != {b}");
+
+        // Without warm-up the timed figures equal the run figures.
+        let (stats, _) = run(&[(0.010, &[(false, 1); 4]), (0.004, &[(false, 1)])]);
+        assert_eq!(stats.timed_ticks, stats.ticks);
+        assert_eq!(stats.timed_decode_seconds_by_width, stats.decode_seconds_by_width);
+        assert_eq!(stats.timed_decoded, stats.decoded);
+        close(stats.timed_rate().unwrap(), token_rate(stats.decoded, stats.decode_seconds).unwrap());
+
+        // Warm-up lanes that drain first leave no trace in the timed figures.
+        let (stats, _) = run(&[(0.500, &[(true, 1); 4]), (0.300, &[(true, 1); 2]), (0.010, &[(false, 1); 4])]);
+        assert_eq!((stats.ticks, stats.timed_ticks), ([0, 0, 1, 0, 2], [0, 0, 0, 0, 1]));
+        assert_eq!((stats.decoded, stats.timed_decoded), (10, 4));
+        close(stats.timed_rate().unwrap(), 400.0);
+
+        // A mixed call counts once at its full 10 ms. Only the lane share is 2.5 ms.
+        let (stats, shares) = run(&[(0.010, &[(false, 1), (true, 1), (true, 1), (true, 1)])]);
+        assert_eq!(stats.timed_ticks, [0, 0, 0, 0, 1]);
+        close(stats.timed_decode_seconds_by_width[4], 0.010);
+        assert_eq!(stats.timed_decoded, 1);
+        close(stats.timed_rate().unwrap(), 100.0);
+        assert_eq!(shares[0].ticks_by_width, [0, 0, 0, 0, 1]);
+        close(shares[0].seconds_by_width[4], 0.0025);
+        close(shares.iter().map(|share| share.seconds_by_width[4]).sum(), stats.decode_seconds);
+
+        // MTP commits one or two tokens for each call, so tokens never follow from ticks.
+        let (stats, _) = run(&[(0.010, &[(false, 2), (true, 2)]), (0.010, &[(false, 1), (true, 2)])]);
+        assert_eq!((stats.timed_ticks[2], stats.timed_decoded, stats.decoded), (2, 3, 7));
+        close(stats.timed_rate().unwrap(), 150.0);
+
+        let (stats, _) = run(&[(0.010, &[(true, 1)])]);
+        assert_eq!(stats.timed_rate(), None);
     }
 
     #[test]

@@ -7,10 +7,16 @@
 
 #include "moss_fp16.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <random>
+#include <string>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -106,16 +112,344 @@ bool check_sdpa_case(const char* label, const mx::array& q, const mx::array& k, 
     return true;
 }
 
+bool assert_bitwise_f32(const char* label, const mx::array& actual, const mx::array& expected) {
+    if (actual.shape() != expected.shape() || actual.dtype() != expected.dtype()) {
+        std::fprintf(stderr, "FAIL %s: shape or dtype mismatch\n", label);
+        return false;
+    }
+    const auto a = mx::contiguous(mx::astype(actual, mx::float32));
+    const auto e = mx::contiguous(mx::astype(expected, mx::float32));
+    mx::eval(a, e);
+    const uint32_t* ap = reinterpret_cast<const uint32_t*>(a.data<float>());
+    const uint32_t* ep = reinterpret_cast<const uint32_t*>(e.data<float>());
+    const size_t n = a.size();
+    size_t diffs = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (ap[i] != ep[i]) {
+            if (diffs == 0) {
+                std::fprintf(stderr, "FAIL %s: first bit diff at %zu got=0x%08x want=0x%08x\n",
+                             label, i, ap[i], ep[i]);
+            }
+            ++diffs;
+        }
+    }
+    if (diffs != 0) {
+        std::fprintf(stderr, "FAIL %s: %zu bit diffs out of %zu\n", label, diffs, n);
+        return false;
+    }
+    return true;
+}
+
+mx::array array_from_f32_bits(const std::vector<uint32_t>& bits, const mx::Shape& shape) {
+    std::vector<float> vals(bits.size());
+    std::memcpy(vals.data(), bits.data(), bits.size() * sizeof(float));
+    auto out = mx::array(vals.data(), shape, mx::float32);
+    mx::eval(out);
+    return out;
+}
+
+bool check_prescale_special_bits() {
+    // Verify +-0.0 sign preservation and exact FP16 representable round-trip on scalar and vec4 paths.
+    for (int count : {128, 4096}) {
+        std::vector<uint32_t> bits(static_cast<size_t>(count), 0x00000000u);
+        for (int i = 0; i < count; ++i) {
+            if (i % 4 == 1) bits[i] = 0x80000000u;  // -0.0f
+            if (i % 4 == 2) bits[i] = 0x3F800000u;  // 1.0f
+            if (i % 4 == 3) bits[i] = 0x3F802000u;  // 1.0f + 2^-10
+        }
+        const auto src = array_from_f32_bits(bits, {1, count});
+        const auto scaled = prescale_2d(src);
+        const auto fp16_u16 = mx::view(mx::contiguous(scaled.fp16), mx::uint16);
+        mx::eval(scaled.meta, fp16_u16);
+        if (scaled.meta.data<int32_t>()[1] != 1) {
+            std::fprintf(stderr, "FAIL prescale_special_%d: meta ok=%d\n", count, scaled.meta.data<int32_t>()[1]);
+            return false;
+        }
+        const uint16_t* hp = fp16_u16.data<uint16_t>();
+        const int exp = scaled.meta.data<int32_t>()[0];
+        const float inv_scale = std::ldexp(1.0f, exp);
+        const auto fp16_bits = mx::contiguous(mx::astype(scaled.fp16, mx::float32));
+        mx::eval(fp16_bits);
+        const float* fp = fp16_bits.data<float>();
+        for (int i = 0; i < 16; ++i) {
+            if (i % 4 == 0 && hp[i] != 0x0000u) {
+                std::fprintf(stderr, "FAIL +0.0 sign at %d: 0x%04x\n", i, hp[i]);
+                return false;
+            }
+            if (i % 4 == 1 && hp[i] != 0x8000u) {
+                std::fprintf(stderr, "FAIL -0.0 sign at %d: 0x%04x\n", i, hp[i]);
+                return false;
+            }
+            if (i % 4 == 2 && fp[i] * inv_scale != 1.0f) {
+                std::fprintf(stderr, "FAIL prescale 1.0 at %d: got=%.9g\n", i, fp[i] * inv_scale);
+                return false;
+            }
+            if (i % 4 == 3 && fp[i] * inv_scale != 1.0f + std::ldexp(1.0f, -10)) {
+                std::fprintf(stderr, "FAIL prescale 1+2^-10 at %d: got=%.9g\n", i, fp[i] * inv_scale);
+                return false;
+            }
+        }
+    }
+
+    // All-zero with -0.0 preserves -0.0 sign bit and sets ok=1.
+    {
+        std::vector<uint32_t> bits(4096, 0x00000000u);
+        bits[0] = 0x80000000u;
+        bits[3] = 0x80000000u;
+        const auto src = array_from_f32_bits(bits, {64, 64});
+        const auto scaled = prescale_2d(src);
+        const auto u16 = mx::view(mx::contiguous(scaled.fp16), mx::uint16);
+        mx::eval(scaled.meta, u16);
+        const uint16_t* hp = u16.data<uint16_t>();
+        if (scaled.meta.data<int32_t>()[1] != 1 || hp[0] != 0x8000u || hp[1] != 0x0000u || hp[3] != 0x8000u) {
+            std::fprintf(stderr, "FAIL all-zero signed zero prescale\n");
+            return false;
+        }
+    }
+
+    // FP32 subnormals alone fall back (ok=0), while FP16 min normal and min subnormal stay in range (ok=1).
+    {
+        std::vector<uint32_t> f32_sub_bits(4096, 0x00401234u);  // ~5.877e-39 (FP32 subnormal)
+        const auto f32_sub = array_from_f32_bits(f32_sub_bits, {64, 64});
+        const auto meta_sub = compute_prescale_meta(f32_sub);
+        mx::eval(meta_sub);
+        if (meta_sub.data<int32_t>()[1] != 0) {
+            std::fprintf(stderr, "FAIL f32 subnormal should fall back (ok=0)\n");
+            return false;
+        }
+
+        const float f16_min_norm = std::ldexp(1.0f, -14);
+        const float f16_min_sub = std::ldexp(1.0f, -24);
+        const auto a_norm = mx::full({64, 64}, f16_min_norm, mx::float32);
+        const auto a_sub = mx::full({64, 64}, f16_min_sub, mx::float32);
+        const auto s_norm = prescale_2d(a_norm);
+        const auto s_sub = prescale_2d(a_sub);
+        mx::eval(s_norm.meta, s_sub.meta, s_norm.fp16, s_sub.fp16);
+        if (s_norm.meta.data<int32_t>()[1] != 1 || s_sub.meta.data<int32_t>()[1] != 1) {
+            std::fprintf(stderr, "FAIL fp16 min normal/subnormal prescale ok\n");
+            return false;
+        }
+        const auto rec_sub = mx::astype(s_sub.fp16, mx::float32) * std::ldexp(1.0f, s_sub.meta.data<int32_t>()[0]);
+        mx::eval(rec_sub);
+        if (rec_sub.data<float>()[0] != f16_min_sub) {
+            std::fprintf(stderr, "FAIL fp16 min subnormal recovery\n");
+            return false;
+        }
+    }
+
+    // FTZ mixed case: 1.0f alongside 1e-40f subnormal flushes tiny value cleanly without NaN/Inf.
+    {
+        std::vector<uint32_t> bits(4096, 0x3F800000u);
+        bits[7] = 0x00011C01u;
+        const auto src = array_from_f32_bits(bits, {64, 64});
+        const auto scaled = prescale_2d(src);
+        const auto fin = mx::all(mx::isfinite(scaled.fp16));
+        mx::eval(scaled.meta, scaled.fp16, fin);
+        if (scaled.meta.data<int32_t>()[1] != 1 || !fin.item<bool>()) {
+            std::fprintf(stderr, "FAIL mixed FTZ prescale\n");
+            return false;
+        }
+    }
+
+    // NaN / +Inf / -Inf must mark meta ok=0 so callers fall back to stock FP32.
+    for (uint32_t nf_bits : {0x7F800000u, 0xFF800000u, 0x7FC01234u, 0xFFC05678u}) {
+        std::vector<uint32_t> bits(4096, 0x3F800000u);
+        bits[17] = nf_bits;
+        const auto src = array_from_f32_bits(bits, {64, 64});
+        const auto meta = compute_prescale_meta(src);
+        mx::eval(meta);
+        if (meta.data<int32_t>()[1] != 0) {
+            std::fprintf(stderr, "FAIL nonfinite 0x%08x did not trigger fallback\n", nf_bits);
+            return false;
+        }
+    }
+
+    // Mixed dynamic range 1e-5..1e4 across rows triggers fallback (ok=0), while 1e-1..1e4 succeeds (ok=1).
+    {
+        auto m_wide = mx::ones({64, 64}, mx::float32) * 1e-5f;
+        m_wide = mx::slice_update(m_wide, mx::ones({1, 64}, mx::float32) * 1e4f, {0, 0}, {1, 64});
+        const auto meta_wide = compute_prescale_meta(m_wide);
+        auto m_ok = mx::ones({64, 64}, mx::float32) * 1e-1f;
+        m_ok = mx::slice_update(m_ok, mx::ones({1, 64}, mx::float32) * 1e4f, {0, 0}, {1, 64});
+        const auto meta_ok = compute_prescale_meta(m_ok);
+        mx::eval(meta_wide, meta_ok);
+        if (meta_wide.data<int32_t>()[1] != 0 || meta_ok.data<int32_t>()[1] != 1) {
+            std::fprintf(stderr, "FAIL dynamic range gate wide=%d ok=%d\n",
+                         meta_wide.data<int32_t>()[1], meta_ok.data<int32_t>()[1]);
+            return false;
+        }
+    }
+    std::printf("scalar prescale adversarial checks PASSED\n");
+    return true;
+}
+
+bool check_sdpa_accuracy() {
+    const double tol = 3e-3;
+    const int N = 512;
+    const int H = 8;
+    const int D = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto pack = [](const mx::array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+
+    // iid case
+    {
+        const auto q = mx::random::normal({N, H, D}, mx::float32, mx::random::key(201));
+        const auto k = mx::random::normal({N, H, D}, mx::float32, mx::random::key(202));
+        const auto v = mx::random::normal({N, H, D}, mx::float32, mx::random::key(203));
+        if (!check_sdpa_case("sdpa_iid", q, k, v, 1, tol)) {
+            return false;
+        }
+    }
+
+    // sharp softmax case (clustered Q/K with gain=2.5)
+    {
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        constexpr int clusters = 32;
+        std::vector<float> cent(static_cast<size_t>(clusters) * H * D);
+        for (float& c : cent) c = nd(rng);
+        std::vector<float> qv(static_cast<size_t>(N) * H * D);
+        std::vector<float> kv(static_cast<size_t>(N) * H * D);
+        std::vector<float> vv(static_cast<size_t>(N) * H * D);
+        auto fill_qk = [&](std::vector<float>& dst) {
+            std::vector<float> row(D);
+            for (int n = 0; n < N; ++n) {
+                const int cl = static_cast<int>(rng() % clusters);
+                for (int h = 0; h < H; ++h) {
+                    double ss = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        const float val = cent[(static_cast<size_t>(cl) * H + h) * D + d] + 0.7f * nd(rng);
+                        row[d] = val;
+                        ss += static_cast<double>(val) * val;
+                    }
+                    const float inv = static_cast<float>(1.0 / std::sqrt(ss / D + 1e-6));
+                    for (int d = 0; d < D; ++d) {
+                        dst[(static_cast<size_t>(n) * H + h) * D + d] = row[d] * inv * 2.5f;
+                    }
+                }
+            }
+        };
+        fill_qk(qv);
+        fill_qk(kv);
+        for (float& x : vv) x = nd(rng);
+        const mx::array q(qv.data(), {N, H, D}, mx::float32);
+        const mx::array k(kv.data(), {N, H, D}, mx::float32);
+        const mx::array v(vv.data(), {N, H, D}, mx::float32);
+        if (!check_sdpa_case("sdpa_sharp", q, k, v, 1, tol)) {
+            return false;
+        }
+    }
+
+    // SDPA nonfinite marker and mixed dynamic range fallback
+    {
+        auto q = mx::random::normal({64, 4, 128}, mx::float32, mx::random::key(301));
+        auto k = mx::random::normal({64, 4, 128}, mx::float32, mx::random::key(302));
+        auto v = mx::random::normal({64, 4, 128}, mx::float32, mx::random::key(303));
+        v = mx::slice_update(v, mx::array({std::numeric_limits<float>::infinity()}, {1, 1, 1}, mx::float32),
+                             {0, 0, 0}, {1, 1, 1});
+        std::vector<vf::Array> ok_flags;
+        const auto out = sdpa_prescaled_f16(q, k, v, scale, &ok_flags);
+        mx::eval(out, ok_flags[0]);
+        if (ok_flags[0].item<int32_t>() != 0) {
+            std::fprintf(stderr, "FAIL sdpa nonfinite did not set ok=0\n");
+            return false;
+        }
+        const auto fb = sdpa_prescaled_f16(q, k, v, scale, nullptr);
+        const auto ref = mx::reshape(
+            mx::transpose(mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale), {0, 2, 1, 3}),
+            {64, 4 * 128});
+        if (!assert_bitwise_f32("sdpa_nonfinite_stock_fallback", fb, ref)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_nax_shapes_and_nonfinite() {
+    struct ProjShape {
+        const char* name;
+        int M;
+        int N;
+        int K;
+    };
+    const std::vector<ProjShape> shapes = {
+        {"qkv_aligned", 64, 384, 128},
+        {"o_aligned", 64, 128, 128},
+        {"gate_up_aligned", 64, 512, 128},
+        {"down_aligned", 64, 128, 256},
+        {"qkv_nonaligned", 67, 387, 132},
+        {"o_nonaligned", 71, 133, 132},
+        {"gate_up_nonaligned", 65, 519, 132},
+        {"down_nonaligned", 67, 133, 260},
+    };
+
+    bool ok = true;
+    for (const auto& s : shapes) {
+        const auto x = mx::random::normal({s.M, s.K}, mx::float32, mx::random::key(400 + s.M));
+        const auto w = mx::astype(mx::random::normal({s.N, s.K}, mx::float32, mx::random::key(500 + s.N)), mx::bfloat16);
+        ok = ok && check_proj_case(s.name, x, w, 1, 2e-3);
+    }
+
+    // Verify NaN/Inf nonfinite marker preservation on NAX fallback path.
+    {
+        std::vector<uint32_t> xbits(64 * 128, 0x3F800000u);
+        xbits[0] = 0x7F800000u;              // +Inf
+        xbits[128] = 0xFF800000u;            // -Inf
+        xbits[2 * 128] = 0x7FC01234u;        // qNaN
+        const auto x = array_from_f32_bits(xbits, {64, 128});
+        const auto w = mx::ones({64, 128}, mx::float32);
+        std::vector<vf::Array> flags;
+        const auto y = project_fp16_nax(x, w, nullptr, &flags);
+        const auto ref = mx::matmul(x, mx::transpose(w));
+        mx::eval(y, ref, flags[0]);
+        if (flags[0].item<int32_t>() != 0) {
+            std::fprintf(stderr, "FAIL nax nonfinite did not fall back\n");
+            return false;
+        }
+        const float* yp = y.data<float>();
+        const float* rp = ref.data<float>();
+        for (size_t i = 0; i < y.size(); ++i) {
+            if (std::isnan(rp[i])) {
+                if (!std::isnan(yp[i])) {
+                    std::fprintf(stderr, "FAIL nax nonfinite lost NaN at %zu\n", i);
+                    return false;
+                }
+            } else if (std::memcmp(&yp[i], &rp[i], sizeof(float)) != 0) {
+                std::fprintf(stderr, "FAIL nax nonfinite mismatch at %zu: got=%g want=%g\n", i, yp[i], rp[i]);
+                return false;
+            }
+        }
+    }
+    if (ok) {
+        std::printf("MOSS 4-shape and nonfinite checks PASSED\n");
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
-    if (!available(mx::Device::gpu) || !sdpa_available(mx::Device::gpu)) {
-        std::fprintf(stderr, "FP16 NAX not available on GPU\n");
+    if (!sdpa_available(mx::Device::gpu)) {
+        std::fprintf(stderr, "FP16 SDPA not available on GPU\n");
         return 1;
     }
 
+    const bool has_nax = available(mx::Device::gpu);
     bool ok = true;
+    ok = ok && check_prescale_special_bits();
+    ok = ok && check_sdpa_accuracy();
+
+    if (!has_nax) {
+        std::printf("SKIP: NAX not available on GPU, scalar and SDPA checks %s\n",
+                    ok ? "PASSED" : "FAILED");
+        return ok ? 0 : 1;
+    }
+
+    ok = ok && check_nax_shapes_and_nonfinite();
+
     // 1. Edge tile shape + BF16/FP32 weights
     ok = ok && check_proj_case(
         "edge_67x128_bf16",

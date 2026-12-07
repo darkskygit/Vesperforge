@@ -1,0 +1,529 @@
+// DeepSeek-V4.1 fused routed MoE decode 0-ULP parity and adversarial suite.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native \
+//     -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp tests/native_dsv41_moe_fused.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_moe_fused
+//   /tmp/native_dsv41_moe_fused
+
+#include "deepseek41_block.hpp"
+#include "dsv41_moe_fused.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace mx = mlx::core;
+using mx::array;
+
+struct BitDiff {
+    size_t count = 0;
+    int max_ulp = 0;
+    size_t first_idx = 0;
+    uint16_t first_a = 0;
+    uint16_t first_b = 0;
+};
+
+BitDiff compare_bf16(const array& a_in, const array& b_in) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    auto b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval(a, b);
+    if (a.shape() != b.shape()) {
+        throw std::runtime_error("BF16 shape mismatch");
+    }
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    BitDiff diff;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (pa[i] != pb[i]) {
+            if (diff.count == 0) {
+                diff.first_idx = i;
+                diff.first_a = pa[i];
+                diff.first_b = pb[i];
+            }
+            ++diff.count;
+            const int ulp = static_cast<int>(pa[i] > pb[i] ? (pa[i] - pb[i]) : (pb[i] - pa[i]));
+            diff.max_ulp = std::max(diff.max_ulp, ulp);
+        }
+    }
+    return diff;
+}
+
+void require_zero_diff(const BitDiff& d, const std::string& label) {
+    if (d.count != 0) {
+        std::fprintf(stderr,
+                     "FAIL [%s]: diff=%zu max_ulp=%d first_idx=%zu a=0x%04x b=0x%04x\n",
+                     label.c_str(), d.count, d.max_ulp, d.first_idx, d.first_a, d.first_b);
+        throw std::runtime_error("0-ULP mismatch in " + label);
+    }
+}
+
+void require_true(bool cond, const std::string& msg) {
+    if (!cond) {
+        throw std::runtime_error("ASSERT FAILED: " + msg);
+    }
+}
+
+// Full 32-bit uniform packed words covering bits 0..31 including the top 2 bits.
+array make_full_u32(const mx::Shape& shape, uint64_t seed) {
+    auto lo = mx::random::randint(0, 65536, shape, mx::uint32, mx::random::key(seed));
+    auto hi = mx::random::randint(0, 65536, shape, mx::uint32, mx::random::key(seed + 1u));
+    return mx::contiguous(mx::bitwise_or(lo, mx::left_shift(hi, array(16u, mx::uint32))));
+}
+
+array make_sb_bf16(const mx::Shape& shape, uint64_t seed) {
+    auto v = mx::random::normal(shape, mx::float32, 0.0f, 0.08f, mx::random::key(seed));
+    return mx::contiguous(mx::astype(v, mx::bfloat16));
+}
+
+// Distinct per-lane BF16 inputs with wide dynamic range and spikes to stress FP32 order.
+array make_distinct_lanes_bf16(int lanes, int cols, uint64_t seed) {
+    std::vector<array> rows;
+    rows.reserve(static_cast<size_t>(lanes));
+    for (int l = 0; l < lanes; ++l) {
+        auto key = mx::random::key(seed + static_cast<uint64_t>(l) * 9973u);
+        auto u = mx::random::normal({1, cols}, mx::float32, 0.0f, 1.0f, key);
+        auto idx = mx::arange(cols, mx::int32);
+        auto spike = mx::equal(mx::remainder(idx + array(l * 5), array(19)), array(0));
+        const float scale = static_cast<float>(1 << (3 + l * 2));
+        auto row = mx::where(spike, u * array(scale), u * array(0.15f * static_cast<float>(l + 1)));
+        rows.push_back(mx::astype(row, mx::bfloat16));
+    }
+    return mx::contiguous(mx::concatenate(std::move(rows), 0));
+}
+
+// Deterministic exhaustive packed words cycling all 2-bit codes (0..3) and
+// 3-bit codes (0..7) at every bit offset including bits 30..31.
+array make_exhaustive_packed(int experts, int rows, int cols, int bits) {
+    const int words_per_row = (cols * bits) / 32;
+    std::vector<uint32_t> host(static_cast<size_t>(experts) * rows * words_per_row, 0u);
+    uint32_t high2_seen = 0u;
+    std::array<bool, 4> seen_b2{};
+    std::array<bool, 8> seen_b3{};
+
+    for (int e = 0; e < experts; ++e) {
+        for (int r = 0; r < rows; ++r) {
+            uint32_t* dst = host.data() + (static_cast<size_t>(e) * rows + r) * words_per_row;
+            if (bits == 2) {
+                for (int w = 0; w < words_per_row; ++w) {
+                    uint32_t word = 0u;
+                    for (int s = 0; s < 16; ++s) {
+                        const uint32_t code = static_cast<uint32_t>((e + r * 3 + w * 5 + s) & 3);
+                        seen_b2[code] = true;
+                        word |= (code << (s * 2));
+                    }
+                    high2_seen |= (1u << (word >> 30));
+                    dst[w] = word;
+                }
+            } else {
+                // Pack 32 3-bit codes into 3 uint32 words (96 bits).
+                const int blocks = cols / 32;
+                for (int b = 0; b < blocks; ++b) {
+                    uint32_t w0 = 0u;
+                    uint32_t w1 = 0u;
+                    uint32_t w2 = 0u;
+                    for (int s = 0; s < 32; ++s) {
+                        const uint32_t code = static_cast<uint32_t>((e * 5 + r * 3 + b * 7 + s) & 7);
+                        seen_b3[code] = true;
+                        const int bit_pos = s * 3;
+                        const int word_idx = bit_pos / 32;
+                        const int bit_off = bit_pos % 32;
+                        auto put = [&](int wi, uint32_t v) {
+                            if (wi == 0) w0 |= v;
+                            else if (wi == 1) w1 |= v;
+                            else w2 |= v;
+                        };
+                        put(word_idx, code << bit_off);
+                        if (bit_off > 29) {
+                            put(word_idx + 1, code >> (32 - bit_off));
+                        }
+                    }
+                    high2_seen |= (1u << (w0 >> 30));
+                    high2_seen |= (1u << (w1 >> 30));
+                    high2_seen |= (1u << (w2 >> 30));
+                    dst[b * 3 + 0] = w0;
+                    dst[b * 3 + 1] = w1;
+                    dst[b * 3 + 2] = w2;
+                }
+            }
+        }
+    }
+    require_true(high2_seen == 0xFu, "packed weights must cover all 4 values of top 2 bits");
+    if (bits == 2) {
+        for (int c = 0; c < 4; ++c) {
+            require_true(seen_b2[static_cast<size_t>(c)], "missing 2-bit code");
+        }
+    } else {
+        for (int c = 0; c < 8; ++c) {
+            require_true(seen_b3[static_cast<size_t>(c)], "missing 3-bit code");
+        }
+    }
+    return mx::contiguous(array(host.data(), {experts, rows, words_per_row}, mx::uint32));
+}
+
+void verify_full_u32_coverage(const array& packed) {
+    auto slice = mx::contiguous(mx::slice(packed, {0, 0, 0}, {1, std::min(packed.shape(1), 64), packed.shape(2)}));
+    mx::eval(slice);
+    const uint32_t* p = slice.data<uint32_t>();
+    uint32_t high2_seen = 0u;
+    for (size_t i = 0; i < slice.size(); ++i) {
+        high2_seen |= (1u << (p[i] >> 30));
+    }
+    require_true(high2_seen == 0xFu, "random packed weights must exercise bits 30..31");
+}
+
+enum class OverlapKind {
+    full_shared,
+    disjoint,
+    partial_random,
+};
+
+// Build deliberately unsorted raw router selections covering boundary expert ids 0 and E-1.
+vf::dsv41::GateSelection make_unsorted_routes(int width,
+                                              int topk,
+                                              int num_experts,
+                                              OverlapKind kind,
+                                              uint32_t seed) {
+    const uint32_t last = static_cast<uint32_t>(num_experts - 1);
+    std::vector<uint32_t> idx_host(static_cast<size_t>(width) * topk, 0u);
+    std::vector<float> w_host(static_cast<size_t>(width) * topk, 0.0f);
+
+    std::vector<uint32_t> shared_set;
+    {
+        std::set<uint32_t> seen;
+        const std::array<uint32_t, 6> candidates = {
+            last,
+            0u,
+            static_cast<uint32_t>(num_experts / 2),
+            static_cast<uint32_t>(std::min(7, num_experts - 1)),
+            static_cast<uint32_t>(std::max(0, num_experts - 2)),
+            static_cast<uint32_t>(std::min(11, num_experts - 1)),
+        };
+        for (uint32_t c : candidates) {
+            uint32_t id = c % static_cast<uint32_t>(num_experts);
+            while (!seen.insert(id).second) {
+                id = (id + 1u) % static_cast<uint32_t>(num_experts);
+            }
+            shared_set.push_back(id);
+        }
+        while (static_cast<int>(shared_set.size()) < topk) {
+            uint32_t id = static_cast<uint32_t>(shared_set.size() * 13u + 1u) %
+                          static_cast<uint32_t>(num_experts);
+            while (!seen.insert(id).second) {
+                id = (id + 1u) % static_cast<uint32_t>(num_experts);
+            }
+            shared_set.push_back(id);
+        }
+    }
+
+    uint32_t cursor = 1u;
+    for (int l = 0; l < width; ++l) {
+        std::vector<uint32_t> row;
+        row.reserve(static_cast<size_t>(topk));
+        if (kind == OverlapKind::full_shared) {
+            // Every lane hits the exact same 6 experts in a different unsorted rotation.
+            for (int t = 0; t < topk; ++t) {
+                row.push_back(shared_set[static_cast<size_t>((t + l * 2 + 1) % topk)]);
+            }
+        } else if (kind == OverlapKind::disjoint) {
+            // Completely disjoint across all lanes while covering 0 and E-1.
+            std::set<uint32_t> lane_seen;
+            if (l == 0) {
+                row.push_back(last);
+                lane_seen.insert(last);
+                row.push_back(0u);
+                lane_seen.insert(0u);
+            }
+            while (static_cast<int>(row.size()) < topk) {
+                while (cursor == 0u || cursor == last || !lane_seen.insert(cursor).second) {
+                    cursor = (cursor + 7u) % static_cast<uint32_t>(num_experts);
+                }
+                row.push_back(cursor);
+                cursor = (cursor + 7u) % static_cast<uint32_t>(num_experts);
+            }
+            // Reverse middle slice so ids are strictly unsorted.
+            std::reverse(row.begin(), row.end());
+        } else {
+            // Mix of 4-way, 3-way, 2-way and unique hits with boundary ids 0 and E-1.
+            std::set<uint32_t> lane_seen;
+            auto push_unique = [&](uint32_t id) {
+                id %= static_cast<uint32_t>(num_experts);
+                while (!lane_seen.insert(id).second) {
+                    id = (id + 1u) % static_cast<uint32_t>(num_experts);
+                }
+                row.push_back(id);
+            };
+            push_unique(last);
+            if (l < 3) push_unique(0u);
+            if (l % 2 == 0) push_unique(127u);
+            if (l >= 1) push_unique(255u);
+            uint32_t state = seed + static_cast<uint32_t>(l) * 2654435761u;
+            while (static_cast<int>(row.size()) < topk) {
+                state = state * 1664525u + 1013904223u;
+                push_unique((state >> 16) % static_cast<uint32_t>(num_experts));
+            }
+            // Shuffle into an unsorted order deterministically.
+            if (row.size() >= 4) {
+                std::swap(row[0], row[3]);
+                std::swap(row[1], row[row.size() - 1]);
+            }
+        }
+
+        float w_sum = 0.0f;
+        for (int t = 0; t < topk; ++t) {
+            const float v = 0.07f + 0.13f * static_cast<float>((l * 5 + t * 3 + 1) % 7);
+            idx_host[static_cast<size_t>(l) * topk + t] = row[static_cast<size_t>(t)];
+            w_host[static_cast<size_t>(l) * topk + t] = v;
+            w_sum += v;
+        }
+        for (int t = 0; t < topk; ++t) {
+            w_host[static_cast<size_t>(l) * topk + t] =
+                (w_host[static_cast<size_t>(l) * topk + t] / w_sum) * 1.5f;
+        }
+    }
+
+    auto indices = mx::contiguous(array(idx_host.data(), {width, topk}, mx::uint32));
+    auto weights = mx::contiguous(array(w_host.data(), {width, topk}, mx::float32));
+    mx::eval(indices, weights);
+    return {indices, weights};
+}
+
+void add_shared_experts(vf::Weights& weights,
+                        const std::string& sp,
+                        int hidden,
+                        int inter,
+                        uint64_t seed) {
+    auto add_bf16 = [&](const std::string& name, const mx::Shape& shape, uint64_t s) {
+        auto w = make_sb_bf16(shape, s);
+        mx::eval(w);
+        weights.tensors.emplace(name + ".weight", std::move(w));
+    };
+    add_bf16(sp + ".w1", {inter, hidden}, seed);
+    add_bf16(sp + ".w3", {inter, hidden}, seed + 10u);
+    add_bf16(sp + ".w2", {hidden, inter}, seed + 20u);
+}
+
+void run_production_type_suite(const char* label, int w13_bits, int w2_bits, float swiglu_limit) {
+    constexpr int num_experts = 384;
+    constexpr int hidden = 5120;
+    constexpr int inter = 2304;
+    constexpr int topk = 6;
+    constexpr int gs = 64;
+
+    vf::Weights weights;
+    const std::string ffn = "layer.ffn";
+    const std::string ep = ffn + ".experts";
+    const uint64_t base_seed = 40000u + static_cast<uint64_t>(w13_bits) * 1000u +
+                               static_cast<uint64_t>(w2_bits) * 100u;
+
+    auto w1_w = make_full_u32({num_experts, inter, (hidden * w13_bits) / 32}, base_seed + 1u);
+    auto w1_s = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 11u);
+    auto w1_b = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 21u);
+    auto w3_w = make_full_u32({num_experts, inter, (hidden * w13_bits) / 32}, base_seed + 31u);
+    auto w3_s = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 41u);
+    auto w3_b = make_sb_bf16({num_experts, inter, hidden / gs}, base_seed + 51u);
+    auto w2_w = make_full_u32({num_experts, hidden, (inter * w2_bits) / 32}, base_seed + 61u);
+    auto w2_s = make_sb_bf16({num_experts, hidden, inter / gs}, base_seed + 71u);
+    auto w2_b = make_sb_bf16({num_experts, hidden, inter / gs}, base_seed + 81u);
+    mx::eval(w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, w2_w, w2_s, w2_b);
+
+    verify_full_u32_coverage(w1_w);
+    verify_full_u32_coverage(w3_w);
+    verify_full_u32_coverage(w2_w);
+
+    auto attach = [&](const std::string& key, array w, array s, array b, int bits) {
+        weights.tensors.emplace(key + ".weight", std::move(w));
+        weights.tensors.emplace(key + ".scales", std::move(s));
+        weights.tensors.emplace(key + ".biases", std::move(b));
+        weights.overrides.emplace(key, vf::Quant{gs, bits});
+        weights.modes.emplace(key, vf::QuantMode::affine);
+    };
+    attach(ep + ".w1", w1_w, w1_s, w1_b, w13_bits);
+    attach(ep + ".w3", w3_w, w3_s, w3_b, w13_bits);
+    attach(ep + ".w2", w2_w, w2_s, w2_b, w2_bits);
+    add_shared_experts(weights, ffn + ".shared_experts", hidden, inter, base_seed + 200u);
+
+    vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
+    cfg.swiglu_limit = swiglu_limit;
+
+    {
+        constexpr int width = 1;
+        auto x = make_distinct_lanes_bf16(width, hidden, base_seed + 501u);
+        mx::eval(x);
+
+        const auto sel = make_unsorted_routes(
+            width, topk, num_experts, OverlapKind::partial_random,
+            static_cast<uint32_t>(base_seed + 17u));
+
+        // 1. Intermediate BF16 (w1 + w3 + clamped weighted SwiGLU) bit-exact check.
+        auto ord = mx::argsort(sel.indices, -1);
+        auto sorted_idx = mx::take_along_axis(sel.indices, ord, -1);
+        auto sorted_w = mx::take_along_axis(sel.weights, ord, -1);
+
+        auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+        auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sorted_idx, true, gs, w13_bits);
+        auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sorted_idx, true, gs, w13_bits);
+        auto act_ref = vf::dsv41::swiglu_clamped(g_ref, u_ref, swiglu_limit);
+        auto wact_ref = mx::astype(
+            mx::multiply(act_ref, mx::expand_dims(mx::expand_dims(sorted_w, -1), -1)),
+            mx::bfloat16);
+
+        array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
+            x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit);
+        const std::string tag = std::string(label) + "_W1";
+        require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid_wact");
+
+        // 2. Full moe_forward_routed (unsorted selection -> sort -> fused vs stock -> moe_sum).
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        const uint64_t calls_before = vf::dsv41::moe_fused::calls;
+        auto fused_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        require_true(vf::dsv41::moe_fused::calls == calls_before + 1,
+                     tag + " did not invoke fused MoE kernel");
+
+        setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+        const uint64_t calls_off = vf::dsv41::moe_fused::calls;
+        auto stock_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        require_true(vf::dsv41::moe_fused::calls == calls_off,
+                     tag + " VESPERFORGE_DSV41_MOE_FUSED=0 did not bypass fused MoE");
+
+        require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
+    }
+
+    weights.tensors.clear();
+    mx::clear_cache();
+    std::printf("PASS [%s]: W=1 mid BF16 + final moe_routed 0-ULP\n", label);
+}
+
+// Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
+// position including bits 30..31, plus w2 V16 (inter % 512 == 0) and limit=0/7.
+void run_exhaustive_codes_and_guards() {
+    constexpr int num_experts = 16;
+    constexpr int hidden = 512;
+    constexpr int inter = 512;
+    constexpr int topk = 6;
+    constexpr int gs = 64;
+
+    for (auto [w13_bits, w2_bits, lim] : std::vector<std::tuple<int, int, float>>{
+             {2, 3, 7.0f}, {3, 3, 10.0f}, {2, 2, 0.0f}}) {
+        vf::Weights weights;
+        const std::string ffn = "layer.ffn";
+        const std::string ep = ffn + ".experts";
+
+        auto w1_w = make_exhaustive_packed(num_experts, inter, hidden, w13_bits);
+        auto w1_s = make_sb_bf16({num_experts, inter, hidden / gs}, 61001u + w13_bits);
+        auto w1_b = make_sb_bf16({num_experts, inter, hidden / gs}, 61011u + w13_bits);
+        auto w3_w = make_exhaustive_packed(num_experts, inter, hidden, w13_bits);
+        auto w3_s = make_sb_bf16({num_experts, inter, hidden / gs}, 61021u + w13_bits);
+        auto w3_b = make_sb_bf16({num_experts, inter, hidden / gs}, 61031u + w13_bits);
+        auto w2_w = make_exhaustive_packed(num_experts, hidden, inter, w2_bits);
+        auto w2_s = make_sb_bf16({num_experts, hidden, inter / gs}, 61041u + w2_bits);
+        auto w2_b = make_sb_bf16({num_experts, hidden, inter / gs}, 61051u + w2_bits);
+        mx::eval(w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, w2_w, w2_s, w2_b);
+
+        auto attach = [&](const std::string& key, array w, array s, array b, int bits) {
+            weights.tensors.emplace(key + ".weight", std::move(w));
+            weights.tensors.emplace(key + ".scales", std::move(s));
+            weights.tensors.emplace(key + ".biases", std::move(b));
+            weights.overrides.emplace(key, vf::Quant{gs, bits});
+            weights.modes.emplace(key, vf::QuantMode::affine);
+        };
+        attach(ep + ".w1", w1_w, w1_s, w1_b, w13_bits);
+        attach(ep + ".w3", w3_w, w3_s, w3_b, w13_bits);
+        attach(ep + ".w2", w2_w, w2_s, w2_b, w2_bits);
+        add_shared_experts(weights, ffn + ".shared_experts", hidden, inter, 62000u + w13_bits);
+
+        vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
+        cfg.hidden_size = hidden;
+        cfg.moe_inter_dim = inter;
+        cfg.moe_experts = num_experts;
+        cfg.moe_topk = topk;
+        cfg.swiglu_limit = lim;
+
+        {
+            constexpr int width = 1;
+            auto x = make_distinct_lanes_bf16(width, hidden, 63019u);
+            auto sel = make_unsorted_routes(width, topk, num_experts, OverlapKind::partial_random, 64001u);
+            mx::eval(x);
+
+            auto ord = mx::argsort(sel.indices, -1);
+            auto sidx = mx::take_along_axis(sel.indices, ord, -1);
+            auto sw = mx::take_along_axis(sel.weights, ord, -1);
+
+            auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
+            auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidx, true, gs, w13_bits);
+            auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidx, true, gs, w13_bits);
+            auto act_ref = vf::dsv41::swiglu_clamped(g_ref, u_ref, lim);
+            auto wact_ref = mx::astype(
+                mx::multiply(act_ref, mx::expand_dims(mx::expand_dims(sw, -1), -1)),
+                mx::bfloat16);
+
+            array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sidx, sw, w13_bits, lim);
+            const std::string tag = "exhaustive_b" + std::to_string(w13_bits) + "_" +
+                                    std::to_string(w2_bits) + "_W1";
+            require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid");
+
+            auto fused = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+            setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+            auto stock = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+            unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+            require_zero_diff(compare_bf16(stock, fused), tag + "_final");
+        }
+
+        // Guard test: multi-lane widths W = 2..5 must decline fused W=1 path and stay on stock.
+        for (int multi_w : {2, 3, 4, 5}) {
+            auto xm = make_distinct_lanes_bf16(multi_w, hidden, 65000u + static_cast<uint64_t>(multi_w));
+            auto selm = make_unsorted_routes(multi_w, topk, num_experts, OverlapKind::partial_random,
+                                             65010u + static_cast<uint32_t>(multi_w));
+            auto ordm = mx::argsort(selm.indices, -1);
+            auto sidxm = mx::take_along_axis(selm.indices, ordm, -1);
+            auto swm = mx::take_along_axis(selm.weights, ordm, -1);
+            require_true(!vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim).has_value(),
+                         "W >= 2 must decline fused W=1 MoE decode path");
+        }
+
+        // Guard test: non-contiguous sliced W=1 input must still match 0-ULP.
+        auto x_pad = make_distinct_lanes_bf16(1, hidden + 32, 65003u);
+        auto x_slice = mx::slice(x_pad, {0, 8}, {1, hidden + 8});
+        auto sel1 = make_unsorted_routes(1, topk, num_experts, OverlapKind::partial_random, 65004u);
+        mx::eval(x_pad);
+        const uint64_t slice_before = vf::dsv41::moe_fused::calls;
+        auto fused_slice = vf::dsv41::moe_forward_routed(x_slice, sel1, weights, ffn, cfg, false, 1);
+        require_true(vf::dsv41::moe_fused::calls == slice_before + 1, "non_contiguous_slice_w1 did not use fused path");
+        setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
+        auto stock_slice = vf::dsv41::moe_forward_routed(x_slice, sel1, weights, ffn, cfg, false, 1);
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        require_zero_diff(compare_bf16(stock_slice, fused_slice), "non_contiguous_slice_w1");
+
+        weights.tensors.clear();
+        mx::clear_cache();
+    }
+    std::printf("PASS [exhaustive_codes_and_guards]: all 2-bit/3-bit codes + bits 30..31 + V16 w2 + guards 0-ULP\n");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        run_exhaustive_codes_and_guards();
+        run_production_type_suite("prod_type23_lim7", 2, 3, 7.0f);
+        run_production_type_suite("prod_type33_lim10", 3, 3, 10.0f);
+        std::printf("ALL native_dsv41_moe_fused TESTS PASSED (0-ULP)\n");
+        return 0;
+    } catch (const std::exception& err) {
+        std::fprintf(stderr, "ERROR: %s\n", err.what());
+        return 1;
+    }
+}

@@ -8,6 +8,7 @@
 
 #include "deepseek41_attention.hpp"
 #include "deepseek41_engram.hpp"
+#include "dsv41_moe_fused.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -727,6 +728,9 @@ inline Array moe_forward_routed(const Array& x,
         auto weighted_act = swiglu_clamped_weighted_bf16_gpu(g, u, w_sorted, cfg.swiglu_limit);
         auto down_sorted = decode_expert(weights, weighted_act, ids, ep + ".w2", true);
         down = mx::reshape(mx::take(mx::squeeze(down_sorted, 1), inv, 0), {n, topk, dim});
+    } else if (auto fused = moe_fused::project_routed(x, sorted_idx, sorted_w, weights, ep,
+                                                      cfg.swiglu_limit)) {
+        down = std::move(*fused);
     } else {
         auto x_exp = mx::expand_dims(mx::expand_dims(x, 1), 2);
         auto g = decode_expert(weights, x_exp, sorted_idx, ep + ".w1");

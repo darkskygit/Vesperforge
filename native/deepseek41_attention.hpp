@@ -13,6 +13,7 @@
 
 #include "deepseek41_state.hpp"
 #include "deepseek41_profile.hpp"
+#include "deepseek41_quant.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2527,7 +2528,8 @@ inline Array attention_output_proj_cohort(const Array& o_all,
                                           const Weights& weights,
                                           const std::string& attn_prefix,
                                           const Config& cfg,
-                                          bool exact_lanes) {
+                                          bool exact_lanes,
+                                          std::optional<Woa8Policy> woa8_policy = std::nullopt) {
     const int total_n = o_all.shape(0);
     const int heads_per_group = cfg.num_heads / cfg.o_groups;
     const int group_in_dim = heads_per_group * cfg.head_dim;
@@ -2537,14 +2539,30 @@ inline Array attention_output_proj_cohort(const Array& o_all,
 
     Array o_proj(0.0f);
     if (weights.has(attn_prefix + ".wo_a.scales")) {
+        const auto qparams = weights.quant(attn_prefix + ".wo_a");
+        const auto qmode = weights.mode(attn_prefix + ".wo_a");
+        const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
+        const auto& s_raw = weights.get(attn_prefix + ".wo_a.scales");
+        if (qmode == QuantMode::mxfp8 && qparams.group_size == 32 && qparams.bits == 8 &&
+            !weights.biases(attn_prefix + ".wo_a").has_value()) {
+            if (woa8_policy.has_value()) {
+                Woa8Route route = Woa8Route::dequant_bf16_fallback;
+                auto out = woa8_dispatch(o, w_raw, s_raw, cfg.o_groups, cfg.o_lora_rank,
+                                         group_in_dim, exact_lanes, *woa8_policy, &route);
+                if (auto* profile = decode_profile) {
+                    const char* tag = route == Woa8Route::gemv_q8_to_bf16
+                        ? "dsv41_woa8_gemv"
+                        : (route == Woa8Route::mxfp8_qmm_prefill ? "woa8_mxfp8_qmm"
+                                                                 : "woa8_deq_matmul");
+                    profile->projection(weights, attn_prefix + ".wo_a", o_g, tag);
+                }
+                return decode_linear(weights, out, attn_prefix + ".wo_b", exact_lanes);
+            }
+        }
         if (auto* profile = decode_profile) {
             profile->projection(weights, attn_prefix + ".wo_a", o_g, "stock_qmv");
         }
-        const auto qparams = weights.quant(attn_prefix + ".wo_a");
-        const auto qmode = weights.mode(attn_prefix + ".wo_a");
         const auto* mname = mode_name(qmode);
-        const auto& w_raw = weights.get(attn_prefix + ".wo_a.weight");
-        const auto& s_raw = weights.get(attn_prefix + ".wo_a.scales");
         auto w_g = mx::reshape(w_raw, {cfg.o_groups, cfg.o_lora_rank, w_raw.shape(-1)});
         auto s_g = mx::reshape(s_raw, {cfg.o_groups, cfg.o_lora_rank, s_raw.shape(-1)});
         std::optional<Array> b_g;

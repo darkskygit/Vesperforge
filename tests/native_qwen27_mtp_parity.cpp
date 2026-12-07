@@ -14,12 +14,15 @@
 // Build with the same MLX installation as the release binary:
 //   c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_qwen27_mtp_parity.cpp \
-//     native/text.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//     native/text.cpp native/deepseek41.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -o target/native_qwen27_mtp_parity
 //   target/native_qwen27_mtp_parity WORK_DIR
 // Run once with VESPERFORGE_BATCH_ROW_EXACT_QMV=1 and once without it.
 
 #include <mlx/mlx.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -48,8 +51,8 @@ int vf_text_model_new(const uint8_t* plan, size_t layers, uint32_t eos, size_t t
 void vf_text_model_free(void* model) noexcept;
 int vf_text_quantization(void* model, const char* name, int group_size, int bits, int mode,
                          char* error, size_t capacity) noexcept;
-int vf_text_load_shard(void* model, const char* path, const char* const* names, size_t count,
-                       char* error, size_t capacity) noexcept;
+int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
+                       size_t count, char* error, size_t capacity) noexcept;
 int vf_text_model_check(void* model, char* error, size_t capacity) noexcept;
 int vf_text_session_new(const void* model, void** output, char* error, size_t capacity) noexcept;
 void vf_text_session_free(void* session) noexcept;
@@ -208,7 +211,13 @@ struct Model {
                   "quantization");
         }
         check(vf_text_mtp_request(handle, error, sizeof error), "mtp request");
-        check(vf_text_load_shard(handle, path.c_str(), nullptr, 0, error, sizeof error), "load");
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("open " + path);
+        }
+        const int loaded = vf_text_load_shard(handle, fd, path.c_str(), nullptr, 0, error, sizeof error);
+        ::close(fd);
+        check(loaded, "load");
         check(vf_text_model_check(handle, error, sizeof error), "check");
     }
     ~Model() { vf_text_model_free(handle); }
@@ -417,6 +426,49 @@ int main(int argc, char** argv) {
             std::printf("{\"case\":\"%s\",\"pass\":%s,\"stop\":%d,\"expected_stop\":%d,\"steps\":%d}\n",
                         s.name, ok ? "true" : "false", out.stop, expected_stop, out.steps);
             pass &= ok;
+        }
+        // Verify vf_text_load_shard materializes BF16 and packed weights before returning:
+        // overwriting the shard file in place before the first forward pass must keep 0-ULP logits.
+        {
+            Model frozen(path, overrides);
+            const int rw = ::open(path.c_str(), O_RDWR);
+            if (rw < 0) {
+                throw std::runtime_error("reopen for overwrite " + path);
+            }
+            uint64_t header_len = 0;
+            if (::pread(rw, &header_len, sizeof(header_len), 0) != sizeof(header_len)) {
+                ::close(rw);
+                throw std::runtime_error("read header length " + path);
+            }
+            const off_t data_start = static_cast<off_t>(8 + header_len);
+            struct stat st {};
+            if (::fstat(rw, &st) != 0 || st.st_size <= data_start) {
+                ::close(rw);
+                throw std::runtime_error("stat shard " + path);
+            }
+            const size_t payload_len = static_cast<size_t>(st.st_size - data_start);
+            std::vector<uint8_t> zeros(std::min<size_t>(payload_len, 1u << 20), 0x5au);
+            size_t done = 0;
+            while (done < payload_len) {
+                const size_t chunk = std::min(zeros.size(), payload_len - done);
+                if (::pwrite(rw, zeros.data(), chunk, data_start + static_cast<off_t>(done)) !=
+                    static_cast<ssize_t>(chunk)) {
+                    ::close(rw);
+                    throw std::runtime_error("overwrite shard " + path);
+                }
+                done += chunk;
+            }
+            ::close(rw);
+
+            const auto frozen_ref = serial(frozen, prompt);
+            bool frozen_ok = frozen_ref.tokens == ref.tokens &&
+                             frozen_ref.logits.size() == ref.logits.size();
+            for (size_t i = 0; frozen_ok && i < ref.logits.size(); ++i) {
+                frozen_ok &= same_bits(frozen_ref.logits[i].data(), ref.logits[i].data());
+            }
+            std::printf("{\"case\":\"post_load_overwrite_materialized\",\"pass\":%s}\n",
+                        frozen_ok ? "true" : "false");
+            pass &= frozen_ok;
         }
         std::filesystem::remove(path);
         uint64_t shared[5];

@@ -21,6 +21,7 @@ namespace mx = mlx::core;
 using Array = mx::array;
 
 inline thread_local uint64_t calls = 0;
+inline thread_local uint64_t woa8_calls = 0;
 
 // Set VESPERFORGE_DSV41_BF16_GEMV=0 to fall back to stock MLX matmul.
 inline bool enabled() {
@@ -288,6 +289,186 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
     ++calls;
     return kernel(
         {x_contig, w},
+        {{lanes, groups * n}},
+        {mx::bfloat16},
+        {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(groups)},
+        {static_cast<uint32_t>(32 * sg), 1u, 1u},
+        {{"SG", sg}, {"RPS", rps}, {"W_LANES", lanes}, {"GROUPS", groups}, {"K_IN", k}, {"N_OUT", n}},
+        std::nullopt,
+        false,
+        {})[0];
+}
+
+// Metal 3.1 and 3.2 portable E4M3 and E8M0 register dequantization helpers.
+inline constexpr const char* kWoa8GemvHeader = R"metal(
+inline float4 woa_decode_e4m3x4_f(uint32_t word) {
+    const uchar4 b = as_type<uchar4>(word);
+    const ushort4 v = ushort4(b & uchar4(0x7Fu));
+    const ushort4 sign_bit = ushort4(b & uchar4(0x80u)) << 8;
+    const ushort4 u = (v << 7) | (((v + ushort4(1)) >> 7) << 14) | sign_bit;
+    return float4(as_type<half4>(u) * half4(256.0h));
+}
+
+inline float woa_decode_e8m0_f(uint8_t bits) {
+    const uint32_t out = (bits == 0)
+        ? 0x00400000u
+        : (bits == 0xFFu ? 0x7FC00000u : (uint32_t(bits) << 23));
+    return as_type<float>(out);
+}
+)metal";
+
+inline constexpr const char* kWoa8GemvBody = R"metal(
+const int g = int(threadgroup_position_in_grid.z);
+const int sg_id = int(simdgroup_index_in_threadgroup);
+const int lid = int(thread_index_in_simdgroup);
+const int base_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg_id * RPS;
+if (base_row >= N_OUT) return;
+
+const int k4 = K_IN / 4;
+const int k32 = K_IN / 32;
+const size_t x_lane_stride4 = size_t(GROUPS) * size_t(k4);
+const device bfloat4* x_g = (const device bfloat4*)x + size_t(g) * size_t(k4);
+const size_t row0 = size_t(g) * size_t(N_OUT) + size_t(base_row);
+const device uint32_t* w_base = (const device uint32_t*)w + row0 * size_t(k4);
+const device uint8_t* sc_base = (const device uint8_t*)sc + row0 * size_t(k32);
+
+float acc[RPS][W_LANES];
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    #pragma unroll
+    for (int l = 0; l < W_LANES; ++l) {
+        acc[r][l] = 0.0f;
+    }
+}
+
+const int valid_rows = min(RPS, N_OUT - base_row);
+if (valid_rows == RPS) {
+    for (int k = lid; k < k4; k += 32) {
+        float4 xv[W_LANES];
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
+        }
+        const int gcol = k >> 3;
+        #pragma unroll
+        for (int r = 0; r < RPS; ++r) {
+            const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
+            const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
+            const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                acc[r][l] += float(wv.x) * xv[l].x;
+                acc[r][l] += float(wv.y) * xv[l].y;
+                acc[r][l] += float(wv.z) * xv[l].z;
+                acc[r][l] += float(wv.w) * xv[l].w;
+            }
+        }
+    }
+} else {
+    for (int k = lid; k < k4; k += 32) {
+        float4 xv[W_LANES];
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            xv[l] = float4(x_g[size_t(l) * x_lane_stride4 + size_t(k)]);
+        }
+        const int gcol = k >> 3;
+        for (int r = 0; r < valid_rows; ++r) {
+            const uint32_t word = w_base[size_t(r) * size_t(k4) + size_t(k)];
+            const float s = woa_decode_e8m0_f(sc_base[size_t(r) * size_t(k32) + size_t(gcol)]);
+            const bfloat4 wv = bfloat4(woa_decode_e4m3x4_f(word) * s);
+            #pragma unroll
+            for (int l = 0; l < W_LANES; ++l) {
+                acc[r][l] += float(wv.x) * xv[l].x;
+                acc[r][l] += float(wv.y) * xv[l].y;
+                acc[r][l] += float(wv.z) * xv[l].z;
+                acc[r][l] += float(wv.w) * xv[l].w;
+            }
+        }
+    }
+}
+
+#pragma unroll
+for (int r = 0; r < RPS; ++r) {
+    #pragma unroll
+    for (int l = 0; l < W_LANES; ++l) {
+        #pragma unroll
+        for (ushort sn = 16; sn >= 1; sn >>= 1) {
+            acc[r][l] += simd_shuffle_down(acc[r][l], sn);
+        }
+    }
+}
+
+if (lid == 0) {
+    const size_t y_lane_stride = size_t(GROUPS) * size_t(N_OUT);
+    const size_t g_col = size_t(g) * size_t(N_OUT) + size_t(base_row);
+    for (int r = 0; r < valid_rows; ++r) {
+        #pragma unroll
+        for (int l = 0; l < W_LANES; ++l) {
+            y[size_t(l) * y_lane_stride + g_col + size_t(r)] = bfloat(acc[r][l]);
+        }
+    }
+}
+)metal";
+
+inline bool supports_grouped_woa8_wgn(const Array& x_wgn, const Array& w_u32, const Array& sc_u8) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    if (x_wgn.ndim() != 3 || x_wgn.dtype() != mx::bfloat16 ||
+        w_u32.dtype() != mx::uint32 || sc_u8.dtype() != mx::uint8 ||
+        !w_u32.flags().row_contiguous || !sc_u8.flags().row_contiguous) {
+        return false;
+    }
+    const int lanes = x_wgn.shape(0);
+    const int groups = x_wgn.shape(1);
+    const int k = x_wgn.shape(2);
+    if (lanes < 1 || lanes > 4 || groups < 1 || k < 1024 || (k % 128) != 0) {
+        return false;
+    }
+    if (w_u32.ndim() == 2 && sc_u8.ndim() == 2) {
+        return w_u32.shape(0) == sc_u8.shape(0) &&
+               (w_u32.shape(0) % groups) == 0 &&
+               (w_u32.shape(0) / groups) >= 1024 &&
+               w_u32.shape(1) == k / 4 &&
+               sc_u8.shape(1) == k / 32;
+    }
+    if (w_u32.ndim() == 3 && sc_u8.ndim() == 3) {
+        return w_u32.shape(0) == groups && sc_u8.shape(0) == groups &&
+               w_u32.shape(1) == sc_u8.shape(1) && w_u32.shape(1) >= 1024 &&
+               w_u32.shape(2) == k / 4 && sc_u8.shape(2) == k / 32;
+    }
+    return false;
+}
+
+// Grouped register-reconstructed WOA8 -> BF16 GEMV for W = 1..4.
+// Reconstructs exact bfloat4 weights in registers from packed E4M3 codes and
+// 1x32 E8M0 scales and follows the exact BF16 mv reduction tree.
+inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
+                                                     const Array& w_u32,
+                                                     const Array& sc_u8) {
+    if (!supports_grouped_woa8_wgn(x_wgn, w_u32, sc_u8)) {
+        return std::nullopt;
+    }
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_dsv41_woa_q8_to_bf16_gemv",
+        {"x", "w", "sc"},
+        {"y"},
+        kWoa8GemvBody,
+        kWoa8GemvHeader,
+        true);
+
+    const Array x_contig = x_wgn.flags().row_contiguous ? x_wgn : mx::contiguous(x_wgn);
+    const int lanes = x_contig.shape(0);
+    const int groups = x_contig.shape(1);
+    const int k = x_contig.shape(2);
+    const int n = (w_u32.ndim() == 2) ? (w_u32.shape(0) / groups) : w_u32.shape(1);
+    const int sg = (lanes == 1) ? 1 : 2;
+    constexpr int rps = 2;
+    const int rows_per_tg = sg * rps;
+    const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
+    ++woa8_calls;
+    return kernel(
+        {x_contig, w_u32, sc_u8},
         {{lanes, groups * n}},
         {mx::bfloat16},
         {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(groups)},

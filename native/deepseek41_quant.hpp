@@ -1,9 +1,187 @@
 #pragma once
 
+#include "dsv41_bf16_gemv.hpp"
+
 #include <mlx/mlx.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 
 namespace vf::dsv41 {
+
+// Set VESPERFORGE_DSV41_WOA8=0 to keep original BF16 attention output projections.
+inline bool woa8_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_WOA8");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Certified fast-path capabilities for one adopted WOA8 layer on this device.
+struct Woa8Policy {
+    bool allow_gemv_wide_small_m = false;
+    bool allow_mxfp8_prefill = false;
+};
+
+enum class Woa8Route {
+    gemv_q8_to_bf16,
+    mxfp8_qmm_prefill,
+    dequant_bf16_fallback,
+};
+
+// Stock BF16 oracle matching attention_output_proj_cohort's BF16 branch.
+inline mlx::core::array woa8_stock_bf16_reference(const mlx::core::array& o_wgn,
+                                                  const mlx::core::array& w_bf16_2d,
+                                                  int o_groups,
+                                                  int o_lora_rank,
+                                                  int group_in_dim,
+                                                  bool exact_lanes,
+                                                  mlx::core::StreamOrDevice stream = {}) {
+    namespace mx = mlx::core;
+    const int total_n = o_wgn.shape(0);
+    auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
+    auto woa = mx::reshape(w_bf16_2d, {o_groups, o_lora_rank, group_in_dim}, stream);
+    auto woa_t = mx::transpose(woa, {0, 2, 1}, stream);
+    auto o_proj = exact_lanes
+        ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2, stream),
+                                 mx::expand_dims(woa_t, 1, stream), stream),
+                      2, stream)
+        : mx::matmul(o_g, woa_t, stream);
+    return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
+                       {total_n, o_groups * o_lora_rank}, stream);
+}
+
+// Single shared 3-tier 0-ULP WOA8 dispatch used by both the load-time probe
+// and runtime attention output projection.
+//
+// Inputs:
+//   o_wgn: [M, G, K] bfloat16 activations
+//   w_2d:  [G * N, K / 4] uint32 packed E4M3 weights
+//   s_2d:  [G * N, K / 32] uint8 E8M0 scales
+// Output:
+//   [M, G * N] bfloat16
+inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
+                                      const mlx::core::array& w_2d,
+                                      const mlx::core::array& s_2d,
+                                      int o_groups,
+                                      int o_lora_rank,
+                                      int group_in_dim,
+                                      bool exact_lanes,
+                                      Woa8Policy policy,
+                                      Woa8Route* route_out = nullptr,
+                                      mlx::core::StreamOrDevice stream = {}) {
+    namespace mx = mlx::core;
+    const int total_n = o_wgn.shape(0);
+    const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
+    const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
+
+    // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..4.
+    const bool use_gemv =
+        (exact_lanes && total_n >= 1 && total_n <= 4) ||
+        (!exact_lanes &&
+         (total_n == 1 || (policy.allow_gemv_wide_small_m && total_n >= 2 && total_n <= 4)));
+    if (use_gemv) {
+        if (auto out = bf16_gemv::project_grouped_woa8_wgn(o_wgn, w_c, s_c)) {
+            if (route_out) *route_out = Woa8Route::gemv_q8_to_bf16;
+            return *out;
+        }
+    }
+
+    auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
+
+    // Tier 2: native MLX mxfp8 quantized_matmul for M >= 32 prefill when certified 0-ULP.
+    if (!exact_lanes && total_n >= 32 && policy.allow_mxfp8_prefill) {
+        auto w_g = mx::reshape(w_c, {o_groups, o_lora_rank, group_in_dim / 4}, stream);
+        auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
+        auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
+                                           32, 8, "mxfp8", stream);
+        if (route_out) *route_out = Woa8Route::mxfp8_qmm_prefill;
+        return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
+                           {total_n, o_groups * o_lora_rank}, stream);
+    }
+
+    // Tier 3: exact BF16 dequantize + stock BF16 matmul fallback.
+    auto w_bf16 = mx::dequantize(w_c, s_c, std::nullopt, 32, 8, "mxfp8",
+                                 std::nullopt, mx::bfloat16, stream);
+    auto woa = mx::reshape(w_bf16, {o_groups, o_lora_rank, group_in_dim}, stream);
+    auto woa_t = mx::transpose(woa, {0, 2, 1}, stream);
+    auto o_proj = exact_lanes
+        ? mx::squeeze(mx::matmul(mx::expand_dims(o_g, 2, stream),
+                                 mx::expand_dims(woa_t, 1, stream), stream),
+                      2, stream)
+        : mx::matmul(o_g, woa_t, stream);
+    if (route_out) *route_out = Woa8Route::dequant_bf16_fallback;
+    return mx::reshape(mx::transpose(o_proj, {1, 0, 2}, stream),
+                       {total_n, o_groups * o_lora_rank}, stream);
+}
+
+// Verify full-array BF16 weight roundtrip and certify 0-ULP WOA8 policy through
+// the exact same woa8_dispatch path used at runtime.
+template <typename ProbeFn>
+inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packed,
+                                                   const mlx::core::array& scales,
+                                                   const mlx::core::array& source_bf16,
+                                                   int o_groups,
+                                                   int o_lora_rank,
+                                                   int group_in_dim,
+                                                   ProbeFn&& make_probe,
+                                                   mlx::core::StreamOrDevice stream = {}) {
+    namespace mx = mlx::core;
+    const int rows = o_groups * o_lora_rank;
+    if (source_bf16.dtype() != mx::bfloat16 || packed.dtype() != mx::uint32 ||
+        scales.dtype() != mx::uint8 || group_in_dim <= 0 || (group_in_dim % 32) != 0 ||
+        source_bf16.shape() != mx::Shape{rows, group_in_dim} ||
+        packed.shape() != mx::Shape{rows, group_in_dim / 4} ||
+        scales.shape() != mx::Shape{rows, group_in_dim / 32}) {
+        return std::nullopt;
+    }
+
+    auto same_bits = [&](const mx::array& a, const mx::array& b) {
+        auto ac = a.flags().row_contiguous ? a : mx::contiguous(a, false, stream);
+        auto bc = b.flags().row_contiguous ? b : mx::contiguous(b, false, stream);
+        return mx::array_equal(mx::view(ac, mx::uint16, stream),
+                               mx::view(bc, mx::uint16, stream),
+                               false, stream).item<bool>();
+    };
+
+    // Step 1: full-array bit-exact weight reconstruction check.
+    auto unpacked = mx::dequantize(packed, scales, std::nullopt, 32, 8, "mxfp8",
+                                   std::nullopt, mx::bfloat16, stream);
+    if (!same_bits(source_bf16, unpacked)) {
+        return std::nullopt;
+    }
+
+    auto matches = [&](int width, bool exact_lanes, Woa8Policy pol) {
+        auto probe = make_probe(width);
+        auto ref = woa8_stock_bf16_reference(probe, source_bf16, o_groups, o_lora_rank,
+                                             group_in_dim, exact_lanes, stream);
+        auto got = woa8_dispatch(probe, packed, scales, o_groups, o_lora_rank,
+                                 group_in_dim, exact_lanes, pol, nullptr, stream);
+        return same_bits(ref, got);
+    };
+
+    // Step 2: probe optional fast paths on this device and shape.
+    Woa8Policy policy{};
+    policy.allow_gemv_wide_small_m =
+        matches(2, false, Woa8Policy{true, false}) &&
+        matches(4, false, Woa8Policy{true, false});
+    policy.allow_mxfp8_prefill =
+        matches(32, false, Woa8Policy{false, true}) &&
+        matches(65, false, Woa8Policy{false, true});
+
+    // Step 3: verify decode (exact_lanes = true/false) and prefill through woa8_dispatch.
+    for (int width : {1, 2, 3, 4}) {
+        if (!matches(width, true, policy)) {
+            return std::nullopt;
+        }
+    }
+    for (int width : {1, 4, 16, 32, 65}) {
+        if (!matches(width, false, policy)) {
+            return std::nullopt;
+        }
+    }
+    return policy;
+}
 
 // Packed E4M3 codes and one E8M0 exponent per 32 input columns.
 struct Woa8View {

@@ -287,7 +287,7 @@ fn cli_cold_restore_and_four_stream_output_match() {
 
 
 #[test]
-fn exact_cohort_shares_long_chunks_and_isolates_short_tails() {
+fn exact_cohort_advances_one_lane_at_a_time() {
     let (fixture, _) = Fixture::new();
     let model = TextModel::load_batch(&fixture.0).unwrap();
     let prompts: Vec<Vec<u32>> = (0..4)
@@ -318,9 +318,12 @@ fn exact_cohort_shares_long_chunks_and_isolates_short_tails() {
         model.prefill_cohort(&mut lanes.iter_mut().collect::<Vec<_>>()).unwrap()
     };
 
-    for step in run(&mut cohort) {
-        assert_eq!(step.chunks, [256]);
-        assert_eq!(step.seed, None);
+    // Long chunks and short tails run alone, so the state matches an independent prefill.
+    for i in 0..cohort.len() {
+        let steps = run(&mut cohort[i..]);
+        assert_eq!(steps[0].chunks, [256]);
+        assert!(steps.iter().all(|step| step.seed.is_none()));
+        assert!(steps[1..].iter().all(|step| step.chunks.is_empty()));
     }
     for (batched, single) in cohort.iter_mut().zip(&mut independent) {
         assert_eq!(single.prefill_step_greedy().unwrap(), None);

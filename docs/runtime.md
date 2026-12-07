@@ -42,9 +42,8 @@ hold that keeps ready lanes waiting for a sibling.
   greedy lanes decode in one batched step that reads each weight once. Sampled
   and constrained lanes read one row each through the sampling readout.
 - Prefill runs up to four greedy `auto` lanes of one prefill plan as one ragged
-  cohort. DeepSeek-V4.1 also groups greedy `exact` lanes whose next chunks have
-  at least 128 tokens. Other `exact` chunks, sampled or constrained lanes and
-  lone lanes run individually. Every lane follows the model's chunk grid.
+  cohort. `exact` lanes, sampled or constrained lanes and lone lanes run
+  individually on every model. Every lane follows the model's chunk grid.
 - The model loads for the configured lane count, so batch kernels are chosen
   before the load-time prewarm.
 

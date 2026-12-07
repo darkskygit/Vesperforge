@@ -3,8 +3,9 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{self, Read},
+    io,
     ops::Range,
+    os::unix::fs::FileExt,
 };
 
 use serde::Deserialize;
@@ -29,7 +30,9 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    pub(crate) fn read(file: &mut File) -> io::Result<Self> {
+    /// Read the header with positional reads, so descriptors that share a file offset can
+    /// read it concurrently.
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(invalid("safetensors input is not a regular file"));
@@ -37,7 +40,7 @@ impl Header {
         let file_len = usize::try_from(metadata.len())
             .map_err(|_| invalid("file too large for this address space"))?;
         let mut length = [0; 8];
-        file.read_exact(&mut length)?;
+        file.read_exact_at(&mut length, 0)?;
         let length = usize::try_from(u64::from_le_bytes(length))
             .map_err(|_| invalid("invalid safetensors header length"))?;
         if length == 0 || length >= MAX_HEADER || 8 + length > file_len {
@@ -45,7 +48,7 @@ impl Header {
         }
         let data_start = 8 + length;
         let mut json = vec![0; length];
-        file.read_exact(&mut json)?;
+        file.read_exact_at(&mut json, 8)?;
         let mut entries: BTreeMap<_, _> = serde_json::from_slice(&json)?;
         entries.remove("__metadata__");
         Ok(Self {

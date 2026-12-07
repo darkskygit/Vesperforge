@@ -52,10 +52,17 @@ everywhere.
 | Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, sharded), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
-| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3`-bit (`g64`), `mxfp8`/`mxfp4` (`g32`), or `BF16` SafeTensors |
+| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3`-bit (`g64`), `mxfp8`/`mxfp4` (`g32`), or `BF16` SafeTensors, each with the mixed Engram layout below |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
+
+Every DeepSeek-V4.1-Flash checkpoint, including a `BF16` one, needs packed
+Engram tensors. For each Engram layer, the main shards hold the `mxfp8`
+projection `engram.wkv.weight` (`U32`) with `engram.wkv.scales` (`U8`), and the
+sidecar shards under `engram/` hold the table `engram.embed.weight` (`F8_E4M3`)
+with `engram.embed.scale` (`F8_E8M0`). A checkpoint that stores these tensors as
+`BF16` does not load.
 
 Fused Metal and M5 NAX kernels accelerate `4-bit` and `8-bit` profiles across
 `g32`, `g64` and `g128` group sizes, while other valid MLX `affine` settings
@@ -98,8 +105,8 @@ notes.
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| DeepSeek-V4.1-Flash | 200K | 1 | 1,327.0 | 23.41 | 211.45 | — | — | — |
-| DeepSeek-V4.1-Flash | 200K | 4 | 1,358.5 | 50.61 (55.24) | 216.94 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 1 | 1,333.0 | 24.68 | 210.14 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 4 | 1,410.6 | 52.10 (56.39) | 215.36 | — | — | — |
 | Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |
 | Qwen3.8-27B | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 | 833.1 | 5.21 (21.90) | 105.61 |
 
@@ -228,13 +235,16 @@ reasoning mode and `--dry-run` renders and tokenizes without loading weights.
 `--context-cache DIR` restores the longest cached prefix of a text prompt from
 `DIR` and stores the new prefix there, so a repeated or extended prompt skips
 the prefill of its cached part with the same output bits.
+Replace a checkpoint file with an atomic rename while a model runs. Writing into
+a file that the model streams makes every later request fail until a restart.
 
 ### Concurrent streams
 
 `--requests` reads one JSON object per line and serves them on 1, 2 or 4
 stream slots. Each request needs a unique `id` and either `prompt` or
-`prompt_ids`; `system`, `thinking`, `max_tokens`, `ignore_eos`, `precision`
-and `contract` are optional.
+`prompt_ids`. The fields `system`, `thinking`, `max_tokens`, `ignore_eos`,
+`precision`, `contract` and `warmup` are optional. A request with
+`"warmup": true` stays out of the `timed_*` fields of the summary.
 
 ```sh
 printf '%s\n' \

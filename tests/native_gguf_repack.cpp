@@ -11,6 +11,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace mx = mlx::core;
@@ -563,9 +564,117 @@ void abi_cache() {
 }
 #endif
 
+void pinned_fd_aligned_nocache_parity() {
+    std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+    if (!file) throw std::runtime_error("could not create pinned reader temp file");
+    const size_t total = (5u << 20) + 1973;  // > 4 MiB bounce chunk + non-page-aligned tail
+    std::vector<char> ref(total);
+    for (size_t i = 0; i < total; ++i) {
+        ref[i] = static_cast<char>((i * 131 + (i >> 7) + 17) & 0xff);
+    }
+    if (std::fwrite(ref.data(), 1, ref.size(), file.get()) != ref.size() ||
+        std::fflush(file.get()) != 0) {
+        throw std::runtime_error("could not write pinned reader temp file");
+    }
+    vf::PinnedFdReader reader(fileno(file.get()), "aligned-nocache-test", true);
+    const std::array<std::pair<size_t, size_t>, 8> cases{{
+        {0, 0},
+        {0, 1},
+        {3, 67},
+        {16381, 13},
+        {16384, 32768},
+        {47239, (4u << 20) + 5123},
+        {total - 19, 19},
+        {0, total},
+    }};
+    for (const auto& [off, len] : cases) {
+        std::vector<char> got(len, 0);
+        reader.read(got.data(), len, off);
+        if (len > 0 && std::memcmp(got.data(), ref.data() + off, len) != 0) {
+            throw std::runtime_error("PinnedFdReader aligned bounce mismatch");
+        }
+    }
+    bool threw = false;
+    try {
+        std::array<char, 8> extra{};
+        reader.read(extra.data(), extra.size(), total - 4);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    require(threw, "PinnedFdReader aligned bounce rejects out-of-bounds read");
+
+    // Verify 3 GiB direct chunking stays 16 KiB-aligned across calls without allocating 3 GiB,
+    // and that an unaligned short read immediately delegates the remainder to the bounce fallback.
+    constexpr size_t kPage = vf::PinnedFdReader::kPage;
+    constexpr size_t kThreeGib = 3ull << 30;
+    char* const aligned_ptr = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x100000000ull));
+    require(vf::PinnedFdReader::is_aligned_direct_io(aligned_ptr, kThreeGib, kPage, kThreeGib + kPage),
+            "3 GiB aligned direct I/O recognized");
+    require(!vf::PinnedFdReader::is_aligned_direct_io(aligned_ptr + 4096, kPage, kPage, kThreeGib),
+            "4 KiB-only pointer rejected by 16 KiB direct I/O check");
+    {
+        std::vector<std::tuple<std::uintptr_t, size_t, size_t>> calls;
+        size_t fallback_calls = 0;
+        vf::PinnedFdReader::read_direct_nocache_loop(
+            aligned_ptr, kThreeGib, kPage,
+            [&](char* dst, size_t len, size_t off) -> ssize_t {
+                calls.emplace_back(reinterpret_cast<std::uintptr_t>(dst), len, off);
+                return static_cast<ssize_t>(len);
+            },
+            [&](char*, size_t, size_t) { ++fallback_calls; },
+            "virtual-3gib");
+        require(calls.size() == 2 && fallback_calls == 0, "3 GiB splits into 2 aligned direct calls");
+        for (const auto& [ptr, len, off] : calls) {
+            require((ptr & (kPage - 1)) == 0 && (len & (kPage - 1)) == 0 && (off & (kPage - 1)) == 0,
+                    "every 3 GiB direct pread chunk keeps 16 KiB pointer, length and offset alignment");
+        }
+        require(std::get<1>(calls[0]) + std::get<1>(calls[1]) == kThreeGib, "3 GiB chunks cover full span");
+    }
+    {
+        size_t direct_calls = 0;
+        std::tuple<std::uintptr_t, size_t, size_t> fb{0, 0, 0};
+        size_t fallback_calls = 0;
+        const size_t total_len = 4 * kPage;
+        const size_t short_got = kPage + 777;
+        vf::PinnedFdReader::read_direct_nocache_loop(
+            aligned_ptr, total_len, 2 * kPage,
+            [&](char*, size_t, size_t) -> ssize_t {
+                ++direct_calls;
+                return static_cast<ssize_t>(short_got);
+            },
+            [&](char* dst, size_t len, size_t off) {
+                ++fallback_calls;
+                fb = {reinterpret_cast<std::uintptr_t>(dst), len, off};
+            },
+            "short-read");
+        require(direct_calls == 1 && fallback_calls == 1,
+                "unaligned short read delegates remainder immediately without unaligned second pread");
+        require(std::get<0>(fb) == reinterpret_cast<std::uintptr_t>(aligned_ptr) + short_got &&
+                    std::get<1>(fb) == total_len - short_got &&
+                    std::get<2>(fb) == 2 * kPage + short_got,
+                "unaligned short read passes exact remaining pointer, length and offset to fallback");
+    }
+    {
+        size_t direct_calls = 0;
+        size_t fallback_calls = 0;
+        vf::PinnedFdReader::read_direct_nocache_loop(
+            aligned_ptr, 4 * kPage, 0,
+            [&](char*, size_t, size_t) -> ssize_t {
+                ++direct_calls;
+                return static_cast<ssize_t>(2 * kPage);
+            },
+            [&](char*, size_t, size_t) { ++fallback_calls; },
+            "aligned-short-read");
+        require(direct_calls == 2 && fallback_calls == 0,
+                "page-aligned short read continues on aligned direct path");
+    }
+    require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
+}
+
 int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        pinned_fd_aligned_nocache_parity();
         linear_blocks();
         superblocks();
         row_layouts();

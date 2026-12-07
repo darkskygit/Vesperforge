@@ -23,18 +23,20 @@ inline void vf_moss_accum_val(
     thread uint& sg_nf,
     thread int64_t& sg_sum_log2,
     thread int64_t& sg_nz_count) {
-    if (!isfinite(v)) {
+    const uint bits = as_type<uint>(v);
+    const uint abs_bits = bits & 0x7FFFFFFFu;
+    if ((abs_bits & 0x7F800000u) == 0x7F800000u) {
         sg_nf = 1u;
         return;
     }
-    const float av = fabs(v);
-    r_max = fmax(r_max, av);
-    if (av > 0.0f) {
-        const uint bits = as_type<uint>(av);
-        const uint exp_bits = (bits >> 23) & 0xFFu;
+    if (abs_bits != 0u) {
+        const uint exp_bits = abs_bits >> 23;
         const int ilog2 = (exp_bits == 0u) ? -127 : (int(exp_bits) - 127);
         sg_sum_log2 += int64_t(ilog2);
         sg_nz_count += 1;
+        if (exp_bits != 0u) {
+            r_max = fmax(r_max, as_type<float>(abs_bits));
+        }
     }
 }
 )metal";
@@ -166,7 +168,14 @@ inline constexpr auto finalize_meta_source = R"metal(
         meta[3] = -1;
         return;
     }
-    if (amax == 0.0f || total_nz == 0) {
+    if (amax == 0.0f) {
+        if (total_nz > 0) {
+            meta[0] = 0;
+            meta[1] = 0;
+            meta[2] = 0;
+            meta[3] = -1;
+            return;
+        }
         meta[0] = 0;
         meta[1] = 1;
         meta[2] = -110;

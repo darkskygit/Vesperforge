@@ -654,12 +654,14 @@ pub(crate) async fn start(
     {
         prepared = tokio::task::spawn_blocking(move || {
             if let Some(snapshots) = prepared.lane.open.snapshots.as_mut() {
-                snapshots.load_restored();
+                snapshots
+                    .load_restored()
+                    .map_err(|error| crate::native::weights_changed(&error))?;
             }
-            prepared
+            Ok::<_, Fault>(prepared)
         })
         .await
-        .map_err(|_| Fault::internal())?;
+        .map_err(|_| Fault::internal())??;
     }
     if token.is_cancelled() {
         drop(lease);

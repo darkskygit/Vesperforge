@@ -11,6 +11,8 @@
 //   /tmp/native_dsv41_gemv --bench-moe
 //   /tmp/native_dsv41_gemv --woa8-diag
 
+#include "deepseek41.hpp"
+#include "deepseek41_attention.hpp"
 #include "deepseek41_profile.hpp"
 #include "deepseek41_quant.hpp"
 #include "dsv41_bf16_gemv.hpp"
@@ -480,6 +482,256 @@ void test_mxfp8_shapes_parity() {
     std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..4 0-ULP + tail + env toggle\n");
 }
 
+// Exhaustively verify all non-NaN E4M3 codes x 8 E8M0 exponents including e=0
+// BF16 subnormals, signed zero and extreme cancellation against stock BF16.
+void test_woa8_special_codes_parity() {
+    constexpr int groups = 1;
+    constexpr int n = 1024;
+    constexpr int k = 4096;
+    std::vector<uint8_t> codes(static_cast<size_t>(n) * k, 0u);
+    std::vector<uint8_t> scales(static_cast<size_t>(n) * (k / 32), 127u);
+    const uint8_t test_exps[8] = {0u, 1u, 2u, 115u, 120u, 127u, 130u, 135u};
+
+    for (int r = 0; r < n; ++r) {
+        for (int g = 0; g < k / 32; ++g) {
+            scales[static_cast<size_t>(r) * (k / 32) + g] = test_exps[(r + g) % 8];
+        }
+        if (r < 16) {
+            // Stress extreme positive/negative cancellation, signed zeros and e=0 subnormals.
+            for (int c = 0; c < k; ++c) {
+                uint8_t code = 0u;
+                if ((c % 8) == 0) code = 0x7Eu;       // +448.0
+                else if ((c % 8) == 1) code = 0xFEu;  // -448.0
+                else if ((c % 8) == 2) code = 0x00u;  // +0.0
+                else if ((c % 8) == 3) code = 0x80u;  // -0.0
+                else if ((c % 8) == 4) code = 0x01u;  // +min subnormal
+                else if ((c % 8) == 5) code = 0x81u;  // -min subnormal
+                else code = static_cast<uint8_t>((r * 17 + c) & 0x7Eu);
+                codes[static_cast<size_t>(r) * k + c] = code;
+            }
+        } else {
+            for (int c = 0; c < k; ++c) {
+                uint8_t code = static_cast<uint8_t>((r * 31 + c) & 0xFF);
+                if ((code & 0x7Fu) == 0x7Fu) {
+                    code &= 0xFEu;
+                }
+                codes[static_cast<size_t>(r) * k + c] = code;
+            }
+        }
+    }
+
+    auto w_u32 = mx::contiguous(mx::view(array(codes.data(), {n, k}, mx::uint8), mx::uint32));
+    auto sc_u8 = mx::contiguous(array(scales.data(), {n, k / 32}, mx::uint8));
+    auto w_bf16 = mx::contiguous(
+        mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+    mx::eval(w_u32, sc_u8, w_bf16);
+
+    for (int width : {1, 2, 3, 4}) {
+        auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 5100u + static_cast<uint64_t>(width)),
+                             {width, groups, k});
+        mx::eval(x);
+        auto ref = vf::dsv41::woa8_stock_bf16_reference(x, w_bf16, groups, n, k, true);
+        const uint64_t before = vf::dsv41::bf16_gemv::woa8_calls;
+        auto got = vf::dsv41::bf16_gemv::project_grouped_woa8_wgn(x, w_u32, sc_u8);
+        if (!got) {
+            throw std::runtime_error("project_grouped_woa8_wgn declined special_codes shape");
+        }
+        if (vf::dsv41::bf16_gemv::woa8_calls != before + 1) {
+            throw std::runtime_error("woa8_calls did not increment");
+        }
+        require_zero_diff(compare_bf16(ref, *got), "woa8_special_codes_w" + std::to_string(width));
+    }
+
+    mx::clear_cache();
+    std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..4 0-ULP\n");
+}
+
+// Full M-range, transposed-stride, exact_lanes=true/false, probe rejection,
+// and attention_output_proj_cohort 0-ULP regression for 3-tier WOA8 dispatch.
+void test_woa8_dispatch_full_range_parity() {
+    // 1. Production grouped geometry 8 x [1024, 4096] across M in {1..2049}.
+    {
+        constexpr int groups = 8;
+        constexpr int n = 1024;
+        constexpr int k = 4096;
+        auto raw = make_rand_bf16({groups * n, k}, 9501u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        const auto make_probe = [&](int width) {
+            auto pattern = mx::arange(groups * width * k);
+            auto phases = mx::multiply(mx::astype(pattern, mx::float32), array(0.113f));
+            return mx::astype(mx::reshape(mx::sin(phases), {width, groups, k}), mx::bfloat16);
+        };
+        const auto policy_opt = vf::dsv41::woa8_probe_policy(
+            w_u32, sc_u8, w_bf16, groups, n, k, make_probe);
+        if (!policy_opt) {
+            throw std::runtime_error("woa8_probe_policy rejected bit-exact E4M3*E8M0 weights");
+        }
+        const vf::dsv41::Woa8Policy policy = *policy_opt;
+
+        // Verify non-exact BF16 weights are honestly rejected.
+        if (vf::dsv41::woa8_probe_policy(w_u32, sc_u8, raw, groups, n, k, make_probe).has_value()) {
+            throw std::runtime_error("woa8_probe_policy accepted non-exact BF16 weights");
+        }
+
+        // Verify exact_lanes=true for M in {1, 2, 3, 4, 5}, including non-contiguous transposed stride.
+        for (int m : {1, 2, 3, 4, 5}) {
+            auto x_gmk = make_rand_bf16({groups, m, k}, 9600u + static_cast<uint64_t>(m));
+            // Non-contiguous transposed [M, G, K] view exercising real transpose strides.
+            auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
+            mx::eval(x_gmk);
+
+            vf::dsv41::Woa8Route route = vf::dsv41::Woa8Route::dequant_bf16_fallback;
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, true);
+            auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, true, policy, &route);
+            if (m <= 4 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
+                throw std::runtime_error("exact_lanes W<=4 did not route to gemv_q8_to_bf16");
+            }
+            if (m == 5 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
+                throw std::runtime_error("exact_lanes M=5 did not route to dequant_bf16_fallback");
+            }
+            require_zero_diff(compare_bf16(ref, got), "woa8_exact_transposed_m" + std::to_string(m));
+        }
+
+        // Verify exact_lanes=false across M in {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049}.
+        for (int m : {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049}) {
+            auto x_gmk = make_rand_bf16({groups, m, k}, 9700u + static_cast<uint64_t>(m));
+            auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
+            mx::eval(x_gmk);
+
+            vf::dsv41::Woa8Route route = vf::dsv41::Woa8Route::dequant_bf16_fallback;
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, false);
+            auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, false, policy, &route);
+            if (m == 1 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
+                throw std::runtime_error("non-exact M=1 did not route to gemv_q8_to_bf16");
+            }
+            if (m >= 5 && m <= 31 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
+                throw std::runtime_error("5<=M<=31 did not route to dequant_bf16_fallback");
+            }
+            if (m >= 32 && policy.allow_mxfp8_prefill &&
+                route != vf::dsv41::Woa8Route::mxfp8_qmm_prefill) {
+                throw std::runtime_error("M>=32 with certified policy did not route to mxfp8_qmm_prefill");
+            }
+            require_zero_diff(compare_bf16(ref, got), "woa8_prefill_m" + std::to_string(m));
+            mx::clear_cache();
+        }
+
+        // Verify attention_output_proj_cohort uses per-model WOA8 policy via woa8_dispatch
+        // and releases policy state automatically across repeated model load/unload cycles.
+        {
+            vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
+            vf::Weights w_stock;
+            vf::Weights w_woa8;
+            auto wo_b = make_rand_bf16({cfg.hidden_size, groups * n}, 9801u);
+            mx::eval(wo_b);
+            w_stock.tensors.emplace("attn.wo_a.weight", w_bf16);
+            w_stock.tensors.emplace("attn.wo_b.weight", wo_b);
+
+            w_woa8.tensors.emplace("attn.wo_a.weight", w_u32);
+            w_woa8.tensors.emplace("attn.wo_a.scales", sc_u8);
+            w_woa8.overrides.emplace("attn.wo_a", vf::Quant{32, 8});
+            w_woa8.modes.emplace("attn.wo_a", vf::QuantMode::mxfp8);
+            w_woa8.tensors.emplace("attn.wo_b.weight", wo_b);
+
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                vf::dsv41::Model model(cfg, vf::Weights{});
+                if (model.woa8_policy(0).has_value() || model.woa8_policy(1).has_value() ||
+                    model.woa8_policy(-1).has_value() || model.woa8_policy(cfg.num_layers).has_value()) {
+                    throw std::runtime_error("fresh model must start with empty woa8 policies");
+                }
+                // Adopt layer 0 only, simulating partial adoption before an early unload.
+                model.set_woa8_policy(0, policy);
+                if (!model.woa8_policy(0).has_value() || model.woa8_policy(1).has_value()) {
+                    throw std::runtime_error("model woa8_policy state did not match adopted layers");
+                }
+                if (cycle == 0) {
+                    for (auto [m, exact] : std::vector<std::pair<int, bool>>{
+                             {1, false}, {2, true}, {4, true}, {4, false}, {32, false}, {65, false}}) {
+                        auto o_all = make_distinct_lanes_bf16(m, groups * k, 9810u + static_cast<uint64_t>(m));
+                        mx::eval(o_all);
+                        const uint64_t before = vf::dsv41::bf16_gemv::woa8_calls;
+                        auto ref_out = vf::dsv41::attention_output_proj_cohort(o_all, w_stock, "attn", cfg, exact);
+                        auto got_out = vf::dsv41::attention_output_proj_cohort(
+                            o_all, w_woa8, "attn", cfg, exact, model.woa8_policy(0));
+                        if ((exact && m <= 4) && vf::dsv41::bf16_gemv::woa8_calls != before + 1) {
+                            throw std::runtime_error("adopted model policy did not dispatch woa8 gemv");
+                        }
+                        require_zero_diff(
+                            compare_bf16(ref_out, got_out),
+                            "attn_cohort_woa8_m" + std::to_string(m) + "_ex" + std::to_string(exact ? 1 : 0));
+                    }
+                    // Unadopted layer passes std::nullopt and must not dispatch the WOA8 GEMV kernel.
+                    auto o_one = make_distinct_lanes_bf16(1, groups * k, 9899u);
+                    mx::eval(o_one);
+                    const uint64_t before_unadopted = vf::dsv41::bf16_gemv::woa8_calls;
+                    auto unadopted_out = vf::dsv41::attention_output_proj_cohort(
+                        o_one, w_woa8, "attn", cfg, true, model.woa8_policy(1));
+                    mx::eval(unadopted_out);
+                    if (vf::dsv41::bf16_gemv::woa8_calls != before_unadopted) {
+                        throw std::runtime_error("unadopted layer unexpectedly dispatched woa8 gemv");
+                    }
+                }
+            }
+        }
+
+        // Verify env toggle VESPERFORGE_DSV41_WOA8=0 disables WOA8 adoption cleanly.
+        setenv("VESPERFORGE_DSV41_WOA8", "0", 1);
+        if (vf::dsv41::woa8_enabled()) {
+            unsetenv("VESPERFORGE_DSV41_WOA8");
+            throw std::runtime_error("VESPERFORGE_DSV41_WOA8=0 did not disable woa8_enabled");
+        }
+        unsetenv("VESPERFORGE_DSV41_WOA8");
+        if (!vf::dsv41::woa8_enabled()) {
+            throw std::runtime_error("woa8_enabled must default to true");
+        }
+
+        std::printf("PASS [woa8_dispatch_prod]: policy(wide_small_m=%d, mxfp8_prefill=%d) M=1..2049 + cohort 0-ULP\n",
+                    policy.allow_gemv_wide_small_m ? 1 : 0, policy.allow_mxfp8_prefill ? 1 : 0);
+    }
+    mx::clear_cache();
+
+    // 2. Large-M boundary M in {8191, 8192} at full production N=1024, K=4096 (G=1 for zero swap).
+    {
+        constexpr int groups = 1;
+        constexpr int n = 1024;
+        constexpr int k = 4096;
+        auto raw = make_rand_bf16({groups * n, k}, 9901u);
+        auto q = mx::quantize(raw, 32, 8, "mxfp8");
+        auto w_u32 = mx::contiguous(q[0]);
+        auto sc_u8 = mx::contiguous(q[1]);
+        auto w_bf16 = mx::contiguous(
+            mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(w_u32, sc_u8, w_bf16);
+
+        const auto make_probe = [&](int width) {
+            auto pattern = mx::arange(groups * width * k);
+            auto phases = mx::multiply(mx::astype(pattern, mx::float32), array(0.113f));
+            return mx::astype(mx::reshape(mx::sin(phases), {width, groups, k}), mx::bfloat16);
+        };
+        const auto policy_opt = vf::dsv41::woa8_probe_policy(
+            w_u32, sc_u8, w_bf16, groups, n, k, make_probe);
+        if (!policy_opt) {
+            throw std::runtime_error("woa8_probe_policy failed on G=1 large-M fixture");
+        }
+        for (int m : {8191, 8192}) {
+            auto x_gmk = make_rand_bf16({groups, m, k}, 9950u + static_cast<uint64_t>(m));
+            auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
+            mx::eval(x_gmk);
+            auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, false);
+            auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, false, *policy_opt);
+            require_zero_diff(compare_bf16(ref, got), "woa8_large_m" + std::to_string(m));
+            mx::clear_cache();
+        }
+        std::printf("PASS [woa8_dispatch_large_m]: M=8191,8192 (1x[1024,4096]) 0-ULP\n");
+    }
+    mx::clear_cache();
+}
+
 void run_bench_bf16() {
     std::printf("\n=== BF16 GEMV pure-GPU benchmark ===\n");
     {
@@ -933,6 +1185,8 @@ int main(int argc, char** argv) {
         test_bf16_woa_grouped_parity();
         test_mxfp8_special_codes_parity();
         test_mxfp8_shapes_parity();
+        test_woa8_special_codes_parity();
+        test_woa8_dispatch_full_range_parity();
         if (bench_bf16) {
             run_bench_bf16();
         }

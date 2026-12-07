@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::{
+    deepseek41_loader::PinnedShard,
     engram_stream::{EngramStreamBuilder, EngramStreamEngine, StreamableTableBytes, TensorRange},
     ple::{self, Layout},
     text::TextError,
@@ -187,7 +188,8 @@ pub(crate) struct Tensor {
 
 #[derive(Debug)]
 pub(crate) struct Shard {
-    pub(crate) file: File,
+    /// Opened once, with its identity taken before the header was read.
+    pub(crate) pin: PinnedShard,
     pub(crate) tensors: Vec<Tensor>,
     data_offset: u64,
 }
@@ -299,10 +301,10 @@ pub(crate) fn shard_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn read_shard(path: &Path) -> io::Result<(Shard, BTreeMap<String, Value>)> {
-    let file = File::open(path)?;
-    let length = file.metadata()?.len();
+    let pin = PinnedShard::open(path)?;
+    let length = pin.identity.size;
     let mut header = Header {
-        reader: BufReader::new(file),
+        reader: BufReader::new(pin.file.try_clone()?),
         length,
     };
     if header.bytes()? != *b"GGUF" {
@@ -389,7 +391,7 @@ fn read_shard(path: &Path) -> io::Result<(Shard, BTreeMap<String, Value>)> {
     }
     Ok((
         Shard {
-            file: header.reader.into_inner(),
+            pin,
             tensors,
             data_offset: data,
         },
@@ -744,6 +746,7 @@ impl Checkpoint {
     pub(crate) fn file_bytes(&self) -> Result<u64, TextError> {
         self.shards.iter().try_fold(0u64, |sum, shard| {
             let length = shard
+                .pin
                 .file
                 .metadata()
                 .map_err(|err| TextError::other(err.to_string()))?
@@ -1504,15 +1507,10 @@ impl Checkpoint {
         };
         let bytes = ple.bytes();
         let mut builder = EngramStreamBuilder::new(ple::default_cache_bytes());
-        let file = ple
-            .shard
-            .file
-            .try_clone()
-            .and_then(|file| {
-                let len = usize::try_from(file.metadata()?.len())
-                    .map_err(|_| invalid("GGUF shard is too large"))?;
-                builder.files_mut().open(file, len)
-            })
+        let pin = &ple.shard.pin;
+        let file = usize::try_from(pin.identity.size)
+            .map_err(|_| invalid("GGUF shard is too large"))
+            .and_then(|len| builder.files_mut().open(pin, len))
             .map_err(|err| TextError::other(format!("open GGUF PLE table: {err}")))?;
         let ranges = ple::split_table_ranges(TensorRange {
             file,
@@ -1556,7 +1554,7 @@ impl Checkpoint {
         let embedding = CString::new(format!("{trunk}.embed_tokens")).unwrap();
 
         for shard in &self.shards {
-            let fd = shard.file.as_raw_fd();
+            let fd = shard.pin.file.as_raw_fd();
             // SAFETY: The open file outlives all synchronous imports.
             #[cfg(target_os = "macos")]
             if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } == -1 {
@@ -1680,11 +1678,12 @@ impl Checkpoint {
         let mut sizes = Vec::with_capacity(self.shards.len());
         for shard in &self.shards {
             let len = shard
+                .pin
                 .file
                 .metadata()
                 .map_err(|err| TextError::other(err.to_string()))?
                 .len();
-            regions.push((&shard.file, 0, len));
+            regions.push((shard.pin.file.as_ref(), 0, len));
             sizes.push((len, shard.data_offset));
         }
         let digests = crate::weight_digest::digest_files(&regions, Some(dir))
@@ -1833,9 +1832,9 @@ mod tests {
         let file = File::open(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         checkpoint.shards = vec![
-            Shard { file: file.try_clone().unwrap(), tensors: Vec::new(), data_offset: 0 },
+            Shard { pin: PinnedShard::new(file.try_clone().unwrap()).unwrap(), tensors: Vec::new(), data_offset: 0 },
             Shard {
-                file,
+                pin: PinnedShard::new(file).unwrap(),
                 tensors: vec![Tensor {
                     name: PLE_TENSOR.into(),
                     dims: vec![rows, 128],
@@ -1947,7 +1946,7 @@ mod tests {
             let (block, block_bytes) = encoding.block();
             let bytes = (rows as u64) * (width as u64 / block) * block_bytes;
             cp.shards = vec![Shard {
-                file: template_file.try_clone().unwrap(),
+                pin: PinnedShard::new(template_file.try_clone().unwrap()).unwrap(),
                 tensors: vec![Tensor {
                     name: PLE_TENSOR.into(),
                     dims: vec![rows, width],
@@ -2035,7 +2034,7 @@ mod tests {
         let expected_trunk = (256 * 256 / 32) * 20;
         let expected_draft = (256 * 256 / 32) * 36 + 256 * 2;
         q4.shards = vec![Shard {
-            file: file.try_clone().unwrap(),
+            pin: PinnedShard::new(file.try_clone().unwrap()).unwrap(),
             tensors: vec![trunk_q, rope_skip, draft_q, draft_norm],
             data_offset: 0,
         }];
@@ -2061,7 +2060,7 @@ mod tests {
         let glm_trunk_bytes = (256 * 256 / 32) * 36 + 4 * 256 * 4 + joined_mla_bytes;
         let glm_draft_bytes = (256 * 512 / 32) * 20;
         glm.shards = vec![Shard {
-            file: file.try_clone().unwrap(),
+            pin: PinnedShard::new(file.try_clone().unwrap()).unwrap(),
             tensors: vec![glm_trunk, glm_hc_fn, glm_kb, glm_vb, glm_draft],
             data_offset: 0,
         }];

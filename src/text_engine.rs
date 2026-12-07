@@ -28,7 +28,7 @@ use crate::{
     protocol::SamplingSpec,
     scheduler::Rotation,
     session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
-    text::{CohortPrefill, MtpStep, TextError, TextModel, TextSession},
+    text::{CohortPrefill, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
 };
 
 /// Lanes that one batched device call takes.
@@ -91,18 +91,23 @@ pub struct Snapshots {
     pub plan: Option<(SnapshotPlan, bool)>,
     /// A snapshot read ahead of time, and whether it came from the ragged domain.
     pub restored: Option<(Restored, bool)>,
+    /// Streamed files of the model whose keys these are.
+    pub weights: StreamingWeights,
 }
 
 impl Snapshots {
     /// Load the probed winning snapshot from disk. Safe to run on a worker thread after
-    /// admission so rejected requests never read snapshot payloads.
-    pub fn load_restored(&mut self) {
+    /// admission so rejected requests never read snapshot payloads. A changed streamed weight
+    /// file is an error, not a miss.
+    pub fn load_restored(&mut self) -> Result<(), TextError> {
+        self.weights.verify()?;
         if self.restored.is_none()
             && let Some((plan, from_ragged)) = self.plan.take()
             && let Some(restored) = self.scope.load(&plan)
         {
             self.restored = Some((restored, from_ragged));
         }
+        Ok(())
     }
 }
 
@@ -172,10 +177,6 @@ pub trait Device {
     /// Raise the capacity limit of an open slot after its lease grows.
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
-    /// Whether a greedy lane can join a cohort at its current chunk boundary.
-    fn prefill_can_batch(&self, slot: usize) -> bool {
-        self.facts(slot).mode == PrecisionMode::Auto
-    }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
@@ -191,8 +192,8 @@ pub trait Device {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
-    /// full write ring skips the export.
-    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]>;
+    /// full write ring skips the export. A lane whose model weights changed on disk fails.
+    fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError>;
     /// Actual resident weight bytes loaded into device memory after subtracting tables
     /// streamed at load time, when known by the device implementation.
     fn resident_weight_bytes(&self) -> Option<u64> {
@@ -505,8 +506,10 @@ impl TextEngine {
         let Some(slot) = rotated(&due, self.capture_cursor).next() else { return };
         self.capture_cursor = slot + 1;
         let ragged = self.slot(slot).ragged;
-        if let Some(tip) = self.device.capture(slot, ragged) {
-            events.push(Event::Captured { lane: self.id(slot), tip });
+        match self.device.capture(slot, ragged) {
+            Ok(Some(tip)) => events.push(Event::Captured { lane: self.id(slot), tip }),
+            Ok(None) => {}
+            Err(error) => self.fail(slot, error, events),
         }
     }
 
@@ -528,14 +531,13 @@ impl TextEngine {
         let lead = rotated(ready, self.prefill_cursor).next().expect("a prefilling lane");
         self.prefill_cursor = lead + 1;
         let facts = self.device.facts(lead);
-        let cohort = self.slot(lead).greedy && self.device.prefill_can_batch(lead);
+        let cohort = self.slot(lead).greedy && facts.mode == PrecisionMode::Auto;
         let group: Vec<usize> = if cohort {
             rotated(ready, lead)
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
                     self.lanes[slot].as_ref().expect("open lane").greedy
                         && other.mode == facts.mode
-                        && self.device.prefill_can_batch(slot)
                         && other.plan.for_prefill() == facts.plan.for_prefill()
                 })
                 .take(MAX_BATCH)
@@ -556,7 +558,7 @@ impl TextEngine {
         for (slot, outcome) in lanes_with(&group, outcomes) {
             match outcome {
                 Ok(CohortPrefill { chunks, seed }) => {
-                    self.slot(slot).ragged |= facts.mode == PrecisionMode::Auto && !chunks.is_empty();
+                    self.slot(slot).ragged |= !chunks.is_empty();
                     if let Some(token) = seed {
                         self.start(slot, token, events);
                     }
@@ -738,6 +740,7 @@ impl<'m> ModelDevice<'m> {
 
 impl Device for ModelDevice<'_> {
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+        self.model.verify_streaming_weights()?;
         let mut session = match open.context {
             Some(context) => {
                 let mut session = self.model.session(context)?;
@@ -758,11 +761,15 @@ impl Device for ModelDevice<'_> {
         let capture = match open.snapshots {
             Some(Snapshots { scope, canonical, ragged, restored, .. }) => {
                 let mut canonical_prefix = 0;
-                if let Some((restored, from_ragged)) = restored
-                    && restored.start(&mut session, open.prompt.clone()).is_ok()
-                {
-                    canonical_prefix = restored.canonical_prefix;
-                    opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
+                if let Some((restored, from_ragged)) = restored {
+                    match restored.start(&mut session, open.prompt.clone()) {
+                        Ok(()) => {
+                            canonical_prefix = restored.canonical_prefix;
+                            opened = Opened { cached_tokens: restored.end, tip: Some(restored.tip.0), ragged: from_ragged };
+                        }
+                        // A snapshot that does not fit prefills from zero. Changed weights fail the lane.
+                        Err(_) => self.model.verify_streaming_weights()?,
+                    }
                 }
                 Some(Capture::from_opened(scope, canonical, ragged, anchor_at, opened.cached_tokens, canonical_prefix))
             }
@@ -801,11 +808,6 @@ impl Device for ModelDevice<'_> {
             capture_due,
             prefill_cohort: session.prefill_cohort_id(),
         }
-    }
-
-    fn prefill_can_batch(&self, slot: usize) -> bool {
-        let session = &self.lane(slot).session;
-        session.precision_mode() == PrecisionMode::Auto || session.exact_prefill_can_batch()
     }
 
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
@@ -871,10 +873,10 @@ impl Device for ModelDevice<'_> {
         }
     }
 
-    fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+    fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
         let lane = self.lane_mut(slot);
-        let capture = lane.capture.as_mut()?;
-        let (at, _) = lane.session.snapshot_boundary()?;
+        let Some(capture) = lane.capture.as_mut() else { return Ok(None) };
+        let Some((at, _)) = lane.session.snapshot_boundary() else { return Ok(None) };
         capture.exported = Some(at);
         // Only write an anchor at the canonical snapshot point, never at an intermediate
         // cohort segment inside the final chunk.
@@ -886,7 +888,7 @@ impl Device for ModelDevice<'_> {
                 &mut lane.session,
                 &lane.prompt,
                 write_anchor,
-            )
+            )?
         } else {
             let stored = capture.scope.capture_at(
                 &capture.canonical,
@@ -894,13 +896,13 @@ impl Device for ModelDevice<'_> {
                 &mut lane.session,
                 &lane.prompt,
                 write_anchor,
-            );
+            )?;
             if stored.is_some() {
                 capture.canonical_prefix = capture.canonical_prefix.max(at);
             }
             stored
         };
-        if write_anchor { tip.map(|key| key.0) } else { None }
+        Ok(tip.filter(|_| write_anchor).map(|key| key.0))
     }
 
     fn host_cache_memory(&self) -> Option<(u64, u64)> {
@@ -992,6 +994,8 @@ mod tests {
         context_left: Option<usize>,
         /// Model deferred cohort state (no lane reports a cohort when unset).
         cohorts: Option<Cohorts>,
+        /// The slot whose snapshot export finds changed weights.
+        fail_capture: Option<usize>,
         /// The slot whose cohort chunk fails once it reaches the cursor.
         fail_cohort: Option<(usize, usize)>,
     }
@@ -1157,14 +1161,17 @@ mod tests {
                 Ok(MtpStep { tokens, count, draft: 7 })
             }).collect()
         }
-        fn capture(&mut self, slot: usize, ragged: bool) -> Option<[u8; 32]> {
+        fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
             self.calls.borrow_mut().push(Call::Capture(slot, ragged));
             if self.cohorts.as_ref().is_some_and(|cohorts| cohorts.capture_replays) {
                 self.flush(slot);
             }
             let lane = self.lane(slot);
             lane.exported = lane.boundary;
-            Some([slot as u8; 32])
+            if self.fail_capture == Some(slot) {
+                return Err(TextError::other("changed weights".into()));
+            }
+            Ok(Some([slot as u8; 32]))
         }
         fn evict(&mut self) -> u64 {
             0
@@ -1250,6 +1257,17 @@ mod tests {
             captures,
             [Call::Capture(0, true), Call::Capture(1, true), Call::Capture(2, false), Call::Capture(3, false)],
         );
+    }
+
+    #[test]
+    fn a_lane_whose_capture_finds_changed_weights_fails() {
+        let (mut engine, _) = engine_with(Fake { fail_capture: Some(0), ..Fake::default() });
+        let mut open = spec(300, 1, PrecisionMode::Exact, true, false);
+        open.open.context = Some(400);
+        let lane = engine.admit(open).unwrap().0;
+        let events = run(&mut engine);
+        assert!(matches!(&events[..], [Event::Failed { lane: id, error }]
+            if *id == lane && error.to_string() == "changed weights"));
     }
 
     #[test]

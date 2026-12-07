@@ -144,8 +144,9 @@ Run the narrowest check that proves or falsifies a change before escalating to f
 ## Commits and history
 
 - Write commit messages in English. Use one line: `{type}({scope}): {summary}`. Types: `feat`, `fix`, `perf`,
-  `refactor`, `test`, `docs`, `build`, `ci`, `chore`. The scope is the area changed (for example `serve`, `cli`,
-  `glm`, `qsa`, `site`, `release`). Start the summary with a lowercase imperative verb and say what changed.
+  `refactor`, `test`, `docs`, `build`, `ci`, `chore`. Use one scope word (for example `engine`, `runtime`, `serve`,
+  `cli`, `glm`, `qsa`, `site`, `release`), never a comma-separated list. Cluster multi-area commits under one parent
+  scope. Start the summary with a lowercase imperative verb and say what changed.
   Example: `fix(cli): generate --prompt until EOS`.
 - Do not name the project in the summary. Do not use marketing words (fast, powerful, seamless) or internal design
   names that the code does not use.

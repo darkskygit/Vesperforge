@@ -52,14 +52,28 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   wall time. At `W=4`, total generated tokens across all four streams divided by
   the strict union of per-stream `[first_token, last_token]` decode intervals
   with idle gaps excluded (`tools/bench_guard.py: decode_union_seconds`). The
+  first token of each stream comes from its prefill and does not count. The
   parenthetical value in `README.md` reports the active-step rate while decode
   steps execute.
+- **Warm-up isolation:** A request with `"warmup": true` stays out of the
+  `timed_*` summary fields. A decode call that carries at least one other
+  request counts once at its full wall time in `timed_decode_ticks_by_width` and
+  `timed_decode_seconds_by_width`. `timed_native_tg_active` divides the tokens
+  those other requests committed by that time, and it equals `native_tg_active`
+  without warm-up requests. The `decode_seconds_by_width` of a request row is
+  that request's even share of each call, which is a cost split and not a rate
+  denominator. The `0.0.8` active rates below include three warm-up decode
+  steps. Later measurements use `timed_native_tg_active`.
 - **Peak memory (`GiB`):** Maximum process `phys_footprint` (`task_vm_info`)
   observed over the full lifetime of the run, in binary gibibytes (`1024^3`).
 - **Memory safety abort (`>218 GiB`):** On the 256 GiB Mac Studio, a benchmark
   cell is halted when process physical footprint crosses `218 GiB`
   (`tools/bench_guard.py: M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB`) or host swap grows
   above `0.0 MiB` (`MAX_SWAP_DELTA_MIB`) to protect the host from swap collapse.
+  `tools/bench_guard.py: run_guarded` runs one cell under both limits, watches
+  its process group until every member exits and stops the group at the first
+  violation. Members that outlive the leader by more than `WATCH_ORPHAN_GRACE_S`
+  count as a violation.
 
 ## Reproduction commands
 
@@ -597,8 +611,10 @@ Verification scope in `0.0.8`:
   (`native_moss_advance_parity`) assert bitwise `0 ULP` parity against stock
   MLX graphs.
 - **Whole-model text runs:** CLI and Gate 2 runs verify output-text `SHA-256`
-  digests (`--precision exact` enforces `W=4` lane 0 == `W=1` parity across all
-  five model families).
+  digests. Gate 2 compares `W=4` lane 0 with one separate `W=1` run under
+  `--precision exact` on short prompts (`804` to `1,107` tokens, 64 generated
+  tokens) for each of the five model families. Lanes 1 to 3 have no separate
+  `W=1` run, and Gate 2 does not cover `W=2` or longer contexts.
 - **Opt-in `MOSS-Image` FP16 NAX (`VESPERFORGE_MOSS_FP16_PROJ` / `SDPA`):**
   Evaluated against `--precision exact` with `tools/moss_compare.py` visual
   tolerances (`PSNR >= 35.0 dB`, `RGB8 P99 <= 8`, `MS-SSIM >= 0.98`,
@@ -606,21 +622,27 @@ Verification scope in `0.0.8`:
   default `--precision auto` remains bitwise identical to `--precision exact`.
 
 - **`DeepSeek-V4.1-Flash` (`iQ-MLX-3.0bpw`, default flags, natural turn-boundary sessions, `0.0 MiB` swap delta):**
-  Default decoder cone (`VESPERFORGE_DSV41_CONE=1`), single-stream decode
-  routing fix, `mqa8`, two-pass parallel split sparse attention, shared-read
-  BF16 `head`/`wo_a` and `mxfp8` GEMV, and `sibling_converge(4096)` raise `200K`
-  prefill from `671.8` to `1,327.0 tok/s` (`+97.5%` `W=1`) and `697.5` to
-  `1,358.5 tok/s` (`+94.8%` `W=4`), and raise `200K` decode from `16.62` to
+  `0.0.8` adds the default decoder cone (`VESPERFORGE_DSV41_CONE=1`), the
+  single-stream decode routing fix, `mqa8`, two-pass parallel split sparse
+  attention, shared-read BF16 `head`/`wo_a` and `mxfp8` GEMV, and
+  `sibling_converge(4096)`. Between the `0.0.7` and `0.0.8` measurements, `200K`
+  prefill moves from `671.8` to `1,327.0 tok/s` (`+97.5%` `W=1`) and `697.5` to
+  `1,358.5 tok/s` (`+94.8%` `W=4`), and `200K` decode moves from `16.62` to
   `23.41 tok/s` (`+40.9%` `W=1`) and `31.83 (32.00 active)` to
-  `50.61 (55.24 active) tok/s` (`+59.0%` union / `+72.6%` active `W=4`). Across
+  `50.61 (55.24 active) tok/s` (`+59.0%` union / `+72.6%` active `W=4`). These are
+  cross-version measurement differences and not kernel speedups, because the
+  load also changed from four equal `204,800`-token prompts to unequal prompts cut
+  at natural turn boundaries. The kernel speedup comes from the same-input short
+  window: `W=4` exact decode of the Gate 2 prompts rises from `42.9` to
+  `78.36 tok/s` (`1.83x`) with the same output digest. Across
   all five `W=4` depths, `130/130` decode ticks run at full width `4`
   (`55.24` to `71.82 tok/s` active), while unequal natural turn-boundary prompt
   lengths (`1,000` to `4,747` token spread) widen the `[first_token, last_token]`
   union window when the shortest lane enters decode before sibling prefill
   finishes. Under default `--precision auto`, lane 0 matches `W=1` output text
   byte for byte at `8K`, `32K` and `64K`, while ragged `W=4` cohorts at `128K`
-  and `200K` diverge in `auto` mode (`--precision exact` enforces `W=4` == `W=1`
-  parity, verified in Gate 2 below):
+  and `200K` diverge in `auto` mode. Gate 2 below checks lane 0 under
+  `--precision exact` on `813` to `1,062`-token prompts only:
 
 | Ctx | W | Input tokens (natural turn boundaries) | Prefill tok/s | TG union (active) tok/s | Peak GiB | Output digest (lane 0) |
 | --- | --: | --- | --: | --: | --: | --- |
@@ -681,11 +703,15 @@ Verification scope in `0.0.8`:
   `MS-SSIM 0.99978`), so both flags stay explicit opt-ins in `0.0.8`.
 - **Unified five-family `--precision exact` Gate 2 (`0.0 MiB` swap delta):**
   All five families passed same-build `W=4` lane 0 == `W=1` output-text
-  `SHA-256` parity on `0.0.8`:
-  - `Qwen4-35B-A3B`: `W=4` `109.52` union (`160.22` active), `35.19 GiB`, `d6516590f1ca21da` (`parity = true`).
-  - `Qwen3.8-Flash-Next`: `W=4` `79.69` union (`128.26` active), `102.41 GiB`, `7386f1dc92376075` (`parity = true`).
-  - `Qwen3.8-27B`: `W=4` `49.18` union (`63.26` active), `19.09 GiB`, `09dfa5d3bd626fef` (`parity = true`).
-  - `GLM-5.3-Flash`: `W=4` `42.93` union (`55.35` active), `171.19 GiB`, `fcd90e991bdca312` (`parity = true`).
+  `SHA-256` parity on `0.0.8` with `804` to `1,107`-token prompts and 64 generated
+  tokens for each lane. Only lane 0 has a separate `W=1` run. The union rates come
+  from the recorded per-lane timestamps through
+  `tools/bench_guard.py: decode_union_tok_s`, which excludes the idle gaps between
+  decode windows:
+  - `Qwen4-35B-A3B`: `W=4` `158.57` union (`160.22` active), `35.19 GiB`, `d6516590f1ca21da` (`parity = true`).
+  - `Qwen3.8-Flash-Next`: `W=4` `91.66` union (`128.26` active), `102.41 GiB`, `7386f1dc92376075` (`parity = true`).
+  - `Qwen3.8-27B`: `W=4` `55.56` union (`63.26` active), `19.09 GiB`, `09dfa5d3bd626fef` (`parity = true`).
+  - `GLM-5.3-Flash`: `W=4` `55.30` union (`55.35` active), `171.19 GiB`, `fcd90e991bdca312` (`parity = true`).
   - `DeepSeek-V4.1-Flash`: `W=4` `78.36` union (`78.41` active, `1.83x` `0.0.7` `42.9`), `206.85 GiB`, `58d0002760264696` (`parity = true`).
 - **Release packaging and security hardening:**
   `tools/release.sh` and `Formula/vesperforge.rb` now bundle Apple MLX `0.32.5`
@@ -694,6 +720,69 @@ Verification scope in `0.0.8`:
   to scalar paths, and DeepSeek-V4.1 shard loading pins single-open file
   descriptors across header inspection, Engram I/O and MLX loading with atomic
   snapshot validation.
+
+## Fused DeepSeek-V4.1 MoE and WOA8, 4/4 exact parity, and pinned aligned loaders (`0.0.9`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with the `0.0.9` release binary (`0.0 MiB`
+swap delta on every curve cell and every Gate 2 check, with overall host swap
+falling from `2,098.5` to `2,074.5 MiB`). Release validation passed all 10 native
+C++20 GPU suites (`native_dsv41_moe_fused`, `native_dsv41_gemv`,
+`native_deepseek41`, `moss_fp16_nax`, `native_moss_advance_parity`,
+`native_flash_compile`, `native_qwen4_a3b`, `native_dsv41_sparse_split`,
+`native_gguf_repack`, `native_qwen27_mtp_parity`), both Python harness suites
+(`tests/` and `tools/`, 14 tests in `tools/`), and `362/362` Rust release tests
+across 25 suites under `-D warnings`.
+
+- **`DeepSeek-V4.1-Flash` (`iQ-MLX-3.0bpw`, default flags, natural turn-boundary sessions, `0.0 MiB` swap delta):**
+  `0.0.9` adds the `0 ULP` fused single-stream `moe_routed` kernel, per-shard
+  RAII `WOA8` weight folding, and `"warmup": true` active-step metric isolation.
+  Across the exact same `8K` to `200K` natural-boundary prompts as `0.0.8`,
+  single-stream decode speeds up by `+4.8%` to `+5.9%` (`200K W=1`: `23.41` to
+  `24.68 tok/s`), four-stream timed active decode speeds up by `+2.1%` to `+8.2%`
+  (`127/127` full-width timed ticks across all five depths, excluding warm-up
+  requests), four-stream `200K` prefill rises from `1,358.5` to `1,410.6 tok/s`,
+  and peak physical memory drops by `1.06` to `1.58 GiB` at every depth:
+
+| Ctx | W | Input tokens (natural turn boundaries) | Prefill tok/s | TG union (timed active) tok/s | Peak GiB | Output digest (lane 0) |
+| --- | --: | --- | --: | --: | --: | --- |
+| 8K | 1 | `6,116` | 872.2 | 28.37 (28.37) | 206.40 | `1a749a0460027177` |
+| 8K | 4 | `6,116 / 9,037 / 8,274 / 9,234` | 951.7 | 31.50 (77.74) | 210.64 | `1a749a0460027177` (matches `W=1`) |
+| 32K | 1 | `33,170` | 1,212.0 | 26.90 (26.90) | 206.37 | `b0fa5be99c17df29` |
+| 32K | 4 | `33,170 / 31,300 / 33,391 / 34,051` | 1,331.4 | 49.56 (72.25) | 210.87 | `b0fa5be99c17df29` (matches `W=1`) |
+| 64K | 1 | `67,916` | 1,295.4 | 25.96 (25.96) | 207.35 | `e662d90e0f6a56a0` |
+| 64K | 4 | `67,916 / 63,169 / 64,755 / 65,987` | 1,393.3 | 26.94 (68.70) | 211.05 | `e662d90e0f6a56a0` (matches `W=1`) |
+| 128K | 1 | `132,322` | 1,351.7 | 24.87 (24.87) | 208.51 | `21c8d193105db845` |
+| 128K | 4 | `132,322 / 131,474 / 130,526 / 133,059` | 1,446.0 | 35.70 (61.01) | 213.36 | `6bdf18da6591f095` (`auto` ragged) |
+| 200K | 1 | `199,752` | 1,333.0 | 24.68 (24.68) | 210.14 | `a28e8b6dedae3d28` |
+| 200K | 4 | `199,752 / 200,879 / 198,822 / 199,484` | 1,410.6 | 52.10 (56.39) | 215.36 | `9067d28e5521d51f` (`auto` ragged) |
+
+- **Unified five-family `4/4`-lane `--precision exact` Gate 2 (`0.0 MiB` swap delta):**
+  `0.0.9` removes the batched-prefill exception for `DeepSeek-V4.1-Flash` under
+  `--precision exact` so all five model families follow the same single-lane
+  exact prefill and row-exact batched decode contract. Every family passed full
+  `4/4`-lane `W=4 == W=1` output-text `SHA-256` parity on `799` to `1,107`-token
+  prompts (64 generated tokens per lane, union rates from
+  `tools/bench_guard.py: decode_union_tok_s`):
+  - `Qwen4-35B-A3B`: `W=4` `161.23` union (`197.62` timed active), `36.24 GiB`, `4/4` match (`d6516590f1ca21da`, `5a9ef4ae8c8acb1f`, `22b4b7e82f43b4f5`, `228dd26be33418fe`).
+  - `Qwen3.8-Flash-Next`: `W=4` `101.47` union (`169.29` timed active), `102.65 GiB`, `4/4` match (`7386f1dc92376075`, `4a5709f3e0acf506`, `d9b8fd09ee6e76dc`, `7b2ebd5ab907ea78`).
+  - `Qwen3.8-27B`: `W=4` `55.41` union (`63.02` timed active), `19.24 GiB`, `4/4` match (`09dfa5d3bd626fef`, `c338fa93251939d4`, `00fa79d8406c4dae`, `a5b3c36de7fe97e2`).
+  - `GLM-5.3-Flash`: `W=4` `55.44` union (`55.45` timed active), `172.98 GiB`, `4/4` match (`fcd90e991bdca312`, `8c090af85edbef7d`, `bbd10f662b21a5db`, `daa7704534ce3cec`).
+  - `DeepSeek-V4.1-Flash`: `W=4` `30.86` union (`79.26` timed active, single-lane exact prefill), `205.62 GiB`, `4/4` match (`58d0002760264696`, `bf4736948fd1f324`, `71be85e368e34aca`, `64c726470199831e`).
+  - Long-context `128K` `DeepSeek-V4.1-Flash` `--precision exact` check (`130,526`
+    to `133,059` tokens, `0.0 MiB` swap delta): all four lanes matched their
+    separate `W=1` outputs byte for byte (`21c8d193105db845`, `e3523b435c6c8c5c`,
+    `90c3065e76d05e38`, `27c738d6bec7c29e`), with `W=1` at `24.81 tok/s`
+    (`208.67 GiB`) and `W=4` at `59.57 tok/s` timed active (`209.07 GiB`).
+- **Loader, streaming and watchdog hardening:**
+  `PinnedSource` and `PinnedFdReader` keep open file descriptors pinned across
+  header parsing, tensor materialization, streaming reads and snapshot
+  validation with `fstat` and unlink-triggered `SHA-256` verification. On macOS,
+  large-shard SafeTensors loads, weight digests and `WOA8` source reads use
+  16 KiB-aligned `F_NOCACHE` I/O to avoid double-buffering weights in the OS
+  page cache. GGUF streaming cache misses load backbone tensors directly from
+  pinned shards without materializing PLE tables. `tools/bench_guard.py` tracks
+  process-group peak physical footprint (`<= 218 GiB`) and host swap (`0.0 MiB`)
+  until every process in the group exits.
 
 ## Third-party attribution
 
