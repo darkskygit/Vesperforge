@@ -43,10 +43,17 @@ static void equal_ids(const mx::array& got, const mx::array& expected, const std
     }
 }
 
-// Bank values: 0 random normal, 1 few distinct values (many tied scores), 2 all zero.
+// Bank values: 0 random normal, 1 few distinct values (many tied scores), 2 all zero,
+// 3 all equal positive, 4 all NaN.
 static mx::array make_bank(int blocks, int kind, uint64_t seed, mx::Dtype dtype = mx::bfloat16) {
     if (kind == 2) {
         return mx::zeros({blocks, 128}, dtype);
+    }
+    if (kind == 3) {
+        return mx::full({blocks, 128}, 0.25f, dtype);
+    }
+    if (kind == 4) {
+        return mx::full({blocks, 128}, std::numeric_limits<float>::quiet_NaN(), dtype);
     }
     auto x = mx::random::normal({blocks, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(seed));
     if (kind == 1) {
@@ -56,6 +63,9 @@ static mx::array make_bank(int blocks, int kind, uint64_t seed, mx::Dtype dtype 
 }
 
 static mx::array make_queries(int rows, int kind, uint64_t seed, mx::Dtype dtype = mx::bfloat16) {
+    if (kind == 3 || kind == 4) {
+        return mx::full({rows, 4, 128}, 0.25f, dtype);
+    }
     auto x = mx::random::normal({rows, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(seed));
     if (kind == 1) {
         x = mx::round(x);
@@ -88,11 +98,25 @@ static std::optional<batch::Tokens> lane_tokens(const mx::array& q, std::span<co
 
 static int parity_cases = 0;
 
+static void check_portable_match(const mx::array& q, const mx::array& bank, int tail,
+                                 const mx::array& got, const std::string& what) {
+    const int blocks = bank.shape(0);
+    auto head = qsa::row_head_scores(q, fp32(bank));
+    auto score = mx::reshape(mx::sum(mx::maximum(head, mx::array(0.0f)), 0) / qsa::divisor(), {1, blocks});
+    auto picks = qsa::portable_picks(score, 512);
+    auto tok = mx::reshape(mx::expand_dims(picks, -1) * 4 + mx::arange(4, mx::int32), {1, 2048});
+    if (tail > 0) {
+        tok = mx::concatenate({tok, mx::reshape(mx::arange(4 * blocks, 4 * blocks + tail, mx::int32), {1, tail})}, 1);
+    }
+    equal_ids(got, tok, what);
+}
+
 static void check_decode(int blocks, int kind) {
     const uint64_t seed = 1000 * blocks + kind;
+    const bool at_cap = blocks + 3 > keys::decode_max_blocks;
     std::vector<mx::array> banks;
     for (int n = 0; n < 4; ++n) {
-        banks.push_back(make_bank(blocks + n, kind, seed + n));
+        banks.push_back(make_bank(at_cap ? blocks : blocks + n, kind, seed + n));
     }
     for (int tail = 0; tail < 4; ++tail) {
         auto q = make_queries(1, kind, seed + 10 + tail);
@@ -102,6 +126,9 @@ static void check_decode(int blocks, int kind) {
         auto got = keys::tokens(q, bank, count, tails, 1);
         if (!expected || !got) throw std::runtime_error("single-row selector declined");
         equal_ids(got->rows[0], *expected, "single row blocks=" + std::to_string(blocks));
+        if (kind != 4) {
+            check_portable_match(q, banks[0], tail, got->rows[0], "single row portable blocks=" + std::to_string(blocks));
+        }
         ++parity_cases;
     }
     for (int width = 1; width <= 4; ++width) {
@@ -111,8 +138,9 @@ static void check_decode(int blocks, int kind) {
             std::vector<int> counts, tokens;
             for (int n = 0; n < width; ++n) {
                 for (int j = 0; j < rpl; ++j) {
-                    counts.push_back(blocks + n - (rpl - 1 - j));
-                    tokens.push_back(4 * counts.back() + (n + j + 3) % 4);
+                    const int c = (at_cap ? blocks - n : blocks + n) - (rpl - 1 - j);
+                    counts.push_back(c);
+                    tokens.push_back(4 * c + (n + j + 3) % 4);
                 }
             }
             std::vector<mx::array> got;
@@ -126,12 +154,67 @@ static void check_decode(int blocks, int kind) {
                 got = std::move(*pick);
             }
             for (int r = 0; r < rpl * width; ++r) {
-                auto dots = qsa::row_head_scores(rows_of(q, r, 1), fp32(prefix(banks[r / rpl], counts[r])));
+                auto lane_bank = prefix(banks[r / rpl], counts[r]);
+                auto dots = qsa::row_head_scores(rows_of(q, r, 1), fp32(lane_bank));
                 auto expected = qsa::tokens(dots, tokens[r]);
                 if (!expected) throw std::runtime_error("reference selector declined");
                 equal_ids(got[r], *expected, "decode width=" + std::to_string(width) + " rpl=" +
                           std::to_string(rpl) + " row=" + std::to_string(r));
+                if (kind != 4) {
+                    check_portable_match(rows_of(q, r, 1), lane_bank, tokens[r] - 4 * counts[r], got[r],
+                                         "decode portable width=" + std::to_string(width));
+                }
                 ++parity_cases;
+            }
+        }
+    }
+}
+
+static void check_heterogeneous_decode(std::span<const int> lane_blocks, int kind) {
+    const uint64_t seed = 77777 + kind;
+    const int width = static_cast<int>(lane_blocks.size());
+    std::vector<mx::array> banks;
+    for (int n = 0; n < width; ++n) {
+        banks.push_back(make_bank(lane_blocks[n], kind, seed + n));
+    }
+    for (int rpl : {1, 2}) {
+        auto q = make_queries(rpl * width, kind, seed + 20 + rpl);
+        for (int tail_shift = 0; tail_shift < 4; ++tail_shift) {
+            std::vector<int> counts, tokens;
+            for (int n = 0; n < width; ++n) {
+                for (int j = 0; j < rpl; ++j) {
+                    counts.push_back(lane_blocks[n] - (rpl - 1 - j));
+                    tokens.push_back(4 * counts.back() + (tail_shift + n + j) % 4);
+                }
+            }
+            auto pick = lane_tokens(q, banks, counts, tokens, rpl);
+            if (!pick) throw std::runtime_error("heterogeneous batched selector declined");
+            for (int r = 0; r < rpl * width; ++r) {
+                auto lane_bank = prefix(banks[r / rpl], counts[r]);
+                auto dots = qsa::row_head_scores(rows_of(q, r, 1), fp32(lane_bank));
+                auto expected = qsa::tokens(dots, tokens[r]);
+                if (!expected) throw std::runtime_error("heterogeneous reference selector declined");
+                equal_ids((*pick)[r], *expected, "hetero rpl=" + std::to_string(rpl) + " row=" + std::to_string(r));
+                if (kind != 4) {
+                    check_portable_match(rows_of(q, r, 1), lane_bank, tokens[r] - 4 * counts[r], (*pick)[r],
+                                         "hetero portable rpl=" + std::to_string(rpl));
+                }
+                ++parity_cases;
+            }
+            if (rpl == 1) {
+                // Also verify flash_batch_qsa::tokens on uint32 block_keys (shared Stage 2).
+                std::vector<mx::array> key_rows;
+                for (int n = 0; n < width; ++n) {
+                    const std::array<mx::array, 1> single{banks[n]};
+                    const std::array<int, 1> c{counts[n]};
+                    key_rows.push_back(keys::launch(rows_of(q, n, 1), single, c, 1, 0));
+                }
+                auto batched_keys = batch::tokens(key_rows, tokens);
+                if (!batched_keys) throw std::runtime_error("flash_batch_qsa block_keys selector declined");
+                for (int r = 0; r < width; ++r) {
+                    equal_ids((*batched_keys)[r], (*pick)[r], "batch block_keys row=" + std::to_string(r));
+                    ++parity_cases;
+                }
             }
         }
     }
@@ -788,12 +871,13 @@ static void bench_decode(int blocks, int width, int layers, int rpl) {
 }
 
 int main(int argc, char** argv) {
-    bool parity = argc == 1, bench = false, prefill = false, standalone = false;
+    bool parity = argc == 1, bench = false, bench_sweep = false, prefill = false, standalone = false;
     bool tiled = false, tiled_bench = false, growth = false, mtp = false, fused = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         parity |= arg == "--parity";
         bench |= arg == "--bench";
+        bench_sweep |= arg == "--bench-sweep";
         prefill |= arg == "--prefill";
         standalone |= arg == "--standalone";
         tiled |= arg == "--tiled";
@@ -810,27 +894,56 @@ int main(int argc, char** argv) {
         const auto info = mx::device_info();
         std::printf("GPU architecture=%s, TF32=%d\n", std::get<std::string>(info.at("architecture")).c_str(),
                     mx::config::get("MLX_ENABLE_TF32", 1));
-        if ((parity || bench || growth) && !keys::qualified()) {
+        if ((parity || bench || bench_sweep || growth) && !keys::qualified()) {
             throw std::runtime_error("fused QSA keys did not qualify");
         }
         if (parity) {
-            for (int blocks : {600, 65537, 131073, 260000, 262144}) {
-                for (int kind : {0, 1, 2}) check_decode(blocks, kind);
-                std::printf("decode parity blocks=%d (random, tied, flat; 1 row, pair, W=2..4, 2W=4..8): exact\n",
+            for (int blocks : {600, 16384, 16385, 32768, 32769, 33280, 33281, 65537, 131073, 260000, 262144,
+                               262145, 262147, 524288}) {
+                for (int kind : {0, 1, 2, 3, 4}) check_decode(blocks, kind);
+                mx::clear_cache();
+                std::printf("decode parity blocks=%d (random, tied, flat, eq+, NaN; 1 row, pair, W=2..4, 2W=4..8): exact\n",
                             blocks);
             }
+            const std::array<int, 4> hetero{520, 8192, 16385, 262147};
+            for (int kind : {0, 1, 2, 3, 4}) check_heterogeneous_decode(hetero, kind);
+            mx::clear_cache();
+            std::printf("heterogeneous W=4 {520, 8192, 16385, 262147} parity (random..NaN, rpl=1,2, batch block_keys): exact\n");
+            // Above 2M tokens (> 524,288 blocks) returns nullopt safely.
+            {
+                auto over_bank = mx::zeros({524289, 128}, mx::bfloat16);
+                auto over_q = mx::zeros({1, 4, 128}, mx::bfloat16);
+                const std::array<mx::array, 1> ob{over_bank};
+                const std::array<int, 1> oc{524289}, ot{0};
+                if (keys::tokens(over_q, ob, oc, ot, 1).has_value()) {
+                    throw std::runtime_error("524,289 blocks should return nullopt");
+                }
+            }
             std::printf("decode parity: %d token lists bit-identical\n", parity_cases);
+        }
+        if (bench || bench_sweep || growth) {
+            keys::prewarm();
+            batch::prewarm(true);
         }
         if (bench) {
             for (int width : {1, 2, 3, 4}) {
                 for (int rpl : {1, 2}) bench_decode(260000, width, width == 1 ? 10 : 3, rpl);
             }
         }
+        if (bench_sweep) {
+            for (int blocks : {2048, 4096, 8192, 16384, 32768, 50000, 62500, 262144}) {
+                for (int width : {1, 4}) {
+                    for (int rpl : {1, 2}) {
+                        bench_decode(blocks, width, width == 1 ? 10 : 3, rpl);
+                    }
+                }
+                mx::clear_cache();
+            }
+        }
         if (bench || growth) {
-            // Regression gate: 33 consecutive unseen block widths (260000..260032, as 128 output
-            // tokens grow the QSA index bank) must execute with zero Metal shader recompilation.
-            keys::prewarm();
-            auto grow_bank = make_bank(260064, 0, 991);
+            // Regression gate: consecutive unseen block widths (including 32->33 tile crossing)
+            // must execute with zero Metal shader recompilation.
+            auto grow_bank = make_bank(262160, 0, 991);
             auto grow_q = make_queries(2, 0, 992);
             mx::eval(grow_bank, grow_q);
             const auto t_grow = Clock::now();
@@ -845,6 +958,18 @@ int main(int argc, char** argv) {
             std::printf("growing-width decode pair blocks=260000..260032 (33 unseen widths): %.3f ms/step\n", grow_ms);
             if (grow_ms > 5.0) {
                 throw std::runtime_error("growing-width QSA decode hit unexpected JIT stall");
+            }
+            const auto t_cross = Clock::now();
+            for (int b = 262140; b <= 262150; ++b) {
+                auto view = mx::slice(grow_bank, {0, 0}, {b, 128});
+                auto pick = qsa::pair_tokens(grow_q, view, {b - 1, b}, {4 * b - 1, 4 * b});
+                if (!pick) throw std::runtime_error("tile-crossing pair_tokens declined");
+                mx::eval((*pick)[0], (*pick)[1]);
+            }
+            const double cross_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_cross).count() / 11.0;
+            std::printf("growing-width tile-crossing blocks=262140..262150 (32->33 tiles): %.3f ms/step\n", cross_ms);
+            if (cross_ms > 5.0) {
+                throw std::runtime_error("tile-crossing QSA decode hit unexpected JIT stall");
             }
         }
         if (mtp) check_mtp_index_k();

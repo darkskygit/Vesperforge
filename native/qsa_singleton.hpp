@@ -156,16 +156,11 @@ inline std::optional<Array> tokens(const Array& head_scores, int key_tokens) {
     if (head_scores.ndim() == 2 && head_scores.shape(0) == 1 && head_scores.dtype() == mx::uint32) {
         const int blocks = head_scores.shape(1);
         const int tail = key_tokens - 4 * blocks;
-        if (!supported(blocks, tail)) {
-            return std::nullopt;
-        }
-        const int per = qsa_block_keys::blocks_per_thread(blocks);
-        const int keep = qsa_block_keys::qualified_keep(per);
-        if (keep < 0) {
+        if (!supported(blocks, tail) || !qsa_block_keys::select_qualified(blocks)) {
             return std::nullopt;
         }
         const std::array<int, 1> counts{blocks}, tails{tail};
-        return qsa_block_keys::select(head_scores, counts, tails, per, keep, 2048 + tail);
+        return qsa_block_keys::select_tokens(head_scores, counts, tails, 2048 + tail);
     }
     if (head_scores.ndim() != 3 || head_scores.shape(0) != 4 || head_scores.shape(1) != 1
         || head_scores.dtype() != mx::float32) {

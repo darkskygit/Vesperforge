@@ -1029,8 +1029,7 @@ inline void append_index_keys(const Weights& weights, const std::string& prefix,
 inline Array index_head_scores(const Array& queries, const Array& keys) {
     const int blocks = keys.shape(0);
     if (queries.shape(0) == 1 && qsa_singleton::supported(blocks, 0) &&
-        qsa_block_keys::usable(queries, keys) &&
-        qsa_block_keys::qualified_keep(qsa_block_keys::blocks_per_thread(blocks)) >= 0) {
+        qsa_block_keys::usable(queries, keys) && qsa_block_keys::select_qualified(blocks)) {
         const std::array<Array, 1> bank{keys};
         const std::array<int, 1> count{blocks};
         return qsa_block_keys::launch(queries, bank, count, 1, 0);
@@ -1062,8 +1061,7 @@ inline Array index_score_keys(AttentionCache& cache, int rows = -1) {
     rows = rows < 0 ? active : rows;
     const bool fused = bank.dtype() == mx::bfloat16 && qsa_singleton::selector_enabled() &&
                        qsa_singleton::supported(rows, 0) && qsa_block_keys::enabled() &&
-                       qsa_block_keys::qualified() &&
-                       qsa_block_keys::qualified_keep(qsa_block_keys::blocks_per_thread(rows)) >= 0;
+                       qsa_block_keys::qualified() && qsa_block_keys::select_qualified(rows);
     if (!cache.index_bank_rows || rows > active || !index_f32_enabled() || fused) {
         if (fused) {
             cache.index_keys_f32.reset();

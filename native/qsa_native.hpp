@@ -3,12 +3,13 @@
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
-#include "vendor/omlx_qsa/dispatch.hpp"
 #include "vendor/omlx_qsa/nax_source.hpp"
+#include "vendor/omlx_qsa/simdgroup_source.hpp"
 
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -103,7 +104,7 @@ inline Route candidate_route(Mode requested, bool has_nax, const Array& q, const
                              const Array& v, const Array& index_q, const Array& index_k) {
     const auto dtype = q.dtype();
     const auto index_dtype = index_q.dtype();
-    if (requested == Mode::portable || q.shape(0) < 32 ||
+    if (requested == Mode::portable || q.shape(0) < 2 ||
         !supported_dtype(dtype) || dtype != k.dtype() || dtype != v.dtype() ||
         !supported_dtype(index_dtype) || index_dtype != index_k.dtype()) {
         return Route::portable;
@@ -112,12 +113,95 @@ inline Route candidate_route(Mode requested, bool has_nax, const Array& q, const
         (requested == Mode::native || index_dtype == mx::bfloat16)) {
         return Route::nax;
     }
-    return requested == Mode::native ? Route::metal : Route::portable;
+    return Route::metal;
 }
 
 // Query heads per QSA layer: 24 (Flash-Next 80B, GQA 12) or 16 (Qwen4-35B-A3B, GQA 8).
-// Both share two K/V heads; the NAX kernel keeps one 16-row fragment per K/V head.
+// Both share two K/V heads. The NAX kernel keeps one 16-row fragment per K/V head.
 inline constexpr bool supported_heads(int heads) { return heads == 24 || heads == 16; }
+
+inline Array metal_attention(const Array& q, const Array& k, const Array& v,
+                             const Array& indices, int past, mx::StreamOrDevice stream = {}) {
+    constexpr float scale = 1.0f / 16.0f;
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_sparse_gqa_simdgroup", {"q", "k", "v", "sel", "params", "scale"}, {"out"},
+        omlx_qsa::simdgroup_source, omlx_qsa::simdgroup_header, false);
+    auto aligned = [&](const Array& a) {
+        if (a.strides(3) == 1 && a.offset() % 16 == 0 && a.strides(1) % 8 == 0 && a.strides(2) % 8 == 0) {
+            return a;
+        }
+        return mx::contiguous(a, false, stream);
+    };
+    const int heads = q.shape(1);
+    const int rows = q.shape(2);
+    const int kv_heads = k.shape(1);
+    const int gqa = heads / kv_heads;
+    const int head_tiles = (gqa + 7) / 8;
+    return kernel({aligned(q), aligned(k), aligned(v), indices, Array({past, k.shape(2)}), Array({scale})},
+                  {{1, rows, heads, 256}}, {q.dtype()}, {rows * 128, kv_heads, head_tiles}, {128, 1, 1},
+                  {{"T", q.dtype()}, {"GQA", gqa}, {"HEADS", heads}, {"TOPK", 512}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline bool probe_metal_attention(mx::Device device, mx::Dtype dtype, int heads) {
+    try {
+        const auto stream = mx::new_stream(device);
+        constexpr int rows = 2;
+        constexpr int kv_len = 40;
+        constexpr int past = 38;
+        const int gqa = heads / 2;
+        auto q = mx::astype(
+            mx::random::normal({1, heads, rows, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(811), stream),
+            dtype, stream);
+        auto k = mx::astype(
+            mx::random::normal({1, 2, kv_len, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(812), stream),
+            dtype, stream);
+        auto v = mx::astype(
+            mx::random::normal({1, 2, kv_len, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(813), stream),
+            dtype, stream);
+        std::vector<int32_t> idx(rows * 512, 0);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < 10; ++b) {
+                idx[r * 512 + b] = b;
+            }
+        }
+        auto indices = Array(idx.data(), {rows, 512}, mx::int32);
+        auto got = metal_attention(q, k, v, indices, past, stream);
+
+        // Two-step FP32 reference covering 9 complete blocks (36 tokens) plus 3 or 4 tail tokens.
+        auto qf = mx::astype(mx::transpose(mx::squeeze(q, 0, stream), {1, 0, 2}, stream), mx::float32, stream);
+        auto kf = mx::astype(mx::squeeze(k, 0, stream), mx::float32, stream);
+        auto vf_arr = mx::astype(mx::squeeze(v, 0, stream), mx::float32, stream);
+        std::vector<Array> refs;
+        for (int r = 0; r < rows; ++r) {
+            const int visible = past + r + 1;
+            auto qr = mx::reshape(mx::slice(qf, {r, 0, 0}, {r + 1, heads, 256}, stream), {2, gqa, 256}, stream);
+            auto kr = mx::slice(kf, {0, 0, 0}, {2, visible, 256}, stream);
+            auto vr = mx::slice(vf_arr, {0, 0, 0}, {2, visible, 256}, stream);
+            auto scores = mx::multiply(mx::matmul(qr, mx::transpose(kr, {0, 2, 1}, stream), stream),
+                                       Array(1.0f / 16.0f), stream);
+            auto probs = mx::softmax(scores, -1, false, stream);
+            refs.push_back(mx::reshape(mx::matmul(probs, vr, stream), {1, heads, 256}, stream));
+        }
+        auto expected = mx::astype(mx::expand_dims(mx::concatenate(refs, 0, stream), 0, stream), dtype, stream);
+        auto diff = mx::max(mx::abs(mx::subtract(mx::astype(got, mx::float32, stream),
+                                                 mx::astype(expected, mx::float32, stream), stream), stream),
+                            false, stream);
+        mx::eval(diff);
+        const float max_abs = diff.item<float>();
+        if (!(max_abs <= 0.004f)) {
+            std::fprintf(stderr,
+                         "vesperforge: QSA simdgroup sparse attention probe exceeded tolerance (max_abs=%g), using portable path\n",
+                         max_abs);
+            return false;
+        }
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: QSA simdgroup sparse attention probe failed, using portable path: %s\n",
+                     error.what());
+        return false;
+    }
+}
 
 inline Array nax_attention(const Array& q, const Array& k, const Array& v,
                            const Array& indices, int past, mx::StreamOrDevice stream = {}) {
@@ -163,14 +247,14 @@ inline bool native_available(mx::Device device, Route candidate, mx::Dtype index
     if (inserted) {
         const bool use_nax = candidate == Route::nax;
         entry->second = use_nax ? probe_nax_attention(device, heads)
-                               : omlx_qsa::kernels_available(device, index_dtype, attention_dtype, false);
+                               : probe_metal_attention(device, attention_dtype, heads);
     }
     return entry->second;
 }
 
 inline Route route(const Array& q, const Array& k, const Array& v,
                    const Array& index_q, const Array& index_k) {
-    if (q.shape(0) < 32) {
+    if (q.shape(0) < 2) {
         return Route::portable;
     }
     const auto requested = mode(std::getenv("VESPERFORGE_QSA_NATIVE"));
@@ -179,13 +263,13 @@ inline Route route(const Array& q, const Array& k, const Array& v,
         return Route::portable;
     }
     const int heads = q.ndim() == 3 ? q.shape(1) : 0;
-    if (!supported_heads(heads)) {
+    if (!supported_heads(heads) || k.ndim() != 3 || k.shape(0) != 2 ||
+        v.ndim() != 3 || v.shape(0) != 2) {
         return Route::portable;
     }
     const auto candidate = candidate_route(requested, mx::metal::is_nax_available(),
                                            q, k, v, index_q, index_k);
-    // The Metal sparse GQA primitive is built for 24 query heads only.
-    if (candidate == Route::portable || (candidate == Route::metal && heads != 24) ||
+    if (candidate == Route::portable ||
         !native_available(device, candidate, index_q.dtype(), q.dtype(), heads)) {
         return Route::portable;
     }
@@ -193,9 +277,6 @@ inline Route route(const Array& q, const Array& k, const Array& v,
 }
 
 inline Array scores(const Array& queries, const Array& keys, int offset, mx::StreamOrDevice stream = {}) {
-    if (!omlx_qsa::kernel_root().empty()) {
-        return omlx_qsa::qsa_indexer_scores(queries, keys, 4, offset, stream);
-    }
     return qsa_block_keys::prefill_scores(queries, mx::reshape(keys, {keys.shape(2), 128}, stream), offset, stream);
 }
 
@@ -250,8 +331,8 @@ inline bool sheet_select_qualified(int per) {
     return entry->second;
 }
 
-// Qualify the register path and the tiled merge on the current GPU. The reference
-// scorer may come from an installed oMLX metallib.
+// Qualify the register path and the tiled merge on the current GPU against
+// MLX FP32 matmul scores and portable top-k selection.
 inline bool tiled_prefill_qualified(mx::Dtype dtype) {
     using namespace qsa_block_keys;
     using Key = std::tuple<mx::Device, bool>;
@@ -267,7 +348,20 @@ inline bool tiled_prefill_qualified(mx::Dtype dtype) {
                                                          mx::random::key(951), stream), dtype, stream);
         const auto bank = mx::astype(mx::random::normal({blocks, 128}, mx::float32, 0.0f, 1.0f,
                                                         mx::random::key(952), stream), dtype, stream);
-        auto ref = scores(query, mx::reshape(bank, {1, 1, blocks, 128}, stream), offset, stream);
+        auto head_scores = mx::matmul(
+            mx::astype(mx::squeeze(query, 0, stream), mx::float32, stream),
+            mx::transpose(mx::astype(bank, mx::float32, stream), stream), stream);
+        auto summed = mx::divide(
+            mx::sum(mx::maximum(head_scores, Array(0.0f), stream), 0, false, stream),
+            divisor(), stream);
+        auto complete = mx::floor_divide(
+            mx::add(mx::reshape(mx::arange(rows, mx::int32, stream), {rows, 1}, stream),
+                    Array(offset + 1), stream),
+            Array(4), stream);
+        auto visible = mx::less(mx::arange(blocks, mx::int32, stream), complete, stream);
+        auto ref = mx::reshape(
+            mx::where(visible, summed, Array(-std::numeric_limits<float>::infinity()), stream),
+            {1, rows, blocks}, stream);
         auto got = prefill_tiled_picks(query, bank, offset, stream);
         auto want = mx::reshape(portable_picks(ref, stream), {rows, prefill_topk}, stream);
         auto long_ok = mx::array_equal(got, want, false, stream);
@@ -301,25 +395,20 @@ inline Array picks(const Array& block_scores, int offset = -1) {
         counts.sheet_select_rows += rows;
         return mx::reshape(qsa_block_keys::prefill_select(block_scores, offset, 0), {1, rows, 512});
     }
-    return omlx_qsa::kernel_root().empty() ? portable_picks(block_scores)
-                                         : omlx_qsa::qsa_topk_indices(block_scores, 512, {});
+    return portable_picks(block_scores);
 }
 
 inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
                                const Array& selected, int past, Route selected_route) {
-    constexpr float scale = 1.0f / 16.0f;
+    const int rows = q.shape(2);
+    auto indices = mx::contiguous(mx::reshape(
+        selected.dtype() == mx::int32 ? selected : mx::astype(selected, mx::int32), {rows, 512}));
     if (selected_route == Route::nax) {
-        const int rows = q.shape(2);
         counts.nax_sparse_rows += rows;
-        auto indices = mx::contiguous(mx::reshape(
-            selected.dtype() == mx::int32 ? selected : mx::astype(selected, mx::int32), {rows, 512}));
         return nax_attention(q, k, v, indices, past);
     }
-    counts.metal_sparse_rows += q.shape(2);
-    auto blocks = selected.dtype() == mx::uint32 ? selected : mx::view(selected, mx::uint32);
-    auto out = omlx_qsa::sparse_gqa_attention(q, k, v, mx::expand_dims(blocks, 1),
-                                              scale, past, 64, 64, {});
-    return mx::transpose(out, {0, 2, 1, 3});
+    counts.metal_sparse_rows += rows;
+    return metal_attention(q, k, v, indices, past);
 }
 
 inline Array rows(const Array& q, const Array& k, const Array& v,

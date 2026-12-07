@@ -616,7 +616,6 @@ void test_flash_decode_prewarm() {
     const auto g = geometry("a3b");
     Model model(true, false);
     model.flash_geom = FlashGeometry::qwen4_a3b();
-    model.ple.head_width = g.ple_width;
     model.eos = eos_token;
     model.top_k = g.top_k;
     model.normalize_top_k = true;

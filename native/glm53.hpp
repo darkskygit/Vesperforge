@@ -916,14 +916,6 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
                     activated = glm_prefill_moe::activate(w, experts, x, ids, *row_map);
                 }
             }
-            // MLX 0.32.5 NAX sorted gather_qmm mis-indexes non-null lhs_indices; fall back to mx::take on NAX.
-            if (!activated && !sorted_down && !(mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available())) {
-                auto mapped_x = mx::expand_dims(x, 1);
-                auto up = w.expert_mapped(mapped_x, *row_map, ids, experts + "up_proj", true);
-                auto gate = w.expert_mapped(mapped_x, *row_map, ids, experts + "gate_proj", true);
-                ++glm_prefill_moe::usage.lhs_indices_calls;
-                activated = act_fn(gate, up);
-            }
         }
         if (!activated && !sorted_down) {
             auto input = mx::expand_dims(mx::take(x, *row_map, 0), 1);
@@ -1843,173 +1835,7 @@ inline Array attend_sparse(const Array& q, const Array& latent, const Array& ind
     return mx::concatenate(output,0);
 }
 
-// decode_pool_scores over every 8-row tile of a prefill segment (grid.y walks
-// the tiles), writing the negated BF16 score the radix selector orders
-// ascending. Each dot and head sum follows decode_pool_scores (and so the
-// FP32 select() arithmetic) unchanged; negating a BF16 value is exact.
-inline Array prefill_negative_pool_scores(const Array& q, const Array& weights, const Array& bank) {
-    // Each SIMD-group owns one 8-row tile and NB 8-pool blocks (1 by default;
-    // more spill registers): its key fragments (staged once per threadgroup)
-    // stay in registers while it walks heads 0..31, so the per-pool head sum
-    // runs in registers in head order.
-    static const auto kernel = vf::metal_kernel(
-        "vf_glm_prefill_pool_scores", {"query", "weights", "bank", "n_rows"}, {"scores"}, R"metal(
-        #pragma clang fp contract(off)
-        constexpr int D = 128, P = 8 * NB;
-        const uint lane = thread_index_in_simdgroup;
-        const uint group = simdgroup_index_in_threadgroup;
-        const uint tid = thread_position_in_threadgroup.x;
-        const int first = int(threadgroup_position_in_grid.x) * P;
-        const int row0 = (int(threadgroup_position_in_grid.y) * 8 + int(group)) * 8;
-        const int pools = int(bank_shape[0]);
-        const int rows = int(n_rows);
-        const uint fragment_row = ((lane >> 2) & 4) + ((lane >> 1) & 3);
-        const uint fragment_col = (((lane >> 2) & 2) | (lane & 1)) * 2;
-        threadgroup float staged[P * D];
-        for (uint i = tid; i < uint(P * D); i += 256) {
-            const int pool = first + int(i / D);
-            staged[i] = pool < pools ? float(bank[size_t(pool) * D + i % D]) : 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (row0 >= rows) return;
-        simdgroup_matrix<float, 8, 8> keys[NB][16];
-        for (int b = 0; b < NB; ++b) {
-            for (int tile = 0; tile < 16; ++tile) {
-                float2 values;
-                for (int col = 0; col < 2; ++col) {
-                    values[col] = staged[(b * 8 + int(fragment_col) + col) * D + tile * 8 + fragment_row];
-                }
-                reinterpret_cast<thread float2&>(keys[b][tile].thread_elements()) = values;
-            }
-        }
-        const int row = row0 + int(fragment_row);
-        const bool live = row < rows;
-        float2 sums[NB];
-        for (int b = 0; b < NB; ++b) sums[b] = float2(0.0f);
-        for (int head = 0; head < 32; ++head) {
-            simdgroup_matrix<float, 8, 8> acc[NB];
-            for (int b = 0; b < NB; ++b) acc[b] = simdgroup_matrix<float, 8, 8>(0.0f);
-            for (int tile = 0; tile < 16; ++tile) {
-                float2 values(0);
-                if (live) {
-                    const device T* input = query + (size_t(row) * 32 + head) * D
-                        + tile * 8 + fragment_col;
-                    values = float2(float(input[0]), float(input[1]));
-                }
-                simdgroup_matrix<float, 8, 8> queries;
-                reinterpret_cast<thread float2&>(queries.thread_elements()) = values;
-                for (int b = 0; b < NB; ++b) {
-                    simdgroup_multiply_accumulate(acc[b], queries, keys[b][tile], acc[b]);
-                }
-            }
-            const float w = live ? float(weights[size_t(row) * 32 + head]) : 0.0f;
-            for (int b = 0; b < NB; ++b) {
-                const float2 dot = reinterpret_cast<thread float2&>(acc[b].thread_elements());
-                for (int e = 0; e < 2; ++e) {
-                    const float positive = isnan(dot[e]) ? dot[e] : max(dot[e], 0.0f);
-                    sums[b][e] += positive * w;
-                }
-            }
-        }
-        if (live) {
-            for (int b = 0; b < NB; ++b) {
-                for (int e = 0; e < 2; ++e) {
-                    const int pool = first + b * 8 + int(fragment_col) + e;
-                    if (pool < pools) scores[size_t(row) * pools + pool] = -T(sums[b][e]);
-                }
-            }
-        }
-        )metal", "#include <metal_simdgroup_matrix>\n");
-    static const int nb = [] {
-        const auto* v = std::getenv("VESPERFORGE_GLM_PREFILL_SCORE_BLOCKS");
-        const int n = v ? std::atoi(v) : 1;
-        return n == 2 || n == 4 ? n : 1;
-    }();
-    const int rows = q.shape(0), pools = bank.shape(0);
-    const int span = 8 * nb;
-    return kernel({q, weights, bank, Array(rows)}, {{rows, pools}}, {q.dtype()},
-                  {((pools + span - 1) / span) * 256, (rows + 63) / 64, 1}, {256, 1, 1},
-                  {{"T", q.dtype()}, {"NB", nb}}, std::nullopt, false, {})[0];
-}
-
 static_assert(glm_sparse_nax::max_long_pools <= glm_prefill_select::max_radix_pools);
-
-struct ShortSelectCounts {
-    uint64_t calls = 0;
-    uint64_t verified = 0;
-    uint64_t mismatches = 0;
-};
-inline thread_local ShortSelectCounts short_select_counts;
-
-// Short-context prefill selection (pools <= glm_sparse_nax::max_pools): the
-// stock path scores and partitions 8 query rows at a time, ~15 small
-// launches per tile and 128 tiles per 1,024-row segment. Here
-// prefill_negative_pool_scores computes the FP32 scores of every row in one
-// launch (decode_pool_scores' arithmetic) and the radix selector picks the
-// 512 pools stock argpartition would (ties to the lower pool, as
-// glm_prefill_select::probe checks). Stock MLX may pick a different FP32
-// matmul kernel (and accumulation order) per bank width, so the first call
-// of each (rows, pools) shape is compared bit for bit with the tiled path on
-// its real inputs and that shape keeps the tiled path on a mismatch.
-// VESPERFORGE_GLM_VERIFY_SHORT_SELECT=1 compares every call. Opt in with
-// VESPERFORGE_GLM_PREFILL_SHORT_SELECT=1 (see short_select_requested).
-// Off by default: on M5 the stock tiled scores of some bank widths differ
-// from the batched kernel in rare rows, so the stock path stays the default.
-inline bool short_select_requested() {
-    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_SHORT_SELECT", false);
-}
-
-template <class Tiled>
-inline Array short_select(const Array& index_q, const Array& weights, const Array& bank,
-                          int past, int context, Tiled&& tiled) {
-    const bool requested = short_select_requested();
-    static const bool verify_all =
-        glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_VERIFY_SHORT_SELECT", false);
-    static std::vector<std::pair<std::pair<int, int>, bool>> verdicts;
-    const int rows = index_q.shape(0), pools = bank.shape(0);
-    if (!requested || mx::default_device() != mx::Device::gpu || rows < 1 ||
-        rows > 2048 || pools < glm_prefill_select::budget || pools > glm_prefill_select::max_radix_pools ||
-        pool_budget != glm_prefill_select::budget || pool_width != glm_prefill_select::width ||
-        index_q.ndim() != 3 || index_q.shape(1) != index_heads || index_q.shape(2) != index_dim ||
-        index_q.dtype() != mx::bfloat16 || weights.shape() != mx::Shape{rows, index_heads}) {
-        return tiled();
-    }
-    const std::pair key{rows, pools};
-    auto seen = std::find_if(verdicts.begin(), verdicts.end(),
-                             [&](const auto& v) { return v.first == key; });
-    if (seen != verdicts.end() && !seen->second) {
-        return tiled();
-    }
-    static const bool fused =
-        glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_SHORT_SELECT_FUSED", true);
-    auto negative = fused
-        ? prefill_negative_pool_scores(index_q, weights, bank)
-        : mx::negative(mx::astype(pool_scores(index_q, weights, bank), index_q.dtype()));
-    glm_prefill_phases::charge(glm_prefill_phases::mla_score, negative);
-    auto fast = glm_prefill_select::radix(negative, past, context);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, fast);
-    if (seen == verdicts.end() || verify_all) {
-        Array stock = [&] {
-            glm_prefill_phases::ScopedPause pause;
-            return tiled();
-        }();
-        ++short_select_counts.verified;
-        const bool same = mx::array_equal(fast, stock).template item<bool>();
-        if (seen == verdicts.end()) {
-            verdicts.emplace_back(key, same);
-        } else {
-            seen->second = same;
-        }
-        if (!same) {
-            ++short_select_counts.mismatches;
-            std::fprintf(stderr, "vesperforge: GLM short prefill select mismatch rows=%d pools=%d "
-                         "past=%d; this shape keeps the tiled selector\n", rows, pools, past);
-            return stock;
-        }
-    }
-    ++short_select_counts.calls;
-    return fast;
-}
 
 // Batch the transition-band (past < 8192) selector across all segment rows
 // instead of looping over 8-row slices. Set VESPERFORGE_GLM_SHORT_TILED_BATCH=0
@@ -2067,8 +1893,8 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
         }
         return select_from_scores(std::move(scores), past, rows, context);
     };
-    // Keep the stock indexer tile shape. One device-side attention consumes all selected rows.
-    auto ids = short_select(index_q, weights, bank, past, context, tiled);
+    // One device-side attention consumes all selected rows.
+    auto ids = tiled();
     auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
     glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
     return out;

@@ -122,9 +122,6 @@ struct Model {
     bool deepseek_cone = false;
     int32_t deepseek_image_token = -1;
     dsv41::SnapshotIdentity deepseek_identity;
-    // `ple` serves every PLE layer and only `vf_text_set_ple_source` sets it. Streamed layers
-    // bind their own table, and a layer without one reads its resident tensors.
-    ple_detail::MappedSource ple;
     std::vector<ple_detail::MappedSource> ple_by_layer;
     std::vector<ple_detail::MappedSource> ple_standby_by_layer;
     glm_mmap_embed::Source glm_embedding;
@@ -161,7 +158,8 @@ struct Model {
         if (layer_idx < ple_by_layer.size() && ple_by_layer[layer_idx]) {
             return ple_by_layer[layer_idx];
         }
-        return ple;
+        static const ple_detail::MappedSource empty{};
+        return empty;
     }
 };
 
@@ -3834,12 +3832,6 @@ void vf_glm_set_stream_embedding(void* handle, const void* stream_tables,
     }
 }
 
-void vf_text_set_ple_source(void* model, const void* tables, size_t shard_rows,
-                            vf::ple_detail::PackRows pack, int group_size = 32) noexcept {
-    auto& m = *static_cast<vf::Model*>(model);
-    m.ple = {tables, shard_rows, pack, m.flash_geom.ple_head_width, group_size, 4, nullptr, std::nullopt};
-}
-
 void vf_text_set_ple_stream_layer(void* model, size_t layer_idx, const void* tables,
                                   size_t shard_rows, int head_width, int group_size, int bits,
                                   uint32_t gguf_encoding, bool f16_scales,
@@ -3885,8 +3877,7 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
     for (size_t i = 0; i < model.layers.size(); ++i) {
         const auto& layer = model.layers[i];
         // Only a layer with a stream to switch to can give up its resident table.
-        const bool streams = (i < model.ple_standby_by_layer.size() && model.ple_standby_by_layer[i]) ||
-                             model.ple;
+        const bool streams = i < model.ple_standby_by_layer.size() && model.ple_standby_by_layer[i];
         if (!layer.has_ple || !streams) {
             continue;
         }
@@ -4265,9 +4256,6 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             if (!model.flash_geom.is_80b() && !model.flash_geom.is_a3b()) {
                 throw std::runtime_error("unsupported Flash geometry");
-            }
-            if (model.ple) {
-                model.ple.head_width = model.flash_geom.ple_head_width;
             }
             for (auto& src : model.ple_by_layer) {
                 if (src) src.head_width = model.flash_geom.ple_head_width;
@@ -5067,16 +5055,6 @@ extern "C" void vf_glm_moe_counts(uint64_t* out) noexcept {
     out[1] = vf::glm53::moe_counts.sorted_routes;
     out[2] = vf::glm_decode_moe::counts.layers;
     out[3] = vf::glm_decode_moe::counts.verified;
-}
-
-extern "C" void vf_glm_prefill_moe_counts(uint64_t* out) noexcept {
-    const auto& usage = vf::glm_prefill_moe::usage;
-    out[0] = usage.probe_passed;
-    out[1] = usage.gate_up_calls;
-    out[2] = usage.lhs_indices_calls;
-    out[3] = usage.compiled_act_calls;
-    out[4] = usage.weighted_sum_calls;
-    out[5] = usage.routed_rows;
 }
 
 extern "C" void vf_glm_hc_mix_dispatches(uint64_t* out) noexcept {

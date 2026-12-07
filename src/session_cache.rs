@@ -28,7 +28,23 @@ use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
 
 const DIALECT: &[u8] = b"vesperforge/session-snapshot/v1";
+const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-non-nax";
 const ANCHOR_HEADER: usize = 8;
+
+unsafe extern "C" {
+    fn vf_mlx_is_nax_available() -> bool;
+}
+
+fn snapshot_dialect_for(nax: bool) -> &'static [u8] {
+    if nax { DIALECT } else { NON_NAX_DIALECT }
+}
+
+fn snapshot_dialect() -> &'static [u8] {
+    static NAX: OnceLock<bool> = OnceLock::new();
+    // SAFETY: vf_mlx_is_nax_available queries MLX Metal device capability without mutating state.
+    let nax = *NAX.get_or_init(|| unsafe { vf_mlx_is_nax_available() });
+    snapshot_dialect_for(nax)
+}
 /// Tiny 8-byte metadata record beside a ragged anchor recording how many leading tokens
 /// reuse canonical block keys instead of re-exporting them under the ragged domain.
 const RAGGED_META_PART: u64 = u64::MAX;
@@ -106,7 +122,11 @@ impl Domain {
     }
 
     fn keys(&self) -> KeyDomain<'_> {
-        KeyDomain { weights: self.weights, precision_plan: &self.identity, dialect: DIALECT }
+        self.keys_for_dialect(snapshot_dialect())
+    }
+
+    fn keys_for_dialect<'a>(&'a self, dialect: &'a [u8]) -> KeyDomain<'a> {
+        KeyDomain { weights: self.weights, precision_plan: &self.identity, dialect }
     }
 
     /// Chained keys of the blocks that end at 256, 512, ... up to `end`.
@@ -1153,5 +1173,24 @@ mod tests {
             assert_eq!(weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap(), clean, "{label}");
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn non_nax_snapshot_epoch_preserves_nax_keys() {
+        let domain = Domain::new([42; 32], vec![1, 2, 3]);
+        let tokens = [7_u32; SNAPSHOT_BLOCK];
+        let v1 = KeyDomain { weights: domain.weights, precision_plan: &domain.identity, dialect: DIALECT }
+            .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
+            .unwrap();
+        let nax = domain
+            .keys_for_dialect(snapshot_dialect_for(true))
+            .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
+            .unwrap();
+        let non_nax = domain
+            .keys_for_dialect(snapshot_dialect_for(false))
+            .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
+            .unwrap();
+        assert_eq!(nax.key, v1.key);
+        assert_ne!(non_nax.key, v1.key);
     }
 }

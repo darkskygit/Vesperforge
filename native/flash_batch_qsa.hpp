@@ -79,6 +79,53 @@ inline std::string select_source(bool block_keys) {
     return text;
 }
 
+inline std::string tile_candidates_source() {
+    std::string text(omlx_qsa::decode_select_pair_source);
+    qsa_block_keys::use_decode_threadgroup(text);
+    replace_once(text, "const uint stride = uint(head_scores_shape[head_scores_ndim - 1]);",
+                 "const uint tile = threadgroup_position_in_grid.x;\n"
+                 "    const uint score_lane = row / RPL;\n"
+                 "    const uint total_blocks = uint(counts[1 + 2 * row]);\n"
+                 "    const uint base = tile * TILE_BLOCKS;\n"
+                 "    if (base >= total_blocks) return;\n"
+                 "    const uint stride = score_lane == 0 ? uint(scores0_shape[scores0_ndim - 1])\n"
+                 "        : score_lane == 1 ? uint(scores1_shape[scores1_ndim - 1])\n"
+                 "        : score_lane == 2 ? uint(scores2_shape[scores2_ndim - 1])\n"
+                 "                    : uint(scores3_shape[scores3_ndim - 1]);");
+    replace_once(text, "const uint n = uint(counts[row]);",
+                 "const uint n = min(uint(TILE_BLOCKS), total_blocks - base);");
+    const std::string row_base =
+        "(score_lane == 0 ? scores0 : score_lane == 1 ? scores1 : score_lane == 2 ? scores2 : scores3)";
+    replace_once(text, "const device float* hs = head_scores + size_t(row) * H * stride;",
+                 "const device uint* hs = " + row_base + " + size_t(row % RPL) * stride + base;");
+    replace_once(text, "const float div = divisor[0];", "");
+    replace_once(text, "device int* out = row == 0 ? tokens0 : tokens1;",
+                 "device ulong* out = candidates + size_t(row) * uint(counts[counts_shape[0] - 1]) + size_t(tile) * K;");
+    replace_once(text, "const uint tail = uint(counts[2 + row]);", "");
+    replace_once(text, "uint keys[KEEP > 0 ? KEEP : 1];",
+                 "if (n <= K) {\n"
+                 "        if (tid < n) {\n"
+                 "            out[tid] = (ulong(hs[tid]) << 32) | ulong(base + tid);\n"
+                 "        }\n"
+                 "        return;\n"
+                 "    }\n"
+                 "    uint keys[KEEP > 0 ? KEEP : 1];");
+    replace_once(text, "keys[j] = e < n ? qsa_block_key(hs, stride, e, H, div) : 0u;",
+                 "keys[j] = e < n ? hs[e] : 0u;");
+    replace_once(text, "qsa_block_key(hs, stride, (j) * TG + tid, H, div))", "hs[(j) * TG + tid])");
+    replace_once(text,
+                 "for (uint r = 0; r < R; ++r) {\n"
+                 "                out[rank * R + r] = int(e * R + r);\n"
+                 "            }",
+                 "out[rank] = (ulong(QSA_KEY(j)) << 32) | ulong(base + e);");
+    replace_once(text,
+                 "if (tid < tail) {\n"
+                 "        out[K * R + tid] = int(n * R + tid);\n"
+                 "    }",
+                 "");
+    return text;
+}
+
 // Probes run on their own stream: a variant that cannot launch must not fail work that
 // is already queued on the decode stream.
 inline mx::Stream probe_stream() {
@@ -102,24 +149,38 @@ inline array select(std::span<const array> scores, std::span<const int> blocks, 
     static const auto key_kernel = vf::metal_kernel(
         "vf_flash_batch_qsa_select_keys", {"scores0", "scores1", "scores2", "scores3", "divisor", "counts"},
         {"tokens"}, select_source(true), omlx_qsa::decode_select_header, true);
-    const auto& kernel = scores.front().dtype() == mx::uint32 ? key_kernel : head_kernel;
+    const bool block_keys = scores.front().dtype() == mx::uint32;
+    const auto& kernel = block_keys ? key_kernel : head_kernel;
     const int lanes = static_cast<int>(scores.size());
     const int rows = static_cast<int>(blocks.size());
-    std::vector<int32_t> meta(1 + 2 * rows);
-    meta[0] = token_slots;
     std::vector<array> inputs;
     for (int r = 0; r < max_lanes; ++r) {
         inputs.push_back(scores[r < lanes ? r : 0]);
     }
-    for (int r = 0; r < rows; ++r) {
-        meta[1 + 2 * r] = blocks[r];
-        meta[2 + 2 * r] = tails[r];
-    }
     inputs.push_back(qsa_singleton::divisor());
-    inputs.push_back(array(meta.data(), {1 + 2 * rows}, mx::int32));
+    inputs.push_back(qsa_block_keys::make_select_counts(blocks, tails, token_slots));
     return kernel(inputs, {{rows, token_slots}}, {mx::int32}, {qsa_singleton::threads, rows, 1},
                   {qsa_singleton::threads, 1, 1},
                   {{"H", 4}, {"K", 512}, {"R", 4}, {"PER", per}, {"KEEP", keep}, {"RPL", rpl}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline array tile_candidates(std::span<const array> scores, const array& counts, int rows, int rpl,
+                             int max_tiles, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_flash_batch_qsa_tile_candidates", {"scores0", "scores1", "scores2", "scores3", "counts"},
+        {"candidates"}, tile_candidates_source(), omlx_qsa::decode_select_header, true);
+    const int lanes = static_cast<int>(scores.size());
+    std::vector<array> inputs;
+    for (int r = 0; r < max_lanes; ++r) {
+        inputs.push_back(scores[r < lanes ? r : 0]);
+    }
+    inputs.push_back(counts);
+    const int tg = qsa_block_keys::decode_select_threads;
+    return kernel(inputs, {{rows, max_tiles * 512}}, {mx::uint64},
+                  {max_tiles * tg, rows, 1}, {tg, 1, 1},
+                  {{"H", 4}, {"K", 512}, {"R", 1}, {"PER", 16}, {"KEEP", 16},
+                   {"TILE_BLOCKS", qsa_block_keys::decode_tile_blocks}, {"RPL", rpl}},
                   std::nullopt, false, stream)[0];
 }
 
@@ -168,6 +229,52 @@ inline int qualified_keep(int per, int rpl = 1, bool block_keys = false) {
     return entry->second;
 }
 
+inline bool qualified_block_keys_tile_select(int rpl = 1) {
+    using Key = std::tuple<mx::Device, int>;
+    static thread_local std::map<Key, bool> qualified;
+    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), rpl}, false);
+    if (!fresh) {
+        return entry->second;
+    }
+    const int merge_keep = qsa_block_keys::qualified_merge_keep(2);
+    if (merge_keep < 0) {
+        return false;
+    }
+    try {
+        const auto stream = probe_stream();
+        constexpr std::array<int, max_lanes> lane_blocks{
+            520, qsa_block_keys::decode_tile_blocks,
+            qsa_block_keys::decode_tile_blocks + 300, qsa_block_keys::decode_tile_blocks + 520};
+        constexpr std::array<int, 2 * max_lanes> tail_cycle{1, 3, 0, 2, 2, 0, 3, 1};
+        std::vector<array> scores;
+        std::vector<int> blocks, tails;
+        for (int n = 0; n < max_lanes; ++n) {
+            scores.push_back(mx::zeros({rpl, lane_blocks[n]}, mx::uint32, stream));
+            for (int j = 0; j < rpl; ++j) {
+                blocks.push_back(lane_blocks[n] - (rpl - 1 - j));
+                tails.push_back(tail_cycle[blocks.size() - 1]);
+            }
+        }
+        const int rows = static_cast<int>(blocks.size());
+        auto counts = qsa_block_keys::make_select_counts(blocks, tails, token_slots, 2 * 512);
+        auto cands = tile_candidates(scores, counts, rows, rpl, 2, stream);
+        auto probe = qsa_block_keys::decode_merge_counts(cands, counts, rows, token_slots, 2, merge_keep, stream);
+        mx::eval(probe);
+        const auto* ids = probe.data<int32_t>();
+        bool exact = true;
+        for (int r = 0; r < rows; ++r) {
+            const int first = (blocks[r] - 512) * 4;
+            for (int i = 0; i < 2048 + tails[r]; ++i) {
+                exact &= ids[r * token_slots + i] == first + i;
+            }
+        }
+        entry->second = exact;
+    } catch (const std::exception&) {
+        entry->second = false;
+    }
+    return entry->second;
+}
+
 // Row token lists; `packed` is the selector's [rows, 2051] output they are rows of, which
 // the batched attention reads in place.
 struct Tokens : std::vector<array> {
@@ -183,12 +290,30 @@ inline std::optional<Tokens> select_rows(std::span<const array> scores, std::spa
         }
         widest = std::max(widest, blocks[r]);
     }
-    const int keep = qualified_keep(qsa_singleton::blocks_per_thread(widest), rpl,
-                                    scores.front().dtype() == mx::uint32);
-    if (keep < 0) {
-        return std::nullopt;
+    const bool block_keys = scores.front().dtype() == mx::uint32;
+    array all(0);
+    if (block_keys && widest > qsa_block_keys::decode_single_stage_max_blocks) {
+        const int max_tiles = (widest + qsa_block_keys::decode_tile_blocks - 1) / qsa_block_keys::decode_tile_blocks;
+        if (max_tiles > qsa_block_keys::max_decode_tiles) {
+            return std::nullopt;
+        }
+        const int merge_per = qsa_block_keys::decode_merge_per(max_tiles);
+        const int merge_keep = qsa_block_keys::qualified_merge_keep(merge_per);
+        if (!qualified_block_keys_tile_select(rpl) || merge_keep < 0) {
+            return std::nullopt;
+        }
+        const int rows = static_cast<int>(blocks.size());
+        auto counts = qsa_block_keys::make_select_counts(blocks, tails, token_slots, max_tiles * 512);
+        auto cands = tile_candidates(scores, counts, rows, rpl, max_tiles);
+        all = qsa_block_keys::decode_merge_counts(cands, counts, rows, token_slots, merge_per, merge_keep);
+    } else {
+        const int per = qsa_singleton::blocks_per_thread(widest);
+        const int keep = qualified_keep(per, rpl, block_keys);
+        if (keep < 0) {
+            return std::nullopt;
+        }
+        all = select(scores, blocks, tails, rpl, per, keep);
     }
-    auto all = select(scores, blocks, tails, rpl, qsa_singleton::blocks_per_thread(widest), keep);
     ++select_calls[scores.size()];
     Tokens out;
     for (int r = 0; r < static_cast<int>(blocks.size()); ++r) {
@@ -427,15 +552,16 @@ inline void prewarm(bool mtp, int heads = qsa_indexed_decode::query_heads) {
     }
     for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
         (void)qualified_keep(per, 1);
-        if (qsa_block_keys::enabled() && qsa_block_keys::qualified()) {
-            (void)qualified_keep(per, 1, true);
-            if (mtp && qsa_singleton::pair_enabled()) {
-                (void)qualified_keep(per, 2, true);
-            }
-        }
         if (mtp && qsa_singleton::pair_enabled()) {
             (void)qualified_keep(per, 2);
         }
+    }
+    if (qsa_block_keys::enabled() && qsa_block_keys::qualified()) {
+        for (const int per : {1, 2, 4, 8, 16, 32}) {
+            (void)qualified_keep(per, 1, true);
+        }
+        (void)qualified_block_keys_tile_select(1);
+        qsa_block_keys::prewarm();
     }
     namespace qid = qsa_indexed_decode;
     if (!mtp || !qsa_singleton::pair_enabled() || !qsa_block_keys::wide_rows_enabled() ||

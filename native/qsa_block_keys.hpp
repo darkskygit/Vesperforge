@@ -323,6 +323,32 @@ inline void replace_once(std::string& text, std::string_view from, std::string_v
     text.replace(at, from.size(), to);
 }
 
+inline constexpr int decode_select_threads = 512;
+inline constexpr int decode_tile_blocks = 8192;
+inline constexpr int decode_single_stage_max_blocks = 32768;
+inline constexpr int max_decode_tiles = 64;
+inline constexpr int decode_max_blocks = decode_tile_blocks * max_decode_tiles;
+
+inline void replace_exact(std::string& text, std::string_view from, std::string_view to, int count) {
+    size_t pos = 0;
+    int replaced = 0;
+    while ((pos = text.find(from, pos)) != std::string::npos) {
+        text.replace(pos, from.size(), to);
+        pos += to.size();
+        ++replaced;
+    }
+    if (replaced != count) {
+        throw std::logic_error("unexpected QSA selector replacement count near: " + std::string(from));
+    }
+}
+
+inline void use_decode_threadgroup(std::string& text) {
+    replace_once(text, "constexpr uint TG = 1024;",
+                 "constexpr uint TG = " + std::to_string(decode_select_threads) + ";");
+    replace_exact(text, "const uint v = sg_counts[j][lane];",
+                  "const uint v = lane < (TG / 32) ? uint(sg_counts[j][lane]) : 0u;", 2);
+}
+
 // The two-row selector body reading precomputed keys: row `row` of the grid selects among
 // the first counts[1 + 2 * row] keys of `block_keys` row `row`, writing counts[0] token ids.
 inline const std::string& select_source() {
@@ -347,8 +373,106 @@ inline const std::string& select_source() {
     return source;
 }
 
+// Stage 1 of two-stage decode selection: reduce each TILE_BLOCKS tile to <= K uint64 (key, block_id) pairs.
+inline const std::string& decode_tile_candidates_source() {
+    static const std::string source = [] {
+        std::string text(omlx_qsa::decode_select_pair_source);
+        use_decode_threadgroup(text);
+        replace_once(text, "const uint stride = uint(head_scores_shape[head_scores_ndim - 1]);",
+                     "const uint tile = threadgroup_position_in_grid.x;\n"
+                     "    const uint total_blocks = uint(counts[1 + 2 * row]);\n"
+                     "    const uint base = tile * TILE_BLOCKS;\n"
+                     "    if (base >= total_blocks) return;\n"
+                     "    const uint stride = uint(block_keys_shape[1]);");
+        replace_once(text, "const uint n = uint(counts[row]);",
+                     "const uint n = min(uint(TILE_BLOCKS), total_blocks - base);");
+        replace_once(text, "const device float* hs = head_scores + size_t(row) * H * stride;",
+                     "const device uint* hs = block_keys + size_t(row) * stride + base;");
+        replace_once(text, "device int* out = row == 0 ? tokens0 : tokens1;",
+                     "device ulong* out = candidates + size_t(row) * uint(counts[counts_shape[0] - 1]) + size_t(tile) * K;");
+        replace_once(text, "const uint tail = uint(counts[2 + row]);", "");
+        replace_once(text, "const float div = divisor[0];", "");
+        replace_once(text, "uint keys[KEEP > 0 ? KEEP : 1];",
+                     "if (n <= K) {\n"
+                     "        if (tid < n) {\n"
+                     "            out[tid] = (ulong(hs[tid]) << 32) | ulong(base + tid);\n"
+                     "        }\n"
+                     "        return;\n"
+                     "    }\n"
+                     "    uint keys[KEEP > 0 ? KEEP : 1];");
+        replace_once(text, "keys[j] = e < n ? qsa_block_key(hs, stride, e, H, div) : 0u;",
+                     "keys[j] = e < n ? hs[e] : 0u;");
+        replace_once(text, "qsa_block_key(hs, stride, (j) * TG + tid, H, div))", "hs[(j) * TG + tid])");
+        replace_once(text,
+                     "for (uint r = 0; r < R; ++r) {\n"
+                     "                out[rank * R + r] = int(e * R + r);\n"
+                     "            }",
+                     "out[rank] = (ulong(QSA_KEY(j)) << 32) | ulong(base + e);");
+        replace_once(text,
+                     "if (tid < tail) {\n"
+                     "        out[K * R + tid] = int(n * R + tid);\n"
+                     "    }",
+                     "");
+        return text;
+    }();
+    return source;
+}
+
+// Stage 2 of two-stage decode selection: merge per-tile candidates into final token ids.
+inline const std::string& decode_merge_source() {
+    static const std::string source = [] {
+        std::string text(omlx_qsa::decode_select_pair_source);
+        use_decode_threadgroup(text);
+        replace_once(text, "const uint stride = uint(head_scores_shape[head_scores_ndim - 1]);",
+                     "const uint stride = uint(candidates_shape[1]);");
+        replace_once(text, "const uint n = uint(counts[row]);",
+                     "const uint total_blocks = uint(counts[1 + 2 * row]);\n"
+                     "    const uint n = (total_blocks / TILE_BLOCKS) * K + min(uint(K), total_blocks % TILE_BLOCKS);");
+        replace_once(text, "const device float* hs = head_scores + size_t(row) * H * stride;",
+                     "const device ulong* hs = candidates + size_t(row) * stride;");
+        replace_once(text, "device int* out = row == 0 ? tokens0 : tokens1;",
+                     "device int* out = tokens + size_t(row) * uint(counts[0]);");
+        replace_once(text, "const uint tail = uint(counts[2 + row]);",
+                     "const uint tail = uint(counts[2 + 2 * row]);");
+        replace_once(text, "const float div = divisor[0];", "");
+        replace_once(text, "keys[j] = e < n ? qsa_block_key(hs, stride, e, H, div) : 0u;",
+                     "keys[j] = e < n ? uint(hs[e] >> 32) : 0u;");
+        replace_once(text, "qsa_block_key(hs, stride, (j) * TG + tid, H, div))",
+                     "uint(hs[(j) * TG + tid] >> 32))");
+        replace_once(text,
+                     "for (uint r = 0; r < R; ++r) {\n"
+                     "                out[rank * R + r] = int(e * R + r);\n"
+                     "            }",
+                     "const uint blk = uint(hs[e]);\n"
+                     "            for (uint r = 0; r < R; ++r) {\n"
+                     "                out[rank * R + r] = int(blk * R + r);\n"
+                     "            }");
+        replace_once(text, "out[K * R + tid] = int(n * R + tid);",
+                     "out[K * R + tid] = int(total_blocks * R + tid);");
+        return text;
+    }();
+    return source;
+}
+
 inline int blocks_per_thread(int blocks) {
     return static_cast<int>(std::bit_ceil(static_cast<unsigned>((blocks + threads - 1) / threads)));
+}
+
+inline int decode_merge_per(int max_tiles) {
+    return std::max(2, static_cast<int>(std::bit_ceil(static_cast<unsigned>(max_tiles))));
+}
+
+inline Array make_select_counts(std::span<const int> blocks, std::span<const int> tails, int slots,
+                                int cand_stride = 0) {
+    const int rows = static_cast<int>(blocks.size());
+    std::vector<int32_t> meta(2 + 2 * rows);
+    meta[0] = slots;
+    for (int r = 0; r < rows; ++r) {
+        meta[1 + 2 * r] = blocks[r];
+        meta[2 + 2 * r] = tails[r];
+    }
+    meta.back() = cand_stride;
+    return Array(meta.data(), {2 + 2 * rows}, mx::int32);
 }
 
 // Token ids [rows, slots] of uint32 keys [rows, width]: row r ranks its first blocks[r] keys.
@@ -358,16 +482,40 @@ inline Array select(const Array& keys, std::span<const int> blocks, std::span<co
         "vf_qsa_select_keys", {"block_keys", "counts"}, {"tokens"}, select_source(),
         omlx_qsa::decode_select_header, true);
     const int rows = static_cast<int>(blocks.size());
-    std::vector<int32_t> meta(1 + 2 * rows);
-    meta[0] = slots;
-    for (int r = 0; r < rows; ++r) {
-        meta[1 + 2 * r] = blocks[r];
-        meta[2 + 2 * r] = tails[r];
-    }
-    return kernel({keys, Array(meta.data(), {1 + 2 * rows}, mx::int32)}, {{rows, slots}}, {mx::int32},
+    return kernel({keys, make_select_counts(blocks, tails, slots)}, {{rows, slots}}, {mx::int32},
                   {threads, rows, 1}, {threads, 1, 1},
                   {{"H", 4}, {"K", 512}, {"R", 4}, {"PER", per}, {"KEEP", keep}},
                   std::nullopt, false, stream)[0];
+}
+
+inline Array decode_tile_candidates(const Array& keys, const Array& counts, int rows, int max_tiles,
+                                    mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_decode_tile_candidates", {"block_keys", "counts"}, {"candidates"},
+        decode_tile_candidates_source(), omlx_qsa::decode_select_header, true);
+    return kernel({keys, counts}, {{rows, max_tiles * 512}}, {mx::uint64},
+                  {max_tiles * decode_select_threads, rows, 1}, {decode_select_threads, 1, 1},
+                  {{"H", 4}, {"K", 512}, {"R", 1}, {"PER", 16}, {"KEEP", 16},
+                   {"TILE_BLOCKS", decode_tile_blocks}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline Array decode_merge_counts(const Array& candidates, const Array& counts, int rows, int slots,
+                                 int merge_per, int merge_keep, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_qsa_decode_merge_tokens", {"candidates", "counts"}, {"tokens"},
+        decode_merge_source(), omlx_qsa::decode_select_header, true);
+    return kernel({candidates, counts}, {{rows, slots}}, {mx::int32},
+                  {decode_select_threads, rows, 1}, {decode_select_threads, 1, 1},
+                  {{"H", 4}, {"K", 512}, {"R", 4}, {"PER", merge_per}, {"KEEP", merge_keep},
+                   {"TILE_BLOCKS", decode_tile_blocks}},
+                  std::nullopt, false, stream)[0];
+}
+
+inline Array decode_merge(const Array& candidates, std::span<const int> blocks, std::span<const int> tails,
+                          int slots, int merge_per, int merge_keep, mx::StreamOrDevice stream = {}) {
+    return decode_merge_counts(candidates, make_select_counts(blocks, tails, slots),
+                               static_cast<int>(blocks.size()), slots, merge_per, merge_keep, stream);
 }
 
 // Prefill rows over an FP32 block-score sheet [1, M, N] (head-summed ReLU / sqrt(128) with
@@ -564,19 +712,19 @@ inline constexpr auto prefill_score_source = R"metal(
         }
         #pragma unroll
         for (int k = 0; k < D; k += 8) {
-            simdgroup_matrix<T, 8, 8> qa[RM], kb[RN];
+            simdgroup_matrix<float, 8, 8> qa[RM], kb[RN];
             #pragma unroll
             for (int r = 0; r < RM; ++r) {
                 const int m = row0 + r * TM + sm;
                 const device T* q = queries + (size_t(h) * M + min(m, M - 1)) * D + k + fc;
-                reinterpret_cast<thread vec<T, 2>&>(qa[r].thread_elements()) =
-                    *reinterpret_cast<const device vec<T, 2>*>(q);
+                const vec<T, 2> qv = *reinterpret_cast<const device vec<T, 2>*>(q);
+                reinterpret_cast<thread float2&>(qa[r].thread_elements()) = float2(float(qv[0]), float(qv[1]));
             }
             #pragma unroll
             for (int c = 0; c < RN; ++c) {
                 const threadgroup T* v = &bank_tile[k + fr][c * TN + sn];
-                reinterpret_cast<thread vec<T, 2>&>(kb[c].thread_elements()) =
-                    *reinterpret_cast<const threadgroup vec<T, 2>*>(v);
+                const vec<T, 2> kv = *reinterpret_cast<const threadgroup vec<T, 2>*>(v);
+                reinterpret_cast<thread float2&>(kb[c].thread_elements()) = float2(float(kv[0]), float(kv[1]));
             }
             #pragma unroll
             for (int r = 0; r < RM; ++r) {
@@ -863,6 +1011,161 @@ inline int qualified_keep(int per) {
     return entry->second;
 }
 
+inline std::vector<int> merge_keep_candidates(int merge_per) {
+    const int forced = keep_override();
+    if (forced >= 0) {
+        return {std::min(forced, merge_per)};
+    }
+    if (merge_per <= 32) {
+        return {merge_per};
+    }
+    return {64, 32, 16};
+}
+
+inline int qualified_merge_keep(int merge_per) {
+    using Key = std::tuple<mx::Device, int>;
+    static thread_local std::map<Key, int> qualified;
+    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), merge_per}, -1);
+    if (!fresh) {
+        return entry->second;
+    }
+    const auto stream = probe_stream();
+    const int probe_tiles = std::min(max_decode_tiles, std::max(2, merge_per / 2 + 1));
+    const int cand_stride = probe_tiles * 512;
+    const std::array<int, 4> blocks{
+        (probe_tiles - 1) * decode_tile_blocks + 300,
+        probe_tiles * decode_tile_blocks,
+        (probe_tiles - 1) * decode_tile_blocks + 512,
+        (probe_tiles - 1) * decode_tile_blocks + 518,
+    };
+    const std::array<int, 4> tails{1, 3, 0, 2};
+    std::vector<uint64_t> cands(size_t{4} * cand_stride, uint64_t{0xFFFFFFFF} << 32);
+    std::array<std::vector<int32_t>, 4> expected;
+    for (int r = 0; r < 4; ++r) {
+        const int full_tiles = blocks[r] / decode_tile_blocks;
+        const int rem = blocks[r] % decode_tile_blocks;
+        const int n = full_tiles * 512 + std::min(512, rem);
+        int pos = 0;
+        for (int t = 0; t < full_tiles; ++t) {
+            const int first = t * decode_tile_blocks + decode_tile_blocks - 512;
+            for (int i = 0; i < 512; ++i) {
+                cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+            }
+        }
+        if (rem > 0) {
+            const int count = std::min(512, rem);
+            const int first = full_tiles * decode_tile_blocks + (rem - count);
+            for (int i = 0; i < count; ++i) {
+                cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+            }
+        }
+        for (int i = n - 512; i < n; ++i) {
+            const int blk = static_cast<int>(static_cast<uint32_t>(cands[size_t(r) * cand_stride + i]));
+            for (int k = 0; k < 4; ++k) {
+                expected[r].push_back(blk * 4 + k);
+            }
+        }
+        for (int t = 0; t < tails[r]; ++t) {
+            expected[r].push_back(blocks[r] * 4 + t);
+        }
+    }
+    Array cand_arr(cands.data(), {4, cand_stride}, mx::uint64);
+    for (const int keep : merge_keep_candidates(merge_per)) {
+        try {
+            auto probe = decode_merge(cand_arr, blocks, tails, token_slots, merge_per, keep, stream);
+            mx::eval(probe);
+            const auto* ids = probe.data<int32_t>();
+            bool exact = true;
+            for (int r = 0; r < 4; ++r) {
+                for (int i = 0; i < 2048 + tails[r]; ++i) {
+                    exact &= ids[r * token_slots + i] == expected[r][i];
+                }
+            }
+            if (exact) {
+                entry->second = keep;
+                break;
+            }
+        } catch (const std::exception&) {
+        }
+    }
+    return entry->second;
+}
+
+inline bool qualified_tile_select() {
+    static thread_local std::map<mx::Device, bool> qualified;
+    auto [entry, fresh] = qualified.try_emplace(mx::default_device(), false);
+    if (!fresh) {
+        return entry->second;
+    }
+    const int merge_keep = qualified_merge_keep(2);
+    if (merge_keep < 0) {
+        return false;
+    }
+    try {
+        const auto stream = probe_stream();
+        const std::array<int, 4> blocks{520, decode_tile_blocks, decode_tile_blocks + 300, decode_tile_blocks + 520};
+        const std::array<int, 4> tails{1, 3, 0, 2};
+        auto keys = mx::zeros({4, decode_tile_blocks + 520}, mx::uint32, stream);
+        auto counts = make_select_counts(blocks, tails, token_slots, 2 * 512);
+        auto cands = decode_tile_candidates(keys, counts, 4, 2, stream);
+        auto probe = decode_merge_counts(cands, counts, 4, token_slots, 2, merge_keep, stream);
+        mx::eval(probe);
+        const auto* ids = probe.data<int32_t>();
+        bool exact = true;
+        for (int r = 0; r < 4; ++r) {
+            const int first = (blocks[r] - 512) * 4;
+            for (int i = 0; i < 2048 + tails[r]; ++i) {
+                exact &= ids[r * token_slots + i] == first + i;
+            }
+        }
+        entry->second = exact;
+    } catch (const std::exception&) {
+        entry->second = false;
+    }
+    return entry->second;
+}
+
+inline bool select_qualified(int blocks) {
+    if (blocks <= 512 || blocks > decode_max_blocks) {
+        return false;
+    }
+    if (blocks <= decode_single_stage_max_blocks) {
+        return qualified_keep(blocks_per_thread(blocks)) >= 0;
+    }
+    const int max_tiles = (blocks + decode_tile_blocks - 1) / decode_tile_blocks;
+    return qualified_tile_select() && qualified_merge_keep(decode_merge_per(max_tiles)) >= 0;
+}
+
+inline std::optional<Array> select_tokens(const Array& keys, std::span<const int> blocks,
+                                          std::span<const int> tails, int slots,
+                                          mx::StreamOrDevice stream = {}) {
+    int widest = 0;
+    for (int b : blocks) {
+        widest = std::max(widest, b);
+    }
+    if (widest <= 512 || widest > decode_max_blocks) {
+        return std::nullopt;
+    }
+    if (widest <= decode_single_stage_max_blocks) {
+        const int per = blocks_per_thread(widest);
+        const int keep = qualified_keep(per);
+        if (keep < 0) {
+            return std::nullopt;
+        }
+        return select(keys, blocks, tails, per, keep, slots, stream);
+    }
+    const int max_tiles = (widest + decode_tile_blocks - 1) / decode_tile_blocks;
+    const int merge_per = decode_merge_per(max_tiles);
+    const int merge_keep = qualified_merge_keep(merge_per);
+    if (!qualified_tile_select() || merge_keep < 0) {
+        return std::nullopt;
+    }
+    const int rows = static_cast<int>(blocks.size());
+    auto counts = make_select_counts(blocks, tails, slots, max_tiles * 512);
+    auto cands = decode_tile_candidates(keys, counts, rows, max_tiles, stream);
+    return decode_merge_counts(cands, counts, rows, slots, merge_per, merge_keep, stream);
+}
+
 // Reference head scores of one query row against a bank prefix (the decode graph).
 inline Array reference_head_scores(const Array& query, const Array& bank, mx::StreamOrDevice stream = {}) {
     return mx::matmul(mx::astype(mx::transpose(query, {1, 0, 2}, stream), mx::float32, stream),
@@ -966,22 +1269,23 @@ inline std::optional<Selected> tokens(const Array& queries, std::span<const Arra
             return std::nullopt;
         }
     }
-    int widest = 0;
     for (int r = 0; r < rows; ++r) {
-        if (blocks[r] <= 512 || blocks[r] > threads * 512 || tails[r] < 0 || tails[r] > 3 ||
+        if (blocks[r] <= 512 || blocks[r] > decode_max_blocks || tails[r] < 0 || tails[r] > 3 ||
             banks[r / rpl].shape(0) < blocks[r]) {
             return std::nullopt;
         }
-        widest = std::max(widest, blocks[r]);
     }
-    const int per = blocks_per_thread(widest);
-    const int keep = qualified_keep(per);
-    if (keep < 0) {
+    const int slots = rows == 1 ? 2048 + tails[0] : token_slots;
+    const int widest = *std::max_element(blocks.begin(), blocks.end());
+    if (!select_qualified(widest)) {
         return std::nullopt;
     }
     auto keys = launch(queries, banks, blocks, rpl, 0);
-    const int slots = rows == 1 ? 2048 + tails[0] : token_slots;
-    auto packed = select(keys, blocks, tails, per, keep, slots);
+    auto packed_opt = select_tokens(keys, blocks, tails, slots);
+    if (!packed_opt) {
+        return std::nullopt;
+    }
+    auto packed = std::move(*packed_opt);
     Selected out{{}, packed};
     for (int r = 0; r < rows; ++r) {
         out.rows.push_back(rows == 1 ? packed : mx::slice(packed, {r, 0}, {r + 1, 2048 + tails[r]}));
@@ -1004,8 +1308,12 @@ inline void prewarm() {
         const std::vector<int> counts(rpl, 520);
         mx::eval(launch(q, banks, counts, rpl, 0, stream));
     }
-    for (const int per : {1, 2, 4, 8, 16, 32, 64, 128, 256, 512}) {
+    for (const int per : {1, 2, 4, 8, 16, 32}) {
         (void)qualified_keep(per);
+    }
+    (void)qualified_tile_select();
+    for (const int merge_per : {2, 8, 16, 32, 64}) {
+        (void)qualified_merge_keep(merge_per);
     }
 }
 

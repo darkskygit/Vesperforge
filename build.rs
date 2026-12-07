@@ -79,7 +79,6 @@ fn main() {
             "_vf_text_decode",
             "_vf_text_forward",
             "_vf_text_session_new",
-            "_vf_text_set_ple_source",
             "_vf_glm_set_mmap_embedding",
             "_vf_text_wired_exchange",
             "_vf_dsv41_model_new",

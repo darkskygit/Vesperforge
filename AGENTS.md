@@ -46,7 +46,10 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
 
 - `--precision exact` (`Plan::EXACT`) is bit-exact: same input, same tokens, on every width and every run. `--precision auto`
   shares ragged cohort prefill tails across concurrent streams while keeping batched decode row-exact. A fused kernel
-  enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph.
+  enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
+  with one approved exception: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
+  bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
+  stock reference within tolerance.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

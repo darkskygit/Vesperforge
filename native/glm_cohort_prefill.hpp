@@ -731,7 +731,7 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
                              cohort::route(w, name, x, spans));
             mx::eval(mixed);
         }
-        // Long (compact) and short pool selectors and the indexed attention.
+        // Long (compact) pool selector and the indexed attention.
         {
             constexpr int rows = 1024;
             auto q = normal({rows, index_heads, index_dim}, 4, 1.f, mx::bfloat16);
@@ -751,14 +751,6 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
                 } else {
                     roots.push_back(ids);
                 }
-            }
-            if (short_select_requested()) {
-                const int short_past = 6144;
-                const int context = short_past + rows;
-                auto short_bank = normal({context / pool_width, index_dim}, 9, 1.f, mx::float32);
-                // Compile only: each real (rows, pools) shape is still verified on first use.
-                roots.push_back(glm_prefill_select::radix(
-                    prefill_negative_pool_scores(q, weights, short_bank), short_past, context));
             }
             mx::eval(roots);
         }
@@ -895,10 +887,7 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
         } else {
             std::fprintf(stderr, " moe_plan=none");
         }
-        std::fprintf(stderr, " prewarm_ms=%.2f short_select=%llu/%llu/%llu\n", prewarm_ms,
-                     static_cast<unsigned long long>(short_select_counts.calls),
-                     static_cast<unsigned long long>(short_select_counts.verified),
-                     static_cast<unsigned long long>(short_select_counts.mismatches));
+        std::fprintf(stderr, " prewarm_ms=%.2f\n", prewarm_ms);
         prewarm_ms = 0;
     }
     const auto x = carry.value();

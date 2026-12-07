@@ -487,23 +487,6 @@ struct Weights {
                              global_scale(prefix), sorted_indices);
     }
 
-    Array expert_mapped(const Array& x, const Array& lhs_indices, const Array& rhs_indices,
-                        const std::string& prefix, bool sorted_indices = false) const {
-        if (is_iq4_nl(prefix)) {
-            throw std::runtime_error("IQ4_NL tensor " + prefix + " only supports embedding lookup");
-        }
-        const auto& weight = get(prefix + ".weight");
-        if (!has(prefix + ".scales")) {
-            return mx::gather_mm(x, mx::swapaxes(weight, -1, -2),
-                                 lhs_indices, rhs_indices, sorted_indices);
-        }
-        auto params = quant(prefix);
-        return mx::gather_qmm(x, weight, get(prefix + ".scales"),
-                             biases(prefix), lhs_indices, rhs_indices, true,
-                             params.group_size, params.bits, mode_name(mode(prefix)),
-                             global_scale(prefix), sorted_indices);
-    }
-
     Array embedding(const Array& ids, const std::string& prefix) const {
         auto rows = mx::take(get(prefix + ".weight"), ids, 0);
         if (is_iq4_nl(prefix)) {

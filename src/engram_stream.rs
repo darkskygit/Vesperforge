@@ -305,6 +305,10 @@ impl FilePool {
         self.by_inode.insert(key, nocache.clone());
         Ok(nocache)
     }
+
+    fn into_files(self) -> Box<[Arc<NocacheFile>]> {
+        self.by_inode.into_values().collect()
+    }
 }
 
 /// The distinct files of `files`, so that one batch checks each inode once.
@@ -330,8 +334,8 @@ pub(crate) struct StreamGuard {
 }
 
 impl StreamGuard {
-    fn new(changed: Arc<AtomicBool>, pool: FilePool, cache: Arc<dyn HotRows>) -> Arc<Self> {
-        Arc::new(Self { changed, files: pool.by_inode.into_values().collect(), cache })
+    fn new(changed: Arc<AtomicBool>, files: Box<[Arc<NocacheFile>]>, cache: Arc<dyn HotRows>) -> Arc<Self> {
+        Arc::new(Self { changed, files, cache })
     }
 
     fn check(&self) -> io::Result<()> {
@@ -1112,7 +1116,7 @@ impl RowTableReader {
         });
         Ok(Self {
             tables,
-            guard: StreamGuard::new(changed, pool, cache.clone()),
+            guard: StreamGuard::new(changed, pool.into_files(), cache.clone()),
             cache,
             counters: Arc::default(),
         })
@@ -1499,7 +1503,14 @@ impl EngramStreamBuilder {
             .max()
             .unwrap_or(0);
         let cache = Arc::new(LazyHotCache::new(self.cache_bytes, max_row_bytes));
-        let guard = StreamGuard::new(cache.changed.clone(), self.files, cache.clone());
+        // A layer that kept the resident path can leave its files in the pool. Guard only the
+        // files that a streamed layer reads, so an edit of a resident table never fails the stream.
+        let files = distinct_files(
+            self.layers
+                .iter()
+                .flat_map(|(_, _, _, ranges)| ranges.iter().map(|range| &range.file)),
+        );
+        let guard = StreamGuard::new(cache.changed.clone(), files, cache.clone());
         let layers: Vec<_> = self
             .layers
             .into_iter()
@@ -2060,7 +2071,7 @@ impl GlmStreamEmbed {
     ) -> Box<Self> {
         let cache = Arc::new(LazyHotCache::new(cache_bytes, GLM_ROW_BYTES));
         Box::new(Self {
-            guard: StreamGuard::new(cache.changed.clone(), files, cache.clone()),
+            guard: StreamGuard::new(cache.changed.clone(), files.into_files(), cache.clone()),
             components,
             cache,
             counters: StreamCounters::default(),

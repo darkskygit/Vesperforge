@@ -1,11 +1,20 @@
 #include "quant_repack.hpp"
 
+#include <mlx/backend/metal/device.h>
 #include <mlx/memory.h>
 #include <mlx/stream.h>
 #include <os/signpost.h>
 
 #include <cstdint>
 #include <cstdio>
+
+extern "C" bool vf_mlx_is_nax_available() noexcept {
+    try {
+        return mlx::core::metal::is_nax_available();
+    } catch (...) {
+        return false;
+    }
+}
 
 extern "C" void vf_mlx_memory(uint64_t* active, uint64_t* peak, uint64_t* cache) noexcept {
     try {

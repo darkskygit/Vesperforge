@@ -153,9 +153,9 @@ static void c1_singleton() {
         std::printf("  qualified register budget PER=64 tail %d: KEEP=%d; PER=32: KEEP=%d\n", tail,
                     vf::qsa_singleton::qualified_keep(64, tail), vf::qsa_singleton::qualified_keep(32, tail));
     }
-    // Over the limit the selector declines (65,537 blocks).
-    CHECK(!vf::qsa_singleton::tokens(mx::zeros({4, 1, 65537}, mx::float32), 4 * 65537),
-          "selector accepted 65,537 blocks");
+    // Over the limit the selector declines (524,289 blocks).
+    CHECK(!vf::qsa_singleton::tokens(mx::zeros({4, 1, 524289}, mx::float32), 4 * 524289),
+          "selector accepted 524,289 blocks");
 }
 
 // Twelve QSA layers per evaluation, as in one Flash decode step: per-layer GPU cost

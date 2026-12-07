@@ -178,25 +178,25 @@ same checkpoints and prompts, `0.0 MiB` swap delta):
 
 | Model | Ctx | W | Vesperforge TG | oMLX default TG | oMLX MTP TG | Vesperforge GiB | oMLX default GiB | oMLX MTP GiB |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 8K | 1 | 201.2 | 122.4 | 43.0 | 34.6 | 36.1 | 36.8 |
-| Qwen4-35B-A3B | 128K | 1 | 172.2 | 140.5 | 83.7 | 43.8 | 40.5 | 41.4 |
-| Qwen4-35B-A3B | 512K | 1 | 160.3 | 108.7 | 71.8 | 52.5 | 59.0 | 54.8 |
-| Qwen4-35B-A3B | 1M | 1 | 191.7 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
-| Qwen4-35B-A3B | 8K | 4 | 385.6 | 110.3 | 90.5 | 37.1 | 36.4 | 38.0 |
-| Qwen4-35B-A3B | 128K | 4 | 346.2 | 78.7 | 55.5 | 53.2 | 55.6 | 56.0 |
-| Qwen4-35B-A3B | 512K | 4 | 293.3 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
-| Qwen4-35B-A3B | 1M | 4 | 249.6 | >218 (aborted) | 11.9 | 131.6 | >218 | 183.2 |
-| Qwen3.8-Flash-Next | 8K | 1 | 120.1 | 117.3 | 48.0 | 103.2 | 103.3 | 105.0 |
-| Qwen3.8-Flash-Next | 128K | 1 | 118.7 | 94.8 | 86.3 | 111.0 | 107.9 | 109.9 |
-| Qwen3.8-Flash-Next | 1M | 1 | 129.2 | 65.4 | 33.5 | 134.0 | 163.5 | 152.7 |
-| Qwen3.8-Flash-Next | 8K | 4 | 204.4 | 58.9 | 42.1 | 106.0 | 103.2 | 105.3 |
-| Qwen3.8-Flash-Next | 128K | 4 | 196.1 | 47.0 | 38.8 | 121.5 | 124.6 | 126.1 |
-| Qwen3.8-Flash-Next | 1M | 4 | 158.2 | >218 (aborted) | >218 (aborted) | 180.4 | >218 | >218 |
+| Qwen4-35B-A3B | 8K | 1 | 211.9 | 122.4 | 43.0 | 35.1 | 36.1 | 36.8 |
+| Qwen4-35B-A3B | 128K | 1 | 204.6 | 140.5 | 83.7 | 44.1 | 40.5 | 41.4 |
+| Qwen4-35B-A3B | 512K | 1 | 198.9 | 108.7 | 71.8 | 52.6 | 59.0 | 54.8 |
+| Qwen4-35B-A3B | 1M | 1 | 240.7 | 90.6 | 43.1 | 64.0 | 96.5 | 83.6 |
+| Qwen4-35B-A3B | 8K | 4 | 358.3 | 110.3 | 90.5 | 37.3 | 36.4 | 38.0 |
+| Qwen4-35B-A3B | 128K | 4 | 351.3 | 78.7 | 55.5 | 53.4 | 55.6 | 56.0 |
+| Qwen4-35B-A3B | 512K | 4 | 315.9 | 36.9 | 26.0 | 86.9 | 118.5 | 116.8 |
+| Qwen4-35B-A3B | 1M | 4 | 285.9 | >218 (aborted) | 11.9 | 131.7 | >218 | 183.2 |
+| Qwen3.8-Flash-Next | 8K | 1 | 121.7 | 117.3 | 48.0 | 103.4 | 103.3 | 105.0 |
+| Qwen3.8-Flash-Next | 128K | 1 | 123.4 | 94.8 | 86.3 | 111.5 | 107.9 | 109.9 |
+| Qwen3.8-Flash-Next | 1M | 1 | 156.0 | 65.4 | 33.5 | 133.8 | 163.5 | 152.7 |
+| Qwen3.8-Flash-Next | 8K | 4 | 203.9 | 58.9 | 42.1 | 105.8 | 103.2 | 105.3 |
+| Qwen3.8-Flash-Next | 128K | 4 | 184.8 | 47.0 | 38.8 | 121.6 | 124.6 | 126.1 |
+| Qwen3.8-Flash-Next | 1M | 4 | 161.1 | >218 (aborted) | >218 (aborted) | 210.1 | >218 | >218 |
 
 Across every measured point, oMLX default (`mtp_enabled=False`) is faster than
 oMLX Lightning MTP (`mtp_enabled=True`). At `Qwen4-35B-A3B 1M W=4`, oMLX with
 MTP finishes within memory (`183.2 GiB`) at `11.9 tok/s`, where Vesperforge runs
-at `249.6 tok/s` (`20.9x` faster) in `131.6 GiB` (`51.6 GiB` less memory).
+at `285.9 tok/s` (`24.0x` faster) in `131.7 GiB` (`51.5 GiB` less memory).
 
 ## Additional runtimes on Apple M5 Ultra (256 GiB)
 
@@ -225,28 +225,27 @@ extrapolated.
 
 | Ctx | W | Vesperforge PP | `inferd` exact PP | `inferd` fast PP | Vesperforge TG | `inferd` exact TG | `inferd` fast TG | Vesperforge GiB | `inferd` exact GiB | `inferd` fast GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **9,194.9** | 5,263.3 | 6,232.5 | 201.2 | **311.1** | **337.4** | **34.6** | 186.6 | 181.0 |
-| 128K | 1 | **8,947.7** | 5,979.4 | 6,000.8 | **172.2** | 146.1 | **178.7** | **43.8** | 186.6 | 181.0 |
-| 1M | 1 | **5,367.3** | 2,205.3 | 2,222.2 | **191.7** | 157.0 | 158.0 | **64.0** | — | — |
-| 8K | 4 | **9,756.8** | 8,847.3 | 9,250.3 | **385.6** | 153.8 | 163.6 | **37.1** | 186.7 | 181.2 |
-| 128K | 4 | **8,960.6** | 7,021.6 | 6,994.5 | **346.2** | 6.84 | 6.82 | **53.2** | — | — |
-| 1M | 4 | **4,836.2** | 2,944.5 | 2,883.4 | **249.6** | 2.50 | 3.51 | **131.6** | — | — |
+| 8K | 1 | **10,034.2** | 5,263.3 | 6,232.5 | 211.9 | **311.1** | **337.4** | **35.1** | 186.6 | 181.0 |
+| 128K | 1 | **8,988.7** | 5,979.4 | 6,000.8 | **204.6** | 146.1 | 178.7 | **44.1** | 186.6 | 181.0 |
+| 1M | 1 | **5,371.1** | 2,205.3 | 2,222.2 | **240.7** | 157.0 | 158.0 | **64.0** | — | — |
+| 8K | 4 | **9,913.2** | 8,847.3 | 9,250.3 | **358.3** | 153.8 | 163.6 | **37.3** | 186.7 | 181.2 |
+| 128K | 4 | **8,950.8** | 7,021.6 | 6,994.5 | **351.3** | 6.84 | 6.82 | **53.4** | — | — |
+| 1M | 4 | **4,869.9** | 2,944.5 | 2,883.4 | **285.9** | 2.50 | 3.51 | **131.7** | — | — |
 
 Trade-offs observed on the same checkpoint:
 
 - **Single-stream (`W=1`):** `inferd 0.7.0` leads short-context `8K W=1`
-  session decode (`311.1` exact / `337.4` fast vs Vesperforge `201.2 tok/s`) and
-  `128K W=1` fast 8-bit KV decode (`178.7` vs `172.2 tok/s`), while Vesperforge
-  leads `128K` exact (`172.2` vs `146.1 tok/s`) and leads both prefill (`1.49x`
-  at `128K`, `2.43x` at `1M`) and `1M W=1` decode (`191.7` vs `157.0` exact /
-  `158.0` fast) while growing memory on demand (`34.6` to `64.0 GiB` vs
-  `186.6 GiB` static startup allocation).
+  session decode (`311.1` exact / `337.4` fast vs Vesperforge `211.9 tok/s`),
+  while Vesperforge leads both prefill (`1.50x` at `128K`, `2.44x` at `1M`) and
+  long-context decode at `128K` (`204.6` vs `146.1` exact / `178.7` fast) and
+  `1M` (`240.7` vs `157.0` exact / `158.0` fast) while growing memory on demand
+  (`35.1` to `64.0 GiB` vs `186.6 GiB` static startup allocation).
 - **Concurrent (`W=4`):** Vesperforge batches prefill and `2W` MTP decode across
-  all four streams, leading prefill at every stop (`9,756.8` / `8,960.6` /
-  `4,836.2 tok/s`) and delivering `2.51x` (`8K`), `50.6x` (`128K`) and `99.8x`
-  (`1M`, `249.6` vs `2.50 tok/s` exact / `71.1x` vs `3.51 tok/s` fast) higher
-  union-window concurrent decode throughput while keeping `8K W=4` at `37.1 GiB`
-  vs `186.7 GiB` (`-149.6 GiB`).
+  all four streams, leading prefill at every stop (`9,913.2` / `8,950.8` /
+  `4,869.9 tok/s`) and delivering `2.33x` (`8K`), `51.4x` (`128K`) and `114.3x`
+  (`1M`, `285.9` vs `2.50 tok/s` exact / `81.4x` vs `3.51 tok/s` fast) higher
+  union-window concurrent decode throughput while keeping `8K W=4` at `37.3 GiB`
+  vs `186.7 GiB` (`-149.4 GiB`).
 
 ### `llama.cpp b13019` Metal on `ggml-org/Qwen4-35B-A3B-GGUF` (`Q4_K_M`, 3 shards)
 
@@ -887,7 +886,7 @@ tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
 
 ## Vectorized GLM transition-band indexer and FP16/multi-bit PLE streaming (`0.0.12`)
 
-All measurements below ran on the final `0.0.12` release binary (`sha256: ccf9bf90bdc660f7572c43d9aee7f75bb1fb7186dbf441f666d72b839142df50`)
+All measurements below ran on the benchmark binary built from the `0.0.12` release commit (`sha256: ccf9bf90bdc660f7572c43d9aee7f75bb1fb7186dbf441f666d72b839142df50`)
 with `0.0 MiB` swap delta per run (`-16.0 MiB` net host swap across the full
 verification sweep) and `oMLX` healthy before and after.
 
@@ -937,6 +936,108 @@ verification sweep) and `oMLX` healthy before and after.
   - `Qwen3.8-27B`: `W=4` `90.05` union (`97.37` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.39 GiB`), `4/4` raw `u32` match.
   - `GLM-5.3-Flash`: `W=4` `63.13` union (`67.94` timed active, `ticks=[0, 254, 127, 0, 0]`, `172.42 GiB`), `4/4` raw `u32` match.
   - `DeepSeek-V4.1-Flash`: `W=4` `61.21` union (`84.43` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.72 GiB`), `4/4` raw `u32` match.
+
+## Simdgroup sparse QSA prefill and tiled 1M decode selection (`0.0.13`)
+
+All measurements below ran on the benchmark binary built from the `0.0.13`
+release commit with `0.0 MiB` swap delta per cell (`-24.07 MiB` net host swap
+across Tier 3 validation and `-8.0 MiB` across the full curve sweep) and `oMLX`
+healthy before and after. Release validation passed 23 explicit native C++20 GPU
+test invocations (`native_dsv41_moe_fused`, `native_dsv41_gemv`,
+`native_deepseek41`, `moss_fp16_nax`, `native_moss_advance_parity`,
+`native_flash_compile`, `native_qwen4_a3b`, `native_dsv41_sparse_split`,
+`native_glm_prefill`, `native_glm_cohort_prefill`,
+`native_glm_cohort_prefill_hc`, `native_gguf_repack`, `native_flash_ple`,
+`native_engram_stream`, `native_qwen27_batch_mtp`, `native_qwen27_mtp_parity`,
+`native_attention_qsa_simdgroup`, `native_qsa_policy_metal`,
+`native_1m_qsa_turbo`, `native_flash_batch_mtp_qsa`,
+`native_flash_batch_mtp_wide_qsa`, `native_flash_qwen`,
+`native_decode_jit_prewarm`), both Python suites (`tests/` and `tools/`, 16
+tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
+
+- **Two-stage tiled `1M` QSA decode selection (`native/qsa_block_keys.hpp`, `native/flash_batch_qsa.hpp`):**
+  Contexts above `32,768` QSA blocks (`>131,072` tokens) switch from a single
+  threadgroup per row to `8,192`-block parallel tiles (`TG=512`, up to `64`
+  tiles covering `2M` tokens) followed by an exact merge kernel, while contexts
+  at or below `32,768` blocks keep the single-stage `TG=1024` kernel. In
+  isolated `1M` single-stream ablation without MTP or copy drafting (`0 ULP`
+  raw `u32` parity, `+0.00 GiB` MLX memory), decode rises by `+36.8%` on
+  `Qwen4-35B-A3B` (`89.60` to `122.58 tok/s`) and `+43.5%` on
+  `Qwen3.8-Flash-Next` (`67.91` to `97.44 tok/s`). Across the full default
+  `8K` to `1M` scaling curves on Apple M5 Ultra (`256 GiB`, same release build,
+  sparse lockstep warmup, `0.0 MiB` swap delta per cell, `1M W=4` from Tier 3
+  on the same commit):
+
+### `Qwen4-35B-A3B` (`8K` to `1M`, `0.0.13` release build)
+
+| Context | W | Input tokens | Prefill tok/s | TG union (timed active) | Peak GiB | Lane 0 digest |
+| --- | --: | --: | --: | --: | --: | --- |
+| 8K | 1 | `8,192` | 10,034.2 | 211.91 (213.72) | 35.13 | `02e3b1eb04c3bc60` |
+| 32K | 1 | `32,768` | 9,779.8 | 198.41 (199.97) | 35.79 | `90e3f2fffd5fb285` |
+| 64K | 1 | `65,536` | 9,504.4 | 202.05 (205.38) | 38.08 | `018218c32e21045d` |
+| 128K | 1 | `131,072` | 8,988.7 | 204.58 (212.63) | 44.08 | `cdf187347ffb7b43` |
+| 256K | 1 | `262,144` | 8,171.2 | 276.16 (294.36) | 46.91 | `7f984cbbb805cb79` |
+| 512K | 1 | `524,288` | 6,949.5 | 198.91 (208.26) | 52.58 | `7c63b4e8f8b648c3` |
+| 1M | 1 | `1,040,000` | 5,371.1 | **240.74** (262.17) | 63.95 | `e78b386b58f1f1c3` |
+| 8K | 4 | `8,192` | 9,913.2 | 358.26 (361.51) | 37.27 | `c16e8fc10101a1dc` |
+| 32K | 4 | `32,768` | 9,739.7 | 357.60 (361.89) | 39.81 | `859d7b824d952d2e` |
+| 64K | 4 | `65,536` | 9,470.9 | 352.68 (359.66) | 44.22 | `018218c32e21045d` |
+| 128K | 4 | `131,072` | 8,950.8 | 351.31 (361.54) | 53.37 | `0d4970d915079335` |
+| 256K | 4 | `262,144` | 7,924.7 | 318.71 (331.68) | 64.16 | `257ac23626bb7687` |
+| 512K | 4 | `524,288` | 6,477.6 | 315.86 (329.70) | 86.92 | `053cecf794553f41` |
+| 1M | 4 | `1,040,000` | 4,869.9 | **285.85** (309.96) | 131.69 | `e78b386b58f1f1c3` |
+
+### `Qwen3.8-Flash-Next` (`8K` to `1M`, `0.0.13` release build)
+
+| Context | W | Input tokens | Prefill tok/s | TG union (timed active) | Peak GiB | Lane 0 digest |
+| --- | --: | --: | --: | --: | --: | --- |
+| 8K | 1 | `8,192` | 5,179.6 | 121.74 (122.31) | 103.41 | `e245b12b18f2d326` |
+| 32K | 1 | `32,768` | 5,101.6 | 123.67 (124.72) | 105.06 | `2b735595a84e3ce2` |
+| 64K | 1 | `65,536` | 5,018.9 | 124.36 (125.13) | 107.25 | `c42a3da877d86070` |
+| 128K | 1 | `131,072` | 4,845.1 | 123.37 (124.37) | 111.48 | `a14aec58cf698473` |
+| 256K | 1 | `262,144` | 4,556.9 | 121.47 (122.33) | 114.83 | `bf91f6e46eb8239a` |
+| 512K | 1 | `524,288` | 4,081.5 | 121.29 (122.73) | 121.52 | `0a038cc725311dda` |
+| 1M | 1 | `998,000` | 3,433.1 | **156.00** (159.49) | 133.77 | `0a5e6a543513a874` |
+| 8K | 4 | `8,192` | 4,723.3 | 203.86 (204.86) | 105.77 | `7cc4e2add169c08c` |
+| 32K | 4 | `32,768` | 4,694.6 | 199.10 (200.32) | 108.42 | `ef147b1202c134eb` |
+| 64K | 4 | `65,536` | 4,620.2 | 194.34 (196.01) | 113.14 | `43d74a7790e95fcc` |
+| 128K | 4 | `131,072` | 4,475.2 | 184.83 (186.82) | 121.57 | `5115d9d4f64f365c` |
+| 256K | 4 | `262,144` | 4,226.0 | 183.75 (186.71) | 134.75 | `f9d65939fe1d6d6c` |
+| 512K | 4 | `524,288` | 3,812.6 | 171.72 (176.22) | 161.64 | `41efe25ed4a2a789` |
+| 1M | 4 | `998,000` | 3,236.9 | **161.06** (169.64) | 210.12 | `0a5e6a543513a874` |
+
+  Note on `Qwen3.8-Flash-Next 1M W=4` memory: the earlier `180.38 GiB` figure
+  came from a pre-`0.0.3` policy that unconditionally mmapped the `29.12 GiB`
+  per-layer embedding tables on multi-stream hosts under `384 GiB`. Since
+  `0.0.3`, `StreamMode::Auto` keeps those tables resident while headroom stays
+  below the `240 GiB` recommended ceiling (`210.12 GiB` physical peak,
+  `202.30 GiB` MLX peak, `0.0 MiB` swap) to preserve full `3,236.9 tok/s`
+  prefill and `169.64 tok/s` active decode, and automatically streams or evicts
+  back to `~180.7 GiB` under memory pressure or with
+  `VESPERFORGE_ENGRAM_STREAM=always`.
+
+- **Simdgroup sparse QSA prefill on non-NAX Apple silicon and M5 short appends (`native/qsa_native.hpp`, `native/qsa_block_keys.hpp`, `src/session_cache.rs`):**
+  - **Apple M4 (`16 GiB`, non-NAX):** Replacing the gathered per-query sparse
+    fallback with a `simdgroup_matrix<float, 8, 8>` kernel accelerates the QSA
+    sparse attention operator by `13.25x` at `8K` and `12.26x` at `24K`
+    (`max_abs = 0.000122`, deterministic `0 ULP` self-consistency, lifting a
+    synthetic 40-layer `24K` pass from `189.2` to `429.3 tok/s`). Non-NAX
+    hosts use context-snapshot epoch `v2-non-nax` (leaving M5 `v1` snapshots
+    unchanged).
+  - **Apple M5 Max (`64 GiB`, NAX):** Switching `qsa_block_keys` prefill
+    scoring to unified `float8x8` improves scoring by `0.77%` to `3.42%` bit
+    for bit, and routing short `2` to `31`-row sparse appends at `64K` through
+    NAX accelerates those appends by `1.30x` to `3.86x`.
+
+- **Unified five-family `4/4`-lane `--precision exact` raw `u32` Gate 2 (`0.0.13` benchmark binary, `0.0 MiB` swap delta):**
+  All `20/20` lanes (`128` generated tokens per lane, `2,560` raw `u32` token
+  IDs total) matched their separate `W=1` raw `u32` token ID sequences
+  identically:
+  - `Qwen4-35B-A3B`: `W=4` `201.46` union (`212.31` timed active, `ticks=[0, 254, 127, 0, 0]`, `35.01 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-Flash-Next`: `W=4` `165.67` union (`198.28` timed active, `ticks=[0, 20, 24, 0, 110]`, `100.66 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-27B`: `W=4` `89.92` union (`97.21` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.38 GiB`), `4/4` raw `u32` match.
+  - `GLM-5.3-Flash`: `W=4` `63.00` union (`67.79` timed active, `ticks=[0, 254, 127, 0, 0]`, `172.41 GiB`), `4/4` raw `u32` match.
+  - `DeepSeek-V4.1-Flash`: `W=4` `61.61` union (`84.43` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.80 GiB`), `4/4` raw `u32` match.
 
 ## Third-party attribution
 

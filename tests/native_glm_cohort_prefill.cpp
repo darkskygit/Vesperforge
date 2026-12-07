@@ -502,7 +502,9 @@ void test_select() {
 
     // Transition-band indexed_prefill vectorization (VESPERFORGE_GLM_SHORT_TILED_BATCH)
     // vs the stock 8-row selector loop, including tie-break pools and full attention output.
-    for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 4096},
+    // Up to 2,048 rows the batched radix run must take the custom selector. The 4,096-row case
+    // checks the argpartition path past that limit.
+    for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 4096}, Case{2048, 4096},
                          Case{4096, 4096}, Case{1024, 7168}, Case{16, 8191}}) {
         const int context = c.past + c.rows;
         const int pools = context / pool_width;
@@ -523,8 +525,12 @@ void test_select() {
         };
         auto stock = run_indexed("0", "1");
         const auto stock_tiles = indexed_prefill_counts.selector_tiles;
+        const auto calls_before = glm_prefill_select::calls;
         auto batched_radix = run_indexed("1", "1");
         const auto radix_tiles = indexed_prefill_counts.selector_tiles;
+        const auto radix_calls = glm_prefill_select::calls - calls_before;
+        check(radix_calls == (c.rows <= 2048 ? 1u : 0u),
+              "C6 transition-band radix selector routing mismatch");
         auto batched_argp = run_indexed("1", "0");
         const auto argp_tiles = indexed_prefill_counts.selector_tiles;
         mx::eval(stock, batched_radix, batched_argp);
@@ -539,55 +545,14 @@ void test_select() {
         const double radix_ms = median_ms([&] { mx::eval(run_indexed("1", "1")); }, 5);
         const double argp_ms = median_ms([&] { mx::eval(run_indexed("1", "0")); }, 5);
         std::cout << "C6 transition rows=" << c.rows << " past=" << c.past << " pools=" << pools
-                  << " radix_diff=" << radix_diff << " argp_diff=" << argp_diff
+                  << " radix_calls=" << radix_calls << " radix_diff=" << radix_diff
+                  << " argp_diff=" << argp_diff
                   << " stock_8row_ms=" << stock_ms << " batch_radix_ms=" << radix_ms
                   << " batch_argp_ms=" << argp_ms << std::endl;
     }
     unsetenv("VESPERFORGE_GLM_SHORT_TILED_BATCH");
     unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
 
-    // The batched selector is opt-in; this test exercises it.
-    setenv("VESPERFORGE_GLM_PREFILL_SHORT_SELECT", "1", 0);
-    for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 7168}, Case{142, 7000},
-                         Case{8, 2041}}) {
-        const int context = c.past + c.rows;
-        const int pools = context / pool_width;
-        auto q = random_array({c.rows, index_heads, index_dim}, 11 + c.past);
-        auto weights = random_array({c.rows, index_heads}, 12 + c.past, mx::bfloat16, 0.1f);
-        auto bank = mx::astype(random_array({pools, index_dim}, 13 + c.past), mx::float32);
-        // A block of tied scores straddling the cutoff of half the rows.
-        bank = mx::where(mx::expand_dims(mx::arange(pools) % 7 == 3, 1), Array(0.f), bank);
-        mx::eval(q, weights, bank);
-        auto tiled = [&] {
-            std::vector<Array> parts;
-            for (int start = 0; start < c.rows; start += 8) {
-                const int end = std::min(c.rows, start + 8);
-                parts.push_back(select(mx::slice(q, {start, 0, 0}, {end, index_heads, index_dim}),
-                                       row_slice(weights, start, end), bank, c.past + start,
-                                       end - start, context));
-            }
-            return mx::concatenate(parts, 0);
-        };
-        const auto before = short_select_counts;
-        auto fast = short_select(q, weights, bank, c.past, context, tiled);
-        auto stock = tiled();
-        mx::eval(fast, stock);
-        const int differences = count_differences(fast, stock);
-        check(short_select_counts.mismatches == before.mismatches, "C6 short select mismatch");
-        check(differences == 0, "C6 short select changed indices");
-        const double tiled_ms = median_ms([&] { mx::eval(tiled()); }, 5);
-        const double fast_ms = median_ms([&] {
-            auto r = short_select(q, weights, bank, c.past, context, tiled);
-            mx::eval(r);
-        }, 5);
-        auto negative = prefill_negative_pool_scores(q, weights, bank);
-        mx::eval(negative);
-        const double score_ms = median_ms([&] { mx::eval(prefill_negative_pool_scores(q, weights, bank)); }, 5);
-        const double radix_ms = median_ms([&] { mx::eval(glm_prefill_select::radix(negative, c.past, context)); }, 5);
-        std::cout << "C6 select rows=" << c.rows << " score_ms=" << score_ms << " radix_ms=" << radix_ms << " past=" << c.past << " pools=" << pools
-                  << " differences=" << differences << " tiled_ms=" << tiled_ms
-                  << " fast_ms=" << fast_ms << " calls=" << short_select_counts.calls << std::endl;
-    }
     // Long-context radix selector past 65,536 pools (1, 2 and 4 words), 0-ULP
     // against stock argpartition on scores with ties at the cutoff.
     check(glm_prefill_select::probe(), "C6 radix probe failed");

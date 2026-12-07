@@ -181,7 +181,8 @@ bool check_cache_cpu() {
     const auto one = kv_rows(0, 1);
     const auto float_one = mx::astype(one, mx::float32);
     AttentionCache edge;
-    edge.kv_length = flash_kv_reuse_limit - 1;
+    edge.max_capacity = 64;
+    edge.kv_length = edge.max_capacity - 1;
     if (!can_reuse_kv(edge, one, one) || can_reuse_kv(edge, one, float_one)) {
         return false;
     }
@@ -265,7 +266,226 @@ bool check_layer(const Weights& weights, bool linear, const char* name, const ch
 }
 } // namespace
 
+bool check_qsa_simdgroup() {
+    using namespace attention_detail;
+    bool pass = true;
+    constexpr int max_blocks = 5120;
+    auto bank_rand = mx::astype(
+        mx::random::normal({max_blocks, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(610)),
+        mx::bfloat16);
+    auto bank_zero = mx::zeros({max_blocks, 128}, mx::bfloat16);
+    auto bank_ties = mx::reshape(
+        mx::astype(mx::remainder(mx::arange(max_blocks * 128, mx::int32), Array(5)), mx::bfloat16),
+        {max_blocks, 128});
+    mx::eval(bank_rand, bank_zero, bank_ties);
+
+    // 1. Direct bitwise parity of float8x8 prefill_tiled_picks against select_blocks.
+    for (const int rows : {2, 7, 17, 31, 32, 33, 63, 65}) {
+        const int past = 4096 + (rows % 4);
+        const int blocks = (past + rows) / 4;
+        auto iq = mx::astype(
+            mx::random::normal({rows, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(620 + rows)),
+            mx::bfloat16);
+        auto iq4 = mx::expand_dims(mx::transpose(iq, {1, 0, 2}), 0);
+        auto ends = mx::arange(past + 1, past + rows + 1);
+        for (const auto& bank_full : {bank_rand, bank_zero, bank_ties}) {
+            auto bank = mx::slice(bank_full, {0, 0}, {blocks, 128});
+            auto ref = select_blocks(iq, bank, ends);
+            auto got = qsa_block_keys::prefill_tiled_picks(iq4, bank, past);
+            if (!mx::array_equal(ref, got).item<bool>()) {
+                std::cerr << "qsa prefill_tiled_picks mismatch at rows=" << rows << '\n';
+                pass = false;
+            }
+        }
+    }
+    for (const int rows : {1970, 3438, 4096}) {
+        const int past = 16384;
+        const int blocks = (past + rows) / 4;
+        auto iq = mx::astype(
+            mx::random::normal({rows, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(680 + rows)),
+            mx::bfloat16);
+        auto iq4 = mx::expand_dims(mx::transpose(iq, {1, 0, 2}), 0);
+        auto bank = mx::slice(bank_rand, {0, 0}, {blocks, 128});
+        auto got = qsa_block_keys::prefill_tiled_picks(iq4, bank, past);
+        for (const int off : {0, rows - 32}) {
+            auto ends = mx::arange(past + off + 1, past + off + 33);
+            auto ref = select_blocks(mx::slice(iq, {off, 0, 0}, {off + 32, 4, 128}), bank, ends);
+            if (!mx::array_equal(ref, mx::slice(got, {off, 0}, {off + 32, 512})).item<bool>()) {
+                std::cerr << "qsa prefill_tiled_picks large mismatch at rows=" << rows << " off=" << off << '\n';
+                pass = false;
+            }
+        }
+    }
+
+    // 2. Accuracy and self-consistency of simdgroup_matrix<float, 8, 8> metal_attention.
+    constexpr int past = 16384;
+    constexpr int max_rows = 4096;
+    constexpr int total_kv = past + max_rows;
+    auto q24 = mx::astype(
+        mx::random::normal({max_rows, 24, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(701)),
+        mx::bfloat16);
+    auto q16 = mx::concatenate({mx::slice(q24, {0, 0, 0}, {max_rows, 8, 256}),
+                                mx::slice(q24, {0, 12, 0}, {max_rows, 20, 256})}, 1);
+    auto k = mx::astype(
+        mx::random::normal({2, total_kv, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(702)),
+        mx::bfloat16);
+    auto v = mx::astype(
+        mx::random::normal({2, total_kv, 256}, mx::float32, 0.0f, 0.5f, mx::random::key(703)),
+        mx::bfloat16);
+    auto iq = mx::astype(
+        mx::random::normal({max_rows, 4, 128}, mx::float32, 0.0f, 0.5f, mx::random::key(704)),
+        mx::bfloat16);
+    auto ik = mx::slice(bank_rand, {0, 0}, {total_kv / 4, 128});
+    mx::eval(q24, q16, k, v, iq, ik);
+
+    auto run_metal = [&](const Array& q, const Array& q_idx, int offset) {
+        const int r = q.shape(0);
+        auto bank = mx::slice(ik, {0, 0}, {(offset + r) / 4, 128});
+        auto ks = mx::slice(k, {0, 0, 0}, {2, offset + r, 256});
+        auto vs = mx::slice(v, {0, 0, 0}, {2, offset + r, 256});
+        return qsa_native::rows(q, ks, vs, q_idx, bank, offset, qsa_native::Route::metal);
+    };
+
+    for (const int heads : {16, 24}) {
+        const auto& qh = heads == 16 ? q16 : q24;
+        for (const int offset : {2052, 2053, 2054, 2055, past}) {
+            constexpr int r = 16;
+            auto qs = mx::slice(qh, {0, 0, 0}, {r, heads, 256});
+            auto iqs = mx::slice(iq, {0, 0, 0}, {r, 4, 128});
+            auto ks = mx::slice(k, {0, 0, 0}, {2, offset + r, 256});
+            auto vs = mx::slice(v, {0, 0, 0}, {2, offset + r, 256});
+            auto bank = mx::slice(ik, {0, 0}, {(offset + r) / 4, 128});
+            auto got = qsa_native::rows(qs, ks, vs, iqs, bank, offset, qsa_native::Route::metal);
+            auto ref = sparse_rows(qs, ks, vs, iqs, bank, offset);
+            pass &= compare("qsa_metal_h" + std::to_string(heads) + "_off" + std::to_string(offset),
+                            got, ref, 0.032f, 0.005f);
+        }
+    }
+
+    // 2b. FP16 Route::metal accuracy check against portable sparse_rows.
+    {
+        constexpr int r = 16;
+        auto q_f16 = mx::astype(mx::slice(q16, {0, 0, 0}, {r, 16, 256}), mx::float16);
+        auto iq_f16 = mx::astype(mx::slice(iq, {0, 0, 0}, {r, 4, 128}), mx::float16);
+        auto k_f16 = mx::astype(mx::slice(k, {0, 0, 0}, {2, past + r, 256}), mx::float16);
+        auto v_f16 = mx::astype(mx::slice(v, {0, 0, 0}, {2, past + r, 256}), mx::float16);
+        auto ik_f16 = mx::astype(mx::slice(ik, {0, 0}, {(past + r) / 4, 128}), mx::float16);
+        auto got = qsa_native::rows(q_f16, k_f16, v_f16, iq_f16, ik_f16, past, qsa_native::Route::metal);
+        auto ref = sparse_rows(q_f16, k_f16, v_f16, iq_f16, ik_f16, past);
+        pass &= compare("qsa_metal_f16_h16", got, ref, 0.032f, 0.005f);
+    }
+
+    // 3. Bit-exact self-consistency: 16H == 24H slice and chunk-split invariance across all sizes.
+    auto out16 = run_metal(mx::slice(q16, {0, 0, 0}, {65, 16, 256}), mx::slice(iq, {0, 0, 0}, {65, 4, 128}), past);
+    auto out24 = run_metal(mx::slice(q24, {0, 0, 0}, {65, 24, 256}), mx::slice(iq, {0, 0, 0}, {65, 4, 128}), past);
+    auto out24_slice = mx::concatenate({mx::slice(out24, {0, 0, 0}, {65, 8, 256}),
+                                        mx::slice(out24, {0, 12, 0}, {65, 20, 256})}, 1);
+    pass &= compare("qsa_metal_16h_eq_24h", out16, out24_slice, 0.0f, 0.0f);
+
+    auto c0 = run_metal(mx::slice(q16, {0, 0, 0}, {17, 16, 256}), mx::slice(iq, {0, 0, 0}, {17, 4, 128}), past);
+    auto c1 = run_metal(mx::slice(q16, {17, 0, 0}, {48, 16, 256}), mx::slice(iq, {17, 0, 0}, {48, 4, 128}), past + 17);
+    auto c2 = run_metal(mx::slice(q16, {48, 0, 0}, {65, 16, 256}), mx::slice(iq, {48, 0, 0}, {65, 4, 128}), past + 48);
+    pass &= compare("qsa_metal_chunk_split", out16, mx::concatenate({c0, c1, c2}, 0), 0.0f, 0.0f);
+
+    // 4. Tail and boundary widths (2..4096) all produce bit-exact prefixes matching the 4096-row run.
+    auto full4096 = run_metal(q16, iq, past);
+    mx::eval(full4096);
+    for (const int rows : {2, 7, 17, 31, 32, 33, 63, 65, 1970, 3438}) {
+        auto sub = run_metal(mx::slice(q16, {0, 0, 0}, {rows, 16, 256}),
+                             mx::slice(iq, {0, 0, 0}, {rows, 4, 128}), past);
+        pass &= compare("qsa_metal_prefix_" + std::to_string(rows),
+                        sub, mx::slice(full4096, {0, 0, 0}, {rows, 16, 256}), 0.0f, 0.0f);
+    }
+
+    // 5. End-to-end full_attention_state -> route -> rows check (default vs portable + short appends).
+    {
+        constexpr int base_rows = 2085;
+        constexpr int short_a = 7;
+        constexpr int short_b = 2;
+        constexpr int total_rows = base_rows + short_a + short_b;
+        constexpr int h = 2048;
+        Weights w;
+        const std::string p = "l0.self_attn";
+        auto make_w = [](mx::Shape shape, uint32_t seed) {
+            return mx::astype(
+                mx::random::normal(shape, mx::float32, 0.0f, 0.02f, mx::random::key(seed)),
+                mx::bfloat16);
+        };
+        w.tensors.emplace(p + ".q_proj.weight", make_w({16 * 256 * 2, h}, 901));
+        w.tensors.emplace(p + ".k_proj.weight", make_w({2 * 256, h}, 902));
+        w.tensors.emplace(p + ".v_proj.weight", make_w({2 * 256, h}, 903));
+        w.tensors.emplace(p + ".o_proj.weight", make_w({h, 16 * 256}, 904));
+        w.tensors.emplace(p + ".q_norm.weight", mx::ones({256}, mx::bfloat16));
+        w.tensors.emplace(p + ".k_norm.weight", mx::ones({256}, mx::bfloat16));
+        w.tensors.emplace(p + ".indexer.index_qk_proj.weight", make_w({5 * 128, h}, 905));
+        w.tensors.emplace(p + ".indexer.q_layernorm.weight", mx::ones({128}, mx::bfloat16));
+        w.tensors.emplace(p + ".indexer.k_layernorm.weight", mx::ones({128}, mx::bfloat16));
+        auto x = make_w({total_rows, h}, 906);
+        auto pos = mx::broadcast_to(mx::reshape(mx::arange(total_rows, mx::int32), {total_rows, 1}),
+                                    {total_rows, 3});
+        RotaryEmbedding rotary{};
+        const bool is_nax = mx::metal::is_nax_available();
+        auto check_route_rows = [&](const qsa_native::Counts& cnt, uint64_t expected) {
+            if (is_nax) {
+                return cnt.nax_sparse_rows == expected && cnt.metal_sparse_rows == 0;
+            }
+            return cnt.metal_sparse_rows == expected && cnt.nax_sparse_rows == 0;
+        };
+
+        qsa_native::counts = {};
+        AttentionCache c_def;
+        auto out_def = full_attention(w, p, x, pos, c_def, rotary);
+        mx::eval(out_def);
+        pass &= check_route_rows(qsa_native::counts, total_rows - 2051);
+
+        // Short follow-ups (7 and 2 rows, below the legacy 32-row floor) must route identically
+        // and match the single-pass run within BF16 linear projection tolerance.
+        AttentionCache c_split;
+        auto x0 = mx::slice(x, {0, 0}, {base_rows, h});
+        auto p0 = mx::slice(pos, {0, 0}, {base_rows, 3});
+        auto x1 = mx::slice(x, {base_rows, 0}, {base_rows + short_a, h});
+        auto p1 = mx::slice(pos, {base_rows, 0}, {base_rows + short_a, 3});
+        auto x2 = mx::slice(x, {base_rows + short_a, 0}, {total_rows, h});
+        auto p2 = mx::slice(pos, {base_rows + short_a, 0}, {total_rows, 3});
+        qsa_native::counts = {};
+        auto o0 = full_attention(w, p, x0, p0, c_split, rotary);
+        mx::eval(o0);
+        pass &= check_route_rows(qsa_native::counts, base_rows - 2051);
+        qsa_native::counts = {};
+        auto o1 = full_attention(w, p, x1, p1, c_split, rotary);
+        mx::eval(o1);
+        pass &= check_route_rows(qsa_native::counts, short_a);
+        qsa_native::counts = {};
+        auto o2 = full_attention(w, p, x2, p2, c_split, rotary);
+        mx::eval(o2);
+        pass &= check_route_rows(qsa_native::counts, short_b);
+        // Linear projections (q/k/v/o_proj) can vary by 1 ULP BF16 between GEMM and short GEMV
+        // widths, while QSA kernel chunk invariance is verified bit-exact in section 4 above.
+        pass &= compare("qsa_e2e_short_append_chunk",
+                        mx::concatenate({o0, o1, o2}, 0), out_def, 0.002f, 0.001f);
+
+        setenv("VESPERFORGE_QSA_NATIVE", "0", 1);
+        qsa_native::counts = {};
+        AttentionCache c_port;
+        auto out_port = full_attention(w, p, x, pos, c_port, rotary);
+        mx::eval(out_port);
+        unsetenv("VESPERFORGE_QSA_NATIVE");
+        pass &= qsa_native::counts.portable_sparse_rows == total_rows - 2051;
+        pass &= compare("qsa_e2e_full_attention", out_def, out_port, 0.032f, 0.005f);
+    }
+    return pass;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--qsa-simdgroup") {
+        mx::set_default_device(mx::Device::gpu);
+        try {
+            return check_qsa_simdgroup() ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
+        }
+    }
     // Routing switches come from the environment, as the Rust CLI parses them.
     vf::precision::Scope routing(vf::precision::testing::context_from_env());
     if (argc == 2 && std::string_view(argv[1]) == "--cache-cpu") {
@@ -274,7 +494,7 @@ int main(int argc, char** argv) {
     const bool cpu = argc == 3 && std::string_view(argv[1]) == "--cpu";
     const bool gdn_ab = argc == 3 && std::string_view(argv[1]) == "--gdn-ab";
     if (argc != 2 && !cpu && !gdn_ab) {
-        std::cerr << "usage: native_attention [--cpu|--gdn-ab] FIXTURE.safetensors | --cache-cpu\n";
+        std::cerr << "usage: native_attention [--cpu|--gdn-ab] FIXTURE.safetensors | --cache-cpu | --qsa-simdgroup\n";
         return 2;
     }
     if (cpu) {
@@ -317,7 +537,7 @@ int main(int argc, char** argv) {
             std::cerr << "requested native QSA did not dispatch\n";
             pass = false;
         }
-        if (!candidate) {
+        if (!candidate && mx::metal::is_nax_available()) {
             pass &= counts.metal_sparse_rows == 0;
         }
         if (mode == qsa_native::Mode::portable) {

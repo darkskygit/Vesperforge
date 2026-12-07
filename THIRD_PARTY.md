@@ -122,6 +122,7 @@ Chat templates copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8
 | --- | --- | --- |
 | `omlx_qsa/dispatch.hpp` | [`sparse_index/csrc/dsa_indexer.cpp`](https://github.com/jundot/omlx/blob/bc55984ab090682c2ea90876f5e64afe5cfd67a4/omlx/custom_kernels/sparse_index/csrc/dsa_indexer.cpp), [`attention/csrc/sparse_gqa_attention.cpp`](https://github.com/jundot/omlx/blob/bc55984ab090682c2ea90876f5e64afe5cfd67a4/omlx/custom_kernels/attention/csrc/sparse_gqa_attention.cpp); resolves oMLX metallibs next to the loaded `libmlx.dylib` | — |
 | `omlx_qsa/nax_source.hpp` | `qwen4_exp/qsa_nax.py`, compiled unmodified on NAX GPUs | `a9329b45…8857` |
+| `omlx_qsa/simdgroup_source.hpp` | Adapted from `qwen4_exp/qsa_nax.py` for non-NAX `simdgroup_matrix<float, 8, 8>` | `a9329b45…8857` |
 | `omlx_qsa/decode_select_source.hpp`, `omlx_qsa/indexed_decode_source.hpp` | `qwen4_exp/qsa_fast.py` | `72e5dba2…96e3` |
 | `omlx_gdn/decode_source.hpp` | `omlx/patches/qwen35_gdn_prework.py` | `60062ff1…298ef9d` |
 | `omlx_gdn/tb12_source.hpp` | `custom_kernels/attention/gated_delta.py` | `ed383cc5…62a6c` |

@@ -35,7 +35,6 @@ struct Packed {
 struct Usage {
     uint64_t probe_passed = 0;
     uint64_t gate_up_calls = 0;
-    uint64_t lhs_indices_calls = 0;
     uint64_t compiled_act_calls = 0;
     uint64_t weighted_sum_calls = 0;
     uint64_t routed_rows = 0;

@@ -943,6 +943,53 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_resident_layer_file_keeps_streamed_layers_valid() {
+        let tmp = Fixture::new();
+        let geometry = affine(128, 32, 8, false);
+        let mut shards = Vec::new();
+        // Layer 1 streams from one file. Layer 2 registers its first file, then its F16 biases in
+        // the second file send it back to the resident path.
+        for (id, layer, components, layout) in [
+            (0, 1, 0..3, geometry),
+            (1, 2, 0..2, geometry),
+            (2, 2, 2..3, affine(128, 32, 8, true)),
+        ] {
+            let (header, bytes) = fixture_tensors(layer, &prefix(layer), 0..SHARDS, components, layout);
+            let names: Vec<String> = header.as_object().unwrap().keys().cloned().collect();
+            shards.push((tmp.write(id, header, &bytes), names));
+        }
+        let layers: Vec<_> = [1, 2].map(|layer| (layer, prefix(layer), geometry)).into();
+        let (engine, prefixes, _) =
+            load_indexed(&layers, &shards, 1 << 20, PinnedShard::open).unwrap().unwrap();
+        assert_eq!(prefixes, [prefix(1)]);
+
+        let eos = 248_044;
+        let tokens: Vec<u32> = (0..9u32).map(|i| i * 7_919 + 3).collect();
+        let expected = reference(1, &hash(), &tokens, eos, geometry);
+        assert_eq!(packed(&engine, 0, &tokens, eos, &[4, 5], false), expected);
+
+        let path = &shards[1].0;
+        let len = std::fs::metadata(path).unwrap().len();
+        let file = File::options().write(true).open(path).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &[0xee], len - 1).unwrap();
+
+        assert!(engine.guard().verify_all().is_ok());
+        let before = engine.stats().nocache_pread_calls;
+        let cold: Vec<u32> = (0..9u32).map(|i| i * 6_007 + 11).collect();
+        let cold_expected = reference(1, &hash(), &cold, eos, geometry);
+        assert_eq!(packed(&engine, 0, &cold, eos, &[9], false), cold_expected);
+        assert!(engine.stats().nocache_pread_calls > before);
+        assert_eq!(packed(&engine, 0, &tokens, eos, &[9], false), expected);
+        assert!(engine.guard().verify_all().is_ok());
+
+        let path = &shards[0].0;
+        let len = std::fs::metadata(path).unwrap().len();
+        let file = File::options().write(true).open(path).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &[0xee], len - 1).unwrap();
+        assert!(engine.guard().verify_all().is_err());
+    }
+
+    #[test]
     fn for_geometry_accepts_divisible_affine_layouts_only() {
         for width in [128, 160] {
             for group_size in [32, 64, 128] {
