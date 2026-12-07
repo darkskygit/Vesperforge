@@ -13,6 +13,7 @@
 // bank nor writes or re-reads a head-score sheet. A one-time probe on a private stream
 // compares the fused dots with the MLX product at several widths before the route is used.
 
+#include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
@@ -764,14 +765,117 @@ inline constexpr auto prefill_score_source = R"metal(
     }
 )metal";
 
+inline constexpr int prefill_nax_row_tile = 64;
+inline constexpr int prefill_nax_col_tile = 64;
+inline constexpr int prefill_nax_simdgroups = 4;
+inline constexpr int prefill_nax_score_threads = 32 * prefill_nax_simdgroups;
+
+// NAX prefill scores [1, M, N] using relaxed-precision 16x64x128 MPP matmul2d per
+// SIMD group (4 SIMD groups cover 64x64). Matches stock FP32 matmul + head reduction
+// at 0 ULP when TF32 is enabled on NAX GPUs.
+inline constexpr auto prefill_nax_score_source = R"metal(
+    #pragma clang fp contract(off)
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    constexpr int D = 128;
+    constexpr int BN = 64;
+    constexpr int TG = SG * 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tid = thread_position_in_threadgroup.x;
+    const int M = bounds[3];
+    const int N = bounds[2];
+    const int offset = bounds[0];
+    const int first_block = bounds[1];
+    const int q_stride_m = bounds[6];
+    const int q_row_base = bounds[7];
+    const float masked = as_type<float>(0xFF7FFFFFu);
+    const int row0 = int(threadgroup_position_in_grid.y) * BM;
+    const int col0 = int(threadgroup_position_in_grid.x) * BN;
+
+    if (first_block + col0 >= (offset + min(row0 + BM, M)) / 4) {
+        for (int i = int(tid); i < BM * BN; i += TG) {
+            const int m = row0 + i / BN;
+            const int n = col0 + i % BN;
+            if (m < M && n < N) out[size_t(m) * N + n] = masked;
+        }
+        return;
+    }
+
+    threadgroup float out_tiles[SG][16 * BN];
+    const int m_off = row0 + int(sg) * 16;
+    const int rows = min(16, M - m_off);
+    const int cols = min(BN, N - col0);
+
+    if (rows > 0 && cols > 0) {
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            16, BN, D, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+        metal::tensor<device T, extents_t, metal::tensor_inline> q0(
+            (device T*)queries + size_t(q_row_base + m_off) * D, extents_t(D, rows), strides_t{1, D});
+        using a_t = decltype(q0.template slice<D, 16>(0, 0));
+        metal::tensor<device T, extents_t, metal::tensor_inline> kd(
+            (device T*)bank + size_t(first_block + col0) * D, extents_t(D, cols), strides_t{1, D});
+        using b_t = decltype(kd.template slice<D, BN>(0, 0));
+        auto total = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+        for (uint16_t i = 0; i < total.get_capacity(); i++) total[i] = 0.0f;
+
+        for (int h = 0; h < 4; ++h) {
+            metal::tensor<device T, extents_t, metal::tensor_inline> qh(
+                (device T*)queries + (size_t(h) * q_stride_m + q_row_base + m_off) * D,
+                extents_t(D, rows), strides_t{1, D});
+            auto acc = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
+            for (uint16_t i = 0; i < acc.get_capacity(); i++) acc[i] = 0.0f;
+            op.run(qh, kd, acc);
+            for (uint16_t i = 0; i < acc.get_capacity(); i++) {
+                const float v = acc[i];
+                total[i] += (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f));
+            }
+        }
+        metal::tensor<threadgroup float, extents_t, metal::tensor_inline> ot(
+            out_tiles[sg], extents_t(BN, 16), strides_t{1, BN});
+        total.store(ot);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const float div = divisor[0];
+        for (int i = int(lane); i < 16 * BN; i += 32) {
+            const int r = i / BN;
+            const int c = i % BN;
+            if (r < rows && c < cols) {
+                const int m = m_off + r;
+                const int n = col0 + c;
+                out[size_t(m) * N + n] = (first_block + n < (offset + m + 1) / 4)
+                    ? metal::precise::divide(out_tiles[sg][i], div) : masked;
+            }
+        }
+    }
+)metal";
+
 inline Array prefill_scores_tile(const Array& queries, const Array& bank, int offset, int first_block,
-                                 int blocks, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = vf::metal_kernel(
+                                 int blocks, mx::StreamOrDevice stream = {},
+                                 std::optional<Variant> forced = std::nullopt) {
+    static const auto simdgroup_kernel = vf::metal_kernel(
         "vf_qsa_prefill_scores", {"queries", "bank", "divisor", "bounds"}, {"out"}, prefill_score_source,
         "#include <metal_simdgroup_matrix>\n", true);
+    static const auto nax_kernel = vf::metal_kernel(
+        "vf_qsa_prefill_scores_nax", {"queries", "bank", "divisor", "bounds"}, {"out"},
+        prefill_nax_score_source,
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n", true);
     const int rows = queries.shape(2);
+    const auto variant = forced.value_or(current_variant());
+    if (variant == Variant::nax) {
+        const int32_t bound[] = {offset, first_block, blocks, rows, 0, 0, rows, 0};
+        return nax_kernel({queries, bank, divisor(), Array(bound, {8}, mx::int32)},
+                          {{1, rows, blocks}}, {mx::float32},
+                          {((blocks + prefill_nax_col_tile - 1) / prefill_nax_col_tile) *
+                               prefill_nax_score_threads,
+                           (rows + prefill_nax_row_tile - 1) / prefill_nax_row_tile, 1},
+                          {prefill_nax_score_threads, 1, 1},
+                          {{"T", queries.dtype()}, {"BM", prefill_nax_row_tile},
+                           {"SG", prefill_nax_simdgroups}},
+                          std::nullopt, false, stream)[0];
+    }
     const int32_t bound[] = {offset, first_block, blocks};
-    return kernel({queries, bank, divisor(), Array(bound, {3}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
+    return simdgroup_kernel({queries, bank, divisor(), Array(bound, {3}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
                   {((blocks + 63) / 64) * prefill_score_threads,
                    (rows + prefill_row_tile - 1) / prefill_row_tile, 1}, {prefill_score_threads, 1, 1},
                   {{"T", queries.dtype()}, {"BM", prefill_row_tile},
@@ -779,8 +883,9 @@ inline Array prefill_scores_tile(const Array& queries, const Array& bank, int of
 }
 
 inline Array prefill_scores(const Array& queries, const Array& bank, int offset,
-                            mx::StreamOrDevice stream = {}) {
-    return prefill_scores_tile(queries, bank, offset, 0, bank.shape(0), stream);
+                            mx::StreamOrDevice stream = {},
+                            std::optional<Variant> forced = std::nullopt) {
+    return prefill_scores_tile(queries, bank, offset, 0, bank.shape(0), stream, forced);
 }
 
 // Encode score/select pairs against one score allocation. With independent MLX
@@ -788,8 +893,10 @@ inline Array prefill_scores(const Array& queries, const Array& bank, int offset,
 class PrefillCandidates : public mx::Primitive {
 public:
     PrefillCandidates(mx::Stream stream, int offset, int visible,
-                      int band_rows = effective_prefill_slc_band_rows())
-        : Primitive(stream), offset_(offset), visible_(visible), band_rows_(std::max(1, band_rows)) {}
+                      int band_rows = effective_prefill_slc_band_rows(),
+                      Variant variant = current_variant())
+        : Primitive(stream), offset_(offset), visible_(visible),
+          band_rows_(std::max(1, band_rows)), variant_(variant) {}
 
     void eval_cpu(const std::vector<Array>&, std::vector<Array>&) override {
         throw std::runtime_error("QSA prefill candidates require Metal");
@@ -803,10 +910,14 @@ public:
         const int rows = q.shape(2);
         const int band_rows = std::min(rows, band_rows_);
         const int width = std::min(prefill_block_tile, visible_);
-        auto* lib = library(d, q.dtype());
+        const bool nax = variant_ == Variant::nax;
+        const int score_threads = nax ? prefill_nax_score_threads : prefill_score_threads;
+        const int row_tile = nax ? prefill_nax_row_tile : prefill_row_tile;
+        const int col_tile = nax ? prefill_nax_col_tile : 64;
+        auto* lib = library(d, q.dtype(), variant_);
         auto* score = d.get_kernel("prefill_score", lib);
         auto* select = d.get_kernel("prefill_candidates", lib);
-        if (score->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(prefill_score_threads) ||
+        if (score->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(score_threads) ||
             select->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(threads)) {
             throw std::runtime_error(
                 "QSA prefill candidates pipeline maxTotalThreadsPerThreadgroup is below dispatch size");
@@ -842,8 +953,8 @@ public:
                 encoder.set_bytes(scale, 3);
                 encoder.set_bytes(bounds, 8, 4);
                 encoder.dispatch_threadgroups(
-                    MTL::Size((cols + 63) / 64, (sub_rows + prefill_row_tile - 1) / prefill_row_tile, 1),
-                    MTL::Size(prefill_score_threads, 1, 1));
+                    MTL::Size((cols + col_tile - 1) / col_tile, (sub_rows + row_tile - 1) / row_tile, 1),
+                    MTL::Size(score_threads, 1, 1));
                 encoder.set_compute_pipeline_state(select);
                 encoder.set_input_array(scratch, 0);
                 encoder.set_output_array(out, 1);
@@ -861,17 +972,44 @@ public:
     }
     bool is_equivalent(const Primitive& other) const override {
         const auto& rhs = static_cast<const PrefillCandidates&>(other);
-        return offset_ == rhs.offset_ && visible_ == rhs.visible_ && band_rows_ == rhs.band_rows_;
+        return offset_ == rhs.offset_ && visible_ == rhs.visible_ &&
+               band_rows_ == rhs.band_rows_ && variant_ == rhs.variant_;
     }
 
 private:
-    static MTL::Library* library(mx::metal::Device& device, mx::Dtype dtype) {
+    static MTL::Library* library(mx::metal::Device& device, mx::Dtype dtype, Variant variant) {
         const std::string type = dtype == mx::bfloat16 ? "bfloat" : "half";
-        return device.get_library("vf_qsa_prefill_candidates_" + type, [&] {
+        const bool nax = variant == Variant::nax;
+        const std::string name = std::string(nax ? "vf_qsa_prefill_candidates_nax_"
+                                                : "vf_qsa_prefill_candidates_") + type;
+        return device.get_library(name, [&] {
             std::string select = prefill_candidates_source();
             replace_once(select, "uint(scores_shape[scores_ndim - 1])", "uint(bounds[2])");
             replace_once(select, "candidates + size_t(row) * K",
                          "candidates + (size_t(bounds[7]) + row) * bounds[4] + bounds[5]");
+            if (nax) {
+                return std::string("#include <metal_stdlib>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                                   "using namespace metal;\n#define BM ") + std::to_string(prefill_nax_row_tile) +
+                    "\n#define SG " + std::to_string(prefill_nax_simdgroups) + "\nusing T = " + type + ";\n" +
+                    prefill_key_header + "\n" + threadgroup_attribute(prefill_nax_score_threads) +
+                    R"metal(kernel void prefill_score(
+    const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
+    device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
+    const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+)metal" + prefill_nax_score_source + R"metal(
+}
+)metal" + threadgroup_attribute(threads) + R"metal(kernel void prefill_candidates(
+    const device float* scores [[buffer(0)]], device ulong* candidates [[buffer(1)]],
+    const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+    uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],
+    uint thread_index_in_simdgroup [[thread_index_in_simdgroup]],
+    uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
+    constexpr int K = 512, R = 1, PER = )metal" +
+                    std::to_string(prefill_block_tile / threads) + ", KEEP = PER;\n" + select + "}\n";
+            }
             std::string score = prefill_score_source;
             replace_once(score, "int(queries_shape[2])", "bounds[3]");
             replace_once(score, "(size_t(h) * M + min(m, M - 1)) * D + k + fc",
@@ -903,6 +1041,7 @@ private:
     int offset_;
     int visible_;
     int band_rows_;
+    Variant variant_;
 };
 
 // Each row must have at least 512 visible blocks. Tile candidates store an
@@ -910,19 +1049,21 @@ private:
 // Padding has key 0 and ID -1. Tile and candidate order is ascending block ID,
 // so stable cutoff ties keep the largest global IDs at every merge.
 inline Array prefill_tiled_picks(const Array& queries, const Array& bank, int offset,
-                                mx::StreamOrDevice stream = {},
-                                int band_rows = effective_prefill_slc_band_rows()) {
+                                 mx::StreamOrDevice stream = {},
+                                 int band_rows = effective_prefill_slc_band_rows(),
+                                 std::optional<Variant> forced = std::nullopt) {
     const int rows = queries.shape(2);
     const int visible = std::min(bank.shape(0), (offset + rows) / 4);
+    const auto variant = forced.value_or(current_variant());
     if (visible <= prefill_register_tile) {
-        auto sheet = prefill_scores_tile(queries, bank, offset, 0, visible, stream);
+        auto sheet = prefill_scores_tile(queries, bank, offset, 0, visible, stream, variant);
         return prefill_select(sheet, offset, blocks_per_thread(visible), stream);
     }
     const auto gpu = mx::to_stream(stream);
     const int column_tiles = (visible + prefill_block_tile - 1) / prefill_block_tile;
     const int width = column_tiles * prefill_topk;
     const Array candidates({rows, width}, mx::uint64,
-                           std::make_shared<PrefillCandidates>(gpu, offset, visible, band_rows),
+                           std::make_shared<PrefillCandidates>(gpu, offset, visible, band_rows, variant),
                            {mx::contiguous(queries, false, gpu), mx::contiguous(bank, false, gpu)});
     constexpr int merge_width = 16 * prefill_topk;
     if (width <= merge_width) return prefill_merge({candidates}, true, gpu);
@@ -979,36 +1120,35 @@ inline std::vector<int> keep_candidates(int per) {
 // exactly on rows of different lengths and tails, or -1.
 inline int qualified_keep(int per) {
     using Key = std::tuple<mx::Device, int>;
-    static thread_local std::map<Key, int> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), per}, -1);
-    if (!fresh) {
-        return entry->second;
-    }
-    const auto stream = probe_stream();
-    const int probe_blocks = std::max(518, (per / 2) * threads + 4);
-    const std::array<int, 4> blocks{probe_blocks - 3, probe_blocks, probe_blocks - 1, probe_blocks - 2};
-    const std::array<int, 4> tails{1, 3, 0, 2};
-    for (const int keep : keep_candidates(per)) {
-        try {
-            auto keys = mx::zeros({4, probe_blocks}, mx::uint32, stream);
-            auto probe = select(keys, blocks, tails, per, keep, token_slots, stream);
-            mx::eval(probe);
-            const auto* ids = probe.data<int32_t>();
-            bool exact = true;
-            for (int r = 0; r < 4; ++r) {
-                const int first = (blocks[r] - 512) * 4;
-                for (int i = 0; i < 2048 + tails[r]; ++i) {
-                    exact &= ids[r * token_slots + i] == first + i;
+    static DeviceVerdicts<Key, int> qualified;
+    return qualified.get({mx::default_device(), per}, [&]() -> int {
+        int verdict = -1;
+        const auto stream = probe_stream();
+        const int probe_blocks = std::max(518, (per / 2) * threads + 4);
+        const std::array<int, 4> blocks{probe_blocks - 3, probe_blocks, probe_blocks - 1, probe_blocks - 2};
+        const std::array<int, 4> tails{1, 3, 0, 2};
+        for (const int keep : keep_candidates(per)) {
+            try {
+                auto keys = mx::zeros({4, probe_blocks}, mx::uint32, stream);
+                auto probe = select(keys, blocks, tails, per, keep, token_slots, stream);
+                mx::eval(probe);
+                const auto* ids = probe.data<int32_t>();
+                bool exact = true;
+                for (int r = 0; r < 4; ++r) {
+                    const int first = (blocks[r] - 512) * 4;
+                    for (int i = 0; i < 2048 + tails[r]; ++i) {
+                        exact &= ids[r * token_slots + i] == first + i;
+                    }
                 }
+                if (exact) {
+                    verdict = keep;
+                    break;
+                }
+            } catch (const std::exception&) {
             }
-            if (exact) {
-                entry->second = keep;
-                break;
-            }
-        } catch (const std::exception&) {
         }
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 inline std::vector<int> merge_keep_candidates(int merge_per) {
@@ -1024,105 +1164,103 @@ inline std::vector<int> merge_keep_candidates(int merge_per) {
 
 inline int qualified_merge_keep(int merge_per) {
     using Key = std::tuple<mx::Device, int>;
-    static thread_local std::map<Key, int> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), merge_per}, -1);
-    if (!fresh) {
-        return entry->second;
-    }
-    const auto stream = probe_stream();
-    const int probe_tiles = std::min(max_decode_tiles, std::max(2, merge_per / 2 + 1));
-    const int cand_stride = probe_tiles * 512;
-    const std::array<int, 4> blocks{
-        (probe_tiles - 1) * decode_tile_blocks + 300,
-        probe_tiles * decode_tile_blocks,
-        (probe_tiles - 1) * decode_tile_blocks + 512,
-        (probe_tiles - 1) * decode_tile_blocks + 518,
-    };
-    const std::array<int, 4> tails{1, 3, 0, 2};
-    std::vector<uint64_t> cands(size_t{4} * cand_stride, uint64_t{0xFFFFFFFF} << 32);
-    std::array<std::vector<int32_t>, 4> expected;
-    for (int r = 0; r < 4; ++r) {
-        const int full_tiles = blocks[r] / decode_tile_blocks;
-        const int rem = blocks[r] % decode_tile_blocks;
-        const int n = full_tiles * 512 + std::min(512, rem);
-        int pos = 0;
-        for (int t = 0; t < full_tiles; ++t) {
-            const int first = t * decode_tile_blocks + decode_tile_blocks - 512;
-            for (int i = 0; i < 512; ++i) {
-                cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+    static DeviceVerdicts<Key, int> qualified;
+    return qualified.get({mx::default_device(), merge_per}, [&]() -> int {
+        int verdict = -1;
+        const auto stream = probe_stream();
+        const int probe_tiles = std::min(max_decode_tiles, std::max(2, merge_per / 2 + 1));
+        const int cand_stride = probe_tiles * 512;
+        const std::array<int, 4> blocks{
+            (probe_tiles - 1) * decode_tile_blocks + 300,
+            probe_tiles * decode_tile_blocks,
+            (probe_tiles - 1) * decode_tile_blocks + 512,
+            (probe_tiles - 1) * decode_tile_blocks + 518,
+        };
+        const std::array<int, 4> tails{1, 3, 0, 2};
+        std::vector<uint64_t> cands(size_t{4} * cand_stride, uint64_t{0xFFFFFFFF} << 32);
+        std::array<std::vector<int32_t>, 4> expected;
+        for (int r = 0; r < 4; ++r) {
+            const int full_tiles = blocks[r] / decode_tile_blocks;
+            const int rem = blocks[r] % decode_tile_blocks;
+            const int n = full_tiles * 512 + std::min(512, rem);
+            int pos = 0;
+            for (int t = 0; t < full_tiles; ++t) {
+                const int first = t * decode_tile_blocks + decode_tile_blocks - 512;
+                for (int i = 0; i < 512; ++i) {
+                    cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+                }
+            }
+            if (rem > 0) {
+                const int count = std::min(512, rem);
+                const int first = full_tiles * decode_tile_blocks + (rem - count);
+                for (int i = 0; i < count; ++i) {
+                    cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+                }
+            }
+            for (int i = n - 512; i < n; ++i) {
+                const int blk = static_cast<int>(static_cast<uint32_t>(cands[size_t(r) * cand_stride + i]));
+                for (int k = 0; k < 4; ++k) {
+                    expected[r].push_back(blk * 4 + k);
+                }
+            }
+            for (int t = 0; t < tails[r]; ++t) {
+                expected[r].push_back(blocks[r] * 4 + t);
             }
         }
-        if (rem > 0) {
-            const int count = std::min(512, rem);
-            const int first = full_tiles * decode_tile_blocks + (rem - count);
-            for (int i = 0; i < count; ++i) {
-                cands[size_t(r) * cand_stride + pos++] = static_cast<uint64_t>(first + i);
+        Array cand_arr(cands.data(), {4, cand_stride}, mx::uint64);
+        for (const int keep : merge_keep_candidates(merge_per)) {
+            try {
+                auto probe = decode_merge(cand_arr, blocks, tails, token_slots, merge_per, keep, stream);
+                mx::eval(probe);
+                const auto* ids = probe.data<int32_t>();
+                bool exact = true;
+                for (int r = 0; r < 4; ++r) {
+                    for (int i = 0; i < 2048 + tails[r]; ++i) {
+                        exact &= ids[r * token_slots + i] == expected[r][i];
+                    }
+                }
+                if (exact) {
+                    verdict = keep;
+                    break;
+                }
+            } catch (const std::exception&) {
             }
         }
-        for (int i = n - 512; i < n; ++i) {
-            const int blk = static_cast<int>(static_cast<uint32_t>(cands[size_t(r) * cand_stride + i]));
-            for (int k = 0; k < 4; ++k) {
-                expected[r].push_back(blk * 4 + k);
-            }
+        return verdict;
+    });
+}
+
+inline bool qualified_tile_select() {
+    static DeviceVerdicts<mx::Device, bool> qualified;
+    return qualified.get(mx::default_device(), [&]() -> bool {
+        bool verdict = false;
+        const int merge_keep = qualified_merge_keep(2);
+        if (merge_keep < 0) {
+            return false;
         }
-        for (int t = 0; t < tails[r]; ++t) {
-            expected[r].push_back(blocks[r] * 4 + t);
-        }
-    }
-    Array cand_arr(cands.data(), {4, cand_stride}, mx::uint64);
-    for (const int keep : merge_keep_candidates(merge_per)) {
         try {
-            auto probe = decode_merge(cand_arr, blocks, tails, token_slots, merge_per, keep, stream);
+            const auto stream = probe_stream();
+            const std::array<int, 4> blocks{520, decode_tile_blocks, decode_tile_blocks + 300, decode_tile_blocks + 520};
+            const std::array<int, 4> tails{1, 3, 0, 2};
+            auto keys = mx::zeros({4, decode_tile_blocks + 520}, mx::uint32, stream);
+            auto counts = make_select_counts(blocks, tails, token_slots, 2 * 512);
+            auto cands = decode_tile_candidates(keys, counts, 4, 2, stream);
+            auto probe = decode_merge_counts(cands, counts, 4, token_slots, 2, merge_keep, stream);
             mx::eval(probe);
             const auto* ids = probe.data<int32_t>();
             bool exact = true;
             for (int r = 0; r < 4; ++r) {
+                const int first = (blocks[r] - 512) * 4;
                 for (int i = 0; i < 2048 + tails[r]; ++i) {
-                    exact &= ids[r * token_slots + i] == expected[r][i];
+                    exact &= ids[r * token_slots + i] == first + i;
                 }
             }
-            if (exact) {
-                entry->second = keep;
-                break;
-            }
+            verdict = exact;
         } catch (const std::exception&) {
+            verdict = false;
         }
-    }
-    return entry->second;
-}
-
-inline bool qualified_tile_select() {
-    static thread_local std::map<mx::Device, bool> qualified;
-    auto [entry, fresh] = qualified.try_emplace(mx::default_device(), false);
-    if (!fresh) {
-        return entry->second;
-    }
-    const int merge_keep = qualified_merge_keep(2);
-    if (merge_keep < 0) {
-        return false;
-    }
-    try {
-        const auto stream = probe_stream();
-        const std::array<int, 4> blocks{520, decode_tile_blocks, decode_tile_blocks + 300, decode_tile_blocks + 520};
-        const std::array<int, 4> tails{1, 3, 0, 2};
-        auto keys = mx::zeros({4, decode_tile_blocks + 520}, mx::uint32, stream);
-        auto counts = make_select_counts(blocks, tails, token_slots, 2 * 512);
-        auto cands = decode_tile_candidates(keys, counts, 4, 2, stream);
-        auto probe = decode_merge_counts(cands, counts, 4, token_slots, 2, merge_keep, stream);
-        mx::eval(probe);
-        const auto* ids = probe.data<int32_t>();
-        bool exact = true;
-        for (int r = 0; r < 4; ++r) {
-            const int first = (blocks[r] - 512) * 4;
-            for (int i = 0; i < 2048 + tails[r]; ++i) {
-                exact &= ids[r * token_slots + i] == first + i;
-            }
-        }
-        entry->second = exact;
-    } catch (const std::exception&) {
-        entry->second = false;
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 inline bool select_qualified(int blocks) {
@@ -1175,63 +1313,62 @@ inline Array reference_head_scores(const Array& query, const Array& bank, mx::St
 // The fused dots equal the MLX FP32 product bit for bit at small and large widths, one and
 // two rows per lane and two banks, on random BF16 queries and keys.
 inline bool qualified() {
-    static thread_local std::map<std::tuple<mx::Device, Variant>, bool> result;
+    static DeviceVerdicts<std::tuple<mx::Device, Variant>, bool> result;
     const auto device = mx::default_device();
-    auto [entry, fresh] = result.try_emplace({device, current_variant()}, false);
-    if (!fresh) {
-        return entry->second;
-    }
-    if (!enabled()) {
-        return false;
-    }
-    try {
-        const auto stream = probe_stream();
-        uint64_t seed = 0x51a;
-        auto full = mx::astype(mx::random::normal({262147 + 7, index_dim}, mx::float32, 0.0f, 1.0f,
-                                                  mx::random::key(seed++), stream),
-                               mx::bfloat16, stream);
-        std::vector<Array> checks;
-        for (const int blocks : {600, 4097, 32769, 65543, 262147}) {
-            auto bank = mx::slice(full, {0, 0}, {blocks, index_dim}, stream);
-            auto other = mx::slice(full, {7, 0}, {blocks + 7, index_dim}, stream);
-            auto queries = mx::astype(mx::random::normal({4, 4, index_dim}, mx::float32, 0.0f, 1.0f,
-                                                         mx::random::key(seed++), stream),
-                                      mx::bfloat16, stream);
-            const int other_blocks = other.shape(0);
-            // Two lanes of two rows each; the first row of each lane sees one block less.
-            const std::array<Array, 2> banks{bank, other};
-            const std::array<int, 4> counts{blocks - 1, blocks, other_blocks - 1, other_blocks};
-            auto scores = launch(queries, banks, counts, 2, 1, stream);
-            for (int r = 0; r < 4; ++r) {
-                const auto& lane_bank = banks[r / 2];
-                auto row_q = mx::slice(queries, {r, 0, 0}, {r + 1, 4, index_dim}, stream);
-                auto expected = reference_head_scores(
-                    row_q, mx::slice(lane_bank, {0, 0}, {counts[r], index_dim}, stream), stream);
-                auto got = mx::slice(scores, {4 * r, 0, 0}, {4 * r + 4, 1, counts[r]}, stream);
-                checks.push_back(mx::array_equal(mx::view(expected, mx::uint32, stream),
-                                                 mx::view(got, mx::uint32, stream), false, stream));
+    return result.get({device, current_variant()}, [&]() -> bool {
+        bool verdict = false;
+        if (!enabled()) {
+            return false;
+        }
+        try {
+            const auto stream = probe_stream();
+            uint64_t seed = 0x51a;
+            auto full = mx::astype(mx::random::normal({262147 + 7, index_dim}, mx::float32, 0.0f, 1.0f,
+                                                      mx::random::key(seed++), stream),
+                                   mx::bfloat16, stream);
+            std::vector<Array> checks;
+            for (const int blocks : {600, 4097, 32769, 65543, 262147}) {
+                auto bank = mx::slice(full, {0, 0}, {blocks, index_dim}, stream);
+                auto other = mx::slice(full, {7, 0}, {blocks + 7, index_dim}, stream);
+                auto queries = mx::astype(mx::random::normal({4, 4, index_dim}, mx::float32, 0.0f, 1.0f,
+                                                             mx::random::key(seed++), stream),
+                                          mx::bfloat16, stream);
+                const int other_blocks = other.shape(0);
+                // Two lanes of two rows each. The first row of each lane sees one block less.
+                const std::array<Array, 2> banks{bank, other};
+                const std::array<int, 4> counts{blocks - 1, blocks, other_blocks - 1, other_blocks};
+                auto scores = launch(queries, banks, counts, 2, 1, stream);
+                for (int r = 0; r < 4; ++r) {
+                    const auto& lane_bank = banks[r / 2];
+                    auto row_q = mx::slice(queries, {r, 0, 0}, {r + 1, 4, index_dim}, stream);
+                    auto expected = reference_head_scores(
+                        row_q, mx::slice(lane_bank, {0, 0}, {counts[r], index_dim}, stream), stream);
+                    auto got = mx::slice(scores, {4 * r, 0, 0}, {4 * r + 4, 1, counts[r]}, stream);
+                    checks.push_back(mx::array_equal(mx::view(expected, mx::uint32, stream),
+                                                     mx::view(got, mx::uint32, stream), false, stream));
+                }
+                // One row per lane: the key epilogue equals the selector's own reduction.
+                auto one = mx::slice(queries, {0, 0, 0}, {1, 4, index_dim}, stream);
+                const std::array<Array, 1> single{bank};
+                const std::array<int, 1> count{blocks};
+                auto keys = launch(one, single, count, 1, 0, stream);
+                auto head = reference_head_scores(one, bank, stream);
+                auto sums = mx::divide(mx::sum(mx::maximum(head, Array(0.0f), stream), 0, false, stream),
+                                       divisor(), stream);
+                checks.push_back(mx::array_equal(mx::view(mx::reshape(sums, {1, blocks}, stream), mx::uint32, stream),
+                                                 keys, false, stream));
             }
-            // One row per lane: the key epilogue equals the selector's own reduction.
-            auto one = mx::slice(queries, {0, 0, 0}, {1, 4, index_dim}, stream);
-            const std::array<Array, 1> single{bank};
-            const std::array<int, 1> count{blocks};
-            auto keys = launch(one, single, count, 1, 0, stream);
-            auto head = reference_head_scores(one, bank, stream);
-            auto sums = mx::divide(mx::sum(mx::maximum(head, Array(0.0f), stream), 0, false, stream),
-                                   divisor(), stream);
-            checks.push_back(mx::array_equal(mx::view(mx::reshape(sums, {1, blocks}, stream), mx::uint32, stream),
-                                             keys, false, stream));
+            mx::eval(checks);
+            bool same = true;
+            for (const auto& ok : checks) {
+                same &= ok.item<bool>();
+            }
+            verdict = same;
+        } catch (const std::exception&) {
+            verdict = false;
         }
-        mx::eval(checks);
-        bool same = true;
-        for (const auto& ok : checks) {
-            same &= ok.item<bool>();
-        }
-        entry->second = same;
-    } catch (const std::exception&) {
-        entry->second = false;
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 inline bool usable(const Array& queries, const Array& bank) {

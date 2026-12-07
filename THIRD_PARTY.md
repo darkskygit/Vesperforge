@@ -12,7 +12,7 @@ source.
 | --- | --- | --- |
 | everything not listed below | AGPL-3.0-only | Rust runtime, C++20/Metal operators, tests and tools |
 | `native/vendor/omlx_glm/` | Apache-2.0 | GLM KDA prework, NAX indexer, sparse MLA, router and HC mix kernels from oMLX |
-| `native/vendor/omlx_qsa/` | Apache-2.0; parts MIT | QSA dispatch, NAX, decode-select and indexed-decode kernels from oMLX; indexed reduction adapts Apple MLX `sdpa_vector.h` (MIT, `MLX_LICENSE.txt`); MLX-Serve notice in `MLX_SERVE_LICENSE.txt` |
+| `native/vendor/omlx_qsa/` | Apache-2.0; parts MIT | QSA dispatch, NAX, simdgroup, decode-select and indexed-decode kernels from oMLX; indexed reduction adapts Apple MLX `sdpa_vector.h` (MIT, `MLX_LICENSE.txt`); MLX-Serve notice in `MLX_SERVE_LICENSE.txt` |
 | `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
 | `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |

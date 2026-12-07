@@ -37,8 +37,7 @@ int main(int argc, char** argv) {
     assert(candidate_route(Mode::native, true, bf16, bf16, bf16, fp32, fp32) == Route::portable);
     assert(route(bf16, bf16, bf16, bf16, bf16) == Route::portable);
 
-    if (argc == 2 && (std::string_view(argv[1]) == "--builtin-metal" ||
-                      std::string_view(argv[1]) == "--without-omlx")) {
+    if (argc == 2 && std::string_view(argv[1]) == "--builtin-metal") {
         // Built-in simdgroup sparse GQA qualifies on GPU without external metallibs.
         assert(native_available(mx::Device::gpu, Route::metal, mx::bfloat16, mx::bfloat16, 16));
         assert(native_available(mx::Device::gpu, Route::metal, mx::bfloat16, mx::bfloat16, 24));

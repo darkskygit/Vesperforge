@@ -163,7 +163,7 @@ void check_flash_routed_kernel() {
                                          {4, (moe::top_k + 1) * moe::intermediate});
     const auto selector = mx::slice(full_act, {0, (moe::top_k + 1) * moe::intermediate},
                                      {4, (moe::top_k + 1) * moe::intermediate + 1});
-    const auto& shared_down = plan.shared_down;
+    const auto& shared_down = *plan.shared_down;
     const auto shared_out = mx::quantized_matmul(shared_input, shared_down.packed, shared_down.scales,
                                                  shared_down.biases, true, 128, 8);
     assert(mx::array_equal(exact, reference + mx::sigmoid(selector) * shared_out).item<bool>());

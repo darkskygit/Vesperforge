@@ -5,6 +5,7 @@
 // with BM 64/96/128, BK 64/128, the tile-on-x layout and threadgroup padding:
 // the plain affine product (MoE down projection) and the row-mapped split
 // affine clamped SwiGLU (MoE gate/up). The FP4 operand is left out.
+// Extended locally with 5-bit and 6-bit TileLoader unpacking.
 #pragma once
 
 namespace vf::omlx_moe::seg {
@@ -172,7 +173,7 @@ struct TileLoader {
     const device uint32_t* ptr = src + kb * (G::kBK * kBits / 32);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kWords; i++) {
-      if (col + i * kPer < k_valid) {
+      if (col + (i * 32) / kBits < k_valid) {
         raw[i] = ptr[i];
       }
     }
@@ -187,15 +188,15 @@ struct TileLoader {
   METAL_FUNC void store_words(threadgroup WT* Ws, const int k_valid) const
       thread {
     threadgroup WT* dst = Ws + row * kBKP + col;
-    if constexpr (kBits == 3) {
+    if constexpr (kBits == 3 || kBits == 5 || kBits == 6) {
       STEEL_PRAGMA_UNROLL
       for (short i = 0; i < kVPT; ++i) {
         if (col + i < k_valid) {
-          const short bit = i * 3;
+          const short bit = i * kBits;
           const short word = bit / 32;
           const short shift = bit % 32;
           uint32_t code = raw[word] >> shift;
-          if (shift > 29 && word + 1 < kWords) {
+          if (shift > 32 - kBits && word + 1 < kWords) {
             code |= raw[word + 1] << (32 - shift);
           }
           dst[i] = Q::dq(p[i / kGV], code & kMask);

@@ -27,12 +27,12 @@ use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
 
-const DIALECT: &[u8] = b"vesperforge/session-snapshot/v1";
+const DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-nax";
 const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-non-nax";
 const ANCHOR_HEADER: usize = 8;
 
 unsafe extern "C" {
-    fn vf_mlx_is_nax_available() -> bool;
+    fn vf_mlx_use_nax_tf32() -> bool;
 }
 
 fn snapshot_dialect_for(nax: bool) -> &'static [u8] {
@@ -41,8 +41,8 @@ fn snapshot_dialect_for(nax: bool) -> &'static [u8] {
 
 fn snapshot_dialect() -> &'static [u8] {
     static NAX: OnceLock<bool> = OnceLock::new();
-    // SAFETY: vf_mlx_is_nax_available queries MLX Metal device capability without mutating state.
-    let nax = *NAX.get_or_init(|| unsafe { vf_mlx_is_nax_available() });
+    // SAFETY: vf_mlx_use_nax_tf32 queries MLX Metal device capability and TF32 config without mutating state.
+    let nax = *NAX.get_or_init(|| unsafe { vf_mlx_use_nax_tf32() });
     snapshot_dialect_for(nax)
 }
 /// Tiny 8-byte metadata record beside a ragged anchor recording how many leading tokens
@@ -1176,10 +1176,12 @@ mod tests {
     }
 
     #[test]
-    fn non_nax_snapshot_epoch_preserves_nax_keys() {
+    fn nax_snapshot_epoch_separates_non_nax_and_invalidates_v1_cache() {
+        const V1_DIALECT: &[u8] = b"vesperforge/session-snapshot/v1";
         let domain = Domain::new([42; 32], vec![1, 2, 3]);
         let tokens = [7_u32; SNAPSHOT_BLOCK];
-        let v1 = KeyDomain { weights: domain.weights, precision_plan: &domain.identity, dialect: DIALECT }
+        let v1 = domain
+            .keys_for_dialect(V1_DIALECT)
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
         let nax = domain
@@ -1190,7 +1192,49 @@ mod tests {
             .keys_for_dialect(snapshot_dialect_for(false))
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
-        assert_eq!(nax.key, v1.key);
+        assert_eq!(snapshot_dialect_for(true), DIALECT);
+        assert_eq!(snapshot_dialect_for(false), NON_NAX_DIALECT);
+        assert_ne!(nax.key, v1.key);
         assert_ne!(non_nax.key, v1.key);
+        assert_ne!(nax.key, non_nax.key);
+
+        let dir = std::env::temp_dir().join(format!("vf-epoch-invalidation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(cache.clone());
+        let v1_domain = domain.keys_for_dialect(V1_DIALECT);
+        let v1_block = v1_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
+        let mut anchor_feature = [0; 32];
+        anchor_feature[..8].copy_from_slice(&0_u64.to_le_bytes());
+        let v1_anchor = v1_domain
+            .anchor(Some(v1_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
+            .unwrap();
+        let mut queued = HashMap::new();
+        assert!(scope.enqueue(&mut queued, 0, v1_block, b"legacy-v1-block"));
+        assert!(scope.enqueue(&mut queued, 0, v1_anchor, b"legacy-v1-anchor"));
+        drop(queued);
+        drop(scope);
+        Arc::into_inner(cache).unwrap().finish().unwrap();
+
+        let reopened = Arc::new(SessionCache::open(&dir).unwrap());
+        let scope = CacheScope::durable(reopened.clone());
+        assert!(scope.present(v1_block.key));
+        assert!(scope.present(v1_anchor.key));
+
+        let nax_domain = domain.keys_for_dialect(snapshot_dialect_for(true));
+        let nax_block = nax_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
+        let nax_anchor = nax_domain
+            .anchor(Some(nax_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
+            .unwrap();
+        assert!(!scope.present(nax_block.key));
+        assert!(!scope.present(nax_anchor.key));
+
+        let non_nax_domain = domain.keys_for_dialect(snapshot_dialect_for(false));
+        let non_nax_block = non_nax_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
+        assert!(!scope.present(non_nax_block.key));
+
+        drop(scope);
+        Arc::into_inner(reopened).unwrap().finish().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

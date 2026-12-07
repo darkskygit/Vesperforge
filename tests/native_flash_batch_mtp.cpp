@@ -1517,7 +1517,8 @@ int run_seg(const Geo& g) {
         const int routes = rows * g.top_k;
         const auto gate_plan = gp::plan_for(routes, g.experts, g.hidden, g.inner * 2);
         const auto down_plan = gp::plan_for(routes, g.experts, g.inner, g.hidden);
-        const bool ok_probe = vf::flash_prefill_seg::qualified(gate_plan, down_plan, g.hidden, g.inner);
+        const bool ok_probe = vf::flash_prefill_seg::qualify(
+            {gate_plan, down_plan, g.hidden, g.inner, 64, 64, 4, 4});
         std::printf("   rows %d: gate/up plan {sched %d, bm %d, bk %d, gx %d}, down {sched %d, bm %d, bk %d, gx %d}: "
                     "probe %s\n", rows, gate_plan.sched, gate_plan.bm, gate_plan.bk, gate_plan.gx,
                     down_plan.sched, down_plan.bm, down_plan.bk, down_plan.gx, ok_probe ? "exact" : "FAILED");
@@ -1528,6 +1529,9 @@ int run_seg(const Geo& g) {
     affine(w, prefix + ".gate_proj", {g.experts, g.inner, g.hidden}, 64, 4, 71);
     affine(w, prefix + ".up_proj", {g.experts, g.inner, g.hidden}, 64, 4, 72);
     affine(w, prefix + ".down_proj", {g.experts, g.hidden, g.inner}, 64, 4, 73);
+    // A request takes only the plan pairs the load probed.
+    vf::flash_prefill_seg::prewarm(w, prefix, g.hidden, g.top_k);
+    const auto probes = vf::flash_prefill_seg::usage.probes;
     for (int rows : {1024, 2048, 4096}) {
         auto x = normal({rows, g.hidden}, 80 + rows, 1.0f);
         auto logits = normal({rows, g.experts}, 90 + rows, 1.0f);
@@ -1569,6 +1573,7 @@ int run_seg(const Geo& g) {
             }
         }
     }
+    CHECK(vf::flash_prefill_seg::usage.probes == probes, "a routed layer probed after the prewarm");
     return 0;
 }
 

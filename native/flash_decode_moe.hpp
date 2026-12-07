@@ -1,5 +1,6 @@
 #pragma once
 
+#include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "precision.hpp"
 
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -60,18 +62,25 @@ struct Plan {
     Projection gate;
     Projection up;
     Projection down;
-    Projection shared_gate;
-    Projection shared_up;
-    Projection shared_down;
-    Projection shared_selector;
-    bool aliases;
-    // Layer geometry and affine groups: routed Q4, shared and selector Q8.
+    std::optional<Projection> shared_gate;
+    std::optional<Projection> shared_up;
+    std::optional<Projection> shared_down;
+    std::optional<Projection> shared_selector;
+    bool aliases = false;
+    // Layer geometry and affine quantization specs.
     int hidden = width;
     int intermediate = flash_decode_moe::intermediate;
     int experts = expert_count;
-    int routed_group = 64;
+    int gu_bits = 4;
+    int gu_group = 64;
+    int down_bits = 4;
+    int down_group = 64;
     int shared_group = 128;
     int selector_group = 64;
+
+    bool fuse_shared() const {
+        return shared_gate && shared_up && shared_down && shared_selector;
+    }
 };
 
 // Fused bindings derived from the weights, keyed by the call's precision plan.
@@ -127,62 +136,108 @@ inline constexpr bool supported_group(int group) {
     return group == 32 || group == 64 || group == 128;
 }
 
-// Fused bindings of one MoE layer: routed experts Q4 and the shared expert and its selector
-// Q8, each with affine groups of 32, 64 or 128, at (H 2560, I 640, E 512) or (H 2048, I 512,
-// E 256). Any other bit width or geometry keeps the stock gathered QMM (no plan).
+inline constexpr bool supported_bits(int bits) {
+    return bits == 4 || bits == 5 || bits == 6 || bits == 8;
+}
+
+inline constexpr bool supported_qmv(int bits, int group, int k) {
+    if (!supported_bits(bits) || !supported_group(group) || k <= 0 || k % group != 0 ||
+        (k * bits) % 32 != 0) {
+        return false;
+    }
+    const int pack = bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
+    const int words = (k % (32 * pack * 2) == 0 && group % (pack * 2) == 0) ? 2 : 1;
+    const int values = pack * words;
+    return k % values == 0 && group % values == 0;
+}
+
+// Fused bindings of one MoE layer: routed experts at 4, 5, 6 or 8 bits and optional Q8 shared
+// expert and selector, each with affine groups of 32, 64 or 128, at (H 2560, I 640, E 512) or
+// (H 2048, I 512, E 256). Any other bit width or geometry keeps the stock gathered QMM.
 inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix, bool use_aliases) {
     const auto routed = prefix + ".switch_mlp.";
     const auto shared = prefix + ".shared_expert.";
     const auto gate_name = routed + "gate_proj";
-    if (!w.has(gate_name + ".weight") || !w.has(gate_name + ".scales")) {
+    const auto up_name = routed + "up_proj";
+    const auto down_name = routed + "down_proj";
+    if (!w.has(gate_name + ".weight") || !w.has(gate_name + ".scales") ||
+        !w.has(up_name + ".weight") || !w.has(down_name + ".weight")) {
         return std::nullopt;
     }
     const auto& routed_packed = w.get(gate_name + ".weight");
-    const auto routed_quant = w.quant(gate_name);
-    if (routed_packed.ndim() != 3 || routed_quant.bits != 4) {
+    const auto gate_quant = w.quant(gate_name);
+    const auto up_quant = w.quant(up_name);
+    const auto down_quant = w.quant(down_name);
+    const int gu_bits = gate_quant.bits;
+    const int gu_group = gate_quant.group_size;
+    const int down_bits = down_quant.bits;
+    const int down_group = down_quant.group_size;
+    if (routed_packed.ndim() != 3 || !supported_bits(gu_bits) || !supported_bits(down_bits) ||
+        up_quant.bits != gu_bits || up_quant.group_size != gu_group ||
+        !supported_group(gu_group) || !supported_group(down_group)) {
         return std::nullopt;
     }
     const int experts = routed_packed.shape(0);
     const int inner = routed_packed.shape(1);
-    const int hidden = routed_packed.shape(2) * 32 / routed_quant.bits;
+    const int hidden = routed_packed.shape(2) * 32 / gu_bits;
     const bool flash_80b = hidden == width && inner == intermediate && experts == expert_count;
     const bool qwen4_a3b = hidden == 2048 && inner == 512 && experts == 256;
-    if (!flash_80b && !qwen4_a3b) {
+    if ((!flash_80b && !qwen4_a3b) || !supported_qmv(gu_bits, gu_group, hidden) ||
+        !supported_qmv(down_bits, down_group, inner)) {
         return std::nullopt;
     }
-    const int rg = routed_quant.group_size;
-    const int sg = w.quant(shared + "gate_proj").group_size;
-    const int selg = w.quant(prefix + ".shared_expert_gate").group_size;
-    if (!supported_group(rg) || !supported_group(sg) || !supported_group(selg) ||
-        w.quant(shared + "up_proj").group_size != sg || w.quant(shared + "down_proj").group_size != sg ||
-        w.quant(routed + "up_proj").group_size != rg || w.quant(routed + "down_proj").group_size != rg) {
+    auto gate = projection(w, gate_name, hidden, inner, gu_bits, gu_group, experts, use_aliases);
+    auto up = projection(w, up_name, hidden, inner, gu_bits, gu_group, experts, use_aliases);
+    auto down = projection(w, down_name, inner, hidden, down_bits, down_group, experts, use_aliases);
+    if (!gate || !up || !down) {
         return std::nullopt;
     }
-    auto gate = projection(w, routed + "gate_proj", hidden, inner, 4, rg, experts, use_aliases);
-    auto up = projection(w, routed + "up_proj", hidden, inner, 4, rg, experts, use_aliases);
-    auto down = projection(w, routed + "down_proj", inner, hidden, 4, rg, experts, use_aliases);
-    auto shared_gate = projection(w, shared + "gate_proj", hidden, inner, 8, sg, 0, false);
-    auto shared_up = projection(w, shared + "up_proj", hidden, inner, 8, sg, 0, false);
-    auto shared_down = projection(w, shared + "down_proj", inner, hidden, 8, sg, 0, false);
-    auto selector = projection(w, prefix + ".shared_expert_gate", hidden, 1, 8, selg, 0, false);
-    if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down || !selector) {
-        return std::nullopt;
+    std::optional<Projection> shared_gate;
+    std::optional<Projection> shared_up;
+    std::optional<Projection> shared_down;
+    std::optional<Projection> selector;
+    int sg = gu_group;
+    int selg = gu_group;
+    if (w.has(shared + "gate_proj.weight") && w.has(shared + "up_proj.weight") &&
+        w.has(shared + "down_proj.weight") && w.has(prefix + ".shared_expert_gate.weight")) {
+        const int cand_sg = w.quant(shared + "gate_proj").group_size;
+        const int cand_selg = w.quant(prefix + ".shared_expert_gate").group_size;
+        if (supported_group(cand_sg) && supported_group(cand_selg) &&
+            w.quant(shared + "up_proj").group_size == cand_sg &&
+            w.quant(shared + "down_proj").group_size == cand_sg &&
+            supported_qmv(8, cand_sg, hidden) && supported_qmv(8, cand_sg, inner) &&
+            supported_qmv(8, cand_selg, hidden)) {
+            auto cand_gate = projection(w, shared + "gate_proj", hidden, inner, 8, cand_sg, 0, false);
+            auto cand_up = projection(w, shared + "up_proj", hidden, inner, 8, cand_sg, 0, false);
+            auto cand_down = projection(w, shared + "down_proj", inner, hidden, 8, cand_sg, 0, false);
+            auto cand_sel = projection(w, prefix + ".shared_expert_gate", hidden, 1, 8, cand_selg, 0, false);
+            if (cand_gate && cand_up && cand_down && cand_sel) {
+                shared_gate = std::move(cand_gate);
+                shared_up = std::move(cand_up);
+                shared_down = std::move(cand_down);
+                selector = std::move(cand_sel);
+                sg = cand_sg;
+                selg = cand_selg;
+            }
+        }
     }
-    return Plan{*gate, *up, *down, *shared_gate, *shared_up, *shared_down, *selector, use_aliases,
-                hidden, inner, experts, rg, sg, selg};
+    return Plan{*gate, *up, *down, std::move(shared_gate), std::move(shared_up),
+                std::move(shared_down), std::move(selector), use_aliases,
+                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group, sg, selg};
 }
 
 inline constexpr auto metal_header = R"metal(
 // Match MLX's affine QMV lane partition and FP32 accumulation.
-// Q4 packs use scaled activation lanes to multiply unshifted masked nibbles.
+// Packed widths prescale activation lanes to multiply unshifted masked bitfields.
 template <int Bits, int Group, int K, int A, int B, typename T>
 inline void flash_qmv(const device uint32_t* wa, const device T* sa, const device T* ba,
                       const device uint32_t* wb, const device T* sb, const device T* bb,
                       const device T* x, uint row, uint lane, thread float* results) {
-    constexpr int words = (K % (32 * (32 / Bits) * 2) == 0) ? 2 : 1;
-    constexpr int values = (32 / Bits) * words;
+    constexpr int pack = (Bits == 3 || Bits == 5) ? 8 : (Bits == 6 ? 4 : 32 / Bits);
+    constexpr int words = (K % (32 * pack * 2) == 0 && Group % (pack * 2) == 0) ? 2 : 1;
+    constexpr int values = pack * words;
     constexpr int block = 32 * values;
-    constexpr int packed_stride = K * Bits / 32;
+    constexpr int packed_bytes = K * Bits / 8;
     constexpr int group_stride = K / Group;
     static_assert(K % values == 0 && Group % values == 0);
 
@@ -205,6 +260,29 @@ inline void flash_qmv(const device uint32_t* wa, const device T* sa, const devic
                 activations[i + 2] = float(a[2]) / 256.0f;
                 activations[i + 3] = float(a[3]) / 4096.0f;
             }
+        } else if constexpr (Bits == 5) {
+            for (int i = 0; i < values; i += 8) {
+                const device T* a = x + offset + i;
+                sum += float(a[0]) + float(a[1]) + float(a[2]) + float(a[3]) +
+                       float(a[4]) + float(a[5]) + float(a[6]) + float(a[7]);
+                activations[i] = float(a[0]);
+                activations[i + 1] = float(a[1]) / 32.0f;
+                activations[i + 2] = float(a[2]) / 4.0f;
+                activations[i + 3] = float(a[3]) / 128.0f;
+                activations[i + 4] = float(a[4]) / 16.0f;
+                activations[i + 5] = float(a[5]) / 2.0f;
+                activations[i + 6] = float(a[6]) / 64.0f;
+                activations[i + 7] = float(a[7]) / 8.0f;
+            }
+        } else if constexpr (Bits == 6) {
+            for (int i = 0; i < values; i += 4) {
+                const device T* a = x + offset + i;
+                sum += float(a[0]) + float(a[1]) + float(a[2]) + float(a[3]);
+                activations[i] = float(a[0]);
+                activations[i + 1] = float(a[1]) / 64.0f;
+                activations[i + 2] = float(a[2]) / 16.0f;
+                activations[i + 3] = float(a[3]) / 4.0f;
+            }
         } else {
             for (int i = 0; i < values; ++i) {
                 activations[i] = float(x[offset + i]);
@@ -213,24 +291,51 @@ inline void flash_qmv(const device uint32_t* wa, const device T* sa, const devic
         }
         for (int r = 0; r < A + B; ++r) {
             const uint out = row + (r < A ? r : r - A);
-            const uint word = out * packed_stride + offset / (32 / Bits);
+            const size_t byte_off = size_t(out) * packed_bytes + size_t(offset) * Bits / 8;
             const uint group = out * group_stride + offset / Group;
-            const device uint32_t* w = r < A ? wa : wb;
+            const device uint8_t* wb_ptr = reinterpret_cast<const device uint8_t*>(r < A ? wa : wb) + byte_off;
             const device T* scales = r < A ? sa : sb;
             const device T* biases = r < A ? ba : bb;
             float dot = 0;
             if constexpr (Bits == 4) {
-                const device uint16_t* p = reinterpret_cast<const device uint16_t*>(w + word);
+                const device uint16_t* p = reinterpret_cast<const device uint16_t*>(wb_ptr);
                 for (int i = 0; i < values / 4; ++i) {
                     dot += (activations[4 * i] * (p[i] & 0x000f) +
                             activations[4 * i + 1] * (p[i] & 0x00f0) +
                             activations[4 * i + 2] * (p[i] & 0x0f00) +
                             activations[4 * i + 3] * (p[i] & 0xf000));
                 }
+            } else if constexpr (Bits == 5) {
+                for (int i = 0; i < values / 8; ++i) {
+                    const thread float* xt = activations + 8 * i;
+                    const device uint8_t* p = wb_ptr + 5 * i;
+                    dot += (p[0] & 0x1f) * xt[0];
+                    dot += (p[0] & 0xe0) * xt[1];
+                    dot += (p[1] & 0x03) * (xt[1] * 256.0f);
+                    dot += (p[1] & 0x7c) * xt[2];
+                    dot += (p[1] & 0x80) * xt[3];
+                    dot += (p[2] & 0x0f) * (xt[3] * 256.0f);
+                    dot += (p[2] & 0xf0) * xt[4];
+                    dot += (p[3] & 0x01) * (xt[4] * 256.0f);
+                    dot += (p[3] & 0x3e) * xt[5];
+                    dot += (p[3] & 0xc0) * xt[6];
+                    dot += (p[4] & 0x07) * (xt[6] * 256.0f);
+                    dot += (p[4] & 0xf8) * xt[7];
+                }
+            } else if constexpr (Bits == 6) {
+                for (int i = 0; i < values / 4; ++i) {
+                    const thread float* xt = activations + 4 * i;
+                    const device uint8_t* p = wb_ptr + 3 * i;
+                    dot += (p[0] & 0x3f) * xt[0];
+                    dot += (p[0] & 0xc0) * xt[1];
+                    dot += (p[1] & 0x0f) * (xt[1] * 256.0f);
+                    dot += (p[1] & 0xf0) * xt[2];
+                    dot += (p[2] & 0x03) * (xt[2] * 256.0f);
+                    dot += (p[2] & 0xfc) * xt[3];
+                }
             } else {
-                const device uint8_t* p = reinterpret_cast<const device uint8_t*>(w + word);
                 for (int i = 0; i < values; ++i) {
-                    dot += activations[i] * p[i];
+                    dot += activations[i] * wb_ptr[i];
                 }
             }
             const float part = float(scales[group]) * dot + sum * float(biases[group]);
@@ -255,6 +360,79 @@ inline T flash_swiglu(float gate, float up) {
     const T g = T(gate);
     const T silu = T(float(g) * float(flash_sigmoid(g)));
     return T(float(silu) * float(T(up)));
+}
+
+template <int GB, int RG, int SG, int SELG, int H, int I, int K, int SLOTS, int SHARED, typename T>
+inline void flash_decode_gate_up_body(
+    const device T* x_shared, const device T* x_routed, const device uint32_t* ids,
+    const device uint32_t* gw, const device T* gs, const device T* gb,
+    const device uint32_t* uw, const device T* us, const device T* ub,
+    const device uint32_t* sgw, const device T* sgs, const device T* sgb,
+    const device uint32_t* suw, const device T* sus, const device T* sub,
+    const device uint32_t* sw, const device T* ss, const device T* sb,
+    device T* out, uint lane, uint simd, uint tile) {
+    constexpr int tiles_per_expert = I / 4;
+    float values[4];
+    if (SHARED && tile == 0) {
+        if (simd == 0) {
+            flash_qmv<8, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x_shared, 0, lane, values);
+            if (lane == 0) {
+                out[(K + 1) * I] = T(values[0]);
+            }
+        }
+        return;
+    }
+    const uint index = tile - SHARED;
+    const uint slot = index / tiles_per_expert;
+    const uint row = (index % tiles_per_expert) * 4 + simd * 2;
+    if (slot == K) {
+        flash_qmv<8, SG, H, 2, 2>(sgw, sgs, sgb, suw, sus, sub, x_shared, row, lane, values);
+    } else {
+        const uint expert_row = ids[slot] * I + row;
+        flash_qmv<GB, RG, H, 2, 2>(gw, gs, gb, uw, us, ub, x_routed, expert_row, lane, values);
+    }
+    if (lane == 0) {
+        out[slot * I + row] = flash_swiglu<T>(values[0], values[2]);
+        out[slot * I + row + 1] = flash_swiglu<T>(values[1], values[3]);
+    }
+}
+
+template <int DB, int DG, int SG, int H, int I, int K, int SLOTS, int SHARED, typename T>
+inline void flash_decode_down_reduce_body(
+    const device T* x_shared, const device T* x_routed, const device uint32_t* ids,
+    const device T* scores, const device uint32_t* dw, const device T* ds, const device T* db,
+    const device uint32_t* sw, const device T* ss, const device T* sb,
+    device T* out, threadgroup T* projected, uint lane, uint slot, uint row) {
+    float values[2];
+    if (slot == K) {
+        flash_qmv<8, SG, I, 2, 0>(sw, ss, sb, sw, ss, sb, x_shared + slot * I, row, lane, values);
+    } else {
+        const uint expert_row = ids[slot] * H + row;
+        flash_qmv<DB, DG, I, 2, 0>(dw, ds, db, dw, ds, db, x_routed + slot * I, expert_row, lane, values);
+    }
+    if (lane == 0) {
+        projected[slot * 2] = T(values[0]);
+        projected[slot * 2 + 1] = T(values[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (slot == 0 && lane < 2) {
+        // MLX small strided sum distributes the K ranks (10 or 8) over eight lanes.
+        T sums[8] = {T(0), T(0), T(0), T(0), T(0), T(0), T(0), T(0)};
+        for (int j = 0; j < K; ++j) {
+            const T p = T(float(projected[j * 2 + lane]) * float(scores[j]));
+            sums[j % 8] = T(float(p) + float(sums[j % 8]));
+        }
+        T routed = sums[0];
+        for (int j = 1; j < 8; ++j) {
+            routed = T(float(sums[j]) + float(routed));
+        }
+        if (SHARED) {
+            const T sg = flash_sigmoid(x_shared[(K + 1) * I]);
+            const T shared = T(float(sg) * float(projected[K * 2 + lane]));
+            routed = T(float(routed) + float(shared));
+        }
+        out[row + lane] = routed;
+    }
 }
 )metal";
 
@@ -439,24 +617,15 @@ inline bool prefill_router_probe(int experts, int k, bool normalize, mx::Stream 
 }
 
 inline bool prefill_router_qualified(int experts, int k, bool normalize) {
-    struct Verdict {
-        int experts, k;
-        bool normalize, passed;
-    };
-    static thread_local std::vector<Verdict> verdicts;
-    for (const auto& v : verdicts) {
-        if (v.experts == experts && v.k == k && v.normalize == normalize) {
-            return v.passed;
+    static DeviceVerdicts<std::tuple<int, int, bool>, bool> verdicts;
+    return verdicts.get({experts, k, normalize}, [&] {
+        try {
+            return prefill_router_probe(experts, k, normalize, mx::new_stream(mx::default_device()));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: prefill router probe failed: %s\n", error.what());
         }
-    }
-    bool passed = false;
-    try {
-        passed = prefill_router_probe(experts, k, normalize, mx::new_stream(mx::default_device()));
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "vesperforge: prefill router probe failed: %s\n", error.what());
-    }
-    verdicts.push_back({experts, k, normalize, passed});
-    return passed;
+        return false;
+    });
 }
 
 // Flash-Next 80B router: 512 experts, top-10.
@@ -464,122 +633,114 @@ inline std::pair<Array, Array> select_top10(const Array& input, bool from_logits
     return select_top_k(input, top_k, from_logits);
 }
 
-inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true) {
-    static const auto kernel = vf::metal_kernel(
+inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true,
+                      const Array* x_routed = nullptr) {
+    static const auto plain_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_gate_up",
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
          "suw", "sus", "sub", "sw", "ss", "sb"}, {"out"},
         R"metal(
-        const uint lane = thread_index_in_simdgroup;
-        const uint simd = simdgroup_index_in_threadgroup;
-        const uint tile = threadgroup_position_in_grid.y;
         const uint request = threadgroup_position_in_grid.z;
-        x += request * H;
-        ids += request * K;
-        out += request * (SLOTS * I + SHARED);
-        constexpr int tiles_per_expert = I / 4;
-        float values[4];
-        if (SHARED && tile == 0) {
-            if (simd == 0) {
-                flash_qmv<8, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x, 0, lane, values);
-                if (lane == 0) {
-                    out[(K + 1) * I] = T(values[0]);
-                }
-            }
-            return;
-        }
-        const uint index = tile - SHARED;
-        const uint slot = index / tiles_per_expert;
-        const uint row = (index % tiles_per_expert) * 4 + simd * 2;
-        if (slot == K) {
-            flash_qmv<8, SG, H, 2, 2>(sgw, sgs, sgb, suw, sus, sub, x, row, lane, values);
-        } else {
-            const uint expert_row = ids[slot] * I + row;
-            flash_qmv<4, RG, H, 2, 2>(gw, gs, gb, uw, us, ub, x, expert_row, lane, values);
-        }
-        if (lane == 0) {
-            out[slot * I + row] = flash_swiglu<T>(values[0], values[2]);
-            out[slot * I + row + 1] = flash_swiglu<T>(values[1], values[3]);
-        }
+        const device T* x_row = x + request * H;
+        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, T>(
+            x_row, x_row, ids + request * K, gw, gs, gb, uw, us, ub,
+            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb,
+            out + request * (SLOTS * I + SHARED),
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
+            threadgroup_position_in_grid.y);
         )metal", metal_header);
-    std::vector<Array> inputs{x, ids};
-    inputs.reserve(17);
-    for (const auto* projection : {&plan.gate, &plan.up, &plan.shared_gate, &plan.shared_up,
-                                   &plan.shared_selector}) {
+    static const auto rotated_kernel = vf::metal_kernel(
+        "vf_flash_decode_expert_gate_up_rotated",
+        {"x", "xr", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
+         "suw", "sus", "sub", "sw", "ss", "sb"}, {"out"},
+        R"metal(
+        const uint request = threadgroup_position_in_grid.z;
+        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, T>(
+            x + request * H, xr + request * H, ids + request * K, gw, gs, gb, uw, us, ub,
+            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb,
+            out + request * (SLOTS * I + SHARED),
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
+            threadgroup_position_in_grid.y);
+        )metal", metal_header);
+    const bool use_shared = shared && plan.fuse_shared();
+    std::vector<Array> inputs;
+    inputs.reserve(x_routed ? 18 : 17);
+    inputs.push_back(x);
+    if (x_routed) {
+        inputs.push_back(*x_routed);
+    }
+    inputs.push_back(ids);
+    const auto& sg = use_shared ? *plan.shared_gate : plan.gate;
+    const auto& su = use_shared ? *plan.shared_up : plan.up;
+    const auto& sel = use_shared ? *plan.shared_selector : plan.gate;
+    for (const auto* projection : {&plan.gate, &plan.up, &sg, &su, &sel}) {
         projection->append(inputs);
     }
     const int requests = x.shape(0);
     const int k = ids.shape(1);
-    const int slots = k + static_cast<int>(shared);
+    const int slots = k + static_cast<int>(use_shared);
     const int inner = plan.intermediate;
-    return kernel(inputs, {{requests, slots * inner + shared}}, {x.dtype()},
-                  {32, 2 * (shared + slots * inner / 4), requests}, {32, 2, 1},
+    const auto& kernel = x_routed ? rotated_kernel : plain_kernel;
+    return kernel(inputs, {{requests, slots * inner + use_shared}}, {x.dtype()},
+                  {32, 2 * (use_shared + slots * inner / 4), requests}, {32, 2, 1},
                   {{"T", x.dtype()}, {"H", plan.hidden}, {"I", inner}, {"K", k},
-                   {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"RG", plan.routed_group}, {"SG", plan.shared_group},
+                   {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
+                   {"GB", plan.gu_bits}, {"RG", plan.gu_group}, {"SG", plan.shared_group},
                    {"SELG", plan.selector_group}},
                   std::nullopt, false, {})[0];
 }
 
 inline Array combine(const Plan& plan, const Array& activations, const Array& ids,
-                     const Array& scores, bool shared = true) {
-    static const auto kernel = vf::metal_kernel(
+                     const Array& scores, bool shared = true,
+                     const Array* routed_activations = nullptr) {
+    static const auto plain_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_down_reduce",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(
-        const uint lane = thread_index_in_simdgroup;
-        const uint slot = simdgroup_index_in_threadgroup;
-        const uint row = threadgroup_position_in_grid.y * 2;
         const uint request = threadgroup_position_in_grid.z;
-        x += request * (SLOTS * I + SHARED);
-        ids += request * K;
-        scores += request * K;
-        out += request * H;
+        const device T* x_row = x + request * (SLOTS * I + SHARED);
         threadgroup T projected[SLOTS * 2];
-        float values[2];
-        if (slot == K) {
-            flash_qmv<8, SG, I, 2, 0>(sw, ss, sb, sw, ss, sb, x + slot * I, row, lane, values);
-        } else {
-            const uint expert_row = ids[slot] * H + row;
-            flash_qmv<4, RG, I, 2, 0>(dw, ds, db, dw, ds, db, x + slot * I, expert_row, lane, values);
-        }
-        if (lane == 0) {
-            projected[slot * 2] = T(values[0]);
-            projected[slot * 2 + 1] = T(values[1]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (slot == 0 && lane < 2) {
-            // MLX small strided sum distributes the K ranks (10 or 8) over eight lanes.
-            T sums[8] = {T(0), T(0), T(0), T(0), T(0), T(0), T(0), T(0)};
-            for (int j = 0; j < K; ++j) {
-                const T p = T(float(projected[j * 2 + lane]) * float(scores[j]));
-                sums[j % 8] = T(float(p) + float(sums[j % 8]));
-            }
-            T routed = sums[0];
-            for (int j = 1; j < 8; ++j) {
-                routed = T(float(sums[j]) + float(routed));
-            }
-            if (SHARED) {
-                const T sg = flash_sigmoid(x[(K + 1) * I]);
-                const T shared = T(float(sg) * float(projected[K * 2 + lane]));
-                routed = T(float(routed) + float(shared));
-            }
-            out[row + lane] = routed;
-        }
+        flash_decode_down_reduce_body<DB, DG, SG, H, I, K, SLOTS, SHARED, T>(
+            x_row, x_row, ids + request * K, scores + request * K,
+            dw, ds, db, sw, ss, sb, out + request * H, projected,
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
+            threadgroup_position_in_grid.y * 2);
         )metal", metal_header);
-    std::vector<Array> inputs{activations, ids, scores};
-    inputs.reserve(9);
+    static const auto rotated_kernel = vf::metal_kernel(
+        "vf_flash_decode_expert_down_reduce_rotated",
+        {"x", "xr", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
+        R"metal(
+        const uint request = threadgroup_position_in_grid.z;
+        threadgroup T projected[SLOTS * 2];
+        flash_decode_down_reduce_body<DB, DG, SG, H, I, K, SLOTS, SHARED, T>(
+            x + request * (SLOTS * I + SHARED), xr + request * (K * I),
+            ids + request * K, scores + request * K,
+            dw, ds, db, sw, ss, sb, out + request * H, projected,
+            thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
+            threadgroup_position_in_grid.y * 2);
+        )metal", metal_header);
+    const bool use_shared = shared && plan.fuse_shared();
+    std::vector<Array> inputs;
+    inputs.reserve(routed_activations ? 10 : 9);
+    inputs.push_back(activations);
+    if (routed_activations) {
+        inputs.push_back(*routed_activations);
+    }
+    inputs.push_back(ids);
+    inputs.push_back(scores);
     plan.down.append(inputs);
-    plan.shared_down.append(inputs);
+    const auto& sd = use_shared ? *plan.shared_down : plan.down;
+    sd.append(inputs);
     const int requests = activations.shape(0);
     const int k = ids.shape(1);
-    const int slots = k + static_cast<int>(shared);
+    const int slots = k + static_cast<int>(use_shared);
     const int hidden = plan.hidden;
+    const auto& kernel = routed_activations ? rotated_kernel : plain_kernel;
     return kernel(inputs, {{requests, hidden}}, {activations.dtype()},
                   {32, slots * hidden / 2, requests}, {32, slots, 1},
                   {{"T", activations.dtype()}, {"H", hidden}, {"I", plan.intermediate}, {"K", k},
-                   {"SLOTS", slots}, {"SHARED", static_cast<int>(shared)},
-                   {"RG", plan.routed_group}, {"SG", plan.shared_group}},
+                   {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
+                   {"DB", plan.down_bits}, {"DG", plan.down_group}, {"SG", plan.shared_group}},
                   std::nullopt, false, {})[0];
 }
 

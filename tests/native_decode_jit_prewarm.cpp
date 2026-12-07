@@ -635,40 +635,63 @@ void test_flash_decode_prewarm() {
     const auto hc_before = flash_hc_v2::calls;
     const auto gdn_before = gdn::decode_calls;
     const auto mtp_before = flash_mtp::totals.drafts;
+    const auto active_before = mx::get_active_memory();
     const auto start = Clock::now();
     prewarm_flash_mtp(model);
     std::printf("Flash model decode prewarm %.3f ms\n", elapsed_ms(start));
     check(row_exact_qmv::calls == qmv_before && flash_decode_moe::counts.layers == moe_before &&
               flash_hc_v2::calls == hc_before && gdn::decode_calls == gdn_before &&
               flash_mtp::totals.drafts == mtp_before, "Flash prewarm changed request statistics");
+    // The scratch caches and graphs of the prewarm are gone once it returns. Synchronize before
+    // sampling active memory so Metal completion handlers finish releasing temporaries. The first
+    // run also builds the lasting process state (probe verdicts and their arrays), so a second
+    // run measures what one prewarm keeps.
+    mx::synchronize();
+    const auto active_first = mx::get_active_memory();
+    prewarm_flash_mtp(model);
+    mx::synchronize();
+    const auto active_second = mx::get_active_memory();
+    std::printf("Flash prewarm active memory %zu -> %zu -> %zu bytes\n", active_before, active_first,
+                active_second);
+    check(active_second <= active_first, "Flash prewarm kept its scratch caches");
 
-    for (int rows : {2, 4, 6, 8}) {
+    // Every shape the request path decodes or verifies: W decode lanes, W verify pairs and
+    // the copy rows of one session (4, 6 or 8 rows in one cache).
+    const std::array<std::pair<int, int>, 11> shapes{{
+        {1, 1}, {2, 1}, {3, 1}, {4, 1}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {1, 4}, {1, 6}, {1, 8}}};
+    for (const auto& [lanes, lane_rows] : shapes) {
+        const auto dense_before = qsa_native::counts.dense_rows;
+        const auto sparse_before = qsa_singleton::selected_rows + qsa_native::counts.portable_sparse_rows;
         const auto first_start = Clock::now();
-        auto first = flash_decode_warmup(model, rows, true);
+        auto first = flash_decode_warmup(model, lanes, lane_rows);
         mx::eval(first);
         const double first_ms = elapsed_ms(first_start);
+        check(qsa_native::counts.dense_rows == dense_before,
+              "Flash warmup took the dense route (lanes=" + std::to_string(lanes) + ")");
+        check(qsa_singleton::selected_rows + qsa_native::counts.portable_sparse_rows > sparse_before,
+              "Flash warmup did not reach the sparse route (lanes=" + std::to_string(lanes) + ")");
         std::vector<double> times;
         std::vector<Array> warm;
         for (int repeat = 0; repeat < 7; ++repeat) {
             const auto warm_start = Clock::now();
-            warm = flash_decode_warmup(model, rows, true);
+            warm = flash_decode_warmup(model, lanes, lane_rows);
             mx::eval(warm);
             times.push_back(elapsed_ms(warm_start));
         }
         std::sort(times.begin(), times.end());
         const double median = times[times.size() / 2];
-        check(first.size() == warm.size() && !first.empty(), "Flash verification graph missing");
+        check(first.size() == warm.size() && !first.empty(), "Flash decode graph missing");
         for (size_t i = 0; i < first.size(); ++i) {
             const auto a = mx::contiguous(first[i]);
             const auto b = mx::contiguous(warm[i]);
             mx::eval(a, b);
             check(a.shape() == b.shape() && a.dtype() == b.dtype() &&
                       std::memcmp(a.data<uint8_t>(), b.data<uint8_t>(), a.nbytes()) == 0,
-                  "Flash prewarmed verification differs from repeated verification");
+                  "Flash prewarmed graph differs from the repeated graph");
         }
-        std::printf("Flash verification rows=%d: first %.3f ms, warm %.3f ms, delta %.3f ms (0-ULP)\n",
-                    rows, first_ms, median, first_ms - median);
-        check(first_ms - median < 5.0, "Flash first verification exceeded the 5 ms JIT threshold");
+        std::printf("Flash decode lanes=%d rows=%d: first %.3f ms, warm %.3f ms, delta %.3f ms (0-ULP)\n",
+                    lanes, lane_rows, first_ms, median, first_ms - median);
+        check(first_ms - median < 5.0, "Flash first decode graph exceeded the 5 ms JIT threshold");
     }
     check_grouped_flash_fold(model);
 }

@@ -6,17 +6,21 @@
 // and the down projection on 64/96/128-row double-buffered or segmented tiles.
 // The result equals the stock
 // sorted `gather_qmm` gate/up, `silu(gate) * up` and sorted `gather_qmm` down bit for bit;
-// a per-plan probe on synthetic experts checks that on the running device before first use
-// and keeps the stock route when it fails.
+// a probe on synthetic experts checks each reachable plan pair on the running device at load,
+// and a request only takes a pair that passed, so it never probes or compiles a kernel.
 
+#include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "glm_prefill_moe.hpp"
+#include "oqh_fwht.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -27,10 +31,7 @@ using gp::Plan;
 
 struct Usage {
     uint64_t calls = 0;
-    uint64_t routed_rows = 0;
-    uint64_t probe_failures = 0;
-    uint64_t gate_up_bm[3]{};  // tiles of 64, 96 and 128 rows
-    uint64_t down_bm[3]{};
+    uint64_t probes = 0;  // probes run on this thread (load only)
 };
 
 inline thread_local Usage usage;
@@ -41,12 +42,9 @@ inline bool requested() {
            mx::metal::is_nax_available();
 }
 
-inline void count(uint64_t (&bins)[3], const Plan& plan) {
-    ++bins[plan.bm == 64 ? 0 : plan.bm == 96 ? 1 : 2];
-}
-
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
-                     const gp::Tiles& tiles, int routes, mx::StreamOrDevice stream = {}, int group = 64) {
+                     const gp::Tiles& tiles, int routes, mx::StreamOrDevice stream = {}, int group = 64,
+                     int bits = 4) {
     static const auto project = vf::metal_kernel(
         "vf_flash_prefill_seg_gate_up",
         {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
@@ -62,7 +60,7 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
          tiles.tiles, tiles.count, Array({n, k}), mx::reshape(Array(0.0f, tokens.dtype()), {1}, stream),
          row_map},
         {{routes, 1, half_n}}, {tokens.dtype()}, {gx, gy, gz}, {32, 2, plan.bm / 32},
-        {{"T", tokens.dtype()}, {"GS", group}, {"BITS", 4}, {"SCHED", plan.sched},
+        {{"T", tokens.dtype()}, {"GS", group}, {"BITS", bits}, {"SCHED", plan.sched},
          {"EPI", 1}, {"ALIGN_K", k % plan.bk == 0}, {"BM", plan.bm}, {"BK", plan.bk},
          {"GX", plan.gx}, {"PAD", plan.pad}},
         std::nullopt, false, stream)[0];
@@ -70,11 +68,12 @@ inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, 
 
 // Stock reference of the sorted gate/up activation (the unfused Flash route).
 inline Array reference_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
-                               const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}, int group = 64) {
+                               const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {},
+                               int group = 64, int bits = 4) {
     auto sorted = mx::expand_dims(mx::take(tokens, row_map, 0, stream), 1, stream);
     auto qmm = [&](const Packed& packed) {
         return mx::gather_qmm(sorted, packed.weight, packed.scales, packed.biases, std::nullopt,
-                              ids, true, group, 4, "affine", std::nullopt, true, stream);
+                              ids, true, group, bits, "affine", std::nullopt, true, stream);
     };
     const auto up_rows = qmm(up);
     const auto gate_rows = qmm(gate);
@@ -82,10 +81,12 @@ inline Array reference_gate_up(const Array& tokens, const Packed& gate, const Pa
 }
 
 // The short K of Flash's down projection still amortizes a weight load across
-// a full expert tile. Select an aligned K step for both supported geometries.
+// a full expert tile. Select an aligned K step for both supported geometries. The tile
+// height switches to 128 rows where the gate/up plan does (96 routes per expert), so both
+// projections share one route table at every row count.
 inline Plan down_plan_for(int routes, int experts, int inner, int hidden) {
     if (inner >= 512 && inner % 64 == 0 && hidden % 64 == 0 && routes >= 64 * experts) {
-        const int bm = routes >= 112 * experts ? 128 : 96;
+        const int bm = routes >= 96 * experts ? 128 : 96;
         return {0, bm, inner % 128 == 0 ? 128 : 64, gp::seg_gx, 0};
     }
     return gp::plan_for(routes, experts, inner, hidden);
@@ -102,25 +103,27 @@ inline gp::Tiles down_tiles_for(const Array& ids, int experts, const gp::Tiles& 
 // Bitwise probe of one (gate/up, down) plan pair at the model's (hidden, intermediate) on
 // runs that cover an empty expert, runs longer than a 128-row tile, partial tiles and
 // scrambled token rows.
-inline bool probe(Plan gate_plan, Plan down_plan, int hidden, int inner, mx::Stream stream, int group = 64, int down_group = 64) {
+inline bool probe(Plan gate_plan, Plan down_plan, int hidden, int inner, mx::Stream stream,
+                  int group = 64, int down_group = 64, int gu_bits = 4, int down_bits = 4) {
     constexpr int token_rows = 211;
     constexpr std::array counts{70, 0, 5, 33, 64, 17, 140, 11, 129, 3};
     constexpr int experts = counts.size();
-    auto pack = [&](int n, int k, uint32_t basis, int gs) {
-        auto words = mx::arange(experts * n * (k / 8), mx::uint32, stream);
+    auto pack = [&](int n, int k, uint32_t basis, int gs, int bits) {
+        const int packed_k = k * bits / 32;
+        auto words = mx::arange(experts * n * packed_k, mx::uint32, stream);
         words = mx::add(mx::multiply(words, Array(1664525u), stream), Array(basis), stream);
         auto groups = mx::arange(experts * n * (k / gs), mx::int32, stream);
         groups = mx::astype(mx::remainder(groups, Array(29), stream), mx::float32, stream);
         auto scale = mx::multiply(mx::add(groups, Array(1.0f), stream), Array(0.002f), stream);
         auto bias = mx::multiply(scale, Array(-7.25f), stream);
         return std::array{
-            mx::reshape(words, {experts, n, k / 8}, stream),
+            mx::reshape(words, {experts, n, packed_k}, stream),
             mx::reshape(mx::astype(scale, mx::bfloat16, stream), {experts, n, k / gs}, stream),
             mx::reshape(mx::astype(bias, mx::bfloat16, stream), {experts, n, k / gs}, stream)};
     };
-    const auto gate = pack(inner, hidden, 33253u, group);
-    const auto up = pack(inner, hidden, 1013904223u, group);
-    const auto down = pack(hidden, inner, 2654435761u, down_group);
+    const auto gate = pack(inner, hidden, 33253u, group, gu_bits);
+    const auto up = pack(inner, hidden, 1013904223u, group, gu_bits);
+    const auto down = pack(hidden, inner, 2654435761u, down_group, down_bits);
     auto sequence = mx::arange(token_rows * hidden, mx::float32, stream);
     auto x = mx::reshape(
         mx::astype(mx::multiply(mx::sin(mx::multiply(sequence, Array(0.0731f), stream), stream),
@@ -142,12 +145,12 @@ inline bool probe(Plan gate_plan, Plan down_plan, int hidden, int inner, mx::Str
     const Packed d{down[0], down[1], down[2]};
     const auto gate_tiles = gp::scan_tiles(ids, experts, gate_plan, stream);
     auto activated = gate_up(x, g, u, row_map, gate_tiles,
-                             shape[0], stream, group);
-    auto expected = reference_gate_up(x, g, u, ids, row_map, stream, group);
-    auto projected = gp::seg_down(expected, d, down_tiles_for(ids, experts, gate_tiles, down_plan, stream), down_group, 4,
-                                  stream);
+                             shape[0], stream, group, gu_bits);
+    auto expected = reference_gate_up(x, g, u, ids, row_map, stream, group, gu_bits);
+    auto projected = gp::seg_down(expected, d, down_tiles_for(ids, experts, gate_tiles, down_plan, stream),
+                                  down_group, down_bits, stream);
     auto stock = mx::gather_qmm(expected, d.weight, d.scales, d.biases, std::nullopt, ids, true,
-                                down_group, 4, "affine", std::nullopt, true, stream);
+                                down_group, down_bits, "affine", std::nullopt, true, stream);
     auto same = [&](const Array& a, const Array& b) {
         return a.shape() == b.shape() &&
             mx::array_equal(mx::view(a, mx::uint16, stream), mx::view(b, mx::uint16, stream),
@@ -156,91 +159,160 @@ inline bool probe(Plan gate_plan, Plan down_plan, int hidden, int inner, mx::Str
     return same(activated, expected) && same(projected, stock);
 }
 
-inline bool qualified(Plan gate_plan, Plan down_plan, int hidden, int inner, int group = 64, int down_group = 64) {
-    struct Verdict {
-        Plan gate, down;
-        int hidden, inner, group, down_group;
-        bool passed;
-    };
-    static thread_local std::vector<Verdict> verdicts;
-    for (const auto& v : verdicts) {
-        if (v.gate == gate_plan && v.down == down_plan && v.hidden == hidden && v.inner == inner &&
-            v.group == group && v.down_group == down_group) {
-            return v.passed;
+// Everything a probe verdict depends on: the device, both plans, the geometry, and the
+// quantization of gate/up and down. Down-input rotation runs in a separate oqh::fwht kernel
+// qualified at load by check_oqh, so rotated and unrotated layers share one seg verdict.
+struct Pair {
+    Plan gate, down;
+    int hidden, inner, group, down_group, gu_bits, down_bits;
+    auto key(mx::Device device = mx::default_device()) const {
+        return std::tuple{device, gate.sched, gate.bm, gate.bk, gate.gx, gate.pad, down.sched, down.bm,
+                          down.bk, down.gx, down.pad, hidden, inner, group, down_group, gu_bits, down_bits};
+    }
+};
+
+inline DeviceVerdicts<decltype(std::declval<Pair>().key()), bool>& verdicts() {
+    static DeviceVerdicts<decltype(std::declval<Pair>().key()), bool> table;
+    return table;
+}
+
+// Probe a plan pair once per process. Only the load calls this.
+inline bool qualify(const Pair& pair) {
+    return verdicts().get(pair.key(), [&] {
+        bool passed = false;
+        ++usage.probes;
+        try {
+            passed = probe(pair.gate, pair.down, pair.hidden, pair.inner, mx::new_stream(mx::default_device()),
+                           pair.group, pair.down_group, pair.gu_bits, pair.down_bits);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: Flash prefill MoE seg probe failed: %s\n", error.what());
+        }
+        return passed;
+    });
+}
+
+// The pair that passed its probe for this many routes, preferring the selected down plan
+// over the stock one, or nullopt. Never probes.
+inline std::optional<Pair> passed(int routes, int experts, Pair pair) {
+    pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
+    pair.down = down_plan_for(routes, experts, pair.inner, pair.hidden);
+    if (verdicts().find(pair.key()).value_or(false)) {
+        return pair;
+    }
+    pair.down = gp::plan_for(routes, experts, pair.inner, pair.hidden);
+    if (verdicts().find(pair.key()).value_or(false)) {
+        return pair;
+    }
+    return std::nullopt;
+}
+
+// The prefill MoE runs on chunks and cohorts of 1,024 to 8,192 rows (and on longer ones that
+// keep the plans of 8,192 rows), with `top_k` routes per row. Probe every plan pair that one of
+// these row counts selects, and its stock down fallback when it fails.
+inline void prewarm(int experts, int top_k, Pair pair) {
+    constexpr int min_rows = 1024, max_rows = 8192;
+    std::set<decltype(pair.key())> tried;
+    for (int rows = min_rows; rows <= max_rows; ++rows) {
+        const int routes = rows * top_k;
+        pair.gate = gp::plan_for(routes, experts, pair.hidden, pair.inner * 2);
+        pair.down = down_plan_for(routes, experts, pair.inner, pair.hidden);
+        if (!tried.insert(pair.key()).second) {
+            continue;
+        }
+        if (!qualify(pair)) {
+            pair.down = gp::plan_for(routes, experts, pair.inner, pair.hidden);
+            if (tried.insert(pair.key()).second) {
+                (void)qualify(pair);
+            }
         }
     }
-    bool passed = false;
-    try {
-        passed = probe(gate_plan, down_plan, hidden, inner, mx::new_stream(mx::default_device()), group, down_group);
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "vesperforge: Flash prefill MoE seg probe failed: %s\n", error.what());
+}
+
+// The packed banks of a routed expert prefix, or nullopt when the seg route does not apply.
+struct Banks {
+    Packed gate, up, down;
+    Pair pair;
+    int experts;
+};
+
+inline std::optional<Banks> banks(const Weights& weights, const std::string& prefix, int hidden) {
+    const auto gate = prefix + ".gate_proj";
+    const auto up = prefix + ".up_proj";
+    const auto down = prefix + ".down_proj";
+    for (const auto* name : {&gate, &up, &down}) {
+        if (!weights.has(*name + ".weight") || !weights.has(*name + ".scales") ||
+            !weights.has(*name + ".biases")) {
+            return std::nullopt;
+        }
     }
-    usage.probe_failures += !passed;
-    verdicts.push_back({gate_plan, down_plan, hidden, inner, group, down_group, passed});
-    return passed;
+    const auto gq = weights.quant(gate);
+    const auto uq = weights.quant(up);
+    const auto dq = weights.quant(down);
+    const auto valid_group = [](int g) { return g == 32 || g == 64 || g == 128; };
+    const auto valid_bits = [](int b) { return b == 4 || b == 5 || b == 6 || b == 8; };
+    if (!valid_bits(gq.bits) || uq.bits != gq.bits || uq.group_size != gq.group_size ||
+        !valid_group(gq.group_size) || !valid_bits(dq.bits) || !valid_group(dq.group_size)) {
+        return std::nullopt;
+    }
+    Banks out{{weights.get(gate + ".weight"), weights.get(gate + ".scales"), weights.get(gate + ".biases")},
+              {weights.get(up + ".weight"), weights.get(up + ".scales"), weights.get(up + ".biases")},
+              {weights.get(down + ".weight"), weights.get(down + ".scales"), weights.get(down + ".biases")},
+              {}, 0};
+    if (out.gate.weight.ndim() != 3 || out.down.weight.ndim() != 3) {
+        return std::nullopt;
+    }
+    out.experts = out.gate.weight.shape(0);
+    const int inner = out.gate.weight.shape(1);
+    if (!flash_prefill_moe::supported_geometry(hidden, inner) ||
+        !gp::matches(out.gate, out.experts, inner, hidden, mx::bfloat16, gq.group_size, gq.bits) ||
+        !gp::matches(out.up, out.experts, inner, hidden, mx::bfloat16, gq.group_size, gq.bits) ||
+        !gp::matches(out.down, out.experts, hidden, inner, mx::bfloat16, dq.group_size, dq.bits)) {
+        return std::nullopt;
+    }
+    out.pair = {{}, {}, hidden, inner, gq.group_size, dq.group_size, gq.bits, dq.bits};
+    return out;
+}
+
+// Probe the plan pairs of one routed expert bank at load.
+inline void prewarm(const Weights& weights, const std::string& prefix, int hidden, int top_k) {
+    if (!requested()) {
+        return;
+    }
+    if (const auto found = banks(weights, prefix, hidden)) {
+        prewarm(found->experts, top_k, found->pair);
+    }
 }
 
 // Sorted down rows [routes, 1, hidden] of the routed experts, or nullopt for the stock route.
 // `ids` are the sorted expert ids and `row_map` the token row of each sorted route.
 inline std::optional<Array> routed(const Weights& weights, const std::string& prefix,
-                                   const Array& tokens, const Array& ids, const Array& row_map) {
+                                   const Array& tokens, const Array& ids, const Array& row_map,
+                                   const oqh::Mask* down_oqh = nullptr) {
     if (!requested() || tokens.ndim() != 2 || tokens.dtype() != mx::bfloat16) {
         return std::nullopt;
     }
-    const auto gate = prefix + ".gate_proj";
-    const auto up = prefix + ".up_proj";
-    const auto down = prefix + ".down_proj";
-    const int group = weights.quant(gate).group_size;
-    const int down_group = weights.quant(down).group_size;
-    for (const auto* name : {&gate, &up, &down}) {
-        if (!weights.has(*name + ".scales") || !weights.has(*name + ".biases")) {
-            return std::nullopt;
-        }
-        const auto q = weights.quant(*name);
-        if (q.bits != 4 || (q.group_size != 32 && q.group_size != 64) ||
-            (name == &up && q.group_size != group)) {
-            return std::nullopt;
-        }
-    }
-    const Packed g{weights.get(gate + ".weight"), weights.get(gate + ".scales"),
-                   weights.get(gate + ".biases")};
-    const Packed u{weights.get(up + ".weight"), weights.get(up + ".scales"),
-                   weights.get(up + ".biases")};
-    const Packed d{weights.get(down + ".weight"), weights.get(down + ".scales"),
-                   weights.get(down + ".biases")};
-    if (g.weight.ndim() != 3 || d.weight.ndim() != 3) {
-        return std::nullopt;
-    }
-    const int experts = g.weight.shape(0);
-    const int inner = g.weight.shape(1);
-    const int hidden = tokens.shape(1);
+    const auto found = banks(weights, prefix, tokens.shape(1));
     const int routes = ids.shape(0);
-    if (!flash_prefill_moe::supported_geometry(hidden, inner) || routes < 8 ||
-        !gp::matches(g, experts, inner, hidden, tokens.dtype(), group) ||
-        !gp::matches(u, experts, inner, hidden, tokens.dtype(), group) ||
-        !gp::matches(d, experts, hidden, inner, tokens.dtype(), down_group)) {
+    if (!found || routes < 8) {
         return std::nullopt;
     }
-    const auto gate_plan = gp::plan_for(routes, experts, hidden, inner * 2);
-    auto down_plan = down_plan_for(routes, experts, inner, hidden);
-    if (!qualified(gate_plan, down_plan, hidden, inner, group, down_group)) {
-        const auto fallback = gp::plan_for(routes, experts, inner, hidden);
-        if (fallback == down_plan || !qualified(gate_plan, fallback, hidden, inner, group, down_group)) {
-            return std::nullopt;
-        }
-        down_plan = fallback;
+    const auto pair = passed(routes, found->experts, found->pair);
+    if (!pair) {
+        return std::nullopt;
     }
+    const int experts = found->experts;
     auto sorted_ids = mx::contiguous(ids.dtype() == mx::uint32 ? ids : mx::astype(ids, mx::uint32), false);
     auto mapped_rows = mx::contiguous(
         row_map.dtype() == mx::uint32 ? row_map : mx::astype(row_map, mx::uint32), false);
-    const auto gate_tiles = gp::scan_tiles(sorted_ids, experts, gate_plan);
-    auto activated = gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, gate_tiles, routes, {}, group);
-    const auto down_tiles = flash_prefill_seg::down_tiles_for(sorted_ids, experts, gate_tiles, down_plan);
+    const auto gate_tiles = gp::scan_tiles(sorted_ids, experts, pair->gate);
+    auto activated = gate_up(mx::contiguous(tokens, false), found->gate, found->up, mapped_rows, gate_tiles, routes,
+                             {}, pair->group, pair->gu_bits);
+    if (down_oqh) {
+        activated = oqh::fwht(activated, *down_oqh);
+    }
+    const auto down_tiles = flash_prefill_seg::down_tiles_for(sorted_ids, experts, gate_tiles, pair->down);
     ++usage.calls;
-    usage.routed_rows += routes;
-    count(usage.gate_up_bm, gate_plan);
-    count(usage.down_bm, down_plan);
-    return gp::seg_down(activated, d, down_tiles, down_group, 4);
+    return gp::seg_down(activated, found->down, down_tiles, pair->down_group, pair->down_bits);
 }
 
 } // namespace vf::flash_prefill_seg

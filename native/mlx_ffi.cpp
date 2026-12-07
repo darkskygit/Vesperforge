@@ -1,6 +1,7 @@
 #include "quant_repack.hpp"
 
 #include <mlx/backend/metal/device.h>
+#include <mlx/config.h>
 #include <mlx/memory.h>
 #include <mlx/stream.h>
 #include <os/signpost.h>
@@ -11,6 +12,15 @@
 extern "C" bool vf_mlx_is_nax_available() noexcept {
     try {
         return mlx::core::metal::is_nax_available();
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" bool vf_mlx_use_nax_tf32() noexcept {
+    try {
+        return mlx::core::metal::is_nax_available() &&
+               mlx::core::config::get("MLX_ENABLE_TF32", 1) != 0;
     } catch (...) {
         return false;
     }

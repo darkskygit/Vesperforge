@@ -29,7 +29,7 @@ constexpr bool supported_geometry(int h, int i) {
     return (h == 2560 && i == 640) || (h == 2048 && i == 512);
 }
 constexpr bool supports_rows(int rows) {
-    return rows >= 1024 && rows % tile_rows == 0;
+    return rows >= 1024;
 }
 
 struct Packed {
@@ -151,7 +151,7 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const auto gate_quant = weights.quant(gate);
     const auto up_quant = weights.quant(up);
     const int group = gate_quant.group_size;
-    if (gate_quant.bits != 4 || (group != 32 && group != 64) || up_quant.bits != 4 ||
+    if (gate_quant.bits != 4 || (group != 32 && group != 64 && group != 128) || up_quant.bits != 4 ||
         up_quant.group_size != group || !weights.has(gate + ".scales") || !weights.has(up + ".scales")) {
         return std::nullopt;
     }
@@ -247,7 +247,7 @@ inline bool probe_geometry(int hidden, int intermediate, int group) {
 
 // The kernel matched the stock gathered QMM bit for bit at this geometry on this device.
 inline bool qualified(int hidden, int intermediate, int group) {
-    if (!supported_geometry(hidden, intermediate)) {
+    if (!supported_geometry(hidden, intermediate) || (group != 32 && group != 64 && group != 128)) {
         return false;
     }
     if (hidden == 2560) {
@@ -255,12 +255,20 @@ inline bool qualified(int hidden, int intermediate, int group) {
             static const bool wide32 = probe_geometry(2560, 640, 32);
             return wide32;
         }
+        if (group == 128) {
+            static const bool wide128 = probe_geometry(2560, 640, 128);
+            return wide128;
+        }
         static const bool wide = probe_geometry(2560, 640, 64);
         return wide;
     }
     if (group == 32) {
         static const bool narrow32 = probe_geometry(2048, 512, 32);
         return narrow32;
+    }
+    if (group == 128) {
+        static const bool narrow128 = probe_geometry(2048, 512, 128);
+        return narrow128;
     }
     static const bool narrow = probe_geometry(2048, 512, 64);
     return narrow;

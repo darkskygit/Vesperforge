@@ -1,5 +1,6 @@
 #pragma once
 
+#include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
@@ -295,88 +296,123 @@ inline bool sheet_select_qualified(int per) {
         return false;
     }
     using Key = std::tuple<mx::Device, int>;
-    static thread_local std::map<Key, bool> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), per}, false);
-    if (!fresh) {
-        return entry->second;
-    }
-    try {
-        constexpr int rows = 8;
-        const int blocks = std::max(600, (per / 2) * qsa_block_keys::threads + 17);
-        const int offset = 4 * blocks - rows - 4;
-        const auto stream = qsa_block_keys::probe_stream();
-        auto columns = mx::arange(blocks, mx::int32, stream);
-        auto row_ids = mx::reshape(mx::arange(rows, mx::int32, stream), {rows, 1}, stream);
-        auto complete = mx::floor_divide(mx::add(row_ids, Array(offset + 1), stream), Array(4), stream);
-        auto visible = mx::less(columns, complete, stream);
-        auto few = mx::astype(mx::remainder(mx::add(mx::multiply(columns, Array(7919), stream),
-                                                   mx::multiply(row_ids, Array(31), stream), stream),
-                                           Array(13), stream), mx::float32, stream);
-        auto zeros = mx::zeros({rows, blocks}, mx::float32, stream);
-        auto random = mx::random::normal({rows, blocks}, mx::float32, 0.0f, 1.0f,
-                                         mx::random::key(blocks), stream);
-        std::vector<Array> checks;
-        for (const auto& sheet : {few, zeros, random}) {
-            auto masked = mx::where(visible, sheet, Array(-std::numeric_limits<float>::infinity()), stream);
-            auto scores = mx::reshape(masked, {1, rows, blocks}, stream);
-            auto expected = mx::reshape(portable_picks(scores, stream), {rows, 512}, stream);
-            auto got = qsa_block_keys::prefill_select(scores, offset, 0, stream);
-            checks.push_back(mx::array_equal(expected, got, false, stream));
+    static DeviceVerdicts<Key, bool> qualified;
+    return qualified.get({mx::default_device(), per}, [&]() -> bool {
+        bool verdict = false;
+        try {
+            constexpr int rows = 8;
+            const int blocks = std::max(600, (per / 2) * qsa_block_keys::threads + 17);
+            const int offset = 4 * blocks - rows - 4;
+            const auto stream = qsa_block_keys::probe_stream();
+            auto columns = mx::arange(blocks, mx::int32, stream);
+            auto row_ids = mx::reshape(mx::arange(rows, mx::int32, stream), {rows, 1}, stream);
+            auto complete = mx::floor_divide(mx::add(row_ids, Array(offset + 1), stream), Array(4), stream);
+            auto visible = mx::less(columns, complete, stream);
+            auto few = mx::astype(mx::remainder(mx::add(mx::multiply(columns, Array(7919), stream),
+                                                       mx::multiply(row_ids, Array(31), stream), stream),
+                                               Array(13), stream), mx::float32, stream);
+            auto zeros = mx::zeros({rows, blocks}, mx::float32, stream);
+            auto random = mx::random::normal({rows, blocks}, mx::float32, 0.0f, 1.0f,
+                                             mx::random::key(blocks), stream);
+            std::vector<Array> checks;
+            for (const auto& sheet : {few, zeros, random}) {
+                auto masked = mx::where(visible, sheet, Array(-std::numeric_limits<float>::infinity()), stream);
+                auto scores = mx::reshape(masked, {1, rows, blocks}, stream);
+                auto expected = mx::reshape(portable_picks(scores, stream), {rows, 512}, stream);
+                auto got = qsa_block_keys::prefill_select(scores, offset, 0, stream);
+                checks.push_back(mx::array_equal(expected, got, false, stream));
+            }
+            mx::eval(checks);
+            verdict = std::all_of(checks.begin(), checks.end(), [](const Array& ok) { return ok.item<bool>(); });
+        } catch (const std::exception&) {
+            verdict = false;
         }
-        mx::eval(checks);
-        entry->second = std::all_of(checks.begin(), checks.end(), [](const Array& ok) { return ok.item<bool>(); });
-    } catch (const std::exception&) {
-        entry->second = false;
+        return verdict;
+    });
+}
+
+// Compare FP32 score sheets bit for bit so qualification rejects 1-ULP dot drift
+// even when the top-512 selected block IDs still match.
+inline bool prefill_scores_bitwise_equal(const Array& got, const Array& ref,
+                                         mx::StreamOrDevice stream = {}) {
+    if (got.dtype() != mx::float32 || ref.dtype() != mx::float32 || got.shape() != ref.shape()) {
+        return false;
     }
-    return entry->second;
+    auto same = mx::array_equal(mx::view(got, mx::uint32, stream),
+                                mx::view(ref, mx::uint32, stream), false, stream);
+    mx::eval(same);
+    return same.item<bool>();
+}
+
+inline Array stock_prefill_scores(const Array& queries, const Array& bank, int offset,
+                                  mx::StreamOrDevice stream = {}) {
+    const int rows = queries.shape(2);
+    const int blocks = bank.shape(0);
+    auto head_scores = mx::matmul(
+        mx::astype(mx::squeeze(queries, 0, stream), mx::float32, stream),
+        mx::transpose(mx::astype(bank, mx::float32, stream), stream), stream);
+    auto summed = mx::divide(
+        mx::sum(mx::maximum(head_scores, Array(0.0f), stream), 0, false, stream),
+        qsa_block_keys::divisor(), stream);
+    auto complete = mx::floor_divide(
+        mx::add(mx::reshape(mx::arange(rows, mx::int32, stream), {rows, 1}, stream),
+                Array(offset + 1), stream),
+        Array(4), stream);
+    auto visible = mx::less(mx::arange(blocks, mx::int32, stream), complete, stream);
+    const float masked = std::bit_cast<float>(0xFF7FFFFFu);
+    return mx::reshape(mx::where(visible, summed, Array(masked), stream), {1, rows, blocks}, stream);
 }
 
 // Qualify the register path and the tiled merge on the current GPU against
 // MLX FP32 matmul scores and portable top-k selection.
 inline bool tiled_prefill_qualified(mx::Dtype dtype) {
     using namespace qsa_block_keys;
-    using Key = std::tuple<mx::Device, bool>;
-    static thread_local std::map<Key, bool> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), dtype == mx::bfloat16}, false);
-    if (!fresh) return entry->second;
-    try {
-        constexpr int rows = 16;
-        constexpr int blocks = prefill_register_tile + 16;
-        constexpr int offset = 4 * blocks - rows - 3;
-        const auto stream = probe_stream();
-        const auto query = mx::astype(mx::random::normal({1, 4, rows, 128}, mx::float32, 0.0f, 1.0f,
-                                                         mx::random::key(951), stream), dtype, stream);
-        const auto bank = mx::astype(mx::random::normal({blocks, 128}, mx::float32, 0.0f, 1.0f,
-                                                        mx::random::key(952), stream), dtype, stream);
-        auto head_scores = mx::matmul(
-            mx::astype(mx::squeeze(query, 0, stream), mx::float32, stream),
-            mx::transpose(mx::astype(bank, mx::float32, stream), stream), stream);
-        auto summed = mx::divide(
-            mx::sum(mx::maximum(head_scores, Array(0.0f), stream), 0, false, stream),
-            divisor(), stream);
-        auto complete = mx::floor_divide(
-            mx::add(mx::reshape(mx::arange(rows, mx::int32, stream), {rows, 1}, stream),
-                    Array(offset + 1), stream),
-            Array(4), stream);
-        auto visible = mx::less(mx::arange(blocks, mx::int32, stream), complete, stream);
-        auto ref = mx::reshape(
-            mx::where(visible, summed, Array(-std::numeric_limits<float>::infinity()), stream),
-            {1, rows, blocks}, stream);
-        auto got = prefill_tiled_picks(query, bank, offset, stream);
-        auto want = mx::reshape(portable_picks(ref, stream), {rows, prefill_topk}, stream);
-        auto long_ok = mx::array_equal(got, want, false, stream);
-        const auto zeros = mx::zeros({1, 4, rows, 128}, dtype, stream);
-        auto short_bank = mx::slice(bank, {0, 0}, {prefill_register_tile, 128}, stream);
-        auto short_got = prefill_tiled_picks(zeros, short_bank, offset, stream);
-        auto short_want = mx::broadcast_to(mx::arange(prefill_register_tile - prefill_topk,
-            prefill_register_tile, mx::int32, stream), {rows, prefill_topk}, stream);
-        auto short_ok = mx::array_equal(short_got, short_want, false, stream);
-        mx::eval(long_ok, short_ok);
-        entry->second = long_ok.item<bool>() && short_ok.item<bool>();
-    } catch (const std::exception&) {
-        entry->second = false;
-    }
-    return entry->second;
+    using Key = std::tuple<mx::Device, bool, Variant>;
+    static DeviceVerdicts<Key, bool> qualified;
+    const auto variant = current_variant();
+    return qualified.get({mx::default_device(), dtype == mx::bfloat16, variant}, [&]() -> bool {
+        bool verdict = false;
+        try {
+            constexpr int rows = 16;
+            constexpr int blocks = prefill_register_tile + 16;
+            constexpr int offset = 4 * blocks - rows - 3;
+            const auto stream = probe_stream();
+            const auto query = mx::astype(mx::random::normal({1, 4, rows, 128}, mx::float32, 0.0f, 1.0f,
+                                                             mx::random::key(951), stream), dtype, stream);
+            const auto bank = mx::astype(mx::random::normal({blocks, 128}, mx::float32, 0.0f, 1.0f,
+                                                            mx::random::key(952), stream), dtype, stream);
+            auto ref = stock_prefill_scores(query, bank, offset, stream);
+            auto scores = prefill_scores_tile(query, bank, offset, 0, blocks, stream);
+            auto tile_scores = prefill_scores_tile(query, bank, offset, 64, blocks - 64, stream);
+            auto tile_ref = mx::slice(ref, {0, 0, 64}, {1, rows, blocks}, stream);
+            auto got = prefill_tiled_picks(query, bank, offset, stream);
+            auto want = mx::reshape(portable_picks(ref, stream), {rows, prefill_topk}, stream);
+            auto long_ok = mx::array_equal(got, want, false, stream);
+            const auto zeros = mx::zeros({1, 4, rows, 128}, dtype, stream);
+            auto short_bank = mx::slice(bank, {0, 0}, {prefill_register_tile, 128}, stream);
+            auto short_got = prefill_tiled_picks(zeros, short_bank, offset, stream);
+            auto short_want = mx::broadcast_to(mx::arange(prefill_register_tile - prefill_topk,
+                prefill_register_tile, mx::int32, stream), {rows, prefill_topk}, stream);
+            auto short_ok = mx::array_equal(short_got, short_want, false, stream);
+            mx::eval(long_ok, short_ok);
+            verdict = prefill_scores_bitwise_equal(scores, ref, stream) &&
+                      prefill_scores_bitwise_equal(tile_scores, tile_ref, stream) &&
+                      long_ok.item<bool>() && short_ok.item<bool>();
+            if (!verdict) {
+                std::fprintf(stderr,
+                             "vesperforge: QSA prefill scoring probe did not match stock (%s, %s), using stock path\n",
+                             variant == Variant::nax ? "nax" : "simdgroup",
+                             dtype == mx::bfloat16 ? "bf16" : "fp16");
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr,
+                         "vesperforge: QSA prefill scoring probe failed (%s, %s), using stock path: %s\n",
+                         variant == Variant::nax ? "nax" : "simdgroup",
+                         dtype == mx::bfloat16 ? "bf16" : "fp16", error.what());
+            verdict = false;
+        }
+        return verdict;
+    });
 }
 
 inline bool sheet_select_enabled() {
@@ -417,10 +453,14 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
     const int blocks = index_k.shape(0);
     // Size the FP32 score tiles for this host. Score, selection, and indexed
     // attention stay on the request stream as one graph.
-    const bool tiled = sheet_select_enabled() && (past + 1) / 4 >= qsa_block_keys::prefill_topk &&
-                       blocks >= qsa_block_keys::prefill_topk && tiled_prefill_qualified(index_q.dtype());
+    const bool score_ok = tiled_prefill_qualified(index_q.dtype());
+    const bool tiled = score_ok && sheet_select_enabled() &&
+                       (past + 1) / 4 >= qsa_block_keys::prefill_topk &&
+                       blocks >= qsa_block_keys::prefill_topk;
     const int score_columns = tiled ? qsa_block_keys::prefill_score_columns(blocks) : blocks;
-    const int tile = score_tile_rows(score_columns);
+    const int raw_tile = score_tile_rows(score_columns);
+    // Stock scoring materializes 4 index heads before reducing, so cap its tile to a quarter.
+    const int tile = score_ok ? raw_tile : std::max(1, raw_tile / 4);
     auto index_bank = mx::reshape(index_k, {1, 1, blocks, 128});
     auto keys = mx::expand_dims(k, 0);
     auto values = mx::expand_dims(v, 0);
@@ -434,7 +474,9 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
         auto selected = tiled
             ? mx::reshape(qsa_block_keys::prefill_tiled_picks(iq, index_k, past + start),
                           {1, stop - start, qsa_block_keys::prefill_topk})
-            : picks(scores(iq, index_bank, past + start), past + start);
+            : picks(score_ok ? scores(iq, index_bank, past + start)
+                             : stock_prefill_scores(iq, index_k, past + start),
+                    past + start);
         if (tiled) counts.sheet_select_rows += stop - start;
         auto output = mx::squeeze(
             indexed_attention(query, keys, values, selected, past + start, selected_route), 0);

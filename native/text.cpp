@@ -9,6 +9,7 @@
 #include "text_weights.hpp"
 #include "gguf_repack.hpp"
 #include "flash_decode_moe.hpp"
+#include "oqh_fwht.hpp"
 #include "text_readout.hpp"
 #include "sampling_readout.hpp"
 #include "attention.hpp"
@@ -148,6 +149,8 @@ struct Model {
     mutable std::optional<glm53::Parameters> glm;
     mutable std::optional<glm_mtp::Parameters> glm_nextn;
     std::vector<uint32_t> glm_mtp_eos;
+    // Rotated routed expert banks of an `omlx_oqh` checkpoint. Other models keep it empty.
+    std::unique_ptr<oqh::Topology> oqh;
 
     Model(bool yarn_4x, bool dense_27b) : rotary(yarn_4x), dense_27b(dense_27b) {}
 
@@ -606,6 +609,17 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         scores = scores / mx::sum(scores, -1, true);
     }
 
+    // A rotated bank reads its inputs in the rotated basis: gate and up rotate x before the
+    // gather, down rotates the activations. The router and the shared expert read x.
+    const auto routed = prefix + ".switch_mlp";
+    const oqh::Bank* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+    const auto rotate_input = [&](const std::shared_ptr<const oqh::Mask>& mask) {
+        return mask ? oqh::fwht(x, *mask) : x;
+    };
+    const Array x_gate = rotation ? rotate_input(rotation->gate) : x;
+    const Array x_up = !rotation ? x : rotation->up == rotation->gate ? x_gate : rotate_input(rotation->up);
+    const bool shared_input = !rotation || rotation->up == rotation->gate;
+
     const auto shared = prefix + ".shared_expert";
     const bool fuse_shared = !w.has_fast_mlp(shared);
     const auto add_shared = [&](const Array& mixed) {
@@ -620,29 +634,37 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
     };
 
     std::optional<Array> fused;
+    bool fused_shared = false;
     // The fused kernels reproduce MLX's strided top-k reduction at (H 2560, k 10) and
-    // (H 2048, k 8); any other top-k keeps the stock gathered QMM.
+    // (H 2048, k 8). Any other top-k or distinct gate and up signs keep the stock gathered QMM.
     const bool fused_k = (hidden == flash_decode_moe::width && k == flash_decode_moe::top_k) ||
                          (hidden == 2048 && k == 8);
-    if (decode && fused_k && x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype()) {
+    if (decode && fused_k && shared_input && x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype()) {
         const auto& bound = decode->plans.get(precision::current().effective(), [&] {
             return flash_decode_moe::make_plan(
                 w, prefix, !flash_decode_moe::flag("VESPERFORGE_FLASH_DECODE_MOE_FULL_BINDINGS"));
         });
         if (bound && bound->hidden == hidden && bound->experts == experts) {
             const auto& plan = *bound;
-            auto hidden = flash_decode_moe::activate(plan, x, selected, fuse_shared);
-            fused = flash_decode_moe::combine(plan, hidden, selected, scores, fuse_shared);
+            fused_shared = fuse_shared && plan.fuse_shared();
+            const Array* x_routed = (rotation && rotation->gate) ? &x_gate : nullptr;
+            auto act = flash_decode_moe::activate(plan, x, selected, fused_shared, x_routed);
+            std::optional<Array> rotated_act;
+            if (rotation && rotation->down) {
+                rotated_act = oqh::fwht(act, *rotation->down, k * plan.intermediate);
+            }
+            fused = flash_decode_moe::combine(plan, act, selected, scores, fused_shared,
+                                              rotated_act ? &*rotated_act : nullptr);
             ++flash_decode_moe::counts.layers;
             flash_decode_moe::counts.alias_layers += plan.aliases;
             if (!flash_decode_moe::flag("VESPERFORGE_FLASH_DECODE_MOE_VERIFY")) {
-                return fuse_shared ? *fused : add_shared(*fused);
+                return fused_shared ? *fused : add_shared(*fused);
             }
         }
     }
 
-    const auto routed = prefix + ".switch_mlp";
-    auto input = mx::expand_dims(x, std::vector<int>{1, 2});
+    auto input_gate = mx::expand_dims(x_gate, std::vector<int>{1, 2});
+    auto input_up = shared_input ? input_gate : mx::expand_dims(x_up, std::vector<int>{1, 2});
     auto ids = selected;
     const bool sort = rows * k >= 64;
     const bool use_epilogue = sort &&
@@ -670,22 +692,27 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         inverse = maps.inverse;
         const auto& row_map = maps.row_map;
         if (model.prefill_gate_up && flash_prefill_moe::supports_rows(rows) &&
-            x.dtype() == mx::bfloat16) {
+            x.dtype() == mx::bfloat16 && shared_input) {
             // NAX shared-tile gate/up + down (64/96/128-row schedules), then the 64-row
             // gate/up kernel with the stock down projection.
-            routed_down = flash_prefill_seg::routed(w, routed, x, ids, row_map);
+            const oqh::Mask* down_mask = rotation ? rotation->down.get() : nullptr;
+            routed_down = flash_prefill_seg::routed(w, routed, x_gate, ids, row_map, down_mask);
             if (!routed_down) {
-                activated = flash_prefill_moe::activate(w, routed, x, ids, row_map);
+                activated = flash_prefill_moe::activate(w, routed, x_gate, ids, row_map);
             }
         }
         if (!activated && !routed_down) {
-            input = mx::expand_dims(mx::take(x, row_map, 0), 1);
+            input_gate = mx::expand_dims(mx::take(x_gate, row_map, 0), 1);
+            input_up = shared_input ? input_gate : mx::expand_dims(mx::take(x_up, row_map, 0), 1);
         }
     }
     if (!activated && !routed_down) {
-        auto up = w.expert(input, ids, routed + ".up_proj", sort);
-        auto gate = w.expert(input, ids, routed + ".gate_proj", sort);
+        auto up = w.expert(input_up, ids, routed + ".up_proj", sort);
+        auto gate = w.expert(input_gate, ids, routed + ".gate_proj", sort);
         activated = silu(gate) * up;
+    }
+    if (activated && rotation && rotation->down) {
+        activated = oqh::fwht(*activated, *rotation->down);
     }
     auto down = routed_down ? *routed_down : w.expert(*activated, ids, routed + ".down_proj", sort);
     auto mixed = [&] {
@@ -699,13 +726,13 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         return mx::sum(mx::reshape(down, {rows, k, hidden}) * mx::expand_dims(scores, -1), -2);
     }();
 
-    auto result = !fused || fuse_shared ? add_shared(mixed) : mixed;
+    auto result = !fused || fused_shared ? add_shared(mixed) : mixed;
     if (fused) {
         if (!mx::array_equal(*fused, result).item<bool>()) {
             throw std::runtime_error("Flash decode MoE differs from stock MLX");
         }
         ++flash_decode_moe::counts.verified_layers;
-        return fuse_shared ? *fused : add_shared(*fused);
+        return fused_shared ? *fused : add_shared(*fused);
     }
     return result;
 }
@@ -3362,6 +3389,49 @@ void check_flash_moe(const Weights& w, const std::string& prefix, int expert_cou
     check_projection(w, prefix + ".mlp.shared_expert_gate", hidden, 1);
 }
 
+// Every rotated bank must be a routed expert bank of a trunk layer or of the loaded MTP head,
+// and every mask must match the input width of its projection. The rotation kernel of each
+// block size runs once at load on a fixed input and must equal the host transform.
+void check_oqh(const Model& model) {
+    const auto& w = model.weights;
+    std::unordered_set<std::string> banks;
+    for (const auto& layer : model.layers) {
+        banks.insert(layer.prefix + ".mlp.switch_mlp");
+    }
+    if (model.flash_mtp) {
+        banks.insert(model.flash_mtp->layer + ".mlp.switch_mlp");
+    }
+    std::array<bool, 2> checked{};
+    for (const auto& [bank, rotation] : model.oqh->banks) {
+        if (!banks.contains(bank)) {
+            throw std::runtime_error("rotated bank " + bank + " is not a routed expert bank of this model");
+        }
+        for (const auto& [projection, mask] : {std::pair{".gate_proj", rotation.gate},
+                                               std::pair{".up_proj", rotation.up},
+                                               std::pair{".down_proj", rotation.down}}) {
+            if (!mask) {
+                continue;
+            }
+            const auto name = bank + projection;
+            if (!w.has(name + ".weight") || !w.has(name + ".scales")) {
+                throw std::runtime_error("rotated projection " + name + " is not loaded");
+            }
+            const auto& packed = w.get(name + ".weight");
+            const int bits = w.quant(name).bits;
+            if (packed.ndim() != 3 || packed.dtype() != mx::uint32 || packed.shape(2) * 32 / bits != mask->cols) {
+                throw std::runtime_error("rotation signs of " + name + " do not match its input width");
+            }
+            auto& done = checked[mask->block == 256];
+            if (!done && mx::default_device() == mx::Device::gpu) {
+                done = true;
+                if (!oqh::self_check(*mask)) {
+                    throw std::runtime_error("the rotation kernel differs from the host transform");
+                }
+            }
+        }
+    }
+}
+
 void check_flash_mtp(Model& model) {
     const auto& w = model.weights;
     const int top_k = model.flash_mtp_top_k > 0 ? model.flash_mtp_top_k : model.top_k;
@@ -3386,19 +3456,28 @@ void check_flash_mtp(Model& model) {
     model.flash_mtp = std::move(layout);
 }
 
-// Build the actual decode graphs on synthetic state. Checkpoint weights determine
-// quantization and kernel specializations, while the scratch caches own all writes.
-std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verification) {
+// Build the actual decode graphs on synthetic state: `lanes` sessions of `lane_rows` rows each
+// (1 for a decode step, 2 for a verify pair, 4, 6 or 8 for the copy rows of one session).
+// Every layer calls the entry point that the request path of that shape calls. Checkpoint
+// weights determine quantization and kernel specializations, while the scratch caches own all
+// writes. Each cache starts one block past the dense limit, so every QSA row takes its sparse
+// route, and holds the widest verify step.
+std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_rows) {
     using namespace attention_detail;
     const auto& w = model.weights;
     const auto& geom = model.flash_geom;
+    const int rows = lanes * lane_rows;
+    if (lanes < 1 || lanes > 4 || lane_rows < 1 || rows > flash_mtp::max_verify_rows ||
+        (lanes > 1 && lane_rows > 2)) {
+        throw std::invalid_argument("Flash decode warmup takes 1 to 4 lanes of 1 or 2 rows, or 1 lane of 8");
+    }
+    const bool verification = lane_rows > 1;
     const bool exact = rows > 1;
     const bool hc = flash_hc_v2::enabled(model.scoped_batch_defaults);
     const bool cross = hc && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
     const bool reuse = flash_kv_reuse_enabled();
-    const int width = verification ? rows / 2 : rows;
     constexpr int past = flash_mtp::pair_dense_limit + 1;
-    constexpr int capacity = past + 4;
+    constexpr int capacity = past + flash_mtp::max_verify_rows;
     const auto dtype = mx::bfloat16;
 
     const auto scratch_attention = [&] {
@@ -3407,12 +3486,18 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
         cache.values = mx::zeros(cache.keys->shape(), dtype);
         cache.kv_length = past;
         cache.max_capacity = capacity;
-        cache.index_keys = mx::zeros({past / block_size, index_head_dim}, dtype);
+        cache.index_keys = mx::zeros({capacity / block_size, index_head_dim}, dtype);
         cache.index_bank_rows = past / block_size;
         return cache;
     };
+    const auto scratch_delta = [&] {
+        AttentionCache cache;
+        cache.conv_tail = mx::zeros({gdn::conv_width - 1, gdn::channels_for(geom.linear_v_heads)}, dtype);
+        cache.recurrent = mx::zeros(gdn::recurrent_shape(geom.linear_v_heads), mx::float32);
+        return cache;
+    };
 
-    std::array<uint32_t, 8> ids{};
+    std::array<uint32_t, flash_mtp::max_verify_rows> ids{};
     auto x = embedding(w, std::span<const uint32_t>(ids.data(), rows), {}, embedding_name, streams);
     if (x.dtype() != dtype) {
         return {};
@@ -3422,11 +3507,33 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
     context.routing = model.routing;
     context.default_row_exact_qmv = true;
     const precision::Scope route(context);
-    const DecodeHotWeightsScope hot(w, true, rows, true);
+    std::optional<DecodeHotWeightsScope> hot(std::in_place, w, true, rows, true);
     std::vector<Array> roots;
     HcResidual carry;
     std::array<bool, 2> seen{};
     bool ple_seen = false;
+    struct MoeSig {
+        int gu_bits, gu_group, down_bits, down_group;
+        int shared_group, selector_group;
+        bool rotated_gate, rotated_down, fuse_shared;
+        bool operator==(const MoeSig&) const = default;
+    };
+    std::vector<MoeSig> seen_moe;
+    const auto moe_sig = [&](const std::string& mlp) -> MoeSig {
+        const auto routed = mlp + ".switch_mlp";
+        const auto* rot = model.oqh ? model.oqh->find(routed) : nullptr;
+        const bool shared_in = !rot || rot->up == rot->gate;
+        if (const auto plan = flash_decode_moe::make_plan(w, mlp, false)) {
+            return {plan->gu_bits, plan->gu_group, plan->down_bits, plan->down_group,
+                    plan->shared_group, plan->selector_group,
+                    rot && rot->gate && shared_in, rot && rot->down && shared_in,
+                    plan->fuse_shared()};
+        }
+        const auto gq = w.quant(routed + ".gate_proj");
+        const auto dq = w.quant(routed + ".down_proj");
+        return {gq.bits, gq.group_size, dq.bits, dq.group_size, 0, 0,
+                rot && rot->gate && shared_in, rot && rot->down && shared_in, false};
+    };
     for (const auto& layer : model.layers) {
         const auto& prefix = layer.prefix;
         if (layer.has_ple && !ple_seen) {
@@ -3443,60 +3550,73 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
                                                 ple_cache, history));
             }
         }
+        const auto sig = moe_sig(prefix + ".mlp");
+        const bool new_moe = std::find(seen_moe.begin(), seen_moe.end(), sig) == seen_moe.end();
         if (seen[layer.linear]) {
+            if (new_moe) {
+                seen_moe.push_back(sig);
+                flash_decode_moe::State experts;
+                const bool enabled = flash_decode_moe::flag("VESPERFORGE_FLASH_DECODE_MOE", true);
+                roots.push_back(moe(model, prefix + ".mlp",
+                                    mx::zeros({rows, geom.hidden_size}, dtype),
+                                    enabled ? &experts : nullptr, exact));
+            }
             continue;
         }
         seen[layer.linear] = true;
+        if (new_moe) {
+            seen_moe.push_back(sig);
+        }
         const auto attend = [&](const Array& input) -> Array {
+            std::array<AttentionCache, 4> caches;
+            std::array<AttentionCache*, 4> refs;
+            std::vector<flash_batch_attention::Lane> batch;
+            std::array<int32_t, 3 * flash_mtp::max_verify_rows> positions{};
+            for (int n = 0; n < lanes; ++n) {
+                caches[n] = layer.linear ? scratch_delta() : scratch_attention();
+                refs[n] = &caches[n];
+                batch.push_back({&caches[n], nullptr, past});
+                for (int r = 0; r < lane_rows; ++r) {
+                    std::fill_n(positions.data() + 3 * (n * lane_rows + r), 3, past + r);
+                }
+            }
+            const Array pos(positions.data(), {rows, 3}, mx::int32);
+            if (rows == 1) {
+                return attention(w, prefix, layer.linear, input, pos, caches[0], model.rotary, true);
+            }
+            if (!verification) {
+                return flash_batch_attention::project(w, prefix, layer.linear, input, batch, model.rotary, exact);
+            }
+            const auto lane_caches = std::span<AttentionCache* const>(refs.data(), lanes);
             if (layer.linear) {
                 const auto name = prefix + ".linear_attn";
                 const auto projected = delta_inputs(w, name, input, exact);
-                const int heads = geom.linear_v_heads;
-                const int channels = gdn::channels_for(heads);
+                const bool fused = gdn::decode_enabled();
+                if (auto all = delta_state_rows(w, name, projected, lane_caches, lane_rows,
+                                                DeltaVariant::FlashNext, fused)) {
+                    return w.linear(*all, name + ".out_proj", exact);
+                }
                 std::vector<Array> outputs;
-                for (int n = 0; n < width; ++n) {
-                    AttentionCache cache;
-                    cache.conv_tail = mx::zeros({gdn::conv_width - 1, channels}, dtype);
-                    cache.recurrent = mx::zeros(gdn::recurrent_shape(heads), mx::float32);
-                    for (int r = n * (verification ? 2 : 1); r < (n + 1) * (verification ? 2 : 1); ++r) {
-                        outputs.push_back(delta_state(w, name, projected.lane(r), cache,
-                                                      DeltaVariant::FlashNext, gdn::decode_enabled()));
-                    }
+                for (int r = 0; r < rows; ++r) {
+                    outputs.push_back(delta_state(w, name, projected.lane(r), caches[r / lane_rows],
+                                                  DeltaVariant::FlashNext, fused));
                 }
                 return w.linear(mx::concatenate(std::move(outputs), 0), name + ".out_proj", exact);
             }
-
-            std::array<AttentionCache, 4> caches;
-            std::array<AttentionCache*, 4> refs;
-            std::vector<flash_batch_attention::Lane> lanes;
-            std::array<int32_t, 24> positions{};
-            for (int n = 0; n < width; ++n) {
-                caches[n] = scratch_attention();
-                refs[n] = &caches[n];
-                lanes.push_back({&caches[n], nullptr, past});
-                std::fill_n(positions.data() + 6 * n, 3, past);
-                std::fill_n(positions.data() + 6 * n + 3, 3, past + 1);
-            }
             const auto name = prefix + ".self_attn";
-            if (rows == 1) {
-                return attention(w, prefix, false, input, Array(positions.data(), {1, 3}, mx::int32),
-                                 caches[0], model.rotary, true);
-            }
-            if (!verification) {
-                return flash_batch_attention::project(w, prefix, false, input, lanes, model.rotary, exact);
-            }
             const auto projected = full_inputs(w, name, input, exact);
-            const Array pos(positions.data(), {rows, 3}, mx::int32);
-            if (auto batched = flash_mtp::full_attention_pair_lanes(
-                    w, name, projected, pos, std::span<AttentionCache* const>(refs.data(), width),
-                    model.rotary, reuse, [](int, const AttentionCache&) {})) {
-                return w.linear(*batched, name + ".o_proj", exact);
+            if (lanes > 1) {
+                if (auto batched = flash_mtp::full_attention_pair_lanes(
+                        w, name, projected, pos, lane_caches, model.rotary, reuse,
+                        [](int, const AttentionCache&) {})) {
+                    return w.linear(*batched, name + ".o_proj", exact);
+                }
             }
             std::vector<Array> outputs;
-            for (int n = 0; n < width; ++n) {
+            for (int n = 0; n < lanes; ++n) {
                 outputs.push_back(flash_mtp::full_attention_rows(
-                    w, name, projected.segment(2 * n, 2),
-                    mx::slice(pos, {2 * n, 0}, {2 * n + 2, 3}), caches[n],
+                    w, name, projected.segment(n * lane_rows, lane_rows),
+                    mx::slice(pos, {n * lane_rows, 0}, {(n + 1) * lane_rows, 3}), caches[n],
                     model.rotary, reuse, [](int, const AttentionCache&) {}));
             }
             return w.linear(mx::concatenate(std::move(outputs), 0), name + ".o_proj", exact);
@@ -3529,24 +3649,26 @@ std::vector<Array> flash_decode_warmup(const Model& model, int rows, bool verifi
         roots.push_back(verify_readout(scores));
     }
 
+    // The request path drafts on the base weights, after the trunk graph releases the hot ones.
+    hot.reset();
     if (model.flash_mtp) {
-        const auto hidden = mx::zeros({verification ? 2 : 1, geom.stream_width()}, dtype);
-        const auto tokens = mx::zeros({hidden.shape(0)}, mx::uint32);
+        const auto hidden = mx::zeros({lane_rows, geom.stream_width()}, dtype);
+        const auto tokens = mx::zeros({lane_rows}, mx::uint32);
         std::array heads{flash_mtp::State(capacity), flash_mtp::State(capacity),
                          flash_mtp::State(capacity), flash_mtp::State(capacity)};
         std::array<flash_mtp::State*, 4> refs;
-        for (int n = 0; n < width; ++n) {
+        for (int n = 0; n < lanes; ++n) {
             heads[n].attention = scratch_attention();
             refs[n] = &heads[n];
         }
-        if (width == 1) {
+        if (lanes == 1) {
             roots.push_back(flash_mtp_draft_token(model, heads[0], hidden, tokens));
         } else {
             const std::array inputs{hidden, hidden, hidden, hidden};
             const std::array token_rows{tokens, tokens, tokens, tokens};
             roots.push_back(flash_mtp_draft_tokens(
-                model, std::span(refs).first(width), std::span(inputs).first(width),
-                std::span(token_rows).first(width)));
+                model, std::span(refs).first(lanes), std::span(inputs).first(lanes),
+                std::span(token_rows).first(lanes)));
         }
     }
     return roots;
@@ -3650,19 +3772,28 @@ void prewarm_flash_mtp(const Model& model) {
         qsa_singleton::topk_rows, qsa_singleton::bank_updates, qsa_singleton::bank_grows,
         attention_detail::flash_kv_reuse_calls, attention_detail::index_f32_builds,
         attention_detail::index_f32_rows_converted, gdn::decode_calls, qsa_native::counts,
-        precision::detail::last_routing);
+        verify_device_readouts, precision::detail::last_routing);
     std::array<uint64_t, 9> hc_widths, hc_writes;
     std::copy_n(flash_hc_v2::calls_by_width, hc_widths.size(), hc_widths.begin());
     std::copy_n(flash_hc_v2::writes_by_width, hc_writes.size(), hc_writes.begin());
     try {
         std::vector<Array> roots;
+        std::vector<std::pair<int, int>> shapes;
         for (int width = 1; width <= 4; ++width) {
-            auto decode = flash_decode_warmup(model, width, false);
-            roots.insert(roots.end(), decode.begin(), decode.end());
+            shapes.emplace_back(width, 1);
             if (model.flash_mtp) {
-                auto verify = flash_decode_warmup(model, 2 * width, true);
-                roots.insert(roots.end(), verify.begin(), verify.end());
+                shapes.emplace_back(width, 2);
             }
+        }
+        // One session verifies its copy rows in steps of 4, 6 or 8 rows.
+        if (model.flash_mtp && copy_draft_enabled()) {
+            for (const int rows : {4, 6, 8}) {
+                shapes.emplace_back(1, rows);
+            }
+        }
+        for (const auto& [lanes, lane_rows] : shapes) {
+            auto graph = flash_decode_warmup(model, lanes, lane_rows);
+            roots.insert(roots.end(), graph.begin(), graph.end());
         }
         mx::eval(roots);
         prewarm_gdn_multistep(model, false);
@@ -4092,6 +4223,43 @@ int vf_text_adopt_tensors(void* model, void* batch, char* error, size_t capacity
     });
 }
 
+// Record the signs of the rotated projection `prefix` (`omlx_oqh`): bit c of `words` is set
+// where the sign of input column c is -1.
+int vf_text_oqh_mask(void* model, const char* prefix, int block, int cols, const uint32_t* words,
+                     size_t count, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& state = *static_cast<vf::Model*>(model);
+        if (state.deepseek || state.glm || state.dense_27b) {
+            throw std::runtime_error("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint");
+        }
+        if (!state.oqh) {
+            state.oqh = std::make_unique<vf::oqh::Topology>();
+        }
+        state.oqh->add(prefix, block, cols, words, count);
+    });
+}
+
+// Load `names` of one shard into the model under `keys` (the names that the model reads).
+int vf_text_load_shard_keys(void* model, int fd, const char* path, const char* const* names,
+                            const char* const* keys, size_t count, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(model)->weights;
+        auto [source, metadata] = vf::mx::load_safetensors(
+            std::make_shared<vf::PinnedFdReader>(fd, path), vf::mx::Device::cpu);
+        std::vector<vf::Array> loaded;
+        loaded.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto node = source.extract(names[i]);
+            if (node.empty()) {
+                throw std::runtime_error(std::string("missing indexed tensor ") + names[i] + " in " + path);
+            }
+            vf::insert_tensor(weights, keys[i], std::move(node.mapped()));
+            loaded.push_back(weights.tensors.at(keys[i]));
+        }
+        materialize_tensors(loaded);
+    });
+}
+
 int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
                        size_t count, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -4219,6 +4387,9 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             return;
         }
+        if (model.oqh && (model.dense_27b || model.glm)) {
+            throw std::runtime_error("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint");
+        }
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),
             [](const auto& entry) { return entry.first.ends_with(".fast.weight"); });
@@ -4312,6 +4483,9 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::mx::eval(vf::verify_readout(vf::mx::zeros({2, vf::vocabulary}, vf::mx::bfloat16)));
             }
         }
+        if (model.oqh) {
+            vf::check_oqh(model);
+        }
         // Make the resident PLE shards host-addressable at load, so the first request's second
         // decode token does not pay their one-time evaluation.
         if (has_resident_ple && vf::ple_detail::packed_row_enabled() &&
@@ -4327,6 +4501,16 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
         }
         model.prefill_gate_up = vf::flash_prefill_moe::available(geom.hidden_size, geom.moe_intermediate);
+        // Probe the prefill MoE plan pairs of every routed bank now, so no request probes.
+        if (model.prefill_gate_up) {
+            for (const auto& layer : model.layers) {
+                const auto routed = layer.prefix + ".mlp.switch_mlp";
+                const auto* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+                if (!rotation || rotation->up == rotation->gate) {
+                    vf::flash_prefill_seg::prewarm(weights, routed, geom.hidden_size, model.top_k);
+                }
+            }
+        }
         vf::qsa_singleton::prewarm(model.mtp_requested);
         vf::qsa_indexed_decode::prewarm(geom.q_heads);
         vf::flash_batch_qsa::prewarm(model.mtp_requested, geom.q_heads);
@@ -5354,14 +5538,6 @@ extern "C" int vf_qwen27_verify_mtp2_batch(const vf::MtpLane* lanes, size_t coun
                                                     vf::precision::Phase::decode, nullptr, 0));
         vf::verify_qwen27_mtp_lanes({lanes, count}, {steps, count});
     });
-}
-
-// {calls, routed rows, probe failures, gate/up tiles 64/96/128, down tiles 64/96/128}
-extern "C" void vf_flash_prefill_seg_counts(uint64_t* out) noexcept {
-    const auto& u = vf::flash_prefill_seg::usage;
-    const uint64_t values[] = {u.calls, u.routed_rows, u.probe_failures, u.gate_up_bm[0], u.gate_up_bm[1],
-                               u.gate_up_bm[2], u.down_bm[0], u.down_bm[1], u.down_bm[2]};
-    std::copy(std::begin(values), std::end(values), out);
 }
 
 extern "C" void vf_flash_mtp_batch_counts(uint64_t* out) noexcept {

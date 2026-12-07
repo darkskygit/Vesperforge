@@ -21,6 +21,7 @@ use crate::{
     gguf,
     glm_embed,
     mapped_safetensors::{Entry as StEntry, Header as StHeader},
+    oqh,
     ple,
     quant_config::{QuantSpec, Quantization},
     quant_convert,
@@ -940,6 +941,10 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
+        // Rotated expert banks load only on the Flash-Next and Qwen4 MoE graphs.
+        if raw.get("omlx_oqh").is_some() && DeepSeek41Config::recognizes(&raw) {
+            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
+        }
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
@@ -973,6 +978,9 @@ impl TextModel {
             .map_err(|err| file_error(&path.join("config.json"), err))?;
         let family = cfg.family()?;
         let flash_next = family != ModelFamily::Dense27B;
+        if quantization.oqh.is_some() && (!flash_next || gguf.is_some()) {
+            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
+        }
         let auto = if flash_next { auto_mtp.flash } else { auto_mtp.dense };
         let mtp = mtp || (auto && has_checkpoint_mtp(path, flash_next, gguf));
         if matches!(mode, LoadMode::FlashBatch) && !flash_next {
@@ -1336,6 +1344,9 @@ impl TextModel {
         }
         let quantization = Quantization::from_config(&raw)
             .map_err(|err| file_error(&path.join("config.json"), err))?;
+        if quantization.oqh.is_some() {
+            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
+        }
         let quant = &quantization;
         let defaults = quant.native_defaults();
         let width = env::var("VESPERFORGE_GLM_PREFILL_CHUNK").ok();
@@ -1531,6 +1542,9 @@ impl TextModel {
                 model.glm_prefill_width.is_some(),
             )
             .map_err(|err| file_error(&root, err))?;
+        if hf_convert && quant.oqh.is_some() {
+            return Err(file_error(&root, "rotated expert banks need MLX tensors"));
+        }
         let (loading, quant) = if hf_convert {
             let options = quant_convert::options();
             let host = host_memory_bytes().unwrap_or(0);
@@ -1576,8 +1590,9 @@ impl TextModel {
             .unwrap_or_default();
 
         if let Some((metadata, mut shards)) = read_text_checkpoint_index(path, loading.index(), &accepts, needs_index)? {
+            let masks = take_oqh_masks(quant, &mut shards, &accepts, pinned)?;
             let layouts = quant
-                .packed_layouts(shards.iter().flat_map(|(_, names)| names).map(String::as_str))
+                .packed_layouts(loaded_names(shards.iter().flat_map(|(_, names)| names)).iter().map(String::as_str))
                 .map_err(TextError::other)?;
             let conversion_target = if hf_convert {
                 metadata.as_deref().and_then(|meta| meta.conversion_target.as_deref())
@@ -1591,6 +1606,7 @@ impl TextModel {
                 &layouts,
             );
             model.send_layouts(&layouts, defaults)?;
+            model.send_oqh(quant, &masks)?;
             let glm_standby = if model.glm_prefill_width.is_some() {
                 glm_embed::load_indexed(quant, &shards, pinned)
                     .map_err(|(shard, err)| file_error(&shard, err))?
@@ -1654,8 +1670,12 @@ impl TextModel {
             let file = pinned(&shard).map_err(|err| file_error(&shard, err))?;
             let header = crate::moss_lora::SafetensorsHeader::read_from_fd(&file.file, &shard)
                 .map_err(|err| file_error(&shard, err))?;
+            // A rotated checkpoint names every tensor it loads, so that each loads under its
+            // model name and the signs stay out of the model.
+            let mut rotated = vec![(shard.clone(), single_shard_names(header.tensors.keys(), &accepts))];
+            let masks = take_oqh_masks(quant, &mut rotated, &accepts, pinned)?;
             let layouts = quant
-                .packed_layouts(header.tensors.keys().map(String::as_str).filter(|name| accepts(name)))
+                .packed_layouts(loaded_names(rotated[0].1.iter()).iter().map(String::as_str))
                 .map_err(TextError::other)?;
             model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
                 None,
@@ -1664,9 +1684,10 @@ impl TextModel {
                 &layouts,
             );
             model.send_layouts(&layouts, defaults)?;
+            model.send_oqh(quant, &masks)?;
             let single_total_bytes = shard_accepted_bytes(&file.file, &shard, &[], Some(&accepts))?;
             model.loaded_weight_bytes = single_total_bytes;
-            let mut names = Vec::new();
+            let mut names = if quant.oqh.is_some() { rotated.remove(0).1 } else { Vec::new() };
             if let Some((engine, engram_prefixes, file_keys, ple_bytes)) =
                 ple::load_single(&ple_layers, &file, ple::default_cache_bytes())
                     .map_err(|err| file_error(&shard, err))?
@@ -1683,11 +1704,15 @@ impl TextModel {
                 if stream_at_load {
                     model.streamed_table_bytes = table_bytes;
                     engine.activate();
-                    names.extend(file_keys.into_iter().filter(|name| {
-                        accepts(name)
-                            && name != "language_model.lm_head"
-                            && !ple::is_any_tensor(&engram_prefixes, name)
-                    }));
+                    if quant.oqh.is_some() {
+                        names.retain(|name| !ple::is_any_tensor(&engram_prefixes, name));
+                    } else {
+                        names.extend(file_keys.into_iter().filter(|name| {
+                            accepts(name)
+                                && name != "language_model.lm_head"
+                                && !ple::is_any_tensor(&engram_prefixes, name)
+                        }));
+                    }
                     if names.is_empty() {
                         return Err(file_error(&shard, "missing text tensors"));
                     }
@@ -1710,6 +1735,31 @@ impl TextModel {
         source.verify().map_err(changed)?;
         model.source = Some(source);
         Ok(model)
+    }
+
+    /// Send the sign masks of the rotated projections and mix them into the effective weight
+    /// fingerprint. A checkpoint without `"omlx_oqh"` sends nothing.
+    fn send_oqh(&mut self, quant: &Quantization, masks: &[oqh::Mask]) -> Result<(), TextError> {
+        let Some(config) = &quant.oqh else {
+            return Ok(());
+        };
+        for mask in masks {
+            let prefix = cstring(mask.prefix.as_bytes())?;
+            native_call(|err, cap| unsafe {
+                vf_text_oqh_mask(
+                    self.native.as_ptr(),
+                    prefix.as_ptr(),
+                    mask.block,
+                    mask.cols as i32,
+                    mask.words.as_ptr(),
+                    mask.words.len(),
+                    err,
+                    cap,
+                )
+            })?;
+        }
+        self.effective_weight_fingerprint = oqh::fingerprint(self.effective_weight_fingerprint, config, masks);
+        Ok(())
     }
 
     /// Send the layout of every packed tensor that differs from the model defaults.
@@ -1943,11 +1993,29 @@ impl TextModel {
     /// of the descriptor, never through the path.
     fn load_shard(&self, file: &PinnedShard, shard: &Path, names: &[String]) -> Result<(), TextError> {
         let filename = cstring(shard.as_os_str().as_bytes())?;
+        let keys = loaded_names(names.iter());
+        let renamed = keys.iter().zip(names).any(|(key, name)| key != name);
         let names: Vec<_> = names
             .iter()
             .map(|name| cstring(name.as_bytes()))
             .collect::<Result<_, _>>()?;
         let ptrs: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        if renamed {
+            let keys: Vec<_> = keys.iter().map(|key| cstring(key.as_bytes())).collect::<Result<_, _>>()?;
+            let key_ptrs: Vec<_> = keys.iter().map(|key| key.as_ptr()).collect();
+            return native_call(|err, cap| unsafe {
+                vf_text_load_shard_keys(
+                    self.native.as_ptr(),
+                    file.file.as_raw_fd(),
+                    filename.as_ptr(),
+                    ptrs.as_ptr(),
+                    key_ptrs.as_ptr(),
+                    ptrs.len(),
+                    err,
+                    cap,
+                )
+            });
+        }
         native_call(|err, cap| unsafe {
             vf_text_load_shard(
                 self.native.as_ptr(),
@@ -2347,6 +2415,17 @@ impl TextLayout {
     /// [`TextSession::snapshot_identity`], and a ragged one adds a byte, so exact sessions
     /// never read ragged state. DeepSeek identities also carry the prefill version.
     pub fn snapshot_identity(&self, plan: Plan, mtp: bool, ragged: bool) -> Vec<u8> {
+        let qsa_override = env::var_os("VESPERFORGE_QSA_NATIVE");
+        self.snapshot_identity_with_qsa_override(plan, mtp, ragged, qsa_override.as_deref())
+    }
+
+    fn snapshot_identity_with_qsa_override(
+        &self,
+        plan: Plan,
+        mtp: bool,
+        ragged: bool,
+        qsa_override: Option<&std::ffi::OsStr>,
+    ) -> Vec<u8> {
         let (kind, width) = match self.schedule {
             PrefillChunks::Bounded(width) => (0_u8, width),
             PrefillChunks::Full(width) => (1_u8, width),
@@ -2362,6 +2441,13 @@ impl TextLayout {
         }
         if ragged {
             bytes.push(1);
+        }
+        if let Some(raw) = qsa_override {
+            let value = raw.as_encoded_bytes();
+            if !value.is_empty() {
+                bytes.extend_from_slice(b"qsa_native=");
+                bytes.extend_from_slice(value);
+            }
         }
         bytes
     }
@@ -4031,6 +4117,69 @@ struct Index {
 
 type IndexedShards = (Option<Box<IndexMetadata>>, Vec<(PathBuf, Vec<String>)>);
 
+/// The tensors of a single-file checkpoint that the model loads, as the native loader picks
+/// them when it reads the whole file.
+fn single_shard_names<'a>(names: impl Iterator<Item = &'a String>, accepts: &dyn Fn(&str) -> bool) -> Vec<String> {
+    names.filter(|name| accepts(name) && *name != "language_model.lm_head").cloned().collect()
+}
+
+/// The names under which the model reads `names` (rotated groups lose their `oqh_` prefix).
+fn loaded_names<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    names.map(|name| oqh::model_name(name).unwrap_or_else(|| name.clone())).collect()
+}
+
+/// Check the rotation tensors among the accepted `shards`, read and pack the signs of each
+/// rotated projection that loads, and drop the signs from the tensors the model loads.
+fn take_oqh_masks(
+    quant: &Quantization,
+    shards: &mut [(PathBuf, Vec<String>)],
+    accepts: &dyn Fn(&str) -> bool,
+    pinned: impl Fn(&Path) -> std::io::Result<PinnedShard>,
+) -> Result<Vec<oqh::Mask>, TextError> {
+    oqh::check_names(quant.oqh.as_ref(), shards.iter().flat_map(|(_, names)| names).map(String::as_str), accepts)
+        .map_err(TextError::other)?;
+    let Some(config) = &quant.oqh else {
+        return Ok(Vec::new());
+    };
+    let mut headers = BTreeMap::new();
+    let mut tensor = |name: &str| -> Result<(PinnedShard, crate::moss_lora::SafetensorsTensorMeta), TextError> {
+        let shard = shards
+            .iter()
+            .position(|(_, names)| names.iter().any(|candidate| candidate == name))
+            .ok_or_else(|| TextError::other(format!("missing tensor {name}")))?;
+        let path = &shards[shard].0;
+        let file = pinned(path).map_err(|err| file_error(path, err))?;
+        if !headers.contains_key(&shard) {
+            let header = crate::moss_lora::SafetensorsHeader::read_from_fd(&file.file, path)
+                .map_err(|err| file_error(path, err))?;
+            headers.insert(shard, header);
+        }
+        let meta = headers[&shard].tensors.get(name).cloned()
+            .ok_or_else(|| file_error(path, format!("missing tensor {name}")))?;
+        Ok((file, meta))
+    };
+    let mut masks = Vec::new();
+    for (prefix, spec) in &config.tensors {
+        if !oqh::loads(prefix, accepts).map_err(TextError::other)? {
+            continue;
+        }
+        let (_, weight) = tensor(&format!("{prefix}.weight"))?;
+        let cols = oqh::input_width(prefix, *spec, &weight.raw_dtype, &weight.shape).map_err(TextError::other)?;
+        let (file, signs) = tensor(&format!("{prefix}.oqh_signs"))?;
+        let mut bytes = vec![0; (signs.file_offset_end - signs.file_offset_start) as usize];
+        crate::weight_digest::read_exact_aligned_at(&file.file, signs.file_offset_start, &mut bytes)
+            .map_err(|err| TextError::other(format!("{prefix}.oqh_signs: {err}")))?;
+        masks.push(
+            oqh::pack_signs(prefix, *spec, cols, &signs.raw_dtype, &signs.shape, &bytes)
+                .map_err(TextError::other)?,
+        );
+    }
+    for (_, names) in shards.iter_mut() {
+        names.retain(|name| !oqh::is_signs(name));
+    }
+    Ok(masks)
+}
+
 /// Read the shard index of the checkpoint in `path` from its bytes `index`.
 fn read_text_checkpoint_index(
     path: &Path,
@@ -4701,6 +4850,26 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_text_oqh_mask(
+        model: *mut c_void,
+        prefix: *const c_char,
+        block: i32,
+        cols: i32,
+        words: *const u32,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_load_shard_keys(
+        model: *mut c_void,
+        fd: c_int,
+        path: *const c_char,
+        names: *const *const c_char,
+        keys: *const *const c_char,
+        count: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn vf_text_load_shard(
         model: *mut c_void,
         fd: c_int,
@@ -5188,6 +5357,25 @@ mod tests {
                 ));
             }
         }
+        // Explicit VESPERFORGE_QSA_NATIVE overrides isolate diagnostic A/B snapshots without
+        // altering default snapshot keys when the variable is unset.
+        let unset = layout.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
+        let forced_off = layout.snapshot_identity_with_qsa_override(
+            Plan::EXACT,
+            true,
+            false,
+            Some(std::ffi::OsStr::new("0")),
+        );
+        let forced_metal = layout.snapshot_identity_with_qsa_override(
+            Plan::EXACT,
+            true,
+            false,
+            Some(std::ffi::OsStr::new("metal")),
+        );
+        assert_eq!(unset, canonical);
+        assert_ne!(forced_off, unset);
+        assert_ne!(forced_metal, unset);
+        assert_ne!(forced_off, forced_metal);
         // A last chunk that starts off the 256-token grid has no snapshot point.
         let bounded = TextLayout { schedule: PrefillChunks::Bounded(1000), ..layout };
         assert_eq!(bounded.snapshot_point(1500), None);
@@ -7448,5 +7636,131 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(cache_files(), vec![published]);
+    }
+
+    /// One shard of a rotated bank (2 experts, 4 rows, 256 input columns in one block), the
+    /// unrotated MTP bank and the index of both.
+    fn write_rotated_shard(dir: &Path, signs: &[f32]) -> PathBuf {
+        use std::io::Write;
+        let gate = "language_model.model.layers.0.mlp.switch_mlp.gate_proj";
+        let mtp = "mtp.layers.0.mlp.switch_mlp.gate_proj";
+        let sign_bytes: Vec<u8> = signs
+            .iter()
+            .flat_map(|&value| (if value == 1.0 { 0x3c00u16 } else if value == -1.0 { 0xbc00 } else { 0 }).to_le_bytes())
+            .collect();
+        let tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+            (format!("{gate}.weight"), "U32", vec![2, 4, 32], vec![0x11; 2 * 4 * 32 * 4]),
+            (format!("{gate}.oqh_scales"), "F16", vec![2, 4, 2], vec![0x22; 2 * 4 * 2 * 2]),
+            (format!("{gate}.oqh_biases"), "F16", vec![2, 4, 2], vec![0x33; 2 * 4 * 2 * 2]),
+            (format!("{gate}.oqh_signs"), "F16", vec![1, 256], sign_bytes),
+            (format!("{mtp}.weight"), "U32", vec![2, 4, 32], vec![0x44; 2 * 4 * 32 * 4]),
+            (format!("{mtp}.scales"), "F16", vec![2, 4, 4], vec![0x55; 2 * 4 * 4 * 2]),
+            (format!("{mtp}.biases"), "F16", vec![2, 4, 4], vec![0x66; 2 * 4 * 4 * 2]),
+            ("language_model.lm_head".to_owned(), "F16", vec![2], vec![0x77; 4]),
+            ("language_model.lm_head.weight".to_owned(), "F16", vec![2, 2], vec![0x77; 8]),
+        ];
+        let mut header = serde_json::Map::new();
+        let mut cursor = 0usize;
+        for (name, dtype, shape, bytes) in &tensors {
+            header.insert(
+                name.clone(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [cursor, cursor + bytes.len()]}),
+            );
+            cursor += bytes.len();
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let path = dir.join("model-00001-of-00001.safetensors");
+        let mut file = fs::File::create(&path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        for (_, _, _, bytes) in &tensors {
+            file.write_all(bytes).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn take_oqh_masks_reads_signs_and_loads_rotated_groups_under_model_names() {
+        let dir = std::env::temp_dir().join(format!("vf-oqh-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gate = "language_model.model.layers.0.mlp.switch_mlp.gate_proj";
+        let raw = serde_json::json!({
+            "quantization": {"group_size": 64, "bits": 4},
+            "omlx_oqh": {"version": 1, "tensors": {gate: {"bits": 4, "block": 256, "group_size": 128}}},
+        });
+        let quant = Quantization::from_config(&raw).unwrap();
+        let signs: Vec<f32> = (0..256).map(|c| if c % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        let path = write_rotated_shard(&dir, &signs);
+        let names = |path: &Path| {
+            let file = PinnedShard::open(path).unwrap();
+            let header = crate::moss_lora::SafetensorsHeader::read_from_fd(&file.file, path).unwrap();
+            header.tensors.keys().cloned().collect::<Vec<_>>()
+        };
+        let accepts = |_: &str| true;
+        let mut shards = vec![(path.clone(), names(&path))];
+        let masks = take_oqh_masks(&quant, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).unwrap();
+        assert_eq!(masks.len(), 1);
+        assert_eq!((masks[0].prefix.as_str(), masks[0].block, masks[0].cols), (gate, 256, 256));
+        for column in 0..256 {
+            let minus = masks[0].words[column / 32] >> (column % 32) & 1 == 1;
+            assert_eq!(minus, column % 3 == 0, "column {column}");
+        }
+        assert!(shards[0].1.iter().all(|name| !name.ends_with(".oqh_signs")));
+        let loaded = loaded_names(shards[0].1.iter());
+        for name in [".weight", ".scales", ".biases"] {
+            assert!(loaded.contains(&format!("{gate}{name}")), "{name}");
+        }
+        assert!(loaded.contains(&"mtp.layers.0.mlp.switch_mlp.gate_proj.scales".to_owned()));
+        let layouts = quant.packed_layouts(loaded.iter().map(String::as_str)).unwrap();
+        assert_eq!(layouts[gate], QuantSpec::affine(128, 4));
+        assert_eq!(layouts["mtp.layers.0.mlp.switch_mlp.gate_proj"], QuantSpec::affine(64, 4));
+
+        // A sign that is not +1 or -1 stops the load.
+        let mut broken = signs.clone();
+        broken[100] = 0.0;
+        let path = write_rotated_shard(&dir, &broken);
+        let mut shards = vec![(path.clone(), names(&path))];
+        assert!(take_oqh_masks(&quant, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).is_err());
+        // Without "omlx_oqh" the rotation tensors stop the load.
+        let plain = Quantization::from_config(&serde_json::json!({"quantization": {"group_size": 64, "bits": 4}})).unwrap();
+        let mut shards = vec![(path.clone(), names(&path))];
+        assert!(take_oqh_masks(&plain, &mut shards, &accepts, |path: &Path| PinnedShard::open(path)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_shard_rotated_checkpoint_names_every_loaded_tensor_and_drops_the_signs() {
+        let dir = std::env::temp_dir().join(format!("vf-oqh-single-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let gate = "language_model.model.layers.0.mlp.switch_mlp.gate_proj";
+        let raw = serde_json::json!({
+            "quantization": {"group_size": 64, "bits": 4},
+            "omlx_oqh": {"version": 1, "tensors": {gate: {"bits": 4, "block": 256, "group_size": 128}}},
+        });
+        let quant = Quantization::from_config(&raw).unwrap();
+        let signs: Vec<f32> = (0..256).map(|c| if c % 5 == 1 { -1.0 } else { 1.0 }).collect();
+        let path = write_rotated_shard(&dir, &signs);
+        let file = PinnedShard::open(&path).unwrap();
+        let header = crate::moss_lora::SafetensorsHeader::read_from_fd(&file.file, &path).unwrap();
+        let accepts = non_glm_accepts(true, false);
+        let names = single_shard_names(header.tensors.keys(), &accepts);
+        assert!(!names.iter().any(|name| name == "language_model.lm_head"));
+        assert!(names.iter().any(|name| name == "language_model.lm_head.weight"));
+        assert!(!names.iter().any(|name| name.starts_with("mtp.")), "the MTP head does not load");
+        let mut rotated = vec![(path.clone(), names)];
+        let masks = take_oqh_masks(&quant, &mut rotated, &accepts, |path: &Path| PinnedShard::open(path)).unwrap();
+        assert_eq!(masks.len(), 1);
+        assert_eq!(masks[0].words[0] & 0b111_1111, 0b100_0010);
+        let loaded = loaded_names(rotated[0].1.iter());
+        let mut expected: Vec<String> =
+            [".weight", ".scales", ".biases"].iter().map(|suffix| format!("{gate}{suffix}")).collect();
+        expected.push("language_model.lm_head.weight".into());
+        expected.sort();
+        let mut loaded_sorted = loaded.clone();
+        loaded_sorted.sort();
+        assert_eq!(loaded_sorted, expected);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -61,10 +61,6 @@ inline bool env_flag(const char* name, bool default_value) {
     return default_value;
 }
 
-inline bool lhs_indices_enabled() {
-    return env_flag("VESPERFORGE_GLM_MOE_LHS_INDICES", true);
-}
-
 inline bool gate_up_requested() {
     return env_flag("VESPERFORGE_GLM_PREFILL_GATE_UP", true) &&
            mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
@@ -79,8 +75,10 @@ inline bool weighted_sum_enabled() {
            mx::default_device() == mx::Device::gpu;
 }
 
-inline bool matches(const Packed& packed, int experts, int n, int k, mx::Dtype dtype, int group = 64) {
-    if (experts <= 0 || n <= 0 || n % 32 != 0 || k <= 0 || k % 64 != 0) {
+inline bool matches(const Packed& packed, int experts, int n, int k, mx::Dtype dtype,
+                    int group = 64, int bits = 4) {
+    if (experts <= 0 || n <= 0 || n % 32 != 0 || k <= 0 || k % 64 != 0 ||
+        k % group != 0 || (k * bits) % 32 != 0) {
         return false;
     }
     if (dtype != mx::bfloat16 && dtype != mx::float16) {
@@ -88,7 +86,7 @@ inline bool matches(const Packed& packed, int experts, int n, int k, mx::Dtype d
     }
     const mx::Shape affine_shape{experts, n, k / group};
     return packed.weight.dtype() == mx::uint32 &&
-           packed.weight.shape() == mx::Shape{experts, n, k / 8} &&
+           packed.weight.shape() == mx::Shape{experts, n, k * bits / 32} &&
            packed.scales.dtype() == dtype && packed.scales.shape() == affine_shape &&
            packed.biases.dtype() == dtype && packed.biases.shape() == affine_shape;
 }

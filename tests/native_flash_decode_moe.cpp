@@ -107,14 +107,14 @@ int gpu_checks() {
         auto scores = mx::astype(Array(weights.data(), {1, top_k}), mx::bfloat16);
         auto in = mx::reshape(x, {1, 1, 1, width});
         auto act = swiglu(gather(full.gate, in, ids), gather(full.up, in, ids));
-        auto shared_act = swiglu(linear(full.shared_gate, x, 128, 8),
-                                 linear(full.shared_up, x, 128, 8));
-        auto gate = linear(full.shared_selector, x, 64, 8);
-        auto expected_activation = mx::concatenate({
-            mx::reshape(act, {-1}), mx::reshape(shared_act, {-1}), mx::reshape(gate, {-1})}, 0);
+        auto shared_act = swiglu(linear(*full.shared_gate, x, 128, 8),
+                                 linear(*full.shared_up, x, 128, 8));
+        auto gate = linear(*full.shared_selector, x, 64, 8);
+        auto expected_activation = mx::expand_dims(mx::concatenate({
+            mx::reshape(act, {-1}), mx::reshape(shared_act, {-1}), mx::reshape(gate, {-1})}, 0), 0);
         auto down = mx::reshape(gather(full.down, act, ids), {1, top_k, width});
         auto expected = mx::sum(down * mx::expand_dims(scores, -1), -2) +
-                        mx::sigmoid(gate) * linear(full.shared_down, shared_act, 128, 8);
+                        mx::sigmoid(gate) * linear(*full.shared_down, shared_act, 128, 8);
         for (const auto* plan : {&full, &view}) {
             auto out = moe::activate(*plan, x, ids);
             activation_mismatches += comparison(out, expected_activation);

@@ -1,7 +1,8 @@
 #pragma once
 
-#include "metal_kernel.hpp"
 #include "deepseek41_quant.hpp"
+#include "device_verdicts.hpp"
+#include "metal_kernel.hpp"
 #include "row_exact_qmv.hpp"
 
 #include <mlx/mlx.h>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <tuple>
 #include <vector>
 #include <cstdlib>
 #include <optional>
@@ -166,25 +168,15 @@ inline bool probe(int k, int n, int bits, mx::Dtype dtype, mx::Stream stream) {
 }
 
 inline bool qualified(int k, int n, int bits, mx::Dtype dtype) {
-    struct Verdict {
-        int k, n, bits;
-        mx::Dtype dtype;
-        bool passed;
-    };
-    static thread_local std::vector<Verdict> verdicts;
-    for (const auto& v : verdicts) {
-        if (v.k == k && v.n == n && v.bits == bits && v.dtype == dtype) {
-            return v.passed;
+    static DeviceVerdicts<std::tuple<int, int, int, int>, bool> verdicts;
+    return verdicts.get({k, n, bits, static_cast<int>(dtype.val())}, [&] {
+        try {
+            return probe(k, n, bits, dtype, mx::new_stream(mx::default_device()));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "vesperforge: narrow row QMV probe failed: %s\n", error.what());
         }
-    }
-    bool passed = false;
-    try {
-        passed = probe(k, n, bits, dtype, mx::new_stream(mx::default_device()));
-    } catch (const std::exception& error) {
-        std::fprintf(stderr, "vesperforge: narrow row QMV probe failed: %s\n", error.what());
-    }
-    verdicts.push_back({k, n, bits, dtype, passed});
-    return passed;
+        return false;
+    });
 }
 
 } // namespace narrow_row_qmv

@@ -243,74 +243,23 @@ static void report(const char* stage, int rows, int blocks, Measurement before, 
                 100 * (after.ms - before.ms) / before.ms, before.peak / 1e6, after.peak / 1e6);
 }
 
-// NAX form of the prefill sheet: per head one 16 × TSN tile in a single FP32 accumulation over all 128 dimensions.
-static constexpr auto prefill_nax_score_source = R"metal(
-    #pragma clang fp contract(off)
-    using extents_t = metal::dextents<int32_t, 2>;
-    using strides_t = metal::array<int32_t, 2>;
-    constexpr int D = 128;
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const int M = int(queries_shape[2]);
-    const int N = int(bank_shape[0]);
-    const int row0 = int(threadgroup_position_in_grid.y) * 16;
-    const int n_off = (int(threadgroup_position_in_grid.x) * SG + int(sg)) * TSN;
-    if (n_off >= N) {
-        return;
-    }
-    const int rows = min(16, M - row0);
-    const int cols = min(TSN, N - n_off);
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        16, TSN, D, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    threadgroup float tiles[SG][4][16 * TSN];
-    for (int h = 0; h < 4; ++h) {
-        metal::tensor<device T, extents_t, metal::tensor_inline> q0(
-            (device T*)queries + (size_t(h) * M + row0) * D, extents_t(D, rows), strides_t{1, D});
-        metal::tensor<device T, extents_t, metal::tensor_inline> k0(
-            (device T*)bank + size_t(n_off) * D, extents_t(D, cols), strides_t{1, D});
-        using a_t = decltype(q0.template slice<D, 16>(0, 0));
-        using b_t = decltype(k0.template slice<D, TSN>(0, 0));
-        auto acc = op.template get_destination_cooperative_tensor<a_t, b_t, float>();
-        for (uint16_t i = 0; i < acc.get_capacity(); i++) {
-            acc[i] = 0.0f;
-        }
-        op.run(q0, k0, acc);
-        metal::tensor<threadgroup float, extents_t, metal::tensor_inline> tile(
-            tiles[sg][h], extents_t(TSN, 16), strides_t{1, TSN});
-        acc.store(tile);
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    const float div = divisor[0];
-    const int offset = bounds[0];
-    for (int i = int(lane); i < 16 * TSN; i += 32) {
-        const int r = i / TSN;
-        const int c = i % TSN;
-        if (r >= rows || c >= cols) continue;
-        const int m = row0 + r;
-        const int n = n_off + c;
-        float v[4];
-        for (int h = 0; h < 4; ++h) v[h] = tiles[sg][h][r * TSN + c];
-        float total = 0.0f;
-        for (int h = 0; h < 4; ++h) total += max(v[h], 0.0f);
-        out[size_t(m) * N + n] = n < (offset + m + 1) / 4
-            ? metal::precise::divide(total, div) : as_type<float>(0xFF7FFFFFu);
-    }
-)metal";
-
-static mx::array prefill_scores_nax(const mx::array& queries, const mx::array& bank, int offset) {
-    static const auto kernel = mx::fast::metal_kernel(
-        "vf_qsa_prefill_scores_nax", {"queries", "bank", "divisor", "bounds"}, {"out"}, prefill_nax_score_source,
-        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n", true);
-    constexpr int tsn = 16, sg = 4;
-    const int rows = queries.shape(2);
-    const int blocks = bank.shape(0);
-    const int32_t bound[] = {offset};
-    const int groups = (blocks + tsn * sg - 1) / (tsn * sg);
-    return kernel({queries, bank, keys::divisor(), mx::array(bound, {1}, mx::int32)}, {{1, rows, blocks}}, {mx::float32},
-                  {groups * sg * 32, (rows + 15) / 16, 1}, {sg * 32, 1, 1},
-                  {{"T", queries.dtype()}, {"TSN", tsn}, {"SG", sg}},
-                  std::nullopt, false, {})[0];
+static mx::array stock_prefill_scores(const mx::array& q, const mx::array& bank, int offset,
+                                      int first_block = 0, int width = -1) {
+    const int M = q.shape(2);
+    const int cols = width < 0 ? bank.shape(0) - first_block : width;
+    auto bank_slice = (first_block == 0 && cols == bank.shape(0))
+        ? bank
+        : mx::slice(bank, {first_block, 0}, {first_block + cols, 128});
+    auto qf = mx::astype(mx::squeeze(q, 0), mx::float32);
+    auto kf = mx::transpose(mx::astype(bank_slice, mx::float32));
+    auto head = mx::matmul(qf, kf);
+    auto summed = mx::divide(mx::sum(mx::maximum(head, mx::array(0.0f)), 0, false), keys::divisor());
+    auto complete = mx::floor_divide(
+        mx::add(mx::reshape(mx::arange(M, mx::int32), {M, 1}), mx::array(offset + 1)),
+        mx::array(4));
+    auto visible = mx::less(mx::arange(first_block, first_block + cols, mx::int32), complete);
+    const float masked = std::bit_cast<float>(0xFF7FFFFFu);
+    return mx::reshape(mx::where(visible, summed, mx::array(masked)), {1, M, cols});
 }
 
 
@@ -457,23 +406,35 @@ static void check_tiled_prefill(int rows, int blocks, int kind, mx::Dtype dtype,
         : mx::reshape(mx::astype(native::picks(keys::prefill_scores(q, bank, offset), offset), mx::int32),
                       {rows, 512});
     mx::eval(tiled);
-    for (int band_start = 0; band_start < rows; band_start += 1024) {
-        const int band_end = std::min(rows, band_start + 1024);
+    const bool is_nax = keys::current_variant() == keys::Variant::nax;
+    for (int band_start = 0; band_start < rows; band_start += 512) {
+        const int band_end = std::min(rows, band_start + 512);
         const int band_rows = band_end - band_start;
         const auto q_band = mx::contiguous(mx::slice(q, {0, 0, band_start, 0}, {1, 4, band_end, 128}));
-        const auto baseline = baseline_prefill_scores(q_band, bank, offset + band_start);
-        mx::eval(baseline);
-        if (rows <= 1024) {
-            for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
-                const int width = std::min(keys::prefill_block_tile, blocks - col);
-                auto want = mx::slice(baseline, {0, 0, col}, {1, band_rows, col + width});
-                auto got = keys::prefill_scores_tile(q_band, bank, offset + band_start, col, width);
-                if (count_score_diffs(got, want) != 0) throw std::runtime_error("tiled FP32 score bits differ");
+        std::vector<mx::array> pick_parts;
+        for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
+            const int width = std::min(keys::prefill_block_tile, blocks - col);
+            auto want = is_nax
+                ? stock_prefill_scores(q_band, bank, offset + band_start, col, width)
+                : baseline_prefill_scores(q_band, mx::slice(bank, {col, 0}, {col + width, 128}),
+                                          offset + band_start - 4 * col);
+            // When col > 0 in non-NAX baseline, compare directly against stock as well.
+            if (!is_nax && col > 0) {
+                want = stock_prefill_scores(q_band, bank, offset + band_start, col, width);
+            }
+            auto got = keys::prefill_scores_tile(q_band, bank, offset + band_start, col, width);
+            if (count_score_diffs(got, want) != 0) throw std::runtime_error("tiled FP32 score bits differ");
+            if (col == 0 && !is_nax) {
+                auto stock_want = stock_prefill_scores(q_band, bank, offset + band_start, 0, width);
+                if (count_score_diffs(got, stock_want) != 0) {
+                    throw std::runtime_error("simdgroup score bits differ from stock");
+                }
             }
         }
         for (int start = 0; start < band_rows; start += 64) {
             const int end = std::min(band_rows, start + 64);
-            const auto control = mx::slice(baseline, {0, start, 0}, {1, end, blocks});
+            const auto q_sub = mx::contiguous(mx::slice(q_band, {0, 0, start, 0}, {1, 4, end, 128}));
+            const auto control = stock_prefill_scores(q_sub, bank, offset + band_start + start);
             const auto want = mx::reshape(native::portable_picks(control), {end - start, 512});
             equal_ids(mx::slice(tiled, {band_start + start, 0}, {band_start + end, 512}),
                       want, "tiled top-512");
@@ -483,14 +444,404 @@ static void check_tiled_prefill(int rows, int blocks, int kind, mx::Dtype dtype,
                 rows, blocks, kind, dtype == mx::bfloat16 ? "bf16" : "fp16", offset);
 }
 
+static void check_prefill_score_parity_gate() {
+    // Prefill score parity: 0 diff bits against stock mx::matmul across sub-chunks, full chunks,
+    // cross-tile boundaries, row counts {2, 7, 31, 33, 1970, 3438, 4096}, and up to 262,144 blocks.
+    const auto bank_1m = make_bank(262144, 0, 501, mx::bfloat16);
+    const auto q_1m = make_queries(4096, 0, 502, mx::bfloat16);
+    mx::eval(bank_1m, q_1m);
+    const auto q_full = mx::contiguous(mx::expand_dims(mx::transpose(q_1m, {1, 0, 2}), 0));
+    mx::eval(q_full);
+
+    // M=8 sub-chunks and cross-tile boundaries up to 262,144 blocks.
+    for (int blocks : {600, 32768, 32769, 65536, 131072, 262144}) {
+        auto bank = prefix(bank_1m, blocks);
+        for (int rows : {2, 7, 8, 31, 33}) {
+            auto q = mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, rows, 128}));
+            const int offset = 4 * blocks - rows - 3;
+            for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
+                const int width = std::min(keys::prefill_block_tile, blocks - col);
+                auto got = keys::prefill_scores_tile(q, bank, offset, col, width);
+                auto ref = stock_prefill_scores(q, bank, offset, col, width);
+                if (count_score_diffs(got, ref) != 0) {
+                    throw std::runtime_error("prefill score parity: diff at small rows / 1M blocks");
+                }
+            }
+            // Cross-tile boundary slice spanning 16384 boundary.
+            if (blocks > 16400) {
+                const int first = 16384 - 17;
+                const int width = std::min(4096, blocks - first);
+                auto got = keys::prefill_scores_tile(q, bank, offset, first, width);
+                auto ref = stock_prefill_scores(q, bank, offset, first, width);
+                if (count_score_diffs(got, ref) != 0) {
+                    throw std::runtime_error("prefill score parity: cross-tile boundary score diff");
+                }
+            }
+            if ((offset + 1) / 4 >= 512) {
+                auto picks = keys::prefill_tiled_picks(q, bank, offset);
+                auto ref_full = stock_prefill_scores(q, bank, offset);
+                auto want = mx::reshape(native::portable_picks(ref_full), {rows, 512});
+                equal_ids(picks, want, "prefill score parity: small rows 1M picks");
+            }
+        }
+    }
+
+    // Large row counts {1970, 3438, 4096} at 262,144 blocks: verify full tile score bits
+    // and full tiled top-512 picks against stock mx::matmul.
+    for (int rows : {1970, 3438, 4096}) {
+        auto q = mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, rows, 128}));
+        const int blocks = 262144;
+        const int offset = 4 * blocks - rows - 3;
+        auto picks = keys::prefill_tiled_picks(q, bank_1m, offset);
+        mx::eval(picks);
+        for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
+            const int width = std::min(keys::prefill_block_tile, blocks - col);
+            auto tile_got = keys::prefill_scores_tile(q, bank_1m, offset, col, width);
+            mx::eval(tile_got);
+            for (int r0 = 0; r0 < rows; r0 += 512) {
+                const int r1 = std::min(rows, r0 + 512);
+                auto q_band = mx::contiguous(mx::slice(q, {0, 0, r0, 0}, {1, 4, r1, 128}));
+                auto got_slice = mx::slice(tile_got, {0, r0, 0}, {1, r1, width});
+                auto ref_slice = stock_prefill_scores(q_band, bank_1m, offset + r0, col, width);
+                if (count_score_diffs(got_slice, ref_slice) != 0) {
+                    throw std::runtime_error("prefill score parity: large rows 262144 score diff");
+                }
+            }
+        }
+        // Verify selected IDs on boundary bands against full stock top-512.
+        for (int r0 : {0, rows / 2 - 16, rows - 32}) {
+            const int r1 = std::min(rows, r0 + 32);
+            auto q_band = mx::contiguous(mx::slice(q, {0, 0, r0, 0}, {1, 4, r1, 128}));
+            auto ref_band = stock_prefill_scores(q_band, bank_1m, offset + r0);
+            auto want = mx::reshape(native::portable_picks(ref_band), {r1 - r0, 512});
+            equal_ids(mx::slice(picks, {r0, 0}, {r1, 512}), want, "prefill score parity: large rows 262144 picks");
+        }
+    }
+
+    // Cross-band regression: M=1041 (crosses band_rows=512 and 1024 with non-16 tail row)
+    // x visible=32785 (multi-tile merge) matches stock 0 ULP across every band and top-512 ID.
+    {
+        constexpr int rows = 1041;
+        constexpr int blocks = 32785;
+        const int offset = 4 * blocks - rows - 3;
+        auto q = mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, rows, 128}));
+        auto bank = prefix(bank_1m, blocks);
+        for (int col = 0; col < blocks; col += keys::prefill_block_tile) {
+            const int width = std::min(keys::prefill_block_tile, blocks - col);
+            auto got_tile = keys::prefill_scores_tile(q, bank, offset, col, width);
+            mx::eval(got_tile);
+            for (int r0 = 0; r0 < rows; r0 += 521) {
+                const int r1 = std::min(rows, r0 + 521);
+                auto q_band = mx::contiguous(mx::slice(q, {0, 0, r0, 0}, {1, 4, r1, 128}));
+                auto ref_slice = stock_prefill_scores(q_band, bank, offset + r0, col, width);
+                if (count_score_diffs(mx::slice(got_tile, {0, r0, 0}, {1, r1, width}), ref_slice) != 0) {
+                    throw std::runtime_error("prefill score parity: M=1041 x N=32785 score diff");
+                }
+            }
+        }
+        for (int band : {512, 1024}) {
+            auto picks = keys::prefill_tiled_picks(q, bank, offset, {}, band);
+            mx::eval(picks);
+            for (int r0 = 0; r0 < rows; r0 += 256) {
+                const int r1 = std::min(rows, r0 + 256);
+                auto q_band = mx::contiguous(mx::slice(q, {0, 0, r0, 0}, {1, 4, r1, 128}));
+                auto ref_band = stock_prefill_scores(q_band, bank, offset + r0);
+                auto want = mx::reshape(native::portable_picks(ref_band), {r1 - r0, 512});
+                equal_ids(mx::slice(picks, {r0, 0}, {r1, 512}), want,
+                          "prefill score parity: M=1041 x N=32785 cross-band picks");
+            }
+        }
+    }
+
+    // NaN propagation parity for NAX (simdgroup prefill_score_source uses Metal max(v, 0.0f)).
+    if (keys::current_variant() == keys::Variant::nax) {
+        const int M = 33, N = 600, offset = 4 * N - M - 3;
+        auto q_nan = mx::where(
+            mx::reshape(mx::arange(4 * M * 128, mx::int32) == 2 * M * 128 + 17 * 128, {1, 4, M, 128}),
+            mx::array(std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+            mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, M, 128})));
+        auto bank = prefix(bank_1m, N);
+        auto got = keys::prefill_scores(q_nan, bank, offset);
+        auto ref = stock_prefill_scores(q_nan, bank, offset);
+        if (count_score_diffs(got, ref) != 0) {
+            throw std::runtime_error("prefill score parity: NaN propagation score diff");
+        }
+        auto all_nan_bank = make_bank(N, 4, 503, mx::bfloat16);
+        auto got_all = keys::prefill_scores(mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, M, 128})),
+                                            all_nan_bank, offset);
+        auto ref_all = stock_prefill_scores(mx::contiguous(mx::slice(q_full, {0, 0, 0, 0}, {1, 4, M, 128})),
+                                            all_nan_bank, offset);
+        if (count_score_diffs(got_all, ref_all) != 0) {
+            throw std::runtime_error("prefill score parity: all-NaN bank score diff");
+        }
+    }
+    std::puts("prefill score parity (0 diff bits vs stock across M=2..4096, N=600..262144, cross-tile, NaN): exact");
+}
+
+static void check_prefill_self_consistency_gate() {
+    // Self-consistency: row-slot invariance inside 16-row and 64-row tiles, tile cut invariance,
+    // SLC band-width invariance, and batch-size invariance (M=8 vs M=64 vs M=2048).
+    const int blocks = 65537;
+    const auto bank = make_bank(blocks, 0, 601, mx::bfloat16);
+    const auto q2048 = mx::contiguous(mx::expand_dims(
+        mx::transpose(make_queries(2048, 0, 602, mx::bfloat16), {1, 0, 2}), 0));
+    const auto target_row = mx::slice(q2048, {0, 0, 0, 0}, {1, 4, 1, 128});
+    const int target_pos = 4 * blocks - 17;
+    auto single = keys::prefill_scores(target_row, bank, target_pos);
+    mx::eval(single, q2048, bank);
+
+    for (int slot : {0, 1, 15, 16, 31, 63}) {
+        const int M = std::max(slot + 1, 16);
+        auto padded = mx::concatenate({
+            mx::zeros({1, 4, slot, 128}, mx::bfloat16),
+            target_row,
+            mx::zeros({1, 4, M - slot - 1, 128}, mx::bfloat16),
+        }, 2);
+        auto sheet = keys::prefill_scores(padded, bank, target_pos - slot);
+        auto got_row = mx::slice(sheet, {0, slot, 0}, {1, slot + 1, blocks});
+        if (count_score_diffs(got_row, single) != 0) {
+            throw std::runtime_error("prefill self-consistency: row slot invariance mismatch");
+        }
+    }
+
+    // M=8 vs M=64[0:8] vs M=2048[0:8] across full 65537 blocks.
+    const int off_2048 = 4 * blocks - 2048 - 3;
+    auto s2048 = keys::prefill_scores(q2048, bank, off_2048);
+    auto s64 = keys::prefill_scores(mx::contiguous(mx::slice(q2048, {0, 0, 0, 0}, {1, 4, 64, 128})),
+                                    bank, off_2048);
+    auto s8 = keys::prefill_scores(mx::contiguous(mx::slice(q2048, {0, 0, 0, 0}, {1, 4, 8, 128})),
+                                   bank, off_2048);
+    if (count_score_diffs(s8, mx::slice(s64, {0, 0, 0}, {1, 8, blocks})) != 0 ||
+        count_score_diffs(s8, mx::slice(s2048, {0, 0, 0}, {1, 8, blocks})) != 0) {
+        throw std::runtime_error("prefill self-consistency: width prefix invariance mismatch");
+    }
+
+    // Different tile cuts concatenate bit-exact to full sheet.
+    const std::array<int, 4> cuts{0, 321, 16400, blocks};
+    std::vector<mx::array> cut_parts;
+    for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+        cut_parts.push_back(keys::prefill_scores_tile(
+            mx::contiguous(mx::slice(q2048, {0, 0, 0, 0}, {1, 4, 64, 128})),
+            bank, off_2048, cuts[i], cuts[i + 1] - cuts[i]));
+    }
+    if (count_score_diffs(mx::concatenate(cut_parts, 2), s64) != 0) {
+        throw std::runtime_error("prefill self-consistency: tile-cut concatenation mismatch");
+    }
+
+    // Different SLC band rows yield identical top-512 block IDs.
+    const auto q1024 = mx::contiguous(mx::slice(q2048, {0, 0, 0, 0}, {1, 4, 1024, 128}));
+    auto band_ref = keys::prefill_tiled_picks(q1024, bank, off_2048, {}, 512);
+    for (int band : {16, 64, 256, 1024}) {
+        equal_ids(keys::prefill_tiled_picks(q1024, bank, off_2048, {}, band),
+                  band_ref, "prefill self-consistency: SLC band invariance");
+    }
+    std::puts("prefill self-consistency (slot 0/1/15/16/31/63, M=8/64/2048, tile-cuts, SLC bands): 0 diff bits");
+}
+
+static void check_prefill_near_tie_gate() {
+    // Adversarial 1-ULP near-ties at the Top-512 cutoff on both single-tile (600)
+    // and multi-tile (32784) widths.
+    for (int blocks : {600, 32784}) {
+        const int rows = 4;
+        const int offset = 4 * blocks - rows;
+        std::vector<uint16_t> q_raw(4 * rows * 128, 0);
+        const uint16_t bf_one = 0x3F80u;
+        const uint16_t bf_base = 0x3FC0u; // 1.5f: (1.5 + 2^-22) / sqrtf(128) is +1 ULP over 1.5 / sqrtf(128)
+        const uint16_t bf_two = 0x4000u;
+        const uint16_t bf_eps = 0x3480u;  // 2^-22
+        for (int r = 0; r < rows; ++r) {
+            q_raw[size_t(r) * 128 + 0] = bf_one;
+            q_raw[size_t(r) * 128 + 1] = bf_eps;
+        }
+        auto q = mx::view(mx::array(q_raw.data(), {1, 4, rows, 128}, mx::uint16), mx::bfloat16);
+
+        std::vector<uint16_t> b_raw(size_t(blocks) * 128, 0);
+        for (int i = 0; i < 510; ++i) {
+            b_raw[size_t(i) * 128 + 0] = bf_two;
+        }
+        // Blocks 510..514 sit at 1-ULP distance around the 512 cutoff.
+        const int b_a = 510, b_b = 511, b_c = 512, b_d = 513, b_e = 514;
+        for (int b : {b_a, b_b, b_c, b_d, b_e}) {
+            b_raw[size_t(b) * 128 + 0] = bf_base;
+        }
+        // b_b and b_d have +1 ULP over b_a, b_c, b_e.
+        b_raw[size_t(b_b) * 128 + 1] = bf_one;
+        b_raw[size_t(b_d) * 128 + 1] = bf_one;
+        auto bank = mx::view(mx::array(b_raw.data(), {blocks, 128}, mx::uint16), mx::bfloat16);
+        mx::eval(q, bank);
+
+        auto scores = keys::prefill_scores(q, bank, offset);
+        auto score_bits = mx::view(scores, mx::uint32);
+        mx::eval(score_bits);
+        const uint32_t s_a = score_bits.data<uint32_t>()[b_a];
+        const uint32_t s_b = score_bits.data<uint32_t>()[b_b];
+        if (s_b != s_a + 1) {
+            throw std::runtime_error("prefill near-tie: expected exact 1-ULP score difference");
+        }
+        auto got = keys::prefill_tiled_picks(q, bank, offset);
+        auto ref = stock_prefill_scores(q, bank, offset);
+        if (count_score_diffs(scores, ref) != 0) {
+            throw std::runtime_error("prefill near-tie: score bits differ from stock");
+        }
+        auto want = mx::reshape(native::portable_picks(ref), {rows, 512});
+        equal_ids(got, want, "prefill near-tie: 1-ULP picks");
+    }
+    std::puts("prefill near-tie (adversarial 1-ULP near-tie at Top-512 cutoff, N=600/32784): 100% match");
+}
+
+static void check_prefill_decode_parity_gate() {
+    // Prefill vs decode parity: prefill NAX scores and picks match decode nax_score_source at 0 ULP.
+    for (int blocks : {600, 32769}) {
+        const int rows = 4;
+        const int offset = 4 * blocks - rows;
+        auto q3 = make_queries(rows, 0, 701 + blocks, mx::bfloat16);
+        auto q4 = mx::contiguous(mx::expand_dims(mx::transpose(q3, {1, 0, 2}), 0));
+        auto bank = make_bank(blocks, 0, 702 + blocks, mx::bfloat16);
+        mx::eval(q3, q4, bank);
+
+        std::vector<int> counts(rows);
+        std::vector<int> tails(rows);
+        for (int r = 0; r < rows; ++r) {
+            const int vis_tokens = offset + r + 1;
+            counts[r] = vis_tokens / 4;
+            tails[r] = vis_tokens % 4;
+        }
+        const std::array<mx::array, 1> banks{bank};
+        const int rpl = keys::wide_scores_available(bank) ? 4 : 2;
+        auto pre_scores = keys::prefill_scores(q4, bank, offset);
+        mx::eval(pre_scores);
+        if (rpl == 4) {
+            auto dec_scores = keys::launch(q3, banks, counts, 4, 1);
+            mx::eval(dec_scores);
+            for (int r = 0; r < rows; ++r) {
+                auto row_head = mx::slice(dec_scores, {4 * r, 0, 0}, {4 * r + 4, 1, counts[r]});
+                auto row_sum = mx::divide(mx::sum(mx::maximum(row_head, mx::array(0.0f)), 0, false), keys::divisor());
+                auto pre_vis = mx::slice(pre_scores, {0, r, 0}, {1, r + 1, counts[r]});
+                if (count_score_diffs(pre_vis, mx::reshape(row_sum, {1, 1, counts[r]})) != 0) {
+                    throw std::runtime_error("prefill vs decode parity: score bits differ");
+                }
+            }
+        } else {
+            for (int pair = 0; pair < 2; ++pair) {
+                auto dec_scores = keys::launch(rows_of(q3, pair * 2, 2), banks,
+                                               std::span(counts).subspan(pair * 2, 2), 2, 1);
+                mx::eval(dec_scores);
+                for (int j = 0; j < 2; ++j) {
+                    const int r = pair * 2 + j;
+                    auto row_head = mx::slice(dec_scores, {4 * j, 0, 0}, {4 * j + 4, 1, counts[r]});
+                    auto row_sum = mx::divide(mx::sum(mx::maximum(row_head, mx::array(0.0f)), 0, false), keys::divisor());
+                    auto pre_vis = mx::slice(pre_scores, {0, r, 0}, {1, r + 1, counts[r]});
+                    if (count_score_diffs(pre_vis, mx::reshape(row_sum, {1, 1, counts[r]})) != 0) {
+                        throw std::runtime_error("prefill vs decode parity: pair score bits differ");
+                    }
+                }
+            }
+        }
+        auto pre_picks = keys::prefill_tiled_picks(q4, bank, offset);
+        mx::eval(pre_picks);
+        if (rpl == 4) {
+            auto dec_tok = keys::tokens(q3, banks, counts, tails, 4);
+            if (!dec_tok) throw std::runtime_error("prefill vs decode parity: decode tokens declined");
+            for (int r = 0; r < rows; ++r) {
+                auto dec_blks = mx::floor_divide(mx::slice(dec_tok->rows[r], {0, 0}, {1, 2048}), mx::array(4));
+                auto dec_512 = mx::take(mx::reshape(dec_blks, {2048}), mx::arange(0, 2048, 4, mx::int32));
+                equal_ids(mx::slice(pre_picks, {r, 0}, {r + 1, 512}), mx::reshape(dec_512, {1, 512}),
+                          "prefill vs decode parity: picks");
+            }
+        } else {
+            for (int pair = 0; pair < 2; ++pair) {
+                auto dec_tok = keys::tokens(rows_of(q3, pair * 2, 2), banks,
+                                            std::span(counts).subspan(pair * 2, 2),
+                                            std::span(tails).subspan(pair * 2, 2), 2);
+                if (!dec_tok) throw std::runtime_error("prefill vs decode parity: decode pair tokens declined");
+                for (int j = 0; j < 2; ++j) {
+                    const int r = pair * 2 + j;
+                    auto dec_blks = mx::floor_divide(mx::slice(dec_tok->rows[j], {0, 0}, {1, 2048}), mx::array(4));
+                    auto dec_512 = mx::take(mx::reshape(dec_blks, {2048}), mx::arange(0, 2048, 4, mx::int32));
+                    equal_ids(mx::slice(pre_picks, {r, 0}, {r + 1, 512}), mx::reshape(dec_512, {1, 512}),
+                              "prefill vs decode parity: pair picks");
+                }
+            }
+        }
+    }
+    std::puts("prefill vs decode parity (nax_score_source 0-ULP scores and picks): exact");
+}
+
+static void check_tiled_qualification_gate() {
+    // Qualification check: tiled_prefill_qualified() performs bitwise FP32 score verification (not picks alone)
+    // and isolates its cache by Variant.
+    if (!native::tiled_prefill_qualified(mx::bfloat16) ||
+        !native::tiled_prefill_qualified(mx::float16)) {
+        throw std::runtime_error("tiled qualification: tiled_prefill_qualified failed");
+    }
+    auto scores_a = mx::reshape(mx::arange(600, mx::float32), {1, 1, 600});
+    auto bits_b = mx::view(scores_a, mx::uint32);
+    // Perturb the lowest score (block 0) by +1 ULP: top-512 picks are identical, score bits differ.
+    auto delta = mx::where(mx::arange(600, mx::int32) == 0, mx::array(1u, mx::uint32), mx::array(0u, mx::uint32));
+    auto scores_b = mx::view(mx::add(bits_b, mx::reshape(delta, {1, 1, 600})), mx::float32);
+    mx::eval(scores_a, scores_b);
+    equal_ids(native::portable_picks(scores_a), native::portable_picks(scores_b), "tiled qualification: identical picks");
+    if (native::prefill_scores_bitwise_equal(scores_a, scores_b)) {
+        throw std::runtime_error("tiled qualification: bitwise score check failed to detect 1-ULP drift");
+    }
+    if (mx::metal::is_nax_available()) {
+        mx::config::ScopedUpdate tf32_off({{"MLX_ENABLE_TF32", 0}});
+        if (!native::tiled_prefill_qualified(mx::bfloat16) ||
+            !native::tiled_prefill_qualified(mx::float16)) {
+            throw std::runtime_error("tiled qualification: tiled_prefill_qualified failed under TF32=0");
+        }
+    }
+    std::puts("tiled qualification (bitwise check and variant cache isolation): exact");
+}
+
+static void check_tf32_fallback_gate() {
+    if (!mx::metal::is_nax_available()) {
+        return;
+    }
+    const bool initial_tf32 = mx::config::get("MLX_ENABLE_TF32", 1) != 0;
+    const auto initial_variant = initial_tf32 ? keys::Variant::nax : keys::Variant::simdgroup;
+    if (keys::current_variant() != initial_variant) {
+        throw std::runtime_error("TF32 fallback: unexpected initial variant for MLX_ENABLE_TF32");
+    }
+    {
+        mx::config::ScopedUpdate tf32_off({{"MLX_ENABLE_TF32", 0}});
+        if (keys::current_variant() != keys::Variant::simdgroup) {
+            throw std::runtime_error("TF32 fallback: TF32=0 did not switch current_variant to simdgroup");
+        }
+        for (const auto [rows, blocks] : std::array<std::pair<int, int>, 2>{{{64, 4096}, {65, 32769}}}) {
+            const int offset = 4 * blocks - rows - 3;
+            const auto q = mx::contiguous(mx::expand_dims(
+                mx::transpose(make_queries(rows, 0, 801 + rows, mx::bfloat16), {1, 0, 2}), 0));
+            const auto bank = make_bank(blocks, 0, 802 + blocks, mx::bfloat16);
+            mx::eval(q, bank);
+            auto got_scores = keys::prefill_scores(q, bank, offset);
+            auto simd_scores = baseline_prefill_scores(q, bank, offset);
+            auto stock = stock_prefill_scores(q, bank, offset);
+            if (count_score_diffs(got_scores, simd_scores) != 0 ||
+                count_score_diffs(got_scores, stock) != 0) {
+                throw std::runtime_error("TF32 fallback: prefill_scores mismatch vs simdgroup/stock");
+            }
+            auto got_picks = keys::prefill_tiled_picks(q, bank, offset);
+            auto want_picks = mx::reshape(native::portable_picks(stock), {rows, 512});
+            equal_ids(got_picks, want_picks, "TF32 fallback: tiled picks");
+        }
+    }
+    if (keys::current_variant() != initial_variant) {
+        throw std::runtime_error("TF32 fallback: expected variant restore after ScopedUpdate");
+    }
+    std::puts("TF32 fallback (MLX_ENABLE_TF32=0 to simdgroup, 0 diff bits vs stock): exact");
+}
+
 static void bench_tiled_prefill(int rows, int blocks) {
     const auto q = mx::contiguous(mx::expand_dims(mx::transpose(make_queries(rows, 0, 300), {1, 0, 2}), 0));
     const auto bank = make_bank(blocks, 0, 400);
     const int offset = 4 * blocks - rows;
     mx::eval(q, bank);
     const auto tiled = [&] { return keys::prefill_tiled_picks(q, bank, offset); };
-    const auto compare = [&](const char* description, const auto& control) {
-        equal_ids(mx::reshape(control(), {rows, 512}), tiled(), description);
+    const auto compare = [&](const char* description, const auto& control, bool verify_exact = true) {
+        if (verify_exact) {
+            equal_ids(mx::reshape(control(), {rows, 512}), tiled(), description);
+        }
         for (int i = 0; i < 3; ++i) {
             mx::eval(control());
             mx::eval(tiled());
@@ -519,11 +870,21 @@ static void bench_tiled_prefill(int rows, int blocks) {
         return keys::prefill_tiled_picks(q, bank, offset, {}, rows);
     });
     compare("Standalone score + KEEP=0", [&] {
+        if (keys::current_variant() == keys::Variant::nax) {
+            std::vector<mx::array> parts;
+            for (int start = 0; start < rows; start += 512) {
+                const int end = std::min(rows, start + 512);
+                auto qb = mx::contiguous(mx::slice(q, {0, 0, start, 0}, {1, 4, end, 128}));
+                parts.push_back(sheet_picks(stock_prefill_scores(qb, bank, offset + start), offset + start));
+            }
+            return parts.size() == 1 ? parts.front() : mx::concatenate(parts, 1);
+        }
         return sheet_picks(baseline_prefill_scores(q, bank, offset), offset);
     });
     if (!reference::kernel_root().empty()) {
-        compare("Reference score + KEEP=0", [&] { return sheet_picks(vendor_scores(q, bank, offset), offset); });
-        compare("Reference score + reference topk", [&] { return vendor_picks(vendor_scores(q, bank, offset)); });
+        const bool same_math = keys::current_variant() == keys::Variant::simdgroup;
+        compare("Reference score + KEEP=0", [&] { return sheet_picks(vendor_scores(q, bank, offset), offset); }, same_math);
+        compare("Reference score + reference topk", [&] { return vendor_picks(vendor_scores(q, bank, offset)); }, same_math);
     }
     std::printf("largest FP32 score allocation: %zu -> %zu bytes (unbanded tile %zu)\n",
                 size_t(rows) * blocks * sizeof(float),
@@ -700,6 +1061,60 @@ static void check_mtp_index_k() {
     std::printf("Flash MTP index key 0 ULP: %d cases (Q4/Q6/Q8/BF16)\n", cases);
 }
 
+static void bench_nax_prefill_sweep() {
+    constexpr int rows = 2048;
+    const auto q = mx::contiguous(mx::expand_dims(mx::transpose(make_queries(rows, 0, 310), {1, 0, 2}), 0));
+    const auto bank_full = make_bank(262144, 0, 410);
+    mx::eval(q, bank_full);
+    auto run_bench = [](auto&& build) {
+        for (int i = 0; i < 3; ++i) mx::eval(build());
+        std::vector<double> times;
+        for (int i = 0; i < 7; ++i) {
+            const auto t0 = Clock::now();
+            mx::eval(build());
+            times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        }
+        std::sort(times.begin(), times.end());
+        return times[3];
+    };
+    for (const int blocks : {4096, 50000, 131072, 262144}) {
+        const auto bank = mx::contiguous(prefix(bank_full, blocks));
+        const int offset = 4 * blocks - rows - 3;
+        mx::eval(bank);
+        const int cols = std::min(blocks, keys::prefill_block_tile);
+        const double simd_tile = run_bench([&] {
+            return keys::prefill_scores_tile(q, bank, offset, 0, cols, {}, keys::Variant::simdgroup);
+        });
+        const double nax_tile = run_bench([&] {
+            return keys::prefill_scores_tile(q, bank, offset, 0, cols, {}, keys::Variant::nax);
+        });
+        const double simd_picks = run_bench([&] {
+            return keys::prefill_tiled_picks(q, bank, offset, {}, keys::effective_prefill_slc_band_rows(),
+                                             keys::Variant::simdgroup);
+        });
+        const double nax_picks = run_bench([&] {
+            return keys::prefill_tiled_picks(q, bank, offset, {}, keys::effective_prefill_slc_band_rows(),
+                                             keys::Variant::nax);
+        });
+        std::printf("M=%d N=%6d: score_tile(cols=%5d) simd=%.3f -> nax=%.3f ms (%.2fx); "
+                    "tiled_picks simd=%.3f -> nax=%.3f ms (%.2fx)\n",
+                    rows, blocks, cols, simd_tile, nax_tile, simd_tile / nax_tile,
+                    simd_picks, nax_picks, simd_picks / nax_picks);
+        if (blocks <= 50000) {
+            const size_t prev_cache = mx::set_cache_limit(size_t{1} << 30);
+            const double simd_full = run_bench([&] {
+                return keys::prefill_scores(q, bank, offset, {}, keys::Variant::simdgroup);
+            });
+            const double nax_full = run_bench([&] {
+                return keys::prefill_scores(q, bank, offset, {}, keys::Variant::nax);
+            });
+            mx::set_cache_limit(prev_cache);
+            std::printf("M=%d N=%6d: full_score_sheet simd=%.3f -> nax=%.3f ms (%.2fx)\n",
+                        rows, blocks, simd_full, nax_full, simd_full / nax_full);
+        }
+    }
+}
+
 static void check_prefill(int rows, int blocks, int kind, mx::Dtype dtype, bool bench) {
     const int offset = 4 * blocks - rows - 3;
     const auto query = make_queries(rows, kind, 300 + kind, dtype);
@@ -707,44 +1122,52 @@ static void check_prefill(int rows, int blocks, int kind, mx::Dtype dtype, bool 
     const auto bank = make_bank(blocks, kind, 400 + kind, dtype);
     mx::eval(q, bank);
     {
-        auto ref = vendor_scores(q, bank, offset);
-        const int blocks = bank.shape(0);
+        const bool has_vendor = !reference::kernel_root().empty();
+        auto ref = has_vendor ? vendor_scores(q, bank, offset) : stock_prefill_scores(q, bank, offset);
+        auto stock_ref = stock_prefill_scores(q, bank, offset);
         std::vector<mx::array> parts;
         for (int start = 0; start < rows; start += 64) {
-            auto part = native::portable_picks(mx::slice(ref, {0, start, 0}, {1, std::min(start + 64, rows), blocks}));
+            auto part = native::portable_picks(mx::slice(stock_ref, {0, start, 0}, {1, std::min(start + 64, rows), blocks}));
             mx::eval(part);
             parts.push_back(std::move(part));
         }
         const auto want = mx::concatenate(parts, 1);
-        auto steel = keys::prefill_scores(q, bank, offset);
-        const int diff = count_score_diffs(steel, ref);
-        std::printf("prefill rows=%d blocks=%d kind=%d dtype=%s: Steel score mismatches=%d/%zu",
-                    rows, blocks, kind, dtype == mx::bfloat16 ? "bf16" : "fp16", diff, ref.size());
-        if (diff != 0) throw std::runtime_error("Steel scores differ");
-        equal_ids(vendor_picks(ref), want, "reference top-512");
-        equal_ids(sheet_picks(steel, offset), want, "self-contained top-512");
-        if (bench && mx::metal::is_nax_available()) {
-            auto nax = prefill_scores_nax(q, bank, offset);
-            const int nax_diffs = count_score_diffs(nax, ref);
-            int id_diffs = mx::sum(mx::astype(mx::not_equal(sheet_picks(nax, offset), want), mx::int32)).item<int>();
-            std::printf("; NAX score mismatches=%d/%zu, top-512 ID mismatches=%d", nax_diffs, ref.size(), id_diffs);
+        auto active = keys::prefill_scores(q, bank, offset);
+        const int diff = count_score_diffs(active, stock_ref);
+        std::printf("prefill rows=%d blocks=%d kind=%d dtype=%s: active vs stock mismatches=%d/%zu",
+                    rows, blocks, kind, dtype == mx::bfloat16 ? "bf16" : "fp16", diff, stock_ref.size());
+        if (diff != 0) throw std::runtime_error("Active prefill scores differ from stock");
+        if (has_vendor) {
+            auto steel = keys::prefill_scores(q, bank, offset, {}, keys::Variant::simdgroup);
+            if (count_score_diffs(steel, ref) != 0) throw std::runtime_error("Steel scores differ from vendor");
+            equal_ids(vendor_picks(ref), sheet_picks(steel, offset), "reference top-512");
         }
-        std::puts("; Steel top-512 0 mismatches");
+        equal_ids(sheet_picks(active, offset), want, "self-contained top-512");
+        if (bench && keys::current_variant() == keys::Variant::nax) {
+            auto nax = keys::prefill_scores(q, bank, offset, {}, keys::Variant::nax);
+            const int nax_diffs = count_score_diffs(nax, stock_ref);
+            int id_diffs = mx::sum(mx::astype(mx::not_equal(sheet_picks(nax, offset), want), mx::int32)).item<int>();
+            std::printf("; NAX vs stock mismatches=%d/%zu, top-512 ID mismatches=%d",
+                        nax_diffs, stock_ref.size(), id_diffs);
+            if (nax_diffs != 0 || id_diffs != 0) throw std::runtime_error("NAX prefill scores differ");
+        }
+        std::puts("; top-512 0 mismatches");
     }
     if (!bench) return;
 
     mx::clear_cache();
-    auto before = measure(10, [&] { return std::vector<mx::array>{vendor_picks(vendor_scores(q, bank, offset))}; });
+    if (!reference::kernel_root().empty()) {
+        auto before = measure(10, [&] { return std::vector<mx::array>{vendor_picks(vendor_scores(q, bank, offset))}; });
+        mx::clear_cache();
+        auto after = measure(10, [&] { return std::vector<mx::array>{sheet_picks(vendor_scores(q, bank, offset), offset)}; });
+        report("prefill vendor score + selection", rows, blocks, before, after);
+    }
     mx::clear_cache();
-    auto after = measure(10, [&] { return std::vector<mx::array>{sheet_picks(vendor_scores(q, bank, offset), offset)}; });
-    report("prefill vendor score + selection", rows, blocks, before, after);
-    mx::clear_cache();
-    auto steel = measure(10, [&] { return std::vector<mx::array>{sheet_picks(keys::prefill_scores(q, bank, offset), offset)}; });
-    report("prefill standalone Steel + selection", rows, blocks, before, steel);
+    auto steel = measure(10, [&] { return std::vector<mx::array>{sheet_picks(keys::prefill_scores(q, bank, offset, {}, keys::Variant::simdgroup), offset)}; });
     if (mx::metal::is_nax_available()) {
         mx::clear_cache();
-        auto nax = measure(10, [&] { return std::vector<mx::array>{sheet_picks(prefill_scores_nax(q, bank, offset), offset)}; });
-        report("prefill experimental NAX score + selection", rows, blocks, before, nax);
+        auto nax = measure(10, [&] { return std::vector<mx::array>{sheet_picks(keys::prefill_scores(q, bank, offset, {}, keys::Variant::nax), offset)}; });
+        report("prefill simdgroup vs NAX + selection", rows, blocks, steel, nax);
     }
 }
 
@@ -784,7 +1207,16 @@ static void check_prefill_route(bool standalone) {
             auto count = mx::floor_divide(ends, mx::array(4));
             ids = count - 512 + mx::arange(512, mx::int32);
         } else {
-            ids = mx::reshape(vendor_picks(vendor_scores(qi, bank, past)), {m, 512});
+            std::vector<mx::array> id_parts;
+            for (int r0 = 0; r0 < m; r0 += 64) {
+                const int r1 = std::min(m, r0 + 64);
+                auto qb = mx::contiguous(mx::slice(qi, {0, 0, r0, 0}, {1, 4, r1, 128}));
+                auto part = mx::reshape(native::portable_picks(stock_prefill_scores(qb, bank, past + r0)),
+                                        {r1 - r0, 512});
+                mx::eval(part);
+                id_parts.push_back(std::move(part));
+            }
+            ids = id_parts.size() == 1 ? id_parts.front() : mx::concatenate(id_parts, 0);
         }
         auto kv = mx::expand_dims(k, 0);
         auto out = mx::squeeze(native::nax_attention(query, kv, kv, mx::contiguous(ids), past), 0);
@@ -992,8 +1424,15 @@ int main(int argc, char** argv) {
             check_tiled_prefill(65, 32769, 1, mx::bfloat16, 4 * 32769 - 50);
             check_tiled_prefill(200, 65537, 0, mx::float16, 4 * 65537 - 201);
             check_tiled_prefill(64, 262145, 1, mx::bfloat16, 4 * 262145 - 8);
+            check_prefill_score_parity_gate();
+            check_prefill_self_consistency_gate();
+            check_prefill_near_tie_gate();
+            check_prefill_decode_parity_gate();
+            check_tiled_qualification_gate();
+            check_tf32_fallback_gate();
         }
         if (tiled_bench) {
+            if (mx::metal::is_nax_available()) bench_nax_prefill_sweep();
             bench_tiled_prefill(1024, 260000);
             bench_tiled_prefill(4096, 130000);
             bench_tiled_prefill(8192, 65536);
@@ -1005,7 +1444,9 @@ int main(int argc, char** argv) {
             }
             check_prefill(200, 65537, 0, mx::float16, false);
         }
-        if (prefill || standalone) check_prefill_route(standalone);
+        if ((prefill || standalone) && mx::metal::is_nax_available()) {
+            check_prefill_route(standalone || reference::kernel_root().empty());
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

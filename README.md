@@ -9,16 +9,19 @@ generation and super-resolution natively on Apple unified memory. One
 interpreter or virtual environment.
 
 On a single 256 GB Mac Studio, Vesperforge prefills 1M-token prompts at over
-`5,300 tok/s`, delivers up to `8.3×` higher four-stream `200K`-token concurrent
+`6,900 tok/s`, delivers up to `8.3×` higher four-stream `200K`-token concurrent
 decode throughput than [oMLX](https://github.com/jundot/omlx), and stays tens of
 gigabytes inside unified memory where other runtimes abort. Built on
 [Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
 from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
 Vesperforge runs bit-exact fused kernels (`0 ULP`) across all models and contexts
-by default (`--precision auto`), except one blind-tested certification plan in
-`src/precision.rs` (`AUTO_CERTIFIED`: `Qwen3.8-27B` four-stream decode up to
-`64K`). Pass `--precision exact` to enforce `0 ULP` reference execution
-everywhere.
+by default (`--precision auto`), with two documented exceptions: one blind-tested
+certification plan in `src/precision.rs` (`AUTO_CERTIFIED`: `Qwen3.8-27B`
+four-stream decode up to `64K`), and QSA sparse prefill attention on NAX and
+non-NAX GPUs (bit-exact block selection and bit-exact chunk and cohort
+self-consistency, attention output verified against stock within tolerance).
+Pass `--precision exact` to enforce deterministic canonical execution without
+`AUTO_CERTIFIED` plans.
 
 ## Why it outruns oMLX
 
@@ -67,6 +70,11 @@ Each format loads every variant except these:
   and `group_size` 32, 64 or 128, and `GPTQ` loads 2, 4 and 8-bit with
   `group_size` 32, 64 or 128. Other `quant_method` values, such as
   `bitsandbytes`, fail at load.
+- MLX checkpoints with block Hadamard rotated routed experts (`"omlx_oqh"`
+  version 1) load on Qwen4-35B-A3B and Qwen3.8-Flash-Next when every rotated
+  tensor is a `switch_mlp` projection with affine groups (`group_size` 32, 64
+  or 128). Rotated dense projections and per-row scales (`.rscale`) fail at
+  load, and so do GLM-5.3-Flash and DeepSeek-V4.1-Flash rotated checkpoints.
 - A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
 - DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and
   `mxfp4` (`g32`), and `BF16` SafeTensors only (without
@@ -111,10 +119,10 @@ notes.
 
 | Model | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB | oMLX prefill | oMLX TG | oMLX memory |
 | --- | --- | --: | --: | --: | --: | --: | --: | --: |
-| Qwen4-35B-A3B | 1M | 1 | 5,371.1 | 240.74 | 63.95 | 5,325.7 | 90.57 | 96.53 |
-| Qwen4-35B-A3B | 1M | 4 | 4,869.9 | 285.85 (309.96) | 131.69 | — | — | >218 (aborted) |
-| Qwen3.8-Flash-Next | 1M | 1 | 3,433.1 | 156.00 | 133.77 | 3,408.0 | 65.41 | 163.46 |
-| Qwen3.8-Flash-Next | 1M | 4 | 3,236.9 | 161.06 (169.64) | 210.12 | — | — | >218 (aborted) |
+| Qwen4-35B-A3B | 1M | 1 | 6,934.9 | 235.27 | 64.07 | 5,325.7 | 90.57 | 96.53 |
+| Qwen4-35B-A3B | 1M | 4 | 6,082.2 | 314.28 (320.10) | 131.70 | — | — | >218 (aborted) |
+| Qwen3.8-Flash-Next | 1M | 1 | 4,115.7 | 146.52 | 134.11 | 3,408.0 | 65.41 | 163.46 |
+| Qwen3.8-Flash-Next | 1M | 4 | 3,833.9 | 169.61 (178.42) | 210.18 | — | — | >218 (aborted) |
 | GLM-5.3-Flash | 200K | 1 | 1,906.3 | 64.76 | 178.89 | 1,936.5 | 55.20 | 180.10 |
 | GLM-5.3-Flash | 200K | 4 | 1,936.1 | 96.52 (96.94) | 185.70 | 1,949.7 | 23.67 (65.61) | 193.06 |
 | DeepSeek-V4.1-Flash | 200K | 1 | 1,332.9 | 28.40 | 210.05 | — | — | — |
@@ -151,11 +159,11 @@ cells were not separately probed (`—`).
 
 | Checkpoint | Runtime | Ctx | W | Prefill tok/s | TG tok/s | Memory GiB |
 | --- | --- | --- | --: | --: | --: | --: |
-| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 5,371.1 | 240.7 | 64.0 |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 1 | 6,934.9 | 235.3 | 64.1 |
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 1 | 4,989.7 | 43.1 | 83.6 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 1 | 2,205.3 | 157.0 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 1 | 2,222.2 | 158.0 | — |
-| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 4 | 4,869.9 | 285.9 (310.0) | 131.7 |
+| Qwen4-35B-A3B (`oQ4e`) | Vesperforge | 1M | 4 | 6,082.2 | 314.3 (320.1) | 131.7 |
 | Qwen4-35B-A3B (`oQ4e`) | oMLX Lightning | 1M | 4 | 4,903.6 | 11.9 (17.5) | 183.2 |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`exact`, BF16 KV) | 1M | 4 | 2,944.5 | 2.5 | — |
 | Qwen4-35B-A3B (`oQ4e`) | `inferd 0.7.0` (`fast`, 8-bit KV) | 1M | 4 | 2,883.4 | 3.5 | — |
@@ -209,8 +217,9 @@ inline by custom kernels, so the unpacked directory can live anywhere.
 ### From source
 
 Requirements: macOS on Apple silicon, Rust 1.85 or newer, and Apple MLX
-`0.32.5` headers and `libmlx.dylib`. NAX kernels need an M5-class GPU; other
-GPUs take the portable paths.
+`0.32.5` headers and `libmlx.dylib`. NAX kernels need an M5-class GPU. Non-NAX
+Apple silicon GPUs use the `simdgroup_matrix` sparse QSA prefill kernel and
+portable fallback paths.
 
 ```sh
 export MLX_ROOT=/path/to/mlx   # contains include/mlx/mlx.h and lib/libmlx.dylib
@@ -276,7 +285,7 @@ counts. Batch requests are text-only.
 
 | Flag | Values | Effect |
 | --- | --- | --- |
-| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs only bit-exact kernels. `auto` adds plans listed in `AUTO_CERTIFIED` in `src/precision.rs`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag; while an exact request is active, new `auto` requests also run exact. |
+| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs only canonical exact kernels (plus the approved sparse QSA prefill attention kernel with bit-exact block selection). `auto` adds ragged cohort prefill sharing and plans listed in `AUTO_CERTIFIED` in `src/precision.rs`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag, and while an exact request is active, new `auto` requests also run exact. |
 | `--sentinel` | `off`, `shadow` (default), `active` | Watches each lane for non-finite logits, repeated-token loops and a broken output `"contract"` (`"json"` or `{"json_schema": …}`). `shadow` counts; `active` replays a lossy lane with the exact plan from its prompt frontier if nothing was streamed yet, otherwise marks it `fallback_recommended`. |
 | `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). A single Flash-Next or Qwen4 MoE stream also verifies up to six tokens copied from a 6-gram history match anchored on the draft (`VESPERFORGE_COPY_DRAFT=0` turns this off). `--mtp-probe` reports the head's hit rate without using it. |
 | `--convert-target` | `auto` (default), `bf16`, `q8`, `oq4` | Layout of Hugging Face `FP8` and activation-order `GPTQ` weights. `auto` picks the widest layout whose weights fit in half of the host memory. `oq4` packs routed experts at `4-bit` and the other weights at `8-bit`. |

@@ -878,7 +878,6 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
     std::optional<Array> activated;
     std::optional<Array> sorted_down;
     if (sort) {
-        const bool use_lhs_indices = glm_prefill_moe::lhs_indices_enabled();
         const bool use_fused_ws = glm_prefill_moe::weighted_sum_enabled() &&
             (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16);
         std::optional<Array> row_map;
@@ -909,12 +908,10 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
             glm_prefill_phases::charge(glm_prefill_phases::moe_sort, ids, *row_map, *inverse);
         }
 
-        if (use_lhs_indices) {
-            if (glm_prefill_moe::available()) {
-                sorted_down = glm_prefill_moe::routed(w, experts, x, ids, *row_map);
-                if (!sorted_down) {
-                    activated = glm_prefill_moe::activate(w, experts, x, ids, *row_map);
-                }
+        if (glm_prefill_moe::available()) {
+            sorted_down = glm_prefill_moe::routed(w, experts, x, ids, *row_map);
+            if (!sorted_down) {
+                activated = glm_prefill_moe::activate(w, experts, x, ids, *row_map);
             }
         }
         if (!activated && !sorted_down) {

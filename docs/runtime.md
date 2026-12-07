@@ -72,9 +72,10 @@ until the session is destroyed.
 
 ## Prompt snapshots
 
-A snapshot key holds the session identity and a `ragged` mark. Non-NAX hosts use
-a separate snapshot dialect epoch so their cache keys stay isolated without
-changing NAX snapshot keys. Canonical state
+A snapshot key holds the session identity and a `ragged` mark. NAX hosts with
+TF32 enabled (`v2-nax`) and non-NAX hosts or `MLX_ENABLE_TF32=0` runs
+(`v2-non-nax`) use separate snapshot dialect epochs so their cache keys stay
+isolated from each other and from legacy `v1` snapshots. Canonical state
 comes only from chunks that ran alone on the model's grid. A lane that shared a
 cohort step writes ragged keys while reusing already-stored canonical prefix
 blocks instead of re-exporting them. An `exact` lane reads and writes canonical

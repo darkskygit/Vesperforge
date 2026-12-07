@@ -28,12 +28,16 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    is disclosed next to the table.
 2. **Default flags only:** Published Vesperforge rows run release binaries with
    default `--precision auto` and no `VESPERFORGE_*` environment overrides.
-3. **`AUTO_CERTIFIED` disclosure:** In `src/precision.rs`, `AUTO_CERTIFIED`
-   contains a single certified plan: `C_QWEN_WIDE_M4` for `Qwen3.8-27B`
-   four-stream decode up to `64K` context. Every other model, context length and
-   batch width runs bit-exact (`0 ULP`) fused kernels under `--precision auto`,
-   including all `1M` and `200K` headline benchmarks. Pass `--precision exact`
-   to enforce `0 ULP` reference execution across every width and context length.
+3. **`AUTO_CERTIFIED` and sparse QSA prefill disclosure:** In `src/precision.rs`,
+   `AUTO_CERTIFIED` contains a single certified plan: `C_QWEN_WIDE_M4` for
+   `Qwen3.8-27B` four-stream decode up to `64K` context. Every other model,
+   context length and batch width runs bit-exact (`0 ULP`) fused kernels under
+   `--precision auto`, including all `1M` and `200K` headline benchmarks, with
+   one approved exception: QSA sparse prefill attention on NAX and non-NAX GPUs
+   keeps bit-exact block selection and chunk/cohort self-consistency while
+   verifying attention output against stock within tolerance. Pass
+   `--precision exact` to disable `AUTO_CERTIFIED` plans and ragged cohort
+   prefill sharing.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions truncated to each target token length (`8K` to `1M`),
    never repeated filler tokens. Each stream in a `W=4` run receives a distinct
@@ -966,7 +970,10 @@ tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
   `Qwen3.8-Flash-Next` (`67.91` to `97.44 tok/s`). Across the full default
   `8K` to `1M` scaling curves on Apple M5 Ultra (`256 GiB`, same release build,
   sparse lockstep warmup, `0.0 MiB` swap delta per cell, `1M W=4` from Tier 3
-  on the same commit):
+  on the same commit. `8K` to `512K` use exact power-of-two lengths
+  `8,192..524,288` as a paired-baseline exception to match the cached `oMLX`
+  and `inferd` curve stops, and `W=4` `Lane 0 digest` values reflect `--precision auto`
+  ragged cohort prefill):
 
 ### `Qwen4-35B-A3B` (`8K` to `1M`, `0.0.13` release build)
 
@@ -1038,6 +1045,131 @@ tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
   - `Qwen3.8-27B`: `W=4` `89.92` union (`97.21` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.38 GiB`), `4/4` raw `u32` match.
   - `GLM-5.3-Flash`: `W=4` `63.00` union (`67.79` timed active, `ticks=[0, 254, 127, 0, 0]`, `172.41 GiB`), `4/4` raw `u32` match.
   - `DeepSeek-V4.1-Flash`: `W=4` `61.61` union (`84.43` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.80 GiB`), `4/4` raw `u32` match.
+
+## M5 NAX sparse prefill scoring, block Hadamard `oQ4h` and non-64 MoE prefill (`0.0.14`)
+
+All measurements below ran on the `0.0.14` release binary on Apple M5 Ultra
+(`256 GiB`, `0.0 MiB` host swap delta across every cell and suite), after
+passing `32` explicit native C++20 GPU test invocations (including `native_oqh_fwht`,
+`native_1m_qsa_turbo --prefill --tiled` under both default TF32 and
+`MLX_ENABLE_TF32=0`, `native_flash_batch_qsa`, `native_flash_batch_mtp seg`, and
+`native_flash_prefill_moe` reuse/verify/rows checks), both Python suites
+(`tests/` and `tools/`), and all `25` Rust release test suites under `-D warnings`.
+
+- **M5 NAX sparse QSA prefill index scoring (`native/qsa_block_keys.hpp`, `native/qsa_native.hpp`, `src/session_cache.rs`):**
+  On M5 NAX GPUs with TF32 enabled, QSA prefill block scoring above `2,051`
+  tokens runs a TF32 NAX matrix kernel that is bit-exact (`0 ULP`) against stock
+  `mx::matmul` (`0/266,240,000` element mismatches at `1,024 x 260,000`), replacing
+  the FP32 simdgroup scorer used in `0.0.13`. Because TF32 rounding can alter
+  near-tie block order relative to `0.0.13`, greedy outputs on prompts longer
+  than `2,051` tokens may differ from `0.0.13` while remaining deterministic and
+  reproducible within `0.0.14`. Context snapshots isolate this dialect under
+  epoch `v2-nax` (legacy `v1` snapshots miss cleanly and rewrite under `v2-nax`).
+  Setting `MLX_ENABLE_TF32=0` restores the `0.0.13` FP32 simdgroup scorer: on
+  real `Qwen4-35B-A3B` `8K W=4` (`128` tokens per lane), `0.0.13` and `0.0.14`
+  under `MLX_ENABLE_TF32=0` matched across all `4/4` lanes and `512/512` raw
+  `u32` token IDs (`380.08` vs `379.17 tok/s`, `PP 9,962.2` vs `9,969.9 tok/s`,
+  `0.0 MiB` swap).
+- **Block Hadamard `oQ4h` Phase 3a and Phase 2 (`src/oqh.rs`, `native/oqh_fwht.hpp`, `native/flash_decode_moe.hpp`, `native/flash_prefill_seg.hpp`):**
+  Loads and accelerates MLX checkpoints with `"omlx_oqh"` version 1 block
+  Walsh-Hadamard rotated routed experts (5-bit and 6-bit packed kernels, `g32`
+  to `g128`, decoupled down-projection geometry, and multi-profile prefill
+  prewarm). On real Hugging Face `pedroberaldo/Qwen4-35B-A3B-oQ4h-fp16-mtp`
+  (`33.6 GiB`, `0.0 MiB` swap), Phase 2 lifts `8K W=1` (`256` tokens) from
+  `128.66` to `160.19 tok/s` (`+24.5%`, active `128.80` to `160.43`), lifts
+  `8K W=4` (`128` tokens) from `319.00` to `372.86 tok/s` (`+16.9%`, active
+  `321.22` to `375.92`), lifts steady prefill by `+6.3%` to `+6.9%` (`9,287.5`
+  to `9,869.5` at `W=1`, `9,172.3` to `9,807.9` at `W=4`), and cuts first-request
+  cold prefill latency penalty from `+1,160 ms` (`W=1`) and `+640 ms` (`W=4`) to
+  `+26.6 ms` and `+28.4 ms`, with `4/4` raw `u32` parity. On non-rotated `oQ4e`
+  `8K` interleaved ABBA runs, `Flash-Next` decode is unchanged (`+0.20%` at `W=1`,
+  `0.00%` at `W=4`), `Qwen4-35B-A3B` `W=4` is within noise (`-0.57%`), and
+  `Qwen4-35B-A3B` `W=1` shows an unattributed `-0.56%` decode residual (`164.50`
+  to `163.58 tok/s`) offset in wall time by the `+0.9%` prefill gain.
+- **Non-64-aligned MoE prefill and sparse prewarm (`native/flash_prefill_moe.hpp`, `native/flash_batch_qsa.hpp`, `native/qsa_block_keys.hpp`):**
+  Relaxes `flash_prefill_moe` to cover non-64-aligned row counts above `1,024`
+  (`0 ULP` raw parity) and extends load-time sparse prewarm. Warm process load
+  time stays flat (`Qwen4-35B-A3B` `1.939` to `1.957s`, `Qwen3.8-Flash-Next`
+  `12.119` to `12.240s`, `+0.00 GiB` MLX peak), `Flash-Next` first-request TTFT
+  drops by `21` to `28 ms`, and `3,438`-token non-power-of-two prefill improves
+  by `+6.3%` cold / `+9.1%` warm on `Qwen4-35B-A3B` and `+12.1%` cold / `+12.5%`
+  warm on `Qwen3.8-Flash-Next`.
+- **Same-version `0.0.14` scaling curves (`8K` to `1M` plus non-power-of-two `3,438` and `23,918` checkpoints, `0.0 MiB` swap delta per cell):**
+  `8K` to `512K` use exact power-of-two lengths `8,192..524,288` to stay paired
+  with the cached `oMLX` and `inferd` curve stops, while `3,438` and `23,918`
+  verify non-power-of-two prompt lengths. Single-session `W=1` decode swings
+  between `0.0.13` and `0.0.14` (such as `Qwen4 8K W=1` `211.91` to `293.61` and
+  `Flash-Next 1M W=1` `156.00` to `146.52`, where verified tick count moved from
+  `33` to `35` on identical greedy output text) reflect single-prompt speculative
+  draft trajectory variance rather than decode-kernel speedup or regression.
+
+### `Qwen4-35B-A3B` (`3,438` to `1M`, `0.0.14` release build)
+
+| Context | W | Input tokens | Prefill tok/s | TG union (timed active) | Peak GiB | Lane 0 digest |
+| --- | --: | --: | --: | --: | --: | --- |
+| 3438 | 1 | `3,438` | 10,002.1 | 241.29 (243.53) | 35.06 | `b7ef8afa5386da89` |
+| 8K | 1 | `8,192` | 10,110.9 | 293.61 (295.70) | 35.06 | `3247e056022faa9e` |
+| 23918 | 1 | `23,918` | 9,891.9 | 274.55 (280.33) | 36.77 | `c22d99e77cf1992b` |
+| 32K | 1 | `32,768` | 9,910.8 | 216.49 (219.30) | 35.76 | `df7694ee5d0cd97e` |
+| 64K | 1 | `65,536` | 9,739.5 | 220.05 (224.21) | 38.06 | `2f9a34aebf35cc88` |
+| 128K | 1 | `131,072` | 9,423.7 | 211.76 (220.22) | 43.96 | `95d307568f177ac9` |
+| 256K | 1 | `262,144` | 8,936.7 | 279.46 (299.03) | 46.92 | `ac26f3474a578144` |
+| 512K | 1 | `524,288` | 8,136.0 | 221.73 (233.18) | 52.58 | `bb870ee44a2f88f4` |
+| 1M | 1 | `1,040,000` | **6,934.9** | 235.27 (248.74) | 64.07 | `e78b386b58f1f1c3` |
+| 8K | 4 | `8,192` | 9,959.5 | 353.01 (356.08) | 37.24 | `a04472413a1965a0` |
+| 32K | 4 | `32,768` | 9,867.0 | 349.67 (353.13) | 39.78 | `bc451be7834cf798` |
+| 64K | 4 | `65,536` | 9,714.2 | 350.48 (357.18) | 44.20 | `018218c32e21045d` |
+| 128K | 4 | `131,072` | 9,358.4 | 342.94 (352.13) | 53.37 | `4cd7219066059ce9` |
+| 256K | 4 | `262,144` | 8,603.7 | 315.51 (327.82) | 64.10 | `7f984cbbb805cb79` |
+| 512K | 4 | `524,288` | 7,468.7 | 321.48 (334.79) | 86.94 | `b179b2036dd093a5` |
+| 1M | 4 | `1,040,000` | **6,082.2** | **314.28** (320.10) | 131.70 | `e78b386b58f1f1c3` |
+
+### `Qwen3.8-Flash-Next` (`3,438` to `1M`, `0.0.14` release build)
+
+| Context | W | Input tokens | Prefill tok/s | TG union (timed active) | Peak GiB | Lane 0 digest |
+| --- | --: | --: | --: | --: | --: | --- |
+| 3438 | 1 | `3,438` | 4,693.0 | 129.48 (130.06) | 102.04 | `b931af2dcada3b31` |
+| 8K | 1 | `8,192` | 5,175.6 | 122.84 (123.42) | 103.36 | `ad3ceff4b75030f1` |
+| 23918 | 1 | `23,918` | 4,994.2 | 122.09 (123.13) | 107.79 | `b906dde53eb0f649` |
+| 32K | 1 | `32,768` | 5,145.6 | 122.64 (123.59) | 105.02 | `917768434e1b2689` |
+| 64K | 1 | `65,536` | 5,098.8 | 124.76 (126.20) | 107.20 | `1262778cc0f4ea90` |
+| 128K | 1 | `131,072` | 4,994.2 | 121.00 (121.99) | 111.94 | `6bf0b8da4eee1582` |
+| 256K | 1 | `262,144` | 4,832.8 | 119.84 (120.75) | 115.29 | `9815f9454feb5e22` |
+| 512K | 1 | `524,288` | 4,551.1 | 127.13 (129.02) | 121.99 | `d232a404d6624112` |
+| 1M | 1 | `998,000` | **4,115.7** | 146.52 (148.03) | 134.11 | `0a5e6a543513a874` |
+| 8K | 4 | `8,192` | 4,738.5 | 201.80 (202.78) | 105.74 | `affd932d1541274d` |
+| 32K | 4 | `32,768` | 4,730.6 | 194.71 (196.18) | 108.37 | `330b6e7052596c56` |
+| 64K | 4 | `65,536` | 4,690.5 | 191.66 (193.36) | 113.36 | `786dca2af28b0e1d` |
+| 128K | 4 | `131,072` | 4,604.7 | 182.99 (184.55) | 121.62 | `b2cad4bd56d9a707` |
+| 256K | 4 | `262,144` | 4,463.1 | 180.17 (183.54) | 134.82 | `c9018baf19a68315` |
+| 512K | 4 | `524,288` | 4,217.7 | 171.74 (176.63) | 161.56 | `95e6563eacbdd003` |
+| 1M | 4 | `998,000` | **3,833.9** | 169.61 (178.42) | 210.18 | `0a5e6a543513a874` |
+
+  Note on `Qwen3.8-Flash-Next 1M W=4` (`0.0.14`): the other `31` cells above
+  ran sequentially in one sweep, while this `1M W=4` row (the sole cell whose
+  `202.30 GiB` MLX peak exceeds the `188 GiB` default Metal wired budget) is a
+  standalone run with zero environment overrides on the identical `0.0.14`
+  release binary (`3,833.9 tok/s` prefill, `169.61` union, `178.42` timed
+  active, `41.07 ms/tick`, `4/4` bit-identical text and `ticks=[0, 3, 0, 5, 64]`,
+  `0.0 MiB` swap). Inside the sequential sweep right after `512K W=4`, the same
+  binary and trajectory recorded `3,829.8 tok/s` prefill and `149.72` union
+  (`158.30` active), an in-matrix dip that did not reproduce in standalone runs
+  (cause unattributed, with standalone diagnostic runs on the same binary
+  measuring `3,832.5` prefill / `168.06` union / `177.67` active at `128`
+  tokens and `3,834.5` prefill / `175.45` union / `177.09` active at `512`
+  tokens). Because `0.0.13` only ran this cell in-matrix (`3,236.9` prefill,
+  `161.06` union), no standalone decode delta against `0.0.13` is claimed, while
+  the `+18.4%` prefill gain reproduced consistently across all four runs.
+
+- **Unified five-family `4/4`-lane `--precision exact` raw `u32` Gate 2 (`0.0.14` release binary, `0.0 MiB` swap delta):**
+  All `20/20` lanes (`128` generated tokens per lane, `2,560` raw `u32` token
+  IDs total) matched their separate `W=1` raw `u32` token ID sequences
+  identically:
+  - `Qwen4-35B-A3B`: `W=4` `200.39` union (`211.36` timed active, `ticks=[0, 254, 127, 0, 0]`, `35.04 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-Flash-Next`: `W=4` `165.72` union (`198.20` timed active, `ticks=[0, 20, 24, 0, 110]`, `100.70 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-27B`: `W=4` `89.96` union (`97.26` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.40 GiB`), `4/4` raw `u32` match.
+  - `GLM-5.3-Flash`: `W=4` `50.57` union (`53.61` timed active on cold first-load run after 1M sweep, `W=1` warm `56.67`, `ticks=[0, 254, 127, 0, 0]`, `172.52 GiB`), `4/4` raw `u32` match.
+  - `DeepSeek-V4.1-Flash`: `W=4` `61.58` union (`84.37` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.79 GiB`), `4/4` raw `u32` match.
 
 ## Third-party attribution
 

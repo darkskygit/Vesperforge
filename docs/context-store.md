@@ -47,7 +47,9 @@ recurrent states, convolution tails, unfinished blocks, PLE token history,
 logical lengths, buffer capacities and the MTP head inputs. An anchor larger
 than one payload splits into parts keyed by part index. The key domain covers
 the source checkpoint fingerprint, the effective post-load weight and
-conversion layout fingerprint, the prefill precision plan, the prefill chunk
+conversion layout fingerprint, the host snapshot dialect epoch (`v2-nax` on
+NAX GPUs with TF32 enabled, `v2-non-nax` on non-NAX GPUs or when
+`MLX_ENABLE_TF32=0`), the prefill precision plan, the prefill chunk
 schedule, whether the MTP head runs and whether a multi-lane cohort shaped the
 state (`ragged`). DeepSeek-V4.1 keys also cover a prefill version, so snapshots
 from releases that shared `exact` prefill chunks between lanes are never read.

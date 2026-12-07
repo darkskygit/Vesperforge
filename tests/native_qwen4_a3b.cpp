@@ -335,6 +335,9 @@ void k3_prefill(const Geo& g) {
     unsetenv("VESPERFORGE_FLASH_MOE_EPILOGUE");
     unsetenv("VESPERFORGE_FLASH_PREFILL_SEG");
     model.prefill_gate_up = vf::flash_prefill_moe::available(g.hidden, g.inner);
+    if (model.prefill_gate_up) {
+        vf::flash_prefill_seg::prewarm(model.weights, "layer.mlp.switch_mlp", g.hidden, model.top_k);
+    }
     const auto calls = vf::flash_prefill_moe::usage.calls;
     const auto seg_calls = vf::flash_prefill_seg::usage.calls;
     const auto combines = vf::flash_moe_epilogue::usage.combine_calls;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from oMLX v0.8.4 (bc55984ab090682c2ea90876f5e64afe5cfd67a4)
-// qwen4_exp/qsa_nax.py for non-NAX simdgroup_matrix<float, 8, 8>.
+// qwen4_exp/qsa_nax.py (SHA-256 a9329b45bcff249297c902b83c919488aeda4a820125ce983bae99d1373b8857)
+// for non-NAX simdgroup_matrix<float, 8, 8>.
 // Reduction order differs from upstream: four 64-dim simdgroups accumulate
 // partial QK scores in fixed 0..3 order before the FP32 online softmax and PV pass.
 #pragma once

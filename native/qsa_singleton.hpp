@@ -1,5 +1,6 @@
 #pragma once
 
+#include "device_verdicts.hpp"
 #include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
@@ -130,9 +131,9 @@ inline bool probe_exact(const Array& ids, int blocks, int tail) {
 inline int qualified_keep(int per, int tail = 3) {
     (void)tail;
     using KernelKey = std::tuple<mx::Device, int>;
-    static thread_local std::map<KernelKey, int> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), per}, -1);
-    if (fresh) {
+    static DeviceVerdicts<KernelKey, int> qualified;
+    return qualified.get({mx::default_device(), per}, [&]() -> int {
+        int verdict = -1;
         // Equal scores also exercise stable tie ranking in the upper half of PER,
         // and probe_tail = 3 exercises the runtime tail write path.
         constexpr int probe_tail = 3;
@@ -142,14 +143,14 @@ inline int qualified_keep(int per, int tail = 3) {
                 auto probe = select(mx::zeros({4, 1, probe_blocks}, mx::float32), per, keep, probe_tail);
                 mx::eval(probe);
                 if (probe_exact(probe, probe_blocks, probe_tail)) {
-                    entry->second = keep;
+                    verdict = keep;
                     break;
                 }
             } catch (const std::exception&) {
             }
         }
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 inline std::optional<Array> tokens(const Array& head_scores, int key_tokens) {
@@ -205,48 +206,47 @@ inline bool pair_enabled() {
 }
 
 inline bool pair_scores_qualified() {
-    static thread_local std::map<mx::Device, bool> qualified;
+    static DeviceVerdicts<mx::Device, bool> qualified;
     const auto device = mx::default_device();
-    auto [entry, fresh] = qualified.try_emplace(device, false);
-    if (!fresh) {
-        return entry->second;
-    }
-    try {
-        const auto stream = mx::new_stream(device);
-        uint64_t seed = 0x5eed;
-        auto full_keys = mx::random::normal({65536, 128}, mx::float32, 0.0f, 1.0f,
-                                            mx::random::key(seed++), stream);
-        std::vector<Array> checks;
-        for (const int blocks : {600, 4097, 32769, 50098, 65536}) {
-            auto queries = mx::astype(
-                mx::random::normal({2, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++), stream),
-                mx::bfloat16, stream);
-            auto keys = blocks == 65536 ? full_keys : mx::slice(full_keys, {0, 0}, {blocks, 128}, stream);
-            auto pair = mx::reshape(pair_head_scores(queries, keys, stream), {2, 4, 1, blocks}, stream);
-            for (int r = 0; r < 2; ++r) {
-                // Row 0 of a verify pair may see one block less than the shared matrix.
-                const int visible = blocks - (r == 0 ? 1 : 0);
-                auto row_q = mx::slice(queries, {r, 0, 0}, {r + 1, 4, 128}, stream);
-                auto row_k = mx::slice(keys, {0, 0}, {visible, 128}, stream);
-                auto expected = row_head_scores(row_q, row_k, stream);
-                auto got = mx::slice(mx::reshape(mx::slice(pair, {r, 0, 0, 0}, {r + 1, 4, 1, blocks}, stream),
-                                                 {4, 1, blocks}, stream),
-                                     {0, 0, 0}, {4, 1, visible}, stream);
-                // Bitwise: compare the raw words, so -0/+0 and NaN payloads count too.
-                checks.push_back(mx::array_equal(mx::view(expected, mx::uint32, stream),
-                                                 mx::view(got, mx::uint32, stream), false, stream));
+    return qualified.get(device, [&]() -> bool {
+        bool verdict = false;
+        try {
+            const auto stream = mx::new_stream(device);
+            uint64_t seed = 0x5eed;
+            auto full_keys = mx::random::normal({65536, 128}, mx::float32, 0.0f, 1.0f,
+                                                mx::random::key(seed++), stream);
+            std::vector<Array> checks;
+            for (const int blocks : {600, 4097, 32769, 50098, 65536}) {
+                auto queries = mx::astype(
+                    mx::random::normal({2, 4, 128}, mx::float32, 0.0f, 1.0f, mx::random::key(seed++), stream),
+                    mx::bfloat16, stream);
+                auto keys = blocks == 65536 ? full_keys : mx::slice(full_keys, {0, 0}, {blocks, 128}, stream);
+                auto pair = mx::reshape(pair_head_scores(queries, keys, stream), {2, 4, 1, blocks}, stream);
+                for (int r = 0; r < 2; ++r) {
+                    // Row 0 of a verify pair may see one block less than the shared matrix.
+                    const int visible = blocks - (r == 0 ? 1 : 0);
+                    auto row_q = mx::slice(queries, {r, 0, 0}, {r + 1, 4, 128}, stream);
+                    auto row_k = mx::slice(keys, {0, 0}, {visible, 128}, stream);
+                    auto expected = row_head_scores(row_q, row_k, stream);
+                    auto got = mx::slice(mx::reshape(mx::slice(pair, {r, 0, 0, 0}, {r + 1, 4, 1, blocks}, stream),
+                                                     {4, 1, blocks}, stream),
+                                         {0, 0, 0}, {4, 1, visible}, stream);
+                    // Bitwise: compare the raw words, so -0/+0 and NaN payloads count too.
+                    checks.push_back(mx::array_equal(mx::view(expected, mx::uint32, stream),
+                                                     mx::view(got, mx::uint32, stream), false, stream));
+                }
             }
+            mx::eval(checks);
+            bool same = true;
+            for (const auto& ok : checks) {
+                same &= ok.item<bool>();
+            }
+            verdict = same;
+        } catch (const std::exception&) {
+            verdict = false;
         }
-        mx::eval(checks);
-        bool same = true;
-        for (const auto& ok : checks) {
-            same &= ok.item<bool>();
-        }
-        entry->second = same;
-    } catch (const std::exception&) {
-        entry->second = false;
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 // Register budget of the two-row selector for PER, or -1: it must launch
@@ -255,9 +255,9 @@ inline int qualified_pair_keep(int per, int tail0 = 2, int tail1 = 3) {
     (void)tail0;
     (void)tail1;
     using KernelKey = std::tuple<mx::Device, int>;
-    static thread_local std::map<KernelKey, int> qualified;
-    auto [entry, fresh] = qualified.try_emplace({mx::default_device(), per}, -1);
-    if (fresh) {
+    static DeviceVerdicts<KernelKey, int> qualified;
+    return qualified.get({mx::default_device(), per}, [&]() -> int {
+        int verdict = -1;
         constexpr int p_tail0 = 2, p_tail1 = 3;
         const int probe_blocks = std::max(514, (per / 2) * threads + 2);
         const int32_t counts[] = {probe_blocks - 1, probe_blocks, p_tail0, p_tail1};
@@ -268,14 +268,14 @@ inline int qualified_pair_keep(int per, int tail0 = 2, int tail1 = 3) {
                 mx::eval(probe);
                 if (probe_exact(probe[0], probe_blocks - 1, p_tail0) &&
                     probe_exact(probe[1], probe_blocks, p_tail1)) {
-                    entry->second = keep;
+                    verdict = keep;
                     break;
                 }
             } catch (const std::exception&) {
             }
         }
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 // Selected tokens of two verify rows: row r sees blocks [0, blocks[r]) of `keys`
@@ -373,34 +373,33 @@ inline Array topk_picks(const Array& score, mx::StreamOrDevice stream = {}) {
 }
 
 inline bool topk_qualified() {
-    static thread_local std::map<mx::Device, bool> qualified;
+    static DeviceVerdicts<mx::Device, bool> qualified;
     const auto device = mx::default_device();
-    auto [entry, fresh] = qualified.try_emplace(device, false);
-    if (!fresh) {
-        return entry->second;
-    }
-    try {
-        // Few distinct values put many equal scores across the 512 boundary, at a
-        // size below and above the single-threadgroup selector limit.
-        const auto stream = mx::new_stream(device);
-        bool same = true;
-        for (const int blocks : {1031, threads * 32 + 4099}) {
-            auto ids = mx::arange(blocks, mx::uint32, stream);
-            auto buckets = mx::remainder(mx::multiply(ids, Array(7919u), stream), Array(13u), stream);
-            auto score = mx::reshape(mx::astype(buckets, mx::float32, stream), {1, blocks}, stream);
-            auto equal = mx::array_equal(topk_picks(score, stream), portable_picks(score, 512, stream),
-                                         false, stream);
-            auto flat = mx::zeros({1, blocks}, mx::float32, stream);
-            auto equal_flat = mx::array_equal(topk_picks(flat, stream), portable_picks(flat, 512, stream),
-                                              false, stream);
-            mx::eval(equal, equal_flat);
-            same &= equal.item<bool>() && equal_flat.item<bool>();
+    return qualified.get(device, [&]() -> bool {
+        bool verdict = false;
+        try {
+            // Few distinct values put many equal scores across the 512 boundary, at a
+            // size below and above the single-threadgroup selector limit.
+            const auto stream = mx::new_stream(device);
+            bool same = true;
+            for (const int blocks : {1031, threads * 32 + 4099}) {
+                auto ids = mx::arange(blocks, mx::uint32, stream);
+                auto buckets = mx::remainder(mx::multiply(ids, Array(7919u), stream), Array(13u), stream);
+                auto score = mx::reshape(mx::astype(buckets, mx::float32, stream), {1, blocks}, stream);
+                auto equal = mx::array_equal(topk_picks(score, stream), portable_picks(score, 512, stream),
+                                             false, stream);
+                auto flat = mx::zeros({1, blocks}, mx::float32, stream);
+                auto equal_flat = mx::array_equal(topk_picks(flat, stream), portable_picks(flat, 512, stream),
+                                                  false, stream);
+                mx::eval(equal, equal_flat);
+                same &= equal.item<bool>() && equal_flat.item<bool>();
+            }
+            verdict = same;
+        } catch (const std::exception&) {
+            verdict = false;
         }
-        entry->second = same;
-    } catch (const std::exception&) {
-        entry->second = false;
-    }
-    return entry->second;
+        return verdict;
+    });
 }
 
 // Ascending int32 block ids [rows, 512] of the best blocks of FP32 `score` [rows, blocks].

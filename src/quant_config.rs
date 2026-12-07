@@ -5,6 +5,10 @@
 //! [`Quantization`]. Formats that MLX runs as stored (`affine`, `mxfp4`, `nvfp4`, `mxfp8`)
 //! load directly. Formats that it cannot run (`fp8`, `awq`, `gptq`) name a [`Source`] that
 //! `quant_convert` turns into MLX tensors while the model loads.
+//!
+//! A top-level `"omlx_oqh"` object lists routed expert banks whose input columns are rotated
+//! by a signed block Walsh-Hadamard transform ([`OqhConfig`]). Their affine layouts become
+//! overrides, and the loader reads their signs.
 
 use std::collections::BTreeMap;
 
@@ -116,6 +120,88 @@ impl Source {
     }
 }
 
+/// One rotated projection of `"omlx_oqh"`: affine `bits` in groups of `group_size`, with
+/// input columns rotated in blocks of `block`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OqhTensor {
+    pub bits: i32,
+    pub block: i32,
+    pub group_size: i32,
+}
+
+/// The rotated projections of a checkpoint, by tensor prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OqhConfig {
+    pub tensors: BTreeMap<String, OqhTensor>,
+}
+
+impl OqhConfig {
+    /// Parse `"omlx_oqh"` version 1. Only routed expert banks
+    /// (`<mlp>.switch_mlp.{gate,up,down}_proj`) with affine groups load. Any other key,
+    /// version, tensor kind or layout is an error.
+    fn parse(value: &Value) -> Result<Self, String> {
+        let object = value.as_object().ok_or("\"omlx_oqh\" must be an object")?;
+        if let Some(key) = object.keys().find(|key| !matches!(key.as_str(), "version" | "tensors")) {
+            return Err(format!("unknown \"omlx_oqh\" field {key:?}"));
+        }
+        match object.get("version") {
+            Some(version) if version.as_i64() == Some(1) => {}
+            Some(version) => return Err(format!("unsupported \"omlx_oqh\" version {version}")),
+            None => return Err("\"omlx_oqh\" needs a version".into()),
+        }
+        let entries = object
+            .get("tensors")
+            .and_then(Value::as_object)
+            .ok_or("\"omlx_oqh\" needs a tensors object")?;
+        let mut tensors = BTreeMap::new();
+        for (prefix, entry) in entries {
+            let fields = entry
+                .as_object()
+                .ok_or_else(|| format!("invalid rotated tensor entry {prefix}"))?;
+            if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "bits" | "block" | "group_size")) {
+                return Err(format!("unknown field {key:?} in rotated tensor {prefix}"));
+            }
+            let field = |key: &str| match fields.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_i64()
+                    .and_then(|value| i32::try_from(value).ok())
+                    .map(Some)
+                    .ok_or_else(|| format!("invalid {key} in rotated tensor {prefix}")),
+            };
+            let bits = field("bits")?.ok_or_else(|| format!("rotated tensor {prefix} needs bits"))?;
+            let block = field("block")?.ok_or_else(|| format!("rotated tensor {prefix} needs block"))?;
+            if !matches!(block, 128 | 256) {
+                return Err(format!("unsupported rotation block {block} in {prefix}"));
+            }
+            if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) {
+                return Err(format!("unsupported rotated width {bits} in {prefix}"));
+            }
+            let group_size = field("group_size")?.ok_or_else(|| {
+                format!("rotated tensor {prefix} uses per-row scales, which are not supported")
+            })?;
+            if !matches!(group_size, 32 | 64 | 128) {
+                return Err(format!("unsupported rotated group size {group_size} in {prefix}"));
+            }
+            if !is_routed_bank_projection(prefix) {
+                return Err(format!("rotated tensor {prefix} is not a routed expert projection"));
+            }
+            tensors.insert(prefix.clone(), OqhTensor { bits, block, group_size });
+        }
+        Ok(Self { tensors })
+    }
+}
+
+/// `<mlp>.switch_mlp.gate_proj`, `up_proj` or `down_proj`.
+fn is_routed_bank_projection(prefix: &str) -> bool {
+    ["gate_proj", "up_proj", "down_proj"].iter().any(|projection| {
+        prefix
+            .strip_suffix(projection)
+            .and_then(|head| head.strip_suffix(".switch_mlp."))
+            .is_some_and(|head| !head.is_empty())
+    })
+}
+
 /// Quantization settings of one checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Quantization {
@@ -126,6 +212,8 @@ pub struct Quantization {
     pub source: Source,
     /// Hugging Face modules that the quantizer left in floating point.
     pub keep_float: Vec<String>,
+    /// Rotated routed expert banks (`"omlx_oqh"`).
+    pub oqh: Option<OqhConfig>,
 }
 
 impl Default for Quantization {
@@ -135,21 +223,49 @@ impl Default for Quantization {
             overrides: BTreeMap::new(),
             source: Source::Mlx,
             keep_float: Vec::new(),
+            oqh: None,
         }
     }
 }
 
 impl Quantization {
-    /// Read `"quantization"` (MLX) or else `"quantization_config"` (Hugging Face or MLX).
+    /// Read `"quantization"` (MLX) or else `"quantization_config"` (Hugging Face or MLX),
+    /// and the rotated banks of `"omlx_oqh"`.
     pub fn from_config(raw: &Value) -> Result<Self, String> {
-        if let Some(mlx) = raw.get("quantization") {
-            return Self::mlx(mlx);
+        let mut quantization = if let Some(mlx) = raw.get("quantization") {
+            Self::mlx(mlx)?
+        } else {
+            match raw.get("quantization_config") {
+                None | Some(Value::Null) => Self::default(),
+                Some(hf) if hf.get("quant_method").is_some() => Self::hugging_face(hf)?,
+                Some(mlx) => Self::mlx(mlx)?,
+            }
+        };
+        if let Some(oqh) = raw.get("omlx_oqh") {
+            quantization.add_oqh(OqhConfig::parse(oqh)?)?;
         }
-        match raw.get("quantization_config") {
-            None | Some(Value::Null) => Ok(Self::default()),
-            Some(hf) if hf.get("quant_method").is_some() => Self::hugging_face(hf),
-            Some(mlx) => Self::mlx(mlx),
+        Ok(quantization)
+    }
+
+    /// Give every rotated projection its affine layout. A rotated checkpoint stores MLX
+    /// tensors, and its `"quantization"` table must not name a rotated projection differently.
+    fn add_oqh(&mut self, oqh: OqhConfig) -> Result<(), String> {
+        if self.source != Source::Mlx {
+            return Err("rotated expert banks need MLX tensors".into());
         }
+        for (prefix, tensor) in &oqh.tensors {
+            let spec = QuantSpec::affine(tensor.group_size, tensor.bits);
+            match self.overrides.get(prefix) {
+                Some(existing) if *existing != Some(spec) => {
+                    return Err(format!("{prefix} has two quantization entries"));
+                }
+                _ => {
+                    self.overrides.insert(prefix.clone(), Some(spec));
+                }
+            }
+        }
+        self.oqh = Some(oqh);
+        Ok(())
     }
 
     fn mlx(value: &Value) -> Result<Self, String> {
@@ -182,6 +298,7 @@ impl Quantization {
             overrides,
             source: Source::Mlx,
             keep_float: Vec::new(),
+            oqh: None,
         })
     }
 
@@ -294,7 +411,7 @@ impl Quantization {
         if let Some(defaults) = &defaults {
             defaults.validate()?;
         }
-        Ok(Self { defaults, overrides: BTreeMap::new(), source, keep_float })
+        Ok(Self { defaults, overrides: BTreeMap::new(), source, keep_float, oqh: None })
     }
 
     /// Layout of the packed tensor `prefix`: the exact override, else the override of the
@@ -576,6 +693,88 @@ mod tests {
         assert!(mixed
             .packed_layouts(["e.experts.0.up_proj.scales", "e.experts.1.up_proj.scales"])
             .is_err());
+    }
+
+    const L0: &str = "language_model.model.layers.0.mlp.switch_mlp";
+
+    fn rotated(tensors: Value) -> Value {
+        json!({
+            "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+            "omlx_oqh": {"version": 1, "tensors": tensors},
+        })
+    }
+
+    #[test]
+    fn quant_config_reads_rotated_expert_banks() {
+        let q = parse(rotated(json!({
+            format!("{L0}.gate_proj"): {"bits": 4, "block": 256, "group_size": 128},
+            format!("{L0}.up_proj"): {"bits": 4, "block": 256, "group_size": 128},
+            format!("{L0}.down_proj"): {"bits": 5, "block": 256, "group_size": 128},
+            "model.layers.3.mlp.switch_mlp.down_proj": {"bits": 6, "block": 128, "group_size": 64},
+        })));
+        let oqh = q.oqh.as_ref().unwrap();
+        assert_eq!(oqh.tensors.len(), 4);
+        assert_eq!(
+            oqh.tensors[&format!("{L0}.down_proj")],
+            OqhTensor { bits: 5, block: 256, group_size: 128 }
+        );
+        assert_eq!(q.resolve(&format!("{L0}.gate_proj")), Some(QuantSpec::affine(128, 4)));
+        assert_eq!(q.resolve(&format!("{L0}.down_proj")), Some(QuantSpec::affine(128, 5)));
+        assert_eq!(q.resolve("model.layers.3.mlp.switch_mlp.down_proj"), Some(QuantSpec::affine(64, 6)));
+        // The MTP head, the shared expert and the router keep their own layouts.
+        assert_eq!(q.resolve("mtp.layers.0.mlp.switch_mlp.gate_proj"), q.defaults);
+        assert_eq!(q.resolve("language_model.model.layers.0.mlp.shared_expert.gate_proj"), q.defaults);
+        let layouts = q
+            .packed_layouts([format!("{L0}.down_proj.scales").as_str(), "mtp.layers.0.mlp.switch_mlp.down_proj.scales"])
+            .unwrap();
+        assert_eq!(layouts[&format!("{L0}.down_proj")], QuantSpec::affine(128, 5));
+        assert_eq!(layouts["mtp.layers.0.mlp.switch_mlp.down_proj"], QuantSpec::affine(64, 4));
+        assert_eq!(parse(json!({"quantization": {"group_size": 64, "bits": 4}})).oqh, None);
+    }
+
+    #[test]
+    fn quant_config_rejects_invalid_rotated_banks() {
+        let gate = format!("{L0}.gate_proj");
+        let entry = |fields: Value| rotated(json!({gate.clone(): fields}));
+        let good = json!({"bits": 4, "block": 256, "group_size": 128});
+        let mut cases = vec![
+            ("version 2", json!({"quantization": {"group_size": 64, "bits": 4},
+                "omlx_oqh": {"version": 2, "tensors": {}}})),
+            ("no version", json!({"quantization": {"group_size": 64, "bits": 4},
+                "omlx_oqh": {"tensors": {}}})),
+            ("string version", json!({"quantization": {"group_size": 64, "bits": 4},
+                "omlx_oqh": {"version": "1", "tensors": {}}})),
+            ("unknown field", json!({"quantization": {"group_size": 64, "bits": 4},
+                "omlx_oqh": {"version": 1, "tensors": {}, "order": 0}})),
+            ("no tensors", json!({"quantization": {"group_size": 64, "bits": 4},
+                "omlx_oqh": {"version": 1}})),
+            ("block 64", entry(json!({"bits": 4, "block": 64, "group_size": 128}))),
+            ("block 512", entry(json!({"bits": 4, "block": 512, "group_size": 128}))),
+            ("bits 7", entry(json!({"bits": 7, "block": 256, "group_size": 128}))),
+            ("row scales", entry(json!({"bits": 3, "block": 256}))),
+            ("group 256", entry(json!({"bits": 4, "block": 256, "group_size": 256}))),
+            ("entry field", entry(json!({"bits": 4, "block": 256, "group_size": 128, "rscale": true}))),
+            ("dense projection", rotated(json!({
+                "language_model.model.layers.0.self_attn.q_proj": good.clone()}))),
+            ("dense MLP", rotated(json!({"language_model.model.layers.0.mlp.gate_proj": good.clone()}))),
+            ("shared expert", rotated(json!({
+                "language_model.model.layers.0.mlp.shared_expert.gate_proj": good.clone()}))),
+            ("bank only", rotated(json!({L0: good.clone()}))),
+            ("conflicting entry", json!({
+                "quantization": {"group_size": 64, "bits": 4, gate.clone(): {"group_size": 64, "bits": 4}},
+                "omlx_oqh": {"version": 1, "tensors": {gate.clone(): good.clone()}}})),
+            ("converted source", json!({
+                "quantization_config": {"quant_method": "awq", "bits": 4, "group_size": 128},
+                "omlx_oqh": {"version": 1, "tensors": {gate.clone(): good.clone()}}})),
+        ];
+        cases.push(("not an object", json!({"omlx_oqh": [1]})));
+        for (label, raw) in cases {
+            assert!(Quantization::from_config(&raw).is_err(), "{label}: {raw}");
+        }
+        let same = json!({
+            "quantization": {"group_size": 64, "bits": 4, gate.clone(): {"group_size": 128, "bits": 4}},
+            "omlx_oqh": {"version": 1, "tensors": {gate.clone(): good}}});
+        assert!(Quantization::from_config(&same).is_ok());
     }
 
     #[test]

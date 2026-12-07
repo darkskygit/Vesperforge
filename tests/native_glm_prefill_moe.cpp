@@ -134,8 +134,7 @@ int run_verify(int rows, int experts) {
 
     // 2. End-to-end vf::glm53::moe comparison across ablation flags.
     vf::glm_decode_moe::State state;
-    auto run_moe = [&](const char* lhs, const char* gate_up, const char* compiled, const char* ws) {
-        set_flag("VESPERFORGE_GLM_MOE_LHS_INDICES", lhs);
+    auto run_moe = [&](const char* gate_up, const char* compiled, const char* ws) {
         set_flag("VESPERFORGE_GLM_PREFILL_GATE_UP", gate_up);
         set_flag("VESPERFORGE_GLM_COMPILED_MOE_ACT", compiled);
         set_flag("VESPERFORGE_GLM_MOE_WEIGHTED_SUM", ws);
@@ -145,13 +144,12 @@ int run_verify(int rows, int experts) {
         return out;
     };
 
-    const auto baseline = run_moe("0", "0", "0", "0");
-    const auto lhs_compiled = run_moe("1", "0", "1", "0");
-    const auto nax_fused = run_moe("1", "1", "1", "0");
-    const auto full_fused = run_moe("1", "1", "1", "1");
+    const auto baseline = run_moe("0", "0", "0");
+    const auto compiled_only = run_moe("0", "1", "0");
+    const auto nax_fused = run_moe("1", "1", "0");
+    const auto full_fused = run_moe("1", "1", "1");
 
-    const int lhs_bit_diff = bit_mismatches(lhs_compiled, baseline);
-    const float lhs_max_diff = max_abs_diff(lhs_compiled, baseline);
+    const int compiled_moe_diff = bit_mismatches(compiled_only, baseline);
     const int nax_bit_diff = bit_mismatches(nax_fused, baseline);
     const float full_max_diff = max_abs_diff(full_fused, baseline);
 
@@ -159,14 +157,13 @@ int run_verify(int rows, int experts) {
               << ",\"experts\":" << experts
               << ",\"gate_up_bit_diff\":" << gate_up_bit_diff
               << ",\"compiled_bit_diff\":" << compiled_bit_diff
-              << ",\"lhs_indices_bit_diff\":" << lhs_bit_diff
-              << ",\"lhs_indices_max_abs_diff\":" << lhs_max_diff
+              << ",\"compiled_moe_bit_diff\":" << compiled_moe_diff
               << ",\"nax_fused_bit_diff\":" << nax_bit_diff
               << ",\"full_fused_max_abs_diff\":" << full_max_diff
               << "}\n";
 
     const bool ok = gate_up_bit_diff == 0 && compiled_bit_diff == 0 &&
-                    lhs_bit_diff == 0 && nax_bit_diff == 0 && full_max_diff <= 1e-2f;
+                    compiled_moe_diff == 0 && nax_bit_diff == 0 && full_max_diff <= 1e-2f;
     return ok ? 0 : 1;
 }
 }  // namespace
