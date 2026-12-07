@@ -15,7 +15,7 @@ use std::{
 
 use vesperforge::{
     precision::{Plan, PrecisionMode},
-    text::{CohortPrefill, MtpStep, TextError, MTP_VERIFY_ROWS},
+    text::{CohortPrefill, CopyStep, MtpStep, TextError, MTP_VERIFY_ROWS},
     text_engine::{Device, Facts, Opened, Readout, SessionOpen},
 };
 
@@ -346,6 +346,7 @@ impl Device for Mock {
             mode: lane.mode,
             context_left: lane.context - lane.prompt - lane.produced as usize,
             mtp_ready: lane.mtp && lane.cursor == lane.prompt,
+            copy_ready: false,
             capture_due: lane.capture
                 && lane.cursor == CHUNK
                 && lane.cursor < lane.prompt
@@ -439,6 +440,13 @@ impl Device for Mock {
             self.check(slot);
         }
         outcomes
+    }
+
+    fn copy_step(&mut self, slot: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+        let mut tokens = [0; 5];
+        tokens[0] = self.lane(slot).token();
+        self.check(slot);
+        Ok(CopyStep { tokens, count: 1 })
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {

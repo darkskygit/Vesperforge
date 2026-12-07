@@ -159,6 +159,11 @@ impl Decoder {
                 }
                 Ok(next)
             }
+            MtpMode::Off if remaining >= 2 && session.deepseek_copy_ready() => {
+                let step = session.deepseek_copy_step(last, remaining)?;
+                self.queue.extend(&step.committed()[1..]);
+                Ok(step.tokens[0])
+            }
             _ => {
                 self.draft = None;
                 session.decode_greedy(last)
@@ -481,6 +486,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
     };
     session.set_plan(precision::resolve(options.precision, model.kind(), plan_context, 1))?;
+    session.set_stop_ids(chat.eos_ids());
     if options.mtp != MtpMode::Off {
         session.enable_mtp()?;
     }

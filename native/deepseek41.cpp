@@ -263,6 +263,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 
     std::vector<Array> o_parts;
     o_parts.reserve(sessions.size());
+    const bool exact_multi_row = sessions.size() == 1 && exact_lanes && lane_lengths[0] > 1;
+    const bool verify_split =
+        split_attn &&
+        sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
+                                    cfg.global_kv_group_size);
     split_attn = split_attn && total_n == static_cast<int>(sessions.size()) &&
                  std::all_of(lane_lengths.begin(), lane_lengths.end(), [](int len) { return len == 1; }) &&
                  sparse_attn_split_supported(cfg.num_heads, cfg.head_dim, cfg.swa_main_group_size,
@@ -283,6 +288,15 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                              : mx::slice(*iq_all, {offset, 0, 0},
                                          {offset + len, cfg.index_n_heads, cfg.index_head_dim});
             iw_lane = single ? *iw_all : mx::slice(*iw_all, {offset, 0}, {offset + len, cfg.index_n_heads});
+        }
+        if (exact_multi_row) {
+            auto o_lane = attention_forward_exact_rows(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
+                                                       start_positions[i], layer, *sessions[i],
+                                                       shared_attns[i], model.weights, lp,
+                                                       single_row_mqa8, verify_split);
+            o_parts.push_back(std::move(o_lane));
+            offset += len;
+            continue;
         }
         if (split_attn) {
             split_lanes.push_back(attention_prepare_lane(x_lane, q_lane, wkv_lane, iq_lane, iw_lane,
@@ -777,6 +791,155 @@ void forward_decode_batch(const Model& model,
 
     out_logits = final_readout(model, h, pre_mix, exact_lanes);
     if (profile) profile->finish(out_logits);
+}
+
+VerifyStepResult forward_verify_step(const Model& model,
+                                     Session& session,
+                                     const std::vector<int32_t>& tokens,
+                                     const std::vector<uint8_t>* is_image,
+                                     const EngramBatchInput* engram_inputs,
+                                     vf::precision::Plan plan,
+                                     int max_emit,
+                                     std::span<const uint32_t> stop_tokens,
+                                     Array* out_logits) {
+    vf::precision::check(plan);
+    const int rows = static_cast<int>(tokens.size());
+    if (rows < 1 || rows > 5) {
+        throw std::invalid_argument("verify step expects 1 to 5 tokens");
+    }
+    if (is_image != nullptr && !is_image->empty() && static_cast<int>(is_image->size()) != rows) {
+        throw std::invalid_argument("verify step is_image length mismatch");
+    }
+    if (max_emit < 0) {
+        throw std::invalid_argument("verify step max_emit must be non-negative");
+    }
+
+    if (session.cone.active) {
+        flush_cone_tail(model, session, plan);
+    }
+    session.check_capacity(rows);
+
+    const uint64_t mark = session.save_step_mark();
+    try {
+        const Config& cfg = model.config;
+        const char* mqa8_env = std::getenv("VESPERFORGE_DSV41_MQA8_DECODE");
+        const bool single_row_mqa8 = mqa8_env == nullptr || std::strcmp(mqa8_env, "0") != 0;
+        const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
+        const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
+        const bool exact_lanes = rows > 1;
+
+        const int start_pos = session.cursor;
+        std::vector<Session*> sessions{&session};
+        std::vector<int> start_positions{start_pos};
+        std::vector<int> lane_lengths{rows};
+        std::vector<const std::vector<uint8_t>*> lane_image_masks{
+            (is_image != nullptr && !is_image->empty()) ? is_image : nullptr};
+
+        auto tok_buf = mx::allocator::malloc(tokens.size() * sizeof(int32_t));
+        std::memcpy(tok_buf.buffer().raw_ptr(), tokens.data(), tokens.size() * sizeof(int32_t));
+        Array tok_arr(std::move(tok_buf), {rows}, mx::int32);
+
+        auto emb = model.weights.embedding(tok_arr, model.key("embed"));
+        if (emb.dtype() != mx::bfloat16) {
+            emb = mx::astype(emb, mx::bfloat16);
+        }
+        Array h = mx::broadcast_to(mx::expand_dims(emb, 1), {rows, cfg.hc_mult, cfg.hidden_size});
+        Array pre_mix = make_identity_pre_mix(rows, cfg.hc_mult);
+
+        std::vector<LaneSharedAttn> shared_attns(1);
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
+                                                       start_positions, lane_lengths,
+                                                       lane_image_masks, shared_attns,
+                                                       engram_inputs, exact_lanes, false, 0,
+                                                       single_row_mqa8, {}, split_attn);
+            h = std::move(h_next);
+            pre_mix = std::move(pre_next);
+            if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
+                std::vector<Array> step_roots{h, pre_mix};
+                append_state_roots(session, step_roots);
+                mx::async_eval(std::move(step_roots));
+            }
+        }
+
+        for (int r = 0; r < rows; ++r) {
+            const bool img = is_image != nullptr && !is_image->empty() &&
+                             (*is_image)[static_cast<size_t>(r)] != 0;
+            session.push_engram_history(tokens[static_cast<size_t>(r)], img);
+        }
+        session.cursor += rows;
+
+        Array logits = final_readout(model, h, pre_mix, exact_lanes);
+        Array pred_arr = mx::contiguous(mx::argmax(logits, -1));
+        Array finite_arr = mx::contiguous(mx::all(mx::isfinite(logits), -1));
+
+        std::vector<Array> eval_roots{pred_arr, finite_arr};
+        if (out_logits != nullptr) {
+            eval_roots.push_back(logits);
+        }
+        append_state_roots(session, eval_roots);
+        if (session.active_step.has_value()) {
+            for (const auto& tape : session.active_step->ratio2_tape) {
+                for (const auto& entry : tape) {
+                    eval_roots.push_back(entry.kv_f32);
+                    eval_roots.push_back(entry.score_f32);
+                }
+            }
+        }
+        mx::eval(std::move(eval_roots));
+
+        VerifyStepResult result;
+        result.argmax.resize(static_cast<size_t>(rows));
+        const uint32_t* pred_ptr = pred_arr.data<uint32_t>();
+        const bool* finite_ptr = finite_arr.data<bool>();
+        for (int r = 0; r < rows; ++r) {
+            result.argmax[static_cast<size_t>(r)] = pred_ptr[r];
+        }
+        if (!finite_ptr[0]) {
+            throw std::runtime_error("non-finite text logits");
+        }
+
+        int accepted = 0;
+        const int drafts = rows - 1;
+        while (accepted < drafts &&
+               result.argmax[static_cast<size_t>(accepted)] ==
+                   static_cast<uint32_t>(tokens[static_cast<size_t>(accepted + 1)])) {
+            ++accepted;
+            if (!finite_ptr[accepted]) {
+                throw std::runtime_error("non-finite text logits");
+            }
+        }
+        result.accepted_drafts = accepted;
+
+        const auto is_stop = [&](uint32_t tok) {
+            return std::find(stop_tokens.begin(), stop_tokens.end(), tok) != stop_tokens.end();
+        };
+        const int emit_limit = max_emit > 0 ? std::min(1 + accepted, max_emit) : (1 + accepted);
+        result.emitted.reserve(static_cast<size_t>(emit_limit));
+        for (int j = 0; j < emit_limit; ++j) {
+            const uint32_t tok = result.argmax[static_cast<size_t>(j)];
+            result.emitted.push_back(tok);
+            if (is_stop(tok)) {
+                break;
+            }
+        }
+        result.kept_inputs = static_cast<int>(result.emitted.size());
+
+        const uint8_t* img_ptr = (is_image != nullptr && !is_image->empty()) ? is_image->data() : nullptr;
+        session.rollback_step(mark, result.kept_inputs, tokens.data(), img_ptr);
+        session.commit_step(mark);
+
+        if (out_logits != nullptr) {
+            *out_logits = std::move(logits);
+        }
+        return result;
+    } catch (...) {
+        if (session.active_step.has_value() && session.active_step->id == mark) {
+            session.rollback_step(mark, 0);
+            session.commit_step(mark);
+        }
+        throw;
+    }
 }
 
 }  // namespace vf::dsv41

@@ -635,8 +635,9 @@ pub(crate) struct PinnedSource {
 }
 
 impl PinnedSource {
-    /// Pin `config.json`, `model.safetensors.index.json` when present and every
-    /// `.safetensors` file of `dir`.
+    /// Pin `config.json`, `model.safetensors.index.json` when present and the shards of `dir`
+    /// that the index names, or `model.safetensors` without an index. Other files in `dir`,
+    /// such as adapters or broken links, never block a load.
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let config = fs::read(dir.join("config.json"))?;
         let index = match fs::read(dir.join("model.safetensors.index.json")) {
@@ -644,12 +645,10 @@ impl PinnedSource {
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        let mut names: Vec<PathBuf> = fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .map(|entry| PathBuf::from(entry.file_name()))
-            .filter(|name| name.extension().is_some_and(|ext| ext == "safetensors"))
-            .collect();
-        names.sort();
+        let names = match &index {
+            Some(index) => indexed_shard_names(index)?,
+            None => vec![PathBuf::from("model.safetensors")],
+        };
         let files = names
             .into_iter()
             .map(|name| {
@@ -776,6 +775,33 @@ impl PinnedSource {
     pub(crate) fn fingerprinted(&self) -> Option<[u8; 32]> {
         self.fingerprint.get().copied()
     }
+}
+
+/// The sorted unique shard names of a `model.safetensors.index.json` weight map.
+fn indexed_shard_names(index: &[u8]) -> io::Result<Vec<PathBuf>> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    let raw: serde_json::Value = serde_json::from_slice(index)
+        .map_err(|err| invalid(format!("model.safetensors.index.json: {err}")))?;
+    let map = raw
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| invalid("model.safetensors.index.json has no weight_map".into()))?;
+    let mut names = map
+        .values()
+        .map(|file| {
+            let name = file.as_str().map(Path::new).filter(|name| {
+                matches!(
+                    name.components().collect::<Vec<_>>().as_slice(),
+                    [std::path::Component::Normal(_)]
+                ) && name.extension().is_some_and(|ext| ext == "safetensors")
+            });
+            name.map(Path::to_path_buf)
+                .ok_or_else(|| invalid(format!("invalid checkpoint shard name {file}")))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    names.sort();
+    names.dedup();
+    Ok(names)
 }
 
 fn hash_metadata(hasher: &mut Sha256, config: &[u8], index: Option<&[u8]>) {
@@ -1083,5 +1109,49 @@ mod tests {
         assert_ne!(from_reopened, before);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_source_opens_only_referenced_shards_beside_broken_unreferenced_links() {
+        use std::os::unix::fs::symlink;
+
+        let write_shard = |path: &Path, byte: u8| {
+            let header = br#"{"w":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]}}"#;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            raw.extend_from_slice(header);
+            raw.extend_from_slice(&[byte; 4]);
+            fs::write(path, raw).unwrap();
+        };
+        let index = br#"{"weight_map":{"a":"model-00002-of-00002.safetensors","b":"model-00001-of-00002.safetensors","c":"model-00001-of-00002.safetensors"}}"#;
+        let cases: [(&str, Option<&[u8]>, &[&str]); 2] = [
+            ("single", None, &["model.safetensors"]),
+            ("indexed", Some(index), &["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]),
+        ];
+        for (label, index, shards) in cases {
+            let dir = std::env::temp_dir().join(format!("vf-pinned-unreferenced-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("config.json"), br#"{"model_type":"qwen3_5"}"#).unwrap();
+            if let Some(index) = index {
+                fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+            }
+            for (i, shard) in shards.iter().enumerate() {
+                write_shard(&dir.join(shard), 0x10 + i as u8);
+            }
+            let cache = dir.join("digests");
+            let clean = weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap();
+
+            // A broken adapter link and an unreferenced shard must neither fail nor change the load.
+            symlink(dir.join("missing.safetensors"), dir.join("adapter_model.safetensors")).unwrap();
+            write_shard(&dir.join("lora.safetensors"), 0x7f);
+            let source = PinnedSource::open(&dir).unwrap_or_else(|err| panic!("{label}: {err}"));
+            let pinned: Vec<_> = source.files.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+            assert_eq!(pinned, shards, "{label}");
+            assert!(source.shard(&dir.join("adapter_model.safetensors")).is_err(), "{label}");
+            assert_eq!(source.fingerprint(Some(&cache)).unwrap(), clean, "{label}");
+            assert_eq!(weights_fingerprint_in_cache(&dir, Some(&cache)).unwrap(), clean, "{label}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

@@ -196,6 +196,44 @@ struct SessionMark {
     std::optional<glm_mtp::Mark> glm_mtp;
 };
 
+struct DeepSeekCopyStats {
+    uint64_t steps = 0;
+    uint64_t draft_steps = 0;
+    uint64_t draft_tokens = 0;
+    uint64_t accepted = 0;
+    uint64_t committed = 0;
+};
+
+// Number of unanchored n-gram copy drafts per DeepSeek single-lane step (0 disables).
+// Defaults to 3 (4 verify rows total, staying inside the M <= 4 fast-kernel regime).
+int deepseek_copy_draft_k() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_COPY_DRAFT_K");
+    if (!env || !*env) {
+        return 3;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (!end || *end != '\0' || val < 0) {
+        return 3;
+    }
+    return static_cast<int>(std::min<long>(val, 4));
+}
+
+// N-gram length for DeepSeek unanchored copy matching (default 3, bounded to CopyHistory).
+int deepseek_copy_ngram() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_COPY_NGRAM");
+    if (!env || !*env) {
+        return 3;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (!end || *end != '\0') {
+        return 3;
+    }
+    return static_cast<int>(
+        std::clamp<long>(val, flash_mtp::CopyHistory::min_ngram, flash_mtp::CopyHistory::max_ngram));
+}
+
 struct Session {
     const Model& model;
     int context_len;
@@ -203,6 +241,8 @@ struct Session {
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
     std::optional<dsv41::Session> deepseek;
+    std::optional<flash_mtp::CopyHistory> deepseek_copy;
+    DeepSeekCopyStats deepseek_copy_stats{};
     transaction::Stack<SessionMark> savepoints;
     // Same-process plan comparison (tools/lossy_gate.py): device scores captured by the
     // next single-lane readout, and recurrent-state probes.
@@ -273,6 +313,12 @@ struct Session {
         savepoints.clear();
         if (model.deepseek) {
             deepseek.emplace(model.deepseek->config, context_len);
+            if (deepseek_copy_draft_k() > 0) {
+                deepseek_copy.emplace(deepseek_copy_ngram());
+            } else {
+                deepseek_copy.reset();
+            }
+            deepseek_copy_stats = {};
         }
         captured = {};
         probes.clear();
@@ -326,6 +372,9 @@ struct Session {
     void rollback(uint64_t id) {
         if (deepseek) {
             transaction::rollback(*deepseek, id);
+            if (deepseek_copy) {
+                deepseek_copy->reset();
+            }
             return;
         }
         restore_trunk(id);
@@ -889,6 +938,9 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
         *seed = read_scores(scores, logits);
     } else if (decoding) {
         mx::eval(scores);
+    }
+    if (state.deepseek_copy) {
+        state.deepseek_copy->append(ids);
     }
 }
 
@@ -1553,6 +1605,12 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
                 seeds[i] = read_scores(scores[i], {});
             }
         }
+        for (size_t i = 0; i < segments.size(); ++i) {
+            auto* state = static_cast<Session*>(segments[i].session);
+            if (state->deepseek_copy) {
+                state->deepseek_copy->append({segments[i].tokens, segments[i].rows});
+            }
+        }
         return;
     }
     if (model.glm && segments.size() > 1 &&
@@ -1722,6 +1780,11 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
                                precision::exact, scores);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.deepseek->config.vocab_size, "DeepSeek");
+    for (const auto& lane : lanes) {
+        if (lane.session->deepseek_copy) {
+            lane.session->deepseek_copy->append({&lane.token, 1});
+        }
+    }
 }
 
 void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -4647,6 +4710,168 @@ extern "C" int vf_dsv41_cohort_prefill_p(
     });
 }
 
+extern "C" int vf_dsv41_verify_step(void* session_handle,
+                                    const uint32_t* tokens,
+                                    size_t count,
+                                    int32_t max_emit,
+                                    const uint32_t* stop_ids,
+                                    size_t stop_count,
+                                    uint32_t plan,
+                                    uint32_t* out_emitted,
+                                    size_t* out_emitted_count,
+                                    int32_t* out_accepted_drafts,
+                                    int32_t* out_kept_inputs,
+                                    char* error,
+                                    size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!session_handle || !tokens || count == 0 || count > 5 || !out_emitted || !out_emitted_count) {
+            throw std::invalid_argument("invalid DeepSeek verify step arguments");
+        }
+        auto& state = *static_cast<vf::Session*>(session_handle);
+        if (!state.model.deepseek || !state.deepseek) {
+            throw std::invalid_argument("DeepSeek verify step needs a DeepSeek session");
+        }
+        vf::deepseek_validate(state, {tokens, count}, nullptr, false);
+        std::vector<int32_t> ids(count);
+        for (size_t i = 0; i < count; ++i) {
+            ids[i] = static_cast<int32_t>(tokens[i]);
+        }
+        auto image_mask = vf::deepseek_image_mask(state.model, ids);
+        const auto lane = vf::deepseek_lane(*state.deepseek, ids);
+        const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
+        const std::span<const uint32_t> stops =
+            stop_ids != nullptr ? std::span<const uint32_t>{stop_ids, stop_count}
+                                : std::span<const uint32_t>{state.stop_ids};
+        vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
+                                                    nullptr, 1));
+        auto result = vf::dsv41::forward_verify_step(
+            *state.model.deepseek, *state.deepseek, ids,
+            image_mask.empty() ? nullptr : &image_mask, &engram, plan, max_emit, stops);
+        for (size_t i = 0; i < result.emitted.size(); ++i) {
+            out_emitted[i] = result.emitted[i];
+        }
+        *out_emitted_count = result.emitted.size();
+        if (out_accepted_drafts != nullptr) {
+            *out_accepted_drafts = result.accepted_drafts;
+        }
+        if (out_kept_inputs != nullptr) {
+            *out_kept_inputs = result.kept_inputs;
+        }
+    });
+}
+
+extern "C" bool vf_dsv41_copy_ready(const void* session_handle) noexcept {
+    if (!session_handle) {
+        return false;
+    }
+    const auto& state = *static_cast<const vf::Session*>(session_handle);
+    return state.model.deepseek.has_value() && state.deepseek.has_value() &&
+           !state.deepseek->active_step.has_value() &&
+           state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() > 0;
+}
+
+extern "C" void vf_dsv41_copy_stats(const void* session_handle, uint64_t* out) noexcept {
+    if (!out) {
+        return;
+    }
+    if (!session_handle) {
+        std::fill_n(out, 5, uint64_t{0});
+        return;
+    }
+    const auto& s = static_cast<const vf::Session*>(session_handle)->deepseek_copy_stats;
+    out[0] = s.steps;
+    out[1] = s.draft_steps;
+    out[2] = s.draft_tokens;
+    out[3] = s.accepted;
+    out[4] = s.committed;
+}
+
+extern "C" int vf_dsv41_copy_step(void* session_handle,
+                                  uint32_t token,
+                                  int32_t max_emit,
+                                  uint32_t plan,
+                                  uint32_t* out_emitted,
+                                  size_t* out_emitted_count,
+                                  char* error,
+                                  size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!session_handle || max_emit <= 0 || !out_emitted || !out_emitted_count) {
+            throw std::invalid_argument("invalid DeepSeek copy step arguments");
+        }
+        auto& state = *static_cast<vf::Session*>(session_handle);
+        if (!state.model.deepseek || !state.deepseek) {
+            throw std::invalid_argument("DeepSeek copy step needs a DeepSeek session");
+        }
+        auto& ds = *state.deepseek;
+        vf::deepseek_validate(state, {&token, 1}, nullptr, false);
+
+        const int copy_k = vf::deepseek_copy_draft_k();
+        const int cap_left = ds.context_limit - ds.cursor;
+        const int ring_slack = static_cast<int>(ds.swa_rings[0].ring_size()) - ds.config.window_size;
+        const int draft_limit = std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1, 4});
+
+        std::array<uint32_t, 4> drafts{};
+        int draft_count = 0;
+        if (draft_limit > 0 && state.deepseek_copy && !ds.active_step.has_value()) {
+            draft_count = state.deepseek_copy->propose_unanchored(
+                token, draft_limit, drafts, [&](uint32_t t) { return state.stops(t); });
+        }
+
+        vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
+                                                    nullptr, 1));
+        if (draft_count == 0) {
+            std::vector<vf::dsv41::Session*> sessions{&ds};
+            std::vector<int32_t> ids{static_cast<int32_t>(token)};
+            const auto lane = vf::deepseek_lane(ds, ids);
+            const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
+            auto image_mask = vf::deepseek_image_mask(state.model, ids);
+            vf::Array scores(0.0f);
+            vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
+                                            image_mask.empty() ? nullptr : &image_mask, &engram,
+                                            vf::precision::exact, scores);
+            const uint32_t next = vf::read_scores(scores, {});
+            if (state.deepseek_copy) {
+                state.deepseek_copy->append({&token, 1});
+            }
+            out_emitted[0] = next;
+            *out_emitted_count = 1;
+            ++state.deepseek_copy_stats.steps;
+            ++state.deepseek_copy_stats.committed;
+            return;
+        }
+
+        const size_t count = static_cast<size_t>(1 + draft_count);
+        std::array<uint32_t, 5> u32_tokens{};
+        u32_tokens[0] = token;
+        std::vector<int32_t> ids(count);
+        ids[0] = static_cast<int32_t>(token);
+        for (int j = 0; j < draft_count; ++j) {
+            u32_tokens[static_cast<size_t>(j + 1)] = drafts[static_cast<size_t>(j)];
+            ids[static_cast<size_t>(j + 1)] = static_cast<int32_t>(drafts[static_cast<size_t>(j)]);
+        }
+        vf::deepseek_validate(state, {u32_tokens.data(), count}, nullptr, false);
+        auto image_mask = vf::deepseek_image_mask(state.model, ids);
+        const auto lane = vf::deepseek_lane(ds, ids);
+        const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
+        auto result = vf::dsv41::forward_verify_step(
+            *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
+            &engram, plan, max_emit, state.stop_ids);
+        if (state.deepseek_copy && result.kept_inputs > 0) {
+            state.deepseek_copy->append(
+                {u32_tokens.data(), static_cast<size_t>(result.kept_inputs)});
+        }
+        for (size_t i = 0; i < result.emitted.size(); ++i) {
+            out_emitted[i] = result.emitted[i];
+        }
+        *out_emitted_count = result.emitted.size();
+        ++state.deepseek_copy_stats.steps;
+        ++state.deepseek_copy_stats.draft_steps;
+        state.deepseek_copy_stats.draft_tokens += static_cast<uint64_t>(draft_count);
+        state.deepseek_copy_stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+        state.deepseek_copy_stats.committed += static_cast<uint64_t>(result.emitted.size());
+    });
+}
+
 extern "C" int vf_qwen27_prefill_batch_p(const vf::PrefillLane* lanes, size_t count, int32_t rows,
                                          uint32_t* next, uint32_t plan, char* error,
                                          size_t capacity) noexcept {
@@ -5443,6 +5668,16 @@ extern "C" int vf_text_session_snapshot_import(
         if (session.deepseek) {
             vf::snapshot::import_deepseek(*session.deepseek, session.model.deepseek_identity,
                                          length, records, {anchor, anchor_size});
+            if (session.deepseek_copy) {
+                if (tokens && length > 0) {
+                    const size_t n = static_cast<size_t>(length);
+                    const size_t cap = static_cast<size_t>(vf::flash_mtp::CopyHistory::window);
+                    const size_t skip = n > cap ? n - cap : 0;
+                    session.deepseek_copy->rebuild({tokens + skip, n - skip});
+                } else {
+                    session.deepseek_copy->reset();
+                }
+            }
             return;
         }
         session.reset();

@@ -39,7 +39,7 @@ use vesperforge::{
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
     stream_parser::{ParserConfig, Step, StreamParser},
-    text::{CohortPrefill, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
+    text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
     text_engine::{
         self, Device, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
     },
@@ -1066,6 +1066,9 @@ impl Device for OwnedDevice {
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.with_dependent_mut(|_, device| device.mtp_verify(lanes))
     }
+    fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
+        self.with_dependent_mut(|_, device| device.copy_step(slot, token, max_rows))
+    }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         self.with_dependent_mut(|_, device| device.capture(slot, ragged))
     }
@@ -1970,6 +1973,14 @@ mod gguf_tests {
             &mut self,
             _: &[(usize, u32, u32, usize)],
         ) -> Vec<std::result::Result<vesperforge::text::MtpStep, vesperforge::text::TextError>> {
+            unreachable!()
+        }
+        fn copy_step(
+            &mut self,
+            _: usize,
+            _: u32,
+            _: usize,
+        ) -> std::result::Result<vesperforge::text::CopyStep, vesperforge::text::TextError> {
             unreachable!()
         }
         fn capture(

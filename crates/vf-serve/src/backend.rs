@@ -160,6 +160,7 @@ impl LaneBudget {
         let wired = self.per_token.checked_mul(tokens)?.checked_add(self.base)?;
         let peak = match self.deepseek41 {
             Some(deepseek) => wired
+                .checked_add(deepseek.copy_history_host_bytes())?
                 .checked_add(deepseek.slab_growth_peak_bytes(tokens))?
                 .checked_add(deepseek.cold_read_peak_bytes(tokens))?
                 .checked_add(deepseek.forward_workspace_peak_bytes(tokens))?,

@@ -601,6 +601,11 @@ struct Stats {
     mtp_committed: u64,
     mtp_folded_rows: u64,
     mtp_draft_rows: u64,
+    deepseek_copy_steps: u64,
+    deepseek_copy_draft_steps: u64,
+    deepseek_copy_draft_tokens: u64,
+    deepseek_copy_accepted: u64,
+    deepseek_copy_committed: u64,
 }
 
 impl Stats {
@@ -752,6 +757,14 @@ impl Run<'_> {
             self.stats.mtp_committed += mtp.committed;
             self.stats.mtp_folded_rows += mtp.folded_rows;
             self.stats.mtp_draft_rows += mtp.draft_rows;
+        }
+        if !warmup {
+            let dsv_copy = session.deepseek_copy_stats();
+            self.stats.deepseek_copy_steps += dsv_copy.steps;
+            self.stats.deepseek_copy_draft_steps += dsv_copy.draft_steps;
+            self.stats.deepseek_copy_draft_tokens += dsv_copy.draft_tokens;
+            self.stats.deepseek_copy_accepted += dsv_copy.accepted;
+            self.stats.deepseek_copy_committed += dsv_copy.committed;
         }
         drop(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
@@ -1153,6 +1166,17 @@ fn decode_tick(
         }
         ready = plain;
     }
+    if ready.len() == 1 && !run.observe_margins {
+        let slot = ready[0];
+        let can_copy = slots[slot].as_ref().is_some_and(|lane| {
+            lane.generation.limit - lane.generation.ids.len() >= 2
+                && lane.session.deepseek_copy_ready()
+        });
+        if can_copy {
+            decode_deepseek_copy(slots, slot, run)?;
+            return Ok(true);
+        }
+    }
     let mut ready = ready.as_slice();
     for &width in text_engine::decode_widths(ready.len()) {
         let (group, rest) = ready.split_at(width);
@@ -1249,6 +1273,39 @@ fn decode_mtp_greedy(
             for &token in step.committed() {
                 run.stats.record_token(warmup);
                 run.accept(slots, slot, token, None, finished - run.started)?;
+                if slots[slot].is_none() {
+                    break;
+                }
+            }
+        }
+        Err(_) => {
+            let lane = slots[slot].take().expect("ready slot");
+            run.fail(Some(&lane.id), "decode")?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_deepseek_copy(
+    slots: &mut [Option<Lane<'_>>],
+    slot: usize,
+    run: &mut Run<'_>,
+) -> CliResult<()> {
+    let lane = slots[slot].as_mut().expect("ready slot");
+    let token = *lane.generation.ids.last().expect("decode input token");
+    let remaining = lane.generation.limit - lane.generation.ids.len();
+    let start = Instant::now();
+    let result = lane.session.deepseek_copy_step(token, remaining);
+    let finished = Instant::now();
+    let elapsed = (finished - start).as_secs_f64();
+    match result {
+        Ok(step) => {
+            lane.record_decode(1, elapsed);
+            let warmup = lane.warmup;
+            run.stats.record_decode(1, elapsed, !warmup);
+            for &tok in step.committed() {
+                run.stats.record_token(warmup);
+                run.accept(slots, slot, tok, None, finished - run.started)?;
                 if slots[slot].is_none() {
                     break;
                 }
@@ -2071,6 +2128,16 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             "draft_rows": stats.mtp_draft_rows,
             "acceptance": (stats.mtp_verify_steps > 0)
                 .then(|| stats.mtp_accepted as f64 / stats.mtp_verify_steps as f64),
+        });
+    }
+    if stats.deepseek_copy_steps > 0 {
+        summary["deepseek_copy"] = json!({
+            "steps": stats.deepseek_copy_steps,
+            "draft_steps": stats.deepseek_copy_draft_steps,
+            "draft_tokens": stats.deepseek_copy_draft_tokens,
+            "accepted": stats.deepseek_copy_accepted,
+            "committed": stats.deepseek_copy_committed,
+            "tokens_per_step": stats.deepseek_copy_committed as f64 / stats.deepseek_copy_steps as f64,
         });
     }
     let mut batch_kernels = [0u64; 18];

@@ -67,15 +67,20 @@ fn parse_verify_flag(value: Option<&OsStr>) -> bool {
     value.is_some_and(|raw| raw == OsStr::new("1"))
 }
 
-fn enable_nocache(file: &File) {
+/// Turn on `F_NOCACHE` so a read of a large shard does not evict the page cache. A
+/// descriptor that refuses it fails the read instead of reading through the cache in silence.
+fn enable_nocache(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // Best-effort F_NOCACHE so hashing large shards does not evict page cache.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+        // SAFETY: `F_NOCACHE` takes an integer flag on an open descriptor.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
     }
     #[cfg(not(target_os = "macos"))]
     let _ = file;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -198,7 +203,7 @@ pub(crate) fn read_exact_aligned_at(file: &File, start: u64, dst: &mut [u8]) -> 
     }
     #[cfg(target_os = "macos")]
     {
-        enable_nocache(file);
+        enable_nocache(file)?;
         let end = start
             .checked_add(dst.len() as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned read overflow"))?;
@@ -406,7 +411,7 @@ struct OpenedRegion<'a> {
 }
 
 fn hash_opened_region(item: &OpenedRegion<'_>) -> io::Result<([u8; 32], bool)> {
-    enable_nocache(item.file);
+    enable_nocache(item.file)?;
     let digest = stream_region_sha256(item.file, item.key.start, item.key.end)?;
     let stable = item
         .file

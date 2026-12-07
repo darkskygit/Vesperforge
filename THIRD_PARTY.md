@@ -130,7 +130,7 @@ Chat templates copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8
 | `omlx_row_exact_qmv/source.hpp` | `omlx/patches/row_exact_qmv.py`, `omlx/patches/moe_verify_gather.py` | in header |
 | `omlx_router/*.hpp` | `omlx/patches/qwen35_moe_router.py` | `7ae83d75…9d72` |
 | `omlx_glm/kda_prework.hpp` | `omlx/patches/glm53_kda_prework.py` | in header |
-| `omlx_glm/indexer_nax.hpp` | `omlx/patches/glm_moe_dsa/indexer_nax.py` | in header |
+| `omlx_glm/indexer_nax.hpp` | `omlx/patches/glm_moe_dsa/indexer_nax.py` (with threadgroup-staged `64x128` BF16 pool-key variant `indexer_nax_score_staged` keeping upstream reduction order) | in header |
 | `omlx_glm/sparse_mla_nax.hpp` | `omlx/patches/glm_moe_dsa/sparse_mla_nax.py` | in header |
 | `omlx_glm/router_source.hpp`, `omlx_glm/hc_mix_source.hpp` | `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py` | in header |
 

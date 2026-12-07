@@ -10,6 +10,7 @@
 
 #include "deepseek41.hpp"
 #include "deepseek41_reference.hpp"
+#include "flash_mtp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2695,6 +2696,399 @@ void test_woa8_model_lifecycle() {
     std::printf("[WOA8 lifecycle] partial load + repeated reload 0-ULP\n");
 }
 
+void test_copy_history_unanchored() {
+    using vf::flash_mtp::CopyHistory;
+
+    const auto never_stop = [](uint32_t) { return false; };
+
+    // 1. Unanchored n=4 and n=6 matching, newest-match priority, limit and stop truncation.
+    for (int n : {4, 6}) {
+        CopyHistory h(n);
+        require_true(h.match_ngram() == n, "CopyHistory match_ngram mismatch");
+        std::vector<uint32_t> prefix;
+        for (int i = 0; i < n; ++i) {
+            prefix.push_back(static_cast<uint32_t>(100 + i));
+        }
+        std::vector<uint32_t> seq;
+        seq.insert(seq.end(), prefix.begin(), prefix.end());
+        seq.insert(seq.end(), {201u, 202u, 203u, 204u});
+        // Second occurrence of the same n-gram with newer successors.
+        seq.insert(seq.end(), prefix.begin(), prefix.end());
+        seq.insert(seq.end(), {301u, 302u, 999u, 304u});
+        // Trailing n-1 prefix tokens waiting for tok0 = prefix.back().
+        seq.insert(seq.end(), prefix.begin(), prefix.end() - 1);
+        h.append(seq);
+
+        std::array<uint32_t, 4> out{};
+        const int got = h.propose_unanchored(prefix.back(), 4, out, never_stop);
+        require_true(got == 4 && out[0] == 301u && out[1] == 302u && out[2] == 999u && out[3] == 304u,
+                     "unanchored CopyHistory must return newest match successors");
+
+        const int capped = h.propose_unanchored(prefix.back(), 2, out, never_stop);
+        require_true(capped == 2 && out[0] == 301u && out[1] == 302u,
+                     "unanchored CopyHistory must honor limit");
+
+        const int stopped = h.propose_unanchored(prefix.back(), 4, out,
+                                                 [](uint32_t tok) { return tok == 999u; });
+        require_true(stopped == 2 && out[0] == 301u && out[1] == 302u,
+                     "unanchored CopyHistory must truncate before stop token");
+
+        // Non-matching tok0 must return 0.
+        require_true(h.propose_unanchored(77777u, 4, out, never_stop) == 0,
+                     "unanchored CopyHistory must return 0 on miss");
+
+        // Reset clears length and index.
+        h.reset();
+        require_true(h.length() == 0, "CopyHistory reset must clear length");
+        require_true(h.propose_unanchored(prefix.back(), 4, out, never_stop) == 0,
+                     "CopyHistory reset must clear index");
+
+        // Rebuild restores exact unanchored matches.
+        h.rebuild(seq);
+        const int rebuilt = h.propose_unanchored(prefix.back(), 4, out, never_stop);
+        require_true(rebuilt == 4 && out[0] == 301u && out[3] == 304u,
+                     "CopyHistory rebuild must restore index");
+    }
+
+    // 2. Ring wrap-around past 128K evicts old matches while keeping recent matches.
+    {
+        CopyHistory h(4);
+        const std::vector<uint32_t> old_pat{11u, 12u, 13u, 14u, 501u, 502u};
+        h.append(old_pat);
+        std::vector<uint32_t> filler(static_cast<size_t>(CopyHistory::window));
+        for (size_t i = 0; i < filler.size(); ++i) {
+            filler[i] = static_cast<uint32_t>(1000u + (i % 97u));
+        }
+        h.append(filler);
+        const std::vector<uint32_t> query_prefix{11u, 12u, 13u};
+        h.append(query_prefix);
+        std::array<uint32_t, 2> out{};
+        require_true(h.propose_unanchored(14u, 2, out, never_stop) == 0,
+                     "evicted n-gram outside 128K ring must not match");
+    }
+
+    // 3. Anchored n=6 propose semantics remain intact.
+    {
+        CopyHistory h;
+        const std::vector<uint32_t> seq{1u, 2u, 3u, 4u, 5u, 6u, 70u, 71u, 72u, 1u, 2u, 3u, 4u, 5u};
+        h.append(seq);
+        std::array<uint32_t, 4> out{};
+        require_true(h.propose(6u, 99u, 2, out, never_stop) == 0,
+                     "anchored propose must reject mismatched draft1");
+        const int got = h.propose(6u, 70u, 2, out, never_stop);
+        require_true(got == 2 && out[0] == 71u && out[1] == 72u,
+                     "anchored propose must return successors after draft1");
+    }
+
+    std::printf("[CopyHistory] unanchored n=4/6, wrap, stop, reset, rebuild and anchored parity PASS\n");
+}
+
+void test_speculative_verify_zero_ulp() {
+    const auto cfg = Config::mini_4();
+    Model model = build_mini_model(cfg, 7301u);
+
+    // Quantize MoE experts (layers 0/2: 2-bit type23, layers 1/3: 3-bit type33),
+    // MXFP8 projections and adopt WOA8 on all layers to exercise the production layout.
+    const int o_cols = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
+    const auto make_woa_probe = [&](int width) {
+        auto pattern = mx::arange(cfg.o_groups * width * o_cols);
+        auto phases = mx::multiply(mx::astype(pattern, mx::float32), Array(0.113f));
+        auto probe = mx::astype(mx::reshape(mx::sin(phases), {width, cfg.o_groups, o_cols}), mx::bfloat16);
+        return quant::act_quant_bf16_gpu(probe, cfg.swa_main_group_size);
+    };
+    auto quantize_affine = [&](const std::string& key, int gs, int bits) {
+        auto w = model.weights.get(key + ".weight");
+        auto q = mx::quantize(w, gs, bits, "affine");
+        mx::eval(q[0], q[1], q[2]);
+        model.weights.tensors.insert_or_assign(key + ".weight", std::move(q[0]));
+        model.weights.tensors.insert_or_assign(key + ".scales", std::move(q[1]));
+        model.weights.tensors.insert_or_assign(key + ".biases", std::move(q[2]));
+        model.weights.overrides.insert_or_assign(key, vf::Quant{gs, bits});
+        model.weights.modes.insert_or_assign(key, vf::QuantMode::affine);
+    };
+    auto quantize_mxfp8 = [&](const std::string& key) {
+        auto w = model.weights.get(key + ".weight");
+        auto q = mx::quantize(w, 32, 8, "mxfp8");
+        mx::eval(q[0], q[1]);
+        model.weights.tensors.insert_or_assign(key + ".weight", std::move(q[0]));
+        model.weights.tensors.insert_or_assign(key + ".scales", std::move(q[1]));
+        model.weights.overrides.insert_or_assign(key, vf::Quant{32, 8});
+        model.weights.modes.insert_or_assign(key, vf::QuantMode::mxfp8);
+    };
+
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const std::string lp = model.layer_key(l);
+        const int w13_bits = (l % 2 == 0) ? 2 : 3;
+        quantize_affine(lp + ".ffn.experts.w1", 64, w13_bits);
+        quantize_affine(lp + ".ffn.experts.w3", 64, w13_bits);
+        quantize_affine(lp + ".ffn.experts.w2", 64, 3);
+        quantize_mxfp8(lp + ".attn.wq_a");
+        quantize_mxfp8(lp + ".attn.wq_b");
+        quantize_mxfp8(lp + ".attn.wo_b");
+        quantize_mxfp8(lp + ".ffn.shared_experts.w1");
+        quantize_mxfp8(lp + ".ffn.shared_experts.w3");
+        quantize_mxfp8(lp + ".ffn.shared_experts.w2");
+
+        const auto woa_prefix = lp + ".attn.wo_a";
+        auto q = mx::quantize(model.weights.get(woa_prefix + ".weight"), 32, 8, "mxfp8");
+        auto packed = mx::contiguous(q[0]);
+        auto scales = mx::contiguous(q[1]);
+        auto exact_bf16 = mx::contiguous(
+            mx::dequantize(packed, scales, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
+        mx::eval(packed, scales, exact_bf16);
+        const auto policy = woa8_probe_policy(packed, scales, exact_bf16, cfg.o_groups, cfg.o_lora_rank,
+                                              o_cols, make_woa_probe);
+        require_true(policy.has_value(), "woa8_probe_policy must accept quantized verify model");
+        model.weights.tensors.insert_or_assign(woa_prefix + ".weight", std::move(packed));
+        model.weights.tensors.insert_or_assign(woa_prefix + ".scales", std::move(scales));
+        model.weights.overrides.insert_or_assign(woa_prefix, vf::Quant{32, 8});
+        model.weights.modes.insert_or_assign(woa_prefix, vf::QuantMode::mxfp8);
+        model.set_woa8_policy(l, *policy);
+    }
+
+    // Build deterministic 2/3/4-gram Engram inputs using all 3 history tokens + image flags.
+    const auto make_engram = [&](const Session& s, const std::vector<int32_t>& tokens,
+                                 const std::vector<uint8_t>* is_image) -> EngramBatchInput {
+        EngramBatchInput batch;
+        const int rows = static_cast<int>(tokens.size());
+        const int width = cfg.engram_n_cols * cfg.engram_head_dim;
+        for (int layer : cfg.engram_layers) {
+            std::array<int32_t, 3> h3 = s.eng_hist;
+            std::array<uint8_t, 3> img3 = s.eng_hist_image;
+            std::vector<uint8_t> fp8(static_cast<size_t>(rows) * width);
+            std::vector<uint8_t> sc(static_cast<size_t>(rows) * (width / 32));
+            std::vector<uint8_t> mask(static_cast<size_t>(rows));
+            for (int r = 0; r < rows; ++r) {
+                const bool img = is_image != nullptr && !is_image->empty() && (*is_image)[static_cast<size_t>(r)] != 0;
+                mask[static_cast<size_t>(r)] = img ? 0u : 1u;
+                const uint64_t t0 = img ? 0u : static_cast<uint64_t>(tokens[static_cast<size_t>(r)] + 17);
+                const uint64_t t1 = (img3[2] || h3[2] < 0) ? 0u : static_cast<uint64_t>(h3[2] + 31);
+                const uint64_t t2 = (img3[1] || h3[1] < 0) ? 0u : static_cast<uint64_t>(h3[1] + 53);
+                const uint64_t t3 = (img3[0] || h3[0] < 0) ? 0u : static_cast<uint64_t>(h3[0] + 79);
+                const uint64_t h2g = (t0 * 0x9E3779B185EBCA87ULL) ^ (t1 * 0xC2B2AE3D27D4EB4FULL);
+                const uint64_t h3g = h2g ^ (t2 * 0x165667B19E3779F9ULL);
+                const uint64_t h4g = h3g ^ (t3 * 0x85EBCA77C2B2AE63ULL) ^ static_cast<uint64_t>(layer * 131);
+                for (int c = 0; c < width; ++c) {
+                    const uint64_t mix = (c < width / 3) ? h2g : ((c < 2 * width / 3) ? h3g : h4g);
+                    const uint32_t v = static_cast<uint32_t>((mix >> ((c % 7) * 8)) ^ static_cast<uint64_t>(c * 29));
+                    fp8[static_cast<size_t>(r) * width + c] = static_cast<uint8_t>((v & 0x3Fu) | ((v & 0x40u) << 1));
+                }
+                for (int g = 0; g < width / 32; ++g) {
+                    sc[static_cast<size_t>(r) * (width / 32) + g] = static_cast<uint8_t>(124 + ((h4g + g) % 5));
+                }
+                h3 = {h3[1], h3[2], tokens[static_cast<size_t>(r)]};
+                img3 = {img3[1], img3[2], static_cast<uint8_t>(img ? 1 : 0)};
+            }
+            EngramLayerInput li;
+            li.fp8_weights = mx::contiguous(Array(fp8.data(), {rows, width}, mx::uint8));
+            li.ue8m0_scales = mx::contiguous(Array(sc.data(), {rows, width / 32}, mx::uint8));
+            li.token_mask = mx::contiguous(Array(mask.data(), {rows}, mx::bool_));
+            batch.by_layer.emplace(layer, std::move(li));
+        }
+        return batch;
+    };
+
+    const SnapshotIdentity snap_id{0xCAFEBABE12345678ULL, config_digest(cfg), vf::precision::exact, kSnapshotVersion};
+
+    auto assert_sessions_bit_equal = [&](const Session& got, const Session& ref, const std::string& tag) {
+        require_true(got.cursor == ref.cursor, tag + " cursor mismatch");
+        require_true(!got.active_step.has_value(), tag + " leaked active_step");
+        require_true(got.eng_hist == ref.eng_hist && got.eng_hist_image == ref.eng_hist_image,
+                     tag + " eng_hist mismatch");
+        require_true(export_anchor(got, snap_id) == export_anchor(ref, snap_id),
+                     tag + " serialized anchor bytes diverged");
+        require_true(export_blocks(got, snap_id) == export_blocks(ref, snap_id),
+                     tag + " serialized block bytes diverged");
+    };
+
+    auto run_seq_1row = [&](Session& s, const std::vector<int32_t>& seq,
+                            const std::vector<uint8_t>* img) -> std::pair<Array, std::vector<uint32_t>> {
+        std::vector<Array> rows_out;
+        std::vector<uint32_t> preds;
+        std::vector<Session*> sv{&s};
+        for (size_t i = 0; i < seq.size(); ++i) {
+            const std::vector<int32_t> one_tok{seq[i]};
+            std::vector<uint8_t> one_img;
+            if (img != nullptr && !img->empty()) {
+                one_img.push_back((*img)[i]);
+            }
+            const auto eng = make_engram(s, one_tok, one_img.empty() ? nullptr : &one_img);
+            Array lg(0.0f);
+            forward_decode_batch(model, sv, one_tok, one_img.empty() ? nullptr : &one_img,
+                                 &eng, vf::precision::exact, lg);
+            Array pred = mx::argmax(lg, -1);
+            mx::eval(lg, pred);
+            preds.push_back(pred.item<uint32_t>());
+            rows_out.push_back(std::move(lg));
+        }
+        return {rows_out.size() == 1 ? rows_out[0] : mx::concatenate(rows_out, 0), std::move(preds)};
+    };
+
+    // 1. Full FP32 logits 0-ULP parity for K=1..4 at both even and odd frontiers.
+    for (int prompt_len : {14, 15}) {
+        std::vector<int32_t> prompt(static_cast<size_t>(prompt_len));
+        for (int i = 0; i < prompt_len; ++i) prompt[static_cast<size_t>(i)] = (i * 13 + 5) % cfg.vocab_size;
+
+        for (int k_drafts : {1, 2, 3, 4}) {
+            Session s_ref(cfg);
+            Session s_ver(cfg);
+            std::vector<Session*> sv_ref{&s_ref};
+            std::vector<Session*> sv_ver{&s_ver};
+            std::vector<Array> init_lg;
+            const auto init_eng = make_engram(s_ref, prompt, nullptr);
+            forward_prefill_cohort(model, sv_ref, {{prompt, {}, true, false, false}}, &init_eng,
+                                   vf::precision::exact, false, init_lg);
+            forward_prefill_cohort(model, sv_ver, {{prompt, {}, true, false, false}}, &init_eng,
+                                   vf::precision::exact, false, init_lg);
+
+            std::vector<int32_t> verify_toks(static_cast<size_t>(1 + k_drafts));
+            for (int i = 0; i < 1 + k_drafts; ++i) {
+                verify_toks[static_cast<size_t>(i)] = (prompt_len * 7 + i * 19 + 3) % cfg.vocab_size;
+            }
+            const auto ver_eng = make_engram(s_ver, verify_toks, nullptr);
+            Array ver_logits(0.0f);
+            const auto res = forward_verify_step(model, s_ver, verify_toks, nullptr, &ver_eng,
+                                                 vf::precision::exact, 0, {}, &ver_logits);
+            const auto [ref_logits, ref_preds] = run_seq_1row(s_ref, verify_toks, nullptr);
+            const std::string tag = "verify_p" + std::to_string(prompt_len) + "_K" + std::to_string(k_drafts);
+            require_true(compare_exact_f32(ref_logits, ver_logits, tag).equal,
+                         tag + " multi-row FP32 logits diverged from sequential 1-row");
+            require_true(res.argmax == ref_preds, tag + " argmax mismatch");
+        }
+    }
+
+    // 2. Acceptance modes (acc=0, acc=1, acc=K, stop truncation, max_emit) at even/odd frontiers
+    //    and SWA ring wrap-around (prompt_len=141), plus post-rollback next-step 0-ULP + snapshot equality.
+    for (int prompt_len : {14, 15, 141}) {
+        std::vector<int32_t> prompt(static_cast<size_t>(prompt_len));
+        for (int i = 0; i < prompt_len; ++i) prompt[static_cast<size_t>(i)] = (i * 23 + 11) % cfg.vocab_size;
+
+        // Discover the exact greedy chain of 4 tokens from this frontier.
+        Session s_oracle(cfg);
+        std::vector<Session*> sv_o{&s_oracle};
+        std::vector<Array> init_lg;
+        const auto init_eng = make_engram(s_oracle, prompt, nullptr);
+        forward_prefill_cohort(model, sv_o, {{prompt, {}, true, false, false}}, &init_eng,
+                               vf::precision::exact, false, init_lg);
+
+        std::vector<int32_t> greedy_inputs{(prompt_len * 5 + 9) % cfg.vocab_size};
+        std::vector<uint32_t> greedy_preds;
+        for (int step = 0; step < 3; ++step) {
+            const auto [lg, pr] = run_seq_1row(s_oracle, {greedy_inputs.back()}, nullptr);
+            (void)lg;
+            greedy_preds.push_back(pr[0]);
+            greedy_inputs.push_back(static_cast<int32_t>(pr[0]));
+        }
+        const auto wrong = [&](uint32_t good) -> int32_t {
+            return static_cast<int32_t>((good + 1u) % static_cast<uint32_t>(cfg.vocab_size));
+        };
+
+        struct Case {
+            const char* name;
+            std::vector<int32_t> toks;
+            int max_emit;
+            std::vector<uint32_t> stops;
+            int expect_acc;
+            int expect_kept;
+        };
+        const std::vector<Case> cases{
+            {"acc0", {greedy_inputs[0], wrong(greedy_preds[0]), wrong(greedy_preds[1])}, 0, {}, 0, 1},
+            {"acc1", {greedy_inputs[0], greedy_inputs[1], wrong(greedy_preds[1]), wrong(greedy_preds[2])}, 0, {}, 1, 2},
+            {"accK", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 0, {}, 2, 3},
+            {"stop_trunc", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 0, {greedy_preds[0]}, 2, 1},
+            {"budget_trunc", {greedy_inputs[0], greedy_inputs[1], greedy_inputs[2]}, 2, {}, 2, 2},
+        };
+
+        for (const auto& c : cases) {
+            Session s_ver(cfg);
+            Session s_ref(cfg);
+            std::vector<Session*> sv_v{&s_ver};
+            std::vector<Session*> sv_r{&s_ref};
+            forward_prefill_cohort(model, sv_v, {{prompt, {}, true, false, false}}, &init_eng,
+                                   vf::precision::exact, false, init_lg);
+            forward_prefill_cohort(model, sv_r, {{prompt, {}, true, false, false}}, &init_eng,
+                                   vf::precision::exact, false, init_lg);
+
+            const auto ver_eng = make_engram(s_ver, c.toks, nullptr);
+            const auto res = forward_verify_step(model, s_ver, c.toks, nullptr, &ver_eng,
+                                                 vf::precision::exact, c.max_emit, c.stops);
+            const std::string tag = "p" + std::to_string(prompt_len) + "_" + c.name;
+            require_true(res.accepted_drafts == c.expect_acc, tag + " accepted_drafts mismatch");
+            require_true(res.kept_inputs == c.expect_kept, tag + " kept_inputs mismatch");
+            require_true(static_cast<int>(res.emitted.size()) == c.expect_kept, tag + " emitted count mismatch");
+
+            std::vector<int32_t> ref_prefix(c.toks.begin(), c.toks.begin() + c.expect_kept);
+            const auto [ref_lg, ref_pr] = run_seq_1row(s_ref, ref_prefix, nullptr);
+            (void)ref_lg;
+            require_true(res.emitted == ref_pr, tag + " emitted tokens mismatch");
+            assert_sessions_bit_equal(s_ver, s_ref, tag);
+
+            // Next single-row decode after rollback must be 0-ULP identical.
+            const int32_t next_tok = static_cast<int32_t>(res.emitted.back());
+            const auto [next_ver_lg, _nv] = run_seq_1row(s_ver, {next_tok}, nullptr);
+            const auto [next_ref_lg, _nr] = run_seq_1row(s_ref, {next_tok}, nullptr);
+            (void)_nv;
+            (void)_nr;
+            require_true(compare_exact_f32(next_ref_lg, next_ver_lg, tag + "_next").equal,
+                         tag + " post-rollback next-step logits diverged");
+            assert_sessions_bit_equal(s_ver, s_ref, tag + "_post_next");
+        }
+    }
+
+    // 3. Verify after snapshot restore and exception rollback to 0 rows.
+    {
+        std::vector<int32_t> prompt(261);
+        for (int i = 0; i < 261; ++i) prompt[static_cast<size_t>(i)] = (i * 29 + 7) % cfg.vocab_size;
+        Session s_orig(cfg);
+        std::vector<Session*> sv_o{&s_orig};
+        std::vector<Array> init_lg;
+        const auto init_eng = make_engram(s_orig, prompt, nullptr);
+        forward_prefill_cohort(model, sv_o, {{prompt, {}, true, false, false}}, &init_eng,
+                               vf::precision::exact, false, init_lg);
+
+        const auto blocks = export_blocks(s_orig, snap_id);
+        const auto anchor = export_anchor(s_orig, snap_id);
+
+        Session s_restored(cfg);
+        import_snapshot(s_restored, blocks, anchor, snap_id);
+
+        // Exception mid-step must roll back to 0 kept rows with zero leaked draft state.
+        EngramBatchInput failing_eng;
+        failing_eng.provider = [](int, int, std::span<const size_t>) -> std::optional<EngramLayerInput> {
+            throw std::runtime_error("injected engram failure");
+        };
+        bool threw = false;
+        try {
+            (void)forward_verify_step(model, s_restored, {1, 2, 3}, nullptr, &failing_eng,
+                                      vf::precision::exact);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require_true(threw, "injected engram failure must propagate");
+        assert_sessions_bit_equal(s_restored, s_orig, "exception_rollback");
+
+        // Now run a real verify step on the restored session and compare 0-ULP with s_orig.
+        const std::vector<int32_t> vtoks{13, 17, 23};
+        const auto veng = make_engram(s_restored, vtoks, nullptr);
+        Array v_logits(0.0f);
+        const auto res = forward_verify_step(model, s_restored, vtoks, nullptr, &veng,
+                                             vf::precision::exact, 0, {}, &v_logits);
+        std::vector<int32_t> kept_toks(vtoks.begin(), vtoks.begin() + res.kept_inputs);
+        const auto [r_lg, r_pr] = run_seq_1row(s_orig, kept_toks, nullptr);
+        (void)r_lg;
+        require_true(res.emitted == r_pr, "snapshot_verify emitted mismatch");
+        assert_sessions_bit_equal(s_restored, s_orig, "snapshot_verify");
+        const auto [n_ver, _a] = run_seq_1row(s_restored, {static_cast<int32_t>(res.emitted.back())}, nullptr);
+        const auto [n_ref, _b] = run_seq_1row(s_orig, {static_cast<int32_t>(res.emitted.back())}, nullptr);
+        (void)_a;
+        (void)_b;
+        require_true(compare_exact_f32(n_ref, n_ver, "snapshot_verify_next").equal,
+                     "snapshot_verify post-rollback next-step logits diverged");
+    }
+
+    std::printf("[speculative verify] K=1..4 type23+type33+mxfp8+woa8+engram+SWA wrap+snapshot 0-ULP PASS\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2709,6 +3103,8 @@ int main(int argc, char** argv) {
         test_mqa8_decode_batch();
         test_split_attn_decode_batch();
         test_woa8_model_lifecycle();
+        test_copy_history_unanchored();
+        test_speculative_verify_zero_ulp();
         test_gate_a_official_oracle();
         test_gate_b_mini_ced_parity();
         test_gate_c_transactions_and_cow();

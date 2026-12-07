@@ -2,6 +2,7 @@
 
 #include "glm_decode_moe.hpp"
 #include "glm_prefill_moe.hpp"
+#include "glm_prefill_phases.hpp"
 #include "glm_g6.hpp"
 #include "glm_hc_decode.hpp"
 #include "glm_hc_mix.hpp"
@@ -903,6 +904,9 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
         }
         ++moe_counts.sorted_layers;
         moe_counts.sorted_routes += rows * active_experts;
+        if (glm_prefill_phases::enabled()) {
+            glm_prefill_phases::charge(glm_prefill_phases::moe_sort, ids, *row_map, *inverse);
+        }
 
         if (use_lhs_indices) {
             if (glm_prefill_moe::available()) {
@@ -926,28 +930,42 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
             auto gate = w.expert(input, ids, experts + "gate_proj", true);
             activated = act_fn(gate, up);
         }
+        if (!sorted_down && activated) {
+            glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, *activated);
+        }
     } else {
         auto input = mx::expand_dims(x, std::vector<int>{1, 2});
         auto up = w.expert(input, ids, experts + "up_proj", false);
         auto gate = w.expert(input, ids, experts + "gate_proj", false);
         activated = act_fn(gate, up);
+        glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, *activated);
     }
 
-    auto down = sorted_down ? std::move(*sorted_down)
-                            : w.expert(*activated, ids, experts + "down_proj", sort);
+    auto down = [&] {
+        if (sorted_down) {
+            return std::move(*sorted_down);
+        }
+        auto d_out = w.expert(*activated, ids, experts + "down_proj", sort);
+        glm_prefill_phases::charge(glm_prefill_phases::moe_down, d_out);
+        return d_out;
+    }();
     Array mixed = [&] {
         if (inverse && glm_prefill_moe::weighted_sum_enabled() &&
             (x.dtype() == mx::bfloat16 || x.dtype() == mx::float16) &&
             mx::default_device() == mx::Device::gpu) {
             ++glm_prefill_moe::usage.weighted_sum_calls;
-            return glm_prefill_moe::weighted_sum(down, *inverse, weights);
+            auto ws = glm_prefill_moe::weighted_sum(down, *inverse, weights);
+            glm_prefill_phases::charge(glm_prefill_phases::moe_wsum, ws);
+            return ws;
         }
         if (inverse) {
             down = mx::take(down, *inverse, 0);
         }
         auto routed_rows = mx::reshape(down, {rows, active_experts, hidden});
-        return mx::astype(mx::sum(fp32(routed_rows) * mx::expand_dims(weights, -1), 1),
-                          x.dtype());
+        auto ws = mx::astype(mx::sum(fp32(routed_rows) * mx::expand_dims(weights, -1), 1),
+                             x.dtype());
+        glm_prefill_phases::charge(glm_prefill_phases::moe_wsum, ws);
+        return ws;
     }();
     auto result = !fused || fuse_shared ? add_shared(mixed) : mixed;
     if (fused) {
@@ -1353,10 +1371,13 @@ inline Array select(const Array& q, const Array& weights, const Array& bank,
     auto visible = range < mx::expand_dims(complete,1);
     // Serving accumulates the dots and head scores in FP32, then rounds each pool score once.
     auto scores = mx::astype(pool_scores(q, weights, bank), q.dtype());
+    glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
     scores = mx::where(visible,scores,Array(-std::numeric_limits<float>::infinity(),scores.dtype()));
     auto chosen = columns(mx::argpartition(-scores,top-1,-1),0,top);
     auto valid = mx::take_along_axis(visible,chosen,1);
-    return expand_pool_indices(std::move(chosen),valid,end,complete,pools,top,rows,context);
+    auto ids = expand_pool_indices(std::move(chosen),valid,end,complete,pools,top,rows,context);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
+    return ids;
 }
 
 // Short-query scoring uses the oMLX GLM5-Next 8x8 FP32 SIMD-group tiling
@@ -1753,14 +1774,18 @@ inline Array select_long_nax(const Array& q, const Array& weights, const Array& 
     const int rows = q.shape(0), pools = bank.shape(0);
     const int bucket = long_pool_bucket(pools, capacity_pools);
     auto scores = glm_sparse_nax::long_negative_scores(q, weights, bank, past, pool_width, bucket);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
     if (auto fast = glm_prefill_select::try_select(scores, past, rows, pools, pool_width, pool_budget, context)) {
+        glm_prefill_phases::charge(glm_prefill_phases::mla_radix, *fast);
         return *fast;
     }
     auto chosen = mx::astype(columns(mx::argpartition(scores,pool_budget-1,-1),0,pool_budget),mx::int32);
     auto end = mx::arange(past+1,past+rows+1,mx::int32);
     auto complete = mx::floor_divide(end,Array(pool_width));
     auto valid = chosen < mx::expand_dims(complete,1);
-    return expand_pool_indices(std::move(chosen),valid,end,complete,pools,pool_budget,rows,context);
+    auto ids = expand_pool_indices(std::move(chosen),valid,end,complete,pools,pool_budget,rows,context);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
+    return ids;
 }
 
 inline Array attend_sparse(const Array& q, const Array& latent, const Array& index_q,
@@ -1789,6 +1814,7 @@ inline Array attend_sparse(const Array& q, const Array& latent, const Array& ind
         // Decode reads the selected latent rows in place (no [count, 2051, 512] gather).
         auto out = decode ? glm_mla_decode_sdpa::run(query, latent, ids)
                           : glm_mla_decode_sdpa::stock(query, latent, ids);
+        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
         if (defer_sync) {
             ++glm_schedule::counts.sparse_deferred;
         } else if (prefill_tiles == 1) {
@@ -1956,9 +1982,14 @@ inline Array short_select(const Array& index_q, const Array& weights, const Arra
     auto negative = fused
         ? prefill_negative_pool_scores(index_q, weights, bank)
         : mx::negative(mx::astype(pool_scores(index_q, weights, bank), index_q.dtype()));
+    glm_prefill_phases::charge(glm_prefill_phases::mla_score, negative);
     auto fast = glm_prefill_select::radix(negative, past, context);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, fast);
     if (seen == verdicts.end() || verify_all) {
-        Array stock = tiled();
+        Array stock = [&] {
+            glm_prefill_phases::ScopedPause pause;
+            return tiled();
+        }();
         ++short_select_counts.verified;
         const bool same = mx::array_equal(fast, stock).template item<bool>();
         if (seen == verdicts.end()) {
@@ -1992,9 +2023,12 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
         counts.max_pools = std::max(counts.max_pools,pools);
         counts.max_score_bytes = std::max(counts.max_score_bytes,2 * rows * pools);
         auto ids = select_long_nax(index_q, weights, pool_bank, past, latent.shape(0), capacity_pools);
-        return glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
+        auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
+        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+        return out;
     }
     auto bank = fp32(pool_bank);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_score, bank);
     auto tiled = [&] {
         std::vector<Array> indices;
         indices.reserve((rows+selector_tile-1)/selector_tile);
@@ -2008,7 +2042,9 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
     };
     // Keep the stock indexer tile shape. One device-side attention consumes all selected rows.
     auto ids = short_select(index_q, weights, bank, past, latent.shape(0), tiled);
-    return glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
+    auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+    return out;
 }
 
 inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weight,
@@ -2100,10 +2136,18 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
     cache.latent.append(latent_rows);
     auto latent = cache.latent.active();
     append_pools(w,p+"indexer",pool_keys,pool_gate,cache);
+    if (glm_prefill_phases::enabled()) {
+        std::vector<Array> roots{latent, cache.pools.active()};
+        if (cache.keys_tail) roots.push_back(*cache.keys_tail);
+        if (cache.gate_tail) roots.push_back(*cache.gate_tail);
+        glm_prefill_phases::charge_all(glm_prefill_phases::mla_attn, std::move(roots));
+    }
     if (past + rows <= 2048) {
         auto kv = mx::reshape(latent,{1,1,past+rows,rank});
-        return mx::squeeze(mx::fast::scaled_dot_product_attention(
+        auto out = mx::squeeze(mx::fast::scaled_dot_product_attention(
             mx::expand_dims(embedded,0),kv,kv,0.0625f,-1,rows == 1 ? "" : "causal"),0);
+        glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
+        return out;
     }
     auto [index_q, weights] = indices();
     const bool plan_nax_long = !decode && precision::current().has(precision::c_glm_indexed_nax_long);
@@ -2133,14 +2177,20 @@ Array advance_mla_with_weights(const Weights& w, std::optional<Array>& key_weigh
     const auto packed = packed_kv_b(w, p);
     if (!packed) {
         prepare_mla_weights(w, key_weight, value_weight, p);
+        if (glm_prefill_phases::enabled() && key_weight && value_weight) {
+            glm_prefill_phases::charge(glm_prefill_phases::mla_attn, *key_weight, *value_weight);
+        }
     }
     const int rows = latent_rows.shape(0);
     auto embedded = mla_head_projection(packed, key_weight, value_weight, q, false);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_q, embedded);
     auto output = mla_attention(w, long_indexed_prefill, p, embedded, latent_rows, pool_keys,
                                 pool_gate, cache, defer_sync, prefill_tiles, indexed, decode,
                                 std::forward<Indices>(indices));
     auto projected = mla_head_projection(packed, key_weight, value_weight, output, true);
-    return mx::reshape(mx::transpose(projected,{1,0,2}),{rows,heads*q_dim});
+    auto out = mx::reshape(mx::transpose(projected,{1,0,2}),{rows,heads*q_dim});
+    glm_prefill_phases::charge(glm_prefill_phases::mla_absorb_v, out);
+    return out;
 }
 
 template<class Indices>

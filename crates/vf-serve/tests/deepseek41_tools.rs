@@ -22,7 +22,7 @@ use vesperforge::{
     protocol::{SamplingSpec, SemanticEvent as E, StopReason, ThinkingRetention},
     sampling::{Stop, StopRules},
     stream_parser::{ParserConfig, Step, StreamParser},
-    text::{CohortPrefill, MtpStep, TextError},
+    text::{CohortPrefill, CopyStep, MtpStep, TextError},
     text_engine::{Device, Facts, LaneSpec, Opened, Readout, SessionOpen},
 };
 use vf_serve::{
@@ -572,6 +572,7 @@ impl Device for DsDevice {
             mode: PrecisionMode::Auto,
             context_left: 1_000_000,
             mtp_ready: false,
+            copy_ready: false,
             capture_due: false,
             prefill_cohort: None,
         }
@@ -641,6 +642,10 @@ impl Device for DsDevice {
     }
 
     fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+        unreachable!()
+    }
+
+    fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
         unreachable!()
     }
 
@@ -1245,6 +1250,48 @@ fn four_deepseek_cones_require_their_wired_memory() {
 }
 
 #[test]
+fn four_deepseek_lanes_budget_copy_history_host_peak_without_inflating_wired() {
+    use vf_serve::governor::AdmissionDeny;
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    let raw = std::fs::read(fixture.0.join("config.json")).unwrap();
+    let mut cfg_val: Value = serde_json::from_slice(&raw).unwrap();
+    cfg_val["text_config"]["num_hidden_layers"] = json!(40);
+    let config = serde_json::from_value(cfg_val["text_config"].clone()).unwrap();
+    let make_budget = |copy: bool| {
+        let ds = vesperforge::load_policy::deepseek41_lane_memory_with_copy(&config, true, copy);
+        LaneBudget {
+            base: ds.base,
+            per_token: ds.per_token,
+            step_tokens: 4096,
+            max_tokens: 16384,
+            deepseek41: Some(ds),
+        }
+    };
+    let off = make_budget(false).memory(8192).unwrap();
+    let on = make_budget(true).memory(8192).unwrap();
+    assert_eq!(on.wired, off.wired);
+    assert_eq!(on.peak - off.peak, vesperforge::load_policy::DEEPSEEK41_COPY_HISTORY_HOST_BYTES);
+    assert_eq!(4 * (on.peak - off.peak), 6 * (1 << 20));
+    let mut caps = DualGateBudget {
+        metal_cap_bytes: 4 * off.wired,
+        policy_cap_bytes: 4 * on.peak - 1,
+        os_reserve_bytes: 0,
+        max_active_lanes: 4,
+    };
+    let admit = |caps: &DualGateBudget, memory: Memory| {
+        caps.check_admission(4 * memory.wired, 4 * memory.peak, 4 * memory.peak, u64::MAX)
+    };
+    assert!(admit(&caps, off).is_ok());
+    assert_eq!(
+        admit(&caps, on),
+        Err(AdmissionDeny::PolicyPeakExceeded { projected: 4 * on.peak, cap: caps.policy_cap_bytes }),
+    );
+    caps.policy_cap_bytes = 4 * on.peak;
+    assert!(admit(&caps, on).is_ok());
+}
+
+#[test]
 fn slab_growth_rechecks_host_peak_when_the_lease_expands() {
     use vf_serve::governor::AdmissionDeny;
 
@@ -1420,6 +1467,11 @@ impl Device for CohortSpy {
     }
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
         self.inner.mtp_verify(lanes)
+    }
+    fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
+        let outcome = self.inner.copy_step(slot, token, max_rows);
+        self.refresh();
+        outcome
     }
     fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
         let tip = self.inner.capture(slot, ragged);

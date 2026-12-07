@@ -603,70 +603,187 @@ void pinned_fd_aligned_nocache_parity() {
     }
     require(threw, "PinnedFdReader aligned bounce rejects out-of-bounds read");
 
-    // Verify 3 GiB direct chunking stays 16 KiB-aligned across calls without allocating 3 GiB,
-    // and that an unaligned short read immediately delegates the remainder to the bounce fallback.
+    // The loop tests below pass destination offsets as integers, so a 3 GiB span needs no
+    // 3 GiB buffer and no pointer ever points past an allocation.
     constexpr size_t kPage = vf::PinnedFdReader::kPage;
     constexpr size_t kThreeGib = 3ull << 30;
-    char* const aligned_ptr = reinterpret_cast<char*>(static_cast<std::uintptr_t>(0x100000000ull));
-    require(vf::PinnedFdReader::is_aligned_direct_io(aligned_ptr, kThreeGib, kPage, kThreeGib + kPage),
+    constexpr std::uintptr_t kAligned = 0x100000000ull;
+    require(vf::PinnedFdReader::is_aligned_direct_io(kAligned, kThreeGib, kPage, kThreeGib + kPage),
             "3 GiB aligned direct I/O recognized");
-    require(!vf::PinnedFdReader::is_aligned_direct_io(aligned_ptr + 4096, kPage, kPage, kThreeGib),
-            "4 KiB-only pointer rejected by 16 KiB direct I/O check");
+    require(!vf::PinnedFdReader::is_aligned_direct_io(kAligned + 4096, kPage, kPage, kThreeGib),
+            "4 KiB-only address rejected by 16 KiB direct I/O check");
     {
-        std::vector<std::tuple<std::uintptr_t, size_t, size_t>> calls;
+        std::vector<std::tuple<size_t, size_t, size_t>> calls;
         size_t fallback_calls = 0;
         vf::PinnedFdReader::read_direct_nocache_loop(
-            aligned_ptr, kThreeGib, kPage,
-            [&](char* dst, size_t len, size_t off) -> ssize_t {
-                calls.emplace_back(reinterpret_cast<std::uintptr_t>(dst), len, off);
+            kThreeGib, kPage,
+            [&](size_t done, size_t len, size_t off) -> ssize_t {
+                calls.emplace_back(done, len, off);
                 return static_cast<ssize_t>(len);
             },
-            [&](char*, size_t, size_t) { ++fallback_calls; },
+            [&](size_t, size_t, size_t) { ++fallback_calls; },
             "virtual-3gib");
         require(calls.size() == 2 && fallback_calls == 0, "3 GiB splits into 2 aligned direct calls");
-        for (const auto& [ptr, len, off] : calls) {
-            require((ptr & (kPage - 1)) == 0 && (len & (kPage - 1)) == 0 && (off & (kPage - 1)) == 0,
-                    "every 3 GiB direct pread chunk keeps 16 KiB pointer, length and offset alignment");
+        for (const auto& [done, len, off] : calls) {
+            require((done & (kPage - 1)) == 0 && (len & (kPage - 1)) == 0 && (off & (kPage - 1)) == 0,
+                    "every 3 GiB direct pread chunk keeps 16 KiB destination, length and offset alignment");
         }
-        require(std::get<1>(calls[0]) + std::get<1>(calls[1]) == kThreeGib, "3 GiB chunks cover full span");
+        require(std::get<0>(calls[1]) == std::get<1>(calls[0]) &&
+                    std::get<1>(calls[0]) + std::get<1>(calls[1]) == kThreeGib,
+                "3 GiB chunks cover full span");
     }
     {
         size_t direct_calls = 0;
-        std::tuple<std::uintptr_t, size_t, size_t> fb{0, 0, 0};
+        std::tuple<size_t, size_t, size_t> fb{0, 0, 0};
         size_t fallback_calls = 0;
         const size_t total_len = 4 * kPage;
         const size_t short_got = kPage + 777;
         vf::PinnedFdReader::read_direct_nocache_loop(
-            aligned_ptr, total_len, 2 * kPage,
-            [&](char*, size_t, size_t) -> ssize_t {
+            total_len, 2 * kPage,
+            [&](size_t, size_t, size_t) -> ssize_t {
                 ++direct_calls;
                 return static_cast<ssize_t>(short_got);
             },
-            [&](char* dst, size_t len, size_t off) {
+            [&](size_t done, size_t len, size_t off) {
                 ++fallback_calls;
-                fb = {reinterpret_cast<std::uintptr_t>(dst), len, off};
+                fb = {done, len, off};
             },
             "short-read");
         require(direct_calls == 1 && fallback_calls == 1,
                 "unaligned short read delegates remainder immediately without unaligned second pread");
-        require(std::get<0>(fb) == reinterpret_cast<std::uintptr_t>(aligned_ptr) + short_got &&
-                    std::get<1>(fb) == total_len - short_got &&
-                    std::get<2>(fb) == 2 * kPage + short_got,
-                "unaligned short read passes exact remaining pointer, length and offset to fallback");
+        require(fb == std::make_tuple(short_got, total_len - short_got, 2 * kPage + short_got),
+                "unaligned short read passes exact remaining destination, length and offset to fallback");
     }
     {
         size_t direct_calls = 0;
         size_t fallback_calls = 0;
         vf::PinnedFdReader::read_direct_nocache_loop(
-            aligned_ptr, 4 * kPage, 0,
-            [&](char*, size_t, size_t) -> ssize_t {
+            4 * kPage, 0,
+            [&](size_t, size_t, size_t) -> ssize_t {
                 ++direct_calls;
                 return static_cast<ssize_t>(2 * kPage);
             },
-            [&](char*, size_t, size_t) { ++fallback_calls; },
+            [&](size_t, size_t, size_t) { ++fallback_calls; },
             "aligned-short-read");
         require(direct_calls == 2 && fallback_calls == 0,
                 "page-aligned short read continues on aligned direct path");
+    }
+
+    // Real buffers: a synthetic file read through aligned memory with short reads. Every bounce
+    // read must start on a page and fill the bounce buffer from its start.
+    {
+        const size_t file_size = 6 * kPage + 1973;
+        std::vector<char> image(file_size);
+        for (size_t i = 0; i < file_size; ++i) {
+            image[i] = static_cast<char>((i * 37 + (i >> 9) + 5) & 0xff);
+        }
+        auto aligned_alloc = [](size_t bytes) {
+            void* raw = nullptr;
+            if (::posix_memalign(&raw, kPage, bytes) != 0 || !raw) throw std::bad_alloc();
+            return std::unique_ptr<char, decltype(&std::free)>(static_cast<char*>(raw), &std::free);
+        };
+        // Each case is (offset, length, bounce size, the byte counts that successive reads return
+        // before full reads resume).
+        struct BounceCase {
+            size_t offset;
+            size_t length;
+            size_t bounce;
+            std::vector<size_t> short_reads;
+        };
+        const std::vector<BounceCase> cases{
+            {3, 5 * kPage, 2 * kPage, {kPage + 777, 9000}},
+            {kPage - 1, kPage + 2, kPage * 2, {kPage}},
+            {2 * kPage + 100, 4 * kPage + 1873, kPage, {101, kPage - 1}},
+            {file_size - 19, 19, kPage, {1960}},
+        };
+        for (const auto& c : cases) {
+            auto bounce = aligned_alloc(c.bounce);
+            std::vector<char> out(c.length, 0);
+            std::vector<std::pair<size_t, size_t>> reads;
+            size_t next_short = 0;
+            vf::PinnedFdReader::read_bounce_nocache_loop(
+                c.length, c.offset, file_size, c.bounce,
+                [&](size_t len, size_t off) -> ssize_t {
+                    reads.emplace_back(len, off);
+                    size_t got = std::min(len, file_size - off);
+                    if (next_short < c.short_reads.size()) got = std::min(got, c.short_reads[next_short++]);
+                    std::memcpy(bounce.get(), image.data() + off, got);
+                    return static_cast<ssize_t>(got);
+                },
+                [&](size_t done, size_t lead, size_t len) {
+                    std::memcpy(out.data() + done, bounce.get() + lead, len);
+                },
+                "bounce-short-read");
+            for (const auto& [len, off] : reads) {
+                require((off & (kPage - 1)) == 0 && len <= c.bounce,
+                        "every bounce read starts on a 16 KiB page and fits the bounce buffer");
+            }
+            require(next_short == c.short_reads.size() && reads.size() > c.short_reads.size(),
+                    "short bounce reads resume on the page of the first missing byte");
+            require(std::memcmp(out.data(), image.data() + c.offset, c.length) == 0,
+                    "bounce reads with short reads return the exact bytes");
+        }
+        bool threw = false;
+        try {
+            auto bounce = aligned_alloc(kPage);
+            vf::PinnedFdReader::read_bounce_nocache_loop(
+                10, kPage + 500, file_size, kPage,
+                [](size_t, size_t) -> ssize_t { return 500; },
+                [](size_t, size_t, size_t) {},
+                "bounce-shrunk");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "a bounce read that ends before the first missing byte fails as EOF");
+
+        // The direct path hands an unaligned short read to the bounce path at the right byte.
+        auto dst = aligned_alloc(4 * kPage);
+        auto bounce = aligned_alloc(2 * kPage);
+        char* const data = dst.get();
+        const size_t offset = kPage;
+        const size_t short_got = kPage + 777;
+        size_t direct_calls = 0;
+        vf::PinnedFdReader::read_direct_nocache_loop(
+            4 * kPage, offset,
+            [&](size_t done, size_t len, size_t off) -> ssize_t {
+                ++direct_calls;
+                const size_t got = std::min(len, short_got);
+                std::memcpy(data + done, image.data() + off, got);
+                return static_cast<ssize_t>(got);
+            },
+            [&](size_t done, size_t len, size_t off) {
+                vf::PinnedFdReader::read_bounce_nocache_loop(
+                    len, off, file_size, 2 * kPage,
+                    [&](size_t read_len, size_t read_off) -> ssize_t {
+                        require((read_off & (kPage - 1)) == 0, "fallback bounce read stays page aligned");
+                        const size_t got = std::min(read_len, file_size - read_off);
+                        std::memcpy(bounce.get(), image.data() + read_off, got);
+                        return static_cast<ssize_t>(got);
+                    },
+                    [&](size_t copied, size_t lead, size_t bytes) {
+                        std::memcpy(data + done + copied, bounce.get() + lead, bytes);
+                    },
+                    "direct-fallback");
+            },
+            "direct-real");
+        require(direct_calls == 1 && std::memcmp(data, image.data() + offset, 4 * kPage) == 0,
+                "direct read with an unaligned short read returns the exact bytes through the bounce path");
+    }
+
+    // A forced uncached reader refuses a descriptor that cannot turn the cache off.
+    {
+        int pipe_fds[2];
+        if (::pipe(pipe_fds) != 0) throw std::runtime_error("could not create pipe");
+        bool threw = false;
+        try {
+            vf::PinnedFdReader forced(pipe_fds[0], "pipe", true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        vf::PinnedFdReader optional(pipe_fds[0], "pipe");
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        require(threw && optional.is_open(), "forced F_NOCACHE failure throws instead of reading through the cache");
     }
     require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
 }

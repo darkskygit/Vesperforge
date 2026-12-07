@@ -356,14 +356,13 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
     vf::dsv41::Config cfg = vf::dsv41::Config::production_40();
     cfg.swiglu_limit = swiglu_limit;
 
-    {
-        constexpr int width = 1;
-        auto x = make_distinct_lanes_bf16(width, hidden, base_seed + 501u);
+    auto run_width_overlap = [&](int width, OverlapKind overlap, const char* overlap_name, uint32_t route_seed) {
+        auto x = make_distinct_lanes_bf16(width, hidden, base_seed + 500u + static_cast<uint64_t>(width) * 31u + route_seed);
         mx::eval(x);
 
         const auto sel = make_unsorted_routes(
-            width, topk, num_experts, OverlapKind::partial_random,
-            static_cast<uint32_t>(base_seed + 17u));
+            width, topk, num_experts, overlap,
+            static_cast<uint32_t>(base_seed + route_seed));
 
         // 1. Intermediate BF16 (w1 + w3 + clamped weighted SwiGLU) bit-exact check.
         auto ord = mx::argsort(sel.indices, -1);
@@ -380,29 +379,38 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
 
         array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
             x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit);
-        const std::string tag = std::string(label) + "_W1";
+        const std::string tag = std::string(label) + "_W" + std::to_string(width) + "_" + overlap_name;
         require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid_wact");
 
         // 2. Full moe_forward_routed (unsorted selection -> sort -> fused vs stock -> moe_sum).
         unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
         const uint64_t calls_before = vf::dsv41::moe_fused::calls;
-        auto fused_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        auto fused_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, width > 1, 1);
         require_true(vf::dsv41::moe_fused::calls == calls_before + 1,
                      tag + " did not invoke fused MoE kernel");
 
         setenv("VESPERFORGE_DSV41_MOE_FUSED", "0", 1);
         const uint64_t calls_off = vf::dsv41::moe_fused::calls;
-        auto stock_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, false, 1);
+        auto stock_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, width > 1, 1);
         unsetenv("VESPERFORGE_DSV41_MOE_FUSED");
+        unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
         require_true(vf::dsv41::moe_fused::calls == calls_off,
                      tag + " VESPERFORGE_DSV41_MOE_FUSED=0 did not bypass fused MoE");
 
         require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
+    };
+
+    run_width_overlap(1, OverlapKind::partial_random, "partial", 17u);
+    for (int width : {2, 3, 4}) {
+        run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
+        run_width_overlap(width, OverlapKind::partial_random, "partial", static_cast<uint32_t>(201 + width));
+        run_width_overlap(width, OverlapKind::full_shared, "shared", static_cast<uint32_t>(301 + width));
     }
 
     weights.tensors.clear();
     mx::clear_cache();
-    std::printf("PASS [%s]: W=1 mid BF16 + final moe_routed 0-ULP\n", label);
+    std::printf("PASS [%s]: W=1..4 (disjoint/partial/shared) mid BF16 + final moe_routed 0-ULP\n", label);
 }
 
 // Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
@@ -481,7 +489,8 @@ void run_exhaustive_codes_and_guards() {
             require_zero_diff(compare_bf16(stock, fused), tag + "_final");
         }
 
-        // Guard test: multi-lane widths W = 2..5 must decline fused W=1 path and stay on stock.
+        // Guard test: with VESPERFORGE_DSV41_MOE_FUSED_BATCH=0, W = 2..5 decline.
+        // With VESPERFORGE_DSV41_MOE_FUSED_BATCH unset (default 1), W = 2..4 run at 0-ULP and W = 5 declines.
         for (int multi_w : {2, 3, 4, 5}) {
             auto xm = make_distinct_lanes_bf16(multi_w, hidden, 65000u + static_cast<uint64_t>(multi_w));
             auto selm = make_unsorted_routes(multi_w, topk, num_experts, OverlapKind::partial_random,
@@ -489,8 +498,30 @@ void run_exhaustive_codes_and_guards() {
             auto ordm = mx::argsort(selm.indices, -1);
             auto sidxm = mx::take_along_axis(selm.indices, ordm, -1);
             auto swm = mx::take_along_axis(selm.weights, ordm, -1);
+            setenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH", "0", 1);
             require_true(!vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim).has_value(),
-                         "W >= 2 must decline fused W=1 MoE decode path");
+                         "W >= 2 must decline fused MoE when VESPERFORGE_DSV41_MOE_FUSED_BATCH=0");
+
+            unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
+            auto batch_opt = vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim);
+            if (multi_w <= 4) {
+                require_true(batch_opt.has_value(),
+                             "W=2..4 must run fused MoE by default");
+                auto x_exp = mx::expand_dims(mx::expand_dims(xm, 1), 2);
+                auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidxm, true, gs, w13_bits);
+                auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidxm, true, gs, w13_bits);
+                auto act_ref = vf::dsv41::swiglu_clamped(g_ref, u_ref, lim);
+                auto wact_ref = mx::astype(
+                    mx::multiply(act_ref, mx::expand_dims(mx::expand_dims(swm, -1), -1)),
+                    mx::bfloat16);
+                auto down_ref = mx::squeeze(
+                    mx::gather_qmm(wact_ref, w2_w, w2_s, w2_b, std::nullopt, sidxm, true, gs, w2_bits), 2);
+                require_zero_diff(compare_bf16(down_ref, *batch_opt),
+                                  "exhaustive_batch_W" + std::to_string(multi_w));
+            } else {
+                require_true(!batch_opt.has_value(),
+                             "W = 5 must decline fused MoE by default");
+            }
         }
 
         // Guard test: non-contiguous sliced W=1 input must still match 0-ULP.

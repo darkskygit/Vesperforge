@@ -28,7 +28,7 @@ use crate::{
     protocol::SamplingSpec,
     scheduler::Rotation,
     session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
-    text::{CohortPrefill, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
+    text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
 };
 
 /// Lanes that one batched device call takes.
@@ -162,6 +162,8 @@ pub struct Facts {
     pub context_left: usize,
     /// The next decode step can verify an MTP pair.
     pub mtp_ready: bool,
+    /// The next lone greedy decode step can use lossless n-gram copy drafting.
+    pub copy_ready: bool,
     /// The prefill sits at a boundary whose snapshot records are not exported yet.
     pub capture_due: bool,
     /// The shared prefill cohort whose deferred device state the lane still holds. The device
@@ -190,6 +192,8 @@ pub trait Device {
     /// Verify one `(slot, token, draft, max_rows)` pair for each lane in one trunk pass.
     /// `max_rows` counts the tokens the lane can still take within its limit and context.
     fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>>;
+    /// Run one lossless single-lane n-gram copy-draft step for a lane reporting `copy_ready`.
+    fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError>;
     /// Export the snapshot records due at the lane's prefill boundary, under the ragged keys
     /// when `ragged`. Returns the anchor key once a complete snapshot is stored or queued. A
     /// full write ring skips the export. A lane whose model weights changed on disk fails.
@@ -255,7 +259,6 @@ struct Lane {
     generation: u32,
     phase: Phase,
     readout: Readout,
-    greedy: bool,
     prompt: u64,
     limit: u64,
     produced: u64,
@@ -313,7 +316,6 @@ impl TextEngine {
         self.lanes[slot] = Some(Lane {
             generation: self.generation,
             phase: Phase::Prefill,
-            greedy: spec.readout.greedy(),
             readout: spec.readout,
             prompt,
             limit: spec.limit,
@@ -531,12 +533,12 @@ impl TextEngine {
         let lead = rotated(ready, self.prefill_cursor).next().expect("a prefilling lane");
         self.prefill_cursor = lead + 1;
         let facts = self.device.facts(lead);
-        let cohort = self.slot(lead).greedy && facts.mode == PrecisionMode::Auto;
+        let cohort = self.slot(lead).readout.greedy() && facts.mode == PrecisionMode::Auto;
         let group: Vec<usize> = if cohort {
             rotated(ready, lead)
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
-                    self.lanes[slot].as_ref().expect("open lane").greedy
+                    self.lanes[slot].as_ref().expect("open lane").readout.greedy()
                         && other.mode == facts.mode
                         && other.plan.for_prefill() == facts.plan.for_prefill()
                 })
@@ -585,7 +587,7 @@ impl TextEngine {
             }
             let lane = self.slot(slot);
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
-            if !lane.greedy {
+            if !lane.readout.greedy() {
                 sampled.push((slot, token));
             } else if facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
                 let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
@@ -603,6 +605,20 @@ impl TextEngine {
             }
         }
         self.verify(verify, events);
+        if plain.len() == 1 {
+            let (slot, token) = plain[0];
+            let facts = self.device.facts(slot);
+            let remaining = usize::try_from(self.slot(slot).remaining()).unwrap_or(usize::MAX);
+            if facts.copy_ready && facts.context_left >= 2 && remaining >= 2 {
+                let max_rows = remaining.min(facts.context_left);
+                match self.device.copy_step(slot, token, max_rows) {
+                    Ok(step) if step.count > 0 => self.commit(slot, step.committed(), events),
+                    Ok(_) => self.fail(slot, TextError::other("copy step emitted no tokens".into()), events),
+                    Err(error) => self.fail(slot, error, events),
+                }
+                return;
+            }
+        }
         if !plain.is_empty() {
             let outcomes = self.device.decode(&plain);
             let slots: Vec<usize> = plain.iter().map(|&(slot, _)| slot).collect();
@@ -805,6 +821,7 @@ impl Device for ModelDevice<'_> {
             mode: session.precision_mode(),
             context_left: session.context_left(),
             mtp_ready: session.mtp_ready(),
+            copy_ready: session.deepseek_copy_ready(),
             capture_due,
             prefill_cohort: session.prefill_cohort_id(),
         }
@@ -871,6 +888,10 @@ impl Device for ModelDevice<'_> {
             Ok(steps) => steps.into_iter().map(Ok).collect(),
             Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
         }
+    }
+
+    fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> {
+        self.lane_mut(slot).session.deepseek_copy_step(token, max_rows)
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
@@ -950,6 +971,7 @@ mod tests {
         Draft(usize),
         /// Slot and `max_rows` of each lane.
         Verify(Vec<(usize, usize)>),
+        Copy(usize),
         Capture(usize, bool),
         Close(usize),
     }
@@ -998,6 +1020,8 @@ mod tests {
         fail_capture: Option<usize>,
         /// The slot whose cohort chunk fails once it reaches the cursor.
         fail_cohort: Option<(usize, usize)>,
+        /// Whether lanes report `copy_ready`.
+        copy_ready: bool,
     }
 
     impl Fake {
@@ -1101,6 +1125,7 @@ mod tests {
                 mode: lane.mode,
                 context_left: self.context_left.unwrap_or(1 << 20),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
+                copy_ready: self.copy_ready && lane.cursor == lane.prompt,
                 capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
                 prefill_cohort: lane.cohort,
             }
@@ -1138,9 +1163,14 @@ mod tests {
                 }
             }).collect()
         }
-        fn decode_one(&mut self, slot: usize, _: u32, _: &Readout) -> Result<u32, TextError> {
+        fn decode_one(&mut self, slot: usize, _: u32, readout: &Readout) -> Result<u32, TextError> {
             self.calls.borrow_mut().push(Call::Sampled(slot));
             self.clock += Duration::from_millis(10);
+            if let Some(mask) = &readout.mask
+                && let Some(allowed) = (0u32..(mask.words.len() as u32 * 32)).find(|&id| mask.allows(id))
+            {
+                return Ok(allowed);
+            }
             Ok(self.token(slot))
         }
         fn mtp_draft(&mut self, slot: usize, _: u32) -> Result<u32, TextError> {
@@ -1160,6 +1190,16 @@ mod tests {
                 }
                 Ok(MtpStep { tokens, count, draft: 7 })
             }).collect()
+        }
+        fn copy_step(&mut self, slot: usize, _: u32, max_rows: usize) -> Result<CopyStep, TextError> {
+            self.calls.borrow_mut().push(Call::Copy(slot));
+            self.clock += Duration::from_millis(10);
+            let count = 2usize.min(max_rows);
+            let mut tokens = [0; 5];
+            for item in &mut tokens[..count] {
+                *item = self.token(slot);
+            }
+            Ok(CopyStep { tokens, count })
         }
         fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
             self.calls.borrow_mut().push(Call::Capture(slot, ragged));
@@ -1518,5 +1558,35 @@ mod tests {
         capture.exported = Some(8192);
         assert!(!capture.due(Some((8192, true))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_mask_switches_admitted_greedy_lane_off_copy_step_to_masked_readout() {
+        let mut fake = Fake::default();
+        fake.copy_ready = true;
+        let calls = fake.calls.clone();
+        let mut engine = TextEngine::new(Box::new(fake));
+        let lane = engine.admit(spec(100, 6, PrecisionMode::Exact, true, false)).unwrap().0;
+        let mut events = Vec::new();
+        // Prefill emits first token.
+        events.extend(engine.tick());
+        assert_eq!(tokens_of(&events, lane).len(), 1);
+        // Without a mask, lone greedy lane takes copy_step (2 tokens in one step).
+        events.extend(engine.tick());
+        assert_eq!(calls.borrow().last(), Some(&Call::Copy(0)));
+        assert_eq!(tokens_of(&events, lane).len(), 3);
+        // Dynamically attach a mask excluding the greedy argmax -> must switch to single-row readout.
+        let mut mask = TokenMask::empty(64);
+        mask.set(42);
+        engine.set_mask(lane, Some(Arc::new(mask)));
+        events.extend(engine.tick());
+        assert_eq!(calls.borrow().last(), Some(&Call::Sampled(0)));
+        assert_eq!(tokens_of(&events, lane).last(), Some(&42));
+        assert_eq!(tokens_of(&events, lane).len(), 4);
+        // Clearing the mask restores copy_step cleanly.
+        engine.set_mask(lane, None);
+        events.extend(engine.tick());
+        assert_eq!(calls.borrow().last(), Some(&Call::Copy(0)));
+        assert_eq!(tokens_of(&events, lane).len(), 6);
     }
 }

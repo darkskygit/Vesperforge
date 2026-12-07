@@ -1,9 +1,7 @@
 #include "glm_cohort_prefill.hpp"
-#include "glm_q8_prefill_qmm.hpp"
 #include "mlx/config.h"
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -49,8 +47,9 @@ void test_selector() {
     namespace sel = glm_prefill_select;
     check(sel::probe(), "B1 selector live probe disagrees with stock");
     for (const auto& shape : {std::array{8, 512, 0}, std::array{8, 512, 2043},
-                              std::array{8, 40000, 159990}, std::array{8, 65536, 262136},
-                              std::array{2048, 512, 0}, std::array{1024, 50000, 198976}}) {
+                              std::array{8, 40000, 159990}, std::array{8, 40003, 159997},
+                              std::array{8, 65536, 262136}, std::array{2048, 512, 0},
+                              std::array{1024, 50000, 198976}, std::array{1024, 50003, 198988}}) {
         const auto [rows, pools, past] = shape;
         for (bool ties : {false, true}) {
             auto data = selector_test_scores(rows, pools, past, ties);
@@ -108,6 +107,34 @@ void test_selector_entry() {
               << " differences=" << differences << " stock_ms=" << stock_ms
               << " radix_ms=" << fast_ms << std::endl;
     check(differences == 0, "B1 select_long_nax entry changed");
+
+    for (const int test_pools : {16384, 50000, 50003}) {
+        const int test_ctx = test_pools * pool_width;
+        const int test_past = test_ctx - rows;
+        auto tq = random_array({rows, index_heads, index_dim}, 10 + test_pools);
+        auto tw = random_array({rows, index_heads}, 20 + test_pools);
+        auto tb = random_array({test_pools, index_dim}, 30 + test_pools);
+        mx::eval(tq, tw, tb);
+        setenv("VESPERFORGE_GLM_INDEXER_STAGED_K", "0", 1);
+        auto ref_scores = glm_sparse_nax::long_negative_scores(tq, tw, tb, test_past, pool_width, 0);
+        unsetenv("VESPERFORGE_GLM_INDEXER_STAGED_K");
+        auto staged_scores = glm_sparse_nax::long_negative_scores(tq, tw, tb, test_past, pool_width, 0);
+        const int score_diff = count_differences(staged_scores, ref_scores);
+        std::cout << "B1 indexer_staged_k pools=" << test_pools << " differences=" << score_diff;
+        if (test_pools == 50000 || test_pools == 16384) {
+            setenv("VESPERFORGE_GLM_INDEXER_STAGED_K", "0", 1);
+            const double unstaged_ms = median_ms([&] {
+                mx::eval(glm_sparse_nax::long_negative_scores(tq, tw, tb, test_past, pool_width, 0));
+            });
+            unsetenv("VESPERFORGE_GLM_INDEXER_STAGED_K");
+            const double staged_ms = median_ms([&] {
+                mx::eval(glm_sparse_nax::long_negative_scores(tq, tw, tb, test_past, pool_width, 0));
+            });
+            std::cout << " unstaged_ms=" << unstaged_ms << " staged_ms=" << staged_ms;
+        }
+        std::cout << std::endl;
+        check(score_diff == 0, "B1 staged K indexer differs from stock");
+    }
 }
 
 void test_pipeline() {
@@ -255,112 +282,6 @@ void test_hc() {
     }
 }
 
-struct Q8Errors {
-    int differences = 0;
-    int beyond_one_ulp = 0;
-    int sign_flips = 0;
-    int max_ulp = 0;
-    float max_abs_at_max_ulp = 0;
-    float worst_stock = 0;
-    float worst_tile = 0;
-    float max_abs_err = 0;
-    float max_rel_err = 0;
-    std::size_t worst = 0;
-};
-
-Q8Errors q8_errors(const Array& actual, const Array& expected) {
-    auto actual_bits = mx::view(actual, mx::uint16);
-    auto expected_bits = mx::view(expected, mx::uint16);
-    mx::eval(actual_bits, expected_bits);
-    const auto* a = actual_bits.data<uint16_t>();
-    const auto* b = expected_bits.data<uint16_t>();
-    Q8Errors errors;
-    const auto ordered = [](uint16_t value) {
-        const int magnitude = value & 0x7fff;
-        return value & 0x8000 ? -magnitude : magnitude;
-    };
-    const auto as_float = [](uint16_t value) { return std::bit_cast<float>(uint32_t(value) << 16); };
-    for (std::size_t i = 0; i < actual_bits.size(); ++i) {
-        if (a[i] == b[i]) continue;
-        const float candidate = as_float(a[i]), reference = as_float(b[i]);
-        const auto ulp = std::abs(ordered(a[i]) - ordered(b[i]));
-        const auto absolute = std::abs(candidate - reference);
-        ++errors.differences;
-        errors.sign_flips += (candidate < 0 && reference > 0) || (candidate > 0 && reference < 0);
-        errors.beyond_one_ulp += ulp > 1;
-        if (ulp > errors.max_ulp) {
-            errors.max_ulp = ulp;
-            errors.worst = i;
-            errors.max_abs_at_max_ulp = absolute;
-            errors.worst_stock = reference;
-            errors.worst_tile = candidate;
-        }
-        errors.max_abs_err = std::max(errors.max_abs_err, absolute);
-        if (reference != 0) {
-            errors.max_rel_err = std::max(errors.max_rel_err, absolute / std::abs(reference));
-        } else if (candidate != 0) {
-            errors.max_rel_err = std::numeric_limits<float>::infinity();
-        }
-    }
-    return errors;
-}
-
-void test_q8() {
-    using namespace glm_q8_prefill_qmm;
-    check(available(), "B5 Q8 layout/launch live probe failed");
-    for (const auto& shape : {std::array{4096, 4096, 8192}, std::array{4096, 8192, 4096},
-                              std::array{4096, 4096, 2048}, std::array{4096, 2048, 4096},
-                              std::array{133, 2048, 192}}) {
-        const auto [rows, k, n] = shape;
-        const auto x = random_array({rows, k}, 51);
-        auto weights = mx::quantize(random_array({n, k}, 52, mx::bfloat16, 0.015f), group_size, bits);
-        mx::eval(x, weights[0], weights[1], weights[2]);
-        Weights fixture;
-        fixture.defaults = {group_size, bits};
-        fixture.tensors.emplace("q8.weight", weights[0]);
-        fixture.tensors.emplace("q8.scales", weights[1]);
-        fixture.tensors.emplace("q8.biases", weights[2]);
-        auto routed = [&] {
-            return glm53::cohort::linear_q8_or_stock(fixture, x, "q8", requested());
-        };
-        unsetenv("VESPERFORGE_GLM_NAX_Q8_PREFILL");
-        auto expected = routed();
-        auto stock = [&] { return mx::quantized_matmul(x, weights[0], weights[1], weights[2],
-                                                      true, group_size, bits); };
-        check(count_differences(expected, stock()) == 0, "B5 default route differs from stock");
-        setenv("VESPERFORGE_GLM_NAX_Q8_PREFILL", "1", 1);
-        auto actual = routed();
-        check(count_differences(actual, run(x, weights[0], weights[1], weights[2])) == 0,
-              "B5 opted-in route differs from Q8 tile");
-        const auto errors = q8_errors(actual, expected);
-        const double stock_ms = median_ms([&] { mx::eval(stock()); });
-        const double tile_ms = median_ms([&] { mx::eval(routed()); });
-        // Independent FP64 dot at the largest ULP outlier, on the same BF16
-        // activation and BF16-rounded dequantization used by both tiles.
-        const int m = errors.worst / n, j = errors.worst % n;
-        auto input_row = mx::astype(mx::slice(x, {m, 0}, {m + 1, k}), mx::float32);
-        auto packed_row = mx::slice(weights[0], {j, 0}, {j + 1, k / 4});
-        auto scale_row = mx::slice(weights[1], {j, 0}, {j + 1, k / group_size});
-        auto bias_row = mx::slice(weights[2], {j, 0}, {j + 1, k / group_size});
-        auto decoded = mx::astype(mx::dequantize(packed_row, scale_row, bias_row, group_size, bits),
-                                  mx::float32);
-        mx::eval(input_row, decoded);
-        double exact = 0.;
-        for (int i = 0; i < k; ++i) {
-            exact += double(input_row.data<float>()[i]) * decoded.data<float>()[i];
-        }
-        std::cout << "B5 M=" << rows << " K=" << k << " N=" << n << " differences=" << errors.differences
-                  << " total=" << actual.size() << " max_ulp=" << errors.max_ulp
-                  << " beyond_one_ulp=" << errors.beyond_one_ulp << " sign_flips=" << errors.sign_flips
-                  << std::scientific << std::setprecision(6)
-                  << " max_rel_err=" << errors.max_rel_err << " max_abs_err=" << errors.max_abs_err
-                  << " max_abs_at_max_ulp=" << errors.max_abs_at_max_ulp
-                  << " worst_stock=" << errors.worst_stock << " worst_tile=" << errors.worst_tile
-                  << " worst_fp64=" << exact << std::fixed << std::setprecision(3)
-                  << " stock_ms=" << stock_ms << " tile_ms=" << tile_ms << std::endl;
-        unsetenv("VESPERFORGE_GLM_NAX_Q8_PREFILL");
-    }
-}
 } // namespace
 
 int main() {
@@ -372,7 +293,7 @@ int main() {
     for (const auto& [name, test] : {std::pair{"B1 scores", &test_selector},
                                     std::pair{"B1 NAX entry", &test_selector_entry},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},
-                                    std::pair{"B4", &test_hc}, std::pair{"B5", &test_q8}}) {
+                                    std::pair{"B4", &test_hc}}) {
         mx::reset_peak_memory();
         test();
         mx::synchronize();

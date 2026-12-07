@@ -47,22 +47,33 @@ everywhere.
 
 ## Supported models
 
-| Model | Type | Context / resolution | Inputs | Weights (SafeTensors & GGUF) |
+| Model | Type | Context / resolution | Inputs | Weights |
 | --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
-| Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, mixed), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
-| GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`, sharded), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
-| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX `affine` `2, 3`-bit (`g64`), `mxfp8`/`mxfp4` (`g32`), or `BF16` SafeTensors, each with the mixed Engram layout below |
-| Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX `affine` `2, 3, 4, 5, 6, 8`-bit (`g32/64/128`), HF `FP8`/`AWQ`/`GPTQ`/`FP4`, `BF16`/`FP16`, or `GGUF` (`Q4_0` to `Q6_K`) |
+| Qwen4-35B-A3B | Mixture of experts | 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
+| Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
+| GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
+| DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX |
+| Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
 
-Every DeepSeek-V4.1-Flash checkpoint, including a `BF16` one, needs packed
-Engram tensors. For each Engram layer, the main shards hold the `mxfp8`
-projection `engram.wkv.weight` (`U32`) with `engram.wkv.scales` (`U8`), and the
-sidecar shards under `engram/` hold the table `engram.embed.weight` (`F8_E4M3`)
-with `engram.embed.scale` (`F8_E8M0`). A checkpoint that stores these tensors as
-`BF16` does not load.
+Each format loads every variant except these:
+
+- GGUF matrix types `Q2_K`, `Q3_K`, `IQ4_XS`, `IQ3`, `IQ2`, `IQ1`, `TQ1_0`,
+  `TQ2_0`, `MXFP4` and matrix-layer `IQ4_NL` (embedding lookup tables are
+  supported) fail fast with their GGML type name, and so do big-endian GGUF
+  files.
+- Hugging Face `AWQ` loads 4-bit `GEMM` and `GEMV` layouts with zero points,
+  and `GPTQ` loads 2, 4 and 8-bit with a positive `group_size`. Other
+  `quant_method` values, such as `bitsandbytes`, fail at load.
+- A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
+- DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and
+  `mxfp4` (`g32`), and `BF16` SafeTensors only. Every checkpoint, including a
+  `BF16` one, needs packed Engram tensors. For each Engram layer, the main shards
+  hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
+  `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
+  table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
+  (`F8_E8M0`). A checkpoint that stores these tensors as `BF16` does not load.
 
 Fused Metal and M5 NAX kernels accelerate `4-bit` and `8-bit` profiles across
 `g32`, `g64` and `g128` group sizes, while other valid MLX `affine` settings
@@ -77,8 +88,7 @@ into `BF16` through the exact 16-entry LUT without re-quantizing, with embedded
 tokenizer and Jinja chat template) convert before inference into native MLX
 layouts with no per-token runtime conversion overhead. `Q6_K` re-quantizes to
 `Q8_g64`/`Q6_g32`, and fused MoE decode kernels activate where checkpoint layer
-layouts match. Unsupported `IQ4_XS`/`IQ3`/`IQ2`/`IQ1` matrix types fail fast
-with their GGML type name. Pass `--quant-cache DIR` (or `quant_cache_dir` in
+layouts match. Pass `--quant-cache DIR` (or `quant_cache_dir` in
 `serve.toml`) to reuse converted shards across runs.
 
 ## Performance
@@ -103,10 +113,10 @@ notes.
 | Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
 | Qwen3.8-Flash-Next | 1M | 1 | 3,431.0 | 129.22 | 133.95 | 3,408.0 | 65.41 | 163.46 |
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
-| GLM-5.3-Flash | 200K | 1 | 1,876.9 | 64.19 | 178.28 | 1,936.5 | 55.20 | 180.10 |
-| GLM-5.3-Flash | 200K | 4 | 1,904.1 | 80.27 (64.79) | 185.59 | 1,949.7 | 23.67 (65.61) | 193.06 |
-| DeepSeek-V4.1-Flash | 200K | 1 | 1,333.0 | 24.68 | 210.14 | — | — | — |
-| DeepSeek-V4.1-Flash | 200K | 4 | 1,410.6 | 52.10 (56.39) | 215.36 | — | — | — |
+| GLM-5.3-Flash | 200K | 1 | 1,874.4 | 64.58 | 178.55 | 1,936.5 | 55.20 | 180.10 |
+| GLM-5.3-Flash | 200K | 4 | 1,921.7 | 89.53 (89.72) | 185.55 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| DeepSeek-V4.1-Flash | 200K | 1 | 1,332.9 | 28.40 | 210.05 | — | — | — |
+| DeepSeek-V4.1-Flash | 200K | 4 | 1,398.0 | 53.24 (57.99) | 215.70 | — | — | — |
 | Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |
 | Qwen3.8-27B | 200K | 4 | 839.4 | 43.09 (42.98) | 75.39 | 833.1 | 5.21 (21.90) | 105.61 |
 

@@ -281,6 +281,28 @@ pub struct MtpStats {
     pub norm_repairs: u64,
 }
 
+/// Output of one lossless unanchored n-gram copy-draft verification step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyStep {
+    pub tokens: [u32; 5],
+    pub count: usize,
+}
+
+impl CopyStep {
+    pub fn committed(&self) -> &[u32] {
+        &self.tokens[..self.count]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DeepSeekCopyStats {
+    pub steps: u64,
+    pub draft_steps: u64,
+    pub draft_tokens: u64,
+    pub accepted: u64,
+    pub committed: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct NativeMtpStep {
@@ -914,20 +936,26 @@ impl TextModel {
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
         gguf: Option<&gguf::Checkpoint>, cache: Option<&Path>,
     ) -> Result<Self, TextError> {
+        let raw: serde_json::Value = match gguf {
+            Some(checkpoint) => checkpoint.config()?,
+            None => read_json(&path.join("config.json"))?,
+        };
+        // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
+        if DeepSeek41Config::recognizes(&raw) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::load_deepseek41(path, mode.streams(), cache);
+        }
         let source = match gguf {
             Some(checkpoint) => PinnedSource::gguf(path, Some(checkpoint)),
             None => PinnedSource::open(path),
         }
         .map_err(|err| file_error(path, err))?;
+        // Every later decision reads the pinned `config.json` bytes.
         let raw: serde_json::Value = match gguf {
-            Some(checkpoint) => checkpoint.config()?,
+            Some(_) => raw,
             None => serde_json::from_slice(source.config())
                 .map_err(|err| file_error(&path.join("config.json"), err))?,
         };
-        if DeepSeek41Config::recognizes(&raw) {
-            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_deepseek41(path, mode.streams(), cache);
-        }
         let is_glm = raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next");
         if is_glm {
             if matches!(mode, LoadMode::FlashBatch) {
@@ -1466,9 +1494,10 @@ impl TextModel {
             && let (Some(dir), Some(full_cache), Some(path)) = (dir, full_cache, cache)
             && checkpoint.cache_path(dir, self.mtp)? == full_cache
         {
-            gguf::save_cache(model, &path)?;
+            // A shard written after its header was read must not reach the persistent cache.
+            gguf::save_cache(model, &path, || verify_unchanged(&source))?;
         }
-        source.verify().map_err(|err| TextError::other(format!("weights changed during load: {err}")))?;
+        verify_unchanged(&source)?;
         self.source = Some(source);
         Ok(self)
     }
@@ -3413,6 +3442,61 @@ impl TextSession<'_> {
         self.ready && unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
     }
 
+    /// Whether this DeepSeek session can run a lossless n-gram copy-draft step.
+    pub fn deepseek_copy_ready(&self) -> bool {
+        self.ready
+            && self.model.kind == ModelKind::DeepSeek41
+            && self.context_left() >= 2
+            && unsafe { vf_dsv41_copy_ready(self.native.as_ptr()) }
+    }
+
+    /// Run one lossless single-lane DeepSeek greedy step with unanchored n-gram copy drafting.
+    /// `max_emit` bounds the number of tokens committed in this call. On an n-gram miss this
+    /// falls straight through to a plain single-row decode with zero rollback overhead.
+    pub fn deepseek_copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+        if !self.ready {
+            return Err(TextError::other("prefill is required before decoding".into()));
+        }
+        if max_emit == 0 {
+            return Err(TextError::other("deepseek_copy_step requires max_emit >= 1".into()));
+        }
+        self.check_ids(&[token], self.consumed)?;
+        let cap = max_emit.min(self.context_left()).min(5);
+        self.model.maybe_evict_resident_tables(false, self.consumed + cap)?;
+        let mut tokens = [0u32; 5];
+        let mut count = 0usize;
+        self.ready = false;
+        native_call(|err, capacity| unsafe {
+            vf_dsv41_copy_step(
+                self.native.as_ptr(),
+                token,
+                cap as i32,
+                self.plan.0,
+                tokens.as_mut_ptr(),
+                &mut count,
+                err,
+                capacity,
+            )
+        })?;
+        self.consumed += count;
+        self.next_position += count as i32;
+        self.ready = true;
+        Ok(CopyStep { tokens, count })
+    }
+
+    /// DeepSeek n-gram copy-draft counters of this session.
+    pub fn deepseek_copy_stats(&self) -> DeepSeekCopyStats {
+        let mut out = [0u64; 5];
+        unsafe { vf_dsv41_copy_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        DeepSeekCopyStats {
+            steps: out[0],
+            draft_steps: out[1],
+            draft_tokens: out[2],
+            accepted: out[3],
+            committed: out[4],
+        }
+    }
+
     /// Head counters of this session.
     pub fn mtp_stats(&self) -> MtpStats {
         let mut out = [0u64; 8];
@@ -4666,6 +4750,20 @@ unsafe extern "C" {
     fn vf_text_session_state_probe(
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
+    fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
+    fn vf_dsv41_copy_step(
+        session: *mut c_void, token: u32, max_emit: i32, plan: u32,
+        out_emitted: *mut u32, out_emitted_count: *mut usize,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+}
+
+/// Fail when a pinned source file may no longer hold the bytes it held at open.
+fn verify_unchanged(source: &PinnedSource) -> Result<(), TextError> {
+    source
+        .verify()
+        .map_err(|err| TextError::other(format!("weights changed during load: {err}")))
 }
 
 #[cfg(test)]
@@ -5389,6 +5487,14 @@ mod tests {
             let (names, bytes) = write_ple_table(&table);
             let backbone = root.join("model-00001-of-00002.safetensors");
             write_backbone(&backbone, 0x3f);
+            let mut weight_map: BTreeMap<&str, &str> =
+                names.iter().map(|name| (name.as_str(), "model-00002-of-00002.safetensors")).collect();
+            weight_map.insert(BACKBONE_TENSOR, "model-00001-of-00002.safetensors");
+            fs::write(
+                root.join("model.safetensors.index.json"),
+                serde_json::json!({ "weight_map": weight_map }).to_string(),
+            )
+            .unwrap();
             Self { root, table, backbone, names, bytes }
         }
 
@@ -6541,6 +6647,17 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_load_ignores_broken_unreferenced_safetensors_link() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let root = &fixture.0;
+        let plain = TextModel::load_deepseek41(root, 1, None).unwrap().source_weight_fingerprint();
+        std::os::unix::fs::symlink(root.join("missing.safetensors"), root.join("adapter_model.safetensors")).unwrap();
+        let loaded = TextModel::load(root).unwrap().source_weight_fingerprint();
+        assert_eq!(loaded, plain);
+        assert_eq!(Some(crate::session_cache::weights_fingerprint(root).unwrap()), plain);
+    }
+
+    #[test]
     fn deepseek41_symlinked_shards_fingerprint_by_their_checkpoint_names() {
         use std::os::unix::fs::symlink;
 
@@ -7138,5 +7255,196 @@ mod tests {
             "gguf_streaming_peak ple={PLE_BYTES} backbone={direct_weight_bytes} full_build={full_peak_delta} stream_miss={miss_peak_delta} stream_hit={hit_peak_delta} full_hit_ctrl={ctrl_peak_delta} token={direct_token}"
         );
         drop(ctrl_model);
+    }
+
+    #[test]
+    fn gguf_cache_rejects_shard_rewritten_after_header_and_reload_reads_current_weights() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "vf-gguf-cache-rewrite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let cache_dir = dir.join("cache");
+        let control_dir = dir.join("control");
+        fs::create_dir_all(&control_dir).unwrap();
+
+        // Two BF16 tensors of one shape with distinct payloads. Swapping their offsets keeps
+        // the file length and the data start, so the old directory still parses the new bytes.
+        let table: [u16; 8] = [0x3c00, 0xbc00, 0x3c80, 0xbc80, 0x3d00, 0xbd00, 0x3b80, 0xbb80];
+        let payload = |stride: usize| -> Vec<u8> {
+            (0..64 * 256).flat_map(|i| table[(i * stride + 1) % table.len()].to_le_bytes()).collect()
+        };
+        let embedding = payload(3);
+        let query = payload(5);
+        assert_ne!(embedding, query);
+        let write_gguf = |swapped: bool| -> Vec<u8> {
+            let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+            let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+            let push_str = |out: &mut Vec<u8>, s: &str| {
+                push_u64(out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            };
+            let mut bytes = b"GGUF".to_vec();
+            push_u32(&mut bytes, 3);
+            push_u64(&mut bytes, 2);
+            push_u64(&mut bytes, 2);
+            push_str(&mut bytes, "general.architecture");
+            push_u32(&mut bytes, 8);
+            push_str(&mut bytes, "qwen35");
+            push_str(&mut bytes, "qwen35.block_count");
+            push_u32(&mut bytes, 4);
+            push_u32(&mut bytes, 4);
+            let stride = embedding.len() as u64;
+            let (embedding_at, query_at) = if swapped { (stride, 0) } else { (0, stride) };
+            for (name, offset) in [("token_embd.weight", embedding_at), ("blk.0.attn_q.weight", query_at)] {
+                push_str(&mut bytes, name);
+                push_u32(&mut bytes, 2);
+                push_u64(&mut bytes, 256);
+                push_u64(&mut bytes, 64);
+                push_u32(&mut bytes, 30);
+                push_u64(&mut bytes, offset);
+            }
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+            let (first, second) = if swapped { (&query, &embedding) } else { (&embedding, &query) };
+            bytes.extend_from_slice(first);
+            bytes.extend_from_slice(second);
+            bytes
+        };
+        let gguf_path = dir.join("rewrite.gguf");
+        let original = write_gguf(false);
+        let rewritten = write_gguf(true);
+        assert_eq!(original.len(), rewritten.len());
+        assert_ne!(original, rewritten);
+        fs::write(&gguf_path, &original).unwrap();
+
+        let new_native = || -> NonNull<c_void> {
+            let plan = [0u8; 4];
+            let mut native = std::ptr::null_mut();
+            native_call(|err, cap| unsafe {
+                vf_text_model_new(plan.as_ptr(), plan.len(), 0, 0, false, 64, 4, 0, false, true, &mut native, err, cap)
+            })
+            .unwrap();
+            NonNull::new(native).unwrap()
+        };
+        let make_shell = || TextModel {
+            native: new_native(),
+            routing: KernelRouting::from_env(),
+            vocab_size: 256,
+            max_context: 1024,
+            spatial_merge_size: 2,
+            kind: ModelKind::Qwen27,
+            ple_tables: None,
+            glm_embedding: None,
+            deepseek_engram: None,
+            stream_mode: StreamMode::Never,
+            low_watermark_bytes: engram_stream::DEFAULT_LOW_WATERMARK_MIB << 20,
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams: 1,
+            mtp: false,
+            source_weight_fingerprint: None,
+            source: None,
+            effective_weight_fingerprint: [0; 32],
+        };
+        // Each tensor of a converted cache by name, so the comparison ignores file order.
+        let tensors = |path: &Path| -> BTreeMap<String, (serde_json::Value, Vec<u8>)> {
+            let raw = fs::read(path).unwrap();
+            let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+            let header: serde_json::Value = serde_json::from_slice(&raw[8..8 + header_len]).unwrap();
+            let data = &raw[8 + header_len..];
+            header
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(name, _)| name.as_str() != "__metadata__")
+                .map(|(name, entry)| {
+                    let span = entry["data_offsets"].as_array().unwrap();
+                    let (start, end) = (span[0].as_u64().unwrap() as usize, span[1].as_u64().unwrap() as usize);
+                    let layout = serde_json::json!([entry["dtype"], entry["shape"]]);
+                    (name.clone(), (layout, data[start..end].to_vec()))
+                })
+                .collect()
+        };
+        // Converted caches and their temporary files, without the digest sidecar.
+        let cache_files = || -> Vec<PathBuf> {
+            fs::read_dir(&cache_dir)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| path.extension().is_some_and(|ext| ext == "safetensors"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // Parse the header, then rewrite the shard in place before the first load reads it.
+        let stale = gguf::Checkpoint::open(&gguf_path).unwrap();
+        {
+            use std::os::unix::fs::FileExt;
+            let file = fs::OpenOptions::new().write(true).open(&gguf_path).unwrap();
+            file.write_all_at(&rewritten, 0).unwrap();
+            file.sync_all().unwrap();
+        }
+        // The stale directory over the new bytes builds different tensors, so a published cache
+        // from this load would hand the wrong weights to the next load.
+        let stale_model = make_shell();
+        stale.load_weights(stale_model.native.as_ptr(), false, false).unwrap();
+        let stale_build = control_dir.join("stale.safetensors");
+        gguf::save_cache(stale_model.native.as_ptr(), &stale_build, || Ok(())).unwrap();
+        drop(stale_model);
+
+        let source = PinnedSource::gguf(&gguf_path, Some(&stale)).unwrap();
+        let err = make_shell()
+            .finish_gguf_with_check(source, &stale, Some(&cache_dir), false)
+            .err()
+            .expect("a shard rewritten after its header was read must fail the load");
+        assert!(err.to_string().contains("weights changed during load"), "{err}");
+        assert_eq!(cache_files(), Vec::<PathBuf>::new(), "a failed load must leave no cache file");
+        drop(stale);
+
+        // A new load parses the current header, misses the cache and publishes current weights.
+        let current = gguf::Checkpoint::open(&gguf_path).unwrap();
+        let expected_model = make_shell();
+        current.load_weights(expected_model.native.as_ptr(), false, false).unwrap();
+        let expected_build = control_dir.join("expected.safetensors");
+        gguf::save_cache(expected_model.native.as_ptr(), &expected_build, || Ok(())).unwrap();
+        drop(expected_model);
+        let expected = tensors(&expected_build);
+        assert_ne!(tensors(&stale_build), expected, "the rewrite must change the converted tensors");
+
+        let published = current.cache_path(&cache_dir, false).unwrap();
+        let source = PinnedSource::gguf(&gguf_path, Some(&current)).unwrap();
+        let loaded = make_shell()
+            .finish_gguf_with_check(source, &current, Some(&cache_dir), false)
+            .unwrap();
+        drop(loaded);
+        assert_eq!(cache_files(), vec![published.clone()]);
+        assert_eq!(tensors(&published), expected);
+
+        // The next load hits the published cache and keeps the current weights.
+        let source = PinnedSource::gguf(&gguf_path, Some(&current)).unwrap();
+        drop(
+            make_shell()
+                .finish_gguf_with_check(source, &current, Some(&cache_dir), false)
+                .unwrap(),
+        );
+        assert_eq!(cache_files(), vec![published]);
     }
 }

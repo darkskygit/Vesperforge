@@ -188,24 +188,46 @@ def group_alive(pgid: int) -> bool:
     return bool(group_pids(pgid))
 
 
+def pid_rusage(pid: int) -> tuple[int, int] | None:
+    """Return the physical footprint and its lifetime peak of one process, or None when unreadable."""
+    rusage_info_v4 = 4
+    # struct rusage_info_v4 is a 16-byte uuid and 35 uint64 fields.
+    usage = (ctypes.c_uint64 * 37)()
+    if _libproc().proc_pid_rusage(pid, rusage_info_v4, usage) != 0:
+        return None
+    return usage[2 + 7], usage[2 + 28]
+
+
+def pid_alive(pid: int) -> bool:
+    """Return whether a process with this pid still exists."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def group_phys_footprint_gib(pgid: int) -> float | None:
-    """Return the physical footprint of a process group, or None when no member can be read.
+    """Return the physical footprint of a process group, or None when the sample is incomplete.
 
     The result is at least the lifetime peak of the largest member, so a spike between two
-    samples still counts.
+    samples still counts. A member that exited before its read is skipped. A live member that
+    cannot be read makes the whole sample None, because a partial sum would understate the peak.
     """
-    libproc = _libproc()
-    rusage_info_v4 = 4
     total = 0
     largest_peak = 0
     read = False
     for pid in group_pids(pgid):
-        # struct rusage_info_v4 is a 16-byte uuid and 35 uint64 fields.
-        usage = (ctypes.c_uint64 * 37)()
-        if libproc.proc_pid_rusage(pid, rusage_info_v4, usage) == 0:
-            read = True
-            total += usage[2 + 7]
-            largest_peak = max(largest_peak, usage[2 + 28])
+        usage = pid_rusage(pid)
+        if usage is None:
+            if pid_alive(pid):
+                return None
+            continue
+        read = True
+        total += usage[0]
+        largest_peak = max(largest_peak, usage[1])
     return max(total, largest_peak) / 2**30 if read else None
 
 

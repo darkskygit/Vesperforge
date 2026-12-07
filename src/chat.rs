@@ -629,6 +629,11 @@ impl Chat {
         self.eos_token_ids.contains(&token)
     }
 
+    #[allow(dead_code)]
+    pub fn eos_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
+
     pub fn prompt(
         &self,
         user: &str,

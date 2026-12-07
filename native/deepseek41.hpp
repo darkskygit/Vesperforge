@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -92,6 +93,29 @@ void forward_decode_batch(const Model& model,
                           const EngramBatchInput* engram_inputs,
                           vf::precision::Plan plan,
                           Array& out_logits);
+
+// Result of a single-session speculative verification step over [tok0, d1, ..., dK].
+struct VerifyStepResult {
+    int accepted_drafts = 0;        // Consecutive draft tokens matched before first mismatch.
+    int kept_inputs = 0;            // Input rows retained in session state after rollback.
+    std::vector<uint32_t> argmax;   // Device argmax prediction for each verified row.
+    std::vector<uint32_t> emitted;  // Committed output tokens after stop and budget truncation.
+};
+
+// Verify one committed token plus K draft tokens (1 <= tokens.size() <= 5) for one session
+// at 0-ULP parity against sequential single-row decode. Flushes any active cone tail before
+// saving the step mark, runs causal multi-row forward with exact_lanes enabled, reads back
+// device argmax once, and rolls back rejected suffix rows through save_step_mark, rollback_step
+// and commit_step. Rolls back to zero kept rows if an exception occurs.
+VerifyStepResult forward_verify_step(const Model& model,
+                                     Session& session,
+                                     const std::vector<int32_t>& tokens,
+                                     const std::vector<uint8_t>* is_image,
+                                     const EngramBatchInput* engram_inputs,
+                                     vf::precision::Plan plan,
+                                     int max_emit = 0,
+                                     std::span<const uint32_t> stop_tokens = {},
+                                     Array* out_logits = nullptr);
 
 // Flush any pending DS_CONE midpoint tail on a session (for example at a canonical
 // anchor boundary before exporting a snapshot).

@@ -1,10 +1,11 @@
 #pragma once
 
-// Bit-exact fused routed MoE single-lane decode projection for DeepSeek-V4.1.
+// Bit-exact fused routed MoE decode projection for DeepSeek-V4.1.
 //
-// For single-lane decode (W = 1), fuses w1, w3 and clamped weighted SwiGLU into
-// one dispatch while matching stock MLX affine gather_qmm and BF16 rounding
-// bit for bit. Multi-lane decode (W >= 2) stays on stock gather_qmm.
+// Fuses w1, w3 and clamped weighted SwiGLU into one direct [N_blocks, 1, W * topk]
+// dispatch with no pre-pass, sort or deduplication barrier, matching stock MLX affine
+// gather_qmm and BF16 rounding bit for bit. Enabled by default for W = 1..4 decode.
+// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1.
 
 #include "deepseek41_profile.hpp"
 #include "text_weights.hpp"
@@ -27,6 +28,12 @@ inline thread_local uint64_t calls = 0;
 // Set VESPERFORGE_DSV41_MOE_FUSED=0 to fall back to stock MLX gather_qmm.
 inline bool enabled() {
     const char* env = std::getenv("VESPERFORGE_DSV41_MOE_FUSED");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+// Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to disable direct W=2..4 fused w1+w3+SwiGLU.
+inline bool batch_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -255,8 +262,9 @@ inline std::optional<int> check_layout(const Array& x,
     const int w = x.shape(0);
     const int k_in = x.shape(1);
     const int topk = sorted_idx.shape(1);
-    if (w != 1 || topk < 1 || topk > 16 ||
-        sorted_idx.shape(0) != 1 || sorted_w.shape(0) != 1 || sorted_w.shape(1) != topk) {
+    const bool width_ok = (w == 1) || (w >= 2 && w <= 4 && batch_enabled());
+    if (!width_ok || topk < 1 || topk > 16 ||
+        sorted_idx.shape(0) != w || sorted_w.shape(0) != w || sorted_w.shape(1) != topk) {
         return std::nullopt;
     }
     if (k_in < 512 || (k_in % 512) != 0) {
@@ -313,8 +321,9 @@ inline std::optional<int> check_layout(const Array& x,
     return q1.bits;
 }
 
-// Compute single-lane routed expert down outputs [1, topk, hidden] in BF16
-// matching stock gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit.
+// Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..4 by default
+// (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1), matching stock
+// gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit.
 inline std::optional<Array> project_routed(const Array& x,
                                            const Array& sorted_idx,
                                            const Array& sorted_w,

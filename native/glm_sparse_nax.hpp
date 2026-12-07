@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "glm_prefill_phases.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_glm/indexer_nax.hpp"
 #include "vendor/omlx_glm/sparse_mla_nax.hpp"
@@ -30,14 +31,16 @@ inline bool supports_long_selector(const Array& query, const Array& weights, con
         mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available();
 }
 
-// Write one BF16 score per query and pool. MLX owns the subsequent top-k ordering.
-// When bucket_pools > pools, allocate [rows, cap_pools] to reuse Metal buffers across
-// growing contexts while returning a zero-copy contiguous [rows, pools] prefix view.
-inline Array long_negative_scores(const Array& query, const Array& weights, const Array& bank,
-                                  int past, int pool_width, int bucket_pools = 0) {
-    static const auto kernel = mx::fast::metal_kernel(
-        "vf_glm53_indexer_nax", {"q", "k", "w", "params"}, {"out"},
-        omlx_glm::indexer_nax_score, omlx_glm::indexer_nax_header);
+// Set VESPERFORGE_GLM_INDEXER_STAGED_K=0 to select the unstaged long indexer kernel.
+inline bool staged_k_requested() {
+    const auto* flag = std::getenv("VESPERFORGE_GLM_INDEXER_STAGED_K");
+    return !flag || std::string_view(flag) != "0";
+}
+
+template <class Kernel>
+inline Array launch_long_scores(Kernel& kernel, const Array& query, const Array& weights,
+                                const Array& bank, int past, int pool_width, int bucket_pools,
+                                mx::StreamOrDevice stream) {
     constexpr int row_tile = 64, pool_tile = 64, threads = 128;
     const int rows = query.shape(0), pools = bank.shape(0);
     int cap_pools = std::max(pools, bucket_pools);
@@ -49,13 +52,82 @@ inline Array long_negative_scores(const Array& query, const Array& weights, cons
                       {((pools + pool_tile - 1) / pool_tile) * threads,
                        (rows + row_tile - 1) / row_tile, 1},
                       {threads, 1, 1}, {{"T", mx::bfloat16}, {"WM", 2}, {"WN", 2}},
-                      std::nullopt, false, {})[0];
+                      std::nullopt, false, stream)[0];
     if (cap_pools == pools) {
         return out;
     }
     return mx::reshape(
         mx::slice(mx::reshape(out, {rows * cap_pools}), {0}, {rows * pools}),
         {rows, pools});
+}
+
+inline Array long_negative_scores_staged(const Array& query, const Array& weights,
+                                         const Array& bank, int past, int pool_width,
+                                         int bucket_pools, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_indexer_nax_staged", {"q", "k", "w", "params"}, {"out"},
+        omlx_glm::indexer_nax_score_staged, omlx_glm::indexer_nax_header);
+    return launch_long_scores(kernel, query, weights, bank, past, pool_width, bucket_pools, stream);
+}
+
+inline Array long_negative_scores_stock(const Array& query, const Array& weights,
+                                        const Array& bank, int past, int pool_width,
+                                        int bucket_pools, mx::StreamOrDevice stream = {}) {
+    static const auto kernel = mx::fast::metal_kernel(
+        "vf_glm53_indexer_nax", {"q", "k", "w", "params"}, {"out"},
+        omlx_glm::indexer_nax_score, omlx_glm::indexer_nax_header);
+    return launch_long_scores(kernel, query, weights, bank, past, pool_width, bucket_pools, stream);
+}
+
+inline bool staged_k_probe() {
+    if (!mx::metal::is_nax_available()) {
+        return false;
+    }
+    try {
+        glm_prefill_phases::ScopedPause pause;
+        const auto stream = mx::new_stream(mx::default_device());
+        for (const auto [rows, pools, past] :
+             {std::tuple{71, 131, 450}, std::tuple{64, 256, 960}}) {
+            auto q = mx::astype(
+                mx::random::normal({rows, index_heads, index_dim}, mx::float32, 0.f, 1.f,
+                                   mx::random::key(0x69647800 + pools), stream),
+                mx::bfloat16, stream);
+            auto w = mx::astype(
+                mx::random::normal({rows, index_heads}, mx::float32, 0.f, 0.5f,
+                                   mx::random::key(0x69647810 + pools), stream),
+                mx::bfloat16, stream);
+            auto bank = mx::astype(
+                mx::random::normal({pools, index_dim}, mx::float32, 0.f, 1.f,
+                                   mx::random::key(0x69647820 + pools), stream),
+                mx::bfloat16, stream);
+            auto ref = long_negative_scores_stock(q, w, bank, past, 4, 0, stream);
+            auto got = long_negative_scores_staged(q, w, bank, past, 4, 0, stream);
+            if (!mx::array_equal(mx::view(got, mx::uint16, stream),
+                                 mx::view(ref, mx::uint16, stream), false, stream)
+                     .item<bool>()) {
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline bool staged_k_available() {
+    static const bool qualified = staged_k_probe();
+    return qualified;
+}
+
+// Write one BF16 score per query and pool. MLX owns the subsequent top-k ordering.
+// When bucket_pools > pools, allocate [rows, cap_pools] to reuse Metal buffers across
+// growing contexts while returning a zero-copy contiguous [rows, pools] prefix view.
+inline Array long_negative_scores(const Array& query, const Array& weights, const Array& bank,
+                                  int past, int pool_width, int bucket_pools = 0) {
+    if (staged_k_requested() && query.shape(0) > 0 && bank.shape(0) > 0 && staged_k_available()) {
+        return long_negative_scores_staged(query, weights, bank, past, pool_width, bucket_pools);
+    }
+    return long_negative_scores_stock(query, weights, bank, past, pool_width, bucket_pools);
 }
 
 inline bool supported(const Array& queries, const Array& latent) {

@@ -22,7 +22,7 @@
 // GEMM row count of the shared projections differs).
 
 #include "glm53.hpp"
-#include "glm_q8_prefill_qmm.hpp"
+#include "glm_prefill_phases.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -54,53 +54,7 @@ inline thread_local CohortCounts cohort_counts;
 
 inline constexpr int max_segment_rows = 2048;
 
-// VESPERFORGE_GLM_PREFILL_PHASES=1: evaluate and time each phase of every
-// cohort layer, printing one line per cohort to stderr. Diagnostic only: the
-// extra evaluations serialize the layer pipeline, so totals run slower than a
-// normal prefill; the values are unchanged.
-namespace phases {
-enum Kind { hc, kda_proj, kda_scan, kda_out, mla_proj, mla_attn, mla_out, dense, router, routed, shared, count };
-inline constexpr const char* names[count] = {"hc", "kda_proj", "kda_scan", "kda_out", "mla_proj",
-                                            "mla_attn", "mla_out", "dense", "router", "routed",
-                                            "shared"};
-inline bool enabled() {
-    static const bool on = [] {
-        const auto* v = std::getenv("VESPERFORGE_GLM_PREFILL_PHASES");
-        return v && std::string_view(v) == "1";
-    }();
-    return on;
-}
-inline thread_local std::array<double, count> ms{};
-inline thread_local std::chrono::steady_clock::time_point mark;
-
-inline void sync() {
-    mx::synchronize();
-}
-// Ends the phase that started at the last mark: evaluates `done`, charges the
-// elapsed time to `kind` and restarts the clock.
-template <class... A>
-inline void charge(Kind kind, const A&... done) {
-    if (!enabled()) {
-        return;
-    }
-    std::vector<Array> roots{done...};
-    mx::eval(roots);
-    sync();
-    const auto now = std::chrono::steady_clock::now();
-    ms[kind] += std::chrono::duration<double, std::milli>(now - mark).count();
-    mark = now;
-}
-inline void charge_all(Kind kind, std::vector<Array> roots) {
-    if (!enabled()) {
-        return;
-    }
-    mx::eval(roots);
-    sync();
-    const auto now = std::chrono::steady_clock::now();
-    ms[kind] += std::chrono::duration<double, std::milli>(now - mark).count();
-    mark = now;
-}
-} // namespace phases
+namespace phases = glm_prefill_phases;
 
 namespace cohort {
 
@@ -181,30 +135,6 @@ private:
     std::vector<Array> previous_;
     std::vector<Array> current_;
 };
-
-inline Array linear_q8_or_stock(const Weights& w, const Array& x, const std::string& name,
-                                bool use_q8) {
-    if (use_q8 && x.ndim() == 2 && x.shape(0) >= 128 && !w.has_fast(name)) {
-        const auto [group, bits] = w.quant(name);
-        if (group == glm_q8_prefill_qmm::group_size && bits == glm_q8_prefill_qmm::bits &&
-            w.has(name + ".scales") && w.has(name + ".biases")) {
-            const auto& packed = w.get(name + ".weight");
-            const auto& scales = w.get(name + ".scales");
-            const auto& biases = w.get(name + ".biases");
-            if (glm_q8_prefill_qmm::supports(x, packed, scales, biases) &&
-                glm_q8_prefill_qmm::available()) {
-                return glm_q8_prefill_qmm::run(x, packed, scales, biases);
-            }
-        }
-    }
-    return w.linear(x, name);
-}
-
-inline Array mlp_q8(const Weights& w, const std::string& name, const Array& x) {
-    const auto gate = linear_q8_or_stock(w, x, name + ".gate_proj", true);
-    const auto up = linear_q8_or_stock(w, x, name + ".up_proj", true);
-    return linear_q8_or_stock(w, swiglu(gate, up), name + ".down_proj", true);
-}
 
 struct KdaProjections {
     std::array<Array, 3> qkv;
@@ -345,10 +275,10 @@ inline std::optional<Array> kda_cohort(const Weights& w, Parameters& params, int
 }
 
 inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x,
-                 std::span<const GlmSegmentView> segments, std::span<const Span> spans, bool use_q8) {
+                 std::span<const GlmSegmentView> segments, std::span<const Span> spans) {
     const auto p = layer_name(layer) + ".self_attn.";
     auto linear = [&](const Array& value, const std::string& name) {
-        return linear_q8_or_stock(w, value, name, use_q8);
+        return w.linear(value, name);
     };
     const KdaProjections input{
         {linear(x, p + "q_proj"), linear(x, p + "k_proj"), linear(x, p + "v_proj")},
@@ -433,10 +363,10 @@ inline bool merged_mla_supported(const Parameters& params, const Cache& cache, m
 }
 
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x,
-                 std::span<const GlmSegmentView> segments, std::span<const Span> spans, bool use_q8) {
+                 std::span<const GlmSegmentView> segments, std::span<const Span> spans) {
     const auto p = layer_name(layer) + ".self_attn.";
     auto linear = [&](const Array& value, const std::string& name) {
-        return linear_q8_or_stock(w, value, name, use_q8);
+        return w.linear(value, name);
     };
     const auto name = p + "indexer";
     auto q_resid = mx::fast::rms_norm(linear(x, p + "q_a_proj"),
@@ -496,6 +426,14 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
             if (!packed) {
                 prepare_mla_weights(w, params.absorb_key[layer], params.absorb_value[layer], p);
             }
+            if (phases::enabled()) {
+                std::vector<Array> roots{latent, bank};
+                if (cache.keys_tail) roots.push_back(*cache.keys_tail);
+                if (cache.gate_tail) roots.push_back(*cache.gate_tail);
+                if (params.absorb_key[layer]) roots.push_back(*params.absorb_key[layer]);
+                if (params.absorb_value[layer]) roots.push_back(*params.absorb_value[layer]);
+                phases::charge_all(phases::mla_attn, std::move(roots));
+            }
             for (std::size_t r = 0; r < run.size(); ++r) {
                 const int begin = run[r].offset;
                 const int rows = run[r].rows;
@@ -503,6 +441,7 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
                 auto embedded = mla_head_projection(packed, params.absorb_key[layer],
                                                     params.absorb_value[layer],
                                                     head_query(begin, end), false);
+                phases::charge(phases::mla_absorb_q, embedded);
                 auto [segment_q, segment_weights] = indices(begin, end);
                 const auto latent_view = cohort::leading_rows(latent, 0, past[r] + rows);
                 const auto bank_view = cohort::leading_rows(bank, 0, pools[r]);
@@ -516,7 +455,9 @@ inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x
                                               bank_view, past[r], compact);
                 auto projected = mla_head_projection(packed, params.absorb_key[layer],
                                                      params.absorb_value[layer], output, true);
-                parts.push_back(mx::reshape(mx::transpose(projected, {1, 0, 2}), {rows, heads * q_dim}));
+                auto part = mx::reshape(mx::transpose(projected, {1, 0, 2}), {rows, heads * q_dim});
+                phases::charge(phases::mla_absorb_v, part);
+                parts.push_back(std::move(part));
             }
             ++mla_counts.merged_runs;
             mla_counts.merged_segments += run.size();
@@ -702,10 +643,13 @@ inline glm_router::Selection route(const Weights& w, const std::string& name, co
         fused_select_available()) {
         std::vector<Array> logits;
         logits.reserve(spans.size());
-        for (const auto& span : spans) {
-            logits.push_back(spans.size() == 1
-                ? router_logits(x, gate)
-                : router_logits(row_slice(x, span.offset, span.offset + span.rows), gate));
+        if (spans.size() == 1) {
+            logits.push_back(router_logits(x, gate));
+        } else {
+            for (const auto& span : spans) {
+                logits.push_back(
+                    router_logits(row_slice(x, span.offset, span.offset + span.rows), gate));
+            }
         }
         ++fused_select_calls;
         return fused_select(join(std::move(logits)), bias);
@@ -737,7 +681,7 @@ inline glm_router::Selection route(const Weights& w, const std::string& name, co
 inline thread_local bool prewarmed = false;
 inline thread_local double prewarm_ms = 0;
 
-inline void prewarm(Weights& w, Parameters& params, bool use_q8, glm_decode_moe::State& state) {
+inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state) {
     if (prewarmed) {
         return;
     }
@@ -746,6 +690,7 @@ inline void prewarm(Weights& w, Parameters& params, bool use_q8, glm_decode_moe:
         mx::default_device() != mx::Device::gpu) {
         return;
     }
+    phases::ScopedPause pause;
     const auto start = std::chrono::steady_clock::now();
     try {
         const auto key = [](int seed) { return mx::random::key(0x77313200 + seed); };
@@ -781,7 +726,7 @@ inline void prewarm(Weights& w, Parameters& params, bool use_q8, glm_decode_moe:
             auto x = normal({rows, hidden}, 3, 1.f, dtype);
             const std::array<cohort::Span, 4> spans{cohort::Span{0, 1024}, cohort::Span{1024, 1024}, cohort::Span{2048, 1024},
                                             cohort::Span{3072, 1024}};
-            auto mixed = moe(w, name, x, 3, params.sort_prefill, state, nullptr, use_q8,
+            auto mixed = moe(w, name, x, 3, params.sort_prefill, state, nullptr, false,
                              cohort::route(w, name, x, spans));
             mx::eval(mixed);
         }
@@ -851,7 +796,6 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
     }
 
     const bool paired = params.pair_prefill_layers && mx::default_device() == mx::Device::gpu;
-    const bool use_q8 = glm_q8_prefill_qmm::requested() && glm_q8_prefill_qmm::available();
     cohort::LayerPipeline pipeline(
         paired, glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_ROLLING_PIPE", true),
         sessions.size() * 6 + 1);
@@ -859,8 +803,8 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
     const bool timed = phases::enabled();
     std::chrono::steady_clock::time_point cohort_start;
     if (timed) {
-        phases::charge(phases::hc, embedded_all);
-        phases::ms = {};
+        mx::eval(embedded_all);
+        phases::reset();
         cohort_start = phases::mark;
     }
     for (int i = 0; i < layers; ++i) {
@@ -868,8 +812,8 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
         hyper_prefill_carry(w, prefix + ".hc_attn_", carry, w.get(prefix + ".input_layernorm.weight"),
             [&](const Array& h) {
                 phases::charge(phases::hc, h);
-                return sparse(i) ? cohort::mla(w, params, i, h, segments, spans, use_q8)
-                                 : cohort::kda(w, params, i, h, segments, spans, use_q8);
+                return sparse(i) ? cohort::mla(w, params, i, h, segments, spans)
+                                 : cohort::kda(w, params, i, h, segments, spans);
             });
         if (i >= 3 && !params.experts_ready[i]) {
             std::vector<Array> roots;
@@ -887,7 +831,7 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
                 phases::charge(phases::hc, h);
                 const auto name = prefix + ".mlp";
                 if (i < 3) {
-                    auto out = use_q8 ? cohort::mlp_q8(w, name, h) : mlp(w, name, h);
+                    auto out = mlp(w, name, h);
                     phases::charge(phases::dense, out);
                     return out;
                 }
@@ -895,21 +839,17 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
                     auto selection = cohort::route(w, name, h, spans);
                     phases::charge(phases::router, selection.ids, selection.weights);
                     auto mixed = moe(w, name, h, i, params.sort_prefill,
-                                     sessions.front()[i].decode_moe, nullptr, use_q8,
+                                     sessions.front()[i].decode_moe, nullptr, true,
                                      std::move(selection));
                     phases::charge(phases::routed, mixed);
-                    if (!use_q8) {
-                        return mixed;
-                    }
-                    auto shared = cohort::mlp_q8(w, name + ".shared_experts", h);
+                    auto shared = mlp(w, name + ".shared_experts", h);
                     phases::charge(phases::shared, shared);
                     return mixed + shared;
                 }
                 // Prefill never reads the decode MoE plan state; any session's slot serves.
-                auto mixed = moe(w, name, h, i, params.sort_prefill,
-                                 sessions.front()[i].decode_moe, nullptr, use_q8,
-                                 cohort::route(w, name, h, spans));
-                return use_q8 ? mixed + cohort::mlp_q8(w, name + ".shared_experts", h) : mixed;
+                return moe(w, name, h, i, params.sort_prefill,
+                           sessions.front()[i].decode_moe, nullptr, false,
+                           cohort::route(w, name, h, spans));
             });
 
         auto& pending = pipeline.roots();
@@ -925,7 +865,7 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
         pipeline.submit(i, i + 1 == layers);
     }
     pipeline.finish();
-    prewarm(w, params, use_q8, sessions.front()[3].decode_moe);
+    prewarm(w, params, sessions.front()[3].decode_moe);
     if (timed) {
         const double wall = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - cohort_start).count();
@@ -934,6 +874,25 @@ inline std::vector<Array> forward_cohort(Weights& w, Parameters& params, const A
                      total, segments.size(), sessions.size(), context, wall);
         for (int k = 0; k < phases::count; ++k) {
             std::fprintf(stderr, " %s=%.2f", phases::names[k], phases::ms[k]);
+        }
+        if (phases::moe_stats.layers > 0) {
+            const auto& m = phases::moe_stats;
+            std::fprintf(stderr,
+                         " moe_plan=%s/%s moe_tiles=%llu/%llu,%llu/%llu"
+                         " moe_empty=%llu/%llu moe_tail=%llu(%llu),%llu(%llu)",
+                         m.gate_plan.c_str(), m.down_plan.c_str(),
+                         static_cast<unsigned long long>(m.gate_active_tiles),
+                         static_cast<unsigned long long>(m.gate_max_tiles),
+                         static_cast<unsigned long long>(m.down_active_tiles),
+                         static_cast<unsigned long long>(m.down_max_tiles),
+                         static_cast<unsigned long long>(m.empty_experts),
+                         static_cast<unsigned long long>(m.total_experts),
+                         static_cast<unsigned long long>(m.gate_tail_tiles),
+                         static_cast<unsigned long long>(m.gate_tail_waste),
+                         static_cast<unsigned long long>(m.down_tail_tiles),
+                         static_cast<unsigned long long>(m.down_tail_waste));
+        } else {
+            std::fprintf(stderr, " moe_plan=none");
         }
         std::fprintf(stderr, " prewarm_ms=%.2f short_select=%llu/%llu/%llu\n", prewarm_ms,
                      static_cast<unsigned long long>(short_select_counts.calls),

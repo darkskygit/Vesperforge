@@ -398,3 +398,225 @@ fn changed_engram_equivalence_invalidates_cross_process_context_resume() {
     assert_eq!(resumed["cached_tokens"], 256);
     assert_eq!(resumed["text"], cold["text"]);
 }
+
+#[test]
+fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
+    let (fixture, _) = Fixture::new();
+    let root = &fixture.0;
+    let model = TextModel::load(root).unwrap();
+
+    // Embed [248, 249, 250, t, 42] for every token t in the 256-token vocab and end
+    // the prompt with [248, 249, 250]. Regardless of which seed token y0 the synthetic
+    // weights emit, [248, 249, 250, y0] is guaranteed to hit unanchored 4-gram copy
+    // drafting on step 1 across direct sessions, snapshot restore, and batch CLI.
+    let mut prompt: Vec<u32> = Vec::with_capacity(256 * 5 + 6);
+    for t in 0..256u32 {
+        prompt.extend_from_slice(&[248, 249, 250, t, 42]);
+    }
+    prompt.extend_from_slice(&[43, 44, 45, 248, 249, 250]);
+
+    let run_plain = |ids: &[u32], steps: usize| -> (Vec<u32>, Vec<u32>) {
+        let mut session = model.session(2048).unwrap();
+        let seed = session.prefill(ids).unwrap().token_id;
+        let mut tokens = vec![seed];
+        let mut tok = seed;
+        for _ in 1..steps {
+            tok = session.decode_greedy(tok).unwrap();
+            tokens.push(tok);
+        }
+        let next = session.decode(tok).unwrap();
+        let bits = next.logits.iter().map(|v| v.to_bits()).collect();
+        (tokens, bits)
+    };
+    let (expected_tokens, expected_logits) = run_plain(&prompt, 12);
+
+    // 1. Direct TextSession::deepseek_copy_step must hit drafting and match plain decode bit-for-bit.
+    let mut session = model.session(2048).unwrap();
+    let seed = session.prefill(&prompt).unwrap().token_id;
+    assert_eq!(seed, expected_tokens[0]);
+    assert!(session.deepseek_copy_ready());
+    let mut got = vec![seed];
+    while got.len() < expected_tokens.len() {
+        let last = *got.last().unwrap();
+        let rem = expected_tokens.len() - got.len();
+        let step = session.deepseek_copy_step(last, rem).unwrap();
+        assert!(step.count >= 1 && step.count <= rem);
+        got.extend_from_slice(step.committed());
+    }
+    assert_eq!(got, expected_tokens);
+    let direct_stats = session.deepseek_copy_stats();
+    assert!(direct_stats.draft_steps > 0, "expected direct draft_steps > 0");
+    let after = session.decode(*got.last().unwrap()).unwrap();
+    let after_bits: Vec<u32> = after.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(after_bits, expected_logits);
+
+    // 2. Stop-token truncation stops cleanly on an early stop ID without over-emitting.
+    let stop_idx = (2..expected_tokens.len())
+        .find(|&i| !expected_tokens[..i].contains(&expected_tokens[i]))
+        .unwrap_or(1);
+    let stop_tok = expected_tokens[stop_idx];
+    let mut stopped = model.session(2048).unwrap();
+    stopped.set_stop_ids(&[stop_tok]);
+    let s0 = stopped.prefill(&prompt).unwrap().token_id;
+    let mut sg = vec![s0];
+    while sg.len() < expected_tokens.len() && *sg.last().unwrap() != stop_tok {
+        let step = stopped
+            .deepseek_copy_step(*sg.last().unwrap(), expected_tokens.len() - sg.len())
+            .unwrap();
+        sg.extend_from_slice(step.committed());
+    }
+    assert_eq!(sg, expected_tokens[..=stop_idx]);
+
+    // 3. Snapshot export -> import rebuilds CopyHistory and matches plain decode bit-for-bit.
+    let mut src = model.session(2048).unwrap();
+    src.start_text_prefill(prompt.clone()).unwrap();
+    assert_eq!(src.prefill_step_greedy().unwrap(), None);
+    let mut blocks = Vec::new();
+    let mut anchor = Vec::new();
+    src.export_snapshot(256, &[256], true, |record| {
+        match record {
+            SnapshotRecord::Block { bytes, .. } => blocks.push(bytes.to_vec()),
+            SnapshotRecord::Anchor { bytes, .. } => anchor.extend_from_slice(bytes),
+        }
+        true
+    })
+    .unwrap();
+    let mut restored = model.session(2048).unwrap();
+    restored
+        .start_text_prefill_restored(prompt.clone(), 256, &[&blocks[0]], &anchor)
+        .unwrap();
+    let mut r_seed = None;
+    while r_seed.is_none() {
+        r_seed = restored.prefill_step_greedy().unwrap();
+    }
+    let r_seed = r_seed.unwrap();
+    assert_eq!(r_seed, expected_tokens[0]);
+    let mut rgot = vec![r_seed];
+    while rgot.len() < expected_tokens.len() {
+        let last = *rgot.last().unwrap();
+        let rem = expected_tokens.len() - rgot.len();
+        let step = restored.deepseek_copy_step(last, rem).unwrap();
+        assert!(step.count >= 1 && step.count <= rem);
+        rgot.extend_from_slice(step.committed());
+    }
+    assert_eq!(rgot, expected_tokens);
+    assert!(restored.deepseek_copy_stats().draft_steps > 0);
+    let r_after = restored.decode(*rgot.last().unwrap()).unwrap();
+    let r_after_bits: Vec<u32> = r_after.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(r_after_bits, expected_logits);
+
+    // 4. Batch CLI with COPY_DRAFT_K=0 vs =2 vs =3 vs =4 produces byte-identical output and stats.
+    let req_file = root.join("copy_reqs.jsonl");
+    let line = json!({
+        "id": "copy-0",
+        "prompt_ids": prompt,
+        "max_tokens": 16,
+        "ignore_eos": true,
+    })
+    .to_string();
+    fs::write(&req_file, format!("{line}\n")).unwrap();
+    let run_cli = |copy_k: &str| -> (Value, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .arg("--model")
+            .arg(root)
+            .args([
+                "--requests",
+                req_file.to_str().unwrap(),
+                "--streams",
+                "1",
+                "--precision",
+                "exact",
+            ])
+            .env("VESPERFORGE_DSV41_COPY_DRAFT_K", copy_k)
+            .env("VESPERFORGE_DSV41_COPY_NGRAM", "4")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let mut req = None;
+        let mut summary = None;
+        for l in stdout.lines() {
+            let v: Value = serde_json::from_str(l).unwrap();
+            if v["type"] == "request" {
+                req = Some(v);
+            } else if v["type"] == "summary" {
+                summary = Some(v);
+            }
+        }
+        (req.unwrap(), summary.unwrap())
+    };
+    let (off_req, off_sum) = run_cli("0");
+    let (k2_req, k2_sum) = run_cli("2");
+    let (k3_req, k3_sum) = run_cli("3");
+    let (k4_req, k4_sum) = run_cli("4");
+    assert_eq!(off_req["text"], k2_req["text"]);
+    assert_eq!(off_req["text"], k3_req["text"]);
+    assert_eq!(off_req["text"], k4_req["text"]);
+    assert_eq!(off_req["output_tokens"], 16);
+    assert_eq!(k2_req["output_tokens"], 16);
+    assert_eq!(k3_req["output_tokens"], 16);
+    assert_eq!(k4_req["output_tokens"], 16);
+    assert!(off_sum.get("deepseek_copy").is_none());
+    for sum in [&k2_sum, &k3_sum, &k4_sum] {
+        assert!(sum["deepseek_copy"]["steps"].as_u64().unwrap() > 0);
+        assert!(sum["deepseek_copy"]["draft_steps"].as_u64().unwrap() > 0);
+    }
+
+    // 5. With an active outer step savepoint (turn + step), copy_ready returns false and a
+    // direct copy_step falls back to plain 1-row decode while preserving both outer marks,
+    // verified across both rollback and commit paths with bit-exact logits.
+    let mut plain_ref = model.session(2048).unwrap();
+    let plain_seed = plain_ref.prefill(&prompt).unwrap().token_id;
+    let plain_step1 = plain_ref.decode(plain_seed).unwrap();
+    let plain_step1_bits: Vec<u32> = plain_step1.logits.iter().map(|v| v.to_bits()).collect();
+    let plain_step2 = plain_ref.decode(plain_step1.token_id).unwrap();
+    let plain_step2_bits: Vec<u32> = plain_step2.logits.iter().map(|v| v.to_bits()).collect();
+
+    // 5a. Rollback path (stay within SWA ring rollback window).
+    let mut tx = model.session(2048).unwrap();
+    let tx_seed = tx.prefill(&prompt).unwrap().token_id;
+    assert_eq!(tx_seed, expected_tokens[0]);
+    assert!(tx.deepseek_copy_ready());
+    let turn_mark = tx.savepoint().unwrap();
+    assert!(tx.deepseek_copy_ready());
+    let step_mark = tx.savepoint().unwrap();
+    assert!(!tx.deepseek_copy_ready());
+    let fallback = tx.deepseek_copy_step(tx_seed, 4).unwrap();
+    assert_eq!(fallback.committed(), &[expected_tokens[1]]);
+    assert_eq!(tx.deepseek_copy_stats().draft_steps, 0);
+    let step2_got = tx.decode(expected_tokens[1]).unwrap();
+    let step2_got_bits: Vec<u32> = step2_got.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(step2_got_bits, plain_step2_bits);
+
+    // Rolling back to step_mark keeps step_mark active (copy_ready stays false), while
+    // rolling back to turn_mark releases step_mark and re-enables copy_ready.
+    tx.rollback(step_mark).unwrap();
+    assert!(!tx.deepseek_copy_ready());
+    let after_step_rb = tx.decode(tx_seed).unwrap();
+    assert_eq!(after_step_rb.token_id, expected_tokens[1]);
+    let step_rb_bits: Vec<u32> = after_step_rb.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(step_rb_bits, plain_step1_bits);
+
+    tx.rollback(turn_mark).unwrap();
+    assert!(tx.deepseek_copy_ready());
+    let after_turn_rb = tx.decode(tx_seed).unwrap();
+    let turn_rb_bits: Vec<u32> = after_turn_rb.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(turn_rb_bits, plain_step1_bits);
+
+    // 5b. Commit path (step commit re-enables copy_ready and preserves exact continuation).
+    let mut tx2 = model.session(2048).unwrap();
+    let tx2_seed = tx2.prefill(&prompt).unwrap().token_id;
+    let turn2 = tx2.savepoint().unwrap();
+    let step2 = tx2.savepoint().unwrap();
+    assert!(!tx2.deepseek_copy_ready());
+    let fallback2 = tx2.deepseek_copy_step(tx2_seed, 4).unwrap();
+    assert_eq!(fallback2.committed(), &[expected_tokens[1]]);
+    assert_eq!(tx2.deepseek_copy_stats().draft_steps, 0);
+    tx2.commit(step2).unwrap();
+    assert!(tx2.deepseek_copy_ready());
+    tx2.commit(turn2).unwrap();
+    assert!(tx2.deepseek_copy_ready());
+    let after_commit = tx2.decode(expected_tokens[1]).unwrap();
+    let after_commit_bits: Vec<u32> = after_commit.logits.iter().map(|v| v.to_bits()).collect();
+    assert_eq!(after_commit_bits, plain_step2_bits);
+}

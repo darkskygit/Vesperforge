@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flash_prefill_moe.hpp"
+#include "glm_prefill_phases.hpp"
 #include "vendor/omlx_moe/seg_nax.hpp"
 
 #include <mlx/compile.h>
@@ -280,6 +281,7 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
     }
     const auto qualify = [](int experts, int rows, int top_k) {
         try {
+            glm_prefill_phases::ScopedPause pause;
             return route_sort_probe(mx::new_stream(mx::default_device()), experts, rows, top_k);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill route sort probe failed: %s\n",
@@ -684,6 +686,7 @@ inline bool available(int group = 64) {
     }
     const auto probe = [](int gs) {
         try {
+            glm_prefill_phases::ScopedPause pause;
             return exact_probe(mx::new_stream(mx::default_device()), gs);
         } catch (const std::exception&) {
             return false;
@@ -766,6 +769,7 @@ inline bool seg_available(Plan plan, int group = 64) {
     }
     const auto probe = [](Plan candidate, int gs) {
         try {
+            glm_prefill_phases::ScopedPause pause;
             return seg_probe(candidate, mx::new_stream(mx::default_device()), gs);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM prefill MoE seg probe failed: %s\n", error.what());
@@ -792,6 +796,10 @@ inline bool seg_available(Plan plan, int group = 64) {
     }
     usage.seg_probe_passed = passed;
     return passed;
+}
+
+inline std::string plan_name(Plan plan) {
+    return std::string(plan.sched == 0 ? "seg" : "db") + std::to_string(plan.bm);
 }
 
 // Routed experts of the sorted prefill MoE. The gate/up and down projections
@@ -849,18 +857,35 @@ inline std::optional<Array> routed(const Weights& weights, const std::string& pr
     auto mapped_rows = mx::contiguous(
         row_map.dtype() == mx::uint32 ? row_map : mx::astype(row_map, mx::uint32), false);
     const auto gate_tiles = scan_tiles(sorted_ids, experts, gate_plan);
+    if (glm_prefill_phases::enabled()) {
+        glm_prefill_phases::charge(glm_prefill_phases::moe_sort, gate_tiles.tiles, gate_tiles.count);
+        glm_prefill_phases::record_moe_tiles(gate_tiles.tiles, gate_tiles.count, gate_tiles.max_tiles,
+                                             gate_plan.bm, experts, plan_name(gate_plan), true);
+    }
     auto activated = seg_gate_up(mx::contiguous(tokens, false), g, u, mapped_rows, gate_tiles,
                                  routes, group, 4);
+    glm_prefill_phases::charge(glm_prefill_phases::moe_gate_up, activated);
     ++usage.gate_up_calls;
     usage.routed_rows += routes;
     if ((down_plan != gate_plan || (dq.group_size != group && dq.group_size != 128)) &&
         !seg_available(down_plan, dq.group_size == 32 ? 32 : 64)) {
         ++usage.seg_fallbacks;
-        return weights.expert(activated, sorted_ids, down, true);
+        auto down_out = weights.expert(activated, sorted_ids, down, true);
+        glm_prefill_phases::charge(glm_prefill_phases::moe_down, down_out);
+        return down_out;
     }
     const auto down_tiles = down_tiles_for(sorted_ids, experts, gate_tiles, down_plan);
+    if (glm_prefill_phases::enabled()) {
+        if (down_tiles.tiles.id() != gate_tiles.tiles.id()) {
+            glm_prefill_phases::charge(glm_prefill_phases::moe_sort, down_tiles.tiles, down_tiles.count);
+        }
+        glm_prefill_phases::record_moe_tiles(down_tiles.tiles, down_tiles.count, down_tiles.max_tiles,
+                                             down_plan.bm, experts, plan_name(down_plan), false);
+    }
     ++usage.seg_calls;
-    return seg_down(activated, d, down_tiles, dq.group_size, dq.bits);
+    auto down_out = seg_down(activated, d, down_tiles, dq.group_size, dq.bits);
+    glm_prefill_phases::charge(glm_prefill_phases::moe_down, down_out);
+    return down_out;
 }
 
 inline std::optional<Array> activate(const Weights& weights, const std::string& prefix,

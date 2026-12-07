@@ -358,6 +358,10 @@ pub fn select_wired_bytes(candidates_gib: &[u64], limits: [u64; 4], checkpoint_b
         .find(|&requested| checkpoint_bytes <= requested && wired_admits(requested, limits))
 }
 
+/// Fixed host-side ring and hash table retained per DeepSeek lane when CopyHistory is active.
+/// Matches `vf::flash_mtp::CopyHistory` (`(2^17 + 2^18) * sizeof(uint32_t) = 1,572,864 B`).
+pub const DEEPSEEK41_COPY_HISTORY_HOST_BYTES: u64 = ((1u64 << 17) + (1u64 << 18)) * 4;
+
 /// Per-lane DeepSeek buffers for the checkpoint's supported native geometry.
 #[derive(Clone, Copy, Debug)]
 pub struct DeepSeek41LaneMemory {
@@ -367,9 +371,15 @@ pub struct DeepSeek41LaneMemory {
     prefill_rows: u64,
     forward_row_bytes: u64,
     cold_read_row_bytes: u64,
+    copy_history_host_bytes: u64,
 }
 
 impl DeepSeek41LaneMemory {
+    /// Host memory reserved for the lane's n-gram copy history ring and table.
+    pub fn copy_history_host_bytes(self) -> u64 {
+        self.copy_history_host_bytes
+    }
+
     /// The new slab fits within the lease. An old ratio-1 slab can retain up to
     /// one row less than the new limit when earlier leases clamped its capacity.
     pub fn slab_growth_peak_bytes(self, lease_tokens: u64) -> u64 {
@@ -396,8 +406,28 @@ pub fn deepseek41_cone_enabled() -> bool {
     std::env::var_os("VESPERFORGE_DSV41_CONE").is_none_or(|v| v != "0")
 }
 
+/// Matches `vf::deepseek_copy_draft_k() > 0` (`VESPERFORGE_DSV41_COPY_DRAFT_K=0` disables it).
+pub fn deepseek41_copy_enabled() -> bool {
+    let Some(val) = std::env::var("VESPERFORGE_DSV41_COPY_DRAFT_K").ok() else {
+        return true;
+    };
+    if val.is_empty() {
+        return true;
+    }
+    match val.parse::<i64>() {
+        Ok(n) if n >= 0 => n > 0,
+        _ => true,
+    }
+}
+
 pub fn deepseek41_lane_memory(
     config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool,
+) -> DeepSeek41LaneMemory {
+    deepseek41_lane_memory_with_copy(config, cone, deepseek41_copy_enabled())
+}
+
+pub fn deepseek41_lane_memory_with_copy(
+    config: &crate::deepseek41_loader::DeepSeek41Config, cone: bool, copy_history: bool,
 ) -> DeepSeek41LaneMemory {
     let geometry = config.geometry().expect("supported DeepSeek checkpoint geometry");
     let hidden = u64::from(geometry.hidden_size);
@@ -444,6 +474,7 @@ pub fn deepseek41_lane_memory(
         prefill_rows,
         forward_row_bytes,
         cold_read_row_bytes,
+        copy_history_host_bytes: if copy_history { DEEPSEEK41_COPY_HISTORY_HOST_BYTES } else { 0 },
     }
 }
 
@@ -794,5 +825,10 @@ mod tests {
         assert_eq!(deepseek41_host_reserve(64 * GIB), HOST_RESERVE_BYTES);
         assert_eq!(deepseek41_host_reserve(48 * GIB), 12 * GIB);
         assert_eq!(deepseek41_host_reserve(8 * GIB), 2 * GIB);
+        let no_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, false);
+        let with_copy = deepseek41_lane_memory_with_copy(&make_cfg(40), false, true);
+        assert_eq!(no_copy.base, with_copy.base);
+        assert_eq!(no_copy.copy_history_host_bytes(), 0);
+        assert_eq!(with_copy.copy_history_host_bytes(), 1_572_864);
     }
 }

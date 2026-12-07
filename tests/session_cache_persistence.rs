@@ -521,7 +521,7 @@ fn mtime_rollback_after_interior_edit_still_invalidates_cached_fingerprint() {
         serde_json::json!({"model_type": "synthetic"}).to_string(),
     )
     .unwrap();
-    let shard_path = ckpt.path().join("model-00001-of-00001.safetensors");
+    let shard_path = ckpt.path().join("model.safetensors");
     write_safetensors_shard(
         &shard_path,
         &[("model.layers.0.weight", "U8", &[data.len()], &data)],

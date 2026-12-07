@@ -684,6 +684,8 @@ inline std::vector<int32_t> select_topk_positions(const float* logits, int compr
 struct LaneSharedAttn {
     std::optional<Array> topk_idxs;   // [seqlen, topk_k] int32 on GPU (-1 for invalid)
     std::optional<Array> cand_mask;   // [seqlen, mask_words] uint32 bitmask on GPU (Layer 20 -> 24/28/32/36)
+    std::vector<Array> topk_by_row;   // Per-row [1, topk_k] for row-exact multi-row verify
+    std::vector<Array> cand_by_row;   // Per-row [1, mask_words] for row-exact multi-row verify
     int cand_num_blocks = 0;
     int swa_valid_start = 0;
 };
@@ -2521,6 +2523,159 @@ inline Array attention_forward_lane(const Array& x_norm,
                               lane.has_global, cfg.swa_main_group_size, cfg.global_kv_group_size,
                               single_row_mqa8);
     return attention_finish_lane(o, lane, cfg);
+}
+
+// Row-exact causal multi-row attention for single-session speculative verification.
+// Shares Q/KV RoPE, SWA ring write, compressor update and index-key dequantization across
+// all rows while keeping each row's indexer and sparse attention bit-identical to sequential
+// single-row decode.
+inline Array attention_forward_exact_rows(const Array& x_norm,
+                                          const Array& q_in,
+                                          const Array& wkv_in,
+                                          const std::optional<Array>& iq_in,
+                                          const std::optional<Array>& iw_in,
+                                          int start_pos,
+                                          int layer,
+                                          Session& session,
+                                          LaneSharedAttn& shared,
+                                          const Weights& weights,
+                                          const std::string& layer_prefix,
+                                          bool single_row_mqa8,
+                                          bool split_attn) {
+    const Config& cfg = session.config;
+    const int seqlen = x_norm.shape(0);
+    const int swa_valid_start = shared.swa_valid_start;
+    const std::string p = layer_prefix + ".attn";
+    const Array inv_freqs = rope::layer_inv_freqs_gpu(cfg, layer);
+
+    auto q = rope::apply_partial_traditional_gpu(q_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+    auto wkv = rope::apply_partial_traditional_gpu(wkv_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+    auto swa_packed = quant::pack_fp8_ue8m0_gpu(wkv, cfg.swa_main_group_size);
+
+    auto& ring = session.swa_rings[static_cast<size_t>(layer)];
+    if (seqlen > ring.ring_size() - cfg.window_size) {
+        throw std::length_error("verify rows exceed SWA ring rollback slack");
+    }
+    ring.write_rows_gpu(start_pos, swa_packed);
+    Array swa_src = ring.ring_array();
+
+    const int ratio = cfg.compress_ratio(layer);
+    const int owner_idx = (ratio > 0) ? cfg.kv_source_index(layer) : -1;
+    if (ratio > 0 && cfg.is_kv_source(layer)) {
+        compress_and_append_owner(x_norm, start_pos, layer, session, weights, p, true);
+    }
+
+    const int max_vis_len = (ratio > 0) ? ((start_pos + seqlen) / ratio) : 0;
+    if (ratio > 0 && cfg.is_index_source(layer)) {
+        const bool is_cand_src = (layer == cfg.candidate_source_layer);
+        const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
+        shared.topk_by_row.clear();
+        shared.topk_by_row.reserve(static_cast<size_t>(seqlen));
+        if (is_cand_src) {
+            shared.cand_by_row.clear();
+            shared.cand_by_row.reserve(static_cast<size_t>(seqlen));
+        }
+        if (max_vis_len == 0) {
+            for (int r = 0; r < seqlen; ++r) {
+                shared.topk_by_row.push_back(mx::full({1, 1}, -1, mx::int32));
+                if (is_cand_src) {
+                    shared.cand_by_row.push_back(mx::zeros({1, 1}, mx::uint32));
+                }
+            }
+        } else {
+            const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
+            auto iq = rope::apply_partial_traditional_gpu(*iq_in, inv_freqs, start_pos, 1, cfg.rope_head_dim, false);
+            iq = quant::fp4_ue8m0_bf16_gpu(iq, cfg.index_k_group_size);
+            const Array& iw = *iw_in;
+            Array idx_k_full = pool.index_view(max_vis_len);
+
+            std::optional<Array> pre_dequant_k;
+            if (max_vis_len >= 256 && max_vis_len <= 262144) {
+                pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_full, cfg.index_head_dim, cfg.index_k_group_size);
+            }
+
+            for (int r = 0; r < seqlen; ++r) {
+                const int vis_r = (start_pos + r + 1) / ratio;
+                if (vis_r == 0) {
+                    shared.topk_by_row.push_back(mx::full({1, 1}, -1, mx::int32));
+                    if (is_cand_src) {
+                        shared.cand_by_row.push_back(mx::zeros({1, 1}, mx::uint32));
+                    }
+                    continue;
+                }
+                auto iq_r = mx::slice(iq, {r, 0, 0}, {r + 1, cfg.index_n_heads, cfg.index_head_dim});
+                auto iw_r = mx::slice(iw, {r, 0}, {r + 1, cfg.index_n_heads});
+                Array idx_k_r = (vis_r == max_vis_len) ? idx_k_full : pool.index_view(vis_r);
+                std::optional<Array> pre_k_r;
+                if (vis_r >= 256 && pre_dequant_k.has_value()) {
+                    pre_k_r = (vis_r == max_vis_len)
+                                  ? *pre_dequant_k
+                                  : mx::slice(*pre_dequant_k, {0, 0}, {vis_r, cfg.index_head_dim});
+                }
+                const bool has_cm = uses_cands && r < static_cast<int>(shared.cand_by_row.size());
+                const Array cm_r = has_cm ? shared.cand_by_row[static_cast<size_t>(r)]
+                                          : mx::zeros({1, 1}, mx::uint32);
+                const int cand_words_r = has_cm ? cm_r.shape(1) : 1;
+
+                auto [sc_r, keys_r] = indexer_score_and_keys_gpu(
+                    iq_r, iw_r, idx_k_r, cm_r, start_pos + r, ratio,
+                    cfg.candidate_block_size, cand_words_r, uses_cands, cfg.index_k_group_size,
+                    pre_k_r ? &(*pre_k_r) : nullptr);
+
+                if (is_cand_src) {
+                    const int num_blocks_r = (vis_r + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_r, start_pos + r, ratio,
+                                                                    cfg.candidate_block_size);
+                    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks_r);
+                    Array top_b = (k_blk < num_blocks_r)
+                                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}),
+                                                   mx::int32)
+                                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks_r, mx::int32), 0),
+                                                         {1, num_blocks_r});
+                    shared.cand_by_row.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks_r));
+                }
+                shared.topk_by_row.push_back(select_topk_gpu(sc_r, keys_r, cfg.index_topk));
+            }
+        }
+    }
+
+    Array dummy_global = mx::zeros({1, cfg.packed_global_kv_bytes_per_row()}, mx::uint8);
+    std::vector<SparseAttnLane> row_lanes;
+    row_lanes.reserve(static_cast<size_t>(seqlen));
+    for (int r = 0; r < seqlen; ++r) {
+        const int vis_r = (ratio > 0) ? ((start_pos + r + 1) / ratio) : 0;
+        const bool has_global_r = (ratio > 0 && vis_r > 0 && r < static_cast<int>(shared.topk_by_row.size()));
+        Array global_main_r = has_global_r
+                                  ? session.global_pools[static_cast<size_t>(owner_idx)].main_view(vis_r)
+                                  : dummy_global;
+        Array topk_r = has_global_r ? shared.topk_by_row[static_cast<size_t>(r)]
+                                    : mx::full({1, 1}, -1, mx::int32);
+        auto q_r = mx::slice(q, {r, 0, 0}, {r + 1, cfg.num_heads, cfg.head_dim});
+        row_lanes.push_back(SparseAttnLane{std::move(q_r), swa_src, std::move(global_main_r),
+                                           std::move(topk_r), inv_freqs, start_pos + r,
+                                           cfg.window_size, ring.ring_size(), swa_valid_start,
+                                           0, true, has_global_r});
+    }
+
+    const Array& attn_sink = weights.get(p + ".attn_sink");
+    Array o(0.0f);
+    if (split_attn && sparse_attn_split_supported(cfg.num_heads, cfg.head_dim,
+                                                  cfg.swa_main_group_size, cfg.global_kv_group_size)) {
+        o = sparse_attn_split_gpu(row_lanes, attn_sink, cfg.swa_main_group_size, cfg.global_kv_group_size);
+    } else {
+        std::vector<Array> parts;
+        parts.reserve(static_cast<size_t>(seqlen));
+        for (int r = 0; r < seqlen; ++r) {
+            const auto& lane = row_lanes[static_cast<size_t>(r)];
+            parts.push_back(sparse_attn_gpu(lane.q, lane.swa_src, lane.global_main, lane.topk_idxs,
+                                            attn_sink, lane.start_pos, lane.window_size, lane.ring_size,
+                                            lane.swa_valid_start, lane.swa_base, lane.use_ring,
+                                            lane.has_global, cfg.swa_main_group_size,
+                                            cfg.global_kv_group_size, single_row_mqa8));
+        }
+        o = (parts.size() == 1) ? std::move(parts[0]) : mx::concatenate(parts, 0);
+    }
+    return rope::apply_partial_traditional_gpu(o, inv_freqs, start_pos, 1, cfg.rope_head_dim, true);
 }
 
 // Cohort output projection: act_quant + grouped wo_a + wo_b across all lanes once per layer.

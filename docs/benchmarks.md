@@ -73,7 +73,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   `tools/bench_guard.py: run_guarded` runs one cell under both limits, watches
   its process group until every member exits and stops the group at the first
   violation. Members that outlive the leader by more than `WATCH_ORPHAN_GRACE_S`
-  count as a violation.
+  count as a violation. A sample in which a live member cannot be read also
+  counts as a violation, because a partial sum would understate the peak. A
+  member that exits before its read drops out of the sample.
 
 ## Reproduction commands
 
@@ -738,10 +740,18 @@ across 25 suites under `-D warnings`.
   RAII `WOA8` weight folding, and `"warmup": true` active-step metric isolation.
   Across the exact same `8K` to `200K` natural-boundary prompts as `0.0.8`,
   single-stream decode speeds up by `+4.8%` to `+5.9%` (`200K W=1`: `23.41` to
-  `24.68 tok/s`), four-stream timed active decode speeds up by `+2.1%` to `+8.2%`
-  (`127/127` full-width timed ticks across all five depths, excluding warm-up
-  requests), four-stream `200K` prefill rises from `1,358.5` to `1,410.6 tok/s`,
-  and peak physical memory drops by `1.06` to `1.58 GiB` at every depth:
+  `24.68 tok/s`), four-stream `200K` prefill rises from `1,358.5` to
+  `1,410.6 tok/s`, and peak physical memory drops by `1.06` to `1.58 GiB` at
+  every depth. The cross-version four-stream active decode change uses the
+  whole-process `native_tg_active` of both versions, with the same window and
+  warm-up steps included: `+8.23%`, `+3.48%`, `+3.18%`, `+2.51%` and `+2.72%` at
+  `8K`, `32K`, `64K`, `128K` and `200K` (`200K W=4`: `55.24` to `56.74 tok/s`).
+  The parenthetical values in the table below are the `timed_native_tg_active`
+  rates that `0.0.9` adds (`56.39 tok/s` at `200K`, `127/127` full-width timed
+  ticks across all five depths). They exclude warm-up requests and have no
+  `0.0.8` counterpart, so do not compare them with the `0.0.8` active column.
+  The four-stream `8K` union rate stays flat at `31.54` to `31.50 tok/s`
+  (`-0.13%`):
 
 | Ctx | W | Input tokens (natural turn boundaries) | Prefill tok/s | TG union (timed active) tok/s | Peak GiB | Output digest (lane 0) |
 | --- | --: | --- | --: | --: | --: | --- |
@@ -759,10 +769,16 @@ across 25 suites under `-D warnings`.
 - **Unified five-family `4/4`-lane `--precision exact` Gate 2 (`0.0 MiB` swap delta):**
   `0.0.9` removes the batched-prefill exception for `DeepSeek-V4.1-Flash` under
   `--precision exact` so all five model families follow the same single-lane
-  exact prefill and row-exact batched decode contract. Every family passed full
-  `4/4`-lane `W=4 == W=1` output-text `SHA-256` parity on `799` to `1,107`-token
-  prompts (64 generated tokens per lane, union rates from
-  `tools/bench_guard.py: decode_union_tok_s`):
+  exact prefill and row-exact batched decode contract. All `20/20` lanes across
+  the five families matched their separate `W=1` outputs on `799` to
+  `1,107`-token prompts (64 generated tokens per lane, union rates from
+  `tools/bench_guard.py: decode_union_tok_s`). The automatic comparison and the
+  digests below use the first 16 hexadecimal digits of the output text
+  `SHA-256`. Single-lane exact prefill staggers the lanes on these short
+  prompts, so few decode ticks ran at full width `4`: `0` for `Qwen4-35B-A3B`,
+  `34` for `Qwen3.8-Flash-Next`, `0` for `Qwen3.8-27B`, `0` for `GLM-5.3-Flash`
+  and `63` for `DeepSeek-V4.1-Flash`. For three families this check covers
+  narrower batched decode widths only:
   - `Qwen4-35B-A3B`: `W=4` `161.23` union (`197.62` timed active), `36.24 GiB`, `4/4` match (`d6516590f1ca21da`, `5a9ef4ae8c8acb1f`, `22b4b7e82f43b4f5`, `228dd26be33418fe`).
   - `Qwen3.8-Flash-Next`: `W=4` `101.47` union (`169.29` timed active), `102.65 GiB`, `4/4` match (`7386f1dc92376075`, `4a5709f3e0acf506`, `d9b8fd09ee6e76dc`, `7b2ebd5ab907ea78`).
   - `Qwen3.8-27B`: `W=4` `55.41` union (`63.02` timed active), `19.24 GiB`, `4/4` match (`09dfa5d3bd626fef`, `c338fa93251939d4`, `00fa79d8406c4dae`, `a5b3c36de7fe97e2`).
@@ -772,7 +788,9 @@ across 25 suites under `-D warnings`.
     to `133,059` tokens, `0.0 MiB` swap delta): all four lanes matched their
     separate `W=1` outputs byte for byte (`21c8d193105db845`, `e3523b435c6c8c5c`,
     `90c3065e76d05e38`, `27c738d6bec7c29e`), with `W=1` at `24.81 tok/s`
-    (`208.67 GiB`) and `W=4` at `59.57 tok/s` timed active (`209.07 GiB`).
+    (`208.67 GiB`) and `W=4` at `59.57 tok/s` timed active (`127` full-width
+    ticks, `209.07 GiB`). This check ran on a candidate build with the same
+    algorithms before the release was sealed, not on the final `0.0.9` package.
 - **Loader, streaming and watchdog hardening:**
   `PinnedSource` and `PinnedFdReader` keep open file descriptors pinned across
   header parsing, tensor materialization, streaming reads and snapshot
@@ -783,6 +801,89 @@ across 25 suites under `-D warnings`.
   pinned shards without materializing PLE tables. `tools/bench_guard.py` tracks
   process-group peak physical footprint (`<= 218 GiB`) and host swap (`0.0 MiB`)
   until every process in the group exits.
+
+## Lossless DeepSeek-V4.1 copy drafting, W=4 fused MoE, and staged GLM indexer (`0.0.10`)
+
+Measured on `Apple M5 Ultra (256 GiB)` with the final `0.0.10` release binary
+(`sha256: af544befbffbfc7aed0f87d4b97701345aeda0ffc901303067fb6fa7038f9558`,
+`0.0 MiB` swap delta on every curve cell and Gate 2 check, with overall host
+swap falling from `2,018.5` to `1,986.5 MiB`). Release validation passed all 12
+native C++20 GPU suites (`native_dsv41_moe_fused`, `native_dsv41_gemv`,
+`native_deepseek41`, `moss_fp16_nax`, `native_moss_advance_parity`,
+`native_flash_compile`, `native_qwen4_a3b`, `native_dsv41_sparse_split`,
+`native_glm_prefill`, `native_glm_cohort_prefill`, `native_gguf_repack`,
+`native_qwen27_mtp_parity`), both Python suites (`tests/` and `tools/`, 16
+tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
+
+- **`DeepSeek-V4.1-Flash` (`iQ-MLX-3.0bpw`, default flags, natural turn-boundary sessions, `0.0 MiB` swap delta):**
+  `0.0.10` enables lossless single-stream n-gram copy drafting (`K=3`, 3-gram
+  over a bounded 128K-token ring, 1.5 MiB host overhead per lane) and
+  barrier-free `W=2..4` fused `w1 + w3 + SwiGLU` routed MoE by default. Because
+  each `K=3` verify step evaluates up to four rows, it hits the same `W=2..4`
+  fused MoE kernel and stays inside the `M <= 4` fast-kernel boundary. Across
+  the exact same `8K` to `200K` natural-boundary prompts as `0.0.9`,
+  single-stream decode speeds up by `+97.4%` at `8K` (`28.37` to `56.01 tok/s`),
+  `+27.3%` at `32K` (`26.90` to `34.24 tok/s`), `+41.1%` at `64K` (`25.96` to
+  `37.05 tok/s`), `+1.6%` at `128K` (`24.87` to `25.41 tok/s`) and `+15.1%` at
+  `200K` (`24.68` to `28.41 tok/s`), with full 64-hex text `SHA-256` matching
+  `0.0.9` at every depth. Four-stream timed active decode (`127/127` full-width
+  ticks at every depth) increases across all five depths (`77.74` to
+  `80.45 tok/s` at `8K`, `72.25` to `74.19` at `32K`, `68.70` to `70.83` at
+  `64K`, `61.01` to `62.15` at `128K` and `56.39` to `57.99` at `200K`):
+
+| Ctx | W | Input tokens (natural turn boundaries) | Prefill tok/s | TG union (timed active) tok/s | Peak GiB | Output digest (lane 0, full 64-hex prefix) |
+| --- | --: | --- | --: | --: | --: | --- |
+| 8K | 1 | `6,116` | 871.2 | 56.00 (56.01) | 206.39 | `1a749a0460027177` (`2.29 tok/step`) |
+| 8K | 4 | `6,116 / 9,037 / 8,274 / 9,234` | 961.9 | 32.09 (80.45) | 210.57 | `1a749a0460027177` (64-hex match `W=1`) |
+| 32K | 1 | `33,170` | 1,214.0 | 34.24 (34.24) | 206.37 | `b0fa5be99c17df29` (`1.35 tok/step`) |
+| 32K | 4 | `33,170 / 31,300 / 33,391 / 34,051` | 1,328.5 | 50.31 (74.19) | 210.79 | `b0fa5be99c17df29` (64-hex match `W=1`) |
+| 64K | 1 | `67,916` | 1,294.7 | 37.05 (37.05) | 207.24 | `e662d90e0f6a56a0` (`1.61 tok/step`) |
+| 64K | 4 | `67,916 / 63,169 / 64,755 / 65,987` | 1,396.0 | 27.18 (70.83) | 211.01 | `e662d90e0f6a56a0` (64-hex match `W=1`) |
+| 128K | 1 | `132,322` | 1,350.6 | 25.41 (25.41) | 208.58 | `21c8d193105db845` (`1.09 tok/step`) |
+| 128K | 4 | `132,322 / 131,474 / 130,526 / 133,059` | 1,438.9 | 35.97 (62.15) | 213.46 | `6bdf18da6591f095` (`auto` ragged) |
+| 200K | 1 | `199,752` | 1,332.9 | 28.40 (28.41) | 210.05 | `a28e8b6dedae3d28` (`1.31 tok/step`) |
+| 200K | 4 | `199,752 / 200,879 / 198,822 / 199,484` | 1,398.0 | 53.24 (57.99) | 215.70 | `9067d28e5521d51f` (`auto` ragged) |
+
+- **Raw `u32` token ID parity vs FP32 logits `0 ULP` parity (`0.0.10` final binary, `0.0 MiB` swap delta):**
+  On the final `0.0.10` binary via `VESPERFORGE_BATCH_COMPARE_FD` (comparing
+  every raw `u32` token ID per lane without decoding special tokens):
+  - `DeepSeek-V4.1-Flash` `8K W=1` (`256` tokens): `VESPERFORGE_DSV41_COPY_DRAFT_K=0`
+    (`27.81 tok/s`) vs default `K=3` + fused MoE (`56.40 tok/s`, `+102.8%`, `63`
+    draft steps, `145` accepted tokens, `2.330 tok/step`) matched `256/256` raw
+    `u32` token IDs identically.
+  - `DeepSeek-V4.1-Flash` `8K W=4` (`4 x 128 = 512` tokens, `127/127` full-width
+    ticks): `VESPERFORGE_DSV41_MOE_FUSED_BATCH=0` (`77.69` timed active) vs
+    default (`80.52` timed active, `+3.64%`) matched all `512/512` raw `u32`
+    token IDs identically.
+  - `DeepSeek-V4.1-Flash` `128K` `--precision exact` (`130,526` to `133,059`
+    tokens, `4 x 128` tokens): all four lanes matched their separate `W=1` raw
+    `u32` token ID sequences identically on the final `0.0.10` binary, with
+    `W=4` at `62.22 tok/s` timed active (`127/127` full-width ticks,
+    `209.44 GiB`) and `W=1` at `29.72 tok/s` (`0.0 MiB` swap).
+  - Full-row FP32 logits bit-for-bit (`0 ULP`) parity for both `forward_verify_step`
+    and `W=2..4` fused MoE is verified on synthetic `mini_4` weights in
+    `tests/native_deepseek41.cpp` and `tests/native_dsv41_moe_fused.cpp`.
+- **Unified five-family `4/4`-lane `--precision exact` raw `u32` Gate 2 (`0.0.10` final binary, `0.0 MiB` swap delta):**
+  All `20/20` lanes (`128` generated tokens per lane, `2,560` raw `u32` token
+  IDs total) matched their separate `W=1` raw `u32` token ID sequences
+  identically on the final `0.0.10` binary:
+  - `Qwen4-35B-A3B`: `W=4` `165.50` union (`166.37` timed active, `ticks=[0, 508, 0, 0, 0]`, `34.74 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-Flash-Next`: `W=4` `101.84` union (`114.45` timed active, `ticks=[0, 254, 127, 0, 0]`, `100.38 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-27B`: `W=4` `87.88` union (`94.80` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.39 GiB`), `4/4` raw `u32` match.
+  - `GLM-5.3-Flash`: `W=4` `63.03` union (`67.85` timed active, `ticks=[0, 254, 127, 0, 0]`, `172.57 GiB`), `4/4` raw `u32` match.
+  - `DeepSeek-V4.1-Flash`: `W=4` `61.12` union (`84.40` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.79 GiB`), `4/4` raw `u32` match.
+- **`GLM-5.3-Flash` (`0.0.10` staged pool-key indexer NAX kernel, `0.0 MiB` swap delta):**
+  `0.0.10` stages `64x128` BF16 pool-key tiles once in threadgroup memory inside
+  the long-context sparse indexer (`native/vendor/omlx_glm/indexer_nax.hpp`,
+  reducing `mla_score` by `16.1%` at `64K` and `12.0%` to `15.4%` in
+  `tests/native_glm_prefill.cpp`) and removes dead prefill paths. On the
+  natural turn-boundary fixtures, `8K W=1` prefill rises from `1,574.9` to
+  `1,616.4 tok/s` (`72.52 tok/s` decode, `176.65 GiB`), `64K W=1` hits
+  `1,925.5 tok/s` (`67.51` decode, `176.83 GiB`), `128K W=1` hits
+  `1,916.4 tok/s` (`66.47` decode, `177.72 GiB`), `200K W=1` runs at
+  `1,874.4 tok/s` (`64.58` decode, `178.55 GiB`) and `200K W=4` rises to
+  `1,921.7 tok/s` prefill and `89.53 tok/s` union decode (`89.72` timed active,
+  `185.55 GiB`, lane 0 digest matches `W=1`).
 
 ## Third-party attribution
 

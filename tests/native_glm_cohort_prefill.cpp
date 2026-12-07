@@ -412,7 +412,7 @@ void test_mla() {
         }
         auto rows = cohort::leading_rows(cohort::leading_rows(x, 0, begin + segments * segment), begin,
                                          begin + segments * segment);
-        return cohort::mla(w, params, 3, rows, views, spans, false);
+        return cohort::mla(w, params, 3, rows, views, spans);
     };
     setenv("VESPERFORGE_GLM_PREFILL_MLA_MERGE", "0", 1);
     for (int b = 0; b < warm; b += segment) {
@@ -569,6 +569,36 @@ void test_select() {
     }
 }
 
+void test_phases() {
+    namespace pm = glm_prefill_moe;
+    namespace ph = glm_prefill_phases;
+    // Expert 0: 130 rows (1 full 128-row tile, 1 tail tile of 2 rows, waste 126).
+    // Expert 1: 0 rows (empty). Expert 2: 128 rows (1 full tile). Expert 3: 5 rows (1 tail tile, waste 123).
+    std::vector<uint32_t> sorted_vec;
+    sorted_vec.insert(sorted_vec.end(), 130, 0u);
+    sorted_vec.insert(sorted_vec.end(), 128, 2u);
+    sorted_vec.insert(sorted_vec.end(), 5, 3u);
+    const Array sorted(sorted_vec.data(), {static_cast<int>(sorted_vec.size())}, mx::uint32);
+    const auto tiles = pm::scan_tiles(sorted, 4, pm::seg128);
+    mx::eval(tiles.tiles, tiles.count);
+    ph::MoeStats stats{};
+    ph::accumulate_moe_tiles(tiles.tiles, tiles.count, tiles.max_tiles, pm::seg128.bm, 4,
+                             pm::plan_name(pm::seg128), true, stats);
+    ph::accumulate_moe_tiles(tiles.tiles, tiles.count, tiles.max_tiles, pm::seg128.bm, 4,
+                             pm::plan_name(pm::seg128), false, stats);
+    check(stats.layers == 1 && stats.gate_plan == "seg128" && stats.down_plan == "seg128",
+          "phases moe plan mismatch");
+    check(stats.gate_active_tiles == 4 && stats.empty_experts == 1 && stats.total_experts == 4,
+          "phases empty expert stats mismatch");
+    check(stats.gate_tail_tiles == 2 && stats.gate_tail_waste == 249 &&
+          stats.down_tail_tiles == 2 && stats.down_tail_waste == 249,
+          "phases tail tile stats mismatch");
+    std::cout << "C7 phases stats active=" << stats.gate_active_tiles << "/" << stats.gate_max_tiles
+              << " empty=" << stats.empty_experts << "/" << stats.total_experts
+              << " tail=" << stats.gate_tail_tiles << "(" << stats.gate_tail_waste << ")"
+              << std::endl;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,7 +608,8 @@ int main(int argc, char** argv) {
               << " nax=" << mx::metal::is_nax_available() << std::endl;
     std::vector<std::pair<std::string, void (*)()>> tests{
         {"moe", &test_moe}, {"hc", &test_hc}, {"router", &test_router},
-        {"mla", &test_mla}, {"dense", &test_dense}, {"select", &test_select}};
+        {"mla", &test_mla}, {"dense", &test_dense}, {"select", &test_select},
+        {"phases", &test_phases}};
     std::set<std::string> selected(argv + 1, argv + argc);
     try {
         for (const auto& [name, test] : tests) {
@@ -587,6 +618,23 @@ int main(int argc, char** argv) {
             test();
             mx::synchronize();
             std::cout << name << " peak_active_bytes=" << mx::get_peak_memory() << std::endl;
+        }
+        if (glm_prefill_phases::enabled()) {
+            std::cout << "phases_summary";
+            for (int k = 0; k < glm_prefill_phases::count; ++k) {
+                std::cout << " " << glm_prefill_phases::names[k] << "="
+                          << glm_prefill_phases::ms[k];
+            }
+            const auto& m = glm_prefill_phases::moe_stats;
+            if (m.layers > 0) {
+                std::cout << " moe_plan=" << m.gate_plan << "/" << m.down_plan
+                          << " moe_tiles=" << m.gate_active_tiles << "/" << m.gate_max_tiles
+                          << "," << m.down_active_tiles << "/" << m.down_max_tiles
+                          << " moe_empty=" << m.empty_experts << "/" << m.total_experts
+                          << " moe_tail=" << m.gate_tail_tiles << "(" << m.gate_tail_waste << "),"
+                          << m.down_tail_tiles << "(" << m.down_tail_waste << ")";
+            }
+            std::cout << std::endl;
         }
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << std::endl;

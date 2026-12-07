@@ -1712,7 +1712,14 @@ pub(crate) fn load_cache(model: *mut c_void, path: &Path) -> Result<(), TextErro
     cache_io(model, path, true)
 }
 
-pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextError> {
+/// Write the converted tensors of `model` to `path` through a temporary file. `commit` runs
+/// after the temporary file is synced and before the rename publishes it. An error from
+/// `commit` removes the temporary file, so a cache never names bytes that changed under it.
+pub(crate) fn save_cache(
+    model: *mut c_void,
+    path: &Path,
+    commit: impl FnOnce() -> Result<(), TextError>,
+) -> Result<(), TextError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().expect("GGUF cache directory");
@@ -1730,12 +1737,14 @@ pub(crate) fn save_cache(model: *mut c_void, path: &Path) -> Result<(), TextErro
             Err(err) => return Err(TextError::other(err.to_string())),
         }
     };
-    let result = cache_io(model, &temporary, false).and_then(|()| {
-        File::open(&temporary)
-            .and_then(|file| file.sync_all())
-            .and_then(|()| fs::rename(&temporary, path))
-            .map_err(|err| TextError::other(err.to_string()))
-    });
+    let result = cache_io(model, &temporary, false)
+        .and_then(|()| {
+            File::open(&temporary)
+                .and_then(|file| file.sync_all())
+                .map_err(|err| TextError::other(err.to_string()))
+        })
+        .and_then(|()| commit())
+        .and_then(|()| fs::rename(&temporary, path).map_err(|err| TextError::other(err.to_string())));
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -2199,7 +2208,7 @@ mod tests {
             let direct_nbytes = unsafe { vf_text_model_weight_bytes(m) };
             assert_eq!(direct_nbytes, want, "direct native nbytes mismatch for mtp={mtp}");
             let cache_file = dir.join(format!("untied-mtp-{mtp}.safetensors"));
-            save_cache(m, &cache_file).unwrap();
+            save_cache(m, &cache_file, || Ok(())).unwrap();
             unsafe { vf_text_model_free(m) };
 
             let cached_m = new_model();

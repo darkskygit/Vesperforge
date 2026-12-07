@@ -40,9 +40,16 @@ public:
         // does not double-buffer weights in both file cache and unified GPU memory.
         // XNU/APFS silently ignores F_NOCACHE unless offset, buffer, and length (except EOF)
         // are page-aligned, so unaligned SafeTensors reads bounce through an aligned buffer.
+        // A caller that forces uncached reads gets an error instead of a cached read.
         if (force_nocache || size_ >= (16u << 20)) {
             if (::fcntl(fd_, F_NOCACHE, 1) == 0) {
                 nocache_ = true;
+            } else if (force_nocache) {
+                const int error = errno;
+                ::close(fd_);
+                fd_ = -1;
+                throw std::runtime_error("failed to disable cache for " + label_ + ": " +
+                                         std::strerror(error));
             }
         }
 #else
@@ -85,20 +92,22 @@ public:
     static constexpr size_t kPage = 16384;
     static constexpr size_t kMaxDirectPread = static_cast<size_t>(INT32_MAX) & ~(kPage - 1);
 
-    static bool is_aligned_direct_io(const void* data, size_t n, size_t offset, size_t file_size) {
-        return ((offset & (kPage - 1)) == 0) &&
-            ((reinterpret_cast<std::uintptr_t>(data) & (kPage - 1)) == 0) &&
+    static bool is_aligned_direct_io(std::uintptr_t address, size_t n, size_t offset, size_t file_size) {
+        return ((offset & (kPage - 1)) == 0) && ((address & (kPage - 1)) == 0) &&
             (((n & (kPage - 1)) == 0) || (offset + n == file_size));
     }
 
+    // Reads `n` bytes at file `offset` straight into page-aligned memory. `do_pread(done, len,
+    // file_off)` reads into the destination at byte `done`. After a short read that leaves the
+    // destination off page alignment, `fallback(done, len, file_off)` reads the rest. Only the
+    // callbacks touch memory, so the loop itself works on integers.
     template <typename PreadFn, typename FallbackFn>
-    static void read_direct_nocache_loop(char* data, size_t n, size_t offset,
-                                         PreadFn&& do_pread, FallbackFn&& fallback,
-                                         const std::string& label) {
+    static void read_direct_nocache_loop(size_t n, size_t offset, PreadFn&& do_pread,
+                                         FallbackFn&& fallback, const std::string& label) {
         size_t done = 0;
         while (done < n) {
             const size_t chunk = std::min(n - done, kMaxDirectPread);
-            const ssize_t got = do_pread(data + done, chunk, offset + done);
+            const ssize_t got = do_pread(done, chunk, offset + done);
             if (got < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -110,10 +119,44 @@ public:
             }
             done += static_cast<size_t>(got);
             if (done < n && (static_cast<size_t>(got) & (kPage - 1)) != 0) {
-                // An unaligned short read shifts both pointer and file offset off page alignment.
-                fallback(data + done, n - done, offset + done);
+                fallback(done, n - done, offset + done);
                 return;
             }
+        }
+    }
+
+    // Reads `n` bytes at file `offset` through a page-aligned bounce buffer of `bounce_size`
+    // bytes. Every `do_pread(len, file_off)` fills the bounce buffer from its start at a
+    // page-aligned `file_off`, so a short read never continues at an unaligned offset. After
+    // a short read the next read starts again at the page that holds the first missing byte.
+    // `copy(done, lead, len)` moves `len` bytes from bounce byte `lead` to destination byte
+    // `done`.
+    template <typename PreadFn, typename CopyFn>
+    static void read_bounce_nocache_loop(size_t n, size_t offset, size_t file_size, size_t bounce_size,
+                                         PreadFn&& do_pread, CopyFn&& copy, const std::string& label) {
+        size_t done = 0;
+        while (done < n) {
+            const size_t file_off = offset + done;
+            const size_t aligned_off = file_off & ~(kPage - 1);
+            const size_t lead = file_off - aligned_off;
+            const size_t take = std::min(n - done, bounce_size - lead);
+            const size_t rounded_end = (file_off + take + kPage - 1) & ~(kPage - 1);
+            const size_t read_len = std::min(file_size, rounded_end) - aligned_off;
+            const ssize_t got = do_pread(read_len, aligned_off);
+            if (got < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error("failed to read shard descriptor for " + label);
+            }
+            // A regular file returns a short read only at its end, so a read that stops before
+            // the first missing byte means the file shrank.
+            if (static_cast<size_t>(got) <= lead) {
+                throw std::runtime_error("unexpected EOF reading shard descriptor for " + label);
+            }
+            const size_t len = std::min(take, static_cast<size_t>(got) - lead);
+            copy(done, lead, len);
+            done += len;
         }
     }
 
@@ -126,17 +169,17 @@ public:
         }
 #ifdef __APPLE__
         if (nocache_) {
-            if (!is_aligned_direct_io(data, n, offset, size_)) {
+            if (!is_aligned_direct_io(reinterpret_cast<std::uintptr_t>(data), n, offset, size_)) {
                 read_aligned_nocache(data, n, offset);
                 return;
             }
             read_direct_nocache_loop(
-                data, n, offset,
-                [this](char* dst, size_t len, size_t off) {
-                    return ::pread(fd_, dst, len, static_cast<off_t>(off));
+                n, offset,
+                [this, data](size_t done, size_t len, size_t off) {
+                    return ::pread(fd_, data + done, len, static_cast<off_t>(off));
                 },
-                [this](char* dst, size_t len, size_t off) {
-                    read_aligned_nocache(dst, len, off);
+                [this, data](size_t done, size_t len, size_t off) {
+                    read_aligned_nocache(data + done, len, off);
                 },
                 label_);
             return;
@@ -180,21 +223,16 @@ private:
             throw std::bad_alloc();
         }
         std::unique_ptr<char, decltype(&std::free)> bounce(static_cast<char*>(raw), &std::free);
-
-        size_t done = 0;
-        while (done < n) {
-            const size_t file_off = offset + done;
-            const size_t aligned_off = file_off & ~(kPage - 1);
-            const size_t lead = file_off - aligned_off;
-            const size_t take = std::min(n - done, bounce_size - lead);
-            const size_t end_needed = file_off + take;
-            const size_t rounded_end = (end_needed + kPage - 1) & ~(kPage - 1);
-            const size_t aligned_end = std::min(size_, rounded_end);
-            const size_t read_len = aligned_end - aligned_off;
-            pread_exact(bounce.get(), read_len, aligned_off);
-            std::memcpy(data + done, bounce.get() + lead, take);
-            done += take;
-        }
+        char* const buffer = bounce.get();
+        read_bounce_nocache_loop(
+            n, offset, size_, bounce_size,
+            [this, buffer](size_t len, size_t off) {
+                return ::pread(fd_, buffer, len, static_cast<off_t>(off));
+            },
+            [data, buffer](size_t done, size_t lead, size_t len) {
+                std::memcpy(data + done, buffer + lead, len);
+            },
+            label_);
     }
 #endif
 

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from tools import bench_guard
 
@@ -191,6 +192,34 @@ class BenchGuardTest(unittest.TestCase):
                     self.assertFalse(report.ok)
                     self.assertIn(message, report.violations[0])
                     self.assertFalse(bench_guard.group_alive(pids[0]))
+
+    def test_group_footprint_rejects_an_unreadable_live_member_and_skips_an_exited_one(self) -> None:
+        gib = 1 << 30
+        cases = [
+            # (members as (pid, rusage or None, alive), expected GiB or None)
+            ([(11, (gib, gib), True), (12, None, True)], None),
+            ([(11, (gib, gib), True), (12, None, False)], 1.0),
+            ([(11, (gib, 2 * gib), True), (12, (gib, gib), True)], 2.0),
+            ([(11, None, False), (12, None, False)], None),
+        ]
+        for members, expected in cases:
+            with self.subTest(members=members):
+                usage = {pid: rusage for pid, rusage, _ in members}
+                alive = {pid: live for pid, _, live in members}
+                with (
+                    mock.patch.object(bench_guard, "group_pids", return_value=list(usage)),
+                    mock.patch.object(bench_guard, "pid_rusage", side_effect=usage.__getitem__),
+                    mock.patch.object(bench_guard, "pid_alive", side_effect=alive.__getitem__),
+                ):
+                    self.assertEqual(bench_guard.group_phys_footprint_gib(10), expected)
+
+    def test_pid_alive_tells_a_live_process_from_an_exited_one(self) -> None:
+        self.assertTrue(bench_guard.pid_alive(os.getpid()))
+        child = os.fork()
+        if child == 0:
+            os._exit(0)
+        os.waitpid(child, 0)
+        self.assertFalse(bench_guard.pid_alive(child))
 
     @unittest.skipUnless(sys.platform == "darwin", "reads macOS process accounting")
     def test_watchdog_counts_the_real_footprint_of_an_orphaned_child(self) -> None:

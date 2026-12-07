@@ -82,6 +82,7 @@ impl Memory {
         if out.rss_peak_bytes == 0 {
             out.rss_peak_bytes = peak_rss().unwrap_or_default();
         }
+        out.rss_peak_bytes = out.rss_peak_bytes.max(out.rss_bytes);
         if let Some(system) = system_vm(host()) {
             out.system_vm_page_size_bytes = page_size();
             out.system_page_ins = system.pageins;
