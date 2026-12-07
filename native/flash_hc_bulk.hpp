@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "flash_hc_nax.hpp"
 #include "text_weights.hpp"
 
@@ -104,7 +105,7 @@ inline constexpr auto mix_up_mean_source = R"metal(
 
 inline Array fused_mix_up_mean(const Array& up, const Array& normed, int mode,
                                mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_hc_bulk_mix_up_mean", {"up", "normed"}, {"out"}, mix_up_mean_source);
     const int rows = normed.shape(0);
     const int h = normed.shape(1) / streams;
@@ -131,7 +132,7 @@ inline constexpr auto silu_quarter_source = R"metal(
         )metal";
 
 inline Array fused_silu_quarter(const Array& projected, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_hc_bulk_silu_quarter", {"x"}, {"y"}, silu_quarter_source);
     const int vecs = static_cast<int>(projected.size()) / 4;
     return kernel({projected}, {projected.shape()}, {projected.dtype()},
@@ -155,7 +156,7 @@ inline constexpr auto inject_scale_source = R"metal(
         )metal";
 
 inline Array fused_inject_scale(const Array& projected, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_hc_bulk_inject_scale", {"x"}, {"y"}, inject_scale_source);
     const int rows = projected.shape(0);
     return kernel({projected}, {projected.shape()}, {projected.dtype()},
@@ -217,7 +218,7 @@ inline const Array& norm_constants(int h) {
 }
 
 inline Array fused_norm(const Array& x, const Array& weight, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_hc_bulk_norm", {"x", "weight", "constants"}, {"y"}, source);
     const int h = x.shape(1) / streams;
     const int tg = threads_for(h);
@@ -229,7 +230,7 @@ inline Array fused_norm(const Array& x, const Array& weight, mx::StreamOrDevice 
 
 inline Prepared fused_write(const Array& x, const Array& branch, const Array& gate,
                             const Array& weight, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_hc_bulk_write_norm", {"x", "weight", "constants", "branch", "gate"},
         {"residual", "y"}, source, "#define VF_HC_WRITE 1\n");
     const int h = x.shape(1) / streams;

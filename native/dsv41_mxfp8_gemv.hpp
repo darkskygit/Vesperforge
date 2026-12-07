@@ -9,6 +9,7 @@
 // Loads each weight row once for W active lanes (1 <= W <= 4) with vectorized
 // 64-bit weight loads and 4-wide FP16 E4M3 unpacking.
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <mlx/mlx.h>
@@ -65,7 +66,7 @@ inline bool supports(const Array& x, const Array& w, const Array& scales,
 }
 
 inline Array launch(const Array& x, const Array& w, const Array& scales, int sg, int rps) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_mxfp8_gemv",
         {"x", "w", "sc"},
         {"y"},

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 
 #include "flash_decode_moe.hpp"
@@ -198,11 +199,11 @@ struct Activated {
 inline Activated activate_rows(const Plan& plan, const Array& x, const Array* ids, bool shared,
                                int rows, const Array* sigmoid = nullptr,
                                const Array* biased = nullptr) {
-    static const auto plain = mx::fast::metal_kernel(
+    static const auto plain = vf::metal_kernel(
         "vf_glm_decode_expert_gate_up_r",
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb", "suw", "sus", "sub"},
         {"out"}, gate_up_source(false), flash_decode_moe::metal_header);
-    static const auto selecting = mx::fast::metal_kernel(
+    static const auto selecting = vf::metal_kernel(
         "vf_glm_decode_expert_gate_up_select",
         {"x", "sigmoid", "biased", "gw", "gs", "gb", "uw", "us", "ub",
          "sgw", "sgs", "sgb", "suw", "sus", "sub"},
@@ -252,7 +253,7 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
 // the routed sum rounds to T.
 inline Array combine_zero_barrier(const Plan& plan, const Array& activated, const Array& ids,
                                   const Array& scores, bool shared, int rows) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_expert_down_reduce_nsg2",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(
@@ -318,7 +319,7 @@ inline Array combine_rows(const Plan& plan, const Array& activated, const Array&
     if (rows & zero_barrier) {
         return combine_zero_barrier(plan, activated, ids, scores, shared, rows & ~zero_barrier);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_expert_down_reduce_r",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(

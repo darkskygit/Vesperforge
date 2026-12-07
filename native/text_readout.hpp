@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 
 #include <algorithm>
@@ -45,7 +46,7 @@ inline HealthArrays health_arrays(const mlx::core::array& scores) {
     if (mx::default_device() == mx::Device::gpu && lanes >= 1 && vocab >= 2 &&
         (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 || scores.dtype() == mx::float16)) {
         constexpr int chunks = 32;
-        static const auto part_kernel = mx::fast::metal_kernel(
+        static const auto part_kernel = vf::metal_kernel(
             "vf_health_readout_part", {"inp"},
             {"p_m1", "p_m2", "p_lmax", "p_lsum", "p_ok", "p_idx"},
             R"metal(
@@ -147,7 +148,7 @@ inline HealthArrays health_arrays(const mlx::core::array& scores) {
             }
             )metal");
 
-        static const auto final_kernel = mx::fast::metal_kernel(
+        static const auto final_kernel = vf::metal_kernel(
             "vf_health_readout_final",
             {"p_m1", "p_m2", "p_lmax", "p_lsum", "p_ok", "p_idx"},
             {"out_top1", "out_margin", "out_lse", "out_finite", "out_argmax"},
@@ -270,7 +271,7 @@ inline mlx::core::array verify_readout(const mlx::core::array& scores) {
     }
     constexpr int chunks = 64;
     constexpr int threads = 256;
-    static const auto part_kernel = mx::fast::metal_kernel(
+    static const auto part_kernel = vf::metal_kernel(
         "vf_verify_readout_part", {"inp"}, {"p_max", "p_idx", "p_ok"},
         R"metal(
         const uint chunk = threadgroup_position_in_grid.x;
@@ -331,7 +332,7 @@ inline mlx::core::array verify_readout(const mlx::core::array& scores) {
             p_ok[dst] = aok;
         }
         )metal");
-    static const auto final_kernel = mx::fast::metal_kernel(
+    static const auto final_kernel = vf::metal_kernel(
         "vf_verify_readout_final", {"p_max", "p_idx", "p_ok"}, {"out"},
         R"metal(
         const uint lane = threadgroup_position_in_grid.y;

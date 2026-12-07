@@ -1,6 +1,6 @@
 [package]
 name = "vf-serve"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2024"
 description = "HTTP/SSE, WebSocket Responses API, and SQLite state daemon for Vesperforge"
 license = "AGPL-3.0-only"

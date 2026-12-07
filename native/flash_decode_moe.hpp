@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 
 #include "text_weights.hpp"
@@ -260,7 +261,7 @@ inline T flash_swiglu(float gate, float up) {
 // BF16 router logits x [rows, H] @ w[E, H]^T; E and H come from the gate weight.
 inline Array router_logits(const Array& x, const Array& w) {
     constexpr int groups = 4;
-    static const auto projection = mx::fast::metal_kernel(
+    static const auto projection = vf::metal_kernel(
         "vf_flash_decode_router_gemv", {"x", "w"}, {"y"},
         R"metal(
         const uint lane = thread_index_in_simdgroup;
@@ -290,7 +291,7 @@ inline Array router_logits(const Array& x, const Array& w) {
 }
 
 inline Array fused_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_swiglu", {"gate", "up", "size"}, {"out"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -340,7 +341,7 @@ inline Array prefill_swiglu(const Array& gate, const Array& up, mx::StreamOrDevi
 inline std::pair<Array, Array> select_top_k(const Array& input, int k, bool from_logits = false,
                                            bool normalize = false, mx::StreamOrDevice stream = {}) {
     // Match the stable ascending MLX partition order, including tied BF16 probabilities.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_decode_router_partition", {"input"}, {"ids", "scores"},
         R"metal(
         constexpr uint per_lane = NE / 32;
@@ -464,7 +465,7 @@ inline std::pair<Array, Array> select_top10(const Array& input, bool from_logits
 }
 
 inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_decode_expert_gate_up",
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
          "suw", "sus", "sub", "sw", "ss", "sb"}, {"out"},
@@ -522,7 +523,7 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
 
 inline Array combine(const Plan& plan, const Array& activations, const Array& ids,
                      const Array& scores, bool shared = true) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_decode_expert_down_reduce",
         {"x", "ids", "scores", "dw", "ds", "db", "sw", "ss", "sb"}, {"out"},
         R"metal(

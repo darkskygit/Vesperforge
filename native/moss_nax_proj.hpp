@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -148,7 +149,7 @@ inline Array matmul_bf16_to_f32(const Array& a_bf16, const Array& b_bf16,
     const int grid_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
     const int grid_x = (tiles_n << swizzle_log) * threads;
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_moss_nax_proj_bf16_to_f32",
         {"a", "b", "params"},
         {"out"},

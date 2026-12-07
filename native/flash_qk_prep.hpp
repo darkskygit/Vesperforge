@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -137,7 +138,7 @@ inline std::optional<std::vector<Array>> run(
     }
 
     // Adapted from the installed oMLX qwen4_exp/attn_fused.py _PREP_SOURCE.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_prep_qk",
         {"q_proj", "k_proj", "index_proj", "positions", "axes", "inv_freq",
          "q_scale", "k_scale", "index_scale", "rope_scale", "eps"},

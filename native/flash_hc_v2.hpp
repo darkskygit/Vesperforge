@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_hc/v2_source.hpp"
 
@@ -97,15 +98,15 @@ inline std::optional<Result> project(const Weights& w, const std::string& prefix
         return std::nullopt;
     }
 
-    static const auto ndn = mx::fast::metal_kernel(
+    static const auto ndn = vf::metal_kernel(
         "vesperforge_omlx_hc_v2_norm_down",
         {"x", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"},
         {"xn", "parts"}, omlx_hc::norm_down, omlx_hc::header, true);
-    static const auto ndnw = mx::fast::metal_kernel(
+    static const auto ndnw = vf::metal_kernel(
         "vesperforge_omlx_hc_v2_write_norm_down",
         {"x", "branch", "gate", "w", "eps", "down_w", "down_s", "down_b", "inject_w", "inject_s", "inject_b"},
         {"y_out", "xn", "parts"}, omlx_hc::write_norm_down, omlx_hc::header, true);
-    static const auto up_kernel = mx::fast::metal_kernel(
+    static const auto up_kernel = vf::metal_kernel(
         "vesperforge_omlx_hc_v2_up_mix", {"xn", "parts", "up_w", "up_s", "up_b"},
         {"mixed", "inj"}, omlx_hc::up_mix, omlx_hc::header, true);
     static const Array eps({1e-6f});

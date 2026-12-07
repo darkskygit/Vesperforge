@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "gdn_native.hpp"
 
 #include <cmath>
@@ -421,7 +422,7 @@ inline Result dispatch(const Array& qkv, const Array& z, const Array& b, const A
         const std::string source = SaveCheckpoints
             ? (std::string("#define VF_GDN_MULTISTEP_CHECKPOINTS 1\n") + metal::decode)
             : std::string(metal::decode);
-        return mx::fast::metal_kernel(
+        return vf::metal_kernel(
             SaveCheckpoints
                 ? (DenseVariant ? "vesperforge_gdn_decode_multistep_cp_dense"
                                 : "vesperforge_gdn_decode_multistep_cp")
@@ -633,7 +634,7 @@ inline const mx::fast::CustomKernelFunction& split_kernel(int lanes) {
             source += metal::decode;
             std::string name = std::string("vesperforge_gdn_decode_multistep_split") +
                 std::to_string(n) + (SaveCheckpoints ? "_cp" : "") + (DenseVariant ? "_dense" : "");
-            result.push_back(mx::fast::metal_kernel(name, inputs, outputs, source,
+            result.push_back(vf::metal_kernel(name, inputs, outputs, source,
                                                     gdn::metal::decode_header));
         }
         return result;

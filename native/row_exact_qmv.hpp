@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "vendor/omlx_row_exact_qmv/source.hpp"
 
@@ -151,7 +152,7 @@ array launch_tg_wide(const array& x, const array& w, const array& scales, const 
         set("__BITS__", Bits);
         set("__GS__", Group);
         set("__FAST__", 1);
-        return mx::fast::metal_kernel("vf_row_exact_qmv_tg_b" + std::to_string(Bits) + "_g" +
+        return vf::metal_kernel("vf_row_exact_qmv_tg_b" + std::to_string(Bits) + "_g" +
             std::to_string(Group), {"x", "w", "scales", "biases"}, {"y"},
             tg_wide_source, code, true);
     }();
@@ -177,7 +178,7 @@ array launch(const array& x, const array& w, const array& scales, const array& b
         set("__BITS__", Bits);
         set("__GS__", Group);
         set("__FAST__", 1);
-        return mx::fast::metal_kernel("vf_row_exact_qmv_b" + std::to_string(Bits) + "_g" +
+        return vf::metal_kernel("vf_row_exact_qmv_b" + std::to_string(Bits) + "_g" +
             std::to_string(Group), {"x", "w", "scales", "biases"}, {"y"},
             omlx_row_exact_qmv::source, code, true);
     }();

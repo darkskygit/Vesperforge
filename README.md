@@ -59,16 +59,18 @@ everywhere.
 
 Each format loads every variant except these:
 
-- GGUF matrix types `Q2_K`, `Q3_K`, `IQ4_XS`, `IQ3`, `IQ2`, `IQ1`, `TQ1_0`,
-  `TQ2_0`, `MXFP4` and matrix-layer `IQ4_NL` (embedding lookup tables are
-  supported) fail fast with their GGML type name, and so do big-endian GGUF
-  files.
-- Hugging Face `AWQ` loads 4-bit `GEMM` and `GEMV` layouts with zero points,
-  and `GPTQ` loads 2, 4 and 8-bit with a positive `group_size`. Other
-  `quant_method` values, such as `bitsandbytes`, fail at load.
+- GGUF matrix types `Q2_K`, `Q3_K`, `Q8_1`, `Q8_K`, `IQ4_XS`, `IQ3`, `IQ2`,
+  `IQ1`, `TQ1_0`, `TQ2_0`, `MXFP4` and matrix-layer `IQ4_NL` (embedding lookup
+  tables are supported) fail fast with their GGML type name, and so do
+  big-endian GGUF files.
+- Hugging Face `AWQ` loads 4-bit `GEMM` and `GEMV` layouts with zero points
+  and `group_size` 32, 64 or 128, and `GPTQ` loads 2, 4 and 8-bit with
+  `group_size` 32, 64 or 128. Other `quant_method` values, such as
+  `bitsandbytes`, fail at load.
 - A GLM-5.3-Flash SafeTensors checkpoint needs `model.safetensors.index.json`.
 - DeepSeek-V4.1-Flash loads MLX `affine` 2-bit and 3-bit (`g64`), `mxfp8` and
-  `mxfp4` (`g32`), and `BF16` SafeTensors only. Every checkpoint, including a
+  `mxfp4` (`g32`), and `BF16` SafeTensors only (without
+  `model.safetensors.index.json`, it reads `model.safetensors`). Every checkpoint, including a
   `BF16` one, needs packed Engram tensors. For each Engram layer, the main shards
   hold the `mxfp8` projection `engram.wkv.weight` (`U32`) with
   `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
@@ -189,6 +191,9 @@ GGUF results and reproduction steps live in
 Prebuilt releases target Apple silicon on macOS 26.2 or newer and bundle Apple
 MLX `0.32.5` (`libmlx.dylib`, `mlx.metallib` and runtime Metal kernel headers);
 no Python or MLX install is needed.
+
+Vesperforge is optimized for Apple M5-series chips. It also runs on M1 to M4,
+with lower performance on some paths.
 
 ```sh
 brew tap darkskygit/vesperforge https://github.com/darkskygit/Vesperforge

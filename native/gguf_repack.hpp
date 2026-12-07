@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "pinned_fd_reader.hpp"
 #include "text_weights.hpp"
 
@@ -58,7 +59,7 @@ inline constexpr auto read_half = R"metal(
 )metal";
 
 inline std::vector<Array> affine(const Array& raw, int groups, Encoding encoding, Layout format) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_gguf_affine", {"raw", "groups"}, {"weight", "scales", "biases"}, R"metal(
         const uint group = thread_position_in_grid.x;
         if (group >= uint(groups)) return;
@@ -115,7 +116,7 @@ inline std::vector<Array> affine(const Array& raw, int groups, Encoding encoding
 
 inline Array dense(const Array& raw, int rows, int columns, Encoding encoding, bool centered,
                    mx::Dtype dtype) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_gguf_dense", {"raw", "elements"}, {"out"}, R"metal(
         const uint i = thread_position_in_grid.x;
         if (i >= uint(elements)) return;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -474,14 +475,14 @@ inline Array compute_prescale_meta(const Array& src_rc, mx::StreamOrDevice strea
     const int num_tgs = std::min(128, std::max(1, (R + 7) / 8));
     constexpr int block = 256;
 
-    static const auto k_reduce = mx::fast::metal_kernel(
+    static const auto k_reduce = vf::metal_kernel(
         "vf_moss_fp16_reduce_v2",
         {"src", "params"},
         {"partial_scalars", "partial_i64"},
         reduce_stats_source,
         scalar_kernel_header,
         true);
-    static const auto k_finalize = mx::fast::metal_kernel(
+    static const auto k_finalize = vf::metal_kernel(
         "vf_moss_fp16_finalize_v2",
         {"partial_scalars", "partial_i64", "params"},
         {"meta"},
@@ -520,7 +521,7 @@ inline Array apply_prescale_with_meta(const Array& src_rc, const Array& meta,
         return mx::astype(src_rc, mx::float16, stream);
     }
     if ((n & 3) == 0 && n >= 4096) {
-        static const auto k_apply4 = mx::fast::metal_kernel(
+        static const auto k_apply4 = vf::metal_kernel(
             "vf_moss_fp16_apply_vec4",
             {"src", "meta", "params"},
             {"dst"},
@@ -544,7 +545,7 @@ inline Array apply_prescale_with_meta(const Array& src_rc, const Array& meta,
         return mx::reshape(flat, src_rc.shape(), stream);
     }
 
-    static const auto k_apply_s = mx::fast::metal_kernel(
+    static const auto k_apply_s = vf::metal_kernel(
         "vf_moss_fp16_apply_scalar",
         {"src", "meta", "params"},
         {"dst"},
@@ -598,7 +599,7 @@ inline Array matmul_prescaled_fp16_to_f32(
     const auto w_rc = ensure_row_contiguous(w_orig, stream);
 
     if (status_flags) {
-        static const auto k_status = mx::fast::metal_kernel(
+        static const auto k_status = vf::metal_kernel(
             "vf_moss_fp16_proj_status",
             {"meta_x", "meta_w"},
             {"status_out"},
@@ -624,7 +625,7 @@ inline Array matmul_prescaled_fp16_to_f32(
     const int grid_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
     const int grid_x = (tiles_n << swizzle_log) * threads;
 
-    static const auto k_matmul = mx::fast::metal_kernel(
+    static const auto k_matmul = vf::metal_kernel(
         "vf_moss_nax_proj_fp16_v2",
         {"a", "b", "x_orig", "w_orig", "meta_x", "meta_w", "params"},
         {"out"},
@@ -688,7 +689,7 @@ inline Array sdpa_prescaled_f16(
     const auto meta_k = compute_prescale_meta(k_2d, stream);
     const auto meta_v = compute_prescale_meta(v_2d, stream);
 
-    static const auto k_balance_qk = mx::fast::metal_kernel(
+    static const auto k_balance_qk = vf::metal_kernel(
         "vf_moss_fp16_sdpa_balance_qk",
         {"meta_q", "meta_k", "meta_v"},
         {"meta_qk"},
@@ -716,7 +717,7 @@ inline Array sdpa_prescaled_f16(
     Array q16_2d(0.0f), k16_2d(0.0f), v16_2d(0.0f);
     const int total = N * H * D;
     if ((total & 3) == 0 && total >= 4096) {
-        static const auto k_prescale_qkv = mx::fast::metal_kernel(
+        static const auto k_prescale_qkv = vf::metal_kernel(
             "vf_moss_fp16_sdpa_prescale_qkv_v4",
             {"q32", "k32", "v32", "meta_qk", "meta_v", "params"},
             {"q16", "k16", "v16"},
@@ -758,7 +759,7 @@ inline Array sdpa_prescaled_f16(
         scale, -1, "", std::nullopt, std::nullopt, false, stream);
 
     if ((D & 3) == 0 && total >= 4096) {
-        static const auto k_postscale = mx::fast::metal_kernel(
+        static const auto k_postscale = vf::metal_kernel(
             "vf_moss_fp16_sdpa_postscale_v4",
             {"src", "meta_v", "params"},
             {"out"},

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "glm_decode_profile.hpp"
 #include "vendor/omlx_glm/router_source.hpp"
@@ -71,7 +72,7 @@ inline Stock stock(const Array& x, const Array& weight, const Array& bias) {
 }
 
 inline std::vector<Array> score(const Array& x, const Array& weight, const Array& bias, bool witness) {
-    static const auto compute = mx::fast::metal_kernel("vf_glm_router_gemv_sigmoid",
+    static const auto compute = vf::metal_kernel("vf_glm_router_gemv_sigmoid",
         {"hidden", "weight", "bias"}, {"sigmoid", "biased"}, omlx_glm::router_logits);
     const int rows = x.shape(0);
     if (!witness) {
@@ -83,7 +84,7 @@ inline std::vector<Array> score(const Array& x, const Array& weight, const Array
         std::string body(omlx_glm::router_logits);
         constexpr std::string_view at = "/* raw witness */";
         body.replace(body.find(at), at.size(), "raw[i] = dot;");
-        return mx::fast::metal_kernel("vf_glm_router_gemv_sigmoid_verify",
+        return vf::metal_kernel("vf_glm_router_gemv_sigmoid_verify",
             {"hidden", "weight", "bias"}, {"sigmoid", "biased", "raw"}, body);
     }();
     return checked({x, weight, bias}, {{rows, experts}, {rows, experts}, {rows, experts}},
@@ -92,7 +93,7 @@ inline std::vector<Array> score(const Array& x, const Array& weight, const Array
 }
 
 inline Selection select(const Array& sigmoid, const Array& biased) {
-    static const auto select_rows = mx::fast::metal_kernel("vf_glm_router_select",
+    static const auto select_rows = vf::metal_kernel("vf_glm_router_select",
         {"sigmoid", "biased"}, {"ids", "weights"}, omlx_glm::router_select);
     const int rows = sigmoid.shape(0);
     auto output = select_rows({sigmoid, biased}, {{rows, top_k}, {rows, top_k}},

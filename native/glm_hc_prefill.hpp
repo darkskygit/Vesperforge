@@ -32,6 +32,7 @@
 // the stock operators; the other components keep running.
 // VESPERFORGE_GLM_HC_PREFILL=0 keeps every component on the stock operators.
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <mlx/config.h>
@@ -131,7 +132,7 @@ inline Array scalar(float value) { return mx::reshape(Array(value), {1}); }
 
 // x * inv in rms_looped order; the result feeds master's FP32 mix GEMM.
 inline Array normalize(const Array& residual, float eps) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_prefill_normalize", {"x", "eps"}, {"z"},
         R"metal(
         constexpr uint K = 16384;
@@ -185,7 +186,7 @@ inline Array normalize(const Array& residual, float eps) {
 inline Pre collapse(const Array& scores, const Array& residual, const Array& scale,
                     const Array& base, const Array& norm_weight, float eps, int order,
                     std::optional<bool> fast_sinkhorn = std::nullopt) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_prefill_collapse",
         {"mixes", "x", "scale", "base", "norm", "eps"}, {"branch", "pre", "post", "comb"},
         R"metal(
@@ -368,7 +369,7 @@ inline Pre collapse(const Array& scores, const Array& residual, const Array& sca
 // astype(comb^T . fp32(residual) + post[..., None] * fp32(branch)[:, None], BF16).
 inline Array expand(const Array& residual, const Array& out, const Array& post,
                     const Array& comb, int mode) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_prefill_expand", {"x", "branch", "post", "comb"}, {"y"},
         R"metal(
         constexpr uint D = 4096;
@@ -450,7 +451,7 @@ inline Array expand(const Array& residual, const Array& out, const Array& post,
 // in partition order.
 inline Array mix_scores(const Array& residual, const Array& fn, float eps,
                         int partitions, bool stock_tree) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_prefill_invariant_mix", {"x", "fn", "eps", "n_rows"}, {"scores"},
         R"metal(
         constexpr uint K = 16384;
@@ -579,7 +580,7 @@ inline Chain chain(const Array& residual, const Array& out, const Array& post, c
     // here over 1,024 / THREADS virtual lanes per thread (virtual lane
     // v = tid + THREADS * i, simdgroup sg + THREADS / 32 * i), feeding
     // simd_sum the same values in the same lanes.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_prefill_chain",
         {"x", "out", "post_in", "comb_in", "fn", "scale", "base", "norm", "eps", "n_rows"},
         {"y", "branch", "pre", "post", "comb"},

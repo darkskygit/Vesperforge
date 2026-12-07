@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <cmath>
@@ -151,7 +152,7 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
 
     const auto& kernel = use_fma
         ? []() -> const auto& {
-              static const auto k = mx::fast::metal_kernel(
+              static const auto k = vf::metal_kernel(
                   "vf_moss_gated_residual_norm_fma",
                   {"x", "gate", "proj", "norm_weight", "shift", "scale"},
                   {"y", "b"},
@@ -161,7 +162,7 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
               return k;
           }()
         : []() -> const auto& {
-              static const auto k = mx::fast::metal_kernel(
+              static const auto k = vf::metal_kernel(
                   "vf_moss_gated_residual_norm_nofma",
                   {"x", "gate", "proj", "norm_weight", "shift", "scale"},
                   {"y", "b"},

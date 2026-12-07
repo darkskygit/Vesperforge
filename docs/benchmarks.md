@@ -804,8 +804,8 @@ across 25 suites under `-D warnings`.
 
 ## Lossless DeepSeek-V4.1 copy drafting, W=4 fused MoE, and staged GLM indexer (`0.0.10`)
 
-Measured on `Apple M5 Ultra (256 GiB)` with the final `0.0.10` release binary
-(`sha256: af544befbffbfc7aed0f87d4b97701345aeda0ffc901303067fb6fa7038f9558`,
+Measured on `Apple M5 Ultra (256 GiB)` with the benchmark binary built from the
+`0.0.10` release commit (`sha256: af544befbffbfc7aed0f87d4b97701345aeda0ffc901303067fb6fa7038f9558`,
 `0.0 MiB` swap delta on every curve cell and Gate 2 check, with overall host
 swap falling from `2,018.5` to `1,986.5 MiB`). Release validation passed all 12
 native C++20 GPU suites (`native_dsv41_moe_fused`, `native_dsv41_gemv`,

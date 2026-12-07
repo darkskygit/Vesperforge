@@ -225,7 +225,7 @@ const DSV41_ULTRA_SCALING = {
 
 const GLM_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 8K to 200K single-session stops and 200K four-session stop reflect the 0.0.10 staged pool-key indexer release binary.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 8K to 200K single-session stops and 200K four-session stop reflect the 0.0.10 staged pool-key indexer build, while the 8K to 128K four-session stops carry forward 0.0.8 measurements.",
   1: {
     vf: [
       { ctx: "8K", prefill: 1616.4, decode: 72.5, memory: 176.7 },

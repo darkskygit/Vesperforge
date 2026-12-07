@@ -6,6 +6,7 @@
 // and zero gate on non-text / image positions (token_mask == false).
 // All FP8+UE8M0 dequantization and gating run on GPU with zero CPU sync.
 
+#include "metal_kernel.hpp"
 #include "deepseek41_state.hpp"
 #include "deepseek41_profile.hpp"
 
@@ -87,7 +88,7 @@ inline Array dequantize_engram_fp8_gpu(const Array& fp8_weights, const Array& ue
         return mx::zeros({rows, cols}, mx::bfloat16);
     }
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_dequant_engram_fp8",
         {"weights", "scales", "total_elems"},
         {"out"},

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "deepseek41_quant.hpp"
 #include "row_exact_qmv.hpp"
 
@@ -82,7 +83,7 @@ inline Array stock(const Array& x, const Array& weight, const Array& scales,
 
 inline Array project(const Array& x, const Array& packed, const Array& scales, const Array& biases,
                      int bits, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_narrow_row_qmv", {"x", "packed", "scales", "biases", "rows"}, {"y"},
         R"metal(
         const uint lane = thread_index_in_simdgroup;
@@ -247,7 +248,7 @@ inline Array dequantize_rows(const Array& raw_rows) {
         }
         return mx::reshape(std::move(out), out_shape);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_iq4_nl_dequant", {"raw", "elements"}, {"out"}, R"metal(
         const uint i = thread_position_in_grid.x;
         if (i >= uint(elements)) return;

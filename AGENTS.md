@@ -70,6 +70,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   off MTP to make batching work.
 - Batched decode reads each weight once for all ready lanes (`native/row_exact_qmv.hpp`) and keeps each row's
   reduction order, so `W > 1` matches `W = 1` at `0 ULP`. Batched MTP verifies `2W` rows in one trunk pass.
+- Build every custom kernel in `native/` with `vf::metal_kernel` (`native/metal_kernel.hpp`), never
+  `mx::fast::metal_kernel`. On an older GPU without NAX a pipeline can allow fewer threads than a launch asks for,
+  and MLX then refuses the launch.
 - Design a kernel from the unified-memory limits: bandwidth, SLC reuse, register pressure and sync fences
   (`docs/architecture.md`, section 5).
 - A run must not swap. Do not trade throughput for a fixed memory line without a measured cost per GiB. The wired and

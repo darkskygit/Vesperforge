@@ -138,8 +138,10 @@ impl Encoding {
             30 => Self::Bf16,
             _ => {
                 let label = match kind {
+                    9 => Some("Q8_1"),
                     10 => Some("Q2_K"),
                     11 => Some("Q3_K"),
+                    15 => Some("Q8_K"),
                     16 => Some("IQ2_XXS"),
                     17 => Some("IQ2_XS"),
                     18 => Some("IQ3_XXS"),
@@ -2231,5 +2233,13 @@ mod tests {
         unsafe { vf_text_model_free(m) };
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gguf_unsupported_types_report_ggml_names() {
+        for (kind, name) in [(9, "Q8_1"), (15, "Q8_K")] {
+            let err = Encoding::new(kind).unwrap_err().to_string();
+            assert!(err.contains(name), "expected {name} in {err}");
+        }
     }
 }

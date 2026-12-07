@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "flash_qk_prep.hpp"
 
 #include <optional>
@@ -41,7 +42,7 @@ inline std::optional<std::vector<Array>> run(
     if (!scales) {
         scales.emplace(flash_qk_prep::centered_scales(qw, kw, iw));
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_flash_batch_prep_qk",
         {"q_proj", "k_proj", "index_proj", "positions", "axes", "inv_freq",
          "q_scale", "k_scale", "index_scale", "rope_scale", "eps"},

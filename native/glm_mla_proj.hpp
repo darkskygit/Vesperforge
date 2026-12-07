@@ -31,6 +31,7 @@
 //   VESPERFORGE_GLM_MLA_HEAD_QMV=0|1   0 stock both head contractions, 1 both fused;
 //                                      unset: the directions measured faster (head_default)
 
+#include "metal_kernel.hpp"
 #include "flash_decode_moe.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_row_exact_qmv/source.hpp"
@@ -52,7 +53,7 @@
 namespace vf::glm_proj {
 namespace mx = mlx::core;
 using Array = mx::array;
-using KernelFunction = decltype(mx::fast::metal_kernel("", {}, {}, ""));
+using KernelFunction = decltype(vf::metal_kernel("", {}, {}, ""));
 
 inline constexpr int max_rows = 4;
 inline constexpr float swiglu_limit = 10.0f;
@@ -359,7 +360,7 @@ inline const KernelFunction& multi_kernel(int count, int bits, int group) {
           }
         }
 )metal";
-        return mx::fast::metal_kernel(name, inputs, outputs, body, qmv_header(bits, group), true);
+        return vf::metal_kernel(name, inputs, outputs, body, qmv_header(bits, group), true);
     });
 }
 
@@ -367,7 +368,7 @@ inline const KernelFunction& multi_kernel(int count, int bits, int group) {
 inline const KernelFunction& gate_up_kernel(int bits, int group) {
     const auto name = "vf_glm_proj_gate_up_b" + std::to_string(bits) + "_g" + std::to_string(group);
     return cached_kernel(name, [&] {
-        return mx::fast::metal_kernel(name, {"x", "gw", "gs", "gb", "uw", "us", "ub"}, {"out"},
+        return vf::metal_kernel(name, {"x", "gw", "gs", "gb", "uw", "us", "ub"}, {"out"},
             R"metal(
         const int out_row = int(threadgroup_position_in_grid.z) * 8 +
             int(simdgroup_index_in_threadgroup) * 4;
@@ -395,7 +396,7 @@ inline const KernelFunction& gate_up_kernel(int bits, int group) {
 inline const KernelFunction& unembed_kernel(int bits, int group) {
     const auto name = "vf_glm_proj_mla_unembed_b" + std::to_string(bits) + "_g" + std::to_string(group);
     return cached_kernel(name, [&] {
-        return mx::fast::metal_kernel(name, {"x", "w", "s", "b"}, {"y"}, R"metal(
+        return vf::metal_kernel(name, {"x", "w", "s", "b"}, {"y"}, R"metal(
         const int z = int(threadgroup_position_in_grid.z);
         const int head = z / (N / 8);
         const int out_row = (z % (N / 8)) * 8 + int(simdgroup_index_in_threadgroup) * 4;
@@ -437,7 +438,7 @@ inline void vf_proj_qouter(const thread uint8_t* w, float x, float scale, float 
   }
 }
 )metal";
-        return mx::fast::metal_kernel(name, {"x", "w", "s", "b"}, {"y"}, R"metal(
+        return vf::metal_kernel(name, {"x", "w", "s", "b"}, {"y"}, R"metal(
         constexpr int pack_factor = 32 / BITS;
         constexpr int tn = 32 / pack_factor;
         constexpr int cols = tn * pack_factor;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "glm_decode_profile.hpp"
 #include "vendor/omlx_glm/hc_mix_source.hpp"
@@ -31,7 +32,7 @@ inline bool supports_weight(const Array& weight) {
 }
 
 inline Array project(const Array& residual, const Array& weight, float eps) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_mix_rms_gemv", {"x", "fn", "eps"}, {"mixes"},
         omlx_glm::hc_mix_source);
     constexpr int input = streams * hidden;

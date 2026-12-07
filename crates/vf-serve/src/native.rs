@@ -2269,7 +2269,7 @@ mod gguf_tests {
         use crate::coordinator::{Coordinator, TextOptions};
         use crate::governor::DualGateBudget;
 
-        // Write a GPTQ SafeTensors checkpoint with Astra's exact 4096x4096 4-bit group-128
+        // Write a GPTQ SafeTensors checkpoint with a 4096x4096 4-bit group-128
         // geometry (F16 scales) plus an unaccepted vision_tower layer.
         let (n, k, group) = (4096usize, 4096usize, 128usize);
         let groups = k / group;

@@ -9,6 +9,7 @@ The runtime crosses the FFI boundary once per prefill cohort step, decode tick, 
 - Stateless point-wise projections, RMSNorm, hyper-connections (HC), and sorted MoE projections run once across all active rows in a ragged cohort (`[sum(rows_i), D]`) without padding.
 - Stateful sequence operators (GDN, KDA, QSA, sparse MLA, full SDPA, and per-layer embeddings) step per request segment while preserving independent KV caches, unfinished sparse-index blocks, convolution tails, and FP32 recurrent state.
 - Every fused Metal operator is gated by a synthetic `0-ULP` parity suite against the stock MLX reference graph before entering the default `exact` / `auto` path.
+- Every custom Metal kernel in `native/` is built through `vf::metal_kernel` (`native/metal_kernel.hpp`). On a GPU without NAX a launch of more than 256 threads uses a build that carries `max_total_threads_per_threadgroup(512)` or `(1024)`, the smallest bound that covers it, so the compiler keeps the pipeline launchable even where an older GPU would trade threads for registers. The attribute changes register allocation only, not results. Launches of up to 256 threads and every launch on a NAX GPU use the unchanged source. The three routes that launch 1,024-thread kernels without another check (indexed QSA decode, its batched form and GLM sparse MLA decode) also run a one-time launch check and take their stock MLX path if it fails.
 
 ## 2. Full `max_position_embeddings` Context Support (1M+ Tokens)
 

@@ -24,6 +24,7 @@
 // arithmetic. A failed probe keeps the stock path. VESPERFORGE_GLM_DECODE_HC_V2=0
 // keeps the stock path without probing.
 
+#include "metal_kernel.hpp"
 #include "glm_decode_profile.hpp"
 #include "glm_g6.hpp"
 #include "glm_hc_mix.hpp"
@@ -166,7 +167,7 @@ inline void vf_hc_expand_row(CP c, PP post_row,
 // block * COLS + q with the vf_glm53_hc_mix_rms_gemv arithmetic.
 inline Array fold_mix(const Pending& pending, const Array& fn, float eps, int mode, int fused,
                       int columns, Array* residual_out) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_hc_decode_fold_mix",
         {"x", "y", "post", "comb", "fn", "eps"}, {"mixes", "h", "scratch"},
         R"metal(
@@ -271,7 +272,7 @@ inline Array fold_mix(const Pending& pending, const Array& fn, float eps, int mo
 }
 
 inline Array expand(const Pending& pending, int mode, int fused) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_hc_decode_expand", {"x", "y", "post", "comb"}, {"h"},
         R"metal(
         const uint tok = threadgroup_position_in_grid.y;

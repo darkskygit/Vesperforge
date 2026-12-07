@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "flash_moe_epilogue.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_moe/split_gate_up.hpp"
@@ -114,10 +115,10 @@ inline std::string grouped_source(std::string source) {
 
 inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
                              const Array& ids, const Array& row_map, mx::StreamOrDevice stream = {}, int group = 64) {
-    static const auto scan = mx::fast::metal_kernel(
+    static const auto scan = vf::metal_kernel(
         "vf_flash_prefill_moe_tiles", {"idx", "params"}, {"tiles", "tile_count"},
         omlx_moe::scan_source, omlx_moe::scan_header);
-    static const auto project = mx::fast::metal_kernel(
+    static const auto project = vf::metal_kernel(
         "vf_flash_prefill_moe_gate_up", {"x", "gate", "gate_scales", "gate_biases", "up",
                                         "up_scales", "up_biases", "tiles", "tile_count",
                                         "params", "row_map"}, {"y"},

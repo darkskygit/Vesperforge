@@ -13,6 +13,7 @@
 // bank nor writes or re-reads a head-score sheet. A one-time probe on a private stream
 // compares the fused dots with the MLX product at several widths before the route is used.
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
 
@@ -256,11 +257,11 @@ inline Variant current_variant() {
 inline Array launch(const Array& queries, std::span<const Array> banks, std::span<const int> counts,
                     int rpl, int mode, mx::StreamOrDevice stream = {}, int pools = 0, int simdgroups = 0,
                     std::optional<Variant> forced = std::nullopt) {
-    static const auto simdgroup_kernel = mx::fast::metal_kernel(
+    static const auto simdgroup_kernel = vf::metal_kernel(
         "vf_qsa_block_keys", {"query", "bank0", "bank1", "bank2", "bank3", "counts", "divisor"}, {"out"},
         score_source, std::string("#include <metal_simdgroup_matrix>\n") + omlx_qsa::decode_select_header,
         true);
-    static const auto nax_kernel = mx::fast::metal_kernel(
+    static const auto nax_kernel = vf::metal_kernel(
         "vf_qsa_block_keys_nax", {"query", "bank0", "bank1", "bank2", "bank3", "counts", "divisor"}, {"out"},
         nax_score_source,
         std::string("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
@@ -353,7 +354,7 @@ inline int blocks_per_thread(int blocks) {
 // Token ids [rows, slots] of uint32 keys [rows, width]: row r ranks its first blocks[r] keys.
 inline Array select(const Array& keys, std::span<const int> blocks, std::span<const int> tails, int per,
                     int keep, int slots, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qsa_select_keys", {"block_keys", "counts"}, {"tokens"}, select_source(),
         omlx_qsa::decode_select_header, true);
     const int rows = static_cast<int>(blocks.size());
@@ -410,7 +411,7 @@ inline const std::string& prefill_select_source() {
 // Ascending int32 block ids [M, 512] of the FP32 score sheet [1, M, N] whose first row
 // sits at position `offset`; every row must see more than 512 blocks.
 inline Array prefill_select(const Array& scores, int offset, int keep, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qsa_prefill_select", {"scores", "bounds"}, {"blocks"}, prefill_select_source(),
         std::string(omlx_qsa::decode_select_header) + prefill_key_header, true);
     const int rows = scores.shape(1);
@@ -490,7 +491,7 @@ inline Array prefill_merge(const std::vector<Array>& tiles, bool final, mx::Stre
                      "out[rank] = FINAL ? U(uint(hs[e])) : U(hs[e]);");
         return text;
     }();
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qsa_prefill_merge", {"candidates"}, {"blocks"}, source,
         omlx_qsa::decode_select_header, true);
     const auto joined = tiles.size() == 1 ? tiles.front() : mx::concatenate(tiles, 1, stream);
@@ -617,7 +618,7 @@ inline constexpr auto prefill_score_source = R"metal(
 
 inline Array prefill_scores_tile(const Array& queries, const Array& bank, int offset, int first_block,
                                  int blocks, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qsa_prefill_scores", {"queries", "bank", "divisor", "bounds"}, {"out"}, prefill_score_source,
         "#include <metal_simdgroup_matrix>\n", true);
     const int rows = queries.shape(2);
@@ -726,8 +727,7 @@ private:
                                "using namespace metal;\n#define BM ") + std::to_string(prefill_row_tile) +
                 "\n#define WM " + std::to_string(prefill_row_group_count) +
                 "\n#define WN " + std::to_string(prefill_column_group_count) + "\nusing T = " + type + ";\n" +
-                prefill_key_header + R"metal(
-kernel void prefill_score(
+                prefill_key_header + "\n" + threadgroup_attribute(prefill_score_threads) + R"metal(kernel void prefill_score(
     const device T* queries [[buffer(0)]], const device T* bank [[buffer(1)]],
     device float* out [[buffer(2)]], const constant float* divisor [[buffer(3)]],
     const constant int* bounds [[buffer(4)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
@@ -736,7 +736,7 @@ kernel void prefill_score(
     uint simdgroup_index_in_threadgroup [[simdgroup_index_in_threadgroup]]) {
 )metal" + score + R"metal(
 }
-kernel void prefill_candidates(
+)metal" + threadgroup_attribute(threads) + R"metal(kernel void prefill_candidates(
     const device float* scores [[buffer(0)]], device ulong* candidates [[buffer(1)]],
     const constant int* bounds [[buffer(2)]], uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
     uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]],

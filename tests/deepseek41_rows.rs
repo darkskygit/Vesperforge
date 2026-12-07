@@ -343,6 +343,15 @@ fn manifest_adopts_only_the_packed_projection_and_validates_nested_paths() {
             .unwrap_err()
             .contains("escapes root")
     );
+    fs::remove_file(scratch.0.join("engram/escaping.safetensors")).unwrap();
+
+    // Unindexed checkpoints read `model.safetensors` only, and dangling unused
+    // links under `engram/` do not block loading.
+    fs::remove_file(&index).unwrap();
+    symlink("missing-root.safetensors", scratch.0.join("unused.safetensors")).unwrap();
+    symlink("missing-engram.safetensors", scratch.0.join("engram/unused.safetensors")).unwrap();
+    let unindexed = DeepSeek41Manifest::inspect(&scratch.0, false).unwrap();
+    assert_eq!(unindexed.resident_bytes(false), expected_backbone);
 }
 
 #[test]

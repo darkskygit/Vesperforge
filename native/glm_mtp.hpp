@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "glm_batch.hpp"
 #include "mlx/config.h"
 #include "session_transaction.hpp"
@@ -185,7 +186,7 @@ inline constexpr auto fuse_norms_body = R"metal(
 inline Array fuse_norms_kernel(const Array& next_embedding, const Array& hidden,
                                const Array& enorm, const Array& hnorm,
                                mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_mtp_fuse_norms", {"embed", "hidden", "enorm", "hnorm", "eps"}, {"out"},
         R"metal(
         constexpr uint D = 4096;
@@ -528,7 +529,7 @@ struct ObserveSegment {
 // Dispatch one threadgroup per paired row. Reading the input segments in
 // place avoids copying both 4096-wide inputs before the rowwise norms.
 inline Array fuse_norms_cohort(const Weights& w, std::span<const ObserveSegment> segments) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_mtp_fuse_norms_cohort",
         {"raw0", "embedding0", "pending0", "raw1", "embedding1", "pending1",
          "raw2", "embedding2", "pending2", "raw3", "embedding3", "pending3",

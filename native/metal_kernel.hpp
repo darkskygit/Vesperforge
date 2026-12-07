@@ -1,0 +1,123 @@
+#pragma once
+
+// Launch limits of custom Metal kernels on every Apple GPU.
+//
+// Custom kernels dispatch up to 1,024 threads per threadgroup, the limit of every Apple
+// GPU. The pipeline limit can be lower: an older GPU without NAX may trade threads for
+// registers when it compiles a kernel, and MLX then refuses the launch ("Thread group
+// size (1024) is greater than the maximum allowed threads per threadgroup (896)"). On a
+// GPU without NAX a launch of more than 256 threads therefore uses a build of the kernel
+// with a `max_total_threads_per_threadgroup` attribute of 512 or 1,024, the smallest
+// bound that covers the launch, so the compiler keeps the kernel launchable and spills
+// registers only if it must. The attribute changes register allocation only, so a kernel
+// computes the same values with or without it. Launches of up to 256 threads keep the
+// plain build. A GPU with NAX compiles every source unchanged.
+
+#include <mlx/mlx.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace vf {
+
+inline constexpr int max_threadgroup_threads = 1024;
+
+// Launches of up to this many threads keep the plain build on every GPU.
+inline constexpr int plain_threadgroup_threads = 256;
+
+// The attribute bound for a launch of `threads` threads, or 0 for the plain build.
+inline constexpr int threadgroup_bound(int threads) {
+    return threads <= plain_threadgroup_threads ? 0 : threads <= 512 ? 512 : max_threadgroup_threads;
+}
+
+// True when kernels get the attribute: on a GPU without NAX.
+// `VESPERFORGE_FULL_THREADGROUP=1` adds it on any GPU and `=0` leaves every source unchanged,
+// for an A/B run of the same kernels.
+inline bool full_threadgroup() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("VESPERFORGE_FULL_THREADGROUP");
+        if (value && std::string_view(value) == "1") {
+            return true;
+        }
+        if (value && std::string_view(value) == "0") {
+            return false;
+        }
+        return !mlx::core::metal::is_nax_available();
+    }();
+    return enabled;
+}
+
+// `[[max_total_threads_per_threadgroup(bound)]] ` for a kernel of `threads` threads declared
+// with `kernel void`, or nothing where the plain build serves.
+inline std::string threadgroup_attribute(int threads) {
+    const int bound = full_threadgroup() ? threadgroup_bound(threads) : 0;
+    return bound == 0 ? std::string() : "[[max_total_threads_per_threadgroup(" + std::to_string(bound) + ")]] ";
+}
+
+// Body and header of an MLX custom kernel whose pipeline allows `threads` threads per
+// threadgroup. The header ends by adding the attribute to the `[[kernel]]` signature that
+// MLX writes after it, and the body undefines it again, because the explicit instantiation
+// MLX writes after a templated kernel must not carry the attribute. Headers that the kernel
+// header includes stay as they are.
+struct KernelSource {
+    std::string source;
+    std::string header;
+};
+
+inline KernelSource limit_threadgroup(const std::string& source, const std::string& header, int threads) {
+    return {"\n#undef kernel\n" + source,
+            header + "\n#define kernel kernel, max_total_threads_per_threadgroup(" + std::to_string(threads) + ")\n"};
+}
+
+// `mx::fast::metal_kernel` with the launch limits above. Use it for every custom kernel in
+// `native/`. On a GPU with NAX it returns the MLX kernel itself.
+inline mlx::core::fast::CustomKernelFunction metal_kernel(
+    const std::string& name, const std::vector<std::string>& input_names,
+    const std::vector<std::string>& output_names, const std::string& source,
+    const std::string& header = "", bool ensure_row_contiguous = true, bool atomic_outputs = false) {
+    namespace mx = mlx::core;
+    auto plain = mx::fast::metal_kernel(name, input_names, output_names, source, header, ensure_row_contiguous,
+                                        atomic_outputs);
+    if (!full_threadgroup()) {
+        return plain;
+    }
+    auto bounded = [&](int threads) {
+        const auto limited = limit_threadgroup(source, header, threads);
+        return mx::fast::metal_kernel(name, input_names, output_names, limited.source, limited.header,
+                                      ensure_row_contiguous, atomic_outputs);
+    };
+    return [plain = std::move(plain), at512 = bounded(512), at1024 = bounded(max_threadgroup_threads)](
+               const std::vector<mx::array>& inputs, const std::vector<mx::Shape>& output_shapes,
+               const std::vector<mx::Dtype>& output_dtypes, std::tuple<int, int, int> grid,
+               std::tuple<int, int, int> threadgroup,
+               const std::vector<std::pair<std::string, mx::fast::TemplateArg>>& template_args,
+               std::optional<float> init_value, bool verbose, mx::StreamOrDevice stream) {
+        const auto [x, y, z] = threadgroup;
+        const int bound = threadgroup_bound(x * y * z);
+        const auto& kernel = bound == 0 ? plain : bound == 512 ? at512 : at1024;
+        return kernel(inputs, output_shapes, output_dtypes, grid, threadgroup, template_args, init_value, verbose,
+                      stream);
+    };
+}
+
+// True when `probe` runs without an error. A route that launches a kernel of more than 512
+// threads and has no other check runs this once, so a pipeline that still cannot launch on
+// this GPU logs the cause once and sends the route to its stock MLX path instead of failing
+// a request.
+template <class Probe>
+bool launches(const char* route, Probe&& probe) {
+    try {
+        probe();
+        return true;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vesperforge: %s launch check failed, using the stock path: %s\n", route,
+                     error.what());
+        return false;
+    }
+}
+
+} // namespace vf

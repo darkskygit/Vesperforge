@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <cstdlib>
@@ -46,7 +47,7 @@ inline int words_for(int pools) {
 }
 
 inline Array radix(const Array& scores, int past, int context) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_prefill_pool_indices", {"scores", "bounds"}, {"ids"}, R"metal(
         constexpr uint TG = 1024, bins = 256, shards = 4;
         const uint tid = thread_position_in_threadgroup.x;

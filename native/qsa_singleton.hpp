@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/decode_select_source.hpp"
@@ -64,7 +65,7 @@ inline const Array& tail_scalar(int tail) {
 }
 
 inline Array select(const Array& scores, int per, int keep, int tail) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_qsa_decode_select_tokens", {"head_scores", "divisor", "tail_buf"}, {"tokens"},
         omlx_qsa::decode_select_source, omlx_qsa::decode_select_header, true);
     return kernel({scores, divisor(), tail_scalar(tail)}, {{1, 2048 + tail}}, {mx::int32}, {threads, 1, 1},
@@ -76,7 +77,7 @@ inline Array select(const Array& scores, int per, int keep, int tail) {
 // Rows [2 * 4, 1, stride] of two verify queries; row r selects among its first counts[r] blocks.
 inline std::vector<Array> select_pair(const Array& scores, const Array& counts, int per, int keep,
                                       int tail0, int tail1) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_qsa_decode_select_pair", {"head_scores", "divisor", "counts"},
         {"tokens0", "tokens1"}, omlx_qsa::decode_select_pair_source,
         omlx_qsa::decode_select_header, true);

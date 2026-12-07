@@ -9,6 +9,7 @@
 // a per-plan probe on synthetic experts checks that on the running device before first use
 // and keeps the stock route when it fails.
 
+#include "metal_kernel.hpp"
 #include "glm_prefill_moe.hpp"
 
 #include <cstdint>
@@ -46,7 +47,7 @@ inline void count(uint64_t (&bins)[3], const Plan& plan) {
 
 inline Array gate_up(const Array& tokens, const Packed& gate, const Packed& up, const Array& row_map,
                      const gp::Tiles& tiles, int routes, mx::StreamOrDevice stream = {}, int group = 64) {
-    static const auto project = mx::fast::metal_kernel(
+    static const auto project = vf::metal_kernel(
         "vf_flash_prefill_seg_gate_up",
         {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
          "lim", "rmap"},

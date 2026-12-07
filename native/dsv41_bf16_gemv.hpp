@@ -8,6 +8,7 @@
 // FP32 multiply-add within each 4-element vector, halving simd_shuffle_down
 // (16, 8, 4, 2, 1), and final round-to-BF16.
 
+#include "metal_kernel.hpp"
 #include <mlx/mlx.h>
 
 #include <cstdint>
@@ -74,7 +75,7 @@ inline std::optional<Array> project(const Array& x, const Array& w) {
     if (!supports_2d(x, w)) {
         return std::nullopt;
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_bf16_gemv_2d",
         {"x", "w"},
         {"y"},
@@ -187,7 +188,7 @@ inline std::optional<Array> project_grouped_wgn(const Array& x_wgn, const Array&
     if (!supports_grouped_wgn(x_wgn, w)) {
         return std::nullopt;
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_bf16_gemv_grouped_wgn",
         {"x", "w"},
         {"y"},
@@ -449,7 +450,7 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
     if (!supports_grouped_woa8_wgn(x_wgn, w_u32, sc_u8)) {
         return std::nullopt;
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_woa_q8_to_bf16_gemv",
         {"x", "w", "sc"},
         {"y"},

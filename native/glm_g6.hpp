@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -30,7 +31,7 @@ inline Array hc_collapse(const Array& pre, const Array& residual, mx::Dtype dtyp
 }
 
 inline Array hc_write(const Array& carried, const Array& branch, const Array& post) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_write", {"carried","branch","post"}, {"out"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -49,7 +50,7 @@ inline std::vector<Array> kda(const Array& qkv, const Array& conv, const Array& 
                               const Array& state, const Array& forget, const Array& gate,
                               const Array& beta, const Array& a_log, const Array& dt_bias,
                               const Array& norm) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_decode",
         {"qkv","conv","conv_weight","state","forget","gate","beta","a_log","dt_bias","norm"},
         {"mixed","conv_next","state_next"},

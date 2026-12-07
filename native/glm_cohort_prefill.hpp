@@ -21,6 +21,7 @@
 // glm53::forward on each segment in order (same operations per row; only the
 // GEMM row count of the shared projections differs).
 
+#include "metal_kernel.hpp"
 #include "glm53.hpp"
 #include "glm_prefill_phases.hpp"
 
@@ -504,7 +505,7 @@ inline bool fused_select_requested() {
 // argpartition, take, sum, divide and multiply of every segment in two
 // launches over the whole cohort.
 inline glm_router::Selection fused_select(const Array& raw, const Array& bias) {
-    static const auto select_rows = mx::fast::metal_kernel(
+    static const auto select_rows = vf::metal_kernel(
         "vf_glm_prefill_router_select_raw", {"raw", "bias"}, {"ids", "weights"},
         R"metal(
         #pragma clang fp contract(off)

@@ -26,6 +26,7 @@
 //   VESPERFORGE_GLM_VERIFY_MLA_DECODE_SDPA=1  check against an FP32 reference and
 //                                             record max |ours - stock| in counts
 
+#include "metal_kernel.hpp"
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -239,10 +240,10 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
         throw std::invalid_argument("GLM MLA decode SDPA needs BF16 [count, 64, 512] queries on GPU");
     }
     static_assert(blocks % 32 == 0, "reduce merges 32 blocks per simdgroup pass");
-    static const auto first = mx::fast::metal_kernel(
+    static const auto first = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_partials", {"queries", "latent", "ids"},
         {"partials", "sums", "maxs"}, partials_source);
-    static const auto second = mx::fast::metal_kernel(
+    static const auto second = vf::metal_kernel(
         "vf_glm_mla_decode_sdpa_reduce", {"partials", "sums", "maxs"}, {"out"}, reduce_source);
     constexpr int heads_per_group = 8;
     const int count = q.shape(0);
@@ -262,9 +263,24 @@ inline Array attention(const Array& q, const Array& latent, const Array& ids) {
     return out;
 }
 
+// Both passes launch on this GPU, checked once on zero inputs. Otherwise every call takes
+// the stock path.
+inline bool launches() {
+    static const bool ok = [] {
+        const auto saved = counts;
+        const bool launched = vf::launches("GLM MLA decode SDPA", [] {
+            const auto ids = mx::reshape(mx::arange(8, mx::int32), {1, 8});
+            mx::eval(attention(mx::zeros({1, heads, width}, mx::bfloat16), mx::zeros({8, width}, mx::bfloat16), ids));
+        });
+        counts = saved;
+        return launched;
+    }();
+    return ok;
+}
+
 // Decode entry used by glm53::attend_sparse.
 inline Array run(const Array& q, const Array& latent, const Array& ids) {
-    if (!enabled(q.ndim() == 3 ? q.shape(0) : 0) || !supports(q, latent, ids)) {
+    if (!enabled(q.ndim() == 3 ? q.shape(0) : 0) || !supports(q, latent, ids) || !launches()) {
         ++counts.stock_calls;
         return stock(q, latent, ids);
     }

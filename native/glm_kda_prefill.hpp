@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_glm/kda_prework.hpp"
 
@@ -44,7 +45,7 @@ inline bool eligible(const Array& combined, const Array& history, const Array& w
 }
 
 inline std::vector<Array> prepare(const Array& combined, const Array& history, const Array& weight) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_prefill_prework", {"qkv","conv_state","conv_w","q_scale"},
         {"q_out","k_out","v_out"}, omlx_glm::kda_prework);
     const int rows = combined.shape(0);
@@ -289,7 +290,7 @@ inline constexpr auto lane_prework_source = R"metal(
 inline std::array<Array, 4> lane_prework(const Array& combined, const Array& history,
                                         const Array& weight, const Array& table,
                                         int lanes, int longest) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_lane_prework", {"qkv", "history", "conv_w", "q_scale", "lanes"},
         {"q_out", "k_out", "v_out", "tail"}, lane_prework_source);
     const mx::Shape output{combined.shape(0), heads, dim};
@@ -304,7 +305,7 @@ inline std::array<Array, 4> lane_prework(const Array& combined, const Array& his
 inline std::array<Array, 4> prepare_qkv(const Array& q, const Array& k, const Array& v,
                                         const Array& history, const Array& weight,
                                         const Array& table, int lanes, int longest) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_lane_prework_qkv",
         {"qkv", "k_input", "v_input", "history", "conv_w", "q_scale", "lanes"},
         {"q_out", "k_out", "v_out", "tail"}, lane_prework_source, "#define VF_KDA_SPLIT 1\n");
@@ -320,7 +321,7 @@ inline std::array<Array, 4> prepare_qkv(const Array& q, const Array& k, const Ar
 // decay [flat, width] FP32 and float(sigmoid(beta)) [flat, heads] FP32.
 inline std::array<Array, 2> lane_gates(const Array& forget, const Array& beta,
                                        const Array& a_log, const Array& dt_bias) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_gates", {"forget", "beta", "a_log", "dt_bias"}, {"decay", "beta_s"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -351,7 +352,7 @@ inline std::array<Array, 2> rows_recurrence(const Array& q, const Array& k, cons
                                             const Array& decay, const Array& beta_s,
                                             const Array& initial, const Array& table,
                                             int lanes, int rows_per_simdgroup) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_rows_scan", {"q", "k", "v", "decay", "beta_s", "initial", "lanes"},
         {"y", "next"},
         R"metal(
@@ -414,7 +415,7 @@ inline std::array<Array, 2> percore_recurrence(
     const Array& q, const Array& k, const Array& v, const Array& forget,
     const Array& beta, const Array& a_log, const Array& dt_bias, const Array& initial,
     const Array& table, int lanes, int groups) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_percore_scan",
         {"q", "k", "v", "forget", "beta", "a_log", "dt_bias", "initial", "lanes"},
         {"y", "next"},
@@ -559,7 +560,7 @@ inline std::array<Array, 2> lane_recurrence(const Array& q, const Array& k, cons
                                             const Array& a_log, const Array& dt_bias,
                                             const Array& initial, const Array& table,
                                             int lanes, int value_rows) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_staged_scan",
         {"q", "k", "v", "forget", "beta", "a_log", "dt_bias", "initial", "lanes"}, {"y", "next"},
         R"metal(
@@ -679,7 +680,7 @@ inline std::array<Array, 2> lane_recurrence(const Array& q, const Array& k, cons
 // rms_norm(fp32(y), fp32(norm), 1e-5) * sigmoid(fp32(gate)) -> BF16, lane rows only.
 inline Array norm_gate(const Array& y, const Array& gate, const Array& norm,
                        const Array& table, int lanes, int longest) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda_norm_gate", {"y", "gate", "norm", "lanes"}, {"mixed"},
         R"metal(
         constexpr uint H = 64, DK = 128;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_gdn/decode_source.hpp"
@@ -90,7 +91,7 @@ inline bool tb12_eligible(const Array& q, const Array& k, const Array& v,
 
 inline std::vector<Array> tb12(const Array& q, const Array& k, const Array& v,
                                const Array& decay, const Array& beta, const Array& initial) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_gdn_prefill_tb12",
         {"q", "k", "v", "decay", "beta", "initial", "steps"}, {"output", "next"},
         metal::tb12);
@@ -155,7 +156,7 @@ inline bool prefill_prework_eligible(const Array& qkv, const Array& history, con
 template <bool DenseVariant = false>
 inline Prework prefill_prework(const Array& qkv, const Array& history, const Array& weight,
                                float eps = 1e-6f, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_prefill_prework_dense" : "vesperforge_gdn_prefill_prework",
         {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
         {"q", "k", "v", "tail"},
@@ -187,7 +188,7 @@ template <bool DenseVariant = false>
 inline PreworkDiagnostics diagnose_prefill_prework(const Array& qkv, const Array& history,
                                                    const Array& weight, float eps = 1e-6f,
                                                    mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_prefill_prework_diagnostic_dense" : "vesperforge_gdn_prefill_prework_diagnostic",
         {"qkv", "history", "weight", "q_scale", "k_scale", "eps", "rows"},
         {"q", "k", "v", "tail", "diagnostic_conv", "diagnostic_activation"},
@@ -217,7 +218,7 @@ inline std::vector<Array> decode(const Array& qkv, const Array& z, const Array& 
                                  const Array& history, const Array& conv_weight, const Array& rate_log,
                                  const Array& step_bias, const Array& state, const Array& norm,
                                  float eps, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         DenseVariant ? "vesperforge_gdn_decode_fused_dense" : "vesperforge_gdn_decode_fused",
         {"qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale", "k_scale",
          "A_log", "dt_bias", "state_in", "norm_w", "eps"},

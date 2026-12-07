@@ -6,6 +6,7 @@
 //   - Asymmetric clamped SwiGLU (routed and shared experts)
 //   - Zero CPU loops, zero mx::eval() in forward path.
 
+#include "metal_kernel.hpp"
 #include "deepseek41_attention.hpp"
 #include "deepseek41_engram.hpp"
 #include "dsv41_moe_fused.hpp"
@@ -50,7 +51,7 @@ inline HcMixes hc_split_sinkhorn(const Array& proj,
     auto scale_f32 = mx::contiguous(hc_scale.dtype() == mx::float32 ? hc_scale : mx::astype(hc_scale, mx::float32));
     auto base_f32 = mx::contiguous(hc_base.dtype() == mx::float32 ? hc_base : mx::astype(hc_base, mx::float32));
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_hc_split_sinkhorn",
         {"proj", "rsqrt_val", "hc_scale", "hc_base", "n_tokens", "eps_arr"},
         {"pre_out", "post_out", "comb_out"},
@@ -187,7 +188,7 @@ inline HcMixes hc_mixes(const Array& x,
 
     // Matches MLX stock mean(square) (1024-virtual-thread simd_sum + inv_k + precise::rsqrt)
     // and stock M=1 GEMV (256-thread x4 stride + Metal FMA + simd_shuffle_down + partial[0..7]) at 0 ULP.
-    static const auto proj_kernel = mx::fast::metal_kernel(
+    static const auto proj_kernel = vf::metal_kernel(
         "vf_dsv41_hc_proj_norm_v4",
         {"x", "hc_fn", "n_tokens", "norm_eps"},
         {"proj_out", "rsqrt_out"},
@@ -387,7 +388,7 @@ inline Array hc_pre(const Array& x, const Array& pre_mix) {
     if (pre_mix.shape(0) != n || pre_mix.shape(1) != hc) {
         return hc_pre_stock(x, pre_mix);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_hc_pre",
         {"x", "pre_mix"},
         {"out"},
@@ -435,7 +436,7 @@ inline Array hc_post(const Array& x, const Array& residual, const Array& post, c
         comb.shape(0) != n || comb.shape(1) != hc || comb.shape(2) != hc) {
         return hc_post_stock(x, residual, post, comb);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_hc_post",
         {"x", "residual", "post", "comb"},
         {"out"},
@@ -484,7 +485,7 @@ inline Array scores_to_sort_keys_gpu(const Array& scores) {
     const int rows = scores.shape(0);
     const int cols = scores.shape(1);
     const int total = rows * cols;
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_scores_to_keys",
         {"scores", "params"},
         {"keys"},
@@ -589,7 +590,7 @@ inline Array moe_sum_routed_shared(const Array& down, const Array& shared_out) {
     if (shared_out.shape(0) != n || shared_out.shape(1) != dim) {
         return moe_sum_routed_shared_stock(down, shared_out);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_sum",
         {"down", "shared_out"},
         {"out"},
@@ -620,7 +621,7 @@ inline std::pair<Array, Array> moe_route_maps_gpu(const Array& order, int topk) 
     if (routes <= 0 || topk <= 0) {
         return {mx::floor_divide(order, Array(topk, mx::uint32)), mx::argsort(order)};
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_route_maps",
         {"order"},
         {"row_map", "inv"},
@@ -661,7 +662,7 @@ inline Array swiglu_clamped_weighted_bf16_gpu(const Array& gate_raw,
         return mx::astype(mx::multiply(act, mx::expand_dims(mx::expand_dims(route_w, -1), -1)),
                           gate_raw.dtype());
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_swiglu_weighted_bf16",
         {"gate", "up", "route_w", "limit_arr", "total_arr"},
         {"out"},

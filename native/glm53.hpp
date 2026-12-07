@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "glm_decode_moe.hpp"
 #include "glm_prefill_moe.hpp"
 #include "glm_prefill_phases.hpp"
@@ -236,7 +237,7 @@ inline const Array& fp32_weight(const Array& x) {
 
 inline std::array<Array, 3> mixing(const Array& mixes, const Array& scale, const Array& base) {
     // One thread handles the 4 by 4 Sinkhorn matrix of one token.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_sinkhorn", {"mixes", "scale", "base"}, {"pre", "post", "comb"},
         R"metal(
         const uint row = thread_position_in_grid.x;
@@ -589,7 +590,7 @@ inline thread_local uint64_t clamped_swiglu_kernel_calls = 0;
 
 inline Array clamped_swiglu_kernel(const Array& gate, const Array& up,
                                    mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_clamped_swiglu", {"gate", "up", "limit", "n"}, {"out"},
         R"metal(
         const uint gid = thread_position_in_grid.x;
@@ -981,7 +982,7 @@ inline Array moe(const Weights& w, const std::string& name, const Array& x, int 
 inline std::vector<Array> scan(const Array& q, const Array& k, const Array& v,
                                const Array& decay, const Array& beta,
                                const std::optional<Array>& previous) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_kda", {"q","k","v","decay","beta","initial","steps"}, {"output","next"},
         R"metal(
         const uint h = thread_position_in_grid.z;
@@ -1016,7 +1017,7 @@ inline std::vector<Array> scan(const Array& q, const Array& k, const Array& v,
 }
 
 inline Array own_conv_tail(const Array& view, const Array& window, bool verify) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_kda_conv_tail_copy", {"tail"}, {"out"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -1386,7 +1387,7 @@ inline Array select(const Array& q, const Array& weights, const Array& bank,
 // The bank may be BF16 or FP32: each key converts to FP32 before the first product,
 // so a BF16 bank scores bitwise like its FP32 promotion while reading half the bytes.
 inline Array decode_pool_scores(const Array& q, const Array& weights, const Array& bank) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_pool_scores", {"query", "weights", "bank"}, {"scores"}, R"metal(
         #pragma clang fp contract(off)
         const uint lane = thread_index_in_simdgroup;
@@ -1463,7 +1464,7 @@ inline constexpr int decode_head_tiles_pools = 16;
 // threadgroup (0 picks the measured default).
 inline Array decode_pool_scores_heads(const Array& q, const Array& weights, const Array& bank,
                                       int stage = -1, int pools_per_group = 0) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_pool_scores_heads", {"query", "weights", "bank"}, {"scores"}, R"metal(
         #pragma clang fp contract(off)
         constexpr int D = 128, PAD = D + 1;
@@ -1548,7 +1549,7 @@ inline Array decode_pool_scores_heads(const Array& q, const Array& weights, cons
 }
 
 inline Array decode_pool_indices(const Array& scores, int past, int context) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_decode_pool_indices", {"scores", "bounds"}, {"ids"}, R"metal(
         constexpr int threads = 1024;
         const int tid = int(thread_position_in_threadgroup.x);
@@ -1847,7 +1848,7 @@ inline Array prefill_negative_pool_scores(const Array& q, const Array& weights, 
     // more spill registers): its key fragments (staged once per threadgroup)
     // stay in registers while it walks heads 0..31, so the per-pool head sum
     // runs in registers in head order.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_prefill_pool_scores", {"query", "weights", "bank", "n_rows"}, {"scores"}, R"metal(
         #pragma clang fp contract(off)
         constexpr int D = 128, P = 8 * NB;

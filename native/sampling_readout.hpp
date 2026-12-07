@@ -19,6 +19,7 @@
 // with (z - z_max) / T < -20.5 have mass 0 and can never outdraw the top token, so they are
 // dropped after the first pass without changing any result. One threadgroup per lane.
 
+#include "metal_kernel.hpp"
 #include "precision.hpp"
 #include "text_readout.hpp"
 
@@ -437,7 +438,7 @@ inline mlx::core::array sample_readout(const mlx::core::array& scores, std::span
         }
         return mx::array(result.data(), {lanes, 2}, mx::uint32);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_sampling_readout", {"inp", "mask", "params"}, {"out", "cand"}, detail::kernel_source(),
         detail::kernel_header());
     auto flat = mx::reshape(scores, {lanes, vocab});

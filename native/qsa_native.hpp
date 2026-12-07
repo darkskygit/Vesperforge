@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "qsa_block_keys.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_qsa/dispatch.hpp"
@@ -121,7 +122,7 @@ inline constexpr bool supported_heads(int heads) { return heads == 24 || heads =
 inline Array nax_attention(const Array& q, const Array& k, const Array& v,
                            const Array& indices, int past, mx::StreamOrDevice stream = {}) {
     constexpr float scale = 1.0f / 16.0f;
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "omlx_qwen4_qsa_nax_query_attention", {"q", "k", "v", "sel", "params", "scale"},
         {"out"}, omlx_qsa::nax_source, omlx_qsa::nax_header, false);
     const int heads = q.shape(1);

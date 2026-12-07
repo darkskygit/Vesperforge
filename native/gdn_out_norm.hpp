@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <cstdlib>
@@ -21,7 +22,7 @@ inline Array reference(const Array& y, const Array& z, const Array& weight, floa
 
 inline Array fused(const Array& y, const Array& z, const Array& weight, float eps,
                    bool silu, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_gdn_out_norm", {"y", "z", "weight", "eps"}, {"out"}, R"metal(
         const uint lane = thread_index_in_simdgroup;
         const uint base = threadgroup_position_in_grid.x * 128 + lane * 4;

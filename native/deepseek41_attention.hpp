@@ -11,6 +11,7 @@
 // Zero mx::eval() calls in the forward path. CPU quant::* and select_* helpers are
 // retained for standalone unit tests and snapshot verification.
 
+#include "metal_kernel.hpp"
 #include "deepseek41_state.hpp"
 #include "deepseek41_profile.hpp"
 #include "deepseek41_quant.hpp"
@@ -223,7 +224,7 @@ inline Array pack_fp8_ue8m0_gpu(const Array& x, int gs = 32) {
     const int stride = dim + groups;
     const int total_g = rows * groups;
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_pack_fp8_ue8m0",
         {"x", "total_g"},
         {"out"},
@@ -264,7 +265,7 @@ inline Array pack_fp4_e4m3_gpu(const Array& x, int gs = 16) {
     const int stride = dim / 2 + groups;
     const int total_g = rows * groups;
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_pack_fp4_e4m3",
         {"x", "total_g"},
         {"out"},
@@ -306,7 +307,7 @@ inline Array pack_fp4_ue8m0_gpu(const Array& x, int gs = 32) {
     const int stride = dim / 2 + groups;
     const int total_g = rows * groups;
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_pack_fp4_ue8m0",
         {"x", "total_g"},
         {"out"},
@@ -348,7 +349,7 @@ inline Array act_quant_bf16_gpu(const Array& x, int gs = 32) {
     const int total_g = rows * groups;
     auto flat = mx::reshape(cont, {rows, dim});
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_act_quant_bf16",
         {"x", "total_g"},
         {"out"},
@@ -385,7 +386,7 @@ inline Array fp4_ue8m0_bf16_gpu(const Array& x, int gs = 32) {
     const int total_g = rows * groups;
     auto flat = mx::reshape(cont, {rows, dim});
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_fp4_ue8m0_bf16",
         {"x", "total_g"},
         {"out"},
@@ -481,7 +482,7 @@ inline Array apply_partial_traditional_gpu(const Array& x,
     const int nope_dim = dim - rope_dim;
     const int total_pairs = n * heads * (dim / 2);
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_partial_rope",
         {"x", "inv_freqs", "params"},
         {"out"},
@@ -543,7 +544,7 @@ inline Array apply_partial_traditional(const Array& x,
     Array pos_arr(std::move(pos_buf), {n}, mx::int32);
     Array freqs_arr = inv_freqs_array(inv_freqs);
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_partial_rope_pos",
         {"x", "inv_freqs", "positions", "params"},
         {"out"},
@@ -839,7 +840,7 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
     if (total == 0) {
         return mx::zeros({rows, hdim}, mx::bfloat16);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_dequant_index_k",
         {"index_k", "total_pairs"},
         {"out"},
@@ -880,7 +881,7 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
     int block_size,
     int mask_words,
     bool uses_cands) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_indexer_reduce_dots",
         {"dots", "iw", "cand_mask", "params"},
         {"scores", "keys"},
@@ -989,7 +990,7 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
         return {mx::concatenate(sc_parts, 1), mx::concatenate(key_parts, 1)};
     }
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_indexer_score",
         {"iq", "iw", "index_k", "cand_mask", "params"},
         {"scores", "keys"},
@@ -1072,7 +1073,7 @@ inline std::pair<Array, Array> block_scores_and_keys_gpu(const Array& scores,
     const int max_vis = scores.shape(1);
     const int num_blocks = (max_vis + block_size - 1) / block_size;
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_block_max_pin",
         {"scores", "params"},
         {"block_scores", "block_keys"},
@@ -1131,7 +1132,7 @@ inline Array pack_candidate_bitmask_gpu(const Array& top_blocks,   // [q_len, k_
         return mx::zeros({q_len, mask_words}, mx::uint32);
     }
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_pack_cand_mask",
         {"top_blocks", "block_scores", "params"},
         {"mask"},
@@ -1228,7 +1229,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
     const int d_coop = head_dim / 32;
     if (seqlen >= 16 && (num_heads % 16) == 0 && head_dim <= 512 &&
         (swa_gs % d_coop) == 0 && (global_gs % d_coop) == 0 && (d_per_t % 4) == 0) {
-        static const auto mh16_kernel = mx::fast::metal_kernel(
+        static const auto mh16_kernel = vf::metal_kernel(
             "vf_dsv41_sparse_attn_mqa16",
             {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"},
             {"out"},
@@ -1497,7 +1498,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
 
     if ((seqlen >= 4 || (seqlen == 1 && single_row_mqa8)) && (num_heads % 8) == 0 && head_dim <= 512 &&
         (swa_gs % d_coop) == 0 && (global_gs % d_coop) == 0) {
-        static const auto mh_kernel = mx::fast::metal_kernel(
+        static const auto mh_kernel = vf::metal_kernel(
             "vf_dsv41_sparse_attn_mqa8",
             {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"},
             {"out"},
@@ -1716,7 +1717,7 @@ inline Array sparse_attn_gpu(const Array& q,            // [seqlen, H, D] bf16
                          std::nullopt, false, {})[0];
     }
 
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_sparse_attn",
         {"q", "swa_src", "global_main", "topk_idxs", "attn_sink", "params"},
         {"out"},
@@ -2234,7 +2235,7 @@ inline const mx::fast::CustomKernelFunction& sparse_split_kernel(bool pv, int la
                 const std::vector<std::string> outputs = pass == 0 ? std::vector<std::string>{"scores", "kv"}
                                                                    : std::vector<std::string>{"out"};
                 result[static_cast<size_t>(pass)].push_back(
-                    mx::fast::metal_kernel(name, inputs, outputs, source, quant::kQuantMetalHeader));
+                    vf::metal_kernel(name, inputs, outputs, source, quant::kQuantMetalHeader));
             }
         }
         return result;

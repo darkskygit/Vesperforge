@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "flash_prefill_moe.hpp"
 
 namespace vf::flash_hc_nax {
@@ -7,7 +8,7 @@ namespace vf::flash_hc_nax {
 inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
                     const Array& scale, const Array& bias, int mode,
                     mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
         R"metal(
         using namespace mlx::steel;

@@ -8,6 +8,7 @@
 // indexed decode partial/reduce passes), so every lane's tokens and output equal its
 // one-lane `qsa_singleton::tokens` and `qsa_indexed_decode::attention` bit for bit.
 
+#include "metal_kernel.hpp"
 #include "qsa_indexed_decode.hpp"
 #include "qsa_singleton.hpp"
 
@@ -95,10 +96,10 @@ inline mx::Stream probe_stream() {
 // 2048 + tails[r] tokens.
 inline array select(std::span<const array> scores, std::span<const int> blocks, std::span<const int> tails,
                     int rpl, int per, int keep, mx::StreamOrDevice stream = {}) {
-    static const auto head_kernel = mx::fast::metal_kernel(
+    static const auto head_kernel = vf::metal_kernel(
         "vf_flash_batch_qsa_select", {"scores0", "scores1", "scores2", "scores3", "divisor", "counts"},
         {"tokens"}, select_source(false), omlx_qsa::decode_select_header, true);
-    static const auto key_kernel = mx::fast::metal_kernel(
+    static const auto key_kernel = vf::metal_kernel(
         "vf_flash_batch_qsa_select_keys", {"scores0", "scores1", "scores2", "scores3", "divisor", "counts"},
         {"tokens"}, select_source(true), omlx_qsa::decode_select_header, true);
     const auto& kernel = scores.front().dtype() == mx::uint32 ? key_kernel : head_kernel;
@@ -308,12 +309,12 @@ inline const std::string& partials_source() {
 inline array launch(std::span<const array> q, std::span<const array> k, std::span<const array> v,
                     std::span<const array> indices, int rpl = 1, const array* packed = nullptr) {
     namespace qid = qsa_indexed_decode;
-    static const auto first = mx::fast::metal_kernel(
+    static const auto first = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_1",
         {"queries_all", "indices_all", "counts", "keys0", "keys1", "keys2", "keys3",
          "values0", "values1", "values2", "values3"},
         {"partials", "sums", "maxs"}, partials_source(), "", false);
-    static const auto second = mx::fast::metal_kernel(
+    static const auto second = vf::metal_kernel(
         "vf_flash_batch_qsa_indexed_2", {"partials", "sums", "maxs"}, {"out"},
         omlx_qsa::indexed_decode_reduce, "", true);
     // `lanes` counts query rows here; row r reads the K/V cache of lane r / rpl.
@@ -357,6 +358,32 @@ inline array launch(std::span<const array> q, std::span<const array> k, std::spa
     return mx::reshape(out, {lanes, heads, qid::head_dim});
 }
 
+// Zero queries of `heads` heads that share one cache, for warm-up and the launch check.
+inline array warm(int heads, int rows) {
+    namespace qid = qsa_indexed_decode;
+    constexpr int keys = token_slots - 3;
+    const auto q = mx::zeros({1, heads, qid::head_dim}, mx::bfloat16);
+    const std::array<array, 1> cache{mx::zeros({qid::kv_heads, keys, qid::head_dim}, mx::bfloat16)};
+    const auto ids = mx::reshape(mx::arange(keys, mx::int32), {1, keys});
+    const std::vector<array> queries(rows, q), indices(rows, ids);
+    return launch(queries, cache, cache, indices, rows);
+}
+
+// The batched passes launch on this GPU for `heads` query heads, checked once per head
+// count on four queries. The 1,024-thread reduce is the same for every row count.
+// Otherwise each lane takes the one-lane path.
+inline bool launches(int heads) {
+    const auto probe = [](int h) {
+        return vf::launches("batched indexed QSA decode", [h] { mx::eval(warm(h, 4)); });
+    };
+    if (heads == 24) {
+        static const bool ok = probe(24);
+        return ok;
+    }
+    static const bool ok = probe(16);
+    return ok;
+}
+
 // Per-lane outputs [1, heads, 256] of the batched indexed attention, or nullopt where the
 // one-lane kernel would not run (then each lane takes `qsa_singleton`'s gathered control).
 // With `rpl` 2, q and indices hold both rows of each verify pair (2W rows) and k/v the W
@@ -380,6 +407,9 @@ inline std::optional<std::vector<array>> attention(std::span<const array> q, std
             q[r].shape(1) != q[0].shape(1)) {
             return std::nullopt;
         }
+    }
+    if (!launches(q[0].shape(1))) {
+        return std::nullopt;
     }
     auto all = launch(q, k, v, indices, rpl, packed);
     ++attention_calls[kv_lanes];
@@ -413,13 +443,11 @@ inline void prewarm(bool mtp, int heads = qsa_indexed_decode::query_heads) {
         !qid::supported_query_heads(heads)) {
         return;
     }
-    constexpr int keys = token_slots - 3;
-    const auto q = mx::zeros({1, heads, qid::head_dim}, mx::bfloat16);
-    const std::array<array, 1> cache{mx::zeros({qid::kv_heads, keys, qid::head_dim}, mx::bfloat16)};
-    const auto ids = mx::reshape(mx::arange(keys, mx::int32), {1, keys});
-    for (const int rows : {4, 6, 8}) {
-        const std::vector<array> queries(rows, q), indices(rows, ids);
-        mx::eval(launch(queries, cache, cache, indices, rows));
+    if (!launches(heads)) {
+        return;
+    }
+    for (const int rows : {6, 8}) {
+        mx::eval(warm(heads, rows));
     }
 }
 

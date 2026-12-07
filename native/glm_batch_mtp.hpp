@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "glm_mtp.hpp"
 
 #include <algorithm>
@@ -33,7 +34,7 @@ inline Array hc_mix_rows(const Array& residual, const Array& weight, float eps) 
     if (rows <= 4) {
         return glm_hc_mix::project(residual, weight, eps);
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_hc_mix_rms_gemv", {"x", "fn", "eps"}, {"mixes"},
         omlx_glm::hc_mix_source);
     constexpr int input = glm_hc_mix::streams * glm_hc_mix::hidden;
@@ -308,7 +309,7 @@ inline const glm_kda_decode::KernelFunction& batch_kda_step_pair_kernel() {
         for (int l = 0; l < s; ++l) outputs.push_back("conv_second" + std::to_string(l));
         for (int l = 0; l < s; ++l) outputs.push_back("state_first" + std::to_string(l));
         for (int l = 0; l < s; ++l) outputs.push_back("state_second" + std::to_string(l));
-        return mx::fast::metal_kernel(
+        return vf::metal_kernel(
             "vf_glm_kda_decode_step_batch_pair_2",
             inputs, outputs, batch_kda_step_pair_source(s), header);
     }();

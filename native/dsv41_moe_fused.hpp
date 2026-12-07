@@ -7,6 +7,7 @@
 // gather_qmm and BF16 rounding bit for bit. Enabled by default for W = 1..4 decode.
 // Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1.
 
+#include "metal_kernel.hpp"
 #include "deepseek41_profile.hpp"
 #include "text_weights.hpp"
 
@@ -215,7 +216,7 @@ inline Array project_w13_swiglu_single(const Array& x,
                                        const Array& sorted_w,
                                        int bits,
                                        float swiglu_limit) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_w13_swiglu",
         {"x", "w1_w", "w1_s", "w1_b", "w3_w", "w3_s", "w3_b", "sidx", "sw", "limit_arr"},
         {"out"},

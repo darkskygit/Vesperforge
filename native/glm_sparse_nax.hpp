@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include <algorithm>
 #include <limits>
 
@@ -64,7 +65,7 @@ inline Array launch_long_scores(Kernel& kernel, const Array& query, const Array&
 inline Array long_negative_scores_staged(const Array& query, const Array& weights,
                                          const Array& bank, int past, int pool_width,
                                          int bucket_pools, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_indexer_nax_staged", {"q", "k", "w", "params"}, {"out"},
         omlx_glm::indexer_nax_score_staged, omlx_glm::indexer_nax_header);
     return launch_long_scores(kernel, query, weights, bank, past, pool_width, bucket_pools, stream);
@@ -73,7 +74,7 @@ inline Array long_negative_scores_staged(const Array& query, const Array& weight
 inline Array long_negative_scores_stock(const Array& query, const Array& weights,
                                         const Array& bank, int past, int pool_width,
                                         int bucket_pools, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm53_indexer_nax", {"q", "k", "w", "params"}, {"out"},
         omlx_glm::indexer_nax_score, omlx_glm::indexer_nax_header);
     return launch_long_scores(kernel, query, weights, bank, past, pool_width, bucket_pools, stream);
@@ -146,7 +147,7 @@ inline Array attention(const Array& queries, const Array& latent, const Array& i
         indices.shape(1) < 1 || first_query < 0 || first_query > latent.shape(0) - rows) {
         throw std::runtime_error("invalid GLM indexed MLA bounds");
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_sparse_mla_indexed_nax", {"q","kv","idx","params","scale"}, {"out"},
         omlx_glm::sparse_mla_nope, omlx_glm::sparse_mla_header, true);
     const Array params({rows, latent.shape(0), indices.shape(1), first_query});

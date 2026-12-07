@@ -17,6 +17,7 @@
 // Environment controls:
 //   VESPERFORGE_QWEN_PAIR_SDPA_KERNEL=0  fall back to stock SDPA for A/B checks
 
+#include "metal_kernel.hpp"
 #include <mlx/mlx.h>
 
 #include <algorithm>
@@ -366,11 +367,11 @@ inline Array launch_gated(const Array& q, const Array& qg,
                           std::span<const Array* const> vs,
                           std::span<const int> pasts,
                           int blocks, mx::StreamOrDevice stream = {}) {
-    static const auto pass1 = mx::fast::metal_kernel(
+    static const auto pass1 = vf::metal_kernel(
         "vf_qwen27_pair_sdpa_partials",
         {"queries", "k0", "v0", "k1", "v1", "k2", "v2", "k3", "v3", "params"},
         {"partials", "sums", "maxs"}, partials_source, kernel_header, false);
-    static const auto pass2 = mx::fast::metal_kernel(
+    static const auto pass2 = vf::metal_kernel(
         "vf_qwen27_pair_sdpa_reduce_gated",
         {"partials", "sums", "maxs", "qg"},
         {"out"}, reduce_gated_source, kernel_header, true);

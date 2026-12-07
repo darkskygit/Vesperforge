@@ -493,7 +493,7 @@ impl DeepSeek41Manifest {
         let (index, index_bytes) = read_index_pinned(&root)?;
         let mut files: BTreeSet<_> = index.iter().flat_map(|map| map.values()).cloned().collect();
         if index.is_none() {
-            list_safetensors(&root, Path::new(""), &mut files)?;
+            files.insert(PathBuf::from("model.safetensors"));
         }
         match root.join("engram").symlink_metadata() {
             Ok(_) => list_safetensors(&root, Path::new("engram"), &mut files)?,
@@ -510,12 +510,16 @@ impl DeepSeek41Manifest {
             if relative.extension().and_then(|ext| ext.to_str()) != Some("safetensors") {
                 return Err(format!("invalid checkpoint shard {}", relative.display()));
             }
-            let path = checkpoint_file(&root, &relative)?;
+            let sidecar = relative.starts_with("engram");
+            let path = match checkpoint_file(&root, &relative) {
+                Ok(path) => path,
+                Err(_) if sidecar && is_dangling_symlink(&root.join(&relative)) => continue,
+                Err(err) => return Err(err),
+            };
             let shard =
                 PinnedShard::open(&path).map_err(|err| format!("{}: {err}", relative.display()))?;
             let header = Header::read(&shard.file)
                 .map_err(|err| format!("{}: {err}", relative.display()))?;
-            let sidecar = relative.starts_with("engram");
             let mut shard_adopted = false;
             for (name, value) in &header.entries {
                 if let Some(expected) = index.as_ref().and_then(|map| map.get(name)) {
@@ -750,6 +754,12 @@ fn checkpoint_file(root: &Path, relative: &Path) -> Result<PathBuf, String> {
         ));
     }
     Ok(resolved)
+}
+
+fn is_dangling_symlink(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        && fs::metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn list_safetensors(

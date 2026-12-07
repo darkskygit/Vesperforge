@@ -20,6 +20,7 @@
 // using that signature, for all four lane counts on a separate GPU stream.
 // A failed probe or VESPERFORGE_GLM_DECODE_KDA_V2=0 keeps the stock path.
 
+#include "metal_kernel.hpp"
 #include "glm_decode_profile.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_row_exact_qmv/source.hpp"
@@ -43,7 +44,7 @@ inline constexpr int width = heads * dim;  // 8192
 inline constexpr int channels = 3 * width; // 24576
 inline constexpr int max_lanes = 4;
 
-using KernelFunction = decltype(mx::fast::metal_kernel("", {}, {}, ""));
+using KernelFunction = decltype(vf::metal_kernel("", {}, {}, ""));
 
 struct Projection {
     const Array& weight;
@@ -187,7 +188,7 @@ inline std::string row_exact_header(int bits, bool fast = true) {
 }
 
 inline const KernelFunction& project_kernel() {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_kda_decode_project_mixed",
         {"x", "qw", "qs", "qb", "kw", "ks", "kb", "vw", "vs", "vb",
          "aw", "as", "ab", "gw", "gs", "gb", "bw", "bs", "bb"},
@@ -480,7 +481,7 @@ inline const KernelFunction& step_kernel(int lanes, bool pair) {
             for (int lane = 0; lane < outputs_per_cache; ++lane) {
                 outputs.push_back("state_next" + std::to_string(lane));
             }
-            all.push_back(mx::fast::metal_kernel(
+            all.push_back(vf::metal_kernel(
                 pair ? "vf_glm_kda_decode_step_pair" : "vf_glm_kda_decode_step_w" + std::to_string(lanes),
                 inputs, outputs, step_source(lanes, pair), header));
         }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "flash_prefill_moe.hpp"
 #include "glm_prefill_phases.hpp"
 #include "vendor/omlx_moe/seg_nax.hpp"
@@ -116,7 +117,7 @@ inline std::pair<Array, Array> invert_order_and_row_map(const Array& order, int 
             mx::argsort(order, stream),
         };
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_prefill_moe_route_maps", {"order"}, {"row_map", "inv"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -162,7 +163,7 @@ inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int expert
         (ids.dtype() != mx::uint32 && ids.dtype() != mx::int32)) {
         return std::nullopt;
     }
-    static const auto histogram = mx::fast::metal_kernel(
+    static const auto histogram = vf::metal_kernel(
         "vf_glm_prefill_moe_route_hist", {"idx", "n_routes"}, {"counts"},
         R"metal(
         const uint lid = thread_position_in_threadgroup.x;
@@ -181,7 +182,7 @@ inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int expert
             counts[block * uint(E) + e] = atomic_load_explicit(&hist[e], memory_order_relaxed);
         }
         )metal");
-    static const auto bases = mx::fast::metal_kernel(
+    static const auto bases = vf::metal_kernel(
         "vf_glm_prefill_moe_route_bases", {"counts", "n_blocks"}, {"base"},
         R"metal(
         const uint e = thread_position_in_threadgroup.x;
@@ -210,7 +211,7 @@ inline std::optional<RouteMaps> counting_route_maps(const Array& ids, int expert
             }
         }
         )metal");
-    static const auto place = mx::fast::metal_kernel(
+    static const auto place = vf::metal_kernel(
         "vf_glm_prefill_moe_route_place", {"idx", "base", "n_routes"},
         {"sorted_ids", "row_map", "inv"},
         R"metal(
@@ -315,10 +316,10 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
 inline Array mapped_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
                             const Array& ids, const Array& row_map,
                             float limit = clamped_limit, mx::StreamOrDevice stream = {}, int group = 64) {
-    static const auto scan = mx::fast::metal_kernel(
+    static const auto scan = vf::metal_kernel(
         "vf_glm_prefill_moe_tiles", {"idx", "params"}, {"tiles", "tile_count"},
         omlx_moe::scan_source, omlx_moe::scan_header);
-    static const auto project = mx::fast::metal_kernel(
+    static const auto project = vf::metal_kernel(
         "vf_glm_prefill_moe_gate_up",
         {"x", "gate", "gate_scales", "gate_biases", "up", "up_scales", "up_biases",
          "tiles", "tile_count", "params", "row_map", "lim"},
@@ -444,7 +445,7 @@ struct Tiles {
 
 inline Tiles scan_tiles(const Array& sorted_ids, int experts, Plan plan,
                         mx::StreamOrDevice stream = {}) {
-    static const auto scan = mx::fast::metal_kernel(
+    static const auto scan = vf::metal_kernel(
         "vf_glm_prefill_moe_tiles", {"idx", "params"}, {"tiles", "tile_count"},
         omlx_moe::scan_source, omlx_moe::scan_header);
     const int routes = sorted_ids.shape(0);
@@ -479,7 +480,7 @@ inline std::tuple<int, int, int> seg_grid(const Tiles& tiles, int n) {
 inline Array seg_gate_up(const Array& tokens, const Packed& gate, const Packed& up,
                          const Array& row_map, const Tiles& tiles, int routes, int group_size,
                          int bits, float limit = clamped_limit, mx::StreamOrDevice stream = {}) {
-    static const auto project = mx::fast::metal_kernel(
+    static const auto project = vf::metal_kernel(
         "vf_glm_prefill_moe_seg_gate_up",
         {"x", "w", "scales", "biases", "wu", "su", "bu", "tiles", "tile_count", "params",
          "lim", "rmap"},
@@ -503,7 +504,7 @@ inline Array seg_gate_up(const Array& tokens, const Packed& gate, const Packed& 
 // Sorted down projection [routes, 1, K] x expert [N, K]^T on tiles.plan's schedule.
 inline Array seg_down(const Array& activated, const Packed& down, const Tiles& tiles,
                       int group_size, int bits, mx::StreamOrDevice stream = {}) {
-    static const auto project = mx::fast::metal_kernel(
+    static const auto project = vf::metal_kernel(
         "vf_glm_prefill_moe_seg_down",
         {"x", "w", "scales", "biases", "tiles", "tile_count", "params"},
         {"y"}, omlx_moe::seg::plain_source, seg_header());
@@ -524,7 +525,7 @@ inline Array seg_down(const Array& activated, const Packed& down, const Tiles& t
 
 inline Array weighted_sum(const Array& down, const Array& inverse, const Array& weights,
                           mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_glm_prefill_moe_weighted_sum", {"down", "inv", "weights"}, {"out"},
         R"metal(
         const uint vec_col = thread_position_in_grid.x;

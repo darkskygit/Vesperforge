@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "kv_capacity.hpp"
 
 #include "flash_qk_prep.hpp"
@@ -78,7 +79,7 @@ inline Array centered_norm_stock(const Array& x, const Array& weight,
 
 inline Array centered_norm_fused(const Array& x, const Array& weight,
                                  mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_centered_rms_norm", {"x", "weight", "norm_eps"}, {"out"}, R"metal(
         #pragma clang fp contract(off)
         const uint lid = thread_position_in_threadgroup.x;
@@ -301,7 +302,7 @@ inline Array centered_norm_rope_fused(const Array& x, const Array& weight,
                                       const Array& cosine, const Array& sine,
                                       bool transpose_102 = false,
                                       mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_centered_rms_norm_rope",
         {"x", "weight", "cosine", "sine", "norm_eps"}, {"out"}, R"metal(
         #pragma clang fp reassociate(off)
@@ -492,7 +493,7 @@ inline std::vector<Array> delta_scan(const Array& q, const Array& k, const Array
 
     // Assign one SIMD group to each value channel. This preserves the oMLX
     // recurrence and reduction for the checkpoint's full range of FP32 decays.
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vesperforge_gated_delta_scan",
         {"q", "k", "v", "decay", "beta", "initial", "steps"}, {"output", "next"},
         R"metal(
@@ -675,7 +676,7 @@ inline std::vector<Array> gdn_decay_beta_stock(const Array& a, const Array& b,
 inline std::vector<Array> gdn_decay_beta_fused(const Array& a, const Array& b,
                                                const Array& dt_bias, const Array& rate_log,
                                                mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_gdn_decay_beta", {"a", "b", "dt_bias", "A_log"}, {"decay", "beta"}, R"metal(
         #pragma clang fp contract(off)
         const uint head = thread_position_in_grid.x;
@@ -1302,7 +1303,7 @@ inline Array qsa_out_gate_stock(const Array& out, const Array& gate, int rows, i
 
 inline Array qsa_out_gate_fused(const Array& out, const Array& gate, int rows, int q_heads,
                                 mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qsa_out_gate", {"out", "gate"}, {"y"}, R"metal(
         #pragma clang fp reassociate(off)
         #pragma clang fp contract(off)

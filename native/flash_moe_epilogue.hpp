@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <algorithm>
@@ -49,7 +50,7 @@ inline std::pair<Array, Array> invert_order(const Array& order, int k = top_k,
             mx::argsort(order, stream),
         };
     }
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_moe_invert_order", {"order", "n"}, {"row_map", "inverse"},
         R"metal(
         const uint i = thread_position_in_grid.x;
@@ -75,7 +76,7 @@ inline std::pair<Array, Array> invert_order(const Array& order, int k = top_k,
 
 inline Array combine_sorted(const Array& down, const Array& inverse, const Array& scores,
                             mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_flash_moe_combine_sorted", {"down", "inv", "scores"}, {"out"},
         R"metal(
         #pragma clang fp contract(off)

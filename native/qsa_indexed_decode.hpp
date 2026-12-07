@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "vendor/omlx_qsa/indexed_decode_source.hpp"
 
 #include <mlx/mlx.h>
@@ -84,16 +85,13 @@ inline bool matches_stock_plan() {
     return suitable;
 }
 
-inline std::optional<array> attention(const array& q, const array& k, const array& v,
-                                      const array& indices, int batch_width = 0) {
-    if (!supports(q, k, v, indices) || !matches_stock_plan()) {
-        return std::nullopt;
-    }
+// Both indexed passes for supported q/k/v/indices, without the route checks.
+inline array launch(const array& q, const array& k, const array& v, const array& indices) {
     // Callers supply ascending in-bounds ids from the native singleton selector.
-    static const auto first = mx::fast::metal_kernel(
+    static const auto first = vf::metal_kernel(
         "vf_flash_qsa_indexed_decode_1", {"queries", "keys", "values", "indices"},
         {"partials", "sums", "maxs"}, partials_source(), "", false);
-    static const auto second = mx::fast::metal_kernel(
+    static const auto second = vf::metal_kernel(
         "vf_flash_qsa_indexed_decode_2", {"partials", "sums", "maxs"}, {"out"},
         omlx_qsa::indexed_decode_reduce, "", true);
 
@@ -105,14 +103,40 @@ inline std::optional<array> attention(const array& q, const array& k, const arra
         {q, k, v, indices}, {{heads, blocks, head_dim}, sums_shape, sums_shape},
         {q.dtype(), mx::float32, mx::float32}, {32 * kv_heads, gqa, blocks}, {32, gqa, 1},
         {{"BLOCKS", blocks}, {"T", q.dtype()}, {"GQA", gqa}}, std::nullopt, false, {});
+    return second(partial, {{1, heads, head_dim}}, {q.dtype()}, {1024 * heads, 1, 1},
+                  {1024, 1, 1}, {{"BLOCKS", blocks}, {"D", head_dim}, {"T", q.dtype()}},
+                  std::nullopt, false, {})[0];
+}
+
+// Both passes launch on this GPU for `heads` query heads, checked once per head count on
+// zero inputs. Otherwise every call takes the stock SDPA.
+inline bool launches(int heads) {
+    const auto probe = [](int h) {
+        return vf::launches("indexed QSA decode", [h] {
+            const auto kv = mx::zeros({kv_heads, 2048, head_dim}, mx::bfloat16);
+            const auto idx = mx::reshape(mx::arange(2048, mx::int32), {1, 2048});
+            mx::eval(launch(mx::zeros({1, h, head_dim}, mx::bfloat16), kv, kv, idx));
+        });
+    };
+    if (heads == 24) {
+        static const bool ok = probe(24);
+        return ok;
+    }
+    static const bool ok = probe(16);
+    return ok;
+}
+
+inline std::optional<array> attention(const array& q, const array& k, const array& v,
+                                      const array& indices, int batch_width = 0) {
+    if (!supports(q, k, v, indices) || !matches_stock_plan() || !launches(q.shape(1))) {
+        return std::nullopt;
+    }
     if (batch_width == 2 || batch_width == 4) {
         ++batch_lane_calls[batch_width];
     } else {
         ++calls;
     }
-    return second(partial, {{1, heads, head_dim}}, {q.dtype()}, {1024 * heads, 1, 1},
-                  {1024, 1, 1}, {{"BLOCKS", blocks}, {"D", head_dim}, {"T", q.dtype()}},
-                  std::nullopt, false, {})[0];
+    return launch(q, k, v, indices);
 }
 
 // Pre-compile both indexed QSA decode pipelines at model load so short (<2048) warmups
@@ -121,14 +145,7 @@ inline void prewarm(int heads = query_heads) {
     if (!enabled() || !matches_stock_plan() || !supported_query_heads(heads)) {
         return;
     }
-    const auto saved = calls;
-    auto q = mx::zeros({1, heads, head_dim}, mx::bfloat16);
-    auto kv = mx::zeros({kv_heads, 2048, head_dim}, mx::bfloat16);
-    auto idx = mx::reshape(mx::arange(2048, mx::int32), {1, 2048});
-    if (auto out = attention(q, kv, kv, idx, 0)) {
-        mx::eval(*out);
-    }
-    calls = saved;
+    (void)launches(heads);
 }
 
 } // namespace vf::qsa_indexed_decode

@@ -8,6 +8,7 @@
 // tensor scale and become BF16, or MLX affine when the caller asks for it. Hugging Face
 // NVFP4 and MXFP4 bytes already follow the MLX nibble order and only change their view.
 
+#include "metal_kernel.hpp"
 #include "text_weights.hpp"
 
 #include <cstring>
@@ -20,7 +21,7 @@ inline constexpr const char* awq_shift = "constant uint awq_shift[8] = {0, 16, 4
 
 // `qweight` I32 [K, N / 8] becomes U32 [N, K / 8]. One thread writes one output word.
 inline Array awq_weight(const Array& qweight, int k, int n, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_repack_awq_u32", {"qweight"}, {"out"},
         R"metal(
         const uint word = thread_position_in_grid.x;
@@ -46,7 +47,7 @@ inline Array awq_weight(const Array& qweight, int k, int n, mx::StreamOrDevice s
 inline std::pair<Array, Array> affine_offsets(const Array& scales, const Array& qzeros, int bits,
                                               bool awq, int offset,
                                               mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_repack_zero_points", {"scales", "qzeros"}, {"out_scales", "out_biases"},
         R"metal(
         const uint row = thread_position_in_grid.x;
@@ -75,7 +76,7 @@ inline std::pair<Array, Array> affine_offsets(const Array& scales, const Array& 
 // group g at bit 4 * (g % 8). Returns BF16 scales and biases [N, G].
 inline std::pair<Array, Array> awq_gemv_offsets(const Array& scales, const Array& qzeros, int groups,
                                                  mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_repack_awq_gemv_offsets", {"scales", "qzeros"}, {"out_scales", "out_biases"},
         R"metal(
         const uint group = thread_position_in_grid.x;
@@ -105,7 +106,7 @@ inline Array gptq_weight(const Array& qweight, mx::StreamOrDevice stream = {}) {
 // contiguous MLX groups cannot express. This returns the dense BF16 [N, K] weight.
 inline Array gptq_dense(const Array& qweight, const Array& scales, const Array& qzeros,
                         const Array& g_idx, int bits, int offset, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_gptq_dense_bf16", {"qweight", "scales", "qzeros", "g_idx"}, {"out"},
         R"metal(
         const uint k = thread_position_in_grid.x;
@@ -131,7 +132,7 @@ inline Array gptq_dense(const Array& qweight, const Array& scales, const Array& 
 // The product runs in F32 like `from_fp8(w, float32) * scale`, so no F32 [N, K] buffer exists.
 inline Array fp8_dense(const Array& weight, const Array& scale, int block_n, int block_k,
                        mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_fp8_block_dequant_bf16", {"weight", "scale"}, {"out"},
         R"metal(
         const uint k = thread_position_in_grid.x;

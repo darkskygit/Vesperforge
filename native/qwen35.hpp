@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal_kernel.hpp"
 #include "attention.hpp"
 #include "qwen27_pair_sdpa.hpp"
 
@@ -264,7 +265,7 @@ inline Array full_gate_stock(const Array& sdpa_head_major, const Array& qg_rows,
 
 inline Array full_gate_kernel(const Array& sdpa_head_major, const Array& qg_rows,
                               mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qwen35_full_gate", {"attended", "qg", "rows"}, {"out"},
         R"metal(
         constexpr uint QH = 24, HD = 256, VW = QH * HD;
@@ -354,7 +355,7 @@ inline Array swiglu_stock(const Array& gate, const Array& up, mx::StreamOrDevice
 }
 
 inline Array swiglu_kernel(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qwen35_swiglu_exact", {"gate", "up", "n"}, {"out"},
         R"metal(
         const uint gid = thread_position_in_grid.x;
@@ -458,7 +459,7 @@ inline Array gdn_norm_silu_gate_stock(const Array& y, const Array& z_rows, const
 
 inline Array gdn_norm_silu_gate_kernel(const Array& y, const Array& z_rows, const Array& norm_w,
                                        float eps, mx::StreamOrDevice stream = {}) {
-    static const auto kernel = mx::fast::metal_kernel(
+    static const auto kernel = vf::metal_kernel(
         "vf_qwen35_gdn_norm_silu_gate", {"y", "z", "norm_w", "eps", "rows"}, {"out"},
         R"metal(
         constexpr uint D = 128;
