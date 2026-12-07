@@ -1445,6 +1445,7 @@ pub(crate) struct EngramLayerBinding {
     pub(crate) group_size: i32,
     pub(crate) bits: i32,
     pub(crate) gguf_encoding: Option<crate::gguf::Encoding>,
+    pub(crate) f16_scales: bool,
     pub(crate) pack: ple::PackRows,
     pub(crate) prefetch: ple::PrefetchRows,
 }
@@ -1589,6 +1590,7 @@ impl EngramStreamEngine {
                 group_size: ctx.layout.group_size(),
                 bits: ctx.layout.bits(),
                 gguf_encoding: ctx.layout.gguf_encoding(),
+                f16_scales: ctx.layout.f16_scales(),
                 pack: pack_rows,
                 prefetch: prefetch_rows,
             })

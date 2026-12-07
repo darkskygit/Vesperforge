@@ -18,28 +18,26 @@ use crate::{
 pub(crate) const SHARDS: usize = 128;
 pub(crate) const HEADS: usize = 16;
 const HEADS_PER_ORDER: usize = 8;
-const COMPONENTS: [(&str, &str, usize); 3] = [
-    ("weight", "U32", 4),
-    ("scales", "BF16", 2),
-    ("biases", "BF16", 2),
-];
+const COMPONENTS: [(&str, usize); 3] = [("weight", 4), ("scales", 2), ("biases", 2)];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Layout {
-    Q4G32Width160,
-    Q4G32Width128,
-    Q4G64Width128,
+    /// MLX affine rows. `f16_scales` marks FP16 scales and biases, and BF16 otherwise.
+    Affine { width: usize, group_size: usize, bits: usize, f16_scales: bool },
     Gguf { width: usize, encoding: Encoding },
 }
 
 impl Layout {
     pub(crate) fn for_geometry(head_width: usize, group_size: i32, bits: i32) -> Option<Self> {
-        match (head_width, group_size, bits) {
-            (160, 32, 4) => Some(Self::Q4G32Width160),
-            (128, 32, 4) => Some(Self::Q4G32Width128),
-            (128, 64, 4) => Some(Self::Q4G64Width128),
-            _ => None,
-        }
+        let (Ok(group_size), Ok(bits)) = (usize::try_from(group_size), usize::try_from(bits)) else {
+            return None;
+        };
+        (matches!(head_width, 128 | 160)
+            && matches!(group_size, 32 | 64 | 128)
+            && matches!(bits, 2..=6 | 8)
+            && head_width % group_size == 0
+            && head_width * bits % 32 == 0)
+            .then_some(Self::Affine { width: head_width, group_size, bits, f16_scales: false })
     }
 
     pub(crate) fn from_gguf(width: usize, encoding: Encoding) -> Option<Self> {
@@ -55,39 +53,40 @@ impl Layout {
 
     pub(crate) fn head_width(self) -> usize {
         match self {
-            Self::Q4G32Width160 => 160,
-            Self::Q4G32Width128 | Self::Q4G64Width128 => 128,
-            Self::Gguf { width, .. } => width,
+            Self::Affine { width, .. } | Self::Gguf { width, .. } => width,
         }
     }
 
     pub(crate) fn group_size(self) -> i32 {
         match self {
-            Self::Q4G32Width160 | Self::Q4G32Width128 => 32,
-            Self::Q4G64Width128 => 64,
+            Self::Affine { group_size, .. } => group_size as i32,
             Self::Gguf { .. } => 0,
         }
     }
 
     pub(crate) fn bits(self) -> i32 {
         match self {
+            Self::Affine { bits, .. } => bits as i32,
             Self::Gguf { .. } => 0,
-            _ => 4,
         }
+    }
+
+    pub(crate) fn f16_scales(self) -> bool {
+        matches!(self, Self::Affine { f16_scales: true, .. })
     }
 
     pub(crate) fn gguf_encoding(self) -> Option<Encoding> {
         match self {
             Self::Gguf { encoding, .. } => Some(encoding),
-            _ => None,
+            Self::Affine { .. } => None,
         }
     }
 
     pub(crate) fn columns(self) -> [usize; 3] {
         match self {
-            Self::Q4G32Width160 => [20, 5, 5],
-            Self::Q4G32Width128 => [16, 4, 4],
-            Self::Q4G64Width128 => [16, 2, 2],
+            Self::Affine { width, group_size, bits, .. } => {
+                [width * bits / 32, width / group_size, width / group_size]
+            }
             Self::Gguf { width, encoding } => {
                 let (block, bytes) = encoding.block();
                 [width / block as usize * bytes as usize, 0, 0]
@@ -100,7 +99,7 @@ impl Layout {
         if self.gguf_encoding().is_some() {
             return cols;
         }
-        std::array::from_fn(|i| cols[i] * COMPONENTS[i].2)
+        std::array::from_fn(|i| cols[i] * COMPONENTS[i].1)
     }
 
     pub(crate) fn total_row_bytes(self) -> usize {
@@ -253,16 +252,20 @@ pub(crate) struct Loader {
     shards: Vec<[Option<TensorRange>; 3]>,
     rows: Option<usize>,
     layout: Layout,
+    /// The first scales or biases dtype of the layer, across all its files.
+    scales_f16: Option<bool>,
 }
 
-// Layouts that the old MLX path supports (e.g. unquantized or F16 affine)
-// keep that path. Invalid offsets for a matching layout are loader errors.
+// Layouts that the old MLX path supports (for example unquantized rows or mixed
+// BF16 and F16 groups in one layer) keep that path. Invalid offsets for a matching
+// layout are loader errors.
 impl Loader {
     pub(crate) fn new(layout: Layout) -> Self {
         Self {
             shards: (0..SHARDS).map(|_| [None, None, None]).collect(),
             rows: None,
             layout,
+            scales_f16: None,
         }
     }
 
@@ -319,13 +322,18 @@ impl Loader {
                 return Err(invalid(format!("missing indexed tensor {name}")));
             };
             let entry: Entry = Entry::deserialize(entry)?;
-            let (_, dtype, bytes_per_column) = COMPONENTS[component];
             let width = self.layout.columns()[component];
-            let row_bytes = width * bytes_per_column;
+            let row_bytes = width * COMPONENTS[component].1;
             let [rows, columns] = entry.shape.as_slice() else {
                 return Ok(false);
             };
-            if entry.dtype != dtype || *columns != width {
+            let dtype = match (component, entry.dtype.as_str()) {
+                (0, "U32") => true,
+                (1 | 2, "BF16") => !*self.scales_f16.get_or_insert(false),
+                (1 | 2, "F16") => *self.scales_f16.get_or_insert(true),
+                _ => false,
+            };
+            if !dtype || *columns != width {
                 return Ok(false);
             }
             if *rows == 0 || *rows > i32::MAX as usize || self.rows.get_or_insert(*rows) != rows {
@@ -371,7 +379,11 @@ impl Loader {
             .collect::<Option<Box<_>>>()?;
         let ranges: Box<[_]> = shards.into_vec().into_iter().flatten().collect();
         let table_bytes = ranges.iter().map(TensorRange::byte_len).sum();
-        builder.add_layer(layer_idx, self.layout, rows, ranges);
+        let mut layout = self.layout;
+        if let Layout::Affine { f16_scales, .. } = &mut layout {
+            *f16_scales = self.scales_f16 == Some(true);
+        }
+        builder.add_layer(layer_idx, layout, rows, ranges);
         Some(table_bytes)
     }
 
@@ -454,7 +466,11 @@ mod tests {
     };
 
     const ROWS: usize = 11;
-    const LEGACY: Layout = Layout::Q4G32Width160;
+    const LEGACY: Layout = affine(160, 32, 4, false);
+
+    const fn affine(width: usize, group_size: usize, bits: usize, f16_scales: bool) -> Layout {
+        Layout::Affine { width, group_size, bits, f16_scales }
+    }
 
     struct Fixture(PathBuf);
 
@@ -503,7 +519,12 @@ mod tests {
         let mut data = Vec::new();
         for shard in shards {
             for component in components.clone() {
-                let (suffix, dtype, element_bytes) = COMPONENTS[component];
+                let (suffix, element_bytes) = COMPONENTS[component];
+                let dtype = match (component, layout.f16_scales()) {
+                    (0, _) => "U32",
+                    (_, true) => "F16",
+                    (_, false) => "BF16",
+                };
                 let width = layout.columns()[component];
                 let bytes = width * element_bytes;
                 let start = data.len();
@@ -703,7 +724,7 @@ mod tests {
     #[test]
     fn overwriting_a_table_fails_hot_cold_and_prefetched_rows() {
         let gguf = Layout::from_gguf(128, Encoding::Iq4Nl).unwrap();
-        for layout in [Layout::Q4G32Width128, gguf] {
+        for layout in [affine(128, 32, 4, false), gguf] {
             for case in ["hot", "cold", "prefetched"] {
                 let tmp = Fixture::new();
                 let [w_bytes, s_bytes, b_bytes] = layout.row_bytes();
@@ -765,7 +786,20 @@ mod tests {
 
     #[test]
     fn matches_host_packer_across_shards_eos_and_prefill_boundaries() {
-        for layout in [LEGACY, Layout::Q4G32Width128, Layout::Q4G64Width128] {
+        for layout in [
+            LEGACY,
+            affine(128, 32, 4, false),
+            affine(128, 64, 4, false),
+            affine(128, 32, 8, false),
+            affine(128, 64, 8, false),
+            affine(160, 32, 2, false),
+            affine(128, 128, 3, false),
+            affine(160, 32, 4, true),
+            affine(128, 32, 8, true),
+            affine(128, 64, 8, true),
+            affine(128, 32, 2, true),
+            affine(160, 32, 6, true),
+        ] {
             check_host_packer(layout);
         }
     }
@@ -774,7 +808,8 @@ mod tests {
         let tmp = Fixture::new();
         let prefix = prefix(1);
         let mut files = FilePool::default();
-        let mut loader = Loader::new(layout);
+        let geometry = Layout::for_geometry(layout.head_width(), layout.group_size(), layout.bits());
+        let mut loader = Loader::new(geometry.unwrap());
         for (part, components) in [0..1, 1..3].into_iter().enumerate() {
             let (header, bytes) = fixture_tensors(1, &prefix, 0..SHARDS, components, layout);
             let names = header
@@ -794,6 +829,7 @@ mod tests {
         assert!(!engine.is_cache_allocated());
         assert_eq!(engine.cache_allocated_bytes(), 0);
         assert_eq!(engine.bindings()[0].shard_rows, ROWS);
+        assert_eq!(engine.bindings()[0].f16_scales, layout.f16_scales(), "{layout:?}");
 
         let eos = 248_044;
         let mut tokens = (0..1093u32)
@@ -830,13 +866,13 @@ mod tests {
     }
 
     #[test]
-    fn supports_multilayer_engram_and_async_prefetch_hits() {
+    fn supports_multilayer_engram_with_per_layer_scale_dtypes_and_async_prefetch_hits() {
         let tmp = Fixture::new();
         let mut builder = EngramStreamBuilder::new(1 << 20);
-        for layer in [1usize, 5usize] {
+        let layouts = [(1usize, affine(128, 64, 4, true)), (5usize, affine(128, 64, 4, false))];
+        for (layer, layout) in layouts {
             let pfx = prefix(layer);
-            let (header, bytes) =
-                fixture_tensors(layer, &pfx, 0..SHARDS, 0..3, Layout::Q4G64Width128);
+            let (header, bytes) = fixture_tensors(layer, &pfx, 0..SHARDS, 0..3, layout);
             let names = header
                 .as_object()
                 .unwrap()
@@ -844,7 +880,7 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>();
             let path = tmp.write(layer, header, &bytes);
-            let mut loader = Loader::new(Layout::Q4G64Width128);
+            let mut loader = Loader::new(affine(128, 64, 4, false));
             assert!(
                 loader
                     .indexed(indexed_names(&pfx, &names), || PinnedShard::open(&path), builder.files_mut())
@@ -859,17 +895,72 @@ mod tests {
         assert_eq!(bindings[0].layer_idx, 1);
         assert_eq!(bindings[1].layer_idx, 5);
         assert_eq!(bindings[0].group_size, 64);
+        assert!(bindings[0].f16_scales);
+        assert!(!bindings[1].f16_scales);
 
         let eos = 248_044;
         let tokens: Vec<u32> = (0..16u32).map(|i| (i * 199 + 7) % 248_320).collect();
-        for (idx, &layer) in [1usize, 5usize].iter().enumerate() {
-            let expected = reference(layer, &hash(), &tokens, eos, Layout::Q4G64Width128);
+        for (idx, (layer, layout)) in layouts.into_iter().enumerate() {
+            let expected = reference(layer, &hash(), &tokens, eos, layout);
             let got = packed(&engine, idx, &tokens, eos, &[1, 2, 4, 9], true);
             assert_eq!(got, expected);
         }
         let stats = engine.stats();
         assert!(stats.prefetches_launched > 0);
         assert_eq!(stats.prefetches_hit, stats.prefetches_launched);
+    }
+
+    #[test]
+    fn scale_dtype_latches_per_layer_across_files() {
+        let tmp = Fixture::new();
+        let mut shards = Vec::new();
+        // Each layer splits its components over two files. Layer 2 mixes BF16 scales with F16 biases.
+        for (layer, first, second) in [
+            (1, affine(128, 32, 8, true), affine(128, 32, 8, true)),
+            (2, affine(128, 32, 8, false), affine(128, 32, 8, true)),
+            (3, affine(128, 32, 8, false), affine(128, 32, 8, false)),
+        ] {
+            for (part, (components, layout)) in [(0..2, first), (2..3, second)].into_iter().enumerate() {
+                let (header, bytes) = fixture_tensors(layer, &prefix(layer), 0..SHARDS, components, layout);
+                let names: Vec<String> = header.as_object().unwrap().keys().cloned().collect();
+                shards.push((tmp.write(layer * 2 + part, header, &bytes), names));
+            }
+        }
+        let geometry = affine(128, 32, 8, false);
+        let layers: Vec<_> = [1, 2, 3].map(|layer| (layer, prefix(layer), geometry)).into();
+        let (engine, prefixes, _) =
+            load_indexed(&layers, &shards, 1 << 20, PinnedShard::open).unwrap().unwrap();
+        assert_eq!(prefixes, [prefix(1), prefix(3)]);
+        let bindings = engine.bindings();
+        let flags: Vec<_> = bindings.iter().map(|b| (b.layer_idx, b.f16_scales)).collect();
+        assert_eq!(flags, [(1, true), (3, false)]);
+        let eos = 248_044;
+        let tokens: Vec<u32> = (0..9u32).map(|i| i * 7_919 + 3).collect();
+        for (idx, layer) in [1, 3].into_iter().enumerate() {
+            let expected = reference(layer, &hash(), &tokens, eos, geometry);
+            assert_eq!(packed(&engine, idx, &tokens, eos, &[2, 7], false), expected);
+        }
+    }
+
+    #[test]
+    fn for_geometry_accepts_divisible_affine_layouts_only() {
+        for width in [128, 160] {
+            for group_size in [32, 64, 128] {
+                for bits in [2, 3, 4, 5, 6, 8] {
+                    let layout = Layout::for_geometry(width, group_size, bits);
+                    assert_eq!(layout.is_some(), width % group_size as usize == 0, "{width} {group_size} {bits}");
+                    if let Some(layout) = layout {
+                        let groups = width / group_size as usize;
+                        assert_eq!(layout.row_bytes(), [width * bits as usize / 8, groups * 2, groups * 2]);
+                        assert!(!layout.f16_scales());
+                    }
+                }
+            }
+        }
+        for (width, group_size, bits) in [(192, 32, 4), (128, 16, 4), (128, 256, 4), (128, 32, 1),
+                                          (128, 32, 7), (128, 32, 16), (128, -32, 4), (128, 32, 0)] {
+            assert!(Layout::for_geometry(width, group_size, bits).is_none(), "{width} {group_size} {bits}");
+        }
     }
 
     #[test]
@@ -924,7 +1015,7 @@ mod tests {
         let path = tmp.write(2, overlap, &bytes);
         assert!(Loader::new(LEGACY).single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files).is_err());
 
-        let width128 = Layout::Q4G32Width128;
+        let width128 = affine(128, 32, 4, false);
         let path = tmp.write(5, header.clone(), &bytes);
         assert!(
             Loader::new(width128)
@@ -932,17 +1023,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(Layout::for_geometry(128, 64, 8).is_none());
 
-        let mut f16 = header.clone();
-        f16[format!("{prefix}0.scales")]["dtype"] = serde_json::json!("F16");
-        let path = tmp.write(3, f16, &bytes);
-        assert!(
-            Loader::new(LEGACY)
-                .single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files)
-                .unwrap()
-                .is_none()
-        );
+        // F16 scales with BF16 biases in one layer, or another group dtype, keep the resident path.
+        let pairs = [("F16", "BF16"), ("BF16", "F16"), ("F32", "F32"), ("F16", "U16")];
+        for (id, (scales, biases)) in pairs.into_iter().enumerate() {
+            let mut mixed = header.clone();
+            mixed[format!("{prefix}0.scales")]["dtype"] = serde_json::json!(scales);
+            mixed[format!("{prefix}0.biases")]["dtype"] = serde_json::json!(biases);
+            let path = tmp.write(10 + id, mixed, &bytes);
+            assert!(
+                Loader::new(LEGACY)
+                    .single(&PinnedShard::open(&path).unwrap(), &prefix, &mut files)
+                    .unwrap()
+                    .is_none(),
+                "{scales} {biases}"
+            );
+        }
 
         let path = tmp.write(4, header, &bytes);
         let mut loader = Loader::new(LEGACY);
@@ -994,15 +1090,23 @@ mod tests {
         };
         assert_eq!(
             eligible_layers(&ple_plan, 128, &uniform_g32),
-            vec![(1, prefix(1), Layout::Q4G32Width128)]
+            vec![(1, prefix(1), affine(128, 32, 4, false))]
         );
         assert_eq!(
             eligible_layers(&ple_plan, 128, &uniform_g64),
-            vec![(1, prefix(1), Layout::Q4G64Width128)]
+            vec![(1, prefix(1), affine(128, 64, 4, false))]
         );
         assert_eq!(
             eligible_layers(&ple_plan, 160, &uniform_g32),
-            vec![(1, prefix(1), Layout::Q4G32Width160)]
+            vec![(1, prefix(1), affine(160, 32, 4, false))]
+        );
+        let uniform_q8_g64 = Quantization {
+            defaults: Some(QuantSpec::affine(64, 8)),
+            ..Quantization::default()
+        };
+        assert_eq!(
+            eligible_layers(&ple_plan, 128, &uniform_q8_g64),
+            vec![(1, prefix(1), affine(128, 64, 8, false))]
         );
         // Flash-Next width 160 does not stream g64, Dense27B has no PLE layers, Mxfp4 is non-affine.
         assert!(eligible_layers(&ple_plan, 160, &uniform_g64).is_empty());

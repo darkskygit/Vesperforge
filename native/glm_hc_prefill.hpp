@@ -1188,7 +1188,14 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         try {
             mx::config::ScopedUpdate precision(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
             auto exact = mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
-            status.stock_tree = same_bits(stock_tree_scores(residual, fn, eps), exact);
+            bool ok = same_bits(stock_tree_scores(residual, fn, eps), exact);
+            const auto range = mx::max(mx::abs(exact)).item<float>();
+            for (int parts : {16, 8}) {
+                auto alt = mix_scores(residual, fn, eps, parts, true);
+                const auto err = mx::max(mx::abs(alt - exact)).item<float>();
+                ok = ok && std::isfinite(err) && err <= 1e-4f * std::max(range, 1.f);
+            }
+            status.stock_tree = ok;
         } catch (const std::exception& error) {
             failed += std::string(" stock tree: ") + error.what();
         }
@@ -1211,6 +1218,8 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
         auto probe_chain = [&](bool use_fast_sinkhorn) {
             bool same = true;
             for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
+                                                   std::pair{16, true},
+                                                   std::pair{8, true},
                                                    std::pair{32, false}}) {
                 if ((stock_order && !status.stock_tree) || (!stock_order && !status.fixed_tree)) {
                     continue;

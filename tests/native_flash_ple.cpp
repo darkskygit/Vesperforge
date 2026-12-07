@@ -5,6 +5,10 @@
 //     non-zero-offset sliced shards
 //   - Uninitialized PleCache first-call verify, EOS history reset, duplicate shard/row pair
 //   - Simulated verify_flash_mtp2 accept & reject rollback + subsequent token decode (0-ULP)
+//   - FP16 to BF16 rounding on the CPU against the GPU cast for all 65,536 FP16 bit patterns
+//   - Streamed affine rows with FP16 or BF16 groups (2, 3, 4, 5, 6 and 8 bits, groups of 32,
+//     64 and 128 that divide widths 128 and 160): CPU decode rounding, GPU prefill cast and
+//     resident rows agree (0-ULP)
 //   - 128-step two-row & one-row PLE prepare + key/value_proj microbenchmark
 //
 // c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
@@ -438,6 +442,177 @@ void test_verify_flash_mtp2_simulation() {
     std::printf("PASS verify_flash_mtp2 accept/reject/EOS simulation (0-ULP)\n");
 }
 
+void test_f16_to_bf16_matches_gpu_cast() {
+    std::vector<uint16_t> patterns(1 << 16);
+    std::iota(patterns.begin(), patterns.end(), uint16_t{0});
+    Array halves(reinterpret_cast<const mx::float16_t*>(patterns.data()), {1 << 16}, mx::float16);
+    auto gpu = mx::astype(halves, mx::bfloat16, mx::Device::gpu);
+    mx::eval(gpu);
+    const auto* cast = gpu.data<uint16_t>();
+    uint64_t diff = 0;
+    for (const auto half : patterns) {
+        diff += ple_detail::f16_to_bf16_rne(half) != cast[half];
+    }
+    check(diff == 0, "f16_to_bf16_rne differs from the GPU cast");
+    std::printf("%s FP16 to BF16 rounding, %zu bit patterns, %llu differ\n", diff == 0 ? "PASS" : "FAIL",
+                patterns.size(),
+                static_cast<unsigned long long>(diff));
+}
+
+// One PLE layer whose rows a memory table hands out in the disk layout, beside the resident
+// tensors that the loader would build from the same bytes.
+struct StreamedLayer {
+    int width = 0;
+    int rows = 0;
+    std::array<size_t, 3> row_bytes{};
+    std::array<std::vector<uint8_t>, 3> bytes;
+    std::string shard_prefix;
+    ple_detail::HashTables hash{};
+    ple_detail::MappedSource source;
+};
+
+bool streamed_pack(const void* tables, const ple_detail::Hash* hash, const uint32_t* tokens,
+                   size_t count, uint32_t eos, uint32_t* history_two, uint8_t* weight,
+                   uint8_t* scales, uint8_t* biases) {
+    const auto& layer = *static_cast<const StreamedLayer*>(tables);
+    const ple_detail::HashTables tables_with_rows{*hash, layer.rows};
+    std::array<uint32_t, 2> history{history_two[0], history_two[1]};
+    std::array<uint8_t*, 3> out{weight, scales, biases};
+    size_t slot = 0;
+    for (size_t i = 0; i < count; ++i) {
+        ple_detail::hash_token(tokens[i], eos, tables_with_rows, history, [&](int32_t shard, int32_t row) {
+            const size_t global = size_t(shard) * layer.rows + size_t(row);
+            for (int c = 0; c < 3; ++c) {
+                std::memcpy(out[c] + slot * layer.row_bytes[c],
+                            layer.bytes[c].data() + global * layer.row_bytes[c], layer.row_bytes[c]);
+            }
+            ++slot;
+        });
+    }
+    history_two[0] = history[0];
+    history_two[1] = history[1];
+    return true;
+}
+
+void add_streamed_layer(Weights& w, StreamedLayer& layer, const std::string& layer_prefix, int width,
+                        int group_size, int bits, bool f16_scales, uint32_t seed) {
+    constexpr int rows = 8;
+    const auto emb_prefix = layer_prefix + ".ple.ple_embedding";
+    layer.width = width;
+    layer.rows = rows;
+    layer.shard_prefix = emb_prefix + ".ngram_embedding.shards.";
+    const int packed_cols = width * bits / 32;
+    const int groups = width / group_size;
+    layer.row_bytes = {size_t(packed_cols) * 4, size_t(groups) * 2, size_t(groups) * 2};
+    std::mt19937 rng(seed);
+    for (int c = 0; c < 3; ++c) {
+        layer.bytes[c].resize(size_t(ple_detail::shards) * rows * layer.row_bytes[c]);
+        for (size_t i = 0; i < layer.bytes[c].size(); i += 2) {
+            auto value = static_cast<uint16_t>(rng());
+            // Keep groups finite. Random mantissas exercise every rounding case.
+            if (c > 0 && (value & 0x7c00) == 0x7c00) {
+                value &= 0xbfff;
+            }
+            if (c > 0 && !f16_scales) {
+                value = ple_detail::f16_to_bf16_rne(value);
+            }
+            std::memcpy(layer.bytes[c].data() + i, &value, 2);
+        }
+    }
+
+    std::array<int64_t, 3> multipliers{6364136223846793005LL, 1442695040888963407LL, 2685821657736338717LL};
+    std::array<int64_t, ple_detail::heads> sizes{};
+    std::array<int64_t, ple_detail::heads> offsets{};
+    for (int h = 0; h < ple_detail::heads; ++h) {
+        sizes[h] = rows * ple_detail::shards / ple_detail::heads;
+        offsets[h] = h * sizes[h];
+    }
+    w.tensors.insert_or_assign(emb_prefix + ".layer_multipliers", Array(multipliers.begin(), {3}, mx::int64));
+    w.tensors.insert_or_assign(emb_prefix + ".ngram_heads_vocab_sizes",
+                               Array(sizes.begin(), {ple_detail::heads}, mx::int64));
+    w.tensors.insert_or_assign(emb_prefix + ".ngram_heads_offsets",
+                               Array(offsets.begin(), {ple_detail::heads}, mx::int64));
+    const auto group_dtype = f16_scales ? mx::float16 : mx::bfloat16;
+    for (int shard = 0; shard < ple_detail::shards; ++shard) {
+        const auto key = layer.shard_prefix + std::to_string(shard);
+        const auto part = [&](int c, mx::Dtype dtype, int columns) {
+            const auto* data = layer.bytes[c].data() + size_t(shard) * rows * layer.row_bytes[c];
+            Array raw(mx::allocator::malloc(size_t(rows) * layer.row_bytes[c]), {rows, columns}, dtype);
+            std::memcpy(raw.data<uint8_t>(), data, raw.nbytes());
+            // The resident loader casts FP16 groups to BF16 on the GPU.
+            return vf::ingest_tensor(std::move(raw));
+        };
+        w.tensors.insert_or_assign(key + ".weight", part(0, mx::uint32, packed_cols));
+        w.tensors.insert_or_assign(key + ".scales", part(1, group_dtype, groups));
+        w.tensors.insert_or_assign(key + ".biases", part(2, group_dtype, groups));
+        w.overrides.insert_or_assign(key, Quant{group_size, bits});
+    }
+    layer.hash = ple_detail::read_hash_tables(w, emb_prefix, rows);
+    layer.source = ple_detail::MappedSource{&layer, size_t(rows), streamed_pack, width, group_size, bits,
+                                            nullptr, std::nullopt, f16_scales};
+}
+
+// Streams `tokens` once whole and once as a 2-token decode step from the same history, and
+// checks both against the resident rows.
+void check_streamed_rows(const Weights& w, const StreamedLayer& layer, std::span<const uint32_t> tokens,
+                         const char* label) {
+    constexpr uint32_t eos = 248044;
+    const std::array<uint32_t, 2> start{eos, 31};
+    auto resident_history = start;
+    auto resident = ple_detail::embeddings(w, layer.shard_prefix, tokens, eos, layer.hash, resident_history);
+    auto bulk_history = start;
+    auto bulk = ple_detail::mapped_embeddings(layer.source, tokens, eos, layer.hash, bulk_history);
+    auto pair_history = start;
+    auto pair = ple_detail::mapped_embeddings(layer.source, tokens.first(2), eos, layer.hash, pair_history);
+    auto one_history = start;
+    auto one = ple_detail::mapped_embeddings(layer.source, tokens.first(1), eos, layer.hash, one_history);
+    const int width = ple_detail::heads * layer.width;
+    const auto bulk_pair = mx::slice(bulk, {0, 0}, {2, width});
+    const auto resident_pair = mx::slice(resident, {0, 0}, {2, width});
+    const auto resident_one = mx::slice(resident, {0, 0}, {1, width});
+    const auto diff = bitwise_mismatches(bulk, resident) + bitwise_mismatches(pair, bulk_pair) +
+                      bitwise_mismatches(pair, resident_pair) + bitwise_mismatches(one, resident_one);
+    check(bulk.dtype() == mx::bfloat16 && pair.dtype() == mx::bfloat16, label);
+    check(diff == 0, label);
+    check(bulk_history == resident_history && pair_history == std::array<uint32_t, 2>{tokens[0], tokens[1]},
+          label);
+    std::printf("%s %s, %llu values differ\n", diff == 0 ? "PASS" : "FAIL", label,
+                static_cast<unsigned long long>(diff));
+}
+
+void test_streamed_affine_groups() {
+    const std::array<uint32_t, 3> tokens{101, 248044, 7};
+    for (const int width : {128, 160}) {
+        for (const int group_size : {32, 64, 128}) {
+            if (width % group_size != 0) {
+                continue;
+            }
+            for (const int bits : {2, 3, 4, 5, 6, 8}) {
+                Weights w;
+                StreamedLayer layer;
+                add_streamed_layer(w, layer, "language_model.model.layers.0", width, group_size, bits, true,
+                                   uint32_t(width * 1000 + group_size * 10 + bits));
+                const auto label = "streamed FP16 groups width " + std::to_string(width) + " g" +
+                                   std::to_string(group_size) + " " + std::to_string(bits) +
+                                   "-bit: 2-token CPU rounding, 3-token GPU cast and resident rows";
+                check_streamed_rows(w, layer, tokens, label.c_str());
+            }
+        }
+    }
+}
+
+// One model whose layers stream FP16 and BF16 groups side by side.
+void test_streamed_layers_with_mixed_group_dtypes() {
+    Weights w;
+    StreamedLayer f16_layer;
+    StreamedLayer bf16_layer;
+    add_streamed_layer(w, f16_layer, "language_model.model.layers.1", 128, 32, 8, true, 77);
+    add_streamed_layer(w, bf16_layer, "language_model.model.layers.2", 128, 32, 8, false, 78);
+    const std::array<uint32_t, 5> tokens{248044, 19, 23, 19, 23};
+    check_streamed_rows(w, f16_layer, tokens, "two layers: FP16 groups layer");
+    check_streamed_rows(w, bf16_layer, tokens, "two layers: BF16 groups layer");
+}
+
 // Legacy 2-row path in native/ple.hpp + text.cpp (2x packed_singleton + concat).
 Array legacy_pair_prepare(const Weights& w, const std::string& ple_prefix,
                           std::span<const uint32_t> ids, uint32_t eos, PleCache& cache) {
@@ -607,6 +782,9 @@ int main(int argc, char** argv) {
                                PleLayerConfig{4, 32, 16, mx::bfloat16, true, 5}, 505);
     test_fallbacks();
     test_verify_flash_mtp2_simulation();
+    test_f16_to_bf16_matches_gpu_cast();
+    test_streamed_affine_groups();
+    test_streamed_layers_with_mixed_group_dtypes();
 
     if (bench) {
         run_bench();

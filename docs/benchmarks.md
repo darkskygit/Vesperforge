@@ -885,6 +885,59 @@ tests in `tools/`), and all 25 Rust release test suites under `-D warnings`.
   `1,921.7 tok/s` prefill and `89.53 tok/s` union decode (`89.72` timed active,
   `185.55 GiB`, lane 0 digest matches `W=1`).
 
+## Vectorized GLM transition-band indexer and FP16/multi-bit PLE streaming (`0.0.12`)
+
+All measurements below ran on the final `0.0.12` release binary (`sha256: ccf9bf90bdc660f7572c43d9aee7f75bb1fb7186dbf441f666d72b839142df50`)
+with `0.0 MiB` swap delta per run (`-16.0 MiB` net host swap across the full
+verification sweep) and `oMLX` healthy before and after.
+
+- **`GLM-5.3-Flash` vectorized transition-band sparse indexer (`native/glm53.hpp`):**
+  Batching short-context (`past < 8192`) sparse indexer scoring in a single
+  tiled launch removes per-8-row dispatch overhead on early prefill chunks
+  while matching stock exact scores bit for bit (`0 ULP` in
+  `tests/native_glm_cohort_prefill.cpp` up to `4096` rows). On natural
+  turn-boundary engineering sessions on Apple M5 Ultra (`256 GiB`):
+
+| Context | W | Prompt tokens | Prefill tok/s | TG union (timed active) | Peak GiB | Lane 0 digest |
+| --- | --: | --- | --: | --: | --: | --- |
+| 8K | 1 | `6,980` | **1,815.0** (`+12.3%` vs `0.0.10`) | 72.46 (72.47) | 176.49 | `40ac5934ce9bc3b4` |
+| 32K | 1 | `32,594` | **1,951.3** (`+6.7%` vs `0.0.10`) | 70.02 (70.03) | 176.60 | `36b8f06d56c196c2` |
+| 64K | 1 | `65,632` | **1,969.5** (`+2.3%` vs `0.0.10`) | 67.49 (67.50) | 177.11 | `3b4a97454db44b0a` |
+| 128K | 1 | `130,914` | **1,940.4** (`+1.3%` vs `0.0.10`) | 68.05 (68.06) | 177.90 | `afcaf10b99d2d352` |
+| 200K | 1 | `197,774` | **1,906.3** (`+1.7%` vs `0.0.10`) | 64.76 (64.77) | 178.89 | `06406759e6fe6139` |
+| 200K | 4 | `197,774 / 180,672 / 194,868 / 187,052` | **1,936.1** (`+0.8%` vs `0.0.10`) | **96.52** (96.94) | 185.70 | `06406759e6fe6139` (`W=1` match) |
+
+- **SafeTensors `FP16` and multi-bit affine PLE SSD (`F_NOCACHE`) streaming (`src/ple.rs`, `native/ple.hpp`):**
+  SafeTensors PLE streaming now accepts all divisible affine layouts
+  (`2/3/4/5/6/8`-bit x `g32/g64/g128`) with either `BF16` or `FP16` group
+  scales/biases, with per-layer dtype latching across shards and exact
+  `FP16 -> BF16` round-to-nearest-even conversion (`65,536/65,536` bit patterns
+  and `24/24` streamed layouts verified `0` diff against GPU `mx::astype` in
+  `tests/native_flash_ple.cpp`, plus partial-layer streaming verified `0 ULP`
+  in `tests/native_engram_stream.cpp`).
+  - **Apple M5 Max (`64 GiB`, Hugging Face `chimpanzeetaxidriver/Qwen4-35B-A3B-oQ4e-fp16-mtp`, `F16` scales, short prompt, `64` tokens, `--precision exact`):**
+    `VESPERFORGE_ENGRAM_STREAM=never` (`33.26 GiB` physical peak, `32.33 GiB`
+    MLX peak, `ple_packed_decode_calls=63`) vs `always` (`21.41 GiB` physical
+    peak, **`-11.85 GiB`**, `20.59 GiB` MLX peak, **`-11.74 GiB`**,
+    `ple_packed_decode_calls=0`, `0.0 MiB` swap) matched all `64/64` raw `u32`
+    token IDs identically (`sha256: 3a496191cf2a4142`).
+  - **Apple M5 Ultra (`256 GiB`, `Qwen4-35B-A3B` `BF16` 4-bit PLE, short prompt, `64` tokens, `--precision exact`):**
+    `never` (`33.43 GiB` physical peak, `32.52 GiB` MLX peak,
+    `ple_packed_decode_calls=63`) vs `always` (`21.57 GiB` physical peak,
+    **`-11.86 GiB`**, `20.59 GiB` MLX peak, **`-11.93 GiB`**,
+    `ple_packed_decode_calls=0`, `0.0 MiB` swap) matched all `64/64` raw `u32`
+    token IDs identically.
+
+- **Unified five-family `4/4`-lane `--precision exact` raw `u32` Gate 2 (`0.0.12` final binary, `0.0 MiB` swap delta):**
+  All `20/20` lanes (`128` generated tokens per lane, `2,560` raw `u32` token
+  IDs total) matched their separate `W=1` raw `u32` token ID sequences
+  identically on the final `0.0.12` binary:
+  - `Qwen4-35B-A3B`: `W=4` `201.39` union (`212.34` timed active, `ticks=[0, 254, 127, 0, 0]`, `34.85 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-Flash-Next`: `W=4` `148.75` union (`174.55` timed active, `ticks=[0, 20, 24, 0, 110]`, `100.50 GiB`), `4/4` raw `u32` match.
+  - `Qwen3.8-27B`: `W=4` `90.05` union (`97.37` timed active, `ticks=[0, 8, 12, 0, 119]`, `17.39 GiB`), `4/4` raw `u32` match.
+  - `GLM-5.3-Flash`: `W=4` `63.13` union (`67.94` timed active, `ticks=[0, 254, 127, 0, 0]`, `172.42 GiB`), `4/4` raw `u32` match.
+  - `DeepSeek-V4.1-Flash`: `W=4` `61.21` union (`84.43` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.72 GiB`), `4/4` raw `u32` match.
+
 ## Third-party attribution
 
 Vesperforge links unmodified Apple MLX (`0.32.5`, MIT) and adapts select Metal

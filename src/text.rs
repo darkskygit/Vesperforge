@@ -1766,6 +1766,7 @@ impl TextModel {
                     binding.group_size,
                     binding.bits,
                     binding.gguf_encoding.map_or(u32::MAX, |encoding| encoding as u32),
+                    binding.f16_scales,
                     binding.pack,
                     binding.prefetch,
                     active,
@@ -4673,6 +4674,7 @@ unsafe extern "C" {
         group_size: c_int,
         bits: c_int,
         gguf_encoding: u32,
+        f16_scales: bool,
         pack: ple::PackRows,
         prefetch: ple::PrefetchRows,
         active: bool,
@@ -5546,7 +5548,7 @@ mod tests {
         use crate::engram_stream::EngramStreamBuilder;
         let (path, names, expected_bytes) = (&checkpoint.table, &checkpoint.names, checkpoint.bytes);
         let mut builder = EngramStreamBuilder::new(1 << 20);
-        let mut loader = ple::Loader::new(ple::Layout::Q4G32Width128);
+        let mut loader = ple::Loader::new(ple::Layout::for_geometry(128, 32, 4).unwrap());
         let prefix = ple::prefix(1);
         let pinned = || source.shard(path).cloned();
         assert!(loader.indexed(ple::indexed_names(&prefix, names), pinned, builder.files_mut()).unwrap());
@@ -5976,7 +5978,7 @@ mod tests {
         let q4_quant = Quantization::from_config(&q4_uniform).unwrap();
         let q4_plan = q4_cfg.layer_plan(q4_cfg.family().unwrap()).unwrap();
         let q4_ple = ple::eligible_layers(&q4_plan, q4_cfg.text_config.flash.ple_head_width(), &q4_quant);
-        let q4_entries = ple_entries(&ple::prefix(1), ple::Layout::Q4G32Width128, 11);
+        let q4_entries = ple_entries(&ple::prefix(1), ple::Layout::for_geometry(128, 32, 4).unwrap(), 11);
         let q4_refs: Vec<(&str, &str, &[usize], usize)> = q4_entries
             .iter()
             .map(|(n, d, s, rb)| (n.as_str(), *d, s.as_slice(), *rb))
@@ -6079,7 +6081,7 @@ mod tests {
                 .into(),
         );
         fs::write(fn_dir.0.join("config.json"), serde_json::to_vec(&fn_raw).unwrap()).unwrap();
-        let fn_entries = ple_entries(&ple::prefix(1), ple::Layout::Q4G32Width160, 7);
+        let fn_entries = ple_entries(&ple::prefix(1), ple::Layout::for_geometry(160, 32, 4).unwrap(), 7);
         let fn_refs: Vec<(&str, &str, &[usize], usize)> = fn_entries
             .iter()
             .map(|(n, d, s, rb)| (n.as_str(), *d, s.as_slice(), *rb))

@@ -1362,23 +1362,27 @@ inline Array pool_scores(const Array& q, const Array& weights, const Array& bank
     return mx::sum(mx::maximum(dots,Array(0.0f)) * weight,0);
 }
 
-inline Array select(const Array& q, const Array& weights, const Array& bank,
-                    int past, int rows, int context) {
-    const int pools = bank.shape(0);
+inline Array select_from_scores(Array scores, int past, int rows, int context) {
+    const int pools = scores.shape(1);
     const int top = std::min(pools, pool_budget);
-    auto end = mx::arange(past+1, past+rows+1, mx::int32);
+    auto end = mx::arange(past + 1, past + rows + 1, mx::int32);
     auto complete = mx::floor_divide(end, Array(pool_width));
     auto range = mx::arange(pools, mx::int32);
-    auto visible = range < mx::expand_dims(complete,1);
+    auto visible = range < mx::expand_dims(complete, 1);
+    scores = mx::where(visible, scores, Array(-std::numeric_limits<float>::infinity(), scores.dtype()));
+    auto chosen = columns(mx::argpartition(-scores, top - 1, -1), 0, top);
+    auto valid = mx::take_along_axis(visible, chosen, 1);
+    auto ids = expand_pool_indices(std::move(chosen), valid, end, complete, pools, top, rows, context);
+    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
+    return ids;
+}
+
+inline Array select(const Array& q, const Array& weights, const Array& bank,
+                    int past, int rows, int context) {
     // Serving accumulates the dots and head scores in FP32, then rounds each pool score once.
     auto scores = mx::astype(pool_scores(q, weights, bank), q.dtype());
     glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
-    scores = mx::where(visible,scores,Array(-std::numeric_limits<float>::infinity(),scores.dtype()));
-    auto chosen = columns(mx::argpartition(-scores,top-1,-1),0,top);
-    auto valid = mx::take_along_axis(visible,chosen,1);
-    auto ids = expand_pool_indices(std::move(chosen),valid,end,complete,pools,top,rows,context);
-    glm_prefill_phases::charge(glm_prefill_phases::mla_radix, ids);
-    return ids;
+    return select_from_scores(std::move(scores), past, rows, context);
 }
 
 // Short-query scoring uses the oMLX GLM5-Next 8x8 FP32 SIMD-group tiling
@@ -1952,9 +1956,7 @@ inline thread_local ShortSelectCounts short_select_counts;
 // Off by default: on M5 the stock tiled scores of some bank widths differ
 // from the batched kernel in rare rows, so the stock path stays the default.
 inline bool short_select_requested() {
-    static const bool requested =
-        glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_SHORT_SELECT", false);
-    return requested;
+    return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_SHORT_SELECT", false);
 }
 
 template <class Tiled>
@@ -2009,6 +2011,14 @@ inline Array short_select(const Array& index_q, const Array& weights, const Arra
     return fast;
 }
 
+// Batch the transition-band (past < 8192) selector across all segment rows
+// instead of looping over 8-row slices. Set VESPERFORGE_GLM_SHORT_TILED_BATCH=0
+// for the stock 8-row loop.
+inline bool short_tiled_batch_requested() {
+    const auto* flag = std::getenv("VESPERFORGE_GLM_SHORT_TILED_BATCH");
+    return !flag || std::string_view(flag) != "0";
+}
+
 inline Array indexed_prefill(const Array& embedded, const Array& latent, const Array& index_q,
                              const Array& weights, const Array& pool_bank, int past,
                              bool compact_selector, int capacity_pools = 0) {
@@ -2030,19 +2040,35 @@ inline Array indexed_prefill(const Array& embedded, const Array& latent, const A
     }
     auto bank = fp32(pool_bank);
     glm_prefill_phases::charge(glm_prefill_phases::mla_score, bank);
-    auto tiled = [&] {
+    const int context = latent.shape(0);
+    auto tiled_loop = [&] {
         std::vector<Array> indices;
-        indices.reserve((rows+selector_tile-1)/selector_tile);
-        for (int start=0; start<rows; start+=selector_tile) {
+        indices.reserve((rows + selector_tile - 1) / selector_tile);
+        for (int start = 0; start < rows; start += selector_tile) {
             const int end = std::min(rows, start + selector_tile);
-            auto query = mx::slice(index_q,{start,0,0},{end,index_heads,index_dim});
-            indices.push_back(select(query,row_slice(weights,start,end),bank,past+start,end-start,latent.shape(0)));
+            auto query = mx::slice(index_q, {start, 0, 0}, {end, index_heads, index_dim});
+            indices.push_back(select(query, row_slice(weights, start, end), bank,
+                                     past + start, end - start, context));
         }
         indexed_prefill_counts.selector_tiles += indices.size();
-        return mx::concatenate(indices,0);
+        return mx::concatenate(indices, 0);
+    };
+    auto tiled = [&] {
+        if (rows <= selector_tile || !short_tiled_batch_requested()) {
+            return tiled_loop();
+        }
+        auto scores = mx::astype(pool_scores(index_q, weights, bank), index_q.dtype());
+        glm_prefill_phases::charge(glm_prefill_phases::mla_score, scores);
+        ++indexed_prefill_counts.selector_tiles;
+        if (auto fast = glm_prefill_select::try_select(
+                mx::negative(scores), past, rows, bank.shape(0), pool_width, pool_budget, context)) {
+            glm_prefill_phases::charge(glm_prefill_phases::mla_radix, *fast);
+            return *fast;
+        }
+        return select_from_scores(std::move(scores), past, rows, context);
     };
     // Keep the stock indexer tile shape. One device-side attention consumes all selected rows.
-    auto ids = short_select(index_q, weights, bank, past, latent.shape(0), tiled);
+    auto ids = short_select(index_q, weights, bank, past, context, tiled);
     auto out = glm_sparse_nax::attention(embedded,latent,ids,past,0.0625f);
     glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
     return out;

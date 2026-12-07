@@ -296,6 +296,10 @@ inline std::optional<RouteMaps> route_maps(const Array& ids, int experts) {
                 static const bool ok = qualify(256, 4097, 8);
                 return ok;
             }
+            case 288: {
+                static const bool ok = qualify(288, 4097, active_experts);
+                return ok;
+            }
             case 512: {
                 static const bool ok = qualify(512, 8193, 10);
                 return ok;

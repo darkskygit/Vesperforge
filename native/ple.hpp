@@ -513,9 +513,21 @@ struct MappedSource {
     int bits = 4;
     PrefetchRows prefetch = nullptr;
     std::optional<gguf::Encoding> gguf_encoding;
+    // Affine scales and biases are FP16 on disk. Kernels read BF16, as after `ingest_tensor`.
+    bool f16_scales = false;
 
     explicit operator bool() const { return pack != nullptr; }
 };
+
+// Rounds one FP16 value to the nearest BF16, ties to even, as `mx::astype` does on the GPU.
+// Every NaN becomes the canonical quiet NaN 0x7fc0, which is what MLX produces.
+inline uint16_t f16_to_bf16_rne(uint16_t half) {
+    const auto bits = std::bit_cast<uint32_t>(static_cast<float>(std::bit_cast<_Float16>(half)));
+    if ((bits & 0x7fffffffu) > 0x7f800000u) {
+        return 0x7fc0;
+    }
+    return static_cast<uint16_t>((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
 
 inline thread_local uint64_t mapped_calls = 0;
 
@@ -574,19 +586,34 @@ inline Array mapped_embeddings(const MappedSource& source, std::span<const uint3
         return mx::reshape(iq4_nl::dequantize_rows(packed),
                            {static_cast<int>(tokens.size()), heads * head_width});
     }
-    if (bits != 4 || (group_size != 32 && group_size != 64) || head_width % group_size != 0) {
+    if ((bits < 2 || bits > 6) && bits != 8) {
+        throw std::runtime_error("unsupported mapped PLE affine bit width");
+    }
+    if ((group_size != 32 && group_size != 64 && group_size != 128) ||
+        head_width % group_size != 0 || head_width * bits % 32 != 0) {
         throw std::runtime_error("unsupported mapped PLE affine layout");
     }
     const int packed_width = head_width * bits / 32;
     const int groups = head_width / group_size;
+    // Decode rounds the few FP16 values on the CPU in place. Prefill casts them on the GPU.
+    const bool host_round = source.f16_scales && tokens.size() <= 2;
+    const auto group_dtype = source.f16_scales && !host_round ? mx::float16 : mx::bfloat16;
 
     Array packed(mx::allocator::malloc(size_t(positions) * packed_width * sizeof(uint32_t)),
                  {positions, packed_width}, mx::uint32);
     Array scales(mx::allocator::malloc(size_t(positions) * groups * sizeof(uint16_t)),
-                 {positions, groups}, mx::bfloat16);
+                 {positions, groups}, group_dtype);
     Array biases(mx::allocator::malloc(size_t(positions) * groups * sizeof(uint16_t)),
-                 {positions, groups}, mx::bfloat16);
+                 {positions, groups}, group_dtype);
     pack(packed.data<uint8_t>(), scales.data<uint8_t>(), biases.data<uint8_t>());
+    if (host_round) {
+        for (auto* values : {scales.data<uint16_t>(), biases.data<uint16_t>()}) {
+            std::transform(values, values + size_t(positions) * groups, values, f16_to_bf16_rne);
+        }
+    } else if (source.f16_scales) {
+        scales = mx::astype(scales, mx::bfloat16);
+        biases = mx::astype(biases, mx::bfloat16);
+    }
     return mx::reshape(mx::dequantize(packed, scales, biases, group_size, bits),
                        {static_cast<int>(tokens.size()), heads * head_width});
 }

@@ -658,6 +658,11 @@ public:
         auto* lib = library(d, q.dtype());
         auto* score = d.get_kernel("prefill_score", lib);
         auto* select = d.get_kernel("prefill_candidates", lib);
+        if (score->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(prefill_score_threads) ||
+            select->maxTotalThreadsPerThreadgroup() < static_cast<size_t>(threads)) {
+            throw std::runtime_error(
+                "QSA prefill candidates pipeline maxTotalThreadsPerThreadgroup is below dispatch size");
+        }
         auto& encoder = mx::metal::get_command_encoder(stream());
         Array scratch({band_rows, width}, mx::float32, nullptr, {});
         scratch.set_data(mx::allocator::malloc(scratch.nbytes()));

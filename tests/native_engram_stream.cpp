@@ -308,7 +308,7 @@ void test_iq4_nl_streamed_embeddings() {
         mx::eval(bulk_ref);
         const auto resident_bytes = static_cast<uint64_t>(shards) * rows * row_bytes;
         vf_text_set_ple_stream_layer(&model, 0, &table, rows, width, 0, 0, static_cast<uint32_t>(encoding),
-                                     nocache_ple_pack, nullptr, false);
+                                     false, nocache_ple_pack, nullptr, false);
         char error[256]{};
         uint64_t freed = 0;
         CHECK(vf_text_evict_resident_tables(&model, &freed, error, sizeof(error)) == 0 &&
@@ -383,7 +383,8 @@ void test_affine_gguf_streamed_embeddings() {
 }
 
 uint64_t add_ple_layer(Weights& w, const std::string& prefix, const Geo& g, int group_size,
-                       uint64_t seed, NocacheBacking* backing, NocachePleTable* stream_out) {
+                       uint64_t seed, NocacheBacking* backing, NocachePleTable* stream_out,
+                       bool f16_scales) {
     const auto ple = prefix + ".ple.";
     const int width = 4 * g.hidden;
     affine(w, ple + "key_proj", {width, g.hidden}, 64, 8, seed);
@@ -419,8 +420,16 @@ uint64_t add_ple_layer(Weights& w, const std::string& prefix, const Geo& g, int 
         const auto name = embedding + ".ngram_embedding.shards." + std::to_string(shard);
         affine(w, name, {shard_rows, g.ple_width}, group_size, 4, seed + 100 + shard, 0.5f);
         const auto& wt = w.get(name + ".weight");
-        const auto& st = w.get(name + ".scales");
-        const auto& bt = w.get(name + ".biases");
+        auto st = w.get(name + ".scales");
+        auto bt = w.get(name + ".biases");
+        if (f16_scales) {
+            // The file keeps FP16 groups. The resident load casts them to BF16.
+            st = mx::astype(st, mx::float16);
+            bt = mx::astype(bt, mx::float16);
+            mx::eval(st, bt);
+            w.tensors.insert_or_assign(name + ".scales", vf::ingest_tensor(st));
+            w.tensors.insert_or_assign(name + ".biases", vf::ingest_tensor(bt));
+        }
         total_bytes += wt.nbytes() + st.nbytes() + bt.nbytes();
         if (backing && stream_out) {
             stream_out->offsets[static_cast<size_t>(shard)] = {
@@ -445,10 +454,21 @@ void mtp_head(Weights& w, const Geo& g, uint64_t seed) {
     moe_layer(w, "mtp.layers.0", g, seed + 60);
 }
 
+// Which PLE layers bind a disk stream, and how.
+struct PleStreams {
+    std::span<const int> layers;
+    bool f16_scales = false;
+    bool active = false;
+};
+
+// `ple_bytes_out` receives the resident bytes of the streamed layers.
 void build_flash_model(vf::Model& model, const Geo& g, std::span<const int> ple_layers,
                        int ple_group_size, NocacheBacking* backing,
                        std::vector<std::unique_ptr<NocachePleTable>>* tables_out,
-                       uint64_t* ple_bytes_out) {
+                       uint64_t* ple_bytes_out, PleStreams streams = {}) {
+    if (streams.layers.empty()) {
+        streams.layers = ple_layers;
+    }
     model.eos = eos_token;
     model.top_k = g.top_k;
     model.normalize_top_k = true;
@@ -481,14 +501,18 @@ void build_flash_model(vf::Model& model, const Geo& g, std::span<const int> ple_
         }
         if (has_ple) {
             std::unique_ptr<NocachePleTable> table;
-            if (backing && tables_out) {
+            if (backing && tables_out &&
+                std::find(streams.layers.begin(), streams.layers.end(), i) != streams.layers.end()) {
                 table = std::make_unique<NocachePleTable>();
             }
-            ple_bytes += add_ple_layer(w, prefix, g, ple_group_size, seed + 40, backing, table.get());
+            const auto bytes = add_ple_layer(w, prefix, g, ple_group_size, seed + 40, backing, table.get(),
+                                             streams.f16_scales);
             if (table) {
+                ple_bytes += bytes;
                 vf_text_set_ple_stream_layer(&model, static_cast<size_t>(i), table.get(),
                                              table->shard_rows, g.ple_width, ple_group_size, 4, UINT32_MAX,
-                                             nocache_ple_pack, nocache_ple_prefetch, false);
+                                             streams.f16_scales, nocache_ple_pack, nocache_ple_prefetch,
+                                             streams.active);
                 tables_out->push_back(std::move(table));
             }
         }
@@ -678,6 +702,80 @@ void test_mid_run_ple_eviction(int ple_group_size, std::span<const int> ple_laye
     }
 }
 
+// Layer 1 streams FP16 groups from disk and layer 2 stays resident. Neither layer may read
+// the other's table, and eviction must free only the streamed layer.
+void test_partial_ple_streaming(bool active) {
+    const char* label = active ? "streamed at load" : "evicted mid-run";
+    std::printf("== Partial PLE streaming, one streamed and one resident layer (%s)\n", label);
+    const std::array<int, 2> ple_layers{1, 2};
+    const std::array<int, 1> streamed{1};
+    auto control = std::make_unique<vf::Model>(false, false);
+    auto subject = std::make_unique<vf::Model>(false, false);
+    NocacheBacking backing;
+    std::vector<std::unique_ptr<NocachePleTable>> tables;
+    uint64_t streamed_bytes = 0;
+    build_flash_model(*control, a3b_geo, ple_layers, 32, nullptr, nullptr, nullptr, {streamed, true, false});
+    build_flash_model(*subject, a3b_geo, ple_layers, 32, &backing, &tables, &streamed_bytes,
+                      {streamed, true, active});
+    const auto resident_key = subject->layers[2].prefix + ".ple.ple_embedding.ngram_embedding.shards.0.weight";
+    CHECK(streamed_bytes > 0 && vf_text_resident_table_bytes(subject.get()) == streamed_bytes,
+          "%s: resident table bytes must count only the streamed layer", label);
+    CHECK(bool(subject->ple_source(1)) == active && !subject->ple_source(2),
+          "%s: stream sources before eviction", label);
+
+    std::vector<uint32_t> prompt(64);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<uint32_t>((i * 37 + 11) % 248000);
+    }
+    vf::Session ctrl(*control, 1024);
+    vf::Session subj(*subject, 1024);
+    ctrl.flash_mtp.emplace(1024);
+    subj.flash_mtp.emplace(1024);
+    std::vector<float> logits_c(vf::vocabulary), logits_e(vf::vocabulary);
+    uint32_t next_c = 0, next_e = 0;
+    int32_t pos = 0;
+    const auto compare = [&](const char* phase) {
+        CHECK(next_c == next_e && std::memcmp(logits_c.data(), logits_e.data(),
+                                              logits_c.size() * sizeof(float)) == 0,
+              "%s: %s logits differ at 0-ULP", label, phase);
+    };
+    const auto decode = [&](const char* phase) {
+        for (int step = 0; step < 2; ++step, ++pos) {
+            const int32_t p3[3]{pos, pos, pos};
+            vf::forward(ctrl, {&next_c, 1}, p3, {}, logits_c, vf::vocabulary, &next_c, true);
+            vf::forward(subj, {&next_e, 1}, p3, {}, logits_e, vf::vocabulary, &next_e, true);
+            compare(phase);
+        }
+    };
+    run_prefill_chunk(ctrl, prompt, pos, logits_c, next_c);
+    run_prefill_chunk(subj, prompt, pos, logits_e, next_e);
+    pos += static_cast<int32_t>(prompt.size());
+    compare("first prefill");
+    decode("first decode");
+
+    if (!active) {
+        uint64_t freed = 0;
+        char err[256]{};
+        CHECK(vf_text_evict_resident_tables(subject.get(), &freed, err, sizeof(err)) == 0,
+              "%s: eviction failed: %s", label, err);
+        CHECK(freed == streamed_bytes && vf_text_resident_table_bytes(subject.get()) == 0,
+              "%s: eviction must free exactly the streamed layer", label);
+        CHECK(bool(subject->ple_source(1)) && !subject->ple_source(2),
+              "%s: stream sources after eviction", label);
+    }
+    CHECK(subject->weights.has(resident_key), "%s: the resident layer lost its table", label);
+
+    for (auto& token : prompt) {
+        token = (token * 7 + 3) % 248000;
+    }
+    run_prefill_chunk(ctrl, prompt, pos, logits_c, next_c);
+    run_prefill_chunk(subj, prompt, pos, logits_e, next_e);
+    pos += static_cast<int32_t>(prompt.size());
+    compare("second prefill");
+    decode("second decode");
+    CHECK(tables[0]->pack_calls > 0, "%s: the streamed layer never read its table", label);
+}
+
 struct NocacheGlmSource {
     const NocacheBacking* backing = nullptr;
     uint64_t w_off = 0;
@@ -768,6 +866,8 @@ int main() {
     test_affine_gguf_streamed_embeddings();
     test_mid_run_ple_eviction(32, single_ple, "Q4_g32 single PLE");
     test_mid_run_ple_eviction(64, multi_ple, "Q4_g64 multi-layer Engram");
+    test_partial_ple_streaming(false);
+    test_partial_ple_streaming(true);
     test_glm_embed_mid_run_eviction();
     if (failures == 0) {
         std::printf("PASS: all Engram/PLE and GLM streaming + live eviction checks passed at 0-ULP\n");

@@ -225,14 +225,14 @@ const DSV41_ULTRA_SCALING = {
 
 const GLM_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 8K to 200K single-session stops and 200K four-session stop reflect the 0.0.10 staged pool-key indexer build, while the 8K to 128K four-session stops carry forward 0.0.8 measurements.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 8K to 200K single-session stops and 200K four-session stop reflect the 0.0.12 vectorized transition-band sparse indexer build, while the 8K to 128K four-session stops carry forward 0.0.8 measurements.",
   1: {
     vf: [
-      { ctx: "8K", prefill: 1616.4, decode: 72.5, memory: 176.7 },
-      { ctx: "32K", prefill: 1828.5, decode: 69.7, memory: 176.9 },
-      { ctx: "64K", prefill: 1925.5, decode: 67.5, memory: 176.8 },
-      { ctx: "128K", prefill: 1916.4, decode: 66.5, memory: 177.7 },
-      { ctx: "200K", prefill: 1874.4, decode: 64.6, memory: 178.6 },
+      { ctx: "8K", prefill: 1815.0, decode: 72.5, memory: 176.5 },
+      { ctx: "32K", prefill: 1951.3, decode: 70.0, memory: 176.6 },
+      { ctx: "64K", prefill: 1969.5, decode: 67.5, memory: 177.1 },
+      { ctx: "128K", prefill: 1940.4, decode: 68.1, memory: 177.9 },
+      { ctx: "200K", prefill: 1906.3, decode: 64.8, memory: 178.9 },
     ],
     omlx: [
       { ctx: "8K", prefill: 2030.0, decode: 60.0, memory: 180.2 },
@@ -248,7 +248,7 @@ const GLM_ULTRA_SCALING = {
       { ctx: "32K", prefill: 1937.7, decode: 104.4, memory: 177.9 },
       { ctx: "64K", prefill: 1951.0, decode: 103.3, memory: 179.4 },
       { ctx: "128K", prefill: 1933.6, decode: 103.4, memory: 182.6 },
-      { ctx: "200K", prefill: 1921.7, decode: 89.5, memory: 185.6 },
+      { ctx: "200K", prefill: 1936.1, decode: 96.5, memory: 185.7 },
     ],
     omlx: [
       { ctx: "8K", prefill: 1553.3, decode: 40.3, memory: 180.2 },

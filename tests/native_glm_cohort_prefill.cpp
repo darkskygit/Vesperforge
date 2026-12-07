@@ -498,9 +498,56 @@ void test_dense() {
 
 void test_select() {
     using namespace vf::glm53;
+    struct Case { int rows, past; };
+
+    // Transition-band indexed_prefill vectorization (VESPERFORGE_GLM_SHORT_TILED_BATCH)
+    // vs the stock 8-row selector loop, including tie-break pools and full attention output.
+    for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 4096},
+                         Case{4096, 4096}, Case{1024, 7168}, Case{16, 8191}}) {
+        const int context = c.past + c.rows;
+        const int pools = context / pool_width;
+        auto embedded = random_array({heads, c.rows, rank}, 21 + c.past);
+        auto latent = random_array({context, rank}, 22 + c.past);
+        auto q = random_array({c.rows, index_heads, index_dim}, 23 + c.past);
+        auto weights = random_array({c.rows, index_heads}, 24 + c.past, mx::bfloat16, 0.1f);
+        auto bank = random_array({pools, index_dim}, 25 + c.past, mx::bfloat16, 1.f);
+        bank = mx::where(mx::expand_dims(mx::arange(pools) % 5 == 2, 1),
+                         Array(0.f, mx::bfloat16), bank);
+        mx::eval(embedded, latent, q, weights, bank);
+
+        auto run_indexed = [&](const char* batch, const char* fast_sel) {
+            setenv("VESPERFORGE_GLM_SHORT_TILED_BATCH", batch, 1);
+            setenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT", fast_sel, 1);
+            indexed_prefill_counts = {};
+            return indexed_prefill(embedded, latent, q, weights, bank, c.past, false);
+        };
+        auto stock = run_indexed("0", "1");
+        const auto stock_tiles = indexed_prefill_counts.selector_tiles;
+        auto batched_radix = run_indexed("1", "1");
+        const auto radix_tiles = indexed_prefill_counts.selector_tiles;
+        auto batched_argp = run_indexed("1", "0");
+        const auto argp_tiles = indexed_prefill_counts.selector_tiles;
+        mx::eval(stock, batched_radix, batched_argp);
+        const int radix_diff = count_differences(batched_radix, stock);
+        const int argp_diff = count_differences(batched_argp, stock);
+        check(stock_tiles == static_cast<uint64_t>((c.rows + 7) / 8) &&
+              radix_tiles == 1 && argp_tiles == 1,
+              "C6 transition-band tile count mismatch");
+        check(radix_diff == 0 && argp_diff == 0,
+              "C6 transition-band indexed_prefill output changed");
+        const double stock_ms = median_ms([&] { mx::eval(run_indexed("0", "1")); }, 3);
+        const double radix_ms = median_ms([&] { mx::eval(run_indexed("1", "1")); }, 5);
+        const double argp_ms = median_ms([&] { mx::eval(run_indexed("1", "0")); }, 5);
+        std::cout << "C6 transition rows=" << c.rows << " past=" << c.past << " pools=" << pools
+                  << " radix_diff=" << radix_diff << " argp_diff=" << argp_diff
+                  << " stock_8row_ms=" << stock_ms << " batch_radix_ms=" << radix_ms
+                  << " batch_argp_ms=" << argp_ms << std::endl;
+    }
+    unsetenv("VESPERFORGE_GLM_SHORT_TILED_BATCH");
+    unsetenv("VESPERFORGE_GLM_PREFILL_FAST_SELECT");
+
     // The batched selector is opt-in; this test exercises it.
     setenv("VESPERFORGE_GLM_PREFILL_SHORT_SELECT", "1", 0);
-    struct Case { int rows, past; };
     for (const auto c : {Case{1024, 1500}, Case{1024, 3072}, Case{1024, 7168}, Case{142, 7000},
                          Case{8, 2041}}) {
         const int context = c.past + c.rows;

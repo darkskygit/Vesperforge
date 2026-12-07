@@ -98,8 +98,8 @@ layouts match. Pass `--quant-cache DIR` (or `quant_cache_dir` in
 Apple M5 Ultra, 256 GiB. Fast-prefill models (`Qwen4-35B-A3B` and
 `Qwen3.8-Flash-Next`) are measured at their full 1M-token context window on
 real multi-turn engineering sessions (`1,040,000` and `998,000` tokens per
-stream). `GLM-5.3-Flash` and `Qwen3.8-27B` are measured on 200K-token real
-engineering sessions. `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
+stream). `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash` and `Qwen3.8-27B` are measured
+on 200K-token real engineering sessions. `MOSS-Image` is measured at `1024×1024` (50 steps). `W`
 is the number of concurrent streams, and decode (`TG`) at `W=4` is total tokens
 over the union of decode windows, with the active-step rate in parentheses.
 Memory is peak process physical footprint. Same checkpoints, prompts and greedy
@@ -115,8 +115,8 @@ notes.
 | Qwen4-35B-A3B | 1M | 4 | 4,836.2 | 249.60 (261.06) | 131.63 | — | — | >218 (aborted) |
 | Qwen3.8-Flash-Next | 1M | 1 | 3,431.0 | 129.22 | 133.95 | 3,408.0 | 65.41 | 163.46 |
 | Qwen3.8-Flash-Next | 1M | 4 | 3,229.5 | 158.23 (128.32) | 180.38 | — | — | >218 (aborted) |
-| GLM-5.3-Flash | 200K | 1 | 1,874.4 | 64.58 | 178.55 | 1,936.5 | 55.20 | 180.10 |
-| GLM-5.3-Flash | 200K | 4 | 1,921.7 | 89.53 (89.72) | 185.55 | 1,949.7 | 23.67 (65.61) | 193.06 |
+| GLM-5.3-Flash | 200K | 1 | 1,906.3 | 64.76 | 178.89 | 1,936.5 | 55.20 | 180.10 |
+| GLM-5.3-Flash | 200K | 4 | 1,936.1 | 96.52 (96.94) | 185.70 | 1,949.7 | 23.67 (65.61) | 193.06 |
 | DeepSeek-V4.1-Flash | 200K | 1 | 1,332.9 | 28.40 | 210.05 | — | — | — |
 | DeepSeek-V4.1-Flash | 200K | 4 | 1,398.0 | 53.24 (57.99) | 215.70 | — | — | — |
 | Qwen3.8-27B | 200K | 1 | 870.6 | 39.90 | 30.42 | 862.0 | 26.62 | 33.95 |

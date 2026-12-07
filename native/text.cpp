@@ -122,9 +122,10 @@ struct Model {
     bool deepseek_cone = false;
     int32_t deepseek_image_token = -1;
     dsv41::SnapshotIdentity deepseek_identity;
+    // `ple` serves every PLE layer and only `vf_text_set_ple_source` sets it. Streamed layers
+    // bind their own table, and a layer without one reads its resident tensors.
     ple_detail::MappedSource ple;
     std::vector<ple_detail::MappedSource> ple_by_layer;
-    ple_detail::MappedSource ple_standby;
     std::vector<ple_detail::MappedSource> ple_standby_by_layer;
     glm_mmap_embed::Source glm_embedding;
     glm_mmap_embed::Source glm_embedding_standby;
@@ -3841,29 +3842,24 @@ void vf_text_set_ple_source(void* model, const void* tables, size_t shard_rows,
 
 void vf_text_set_ple_stream_layer(void* model, size_t layer_idx, const void* tables,
                                   size_t shard_rows, int head_width, int group_size, int bits,
-                                  uint32_t gguf_encoding, vf::ple_detail::PackRows pack,
+                                  uint32_t gguf_encoding, bool f16_scales,
+                                  vf::ple_detail::PackRows pack,
                                   vf::ple_detail::PrefetchRows prefetch,
                                   bool active) noexcept {
     auto& m = *static_cast<vf::Model*>(model);
     const auto encoding = gguf_encoding == UINT32_MAX
         ? std::nullopt : std::optional{static_cast<vf::gguf::Encoding>(gguf_encoding)};
     const vf::ple_detail::MappedSource src{
-        tables, shard_rows, pack, head_width, group_size, bits, prefetch, encoding};
+        tables, shard_rows, pack, head_width, group_size, bits, prefetch, encoding, f16_scales};
     if (m.ple_standby_by_layer.size() <= layer_idx) {
         m.ple_standby_by_layer.resize(layer_idx + 1);
     }
     m.ple_standby_by_layer[layer_idx] = src;
-    if (!m.ple_standby) {
-        m.ple_standby = src;
-    }
     if (active) {
         if (m.ple_by_layer.size() <= layer_idx) {
             m.ple_by_layer.resize(layer_idx + 1);
         }
         m.ple_by_layer[layer_idx] = src;
-        if (!m.ple) {
-            m.ple = src;
-        }
     }
 }
 
@@ -3886,8 +3882,12 @@ uint64_t vf_text_resident_table_bytes(const void* handle) noexcept {
         }
         return total;
     }
-    for (const auto& layer : model.layers) {
-        if (!layer.has_ple) {
+    for (size_t i = 0; i < model.layers.size(); ++i) {
+        const auto& layer = model.layers[i];
+        // Only a layer with a stream to switch to can give up its resident table.
+        const bool streams = (i < model.ple_standby_by_layer.size() && model.ple_standby_by_layer[i]) ||
+                             model.ple;
+        if (!layer.has_ple || !streams) {
             continue;
         }
         const auto shard_prefix = layer.prefix + ".ple.ple_embedding.ngram_embedding.shards.";
@@ -3915,9 +3915,6 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
         }
         if (model.glm && model.glm_embedding_standby) {
             model.glm_embedding = model.glm_embedding_standby;
-        }
-        if (model.ple_standby) {
-            model.ple = model.ple_standby;
         }
         if (!model.ple_standby_by_layer.empty()) {
             if (model.ple_by_layer.size() < model.ple_standby_by_layer.size()) {
@@ -4271,9 +4268,6 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
             }
             if (model.ple) {
                 model.ple.head_width = model.flash_geom.ple_head_width;
-            }
-            if (model.ple_standby) {
-                model.ple_standby.head_width = model.flash_geom.ple_head_width;
             }
             for (auto& src : model.ple_by_layer) {
                 if (src) src.head_width = model.flash_geom.ple_head_width;

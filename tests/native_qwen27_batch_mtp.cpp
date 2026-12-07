@@ -367,7 +367,12 @@ void check_nonfinite_batch(vf::Model& model) {
 }
 
 vf::MtpStep probe(const vf::MtpLane& lane, uint32_t draft) {
-    auto session = *lane.session;
+    vf::Session session(lane.session->model, lane.session->context_len);
+    session.limit_snapshot_capacity = lane.session->limit_snapshot_capacity;
+    session.layers = lane.session->layers;
+    session.mtp = lane.session->mtp;
+    session.fold_suppressed = lane.session->fold_suppressed;
+    session.stop_ids = lane.session->stop_ids;
     vf::MtpStep step{};
     check(vf_text_verify_mtp2(&session, lane.tok0, draft, lane.position, 2, &step,
                               nullptr, 0, error, sizeof error));
