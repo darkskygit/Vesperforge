@@ -6,7 +6,7 @@
 namespace vf::flash_hc_nax {
 
 inline Array up_mix(const Array& input, const Array& normed, const Array& weight,
-                    const Array& scale, const Array& bias, int mode,
+                    const Array& scale, const Array& bias, int group_size, int mode,
                     mx::StreamOrDevice stream = {}) {
     static const auto kernel = vf::metal_kernel(
         "vf_flash_hc_up_mix_nax", {"input", "normed", "weight", "scale", "bias", "size"}, {"out"},
@@ -36,7 +36,7 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
                     for (short h = 0; h < 2; ++h) {
                         const int c = weight_col + n * 16 + h * 8 + coord.y;
                         const int v = k + kk * 16 + coord.x;
-                        const int affine = c * (K / 64) + k / 64;
+                        const int affine = c * (K / G) + k / G;
                         const auto packed = reinterpret_cast<const device uchar4*>(weight);
                         const uchar4 q = packed[(c * K + v) / 4];
                         const float s = float(scale[affine]);
@@ -94,7 +94,8 @@ inline Array up_mix(const Array& input, const Array& normed, const Array& weight
     const int hidden = normed.shape(1) / 4;
     return kernel({input, normed, weight, scale, bias, Array({rows})},
                   {{rows, hidden}}, {normed.dtype()}, {128 * (hidden / 32), (rows + 31) / 32, 1},
-                  {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden}, {"MODE", mode}},
+                  {128, 1, 1}, {{"T", normed.dtype()}, {"K", input.shape(1)}, {"H", hidden},
+                                   {"G", group_size}, {"MODE", mode}},
                   std::nullopt, false, stream)[0];
 }
 

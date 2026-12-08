@@ -570,9 +570,8 @@ pub struct TextModel {
     effective_weight_fingerprint: [u8; 32],
 }
 
-/// Checkpoint spellings of the Flash head root (oMLX normalizes all of them to `mtp.`).
-const FLASH_MTP_ROOTS: [&str; 4] =
-    ["mtp.", "language_model.mtp.", "model.mtp.", "model.language_model.mtp."];
+pub(crate) const DENSE_MTP_ROOTS: [&str; 4] =
+    ["language_model.mtp.", "mtp.", "model.mtp.", "model.language_model.mtp."];
 
 /// Which families load their MTP head whenever the checkpoint ships one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1093,7 +1092,7 @@ impl TextModel {
         if let Some(checkpoint) = gguf {
             return model.finish_gguf(source, checkpoint, cache);
         }
-        let accepts = non_glm_accepts(flash_next, mtp);
+        let accepts = non_glm_accepts(mtp);
         let ple_spec = (!matches!(family, ModelFamily::Dense27B) && !flash.ple_layer_ids.is_empty())
             .then_some((plan.as_slice(), flash.ple_head_width()));
         model.finish_load(source, quant, accepts, false, ple_spec)
@@ -4366,26 +4365,27 @@ fn is_flash_model_type(raw: &serde_json::Value) -> bool {
 fn has_checkpoint_mtp(path: &Path, flash_next: bool, gguf: Option<&gguf::Checkpoint>) -> bool {
     gguf.map_or_else(
         || {
-            std::fs::read_to_string(path.join("model.safetensors.index.json")).is_ok_and(|index| {
-                if flash_next {
-                    FLASH_MTP_ROOTS
-                        .iter()
-                        .any(|root| index.contains(&format!("\"{root}fc_embedding.")))
-                } else {
-                    index.contains("\"language_model.mtp.")
+            let projection = if flash_next { "fc_embedding.weight" } else { "fc.weight" };
+            let contains_head = |contains: &dyn Fn(&str) -> bool| {
+                DENSE_MTP_ROOTS.iter().any(|root| contains(&format!("{root}{projection}")))
+            };
+            match fs::File::open(path.join("model.safetensors.index.json")) {
+                Ok(file) => serde_json::from_reader::<_, Index>(std::io::BufReader::new(file))
+                    .is_ok_and(|index| contains_head(&|name| index.weight_map.contains_key(name))),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    crate::moss_lora::SafetensorsHeader::read(&path.join("model.safetensors"))
+                        .is_ok_and(|header| contains_head(&|name| header.tensors.contains_key(name)))
                 }
-            })
+                Err(_) => false,
+            }
         },
         gguf::Checkpoint::has_mtp,
     )
 }
 
-fn non_glm_accepts(flash_next: bool, mtp: bool) -> impl Fn(&str) -> bool {
-    move |name: &str| {
-        is_text_tensor(name)
-            || (mtp && name.starts_with("language_model.mtp."))
-            || (mtp && flash_next && FLASH_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
-    }
+fn non_glm_accepts(mtp: bool) -> impl Fn(&str) -> bool {
+    move |name| is_text_tensor(name)
+        || (mtp && DENSE_MTP_ROOTS.iter().any(|root| name.starts_with(root)))
 }
 
 /// Resolve whether loading `path` under `load` enables the checkpoint's MTP head.
@@ -4418,7 +4418,7 @@ pub fn checkpoint_accepts(raw: &serde_json::Value, mtp: bool) -> Box<dyn Fn(&str
     if raw.get("model_type").and_then(serde_json::Value::as_str) == Some("glm5_next") {
         return Box::new(move |name| crate::glm53::text_tensor_with_mtp(name, mtp));
     }
-    Box::new(non_glm_accepts(is_flash_model_type(raw), mtp))
+    Box::new(non_glm_accepts(mtp))
 }
 
 fn is_text_tensor(name: &str) -> bool {
@@ -5054,6 +5054,66 @@ mod tests {
         assert!(text.norm_topk_prob);
         assert!(!text.rope_parameters.yarn_4x(text.max_position_embeddings));
         assert_eq!(text.flash.ple_head_width(), 128);
+    }
+
+    #[test]
+    fn dense_mtp_auto_detects_and_filters_hf_and_mlx_head_names() {
+        use crate::load_policy::ModelLoad;
+        let path = std::env::temp_dir().join(format!("vf-dense-mtp-names-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let raw = serde_json::json!({"model_type": "qwen3_5"});
+        let auto = ModelLoad::AutoMtp { dense: true, flash: true };
+        let index = path.join("model.safetensors.index.json");
+        for root in ["mtp.", "language_model.mtp.", "model.mtp.", "model.language_model.mtp."] {
+            let fc = format!("{root}fc.weight");
+            let head = format!("{root}layers.0.self_attn.q_proj.weight");
+            let write = |name: &str| {
+                let value = serde_json::json!({"weight_map": { (name): "model.safetensors" }});
+                fs::write(&index, value.to_string()).unwrap();
+            };
+            write(&fc);
+            assert!(resolves_mtp(&path, &raw, auto, None));
+            assert!(!resolves_mtp(&path, &raw, ModelLoad::Plain, None));
+            assert!(checkpoint_accepts(&raw, true)(&fc));
+            assert!(checkpoint_accepts(&raw, true)(&head));
+            assert!(!checkpoint_accepts(&raw, false)(&fc));
+            assert!(!checkpoint_accepts(&raw, false)(&head));
+            write(&format!("other.{fc}"));
+            assert!(!resolves_mtp(&path, &raw, auto, None));
+            assert!(!checkpoint_accepts(&raw, true)(&format!("other.{fc}")));
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn single_safetensors_detects_dense_and_flash_mtp_from_header() {
+        use crate::load_policy::ModelLoad;
+        let path = std::env::temp_dir().join(format!("vf-single-mtp-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let single = path.join("model.safetensors");
+        let auto = ModelLoad::AutoMtp { dense: true, flash: true };
+        for (family, projection) in [("qwen3_5", "fc.weight"), ("qwen4_moe", "fc_embedding.weight")] {
+            let raw = serde_json::json!({"model_type": family});
+            let name = format!("model.language_model.mtp.{projection}");
+            let write = |name: &str| {
+                let header = serde_json::json!({
+                    (name): {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}
+                }).to_string();
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend(header.as_bytes());
+                bytes.extend([0, 0]);
+                fs::write(&single, bytes).unwrap();
+            };
+            write(&format!("other.{name}"));
+            assert!(!resolves_mtp(&path, &raw, auto, None));
+            write(&name);
+            assert!(resolves_mtp(&path, &raw, auto, None));
+            assert!(!resolves_mtp(&path, &raw, ModelLoad::Plain, None));
+        }
+        let index = path.join("model.safetensors.index.json");
+        fs::write(index, "{}").unwrap();
+        assert!(!resolves_mtp(&path, &serde_json::json!({"model_type": "qwen4_moe"}), auto, None));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -7795,7 +7855,7 @@ mod tests {
         let path = write_rotated_shard(&dir, &signs);
         let file = PinnedShard::open(&path).unwrap();
         let header = crate::moss_lora::SafetensorsHeader::read_from_fd(&file.file, &path).unwrap();
-        let accepts = non_glm_accepts(true, false);
+        let accepts = non_glm_accepts(false);
         let names = single_shard_names(header.tensors.keys(), &accepts);
         assert!(!names.iter().any(|name| name == "language_model.lm_head"));
         assert!(names.iter().any(|name| name == "language_model.lm_head.weight"));

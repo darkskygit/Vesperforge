@@ -11,6 +11,8 @@ commands behind the numbers in [`README.md`](../README.md) and
   sustained GPU memory bandwidth is `979.5 GB/s` (peak `1.2 TB/s`).
 - **Mid-range reference host:** Apple Mac Studio (`Mac17,14`), Apple M5 Max
   (18-core CPU, 40-core GPU), 64 GiB unified memory, macOS 27.0.1.
+- **Entry reference host:** Apple Mac mini, Apple M5 Pro, 64 GiB unified memory,
+  macOS 27.2.
 
 Every published Vesperforge cell verifies zero host swap increase (`<= 0.0 MiB`
 delta in `vm.swapusage` before and after each cell). No Vesperforge run is
@@ -1304,6 +1306,41 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across all 
   - M5 Ultra (`64` GPU cores) shared-activation NAX throughput reaches `110.2` to `167.5 TOPS` (`1.34x` to `1.69x` over BF16 NAX across `Krea 2` and `Anima` projection shapes). M5 Max (`40` GPU cores) reaches `70.9` to `111.8 TOPS` (`1.45x` to `2.40x` over BF16 NAX).
   - M5 Max real-weight `Krea 2` Turbo (`1024x1024`, 8 steps): BF16 `23.38 s` (`21.99 s` denoise) at `25.79 GiB` vs `int8_convrot` `14.77 s` (`13.86 s` denoise, **`1.59x` denoise speedup**) at `14.91 GiB` (`-42.2%` peak RAM, `33.25 dB` PNG PSNR vs BF16). Official Diffusers/Comfy LoRAs (including `.diff_b` bias adapters) ran in `18.76` to `19.10 s` at `17.20` to `17.22 GiB`, `Krea 2` Raw `1280x768` (`20`-step `er_sde`) ran in `67.49 s` at `16.07 GiB`, and `2048x2048` tiled VAE decode ran in `107.00 s` (`2.13 s` decode) at `19.95 GiB`.
   - M5 Max real-weight `Anima-2.9B` (`40`-layer DiT, `1024x1024`, `20`-step `er_sde`, `CFG=4.0`): BF16 `31.09 s` (`30.43 s` denoise) at `10.23 GiB` vs `int8_convrot` `24.86 s` (`24.29 s` denoise, **`1.25x` denoise speedup**) at `10.16 GiB`.
+
+## Post-`0.0.19` GGUF Fusion, Checkpoint Layout Compatibility and Multi-Machine Resolution Scaling
+
+### Same-binary `1M` GGUF paired benchmark on M5 Ultra (`256 GiB`, `0.0 MiB` swap)
+
+Adding `BF16` `shared_expert_gate` fusion (`native/flash_decode_moe.hpp`), `Q8/g32` prefill hyper-connection `up-mix` (`native/flash_hc_bulk.hpp`), `qwen4moe` PLE streaming aliases, Hugging Face `ngram_embedding.shard_N` normalization, and official `Qwen3.8-27B` `mtp.*` auto-detection improved both `Q4_K_M` and `UD-Q4_K_XL` at `0 ULP` exact token parity against `0.0.19` (`16/16` `BF16` selector cases and `4/4` M5 Ultra NAX `Q8/g32` `TF32=1` cases bitwise exact):
+
+| Checkpoint | Mode | W | `0.0.19` PP / TG (act) | Updated PP / TG (act) | TG delta | Peak GiB | Raw IDs |
+| --- | --- | --: | --- | --- | --: | --: | --- |
+| `Qwen4-35B-A3B` SafeTensors (`oQ4e-mtp`) | MTP + Copy6 | 1 | `6,932.4 / 231.8 (242.2)` | `6,932.4 / 231.8 (242.2)` | ref | `64.0` | exact |
+| `Qwen4-35B-A3B` SafeTensors (`oQ4e-mtp`) | MTP (`COPY=0`) | 1 | `6,932.4 / 194.0 (201.9)` | `6,932.4 / 194.0 (201.9)` | ref | `64.1` | exact |
+| `Qwen4-35B-A3B` SafeTensors (`oQ4e-mtp`) | `MTP=0` | 1 | `6,960.1 / 136.4 (140.1)` | `6,960.1 / 136.4 (140.1)` | ref | `61.9` | exact |
+| `Qwen4-35B-A3B` SafeTensors (`oQ4e-mtp`) | MTP | 4 | `5,996.6 / 314.7 (320.7)` | `5,996.6 / 314.7 (320.7)` | ref | `131.7` | exact |
+| `ggml-org` `Q4_K_M` GGUF (no MTP) | default | 1 | `6,512.4 / 86.8 (88.4)` | `6,565.2 / 91.2 (92.9)` | `+5.0%` | `63.0` | exact |
+| `ggml-org` `Q4_K_M` GGUF (no MTP) | default | 4 | `5,646.2 / 183.2 (185.4)` | `5,711.3 / 198.2 (200.9)` | `+8.2%` | `124.2` | exact |
+| `Unsloth` `UD-Q4_K_XL` GGUF (MTP) | MTP + Copy6 | 1 | `6,472.3 / 192.0 (199.8)` | `6,577.5 / 194.9 (202.7)` | `+1.5%` | `69.0` | exact |
+| `Unsloth` `UD-Q4_K_XL` GGUF (MTP) | `MTP=0` | 1 | n/a | `6,584.0 / 108.4 (111.1)` | n/a | `66.3` | exact |
+| `Unsloth` `UD-Q4_K_XL` GGUF (MTP) | MTP | 4 | `5,497.0 / 226.3 (229.9)` | `5,659.0 / 234.6 (237.9)` | `+3.7%` | `136.7` | exact |
+| `Unsloth` `UD-Q4_K_XL` GGUF (MTP) | `MTP=0` | 4 | n/a | `5,877.6 / 214.7 (217.6)` | n/a | `127.9` | exact |
+
+### Multi-resolution image scaling on M5 Pro and M5 Max (`64 GiB`, `0.0 MiB` Vesperforge swap)
+
+All runs below use public checkpoints and a single-image resolution sweep (`512x512` to `2048x2048`):
+
+- **Apple M5 Pro (`64 GiB`) `Krea 2` Turbo (`8` steps, `CFG=1`):**
+  - Vesperforge `int8_convrot`: `512^2 7.83 s (14.0 GiB)`, `768^2 18.10 s (14.2 GiB)`, `1024^2 33.78 s (14.8 GiB)`, `1536^2 105.84 s (16.9 GiB)`, `2048^2 227.66 s (19.9 GiB)`.
+  - Vesperforge `BF16`: `512^2 12.62 s (24.8 GiB)`, `768^2 26.42 s (25.0 GiB)`, `1024^2 47.53 s (25.7 GiB)`, `1536^2 120.41 s (27.6 GiB)`, `2048^2 245.25 s (30.5 GiB)`.
+  - `stable-diffusion.cpp` `BF16`: `512^2 77.62 s (26.8 GiB)`, `768^2 141.81 s (26.9 GiB)`, `1024^2 237.98 s (27.0 GiB)`, `1536^2` timed out past `900 s`. `stable-diffusion.cpp` crashed with `SIGSEGV` loading `qwen3vl_4b_int8_convrot.safetensors`.
+- **Apple M5 Pro (`64 GiB`) `Anima` (`Euler`, `shift=3`):**
+  - `Anima Turbo` (`10` steps, `CFG=1`): Vesperforge `2.57 / 6.22 / 11.28 / 31.26 / 70.82 s` (`4.9 / 5.5 / 10.1 / 6.0 / 7.6 GiB`, tiled VAE above `1024^2`) vs `mflux 0.24.0` `4.33 / 8.02 / 13.63 / 32.21 / 74.10 s` (`24.1 / 31.4 / 49.1 / 51.2 / 49.7 GiB`) vs `stable-diffusion.cpp` `33.53 / 74.25 / 133.81 s` (`4.4 / 4.5 / 4.6 GiB`, `1536^2` timed out past `900 s`).
+  - `Anima Base` (`30` steps, `CFG=4`): Vesperforge `13.89 / 33.14 / 64.06 / 176.12 / 405.72 s` (`4.9 / 5.7 / 10.1 / 6.0 / 7.6 GiB`) vs `mflux 0.24.0` `13.69 / 30.55 / 60.38 / 161.33 / 382.07 s` (`24.1 / 31.4 / 49.1 / 51.4 / 49.6 GiB`) vs `stable-diffusion.cpp` `53.26 / 120.76 / 221.78 s` (`4.4 / 4.5 / 4.6 GiB`, `1536^2` timed out past `900 s`).
+- **Apple M5 Max and M5 Pro (`64 GiB`) `MOSS-Image-SFT` (`50` steps, `CFG=3`, all `84` layers per step with `--uncond-skip-layers` empty on `mflux`):**
+  Vesperforge `--precision auto` runs an `FP32` residual trunk with dynamically prescaled `FP16` projections and staged model unloading (`15.8` to `23.5 GiB`), while `mflux 0.24.0` runs unscaled `BF16` keeping the `9B` text encoder resident (`25.2` to `40.1 GiB`).
+  - M5 Max (`64 GiB`): Vesperforge `25.98 / 61.36 / 131.96 s` (`15.9 / 15.9 / 15.9 GiB`, `0.0 MiB` swap across `512^2` to `1024^2`). Higher-resolution `1536^2` and `mflux` comparisons on M5 Max are deferred for a clean zero-swap host run because background host swap (`7.02 GiB` pre-existing) induced memory compression and cold weight reloads during that sweep.
+  - M5 Pro (`64 GiB`, clean `0.0 MiB` baseline swap): Vesperforge `59.40 / 154.36 / 317.15 / 891.12 s` (`15.8 / 15.8 / 15.8 / 23.5 GiB`, `0.0 MiB` swap, `2048^2` timed out past `1200 s`) vs `mflux 0.24.0` `58.60 / 134.66 / 255.51 / 735.19 s` (`25.2 / 25.2 / 25.4 / 40.1 GiB`, `2048^2` timed out past `1200 s`).
 
 ## Third-party attribution
 

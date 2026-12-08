@@ -1389,8 +1389,12 @@ pre,
 @media (min-width: 860px) {
   .tabs {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
     overflow-x: visible;
+  }
+
+  .tab {
+    padding: 10px 11px;
   }
 }
 
@@ -1530,6 +1534,20 @@ pre,
   .metrics {
     grid-template-columns: minmax(0, 1fr);
   }
+
+  .hw-switch {
+    display: flex;
+    width: 100%;
+  }
+
+  .hw-btn {
+    flex: 1 1 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    min-width: 0;
+    padding: 7px 12px;
+  }
 }
 
 @media (max-width: 639.98px) {
@@ -1561,21 +1579,23 @@ pre,
   }
 
   .hw-switch {
-    display: flex;
-    width: 100%;
+    flex-direction: column;
   }
 
   .hw-btn {
-    flex: 1 1 0;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    min-width: 0;
-    padding: 7px 10px;
+    flex: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    width: 100%;
+    gap: 2px 10px;
+    padding: 8px 12px;
+    white-space: normal;
   }
 
   .hw-spec {
-    font-size: 10.5px;
+    font-size: 11px;
   }
 
   .tab {
@@ -2295,16 +2315,14 @@ pre,
 
   .seg,
   .stop {
-    flex: 1 1 0;
+    flex: 1 0 auto;
     justify-content: center;
     min-width: 0;
-    padding-inline: 4px;
+    padding-inline: 8px;
   }
 
   .seg {
-    flex: 1 1 auto;
     font-size: 12px;
-    padding-inline: 8px;
   }
 
   .seg-unit {

@@ -201,6 +201,10 @@ pub struct Checkpoint {
     pub(crate) shards: Vec<Shard>,
 }
 
+fn is_qwen4_architecture(architecture: &str) -> bool {
+    matches!(architecture, "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" | "qwen4")
+}
+
 impl Checkpoint {
     pub fn open(path: &Path) -> Result<Self, TextError> {
         Self::read(path).map_err(|error| TextError::other(format!("{}: {error}", path.display())))
@@ -628,7 +632,7 @@ impl Checkpoint {
 
         let family = match architecture {
             "qwen35" | "qwen3_5" => "qwen3_5",
-            "qwen4exp" | "qwen4_exp" | "qwen4moe" | "qwen4_moe" | "qwen4" => {
+            arch if is_qwen4_architecture(arch) => {
                 if width == 2048 {
                     "qwen4_moe"
                 } else {
@@ -831,7 +835,7 @@ impl Checkpoint {
     }
 
     pub(crate) fn streamable_ple(&self) -> Result<Option<StreamablePle<'_>>, TextError> {
-        if !matches!(self.architecture(), "qwen4exp" | "qwen4_exp") {
+        if !is_qwen4_architecture(self.architecture()) {
             return Ok(None);
         }
         let Some((shard, tensor)) = self.shards.iter().find_map(|shard| {
@@ -1976,6 +1980,9 @@ mod tests {
             ("qwen4_exp", 128, 2048, Encoding::Q4_0, 72, 80),
             ("qwen4exp", 128, 2048, Encoding::Q8_0, 136, 144),
             ("qwen4exp", 160, 2560, Encoding::Iq4Nl, 90, 90),
+            ("qwen4moe", 128, 2048, Encoding::Iq4Nl, 72, 72),
+            ("qwen4_moe", 128, 2048, Encoding::Iq4Nl, 72, 72),
+            ("qwen4", 128, 2048, Encoding::Iq4Nl, 72, 72),
         ] {
             let cp = make_checkpoint(arch, width, embed, encoding, 256, json!([1]), 2);
             let want = StreamableTableBytes {
@@ -1988,7 +1995,7 @@ mod tests {
             assert_eq!(engine.table_bytes(), want.disk);
         }
 
-        // Valid resident F16 PLE or non-qwen4exp architecture: never streamable (0 bytes, Ok(None)).
+        // Valid resident F16 PLE or non-Qwen4 architecture: never streamable (0 bytes, Ok(None)).
         for (arch, encoding) in [
             ("qwen4exp", Encoding::F16),
             ("qwen4exp", Encoding::Bf16),

@@ -438,7 +438,11 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
       `<button type="button" role="radio" class="seg" data-metric="${m.key}" aria-checked="${i === 0}"${i ? ` tabindex="-1"` : ""}><span class="seg-label">${esc(m.label)}</span><span class="seg-unit">${esc(m.unit)}</span></button>`,
   ).join("");
   const stopButtons = stops
-    .map((s, i) => `<button type="button" role="radio" class="stop" data-i="${i}" aria-checked="${i === sel}"${i === sel ? "" : ` tabindex="-1"`}>${esc(s)}</button>`)
+    .map((s, i) => {
+      const label = model?.image ? shortStop(s) : s;
+      const aria = label !== s ? ` aria-label="${esc(s)}"` : "";
+      return `<button type="button" role="radio" class="stop" data-i="${i}" aria-checked="${i === sel}"${i === sel ? "" : ` tabindex="-1"`}${aria}>${esc(label)}</button>`;
+    })
     .join("");
   const anyAbort = streamsList.some((w) => rivals.some((id) => model.scaling[w]?.[id] && firstAbort(model.scaling[w][id]) >= 0));
   const anyZone = streamsList.some((w) => model.scaling[w] && allRivalsStoppedAt(model.scaling[w], stops.length) >= 0);

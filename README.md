@@ -64,12 +64,6 @@ Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (i
 
 Each format loads every variant except these:
 
-- Official upstream `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` SafeTensors
-  snapshots store `ngram_embedding.shard_N.weight` PLE tensors rather than the
-  `ngram_embedding.shards.N.weight` layout expected by the loader.
-- Official upstream `Qwen3.8-27B` `BF16` SafeTensors loads its main trunk
-  directly, while its native `mtp.fc.weight` speculative head requires explicit
-  `--mtp` rather than auto-detection.
 - GGUF matrix types `Q2_K`, `Q3_K`, `Q8_1`, `Q8_K`, `IQ4_XS`, `IQ3`, `IQ2`,
   `IQ1`, `TQ1_0`, `TQ2_0`, `MXFP4` and matrix-layer `IQ4_NL` (embedding lookup
   tables are supported) fail fast with their GGML type name, and so do
@@ -141,9 +135,9 @@ and full `8K` to `1M` scaling curves.
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 4,903.6 | 11.9 (17.5) | 183.2 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`exact`, BF16 KV) | 2,944.5 | 2.5 | n/a |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`fast`, 8-bit KV) | 2,883.4 | 3.5 | n/a |
-| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 5,077.1 | 61.3 | 62.7 |
+| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,565.2 | 91.2 | 63.0 |
 | Qwen4-35B-A3B | GGUF | 1M | 1 | `llama.cpp b13019` | 1,580.5 | 33.5 | 56.5 |
-| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 4,648.0 | 158.3 (160.2) | 124.0 |
+| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 5,711.3 | 198.2 (200.9) | 124.2 |
 | Qwen4-35B-A3B | GGUF | 1M | 4 | `llama.cpp b13019` | stalled | stalled | 122.7 (0% GPU) |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | Vesperforge | 4,115.7 | 146.5 | 134.1 |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX | 3,408.0 | 65.4 | 163.5 |
@@ -189,7 +183,7 @@ oMLX Lightning).
 | Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`exact`) | 916.9 | 1.7 | 51.4 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`fast`) | n/a | n/a | stopped at 51.4 |
 
-### Image generation (M5 Ultra and M5 Max)
+### Image generation (M5 Ultra, M5 Max and M5 Pro)
 
 | Host | Model | Format | Size | W | Runtime | s/image | Memory GiB |
 | --- | --- | --- | --- | --: | --- | --: | --: |
@@ -197,8 +191,21 @@ oMLX Lightning).
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | ComfyUI | 90.1 | 33.0 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 64.2 | 23.3 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | ComfyUI | 90.2 | 34.8 |
-| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 163.3 | 14.9 |
-| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 169.5 | 14.1 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 10.5 | 15.0 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 12.8 | 25.9 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Diffusers MPS `0.43.0` | 29.5 | 28.5 |
+| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 132.0 | 15.9 |
+| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 33.8 | 14.8 |
+| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 47.5 | 25.7 |
+| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 238.0 | 27.0 |
+| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 11.3 | 10.1 |
+| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 13.6 | 49.1 |
+| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 133.8 | 4.6 |
+| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 64.1 | 10.1 |
+| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 60.4 | 49.1 |
+| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 221.8 | 4.6 |
+| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 317.1 | 15.8 |
+| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
 
 All rows run the release binaries with default flags (`--precision auto`) and
 no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
@@ -206,7 +213,9 @@ no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
 speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX
 checkpoint (without a speculative head). `Qwen3.8-27B` runs a 4-bit MLX
 checkpoint. `Qwen4-35B-A3B` GGUF rows run the three-shard `Q4_K_M` checkpoint
-(without a speculative head). `inferd 0.7.0` pre-allocates a static `186.6` to
+(without a speculative head). On a GGUF checkpoint with a native speculative
+head (`Unsloth UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
+`69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.0` pre-allocates a static `186.6` to
 `186.7 GiB` pool at startup (`1M` memory cells were not separately probed). The
 M5 Max `MOSS-Image` rows reflect the pre-`0.0.17` exact default prior to `FP16`
 auto promotion. Full `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
@@ -304,7 +313,7 @@ counts. Batch requests are text-only.
 
 | Flag | Values | Effect |
 | --- | --- | --- |
-| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs only canonical exact kernels (plus the approved sparse QSA prefill attention kernel with bit-exact block selection). `auto` adds ragged cohort prefill sharing and plans listed in `AUTO_CERTIFIED` in `src/precision.rs`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag, and while an exact request is active, new `auto` requests also run exact. |
+| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs canonical exact kernels (`TF32`/`FP32` for `MOSS-Image`). `auto` enables ragged cohort prefill sharing, `AUTO_CERTIFIED` plans in `src/precision.rs`, the approved sparse QSA prefill attention kernel with bit-exact block selection, and single-copy prescaled `FP16` denoising for `MOSS-Image`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag, and while an exact request is active, new `auto` requests also run exact. |
 | `--sentinel` | `off`, `shadow` (default), `active` | Watches each lane for non-finite logits, repeated-token loops and a broken output `"contract"` (`"json"` or `{"json_schema": …}`). `shadow` counts; `active` replays a lossy lane with the exact plan from its prompt frontier if nothing was streamed yet, otherwise marks it `fallback_recommended`. |
 | `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). A single Flash-Next or Qwen4 MoE stream also verifies up to six tokens copied from a 6-gram history match anchored on the draft (`VESPERFORGE_COPY_DRAFT=0` turns this off). `--mtp-probe` reports the head's hit rate without using it. |
 | `--convert-target` | `auto` (default), `bf16`, `q8`, `oq4` | Layout of Hugging Face `FP8` and activation-order `GPTQ` weights. `auto` picks the widest layout whose weights fit in half of the host memory. `oq4` packs routed experts at `4-bit` and the other weights at `8-bit`. |

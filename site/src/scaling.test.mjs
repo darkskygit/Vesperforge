@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { models, machines, abortGiB, machine, headlineRuns } from "./data/benchmarks.js";
+import { models, machines, abortGiB, machine, headlineRuns, engines } from "./data/benchmarks.js";
 import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt } from "./scaling.js";
 import { fullTable } from "./render.js";
 import { gain, leadTag, num } from "./format.js";
@@ -60,11 +60,13 @@ for (const hw of machines) {
           let headIdx = lastVf;
           if (!headPt) {
             for (let j = lastVf - 1; j >= 0; j--) {
-              if (pts[j]) {
-                headPt = pts[j];
+              const prev = pts[j];
+              if (!prev) continue;
+              if (engines[id]?.self || prev.aborted || prev.stalled) {
+                headPt = prev;
                 headIdx = j;
-                break;
               }
+              break;
             }
           }
           if (headPt) {
@@ -72,6 +74,8 @@ for (const hw of machines) {
             const want = expected.aborted ? (expected.memory != null ? { aborted: true, memory: expected.memory } : { aborted: true }) : expected;
             if (headIdx !== lastVf) want[stopKey] = stops[headIdx];
             assert.deepEqual(m.runs[w][id], want, `${hw.id}/${m.id} W=${w}/${id} runs`);
+          } else {
+            assert.equal(m.runs[w][id], undefined, `${hw.id}/${m.id} W=${w}/${id} omits unmeasured non-self earlier stop`);
           }
         }
         assert.equal(firstStop(bucket.vf), -1, `${hw.id}/${m.id} W=${w}: Vesperforge never stops`);
@@ -373,4 +377,10 @@ test("headlineRuns never mutates shared ABORTED entries across models when falli
   const q27 = models.find((m) => m.id === "q27");
   assert.ok(q27.runs[4].sglang.aborted);
   assert.ok(!("res" in q27.runs[4].sglang) && !("ctx" in q27.runs[4].sglang));
+
+  // Unmeasured non-self earlier stops (e.g. M5 Max Qwen27 inferd stopped sweeping at 64K) do not mix into 200K headline runs.
+  const maxQ27 = machines[1].models.find((m) => m.id === "q27");
+  assert.equal(maxQ27.runs[1].inferd, undefined);
+  assert.equal(maxQ27.runs[1].inferd_fast, undefined);
+  assert.ok(maxQ27.runs[4].inferd);
 });

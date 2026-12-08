@@ -163,7 +163,7 @@ export function fullTable() {
     ${sections}
   </table>
 </div>
-<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint without a speculative head. Qwen3.8-27B runs a 4-bit SafeTensors checkpoint. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head. M5 Max MOSS-Image rows reflect exact precision prior to the 0.0.17 FP16 auto default.</p>`;
+<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint without a speculative head. Qwen3.8-27B runs a 4-bit SafeTensors checkpoint. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head.</p>`;
 }
 
 /** The hero's readout: the lead figure, its comparison, and three supporting numbers. */
@@ -241,7 +241,8 @@ export function modelStrip() {
 
 /** How the numbers were taken, under the panels. */
 export function benchNote() {
-  const hosts = machines.map((hw) => `${esc(hw.name)}, ${esc(hw.chip)}, ${hw.memoryGiB} GB`).join(" and ");
+  const hostItems = machines.map((hw) => `${esc(hw.name)} (${esc(hw.chip)}, ${hw.memoryGiB} GB)`);
+  const hosts = hostItems.length > 2 ? `${hostItems.slice(0, -1).join(", ")} and ${hostItems[hostItems.length - 1]}` : hostItems.join(" and ");
   const used = new Set(
     machines.flatMap((hw) =>
       hw.models.flatMap((m) => [

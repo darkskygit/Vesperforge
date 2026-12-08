@@ -12,7 +12,7 @@
 //! directory. Later loads read that directory as a plain MLX checkpoint.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     ffi::{CString, c_char, c_void},
     fs::{self, File},
     io::{Read, Write},
@@ -233,17 +233,39 @@ struct Located<'a> {
     meta: &'a SafetensorsTensorMeta,
 }
 
+fn normalized_ple_name(name: &str) -> Option<String> {
+    let (prefix, part) = name.split_once(".ngram_embedding.shard_")?;
+    let (index, suffix) = part.split_once('.')?;
+    if index.is_empty() || suffix.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let digits = index.trim_start_matches('0');
+    let index = if digits.is_empty() { "0" } else { digits };
+    Some(format!("{prefix}.ngram_embedding.shards.{index}.{suffix}"))
+}
+
+fn mtp_suffix(name: &str) -> Option<&str> {
+    crate::text::DENSE_MTP_ROOTS.iter().find_map(|root| name.strip_prefix(root))
+}
+
 /// The MLX name of a Hugging Face tensor that the model accepts, if any.
 fn canonical(name: &str, accepts: &dyn Fn(&str) -> bool) -> Option<String> {
+    let ple = normalized_ple_name(name);
+    let name = ple.as_deref().unwrap_or(name);
+    if let Some(rest) = mtp_suffix(name) {
+        let output = format!("language_model.mtp.{rest}");
+        if accepts(&output) {
+            return Some(output);
+        }
+        return accepts(name).then(|| name.to_owned());
+    }
     if accepts(name) {
         return Some(name.to_owned());
     }
     let candidates = [
         name.strip_prefix("model.language_model.").map(|rest| format!("language_model.model.{rest}")),
-        name.strip_prefix("model.mtp.").map(|rest| format!("language_model.mtp.{rest}")),
         name.strip_prefix("model.").map(|rest| format!("language_model.model.{rest}")),
         name.starts_with("lm_head").then(|| format!("language_model.{name}")),
-        name.starts_with("mtp.").then(|| format!("language_model.{name}")),
     ];
     candidates.into_iter().flatten().find(|candidate| accepts(candidate))
 }
@@ -258,7 +280,7 @@ pub(crate) fn needs_hf_normalization(
     accepts: &dyn Fn(&str) -> bool,
     is_glm: bool,
 ) -> Result<bool, String> {
-    Ok(normalization_candidate(quant) && Reader::pinned(source)?.needs_hf_normalization(accepts, is_glm))
+    Ok(Reader::pinned(source)?.needs_hf_normalization(accepts, is_glm, normalization_candidate(quant)))
 }
 
 fn normalization_candidate(quant: &Quantization) -> bool {
@@ -337,16 +359,25 @@ impl Reader {
         Ok(())
     }
 
-    fn needs_hf_normalization(&self, accepts: &dyn Fn(&str) -> bool, is_glm: bool) -> bool {
-        self.tensors().iter().any(|(&name, located)| {
-            (!accepts(name) && canonical(name, accepts).is_some())
-                || name.contains(".experts.gate_up_proj")
-                || name.contains(".experts.down_proj")
-                || (!is_glm
-                    && name.ends_with("conv1d.weight")
-                    && located.meta.shape.len() == 3
-                    && located.meta.shape[1] == 1
-                    && located.meta.shape[2] > 1)
+    fn needs_hf_normalization(
+        &self,
+        accepts: &dyn Fn(&str) -> bool,
+        is_glm: bool,
+        unquantized: bool,
+    ) -> bool {
+        let tensors = self.tensors();
+        tensors.iter().any(|(&name, located)| {
+            let ple_alias = normalized_ple_name(name).is_some();
+            let dense_head = mtp_suffix(name) == Some("fc.weight");
+            ((ple_alias || dense_head || (unquantized && !accepts(name)))
+                && canonical(name, accepts).is_some_and(|output| output != name))
+                || (unquantized && (name.contains(".experts.gate_up_proj")
+                    || name.contains(".experts.down_proj")
+                    || (!is_glm
+                        && name.ends_with("conv1d.weight")
+                        && located.meta.shape.len() == 3
+                        && located.meta.shape[1] == 1
+                        && located.meta.shape[2] > 1)))
         })
     }
 
@@ -418,11 +449,19 @@ struct Plan {
     sizes: Sizes,
 }
 
-fn plan(
-    quant: &Quantization,
-    tensors: &BTreeMap<&str, Located<'_>>,
-    accepts: &dyn Fn(&str) -> bool,
-) -> Result<Plan, String> {
+fn plan(quant: &Quantization, reader: &Reader, accepts: &dyn Fn(&str) -> bool) -> Result<Plan, String> {
+    let mut outputs = BTreeMap::new();
+    for name in reader.shards.iter().flat_map(|shard| shard.header().tensors.keys()) {
+        if let Some(output) = canonical(name, accepts) {
+            match outputs.entry(output) {
+                Entry::Vacant(entry) => { entry.insert(name); }
+                Entry::Occupied(entry) => {
+                    return Err(format!("tensor names {} and {name} normalize to {}", entry.get(), entry.key()));
+                }
+            }
+        }
+    }
+    let tensors = &reader.tensors();
     let has = |name: &str| tensors.contains_key(name);
     let mut consumed = std::collections::BTreeSet::new();
     let mut jobs = Vec::new();
@@ -672,6 +711,15 @@ fn run(
         match job {
             Job::Keep { source, output } => {
                 reader.stage(&batch, &tensors, &source, &source)?;
+                if let Some(prefix) = source.strip_suffix(".scales")
+                    && matches!(quant.source, Source::Mlx)
+                {
+                    let spec = quant.resolve(prefix)
+                        .ok_or_else(|| format!("{prefix} is packed but its quantization entry is false"))?;
+                    spec.validate().map_err(|err| format!("{prefix}: {err}"))?;
+                    let key = output.strip_suffix(".scales").unwrap_or(&output);
+                    layouts.insert(key.to_owned(), spec);
+                }
                 let (source, output) = (cstring(&source)?, cstring(&output)?);
                 call(|err, cap| unsafe {
                     vf_quant_keep(batch.0, source.as_ptr(), output.as_ptr(), err, cap)
@@ -770,18 +818,15 @@ pub fn estimated_resident_bytes(
     let quant = Quantization::from_config(raw_config)?;
     let reader = if quant.source.needs_conversion() {
         Reader::open(path)?
-    } else if normalization_candidate(&quant) {
+    } else {
         let reader = Reader::open(path)?;
         let is_glm = raw_config.get("model_type").and_then(Value::as_str) == Some("glm5_next");
-        if !reader.needs_hf_normalization(accepts, is_glm) {
+        if !reader.needs_hf_normalization(accepts, is_glm, normalization_candidate(&quant)) {
             return Ok(None);
         }
         reader
-    } else {
-        return Ok(None);
     };
-    let tensors = reader.tensors();
-    let plan = plan(&quant, &tensors, accepts)?;
+    let plan = plan(&quant, &reader, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
     Ok(Some(picked.minimum_bytes(&plan.sizes)))
 }
@@ -804,7 +849,7 @@ pub(crate) fn stream(
         Ok(())
     };
     let reader = Reader::pinned(source)?;
-    let plan = plan(quant, &reader.tensors(), accepts)?;
+    let plan = plan(quant, &reader, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
     let layouts = run(&reader, quant, plan, picked, &mut sink)?;
     Ok((layouts, picked, loaded_bytes))
@@ -893,7 +938,7 @@ impl<'a> CacheInput<'a> {
         }
         let index = source.index();
         let reader = Reader::pinned(source)?;
-        let plan = plan(quant, &reader.tensors(), accepts)?;
+        let plan = plan(quant, &reader, accepts)?;
         let digests = weight_digest::digest_files(&reader.regions(), Some(cache))
             .map_err(|err| err.to_string())?;
         reader.verify_versions()?;
@@ -1174,7 +1219,10 @@ fn cache_input(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
             .tensors
             .into_keys()
         {
-            weight_map.insert(tensor, Value::String(name.clone()));
+            match weight_map.entry(tensor) {
+                Entry::Vacant(entry) => { entry.insert(Value::String(name.clone())); }
+                Entry::Occupied(entry) => return Err(format!("duplicate converted tensor {}", entry.key())),
+            }
         }
         batch.clear();
         Ok(())
@@ -1634,6 +1682,148 @@ mod tests {
         }
 
         #[test]
+        fn official_ple_shards_normalize_with_and_without_cache() {
+            let dir = scratch("ple-alias");
+            let cache = scratch("ple-alias-cache");
+            let source_prefix = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding";
+            let prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding";
+            let shards: Vec<Vec<Tensor>> = (0..2).map(|shard| {
+                (shard * 64..(shard + 1) * 64).map(|i| {
+                    let root = if shard == 0 { source_prefix } else { prefix };
+                    tensor(&format!("{root}.shard_{i}.weight"), "BF16", &[1, 2],
+                           halves(&[0x3f80 + i, 0x4000 + i]))
+                }).collect()
+            }).collect();
+            write_checkpoint(&dir, json!({}), shards);
+            let expected: BTreeMap<_, _> = (0..128).map(|i| {
+                (format!("{prefix}.shards.{i}.weight"),
+                 ("BF16".to_owned(), vec![1, 2], halves(&[0x3f80 + i, 0x4000 + i])))
+            }).collect();
+            let quant = Quantization::default();
+            let source = PinnedSource::open(&dir).unwrap();
+            assert!(needs_hf_normalization(&source, &quant, &accepts, false).unwrap());
+            assert_eq!(
+                canonical(&format!("{prefix}.shard_007.scales"), &accepts).as_deref(),
+                Some(format!("{prefix}.shards.7.scales").as_str())
+            );
+            for name in [
+                format!("{prefix}.shard_-1.weight"),
+                format!("{prefix}.shard_+1.weight"),
+                format!("{prefix}.shard_１.weight"),
+                format!("{prefix}.shard_1a.weight"),
+                format!("{prefix}.shard_.weight"),
+                format!("{prefix}.shard_1."),
+                "language_model.model.layers.0.ple.other_embedding.shard_1.weight".into(),
+            ] {
+                assert_eq!(canonical(&name, &accepts).as_deref(), Some(name.as_str()));
+            }
+            let mut observed = BTreeMap::new();
+            let saved = dir.join("direct.safetensors");
+            let key = cstring(saved.to_str().unwrap()).unwrap();
+            let (layouts, _, bytes) = stream(&source, &quant, &accepts, Target::Bf16, GIB, &mut |batch| {
+                call(|err, cap| unsafe { vf_quant_save(batch, key.as_ptr(), err, cap) })?;
+                let out = PristineSource::open(&saved).unwrap();
+                for (name, meta) in &out.header().tensors {
+                    let tensor = out.read_tensor(name).unwrap();
+                    assert!(observed.insert(name.clone(), (meta.raw_dtype.clone(), tensor.shape, tensor.data)).is_none());
+                }
+                Ok(())
+            }).unwrap();
+            assert!(layouts.is_empty());
+            assert_eq!(bytes, 128 * 4);
+            assert_eq!(observed, expected);
+            let out = cached_pinned(&source, &quant, &accepts, Target::Bf16, GIB, &cache).unwrap();
+            assert_eq!(read_cache(&out), expected);
+            assert_eq!(cached_pinned(&source, &quant, &accepts, Target::Bf16, GIB, &cache).unwrap(), out);
+
+            let collision = scratch("ple-alias-collision");
+            write_checkpoint(&collision, json!({}), vec![
+                vec![tensor(&format!("{prefix}.shard_127.weight"), "BF16", &[1, 1], halves(&[0x3f80]))],
+                vec![tensor(&format!("{prefix}.shards.127.weight"), "BF16", &[1, 1], halves(&[0x4000]))],
+            ]);
+            let source = PinnedSource::open(&collision).unwrap();
+            assert!(needs_hf_normalization(&source, &quant, &accepts, false).unwrap());
+            let error = stream(&source, &quant, &accepts, Target::Bf16, GIB, &mut |_| {
+                panic!("ambiguous tensors must fail before adoption")
+            }).unwrap_err();
+            assert!(error.contains(&format!("normalize to {prefix}.shards.127.weight")));
+            assert_eq!(
+                cached_pinned(&source, &quant, &accepts, Target::Bf16, GIB, &cache).unwrap_err(),
+                error
+            );
+            assert_eq!(fs::read_dir(&cache).unwrap().filter_map(Result::ok)
+                .filter(|entry| entry.path().join("READY").is_file()).count(), 1);
+            for path in [dir, cache, collision] {
+                fs::remove_dir_all(path).unwrap();
+            }
+        }
+
+        #[test]
+        fn mtp_alias_collision_across_shards_fails_before_loading_or_caching() {
+            let dir = scratch("mtp-alias-collision");
+            let cache = scratch("mtp-alias-cache");
+            let config = json!({"model_type": "qwen3_5"});
+            let alias = "model.language_model.mtp.fc.weight";
+            let native = "language_model.mtp.fc.weight";
+            let accept = crate::text::checkpoint_accepts(&config, true);
+            let reject = crate::text::checkpoint_accepts(&config, false);
+            assert_eq!(canonical(alias, &accept).as_deref(), Some(native));
+            assert_eq!(canonical(alias, &reject), None);
+            for other in [native, alias] {
+                write_checkpoint(&dir, config.clone(), vec![
+                    vec![
+                        tensor(alias, "BF16", &[1, 1], halves(&[0x3f80])),
+                        tensor("language_model.model.norm.weight", "BF16", &[1], halves(&[0x3f80])),
+                    ],
+                    vec![tensor(other, "BF16", &[1, 1], halves(&[0x4000]))],
+                ]);
+                let source = PinnedSource::open(&dir).unwrap();
+                let quant = Quantization::default();
+                assert!(needs_hf_normalization(&source, &quant, &accept, false).unwrap());
+                let error = stream(&source, &quant, &accept, Target::Bf16, GIB, &mut |_| {
+                    panic!("ambiguous tensors must fail before adoption")
+                }).unwrap_err();
+                assert_eq!(error, format!("tensor names {alias} and {other} normalize to {native}"));
+                assert_eq!(cached_pinned(&source, &quant, &accept, Target::Bf16, GIB, &cache).unwrap_err(), error);
+                assert!(!cache.exists());
+            }
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn ple_name_normalization_preserves_mlx_affine_layouts() {
+            let dir = scratch("ple-affine-alias");
+            let cache = scratch("ple-affine-cache");
+            let prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding";
+            let alias = format!("{prefix}.shard_0");
+            let normalized = format!("{prefix}.shards.0");
+            let raw = json!({"quantization": {
+                "bits": 4, "group_size": 64,
+                (alias.clone()): {"bits": 8, "group_size": 32}
+            }});
+            write_checkpoint(&dir, raw.clone(), vec![vec![
+                tensor(&format!("{alias}.weight"), "U32", &[1, 8], words(&[0x12345678; 8])),
+                tensor(&format!("{alias}.scales"), "BF16", &[1, 1], halves(&[0x3c00])),
+                tensor(&format!("{alias}.biases"), "BF16", &[1, 1], halves(&[0xbc00])),
+            ]]);
+            let quant = Quantization::from_config(&raw).unwrap();
+            let source = PinnedSource::open(&dir).unwrap();
+            assert!(needs_hf_normalization(&source, &quant, &accepts, false).unwrap());
+            let (layouts, _, bytes) = stream(&source, &quant, &accepts, Target::Bf16, GIB, &mut |_| Ok(())).unwrap();
+            assert_eq!(layouts, BTreeMap::from([(normalized.clone(), QuantSpec::affine(32, 8))]));
+            assert_eq!(bytes, 36);
+            let out = cached_pinned(&source, &quant, &accepts, Target::Bf16, GIB, &cache).unwrap();
+            let tensors = read_cache(&out);
+            assert_eq!(tensors[&format!("{normalized}.weight")].2, words(&[0x12345678; 8]));
+            let config = serde_json::from_slice(&fs::read(out.join("config.json")).unwrap()).unwrap();
+            assert_eq!(Quantization::from_config(&config).unwrap().resolve(&normalized),
+                       Some(QuantSpec::affine(32, 8)));
+            for path in [dir, cache] {
+                fs::remove_dir_all(path).unwrap();
+            }
+        }
+
+        #[test]
         fn unquantized_hf_detection_and_bare_fp8_3d_experts_plan() {
             let dir = scratch("hf-unquant");
             let shards = vec![vec![
@@ -2082,8 +2272,7 @@ mod tests {
 
                 // Auto selection sees ONLY accepted tensors and never double-counts kept + decoded.
                 let reader = Reader::open(&dir).unwrap();
-                let tensors = reader.tensors();
-                let filtered = plan(&quant, &tensors, &*model_accepts).unwrap();
+                let filtered = plan(&quant, &reader, &*model_accepts).unwrap();
                 let upper = Target::Bf16.estimated_bytes(&filtered.sizes);
                 let expected_upper = if gidx.is_some() { expected_bf16 } else { expected_packed };
                 assert_eq!(upper, expected_upper, "case={case} Auto upper bound must be mutually exclusive");

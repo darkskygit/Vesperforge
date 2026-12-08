@@ -127,12 +127,95 @@ int gpu_checks() {
     return activation_mismatches != 0 || output_mismatches != 0;
 }
 
+int check_dense_shared_selector() {
+    constexpr int h = 2048, inner = 512, experts = 256, k = 8;
+    assert(moe::dense_selector_qualified(moe::width));
+    std::mt19937 rng(9275);
+    const auto sample = [](const mx::Shape& shape, int seed, float scale) {
+        return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale,
+                                            mx::random::key(seed)), mx::bfloat16);
+    };
+    Weights weights;
+    const auto put = [&](const std::string& name, const moe::Projection& proj, int group, int bits) {
+        weights.tensors.insert_or_assign(name + ".weight", proj.packed);
+        weights.tensors.insert_or_assign(name + ".scales", proj.scales);
+        weights.tensors.insert_or_assign(name + ".biases", proj.biases);
+        weights.overrides.insert_or_assign(name, vf::Quant{group, bits});
+    };
+    // Only the first few experts are read. Pad their bank to the checkpoint geometry.
+    const auto bank = make_projection(rng, h, inner, 4, 64, k);
+    const auto resize = [&](const Array& value, int rows) {
+        return mx::reshape(mx::pad(mx::flatten(value), {{0, int(value.size()) * (experts / k - 1)}}),
+                           {experts, rows, int(value.size()) / k / rows});
+    };
+    const auto routed = [&](int rows) {
+        return moe::Projection{resize(bank.packed, rows), resize(bank.scales, rows), resize(bank.biases, rows)};
+    };
+    auto gate = routed(inner);
+    auto down = routed(h);
+    mx::eval(gate.packed, gate.scales, gate.biases, down.packed, down.scales, down.biases);
+    put("mlp.switch_mlp.gate_proj", gate, 64, 4);
+    put("mlp.switch_mlp.up_proj", gate, 64, 4);
+    put("mlp.switch_mlp.down_proj", down, 64, 4);
+
+    const std::string selector = "mlp.shared_expert_gate";
+    auto weight = sample({1, h}, 4319, 0.05f);
+    mx::eval(weight);
+    weights.tensors.emplace(selector + ".weight", weight);
+    int selector_mismatches = 0;
+    int activation_mismatches = 0;
+    int output_mismatches = 0;
+    constexpr int trials = 8;
+    const auto before = moe::counts.shared_layers;
+    for (int group : {32, 64}) {
+        const auto sg = make_projection(rng, h, inner, 8, group, 0);
+        const auto su = make_projection(rng, h, inner, 8, group, 0);
+        const auto sd = make_projection(rng, inner, h, 8, group, 0);
+        put("mlp.shared_expert.gate_proj", sg, group, 8);
+        put("mlp.shared_expert.up_proj", su, group, 8);
+        put("mlp.shared_expert.down_proj", sd, group, 8);
+        const auto plan = moe::make_plan(weights, "mlp", true);
+        assert(plan && plan->fuse_shared() && plan->dense_selector && !plan->shared_selector);
+        assert(plan->selector_group == group);
+        for (int trial = 0; trial < trials; ++trial) {
+            const int rows = trial + 1;
+            const auto x = sample({rows, h}, 3121 + trial, 0.5f);
+            const auto ids = mx::tile(mx::expand_dims(mx::arange(k, mx::uint32), 0), {rows, 1});
+            const auto scores = mx::abs(sample({rows, k}, 13 + trial, 0.1f));
+            const auto lane_qmv = [&](const moe::Projection& p, const Array& value) {
+                return mx::squeeze(mx::quantized_matmul(mx::expand_dims(value, 1), mx::expand_dims(p.packed, 0),
+                    mx::expand_dims(p.scales, 0), mx::expand_dims(p.biases, 0), true, group, 8), 1);
+            };
+            const auto expected_selector = weights.linear(x, selector, rows > 1);
+            const auto act = moe::activate(*plan, x, ids);
+            const auto shared_act = swiglu(lane_qmv(sg, x), lane_qmv(su, x));
+            selector_mismatches += comparison(mx::slice(act, {0, (k + 1) * inner},
+                                                          {rows, (k + 1) * inner + 1}), expected_selector);
+            activation_mismatches += comparison(mx::slice(act, {0, k * inner},
+                                                            {rows, (k + 1) * inner}), shared_act);
+            const auto routed_act = moe::activate(*plan, x, ids, false);
+            const auto expected = moe::combine(*plan, routed_act, ids, scores, false) +
+                mx::sigmoid(expected_selector) * lane_qmv(sd, shared_act);
+            output_mismatches += comparison(moe::combine(*plan, act, ids, scores), expected);
+        }
+    }
+    const auto launches = moe::counts.shared_layers - before;
+    std::cout << "{\"bf16_selector_cases\":" << trials * 2
+              << ",\"fused_shared_launches\":" << launches
+              << ",\"selector_mismatches\":" << selector_mismatches
+              << ",\"activation_mismatches\":" << activation_mismatches
+              << ",\"output_mismatches\":" << output_mismatches << "}\n";
+    return launches != trials * 2 || selector_mismatches != 0 ||
+        activation_mismatches != 0 || output_mismatches != 0;
+}
+
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
         mx::set_default_device(mx::Device::gpu);
-        return gpu_checks();
+        const int q8 = gpu_checks();
+        return check_dense_shared_selector() || q8;
     }
     return 0;
 }

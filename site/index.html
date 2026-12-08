@@ -53,9 +53,9 @@
           <span class="brand-name">Vesperforge</span>
         </a>
         <nav aria-label="Sections" class="topnav">
+          <a href="#benchmarks" data-nav="benchmarks">Benchmarks</a>
           <a href="#why" data-nav="why">Why</a>
           <a href="#apple-silicon" data-nav="apple-silicon">Apple silicon</a>
-          <a href="#benchmarks" data-nav="benchmarks">Benchmarks</a>
           <a href="#models" data-nav="models">Models</a>
           <a href="#quickstart" data-nav="quickstart">Quickstart</a>
         </nav>
@@ -114,12 +114,38 @@
         </div>
       </section>
 
-      <!-- [01] Why: one binary, and the server that comes with it. -->
+      <!-- [01] Benchmarks: one model at a time, every number from src/data/benchmarks.js. -->
+      <section id="benchmarks" class="section">
+        <div class="wrap section-in">
+          <div class="section-head">
+            <div class="section-title">
+              <p class="eyebrow"><span class="eyebrow-num">01</span>Benchmarks</p>
+              <h2 class="headline">Measured on the same Mac.</h2>
+            </div>
+            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings across 256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro. Real multi-turn engineering sessions, not short synthetic prompts.</p>
+          </div>
+
+          <div class="panel bench">
+            <!-- render:benchmarks -->
+          </div>
+          <p class="fine bench-note"><!-- render:bench-note --></p>
+
+          <details class="all-results">
+            <summary>
+              <span>All measurements, text and image</span>
+              <svg viewBox="0 0 24 24" class="icon summary-icon" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+            </summary>
+            <!-- render:full-table -->
+          </details>
+        </div>
+      </section>
+
+      <!-- [02] Why: one binary, and the server that comes with it. -->
       <section id="why" class="section">
         <div class="wrap section-in">
           <div class="section-head">
             <div class="section-title">
-              <p class="eyebrow"><span class="eyebrow-num">01</span>Why Vesperforge</p>
+              <p class="eyebrow"><span class="eyebrow-num">02</span>Why Vesperforge</p>
               <h2 class="headline">Native binary. No Python.</h2>
             </div>
             <p class="lead section-lead">One brew install puts native Apple silicon binaries on your PATH. No interpreter, no Conda environment and no wheels to match to your macOS version.</p>
@@ -162,12 +188,12 @@
         </div>
       </section>
 
-      <!-- [02] Apple silicon: what unified memory makes possible, and the memory it takes. -->
+      <!-- [03] Apple silicon: what unified memory makes possible, and the memory it takes. -->
       <section id="apple-silicon" class="section">
         <div class="wrap section-in">
           <div class="section-head">
             <div class="section-title">
-              <p class="eyebrow"><span class="eyebrow-num">02</span>Built for Apple silicon</p>
+              <p class="eyebrow"><span class="eyebrow-num">03</span>Built for Apple silicon</p>
               <h2 class="headline">Made for unified memory.</h2>
             </div>
             <p class="lead section-lead">On Apple silicon the GPU works in the same memory as the CPU. Vesperforge is built around it: one copy of the weights serves every session, and a million-token context fits on a desk instead of a rack of GPUs.</p>
@@ -201,32 +227,6 @@
               <p class="body">Prompts of different lengths pack without padding and interleave chunk by chunk with active generation, so a million-token prompt never stalls running streams.</p>
             </li>
           </ul>
-        </div>
-      </section>
-
-      <!-- [03] Benchmarks: one model at a time, every number from src/data/benchmarks.js. -->
-      <section id="benchmarks" class="section">
-        <div class="wrap section-in">
-          <div class="section-head">
-            <div class="section-title">
-              <p class="eyebrow"><span class="eyebrow-num">03</span>Benchmarks</p>
-              <h2 class="headline">Measured on the same Mac.</h2>
-            </div>
-            <p class="lead section-lead">Same machine, same checkpoints, same prompts and greedy settings across 256 GB M5 Ultra and 64 GB M5 Max. Real multi-turn engineering sessions, not short synthetic prompts.</p>
-          </div>
-
-          <div class="panel bench">
-            <!-- render:benchmarks -->
-          </div>
-          <p class="fine bench-note"><!-- render:bench-note --></p>
-
-          <details class="all-results">
-            <summary>
-              <span>All measurements, text and image</span>
-              <svg viewBox="0 0 24 24" class="icon summary-icon" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
-            </summary>
-            <!-- render:full-table -->
-          </details>
         </div>
       </section>
 

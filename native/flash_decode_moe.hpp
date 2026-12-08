@@ -36,6 +36,7 @@ struct Counts {
     uint64_t layers = 0;
     uint64_t alias_layers = 0;
     uint64_t verified_layers = 0;
+    uint64_t shared_layers = 0;
 };
 
 inline thread_local Counts counts;
@@ -77,9 +78,10 @@ struct Plan {
     int down_group = 64;
     int shared_group = 128;
     int selector_group = 64;
+    std::optional<Array> dense_selector = std::nullopt;
 
     bool fuse_shared() const {
-        return shared_gate && shared_up && shared_down && shared_selector;
+        return shared_gate && shared_up && shared_down && (shared_selector || dense_selector);
     }
 };
 
@@ -151,8 +153,10 @@ inline constexpr bool supported_qmv(int bits, int group, int k) {
     return k % values == 0 && group % values == 0;
 }
 
+inline bool dense_selector_qualified(int hidden);
+
 // Fused bindings of one MoE layer: routed experts at 4, 5, 6 or 8 bits and optional Q8 shared
-// expert and selector, each with affine groups of 32, 64 or 128, at (H 2560, I 640, E 512) or
+// expert with affine groups of 32, 64 or 128 and an affine Q8 or BF16 selector, at (H 2560, I 640, E 512) or
 // (H 2048, I 512, E 256). Any other bit width or geometry keeps the stock gathered QMM.
 inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix, bool use_aliases) {
     const auto routed = prefix + ".switch_mlp.";
@@ -196,34 +200,44 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
     std::optional<Projection> shared_up;
     std::optional<Projection> shared_down;
     std::optional<Projection> selector;
+    std::optional<Array> dense_selector;
     int sg = gu_group;
     int selg = gu_group;
+    const auto selector_name = prefix + ".shared_expert_gate";
     if (w.has(shared + "gate_proj.weight") && w.has(shared + "up_proj.weight") &&
-        w.has(shared + "down_proj.weight") && w.has(prefix + ".shared_expert_gate.weight")) {
+        w.has(shared + "down_proj.weight") && w.has(selector_name + ".weight")) {
         const int cand_sg = w.quant(shared + "gate_proj").group_size;
-        const int cand_selg = w.quant(prefix + ".shared_expert_gate").group_size;
-        if (supported_group(cand_sg) && supported_group(cand_selg) &&
-            w.quant(shared + "up_proj").group_size == cand_sg &&
-            w.quant(shared + "down_proj").group_size == cand_sg &&
-            supported_qmv(8, cand_sg, hidden) && supported_qmv(8, cand_sg, inner) &&
-            supported_qmv(8, cand_selg, hidden)) {
+        const int cand_selg = w.quant(selector_name).group_size;
+        if (supported_qmv(8, cand_sg, hidden) && supported_qmv(8, cand_sg, inner)) {
             auto cand_gate = projection(w, shared + "gate_proj", hidden, inner, 8, cand_sg, 0, false);
             auto cand_up = projection(w, shared + "up_proj", hidden, inner, 8, cand_sg, 0, false);
             auto cand_down = projection(w, shared + "down_proj", inner, hidden, 8, cand_sg, 0, false);
-            auto cand_sel = projection(w, prefix + ".shared_expert_gate", hidden, 1, 8, cand_selg, 0, false);
-            if (cand_gate && cand_up && cand_down && cand_sel) {
+            const auto& weight = w.get(selector_name + ".weight");
+            const bool dense = !w.has(selector_name + ".scales") && !w.has(selector_name + ".biases") &&
+                !w.has_fast(selector_name) && weight.dtype() == mx::bfloat16 &&
+                weight.shape() == mx::Shape{1, hidden} && weight.is_available() &&
+                weight.flags().row_contiguous && weight.data_size() == weight.size();
+            auto cand_sel = supported_qmv(8, cand_selg, hidden)
+                ? projection(w, selector_name, hidden, 1, 8, cand_selg, 0, false) : std::nullopt;
+            const bool use_dense = dense && cand_gate && cand_up && cand_down &&
+                dense_selector_qualified(hidden);
+            if (cand_gate && cand_up && cand_down && (use_dense || cand_sel)) {
                 shared_gate = std::move(cand_gate);
                 shared_up = std::move(cand_up);
                 shared_down = std::move(cand_down);
                 selector = std::move(cand_sel);
                 sg = cand_sg;
-                selg = cand_selg;
+                selg = use_dense ? cand_sg : cand_selg;
+                if (use_dense) {
+                    dense_selector = weight;
+                }
             }
         }
     }
     return Plan{*gate, *up, *down, std::move(shared_gate), std::move(shared_up),
                 std::move(shared_down), std::move(selector), use_aliases,
-                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group, sg, selg};
+                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group, sg, selg,
+                std::move(dense_selector)};
 }
 
 inline constexpr auto metal_header = R"metal(
@@ -362,7 +376,7 @@ inline T flash_swiglu(float gate, float up) {
     return T(float(silu) * float(T(up)));
 }
 
-template <int GB, int RG, int SG, int SELG, int H, int I, int K, int SLOTS, int SHARED, typename T>
+template <int GB, int RG, int SG, int SELG, int H, int I, int K, int SLOTS, int SHARED, bool DENSE, typename T>
 inline void flash_decode_gate_up_body(
     const device T* x_shared, const device T* x_routed, const device uint32_t* ids,
     const device uint32_t* gw, const device T* gs, const device T* gb,
@@ -370,12 +384,16 @@ inline void flash_decode_gate_up_body(
     const device uint32_t* sgw, const device T* sgs, const device T* sgb,
     const device uint32_t* suw, const device T* sus, const device T* sub,
     const device uint32_t* sw, const device T* ss, const device T* sb,
-    device T* out, uint lane, uint simd, uint tile) {
+    const device T* dense, device T* out, uint lane, uint simd, uint tile) {
     constexpr int tiles_per_expert = I / 4;
     float values[4];
     if (SHARED && tile == 0) {
         if (simd == 0) {
-            flash_qmv<8, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x_shared, 0, lane, values);
+            if constexpr (DENSE) {
+                omlx_router_gemv_rows<T, H, 1>(dense, x_shared, lane, values);
+            } else {
+                flash_qmv<8, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x_shared, 0, lane, values);
+            }
             if (lane == 0) {
                 out[(K + 1) * I] = T(values[0]);
             }
@@ -436,8 +454,8 @@ inline void flash_decode_down_reduce_body(
 }
 )metal";
 
-// BF16 router logits x [rows, H] @ w[E, H]^T; E and H come from the gate weight.
-inline Array router_logits(const Array& x, const Array& w) {
+// BF16 logits x [rows, H] @ w[E, H]^T with a fixed reduction for every row.
+inline Array dense_logits(const Array& x, const Array& w, mx::StreamOrDevice stream = {}) {
     constexpr int groups = 4;
     static const auto projection = vf::metal_kernel(
         "vf_flash_decode_router_gemv", {"x", "w"}, {"y"},
@@ -461,11 +479,56 @@ inline Array router_logits(const Array& x, const Array& w) {
     const int experts = w.shape(0);
     const int hidden = w.shape(1);
     const int dispatch_rows = ((rows * experts + groups - 1) / groups) * groups;
-    ++router_gemv_calls.at(rows);
     return projection({x, w}, {{rows, experts}}, {x.dtype()},
         {32, dispatch_rows, 1}, {32, groups, 1},
         {{"T", x.dtype()}, {"K", hidden}, {"N", experts}, {"NSG", groups}},
-        std::nullopt, false, {})[0];
+        std::nullopt, false, stream)[0];
+}
+
+inline Array router_logits(const Array& x, const Array& w) {
+    ++router_gemv_calls.at(x.shape(0));
+    return dense_logits(x, w);
+}
+
+template <int Hidden>
+inline bool dense_selector_probe() {
+    static const bool exact = [] {
+        try {
+            const auto stream = mx::new_stream(mx::Device::gpu);
+            const auto sample = [&](const mx::Shape& shape, uint64_t seed) {
+                return mx::astype(mx::random::normal(shape, mx::float32, 0.f, 0.2f,
+                                                    mx::random::key(seed), stream),
+                                  mx::bfloat16, stream);
+            };
+            const auto weight = sample({1, Hidden}, 3911);
+            const auto transposed = mx::transpose(weight, stream);
+            bool matches = true;
+            for (int rows = 1; rows <= 8 && matches; ++rows) {
+                const auto input = sample({rows, Hidden}, 6793 + rows);
+                const auto lane_exact = mx::squeeze(
+                    mx::matmul(mx::expand_dims(input, 1, stream),
+                               mx::expand_dims(transposed, 0, stream), stream), 1, stream);
+                const auto bits = mx::view(dense_logits(input, weight, stream), mx::uint16, stream);
+                const auto equal = [&](const Array& reference) {
+                    return mx::array_equal(bits, mx::view(reference, mx::uint16, stream),
+                                           false, stream).template item<bool>();
+                };
+                matches = equal(lane_exact) && (rows != 1 || equal(mx::matmul(input, transposed, stream)));
+            }
+            mx::synchronize(stream);
+            return matches;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }();
+    return exact;
+}
+
+inline bool dense_selector_qualified(int hidden) {
+    if (mx::default_device() != mx::Device::gpu) {
+        return false;
+    }
+    return hidden == 2048 ? dense_selector_probe<2048>() : dense_selector_probe<2560>();
 }
 
 inline Array fused_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
@@ -635,36 +698,37 @@ inline std::pair<Array, Array> select_top10(const Array& input, bool from_logits
 
 inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool shared = true,
                       const Array* x_routed = nullptr) {
+    static const auto header = std::string(omlx_router::header) + metal_header;
     static const auto plain_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_gate_up",
         {"x", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
-         "suw", "sus", "sub", "sw", "ss", "sb"}, {"out"},
+         "suw", "sus", "sub", "sw", "ss", "sb", "dense"}, {"out"},
         R"metal(
         const uint request = threadgroup_position_in_grid.z;
         const device T* x_row = x + request * H;
-        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, T>(
+        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x_row, x_row, ids + request * K, gw, gs, gb, uw, us, ub,
-            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb,
+            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
             threadgroup_position_in_grid.y);
-        )metal", metal_header);
+        )metal", header);
     static const auto rotated_kernel = vf::metal_kernel(
         "vf_flash_decode_expert_gate_up_rotated",
         {"x", "xr", "ids", "gw", "gs", "gb", "uw", "us", "ub", "sgw", "sgs", "sgb",
-         "suw", "sus", "sub", "sw", "ss", "sb"}, {"out"},
+         "suw", "sus", "sub", "sw", "ss", "sb", "dense"}, {"out"},
         R"metal(
         const uint request = threadgroup_position_in_grid.z;
-        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, T>(
+        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x + request * H, xr + request * H, ids + request * K, gw, gs, gb, uw, us, ub,
-            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb,
+            sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
             threadgroup_position_in_grid.y);
-        )metal", metal_header);
+        )metal", header);
     const bool use_shared = shared && plan.fuse_shared();
     std::vector<Array> inputs;
-    inputs.reserve(x_routed ? 18 : 17);
+    inputs.reserve(x_routed ? 19 : 18);
     inputs.push_back(x);
     if (x_routed) {
         inputs.push_back(*x_routed);
@@ -672,10 +736,12 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
     inputs.push_back(ids);
     const auto& sg = use_shared ? *plan.shared_gate : plan.gate;
     const auto& su = use_shared ? *plan.shared_up : plan.up;
-    const auto& sel = use_shared ? *plan.shared_selector : plan.gate;
+    const bool dense = use_shared && plan.dense_selector.has_value();
+    const auto& sel = use_shared && !dense ? *plan.shared_selector : plan.gate;
     for (const auto* projection : {&plan.gate, &plan.up, &sg, &su, &sel}) {
         projection->append(inputs);
     }
+    inputs.push_back(dense ? *plan.dense_selector : plan.gate.scales);
     const int requests = x.shape(0);
     const int k = ids.shape(1);
     const int slots = k + static_cast<int>(use_shared);
@@ -686,7 +752,7 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
                   {{"T", x.dtype()}, {"H", plan.hidden}, {"I", inner}, {"K", k},
                    {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
                    {"GB", plan.gu_bits}, {"RG", plan.gu_group}, {"SG", plan.shared_group},
-                   {"SELG", plan.selector_group}},
+                   {"SELG", plan.selector_group}, {"DENSE", dense}},
                   std::nullopt, false, {})[0];
 }
 
@@ -729,6 +795,7 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
     inputs.push_back(ids);
     inputs.push_back(scores);
     plan.down.append(inputs);
+    counts.shared_layers += use_shared;
     const auto& sd = use_shared ? *plan.shared_down : plan.down;
     sd.append(inputs);
     const int requests = activations.shape(0);

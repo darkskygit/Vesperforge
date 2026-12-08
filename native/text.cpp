@@ -676,7 +676,8 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
         });
         if (bound && bound->hidden == hidden && bound->experts == experts) {
             const auto& plan = *bound;
-            fused_shared = fuse_shared && plan.fuse_shared();
+            fused_shared = fuse_shared && plan.fuse_shared() &&
+                (!plan.dense_selector || rows == 1 || (exact_lanes && rows <= 8));
             const Array* x_routed = (rotation && rotation->gate) ? &x_gate : nullptr;
             auto act = flash_decode_moe::activate(plan, x, selected, fused_shared, x_routed);
             std::optional<Array> rotated_act;
@@ -3545,7 +3546,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     struct MoeSig {
         int gu_bits, gu_group, down_bits, down_group;
         int shared_group, selector_group;
-        bool rotated_gate, rotated_down, fuse_shared;
+        bool rotated_gate, rotated_down, fuse_shared, dense_selector;
         bool operator==(const MoeSig&) const = default;
     };
     std::vector<MoeSig> seen_moe;
@@ -3557,12 +3558,12 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
             return {plan->gu_bits, plan->gu_group, plan->down_bits, plan->down_group,
                     plan->shared_group, plan->selector_group,
                     rot && rot->gate && shared_in, rot && rot->down && shared_in,
-                    plan->fuse_shared()};
+                    plan->fuse_shared(), plan->dense_selector.has_value()};
         }
         const auto gq = w.quant(routed + ".gate_proj");
         const auto dq = w.quant(routed + ".down_proj");
         return {gq.bits, gq.group_size, dq.bits, dq.group_size, 0, 0,
-                rot && rot->gate && shared_in, rot && rot->down && shared_in, false};
+                rot && rot->gate && shared_in, rot && rot->down && shared_in, false, false};
     };
     for (const auto& layer : model.layers) {
         const auto& prefix = layer.prefix;
