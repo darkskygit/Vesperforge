@@ -5,14 +5,15 @@
 /** Runtimes compared, in the order they are drawn. `self` is this project; `tone` picks the chart stroke. */
 export const engines = {
   vf: { name: "Vesperforge", self: true },
-  omlx: { name: "oMLX", version: "0.8.5 at 1M and M5 Max, 0.8.4 to 0.8.5 at 8K to 200K", tone: "tone-1" },
-  omlx_spec: { name: "oMLX Lightning", version: "0.8.5 with speculative decoding", tone: "tone-2" },
-  inferd: { name: "inferd (exact)", version: "0.7.0, BF16 KV", tone: "tone-3" },
-  inferd_fast: { name: "inferd (fast)", version: "0.7.0, 8-bit KV", tone: "tone-4" },
-  llama: { name: "llama.cpp", version: "b13019 Metal, GGUF Q4_K_M", tone: "tone-3" },
+  vf_gguf: { name: "Vesperforge", self: true, tone: "is-self-alt" },
+  omlx: { name: "oMLX", version: "0.8.4 to 0.8.5", tone: "tone-1" },
+  omlx_spec: { name: "oMLX Lightning", version: "0.8.5", tone: "tone-2" },
+  inferd: { name: "inferd exact", version: "0.7.0, BF16 KV", tone: "tone-3" },
+  inferd_fast: { name: "inferd fast", version: "0.7.0, 8-bit KV", tone: "tone-4" },
+  llama: { name: "llama.cpp", version: "b13019 Metal", tone: "tone-4" },
   vllm: { name: "vllm-metal", version: "0.34.0", tone: "tone-2" },
   sglang: { name: "SGLang-MLX", tone: "tone-3" },
-  comfy: { name: "ComfyUI", version: "warm runs", tone: "tone-1" },
+  comfy: { name: "ComfyUI", tone: "tone-1" },
 };
 
 /**
@@ -22,32 +23,52 @@ export const engines = {
  * Rows: `prefill` and `decode` in tok/s (or `seconds` per image), `memory` in GiB (peak process
  * physical footprint). `streams` is the number of concurrent sessions.
  */
-const ABORTED = { aborted: true };
+const ABORTED = Object.freeze({ aborted: true });
 
 const STOPS_1M = ["8K", "32K", "64K", "128K", "256K", "512K", "1M"];
 const STOPS_200K = ["8K", "32K", "64K", "128K", "200K"];
-const STOPS_GGUF = ["8K", "128K", "1M"];
 const STOPS_M5MAX_QWEN4 = ["8K", "32K", "128K", "256K"];
-const STOPS_M5MAX_GGUF = ["8K", "128K"];
 const STOPS_M5MAX_Q27 = ["8K", "64K", "200K"];
 
 /**
- * Extract the headline `runs` of a scaled model from the last stop where `vf` ran in each stream,
- * keeping curves and summary tables in lockstep. Optional `extraRuns` append table-only variants
- * (such as different KV precision presets) without cluttering same-precision charts.
+ * Extract the headline `runs` of a scaled model from `defaultStop` (when finished) or the last
+ * stop where `vf` ran in each stream, keeping curves and summary tables in lockstep. When another
+ * runtime or format variant stopped at an earlier stop, fall back to its last measured stop and
+ * keep `ctx` (or `res`) so the full table shows the exact stop. Optional `extraRuns` append
+ * table-only variants without cluttering charts.
  */
-function headlineRuns(scaling, extraRuns = {}) {
+export function headlineRuns(scaling, extraRuns = {}) {
   const runs = {};
   for (const streams of ["1", "4"]) {
     const bucket = scaling[streams];
-    let idx = scaling.stops.length - 1;
-    while (idx > 0 && (!bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled)) idx--;
+    if (!bucket?.vf) continue;
+    const defIdx = scaling.defaultStop ? scaling.stops.indexOf(scaling.defaultStop) : -1;
+    let idx = defIdx;
+    if (idx < 0 || !bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled) {
+      idx = scaling.stops.length - 1;
+      while (idx > 0 && (!bucket.vf[idx] || bucket.vf[idx].aborted || bucket.vf[idx].stalled)) idx--;
+    }
     runs[streams] = {};
     for (const [id, points] of Object.entries(bucket)) {
-      const pt = points[idx];
+      let pt = points[idx];
+      let ptIdx = idx;
+      if (!pt) {
+        for (let j = idx - 1; j >= 0; j--) {
+          if (points[j]) {
+            pt = points[j];
+            ptIdx = j;
+            break;
+          }
+        }
+      }
       if (!pt) continue;
-      const { ctx, ...rest } = pt;
-      runs[streams][id] = rest.aborted ? (rest.memory != null ? { aborted: true, memory: rest.memory } : ABORTED) : rest;
+      const { ctx, res, ...rest } = pt;
+      const entry = rest.aborted ? (rest.memory != null ? { aborted: true, memory: rest.memory } : { aborted: true }) : { ...rest };
+      if (ptIdx !== idx) {
+        if (ctx) entry.ctx = ctx;
+        else if (res) entry.res = res;
+      }
+      runs[streams][id] = entry;
     }
     if (extraRuns[streams]) {
       for (const [id, val] of Object.entries(extraRuns[streams])) runs[streams][id] = val;
@@ -58,7 +79,7 @@ function headlineRuns(scaling, extraRuns = {}) {
 
 const QWEN4_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "All 14 Vesperforge stops (8K to 1M at W=1 and W=4) run on the 0.0.14 release build with M5 matrix-accelerated sparse-attention prefill scoring, tiled 1M sparse-attention decode selection, default 6-gram copy drafting and 0.0 MiB host swap delta, so single-session decode speed varies with real prompt-tail repetition across depths. Non-power-of-two prefill checkpoints (3,438 and 23,918 tokens) are reported in docs/benchmarks.md. oMLX Lightning (speculative decoding enabled) was measured at 8K, 128K, 512K and 1M. inferd (exact, BF16 KV) ran with --agents 4 --context 1048576 --spill off at 8K, 128K and 1M, pre-allocating a 186.6 GiB pool at startup (physical footprint directly measured at 8K and 128K W=1 and 8K W=4, unprobed longer cells left blank). Dotted spans bridge unmeasured stops.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head. GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on both Vesperforge and llama.cpp, where llama.cpp stalled at four 1M sessions (122.7 GiB, 0% GPU). oMLX Lightning was measured at 8K, 128K, 512K and 1M. inferd exact (BF16 KV) pre-allocated a 186.6 GiB pool at startup (footprint probed at 8K and 128K W=1 and 8K W=4). Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
       { ctx: "8K", prefill: 10110.9, decode: 293.6, memory: 35.1 },
@@ -68,6 +89,15 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "256K", prefill: 8936.7, decode: 279.5, memory: 46.9 },
       { ctx: "512K", prefill: 8136.0, decode: 221.7, memory: 52.6 },
       { ctx: "1M", prefill: 6934.9, decode: 235.3, memory: 64.1 },
+    ],
+    vf_gguf: [
+      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7 },
+      null,
+      null,
+      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9 },
+      null,
+      null,
+      { ctx: "1M", prefill: 5077.1, decode: 61.3, memory: 62.7 },
     ],
     omlx: [
       { ctx: "8K", prefill: 7481.3, decode: 122.4, memory: 36.1 },
@@ -96,6 +126,15 @@ const QWEN4_ULTRA_SCALING = {
       null,
       { ctx: "1M", prefill: 2205.3, decode: 157.0, memory: null },
     ],
+    llama: [
+      { ctx: "8K", prefill: 2621.2, decode: 99.1, memory: 21.4 },
+      null,
+      null,
+      { ctx: "128K", prefill: 2402.7, decode: 77.5, memory: 29.0 },
+      null,
+      null,
+      { ctx: "1M", prefill: 1580.5, decode: 33.5, memory: 56.5 },
+    ],
   },
   4: {
     vf: [
@@ -106,6 +145,15 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "256K", prefill: 8603.7, decode: 315.5, memory: 64.1 },
       { ctx: "512K", prefill: 7468.7, decode: 321.5, memory: 86.9 },
       { ctx: "1M", prefill: 6082.2, decode: 314.3, memory: 131.7 },
+    ],
+    vf_gguf: [
+      { ctx: "8K", prefill: 8258.5, decode: 207.9, memory: 37.3 },
+      null,
+      null,
+      { ctx: "128K", prefill: 8263.4, decode: 187.7, memory: 52.6 },
+      null,
+      null,
+      { ctx: "1M", prefill: 4648.0, decode: 158.3, memory: 124.0 },
     ],
     omlx: [
       { ctx: "8K", prefill: 7604.6, decode: 110.3, memory: 36.4 },
@@ -134,12 +182,21 @@ const QWEN4_ULTRA_SCALING = {
       null,
       { ctx: "1M", prefill: 2944.5, decode: 2.5, memory: null },
     ],
+    llama: [
+      { ctx: "8K", prefill: 2606.9, decode: 51.0, memory: 24.1 },
+      null,
+      null,
+      { ctx: "128K", prefill: 2362.9, decode: 3.0, memory: 44.0 },
+      null,
+      null,
+      { ctx: "1M", stalled: true, memory: 122.7 },
+    ],
   },
 };
 
 const FLASH_ULTRA_SCALING = {
   stops: STOPS_1M,
-  note: "All 14 Vesperforge stops (8K to 1M at W=1 and W=4) run on the 0.0.14 release build with M5 matrix-accelerated sparse-attention prefill scoring, tiled 1M sparse-attention decode selection, default 6-gram copy drafting and 0.0 MiB host swap delta, so single-session decode speed varies with real prompt-tail repetition across depths. At four 1M sessions, Vesperforge keeps the 29.1 GiB per-layer embedding tables resident within the 240 GiB headroom budget (210.2 GiB physical peak, 178.4 tok/s active decode, measured standalone with zero environment overrides) and drops to 180.7 GiB automatically under pressure or with disk streaming forced. oMLX Lightning runs the same checkpoint with speculative decoding enabled at 8K, 128K and 1M. Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on a 4-bit quantized SafeTensors checkpoint with a speculative head. At four 1M sessions, Vesperforge keeps the 29.1 GiB per-layer embedding tables resident within the 240 GiB budget (210.2 GiB peak) and automatically streams from disk under memory pressure (180.7 GiB). Both oMLX configurations hit the 218 GiB memory guard at four 1M sessions. Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
       { ctx: "8K", prefill: 5175.6, decode: 122.8, memory: 103.4 },
@@ -202,7 +259,7 @@ const FLASH_ULTRA_SCALING = {
 
 const DSV41_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on the community 3.0-bit mixed-precision MLX checkpoint (no speculative draft weights) with default flags (lossless 3-gram copy drafting at K=3 and barrier-free W=2..4 fused MoE) and 0.0 MiB host swap delta on real multi-turn sessions cut at natural conversation turns. Single-session decode varies with natural prompt-tail repetition across depths (2.29 tok/step at 8K and 1.31 tok/step at 200K). Because the four natural prompts differ in length by 1,000 to 4,700 tokens, the union-window four-session rate includes sibling prefill overlap while timed active decode steps (127/127 full-width ticks, excluding warm-up requests) run at 58.0 to 80.5 tok/s across 8K to 200K. On the 0.0.10 binary, 8K single-session (256 tokens) and four-session (4x128 tokens) runs match their unaccelerated baselines across every raw u32 token ID, and under --precision exact all 20/20 short-prompt lanes across all five model families plus 4/4 DeepSeek 128K lanes (127 four-wide ticks at 62.22 tok/s) match their W=1 raw u32 token ID sequences identically. oMLX 0.8.4 did not serve this checkpoint.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on the 3-bit mixed-precision SafeTensors checkpoint (without a speculative head). Single-session decode varies with natural prompt-tail repetition across depths. Four-session throughput is measured over the union of active decode windows. oMLX did not serve this checkpoint.",
   1: {
     vf: [
       { ctx: "8K", prefill: 871.2, decode: 56.0, memory: 206.4 },
@@ -225,7 +282,7 @@ const DSV41_ULTRA_SCALING = {
 
 const GLM_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB Vesperforge swap delta against cached oMLX 0.8.4 and 0.8.5 baselines on the exact same prompts. The 8K to 200K single-session stops and 200K four-session stop reflect the 0.0.12 vectorized transition-band sparse indexer build, while the 8K to 128K four-session stops carry forward 0.0.8 measurements.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on a 4-bit quantized SafeTensors checkpoint with a speculative head, against oMLX on the exact same prompts.",
   1: {
     vf: [
       { ctx: "8K", prefill: 1815.0, decode: 72.5, memory: 176.5 },
@@ -262,7 +319,7 @@ const GLM_ULTRA_SCALING = {
 
 const Q27_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Intermediate stops (8K, 32K, 64K and 128K) run on real multi-turn sessions cut at natural conversation turns against oMLX 0.8.5 with 0.0 MiB host swap delta on both runtimes. The 200K stop carries the paired 200K headline run (vllm-metal and SGLang-MLX at 200K are listed in the full table below).",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on a 4-bit SafeTensors checkpoint against oMLX on the exact same prompts. Additional 200K comparisons against vllm-metal and SGLang-MLX appear in the full table below.",
   1: {
     vf: [
       { ctx: "8K", prefill: 1769.7, decode: 76.0, memory: 18.2 },
@@ -297,44 +354,21 @@ const Q27_ULTRA_SCALING = {
   },
 };
 
-const QWEN4_GGUF_ULTRA_SCALING = {
-  stops: STOPS_GGUF,
-  note: "Both runtimes load the exact same three-shard community Q4_K_M GGUF checkpoint (no speculative draft weights). llama.cpp stalled at four 1M sessions at 122.7 GiB with 0% GPU utilization. With disk streaming enabled for GGUF per-layer embedding tables, single-session Vesperforge drops to 24.2 / 34.3 / 52.3 GiB and four 128K sessions drop to 39.6 GiB with bit-identical output.",
-  1: {
-    vf: [
-      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7 },
-      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9 },
-      { ctx: "1M", prefill: 5077.1, decode: 61.3, memory: 62.7 },
-    ],
-    llama: [
-      { ctx: "8K", prefill: 2621.2, decode: 99.1, memory: 21.4 },
-      { ctx: "128K", prefill: 2402.7, decode: 77.5, memory: 29.0 },
-      { ctx: "1M", prefill: 1580.5, decode: 33.5, memory: 56.5 },
-    ],
-  },
-  4: {
-    vf: [
-      { ctx: "8K", prefill: 8258.5, decode: 207.9, memory: 37.3 },
-      { ctx: "128K", prefill: 8263.4, decode: 187.7, memory: 52.6 },
-      { ctx: "1M", prefill: 4648.0, decode: 158.3, memory: 124.0 },
-    ],
-    llama: [
-      { ctx: "8K", prefill: 2606.9, decode: 51.0, memory: 24.1 },
-      { ctx: "128K", prefill: 2362.9, decode: 3.0, memory: 44.0 },
-      { ctx: "1M", stalled: true, memory: 122.7 },
-    ],
-  },
-};
-
 const QWEN4_M5MAX_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "On 64 GB unified memory, Vesperforge streams large per-layer embedding tables from disk with zero swap, saving 7.5 to 13.5 GiB against oMLX default (up to 14.2 GiB against oMLX Lightning) while running four 128K sessions at 229.2 tok/s. Prefill on this 64 GB host ran at 2,862.8 to 3,843.1 tok/s against oMLX 5,162.8 to 6,131.6 tok/s. oMLX Lightning exceeded the 52 GiB memory guard on four 128K sessions. 256K was measured on one session only.",
+  note: "Measured on 64 GB unified memory with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head, streaming per-layer embedding tables from disk to save 7.5 to 13.5 GiB against oMLX (up to 14.2 GiB against oMLX Lightning, which hit the 52 GiB memory guard at four 128K sessions). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head). SafeTensors 256K was measured on one session only, and GGUF was measured at 8K and 128K. Dotted spans bridge unmeasured stops.",
   1: {
     vf: [
       { ctx: "8K", prefill: 2862.8, decode: 148.3, memory: 22.7 },
       { ctx: "32K", prefill: 3028.8, decode: 150.3, memory: 23.7 },
       { ctx: "128K", prefill: 3458.1, decode: 143.1, memory: 32.5 },
       { ctx: "256K", prefill: 3269.4, decode: 104.0, memory: 35.3 },
+    ],
+    vf_gguf: [
+      { ctx: "8K", prefill: 4456.1, decode: 77.2, memory: 25.3 },
+      null,
+      { ctx: "128K", prefill: 4374.8, decode: 69.5, memory: 34.0 },
+      null,
     ],
     omlx: [
       { ctx: "8K", prefill: 6131.6, decode: 72.7, memory: 36.2 },
@@ -356,6 +390,12 @@ const QWEN4_M5MAX_SCALING = {
       { ctx: "128K", prefill: 3843.1, decode: 229.2, memory: 41.1 },
       null,
     ],
+    vf_gguf: [
+      { ctx: "8K", prefill: 3825.6, decode: 76.0, memory: 30.4 },
+      null,
+      { ctx: "128K", prefill: 4497.5, decode: 105.1, memory: 41.8 },
+      null,
+    ],
     omlx: [
       { ctx: "8K", prefill: 5317.4, decode: 80.4, memory: 36.2 },
       { ctx: "32K", prefill: 5781.9, decode: 73.2, memory: 40.6 },
@@ -371,26 +411,9 @@ const QWEN4_M5MAX_SCALING = {
   },
 };
 
-const QWEN4_GGUF_M5MAX_SCALING = {
-  stops: STOPS_M5MAX_GGUF,
-  note: "Clean-idle 64 GB measurement loading the three-shard community Q4_K_M GGUF (no speculative draft weights) with default flags, warm converted shard cache and zero host swap growth (-8.0 MiB swap delta). Prompts are real multi-turn sessions cut at natural conversation turns (7,620 to 11,057 tokens at 8K and 128,697 to 133,530 tokens at 128K); four-session active decode steps reach 84.8 tok/s at 8K and 128.8 tok/s at 128K.",
-  1: {
-    vf: [
-      { ctx: "8K", prefill: 4456.1, decode: 77.2, memory: 25.3 },
-      { ctx: "128K", prefill: 4374.8, decode: 69.5, memory: 34.0 },
-    ],
-  },
-  4: {
-    vf: [
-      { ctx: "8K", prefill: 3825.6, decode: 76.0, memory: 30.4 },
-      { ctx: "128K", prefill: 4497.5, decode: 105.1, memory: 41.8 },
-    ],
-  },
-};
-
 const Q27_M5MAX_SCALING = {
   stops: STOPS_M5MAX_Q27,
-  note: "On 64 GB unified memory, inferd 0.7.0 pre-allocates 50.2 to 51.4 GiB (host-monitored job footprint) even for a 15 GiB dense checkpoint. inferd (fast, 8-bit KV) was halted by the host memory guard at 51.4 GiB on four 64K sessions while Vesperforge ran at 40.1 tok/s in 32.8 GiB. 200K was measured on one session only.",
+  note: "Measured on 64 GB unified memory on a 4-bit SafeTensors checkpoint with 0.0 MiB host swap growth. inferd pre-allocates 50.2 to 51.4 GiB even for a 15 GiB dense checkpoint, and inferd fast was halted by the host memory guard at 51.4 GiB on four 64K sessions. 200K was measured on one session only.",
   1: {
     vf: [
       { ctx: "8K", prefill: 1130.4, decode: 32.7, memory: 16.1 },
@@ -452,9 +475,18 @@ export const machines = [
         name: "Qwen4-35B-A3B",
         kind: "Mixture of experts",
         inputs: "Text, images",
-        weights: "MLX, Hugging Face SafeTensors, GGUF",
+        weights: "SafeTensors, GGUF",
         context: "1M",
-        contextNote: "1,040,000-token engineering sessions",
+        contextNote: "1,040,000-token engineering sessions (SafeTensors and GGUF)",
+        seriesFormat: {
+          vf: "SafeTensors",
+          vf_gguf: "GGUF",
+          omlx: "SafeTensors",
+          omlx_spec: "SafeTensors",
+          inferd: "SafeTensors",
+          inferd_fast: "SafeTensors",
+          llama: "GGUF",
+        },
         scaling: QWEN4_ULTRA_SCALING,
         runs: headlineRuns(QWEN4_ULTRA_SCALING, {
           1: { inferd_fast: { prefill: 2222.2, decode: 158.0, memory: null } },
@@ -466,30 +498,18 @@ export const machines = [
         name: "Qwen3.8-Flash-Next",
         kind: "Mixture of experts",
         inputs: "Text, images",
-        weights: "MLX, Hugging Face SafeTensors, GGUF",
+        weights: "SafeTensors, GGUF",
         context: "1M",
         contextNote: "998,000-token engineering sessions",
         scaling: FLASH_ULTRA_SCALING,
         runs: headlineRuns(FLASH_ULTRA_SCALING),
       },
       {
-        id: "qwen4-gguf",
-        name: "Qwen4-35B-A3B (GGUF)",
-        variantOf: "qwen4",
-        kind: "Mixture of experts",
-        inputs: "Text",
-        weights: "Community Q4_K_M GGUF (3 shards, no speculative head)",
-        context: "1M",
-        contextNote: "Same Q4_K_M GGUF file, 8K to 1M sessions",
-        scaling: QWEN4_GGUF_ULTRA_SCALING,
-        runs: headlineRuns(QWEN4_GGUF_ULTRA_SCALING),
-      },
-      {
         id: "glm",
         name: "GLM-5.3-Flash",
         kind: "Mixture of experts",
         inputs: "Text, images",
-        weights: "MLX, Hugging Face SafeTensors, GGUF",
+        weights: "SafeTensors, GGUF",
         context: "200K",
         contextNote: "8K to 200K engineering sessions",
         scaling: GLM_ULTRA_SCALING,
@@ -500,9 +520,9 @@ export const machines = [
         name: "DeepSeek-V4.1-Flash",
         kind: "Mixture of experts",
         inputs: "Text",
-        weights: "MLX (affine 2, 3-bit g64, mxfp8/mxfp4 g32, BF16) with packed Engram tensors",
+        weights: "SafeTensors",
         context: "200K",
-        contextNote: "8K to 200K engineering sessions (3.0-bit MLX checkpoint)",
+        contextNote: "8K to 200K engineering sessions (3-bit MLX checkpoint)",
         scaling: DSV41_ULTRA_SCALING,
         runs: headlineRuns(DSV41_ULTRA_SCALING),
       },
@@ -511,7 +531,7 @@ export const machines = [
         name: "Qwen3.8-27B",
         kind: "Dense",
         inputs: "Text, images",
-        weights: "MLX, Hugging Face SafeTensors, GGUF",
+        weights: "SafeTensors, GGUF",
         context: "200K",
         contextNote: "8K to 200K engineering sessions",
         scaling: Q27_ULTRA_SCALING,
@@ -531,7 +551,7 @@ export const machines = [
         name: "MOSS-Image",
         kind: "Image generation",
         inputs: "Text to image",
-        weights: "BF16 transformer, FP32 VAE, LoRA",
+        weights: "SafeTensors, LoRA",
         context: "1024 × 1024",
         contextNote: "1024 × 1024, 50 steps",
         image: true,
@@ -562,22 +582,16 @@ export const machines = [
         kind: "Mixture of experts",
         inputs: "Text, images",
         context: "128K / 256K",
-        contextNote: "8K to 256K sessions on 64 GB unified memory",
+        contextNote: "8K to 256K sessions on 64 GB unified memory (SafeTensors and GGUF)",
         contextByStream: { 1: "256K", 4: "128K" },
+        seriesFormat: {
+          vf: "SafeTensors",
+          vf_gguf: "GGUF",
+          omlx: "SafeTensors",
+          omlx_spec: "SafeTensors",
+        },
         scaling: QWEN4_M5MAX_SCALING,
         runs: headlineRuns(QWEN4_M5MAX_SCALING),
-      },
-      {
-        id: "qwen4-gguf",
-        name: "Qwen4-35B-A3B (GGUF)",
-        variantOf: "qwen4",
-        kind: "Mixture of experts",
-        inputs: "Text",
-        weights: "Community Q4_K_M GGUF (3 shards, no speculative head)",
-        context: "128K",
-        contextNote: "Community Q4_K_M GGUF, 8K to 128K sessions on 64 GB unified memory",
-        scaling: QWEN4_GGUF_M5MAX_SCALING,
-        runs: headlineRuns(QWEN4_GGUF_M5MAX_SCALING),
       },
       {
         id: "q27",
@@ -597,6 +611,7 @@ export const machines = [
         inputs: "Text to image",
         context: "1024 × 1024",
         contextNote: "1024 × 1024, 50 steps, 64 GB unified memory",
+        note: "Measured under exact precision prior to the 0.0.17 FP16 auto default.",
         image: true,
         runs: {
           1: {
@@ -623,7 +638,15 @@ export const catalogExtras = [
     stripNames: ["MiniMax-H3-Image"],
     kind: "Image generation",
     inputs: "Text to image",
-    weights: "Diffusers BF16 transformer, 50-layer Qwen3-VL encoder, FP32 ViT-VAE",
+    weights: "SafeTensors",
+    context: "1024 × 1024",
+  },
+  {
+    name: "Anima",
+    stripNames: ["Anima"],
+    kind: "Image generation",
+    inputs: "Text to image",
+    weights: "SafeTensors, LoRA",
     context: "1024 × 1024",
   },
   {
@@ -631,7 +654,7 @@ export const catalogExtras = [
     stripNames: ["Real-ESRGAN", "Real-CUGAN"],
     kind: "Super-resolution",
     inputs: "Image to image",
-    weights: "F32, F16 or BF16 (.safetensors, .pth)",
+    weights: "SafeTensors, PyTorch",
     context: "2×, 3×, 4×",
   },
 ];

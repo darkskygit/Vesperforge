@@ -7,7 +7,7 @@ import { machine, machines, engines, abortGiB, models, catalogExtras, hero } fro
 import { brandMark, MARK, OG_THEME } from "./brand.js";
 
 import { esc, num, gain, leadTag } from "./format.js";
-import { scalePanel } from "./scaling.js";
+import { scalePanel, isSelf, seriesLabel } from "./scaling.js";
 
 export { num, gain };
 
@@ -17,8 +17,6 @@ const svgBar = (width, cls) =>
   `<svg class="bar" aria-hidden="true" focusable="false"><rect class="bar-track" width="100%" height="100%" /><rect class="${cls}" width="${width}" height="100%" /></svg>`;
 
 const modelById = (id) => models.find((m) => m.id === id);
-
-const catalogModels = () => models.filter((m) => !m.variantOf);
 
 /** Unique DOM id prefix: primary machine keeps short `#tab-<id>` / `#panel-<id>`. */
 const domId = (hw, m, kind, hwIndex) => (hwIndex === 0 ? `${kind}-${m.id}` : `${kind}-${hw.id}-${m.id}`);
@@ -50,16 +48,16 @@ function metricBlock(model, m, hw) {
   const values = ids.map((id) => (run[id].aborted || (run[id].stalled && m.key !== "memory") ? null : run[id][m.key]));
   const max = m.scale ?? Math.max(...values.filter((v) => v != null));
   const self = run.vf[m.key];
-  const others = ids.filter((id) => id !== "vf" && !run[id].aborted && !run[id].stalled && run[id][m.key] != null).map((id) => run[id][m.key]);
-  const anyStopped = ids.some((id) => id !== "vf" && (run[id].aborted || run[id].stalled));
+  const others = ids.filter((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled && run[id][m.key] != null).map((id) => run[id][m.key]);
+  const anyStopped = ids.some((id) => !isSelf(id) && (run[id].aborted || run[id].stalled));
   const best = others.length ? (m.lowerWins ? Math.min(...others) : Math.max(...others)) : null;
   const lead = best != null ? leadTag(self, best, m.lowerWins) : anyStopped ? `<span class="lead-tag">Others stopped</span>` : "";
 
   const rows = ids
     .map((id) => {
       const r = run[id];
-      const name = esc(engines[id].name);
-      const selfCls = engines[id].self ? " is-self" : "";
+      const name = esc(seriesLabel(model, id));
+      const selfCls = isSelf(id) ? " is-self" : "";
       if (r.aborted) {
         const bar = m.key === "memory" ? svgBar(pct(r.memory ?? hw.abortGiB, max), "bar-fill bar-stopped") : svgBar("0%", "bar-fill");
         const val = m.key === "memory" ? (r.memory != null ? num(r.memory) : `&gt;${hw.abortGiB}`) : "Stopped";
@@ -112,8 +110,7 @@ export function benchmarks() {
         .map(
           (m, i) => `<div class="bench-panel" role="tabpanel" id="${domId(hw, m, "panel", hi)}" aria-labelledby="${domId(hw, m, "tab", hi)}" tabindex="0"${i ? " hidden" : ""}>
   <div class="panel-head"><h3 class="panel-title">${esc(m.name)}</h3><p class="panel-ctx">${esc(m.contextNote)}</p></div>
-  ${m.scaling ? scalePanel(m, hw) : `<div class="metrics">${metricsFor(m, hw).map((x) => metricBlock(m, x, hw)).join("")}</div>`}
-  ${m.scaling ? "" : stoppedNote(m, hw)}
+  ${m.scaling ? scalePanel(m, hw) : `<div class="metrics">${metricsFor(m, hw).filter((x) => m.runs[x.streams]).map((x) => metricBlock(m, x, hw)).join("")}</div>${m.note ? `<p class="panel-note">${esc(m.note)}</p>` : ""}${stoppedNote(m, hw)}`}
 </div>`,
         )
         .join("");
@@ -140,7 +137,9 @@ export function fullTable() {
               const r = run[id];
               const first = i === 0 ? ` class="group-start"` : "";
               const label = i === 0 ? `<th scope="rowgroup" rowspan="${ids.length}">${esc(m.name)}<span class="t-sub">${esc(ctxLabel)}, ${unit}</span></th>` : "";
-              const who = `<td class="t-engine${engines[id].self ? " is-self" : ""}">${esc(engines[id].name)}</td>`;
+              const rowStop = r.ctx ?? r.res;
+              const whoLabel = seriesLabel(m, id, rowStop && rowStop !== ctxLabel ? rowStop : null);
+              const who = `<td class="t-engine${isSelf(id) ? " is-self" : ""}">${esc(whoLabel)}</td>`;
               if (r.aborted) {
                 const msg = r.memory != null ? `Stopped at ${num(r.memory)} GiB` : `Stopped above ${hw.abortGiB} GiB`;
                 return `<tr${first}>${label}${who}<td class="na" colspan="3">${msg}</td></tr>`;
@@ -158,10 +157,13 @@ export function fullTable() {
   </tbody>`;
     })
     .join("");
-  return `<table class="full-table">
-  <thead><tr><th scope="col">Model</th><th scope="col">Runtime</th><th scope="col">Prefill<span class="t-sub">tok/s</span></th><th scope="col">Generation<span class="t-sub">tok/s, or s per image</span></th><th scope="col">Peak memory<span class="t-sub">GiB</span></th></tr></thead>
-  ${sections}
-</table>`;
+  return `<div class="table-scroll">
+  <table class="full-table">
+    <thead><tr><th scope="col">Model</th><th scope="col">Runtime</th><th scope="col">Prefill<span class="t-sub">tok/s</span></th><th scope="col">Generation<span class="t-sub">tok/s, or s per image</span></th><th scope="col">Peak memory<span class="t-sub">GiB</span></th></tr></thead>
+    ${sections}
+  </table>
+</div>
+<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint without a speculative head. Qwen3.8-27B runs a 4-bit SafeTensors checkpoint. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head. M5 Max MOSS-Image rows reflect exact precision prior to the 0.0.17 FP16 auto default.</p>`;
 }
 
 /** The hero's readout: the lead figure, its comparison, and three supporting numbers. */
@@ -210,7 +212,7 @@ export function memoryMap() {
 /** The model list: what runs, what it takes, and where it was measured. */
 export function modelList() {
   const rows = [
-    ...catalogModels().map((m) => ({
+    ...models.map((m) => ({
       name: m.name,
       kind: m.kind,
       inputs: m.inputs,
@@ -230,7 +232,7 @@ export function modelList() {
 /** The model names, for the strip under the hero. */
 export function modelStrip() {
   return [
-    ...catalogModels().map((m) => m.name),
+    ...models.map((m) => m.name),
     ...catalogExtras.flatMap((m) => m.stripNames ?? [m.name]),
   ]
     .map((n) => `<li>${esc(n)}</li>`)
@@ -240,11 +242,19 @@ export function modelStrip() {
 /** How the numbers were taken, under the panels. */
 export function benchNote() {
   const hosts = machines.map((hw) => `${esc(hw.name)}, ${esc(hw.chip)}, ${hw.memoryGiB} GB`).join(" and ");
-  const others = Object.values(engines)
-    .filter((e) => !e.self)
-    .map((e) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
+  const used = new Set(
+    machines.flatMap((hw) =>
+      hw.models.flatMap((m) => [
+        ...Object.values(m.runs).flatMap((run) => Object.keys(run)),
+        ...(m.scaling ? ["1", "4"].flatMap((w) => Object.keys(m.scaling[w] ?? {})) : []),
+      ]),
+    ),
+  );
+  const others = Object.entries(engines)
+    .filter(([id, e]) => !e.self && used.has(id))
+    .map(([, e]) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
     .join(", ");
-  return `Measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint, and four-session speed is total tokens over the union of active decode windows. <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
+  return `Measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint, four-session text speed is total tokens over the union of active decode windows, and image generation reports seconds per image. <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
 }
 
 /**
@@ -255,7 +265,7 @@ export function ogReadouts() {
   const m = modelById(hero.model);
   const one = m.runs[1];
   const four = m.runs[4];
-  const batchRatios = catalogModels()
+  const batchRatios = models
     .filter((x) => !x.image && x.runs[4]?.omlx && !x.runs[4].omlx.aborted)
     .map((x) => ({ model: x, ratio: x.runs[4].vf.decode / x.runs[4].omlx.decode }))
     .sort((a, b) => a.ratio - b.ratio);
@@ -279,4 +289,10 @@ export function ogReadouts() {
   return { ...readouts, key: `mark=${MARK};og=${OG_THEME};${Object.entries(readouts).map(([k, v]) => `${k}=${v}`).join(";")}` };
 }
 
-export const blocks = { "brand-mark": () => brandMark(), "brand-mark-sm": () => brandMark("brand-mark brand-mark-sm"), "bench-note": benchNote, benchmarks, "full-table": fullTable, "hero-readout": heroReadout, "memory-map": memoryMap, models: modelList, "model-strip": modelStrip };
+export function ogAltMeta() {
+  const r = ogReadouts();
+  const alt = `The Vesperforge mark and name on anodized silver, above measured figures: ${r.prefill} tok/s ${r.context} prefill, ${r.fourDecode} tok/s across four ${r.context} sessions, and up to ${r.maxSpeedup} faster decode than oMLX.`;
+  return `<meta property="og:image:alt" content="${esc(alt)}" />\n    <meta name="twitter:image:alt" content="${esc(alt)}" />`;
+}
+
+export const blocks = { "brand-mark": () => brandMark(), "brand-mark-sm": () => brandMark("brand-mark brand-mark-sm"), "bench-note": benchNote, benchmarks, "full-table": fullTable, "hero-readout": heroReadout, "memory-map": memoryMap, models: modelList, "model-strip": modelStrip, "og-alt-meta": ogAltMeta };

@@ -23,7 +23,13 @@ export const METRICS = [
   { key: "memory", label: "Peak memory", short: "Peak memory", unit: "GiB", lowerWins: true },
 ];
 
-const metricOf = (key) => METRICS.find((m) => m.key === key);
+export const IMAGE_METRICS = [
+  { key: "seconds", label: "Time per image", short: "Time", unit: "s", lowerWins: true },
+  { key: "memory", label: "Peak memory", short: "Peak memory", unit: "GiB", lowerWins: true },
+];
+
+export const metricsForScaling = (model) => (model?.image ? IMAGE_METRICS : METRICS);
+const metricOf = (model, key) => metricsForScaling(model).find((m) => m.key === key) ?? metricsForScaling(model)[0];
 
 /** The plot's coordinate box. */
 export const VB = { w: 600, h: 200 };
@@ -34,7 +40,10 @@ export const TICKS = 4;
 /** Default hardware context when callers omit `hw`. */
 const DEFAULT_HW = () => ({ id: machine.id ?? "default", memoryGiB: machine.memoryGiB, abortGiB });
 
-/** Ordered runtime ids present in a model's scaling data, Vesperforge first. */
+/** True when a runtime id belongs to Vesperforge (including secondary format/precision series). */
+export const isSelf = (id) => Boolean(engines[id]?.self || id === "vf");
+
+/** Ordered runtime ids present in a model's scaling data, primary `vf` first, other `self` next, then rivals. */
 export function seriesIds(scaling) {
   const seen = new Set();
   for (const w of ["1", "4"]) {
@@ -42,26 +51,46 @@ export function seriesIds(scaling) {
     if (!bucket) continue;
     for (const id of Object.keys(bucket)) seen.add(id);
   }
-  const list = [...seen];
-  const vfIndex = list.indexOf("vf");
-  if (vfIndex > 0) {
-    list.splice(vfIndex, 1);
-    list.unshift("vf");
+  const selfIds = [];
+  const rivalIds = [];
+  for (const id of seen) {
+    if (isSelf(id)) selfIds.push(id);
+    else rivalIds.push(id);
   }
-  return list;
+  selfIds.sort((a, b) => (a === "vf" ? -1 : b === "vf" ? 1 : 0));
+  return [...selfIds, ...rivalIds];
+}
+
+/** Display name for a runtime in a model's legend, readout or table, appending format and optional stop when declared. */
+export function seriesLabel(model, id, extraStop) {
+  const base = engines[id]?.name ?? id;
+  const tags = [model?.seriesFormat?.[id], extraStop].filter(Boolean);
+  return tags.length ? `${base} (${tags.join(", ")})` : base;
+}
+
+/** Compact square resolution label for narrow X-axis ticks (`1024×1024` -> `1024²`). */
+export function shortStop(s) {
+  const m = String(s).match(/^(\d+)×(\1)$/);
+  return m ? `${m[1]}²` : s;
 }
 
 /** Visual tone class for a runtime id. */
 export function toneClass(id) {
-  if (engines[id]?.self || id === "vf") return "is-self";
-  return engines[id]?.tone ?? "tone-1";
+  if (engines[id]?.tone) return engines[id].tone;
+  if (id === "vf") return "is-self";
+  if (isSelf(id)) return "is-self-alt";
+  return "tone-1";
 }
 
 const isFinished = (p) => Boolean(p && !p.aborted && !p.stalled);
 
-/** The stop a panel opens on: the last stop where Vesperforge ran in every available stream. */
+/** The stop a panel opens on: configured `defaultStop` if finished, else last stop where `vf` ran in all available streams. */
 export function defaultAt(scaling) {
   const streams = ["1", "4"].filter((w) => scaling[w]?.vf);
+  if (scaling.defaultStop) {
+    const idx = scaling.stops.indexOf(scaling.defaultStop);
+    if (idx >= 0 && streams.every((w) => isFinished(scaling[w].vf[idx]))) return idx;
+  }
   for (let i = scaling.stops.length - 1; i >= 0; i--) {
     if (streams.every((w) => isFinished(scaling[w].vf[i]))) return i;
   }
@@ -144,7 +173,7 @@ const firstAbort = (points) => points.findIndex((p) => Boolean(p?.aborted));
  * runtimes share a chart.
  */
 function allRivalsStoppedAt(pts, stopsLen) {
-  const rivals = Object.keys(pts).filter((id) => id !== "vf");
+  const rivals = Object.keys(pts).filter((id) => !isSelf(id));
   if (!rivals.length) return -1;
   let zoneStart = -1;
   for (let i = stopsLen - 1; i >= 0; i--) {
@@ -170,61 +199,84 @@ function stopMarker(x, y, cls) {
   return `<path class="scale-stop-mark ${cls}" d="M${x1} ${y1} L${x2} ${y2} M${x1} ${y2} L${x2} ${y1}" />`;
 }
 
-const tickText = (t, key) => (key === "memory" ? String(t) : Math.round(t).toLocaleString("en-US"));
+function tickText(t, key) {
+  const clean = Math.round(t * 100) / 100;
+  if (key === "memory") return String(r1(clean));
+  if (Number.isInteger(clean)) return clean.toLocaleString("en-US");
+  return Math.abs(clean * 10 - Math.round(clean * 10)) < 1e-6
+    ? num(clean)
+    : clean.toLocaleString("en-US", { maximumFractionDigits: 2 });
+}
 
-const SUB = { 1: "One session", 4: "Four sessions at once" };
+const streamTitle = (model, streams) =>
+  model?.image
+    ? String(streams) === "1"
+      ? "Single image"
+      : `${streams}-image queue`
+    : String(streams) === "1"
+      ? "One session"
+      : "Four sessions at once";
 
-/** Format one rival's cell in the readout, keeping fixed vertical rhythm across all stops. */
-function rivalFigure(id, p, m, hw) {
+/** Format one series cell in the readout, keeping fixed vertical rhythm across all stops. */
+function figureRow(id, p, m, hw, model) {
   const tone = toneClass(id);
-  const name = esc(engines[id]?.name ?? id);
+  const name = esc(seriesLabel(model, id));
   const swatch = `<span class="fig-swatch ${tone}" aria-hidden="true"></span>`;
+  const rowCls = isSelf(id) ? " is-self-alt" : "";
   if (!p) {
-    return `<span class="scale-fig is-untested"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">—</span><span class="scale-fig-unit"></span></span>`;
+    return `<span class="scale-fig${rowCls} is-untested"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">&mdash;</span><span class="scale-fig-unit"></span></span>`;
   }
   if (p.aborted) {
     if (m.key === "memory") {
       const val = p.memory != null ? `${num(p.memory)} stopped` : `&gt;${hw.abortGiB}`;
-      return `<span class="scale-fig is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${esc(m.unit)}</span></span>`;
+      return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${esc(m.unit)}</span></span>`;
     }
-    return `<span class="scale-fig is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">Stopped</span><span class="scale-fig-unit"></span></span>`;
+    return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">Stopped</span><span class="scale-fig-unit"></span></span>`;
   }
   if (p.stalled) {
     const val = m.key === "memory" && p.memory != null ? `${num(p.memory)} stalled` : "Stalled";
     const unit = m.key === "memory" && p.memory != null ? esc(m.unit) : "";
-    return `<span class="scale-fig is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${unit}</span></span>`;
+    return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${unit}</span></span>`;
   }
   const v = p[m.key];
   if (v == null) {
-    return `<span class="scale-fig is-untested"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">n/a</span><span class="scale-fig-unit"></span></span>`;
+    return `<span class="scale-fig${rowCls} is-untested"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">n/a</span><span class="scale-fig-unit"></span></span>`;
   }
-  return `<span class="scale-fig"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${num(v)}</span><span class="scale-fig-unit">${esc(m.unit)}</span></span>`;
+  return `<span class="scale-fig${rowCls}"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${num(v)}</span><span class="scale-fig-unit">${esc(m.unit)}</span></span>`;
 }
 
-/** The readout above a chart: the metric at stop `i`, the lead against the best finished rival, and Vesperforge's other two figures. */
+/** The readout above a chart: the metric at stop `i`, the lead against the best finished rival, and Vesperforge's other figures. */
 export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
-  const m = metricOf(key);
+  const metrics = metricsForScaling(model);
+  const m = metricOf(model, key);
   const { stops } = model.scaling;
   const pts = model.scaling[streams];
   const ids = seriesIds(model.scaling);
-  const rivals = ids.filter((id) => id !== "vf");
+  const secondarySelf = ids.filter((id) => isSelf(id) && id !== "vf");
+  const rivals = ids.filter((id) => !isSelf(id));
+  const others = [...secondarySelf, ...rivals];
+  const wideFigs = ids.length >= 5 || Boolean(model.seriesFormat);
+  const figCls = `scale-figures${wideFigs ? " is-wide" : ""}`;
+  const dirHint = m.lowerWins ? `<span class="scale-dir">Lower is better</span>` : "";
+  const title = streamTitle(model, streams);
   const self = pts.vf?.[i] ?? null;
 
   if (!self || self.aborted || self.stalled) {
-    const rivalMarkup = rivals.map((id) => rivalFigure(id, pts[id]?.[i] ?? null, m, hw)).join("");
-    return `<span class="scale-head"><span class="scale-title">${SUB[streams]}</span><span class="lead-tag is-behind">Not run at ${esc(stops[i])}</span></span>
-<span class="scale-figures">
-  <span class="scale-fig is-self is-untested"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(engines.vf.name)}</span><span class="scale-fig-num">—</span><span class="scale-fig-unit"></span></span>
-  ${rivalMarkup}
+    const otherMarkup = others.map((id) => figureRow(id, pts[id]?.[i] ?? null, m, hw, model)).join("");
+    const singleNote = model?.image ? "Measured on single image only" : "Measured on single session only";
+    return `<span class="scale-head"><span class="scale-head-main"><span class="scale-title">${title}</span>${dirHint}</span><span class="lead-tag is-behind">Not run at ${esc(stops[i])}</span></span>
+<span class="${figCls}">
+  <span class="scale-fig is-self is-untested"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(seriesLabel(model, "vf"))}</span><span class="scale-fig-num">&mdash;</span><span class="scale-fig-unit"></span></span>
+  ${otherMarkup}
 </span>
-<span class="scale-also"><span class="scale-also-at">At ${esc(stops[i])}</span><span class="scale-also-item">Measured on single session only</span></span>`;
+<span class="scale-also"><span class="scale-also-at">At ${esc(stops[i])}</span><span class="scale-also-item">${singleNote}</span></span>`;
   }
 
-  const selfVal = self[key];
+  const selfVal = self[m.key];
   const rivalValues = rivals
     .map((id) => pts[id]?.[i])
-    .filter((p) => isFinished(p) && typeof p[key] === "number")
-    .map((p) => p[key]);
+    .filter((p) => isFinished(p) && typeof p[m.key] === "number")
+    .map((p) => p[m.key]);
   const anyStopped = rivals.some((id) => {
     const p = pts[id]?.[i];
     return Boolean(p && (p.aborted || p.stalled));
@@ -240,8 +292,9 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
 
   const selfText = selfVal == null ? "n/a" : num(selfVal);
   const selfUnit = selfVal == null ? "" : esc(m.unit);
-  const rivalMarkup = rivals.map((id) => rivalFigure(id, pts[id]?.[i] ?? null, m, hw)).join("");
-  const also = METRICS.filter((x) => x.key !== key)
+  const otherMarkup = others.map((id) => figureRow(id, pts[id]?.[i] ?? null, m, hw, model)).join("");
+  const also = metrics
+    .filter((x) => x.key !== m.key)
     .map((x) => {
       const v = self[x.key];
       const txt = v == null ? "n/a" : num(v);
@@ -249,24 +302,26 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
       return `<span class="scale-also-item"><span class="scale-also-label">${esc(x.short)}</span><span class="scale-also-num">${txt}</span><span class="scale-also-unit">${u}</span></span>`;
     })
     .join("");
-  return `<span class="scale-head"><span class="scale-title">${SUB[streams]}</span>${lead}</span>
-<span class="scale-figures">
-  <span class="scale-fig is-self${selfVal == null ? " is-untested" : ""}"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(engines.vf.name)}</span><span class="scale-fig-num">${selfText}</span><span class="scale-fig-unit">${selfUnit}</span></span>
-  ${rivalMarkup}
+  return `<span class="scale-head"><span class="scale-head-main"><span class="scale-title">${title}</span>${dirHint}</span>${lead}</span>
+<span class="${figCls}">
+  <span class="scale-fig is-self${selfVal == null ? " is-untested" : ""}"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(seriesLabel(model, "vf"))}</span><span class="scale-fig-num">${selfText}</span><span class="scale-fig-unit">${selfUnit}</span></span>
+  ${otherMarkup}
 </span>
 <span class="scale-also"><span class="scale-also-at">At ${esc(stops[i])}</span>${also}</span>`;
 }
 
 const at = (i, sel) => (i === sel ? " is-at" : "");
 
-/** One chart: a line per runtime, all three metrics drawn and all but the shown one hidden by CSS. */
+/** One chart: a line per runtime, all model metrics drawn and all but the shown one hidden by CSS. */
 export function scaleChart(model, streams, hw = DEFAULT_HW()) {
   const { stops } = model.scaling;
   const n = stops.length;
   const sel = defaultAt(model.scaling);
+  const metrics = metricsForScaling(model);
   const pts = model.scaling[streams];
   const ids = seriesIds(model.scaling);
-  const rivals = ids.filter((id) => id !== "vf");
+  const selfIds = ids.filter(isSelf);
+  const rivals = ids.filter((id) => !isSelf(id));
   const zoneStop = allRivalsStoppedAt(pts, n);
   const anyAbort = rivals.some((id) => pts[id] && firstAbort(pts[id]) >= 0);
 
@@ -284,7 +339,7 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
 
   const layers = [];
   const ticks = [];
-  for (const m of METRICS) {
+  for (const m of metrics) {
     const values = ids.flatMap((id) => (pts[id] ?? []).map((p) => pointValue(p, m.key)).filter((v) => v != null));
     const { top, ticks: tv } = axis(values, m.key, hw.memoryGiB);
     const drawnById = Object.fromEntries(ids.map((id) => [id, series(pts[id] ?? [], m.key, top)]));
@@ -292,8 +347,8 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
     const limitY = r1(VB.h - (hw.abortGiB / top) * VB.h);
     const limit = m.key === "memory" && anyAbort ? `<line class="scale-limit" x1="0" x2="${VB.w}" y1="${limitY}" y2="${limitY}" />` : "";
 
-    // Draw rivals first, Vesperforge last so cobalt sits cleanly on top.
-    const drawOrder = [...rivals.slice().reverse(), "vf"];
+    // Draw rivals first, secondary self next, primary Vesperforge last so cobalt sits cleanly on top.
+    const drawOrder = [...rivals.slice().reverse(), ...selfIds.slice().reverse()];
     const linesMarkup = drawOrder
       .map((id) => {
         const s = drawnById[id];
@@ -318,7 +373,12 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
           if (!p || (!p.aborted && !p.stalled)) return "";
           if (zoneStop >= 0 && i >= zoneStop) return "";
           const x = r1(xAt(i, n));
-          const y = m.key === "memory" ? r1(VB.h - ((p.memory ?? hw.abortGiB) / top) * VB.h) : VB.h - 10;
+          const y =
+            m.key === "memory"
+              ? r1(VB.h - ((p.memory ?? hw.abortGiB) / top) * VB.h)
+              : m.lowerWins
+                ? 10
+                : VB.h - 10;
           return stopMarker(x, y, toneClass(id));
         }),
       )
@@ -335,7 +395,7 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
       })
       .join("");
     layers.push(`<g class="scale-layer" data-metric="${m.key}">
-  ${self?.area ? `<path class="scale-area" d="${self.area}" />` : ""}${limit}
+  ${!m.lowerWins && self?.area ? `<path class="scale-area" d="${self.area}" />` : ""}${limit}
   ${linesMarkup}
   ${dotsMarkup}
   ${stopMarks}
@@ -351,10 +411,10 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
         : "Stopped"
       : "";
   const stoppedLabel = zoneStop >= 0 ? `<span class="scale-zone-label">${zoneWord}</span>` : "";
-  const xs = stops.map((s, i) => `<span class="tick${at(i, sel)}" data-i="${i}">${esc(s)}</span>`).join("");
+  const xs = stops.map((s, i) => `<span class="tick${at(i, sel)}" data-i="${i}">${esc(model?.image ? shortStop(s) : s)}</span>`).join("");
 
   return `<figure class="scale-chart" data-streams="${streams}">
-  <figcaption class="scale-readout" data-readout="${streams}">${readout(model, streams, METRICS[0].key, sel, hw)}</figcaption>
+  <figcaption class="scale-readout" data-readout="${streams}">${readout(model, streams, metrics[0].key, sel, hw)}</figcaption>
   <div class="scale-plot">
     <div class="scale-y" aria-hidden="true">${ticks.join("")}</div>
     <div class="scale-canvas" data-scrub>
@@ -365,22 +425,24 @@ export function scaleChart(model, streams, hw = DEFAULT_HW()) {
 </figure>`;
 }
 
-/** The controls and both charts for a model with `scaling`. */
+/** The controls and charts for a model with `scaling`. */
 export function scalePanel(model, hw = DEFAULT_HW()) {
   const { stops } = model.scaling;
   const sel = defaultAt(model.scaling);
+  const metrics = metricsForScaling(model);
+  const streamsList = ["1", "4"].filter((w) => model.scaling[w]?.vf);
   const ids = seriesIds(model.scaling);
-  const rivals = ids.filter((id) => id !== "vf");
-  const metric = METRICS.map(
+  const rivals = ids.filter((id) => !isSelf(id));
+  const metric = metrics.map(
     (m, i) =>
       `<button type="button" role="radio" class="seg" data-metric="${m.key}" aria-checked="${i === 0}"${i ? ` tabindex="-1"` : ""}><span class="seg-label">${esc(m.label)}</span><span class="seg-unit">${esc(m.unit)}</span></button>`,
   ).join("");
   const stopButtons = stops
     .map((s, i) => `<button type="button" role="radio" class="stop" data-i="${i}" aria-checked="${i === sel}"${i === sel ? "" : ` tabindex="-1"`}>${esc(s)}</button>`)
     .join("");
-  const anyAbort = ["1", "4"].some((w) => rivals.some((id) => model.scaling[w]?.[id] && firstAbort(model.scaling[w][id]) >= 0));
-  const anyZone = ["1", "4"].some((w) => model.scaling[w] && allRivalsStoppedAt(model.scaling[w], stops.length) >= 0);
-  const anyStopMark = ["1", "4"].some((w) => {
+  const anyAbort = streamsList.some((w) => rivals.some((id) => model.scaling[w]?.[id] && firstAbort(model.scaling[w][id]) >= 0));
+  const anyZone = streamsList.some((w) => model.scaling[w] && allRivalsStoppedAt(model.scaling[w], stops.length) >= 0);
+  const anyStopMark = streamsList.some((w) => {
     const pts = model.scaling[w];
     if (!pts) return false;
     const zoneStop = allRivalsStoppedAt(pts, stops.length);
@@ -388,7 +450,7 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
       (pts[id] ?? []).some((p, i) => Boolean(p && (p.aborted || p.stalled) && (zoneStop < 0 || i < zoneStop))),
     );
   });
-  const legendItems = ids.map((id) => `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(engines[id]?.name ?? id)}</li>`);
+  const legendItems = ids.map((id) => `<li class="${toneClass(id)}"><span class="legend-line" aria-hidden="true"></span>${esc(seriesLabel(model, id))}</li>`);
   if (anyAbort) {
     legendItems.push(`<li><span class="${anyZone ? "legend-zone" : "legend-limit"}" aria-hidden="true"></span>Memory guard (${hw.abortGiB} GiB)</li>`);
   }
@@ -396,20 +458,17 @@ export function scalePanel(model, hw = DEFAULT_HW()) {
     legendItems.push(`<li><span class="legend-stop" aria-hidden="true">×</span>Stopped</li>`);
   }
   const legend = `<ul class="scale-legend" aria-label="Legend">\n  ${legendItems.join("\n  ")}\n</ul>`;
-  const noteParts = [];
-  if (model.scaling.provisional) {
-    noteParts.push(`Points below ${esc(stops[sel])} are preliminary until the full run is measured; the ${esc(stops[sel])} points are measured.`);
-  }
-  if (model.scaling.note) noteParts.push(esc(model.scaling.note));
-  const note = noteParts.length ? `<p class="scale-note">${noteParts.join(" ")}</p>` : "";
+  const note = model.scaling.note ? `<p class="scale-note">${esc(model.scaling.note)}</p>` : "";
   const stopLabelId = `stops-${esc(hw.id)}-${esc(model.id)}`;
-  return `<div class="scale" data-hw="${esc(hw.id)}" data-model="${esc(model.id)}" data-show="${METRICS[0].key}">
+  const stopTitle = model?.image ? "Resolution" : "Context";
+  const chartsCls = streamsList.length === 1 ? "scale-charts is-single" : "scale-charts";
+  return `<div class="scale" data-hw="${esc(hw.id)}" data-model="${esc(model.id)}" data-show="${metrics[0].key}">
   <div class="scale-controls">
     <div role="radiogroup" aria-label="Metric" class="segs" data-scale-metric>${metric}</div>
-    <div class="stops-wrap"><span class="stops-label" id="${stopLabelId}">Context</span><div role="radiogroup" aria-labelledby="${stopLabelId}" class="stops" data-scale-stop>${stopButtons}</div></div>
+    <div class="stops-wrap"><span class="stops-label" id="${stopLabelId}">${stopTitle}</span><div role="radiogroup" aria-labelledby="${stopLabelId}" class="stops" data-scale-stop>${stopButtons}</div></div>
   </div>
   ${legend}
-  <div class="scale-charts">${scaleChart(model, 1, hw)}${scaleChart(model, 4, hw)}</div>
+  <div class="${chartsCls}">${streamsList.map((w) => scaleChart(model, w, hw)).join("")}</div>
   ${note}
 </div>`;
 }

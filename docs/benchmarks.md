@@ -28,16 +28,19 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    is disclosed next to the table.
 2. **Default flags only:** Published Vesperforge rows run release binaries with
    default `--precision auto` and no `VESPERFORGE_*` environment overrides.
-3. **`AUTO_CERTIFIED` and sparse QSA prefill disclosure:** In `src/precision.rs`,
-   `AUTO_CERTIFIED` contains a single certified plan: `C_QWEN_WIDE_M4` for
-   `Qwen3.8-27B` four-stream decode up to `64K` context. Every other model,
-   context length and batch width runs bit-exact (`0 ULP`) fused kernels under
-   `--precision auto`, including all `1M` and `200K` headline benchmarks, with
-   one approved exception: QSA sparse prefill attention on NAX and non-NAX GPUs
-   keeps bit-exact block selection and chunk/cohort self-consistency while
-   verifying attention output against stock within tolerance. Pass
-   `--precision exact` to disable `AUTO_CERTIFIED` plans and ragged cohort
-   prefill sharing.
+3. **`AUTO_CERTIFIED` and approved `--precision auto` exceptions:** In
+   `src/precision.rs`, `AUTO_CERTIFIED` contains a single certified plan:
+   `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `64K` context.
+   Every other model, context length and batch width runs bit-exact (`0 ULP`)
+   fused kernels under `--precision auto`, including all `1M` and `200K`
+   headline benchmarks, with two approved exceptions: QSA sparse prefill
+   attention on NAX and non-NAX GPUs keeps bit-exact block selection and
+   chunk/cohort self-consistency while verifying attention output against stock
+   within tolerance, and `MOSS-Image` `--precision auto` defaults to
+   single-copy prescaled `FP16` denoising (`64x64x64` NAX block projections on
+   NAX GPUs plus prescaled `FP16` SDPA, while `--precision exact` keeps
+   `TF32`/`FP32`). Pass `--precision exact` to disable `AUTO_CERTIFIED` plans
+   and both fast paths.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions truncated to each target token length (`8K` to `1M`),
    never repeated filler tokens. Each stream in a `W=4` run receives a distinct

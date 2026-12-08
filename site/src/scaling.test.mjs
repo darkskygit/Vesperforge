@@ -3,11 +3,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
-import { models, machines, abortGiB, machine } from "./data/benchmarks.js";
-import { METRICS, VB, TICKS, axis, xAt, stopAt, series, seriesIds, firstStop, readout, scaleChart, scalePanel, defaultAt } from "./scaling.js";
+import { models, machines, abortGiB, machine, headlineRuns } from "./data/benchmarks.js";
+import { METRICS, IMAGE_METRICS, metricsForScaling, VB, TICKS, axis, xAt, stopAt, series, seriesIds, seriesLabel, shortStop, isSelf, firstStop, readout, scaleChart, scalePanel, defaultAt } from "./scaling.js";
+import { fullTable } from "./render.js";
 import { gain, leadTag, num } from "./format.js";
 
-const strip = ({ ctx, ...rest }) => rest;
+const strip = ({ ctx, res, ...rest }) => rest;
 
 test("both 256 GB M5 Ultra and 64 GB M5 Max carry scaling models", () => {
   assert.ok(machines.length >= 2);
@@ -26,30 +27,50 @@ for (const hw of machines) {
       assert.equal(ids[0], "vf", "Vesperforge is first");
       assert.ok(ids.length >= 1, "at least Vesperforge");
 
-      for (const w of ["1", "4"]) {
+      const streamsList = ["1", "4"].filter((w) => m.scaling[w]?.vf);
+      assert.ok(streamsList.includes("1"), `${hw.id}/${m.id} missing W=1`);
+      const stopKey = m.image ? "res" : "ctx";
+
+      for (const w of streamsList) {
         const bucket = m.scaling[w];
         assert.ok(bucket?.vf, `${hw.id}/${m.id} W=${w} missing vf`);
-        // Last stop where vf ran in this stream must match m.runs[w].
-        let lastVf = stops.length - 1;
-        while (lastVf > 0 && (!bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled)) lastVf--;
+        const defIdx = m.scaling.defaultStop ? stops.indexOf(m.scaling.defaultStop) : -1;
+        let lastVf = defIdx;
+        if (lastVf < 0 || !bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled) {
+          lastVf = stops.length - 1;
+          while (lastVf > 0 && (!bucket.vf[lastVf] || bucket.vf[lastVf].aborted || bucket.vf[lastVf].stalled)) lastVf--;
+        }
         assert.ok(bucket.vf[lastVf] && !bucket.vf[lastVf].aborted, `${hw.id}/${m.id} W=${w} vf finished`);
 
         for (const [id, pts] of Object.entries(bucket)) {
           assert.equal(pts.length, stops.length, `${hw.id}/${m.id} W=${w}/${id}`);
           pts.forEach((p, i) => {
             if (!p) return;
-            assert.equal(p.ctx, stops[i], `${hw.id}/${m.id} W=${w}/${id} point ${i}`);
+            assert.equal(p[stopKey], stops[i], `${hw.id}/${m.id} W=${w}/${id} point ${i}`);
             if (!p.aborted && !p.stalled) {
-              assert.ok(p.prefill > 0 && p.decode > 0, `${hw.id}/${m.id} W=${w}/${id} ${p.ctx} speeds`);
-              assert.ok(p.memory === null || p.memory > 0, `${hw.id}/${m.id} W=${w}/${id} ${p.ctx} memory`);
+              if (m.image) assert.ok(p.seconds > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} seconds`);
+              else assert.ok(p.prefill > 0 && p.decode > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} speeds`);
+              assert.ok(p.memory === null || p.memory > 0, `${hw.id}/${m.id} W=${w}/${id} ${p[stopKey]} memory`);
             }
           });
           // Once a run aborts it stays aborted at every longer measured stop.
           const s = pts.findIndex((p) => Boolean(p?.aborted));
           if (s >= 0) assert.ok(pts.slice(s).filter(Boolean).every((p) => p.aborted), `${hw.id}/${m.id} W=${w}/${id} resumes after aborting`);
-          if (pts[lastVf]) {
-            const expected = strip(pts[lastVf]);
+          let headPt = pts[lastVf];
+          let headIdx = lastVf;
+          if (!headPt) {
+            for (let j = lastVf - 1; j >= 0; j--) {
+              if (pts[j]) {
+                headPt = pts[j];
+                headIdx = j;
+                break;
+              }
+            }
+          }
+          if (headPt) {
+            const expected = strip(headPt);
             const want = expected.aborted ? (expected.memory != null ? { aborted: true, memory: expected.memory } : { aborted: true }) : expected;
+            if (headIdx !== lastVf) want[stopKey] = stops[headIdx];
             assert.deepEqual(m.runs[w][id], want, `${hw.id}/${m.id} W=${w}/${id} runs`);
           }
         }
@@ -120,9 +141,9 @@ test("the readout shows all measured runtimes, honest trailing leads, and stops"
   assert.ok(one.includes(`>${num(q.runs[1].omlx.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].omlx_spec.decode)}<`));
   assert.ok(one.includes(`>${num(q.runs[1].inferd.decode)}<`));
-  // At 1M W=1 decode, VF leads every runtime including inferd (191.7 vs 157.0 exact).
+  // At 1M W=1 decode, VF leads every runtime including inferd (235.3 vs 157.0 exact).
   assert.doesNotMatch(one, /class="lead-tag is-behind"/);
-  // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 201.2), so lead tag must be neutral is-behind.
+  // At 8K W=1 decode, inferd (exact) leads VF (311.1 vs 293.6), so lead tag must be neutral is-behind.
   const one8k = readout(q, "1", "decode", 0, ultra);
   assert.match(one8k, /class="lead-tag is-behind"/);
   assert.ok(one.includes(`At ${q.scaling.stops[last]}<`));
@@ -193,12 +214,163 @@ test("the built page draws every machine's scaled models as charts and the rest 
       assert.ok(start > 0, `missing ${pid}`);
       const panel = html.slice(start).split('role="tabpanel"')[0];
       if (m.scaling) {
-        assert.match(panel, new RegExp(`class="scale" data-hw="${hw.id}" data-model="${m.id}" data-show="decode"`));
-        assert.equal((panel.match(/class="scale-chart"/g) ?? []).length, 2);
+        const wantMetric = m.image ? "seconds" : "decode";
+        const wantCharts = ["1", "4"].filter((w) => m.scaling[w]?.vf).length;
+        assert.match(panel, new RegExp(`class="scale" data-hw="${hw.id}" data-model="${m.id}" data-show="${wantMetric}"`));
+        assert.equal((panel.match(/class="scale-chart"/g) ?? []).length, wantCharts);
       } else {
         assert.doesNotMatch(panel, /class="scale"/);
         if (!m.image) assert.equal((panel.match(/Prefill speed/g) ?? []).length, 2, `${hw.id}/${m.name}: prefill in the panel`);
       }
     }
   }
+});
+
+test("merged GGUF variant renders as secondary self series without affecting rival leads or stop zones", () => {
+  const ultra = machines[0];
+  const q = ultra.models[0];
+  const ids = seriesIds(q.scaling);
+  assert.equal(ids[0], "vf");
+  assert.equal(ids[1], "vf_gguf");
+  assert.ok(isSelf("vf") && isSelf("vf_gguf"));
+  assert.ok(!isSelf("llama") && !isSelf("omlx"));
+
+  const one = readout(q, "1", "decode", defaultAt(q.scaling), ultra);
+  assert.match(one, /class="scale-figures is-wide"/);
+  assert.ok(one.includes("Vesperforge (SafeTensors)"));
+  assert.ok(one.includes("Vesperforge (GGUF)"));
+  assert.match(one, /class="scale-fig is-self-alt"/);
+
+  // Synthetic dual-self model where the only rival stalls at 1M while vf_gguf finishes:
+  // vf_gguf must NOT suppress the stopped zone or count as a rival lead.
+  const dual = {
+    id: "dual-self",
+    name: "Dual",
+    seriesFormat: { vf: "SafeTensors", vf_gguf: "GGUF", llama: "GGUF" },
+    scaling: {
+      stops: ["8K", "1M"],
+      1: {
+        vf: [{ ctx: "8K", prefill: 5000, decode: 200, memory: 40 }, { ctx: "1M", prefill: 4000, decode: 150, memory: 60 }],
+        vf_gguf: [{ ctx: "8K", prefill: 4500, decode: 100, memory: 38 }, { ctx: "1M", prefill: 3500, decode: 80, memory: 58 }],
+        llama: [{ ctx: "8K", prefill: 2000, decode: 250, memory: 30 }, { ctx: "1M", stalled: true, memory: 120 }],
+      },
+      4: {
+        vf: [{ ctx: "8K", prefill: 5000, decode: 280, memory: 45 }, { ctx: "1M", prefill: 4000, decode: 240, memory: 120 }],
+        vf_gguf: [{ ctx: "8K", prefill: 4500, decode: 180, memory: 42 }, { ctx: "1M", prefill: 3500, decode: 150, memory: 118 }],
+        llama: [{ ctx: "8K", prefill: 2000, decode: 50, memory: 35 }, { ctx: "1M", stalled: true, memory: 122 }],
+      },
+    },
+  };
+  const chart = scaleChart(dual, 4, ultra);
+  assert.match(chart, /class="scale-zone"/, "stopped zone still renders when vf_gguf finished");
+  const ro = readout(dual, "4", "decode", 1, ultra);
+  assert.ok(ro.includes("Other stalled"), "lead ignores vf_gguf and reports rival stall");
+});
+
+test("M5 Max Qwen4 W=1 preserves 128K fallback for GGUF in runs and fullTable", () => {
+  const max = machines[1];
+  const maxQ = max.models.find((m) => m.id === "qwen4");
+  assert.equal(maxQ.runs[1].vf_gguf.ctx, "128K");
+  assert.equal(maxQ.runs[4].vf_gguf.ctx, undefined);
+  const tableHtml = fullTable();
+  assert.ok(tableHtml.includes("Vesperforge (SafeTensors)"));
+  assert.ok(tableHtml.includes("Vesperforge (GGUF, 128K)"));
+  assert.ok(tableHtml.includes("Vesperforge (GGUF)"));
+});
+
+test("image resolution scaling supports lowerWins, defaultStop, shortStop, y=10 failure markers, and decimal ticks", () => {
+  const stops = ["512×512", "768×768", "1280×768", "1024×1024", "1536×1536", "2048×2048"];
+  assert.equal(shortStop("1024×1024"), "1024²");
+  assert.equal(shortStop("1280×768"), "1280×768");
+
+  const imgModel = {
+    id: "synth-img",
+    name: "SynthImg",
+    image: true,
+    seriesFormat: { vf: "BF16", vf_gguf: "INT8", comfy: "BF16", llama: "BF16" },
+    scaling: {
+      stops,
+      defaultStop: "1024×1024",
+      note: "Synthetic multi-resolution image test.",
+      1: {
+        vf: stops.map((res, i) => ({ res, seconds: (18 + i * 6) / 10, memory: 12 + i * 4 })),
+        vf_gguf: stops.map((res, i) => ({ res, seconds: (12 + i * 4) / 10, memory: 9 + i * 3 })),
+        comfy: [
+          { res: "512×512", seconds: 2.5, memory: 20 },
+          { res: "768×768", seconds: 3.1, memory: 24 },
+          { res: "1280×768", seconds: 3.6, memory: 28 },
+          { res: "1024×1024", seconds: 4.2, memory: 32 },
+          { res: "1536×1536", aborted: true },
+          null,
+        ],
+        llama: stops.map((res, i) => ({ res, seconds: 2.4 + i * 0.5, memory: 18 + i * 5 })),
+      },
+      4: {
+        vf: stops.map((res, i) => ({ res, seconds: 2.0 + i * 0.6, memory: 18 + i * 6 })),
+        comfy: stops.map((res, i) => ({ res, seconds: 4.0 + i * 0.8, memory: 30 + i * 8 })),
+      },
+    },
+  };
+
+  assert.equal(metricsForScaling(imgModel), IMAGE_METRICS);
+  assert.equal(defaultAt(imgModel.scaling), 3, "opens at defaultStop 1024x1024 instead of 2048x2048");
+
+  const panel = scalePanel(imgModel, machine);
+  assert.match(panel, /data-show="seconds"/);
+  assert.ok(panel.includes("Resolution"));
+  assert.ok(panel.includes("Time per image"));
+  assert.ok(panel.includes("Peak memory"));
+  assert.ok(!panel.includes("Prefill"));
+  assert.ok(panel.includes("Lower is better"));
+  assert.ok(panel.includes("At 1024×1024"));
+  assert.ok(panel.includes(">512²<") && panel.includes(">1024²<") && panel.includes(">1280×768<"));
+  assert.doesNotMatch(panel, /class="scale-area"/, "lowerWins metrics suppress area fill");
+
+  const chart1 = scaleChart(imgModel, 1, machine);
+  const secondsLayer = chart1.match(/<g class="scale-layer" data-metric="seconds">[\s\S]*?<\/g>/)?.[0] ?? "";
+  // comfy aborts at index 4 (x = 480); for lowerWins seconds, failure marker must sit at y = 10 (y1=5, y2=15), NOT bottom 190.
+  assert.match(secondsLayer, /class="scale-stop-mark tone-1" d="M471 5 L489 15 M471 15 L489 5"/);
+
+  const ticksBlock = chart1.match(/<span class="scale-ticks" data-metric="seconds">[\s\S]*?<\/span><\/span>/)?.[0] ?? "";
+  assert.ok(ticksBlock.includes(">1.5<") || ticksBlock.includes(">1.2<"), `expected decimal ticks in ${ticksBlock}`);
+
+  const runs = headlineRuns(imgModel.scaling);
+  assert.equal(runs[1].vf.seconds, 3.6);
+});
+
+test("single-stream image scaling omits W=4 and renders .scale-charts.is-single", () => {
+  const singleImg = {
+    id: "single-img",
+    name: "SingleImg",
+    image: true,
+    scaling: {
+      stops: ["512×512", "1024×1024"],
+      defaultStop: "1024×1024",
+      1: {
+        vf: [{ res: "512×512", seconds: 10.2, memory: 12.0 }, { res: "1024×1024", seconds: 24.5, memory: 15.0 }],
+        comfy: [{ res: "512×512", seconds: 15.0, memory: 18.0 }, { res: "1024×1024", seconds: 35.0, memory: 24.0 }],
+      },
+    },
+  };
+  const panel = scalePanel(singleImg, machine);
+  assert.match(panel, /class="scale-charts is-single"/);
+  assert.equal((panel.match(/class="scale-chart"/g) ?? []).length, 1);
+  const runs = headlineRuns(singleImg.scaling);
+  assert.ok(runs[1] && !runs[4]);
+});
+
+test("headlineRuns never mutates shared ABORTED entries across models when falling back to an earlier stop", () => {
+  const synth = {
+    stops: ["512×512", "1024×1024"],
+    defaultStop: "1024×1024",
+    1: {
+      vf: [{ res: "512×512", seconds: 10.0, memory: 12.0 }, { res: "1024×1024", seconds: 22.0, memory: 15.0 }],
+      comfy: [{ res: "512×512", aborted: true }, null],
+    },
+  };
+  const runs = headlineRuns(synth);
+  assert.deepEqual(runs[1].comfy, { aborted: true, res: "512×512" });
+  const q27 = models.find((m) => m.id === "q27");
+  assert.ok(q27.runs[4].sglang.aborted);
+  assert.ok(!("res" in q27.runs[4].sglang) && !("ctx" in q27.runs[4].sglang));
 });

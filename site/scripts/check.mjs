@@ -82,7 +82,7 @@ const text = index
   .replace(/<head>[\s\S]*?<\/head>/, " ")
   .replace(/<(script|svg)\b[\s\S]*?<\/\1>/g, " ")
   .replace(/<[^>]+>/g, " ");
-const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja"];
+const JARGON = ["Sinkhorn", "seg_nax", "HC_BULK", "row_exact_qmv", "ULP", "KDA", "QSA", "GDN", "MLA", "F_NOCACHE", "NOCACHE", "MTP", "NAX", "Gumbel", "DiT", "SessionTransaction", "cohort", "QMV", "PLE", "minijinja", "oQ4e", "oQ4", "int8_convrot", "u32"];
 for (const term of JARGON) if (new RegExp(`(^|[^\\w-])${term}([^\\w-]|$)`).test(text)) fail(`index.html: internal term "${term}" in the page copy`);
 
 // ---------------------------------------------------------------- link preview and icons
@@ -98,6 +98,13 @@ const wantMeta = [
 ];
 for (const [attr, name, want] of wantMeta) if (meta(attr, name) !== want) fail(`index.html: <meta ${attr}="${name}"> is "${meta(attr, name)}", not "${want}"`);
 for (const [attr, name] of [["property", "og:image:alt"], ["name", "twitter:image:alt"], ["property", "og:title"], ["property", "og:description"]]) if (!meta(attr, name)) fail(`index.html: no <meta ${attr}="${name}">`);
+const ogData = ogReadouts();
+for (const [attr, name] of [["property", "og:image:alt"], ["name", "twitter:image:alt"]]) {
+  const alt = meta(attr, name) ?? "";
+  for (const val of [ogData.prefill, ogData.fourDecode, ogData.maxSpeedup]) {
+    if (!alt.includes(val)) fail(`index.html: <meta ${attr}="${name}"> missing "${val}" from ogReadouts()`);
+  }
+}
 for (const [p, h] of Object.entries(html)) {
   if (!h.includes('<link rel="apple-touch-icon" href="/apple-touch-icon.png" />')) fail(`${p}: no apple-touch-icon link`);
   if (!h.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />')) fail(`${p}: no favicon link`);

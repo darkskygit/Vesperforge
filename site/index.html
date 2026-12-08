@@ -16,12 +16,11 @@
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 6,935 tok/s 1M prefill, 314.3 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Vesperforge" />
     <meta name="twitter:description" content="Frontier models at full speed, on the Mac on your desk." />
     <meta name="twitter:image" content="https://vesperforge.dev/og.png" />
-    <meta name="twitter:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 6,935 tok/s 1M prefill, 314.3 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
+    <!-- render:og-alt-meta -->
     <link rel="canonical" href="https://vesperforge.dev/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -151,7 +150,7 @@
               </li>
               <li class="point">
                 <h3 class="title">Verified precision</h3>
-                <p class="body">Bit-exact fused kernels everywhere except three verified paths: a blind-tested fast plan for four-stream Qwen3.8-27B up to 64K, sparse prefill attention with bit-exact block selection, and prescaled FP16 denoising for MOSS-Image. Pass <code class="inline">--precision exact</code> to lock reference arithmetic everywhere.</p>
+                <p class="body">Bit-exact fused kernels by default, with a small set of verified fast paths documented in the benchmark guide. Pass <code class="inline">--precision exact</code> to lock canonical reference arithmetic everywhere.</p>
               </li>
               <li class="point">
                 <h3 class="title">Open source</h3>
@@ -176,7 +175,7 @@
 
           <dl class="stats">
             <div class="stat"><dt class="stat-label">Context per session</dt><dd class="stat-num">1M<span class="stat-unit">tokens</span></dd><dd class="stat-body">The full window the model was trained for, not a trimmed one.</dd></div>
-            <div class="stat"><dt class="stat-label">Sessions at once</dt><dd class="stat-num">4</dd><dd class="stat-body">Agents share one copy of the weights, each with its own context.</dd></div>
+            <div class="stat"><dt class="stat-label">Sessions at once</dt><dd class="stat-num">4</dd><dd class="stat-body">Tested at four concurrent 1M sessions sharing one copy of the weights, each with its own context.</dd></div>
             <div class="stat"><dt class="stat-label">Unified memory</dt><dd class="stat-num">64<span class="stat-range">to</span>512<span class="stat-unit">GB</span></dd><dd class="stat-body">From a MacBook Pro to a Mac Studio. Quiet, on your desk.</dd></div>
           </dl>
 
@@ -188,14 +187,14 @@
             <!-- render:memory-map -->
           </figure>
 
-          <ul class="reasons" aria-label="Why Vesperforge outruns oMLX">
+          <ul class="reasons" aria-label="Why Vesperforge stays fast at full context">
             <li class="reason">
               <h3 class="title">Shared weights, batched speculative verify</h3>
               <p class="body">Active sessions read each weight once per step and verify two-token speculative drafts together in one pass, instead of queuing requests or turning off speculative decoding under load.</p>
             </li>
             <li class="reason">
               <h3 class="title">Zero-mirror 1M attention</h3>
-              <p class="body">Fused Metal kernels score sparse attention directly on BF16 blocks and keep linear-attention state in GPU registers, cutting the FP32 mirrors that push MLX servers past 256 GB.</p>
+              <p class="body">Fused Metal kernels score sparse attention directly on BF16 blocks and keep linear-attention state in GPU registers, cutting the extra index copies that push other servers past 256 GB.</p>
             </li>
             <li class="reason">
               <h3 class="title">Interleaved ragged prefill</h3>
@@ -223,12 +222,10 @@
 
           <details class="all-results">
             <summary>
-              <span>All measurements, prefill included</span>
+              <span>All measurements, text and image</span>
               <svg viewBox="0 0 24 24" class="icon summary-icon" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
             </summary>
-            <div class="table-scroll">
-              <!-- render:full-table -->
-            </div>
+            <!-- render:full-table -->
           </details>
         </div>
       </section>
@@ -241,12 +238,12 @@
               <p class="eyebrow"><span class="eyebrow-num">04</span>Models</p>
               <h2 class="headline">Open models, ready to run.</h2>
             </div>
-            <p class="lead section-lead">Language models load MLX SafeTensors, Hugging Face quantized SafeTensors (FP8, AWQ, GPTQ, FP4, BF16, FP16) and GGUF files directly. Images load MOSS-Image weights with LoRA adapters and MiniMax-H3-Image Diffusers checkpoints, and upscalers load standard Real-ESRGAN and Real-CUGAN files.</p>
+            <p class="lead section-lead">Language models load SafeTensors and GGUF checkpoints directly. Image models load official SafeTensors checkpoints (with LoRA where supported), and upscalers load standard Real-ESRGAN and Real-CUGAN weights.</p>
           </div>
           <div class="models">
             <!-- render:models -->
           </div>
-          <p class="fine models-note">Fused Metal kernels accelerate 4-bit, 5-bit, 6-bit and 8-bit profiles (including block Hadamard rotated checkpoints) across 32, 64 and 128 group sizes, while other valid MLX affine settings fall back automatically to Apple MLX operators. Hugging Face SafeTensors and GGUF files repack before inference with zero runtime overhead, and <code class="inline">--quant-cache</code> saves the repacked shards for instant reload.</p>
+          <p class="fine models-note">Fused Metal kernels accelerate common 4-bit to 8-bit layouts automatically, and other supported layouts fall back to Apple MLX operators. Use <code class="inline">--quant-cache</code> to reuse converted shards across runs. Some official upstream snapshots require specific tensor layouts or key formats. See the <a href="https://github.com/darkskygit/Vesperforge#supported-models" class="text-link">repository README</a> for format rules and exceptions.</p>
         </div>
       </section>
 
@@ -266,7 +263,7 @@
               <div class="step-text">
                 <span class="step-num">01</span>
                 <h3 class="title">Install</h3>
-                <p class="body">Puts <code class="inline">vesperforge</code> and <code class="inline">vesperforge-serve</code> on your PATH.</p>
+                <p class="body">Puts <code class="inline">vesperforge</code>, <code class="inline">vesperforge-image</code>, <code class="inline">vesperforge-upscale</code> and <code class="inline">vesperforge-serve</code> on your PATH.</p>
               </div>
               <div class="code">
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-install" aria-label="Copy the install commands"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
@@ -292,7 +289,7 @@ brew install vesperforge</code></pre></div>
               <div class="step-text">
                 <span class="step-num">03</span>
                 <h3 class="title">Start the server</h3>
-                <p class="body">Listens on <code class="inline">127.0.0.1:8080</code> with the models set in its config. See the <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/operations.md" class="text-link">operations guide</a>.</p>
+                <p class="body">Listens on <code class="inline">127.0.0.1:8080</code> with the models set in its config. The example config sizes lanes for Qwen4-35B-A3B. See the <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/operations.md" class="text-link">operations guide</a>.</p>
               </div>
               <div class="code">
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-serve" aria-label="Copy the server command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>

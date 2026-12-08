@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
-import { gain, num, ogReadouts, modelList, modelStrip } from "../src/render.js";
+import { gain, num, ogReadouts, modelList, modelStrip, fullTable } from "../src/render.js";
 import { MARK, MARKS, markPath } from "../src/brand.js";
 import { models, machines, catalogExtras, hero } from "../src/data/benchmarks.js";
 
@@ -73,11 +73,13 @@ test("leads are computed, not typed", () => {
   assert.equal(num(90), "90.0");
 });
 
-test("every machine and model has one- and four-session runs led by Vesperforge", () => {
+test("every machine and model has one- and optional four-session runs led by Vesperforge", () => {
   assert.ok(models.find((m) => m.id === hero.model));
   for (const hw of machines) {
     for (const m of hw.models) {
-      for (const w of ["1", "4"]) {
+      const streams = m.image ? Object.keys(m.runs) : ["1", "4"];
+      assert.ok(streams.includes("1"), `${hw.chip} ${m.name} missing W=1`);
+      for (const w of streams) {
         const run = m.runs[w];
         assert.ok(run, `${hw.chip} ${m.name} W=${w}`);
         assert.equal(Object.keys(run)[0], "vf", `${hw.chip} ${m.name} W=${w}: Vesperforge first`);
@@ -155,6 +157,11 @@ test("the link preview and icons are linked and shipped", () => {
   const og = readFileSync(new URL("og.png", dist));
   assert.deepEqual([og.readUInt32BE(16), og.readUInt32BE(20)], [1200, 630]);
   assert.ok(og.includes(Buffer.from(`vesperforge:og\0${ogReadouts().key}`, "latin1")), "og.png is stale: npm run og");
+  const r = ogReadouts();
+  for (const metaName of ["og:image:alt", "twitter:image:alt"]) {
+    const val = html.match(new RegExp(`<meta (?:property|name)="${metaName}" content="([^"]*)"`))?.[1] ?? "";
+    assert.ok(val.includes(r.prefill) && val.includes(r.fourDecode) && val.includes(r.maxSpeedup), `${metaName} out of sync`);
+  }
   const touch = readFileSync(new URL("apple-touch-icon.png", dist));
   assert.deepEqual([touch.readUInt32BE(16), touch.readUInt32BE(20)], [180, 180]);
 });
@@ -185,4 +192,12 @@ test("the model strip and supported models list include catalog extras", () => {
       assert.ok(html.includes(`<li>${stripName}</li>`), `index.html strip missing ${stripName}`);
     }
   }
+});
+
+test("fullTable groups merged format variants and discloses M5 Max fallback stop", () => {
+  const table = fullTable();
+  assert.ok(table.includes("Vesperforge (SafeTensors)"));
+  assert.ok(table.includes("Vesperforge (GGUF)"));
+  assert.ok(table.includes("Vesperforge (GGUF, 128K)"));
+  assert.ok(table.includes("llama.cpp (GGUF)"));
 });

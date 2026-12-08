@@ -26,17 +26,21 @@ unified memory ceiling, safety guard and model list. The benchmark panel switche
 and models without script layout shift, and the expandable full table renders every machine in its
 own `<tbody>`.
 
-A model with `scaling` (measured at several context lengths: `stops`, then per-runtime point
-arrays containing `{ ctx, prefill, decode, memory }`, `{ ctx, aborted: true, memory? }`,
-`{ ctx, stalled: true, memory }`, or `null` for unmeasured intermediate stops) gets interactive
-multi-runtime charts instead of bars (`src/scaling.js`): one metric at a time (generation, prefill,
-peak memory), one session beside four, a shared cursor that follows the pointer or stop buttons,
-faint dotted connectors across unmeasured spans, and explicit `×` stop markers where a runtime
-halted. Each panel opens at `defaultAt(scaling)` (the last stop measured across both streams), and
-`runs` pulls each stream's headline row from its last measured Vesperforge stop. Nothing in the
-code names a model or counts stops: fill in `scaling` for another model and rebuild. Every metric
-and stop is in the built page; `src/site.js` only flips `data-show`, `aria-checked`, `hidden` and
-`.is-at` and redraws the readouts.
+A model with `scaling` gets interactive multi-runtime charts instead of bars (`src/scaling.js`):
+text models plot context lengths (`stops` with `{ ctx, prefill, decode, memory }`, `{ ctx, aborted: true, memory? }`,
+`{ ctx, stalled: true, memory }`, or `null`), while image models (`image: true`) plot output
+resolutions (`stops` with `{ res, seconds, memory }`, `{ res, aborted: true, memory? }`, or `null`).
+Models with multiple formats or precisions (such as SafeTensors and GGUF) share one panel via
+`self` engine variants (`vf_gguf`) and `seriesFormat` labels. Charts draw one metric at a time
+(generation, prefill and peak memory for text, or time per image and peak memory with a
+`Lower is better` direction indicator for images), one stream beside four (or a single centered
+chart when only `1` is present), faint dotted connectors across unmeasured spans, and explicit `×`
+stop markers where a runtime halted. Each panel opens at `defaultAt(scaling)` (the configured
+`defaultStop` when finished, or the last stop measured across available streams), and `runs` pulls
+each stream's headline row from that stop (falling back to the last measured stop when a format
+stops earlier). Nothing in the code names a model or counts stops: fill in `scaling` for another
+model and rebuild. Every metric and stop is in the built page, and `src/site.js` only flips `data-show`,
+`aria-checked`, `hidden` and `.is-at` and redraws the readouts.
 
 ## Design
 
