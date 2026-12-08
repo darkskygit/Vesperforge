@@ -322,8 +322,14 @@ ResolvedRouteConfig resolve_route_config(
     const bool allow_fp16 = precision != Precision::exact && !res.options.bf16_trunk && edge_ok;
     res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast
         && !res.options.bf16_trunk && edge_ok;
-    res.options.fp16_proj = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_PROJ", false) && !res.use_d1c;
-    res.options.fp16_sdpa = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_SDPA", false);
+    const bool explicit_nax_f32 = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", false);
+    // Auto and fast default to single-copy prescaled FP16 projections + FP16 SDPA when no FP32 edge
+    // steps are requested (falling back gracefully to exact projections on non-NAX GPUs, and restoring
+    // exact weights from disk on any rare nonfinite replay). Set VESPERFORGE_MOSS_FP16_PROJ=0 or
+    // VESPERFORGE_MOSS_FP16_SDPA=0 to disable individually, or use --precision exact.
+    const bool default_fp16 = allow_fp16 && fp32_edge_steps == 0 && !res.use_d1c && !explicit_nax_f32;
+    res.options.fp16_proj = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_PROJ", default_fp16) && !res.use_d1c;
+    res.options.fp16_sdpa = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_SDPA", default_fp16);
     res.use_nax_f32_out = precision != Precision::exact
         && enabled("VESPERFORGE_MOSS_NAX_F32_OUT", precision == Precision::fast && !res.options.fp16_proj)
         && !res.use_d1c && !res.options.bf16_trunk && !res.options.fp16_proj && edge_ok;
@@ -469,8 +475,11 @@ void generate(const Request& r) {
             sampler);
         report_seconds("denoise_setup", denoise_start);
 
-        const auto progress = run.advance(std::numeric_limits<size_t>::max());
-        (void)progress;
+        while (!run.advance(std::numeric_limits<size_t>::max()).done) {
+            if (run.awaits_exact_weights()) {
+                model->restore_exact_weights(load(r.transformer));
+            }
+        }
         report_seconds("denoise_total", denoise_start);
         if (cfg.timing) {
             const auto& stats = run.stats();
@@ -704,6 +713,12 @@ extern "C" void vf_moss_model_destroy(void* model) noexcept {
     delete static_cast<vf::moss::NativeMossModelHandle*>(model);
 }
 
+extern "C" void vf_moss_model_begin_exact_restore(void* model) noexcept {
+    if (model) {
+        static_cast<vf::moss::NativeMossModelHandle*>(model)->model.begin_exact_restore();
+    }
+}
+
 extern "C" void vf_moss_model_gpu_fence(void* model) noexcept {
     if (model) {
         static_cast<vf::moss::NativeMossModelHandle*>(model)->model.gpu_fence();
@@ -760,6 +775,12 @@ extern "C" int vf_moss_model_weight_dtype(
         using namespace vf;
         using namespace vf::moss;
         auto* h = static_cast<NativeMossModelHandle*>(model);
+        if (h->model.prescaled_weight(name)) {
+            if (out_dtype) {
+                *out_dtype = static_cast<int32_t>(NativeDType::f16);
+            }
+            return 0;
+        }
         const auto& w = h->model.dit_weights().get(name);
         if (out_dtype) {
             if (w.dtype() == mx::float32) {
@@ -792,6 +813,10 @@ extern "C" float* vf_moss_model_read_weight_f32(
     size_t capacity) noexcept {
     try {
         auto* h = static_cast<vf::moss::NativeMossModelHandle*>(model);
+        if (h->model.prescaled_weight(name)) {
+            throw std::runtime_error(
+                std::string("MOSS tensor ") + name + " is resident only as its prescaled FP16 copy");
+        }
         const auto& w = h->model.dit_weights().get(name);
         auto f32 = vf::mx::contiguous(vf::mx::astype(w, vf::mx::float32));
         vf::mx::eval(f32);
@@ -1037,6 +1062,10 @@ extern "C" int vf_moss_run_advance(
         vf::moss::write_error(error, capacity, "Unknown error advancing MOSS run");
     }
     return 1;
+}
+
+extern "C" bool vf_moss_run_awaits_exact_weights(const void* run) noexcept {
+    return run && static_cast<const vf::moss::NativeMossRunHandle*>(run)->run.awaits_exact_weights();
 }
 
 extern "C" uint8_t* vf_moss_run_take_frame_u8(

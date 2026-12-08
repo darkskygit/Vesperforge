@@ -89,6 +89,7 @@ pub struct Probe {
     pub gate: Arc<Gate>,
     pub evictions: Arc<AtomicUsize>,
     pub context_limits: Arc<Mutex<Vec<(u32, usize)>>>,
+    pub restored: Arc<Mutex<Vec<(u32, bool)>>>,
 }
 
 impl Probe {
@@ -174,6 +175,7 @@ pub struct Mock {
     cohorts: Option<Cohorts>,
     /// Lanes that ended and whose state the device keeps (freed at once when unset).
     retired: Option<Vec<u32>>,
+    on_release: Option<Box<dyn FnMut() + Send>>,
     clock: Duration,
 }
 
@@ -195,7 +197,7 @@ impl Mock {
         let mock = Self {
             lanes: Vec::new(), probe: probe.clone(), holds, fail, evict_bytes, clock: Duration::ZERO,
             streamed_bytes: 0, forward_eviction: false, evicted_on_forward: 0, cohorts: None,
-            retired: None,
+            retired: None, on_release: None,
         };
         (mock, probe)
     }
@@ -215,6 +217,11 @@ impl Mock {
     #[allow(dead_code)]
     pub fn keep_retired(&mut self) {
         self.retired = Some(Vec::new());
+    }
+
+    #[allow(dead_code)]
+    pub fn on_release(&mut self, hook: impl FnMut() + Send + 'static) {
+        self.on_release = Some(Box::new(hook));
     }
 
     #[allow(dead_code)]
@@ -312,6 +319,8 @@ impl Device for Mock {
             self.probe.gate.wait();
         }
         let tag = open.prompt[0];
+        let has_restored = open.snapshots.as_ref().is_some_and(|snapshots| snapshots.restored.is_some());
+        self.probe.restored.lock().unwrap().push((tag, has_restored));
         self.record(Call::Open(tag));
         if let Some(context) = open.context {
             self.probe.context_limits.lock().unwrap().push((tag, context));
@@ -359,6 +368,9 @@ impl Device for Mock {
     }
 
     fn release_retired(&mut self, _: &'static str) {
+        if let Some(hook) = &mut self.on_release {
+            hook();
+        }
         let tags = self.retired.as_mut().map(std::mem::take).unwrap_or_default();
         self.probe.open.fetch_sub(tags.len(), Ordering::Relaxed);
         self.record(Call::Release(tags));

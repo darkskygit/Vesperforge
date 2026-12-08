@@ -11,7 +11,9 @@ header comment and from the test files it includes. Link sources build once per 
   python3 tools/run_native_tests.py --suite native_glm_kda --suite native_metal_kernel
 
 A suite marked needs_weights reads an external checkpoint or fixture in its default mode.
-`--all-synthetic` builds it and runs only its synthetic modes, if it has any.
+`--all-synthetic` builds every suite, runs synthetic modes where present, and reports
+suites without synthetic modes as COMPILE_ONLY. Explicit `--suite NAME` without
+`--compile-only` fails when the selected suite has no synthetic modes.
 """
 
 from __future__ import annotations
@@ -261,7 +263,7 @@ def run_suite(suite: Suite, binary: Path, timeout: float, limit_mib: float | Non
     return results
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--list", action="store_true", help="print the suites and how each builds and runs")
     parser.add_argument("--compile-only", action="store_true", help="build the selected suites without running")
@@ -275,7 +277,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=3600.0, help="seconds per run")
     parser.add_argument("--max-footprint-mib", type=float,
                         help="kill a run whose physical footprint passes this many MiB (macOS)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     suites = discover()
     if args.suite:
@@ -313,29 +315,64 @@ def main() -> int:
                           pool.map(lambda s: build_suite(s, out, include, link, objects), suites)))
 
     failed = 0
+    executed = 0
+    compile_only = 0
     for s in suites:
         built = builds[s.name]
         entry = {"compile_ok": built["ok"], "compile_seconds": round(built["seconds"], 2),
                  "needs_weights": s.needs_weights, "runs": []}
         if not built["ok"]:
             entry["compile_log"] = built["log"][-6000:]
-        elif not args.compile_only:
+            ok = False
+            status = "FAIL"
+        elif args.compile_only:
+            ok = True
+            status = "COMPILE_ONLY"
+            compile_only += 1
+        else:
             entry["runs"] = run_suite(s, built["binary"], args.timeout, args.max_footprint_mib)
-        ok = built["ok"] and all(r["code"] == 0 for r in entry["runs"])
+            if not entry["runs"]:
+                if args.suite:
+                    ok = False
+                    status = "FAIL"
+                    entry["error"] = (
+                        f"{s.name} requires external weights ({s.needs_weights}), "
+                        "pass --compile-only to build without running"
+                    )
+                else:
+                    ok = True
+                    status = "COMPILE_ONLY"
+                    compile_only += 1
+            else:
+                ok = all(r["code"] == 0 for r in entry["runs"])
+                status = "PASS" if ok else "FAIL"
+                executed += 1
+        entry["status"] = status
         failed += not ok
         report["suites"][s.name] = entry
-        status = "PASS" if ok else "FAIL"
         timing = " ".join(f"{r['seconds']}s/{r['peak_mib']}MiB" for r in entry["runs"])
         print(f"{status} {s.name} compile {entry['compile_seconds']}s {timing}".rstrip(), flush=True)
         if not ok:
-            print(built["log"][-2000:] if not built["ok"] else
-                  next(r["log_tail"][-2000:] for r in entry["runs"] if r["code"] != 0), flush=True)
+            if not built["ok"]:
+                print(built["log"][-2000:], flush=True)
+            elif "error" in entry:
+                print(entry["error"], flush=True)
+            else:
+                print(next(r["log_tail"][-2000:] for r in entry["runs"] if r["code"] != 0), flush=True)
 
     report["swap_after_mib"] = swap_used_mib()
     if report["swap_before_mib"] is not None and report["swap_after_mib"] is not None:
         report["swap_delta_mib"] = round(report["swap_after_mib"] - report["swap_before_mib"], 2)
+    report["summary"] = {
+        "total": len(suites),
+        "passed": len(suites) - failed,
+        "failed": failed,
+        "executed": executed,
+        "compile_only": compile_only,
+    }
     (out / "report.json").write_text(json.dumps(report, indent=2, default=str))
-    print(f"{len(suites) - failed}/{len(suites)} passed, swap delta "
+    print(f"{len(suites) - failed}/{len(suites)} passed "
+          f"({executed} executed, {compile_only} compile_only), swap delta "
           f"{report.get('swap_delta_mib', 'n/a')} MiB, report {out / 'report.json'}")
     return 1 if failed else 0
 

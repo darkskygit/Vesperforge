@@ -3,7 +3,7 @@
 // puts each where index.html has `<!-- render:name -->`, so the page paints complete with no script
 // and no layout shift. Bars are SVG rects sized by attribute: the CSP allows no style attributes.
 
-import { machine, machines, engines, abortGiB, models, upscalers, hero } from "./data/benchmarks.js";
+import { machine, machines, engines, abortGiB, models, catalogExtras, hero } from "./data/benchmarks.js";
 import { brandMark, MARK, OG_THEME } from "./brand.js";
 
 import { esc, num, gain, leadTag } from "./format.js";
@@ -209,7 +209,16 @@ export function memoryMap() {
 
 /** The model list: what runs, what it takes, and where it was measured. */
 export function modelList() {
-  const rows = [...catalogModels().map((m) => ({ name: m.name, kind: m.kind, inputs: m.inputs, weights: m.weights, context: m.image ? m.context : `${m.context} tokens` })), upscalers]
+  const rows = [
+    ...catalogModels().map((m) => ({
+      name: m.name,
+      kind: m.kind,
+      inputs: m.inputs,
+      weights: m.weights,
+      context: m.image ? m.context : `${m.context} tokens`,
+    })),
+    ...catalogExtras,
+  ]
     .map(
       (m) =>
         `<li class="model-row"><span class="model-name">${esc(m.name)}</span><span class="model-kind">${esc(m.kind)}</span><span class="model-inputs">${esc(m.inputs)}</span><span class="model-weights">${esc(m.weights)}</span><span class="model-ctx">${esc(m.context)}</span></li>`,
@@ -220,7 +229,12 @@ export function modelList() {
 
 /** The model names, for the strip under the hero. */
 export function modelStrip() {
-  return [...catalogModels().map((m) => m.name), "Real-ESRGAN", "Real-CUGAN"].map((n) => `<li>${esc(n)}</li>`).join("");
+  return [
+    ...catalogModels().map((m) => m.name),
+    ...catalogExtras.flatMap((m) => m.stripNames ?? [m.name]),
+  ]
+    .map((n) => `<li>${esc(n)}</li>`)
+    .join("");
 }
 
 /** How the numbers were taken, under the panels. */

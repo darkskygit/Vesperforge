@@ -537,11 +537,11 @@ export const machines = [
         image: true,
         runs: {
           1: {
-            vf: { seconds: 80.3, memory: 23.2 },
+            vf: { seconds: 65.3, memory: 16.0 },
             comfy: { seconds: 90.1, memory: 33.0 },
           },
           4: {
-            vf: { seconds: 79.2, memory: 32.1 },
+            vf: { seconds: 64.2, memory: 23.3 },
             comfy: { seconds: 90.2, memory: 34.8 },
           },
         },
@@ -616,14 +616,25 @@ export const machine = machines[0];
 export const abortGiB = machine.abortGiB;
 export const models = machine.models;
 
-/** Upscalers: no benchmark rows, listed with the models. */
-export const upscalers = {
-  name: "Real-ESRGAN, Real-CUGAN",
-  kind: "Super-resolution",
-  inputs: "Image to image",
-  weights: "F32, F16 or BF16 (.safetensors, .pth)",
-  context: "2×, 3×, 4×",
-};
+/** Catalog entries without benchmark rows, listed with the supported models. */
+export const catalogExtras = [
+  {
+    name: "MiniMax-H3-Image",
+    stripNames: ["MiniMax-H3-Image"],
+    kind: "Image generation",
+    inputs: "Text to image",
+    weights: "Diffusers BF16 transformer, 50-layer Qwen3-VL encoder, FP32 ViT-VAE",
+    context: "1024 × 1024",
+  },
+  {
+    name: "Real-ESRGAN, Real-CUGAN",
+    stripNames: ["Real-ESRGAN", "Real-CUGAN"],
+    kind: "Super-resolution",
+    inputs: "Image to image",
+    weights: "F32, F16 or BF16 (.safetensors, .pth)",
+    context: "2×, 3×, 4×",
+  },
+];
 
 /** The figure the hero leads with. */
 export const hero = { model: "qwen4", streams: 1 };

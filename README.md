@@ -15,12 +15,15 @@ gigabytes inside unified memory where other runtimes abort. Built on
 [Apple MLX](https://github.com/ml-explore/mlx) with select Metal kernels adapted
 from [oMLX](https://github.com/jundot/omlx) (see [THIRD_PARTY.md](THIRD_PARTY.md)),
 Vesperforge runs bit-exact fused kernels (`0 ULP`) across all models and contexts
-by default (`--precision auto`), with two documented exceptions: one blind-tested
-certification plan in `src/precision.rs` (`AUTO_CERTIFIED`: `Qwen3.8-27B`
-four-stream decode up to `64K`), and QSA sparse prefill attention on NAX and
-non-NAX GPUs (bit-exact block selection and bit-exact chunk and cohort
-self-consistency, attention output verified against stock within tolerance).
-Pass `--precision exact` to enforce deterministic canonical execution without
+by default (`--precision auto`), with three documented exceptions: one
+blind-tested certification plan in `src/precision.rs` (`AUTO_CERTIFIED`:
+`Qwen3.8-27B` four-stream decode up to `64K`), QSA sparse prefill attention on
+NAX and non-NAX GPUs (bit-exact block selection and bit-exact chunk and cohort
+self-consistency, attention output verified against stock within tolerance), and
+`MOSS-Image` denoising (`--precision auto` runs single-copy prescaled `FP16`
+block projections on NAX GPUs and prescaled `FP16` SDPA, averaging `43.75 dB`
+PSNR / `0.99100` MS-SSIM vs `TF32=0` FP32). Pass `--precision exact` to enforce
+deterministic canonical execution (`TF32`/`FP32` on `MOSS-Image`) without
 `AUTO_CERTIFIED` plans.
 
 ## Why it outruns oMLX
@@ -149,8 +152,8 @@ either upstream runtime on Apple silicon):
 
 | Model | Size | W | Vesperforge s/image | Memory GiB | ComfyUI s/image | ComfyUI memory GiB |
 | --- | --- | --: | --: | --: | --: | --: |
-| MOSS-Image, 50 steps | 1024×1024 | 1 | 80.32 | 23.22 | 90.09 | 33.04 |
-| MOSS-Image, 50 steps | 1024×1024 | 4 | 79.19 | 32.12 | 90.20 | 34.81 |
+| MOSS-Image, 50 steps | 1024×1024 | 1 | 65.29 | 16.01 | 90.09 | 33.04 |
+| MOSS-Image, 50 steps | 1024×1024 | 4 | 64.24 | 23.31 | 90.20 | 34.81 |
 
 Additional like-for-like runtimes on Apple M5 Ultra (256 GiB) at `1M` context
 (`Qwen4-35B-A3B` `oQ4e-mtp` across `Vesperforge`, `oMLX Lightning` with
@@ -193,7 +196,8 @@ against oMLX `5,163` to `5,443 tok/s`:
 | MOSS-Image, 50 steps | 1024×1024 | 1 / 4 | 163.3s / 14.9 GiB, 169.5s / 14.1 GiB | — | — |
 
 All rows run the release binaries with default flags (`--precision auto`) and
-no environment overrides. Full `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL`
+no environment overrides (the M5 Max `MOSS-Image` row was measured under the
+pre-`0.0.17` exact default). Full `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL`
 GGUF results and reproduction steps live in
 [`docs/benchmarks.md`](docs/benchmarks.md) and interactively on
 [vesperforge.dev](https://vesperforge.dev/).
@@ -324,8 +328,9 @@ runs staged 6-step PDD inference with 256px tiled ViT-VAE decoding (tested at
 `1024 × 1024` and non-square `1280 × 768` against the Diffusers BF16 reference
 with matching composition and geometry, accepting multiples of 32 from 32 to
 4096). `--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override
-single components. For `MOSS-Image`, `--sampler euler` (default, 50 steps)
-keeps exact Euler integration, while `--sampler unipc` selects a UniPC-style
+single components. For `MOSS-Image`, `--precision auto` (default) uses single-copy prescaled `FP16`
+denoising (pass `--precision exact` for full `TF32`/`FP32` weights), `--sampler euler`
+(default, 50 steps) keeps exact Euler integration, while `--sampler unipc` selects a UniPC-style
 second-order predictor-corrector (30 steps recommended, with trajectories that
 differ from 50-step Euler). `--queue jobs.json` renders a list of
 `{output, seed, noise?}` jobs with one shared prompt and schedule, and

@@ -156,6 +156,14 @@ public:
         (roots_.push_back(outputs), ...);
         mx::eval(roots_);
         check_cache(roots_, 0, cache_count);
+        roots_.clear();
+        notes_.clear();
+        dispatched_ = 0;
+        if (mx::default_device() == mx::Device::gpu) {
+            // Drain Metal completion handlers so cache buffers drop to refcount 1
+            // before the next decode step attempts in-place SliceUpdate donation.
+            mx::synchronize();
+        }
     }
 
 private:

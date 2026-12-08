@@ -5,7 +5,7 @@
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -24,6 +24,7 @@ use vesperforge::{
     precision::{Plan, PrecisionMode},
     protocol::{SamplingSpec, SemanticEvent as E, StopReason},
     session_cache::{CacheScope, Domain, SessionCache},
+    text::SnapshotRecord,
     text_engine::{Device, LaneSpec, Opened, Readout, SessionOpen, Snapshots},
 };
 use vf_serve::{
@@ -76,18 +77,28 @@ impl TextEngineBackend for Backend {
         };
         let mask = has("mask").then(|| Arc::new(TokenMask { words: vec![u32::MAX] }));
         let greedy = spec.temperature <= 0.0 && mask.is_none();
-        let snapshots = has("snap").then(|| Snapshots {
+        let canonical = Domain::new([1; 32], vec![0]);
+        let ragged = Domain::new([1; 32], vec![0, 1]);
+        let prompt_tokens = vec![tag; prompt];
+        let plan = has("restore").then(|| {
+            let scope = CacheScope::durable(self.cache.clone());
+            scope
+                .probe(&canonical, &prompt_tokens, &[256])
+                .map(|plan| (plan, false))
+                .expect("restorable snapshot must exist")
+        });
+        let snapshots = (has("snap") || has("restore")).then(|| Snapshots {
             scope: CacheScope::durable(self.cache.clone()),
-            canonical: Domain::new([1; 32], vec![0]),
-            ragged: Domain::new([1; 32], vec![0, 1]),
-            plan: None,
+            canonical,
+            ragged,
+            plan,
             restored: None,
             weights: Default::default(),
         });
         Ok(PreparedText {
             lane: LaneSpec {
                 open: SessionOpen {
-                    prompt: vec![tag; prompt],
+                    prompt: prompt_tokens,
                     context: snapshots.is_some().then_some(prompt + limit as usize),
                     stop_ids: Vec::new(),
                     mode,
@@ -181,6 +192,7 @@ impl TextRun for Echo {
 
 struct Harness {
     app: Arc<App>,
+    cache: Arc<SessionCache>,
     probe: Probe,
     base: String,
     client: Client,
@@ -227,7 +239,7 @@ impl Harness {
         )
         .unwrap();
         let cache = Arc::new(SessionCache::open(&dir.path().join("context")).unwrap());
-        let backend = Arc::new(Backend { cache, _dir: dir });
+        let backend = Arc::new(Backend { cache: cache.clone(), _dir: dir });
         let config = Config { database: backend._dir.path().join("test.db"), max_preparations: 16, ..config };
         let app = App::with_context(config, None, backend.clone(), Arc::new(NoImages), device, backend)
             .await
@@ -237,7 +249,7 @@ impl Harness {
         let router = app.router();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = Client::builder().timeout(Duration::from_secs(20)).build().unwrap();
-        Self { app, probe, base, client, server }
+        Self { app, cache, probe, base, client, server }
     }
 
     /// One non-streaming response.
@@ -870,5 +882,147 @@ async fn cancelling_every_lane_in_a_cohort_releases_all_retained_leases() {
     h.idle().await;
     let admitted = h.respond("tag=5 prompt=500 limit=1 bytes=1").await.unwrap();
     assert_eq!(output(&admitted), text(5, 1..=1), "{admitted}");
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_restore_drains_retired_state_before_disk_read() {
+    let cache_cell: Arc<OnceLock<Arc<SessionCache>>> = Arc::new(OnceLock::new());
+    let release_read_bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cache_for_hook = cache_cell.clone();
+    let bytes_for_hook = release_read_bytes.clone();
+    let lane = |tag: u32, prompt: u32, limit: u32, extra: &str| {
+        format!("tag={tag} prompt={prompt} limit={limit} bytes=1 step=400 {extra}")
+    };
+    let h = Harness::with_memory(Some(Hold::Open), None, Config::default(), 750, 0, 0, move |mock| {
+        mock.keep_retired();
+        mock.then_hold(Hold::Tokens { tag: 2, tokens: 21 });
+        mock.on_release(move || {
+            let bytes = cache_for_hook
+                .get()
+                .expect("cache initialized")
+                .store()
+                .io_counters()
+                .read_bytes;
+            bytes_for_hook.lock().unwrap().push(bytes);
+        });
+    })
+    .await;
+    let _ = cache_cell.set(h.cache.clone());
+
+    let canonical = Domain::new([1; 32], vec![0]);
+    let tokens = vec![3u32; 300];
+    let scope = CacheScope::durable(h.cache.clone());
+    assert!(
+        scope
+            .store(&canonical, &tokens, 256, |missing, sink| {
+                missing.iter().all(|&end| {
+                    let block = vec![(end / 256) as u8; 16];
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block })
+                }) && sink(SnapshotRecord::Anchor { end: 256, bytes: b"anchor-256" })
+            })
+            .is_some()
+    );
+    until(|| scope.probe(&canonical, &tokens, &[256]).is_some()).await;
+    assert_eq!(h.cache.store().io_counters().read_bytes, 0);
+
+    let long = h.respond(&lane(2, 100, 61, ""));
+    let short = h.respond(&lane(1, 100, 5, ""));
+    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    h.probe.gate.open();
+    assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
+    until(|| h.probe.gate.reached()).await;
+    assert!(h.probe.calls().contains(&Call::Retire(1)));
+    assert_eq!(h.probe.open_lanes(), 2);
+    assert_eq!(h.app.device.active_lanes(), 1);
+
+    let next = h.respond(&lane(3, 300, 5, "restore"));
+    until(|| h.app.device.active_lanes() == 2).await;
+    h.probe.gate.open();
+    assert_eq!(output(&next.await.unwrap()), text(3, 1..=5));
+    assert_eq!(output(&long.await.unwrap()), text(2, 1..=61));
+    h.idle().await;
+
+    let recorded = release_read_bytes.lock().unwrap().clone();
+    assert!(!recorded.is_empty());
+    assert_eq!(recorded[0], 0, "retired device state must free before snapshot payload read");
+    assert!(h.cache.store().io_counters().read_bytes > 0);
+    assert!(h.probe.restored.lock().unwrap().contains(&(3, true)));
+    let calls = h.probe.calls();
+    let at = |call: &Call| calls.iter().position(|other| other == call).unwrap();
+    assert!(at(&Call::Release(vec![1])) < at(&Call::Open(3)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_retired_does_not_block_when_no_lanes_are_retired() {
+    let h = Harness::start(Some(Hold::Tokens { tag: 1, tokens: 1 }), None).await;
+    let active = h.respond("tag=1 prompt=100 limit=5");
+    until(|| h.probe.gate.reached()).await;
+    tokio::time::timeout(Duration::from_secs(1), h.app.device.drain_retired())
+        .await
+        .expect("drain_retired must not wait on the device thread when nothing is retired")
+        .unwrap();
+    h.probe.gate.open();
+    assert_eq!(output(&active.await.unwrap()), text(1, 1..=5));
+    h.idle().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_during_drain_retired_releases_lease_without_disk_read() {
+    let lane = |tag: u32, prompt: u32, limit: u32, extra: &str| {
+        format!("tag={tag} prompt={prompt} limit={limit} bytes=1 step=400 {extra}")
+    };
+    let h = Harness::with_memory(Some(Hold::Open), None, Config::default(), 750, 0, 0, |mock| {
+        mock.keep_retired();
+        mock.then_hold(Hold::Tokens { tag: 2, tokens: 21 });
+    })
+    .await;
+
+    let canonical = Domain::new([1; 32], vec![0]);
+    let tokens = vec![3u32; 300];
+    let scope = CacheScope::durable(h.cache.clone());
+    assert!(
+        scope
+            .store(&canonical, &tokens, 256, |missing, sink| {
+                missing.iter().all(|&end| {
+                    let block = vec![(end / 256) as u8; 16];
+                    sink(SnapshotRecord::Block { end: end as usize, bytes: &block })
+                }) && sink(SnapshotRecord::Anchor { end: 256, bytes: b"anchor-256" })
+            })
+            .is_some()
+    );
+    until(|| scope.probe(&canonical, &tokens, &[256]).is_some()).await;
+    assert_eq!(h.cache.store().io_counters().read_bytes, 0);
+
+    let long = h.respond(&lane(2, 100, 61, ""));
+    let short = h.respond(&lane(1, 100, 5, ""));
+    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    h.probe.gate.open();
+    assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
+    until(|| h.probe.gate.reached()).await;
+    assert_eq!(h.app.device.active_lanes(), 1);
+
+    // Start a restore request over WebSocket that blocks inside `drain_retired()`, then close the
+    // socket to cancel its token before the device thread resumes. Its lease must release without
+    // reading any snapshot payload from disk.
+    let mut ws_req = format!("ws{}/v1/responses", &h.base[4..]).into_client_request().unwrap();
+    ws_req.headers_mut().remove("Authorization");
+    let (mut ws, _) = connect_async(ws_req).await.unwrap();
+    ws.send(Message::Text(
+        json!({"type":"response.create","model":"mock","store":false,"input":lane(3, 300, 5, "restore")})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    until(|| h.app.device.active_lanes() == 2).await;
+    ws.close(None).await.unwrap();
+    while let Some(Ok(_)) = ws.next().await {}
+    until(|| h.app.device.active_lanes() == 1).await;
+    assert_eq!(h.cache.store().io_counters().read_bytes, 0);
+
+    h.probe.gate.open();
+    assert_eq!(output(&long.await.unwrap()), text(2, 1..=61));
+    assert_eq!(h.cache.store().io_counters().read_bytes, 0);
     h.idle().await;
 }

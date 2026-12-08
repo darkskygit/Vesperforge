@@ -240,7 +240,22 @@ public:
     void insert_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes);
     void compute_config();
     void finalize_dit_weights(bool use_d1c, bool use_nax_f32_out, bool timing);
-    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_weight_cache(bool enabled) const;
+    const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_weight_cache(bool enabled);
+    const fp16_nax::PrescaledTensor* prescaled_weight(const std::string& name) const;
+
+    // True when every block weight is resident in its exact form, which a stock replay reads.
+    bool has_exact_dit_weights() const;
+    // Drop the FP16 copies and keep the block weights restored after this call in their exact form until
+    // the next FP16 step prescales them again. The owner then restores every DiT tensor from disk.
+    void begin_exact_restore();
+    void restore_exact_weights(Weights loaded);
+    void acquire_exact_replay() { ++active_exact_replays_; }
+    void release_exact_replay() {
+        if (active_exact_replays_ > 0) {
+            --active_exact_replays_;
+        }
+    }
+    size_t active_exact_replays() const { return active_exact_replays_; }
 
     void gpu_fence() const;
     void restore_pristine_tensor(const std::string& name, const NativeTensorBytes& bytes, bool is_block);
@@ -252,15 +267,25 @@ public:
         bool is_block);
 
 private:
+    bool keep_exact_blocks_fp32() const {
+        return resident_block_fp32_ || (exact_blocks_pinned_ && exact_block_fp32_);
+    }
+    void prescale_block_weight(const std::string& name);
+    void prescale_block_weights();
+
     Weights dit_weights_;
     mutable std::optional<Weights> vae_weights_;
-    mutable std::unordered_map<std::string, fp16_nax::PrescaledTensor> fp16_weight_cache_;
+    std::unordered_map<std::string, fp16_nax::PrescaledTensor> fp16_weight_cache_;
     std::string vae_path_;
     DitConfig cfg_;
     DenoiseOptions options_;
     bool precast_f32_;
+    bool exact_block_fp32_;
     bool resident_block_fp32_;
     bool supports_bf16_;
+    bool exact_blocks_pinned_ = false;
+    bool blocks_prescaled_ = false;
+    size_t active_exact_replays_ = 0;
 };
 
 class MossRun {
@@ -284,6 +309,11 @@ public:
         bool release_dit_on_finish,
         bool timing,
         Sampler sampler = Sampler::euler);
+    ~MossRun();
+    MossRun(const MossRun&) = delete;
+    MossRun& operator=(const MossRun&) = delete;
+    MossRun(MossRun&&) = delete;
+    MossRun& operator=(MossRun&&) = delete;
 
     MossRunStepProgress advance(size_t max_blocks);
     MossRunStepProgress progress() const;
@@ -291,6 +321,8 @@ public:
     const Array& latent() const { return latent_; }
     const Array& image() const;
     bool is_done() const { return done_; }
+    // A stock replay is waiting for the owner to restore the exact DiT weights (`MossModel::has_exact_dit_weights`).
+    bool awaits_exact_weights() const { return awaiting_exact_weights_; }
 
     double first_step_seconds() const;
     double steady_percentile(double fraction) const;
@@ -320,6 +352,8 @@ private:
     bool step_disable_fp16_sdpa_ = false;
     bool fp16_ever_used_ = false;
     bool stock_replayed_ = false;
+    bool holding_exact_replay_ = false;
+    bool awaiting_exact_weights_ = false;
     size_t fp32_edge_steps_;
     float cache_delta_;
     bool cache_enabled_;

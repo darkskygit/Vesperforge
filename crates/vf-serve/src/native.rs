@@ -1618,7 +1618,7 @@ impl ImageEngineBackend for NativeImages {
                                 Some(&moss.config.vae),
                                 DenoiseOptions {
                                     route: DenoiseRoute::Environment,
-                                    precision: DenoisePrecision::Exact,
+                                    precision: DenoisePrecision::Auto,
                                     ..DenoiseOptions::default()
                                 },
                             )

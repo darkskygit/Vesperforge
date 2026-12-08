@@ -374,7 +374,7 @@ per-context-length memory re-measurements. `inferd-fast` ran `24.0 / 18.4 / 13.7
 at `64K W=4` using `51.4 GiB`. Vesperforge sustains `40.1 tok/s` at `64K W=4`
 (`4.33x` oMLX, `23.2x` `inferd` exact) in `32.8 GiB`.
 
-### `MOSS-Image` (`1024x1024`, 50 steps, lossless `--precision auto`) on 64 GiB M5 Max
+### `MOSS-Image` (`1024x1024`, 50 steps, pre-`0.0.17` exact default) on 64 GiB M5 Max
 
 - **`W=1`:** `163.26 s/image` (steady `3.12 s/step`) at **`14.94 GiB`** peak
   physical footprint (`0.0 MiB` swap delta).
@@ -1233,6 +1233,45 @@ concurrent `Qwen4-35B-A3B` `/v1/responses` (`3.42s`, HTTP 200) and `MOSS-Image`
   `DeepSeek-V4.1-Flash`) matched their `W=1` runs identically (`W=4` union /
   timed active: `171.14 / 172.13`, `142.77 / 191.45`, `80.96 / 95.93`,
   `60.86 / 67.77`, `54.64 / 83.36`).
+
+## `0.0.17` Verification (`MOSS-Image` Single-Copy `FP16` Default, `GLM-5.3-Flash` Zero-Copy Donation Hardening, and Serving Drain)
+
+All measurements below ran on Apple M5 Ultra (`256 GiB`, `0.0 MiB` host swap
+delta across every run, `0` nonfinite fallbacks).
+
+- **`MOSS-Image` `1024x1024` default 50-step Euler (`--precision auto` single-copy `FP16` `64x64x64` NAX projections + `FP16` SDPA, pre-VAE DiT release):**
+  - **`W=1` (`seed=42`):** `65.29 s/image` at `16.01 GiB` peak physical
+    footprint (`-18.6%` time and `-31.1%` peak RAM vs `0.0.16` `80.32 s @ 23.22 GiB`,
+    `-27.5%` time and `-51.5%` peak RAM vs ComfyUI `90.09 s @ 33.04 GiB`,
+    bit-identical PNG `SHA-256` `f1c7ec7fd1d18e10...` to `0.0.16` dual-copy opt-in `FP16`).
+  - **`W=4` (`--queue`, seeds `42..45`):** `64.24 s/image` (`257.15 s` total) at
+    `23.31 GiB` peak physical footprint (`-18.9%` time and `-27.4%` peak RAM vs
+    `0.0.16` `79.19 s/image @ 32.12 GiB`, `-28.8%` time and `-33.0%` peak RAM vs
+    ComfyUI `90.20 s/image @ 34.81 GiB`).
+  - **Real `FP32` LoRA (`W=1`, 50 steps):** `67.74 s/image` at `16.01 GiB` peak
+    physical footprint (`-18.2%` time and `-37.3%` peak RAM vs `0.0.16`
+    `82.86 s @ 25.55 GiB`).
+  - **Opt-in `--sampler unipc` (30 steps):** `40.26 s/image` at `16.01 GiB` peak
+    physical footprint (`-18.4%` time and `-31.1%` peak RAM vs `0.0.16`
+    `49.35 s @ 23.22 GiB`).
+  - **Symmetric 6-scene IEEE FP32 (`MLX_ENABLE_TF32=0`) reference quality check (`1024x1024`, 50-step Euler):**
+    Across six diverse scenes (two portraits, two botanical watercolors, mixed
+    Latin/CJK typography, and night architecture), default single-copy
+    `FP16_PROJ + FP16_SDPA` averaged **`43.75 dB` PSNR / `0.99100` MS-SSIM**
+    against true `TF32=0` FP32 (`0` fallbacks), exceeding both `Exact (TF32=1)`
+    (`42.39 dB` / `0.98884` at `80.3 s @ 23.22 GiB`) and legacy BF16 `--precision fast`
+    (`40.65 dB` / `0.98608` at `73.2 s @ 16.01 GiB`). `--precision exact` retains
+    the full `TF32`/`FP32` path verbatim.
+- **`GLM-5.3-Flash` decode donation hardening (`VERIFY_DONATION=1`, `0.0 MiB` swap):**
+  Draining the decode readout completion handler once per step and isolating the
+  pool probe eliminated intermittent latent-bank donation copies (`200/200`
+  stress pass on M4 and M5 Max) and passed real M5 Ultra `8K W=1/W=4` (`0-ULP`
+  raw `u32`) and `200K W=1/W=4` (`52.08 / 104.20 tok/s` at `174.32 / 181.09 GiB`).
+- **Runtime and tooling fixes:**
+  `vesperforge-serve` drains retired leases before restoring cached snapshots
+  (`read_bytes == 0` under cancelled drain), `tools/run_native_tests.py` marks
+  checkpoint-only suites `COMPILE_ONLY` and fails closed on explicit `--suite`
+  invocations, and the site benchmark header lists `MiniMax-H3-Image`.
 
 ## Third-party attribution
 

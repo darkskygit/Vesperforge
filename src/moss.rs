@@ -361,6 +361,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_moss_model_destroy(model: *mut c_void);
     fn vf_moss_model_gpu_fence(model: *mut c_void);
+    fn vf_moss_model_begin_exact_restore(model: *mut c_void);
     fn vf_moss_model_restore_tensor(
         model: *mut c_void,
         name: *const c_char,
@@ -456,6 +457,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_moss_run_destroy(run: *mut c_void);
+    fn vf_moss_run_awaits_exact_weights(run: *const c_void) -> bool;
     fn vf_moss_run_advance(
         run: *mut c_void,
         max_blocks: usize,
@@ -611,6 +613,30 @@ impl Drop for MossConditioning {
     fn drop(&mut self) {
         unsafe { vf_moss_cond_destroy(self.ptr.as_ptr()) };
     }
+}
+
+fn group_ops_by_target(plan: &LoraPlan) -> BTreeMap<&str, Vec<&LoraOp>> {
+    let mut ops_by_target: BTreeMap<&str, Vec<&LoraOp>> = BTreeMap::new();
+    for op in &plan.ops {
+        ops_by_target
+            .entry(op.target_tensor.as_str())
+            .or_default()
+            .push(op);
+    }
+    ops_by_target
+}
+
+fn open_lora_sources(plan: &LoraPlan) -> Result<HashMap<PathBuf, PristineSource>> {
+    let mut lora_sources: HashMap<PathBuf, PristineSource> = HashMap::new();
+    for op in &plan.ops {
+        if !lora_sources.contains_key(&op.source_path) {
+            lora_sources.insert(
+                op.source_path.clone(),
+                PristineSource::open(&op.source_path)?,
+            );
+        }
+    }
+    Ok(lora_sources)
 }
 
 /// Resident MOSS DiT model with `F_NOCACHE` `PristineSource` and `VariantKey` lease management.
@@ -789,161 +815,14 @@ impl MossModel {
             crate::moss_lora::AcquireOutcome::NeedsSwap(pending) => {
                 unsafe { vf_moss_model_gpu_fence(self.ptr.as_ptr()) };
                 let refresh = pending.tensors_to_restore(&plan.touched_tensors);
-                let mut ops_by_target: BTreeMap<&str, Vec<&LoraOp>> = BTreeMap::new();
-                for op in &plan.ops {
-                    ops_by_target
-                        .entry(op.target_tensor.as_str())
-                        .or_default()
-                        .push(op);
-                }
-
-                let mut lora_sources: HashMap<PathBuf, PristineSource> = HashMap::new();
-                for op in &plan.ops {
-                    if !lora_sources.contains_key(&op.source_path) {
-                        lora_sources.insert(
-                            op.source_path.clone(),
-                            PristineSource::open(&op.source_path)?,
-                        );
-                    }
-                }
-
+                let ops_by_target = group_ops_by_target(&plan);
+                let lora_sources = open_lora_sources(&plan)?;
                 for tensor_name in &refresh {
-                    let pristine = self.pristine.read_tensor(tensor_name)?;
-                    let p_shape: Vec<i32> = pristine.shape.iter().map(|&d| d as i32).collect();
-                    let p_desc = NativeTensorBytes {
-                        ptr: pristine.data.as_ptr(),
-                        byte_len: pristine.data.len(),
-                        dtype: NativeDType::from_safetensors(pristine.dtype)?,
-                        shape: p_shape.as_ptr(),
-                        ndim: p_shape.len(),
-                    };
-                    let c_name = str_arg(tensor_name)?;
-                    let mut error = [0u8; 2048];
                     let target_ops = ops_by_target
                         .get(tensor_name.as_str())
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    if target_ops.is_empty() {
-                        let rc = unsafe {
-                            vf_moss_model_restore_tensor(
-                                self.ptr.as_ptr(),
-                                c_name.as_ptr(),
-                                &p_desc,
-                                is_block_weight_name(tensor_name),
-                                error.as_mut_ptr().cast(),
-                                error.len(),
-                            )
-                        };
-                        if rc != 0 {
-                            return Err(c_error_string(&error).into());
-                        }
-                    } else {
-                        struct OwnedTensor {
-                            data: Vec<u8>,
-                            shape: Vec<i32>,
-                            dtype: NativeDType,
-                        }
-                        let mut owned_buffers: Vec<OwnedTensor> =
-                            Vec::with_capacity(target_ops.len() * 2);
-                        let mut op_descs: Vec<NativeLoraTensorOp> =
-                            Vec::with_capacity(target_ops.len());
-                        // Load all factor buffers first so `Vec` never reallocates while pointers are taken.
-                        struct OpBufferIndices {
-                            down_idx: Option<usize>,
-                            up_idx: Option<usize>,
-                            diff_idx: Option<usize>,
-                        }
-                        let mut indices = Vec::with_capacity(target_ops.len());
-                        for op in target_ops {
-                            let src = &lora_sources[&op.source_path];
-                            let mut idx = OpBufferIndices {
-                                down_idx: None,
-                                up_idx: None,
-                                diff_idx: None,
-                            };
-                            if let Some(k) = &op.down_tensor {
-                                let t = src.read_tensor(k)?;
-                                idx.down_idx = Some(owned_buffers.len());
-                                owned_buffers.push(OwnedTensor {
-                                    dtype: NativeDType::from_safetensors(t.dtype)?,
-                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
-                                    data: t.data,
-                                });
-                            }
-                            if let Some(k) = &op.up_tensor {
-                                let t = src.read_tensor(k)?;
-                                idx.up_idx = Some(owned_buffers.len());
-                                owned_buffers.push(OwnedTensor {
-                                    dtype: NativeDType::from_safetensors(t.dtype)?,
-                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
-                                    data: t.data,
-                                });
-                            }
-                            if let Some(k) = &op.diff_tensor {
-                                let t = src.read_tensor(k)?;
-                                idx.diff_idx = Some(owned_buffers.len());
-                                owned_buffers.push(OwnedTensor {
-                                    dtype: NativeDType::from_safetensors(t.dtype)?,
-                                    shape: t.shape.iter().map(|&d| d as i32).collect(),
-                                    data: t.data,
-                                });
-                            }
-                            indices.push(idx);
-                        }
-                        let empty_desc = NativeTensorBytes {
-                            ptr: ptr::null(),
-                            byte_len: 0,
-                            dtype: NativeDType::F32,
-                            shape: ptr::null(),
-                            ndim: 0,
-                        };
-                        let make_desc = |idx: Option<usize>| -> NativeTensorBytes {
-                            match idx {
-                                Some(i) => {
-                                    let b = &owned_buffers[i];
-                                    NativeTensorBytes {
-                                        ptr: b.data.as_ptr(),
-                                        byte_len: b.data.len(),
-                                        dtype: b.dtype,
-                                        shape: b.shape.as_ptr(),
-                                        ndim: b.shape.len(),
-                                    }
-                                }
-                                None => empty_desc,
-                            }
-                        };
-                        for (op, idx) in target_ops.iter().zip(indices.iter()) {
-                            op_descs.push(NativeLoraTensorOp {
-                                target_row_begin: op.target_rows.start,
-                                target_row_end: op.target_rows.end,
-                                lora_row_offset: op.lora_row_offset,
-                                kind: match op.kind {
-                                    AdapterOpKind::LowRank { .. } => NativeLoraOpKind::LowRank,
-                                    AdapterOpKind::FullWeight => NativeLoraOpKind::FullWeight,
-                                    AdapterOpKind::FullBias => NativeLoraOpKind::FullBias,
-                                },
-                                effective_scale: op.effective_scale,
-                                down: make_desc(idx.down_idx),
-                                up: make_desc(idx.up_idx),
-                                diff: make_desc(idx.diff_idx),
-                            });
-                        }
-                        let rc = unsafe {
-                            vf_moss_model_apply_lora_tensor(
-                                self.ptr.as_ptr(),
-                                c_name.as_ptr(),
-                                &p_desc,
-                                op_descs.as_ptr(),
-                                op_descs.len(),
-                                is_block_weight_name(tensor_name),
-                                error.as_mut_ptr().cast(),
-                                error.len(),
-                            )
-                        };
-                        if rc != 0 {
-                            return Err(c_error_string(&error).into());
-                        }
-                    }
+                    self.load_dit_tensor(tensor_name, target_ops, &lora_sources)?;
                 }
 
                 let new_touched = plan.touched_tensors.clone();
@@ -951,6 +830,159 @@ impl MossModel {
                 Ok(pending.commit(new_touched))
             }
         }
+    }
+
+    /// Restore every DiT tensor in its exact form from the `F_NOCACHE` `PristineSource`, with the active
+    /// LoRA plan fused again. A stock replay needs this after the model kept only the FP16 block weights or
+    /// released the DiT before the VAE decode.
+    fn restore_exact_weights(&self) -> Result<()> {
+        unsafe {
+            vf_moss_model_gpu_fence(self.ptr.as_ptr());
+            vf_moss_model_begin_exact_restore(self.ptr.as_ptr());
+        }
+        let ops_by_target = group_ops_by_target(&self.active_plan);
+        let lora_sources = open_lora_sources(&self.active_plan)?;
+        let tensor_names: Vec<String> = self
+            .pristine
+            .header()
+            .tensors
+            .iter()
+            .filter(|(_, meta)| meta.dtype.is_lora_float())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in &tensor_names {
+            let target_ops = ops_by_target
+                .get(name.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            self.load_dit_tensor(name, target_ops, &lora_sources)?;
+        }
+        Ok(())
+    }
+
+    /// Read one DiT tensor from the `PristineSource` and upload it, fused on GPU in `FP32` with
+    /// `target_ops` when the active plan touches it.
+    fn load_dit_tensor(
+        &self,
+        tensor_name: &str,
+        target_ops: &[&LoraOp],
+        lora_sources: &HashMap<PathBuf, PristineSource>,
+    ) -> Result<()> {
+        let pristine = self.pristine.read_tensor(tensor_name)?;
+        let p_shape: Vec<i32> = pristine.shape.iter().map(|&d| d as i32).collect();
+        let p_desc = NativeTensorBytes {
+            ptr: pristine.data.as_ptr(),
+            byte_len: pristine.data.len(),
+            dtype: NativeDType::from_safetensors(pristine.dtype)?,
+            shape: p_shape.as_ptr(),
+            ndim: p_shape.len(),
+        };
+        let c_name = str_arg(tensor_name)?;
+        let mut error = [0u8; 2048];
+        if target_ops.is_empty() {
+            let rc = unsafe {
+                vf_moss_model_restore_tensor(
+                    self.ptr.as_ptr(),
+                    c_name.as_ptr(),
+                    &p_desc,
+                    is_block_weight_name(tensor_name),
+                    error.as_mut_ptr().cast(),
+                    error.len(),
+                )
+            };
+            if rc != 0 {
+                return Err(c_error_string(&error).into());
+            }
+            return Ok(());
+        }
+        struct OwnedTensor {
+            data: Vec<u8>,
+            shape: Vec<i32>,
+            dtype: NativeDType,
+        }
+        let mut owned_buffers: Vec<OwnedTensor> = Vec::with_capacity(target_ops.len() * 2);
+        let mut op_descs: Vec<NativeLoraTensorOp> = Vec::with_capacity(target_ops.len());
+        // Load all factor buffers first so `Vec` never reallocates while pointers are taken.
+        struct OpBufferIndices {
+            down_idx: Option<usize>,
+            up_idx: Option<usize>,
+            diff_idx: Option<usize>,
+        }
+        let mut indices = Vec::with_capacity(target_ops.len());
+        for op in target_ops {
+            let src = &lora_sources[&op.source_path];
+            let mut load = |key: &Option<String>| -> Result<Option<usize>> {
+                let Some(k) = key else {
+                    return Ok(None);
+                };
+                let t = src.read_tensor(k)?;
+                owned_buffers.push(OwnedTensor {
+                    dtype: NativeDType::from_safetensors(t.dtype)?,
+                    shape: t.shape.iter().map(|&d| d as i32).collect(),
+                    data: t.data,
+                });
+                Ok(Some(owned_buffers.len() - 1))
+            };
+            indices.push(OpBufferIndices {
+                down_idx: load(&op.down_tensor)?,
+                up_idx: load(&op.up_tensor)?,
+                diff_idx: load(&op.diff_tensor)?,
+            });
+        }
+        let empty_desc = NativeTensorBytes {
+            ptr: ptr::null(),
+            byte_len: 0,
+            dtype: NativeDType::F32,
+            shape: ptr::null(),
+            ndim: 0,
+        };
+        let make_desc = |idx: Option<usize>| -> NativeTensorBytes {
+            match idx {
+                Some(i) => {
+                    let b = &owned_buffers[i];
+                    NativeTensorBytes {
+                        ptr: b.data.as_ptr(),
+                        byte_len: b.data.len(),
+                        dtype: b.dtype,
+                        shape: b.shape.as_ptr(),
+                        ndim: b.shape.len(),
+                    }
+                }
+                None => empty_desc,
+            }
+        };
+        for (op, idx) in target_ops.iter().zip(indices.iter()) {
+            op_descs.push(NativeLoraTensorOp {
+                target_row_begin: op.target_rows.start,
+                target_row_end: op.target_rows.end,
+                lora_row_offset: op.lora_row_offset,
+                kind: match op.kind {
+                    AdapterOpKind::LowRank { .. } => NativeLoraOpKind::LowRank,
+                    AdapterOpKind::FullWeight => NativeLoraOpKind::FullWeight,
+                    AdapterOpKind::FullBias => NativeLoraOpKind::FullBias,
+                },
+                effective_scale: op.effective_scale,
+                down: make_desc(idx.down_idx),
+                up: make_desc(idx.up_idx),
+                diff: make_desc(idx.diff_idx),
+            });
+        }
+        let rc = unsafe {
+            vf_moss_model_apply_lora_tensor(
+                self.ptr.as_ptr(),
+                c_name.as_ptr(),
+                &p_desc,
+                op_descs.as_ptr(),
+                op_descs.len(),
+                is_block_weight_name(tensor_name),
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        Ok(())
     }
 
     /// Query the resident GPU `SafetensorsDType` of a loaded DiT tensor.
@@ -1015,6 +1047,15 @@ impl MossModel {
         conditioning: &MossConditioning,
     ) -> Result<MossRun<'m>> {
         self.start_run_inner(request, conditioning, false)
+    }
+
+    /// Start a run that releases the DiT weights before its VAE decode. The model cannot start another run.
+    pub fn start_single_run<'m>(
+        &'m mut self,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+    ) -> Result<MossRun<'m>> {
+        self.start_run_inner(request, conditioning, true)
     }
 
     pub fn start_owned_run(
@@ -1167,6 +1208,12 @@ impl OwnedMossRun {
         if rc != 0 {
             return Err(c_error_string(&error).into());
         }
+        if !progress.done && unsafe { vf_moss_run_awaits_exact_weights(self.ptr.as_ptr()) } {
+            self._model
+                .try_borrow()
+                .map_err(|_| "MOSS model is borrowed during a stock replay restore")?
+                .restore_exact_weights()?;
+        }
         self.last_progress = progress;
         Ok(progress)
     }
@@ -1213,6 +1260,9 @@ impl MossRun<'_> {
         };
         if rc != 0 {
             return Err(c_error_string(&error).into());
+        }
+        if !progress.done && unsafe { vf_moss_run_awaits_exact_weights(self.ptr.as_ptr()) } {
+            self._model.restore_exact_weights()?;
         }
         self.last_progress = progress;
         Ok(progress)

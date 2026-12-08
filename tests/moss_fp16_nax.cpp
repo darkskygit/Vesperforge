@@ -62,7 +62,7 @@ std::vector<double> cpu_matmul_f64(const mx::array& a, const mx::array& b) {
 bool check_proj_case(const char* label, const mx::array& x, const mx::array& w,
                      int expected_ok, double max_rel_err) {
     std::vector<vf::Array> status_flags;
-    const auto y = project_fp16_nax(x, w, nullptr, &status_flags);
+    const auto y = project_fp16_nax(x, w, &status_flags);
     mx::eval(y, status_flags[0]);
     const int got_ok = status_flags[0].item<int32_t>();
     const auto ref = cpu_matmul_f64(x, w);
@@ -401,7 +401,7 @@ bool check_nax_shapes_and_nonfinite() {
         const auto x = array_from_f32_bits(xbits, {64, 128});
         const auto w = mx::ones({64, 128}, mx::float32);
         std::vector<vf::Array> flags;
-        const auto y = project_fp16_nax(x, w, nullptr, &flags);
+        const auto y = project_fp16_nax(x, w, &flags);
         const auto ref = mx::matmul(x, mx::transpose(w));
         mx::eval(y, ref, flags[0]);
         if (flags[0].item<int32_t>() != 0) {
@@ -428,6 +428,80 @@ bool check_nax_shapes_and_nonfinite() {
     return ok;
 }
 
+// A cached weight has no source tensor, so every fallback reads its FP16 copy scaled back by 2^meta[0].
+bool check_cached_weight_fallbacks() {
+    // Nonfinite activations take the in-kernel fallback and keep NaN and Inf, as the uncached path does.
+    {
+        std::vector<uint32_t> xbits(64 * 128, 0x3F800000u);
+        xbits[0] = 0x7F800000u;
+        xbits[128] = 0xFF800000u;
+        xbits[2 * 128] = 0x7FC01234u;
+        const auto x = array_from_f32_bits(xbits, {64, 128});
+        const auto w = mx::ones({64, 128}, mx::float32);
+        const auto cached = prescale_2d(w);
+        std::vector<vf::Array> flags;
+        const auto y = project_fp16_nax(x, cached, &flags);
+        const auto uncached = project_fp16_nax(x, w);
+        mx::eval(y, uncached, flags[0]);
+        if (flags[0].item<int32_t>() != 0 || !assert_bitwise_f32("cached_nonfinite_fallback", y, uncached)) {
+            return false;
+        }
+    }
+    // An exponent sum below the bound takes the fallback with the dequantized weight.
+    {
+        const auto x = mx::random::normal({64, 128}, mx::float32, mx::random::key(61)) * 1e-15f;
+        const auto w = mx::random::normal({64, 128}, mx::float32, mx::random::key(62)) * 1e-14f;
+        const auto cached = prescale_2d(w);
+        std::vector<vf::Array> flags;
+        const auto y = project_fp16_nax(x, cached, &flags);
+        const auto ref = cpu_matmul_f64(x, dequantize_prescaled(cached));
+        mx::eval(y, flags[0]);
+        const double err = rel_l2_vs_f64(y, ref);
+        std::printf("proj cached_exp_sum_fallback ok=%d rel_l2_f64=%.3e\n", flags[0].item<int32_t>(), err);
+        if (flags[0].item<int32_t>() != 0 || !(err < 1e-5)) {
+            std::fprintf(stderr, "FAIL cached exponent sum fallback\n");
+            return false;
+        }
+    }
+    // Below 4096 elements the projection is a stock matmul on the dequantized weight.
+    {
+        const auto x = mx::random::normal({8, 64}, mx::float32, mx::random::key(63));
+        const auto w = mx::astype(mx::random::normal({48, 64}, mx::float32, mx::random::key(64)), mx::bfloat16);
+        const auto cached = prescale_2d(w);
+        const auto y = project_fp16_nax(x, cached);
+        const auto ref = mx::matmul(x, mx::transpose(dequantize_prescaled(cached)));
+        if (!assert_bitwise_f32("cached_small_bypass", y, ref)) {
+            return false;
+        }
+        const auto dq = dequantize_prescaled(cached);
+        const auto meta = cached.meta;
+        const auto rebuilt = mx::astype(cached.fp16, mx::float32);
+        mx::eval(dq, meta, rebuilt);
+        const float scale = std::ldexp(1.0f, meta.data<int32_t>()[0]);
+        const float* dp = dq.data<float>();
+        const float* rp = rebuilt.data<float>();
+        for (size_t i = 0; i < dq.size(); ++i) {
+            if (dp[i] != rp[i] * scale) {
+                std::fprintf(stderr, "FAIL dequantize_prescaled at %zu\n", i);
+                return false;
+            }
+        }
+    }
+    std::printf("cached weight fallback checks PASSED\n");
+    return true;
+}
+
+bool projection_kernel_runs() {
+    try {
+        const auto x = mx::random::normal({64, 128}, mx::float32, mx::random::key(1));
+        const auto y = project_fp16_nax(x, mx::random::normal({64, 128}, mx::float32, mx::random::key(2)));
+        mx::eval(y);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -441,6 +515,10 @@ int main() {
     bool ok = true;
     ok = ok && check_prescale_special_bits();
     ok = ok && check_sdpa_accuracy();
+    // The projection kernel also runs without NAX acceleration on some GPUs.
+    if (has_nax || projection_kernel_runs()) {
+        ok = ok && check_cached_weight_fallbacks();
+    }
 
     if (!has_nax) {
         std::printf("SKIP: NAX not available on GPU, scalar and SDPA checks %s\n",
@@ -533,7 +611,7 @@ int main() {
 
         for (int i = 0; i < 3; ++i) {
             auto r0 = mx::matmul(x, mx::transpose(mx::astype(w, mx::float32)));
-            auto r1 = project_fp16_nax(x, w, &w_cached);
+            auto r1 = project_fp16_nax(x, w_cached);
             mx::eval(r0, r1);
         }
         auto t0 = std::chrono::steady_clock::now();
@@ -545,7 +623,7 @@ int main() {
 
         t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 10; ++i) {
-            auto r1 = project_fp16_nax(x, w, &w_cached);
+            auto r1 = project_fp16_nax(x, w_cached);
             mx::eval(r1);
         }
         double ms_fp16 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 10.0;
@@ -644,7 +722,7 @@ int main() {
             for (const auto& bw : blocks) {
                 const auto h1 = mx::fast::rms_norm(x, bw.n1, 1e-6f) * (1.0f + bw.sc_msa) + bw.s_msa;
                 const auto qkv = use_proj
-                    ? project_fp16_nax(h1, bw.w_qkv, &bw.c_qkv, &proj_flags)
+                    ? project_fp16_nax(h1, bw.c_qkv, &proj_flags)
                     : mx::matmul(h1, mx::transpose(mx::astype(bw.w_qkv, mx::float32)));
                 const auto q = mx::reshape(mx::slice(qkv, {0, 0}, {R, H_DIM}), {R, HEADS, D_HEAD});
                 const auto k = mx::reshape(mx::slice(qkv, {0, H_DIM}, {R, 2 * H_DIM}), {R, HEADS, D_HEAD});
@@ -661,18 +739,18 @@ int main() {
                             {0, 2, 1, 3}),
                         {R, H_DIM});
                 const auto o = use_proj
-                    ? project_fp16_nax(attn_out, bw.w_o, &bw.c_o, &proj_flags)
+                    ? project_fp16_nax(attn_out, bw.c_o, &proj_flags)
                     : mx::matmul(attn_out, mx::transpose(mx::astype(bw.w_o, mx::float32)));
                 x = x + bw.g_msa * o;
                 const auto h2 = mx::fast::rms_norm(x, bw.n2, 1e-6f) * (1.0f + bw.sc_mlp) + bw.s_mlp;
                 const auto gu = use_proj
-                    ? project_fp16_nax(h2, bw.w_gu, &bw.c_gu, &proj_flags)
+                    ? project_fp16_nax(h2, bw.c_gu, &proj_flags)
                     : mx::matmul(h2, mx::transpose(mx::astype(bw.w_gu, mx::float32)));
                 const auto gate = mx::slice(gu, {0, 0}, {R, FFN});
                 const auto up = mx::slice(gu, {0, FFN}, {R, 2 * FFN});
                 const auto silu_up = (gate * mx::sigmoid(gate)) * up;
                 const auto down = use_proj
-                    ? project_fp16_nax(silu_up, bw.w_down, &bw.c_down, &proj_flags)
+                    ? project_fp16_nax(silu_up, bw.c_down, &proj_flags)
                     : mx::matmul(silu_up, mx::transpose(mx::astype(bw.w_down, mx::float32)));
                 x = x + bw.g_mlp * down;
             }

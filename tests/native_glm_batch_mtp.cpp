@@ -714,6 +714,101 @@ void test_long_selector_bucket_reuse() {
                 reuse_hits);
 }
 
+void test_grouped_decode_donation_stress(int steps = 200) {
+    constexpr int num_layers = glm::layers;
+    constexpr int context = 4096;
+    constexpr int init_pos = 2050;
+
+    std::vector<glm::Cache> caches;
+    caches.reserve(num_layers);
+    for (int i = 0; i < num_layers; ++i) {
+        caches.emplace_back(context);
+        if (glm::sparse(i)) {
+            caches[i].latent.append(mx::zeros({init_pos, glm::rank}, mx::bfloat16));
+            caches[i].pools.append(mx::zeros({init_pos / glm::pool_width, glm::index_dim}, mx::bfloat16));
+        }
+    }
+    {
+        std::vector<Array> init_roots;
+        for (int i = 0; i < num_layers; ++i) {
+            glm::retain_cache(caches[i], init_roots, nullptr);
+        }
+        mx::eval(std::move(init_roots));
+        mx::synchronize();
+    }
+
+    const auto row2 = mx::ones({2, glm::rank}, mx::bfloat16);
+    const auto pool1 = mx::ones({1, glm::index_dim}, mx::bfloat16);
+    const auto w_dummy = mx::ones({64, 64}, mx::bfloat16);
+    const auto probe_q = mx::ones({2, glm::index_heads, glm::index_dim}, mx::bfloat16);
+    const auto probe_w = mx::ones({2, glm::index_heads}, mx::bfloat16);
+    mx::eval(row2, pool1, w_dummy, probe_q, probe_w);
+
+    int latent_copies = 0;
+    int pool_copies = 0;
+    int non_donatable = 0;
+    for (int step = 0; step < steps; ++step) {
+        std::array<const void*, num_layers> lat_ptrs{};
+        std::array<const void*, num_layers> pool_ptrs{};
+        for (int i = 0; i < num_layers; ++i) {
+            if (!glm::sparse(i)) {
+                continue;
+            }
+            caches[i].latent.truncate(init_pos);
+            caches[i].pools.truncate(init_pos / glm::pool_width);
+            const auto& lb = *caches[i].latent.storage();
+            const auto& pb = *caches[i].pools.storage();
+            lat_ptrs[i] = lb.buffer().raw_ptr();
+            pool_ptrs[i] = pb.buffer().raw_ptr();
+            if (!lb.is_donatable() || !pb.is_donatable()) {
+                ++non_donatable;
+            }
+        }
+
+        glm_schedule::Decode sched(schedule_flags, 8);
+        auto hidden = mx::ones({2, 64}, mx::bfloat16);
+        for (int i = 0; i < num_layers; ++i) {
+            hidden = mx::matmul(hidden, w_dummy);
+            if (glm::sparse(i)) {
+                caches[i].latent.append(row2);
+                auto lat_act = caches[i].latent.active();
+                caches[i].pools.append(pool1);
+                auto pool_act = caches[i].pools.active();
+                if (i == 3 && step < 4) {
+                    check(glm::probe_decode_pool_selection(
+                              probe_q, probe_w, pool_act, init_pos, init_pos + 2, true),
+                          "probe_decode_pool_selection failed during donation stress");
+                }
+                hidden = hidden + mx::slice(lat_act, {0, 0}, {2, 64})
+                                + mx::slice(pool_act, {0, 0}, {2, 64});
+            }
+            sched.start_layer(i, num_layers);
+            glm::retain_cache(caches[i], sched.roots(), &sched);
+            sched.submit(i + 1, num_layers, hidden);
+        }
+        auto out = mx::sum(hidden);
+        sched.readout(out);
+
+        for (int i = 0; i < num_layers; ++i) {
+            if (!glm::sparse(i)) {
+                continue;
+            }
+            if (caches[i].latent.storage()->buffer().raw_ptr() != lat_ptrs[i]) {
+                ++latent_copies;
+            }
+            if (caches[i].pools.storage()->buffer().raw_ptr() != pool_ptrs[i]) {
+                ++pool_copies;
+            }
+        }
+    }
+    check(non_donatable == 0 && latent_copies == 0 && pool_copies == 0,
+          "grouped decode donation stress failed: non_donatable=" + std::to_string(non_donatable) +
+              " latent_copies=" + std::to_string(latent_copies) +
+              " pool_copies=" + std::to_string(pool_copies));
+    std::printf("PASS grouped_decode_donation_stress (%d/%d zero-copy steps, peak_bytes=%zu)\n",
+                steps, steps, mx::get_peak_memory());
+}
+
 void bench_batch_vs_serial(SyntheticModel& model) {
     auto embed = [&](std::span<const uint32_t> ids) {
         Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
@@ -800,6 +895,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+        test_grouped_decode_donation_stress(200);
+        if (argc == 2 && std::string_view(argv[1]) == "donation-stress") {
+            std::printf("ALL PASSED\n");
+            return 0;
+        }
         auto model = build_synthetic_model();
         test_batch_mtp_nonfinite(model);
         if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {

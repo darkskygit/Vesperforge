@@ -50,7 +50,7 @@ component paths.
   --dump-stages DIR    Save MiniMax-H3-Image per-stage tensors for parity verification
   --queue FILE         Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
   --moss-route ROUTE   Select sequential, paired or paired-precast (MOSS-Image)
-  --precision MODE     auto (default, lossless), exact, or fast (MOSS-Image)
+  --precision MODE     auto (default, prescaled FP16 on MOSS-Image), exact, or fast
   --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
   --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
   --fast-cache-delta N  Opt in to experimental Newton step cache when RMS delta <= N (fast only)

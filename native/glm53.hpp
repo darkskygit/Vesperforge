@@ -1675,27 +1675,40 @@ inline bool decode_head_tiles() {
 inline bool probe_decode_pool_selection(const Array& q, const Array& weights, const Array& bank,
                                         int past, int context, bool heads) {
     try {
-        // Finish submitted inputs before handing them to the isolated probe stream.
-        mx::eval(q, weights, bank);
+        // Clone inputs on the default stream so the isolated probe stream never
+        // retains a session cache bank across streams.
+        auto probe_q = mx::copy(q);
+        auto probe_weights = mx::copy(weights);
+        auto probe_bank = mx::copy(bank);
+        mx::eval(probe_q, probe_weights, probe_bank);
         static thread_local const auto stream = mx::new_stream(mx::default_device());
+        struct StreamDrain {
+            mx::Stream s;
+            ~StreamDrain() noexcept {
+                try {
+                    mx::synchronize(s);
+                } catch (...) {
+                }
+            }
+        } drain{stream};
         const mx::StreamContext scope(stream);
-        const int rows = q.shape(0);
-        auto candidate = fast_decode_select(q, weights, bank, past, context, heads);
-        auto stock = select(q, weights, fp32(bank), past, rows, context);
+        const int rows = probe_q.shape(0);
+        auto candidate = fast_decode_select(probe_q, probe_weights, probe_bank, past, context, heads);
+        auto stock = select(probe_q, probe_weights, fp32(probe_bank), past, rows, context);
         if (!mx::array_equal(candidate, stock).item<bool>()) {
             return false;
         }
         if (heads) {
             // The head-tiled scores must keep the row-tiled kernel's raw bits.
-            auto tiled = mx::view(decode_pool_scores_heads(q, weights, bank), mx::uint16);
-            auto rows_tiled = mx::view(decode_pool_scores(q, weights, fp32(bank)), mx::uint16);
+            auto tiled = mx::view(decode_pool_scores_heads(probe_q, probe_weights, probe_bank), mx::uint16);
+            auto rows_tiled = mx::view(decode_pool_scores(probe_q, probe_weights, fp32(probe_bank)), mx::uint16);
             if (!mx::array_equal(tiled, rows_tiled).item<bool>()) {
                 return false;
             }
         }
         // Force a cutoff tie that extends across multiple MLX sort blocks.
-        const int pools = bank.shape(0);
-        auto ties = mx::zeros({rows, pools}, q.dtype());
+        const int pools = probe_bank.shape(0);
+        auto ties = mx::zeros({rows, pools}, probe_q.dtype());
         auto tied_ids = decode_pool_indices(ties, past, context);
         auto chosen = columns(mx::argpartition(ties, pool_budget - 1, -1), 0, pool_budget);
         auto end = mx::arange(past + 1, past + rows + 1, mx::int32);

@@ -21,6 +21,7 @@ type Factory = Box<dyn FnOnce() -> Box<dyn Work> + Send>;
 enum Submission {
     Work(Factory, Lease),
     Text(Box<TextLane>, Lease),
+    DrainRetired(tokio::sync::oneshot::Sender<()>),
 }
 
 struct Entry {
@@ -45,6 +46,7 @@ struct Shared {
     available: Box<dyn Fn() -> u64 + Send + Sync>,
     process_memory: fn() -> Option<[u64; 2]>,
     reserved: Mutex<Reserved>,
+    retired_leases: AtomicUsize,
     device_failed: AtomicBool,
     pub ticks: [AtomicUsize; 3],
 }
@@ -141,7 +143,9 @@ impl Lease {
     /// The lease still counts as active, because live headroom lacks the memory until then.
     pub(crate) fn retire(&mut self) {
         if !std::mem::replace(&mut self.retired, true) {
-            self.release_reservation(&mut self.shared.reserved.lock().unwrap());
+            let mut reserved = self.shared.reserved.lock().unwrap();
+            self.shared.retired_leases.fetch_add(1, Ordering::Release);
+            self.release_reservation(&mut reserved);
         }
     }
 
@@ -174,6 +178,8 @@ impl Drop for Lease {
         let mut reserved = self.shared.reserved.lock().unwrap();
         if !self.retired {
             self.release_reservation(&mut reserved);
+        } else {
+            self.shared.retired_leases.fetch_sub(1, Ordering::Release);
         }
         if self.active {
             reserved.active_peak -= self.memory.peak;
@@ -245,6 +251,7 @@ impl Coordinator {
             available: Box::new(available),
             process_memory: vesperforge::bench_memory::live_process_memory,
             reserved: Mutex::new(Reserved { resident, ..Reserved::default() }),
+            retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
             ticks: Default::default(),
         });
@@ -338,6 +345,21 @@ impl Coordinator {
         self.send(Submission::Text(Box::new(lane), lease))
     }
 
+    /// Release retired device state before loading a snapshot when retired lanes exist.
+    pub async fn drain_retired(&self) -> Result<()> {
+        if self.shared.retired_leases.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(Submission::DrainRetired(tx))?;
+        rx.await.map_err(|_| {
+            Fault::new(
+                "device_unavailable",
+                "The device coordinator is unavailable",
+            )
+        })
+    }
+
     fn send(&self, submission: Submission) -> Result<()> {
         self.tx.send(submission).map_err(|_| {
             Fault::new(
@@ -377,6 +399,12 @@ fn run(
             Some(batch) => batch.join(*lane, lease),
             None => lane.reject(Fault::new("device_unavailable", "No text model is loaded")),
         },
+        Submission::DrainRetired(done) => {
+            if let Some(batch) = text {
+                batch.release_retired("admission");
+            }
+            let _ = done.send(());
+        }
     };
     loop {
         loop {
@@ -477,6 +505,7 @@ mod tests {
                 baseline_process_memory: Some([0, 0]),
                 ..Reserved::default()
             }),
+            retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
             ticks: Default::default(),
         });
@@ -511,6 +540,7 @@ mod tests {
                 baseline_process_memory: Some([100, 100]),
                 ..Reserved::default()
             }),
+            retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
             ticks: Default::default(),
         };

@@ -4,9 +4,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, existsSync } from "node:fs";
 import worker from "./index.js";
-import { gain, num, ogReadouts } from "../src/render.js";
+import { gain, num, ogReadouts, modelList, modelStrip } from "../src/render.js";
 import { MARK, MARKS, markPath } from "../src/brand.js";
-import { models, machines, hero } from "../src/data/benchmarks.js";
+import { models, machines, catalogExtras, hero } from "../src/data/benchmarks.js";
 
 /** An ASSETS binding that answers every request with one status and content type. */
 function assets(status, type) {
@@ -171,4 +171,18 @@ test("the preview's figures come from the data", () => {
   assert.equal(r.decode, num(m.runs[1].vf.decode));
   assert.equal(r.fourDecode, num(m.runs[4].vf.decode));
   assert.equal(r.context, m.context);
+});
+
+test("the model strip and supported models list include catalog extras", () => {
+  const strip = modelStrip();
+  const list = modelList();
+  const html = readFileSync(new URL("index.html", dist), "utf8");
+  for (const extra of catalogExtras) {
+    assert.ok(list.includes(extra.name), `modelList missing ${extra.name}`);
+    assert.ok(html.includes(extra.name), `index.html missing ${extra.name}`);
+    for (const stripName of extra.stripNames ?? [extra.name]) {
+      assert.ok(strip.includes(`<li>${stripName}</li>`), `modelStrip missing ${stripName}`);
+      assert.ok(html.includes(`<li>${stripName}</li>`), `index.html strip missing ${stripName}`);
+    }
+  }
 });

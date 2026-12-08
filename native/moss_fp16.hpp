@@ -307,7 +307,9 @@ inline constexpr auto sdpa_postscale_source = R"metal(
 )metal";
 
 // FP16 NAX matmul: [M, K] (half) x [N, K]^T (half) -> [M, N] (float32),
-// with GPU-only fallback to FP32 stock when dynamic range is out of bounds.
+// with a GPU-only FP32 fallback when the dynamic range is out of bounds. The fallback reads the weight from
+// w_src: the source tensor when W_PRESCALED is false, or the prescaled FP16 copy scaled back by 2^meta_w[0]
+// when W_PRESCALED is true, so a cached weight needs no second resident copy.
 inline constexpr auto nax_fp16_matmul_source = R"metal(
     using extents_t = metal::dextents<int32_t, 2>;
     using strides_t = metal::array<int32_t, 2>;
@@ -358,7 +360,8 @@ inline constexpr auto nax_fp16_matmul_source = R"metal(
         if (!active) return;
         const uint lane = thread_index_in_simdgroup;
         const device auto* x_row_base = x_orig + int64_t(m_off) * K;
-        const device auto* w_row_base = w_orig + int64_t(n_off) * K;
+        const device auto* w_row_base = w_src + int64_t(n_off) * K;
+        const float w_unscale = W_PRESCALED ? metal::ldexp(1.0f, meta_w[0]) : 1.0f;
         device float* d_base = out + int64_t(m_off) * N + n_off;
         const int r_lim = min(TSM, rows);
         const int c_lim = min(TSN, cols);
@@ -368,7 +371,8 @@ inline constexpr auto nax_fp16_matmul_source = R"metal(
                 const device auto* wr = w_row_base + int64_t(c) * K;
                 float acc = 0.0f;
                 for (int k = int(lane); k < K; k += 32) {
-                    acc += float(xr[k]) * float(wr[k]);
+                    const float wv = W_PRESCALED ? float(wr[k]) * w_unscale : float(wr[k]);
+                    acc += float(xr[k]) * wv;
                 }
                 acc = simd_sum(acc);
                 if (lane == 0) {
@@ -579,15 +583,32 @@ inline PrescaledTensor prescale_2d(const Array& src, mx::StreamOrDevice stream =
     return {std::move(fp16), std::move(meta)};
 }
 
+// Scale an FP16 prescaled tensor back to FP32. The factor 2^meta[0] is built from its exponent bits, so the
+// product is exact for every meta[0] in [-110, 110].
+inline Array dequantize_prescaled(const PrescaledTensor& t, mx::StreamOrDevice stream = {}) {
+    const auto exp = mx::slice(t.meta, {0}, {1}, stream);
+    const auto bits = mx::left_shift(exp + Array(127, mx::int32), Array(23, mx::int32), stream);
+    const auto factor = mx::view(bits, mx::float32, stream);
+    return mx::astype(t.fp16, mx::float32, stream) * factor;
+}
+
+// The weight operand of an FP16 projection. `source` is the FP32 or BF16 weight when the projection
+// prescales it on each call. It is null when `prescaled` is a resident cached copy, and the fallback paths
+// then read that copy.
+struct ProjectionWeight {
+    const PrescaledTensor& prescaled;
+    const Array* source = nullptr;
+};
+
 inline Array matmul_prescaled_fp16_to_f32(
     const Array& a_f16,
-    const Array& b_f16,
     const Array& x_orig,
-    const Array& w_orig,
     const Array& meta_x,
-    const Array& meta_w,
+    const ProjectionWeight& weight,
     std::vector<Array>* status_flags = nullptr,
     mx::StreamOrDevice stream = {}) {
+    const auto& b_f16 = weight.prescaled.fp16;
+    const auto& meta_w = weight.prescaled.meta;
     if (a_f16.ndim() != 2 || b_f16.ndim() != 2 || a_f16.shape(1) != b_f16.shape(1)
         || a_f16.dtype() != mx::float16 || b_f16.dtype() != mx::float16) {
         throw std::invalid_argument("FP16 NAX projection expects 2D FP16 [M, K] and [N, K]");
@@ -596,7 +617,8 @@ inline Array matmul_prescaled_fp16_to_f32(
     const int K = a_f16.shape(1);
     const int N = b_f16.shape(0);
     const auto x_rc = ensure_row_contiguous(x_orig, stream);
-    const auto w_rc = ensure_row_contiguous(w_orig, stream);
+    const bool w_prescaled = weight.source == nullptr;
+    const auto w_rc = w_prescaled ? b_f16 : ensure_row_contiguous(*weight.source, stream);
 
     if (status_flags) {
         static const auto k_status = vf::metal_kernel(
@@ -612,7 +634,8 @@ inline Array matmul_prescaled_fp16_to_f32(
 
     if (a_f16.size() < 4096 || b_f16.size() < 4096) {
         const auto a32 = mx::astype(x_rc, mx::float32, stream);
-        const auto b32 = mx::astype(w_rc, mx::float32, stream);
+        const auto b32 = w_prescaled ? dequantize_prescaled(weight.prescaled, stream)
+                                     : mx::astype(w_rc, mx::float32, stream);
         return mx::matmul(a32, mx::transpose(b32, stream), stream);
     }
 
@@ -626,8 +649,8 @@ inline Array matmul_prescaled_fp16_to_f32(
     const int grid_x = (tiles_n << swizzle_log) * threads;
 
     static const auto k_matmul = vf::metal_kernel(
-        "vf_moss_nax_proj_fp16_v2",
-        {"a", "b", "x_orig", "w_orig", "meta_x", "meta_w", "params"},
+        "vf_moss_nax_proj_fp16_v3",
+        {"a", "b", "x_orig", "w_src", "meta_x", "meta_w", "params"},
         {"out"},
         nax_fp16_matmul_source,
         nax_kernel_header,
@@ -640,30 +663,39 @@ inline Array matmul_prescaled_fp16_to_f32(
         {mx::float32},
         {grid_x, grid_y, 1},
         {threads, 1, 1},
-        {},
+        {{"W_PRESCALED", w_prescaled}},
         std::nullopt,
         false,
         stream)[0];
 }
 
+// Project with a resident prescaled weight. The weight source is not needed.
 inline Array project_fp16_nax(
     const Array& x,
-    const Array& weight,
-    const PrescaledTensor* cached_weight = nullptr,
+    const PrescaledTensor& cached_weight,
     std::vector<Array>* status_flags = nullptr,
     mx::StreamOrDevice stream = {}) {
     if (x.dtype() != mx::float32) {
         throw std::runtime_error("FP16 NAX MOSS projection expects FP32 activations");
     }
     const auto x_scaled = prescale_2d(x, stream);
-    if (cached_weight) {
-        return matmul_prescaled_fp16_to_f32(
-            x_scaled.fp16, cached_weight->fp16, x, weight, x_scaled.meta, cached_weight->meta,
-            status_flags, stream);
+    return matmul_prescaled_fp16_to_f32(
+        x_scaled.fp16, x, x_scaled.meta, ProjectionWeight{cached_weight}, status_flags, stream);
+}
+
+// Project with a weight that is prescaled on this call.
+inline Array project_fp16_nax(
+    const Array& x,
+    const Array& weight,
+    std::vector<Array>* status_flags = nullptr,
+    mx::StreamOrDevice stream = {}) {
+    if (x.dtype() != mx::float32) {
+        throw std::runtime_error("FP16 NAX MOSS projection expects FP32 activations");
     }
+    const auto x_scaled = prescale_2d(x, stream);
     const auto w_scaled = prescale_2d(weight, stream);
     return matmul_prescaled_fp16_to_f32(
-        x_scaled.fp16, w_scaled.fp16, x, weight, x_scaled.meta, w_scaled.meta, status_flags, stream);
+        x_scaled.fp16, x, x_scaled.meta, ProjectionWeight{w_scaled, &weight}, status_flags, stream);
 }
 
 inline Array sdpa_prescaled_f16(
@@ -795,7 +827,7 @@ inline bool probe_proj(mx::Device device) {
         const auto stream = mx::new_stream(device);
         const auto x = mx::random::normal({67, 64}, mx::float32, mx::random::key(12061), stream) * 1e4f;
         const auto w = mx::random::normal({64, 64}, mx::float32, mx::random::key(12062), stream) * 1e-4f;
-        const auto out = project_fp16_nax(x, w, nullptr, nullptr, stream);
+        const auto out = project_fp16_nax(x, w, nullptr, stream);
         const auto ref = mx::matmul(x, mx::transpose(w, stream), stream);
         mx::eval(out, ref);
         if (out.dtype() != mx::float32 || out.shape() != mx::Shape{67, 64}) {

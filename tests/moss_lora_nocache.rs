@@ -1205,7 +1205,7 @@ fn paired_non_precast_non_block_lora_bf16_conditioning_and_advance6() {
 
     let options = DenoiseOptions {
         route: DenoiseRoute::Paired,
-        precision: DenoisePrecision::Fast,
+        precision: DenoisePrecision::Exact,
         ..Default::default()
     };
     let mut model = MossModel::open(&dit_path, Some(&vae_path), options).unwrap();

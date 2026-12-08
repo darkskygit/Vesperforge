@@ -886,7 +886,7 @@ pre,
 .strip-list {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--s-2) 36px;
+  gap: var(--s-2) 22px;
   font-family: var(--mono);
   font-size: 13px;
   line-height: 20px;

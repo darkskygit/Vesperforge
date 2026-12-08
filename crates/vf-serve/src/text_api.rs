@@ -692,6 +692,13 @@ pub(crate) async fn start(
         .as_ref()
         .is_some_and(|snapshots| snapshots.plan.is_some())
     {
+        tokio::select! {
+            _ = token.cancelled() => {
+                drop(lease);
+                return Err(Fault::new("request_cancelled", "The request was cancelled"));
+            }
+            drained = app.device.drain_retired() => drained?,
+        }
         prepared = tokio::task::spawn_blocking(move || {
             if let Some(snapshots) = prepared.lane.open.snapshots.as_mut() {
                 snapshots
