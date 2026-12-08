@@ -1273,6 +1273,20 @@ delta across every run, `0` nonfinite fallbacks).
   checkpoint-only suites `COMPILE_ONLY` and fails closed on explicit `--suite`
   invocations, and the site benchmark header lists `MiniMax-H3-Image`.
 
+## `0.0.18` Verification (`Anima` Family, Shared Qwen3 Encoder + `z16` 3D->2D VAE, and `vesperforge-serve` MOSS Conditioning Cache)
+
+Measured on Apple M5 Max (`64 GiB`, `0.0 MiB` host swap delta across all seven real-weight runs) against official PyTorch Diffusers MPS BF16 reference runs on the same prompt and initial noise:
+
+- **`Anima-Base-v1.0-Diffusers` (`1024x1024`, 30-step Euler, `CFG=4`, `shift=3`):**
+  `29.10 s` total at `10.24 GiB` peak physical footprint vs Diffusers MPS BF16 `48.32 s` at `20.91 GiB` (**`1.66x` faster, `-51.0%` peak RAM**, `31.95 dB` PNG PSNR vs Diffusers). Single-file `.safetensors` matches Diffusers layout at `0 ULP`.
+- **Additional `Anima` coverage (`0.0 MiB` swap):**
+  - Non-square `1280x768` (`30` steps): `17.82 s` at `9.25 GiB` (`33.53 dB` PSNR vs Diffusers).
+  - `Anima-Turbo` `ER-SDE-3` (`10` steps, `CFG=1.0`): `5.29 s` at `8.98 GiB`.
+  - Official dual-domain LoRA (`4` steps, DiT + `llm_adapter`): `2.91 s` at `9.05 GiB`.
+  - Tiled `2048x2048` `z16` VAE decode (`256px` / `64px` feathered overlap): `8.03 s` at `7.78 GiB`.
+- **`vesperforge-serve` MOSS conditioning cache:**
+  Bounded 4-entry / `64 MiB` cache (`crates/vf-serve/src/moss_cond_cache.rs`) keyed by model fingerprint and prompt/LoRA inputs avoids redundant `Qwen3.5-9B` text encoding across repeated image requests.
+
 ## Third-party attribution
 
 Vesperforge links unmodified Apple MLX (`0.32.5`, MIT) and adapts select Metal

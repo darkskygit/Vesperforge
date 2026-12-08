@@ -1,0 +1,58 @@
+#pragma once
+
+// Shared Qwen3 language-tower encoder for image pipelines.
+// Numerical reference: huggingface/diffusers (Apache-2.0) and
+// Hugging Face Transformers Qwen3 and Qwen3-VL backbones (Apache-2.0).
+
+#include "text_weights.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace vf::image_text {
+
+struct Qwen3TextConfig {
+    int num_layers = 28;
+    int hidden_size = 1024;
+    int num_heads = 16;
+    int num_kv_heads = 8;
+    int head_dim = 128;
+    int ffn_size = 3072;
+    float rms_eps = 1e-6f;
+    float rope_theta = 1000000.0f;
+    std::array<int, 3> mrope_section = {24, 20, 20};
+    bool apply_final_norm = true;
+};
+
+// Returns true when a checkpoint tensor belongs to embed_tokens,
+// layers[0..keep_layers-1], or norm.weight (only when keep_final_norm is true).
+// Skips layers[keep_layers..], lm_head.* and visual.* tensors.
+bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_final_norm);
+
+// Loads only kept Qwen3 language-tower tensors from a single .safetensors file
+// or a directory of shards (validating index shard filenames against traversal).
+Weights load_qwen3_weights(const std::filesystem::path& path, int keep_layers, bool keep_final_norm);
+
+// Builds the interleaved 3D M-RoPE axis selector of length head_dim / 2.
+Array build_interleaved_mrope_axes(std::array<int, 3> mrope_section);
+
+// Applies full-dimension interleaved 3D M-RoPE to x [L, H, head_dim] using
+// positions [L, 3]. When all three columns match (p, p, p), this reduces
+// identically to 1D Split-Half RoPE.
+Array apply_interleaved_mrope(const Array& x, const Array& positions,
+                              std::array<int, 3> mrope_section, float rope_theta);
+
+// Encodes bare token IDs [0..rows-1] through layers [0..cfg.num_layers-1],
+// optionally applying the final RMSNorm according to cfg.apply_final_norm.
+Array encode_qwen3_text(const Weights& w, std::span<const uint32_t> token_ids,
+                        const Qwen3TextConfig& cfg = {});
+
+// Same as encode_qwen3_text with explicit [L, 3] int32 positions.
+Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
+                                  const Array& positions, const Qwen3TextConfig& cfg = {});
+
+} // namespace vf::image_text

@@ -1,281 +1,52 @@
-// Truncated 50-layer Qwen3-VL-32B language encoder for MiniMax-H3-Image.
-// Numerical reference: huggingface/diffusers@9e047a04 (Apache-2.0) and
-// Hugging Face Transformers Qwen3-VL text backbone (Apache-2.0).
+// Thin wrapper forwarding MiniMax-H3-Image Qwen3-VL calls to vf::image_text.
 
 #include "h3_qwen3vl.hpp"
-
-#include <algorithm>
-#include <cmath>
-#include <fstream>
-#include <set>
-#include <sstream>
-#include <stdexcept>
-#include <vector>
 
 namespace vf::h3 {
 namespace {
 
-Array silu(const Array& x) {
-    return x * mx::sigmoid(x);
-}
-
-std::string detect_language_prefix(const Weights& w) {
-    for (const char* candidate : {"model.language_model.", "language_model.model.", "model.", ""}) {
-        if (w.has(std::string(candidate) + "embed_tokens.weight")) {
-            return candidate;
-        }
-    }
-    throw std::runtime_error("Qwen3-VL checkpoint lacks embed_tokens.weight");
-}
-
-std::string_view strip_language_prefix(std::string_view name) {
-    for (std::string_view prefix : {"model.language_model.", "language_model.model.", "model."}) {
-        if (name.starts_with(prefix)) {
-            return name.substr(prefix.size());
-        }
-    }
-    return name;
-}
-
-bool parse_layer_index(std::string_view tail, int& index_out) {
-    constexpr std::string_view kLayers = "layers.";
-    if (!tail.starts_with(kLayers)) {
-        return false;
-    }
-    const auto rest = tail.substr(kLayers.size());
-    const auto dot = rest.find('.');
-    if (dot == std::string_view::npos || dot == 0) {
-        return false;
-    }
-    int value = 0;
-    for (size_t i = 0; i < dot; ++i) {
-        const char c = rest[i];
-        if (c < '0' || c > '9') {
-            return false;
-        }
-        value = value * 10 + (c - '0');
-    }
-    index_out = value;
-    return true;
-}
-
-std::vector<std::filesystem::path> select_safetensors_shards(const std::filesystem::path& path,
-                                                             int keep_layers) {
-    if (std::filesystem::is_regular_file(path)) {
-        return {path};
-    }
-    if (!std::filesystem::is_directory(path)) {
-        throw std::runtime_error("Qwen3-VL path does not exist: " + path.string());
-    }
-
-    // If a Hugging Face index file exists, open only shards that hold kept tensors.
-    const auto index_path = path / "model.safetensors.index.json";
-    if (std::filesystem::is_regular_file(index_path)) {
-        std::ifstream in(index_path);
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        const std::string text = ss.str();
-        const auto map_pos = text.find("\"weight_map\"");
-        if (map_pos != std::string::npos) {
-            const auto brace_start = text.find('{', map_pos);
-            const auto brace_end = text.find('}', brace_start);
-            if (brace_start != std::string::npos && brace_end != std::string::npos) {
-                std::set<std::string> shards;
-                size_t cursor = brace_start + 1;
-                while (cursor < brace_end) {
-                    const auto k1 = text.find('"', cursor);
-                    if (k1 == std::string::npos || k1 >= brace_end) break;
-                    const auto k2 = text.find('"', k1 + 1);
-                    if (k2 == std::string::npos || k2 >= brace_end) break;
-                    const auto v1 = text.find('"', k2 + 1);
-                    if (v1 == std::string::npos || v1 >= brace_end) break;
-                    const auto v2 = text.find('"', v1 + 1);
-                    if (v2 == std::string::npos || v2 >= brace_end) break;
-                    const std::string_view key(text.data() + k1 + 1, k2 - k1 - 1);
-                    const std::string val(text.data() + v1 + 1, v2 - v1 - 1);
-                    const std::filesystem::path sp(val);
-                    if (val.empty() || val.find('/') != std::string::npos ||
-                        val.find('\\') != std::string::npos || sp.is_absolute() ||
-                        sp.filename() != sp || val == "." || val == ".." ||
-                        sp.extension() != ".safetensors") {
-                        throw std::runtime_error(
-                            "Invalid shard filename in model.safetensors.index.json: " + val);
-                    }
-                    if (should_keep_qwen3vl_tensor(key, keep_layers)) {
-                        shards.insert(val);
-                    }
-                    cursor = v2 + 1;
-                }
-                if (!shards.empty()) {
-                    std::vector<std::filesystem::path> files;
-                    files.reserve(shards.size());
-                    for (const auto& s : shards) {
-                        files.push_back(path / s);
-                    }
-                    return files;
-                }
-            }
-        }
-    }
-
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
-            files.push_back(entry.path());
-        }
-    }
-    std::sort(files.begin(), files.end());
-    if (files.empty()) {
-        throw std::runtime_error("No .safetensors files found in " + path.string());
-    }
-    return files;
-}
-
-Array sdpa_gqa(const Array& q, const Array& k, const Array& v, float scale) {
-    // q: [L, H, D], k/v: [L, H_kv, D] -> transpose to [1, H, L, D].
-    const auto pack = [](const Array& a) {
-        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+vf::image_text::Qwen3TextConfig to_text_config(const Qwen3VlConfig& cfg) {
+    return vf::image_text::Qwen3TextConfig{
+        .num_layers = cfg.num_layers,
+        .hidden_size = cfg.hidden_size,
+        .num_heads = cfg.num_heads,
+        .num_kv_heads = cfg.num_kv_heads,
+        .head_dim = cfg.head_dim,
+        .ffn_size = cfg.ffn_size,
+        .rms_eps = cfg.rms_eps,
+        .rope_theta = cfg.rope_theta,
+        .mrope_section = cfg.mrope_section,
+        .apply_final_norm = false,
     };
-    const auto y = mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale, -1, "causal");
-    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
 }
 
 } // namespace
 
 bool should_keep_qwen3vl_tensor(std::string_view name, int keep_layers) {
-    if (name.starts_with("visual.") || name.starts_with("model.visual.") ||
-        name.starts_with("lm_head.") || name == "lm_head.weight") {
-        return false;
-    }
-    const auto tail = strip_language_prefix(name);
-    if (tail == "embed_tokens.weight" || tail == "embed_tokens.scales" ||
-        tail == "embed_tokens.biases") {
-        return true;
-    }
-    if (tail == "norm.weight" || tail.starts_with("norm.")) {
-        return false;
-    }
-    int layer_idx = -1;
-    if (parse_layer_index(tail, layer_idx)) {
-        return layer_idx >= 0 && layer_idx < keep_layers;
-    }
-    return false;
+    return vf::image_text::should_keep_qwen3_tensor(name, keep_layers, false);
 }
 
 Weights load_qwen3vl_weights(const std::filesystem::path& path, int keep_layers) {
-    if (keep_layers <= 0) {
-        throw std::runtime_error("keep_layers must be positive");
-    }
-    Weights weights;
-    for (const auto& shard : select_safetensors_shards(path, keep_layers)) {
-        auto [tensors, metadata] = mx::load_safetensors(shard.string());
-        (void)metadata;
-        for (auto& [name, tensor] : tensors) {
-            if (should_keep_qwen3vl_tensor(name, keep_layers)) {
-                weights.tensors.emplace(name, std::move(tensor));
-            }
-        }
-    }
-    return weights;
+    return vf::image_text::load_qwen3_weights(path, keep_layers, false);
 }
 
 Array build_interleaved_mrope_axes(std::array<int, 3> mrope_section) {
-    const int half = mrope_section[0] + mrope_section[1] + mrope_section[2];
-    if (half <= 0) {
-        throw std::runtime_error("mrope_section sum must be positive");
-    }
-    std::vector<int32_t> axes(static_cast<size_t>(half), 0);
-    for (int i = 0; i < mrope_section[1]; ++i) {
-        const int idx = 1 + 3 * i;
-        if (idx < half) {
-            axes[static_cast<size_t>(idx)] = 1;
-        }
-    }
-    for (int i = 0; i < mrope_section[2]; ++i) {
-        const int idx = 2 + 3 * i;
-        if (idx < half) {
-            axes[static_cast<size_t>(idx)] = 2;
-        }
-    }
-    return Array(axes.data(), {half}, mx::int32);
+    return vf::image_text::build_interleaved_mrope_axes(mrope_section);
 }
 
 Array apply_interleaved_mrope(const Array& x, const Array& positions,
                               std::array<int, 3> mrope_section, float rope_theta) {
-    const int rows = x.shape(0);
-    const int heads = x.shape(1);
-    const int dim = x.shape(2);
-    const int half = dim / 2;
-    if (dim % 2 != 0 || mrope_section[0] + mrope_section[1] + mrope_section[2] != half) {
-        throw std::runtime_error("mrope_section must sum to head_dim / 2");
-    }
-
-    const auto axes = build_interleaved_mrope_axes(mrope_section);
-    std::vector<float> inv_freq_host(static_cast<size_t>(half));
-    for (int k = 0; k < half; ++k) {
-        const double exponent = static_cast<double>(2 * k) / static_cast<double>(dim);
-        inv_freq_host[static_cast<size_t>(k)] = static_cast<float>(
-            1.0 / std::pow(static_cast<double>(rope_theta), exponent));
-    }
-    const Array inv_freq(inv_freq_host.data(), {half}, mx::float32);
-
-    const auto pos_selected = mx::astype(mx::take(positions, axes, 1), mx::float32);
-    const auto angles = mx::expand_dims(pos_selected * inv_freq, 1);
-    const auto cosine = mx::cos(angles);
-    const auto sine = mx::sin(angles);
-
-    const auto x1 = mx::astype(mx::slice(x, {0, 0, 0}, {rows, heads, half}), mx::float32);
-    const auto x2 = mx::astype(mx::slice(x, {0, 0, half}, {rows, heads, dim}), mx::float32);
-    const auto rot1 = mx::astype(x1 * cosine - x2 * sine, x.dtype());
-    const auto rot2 = mx::astype(x2 * cosine + x1 * sine, x.dtype());
-    return mx::concatenate({rot1, rot2}, -1);
+    return vf::image_text::apply_interleaved_mrope(x, positions, mrope_section, rope_theta);
 }
 
 Array encode_qwen3vl_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
                                     const Array& positions, const Qwen3VlConfig& cfg) {
-    if (token_ids.empty()) {
-        throw std::runtime_error("Qwen3-VL encoder requires at least one token");
-    }
-    const std::string root = detect_language_prefix(w);
-    const int rows = static_cast<int>(token_ids.size());
-    auto x = w.embedding(Array(token_ids.data(), {rows}, mx::uint32), root + "embed_tokens");
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-
-    for (int i = 0; i < cfg.num_layers; ++i) {
-        const std::string layer = root + "layers." + std::to_string(i);
-        const auto h = mx::fast::rms_norm(x, w.get(layer + ".input_layernorm.weight"), cfg.rms_eps);
-
-        const std::string attn = layer + ".self_attn";
-        auto q = mx::reshape(w.linear(h, attn + ".q_proj"), {rows, cfg.num_heads, cfg.head_dim});
-        auto k = mx::reshape(w.linear(h, attn + ".k_proj"), {rows, cfg.num_kv_heads, cfg.head_dim});
-        const auto v = mx::reshape(w.linear(h, attn + ".v_proj"), {rows, cfg.num_kv_heads, cfg.head_dim});
-
-        q = mx::fast::rms_norm(q, w.get(attn + ".q_norm.weight"), cfg.rms_eps);
-        k = mx::fast::rms_norm(k, w.get(attn + ".k_norm.weight"), cfg.rms_eps);
-        q = apply_interleaved_mrope(q, positions, cfg.mrope_section, cfg.rope_theta);
-        k = apply_interleaved_mrope(k, positions, cfg.mrope_section, cfg.rope_theta);
-
-        const auto attended = sdpa_gqa(q, k, v, attn_scale);
-        x = x + w.linear(attended, attn + ".o_proj");
-
-        const auto h2 = mx::fast::rms_norm(x, w.get(layer + ".post_attention_layernorm.weight"), cfg.rms_eps);
-        const std::string mlp = layer + ".mlp";
-        const auto gate = silu(w.linear(h2, mlp + ".gate_proj"));
-        const auto up = w.linear(h2, mlp + ".up_proj");
-        x = x + w.linear(gate * up, mlp + ".down_proj");
-        mx::eval(x);
-    }
-
-    // Return the raw output of layers[num_layers - 1] without final RMSNorm.
-    return x;
+    return vf::image_text::encode_qwen3_with_positions(w, token_ids, positions, to_text_config(cfg));
 }
 
 Array encode_qwen3vl_text(const Weights& w, std::span<const uint32_t> token_ids,
                           const Qwen3VlConfig& cfg) {
-    const int rows = static_cast<int>(token_ids.size());
-    const auto p = mx::arange(rows, mx::int32);
-    const auto positions = mx::stack({p, p, p}, 1);
-    return encode_qwen3vl_with_positions(w, token_ids, positions, cfg);
+    return vf::image_text::encode_qwen3_text(w, token_ids, to_text_config(cfg));
 }
 
 } // namespace vf::h3

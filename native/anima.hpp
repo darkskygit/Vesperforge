@@ -1,0 +1,202 @@
+#pragma once
+
+// Anima text-to-image engine: AnimaTextConditioner (llm_adapter),
+// CosmosTransformer3DModel (DiT), native MLX softmax-sink cross-attention,
+// dual-domain static FP32 LoRA, and Euler / ER-SDE-3 sampling.
+// Numerical reference: huggingface/diffusers@e502c0c5da (Apache-2.0) and
+// mflux-community/mflux@a2874f24d1 (MIT).
+
+#include "text_weights.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace vf::anima {
+
+struct ConditionerConfig {
+    int num_layers = 6;
+    int hidden_size = 1024;
+    int num_heads = 16;
+    int head_dim = 64;
+    int ffn_size = 4096;
+    int vocab_size = 32128;
+    float rms_eps = 1e-6f;
+    double rope_theta = 10000.0;
+};
+
+struct DitConfig {
+    int num_layers = 28;
+    int hidden_size = 2048;
+    int num_heads = 16;
+    int head_dim = 128;
+    int text_dim = 1024;
+    int ffn_size = 8192;
+    int adaln_rank = 256;
+    int latent_channels = 16;
+    int patch_h = 2;
+    int patch_w = 2;
+    int context_pad_len = 512;
+    float norm_eps = 1e-6f;
+    double rope_theta = 10000.0;
+    double rope_scale_t = 1.0;
+    double rope_scale_h = 4.0;
+    double rope_scale_w = 4.0;
+};
+
+struct LoraSpec {
+    std::filesystem::path path;
+    float scale = 1.0f;
+};
+
+enum class LoraDomain {
+    All,
+    LlmAdapter,
+    Dit,
+};
+
+struct Rope3DTable {
+    int half_t = 0;
+    int half_spatial = 0;
+    Array cos; // [L_img, 1, half_spatial] float32
+    Array sin; // [L_img, 1, half_spatial] float32
+
+    Rope3DTable() : cos(0.0f), sin(0.0f) {}
+};
+
+struct CrossKvLayer {
+    Array k; // [1, H, T_ctx, D_h]
+    Array v; // [1, H, T_ctx, D_h]
+
+    CrossKvLayer() : k(0.0f), v(0.0f) {}
+};
+
+struct CrossKvCache {
+    int valid_tokens = 0;
+    int pad_tokens = 0;
+    bool use_sink = true;
+    std::vector<CrossKvLayer> layers;
+};
+
+struct ErSde3StepCoeffs {
+    float x_scale = 1.0f;
+    float d0_scale = 0.0f;
+    float d1_scale = 0.0f;
+    float d2_scale = 0.0f;
+    float noise_scale = 0.0f;
+};
+
+// Loads AnimaTextConditioner weights from either a Diffusers text_conditioner
+// directory or a single-file Anima checkpoint (net.llm_adapter.* or
+// model.diffusion_model.llm_adapter.*), infers ConditionerConfig from shapes,
+// and validates against config.json when present.
+Weights load_conditioner_weights(const std::filesystem::path& path, ConditionerConfig& cfg);
+
+// Loads CosmosTransformer3DModel weights from either a Diffusers transformer
+// directory or a single-file Anima checkpoint (net.* or
+// model.diffusion_model.*), slices 68->64 zero padding-mask columns on patch
+// projection, whitelists pos_embedder.* buffers, infers DitConfig dynamically
+// (supporting 28L, 40L, and synthetic layer counts), and validates against
+// config.json when present.
+Weights load_dit_weights(const std::filesystem::path& path, DitConfig& cfg);
+
+// Normalizes a raw tensor map (Diffusers, net.*, or model.diffusion_model.*)
+// into canonical DiT and/or llm_adapter weights. Fails closed on unknown keys
+// while whitelisting pos_embedder.* buffers.
+void normalize_anima_tensors(
+    const std::unordered_map<std::string, Array>& raw_tensors,
+    Weights* dit_out,
+    Weights* cond_out,
+    DitConfig* dit_cfg,
+    ConditionerConfig* cond_cfg);
+
+// Applies one or more LoRA safetensors files in FP32 to canonical weights for
+// the requested domain. Supports lora_A/B and lora_down/up, defaults alpha to
+// rank when .alpha is absent, and fails closed on unknown or unsupported keys.
+void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
+                     LoraDomain domain);
+void apply_lora_tensors(Weights& weights,
+                        const std::unordered_map<std::string, Array>& lora_tensors,
+                        float scale, LoraDomain domain);
+
+// Exact erf GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
+Array exact_gelu(const Array& x);
+
+// 1D split-half RoPE in FP32 for AnimaTextConditioner (q and k in both self
+// and cross attention). x: [T, H, D_h].
+Array apply_1d_rope_fp32(const Array& x, double theta = 10000.0);
+
+// Runs AnimaTextConditioner in FP32.
+// qwen_hidden: [S_qwen, D_cond] (already masked by qwen_mask).
+// qwen_mask: [S_qwen] int32 (0 or 1).
+// t5_ids: [T_t5] uint32.
+// t5_mask: [T_t5] int32 (0 or 1).
+// Returns unpadded valid embeddings [T_t5, D_cond] in FP32.
+Array run_conditioner(const Weights& w, const Array& qwen_hidden,
+                      std::span<const int32_t> qwen_mask,
+                      std::span<const uint32_t> t5_ids,
+                      std::span<const int32_t> t5_mask,
+                      const ConditionerConfig& cfg);
+
+// Patchify [1, C, H_lat, W_lat] -> [H_p * W_p, C * p_h * p_w] in (c, p_t, p_h, p_w) order.
+Array patchify_latent_64(const Array& latent_nchw, int patch_h = 2, int patch_w = 2);
+
+// Asymmetric unpatchify [H_p * W_p, p_h * p_w * C] in (p_h, p_w, p_t, c) order
+// -> [1, C, H_lat, W_lat].
+Array unpatchify_latent_asymmetric(const Array& tokens, int c, int lat_h, int lat_w,
+                                   int patch_h = 2, int patch_w = 2);
+
+// Builds 3D NTK RoPE cos/sin tables for T=1 (skipping the first d_t identity
+// temporal dimensions).
+Rope3DTable build_3d_ntk_rope(int hp, int wp, const DitConfig& cfg);
+
+// Applies 3D NTK split-half RoPE in FP32 to x [L_img, H, D_h], leaving the
+// first d_t/2 channels of each half untouched (T=1 identity).
+Array apply_3d_ntk_rope_fp32(const Array& x, const Rope3DTable& rope);
+
+// Sinusoidal timestep embedding [1, D] in FP32 with [cos, sin] ordering for
+// continuous sigma in [0, 1] (never multiplied by 1000).
+Array timestep_sinusoidal_cos_sin(float sigma, int dim);
+
+// Returns false when VESPERFORGE_ANIMA_NO_SINK=1 is set in the environment.
+bool anima_sink_enabled();
+
+// Precomputes Cross-Attention K (after k_norm) and V for all DiT layers.
+// context_valid: [T_t5, D_text]. When use_sink is true, stores only T_t5
+// tokens and records pad_tokens = max(0, context_pad_len - T_t5) for native
+// MLX softmax sinks. When use_sink is false, zero-pads context to
+// max(T_t5, context_pad_len) and sets pad_tokens = 0.
+CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
+                                 const DitConfig& cfg, bool use_sink = true);
+
+// Runs one CosmosTransformer3DModel forward step for a single condition.
+// latent: [1, C, H_lat, W_lat] float32 -> velocity [1, C, H_lat, W_lat] float32.
+Array dit_forward_step(const Weights& w, const Array& latent_nchw,
+                       const CrossKvCache& cross_kv, const Rope3DTable& rope,
+                       float sigma, const DitConfig& cfg);
+
+// Runs paired conditional and unconditional forward passes sharing timestep
+// embedding (t_lora and e_t) computation. Returns {v_cond, v_uncond}.
+std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_nchw,
+                                         const CrossKvCache& cond_kv,
+                                         const CrossKvCache& uncond_kv,
+                                         const Rope3DTable& rope, float sigma,
+                                         const DitConfig& cfg);
+
+// Euler step in FP32: x_next = x + (sigma_next - sigma) * velocity.
+Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next);
+
+// ER-SDE-3 step in FP32 on GPU using Rust-computed scalar coefficients.
+// d0 = x - sigma * velocity is the denoised estimate at current step.
+// When coeffs.noise_scale > 0 and unit_noise is provided, adds noise_scale * unit_noise.
+Array er_sde3_step(const Array& x, const Array& d0,
+                   const std::optional<Array>& d1,
+                   const std::optional<Array>& d2,
+                   const ErSde3StepCoeffs& coeffs,
+                   const std::optional<Array>& unit_noise = std::nullopt);
+
+} // namespace vf::anima

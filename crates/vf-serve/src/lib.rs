@@ -4,6 +4,7 @@ pub use vesperforge::{governor, protocol};
 pub mod backend;
 pub mod config;
 pub mod coordinator;
+pub mod moss_cond_cache;
 pub mod native;
 pub mod store;
 

@@ -32,8 +32,8 @@ use vesperforge::{
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
     precision::PrecisionMode,
     moss::{
-        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossModel,
-        MossRunRequest, OwnedMossRun,
+        DEFAULT_MOSS_MAX_BLOCKS, DenoiseOptions, DenoisePrecision, DenoiseRoute, MossConditioning,
+        MossModel, MossRunRequest, OwnedMossRun,
     },
     moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
@@ -53,6 +53,7 @@ use crate::{
         TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
     },
     config::{ImageModelConfig, TextModelConfig},
+    moss_cond_cache::{MossCondCache, MossCondKey},
 };
 
 #[allow(dead_code)]
@@ -1613,6 +1614,7 @@ impl ImageEngineBackend for NativeImages {
                             {
                                 return Ok(handle.clone());
                             }
+                            MOSS_COND_CACHE.with(|cache| cache.borrow_mut().clear());
                             let loaded = MossModel::open(
                                 &moss.config.transformer,
                                 Some(&moss.config.vae),
@@ -1630,15 +1632,14 @@ impl ImageEngineBackend for NativeImages {
                             *borrow = Some((moss.config.transformer.clone(), rc.clone()));
                             Ok(rc)
                         })?;
-                        let cond = model
-                            .borrow()
-                            .encode_text(&moss.config.text_encoder, &positive, &negative, 3.0)
-                            .map_err(|e| {
-                                Fault::new(
-                                    "device_unavailable",
-                                    format!("MOSS conditioning failed: {e}"),
-                                )
-                            })?;
+                        let cond = encode_moss_conditioning_cached(
+                            &model,
+                            &moss.config.text_encoder,
+                            &moss.config.tokenizer,
+                            &positive,
+                            &negative,
+                            3.0,
+                        )?;
                         let run_req = MossRunRequest {
                             sigmas: None,
                             seed: seed.unwrap_or(42),
@@ -1665,8 +1666,66 @@ impl ImageEngineBackend for NativeImages {
     }
 }
 
+const MOSS_SERVE_PRECISION_TAG: u8 = 0;
+const MOSS_COND_BYTES_PER_TOKEN: usize = 4096 * 4;
+const MOSS_COND_MIN_APPROX_BYTES: usize = 64 * 1024;
+
+fn estimate_moss_cond_bytes(positive: &[u32], negative: &[u32], guidance: f32) -> usize {
+    let neg_tokens = if guidance == 1.0 || positive == negative {
+        0
+    } else {
+        negative.len()
+    };
+    positive
+        .len()
+        .saturating_add(neg_tokens)
+        .saturating_mul(MOSS_COND_BYTES_PER_TOKEN)
+        .max(MOSS_COND_MIN_APPROX_BYTES)
+}
+
+fn encode_moss_conditioning_cached(
+    model: &Rc<RefCell<MossModel>>,
+    text_encoder: &Path,
+    tokenizer: &Path,
+    positive: &[u32],
+    negative: &[u32],
+    guidance: f32,
+) -> Result<Rc<MossConditioning>> {
+    let encode_uncached = || -> Result<MossConditioning> {
+        let encoded = model
+            .borrow()
+            .encode_text(text_encoder, positive, negative, guidance)
+            .map_err(|e| {
+                Fault::new(
+                    "device_unavailable",
+                    format!("MOSS conditioning failed: {e}"),
+                )
+            })?;
+        vesperforge::moss::clear_cache();
+        Ok(encoded)
+    };
+    let Ok(key) = MossCondKey::from_paths(
+        text_encoder,
+        tokenizer,
+        positive.to_vec(),
+        negative.to_vec(),
+        guidance,
+        MOSS_SERVE_PRECISION_TAG,
+    ) else {
+        return encode_uncached().map(Rc::new);
+    };
+    let approx_bytes = estimate_moss_cond_bytes(positive, negative, guidance);
+    MOSS_COND_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_try_insert_with(key, || {
+            let cond = encode_uncached()?;
+            Ok((Rc::new(cond), approx_bytes))
+        })
+    })
+}
+
 thread_local! {
     static MOSS_MODELS: RefCell<Option<(PathBuf, Rc<RefCell<MossModel>>)>> = const { RefCell::new(None) };
+    static MOSS_COND_CACHE: RefCell<MossCondCache<Rc<MossConditioning>>> = RefCell::new(MossCondCache::default());
 }
 
 struct UpscaleRun {

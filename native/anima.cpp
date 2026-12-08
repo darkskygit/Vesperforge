@@ -1,0 +1,1609 @@
+// Anima text-to-image engine implementation.
+// Numerical reference: huggingface/diffusers@e502c0c5da (Apache-2.0) and
+// mflux-community/mflux@a2874f24d1 (MIT).
+
+#include "anima.hpp"
+
+#if __has_include("image_text_encoder.hpp") && __has_include("image_vae_qwen16.hpp")
+#define VF_ANIMA_HAS_SHARED_STAGES 1
+#include "image_text_encoder.hpp"
+#include "image_vae_qwen16.hpp"
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#else
+#define VF_ANIMA_HAS_SHARED_STAGES 0
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace vf::anima {
+namespace {
+
+constexpr float kInvSqrt2 = 0.70710678118654752440f;
+
+Array silu(const Array& x) {
+    return x * mx::sigmoid(x);
+}
+
+Array linear_fp32(const Weights& w, const Array& x, const std::string& prefix) {
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto& wt = w.get(prefix + ".weight");
+    const auto wt32 = wt.dtype() == mx::float32 ? wt : mx::astype(wt, mx::float32);
+    auto y = mx::matmul(x32, mx::transpose(wt32));
+    if (w.has(prefix + ".bias")) {
+        const auto& b = w.get(prefix + ".bias");
+        y = y + (b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    return y;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+std::string_view strip_known_prefix(std::string_view key) {
+    for (std::string_view p : {
+             std::string_view("base_model.model."),
+             std::string_view("model.diffusion_model."),
+             std::string_view("diffusion_model."),
+             std::string_view("transformer."),
+             std::string_view("net."),
+         }) {
+        if (starts_with(key, p)) {
+            key.remove_prefix(p.size());
+        }
+    }
+    return key;
+}
+
+bool parse_nonneg_int(std::string_view s, int& out) {
+    if (s.empty()) {
+        return false;
+    }
+    int val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        val = val * 10 + (c - '0');
+    }
+    out = val;
+    return true;
+}
+
+// Maps Diffusers or single-file llm_adapter keys (with llm_adapter. stripped)
+// to canonical "llm_adapter.<rest>". Returns empty string if unrecognized.
+std::string canonicalize_adapter_key(std::string_view k) {
+    if (k == "embed.weight" || k == "out_proj.weight" || k == "out_proj.bias" ||
+        k == "norm.weight") {
+        return "llm_adapter." + std::string(k);
+    }
+    if (k == "out_norm.weight") {
+        return "llm_adapter.norm.weight";
+    }
+    if (!starts_with(k, "blocks.")) {
+        return {};
+    }
+    std::string_view rest = k.substr(7);
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos) {
+        return {};
+    }
+    int idx = -1;
+    if (!parse_nonneg_int(rest.substr(0, dot), idx)) {
+        return {};
+    }
+    std::string_view sub = rest.substr(dot + 1);
+    const std::string p = "llm_adapter.blocks." + std::to_string(idx) + ".";
+
+    if (sub == "norm_self_attn.weight" || sub == "norm_cross_attn.weight" ||
+        sub == "norm_mlp.weight" || sub == "mlp.0.weight" || sub == "mlp.0.bias" ||
+        sub == "mlp.2.weight" || sub == "mlp.2.bias") {
+        return p + std::string(sub);
+    }
+    if (sub == "norm1.weight") return p + "norm_self_attn.weight";
+    if (sub == "norm2.weight") return p + "norm_cross_attn.weight";
+    if (sub == "norm3.weight") return p + "norm_mlp.weight";
+
+    auto map_attn = [&](std::string_view attn_in, const std::string& attn_out) -> std::string {
+        if (!starts_with(sub, attn_in)) {
+            return {};
+        }
+        std::string_view tail = sub.substr(attn_in.size());
+        if (tail == "q_proj.weight" || tail == "to_q.weight") return p + attn_out + "q_proj.weight";
+        if (tail == "k_proj.weight" || tail == "to_k.weight") return p + attn_out + "k_proj.weight";
+        if (tail == "v_proj.weight" || tail == "to_v.weight") return p + attn_out + "v_proj.weight";
+        if (tail == "o_proj.weight" || tail == "out_proj.weight" || tail == "to_out.0.weight") {
+            return p + attn_out + "o_proj.weight";
+        }
+        if (tail == "q_norm.weight" || tail == "norm_q.weight") return p + attn_out + "q_norm.weight";
+        if (tail == "k_norm.weight" || tail == "norm_k.weight") return p + attn_out + "k_norm.weight";
+        return {};
+    };
+
+    if (auto mapped = map_attn("self_attn.", "self_attn."); !mapped.empty()) return mapped;
+    if (auto mapped = map_attn("attn1.", "self_attn."); !mapped.empty()) return mapped;
+    if (auto mapped = map_attn("cross_attn.", "cross_attn."); !mapped.empty()) return mapped;
+    if (auto mapped = map_attn("attn2.", "cross_attn."); !mapped.empty()) return mapped;
+    return {};
+}
+
+// Maps Diffusers or single-file Cosmos DiT keys (prefix already stripped) to
+// canonical single-file keys. Returns empty string if unrecognized.
+std::string canonicalize_dit_key(std::string_view k) {
+    if (k == "x_embedder.proj.1.weight" || k == "patch_embed.proj.weight") {
+        return "x_embedder.proj.1.weight";
+    }
+    if (k == "t_embedder.1.linear_1.weight" || k == "time_embed.t_embedder.linear_1.weight") {
+        return "t_embedder.1.linear_1.weight";
+    }
+    if (k == "t_embedder.1.linear_2.weight" || k == "time_embed.t_embedder.linear_2.weight") {
+        return "t_embedder.1.linear_2.weight";
+    }
+    if (k == "t_embedding_norm.weight" || k == "time_embed.norm.weight") {
+        return "t_embedding_norm.weight";
+    }
+    if (k == "final_layer.adaln_modulation.1.weight" || k == "norm_out.linear_1.weight") {
+        return "final_layer.adaln_modulation.1.weight";
+    }
+    if (k == "final_layer.adaln_modulation.2.weight" || k == "norm_out.linear_2.weight") {
+        return "final_layer.adaln_modulation.2.weight";
+    }
+    if (k == "final_layer.linear.weight" || k == "proj_out.weight") {
+        return "final_layer.linear.weight";
+    }
+
+    std::string_view rest;
+    bool is_diffusers = false;
+    if (starts_with(k, "blocks.")) {
+        rest = k.substr(7);
+    } else if (starts_with(k, "transformer_blocks.")) {
+        rest = k.substr(19);
+        is_diffusers = true;
+    } else {
+        return {};
+    }
+
+    const size_t dot = rest.find('.');
+    if (dot == std::string_view::npos) {
+        return {};
+    }
+    int idx = -1;
+    if (!parse_nonneg_int(rest.substr(0, dot), idx)) {
+        return {};
+    }
+    std::string_view sub = rest.substr(dot + 1);
+    const std::string p = "blocks." + std::to_string(idx) + ".";
+
+    if (!is_diffusers) {
+        if (sub == "self_attn.q_proj.weight" || sub == "self_attn.k_proj.weight" ||
+            sub == "self_attn.v_proj.weight" || sub == "self_attn.output_proj.weight" ||
+            sub == "self_attn.q_norm.weight" || sub == "self_attn.k_norm.weight" ||
+            sub == "cross_attn.q_proj.weight" || sub == "cross_attn.k_proj.weight" ||
+            sub == "cross_attn.v_proj.weight" || sub == "cross_attn.output_proj.weight" ||
+            sub == "cross_attn.q_norm.weight" || sub == "cross_attn.k_norm.weight" ||
+            sub == "mlp.layer1.weight" || sub == "mlp.layer2.weight" ||
+            sub == "adaln_modulation_self_attn.1.weight" ||
+            sub == "adaln_modulation_self_attn.2.weight" ||
+            sub == "adaln_modulation_cross_attn.1.weight" ||
+            sub == "adaln_modulation_cross_attn.2.weight" ||
+            sub == "adaln_modulation_mlp.1.weight" ||
+            sub == "adaln_modulation_mlp.2.weight") {
+            return p + std::string(sub);
+        }
+        return {};
+    }
+
+    // Diffusers transformer_blocks.{i}.* mapping
+    if (sub == "attn1.to_q.weight") return p + "self_attn.q_proj.weight";
+    if (sub == "attn1.to_k.weight") return p + "self_attn.k_proj.weight";
+    if (sub == "attn1.to_v.weight") return p + "self_attn.v_proj.weight";
+    if (sub == "attn1.to_out.0.weight") return p + "self_attn.output_proj.weight";
+    if (sub == "attn1.norm_q.weight") return p + "self_attn.q_norm.weight";
+    if (sub == "attn1.norm_k.weight") return p + "self_attn.k_norm.weight";
+
+    if (sub == "attn2.to_q.weight") return p + "cross_attn.q_proj.weight";
+    if (sub == "attn2.to_k.weight") return p + "cross_attn.k_proj.weight";
+    if (sub == "attn2.to_v.weight") return p + "cross_attn.v_proj.weight";
+    if (sub == "attn2.to_out.0.weight") return p + "cross_attn.output_proj.weight";
+    if (sub == "attn2.norm_q.weight") return p + "cross_attn.q_norm.weight";
+    if (sub == "attn2.norm_k.weight") return p + "cross_attn.k_norm.weight";
+
+    if (sub == "ff.net.0.proj.weight") return p + "mlp.layer1.weight";
+    if (sub == "ff.net.2.weight") return p + "mlp.layer2.weight";
+
+    if (sub == "norm1.linear_1.weight") return p + "adaln_modulation_self_attn.1.weight";
+    if (sub == "norm1.linear_2.weight") return p + "adaln_modulation_self_attn.2.weight";
+    if (sub == "norm2.linear_1.weight") return p + "adaln_modulation_cross_attn.1.weight";
+    if (sub == "norm2.linear_2.weight") return p + "adaln_modulation_cross_attn.2.weight";
+    if (sub == "norm3.linear_1.weight") return p + "adaln_modulation_mlp.1.weight";
+    if (sub == "norm3.linear_2.weight") return p + "adaln_modulation_mlp.2.weight";
+    return {};
+}
+
+std::vector<std::filesystem::path> collect_safetensors(const std::filesystem::path& path) {
+    if (std::filesystem::is_regular_file(path)) {
+        return {path};
+    }
+    if (!std::filesystem::is_directory(path)) {
+        throw std::runtime_error("Anima weight path does not exist: " + path.string());
+    }
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        throw std::runtime_error("No .safetensors files found in " + path.string());
+    }
+    return files;
+}
+
+std::unordered_map<std::string, Array> load_raw_safetensors(const std::filesystem::path& path) {
+    std::unordered_map<std::string, Array> out;
+    for (const auto& shard : collect_safetensors(path)) {
+        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        (void)metadata;
+        for (auto& [k, v] : tensors) {
+            out.emplace(k, std::move(v));
+        }
+    }
+    return out;
+}
+
+// Minimal JSON integer field reader for bidirectional config.json validation.
+std::optional<int> find_json_int(const std::string& json, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    pos = json.find(':', pos + needle.size());
+    if (pos == std::string::npos) {
+        return std::nullopt;
+    }
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\n' || json[pos] == '\r')) {
+        ++pos;
+    }
+    if (pos >= json.size() || json[pos] < '0' || json[pos] > '9') {
+        return std::nullopt;
+    }
+    int val = 0;
+    while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+        val = val * 10 + (json[pos] - '0');
+        ++pos;
+    }
+    return val;
+}
+
+void validate_dit_config_json(const std::filesystem::path& path, const DitConfig& cfg) {
+    if (!std::filesystem::is_directory(path)) {
+        return;
+    }
+    const auto cfg_path = path / "config.json";
+    if (!std::filesystem::is_regular_file(cfg_path)) {
+        return;
+    }
+    std::ifstream in(cfg_path);
+    if (!in) {
+        return;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json = ss.str();
+
+    auto check_field = [&](const char* name, int inferred) {
+        if (auto v = find_json_int(json, name); v && *v != inferred) {
+            throw std::runtime_error("Anima DiT config.json mismatch for " + std::string(name) +
+                                     ": config=" + std::to_string(*v) +
+                                     " weights=" + std::to_string(inferred));
+        }
+    };
+    check_field("num_layers", cfg.num_layers);
+    check_field("num_attention_heads", cfg.num_heads);
+    check_field("attention_head_dim", cfg.head_dim);
+    check_field("text_embed_dim", cfg.text_dim);
+    check_field("adaln_lora_dim", cfg.adaln_rank);
+}
+
+void validate_conditioner_config_json(const std::filesystem::path& path,
+                                      const Weights& w,
+                                      const ConditionerConfig& cfg) {
+    if (!std::filesystem::is_directory(path)) {
+        return;
+    }
+    const auto cfg_path = path / "config.json";
+    if (!std::filesystem::is_regular_file(cfg_path)) {
+        return;
+    }
+    std::ifstream in(cfg_path);
+    if (!in) {
+        return;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json = ss.str();
+
+    auto check_field = [&](const char* name, int inferred) {
+        if (auto v = find_json_int(json, name); v && *v != inferred) {
+            throw std::runtime_error("Anima conditioner config.json mismatch for " +
+                                     std::string(name) + ": config=" + std::to_string(*v) +
+                                     " weights=" + std::to_string(inferred));
+        }
+    };
+    check_field("num_layers", cfg.num_layers);
+    check_field("model_dim", cfg.hidden_size);
+    check_field("hidden_size", cfg.hidden_size);
+    check_field("num_attention_heads", cfg.num_heads);
+    if (w.has("llm_adapter.embed.weight")) {
+        check_field("target_vocab_size", w.get("llm_adapter.embed.weight").shape(0));
+    }
+}
+
+void infer_dit_config(const Weights& w, DitConfig& cfg) {
+    std::set<int> block_ids;
+    for (const auto& [k, _] : w.tensors) {
+        if (starts_with(k, "blocks.")) {
+            std::string_view rest = std::string_view(k).substr(7);
+            const size_t dot = rest.find('.');
+            int idx = -1;
+            if (dot != std::string_view::npos && parse_nonneg_int(rest.substr(0, dot), idx)) {
+                block_ids.insert(idx);
+            }
+        }
+    }
+    if (block_ids.empty()) {
+        throw std::runtime_error("Anima DiT weights contain no transformer blocks");
+    }
+    const int num_layers = static_cast<int>(block_ids.size());
+    for (int i = 0; i < num_layers; ++i) {
+        if (block_ids.find(i) == block_ids.end()) {
+            throw std::runtime_error("Anima DiT weights have non-contiguous block index " +
+                                     std::to_string(i));
+        }
+    }
+    cfg.num_layers = num_layers;
+
+    const auto& q_proj = w.get("blocks.0.self_attn.q_proj.weight");
+    const auto& q_norm = w.get("blocks.0.self_attn.q_norm.weight");
+    const auto& k_cross = w.get("blocks.0.cross_attn.k_proj.weight");
+    const auto& mlp1 = w.get("blocks.0.mlp.layer1.weight");
+    const auto& adaln1 = w.get("blocks.0.adaln_modulation_self_attn.1.weight");
+    const auto& final_lin = w.get("final_layer.linear.weight");
+
+    cfg.hidden_size = q_proj.shape(1);
+    cfg.head_dim = q_norm.shape(0);
+    if (cfg.head_dim <= 0 || q_proj.shape(0) % cfg.head_dim != 0) {
+        throw std::runtime_error("Anima DiT q_proj shape is incompatible with q_norm head_dim");
+    }
+    cfg.num_heads = q_proj.shape(0) / cfg.head_dim;
+    cfg.text_dim = k_cross.shape(1);
+    cfg.ffn_size = mlp1.shape(0);
+    cfg.adaln_rank = adaln1.shape(0);
+    const int patch_area = cfg.patch_h * cfg.patch_w;
+    if (final_lin.shape(0) % patch_area != 0) {
+        throw std::runtime_error("Anima DiT final_layer.linear output dim not divisible by patch area");
+    }
+    cfg.latent_channels = final_lin.shape(0) / patch_area;
+}
+
+void infer_conditioner_config(const Weights& w, ConditionerConfig& cfg) {
+    std::set<int> block_ids;
+    for (const auto& [k, _] : w.tensors) {
+        if (starts_with(k, "llm_adapter.blocks.")) {
+            std::string_view rest = std::string_view(k).substr(19);
+            const size_t dot = rest.find('.');
+            int idx = -1;
+            if (dot != std::string_view::npos && parse_nonneg_int(rest.substr(0, dot), idx)) {
+                block_ids.insert(idx);
+            }
+        }
+    }
+    if (block_ids.empty()) {
+        throw std::runtime_error("Anima conditioner weights contain no llm_adapter blocks");
+    }
+    const int num_layers = static_cast<int>(block_ids.size());
+    for (int i = 0; i < num_layers; ++i) {
+        if (block_ids.find(i) == block_ids.end()) {
+            throw std::runtime_error("Anima conditioner weights have non-contiguous block index " +
+                                     std::to_string(i));
+        }
+    }
+    cfg.num_layers = num_layers;
+
+    const auto& embed = w.get("llm_adapter.embed.weight");
+    const auto& q_proj = w.get("llm_adapter.blocks.0.self_attn.q_proj.weight");
+    const auto& q_norm = w.get("llm_adapter.blocks.0.self_attn.q_norm.weight");
+    const auto& mlp0 = w.get("llm_adapter.blocks.0.mlp.0.weight");
+
+    cfg.vocab_size = embed.shape(0);
+    cfg.hidden_size = embed.shape(1);
+    cfg.head_dim = q_norm.shape(0);
+    if (cfg.head_dim <= 0 || q_proj.shape(0) % cfg.head_dim != 0) {
+        throw std::runtime_error("Anima conditioner q_proj shape incompatible with q_norm head_dim");
+    }
+    cfg.num_heads = q_proj.shape(0) / cfg.head_dim;
+    cfg.ffn_size = mlp0.shape(0);
+}
+
+std::optional<Array> build_key_mask(std::span<const int32_t> mask) {
+    bool has_zero = false;
+    bool has_one = false;
+    for (int32_t v : mask) {
+        if (v == 0) {
+            has_zero = true;
+        } else {
+            has_one = true;
+        }
+    }
+    // When all keys are valid, or when all keys are masked out (empty prompt
+    // with zeroed hidden state), omit additive -inf mask so softmax stays finite.
+    if (!has_zero || !has_one) {
+        return std::nullopt;
+    }
+    std::vector<float> m(mask.size(), 0.0f);
+    for (size_t i = 0; i < mask.size(); ++i) {
+        if (mask[i] == 0) {
+            m[i] = -std::numeric_limits<float>::infinity();
+        }
+    }
+    return Array(m.data(), {1, 1, 1, static_cast<int>(mask.size())}, mx::float32);
+}
+
+Array sdpa_with_optional_mask(const Array& q, const Array& k, const Array& v, float scale,
+                              const std::optional<Array>& key_mask) {
+    // q: [T_q, H, D_h], k/v: [T_k, H, D_h]
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+    const auto y = mx::fast::scaled_dot_product_attention(
+        pack(q), pack(k), pack(v), scale, -1, "", key_mask, std::nullopt);
+    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
+}
+
+struct TimestepCond {
+    Array t_lora;  // [1, 3 * D]
+    Array silu_et; // [1, D]
+
+    TimestepCond() : t_lora(0.0f), silu_et(0.0f) {}
+};
+
+TimestepCond compute_timestep_cond(const Weights& w, float sigma, const DitConfig& cfg,
+                                   mx::Dtype trunk_dtype) {
+    const auto gamma_f32 = timestep_sinusoidal_cos_sin(sigma, cfg.hidden_size);
+    const auto gamma = gamma_f32.dtype() == trunk_dtype ? gamma_f32 : mx::astype(gamma_f32, trunk_dtype);
+
+    TimestepCond out;
+    const auto t1 = silu(w.linear(gamma, "t_embedder.1.linear_1"));
+    out.t_lora = w.linear(t1, "t_embedder.1.linear_2");
+    const auto e_t = mx::fast::rms_norm(gamma, w.get("t_embedding_norm.weight"), cfg.norm_eps);
+    out.silu_et = silu(e_t);
+    return out;
+}
+
+std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const TimestepCond& tc,
+                                                     const std::string& prefix, int d) {
+    const auto delta = w.linear(w.linear(tc.silu_et, prefix + ".1"), prefix + ".2");
+    const auto mod = delta + tc.t_lora;
+    auto shift = mx::slice(mod, {0, 0}, {1, d});
+    auto scale = mx::slice(mod, {0, d}, {1, 2 * d});
+    auto gate = mx::slice(mod, {0, 2 * d}, {1, 3 * d});
+    return {std::move(shift), std::move(scale), std::move(gate)};
+}
+
+Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
+                          const CrossKvCache& cross_kv, const Rope3DTable& rope,
+                          const TimestepCond& tc, const DitConfig& cfg) {
+    const int lat_h = latent_nchw.shape(2);
+    const int lat_w = latent_nchw.shape(3);
+    const int d = cfg.hidden_size;
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+
+    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
+    const auto patches = patchify_latent_64(latent_nchw, cfg.patch_h, cfg.patch_w);
+    const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
+    Array x = w.linear(patches_typed, "x_embedder.proj.1");
+    const int l_img = x.shape(0);
+
+    std::optional<Array> sinks;
+    if (cross_kv.use_sink && cross_kv.pad_tokens > 0) {
+        sinks = mx::full({h}, std::log(static_cast<float>(cross_kv.pad_tokens)), mx::float32);
+    }
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+
+        // 1. Self-Attention
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d);
+            const auto h1 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
+                                (Array(1.0f, trunk_dtype) + sc) +
+                            shift;
+            auto q = mx::reshape(w.linear(h1, blk + ".self_attn.q_proj"), {l_img, h, dh});
+            auto k = mx::reshape(w.linear(h1, blk + ".self_attn.k_proj"), {l_img, h, dh});
+            const auto v = mx::reshape(w.linear(h1, blk + ".self_attn.v_proj"), {l_img, h, dh});
+
+            q = mx::fast::rms_norm(q, w.get(blk + ".self_attn.q_norm.weight"), cfg.norm_eps);
+            k = mx::fast::rms_norm(k, w.get(blk + ".self_attn.k_norm.weight"), cfg.norm_eps);
+            q = apply_3d_ntk_rope_fp32(q, rope);
+            k = apply_3d_ntk_rope_fp32(k, rope);
+
+            const auto pack = [](const Array& a) {
+                return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+            };
+            const auto attn = mx::fast::scaled_dot_product_attention(
+                pack(q), pack(k), pack(v), scale, -1, "", std::nullopt, std::nullopt);
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            x = x + gate * w.linear(attn_flat, blk + ".self_attn.output_proj");
+        }
+
+        // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d);
+            const auto h2 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
+                                (Array(1.0f, trunk_dtype) + sc) +
+                            shift;
+            auto q = mx::reshape(w.linear(h2, blk + ".cross_attn.q_proj"), {l_img, h, dh});
+            q = mx::fast::rms_norm(q, w.get(blk + ".cross_attn.q_norm.weight"), cfg.norm_eps);
+            const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
+
+            const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
+            const auto q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
+            const auto k32 = kv.k.dtype() == mx::float32 ? kv.k : mx::astype(kv.k, mx::float32);
+            const auto v32 = kv.v.dtype() == mx::float32 ? kv.v : mx::astype(kv.v, mx::float32);
+            auto attn = mx::fast::scaled_dot_product_attention(
+                q32, k32, v32, scale, -1, "", std::nullopt, sinks);
+            if (attn.dtype() != trunk_dtype) {
+                attn = mx::astype(attn, trunk_dtype);
+            }
+            const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
+            x = x + gate * w.linear(attn_flat, blk + ".cross_attn.output_proj");
+        }
+
+        // 3. Exact erf GELU FFN (zero bias)
+        {
+            const auto [shift, sc, gate] =
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d);
+            const auto h3 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
+                                (Array(1.0f, trunk_dtype) + sc) +
+                            shift;
+            const auto ff = w.linear(exact_gelu(w.linear(h3, blk + ".mlp.layer1")), blk + ".mlp.layer2");
+            x = x + gate * ff;
+        }
+        if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
+            mx::async_eval(x);
+        }
+    }
+
+    // Final non-affine LayerNorm + AdaLN + linear + asymmetric unpatchify
+    const auto final_delta = w.linear(w.linear(tc.silu_et, "final_layer.adaln_modulation.1"),
+                                      "final_layer.adaln_modulation.2");
+    const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
+    const auto shift_f = mx::slice(final_mod, {0, 0}, {1, d});
+    const auto scale_f = mx::slice(final_mod, {0, d}, {1, 2 * d});
+    const auto h_final = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
+                             (Array(1.0f, trunk_dtype) + scale_f) +
+                         shift_f;
+    const auto out_tokens = w.linear(h_final, "final_layer.linear");
+    const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
+    return unpatchify_latent_asymmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
+}
+
+// Canonicalizes a LoRA target base path (without .lora_A/.lora_B/.alpha suffix)
+// into a canonical weight key (ending in .weight). Returns empty string if unknown.
+std::string canonicalize_lora_target(std::string_view raw_target) {
+    std::string_view k = strip_known_prefix(raw_target);
+    if (starts_with(k, "llm_adapter.")) {
+        std::string_view sub = k.substr(12);
+        return canonicalize_adapter_key(std::string(sub) + ".weight");
+    }
+    if (auto dit = canonicalize_dit_key(std::string(k) + ".weight"); !dit.empty()) {
+        return dit;
+    }
+    if (auto cond = canonicalize_adapter_key(std::string(k) + ".weight"); !cond.empty()) {
+        return cond;
+    }
+    return {};
+}
+
+#if VF_ANIMA_HAS_SHARED_STAGES
+template <class T>
+using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
+
+void write_png_rgb8(const std::string& path, const Array& rgb8_hwc) {
+    const int h = rgb8_hwc.shape(0);
+    const int w = rgb8_hwc.shape(1);
+    const auto u8 = mx::contiguous(rgb8_hwc.dtype() == mx::uint8 ? rgb8_hwc : mx::astype(rgb8_hwc, mx::uint8));
+    mx::eval(u8);
+    const uint8_t* src = u8.data<uint8_t>();
+    const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> rgba(pixels * 4, 255);
+    for (size_t i = 0; i < pixels; ++i) {
+        std::memcpy(rgba.data() + 4 * i, src + 3 * i, 3);
+    }
+
+    CFObject<CFDataRef> bytes(CFDataCreate(nullptr, rgba.data(), rgba.size()), CFRelease);
+    if (!bytes) {
+        throw std::runtime_error("Failed to allocate PNG image bytes");
+    }
+    CFObject<CGDataProviderRef> provider(CGDataProviderCreateWithCFData(bytes.get()), CFRelease);
+    CFObject<CGColorSpaceRef> colors(CGColorSpaceCreateWithName(kCGColorSpaceSRGB), CFRelease);
+    if (!provider || !colors) {
+        throw std::runtime_error("Failed to initialize PNG color space");
+    }
+    CFObject<CGImageRef> cg(
+        CGImageCreate(w, h, 8, 32, static_cast<size_t>(w) * 4, colors.get(),
+                      static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast), provider.get(), nullptr,
+                      false, kCGRenderingIntentDefault),
+        CFRelease);
+    CFObject<CFURLRef> url(CFURLCreateFromFileSystemRepresentation(
+        nullptr, reinterpret_cast<const UInt8*>(path.c_str()), path.size(), false), CFRelease);
+    if (!cg || !url) {
+        throw std::runtime_error("Failed to create PNG image destination");
+    }
+    CFObject<CGImageDestinationRef> dest(
+        CGImageDestinationCreateWithURL(url.get(), CFSTR("public.png"), 1, nullptr), CFRelease);
+    if (!dest) {
+        throw std::runtime_error("Failed to open PNG output file");
+    }
+    CGImageDestinationAddImage(dest.get(), cg.get(), nullptr);
+    if (!CGImageDestinationFinalize(dest.get())) {
+        throw std::runtime_error("Failed to finalize PNG output");
+    }
+}
+
+Array load_initial_noise(const char* noise_path, uint64_t seed, int c, int lat_h, int lat_w) {
+    const mx::Shape expected{1, c, lat_h, lat_w};
+    if (!noise_path || noise_path[0] == '\0') {
+        return mx::random::normal(expected, mx::float32, mx::random::key(seed));
+    }
+    const std::filesystem::path p(noise_path);
+    if (p.extension() == ".safetensors") {
+        auto [tensors, metadata] = mx::load_safetensors(p.string());
+        (void)metadata;
+        auto it = tensors.find("noise");
+        if (it == tensors.end()) {
+            it = tensors.find("initial_noise");
+        }
+        if (it == tensors.end() && tensors.size() == 1) {
+            it = tensors.begin();
+        }
+        if (it == tensors.end()) {
+            throw std::runtime_error("Noise safetensors file lacks a 'noise' tensor");
+        }
+        auto arr = it->second.dtype() == mx::float32 ? it->second : mx::astype(it->second, mx::float32);
+        if (arr.ndim() == 5 && arr.shape(2) == 1) {
+            arr = mx::squeeze(arr, 2);
+        }
+        if (arr.shape() != expected) {
+            throw std::runtime_error("Noise tensor shape does not match [1, 16, height/8, width/8]");
+        }
+        return arr;
+    }
+
+    const size_t count = static_cast<size_t>(c) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+    std::ifstream in(p, std::ios::binary);
+    if (!in) {
+        throw std::runtime_error("Failed to open noise file: " + p.string());
+    }
+    std::vector<float> buf(count);
+    in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(count * sizeof(float)));
+    if (!in || static_cast<size_t>(in.gcount()) != count * sizeof(float)) {
+        throw std::runtime_error("Raw noise file size does not match expected float32 element count");
+    }
+    return Array(buf.data(), expected, mx::float32);
+}
+#endif
+
+void write_error(char* error, size_t capacity, const char* msg) {
+    if (error && capacity > 0) {
+        std::snprintf(error, capacity, "%s", msg ? msg : "Unknown Anima error");
+    }
+}
+
+struct NativeAnimaRequest {
+    const char* text_encoder;
+    const char* conditioner;
+    const char* transformer;
+    const char* vae;
+    const char* output;
+    const char* noise_file;
+    const char* dump_stages_dir;
+    const char* const* lora_paths;
+    const float* lora_scales;
+    size_t lora_count;
+    const uint32_t* pos_qwen_ids;
+    const int32_t* pos_qwen_mask;
+    size_t pos_qwen_len;
+    const uint32_t* pos_t5_ids;
+    const int32_t* pos_t5_mask;
+    size_t pos_t5_len;
+    const uint32_t* neg_qwen_ids;
+    const int32_t* neg_qwen_mask;
+    size_t neg_qwen_len;
+    const uint32_t* neg_t5_ids;
+    const int32_t* neg_t5_mask;
+    size_t neg_t5_len;
+    const float* sigmas;
+    size_t sigma_count;
+    const ErSde3StepCoeffs* er_sde_coeffs;
+    int32_t sampler_kind; // 0 = Euler, 1 = ErSde3
+    float cfg_scale;
+    int32_t width;
+    int32_t height;
+    uint64_t seed;
+};
+
+struct NativeAnimaReceipt {
+    double total_seconds;
+    double encode_seconds;
+    double denoise_seconds;
+    double decode_seconds;
+    size_t steps;
+    int32_t dit_layers;
+    int32_t conditioner_layers;
+};
+
+} // namespace
+
+void normalize_anima_tensors(
+    const std::unordered_map<std::string, Array>& raw_tensors,
+    Weights* dit_out,
+    Weights* cond_out,
+    DitConfig* dit_cfg,
+    ConditionerConfig* cond_cfg) {
+    bool has_prefixed_adapter = false;
+    bool has_dit_root = false;
+    bool has_bare_adapter_root = false;
+    for (const auto& [raw_key, _] : raw_tensors) {
+        std::string_view k = strip_known_prefix(raw_key);
+        if (starts_with(k, "llm_adapter.")) {
+            has_prefixed_adapter = true;
+        } else if (k == "x_embedder.proj.1.weight" || k == "patch_embed.proj.weight" ||
+                   k == "final_layer.linear.weight" || k == "proj_out.weight" ||
+                   k == "t_embedder.1.linear_1.weight" ||
+                   k == "time_embed.t_embedder.linear_1.weight") {
+            has_dit_root = true;
+        } else if (k == "embed.weight" || k == "out_proj.weight" ||
+                   k == "norm.weight" || k == "out_norm.weight") {
+            has_bare_adapter_root = true;
+        }
+    }
+    const bool standalone_conditioner =
+        has_bare_adapter_root && !has_dit_root && !has_prefixed_adapter;
+    if (standalone_conditioner && dit_out && !cond_out) {
+        throw std::runtime_error(
+            "Anima text_conditioner weights provided where DiT weights were expected");
+    }
+
+    for (const auto& [raw_key, tensor] : raw_tensors) {
+        std::string_view k = strip_known_prefix(raw_key);
+
+        // Explicitly whitelist only the 3 known non-parameter RoPE range buffers
+        // present in 40L checkpoints so any learnable position embedding fails closed.
+        if (k == "pos_embedder.seq" ||
+            k == "pos_embedder.dim_spatial_range" ||
+            k == "pos_embedder.dim_temporal_range") {
+            continue;
+        }
+
+        if (standalone_conditioner) {
+            std::string mapped = canonicalize_adapter_key(k);
+            if (mapped.empty()) {
+                throw std::runtime_error("Unknown Anima text_conditioner tensor key: " + raw_key);
+            }
+            if (cond_out) {
+                cond_out->tensors.emplace(std::move(mapped), tensor);
+            }
+            continue;
+        }
+
+        if (starts_with(k, "llm_adapter.")) {
+            std::string mapped = canonicalize_adapter_key(k.substr(12));
+            if (mapped.empty()) {
+                throw std::runtime_error("Unknown Anima llm_adapter tensor key: " + raw_key);
+            }
+            if (cond_out) {
+                cond_out->tensors.emplace(std::move(mapped), tensor);
+            }
+            continue;
+        }
+
+        if (std::string mapped = canonicalize_dit_key(k); !mapped.empty()) {
+            if (dit_out) {
+                Array val = tensor;
+                // Slice 68->64 zero padding-mask columns on patch embedder.
+                if (mapped == "x_embedder.proj.1.weight" && val.ndim() == 2 && val.shape(1) == 68) {
+                    val = mx::slice(val, {0, 0}, {val.shape(0), 64});
+                }
+                dit_out->tensors.emplace(std::move(mapped), std::move(val));
+            }
+            continue;
+        }
+
+        throw std::runtime_error("Unknown Anima tensor key: " + raw_key);
+    }
+
+    if (dit_out && dit_cfg) {
+        infer_dit_config(*dit_out, *dit_cfg);
+    }
+    if (cond_out && cond_cfg) {
+        infer_conditioner_config(*cond_out, *cond_cfg);
+    }
+}
+
+Weights load_conditioner_weights(const std::filesystem::path& path, ConditionerConfig& cfg) {
+    auto raw = load_raw_safetensors(path);
+    Weights cond;
+    normalize_anima_tensors(raw, nullptr, &cond, nullptr, &cfg);
+    validate_conditioner_config_json(path, cond, cfg);
+    return cond;
+}
+
+Weights load_dit_weights(const std::filesystem::path& path, DitConfig& cfg) {
+    auto raw = load_raw_safetensors(path);
+    Weights dit;
+    normalize_anima_tensors(raw, &dit, nullptr, &cfg, nullptr);
+    validate_dit_config_json(path, cfg);
+    return dit;
+}
+
+void apply_lora_tensors(Weights& weights,
+                        const std::unordered_map<std::string, Array>& lora_tensors,
+                        float scale, LoraDomain domain) {
+    struct LoraPair {
+        std::optional<Array> down;
+        std::optional<Array> up;
+        std::optional<float> alpha;
+    };
+    std::unordered_map<std::string, LoraPair> pairs;
+
+    for (const auto& [raw_key, tensor] : lora_tensors) {
+        if (raw_key.find(".lokr_") != std::string::npos || starts_with(raw_key, "lycoris_")) {
+            throw std::runtime_error("Unsupported LyCORIS/LoKr tensor in Anima LoRA: " + raw_key);
+        }
+
+        std::string_view k(raw_key);
+        std::string_view target;
+        int role = 0; // 1 = down/A, 2 = up/B, 3 = alpha
+        if (ends_with(k, ".lora_A.weight")) {
+            target = k.substr(0, k.size() - 14);
+            role = 1;
+        } else if (ends_with(k, ".lora_down.weight")) {
+            target = k.substr(0, k.size() - 17);
+            role = 1;
+        } else if (ends_with(k, ".lora.down.weight")) {
+            target = k.substr(0, k.size() - 17);
+            role = 1;
+        } else if (ends_with(k, ".lora_B.weight")) {
+            target = k.substr(0, k.size() - 14);
+            role = 2;
+        } else if (ends_with(k, ".lora_up.weight")) {
+            target = k.substr(0, k.size() - 15);
+            role = 2;
+        } else if (ends_with(k, ".lora.up.weight")) {
+            target = k.substr(0, k.size() - 15);
+            role = 2;
+        } else if (ends_with(k, ".alpha")) {
+            target = k.substr(0, k.size() - 6);
+            role = 3;
+        } else {
+            throw std::runtime_error("Unknown Anima LoRA tensor key: " + raw_key);
+        }
+
+        const std::string canonical = canonicalize_lora_target(target);
+        if (canonical.empty()) {
+            throw std::runtime_error("Unknown Anima LoRA target key: " + raw_key);
+        }
+
+        auto& entry = pairs[canonical];
+        if (role == 1) {
+            entry.down = tensor;
+        } else if (role == 2) {
+            entry.up = tensor;
+        } else {
+            auto a_f32 = tensor.dtype() == mx::float32 ? tensor : mx::astype(tensor, mx::float32);
+            mx::eval(a_f32);
+            entry.alpha = a_f32.item<float>();
+        }
+    }
+
+    for (const auto& [canonical_key, pair] : pairs) {
+        if (!pair.down.has_value() || !pair.up.has_value()) {
+            throw std::runtime_error("Incomplete Anima LoRA pair for " + canonical_key);
+        }
+        const bool is_adapter = starts_with(canonical_key, "llm_adapter.");
+        if (domain == LoraDomain::LlmAdapter && !is_adapter) {
+            continue;
+        }
+        if (domain == LoraDomain::Dit && is_adapter) {
+            continue;
+        }
+        if (!weights.has(canonical_key)) {
+            throw std::runtime_error("Anima LoRA target missing from base weights: " + canonical_key);
+        }
+
+        Array base = weights.get(canonical_key);
+        Array down = mx::astype(*pair.down, mx::float32);
+        Array up = mx::astype(*pair.up, mx::float32);
+
+        // Slice 68->64 on patch embedder LoRA A matrix when base weight is sliced.
+        if (canonical_key == "x_embedder.proj.1.weight" && down.ndim() == 2 &&
+            down.shape(1) == 68 && base.shape(1) == 64) {
+            down = mx::slice(down, {0, 0}, {down.shape(0), 64});
+        }
+
+        if (down.ndim() != 2 || up.ndim() != 2 || down.shape(0) != up.shape(1) ||
+            up.shape(0) != base.shape(0) || down.shape(1) != base.shape(1)) {
+            throw std::runtime_error("Anima LoRA shape mismatch for " + canonical_key);
+        }
+
+        const int rank = down.shape(0);
+        const float alpha = pair.alpha.value_or(static_cast<float>(rank));
+        const float coeff = scale * (alpha / static_cast<float>(rank));
+        const auto delta = Array(coeff, mx::float32) * mx::matmul(up, down);
+        const auto sum_f32 = mx::astype(base, mx::float32) + delta;
+        // Keep llm_adapter fused weights in FP32 to match FP32 conditioner execution.
+        const auto merged = (domain == LoraDomain::LlmAdapter)
+                                ? sum_f32
+                                : mx::astype(sum_f32, base.dtype());
+        mx::eval(merged);
+        weights.tensors.insert_or_assign(canonical_key, merged);
+    }
+    mx::clear_cache();
+}
+
+void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
+                     LoraDomain domain) {
+    auto [tensors, metadata] = mx::load_safetensors(path.string());
+    (void)metadata;
+    apply_lora_tensors(weights, tensors, scale, domain);
+}
+
+Array exact_gelu(const Array& x) {
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto y32 = Array(0.5f, mx::float32) * x32 *
+                     (Array(1.0f, mx::float32) + mx::erf(x32 * Array(kInvSqrt2, mx::float32)));
+    return x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype());
+}
+
+Array apply_1d_rope_fp32(const Array& x, double theta) {
+    // x: [T, H, D_h]
+    const int seq = x.shape(0);
+    const int dh = x.shape(2);
+    if (dh % 2 != 0) {
+        throw std::runtime_error("1D RoPE requires even head_dim");
+    }
+    const int half = dh / 2;
+    std::vector<float> cos_buf(static_cast<size_t>(seq * half));
+    std::vector<float> sin_buf(static_cast<size_t>(seq * half));
+    for (int p = 0; p < seq; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const double omega = std::pow(theta, -2.0 * static_cast<double>(i) / static_cast<double>(dh));
+            const double angle = static_cast<double>(p) * omega;
+            const size_t idx = static_cast<size_t>(p * half + i);
+            cos_buf[idx] = static_cast<float>(std::cos(angle));
+            sin_buf[idx] = static_cast<float>(std::sin(angle));
+        }
+    }
+    const Array cos_arr(cos_buf.data(), {seq, 1, half}, mx::float32);
+    const Array sin_arr(sin_buf.data(), {seq, 1, half}, mx::float32);
+
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto u1 = mx::slice(x32, {0, 0, 0}, {seq, x.shape(1), half});
+    const auto u2 = mx::slice(x32, {0, 0, half}, {seq, x.shape(1), dh});
+    const auto r1 = u1 * cos_arr - u2 * sin_arr;
+    const auto r2 = u2 * cos_arr + u1 * sin_arr;
+    const auto out = mx::concatenate({r1, r2}, -1);
+    return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
+}
+
+Array run_conditioner(const Weights& w, const Array& qwen_hidden,
+                      std::span<const int32_t> qwen_mask,
+                      std::span<const uint32_t> t5_ids,
+                      std::span<const int32_t> t5_mask,
+                      const ConditionerConfig& cfg) {
+    if (t5_ids.empty() || t5_ids.size() != t5_mask.size()) {
+        throw std::runtime_error("Anima conditioner requires non-empty matching t5_ids and t5_mask");
+    }
+    if (qwen_hidden.ndim() != 2 || static_cast<size_t>(qwen_hidden.shape(0)) != qwen_mask.size()) {
+        throw std::runtime_error("Anima conditioner qwen_hidden shape does not match qwen_mask");
+    }
+
+    const int t_t5 = static_cast<int>(t5_ids.size());
+    const int s_qwen = static_cast<int>(qwen_mask.size());
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
+
+    std::vector<int32_t> t5_i32(t5_ids.size());
+    for (size_t i = 0; i < t5_ids.size(); ++i) {
+        t5_i32[i] = static_cast<int32_t>(t5_ids[i]);
+    }
+    const Array idx_arr(t5_i32.data(), {t_t5}, mx::int32);
+    const auto embed_f32 = mx::astype(w.get("llm_adapter.embed.weight"), mx::float32);
+    Array x = mx::take(embed_f32, idx_arr, 0);
+
+    // Mask Qwen hidden states in FP32.
+    std::vector<float> qm_f32(qwen_mask.size());
+    for (size_t i = 0; i < qwen_mask.size(); ++i) {
+        qm_f32[i] = qwen_mask[i] != 0 ? 1.0f : 0.0f;
+    }
+    const Array qwen_mask_col(qm_f32.data(), {s_qwen, 1}, mx::float32);
+    const Array s = (qwen_hidden.dtype() == mx::float32 ? qwen_hidden : mx::astype(qwen_hidden, mx::float32)) *
+                    qwen_mask_col;
+
+    const auto self_key_mask = build_key_mask(t5_mask);
+    const auto cross_key_mask = build_key_mask(qwen_mask);
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "llm_adapter.blocks." + std::to_string(i);
+
+        // 1. Bidirectional Self-Attention with 1D RoPE on Q and K
+        {
+            const auto norm_w = mx::astype(w.get(blk + ".norm_self_attn.weight"), mx::float32);
+            const auto xn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
+            auto q = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.q_proj"), {t_t5, h, dh});
+            auto k = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.k_proj"), {t_t5, h, dh});
+            const auto v = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.v_proj"), {t_t5, h, dh});
+
+            q = mx::fast::rms_norm(q, mx::astype(w.get(blk + ".self_attn.q_norm.weight"), mx::float32),
+                                   cfg.rms_eps);
+            k = mx::fast::rms_norm(k, mx::astype(w.get(blk + ".self_attn.k_norm.weight"), mx::float32),
+                                   cfg.rms_eps);
+            q = apply_1d_rope_fp32(q, cfg.rope_theta);
+            k = apply_1d_rope_fp32(k, cfg.rope_theta);
+
+            const auto attn = sdpa_with_optional_mask(q, k, v, scale, self_key_mask);
+            x = x + linear_fp32(w, attn, blk + ".self_attn.o_proj");
+        }
+
+        // 2. Cross-Attention with 1D RoPE on BOTH Q (T5) and K (Qwen3)
+        {
+            const auto norm_w = mx::astype(w.get(blk + ".norm_cross_attn.weight"), mx::float32);
+            const auto yn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
+            auto q = mx::reshape(linear_fp32(w, yn, blk + ".cross_attn.q_proj"), {t_t5, h, dh});
+            auto k = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.k_proj"), {s_qwen, h, dh});
+            const auto v = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.v_proj"), {s_qwen, h, dh});
+
+            q = mx::fast::rms_norm(q, mx::astype(w.get(blk + ".cross_attn.q_norm.weight"), mx::float32),
+                                   cfg.rms_eps);
+            k = mx::fast::rms_norm(k, mx::astype(w.get(blk + ".cross_attn.k_norm.weight"), mx::float32),
+                                   cfg.rms_eps);
+            q = apply_1d_rope_fp32(q, cfg.rope_theta);
+            k = apply_1d_rope_fp32(k, cfg.rope_theta);
+
+            const auto attn = sdpa_with_optional_mask(q, k, v, scale, cross_key_mask);
+            x = x + linear_fp32(w, attn, blk + ".cross_attn.o_proj");
+        }
+
+        // 3. Biased exact erf GELU MLP
+        {
+            const auto norm_w = mx::astype(w.get(blk + ".norm_mlp.weight"), mx::float32);
+            const auto zn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
+            const auto h_mlp = exact_gelu(linear_fp32(w, zn, blk + ".mlp.0"));
+            x = x + linear_fp32(w, h_mlp, blk + ".mlp.2");
+        }
+    }
+
+    const auto projected = linear_fp32(w, x, "llm_adapter.out_proj");
+    const auto normed = mx::fast::rms_norm(
+        projected, mx::astype(w.get("llm_adapter.norm.weight"), mx::float32), cfg.rms_eps);
+
+    std::vector<float> tm_f32(t5_mask.size());
+    for (size_t i = 0; i < t5_mask.size(); ++i) {
+        tm_f32[i] = t5_mask[i] != 0 ? 1.0f : 0.0f;
+    }
+    const Array t5_mask_col(tm_f32.data(), {t_t5, 1}, mx::float32);
+    return normed * t5_mask_col;
+}
+
+Array patchify_latent_64(const Array& latent_nchw, int patch_h, int patch_w) {
+    const int c = latent_nchw.shape(1);
+    const int lat_h = latent_nchw.shape(2);
+    const int lat_w = latent_nchw.shape(3);
+    if (lat_h % patch_h != 0 || lat_w % patch_w != 0) {
+        throw std::runtime_error("Latent spatial dimensions must be divisible by patch size");
+    }
+    const int hp = lat_h / patch_h;
+    const int wp = lat_w / patch_w;
+    // Order: (c, p_t=1, p_h, p_w) matching Cosmos PatchEmbed before padding mask columns.
+    auto x = mx::reshape(latent_nchw, {c, hp, patch_h, wp, patch_w});
+    x = mx::transpose(x, {1, 3, 0, 2, 4});
+    return mx::reshape(x, {hp * wp, c * patch_h * patch_w});
+}
+
+Array unpatchify_latent_asymmetric(const Array& tokens, int c, int lat_h, int lat_w,
+                                   int patch_h, int patch_w) {
+    const int hp = lat_h / patch_h;
+    const int wp = lat_w / patch_w;
+    // Asymmetric Cosmos output layout: (p_h, p_w, p_t=1, c).
+    auto x = mx::reshape(tokens, {hp, wp, patch_h, patch_w, c});
+    x = mx::transpose(x, {4, 0, 2, 1, 3});
+    return mx::reshape(x, {1, c, lat_h, lat_w});
+}
+
+Rope3DTable build_3d_ntk_rope(int hp, int wp, const DitConfig& cfg) {
+    const int dh = cfg.head_dim;
+    const int d_h = (dh / 6) * 2;
+    const int d_w = (dh / 6) * 2;
+    const int d_t = dh - d_h - d_w;
+    if (d_h <= 2 || d_w <= 2 || d_t < 0 || dh % 2 != 0) {
+        throw std::runtime_error("Invalid head_dim for 3D NTK RoPE");
+    }
+    const int half_t = d_t / 2;
+    const int half_h = d_h / 2;
+    const int half_w = d_w / 2;
+    const int half_spatial = half_h + half_w;
+
+    const double theta_h =
+        cfg.rope_theta * std::pow(cfg.rope_scale_h, static_cast<double>(d_h) / static_cast<double>(d_h - 2));
+    const double theta_w =
+        cfg.rope_theta * std::pow(cfg.rope_scale_w, static_cast<double>(d_w) / static_cast<double>(d_w - 2));
+
+    std::vector<double> omega_h(static_cast<size_t>(half_h));
+    for (int m = 0; m < half_h; ++m) {
+        omega_h[static_cast<size_t>(m)] = std::pow(theta_h, -2.0 * static_cast<double>(m) / static_cast<double>(d_h));
+    }
+    std::vector<double> omega_w(static_cast<size_t>(half_w));
+    for (int m = 0; m < half_w; ++m) {
+        omega_w[static_cast<size_t>(m)] = std::pow(theta_w, -2.0 * static_cast<double>(m) / static_cast<double>(d_w));
+    }
+
+    const int l_img = hp * wp;
+    std::vector<float> cos_buf(static_cast<size_t>(l_img * half_spatial));
+    std::vector<float> sin_buf(static_cast<size_t>(l_img * half_spatial));
+    for (int ph = 0; ph < hp; ++ph) {
+        for (int pw = 0; pw < wp; ++pw) {
+            const size_t row = static_cast<size_t>((ph * wp + pw) * half_spatial);
+            for (int m = 0; m < half_h; ++m) {
+                const double angle = static_cast<double>(ph) * omega_h[static_cast<size_t>(m)];
+                cos_buf[row + static_cast<size_t>(m)] = static_cast<float>(std::cos(angle));
+                sin_buf[row + static_cast<size_t>(m)] = static_cast<float>(std::sin(angle));
+            }
+            for (int m = 0; m < half_w; ++m) {
+                const double angle = static_cast<double>(pw) * omega_w[static_cast<size_t>(m)];
+                cos_buf[row + static_cast<size_t>(half_h + m)] = static_cast<float>(std::cos(angle));
+                sin_buf[row + static_cast<size_t>(half_h + m)] = static_cast<float>(std::sin(angle));
+            }
+        }
+    }
+
+    Rope3DTable table;
+    table.half_t = half_t;
+    table.half_spatial = half_spatial;
+    table.cos = Array(cos_buf.data(), {l_img, 1, half_spatial}, mx::float32);
+    table.sin = Array(sin_buf.data(), {l_img, 1, half_spatial}, mx::float32);
+    return table;
+}
+
+Array apply_3d_ntk_rope_fp32(const Array& x, const Rope3DTable& rope) {
+    // x: [L_img, H, D_h]. First half_t channels of each half are T=1 identity.
+    const int l_img = x.shape(0);
+    const int h = x.shape(1);
+    const int dh = x.shape(2);
+    const int half = dh / 2;
+    const int ht = rope.half_t;
+
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto t1 = mx::slice(x32, {0, 0, 0}, {l_img, h, ht});
+    const auto u1 = mx::slice(x32, {0, 0, ht}, {l_img, h, half});
+    const auto t2 = mx::slice(x32, {0, 0, half}, {l_img, h, half + ht});
+    const auto u2 = mx::slice(x32, {0, 0, half + ht}, {l_img, h, dh});
+
+    const auto r1 = u1 * rope.cos - u2 * rope.sin;
+    const auto r2 = u2 * rope.cos + u1 * rope.sin;
+    const auto out = mx::concatenate({t1, r1, t2, r2}, -1);
+    return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
+}
+
+Array timestep_sinusoidal_cos_sin(float sigma, int dim) {
+    if (dim <= 0 || dim % 2 != 0) {
+        throw std::runtime_error("Timestep sinusoidal dim must be positive and even");
+    }
+    const int half = dim / 2;
+    std::vector<float> buf(static_cast<size_t>(dim));
+    const double t = static_cast<double>(sigma);
+    for (int k = 0; k < half; ++k) {
+        const double omega = std::exp(-std::log(10000.0) * static_cast<double>(k) / static_cast<double>(half));
+        const double angle = t * omega;
+        buf[static_cast<size_t>(k)] = static_cast<float>(std::cos(angle));
+        buf[static_cast<size_t>(half + k)] = static_cast<float>(std::sin(angle));
+    }
+    return Array(buf.data(), {1, dim}, mx::float32);
+}
+
+// Set VESPERFORGE_ANIMA_NO_SINK=1 to disable softmax-sink collapse and run
+// explicit zero-padded 512-token cross-attention for numerical parity checks.
+bool anima_sink_enabled() {
+    const char* v = std::getenv("VESPERFORGE_ANIMA_NO_SINK");
+    return !(v && v[0] == '1' && v[1] == '\0');
+}
+
+CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
+                                 const DitConfig& cfg, bool use_sink) {
+    const int t_valid = context_valid.shape(0);
+    const int h = cfg.num_heads;
+    const int dh = cfg.head_dim;
+    const auto trunk_dtype = w.get("blocks.0.cross_attn.k_proj.weight").dtype();
+
+    CrossKvCache cache;
+    cache.valid_tokens = t_valid;
+    cache.use_sink = use_sink;
+
+    Array ctx = context_valid.dtype() == trunk_dtype ? context_valid : mx::astype(context_valid, trunk_dtype);
+    const int pad_needed = std::max(0, cfg.context_pad_len - t_valid);
+    if (use_sink) {
+        cache.pad_tokens = pad_needed;
+    } else {
+        cache.pad_tokens = 0;
+        if (pad_needed > 0) {
+            const auto zeros = mx::zeros({pad_needed, context_valid.shape(1)}, trunk_dtype);
+            ctx = mx::concatenate({ctx, zeros}, 0);
+        }
+    }
+
+    const int t_ctx = ctx.shape(0);
+    cache.layers.resize(static_cast<size_t>(cfg.num_layers));
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        auto k = mx::reshape(w.linear(ctx, blk + ".cross_attn.k_proj"), {t_ctx, h, dh});
+        k = mx::fast::rms_norm(k, w.get(blk + ".cross_attn.k_norm.weight"), cfg.norm_eps);
+        const auto v = mx::reshape(w.linear(ctx, blk + ".cross_attn.v_proj"), {t_ctx, h, dh});
+
+        auto k_t = mx::transpose(mx::expand_dims(k, 0), {0, 2, 1, 3});
+        auto v_t = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+        cache.layers[static_cast<size_t>(i)].k =
+            k_t.dtype() == mx::float32 ? std::move(k_t) : mx::astype(k_t, mx::float32);
+        cache.layers[static_cast<size_t>(i)].v =
+            v_t.dtype() == mx::float32 ? std::move(v_t) : mx::astype(v_t, mx::float32);
+    }
+    return cache;
+}
+
+Array dit_forward_step(const Weights& w, const Array& latent_nchw,
+                       const CrossKvCache& cross_kv, const Rope3DTable& rope,
+                       float sigma, const DitConfig& cfg) {
+    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
+    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype);
+    return dit_forward_with_tc(w, latent_nchw, cross_kv, rope, tc, cfg);
+}
+
+std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_nchw,
+                                         const CrossKvCache& cond_kv,
+                                         const CrossKvCache& uncond_kv,
+                                         const Rope3DTable& rope, float sigma,
+                                         const DitConfig& cfg) {
+    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
+    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype);
+    auto v_cond = dit_forward_with_tc(w, latent_nchw, cond_kv, rope, tc, cfg);
+    mx::async_eval(v_cond);
+    auto v_uncond = dit_forward_with_tc(w, latent_nchw, uncond_kv, rope, tc, cfg);
+    return {std::move(v_cond), std::move(v_uncond)};
+}
+
+Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next) {
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto v32 = velocity.dtype() == mx::float32 ? velocity : mx::astype(velocity, mx::float32);
+    return x32 + Array(sigma_next - sigma, mx::float32) * v32;
+}
+
+Array er_sde3_step(const Array& x, const Array& d0,
+                   const std::optional<Array>& d1,
+                   const std::optional<Array>& d2,
+                   const ErSde3StepCoeffs& coeffs,
+                   const std::optional<Array>& unit_noise) {
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto d0_32 = d0.dtype() == mx::float32 ? d0 : mx::astype(d0, mx::float32);
+    Array out = Array(coeffs.x_scale, mx::float32) * x32 +
+                Array(coeffs.d0_scale, mx::float32) * d0_32;
+    if (d1.has_value() && coeffs.d1_scale != 0.0f) {
+        const auto d1_32 = d1->dtype() == mx::float32 ? *d1 : mx::astype(*d1, mx::float32);
+        out = out + Array(coeffs.d1_scale, mx::float32) * d1_32;
+    }
+    if (d2.has_value() && coeffs.d2_scale != 0.0f) {
+        const auto d2_32 = d2->dtype() == mx::float32 ? *d2 : mx::astype(*d2, mx::float32);
+        out = out + Array(coeffs.d2_scale, mx::float32) * d2_32;
+    }
+    if (unit_noise.has_value() && coeffs.noise_scale > 0.0f) {
+        const auto z32 = unit_noise->dtype() == mx::float32 ? *unit_noise : mx::astype(*unit_noise, mx::float32);
+        out = out + Array(coeffs.noise_scale, mx::float32) * z32;
+    }
+    return out;
+}
+
+} // namespace vf::anima
+
+extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
+                                 char* error, size_t error_cap) noexcept {
+    using namespace vf;
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)req_ptr;
+    (void)receipt_ptr;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return -1;
+#else
+    try {
+        if (!req_ptr || !receipt_ptr) {
+            write_error(error, error_cap, "Null request or receipt pointer");
+            return -1;
+        }
+        mx::set_default_device(mx::Device::gpu);
+        const auto& req = *static_cast<const NativeAnimaRequest*>(req_ptr);
+        auto& receipt = *static_cast<NativeAnimaReceipt*>(receipt_ptr);
+        receipt = NativeAnimaReceipt{};
+
+        if (req.width < 16 || req.width > 4096 || req.height < 16 || req.height > 4096 ||
+            req.width % 16 != 0 || req.height % 16 != 0) {
+            write_error(error, error_cap, "Anima width and height must be multiples of 16 from 16 to 4096");
+            return -1;
+        }
+        if (!req.sigmas || req.sigma_count < 2) {
+            write_error(error, error_cap, "Anima requires at least 2 sigma values");
+            return -1;
+        }
+        if (req.sampler_kind == 1 && !req.er_sde_coeffs) {
+            write_error(error, error_cap, "ER-SDE-3 sampler requires precomputed step coefficients");
+            return -1;
+        }
+        if (!req.pos_qwen_ids || !req.pos_qwen_mask || req.pos_qwen_len == 0 ||
+            !req.pos_t5_ids || !req.pos_t5_mask || req.pos_t5_len == 0) {
+            write_error(error, error_cap, "Anima requires non-empty positive Qwen and T5 token sequences");
+            return -1;
+        }
+        const bool use_cfg = std::fabs(req.cfg_scale - 1.0f) > 1e-6f;
+        if (use_cfg && (!req.neg_qwen_ids || !req.neg_qwen_mask || req.neg_qwen_len == 0 ||
+                        !req.neg_t5_ids || !req.neg_t5_mask || req.neg_t5_len == 0)) {
+            write_error(error, error_cap, "Anima CFG != 1.0 requires non-empty negative token sequences");
+            return -1;
+        }
+
+        const auto t_total_start = std::chrono::steady_clock::now();
+        const bool dump = req.dump_stages_dir && req.dump_stages_dir[0] != '\0';
+        std::unordered_map<std::string, Array> stage_dump;
+
+        if (dump) {
+            std::vector<int32_t> q_ids(req.pos_qwen_len);
+            for (size_t i = 0; i < req.pos_qwen_len; ++i) q_ids[i] = static_cast<int32_t>(req.pos_qwen_ids[i]);
+            std::vector<int32_t> t_ids(req.pos_t5_len);
+            for (size_t i = 0; i < req.pos_t5_len; ++i) t_ids[i] = static_cast<int32_t>(req.pos_t5_ids[i]);
+            stage_dump.emplace("qwen_ids", Array(q_ids.data(), {static_cast<int>(req.pos_qwen_len)}, mx::int32));
+            stage_dump.emplace("t5_ids", Array(t_ids.data(), {static_cast<int>(req.pos_t5_len)}, mx::int32));
+        }
+
+        // Stage 1: Qwen3-0.6B (native checkpoint dtype) + AnimaTextConditioner (FP32) -> unload + fence + clear_cache
+        const auto t_enc_start = std::chrono::steady_clock::now();
+        Array pos_cond(0.0f);
+        Array neg_cond(0.0f);
+        {
+            Array pos_qwen(0.0f);
+            Array neg_qwen(0.0f);
+            {
+                vf::image_text::Qwen3TextConfig qcfg{};
+                qcfg.apply_final_norm = true;
+                Weights qw = vf::image_text::load_qwen3_weights(
+                    req.text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
+                pos_qwen = vf::image_text::encode_qwen3_text(
+                    qw, std::span<const uint32_t>(req.pos_qwen_ids, req.pos_qwen_len), qcfg);
+                if (use_cfg) {
+                    neg_qwen = vf::image_text::encode_qwen3_text(
+                        qw, std::span<const uint32_t>(req.neg_qwen_ids, req.neg_qwen_len), qcfg);
+                    mx::eval(pos_qwen, neg_qwen);
+                } else {
+                    mx::eval(pos_qwen);
+                }
+            }
+            mx::synchronize();
+            mx::clear_cache();
+
+            if (dump) {
+                stage_dump.emplace("qwen_hidden", mx::astype(pos_qwen, mx::float32));
+            }
+
+            const std::filesystem::path cond_path =
+                (req.conditioner && req.conditioner[0] != '\0') ? req.conditioner : req.transformer;
+            ConditionerConfig ccfg{};
+            Weights cw = load_conditioner_weights(cond_path, ccfg);
+            receipt.conditioner_layers = ccfg.num_layers;
+            for (size_t i = 0; i < req.lora_count; ++i) {
+                apply_lora_file(cw, req.lora_paths[i], req.lora_scales[i], LoraDomain::LlmAdapter);
+            }
+            pos_cond = run_conditioner(
+                cw, pos_qwen,
+                std::span<const int32_t>(req.pos_qwen_mask, req.pos_qwen_len),
+                std::span<const uint32_t>(req.pos_t5_ids, req.pos_t5_len),
+                std::span<const int32_t>(req.pos_t5_mask, req.pos_t5_len),
+                ccfg);
+            if (use_cfg) {
+                neg_cond = run_conditioner(
+                    cw, neg_qwen,
+                    std::span<const int32_t>(req.neg_qwen_mask, req.neg_qwen_len),
+                    std::span<const uint32_t>(req.neg_t5_ids, req.neg_t5_len),
+                    std::span<const int32_t>(req.neg_t5_mask, req.neg_t5_len),
+                    ccfg);
+                mx::eval(pos_cond, neg_cond);
+            } else {
+                mx::eval(pos_cond);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        receipt.encode_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_enc_start).count();
+        if (dump) {
+            stage_dump.emplace("conditioner_out", mx::astype(pos_cond, mx::float32));
+        }
+
+        // Stage 2: CosmosTransformer3DModel -> unload + fence + clear_cache
+        const auto t_denoise_start = std::chrono::steady_clock::now();
+        const int lat_h = req.height / 8;
+        const int lat_w = req.width / 8;
+        const size_t num_steps = req.sigma_count - 1;
+        receipt.steps = num_steps;
+
+        Array latents = load_initial_noise(req.noise_file, req.seed, 16, lat_h, lat_w);
+        mx::eval(latents);
+        if (dump) {
+            stage_dump.emplace("initial_noise", latents);
+        }
+
+        {
+            DitConfig dcfg{};
+            Weights dw = load_dit_weights(req.transformer, dcfg);
+            receipt.dit_layers = dcfg.num_layers;
+            for (size_t i = 0; i < req.lora_count; ++i) {
+                apply_lora_file(dw, req.lora_paths[i], req.lora_scales[i], LoraDomain::Dit);
+            }
+
+            const bool use_sink = anima_sink_enabled();
+            const auto pos_kv = precompute_cross_kv(dw, pos_cond, dcfg, use_sink);
+            std::optional<CrossKvCache> neg_kv;
+            if (use_cfg) {
+                neg_kv = precompute_cross_kv(dw, neg_cond, dcfg, use_sink);
+            }
+            const auto rope = build_3d_ntk_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
+
+            std::optional<Array> prev_d1;
+            std::optional<Array> prev_d2;
+            for (size_t k = 0; k < num_steps; ++k) {
+                const float sigma = req.sigmas[k];
+                const float sigma_next = req.sigmas[k + 1];
+                Array vel(0.0f);
+                if (use_cfg) {
+                    auto [v_cond, v_uncond] = dit_forward_pair(
+                        dw, latents, pos_kv, *neg_kv, rope, sigma, dcfg);
+                    vel = v_uncond + Array(req.cfg_scale, mx::float32) * (v_cond - v_uncond);
+                } else {
+                    vel = dit_forward_step(dw, latents, pos_kv, rope, sigma, dcfg);
+                }
+
+                if (req.sampler_kind == 1) {
+                    const auto& step_coeffs = req.er_sde_coeffs[k];
+                    const Array d0 = latents - Array(sigma, mx::float32) * vel;
+                    std::optional<Array> step_noise;
+                    if (step_coeffs.noise_scale > 0.0f) {
+                        uint64_t z_seed = req.seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
+                        z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                        z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
+                        z_seed ^= (z_seed >> 31);
+                        step_noise.emplace(
+                            mx::random::normal(latents.shape(), mx::float32, mx::random::key(z_seed)));
+                    }
+                    latents = er_sde3_step(latents, d0, prev_d1, prev_d2, step_coeffs, step_noise);
+                    mx::eval(vel, d0, latents);
+                    prev_d2 = std::move(prev_d1);
+                    prev_d1 = d0;
+                } else {
+                    latents = euler_step(latents, vel, sigma, sigma_next);
+                    mx::eval(vel, latents);
+                }
+
+                if (dump && k == 0) {
+                    stage_dump.emplace("step_0_velocity", vel);
+                }
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        receipt.denoise_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_denoise_start).count();
+        if (dump) {
+            stage_dump.emplace("final_latent", latents);
+        }
+
+        // Stage 3: z16 QwenImage VAE -> RGB8 PNG -> unload + fence + clear_cache
+        const auto t_dec_start = std::chrono::steady_clock::now();
+        Array rgb8(0.0f);
+        {
+            vf::image_vae16::Qwen16VaeConfig vcfg{};
+            // Decode up to 1024x1024 pixels untiled for global mid-block attention parity
+            // (~624 MiB peak), and enable 256px tiled decoding above 1M pixels (e.g. 2048x2048).
+            const int64_t pixel_count = static_cast<int64_t>(req.width) * static_cast<int64_t>(req.height);
+            vcfg.tile_size = (pixel_count <= 1024LL * 1024LL) ? 0 : 256;
+            vcfg.tile_overlap = 64;
+            vcfg.latents_mean = {
+                -0.7571f, -0.7089f, -0.9113f, 0.1075f,
+                -0.1745f,  0.9653f, -0.1517f, 1.5508f,
+                 0.4134f, -0.0715f,  0.5517f, -0.3632f,
+                -0.1922f, -0.9497f,  0.2503f, -0.2921f,
+            };
+            vcfg.latents_std = {
+                2.8184f, 1.4541f, 2.3275f, 2.6558f,
+                1.2196f, 1.7708f, 2.6052f, 2.0743f,
+                3.2687f, 2.1526f, 2.8652f, 1.5579f,
+                1.6382f, 1.1253f, 2.8251f, 1.9160f,
+            };
+            auto vae = vf::image_vae16::load_qwen16_vae(req.vae, vcfg);
+            const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, latents);
+            const auto x32 = decoded_nchw.dtype() == mx::float32
+                                 ? decoded_nchw
+                                 : mx::astype(decoded_nchw, mx::float32);
+            const auto rgb_hwc = mx::clip(
+                (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f,
+                Array(0.0f), Array(1.0f));
+            rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
+            if (dump) {
+                mx::eval(rgb_hwc, rgb8);
+                stage_dump.emplace("vae_rgb", rgb_hwc);
+            } else {
+                mx::eval(rgb8);
+            }
+        }
+        mx::synchronize();
+        mx::clear_cache();
+        write_png_rgb8(req.output, rgb8);
+        receipt.decode_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_dec_start).count();
+
+        if (dump) {
+            const std::filesystem::path dump_dir(req.dump_stages_dir);
+            std::filesystem::create_directories(dump_dir);
+            mx::save_safetensors((dump_dir / "anima_stages.safetensors").string(), stage_dump);
+        }
+
+        receipt.total_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t_total_start).count();
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception in Anima");
+        return -1;
+    }
+#endif
+}

@@ -1,0 +1,535 @@
+// Synthetic parity suite for the collapsed T=1 z16 AutoencoderKLQwenImage decoder.
+//
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_image_vae_qwen16.cpp \
+//     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -lmlx -lobjc -o target/native_image_vae_qwen16
+//   target/native_image_vae_qwen16
+
+#include "image_vae_qwen16.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::image_vae16;
+
+int failures = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL %s\n", what);
+    } else {
+        std::printf("PASS %s\n", what);
+    }
+}
+
+Array rand_tensor(mx::Shape shape, uint32_t& seed, mx::Dtype dtype, float scale = 0.08f) {
+    auto arr = mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed++));
+    return dtype == mx::float32 ? arr : mx::astype(arr, dtype);
+}
+
+Array rand_gamma(int c, uint32_t& seed, mx::Dtype dtype, mx::Shape shape) {
+    auto arr = 1.0f + mx::random::normal({c}, mx::float32, 0.0f, 0.1f, mx::random::key(seed++));
+    if (dtype != mx::float32) {
+        arr = mx::astype(arr, dtype);
+    }
+    return mx::reshape(arr, shape);
+}
+
+struct DualSchemaMap {
+    std::unordered_map<std::string, Array> diffusers;
+    std::unordered_map<std::string, Array> wan;
+};
+
+void add_pair(DualSchemaMap& m, const std::string& dkey, const std::string& wkey, const Array& val) {
+    m.diffusers.emplace(dkey, val);
+    m.wan.emplace(wkey, val);
+}
+
+void add_resblock(DualSchemaMap& m, const std::string& dpre, const std::string& wpre,
+                  int ic, int oc, uint32_t& seed, mx::Dtype dtype) {
+    add_pair(m, dpre + ".norm1.gamma", wpre + ".residual.0.gamma",
+             rand_gamma(ic, seed, dtype, {ic, 1, 1, 1}));
+    add_pair(m, dpre + ".conv1.weight", wpre + ".residual.2.weight",
+             rand_tensor({oc, ic, 3, 3, 3}, seed, dtype));
+    add_pair(m, dpre + ".conv1.bias", wpre + ".residual.2.bias",
+             rand_tensor({oc}, seed, dtype, 0.03f));
+    add_pair(m, dpre + ".norm2.gamma", wpre + ".residual.3.gamma",
+             rand_gamma(oc, seed, dtype, {oc, 1, 1, 1}));
+    add_pair(m, dpre + ".conv2.weight", wpre + ".residual.6.weight",
+             rand_tensor({oc, oc, 3, 3, 3}, seed, dtype));
+    add_pair(m, dpre + ".conv2.bias", wpre + ".residual.6.bias",
+             rand_tensor({oc}, seed, dtype, 0.03f));
+    if (ic != oc) {
+        add_pair(m, dpre + ".conv_shortcut.weight", wpre + ".shortcut.weight",
+                 rand_tensor({oc, ic, 1, 1, 1}, seed, dtype));
+        add_pair(m, dpre + ".conv_shortcut.bias", wpre + ".shortcut.bias",
+                 rand_tensor({oc}, seed, dtype, 0.03f));
+    }
+}
+
+DualSchemaMap build_synthetic_vae_maps(const Qwen16VaeConfig& cfg, uint32_t seed, mx::Dtype dtype) {
+    DualSchemaMap m;
+    std::vector<int> mults = {
+        cfg.dim_mult[3], cfg.dim_mult[3], cfg.dim_mult[2], cfg.dim_mult[1], cfg.dim_mult[0]};
+    const int d0 = cfg.base_dim * cfg.dim_mult[3];
+
+    // Encoder and quant_conv tensors should be cleanly skipped on load.
+    add_pair(m, "encoder.conv_in.weight", "encoder.conv1.weight",
+             rand_tensor({cfg.base_dim, 3, 3, 3, 3}, seed, dtype));
+    add_pair(m, "quant_conv.weight", "conv1.weight",
+             rand_tensor({cfg.z_dim * 2, cfg.z_dim * 2, 1, 1, 1}, seed, dtype));
+
+    add_pair(m, "post_quant_conv.weight", "conv2.weight",
+             rand_tensor({cfg.z_dim, cfg.z_dim, 1, 1, 1}, seed, dtype));
+    add_pair(m, "post_quant_conv.bias", "conv2.bias",
+             rand_tensor({cfg.z_dim}, seed, dtype, 0.03f));
+
+    add_pair(m, "decoder.conv_in.weight", "decoder.conv1.weight",
+             rand_tensor({d0, cfg.z_dim, 3, 3, 3}, seed, dtype));
+    add_pair(m, "decoder.conv_in.bias", "decoder.conv1.bias",
+             rand_tensor({d0}, seed, dtype, 0.03f));
+
+    add_resblock(m, "decoder.mid_block.resnets.0", "decoder.middle.0", d0, d0, seed, dtype);
+    add_pair(m, "decoder.mid_block.attentions.0.norm.gamma", "decoder.middle.1.norm.gamma",
+             rand_gamma(d0, seed, dtype, {d0, 1, 1}));
+    add_pair(m, "decoder.mid_block.attentions.0.to_qkv.weight", "decoder.middle.1.to_qkv.weight",
+             rand_tensor({3 * d0, d0, 1, 1}, seed, dtype));
+    add_pair(m, "decoder.mid_block.attentions.0.to_qkv.bias", "decoder.middle.1.to_qkv.bias",
+             rand_tensor({3 * d0}, seed, dtype, 0.03f));
+    add_pair(m, "decoder.mid_block.attentions.0.proj.weight", "decoder.middle.1.proj.weight",
+             rand_tensor({d0, d0, 1, 1}, seed, dtype));
+    add_pair(m, "decoder.mid_block.attentions.0.proj.bias", "decoder.middle.1.proj.bias",
+             rand_tensor({d0}, seed, dtype, 0.03f));
+    add_resblock(m, "decoder.mid_block.resnets.1", "decoder.middle.2", d0, d0, seed, dtype);
+
+    const std::array<bool, 3> temporal_up = {true, true, false};
+    int flat_idx = 0;
+    for (int b = 0; b < 4; ++b) {
+        int in_c = cfg.base_dim * mults[static_cast<size_t>(b)];
+        if (b > 0) {
+            in_c /= 2;
+        }
+        const int out_c = cfg.base_dim * mults[static_cast<size_t>(b + 1)];
+        for (int r = 0; r <= cfg.num_res_blocks; ++r) {
+            const int r_in = (r == 0) ? in_c : out_c;
+            add_resblock(m,
+                         "decoder.up_blocks." + std::to_string(b) + ".resnets." + std::to_string(r),
+                         "decoder.upsamples." + std::to_string(flat_idx++),
+                         r_in, out_c, seed, dtype);
+        }
+        if (b < 3) {
+            const std::string dup = "decoder.up_blocks." + std::to_string(b) + ".upsamplers.0";
+            const std::string wup = "decoder.upsamples." + std::to_string(flat_idx++);
+            add_pair(m, dup + ".resample.1.weight", wup + ".resample.1.weight",
+                     rand_tensor({out_c / 2, out_c, 3, 3}, seed, dtype));
+            add_pair(m, dup + ".resample.1.bias", wup + ".resample.1.bias",
+                     rand_tensor({out_c / 2}, seed, dtype, 0.03f));
+            if (temporal_up[static_cast<size_t>(b)]) {
+                add_pair(m, dup + ".time_conv.weight", wup + ".time_conv.weight",
+                         rand_tensor({out_c * 2, out_c, 3, 1, 1}, seed, dtype));
+                add_pair(m, dup + ".time_conv.bias", wup + ".time_conv.bias",
+                         rand_tensor({out_c * 2}, seed, dtype, 0.03f));
+            }
+        }
+    }
+
+    const int final_c = cfg.base_dim * mults[4];
+    add_pair(m, "decoder.norm_out.gamma", "decoder.head.0.gamma",
+             rand_gamma(final_c, seed, dtype, {final_c, 1, 1, 1}));
+    add_pair(m, "decoder.conv_out.weight", "decoder.head.2.weight",
+             rand_tensor({3, final_c, 3, 3, 3}, seed, dtype));
+    add_pair(m, "decoder.conv_out.bias", "decoder.head.2.bias",
+             rand_tensor({3}, seed, dtype, 0.03f));
+    return m;
+}
+
+Array ref_causal_conv3d_nchw_t1(const Array& x_nchw, const std::unordered_map<std::string, Array>& w,
+                                const std::string& prefix, int pad_hw) {
+    const auto& wt = w.at(prefix + ".weight");
+    const int kt = wt.shape(2);
+    // Input as NDHWC [B, T=1, H, W, C].
+    const int b = x_nchw.shape(0);
+    const int c = x_nchw.shape(1);
+    const int h = x_nchw.shape(2);
+    const int width = x_nchw.shape(3);
+    auto x_ndhwc = mx::expand_dims(mx::transpose(x_nchw, {0, 2, 3, 1}), 1);
+    const int front_t = kt == 3 ? 2 : 0;
+    if (front_t > 0 || pad_hw > 0) {
+        x_ndhwc = mx::pad(x_ndhwc, {{0, 0}, {front_t, 0}, {pad_hw, pad_hw}, {pad_hw, pad_hw}, {0, 0}});
+    }
+    const auto wt_odhwc = mx::transpose(wt, {0, 2, 3, 4, 1});
+    auto y = mx::conv3d(x_ndhwc, wt_odhwc, {1, 1, 1}, {0, 0, 0});
+    if (w.contains(prefix + ".bias")) {
+        y = y + w.at(prefix + ".bias");
+    }
+    (void)c;
+    (void)b;
+    (void)h;
+    (void)width;
+    return mx::transpose(mx::squeeze(y, 1), {0, 3, 1, 2});
+}
+
+Array ref_conv2d_nchw(const Array& x_nchw, const std::unordered_map<std::string, Array>& w,
+                      const std::string& prefix, int pad_hw) {
+    const auto& wt = w.at(prefix + ".weight");
+    auto x_nhwc = mx::transpose(x_nchw, {0, 2, 3, 1});
+    auto y = mx::conv2d(x_nhwc, mx::transpose(wt, {0, 2, 3, 1}), {1, 1}, {pad_hw, pad_hw});
+    if (w.contains(prefix + ".bias")) {
+        y = y + w.at(prefix + ".bias");
+    }
+    return mx::transpose(y, {0, 3, 1, 2});
+}
+
+Array ref_rms_norm_nchw(const Array& x_nchw, const std::unordered_map<std::string, Array>& w,
+                        const std::string& gamma_key) {
+    const auto g = mx::reshape(w.at(gamma_key), {w.at(gamma_key).shape(0)});
+    const auto nhwc = mx::transpose(x_nchw, {0, 2, 3, 1});
+    const auto normed = mx::fast::rms_norm(nhwc, g, 1e-12f);
+    return mx::transpose(normed, {0, 3, 1, 2});
+}
+
+Array ref_silu(const Array& x) {
+    return x * mx::sigmoid(x);
+}
+
+Array ref_resblock_3d(const Array& x, const std::unordered_map<std::string, Array>& w,
+                      const std::string& prefix) {
+    const std::string sc = prefix + ".conv_shortcut";
+    const Array res = w.contains(sc + ".weight") ? ref_causal_conv3d_nchw_t1(x, w, sc, 0) : x;
+    auto h = ref_silu(ref_rms_norm_nchw(x, w, prefix + ".norm1.gamma"));
+    h = ref_causal_conv3d_nchw_t1(h, w, prefix + ".conv1", 1);
+    h = ref_silu(ref_rms_norm_nchw(h, w, prefix + ".norm2.gamma"));
+    h = ref_causal_conv3d_nchw_t1(h, w, prefix + ".conv2", 1);
+    return h + res;
+}
+
+Array ref_decode_3d_causal(const std::unordered_map<std::string, Array>& w, const Array& latent_nchw,
+                           const Qwen16VaeConfig& cfg) {
+    const auto dtype = w.at("post_quant_conv.weight").dtype();
+    const Array std_arr(cfg.latents_std.data(), {1, cfg.z_dim, 1, 1}, mx::float32);
+    const Array mean_arr(cfg.latents_mean.data(), {1, cfg.z_dim, 1, 1}, mx::float32);
+    auto z = mx::astype(latent_nchw, mx::float32) * std_arr + mean_arr;
+    if (z.dtype() != dtype) {
+        z = mx::astype(z, dtype);
+    }
+
+    auto x = ref_causal_conv3d_nchw_t1(z, w, "post_quant_conv", 0);
+    x = ref_causal_conv3d_nchw_t1(x, w, "decoder.conv_in", 1);
+    x = ref_resblock_3d(x, w, "decoder.mid_block.resnets.0");
+
+    // Mid attention in NCHW.
+    {
+        const int b = x.shape(0);
+        const int c = x.shape(1);
+        const int h = x.shape(2);
+        const int width = x.shape(3);
+        const int n = h * width;
+        const auto normed = ref_rms_norm_nchw(x, w, "decoder.mid_block.attentions.0.norm.gamma");
+        const auto qkv = ref_conv2d_nchw(normed, w, "decoder.mid_block.attentions.0.to_qkv", 0);
+        const auto qkv_seq = mx::transpose(mx::reshape(qkv, {b, 1, 3 * c, n}), {0, 1, 3, 2});
+        const auto q = mx::slice(qkv_seq, {0, 0, 0, 0}, {b, 1, n, c});
+        const auto k = mx::slice(qkv_seq, {0, 0, 0, c}, {b, 1, n, 2 * c});
+        const auto v = mx::slice(qkv_seq, {0, 0, 0, 2 * c}, {b, 1, n, 3 * c});
+        const auto attn = mx::fast::scaled_dot_product_attention(
+            q, k, v, 1.0f / std::sqrt(static_cast<float>(c)), -1, "");
+        const auto attn_nchw = mx::reshape(mx::transpose(attn, {0, 1, 3, 2}), {b, c, h, width});
+        x = x + ref_conv2d_nchw(attn_nchw, w, "decoder.mid_block.attentions.0.proj", 0);
+    }
+
+    x = ref_resblock_3d(x, w, "decoder.mid_block.resnets.1");
+
+    for (int b = 0; b < 4; ++b) {
+        const std::string up = "decoder.up_blocks." + std::to_string(b);
+        for (int r = 0; r <= cfg.num_res_blocks; ++r) {
+            x = ref_resblock_3d(x, w, up + ".resnets." + std::to_string(r));
+        }
+        if (b < 3) {
+            x = mx::repeat(mx::repeat(x, 2, 2), 2, 3);
+            x = ref_conv2d_nchw(x, w, up + ".upsamplers.0.resample.1", 1);
+        }
+    }
+    x = ref_silu(ref_rms_norm_nchw(x, w, "decoder.norm_out.gamma"));
+    x = ref_causal_conv3d_nchw_t1(x, w, "decoder.conv_out", 1);
+    mx::eval(x);
+    return x;
+}
+
+void test_t1_collapse_and_dual_schema(mx::Dtype dtype, const char* tag) {
+    Qwen16VaeConfig cfg;
+    cfg.base_dim = 8;
+    cfg.z_dim = 16;
+    cfg.tile_size = 0;
+    for (int i = 0; i < 16; ++i) {
+        cfg.latents_mean[static_cast<size_t>(i)] = -0.3f + 0.05f * static_cast<float>(i);
+        cfg.latents_std[static_cast<size_t>(i)] = 1.2f + 0.1f * static_cast<float>(i);
+    }
+
+    const DualSchemaMap maps = build_synthetic_vae_maps(cfg, 1234, dtype);
+    Weights raw_diff;
+    raw_diff.tensors = maps.diffusers;
+    Weights raw_wan;
+    raw_wan.tensors = maps.wan;
+
+    const auto tmp_path = std::filesystem::temp_directory_path() /
+        ("vf_test_qwen16_vae_" + std::string(tag) + "_" + std::to_string(static_cast<long>(getpid())) + ".safetensors");
+    mx::save_safetensors(tmp_path.string(), maps.wan);
+    const Qwen16VaeWeights vae_wan_file = load_qwen16_vae(tmp_path, cfg);
+    std::filesystem::remove(tmp_path);
+
+    const Qwen16VaeWeights vae_diff = load_qwen16_vae_from_weights(raw_diff, cfg);
+    const Qwen16VaeWeights vae_wan_mem = load_qwen16_vae_from_weights(raw_wan, cfg);
+
+    check(!vae_diff.weights.has("encoder.conv_in.weight"), "skip_encoder_diff");
+    check(!vae_wan_file.weights.has("encoder.conv1.weight"), "skip_encoder_wan");
+    check(!vae_diff.weights.has("decoder.up_blocks.0.upsamplers.0.time_conv.weight"), "skip_time_conv_diff");
+    check(!vae_wan_file.weights.has("decoder.up_blocks.0.upsamplers.0.time_conv.weight"), "skip_time_conv_wan");
+    check(vae_diff.weights.get("decoder.conv_in.weight").ndim() == 4, "conv_in_collapsed_to_4d");
+
+    // Non-square 3x5 latent -> 24x40 output.
+    const auto latent = mx::random::normal({1, 16, 3, 5}, mx::float32, 0.0f, 1.0f, mx::random::key(99));
+    const auto out_diff = decode_qwen16_latent(vae_diff, latent);
+    const auto out_wan = decode_qwen16_latent(vae_wan_file, latent);
+    const auto out_wan_mem = decode_qwen16_latent(vae_wan_mem, latent);
+    const auto ref_3d = ref_decode_3d_causal(maps.diffusers, latent, cfg);
+    mx::eval(out_diff, out_wan, out_wan_mem, ref_3d);
+
+    check(out_diff.dtype() == dtype, "preserves_weight_dtype");
+    check(out_diff.shape(2) == 24 && out_diff.shape(3) == 40, "non_square_3x5_output_24x40");
+
+    const mx::Dtype view_type = (dtype == mx::float32) ? mx::uint32 : mx::uint16;
+    const bool collapse_0ulp = mx::array_equal(
+        mx::view(out_diff, view_type), mx::view(ref_3d, view_type)).item<bool>();
+    const bool schema_0ulp = mx::array_equal(
+        mx::view(out_diff, view_type), mx::view(out_wan, view_type)).item<bool>();
+    const bool file_mem_0ulp = mx::array_equal(
+        mx::view(out_wan, view_type), mx::view(out_wan_mem, view_type)).item<bool>();
+
+    check(collapse_0ulp, "t1_2d_collapse_matches_3d_causal_conv3d_at_0_ulp");
+    check(schema_0ulp, "diffusers_vs_wan_schema_0_ulp");
+    check(file_mem_0ulp, "wan_file_vs_memory_0_ulp");
+}
+
+void test_fail_closed_and_conv_norm_out_alias() {
+    Qwen16VaeConfig cfg;
+    cfg.base_dim = 4;
+    DualSchemaMap maps = build_synthetic_vae_maps(cfg, 55, mx::float32);
+
+    // Verify conv_norm_out alias works cleanly.
+    Weights alias_raw;
+    alias_raw.tensors = maps.diffusers;
+    auto norm_w = alias_raw.tensors.at("decoder.norm_out.gamma");
+    alias_raw.tensors.erase("decoder.norm_out.gamma");
+    alias_raw.tensors.emplace("decoder.conv_norm_out.gamma", norm_w);
+    const auto loaded_alias = load_qwen16_vae_from_weights(alias_raw, cfg);
+    check(loaded_alias.weights.has("decoder.norm_out.gamma"), "conv_norm_out_alias_accepted");
+
+    // Verify unknown non-encoder, non-time_conv key throws.
+    Weights bad_raw;
+    bad_raw.tensors = maps.diffusers;
+    bad_raw.tensors.emplace("decoder.unexpected_mystery.weight",
+                            mx::zeros({4, 4}, mx::float32));
+    bool threw = false;
+    try {
+        (void)load_qwen16_vae_from_weights(bad_raw, cfg);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw, "unknown_key_fails_closed");
+}
+
+void test_tiled_256_consistency_and_rgb8() {
+    Qwen16VaeConfig cfg_tiled;
+    cfg_tiled.base_dim = 4;
+    cfg_tiled.tile_size = 256;
+    cfg_tiled.tile_overlap = 64;
+
+    const DualSchemaMap maps = build_synthetic_vae_maps(cfg_tiled, 777, mx::bfloat16);
+    Weights raw;
+    raw.tensors = maps.diffusers;
+    const auto vae_tiled = load_qwen16_vae_from_weights(raw, cfg_tiled);
+
+    auto cfg_untiled = cfg_tiled;
+    cfg_untiled.tile_size = 0;
+    const auto vae_untiled = load_qwen16_vae_from_weights(raw, cfg_untiled);
+
+    // 35x37 latent -> 280x296 px, exercises 2x2 tiled-256 with 64px overlap.
+    const auto latent = mx::random::normal({1, 16, 35, 37}, mx::float32, 0.0f, 1.0f, mx::random::key(314));
+    const auto out_tiled = decode_qwen16_latent(vae_tiled, latent);
+    const auto out_untiled = decode_qwen16_latent(vae_untiled, latent);
+    const auto rgb8 = decode_qwen16_rgb8(vae_tiled, latent);
+    mx::eval(out_tiled, out_untiled, rgb8);
+
+    check(out_tiled.shape(2) == 280 && out_tiled.shape(3) == 296, "tiled_256_shape_280x296");
+    check(mx::all(mx::isfinite(out_tiled)).item<bool>(), "tiled_256_latent_finite");
+    check(rgb8.dtype() == mx::uint8 && rgb8.shape(0) == 280 && rgb8.shape(1) == 296 && rgb8.shape(2) == 3,
+          "rgb8_shape_and_dtype");
+
+    // Verify rgb8 conversion matches independent host formula bit-for-bit on decoded float output.
+    const auto out_f32 = mx::contiguous(mx::transpose(mx::squeeze(mx::astype(out_tiled, mx::float32), 0), {1, 2, 0}));
+    const auto rgb8_host = mx::contiguous(rgb8);
+    mx::eval(out_f32, rgb8_host);
+    const float* src = out_f32.data<float>();
+    const uint8_t* dst = rgb8_host.data<uint8_t>();
+    const size_t n = static_cast<size_t>(280) * 296 * 3;
+    int rgb_mismatches = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const float v = std::clamp((src[i] + 1.0f) * 0.5f, 0.0f, 1.0f);
+        const uint8_t ref = static_cast<uint8_t>(v * 255.0f + 0.5f);
+        if (dst[i] != ref) {
+            ++rgb_mismatches;
+        }
+    }
+    check(rgb_mismatches == 0, "rgb8_gpu_matches_reference_0_ulp");
+
+    // Verify Tiled-256 stitching reproduces explicit per-tile decoding + linear feathering at 0-ULP.
+    {
+        auto cfg_tile_off = cfg_tiled;
+        cfg_tile_off.tile_size = 0;
+        const auto vae_single = load_qwen16_vae_from_weights(raw, cfg_tile_off);
+
+        const int stride_lat = 24;
+        const int tile_lat = 32;
+        const int stride_px = 192;
+        const int overlap_px = 64;
+        std::vector<std::vector<Array>> ref_rows;
+        for (int i = 0; i < 35; i += stride_lat) {
+            const int i_end = std::min(i + tile_lat, 35);
+            std::vector<Array> row;
+            for (int j = 0; j < 37; j += stride_lat) {
+                const int j_end = std::min(j + tile_lat, 37);
+                const auto tz = mx::slice(latent, {0, 0, i, j}, {1, 16, i_end, j_end});
+                auto dec = decode_qwen16_latent(vae_single, tz);
+                mx::eval(dec);
+                row.push_back(std::move(dec));
+                if (j_end == 37) break;
+            }
+            ref_rows.push_back(std::move(row));
+            if (i_end == 35) break;
+        }
+        auto blend_axis_ref = [](const Array& a, const Array& b, int ov, int axis) {
+            const int ext = std::min({a.shape(axis), b.shape(axis), ov});
+            std::vector<float> wa(static_cast<size_t>(ext)), wb(static_cast<size_t>(ext));
+            for (int k = 0; k < ext; ++k) {
+                const float t = static_cast<float>(k) / static_cast<float>(ext);
+                wa[static_cast<size_t>(k)] = 1.0f - t;
+                wb[static_cast<size_t>(k)] = t;
+            }
+            const mx::Shape ws = axis == 2 ? mx::Shape{1, 1, ext, 1} : mx::Shape{1, 1, 1, ext};
+            const auto sa = axis == 2 ? mx::slice(a, {0, 0, a.shape(2) - ext, 0}, a.shape())
+                                      : mx::slice(a, {0, 0, 0, a.shape(3) - ext}, a.shape());
+            const auto sb = axis == 2 ? mx::slice(b, {0, 0, 0, 0}, {1, 3, ext, b.shape(3)})
+                                      : mx::slice(b, {0, 0, 0, 0}, {1, 3, b.shape(2), ext});
+            auto bl = mx::astype(mx::astype(sa, mx::float32) * Array(wa.data(), ws, mx::float32) +
+                                 mx::astype(sb, mx::float32) * Array(wb.data(), ws, mx::float32),
+                                 b.dtype());
+            if (ext == b.shape(axis)) {
+                return bl;
+            }
+            const auto rest = axis == 2 ? mx::slice(b, {0, 0, ext, 0}, b.shape())
+                                        : mx::slice(b, {0, 0, 0, ext}, b.shape());
+            return mx::concatenate({bl, rest}, axis);
+        };
+        std::vector<Array> r_rows;
+        for (size_t i = 0; i < ref_rows.size(); ++i) {
+            const bool last_row = (i + 1 == ref_rows.size());
+            std::vector<Array> r_cols;
+            for (size_t j = 0; j < ref_rows[i].size(); ++j) {
+                const bool last_col = (j + 1 == ref_rows[i].size());
+                Array t = ref_rows[i][j];
+                if (i > 0) t = blend_axis_ref(ref_rows[i - 1][j], t, overlap_px, 2);
+                if (j > 0) t = blend_axis_ref(ref_rows[i][j - 1], t, overlap_px, 3);
+                ref_rows[i][j] = t;
+                const int kh = last_row ? t.shape(2) : std::min(t.shape(2), stride_px);
+                const int kw = last_col ? t.shape(3) : std::min(t.shape(3), stride_px);
+                r_cols.push_back(mx::slice(t, {0, 0, 0, 0}, {1, 3, kh, kw}));
+            }
+            r_rows.push_back(mx::concatenate(r_cols, 3));
+        }
+        const auto ref_stitched = mx::concatenate(r_rows, 2);
+        mx::eval(ref_stitched);
+        const bool stitch_0ulp = mx::array_equal(
+            mx::view(out_tiled, mx::uint16), mx::view(ref_stitched, mx::uint16)).item<bool>();
+        check(stitch_0ulp, "tiled_256_stitch_matches_reference_0_ulp");
+    }
+
+    // Verify QwenImageRMS_norm channel-only normalization has zero global-stats drift outside
+    // the Conv receptive field (interior [0..64, 0..64] of 280x296 when attention proj is zeroed).
+    DualSchemaMap local_maps = build_synthetic_vae_maps(cfg_tiled, 888, mx::float32);
+    local_maps.diffusers.insert_or_assign("decoder.mid_block.attentions.0.proj.weight",
+                                          mx::zeros({16, 16, 1, 1}, mx::float32));
+    local_maps.diffusers.insert_or_assign("decoder.mid_block.attentions.0.proj.bias",
+                                          mx::zeros({16}, mx::float32));
+    Weights local_raw;
+    local_raw.tensors = local_maps.diffusers;
+
+    Qwen16VaeConfig local_untiled_cfg = cfg_tiled;
+    local_untiled_cfg.tile_size = 0;
+
+    const auto vae_lt = load_qwen16_vae_from_weights(local_raw, cfg_tiled);
+    const auto vae_lu = load_qwen16_vae_from_weights(local_raw, local_untiled_cfg);
+    const auto lt_out = decode_qwen16_latent(vae_lt, latent);
+    const auto lu_out = decode_qwen16_latent(vae_lu, latent);
+    mx::eval(lt_out, lu_out);
+
+    const auto diff = mx::abs(lt_out - lu_out);
+    const float max_interior_diff = mx::max(
+        mx::slice(diff, {0, 0, 0, 0}, {1, 3, 64, 64})).item<float>();
+    std::printf("tiled_256_local max_interior_diff=%.3e\n", max_interior_diff);
+    check(max_interior_diff < 1e-5f, "tiled_256_interior_matches_untiled_rmsnorm_seam_free");
+    check(mx::all(mx::isfinite(lt_out)).item<bool>(), "tiled_local_finite");
+
+    // Verify zero tail-sliver regression on 50x50 latent (400x400 px) where naive
+    // stepping without break on i_end==h_lat would spawn a 2-latent (16px) tail sliver.
+    const auto lat_400 = mx::random::normal({1, 16, 50, 50}, mx::float32, 0.0f, 1.0f, mx::random::key(400));
+    const auto out_400 = decode_qwen16_latent(vae_lt, lat_400);
+    const auto out_400_untiled = decode_qwen16_latent(vae_lu, lat_400);
+    mx::eval(out_400, out_400_untiled);
+    check(out_400.shape(2) == 400 && out_400.shape(3) == 400, "tiled_400x400_no_tail_sliver_shape");
+    const auto diff_400 = mx::abs(out_400 - out_400_untiled);
+    // Bottom-right corner inside the last full 208px tile must stay close to untiled output.
+    const float br_diff = mx::max(mx::slice(diff_400, {0, 0, 384, 384}, {1, 3, 400, 400})).item<float>();
+    check(br_diff < 1e-4f, "tiled_400x400_bottom_right_no_sliver_drift");
+
+    // Verify non-finite latents fail closed in both untiled and tiled paths.
+    const auto nan_small = mx::full({1, 16, 4, 4}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+    bool nan_untiled_threw = false;
+    try {
+        (void)decode_qwen16_latent(vae_lu, nan_small);
+    } catch (const std::runtime_error&) {
+        nan_untiled_threw = true;
+    }
+    check(nan_untiled_threw, "nan_latent_untiled_fails_closed");
+
+    const auto nan_tiled = mx::full({1, 16, 35, 35}, std::numeric_limits<float>::quiet_NaN(), mx::float32);
+    bool nan_tiled_threw = false;
+    try {
+        (void)decode_qwen16_rgb8(vae_lt, nan_tiled);
+    } catch (const std::runtime_error&) {
+        nan_tiled_threw = true;
+    }
+    check(nan_tiled_threw, "nan_latent_tiled_rgb8_fails_closed");
+}
+
+} // namespace
+
+int main() {
+    test_t1_collapse_and_dual_schema(mx::bfloat16, "bf16");
+    test_t1_collapse_and_dual_schema(mx::float32, "f32");
+    test_fail_closed_and_conv_norm_out_alias();
+    test_tiled_256_consistency_and_rgb8();
+    return failures == 0 ? 0 : 1;
+}

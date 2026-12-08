@@ -62,6 +62,7 @@ deterministic canonical execution (`TF32`/`FP32` on `MOSS-Image`) without
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
 | MiniMax-H3-Image | Image generation | 1024 × 1024 | Text to image | Official Diffusers `BF16` transformer and 50-layer Qwen3-VL encoder, `FP32` ViT-VAE |
+| Anima (Base, Turbo, 2.9B) | Image generation | 1024 × 1024 | Text to image | Official Diffusers or single-file `BF16` Cosmos DiT (28 or 40 layers) + Qwen3-0.6B + conditioner, `BF16`/`FP32` z16 VAE, dual-domain `LoRA` |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
 
 Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (including regional and commercial or hosted-service restrictions), and Vesperforge does not distribute model weights (see the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
@@ -315,9 +316,14 @@ reads them and in [`docs/`](docs).
 ./target/release/vesperforge-image --model-root /path/to/models/MiniMax-H3-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --seed 42 --output h3_sphere.png
+
+./target/release/vesperforge-image --model-root /path/to/models/Anima-Base-v1.0-Diffusers \
+  --prompt 'A serene sunlit anime courtyard with cherry blossoms.' \
+  --width 1024 --height 1024 --steps 30 --cfg 4 --shift 3 --sampler er_sde \
+  --seed 42 --output anima_courtyard.png
 ```
 
-`vesperforge-image` detects `MOSS-Image` and `MiniMax-H3-Image` automatically
+`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image` and `Anima` automatically
 from `--model-root` or explicit component paths. A `MOSS-Image` root holds
 `DiffusionModels/moss_image_sft_bf16.safetensors`,
 `DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json`,
@@ -327,8 +333,15 @@ from `--model-root` or explicit component paths. A `MOSS-Image` root holds
 runs staged 6-step PDD inference with 256px tiled ViT-VAE decoding (tested at
 `1024 × 1024` and non-square `1280 × 768` against the Diffusers BF16 reference
 with matching composition and geometry, accepting multiples of 32 from 32 to
-4096). `--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override
-single components. For `MOSS-Image`, `--precision auto` (default) uses single-copy prescaled `FP16`
+4096). An `Anima` root accepts either the official 7-directory Diffusers layout
+(`text_encoder/`, `text_conditioner/`, `transformer/`, `vae/`, `tokenizer/`,
+`t5_tokenizer/`) or single-file `.safetensors` checkpoints (`net.*` or
+`model.diffusion_model.*`, including 28-layer Base/Turbo and 40-layer 2.9B
+variants) with `--t5-tokenizer`, `--schedule simple|linspace`,
+`--sampler euler|er_sde`, and dual-domain `--lora path[:scale]` adapters
+targeting both DiT blocks and `llm_adapter`. `--transformer`, `--text-encoder`,
+`--tokenizer`, `--t5-tokenizer` and `--vae` override single components. For
+`MOSS-Image`, `--precision auto` (default) uses single-copy prescaled `FP16`
 denoising (pass `--precision exact` for full `TF32`/`FP32` weights), `--sampler euler`
 (default, 50 steps) keeps exact Euler integration, while `--sampler unipc` selects a UniPC-style
 second-order predictor-corrector (30 steps recommended, with trajectories that
@@ -338,9 +351,9 @@ differ from 50-step Euler). `--queue jobs.json` renders a list of
 (`0 ULP` pristine restoration between variant swaps, encoding text before
 loading DiT weights to lower peak memory). `--noise` injects a
 float32 initial noise tensor for reference parity comparisons,
-`--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image`, and
+`--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image` and `Anima`, and
 `--dry-run` prints token IDs and the sigma schedule. `vesperforge-serve` image
-jobs currently serve `MOSS-Image` only.
+jobs currently serve `MOSS-Image` (with bounded conditioning reuse) only.
 
 ### Super-resolution (`vesperforge-upscale`)
 

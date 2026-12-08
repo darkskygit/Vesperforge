@@ -9,10 +9,17 @@ use std::{env, fs};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokenizers::Tokenizer;
+use vesperforge::anima::{
+    ANIMA_DEFAULT_SHIFT, AnimaLoraSpec, AnimaRequest, encode_anima_prompt, generate_anima_image,
+    load_anima_tokenizer,
+};
 use vesperforge::h3_cond::tokenize_h3_prompt_from_path;
 use vesperforge::h3_image::{
-    H3_PDD_SIGMAS, H3ImageRequest, ImageModelKind, detect_image_checkpoint, generate_h3_image,
-    h3_pdd_schedule, resolve_h3_paths,
+    H3_PDD_SIGMAS, H3ImageRequest, generate_h3_image, h3_pdd_schedule, resolve_h3_paths,
+};
+use vesperforge::image_flow::{FlowSampler, FlowSchedule, static_shift_sigmas};
+use vesperforge::image_manifest::{
+    ImageModelKind, detect_image_checkpoint_with_components, resolve_anima_paths,
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
@@ -27,39 +34,62 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HELP: &str =
     "Usage: vesperforge-image --prompt TEXT (--output IMAGE.png | --queue FILE) [OPTIONS]
 
-Auto-detects MOSS-Image and MiniMax-H3-Image checkpoints from --model-root or
-component paths.
+Auto-detects MOSS-Image, MiniMax-H3-Image and Anima checkpoints from --model-root
+or component paths.
 
-  --model-root DIR     Model root directory (default: ~/models/MOSS-Image)
-  --transformer PATH   Denoiser weights file (MOSS) or Diffusers transformer dir (H3-Image)
-  --text-encoder PATH  Text encoder file (MOSS) or Diffusers text_encoder dir (H3-Image)
-  --vae PATH           VAE weights file (MOSS) or Diffusers vae dir (H3-Image)
+  --model-root PATH    Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
+  --transformer PATH   Denoiser weights file (MOSS, Anima) or Diffusers transformer dir (H3, Anima)
+  --text-encoder PATH  Text encoder file (MOSS, Anima) or Diffusers text_encoder dir (H3, Anima)
+  --vae PATH           VAE weights file (MOSS, Anima) or Diffusers vae dir (H3, Anima)
   --tokenizer PATH     Tokenizer JSON file or tokenizer directory
+  --t5-tokenizer PATH  T5 tokenizer.json file or t5_tokenizer directory (Anima)
   --prompt TEXT        Prompt text
-  --negative TEXT      Negative prompt for MOSS-Image (default: empty)
-  --width N            Width in pixels (multiple of 16 for MOSS, 32 for H3-Image, default: 1024)
-  --height N           Height in pixels (multiple of 16 for MOSS, 32 for H3-Image, default: 1024)
-  --steps N            Denoising steps for MOSS-Image (default: 50, H3-Image uses 6-step PDD)
-  --sampler NAME       Sampler for MOSS-Image: euler (default) or unipc
-  --cfg N              Classifier-free guidance for MOSS-Image (default: 3)
-  --shift N            Flow shift for MOSS-Image (default: 5)
+  --negative TEXT      Negative prompt for MOSS-Image and Anima (default: empty)
+  --width N            Width in pixels (multiple of 16 for MOSS/Anima, 32 for H3, default: 1024)
+  --height N           Height in pixels (multiple of 16 for MOSS/Anima, 32 for H3, default: 1024)
+  --steps N            Denoising steps (default: 50 for MOSS, 30 for Anima, H3 uses 6-step PDD)
+  --sampler NAME       Sampler: euler (default), unipc (MOSS-Image), or er_sde (Anima)
+  --schedule NAME      Flow sigma schedule for Anima: simple (default) or linspace
+  --cfg N              Classifier-free guidance (default: 3 for MOSS, 4 for Anima)
+  --shift N            Flow shift (default: 5 for MOSS, 3 for Anima)
   --seed N             Native noise seed (default: 42)
   --sigmas LIST        Custom comma-separated sigma schedule from 1.0 to 0.0 (MOSS-Image)
   --noise FILE         Use a float32 noise tensor (.safetensors or raw f32 binary)
   --dump FILE          Save MOSS-Image intermediate tensors
-  --dump-stages DIR    Save MiniMax-H3-Image per-stage tensors for parity verification
+  --dump-stages DIR    Save MiniMax-H3-Image or Anima per-stage tensors for parity verification
   --queue FILE         Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
   --moss-route ROUTE   Select sequential, paired or paired-precast (MOSS-Image)
   --precision MODE     auto (default, prescaled FP16 on MOSS-Image), exact, or fast
   --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
   --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
   --fast-cache-delta N  Opt in to experimental Newton step cache when RMS delta <= N (fast only)
-  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter in FP32 (MOSS-Image, repeatable)
+  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter (MOSS-Image and Anima, repeatable)
   --lora-strict        Fail on any unknown or unsupported LoRA tensor key (default)
   --skip-uncond-layer N  Skip one zero-based denoiser block in the negative pass (MOSS-Image)
   --dry-run            Validate options and return token IDs plus the sigma schedule
   -h, --help           Print this help
 ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliSampler {
+    Euler,
+    UniPc,
+    ErSde3,
+}
+
+impl CliSampler {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "euler" => Ok(Self::Euler),
+            "unipc" => Ok(Self::UniPc),
+            "er_sde" | "er-sde" | "er_sde_3" | "er-sde-3" | "ersde3" => Ok(Self::ErSde3),
+            _ => Err(format!(
+                "Unknown sampler `{raw}` (use euler, unipc for MOSS-Image, or er_sde for Anima)"
+            )
+            .into()),
+        }
+    }
+}
 
 #[derive(Default)]
 struct Options {
@@ -67,6 +97,7 @@ struct Options {
     transformer: Option<PathBuf>,
     text_encoder: Option<PathBuf>,
     tokenizer: Option<PathBuf>,
+    t5_tokenizer: Option<PathBuf>,
     vae: Option<PathBuf>,
     output: Option<PathBuf>,
     queue: Option<PathBuf>,
@@ -84,7 +115,8 @@ struct Options {
     skip: Option<i32>,
     route: Option<DenoiseRoute>,
     precision: Option<DenoisePrecision>,
-    sampler: Option<MossSampler>,
+    sampler: Option<CliSampler>,
+    schedule: Option<FlowSchedule>,
     fp32_edge_steps: Option<usize>,
     cache_delta: Option<f32>,
     experimental_d1c: bool,
@@ -150,6 +182,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             "--transformer" => options.transformer = Some(PathBuf::from(value()?)),
             "--text-encoder" => options.text_encoder = Some(PathBuf::from(value()?)),
             "--tokenizer" => options.tokenizer = Some(PathBuf::from(value()?)),
+            "--t5-tokenizer" => options.t5_tokenizer = Some(PathBuf::from(value()?)),
             "--vae" => options.vae = Some(PathBuf::from(value()?)),
             "--output" => options.output = Some(PathBuf::from(value()?)),
             "--queue" => options.queue = Some(PathBuf::from(value()?)),
@@ -185,7 +218,13 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
                     _ => return Err("Use exact, auto or fast for --precision.".into()),
                 });
             }
-            "--sampler" => options.sampler = Some(MossSampler::parse(&text()?)?),
+            "--sampler" => options.sampler = Some(CliSampler::parse(&text()?)?),
+            "--schedule" => {
+                options.schedule = Some(
+                    FlowSchedule::parse(&text()?)
+                        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?,
+                );
+            }
             "--d1c-fp32-edge-steps" => options.fp32_edge_steps = Some(text()?.parse()?),
             "--fast-cache-delta" => options.cache_delta = Some(text()?.parse()?),
             "--experimental-d1c-bf16" => options.experimental_d1c = true,
@@ -306,6 +345,8 @@ fn validate_h3_options(options: &Options) -> Result<()> {
         ("--negative", options.negative.is_some()),
         ("--precision", options.precision.is_some()),
         ("--sampler", options.sampler.is_some()),
+        ("--schedule", options.schedule.is_some()),
+        ("--t5-tokenizer", options.t5_tokenizer.is_some()),
         ("--moss-route", options.route.is_some()),
         ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
@@ -324,8 +365,191 @@ fn validate_h3_options(options: &Options) -> Result<()> {
 
 fn validate_moss_options(options: &Options) -> Result<()> {
     if options.dump_stages.is_some() {
-        return Err("--dump-stages is only supported for MiniMax-H3-Image".into());
+        return Err("--dump-stages is not supported for MOSS-Image".into());
     }
+    if options.t5_tokenizer.is_some() {
+        return Err("--t5-tokenizer is only supported for Anima".into());
+    }
+    if options.schedule.is_some() {
+        return Err("--schedule is only supported for Anima".into());
+    }
+    if options.sampler == Some(CliSampler::ErSde3) {
+        return Err("--sampler er_sde is only supported for Anima".into());
+    }
+    Ok(())
+}
+
+fn validate_anima_options(options: &Options) -> Result<()> {
+    let unsupported: &[(&str, bool)] = &[
+        ("--queue", options.queue.is_some()),
+        ("--precision", options.precision.is_some()),
+        ("--moss-route", options.route.is_some()),
+        ("--skip-uncond-layer", options.skip.is_some()),
+        ("--dump", options.dump.is_some()),
+        ("--experimental-d1c-bf16", options.experimental_d1c),
+        ("--d1c-fp32-edge-steps", options.fp32_edge_steps.is_some()),
+        ("--fast-cache-delta", options.cache_delta.is_some()),
+        ("--sigmas", options.sigmas_override.is_some()),
+    ];
+    for &(flag, present) in unsupported {
+        if present {
+            return Err(format!("{flag} is not supported for Anima").into());
+        }
+    }
+    if options.sampler == Some(CliSampler::UniPc) {
+        return Err("--sampler unipc is only supported for MOSS-Image".into());
+    }
+    Ok(())
+}
+
+fn run_anima_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
+    validate_anima_options(&options)?;
+    let width = options.width.unwrap_or(1024);
+    let height = options.height.unwrap_or(1024);
+    let steps = options.steps.unwrap_or(30);
+    let cfg = options.cfg.unwrap_or(4.0);
+    let shift = options.shift.unwrap_or(ANIMA_DEFAULT_SHIFT);
+    let seed = options.seed.unwrap_or(42);
+    let schedule = options.schedule.unwrap_or(FlowSchedule::Simple);
+    let sampler = match options.sampler.unwrap_or(CliSampler::Euler) {
+        CliSampler::Euler => FlowSampler::Euler,
+        CliSampler::ErSde3 => FlowSampler::ErSde3,
+        CliSampler::UniPc => {
+            return Err("--sampler unipc is only supported for MOSS-Image".into());
+        }
+    };
+    if [width, height]
+        .into_iter()
+        .any(|n| !(16..=4096).contains(&n) || n % 16 != 0)
+    {
+        return Err("Anima width and height must be multiples of 16 from 16 to 4096".into());
+    }
+    if steps == 0 || !shift.is_finite() || shift <= 0.0 || !cfg.is_finite() || cfg < 0.0 {
+        return Err("Require positive steps and shift and a finite nonnegative CFG".into());
+    }
+
+    let sigmas = static_shift_sigmas(steps, shift, schedule)
+        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
+    let resolved = resolve_anima_paths(
+        root,
+        options.transformer.as_deref(),
+        options.text_encoder.as_deref(),
+        options.vae.as_deref(),
+        options.tokenizer.as_deref(),
+        options.t5_tokenizer.as_deref(),
+    )
+    .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
+    let layout = if resolved.is_diffusers_layout {
+        "diffusers"
+    } else {
+        "single_file"
+    };
+    let negative = options.negative.as_deref().unwrap_or("");
+    let _ = options.lora_strict;
+    let loras: Vec<AnimaLoraSpec> = options
+        .loras
+        .iter()
+        .map(|l| {
+            let path = PathBuf::from(&l.path);
+            if !path.is_file() {
+                return Err(format!("Missing Anima LoRA file {}", path.display()).into());
+            }
+            Ok(AnimaLoraSpec {
+                path,
+                scale: l.scale,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let lora_json: Vec<Value> = options
+        .loras
+        .iter()
+        .map(|l| json!({"path": l.path, "scale": l.scale}))
+        .collect();
+
+    if options.dry_run {
+        let qwen_tok = load_anima_tokenizer(&resolved.qwen_tokenizer, "Qwen3")?;
+        let t5_tok = load_anima_tokenizer(&resolved.t5_tokenizer, "T5")?;
+        let pos = encode_anima_prompt(&qwen_tok, &t5_tok, prompt)?;
+        let neg = if (cfg - 1.0).abs() > 1e-6 {
+            Some(encode_anima_prompt(&qwen_tok, &t5_tok, negative)?)
+        } else {
+            None
+        };
+        let result = json!({
+            "model": ImageModelKind::Anima.as_str(),
+            "layout": layout,
+            "lifecycle": "staged",
+            "positive_qwen_ids": pos.qwen_ids,
+            "positive_t5_ids": pos.t5_ids,
+            "negative_qwen_ids": neg.as_ref().map(|n| &n.qwen_ids),
+            "negative_t5_ids": neg.as_ref().map(|n| &n.t5_ids),
+            "sigmas": sigmas,
+            "steps": steps,
+            "sampler": sampler.as_str(),
+            "schedule": schedule.as_str(),
+            "width": width,
+            "height": height,
+            "cfg": cfg,
+            "shift": shift,
+            "seed": seed,
+            "loras": lora_json,
+        });
+        println!("{result}");
+        return Ok(());
+    }
+
+    let output = options
+        .output
+        .as_ref()
+        .ok_or("Pass a PNG path with --output")?;
+    if let Some(noise) = &options.noise {
+        if !noise.is_file() {
+            return Err(format!("Missing noise file {}", noise.display()).into());
+        }
+    }
+
+    let req = AnimaRequest {
+        paths: &resolved,
+        prompt,
+        negative_prompt: negative,
+        output,
+        noise_file: options.noise.as_deref(),
+        dump_stages_dir: options.dump_stages.as_deref(),
+        loras: &loras,
+        sampler,
+        schedule,
+        steps,
+        cfg_scale: cfg,
+        shift,
+        width,
+        height,
+        seed,
+    };
+    let receipt = generate_anima_image(&req)?;
+    let result = json!({
+        "model": ImageModelKind::Anima.as_str(),
+        "layout": layout,
+        "lifecycle": "staged",
+        "output": output,
+        "width": width,
+        "height": height,
+        "steps": receipt.steps,
+        "sampler": sampler.as_str(),
+        "schedule": schedule.as_str(),
+        "cfg": cfg,
+        "shift": shift,
+        "seed": seed,
+        "dit_layers": receipt.dit_layers,
+        "conditioner_layers": receipt.conditioner_layers,
+        "seconds": receipt.total_seconds,
+        "encode_seconds": receipt.encode_seconds,
+        "denoise_seconds": receipt.denoise_seconds,
+        "decode_seconds": receipt.decode_seconds,
+        "noise": options.noise,
+        "dump_stages": options.dump_stages,
+        "loras": lora_json,
+    });
+    println!("{result}");
     Ok(())
 }
 
@@ -449,13 +673,20 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "--fast-cache-delta requires fast precision and a finite nonnegative value".into(),
         );
     }
+    let moss_sampler = match options.sampler.unwrap_or(CliSampler::Euler) {
+        CliSampler::Euler => MossSampler::Euler,
+        CliSampler::UniPc => MossSampler::UniPc,
+        CliSampler::ErSde3 => {
+            return Err("--sampler er_sde is only supported for Anima".into());
+        }
+    };
     let denoise = DenoiseOptions {
         route: options.route.unwrap_or(DenoiseRoute::Environment),
         precision,
         fp32_edge_steps,
         cache_delta: options.cache_delta,
         experimental_d1c: options.experimental_d1c || options.cache_delta.is_some(),
-        sampler: options.sampler.unwrap_or(MossSampler::Euler),
+        sampler: moss_sampler,
     };
 
     let tokenizer = resolve_moss_tokenizer_path(options.tokenizer, root);
@@ -629,9 +860,12 @@ fn resolve_moss_tokenizer_path(explicit: Option<PathBuf>, root: &Path) -> PathBu
 fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {
     match explicit {
         Some(root) => {
-            if !root.is_dir() {
+            if !root.exists() {
+                return Err(format!("Model root does not exist: {}", root.display()).into());
+            }
+            if !root.is_dir() && !root.is_file() {
                 return Err(format!(
-                    "Model root does not exist or is not a directory: {}",
+                    "Model root is neither a file nor a directory: {}",
                     root.display()
                 )
                 .into());
@@ -652,16 +886,35 @@ fn run(options: Options) -> Result<()> {
         .filter(|p| !p.trim().is_empty())
         .ok_or("Pass text with --prompt")?
         .to_owned();
+    let explicit_root = options.root.is_some();
     let root = resolve_model_root(options.root.as_deref())?;
-    let kind = detect_image_checkpoint(
+    let kind = match detect_image_checkpoint_with_components(
         &root,
         options.transformer.as_deref(),
         options.text_encoder.as_deref(),
         options.vae.as_deref(),
-    );
+    ) {
+        Ok(kind) => kind,
+        Err(err) => {
+            let allow_implicit_moss = !explicit_root
+                && options.t5_tokenizer.is_none()
+                && options.schedule.is_none()
+                && options.sampler != Some(CliSampler::ErSde3)
+                && (options.dry_run
+                    || (options.transformer.is_some()
+                        && options.text_encoder.is_some()
+                        && options.vae.is_some()));
+            if allow_implicit_moss {
+                ImageModelKind::MossImage
+            } else {
+                return Err(err.into());
+            }
+        }
+    };
     match kind {
         ImageModelKind::MinimaxH3Image => run_h3_image(options, &root, &prompt),
         ImageModelKind::MossImage => run_moss_image(options, &root, &prompt),
+        ImageModelKind::Anima => run_anima_image(options, &root, &prompt),
     }
 }
 
@@ -806,6 +1059,9 @@ mod tests {
             &["--precision", "exact"],
             &["--sampler", "unipc"],
             &["--sampler", "euler"],
+            &["--sampler", "er_sde"],
+            &["--schedule", "simple"],
+            &["--t5-tokenizer", "t5.json"],
             &["--moss-route", "paired"],
             &["--skip-uncond-layer", "22"],
             &["--dump", "x.st"],
@@ -874,17 +1130,27 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(unipc.sampler, Some(MossSampler::UniPc));
+        assert_eq!(unipc.sampler, Some(CliSampler::UniPc));
 
         let euler = parse(
             ["--prompt", "test", "--output", "out.png", "--sampler", "EULER"].map(OsString::from),
         )
         .unwrap()
         .unwrap();
-        assert_eq!(euler.sampler, Some(MossSampler::Euler));
+        assert_eq!(euler.sampler, Some(CliSampler::Euler));
+
+        let ersde = parse(
+            ["--prompt", "test", "--output", "out.png", "--sampler", "er_sde"].map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ersde.sampler, Some(CliSampler::ErSde3));
 
         assert!(
             parse(["--prompt", "test", "--sampler", "dpmpp"].map(OsString::from)).is_err()
+        );
+        assert!(
+            parse(["--prompt", "test", "--schedule", "karras"].map(OsString::from)).is_err()
         );
         assert!(parse(["--prompt", "test", "--sigmas", ""].map(OsString::from)).is_err());
         assert!(
@@ -894,5 +1160,80 @@ mod tests {
         assert!(
             parse(["--prompt", "test", "--sigmas", "1.0,-0.2,0.0"].map(OsString::from)).is_err()
         );
+    }
+
+    #[test]
+    fn parses_anima_flags_and_rejects_cross_model_flags() {
+        let opts = parse(
+            [
+                "--model-root",
+                "/tmp/Anima-Base-v1.0-Diffusers",
+                "--t5-tokenizer",
+                "/tmp/t5_tokenizer/tokenizer.json",
+                "--prompt",
+                "anime sky",
+                "--negative",
+                "blurry",
+                "--steps",
+                "10",
+                "--cfg",
+                "4.0",
+                "--shift",
+                "3.0",
+                "--sampler",
+                "er_sde",
+                "--schedule",
+                "linspace",
+                "--lora",
+                "turbo.safetensors:0.8",
+                "--dump-stages",
+                "/tmp/anima-stages",
+                "--output",
+                "out.png",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.sampler, Some(CliSampler::ErSde3));
+        assert_eq!(opts.schedule, Some(FlowSchedule::Linspace));
+        assert_eq!(
+            opts.t5_tokenizer.as_deref(),
+            Some(Path::new("/tmp/t5_tokenizer/tokenizer.json"))
+        );
+        assert!(validate_anima_options(&opts).is_ok());
+        assert!(validate_moss_options(&opts).is_err());
+        assert!(validate_h3_options(&opts).is_err());
+
+        let rejected_anima_cases: &[&[&str]] = &[
+            &["--queue", "jobs.json"],
+            &["--precision", "fast"],
+            &["--sampler", "unipc"],
+            &["--moss-route", "paired"],
+            &["--skip-uncond-layer", "5"],
+            &["--dump", "x.st"],
+            &["--experimental-d1c-bf16"],
+            &["--d1c-fp32-edge-steps", "2"],
+            &["--fast-cache-delta", "0.05"],
+            &["--sigmas", "1.0,0.5,0.0"],
+        ];
+        for extra in rejected_anima_cases {
+            let mut argv: Vec<OsString> = vec!["--prompt".into(), "test".into()];
+            argv.extend(extra.iter().map(OsString::from));
+            let parsed = parse(argv).unwrap().unwrap();
+            assert!(
+                validate_anima_options(&parsed).is_err(),
+                "expected Anima to reject {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_file_model_root_is_accepted() {
+        let path = env::temp_dir().join(format!("vf-single-root-{}.safetensors", std::process::id()));
+        fs::write(&path, b"stub").unwrap();
+        let resolved = resolve_model_root(Some(&path)).unwrap();
+        assert_eq!(resolved, path);
+        let _ = fs::remove_file(&path);
     }
 }

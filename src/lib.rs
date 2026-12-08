@@ -1,3 +1,4 @@
+pub mod anima;
 pub mod bench_memory;
 pub mod context_store;
 pub mod deepseek41_engram;
@@ -11,7 +12,9 @@ pub mod governor;
 pub mod grammar;
 pub mod h3_cond;
 pub mod h3_image;
+pub mod image_flow;
 pub mod image_job;
+pub mod image_manifest;
 pub mod load_policy;
 mod mapped_safetensors;
 pub mod moss;

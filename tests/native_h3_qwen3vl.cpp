@@ -2,7 +2,7 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_h3_qwen3vl.cpp \
-//     native/h3_qwen3vl.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     native/h3_qwen3vl.cpp native/image_text_encoder.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
 //     -lmlx -lobjc -o target/native_h3_qwen3vl
 //   target/native_h3_qwen3vl
 //

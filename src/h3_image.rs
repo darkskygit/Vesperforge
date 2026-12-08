@@ -30,21 +30,7 @@ pub const H3_PDD_SIGMAS: [f32; 7] = [
     0.0,
 ];
 
-/// Detected image checkpoint family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageModelKind {
-    MossImage,
-    MinimaxH3Image,
-}
-
-impl ImageModelKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MossImage => "moss-image",
-            Self::MinimaxH3Image => "minimax-h3-image",
-        }
-    }
-}
+pub use crate::image_manifest::ImageModelKind;
 
 /// One PDD denoising step after FP32 round-trip of sigma.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,58 +84,21 @@ fn read_small_json(path: &Path) -> Option<String> {
 }
 
 /// Detects whether a checkpoint root or explicit component paths belong to
-/// `MiniMax-H3-Image` (Diffusers directory layout) or `MOSS-Image`.
+/// `MiniMax-H3-Image`, `Anima`, or `MOSS-Image`, falling back to `MossImage`
+/// when the root does not match a structured manifest.
 pub fn detect_image_checkpoint(
     model_root: &Path,
     transformer: Option<&Path>,
     text_encoder: Option<&Path>,
     vae: Option<&Path>,
 ) -> ImageModelKind {
-    for index_name in ["modular_model_index.json", "model_index.json"] {
-        if let Some(text) = read_small_json(&model_root.join(index_name)) {
-            if text.contains("MiniMaxH3") || text.contains("minimax_h3") || text.contains("H3Image")
-            {
-                return ImageModelKind::MinimaxH3Image;
-            }
-        }
-    }
-
-    let tf_config_from_arg = transformer.and_then(|p| {
-        if p.is_dir() {
-            Some(p.join("config.json"))
-        } else if p.extension() == Some(OsStr::new("json")) {
-            Some(p.to_path_buf())
-        } else {
-            None
-        }
-    });
-    let tf_candidates = [
-        tf_config_from_arg,
-        Some(model_root.join("transformer_diffusers/config.json")),
-    ];
-    for tf_config in tf_candidates.into_iter().flatten() {
-        if let Some(text) = read_small_json(&tf_config) {
-            if text.contains("MiniMaxH3") || text.contains("pdd") || text.contains("5376") {
-                return ImageModelKind::MinimaxH3Image;
-            }
-        }
-    }
-
-    if model_root.join("transformer_diffusers").is_dir()
-        && model_root.join("text_encoder").is_dir()
-        && model_root.join("vae_diffusers").is_dir()
-    {
-        return ImageModelKind::MinimaxH3Image;
-    }
-
-    if transformer.is_some_and(Path::is_dir)
-        && text_encoder.is_some_and(Path::is_dir)
-        && vae.is_some_and(Path::is_dir)
-    {
-        return ImageModelKind::MinimaxH3Image;
-    }
-
-    ImageModelKind::MossImage
+    crate::image_manifest::detect_image_checkpoint_with_components(
+        model_root,
+        transformer,
+        text_encoder,
+        vae,
+    )
+    .unwrap_or(ImageModelKind::MossImage)
 }
 
 /// Resolved component paths for a Diffusers `MiniMax-H3-Image` checkpoint.
