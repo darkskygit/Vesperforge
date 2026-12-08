@@ -1280,15 +1280,30 @@ delta across every run, `0` nonfinite fallbacks).
 
 Measured on Apple M5 Max (`64 GiB`, `0.0 MiB` host swap delta across all seven real-weight runs) against official PyTorch Diffusers MPS BF16 reference runs on the same prompt and initial noise:
 
-- **`Anima-Base-v1.0-Diffusers` (`1024x1024`, 30-step Euler, `CFG=4`, `shift=3`):**
-  `29.10 s` total at `10.24 GiB` peak physical footprint vs Diffusers MPS BF16 `48.32 s` at `20.91 GiB` (**`1.66x` faster, `-51.0%` peak RAM**, `31.95 dB` PNG PSNR vs Diffusers). Single-file `.safetensors` matches Diffusers layout at `0 ULP`.
+- **`Anima-Base-v1.0-Diffusers` (`1024x1024`, 30-step Euler, `CFG=4.5`, `shift=3`):**
+  `29.10 s` total at `10.24 GiB` peak physical footprint vs Diffusers MPS BF16 `48.32 s` at `20.91 GiB` (**`1.66x` faster, `-51.0%` peak RAM**, `24.58 dB` PNG PSNR vs Diffusers, `39.71 dB` conditioner SNR, `32.60 dB` step-0 velocity SNR). Single-file `.safetensors` (`28.57 s` at `10.23 GiB`) matches Diffusers layout at `0 ULP`.
 - **Additional `Anima` coverage (`0.0 MiB` swap):**
-  - Non-square `1280x768` (`30` steps): `17.82 s` at `9.25 GiB` (`33.53 dB` PSNR vs Diffusers).
-  - `Anima-Turbo` `ER-SDE-3` (`10` steps, `CFG=1.0`): `5.29 s` at `8.98 GiB`.
-  - Official dual-domain LoRA (`4` steps, DiT + `llm_adapter`): `2.91 s` at `9.05 GiB`.
-  - Tiled `2048x2048` `z16` VAE decode (`256px` / `64px` feathered overlap): `8.03 s` at `7.78 GiB`.
+  - Non-square `1280x768` (`20` steps, `CFG=4.5`): `17.82 s` at `9.25 GiB` vs Diffusers `28.70 s` at `19.44 GiB` (`33.53 dB` PNG PSNR vs Diffusers).
+  - `Anima-Turbo` `ER-SDE-3` (`10` steps, `CFG=1.0`): `5.29 s` at `10.23 GiB`.
+  - Official dual-domain LoRA (`4` steps, DiT + `llm_adapter`): `2.91 s` at `10.24 GiB`.
+  - `2048x2048` 2-step end-to-end with tiled `z16` VAE decode (`256px` / `64px` feathered overlap): `8.03 s` total (`0.12 s` encode, `5.84 s` denoise, `2.07 s` tiled VAE decode) at `7.78 GiB`.
 - **`vesperforge-serve` MOSS conditioning cache:**
-  Bounded 4-entry / `64 MiB` cache (`crates/vf-serve/src/moss_cond_cache.rs`) keyed by model fingerprint and prompt/LoRA inputs avoids redundant `Qwen3.5-9B` text encoding across repeated image requests.
+  Bounded 4-entry / `64 MiB` cache (`crates/vf-serve/src/moss_cond_cache.rs`) keyed by text encoder and tokenizer file fingerprints, positive and negative prompt tokens, guidance, and precision avoids redundant `Qwen3.5-9B` text encoding across repeated image requests.
+
+## `0.0.19` Verification (`Krea 2` Family and Conference-4 `W8A8` NAX Kernels)
+
+Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across all runs) and Apple M5 Max (`40`-core GPU, `64 GiB`, `0.0 MiB` swap across all runs) against official PyTorch Diffusers (`0.43.0`) MPS BF16 reference runs on the same prompt and external noise tensor:
+
+- **`Comfy-Org/Krea-2` Turbo on M5 Ultra (`1024x1024`, 8-step Euler, `CFG=1.0`, `mu=1.15`):**
+  - Diffusers `0.43.0` MPS BF16 reference: `29.48 s` total (`1.05 s` encode, `16.84 s` denoise, `11.59 s` decode) at `28.46 GiB` peak physical footprint.
+  - Vesperforge BF16: `12.80 s` total (`0.53 s` encode, `11.93 s` denoise, `0.31 s` decode) at `25.87 GiB` (**`2.30x` faster than Diffusers MPS**, `33.73 dB` PNG PSNR vs Diffusers, `35.60 dB` step-0 velocity SNR).
+  - Vesperforge Conference-4 `W8A8` (`int8_convrot` DiT + text encoder): `10.48 s` total (`1.05 s` encode, `9.11 s` denoise, `0.30 s` decode) at `15.02 GiB` (**`2.81x` faster and `-47.2%` peak RAM vs Diffusers MPS**, **`1.31x` faster denoise and `-42.0%` peak RAM vs Vesperforge BF16**, `34.03 dB` PNG PSNR vs Diffusers, `33.25 dB` vs Vesperforge BF16).
+  - Vesperforge hybrid (`int8_convrot` DiT + BF16 text encoder): `9.76 s` total (`0.36 s` encode, `9.07 s` denoise, `0.30 s` decode) at `15.02 GiB` (`34.63 dB` PNG PSNR vs Vesperforge BF16).
+  - `2048x2048` 8-step `int8_convrot` with tiled `z16` VAE decode: `49.70 s` total (`47.92 s` denoise, `1.56 s` tiled VAE decode) at `20.06 GiB`.
+- **Conference-4 `W8A8` Metal 4 NAX microbench and M5 Max coverage (`0.0 MiB` swap):**
+  - M5 Ultra (`64` GPU cores) shared-activation NAX throughput reaches `110.2` to `167.5 TOPS` (`1.34x` to `1.69x` over BF16 NAX across `Krea 2` and `Anima` projection shapes). M5 Max (`40` GPU cores) reaches `70.9` to `111.8 TOPS` (`1.45x` to `2.40x` over BF16 NAX).
+  - M5 Max real-weight `Krea 2` Turbo (`1024x1024`, 8 steps): BF16 `23.38 s` (`21.99 s` denoise) at `25.79 GiB` vs `int8_convrot` `14.77 s` (`13.86 s` denoise, **`1.59x` denoise speedup**) at `14.91 GiB` (`-42.2%` peak RAM, `33.25 dB` PNG PSNR vs BF16). Official Diffusers/Comfy LoRAs (including `.diff_b` bias adapters) ran in `18.76` to `19.10 s` at `17.20` to `17.22 GiB`, `Krea 2` Raw `1280x768` (`20`-step `er_sde`) ran in `67.49 s` at `16.07 GiB`, and `2048x2048` tiled VAE decode ran in `107.00 s` (`2.13 s` decode) at `19.95 GiB`.
+  - M5 Max real-weight `Anima-2.9B` (`40`-layer DiT, `1024x1024`, `20`-step `er_sde`, `CFG=4.0`): BF16 `31.09 s` (`30.43 s` denoise) at `10.23 GiB` vs `int8_convrot` `24.86 s` (`24.29 s` denoise, **`1.25x` denoise speedup**) at `10.16 GiB`.
 
 ## Third-party attribution
 

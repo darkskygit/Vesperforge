@@ -272,6 +272,9 @@ struct Weights {
     std::unordered_map<std::string, QuantMode> modes;
     // Embedding lookup tables stored verbatim as raw GGML IQ4_NL bytes (`mx::uint8`).
     std::unordered_set<std::string> iq4_nl;
+    // Prefixes whose .comfy_quant metadata and .weight_scale were validated by
+    // prepare_convrot_weights, keyed to the validated .comfy_quant array id.
+    std::unordered_map<std::string, uintptr_t> validated_convrot_prefixes;
     QuantMode default_mode = QuantMode::affine;
     bool pair_exact_four = false;
     bool has_fast_hot_weights = false;

@@ -650,6 +650,14 @@ export const catalogExtras = [
     context: "1024 × 1024",
   },
   {
+    name: "Krea 2",
+    stripNames: ["Krea 2"],
+    kind: "Image generation",
+    inputs: "Text to image",
+    weights: "SafeTensors, LoRA",
+    context: "1024 × 1024",
+  },
+  {
     name: "Real-ESRGAN, Real-CUGAN",
     stripNames: ["Real-ESRGAN", "Real-CUGAN"],
     kind: "Super-resolution",

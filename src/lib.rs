@@ -15,6 +15,7 @@ pub mod h3_image;
 pub mod image_flow;
 pub mod image_job;
 pub mod image_manifest;
+pub mod krea2;
 pub mod load_policy;
 mod mapped_safetensors;
 pub mod moss;

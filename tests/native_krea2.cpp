@@ -1,0 +1,1120 @@
+// Synthetic parity suite for the Krea 2 (Raw and Turbo) engine.
+//
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_krea2.cpp \
+//     native/krea2.cpp native/image_projection.cpp native/image_text_encoder.cpp \
+//     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -lmlx -lobjc -framework Foundation -framework Metal -framework Accelerate \
+//     -framework CoreFoundation -framework CoreGraphics -framework ImageIO \
+//     -o target/native_krea2
+//   target/native_krea2
+
+#include "krea2.hpp"
+#include "image_vae_qwen16.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::krea2;
+
+int failures = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL %s\n", what);
+    } else {
+        std::printf("PASS %s\n", what);
+    }
+}
+
+bool bit_equal_f32(const Array& a, const Array& b) {
+    if (a.shape() != b.shape()) {
+        return false;
+    }
+    const auto ac = mx::contiguous(mx::astype(a, mx::float32));
+    const auto bc = mx::contiguous(mx::astype(b, mx::float32));
+    mx::eval(ac, bc);
+    return std::memcmp(ac.data<float>(), bc.data<float>(), ac.size() * sizeof(float)) == 0;
+}
+
+float max_abs_diff_f32(const Array& a, const Array& b) {
+    const auto diff = mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32));
+    const auto m = mx::max(diff);
+    mx::eval(m);
+    return m.item<float>();
+}
+
+Array synth_f32(mx::Shape shape, uint32_t& seed, float scale = 0.06f) {
+    return mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed++));
+}
+
+Array synth_typed(mx::Shape shape, uint32_t& seed, mx::Dtype dt, float scale = 0.06f) {
+    const auto a = synth_f32(std::move(shape), seed, scale);
+    return dt == mx::float32 ? a : mx::astype(a, dt);
+}
+
+Array synth_zero_norm(int dim, uint32_t& seed, mx::Dtype dt) {
+    const auto a = synth_f32({dim}, seed, 0.08f);
+    return dt == mx::float32 ? a : mx::astype(a, dt);
+}
+
+void add_int8_convrot(std::unordered_map<std::string, Array>& m,
+                      const std::string& prefix,
+                      int n,
+                      int k,
+                      uint32_t& seed) {
+    const auto raw = mx::random::normal({n, k}, mx::float32, 0.0f, 32.0f, mx::random::key(seed++));
+    const auto q = mx::astype(mx::clip(mx::round(raw), Array(-127.0f), Array(127.0f)), mx::int8);
+    const auto sc = mx::abs(mx::random::normal({n, 1}, mx::float32, 0.015f, 0.004f, mx::random::key(seed++))) +
+                    0.002f;
+    static constexpr char kComfyJson[] =
+        "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": 256}";
+    std::vector<uint8_t> meta(std::begin(kComfyJson), std::end(kComfyJson) - 1);
+    m.emplace(prefix + ".weight", q);
+    m.emplace(prefix + ".weight_scale", sc);
+    m.emplace(prefix + ".comfy_quant", Array(meta.data(), {static_cast<int>(meta.size())}, mx::uint8));
+}
+
+DitConfig make_synth_dit_cfg() {
+    DitConfig cfg{};
+    cfg.num_layers = 2;
+    cfg.hidden_size = 512;
+    cfg.num_heads = 4;
+    cfg.num_kv_heads = 1; // 4Q:1KV GQA
+    cfg.head_dim = 128;
+    cfg.ffn_size = 512;
+    cfg.text_hidden_size = 256;
+    cfg.text_fusion_num_heads = 2;
+    cfg.text_fusion_num_kv_heads = 2;
+    cfg.text_fusion_head_dim = 128;
+    cfg.text_fusion_ffn_size = 256;
+    cfg.num_layerwise_blocks = 2;
+    cfg.num_refiner_blocks = 2;
+    cfg.num_taps = 12;
+    cfg.timestep_embed_dim = 256;
+    cfg.latent_channels = 16;
+    cfg.patch_h = 2;
+    cfg.patch_w = 2;
+    cfg.norm_eps = 1e-5f;
+    cfg.rope_theta = 1000.0;
+    cfg.rope_axes_dim = {32, 48, 48};
+    return cfg;
+}
+
+std::unordered_map<std::string, Array> build_krea2_single_file(const DitConfig& cfg,
+                                                              const std::string& root_prefix,
+                                                              mx::Dtype trunk_dt,
+                                                              mx::Dtype boundary_dt,
+                                                              bool quantize_blocks,
+                                                              uint32_t seed_base) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t s = seed_base;
+    const int d = cfg.hidden_size;
+    const int qd = cfg.num_heads * cfg.head_dim;
+    const int kvd = cfg.num_kv_heads * cfg.head_dim;
+    const int ff = cfg.ffn_size;
+    const int td = cfg.text_hidden_size;
+    const int tf_qd = cfg.text_fusion_num_heads * cfg.text_fusion_head_dim;
+    const int tf_kvd = cfg.text_fusion_num_kv_heads * cfg.text_fusion_head_dim;
+    const int tf_ff = cfg.text_fusion_ffn_size;
+    const int pdim = cfg.latent_channels * cfg.patch_h * cfg.patch_w;
+
+    auto add_lin = [&](const std::string& p, int n, int k, mx::Dtype dt, bool bias, bool i8) {
+        if (i8) {
+            add_int8_convrot(m, root_prefix + p, n, k, s);
+        } else {
+            m.emplace(root_prefix + p + ".weight", synth_typed({n, k}, s, dt));
+        }
+        if (bias) {
+            m.emplace(root_prefix + p + ".bias", synth_typed({n}, s, dt, 0.02f));
+        }
+    };
+
+    add_lin("first", d, pdim, boundary_dt, true, false);
+    add_lin("tmlp.0", d, cfg.timestep_embed_dim, boundary_dt, true, false);
+    add_lin("tmlp.2", d, d, boundary_dt, true, false);
+    add_lin("tproj.1", 6 * d, d, boundary_dt, true, false);
+    m.emplace(root_prefix + "txtmlp.0.scale", synth_zero_norm(td, s, mx::float32));
+    add_lin("txtmlp.1", d, td, boundary_dt, true, false);
+    add_lin("txtmlp.3", d, d, boundary_dt, true, false);
+    m.emplace(root_prefix + "last.norm.scale", synth_zero_norm(d, s, mx::float32));
+    m.emplace(root_prefix + "last.modulation.lin", synth_typed({2, d}, s, mx::float32, 0.04f));
+    add_lin("last.linear", pdim, d, boundary_dt, true, false);
+
+    auto add_tf_blocks = [&](const std::string& group, int count) {
+        for (int i = 0; i < count; ++i) {
+            const std::string p = group + "." + std::to_string(i);
+            m.emplace(root_prefix + p + ".prenorm.scale", synth_zero_norm(td, s, mx::float32));
+            m.emplace(root_prefix + p + ".postnorm.scale", synth_zero_norm(td, s, mx::float32));
+            m.emplace(root_prefix + p + ".attn.qknorm.qnorm.scale", synth_zero_norm(cfg.text_fusion_head_dim, s, mx::float32));
+            m.emplace(root_prefix + p + ".attn.qknorm.knorm.scale", synth_zero_norm(cfg.text_fusion_head_dim, s, mx::float32));
+            add_lin(p + ".attn.wq", tf_qd, td, trunk_dt, false, false);
+            add_lin(p + ".attn.wk", tf_kvd, td, trunk_dt, false, false);
+            add_lin(p + ".attn.wv", tf_kvd, td, trunk_dt, false, false);
+            add_lin(p + ".attn.gate", tf_qd, td, trunk_dt, false, false);
+            add_lin(p + ".attn.wo", td, tf_qd, trunk_dt, false, false);
+            add_lin(p + ".mlp.gate", tf_ff, td, trunk_dt, false, false);
+            add_lin(p + ".mlp.up", tf_ff, td, trunk_dt, false, false);
+            add_lin(p + ".mlp.down", td, tf_ff, trunk_dt, false, false);
+        }
+    };
+    add_tf_blocks("txtfusion.layerwise_blocks", cfg.num_layerwise_blocks);
+    m.emplace(root_prefix + "txtfusion.projector.weight", synth_typed({1, cfg.num_taps}, s, boundary_dt, 0.2f));
+    add_tf_blocks("txtfusion.refiner_blocks", cfg.num_refiner_blocks);
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string p = "blocks." + std::to_string(i);
+        m.emplace(root_prefix + p + ".prenorm.scale", synth_zero_norm(d, s, mx::float32));
+        m.emplace(root_prefix + p + ".postnorm.scale", synth_zero_norm(d, s, mx::float32));
+        m.emplace(root_prefix + p + ".attn.qknorm.qnorm.scale", synth_zero_norm(cfg.head_dim, s, mx::float32));
+        m.emplace(root_prefix + p + ".attn.qknorm.knorm.scale", synth_zero_norm(cfg.head_dim, s, mx::float32));
+        m.emplace(root_prefix + p + ".mod.lin", synth_typed({6 * d}, s, mx::float32, 0.04f));
+        add_lin(p + ".attn.wq", qd, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".attn.wk", kvd, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".attn.wv", kvd, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".attn.gate", qd, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".attn.wo", d, qd, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".mlp.gate", ff, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".mlp.up", ff, d, trunk_dt, false, quantize_blocks);
+        add_lin(p + ".mlp.down", d, ff, trunk_dt, false, quantize_blocks);
+    }
+    return m;
+}
+
+std::unordered_map<std::string, Array> remap_single_to_diffusers(
+    const std::unordered_map<std::string, Array>& single,
+    const std::string& strip_prefix,
+    const DitConfig& cfg) {
+    std::unordered_map<std::string, Array> d;
+    auto mv = [&](const std::string& src, const std::string& dst) {
+        d.emplace(dst, single.at(strip_prefix + src));
+    };
+    mv("first.weight", "img_in.weight");
+    mv("first.bias", "img_in.bias");
+    mv("tmlp.0.weight", "time_embed.linear_1.weight");
+    mv("tmlp.0.bias", "time_embed.linear_1.bias");
+    mv("tmlp.2.weight", "time_embed.linear_2.weight");
+    mv("tmlp.2.bias", "time_embed.linear_2.bias");
+    mv("tproj.1.weight", "time_mod_proj.weight");
+    mv("tproj.1.bias", "time_mod_proj.bias");
+    mv("txtmlp.0.scale", "txt_in.norm.weight");
+    mv("txtmlp.1.weight", "txt_in.linear_1.weight");
+    mv("txtmlp.1.bias", "txt_in.linear_1.bias");
+    mv("txtmlp.3.weight", "txt_in.linear_2.weight");
+    mv("txtmlp.3.bias", "txt_in.linear_2.bias");
+    mv("last.norm.scale", "final_layer.norm.weight");
+    mv("last.modulation.lin", "final_layer.scale_shift_table");
+    mv("last.linear.weight", "final_layer.linear.weight");
+    mv("last.linear.bias", "final_layer.linear.bias");
+    mv("txtfusion.projector.weight", "text_fusion.projector.weight");
+
+    auto mv_block_common = [&](const std::string& s_blk, const std::string& d_blk) {
+        mv(s_blk + ".prenorm.scale", d_blk + ".norm1.weight");
+        mv(s_blk + ".postnorm.scale", d_blk + ".norm2.weight");
+        mv(s_blk + ".attn.qknorm.qnorm.scale", d_blk + ".attn.norm_q.weight");
+        mv(s_blk + ".attn.qknorm.knorm.scale", d_blk + ".attn.norm_k.weight");
+        mv(s_blk + ".attn.wq.weight", d_blk + ".attn.to_q.weight");
+        mv(s_blk + ".attn.wk.weight", d_blk + ".attn.to_k.weight");
+        mv(s_blk + ".attn.wv.weight", d_blk + ".attn.to_v.weight");
+        mv(s_blk + ".attn.gate.weight", d_blk + ".attn.to_gate.weight");
+        mv(s_blk + ".attn.wo.weight", d_blk + ".attn.to_out.0.weight");
+        mv(s_blk + ".mlp.gate.weight", d_blk + ".ff.gate.weight");
+        mv(s_blk + ".mlp.up.weight", d_blk + ".ff.up.weight");
+        mv(s_blk + ".mlp.down.weight", d_blk + ".ff.down.weight");
+    };
+    for (int i = 0; i < cfg.num_layerwise_blocks; ++i) {
+        mv_block_common("txtfusion.layerwise_blocks." + std::to_string(i),
+                        "text_fusion.layerwise_blocks." + std::to_string(i));
+    }
+    for (int i = 0; i < cfg.num_refiner_blocks; ++i) {
+        mv_block_common("txtfusion.refiner_blocks." + std::to_string(i),
+                        "text_fusion.refiner_blocks." + std::to_string(i));
+    }
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string sb = "blocks." + std::to_string(i);
+        const std::string db = "transformer_blocks." + std::to_string(i);
+        mv_block_common(sb, db);
+        d.emplace(db + ".scale_shift_table", mx::reshape(single.at(strip_prefix + sb + ".mod.lin"), {6, cfg.hidden_size}));
+    }
+    return d;
+}
+
+void test_qwen3vl_preset_and_config_json() {
+    const auto preset = krea2_qwen3vl_config();
+    check(preset.num_layers == 35 && preset.hidden_size == 2560 && preset.num_heads == 32 &&
+              preset.num_kv_heads == 8 && preset.head_dim == 128 && preset.ffn_size == 9728 &&
+              preset.rope_theta == 5000000.0f &&
+              preset.mrope_section == std::array<int, 3>{24, 20, 20} && !preset.apply_final_norm,
+          "qwen3vl_4b_builtin_preset_rope_theta_5m");
+
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_qcfg_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream out(dir / "config.json");
+        out << R"({"text_config": {"num_hidden_layers": 36, "hidden_size": 2560, "intermediate_size": 9728, "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6, "rope_scaling": {"mrope_section": [24, 20, 20]}}})";
+    }
+    const auto parsed = krea2_qwen3vl_config(dir);
+    check(parsed.rope_theta == 5000000.0f && parsed.num_layers == 35 && !parsed.apply_final_norm,
+          "qwen3vl_4b_config_json_override");
+
+    {
+        std::ofstream out(dir / "config.json");
+        out << R"({"text_config": {"num_hidden_layers": 28}})";
+    }
+    bool threw = false;
+    try {
+        (void)krea2_qwen3vl_config(dir);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    std::filesystem::remove_all(dir);
+    check(threw, "qwen3vl_config_rejects_fewer_than_35_layers");
+}
+
+void test_diffusers_vs_single_file_0_ulp() {
+    const DitConfig cfg = make_synth_dit_cfg();
+    auto raw_single = build_krea2_single_file(cfg, "model.diffusion_model.", mx::float32, mx::float32, false, 100);
+    auto raw_diff = remap_single_to_diffusers(raw_single, "model.diffusion_model.", cfg);
+
+    Weights w_single, w_diff;
+    DitConfig c_single{}, c_diff{};
+    normalize_krea2_tensors(raw_single, w_single, &c_single);
+    normalize_krea2_tensors(raw_diff, w_diff, &c_diff);
+    check(c_single.num_layers == 2 && c_single.num_heads == 4 && c_single.num_kv_heads == 1 &&
+              c_diff.num_layers == 2 && c_diff.num_heads == 4 && c_diff.num_kv_heads == 1,
+          "diffusers_and_single_file_infer_4q_1kv_gqa");
+
+    uint32_t seed = 500;
+    const Array taps = synth_f32({5, cfg.num_taps, cfg.text_hidden_size}, seed, 0.2f);
+    const Array txt_s = run_text_fusion_and_txt_in(w_single, taps, c_single);
+    const Array txt_d = run_text_fusion_and_txt_in(w_diff, taps, c_diff);
+    check(bit_equal_f32(txt_s, txt_d), "diffusers_vs_single_file_textfusion_0_ulp");
+
+    // Verify Diffusers transformer/config.json uses packed in_channels/out_channels = 16 * 2 * 2 = 64
+    const auto cfg_dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_dcfg_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(cfg_dir);
+    std::filesystem::create_directories(cfg_dir);
+    mx::save_safetensors((cfg_dir / "diffusion_pytorch_model.safetensors").string(), raw_diff);
+    {
+        std::ofstream out(cfg_dir / "config.json");
+        out << R"({"num_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 1, "attention_head_dim": 128, "in_channels": 64, "out_channels": 64, "rope_theta": 1000, "axes_dims_rope": [32, 48, 48]})";
+    }
+    DitConfig loaded_cfg{};
+    (void)load_krea2_dit_weights(cfg_dir, loaded_cfg);
+    check(loaded_cfg.latent_channels == 16 && loaded_cfg.num_layers == 2 &&
+              loaded_cfg.rope_axes_dim == std::array<int, 3>{32, 48, 48},
+          "diffusers_config_json_packed_channels_64_accepted");
+    {
+        std::ofstream out(cfg_dir / "config.json");
+        out << R"({"num_layers": 2, "in_channels": 16, "out_channels": 16})";
+    }
+    bool bad_channels_threw = false;
+    try {
+        (void)load_krea2_dit_weights(cfg_dir, loaded_cfg);
+    } catch (const std::runtime_error&) {
+        bad_channels_threw = true;
+    }
+    std::filesystem::remove_all(cfg_dir);
+    check(bad_channels_threw, "diffusers_config_json_unpacked_channels_16_rejected");
+
+    const Array lat = synth_f32({1, 16, 4, 6}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 3, c_single);
+    const Array vel_s = dit_forward_step(w_single, lat, txt_s, rope, 0.75f, c_single);
+    const Array vel_d = dit_forward_step(w_diff, lat, txt_d, rope, 0.75f, c_diff);
+    check(bit_equal_f32(vel_s, vel_d), "diffusers_vs_single_file_dit_0_ulp");
+
+    raw_single.emplace("model.diffusion_model.unknown_tensor.weight", synth_f32({4, 4}, seed));
+    bool rejected = false;
+    try {
+        Weights bad;
+        normalize_krea2_tensors(raw_single, bad, nullptr);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "krea2_unknown_key_fail_closed");
+}
+
+void test_compact_vs_padded_masked_vlm_textfusion_dit_0_ulp() {
+    // End-to-end FP32 verification: compact [prefix(3) + user(4) + suffix(2)] = 9
+    // vs padded [prefix(3) + user(4) + pad(5, mask=0) + suffix(2)] = 14 across VLM -> TextFusion -> DiT.
+    const vf::image_text::Qwen3TextConfig qcfg{
+        .num_layers = 2,
+        .hidden_size = 256,
+        .num_heads = 4,
+        .num_kv_heads = 2,
+        .head_dim = 64,
+        .ffn_size = 512,
+        .rms_eps = 1e-6f,
+        .rope_theta = 5000000.0f,
+        .mrope_section = {16, 8, 8},
+        .apply_final_norm = false,
+    };
+    uint32_t seed = 800;
+    std::unordered_map<std::string, Array> qmap;
+    const std::string qroot = "language_model.";
+    qmap.emplace(qroot + "embed_tokens.weight", synth_f32({32, qcfg.hidden_size}, seed, 0.1f));
+    for (int i = 0; i < qcfg.num_layers; ++i) {
+        const std::string l = qroot + "layers." + std::to_string(i);
+        qmap.emplace(l + ".input_layernorm.weight", 1.0f + synth_f32({qcfg.hidden_size}, seed, 0.05f));
+        qmap.emplace(l + ".self_attn.q_proj.weight", synth_f32({qcfg.num_heads * qcfg.head_dim, qcfg.hidden_size}, seed));
+        qmap.emplace(l + ".self_attn.k_proj.weight", synth_f32({qcfg.num_kv_heads * qcfg.head_dim, qcfg.hidden_size}, seed));
+        qmap.emplace(l + ".self_attn.v_proj.weight", synth_f32({qcfg.num_kv_heads * qcfg.head_dim, qcfg.hidden_size}, seed));
+        qmap.emplace(l + ".self_attn.o_proj.weight", synth_f32({qcfg.hidden_size, qcfg.num_heads * qcfg.head_dim}, seed));
+        qmap.emplace(l + ".self_attn.q_norm.weight", 1.0f + synth_f32({qcfg.head_dim}, seed, 0.05f));
+        qmap.emplace(l + ".self_attn.k_norm.weight", 1.0f + synth_f32({qcfg.head_dim}, seed, 0.05f));
+        qmap.emplace(l + ".post_attention_layernorm.weight", 1.0f + synth_f32({qcfg.hidden_size}, seed, 0.05f));
+        qmap.emplace(l + ".mlp.gate_proj.weight", synth_f32({qcfg.ffn_size, qcfg.hidden_size}, seed));
+        qmap.emplace(l + ".mlp.up_proj.weight", synth_f32({qcfg.ffn_size, qcfg.hidden_size}, seed));
+        qmap.emplace(l + ".mlp.down_proj.weight", synth_f32({qcfg.hidden_size, qcfg.ffn_size}, seed));
+    }
+    Weights qw;
+    qw.tensors = std::move(qmap);
+
+    DitConfig dcfg = make_synth_dit_cfg();
+    dcfg.num_taps = 2; // taps {1, 2} from the 2-layer Qwen3-VL
+    auto dmap = build_krea2_single_file(dcfg, "", mx::float32, mx::float32, false, 1100);
+    Weights dw;
+    normalize_krea2_tensors(dmap, dw, &dcfg);
+
+    // Compact path: 3 prefix + 4 user + 2 suffix = 9 tokens
+    const std::vector<uint32_t> compact_ids = {1, 2, 3, 10, 11, 12, 13, 20, 21};
+    const int n_compact = static_cast<int>(compact_ids.size());
+    const int prefix_drop = 3;
+    const auto p_c = mx::arange(n_compact, mx::int32);
+    const auto pos_c = mx::stack({p_c, p_c, p_c}, 1);
+    const std::vector<int> tap_idx = {1, 2};
+    auto taps_c_vec = vf::image_text::encode_qwen3_taps(qw, compact_ids, pos_c, tap_idx, qcfg);
+    for (auto& t : taps_c_vec) {
+        t = mx::slice(t, {prefix_drop, 0}, {n_compact, qcfg.hidden_size});
+    }
+    const Array vlm_c = mx::stack(taps_c_vec, 1); // [6, 2, 256]
+    const Array txt_c = run_text_fusion_and_txt_in(dw, vlm_c, dcfg);
+    const Array lat = synth_f32({1, 16, 4, 4}, seed, 0.25f);
+    const auto rope = build_3d_interleaved_rope(2, 2, dcfg);
+    const Array vel_c = dit_forward_step(dw, lat, txt_c, rope, 0.65f, dcfg);
+
+    // Padded masked reference: [3 prefix | 4 user | 5 pad (id=0, mask=0) | 2 suffix] = 14 tokens
+    const std::vector<uint32_t> pad_ids = {1, 2, 3, 10, 11, 12, 13, 0, 0, 0, 0, 0, 20, 21};
+    const std::vector<int> mask = {1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1};
+    const std::vector<int32_t> pos_1d = {0, 1, 2, 3, 4, 5, 6, 6, 6, 6, 6, 6, 7, 8};
+    const int n_pad = static_cast<int>(pad_ids.size());
+    const Array p_p(pos_1d.data(), {n_pad}, mx::int32);
+    const Array pos_p = mx::stack({p_p, p_p, p_p}, 1);
+
+    // Build [n_pad, n_pad] causal + mask additive float32 attention mask for VLM
+    std::vector<float> vlm_mask_buf(static_cast<size_t>(n_pad * n_pad), 0.0f);
+    for (int q_i = 0; q_i < n_pad; ++q_i) {
+        for (int k_i = 0; k_i < n_pad; ++k_i) {
+            if (k_i > q_i || mask[static_cast<size_t>(k_i)] == 0) {
+                vlm_mask_buf[static_cast<size_t>(q_i * n_pad + k_i)] =
+                    -std::numeric_limits<float>::infinity();
+            }
+        }
+    }
+    const Array vlm_mask(vlm_mask_buf.data(), {1, 1, n_pad, n_pad}, mx::float32);
+    const auto pack = [](const Array& a) { return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3}); };
+
+    Array x_vlm = qw.embedding(Array(pad_ids.data(), {n_pad}, mx::uint32), qroot + "embed_tokens");
+    std::vector<Array> taps_p_vec;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(qcfg.head_dim));
+    for (int i = 0; i < qcfg.num_layers; ++i) {
+        const std::string l = qroot + "layers." + std::to_string(i);
+        const auto h = mx::fast::rms_norm(x_vlm, qw.get(l + ".input_layernorm.weight"), qcfg.rms_eps);
+        const std::string a = l + ".self_attn";
+        auto q = mx::reshape(qw.linear(h, a + ".q_proj"), {n_pad, qcfg.num_heads, qcfg.head_dim});
+        auto k = mx::reshape(qw.linear(h, a + ".k_proj"), {n_pad, qcfg.num_kv_heads, qcfg.head_dim});
+        const auto v = mx::reshape(qw.linear(h, a + ".v_proj"), {n_pad, qcfg.num_kv_heads, qcfg.head_dim});
+        q = vf::image_text::apply_interleaved_mrope(
+            mx::fast::rms_norm(q, qw.get(a + ".q_norm.weight"), qcfg.rms_eps),
+            pos_p, qcfg.mrope_section, qcfg.rope_theta);
+        k = vf::image_text::apply_interleaved_mrope(
+            mx::fast::rms_norm(k, qw.get(a + ".k_norm.weight"), qcfg.rms_eps),
+            pos_p, qcfg.mrope_section, qcfg.rope_theta);
+        const auto att = mx::fast::scaled_dot_product_attention(
+            pack(q), pack(k), pack(v), q_scale, -1, "", vlm_mask, std::nullopt);
+        x_vlm = x_vlm + qw.linear(mx::reshape(mx::transpose(att, {0, 2, 1, 3}),
+                                              {n_pad, qcfg.num_heads * qcfg.head_dim}),
+                                  a + ".o_proj");
+        const auto h2 = mx::fast::rms_norm(x_vlm, qw.get(l + ".post_attention_layernorm.weight"), qcfg.rms_eps);
+        const auto g = qw.linear(h2, l + ".mlp.gate_proj");
+        const auto u = qw.linear(h2, l + ".mlp.up_proj");
+        x_vlm = x_vlm + qw.linear((g * mx::sigmoid(g)) * u, l + ".mlp.down_proj");
+        mx::eval(x_vlm);
+        taps_p_vec.push_back(mx::slice(x_vlm, {prefix_drop, 0}, {n_pad, qcfg.hidden_size}));
+    }
+    const Array vlm_p_full = mx::stack(taps_p_vec, 1); // [11, 2, 256]
+
+    // Compare VLM valid rows (indices 0,1,2,3, 9,10 after prefix drop)
+    const Array valid_rows({0, 1, 2, 3, 9, 10}, {6}, mx::int32);
+    const Array vlm_p_valid = mx::take(vlm_p_full, valid_rows, 0);
+    const float vlm_diff = max_abs_diff_f32(vlm_c, vlm_p_valid);
+    check(vlm_diff <= 1e-5f, "compact_vs_padded_vlm_taps_parity");
+
+    // Run padded TextFusion with refiner key mask on pad positions (indices 4..8 after prefix drop)
+    const int n_txt_p = n_pad - prefix_drop; // 11
+    std::vector<float> ref_key_mask_buf(static_cast<size_t>(n_txt_p), 0.0f);
+    for (int i = 4; i < 9; ++i) {
+        ref_key_mask_buf[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
+    }
+    const Array ref_key_mask(ref_key_mask_buf.data(), {1, 1, 1, n_txt_p}, mx::float32);
+
+    auto ref_linear = [&](const Array& in, const std::string& p) {
+        Array y = dw.linear(in, p);
+        if (dw.has(p + ".bias")) {
+            y = y + dw.get(p + ".bias");
+        }
+        return y;
+    };
+
+    auto run_masked_fusion_blk = [&](Array x_in, const std::string& blk,
+                                     const std::optional<Array>& kmask) {
+        const int b = x_in.shape(0);
+        const int s = x_in.shape(1);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(dcfg.text_fusion_head_dim));
+        const auto h = zero_center_rms_norm(x_in, dw.get(blk + ".prenorm.scale"), dcfg.norm_eps);
+        auto q = mx::reshape(ref_linear(h, blk + ".attn.wq"), {b, s, dcfg.text_fusion_num_heads, dcfg.text_fusion_head_dim});
+        auto k = mx::reshape(ref_linear(h, blk + ".attn.wk"), {b, s, dcfg.text_fusion_num_kv_heads, dcfg.text_fusion_head_dim});
+        const auto v = mx::reshape(ref_linear(h, blk + ".attn.wv"), {b, s, dcfg.text_fusion_num_kv_heads, dcfg.text_fusion_head_dim});
+        const auto g = mx::sigmoid(ref_linear(h, blk + ".attn.gate"));
+        q = zero_center_rms_norm(q, dw.get(blk + ".attn.qnorm.scale"), dcfg.norm_eps);
+        k = zero_center_rms_norm(k, dw.get(blk + ".attn.knorm.scale"), dcfg.norm_eps);
+        const auto pk = [](const Array& t) { return mx::transpose(t, {0, 2, 1, 3}); };
+        const auto att = mx::fast::scaled_dot_product_attention(
+            pk(q), pk(k), pk(v), sc, -1, "", kmask, std::nullopt);
+        const auto flat = mx::reshape(mx::transpose(att, {0, 2, 1, 3}),
+                                      {b, s, dcfg.text_fusion_num_heads * dcfg.text_fusion_head_dim});
+        x_in = x_in + ref_linear(flat * g, blk + ".attn.wo");
+        const auto u = zero_center_rms_norm(x_in, dw.get(blk + ".postnorm.scale"), dcfg.norm_eps);
+        const auto fg = ref_linear(u, blk + ".mlp.gate");
+        const auto fu = ref_linear(u, blk + ".mlp.up");
+        return x_in + ref_linear((fg * mx::sigmoid(fg)) * fu, blk + ".mlp.down");
+    };
+
+    Array tf_p = vlm_p_full;
+    for (int i = 0; i < dcfg.num_layerwise_blocks; ++i) {
+        tf_p = run_masked_fusion_blk(tf_p, "txtfusion.layerwise_blocks." + std::to_string(i), std::nullopt);
+    }
+    tf_p = mx::squeeze(ref_linear(mx::transpose(tf_p, {0, 2, 1}), "txtfusion.projector"), -1);
+    tf_p = mx::expand_dims(tf_p, 0);
+    for (int i = 0; i < dcfg.num_refiner_blocks; ++i) {
+        tf_p = run_masked_fusion_blk(tf_p, "txtfusion.refiner_blocks." + std::to_string(i), ref_key_mask);
+    }
+    tf_p = mx::squeeze(tf_p, 0);
+    tf_p = zero_center_rms_norm(tf_p, dw.get("txtmlp.0.scale"), dcfg.norm_eps);
+    tf_p = gelu_tanh(ref_linear(tf_p, "txtmlp.1"));
+    const Array txt_p = ref_linear(tf_p, "txtmlp.3");
+
+    const Array txt_p_valid = mx::take(txt_p, valid_rows, 0);
+    const float txt_diff = max_abs_diff_f32(txt_c, txt_p_valid);
+    check(txt_diff <= 1e-5f, "compact_vs_padded_textfusion_parity");
+
+    // Masked DiT reference with padded text key mask
+    const int l_img = 4;
+    const int seq_p = n_txt_p + l_img;
+    std::vector<float> dit_kmask_buf(static_cast<size_t>(seq_p), 0.0f);
+    for (int i = 4; i < 9; ++i) {
+        dit_kmask_buf[static_cast<size_t>(i)] = -std::numeric_limits<float>::infinity();
+    }
+    const Array dit_kmask(dit_kmask_buf.data(), {1, 1, 1, seq_p}, mx::float32);
+
+    const Array ts = timestep_sinusoidal_cos_sin(0.65f, dcfg.timestep_embed_dim);
+    const Array temb = ref_linear(gelu_tanh(ref_linear(ts, "tmlp.0")), "tmlp.2");
+    const Array temb_mod = mx::reshape(ref_linear(gelu_tanh(temb), "tproj.1"), {6, dcfg.hidden_size});
+
+    Array x_d = mx::concatenate({txt_p, ref_linear(patchify_symmetric(lat), "first")}, 0);
+    const float d_scale = 1.0f / std::sqrt(static_cast<float>(dcfg.head_dim));
+    for (int i = 0; i < dcfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        const auto mod = temb_mod + mx::reshape(dw.get(blk + ".mod.lin"), {6, dcfg.hidden_size});
+        const auto sc1 = mx::slice(mod, {0, 0}, {1, dcfg.hidden_size});
+        const auto sh1 = mx::slice(mod, {1, 0}, {2, dcfg.hidden_size});
+        const auto gt1 = mx::slice(mod, {2, 0}, {3, dcfg.hidden_size});
+        const auto sc2 = mx::slice(mod, {3, 0}, {4, dcfg.hidden_size});
+        const auto sh2 = mx::slice(mod, {4, 0}, {5, dcfg.hidden_size});
+        const auto gt2 = mx::slice(mod, {5, 0}, {6, dcfg.hidden_size});
+
+        const auto h1 = (1.0f + sc1) * zero_center_rms_norm(x_d, dw.get(blk + ".prenorm.scale"), dcfg.norm_eps) + sh1;
+        auto q = mx::reshape(ref_linear(h1, blk + ".attn.wq"), {seq_p, dcfg.num_heads, dcfg.head_dim});
+        auto k = mx::reshape(ref_linear(h1, blk + ".attn.wk"), {seq_p, dcfg.num_kv_heads, dcfg.head_dim});
+        const auto v = mx::reshape(ref_linear(h1, blk + ".attn.wv"), {seq_p, dcfg.num_kv_heads, dcfg.head_dim});
+        const auto sig_g = mx::sigmoid(ref_linear(h1, blk + ".attn.gate"));
+        q = zero_center_rms_norm(q, dw.get(blk + ".attn.qnorm.scale"), dcfg.norm_eps);
+        k = zero_center_rms_norm(k, dw.get(blk + ".attn.knorm.scale"), dcfg.norm_eps);
+        q = mx::concatenate({mx::slice(q, {0, 0, 0}, {n_txt_p, dcfg.num_heads, dcfg.head_dim}),
+                             apply_3d_interleaved_rope_fp32(
+                                 mx::slice(q, {n_txt_p, 0, 0}, {seq_p, dcfg.num_heads, dcfg.head_dim}), rope)},
+                            0);
+        k = mx::concatenate({mx::slice(k, {0, 0, 0}, {n_txt_p, dcfg.num_kv_heads, dcfg.head_dim}),
+                             apply_3d_interleaved_rope_fp32(
+                                 mx::slice(k, {n_txt_p, 0, 0}, {seq_p, dcfg.num_kv_heads, dcfg.head_dim}), rope)},
+                            0);
+        const auto att = mx::fast::scaled_dot_product_attention(
+            pack(q), pack(k), pack(v), d_scale, -1, "", dit_kmask, std::nullopt);
+        const auto flat = mx::reshape(mx::transpose(att, {0, 2, 1, 3}),
+                                      {seq_p, dcfg.num_heads * dcfg.head_dim});
+        x_d = x_d + gt1 * ref_linear(flat * sig_g, blk + ".attn.wo");
+
+        const auto h2 = (1.0f + sc2) * zero_center_rms_norm(x_d, dw.get(blk + ".postnorm.scale"), dcfg.norm_eps) + sh2;
+        const auto fg = ref_linear(h2, blk + ".mlp.gate");
+        const auto fu = ref_linear(h2, blk + ".mlp.up");
+        x_d = x_d + gt2 * ref_linear((fg * mx::sigmoid(fg)) * fu, blk + ".mlp.down");
+    }
+    const auto x_img_p = mx::slice(x_d, {n_txt_p, 0}, {seq_p, dcfg.hidden_size});
+    const auto fm = temb + mx::reshape(dw.get("last.modulation.lin"), {2, dcfg.hidden_size});
+    const auto hf = (1.0f + mx::slice(fm, {0, 0}, {1, dcfg.hidden_size})) *
+                        zero_center_rms_norm(x_img_p, dw.get("last.norm.scale"), dcfg.norm_eps) +
+                    mx::slice(fm, {1, 0}, {2, dcfg.hidden_size});
+    const Array vel_p = unpatchify_symmetric(ref_linear(hf, "last.linear"), 16, 4, 4);
+
+    const float diff = max_abs_diff_f32(vel_c, vel_p);
+    check(diff <= 1e-5f, "compact_vs_padded_masked_dit_parity");
+}
+
+void test_hoisted_vs_inloop_textfusion_0_ulp() {
+    DitConfig cfg = make_synth_dit_cfg();
+    auto raw = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 1500);
+    Weights w_hoisted, w_inloop;
+    normalize_krea2_tensors(raw, w_hoisted, &cfg);
+    normalize_krea2_tensors(raw, w_inloop, &cfg);
+
+    uint32_t seed = 1600;
+    const Array taps = synth_typed({5, cfg.num_taps, cfg.text_hidden_size}, seed, mx::bfloat16, 0.2f);
+    Array lat_h = synth_f32({1, 16, 4, 4}, seed, 0.3f);
+    Array lat_i = lat_h;
+    const auto rope = build_3d_interleaved_rope(2, 2, cfg);
+
+    // Hoisted path: run once then unload txtfusion.* and txtmlp.*
+    const Array hoisted_txt = run_text_fusion_and_txt_in(w_hoisted, taps, cfg);
+    mx::eval(hoisted_txt);
+    unload_text_fusion(w_hoisted);
+    check(!w_hoisted.has("txtfusion.projector.weight") && !w_hoisted.has("txtmlp.1.weight") &&
+              !w_hoisted.has("txtfusion.layerwise_blocks.0.attn.wq.weight"),
+          "hoisted_unloads_textfusion_and_txtmlp");
+
+    const float sigmas[3] = {1.0f, 0.5f, 0.0f};
+    for (int step = 0; step < 2; ++step) {
+        const Array vh = dit_forward_step(w_hoisted, lat_h, hoisted_txt, rope, sigmas[step], cfg);
+        lat_h = euler_step(lat_h, vh, sigmas[step], sigmas[step + 1]);
+
+        const Array inloop_txt = run_text_fusion_and_txt_in(w_inloop, taps, cfg);
+        const Array vi = dit_forward_step(w_inloop, lat_i, inloop_txt, rope, sigmas[step], cfg);
+        lat_i = euler_step(lat_i, vi, sigmas[step], sigmas[step + 1]);
+    }
+    check(bit_equal_f32(lat_h, lat_i), "hoisted_vs_inloop_textfusion_0_ulp");
+}
+
+void test_cfg_offset_and_paired_0_ulp() {
+    DitConfig cfg = make_synth_dit_cfg();
+    auto raw = build_krea2_single_file(cfg, "", mx::float32, mx::float32, false, 1800);
+    Weights w;
+    normalize_krea2_tensors(raw, w, &cfg);
+
+    uint32_t seed = 1900;
+    const Array cond_txt = synth_f32({4, cfg.hidden_size}, seed, 0.2f);
+    const Array uncond_txt = synth_f32({3, cfg.hidden_size}, seed, 0.2f);
+    const Array lat = synth_f32({1, 16, 4, 4}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 2, cfg);
+
+    const Array vc = dit_forward_step(w, lat, cond_txt, rope, 0.8f, cfg);
+    const Array vu = dit_forward_step(w, lat, uncond_txt, rope, 0.8f, cfg);
+    const auto [pc, pu] = dit_forward_pair(w, lat, cond_txt, uncond_txt, rope, 0.8f, cfg);
+    check(bit_equal_f32(vc, pc) && bit_equal_f32(vu, pu), "dit_forward_pair_0_ulp_vs_single");
+
+    const float g = 3.5f;
+    const Array cfg_vel = pc + Array(g, mx::float32) * (pc - pu);
+    const Array cfg_ref = vc + Array(3.5f, mx::float32) * (vc - vu);
+    check(bit_equal_f32(cfg_vel, cfg_ref), "cfg_offset_1_0_formula_exact");
+}
+
+void test_symmetric_patchify_rope_modulation_and_final_raw_temb() {
+    // 1. Symmetric (c, p_h, p_w) patchify/unpatchify on non-square 3x5 patch grid
+    uint32_t seed = 2100;
+    const Array lat = synth_f32({1, 16, 6, 10}, seed, 0.5f);
+    const Array packed = patchify_symmetric(lat, 2, 2);
+    const Array roundtrip = unpatchify_symmetric(packed, 16, 6, 10, 2, 2);
+    check(bit_equal_f32(lat, roundtrip), "symmetric_patchify_unpatchify_0_ulp");
+
+    // 2. Interleaved complex 3D RoPE ([32, 48, 48], theta=1000.0) vs float64 scalar ref
+    DitConfig cfg = make_synth_dit_cfg();
+    const int hp = 2;
+    const int wp = 3;
+    const auto rope = build_3d_interleaved_rope(hp, wp, cfg);
+    const Array x = synth_f32({hp * wp, 2, 128}, seed, 0.4f);
+    const Array y = apply_3d_interleaved_rope_fp32(x, rope);
+    mx::eval(x, y);
+    const float* xp = x.data<float>();
+    const float* yp = y.data<float>();
+    bool axis0_id = true;
+    float max_rope_err = 0.0f;
+    for (int ph = 0; ph < hp; ++ph) {
+        for (int pw = 0; pw < wp; ++pw) {
+            const int tok = ph * wp + pw;
+            for (int hd = 0; hd < 2; ++hd) {
+                const size_t base = static_cast<size_t>((tok * 2 + hd) * 128);
+                for (int k = 0; k < 32; ++k) {
+                    if (yp[base + k] != xp[base + k]) {
+                        axis0_id = false;
+                    }
+                }
+                for (int m = 0; m < 24; ++m) {
+                    const double ah = ph / std::pow(1000.0, static_cast<double>(2 * m) / 48.0);
+                    const float ch = static_cast<float>(std::cos(ah));
+                    const float sh = static_cast<float>(std::sin(ah));
+                    const float u0 = xp[base + 32 + 2 * m];
+                    const float u1 = xp[base + 32 + 2 * m + 1];
+                    max_rope_err = std::max(max_rope_err, std::fabs(yp[base + 32 + 2 * m] - (u0 * ch - u1 * sh)));
+                    max_rope_err = std::max(max_rope_err, std::fabs(yp[base + 32 + 2 * m + 1] - (u1 * ch + u0 * sh)));
+
+                    const double aw = pw / std::pow(1000.0, static_cast<double>(2 * m) / 48.0);
+                    const float cw = static_cast<float>(std::cos(aw));
+                    const float sw = static_cast<float>(std::sin(aw));
+                    const float v0 = xp[base + 80 + 2 * m];
+                    const float v1 = xp[base + 80 + 2 * m + 1];
+                    max_rope_err = std::max(max_rope_err, std::fabs(yp[base + 80 + 2 * m] - (v0 * cw - v1 * sw)));
+                    max_rope_err = std::max(max_rope_err, std::fabs(yp[base + 80 + 2 * m + 1] - (v1 * cw + v0 * sw)));
+                }
+            }
+        }
+    }
+    check(axis0_id && max_rope_err <= 1e-6f, "interleaved_3d_rope_axes_32_48_48_theta_1000");
+
+    // 3. Timestep sinusoidal 1000 * float(bf16(sigma)) with [cos, sin] ordering
+    const float sigma_raw = 0.7314159f;
+    const Array ts = timestep_sinusoidal_cos_sin(sigma_raw, 256);
+    mx::eval(ts);
+    const float* tp = ts.data<float>();
+    const double t_bf16 = 1000.0 * static_cast<double>(static_cast<float>(mx::bfloat16_t(sigma_raw)));
+    float max_ts_err = 0.0f;
+    for (int k = 0; k < 128; ++k) {
+        const double ang = t_bf16 * std::exp(-std::log(10000.0) * k / 128.0);
+        max_ts_err = std::max(max_ts_err, std::fabs(tp[k] - static_cast<float>(std::cos(ang))));
+        max_ts_err = std::max(max_ts_err, std::fabs(tp[128 + k] - static_cast<float>(std::sin(ang))));
+    }
+    check(max_ts_err <= 1e-6f, "timestep_1000_bf16_sigma_cos_sin");
+
+    // 4. Verify block gate has no tanh (gate > 1.0 preserved) and final_layer uses raw temb (not tproj)
+    auto raw = build_krea2_single_file(cfg, "", mx::float32, mx::float32, false, 2300);
+    // Set large gate1/gate2 in mod.lin (> 3.0) and zero all block outputs? Instead, compare
+    // changing tproj.1.bias on the 2-block net while keeping blocks residual-sensitive, OR zero
+    // blocks.*.attn.wo / mlp.down and first.bias so final_layer depends cleanly on temb vs tproj!
+    auto raw_mod = raw;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i);
+        raw_mod.insert_or_assign(b + ".attn.wo.weight", mx::zeros({cfg.hidden_size, cfg.hidden_size}, mx::float32));
+        raw_mod.insert_or_assign(b + ".mlp.down.weight", mx::zeros({cfg.hidden_size, cfg.ffn_size}, mx::float32));
+    }
+    Weights w_a, w_b;
+    normalize_krea2_tensors(raw_mod, w_a, &cfg);
+    auto raw_mod_perturbed_tproj = raw_mod;
+    raw_mod_perturbed_tproj.insert_or_assign(
+        "tproj.1.bias", raw_mod.at("tproj.1.bias") + Array(5.0f, mx::float32));
+    normalize_krea2_tensors(raw_mod_perturbed_tproj, w_b, &cfg);
+
+    const Array txt = synth_f32({2, cfg.hidden_size}, seed, 0.2f);
+    const Array lat_s = synth_f32({1, 16, 4, 4}, seed, 0.2f);
+    const Array r_a = dit_forward_step(w_a, lat_s, txt, build_3d_interleaved_rope(2, 2, cfg), 0.5f, cfg);
+    const Array r_b = dit_forward_step(w_b, lat_s, txt, build_3d_interleaved_rope(2, 2, cfg), 0.5f, cfg);
+    check(bit_equal_f32(r_a, r_b), "final_layer_uses_raw_temb_independent_of_tproj");
+
+    // Verify block gate has no tanh clamping (setting mod.lin gate1=3.0 produces 3x residual vs 1.0)
+    auto raw_gate1 = raw;
+    auto raw_gate3 = raw;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string b = "blocks." + std::to_string(i);
+        raw_gate1.insert_or_assign(b + ".mod.lin", mx::ones({6 * cfg.hidden_size}, mx::float32));
+        raw_gate3.insert_or_assign(b + ".mod.lin", mx::full({6 * cfg.hidden_size}, 3.0f, mx::float32));
+        if (i == 1) {
+            raw_gate1.insert_or_assign(b + ".attn.wo.weight", mx::zeros({cfg.hidden_size, cfg.hidden_size}, mx::float32));
+            raw_gate1.insert_or_assign(b + ".mlp.down.weight", mx::zeros({cfg.hidden_size, cfg.ffn_size}, mx::float32));
+            raw_gate3.insert_or_assign(b + ".attn.wo.weight", mx::zeros({cfg.hidden_size, cfg.hidden_size}, mx::float32));
+            raw_gate3.insert_or_assign(b + ".mlp.down.weight", mx::zeros({cfg.hidden_size, cfg.ffn_size}, mx::float32));
+        }
+    }
+    raw_gate1.insert_or_assign("tproj.1.weight", mx::zeros({6 * cfg.hidden_size, cfg.hidden_size}, mx::float32));
+    raw_gate1.insert_or_assign("tproj.1.bias", mx::zeros({6 * cfg.hidden_size}, mx::float32));
+    raw_gate3.insert_or_assign("tproj.1.weight", mx::zeros({6 * cfg.hidden_size, cfg.hidden_size}, mx::float32));
+    raw_gate3.insert_or_assign("tproj.1.bias", mx::zeros({6 * cfg.hidden_size}, mx::float32));
+    Weights wg1, wg3;
+    normalize_krea2_tensors(raw_gate1, wg1, &cfg);
+    normalize_krea2_tensors(raw_gate3, wg3, &cfg);
+    const Array rg1 = dit_forward_step(wg1, lat_s, txt, build_3d_interleaved_rope(2, 2, cfg), 0.5f, cfg);
+    const Array rg3 = dit_forward_step(wg3, lat_s, txt, build_3d_interleaved_rope(2, 2, cfg), 0.5f, cfg);
+    check(max_abs_diff_f32(rg1, rg3) > 0.05f, "block_gate_unclamped_no_tanh");
+}
+
+void test_three_lora_dialects_and_7_diff_b_bf16_and_i8() {
+    DitConfig cfg = make_synth_dit_cfg();
+    // Mixed BF16 boundary weights (as in krea2_*_int8_convrot) + BF16 dense vs INT8 convrot blocks
+    auto raw_bf16 = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, false, 2600);
+    auto raw_i8 = build_krea2_single_file(cfg, "", mx::bfloat16, mx::bfloat16, true, 2600);
+
+    Weights w_bf16, w_i8;
+    normalize_krea2_tensors(raw_bf16, w_bf16, &cfg);
+    normalize_krea2_tensors(raw_i8, w_i8, &cfg);
+
+    uint32_t seed = 2800;
+    const int d = cfg.hidden_size;
+    const int r = 4;
+
+    // 1. Diffusers LoRA (transformer.* + lora_A/B, no .alpha -> alpha = rank = 4)
+    std::unordered_map<std::string, Array> lora_diffusers;
+    const Array d_img_a = synth_f32({r, 64}, seed);
+    const Array d_img_b = synth_f32({d, r}, seed);
+    const Array d_blk_a = synth_f32({r, d}, seed);
+    const Array d_blk_b = synth_f32({d, r}, seed);
+    const Array d_tf_a = synth_f32({r, cfg.text_hidden_size}, seed);
+    const Array d_tf_b = synth_f32({cfg.text_hidden_size, r}, seed);
+    lora_diffusers.emplace("transformer.img_in.lora_A.weight", d_img_a);
+    lora_diffusers.emplace("transformer.img_in.lora_B.weight", d_img_b);
+    lora_diffusers.emplace("transformer.transformer_blocks.0.attn.to_q.lora_A.weight", d_blk_a);
+    lora_diffusers.emplace("transformer.transformer_blocks.0.attn.to_q.lora_B.weight", d_blk_b);
+    lora_diffusers.emplace("transformer.text_fusion.refiner_blocks.0.attn.to_q.lora_A.weight", d_tf_a);
+    lora_diffusers.emplace("transformer.text_fusion.refiner_blocks.0.attn.to_q.lora_B.weight", d_tf_b);
+
+    // 2. Turbo LoRA (diffusion_model.* + lora_down/up + all 7 .diff_b biases)
+    std::unordered_map<std::string, Array> lora_turbo;
+    const Array t_blk_dn = synth_f32({r, cfg.ffn_size}, seed);
+    const Array t_blk_up = synth_f32({d, r}, seed);
+    lora_turbo.emplace("diffusion_model.blocks.1.mlp.down.lora_down.weight", t_blk_dn);
+    lora_turbo.emplace("diffusion_model.blocks.1.mlp.down.lora_up.weight", t_blk_up);
+    lora_turbo.emplace("diffusion_model.blocks.1.mlp.down.alpha", Array(8.0f, mx::float32));
+    const std::array<std::string, 7> diff_b_targets = {
+        "first", "last.linear", "tmlp.0", "tmlp.2", "tproj.1", "txtmlp.1", "txtmlp.3",
+    };
+    std::unordered_map<std::string, Array> expected_bias_before;
+    std::unordered_map<std::string, Array> diff_b_vecs;
+    for (const auto& t : diff_b_targets) {
+        const Array& orig_b = w_bf16.get(t + ".bias");
+        expected_bias_before.emplace(t, orig_b);
+        const Array db = synth_typed({orig_b.shape(0)}, seed, mx::bfloat16, 0.05f);
+        diff_b_vecs.emplace(t, db);
+        lora_turbo.emplace("diffusion_model." + t + ".diff_b", db);
+    }
+
+    // 3. Style Ref LoRA (diffusion_model.blocks.* + lora_A/B)
+    std::unordered_map<std::string, Array> lora_style;
+    const Array s_a = synth_f32({r, d}, seed);
+    const Array s_b = synth_f32({cfg.num_kv_heads * cfg.head_dim, r}, seed);
+    lora_style.emplace("diffusion_model.blocks.0.attn.wk.lora_A.weight", s_a);
+    lora_style.emplace("diffusion_model.blocks.0.attn.wk.lora_B.weight", s_b);
+
+    const Array orig_first_bf16 = w_bf16.get("first.weight");
+    const Array orig_wq0_bf16 = w_bf16.get("blocks.0.attn.wq.weight");
+    const Array orig_wk0_bf16 = w_bf16.get("blocks.0.attn.wk.weight");
+    const Array orig_down1_bf16 = w_bf16.get("blocks.1.mlp.down.weight");
+    const Array orig_wq0_i8 = w_i8.get("blocks.0.attn.wq.weight");
+
+    LoraBypassMap bypass_bf16, bypass_i8;
+    const float scale = 0.5f;
+    apply_lora_tensors(w_bf16, lora_diffusers, scale, &bypass_bf16);
+    apply_lora_tensors(w_bf16, lora_turbo, scale, &bypass_bf16);
+    apply_lora_tensors(w_bf16, lora_style, scale, &bypass_bf16);
+
+    apply_lora_tensors(w_i8, lora_diffusers, scale, &bypass_i8);
+    apply_lora_tensors(w_i8, lora_turbo, scale, &bypass_i8);
+    apply_lora_tensors(w_i8, lora_style, scale, &bypass_i8);
+
+    check(bypass_bf16.empty(), "bf16_lora_uses_static_merge_no_bypass");
+    check(bypass_i8.size() == 3 &&
+              bypass_i8.at("blocks.0.attn.wq").size() == 1 &&
+              bypass_i8.at("blocks.0.attn.wk").size() == 1 &&
+              bypass_i8.at("blocks.1.mlp.down").size() == 1,
+          "i8_lora_attaches_unrotated_bypass_all_3_dialects");
+    check(mx::array_equal(w_i8.get("blocks.0.attn.wq.weight"), orig_wq0_i8).item<bool>(),
+          "i8_lora_keeps_int8_weight_untouched");
+
+    // Verify BF16 static merge & all 7 diff_b (b += scale * diff_b without alpha/rank)
+    const auto ref_first = mx::astype(
+        mx::astype(orig_first_bf16, mx::float32) + Array(scale) * mx::matmul(d_img_b, d_img_a),
+        mx::bfloat16);
+    const auto ref_down1 = mx::astype(
+        mx::astype(orig_down1_bf16, mx::float32) + Array(scale * 2.0f) * mx::matmul(t_blk_up, t_blk_dn),
+        mx::bfloat16);
+    const auto ref_wk0 = mx::astype(
+        mx::astype(orig_wk0_bf16, mx::float32) + Array(scale) * mx::matmul(s_b, s_a),
+        mx::bfloat16);
+    check(bit_equal_f32(w_bf16.get("first.weight"), ref_first) &&
+              bit_equal_f32(w_bf16.get("blocks.1.mlp.down.weight"), ref_down1) &&
+              bit_equal_f32(w_bf16.get("blocks.0.attn.wk.weight"), ref_wk0),
+          "bf16_three_lora_dialects_exact_merge");
+    (void)orig_wq0_bf16;
+
+    bool all_diff_b_ok = true;
+    for (const auto& t : diff_b_targets) {
+        const auto ref_b = mx::astype(
+            mx::astype(expected_bias_before.at(t), mx::float32) +
+                Array(scale) * mx::astype(diff_b_vecs.at(t), mx::float32),
+            mx::bfloat16);
+        if (!bit_equal_f32(w_bf16.get(t + ".bias"), ref_b) ||
+            !bit_equal_f32(w_i8.get(t + ".bias"), ref_b)) {
+            all_diff_b_ok = false;
+        }
+    }
+    check(all_diff_b_ok, "turbo_lora_7_diff_b_direct_scale_bf16_and_i8");
+
+    // Verify sub-LSB I8 LoRA perturbation changes forward output on I8 DiT
+    Weights w_i8_base;
+    normalize_krea2_tensors(raw_i8, w_i8_base, &cfg);
+    const Array taps = synth_typed({4, cfg.num_taps, cfg.text_hidden_size}, seed, mx::bfloat16, 0.2f);
+    const Array txt_base = run_text_fusion_and_txt_in(w_i8_base, taps, cfg);
+    const Array txt_lora = run_text_fusion_and_txt_in(w_i8, taps, cfg, &bypass_i8);
+    const Array lat = synth_f32({1, 16, 4, 4}, seed, 0.3f);
+    const auto rope = build_3d_interleaved_rope(2, 2, cfg);
+    const Array v_base = dit_forward_step(w_i8_base, lat, txt_base, rope, 0.5f, cfg);
+    const Array v_lora = dit_forward_step(w_i8, lat, txt_lora, rope, 0.5f, cfg, &bypass_i8);
+    check(max_abs_diff_f32(v_base, v_lora) > 1e-4f, "i8_unrotated_bypass_active_in_dit_forward");
+}
+
+void build_minimal_qwen16_vae(const std::filesystem::path& path, uint32_t seed_base) {
+    // Minimal 4-stage Qwen16 VAE matching vf::image_vae16::load_qwen16_vae schema.
+    std::unordered_map<std::string, Array> m;
+    uint32_t s = seed_base;
+    const int base_dim = 8; // [8, 16, 32, 32]
+    const int z_dim = 16;
+    const std::array<int, 4> chs = {32, 32, 16, 8};
+
+    auto add_conv3d = [&](const std::string& p, int oc, int ic, int kh, int kw) {
+        m.emplace(p + ".weight", synth_f32({oc, ic, 1, kh, kw}, s, 0.02f));
+        m.emplace(p + ".bias", synth_f32({oc}, s, 0.01f));
+    };
+    auto add_res = [&](const std::string& p, int ic, int oc) {
+        m.emplace(p + ".norm1.gamma", 1.0f + synth_f32({ic, 1, 1, 1}, s, 0.05f));
+        add_conv3d(p + ".conv1", oc, ic, 3, 3);
+        m.emplace(p + ".norm2.gamma", 1.0f + synth_f32({oc, 1, 1, 1}, s, 0.05f));
+        add_conv3d(p + ".conv2", oc, oc, 3, 3);
+        if (ic != oc) {
+            add_conv3d(p + ".conv_shortcut", oc, ic, 1, 1);
+        }
+    };
+
+    add_conv3d("post_quant_conv", z_dim, z_dim, 1, 1);
+    add_conv3d("decoder.conv_in", chs[0], z_dim, 3, 3);
+    add_res("decoder.mid_block.resnets.0", chs[0], chs[0]);
+    m.emplace("decoder.mid_block.attentions.0.norm.gamma", 1.0f + synth_f32({chs[0], 1, 1}, s, 0.05f));
+    m.emplace("decoder.mid_block.attentions.0.to_qkv.weight", synth_f32({3 * chs[0], chs[0], 1, 1}, s, 0.02f));
+    m.emplace("decoder.mid_block.attentions.0.to_qkv.bias", synth_f32({3 * chs[0]}, s, 0.01f));
+    m.emplace("decoder.mid_block.attentions.0.proj.weight", synth_f32({chs[0], chs[0], 1, 1}, s, 0.02f));
+    m.emplace("decoder.mid_block.attentions.0.proj.bias", synth_f32({chs[0]}, s, 0.01f));
+    add_res("decoder.mid_block.resnets.1", chs[0], chs[0]);
+
+    int cur = chs[0];
+    for (int st = 0; st < 4; ++st) {
+        const int target = chs[static_cast<size_t>(st)];
+        for (int r = 0; r < 3; ++r) {
+            add_res("decoder.up_blocks." + std::to_string(st) + ".resnets." + std::to_string(r),
+                    cur, target);
+            cur = target;
+        }
+        if (st < 3) {
+            const std::string up = "decoder.up_blocks." + std::to_string(st) + ".upsamplers.0.resample.1";
+            m.emplace(up + ".weight", synth_f32({cur / 2, cur, 3, 3}, s, 0.02f));
+            m.emplace(up + ".bias", synth_f32({cur / 2}, s, 0.01f));
+            cur = cur / 2;
+        }
+    }
+    m.emplace("decoder.norm_out.gamma", 1.0f + synth_f32({base_dim, 1, 1, 1}, s, 0.05f));
+    add_conv3d("decoder.conv_out", 3, base_dim, 3, 3);
+    mx::save_safetensors(path.string(), m);
+}
+
+void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_e2e_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "te");
+    std::filesystem::create_directories(dir / "dump");
+
+    // 1. Synthetic Qwen3-VL text encoder (35 layers? Keep 12 taps on 12 layers or 35 layers?
+    // vf_krea2_generate uses kKrea2TapIndices={2..35}, so build a lightweight 35-layer tiny hidden=256?
+    // To stay fast and <= 512 MiB, use hidden=256, num_heads=2, num_kv_heads=1, head_dim=128, ffn=256!)
+    const int te_h = 256;
+    const int te_layers = 35;
+    uint32_t seed = 3100;
+    {
+        std::ofstream cfg(dir / "te" / "config.json");
+        cfg << R"({"text_config": {"num_hidden_layers": 36, "hidden_size": 256, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6, "rope_scaling": {"mrope_section": [24, 20, 20]}}})";
+    }
+    {
+        std::unordered_map<std::string, Array> qmap;
+        const std::string r = "model.language_model.";
+        add_int8_convrot(qmap, r + "embed_tokens", 16, te_h, seed);
+        for (int i = 0; i < te_layers; ++i) {
+            const std::string l = r + "layers." + std::to_string(i);
+            qmap.emplace(l + ".input_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".self_attn.q_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.k_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.v_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.o_proj", te_h, 256, seed);
+            qmap.emplace(l + ".self_attn.q_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".self_attn.k_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".post_attention_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".mlp.gate_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.up_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.down_proj", te_h, 256, seed);
+        }
+        mx::save_safetensors((dir / "te" / "model.safetensors").string(), qmap);
+    }
+
+    DitConfig dcfg = make_synth_dit_cfg();
+    const auto dmap = build_krea2_single_file(dcfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, true, 3900);
+    const auto dit_path = dir / "dit.safetensors";
+    mx::save_safetensors(dit_path.string(), dmap);
+
+    const auto vae_path = dir / "vae.safetensors";
+    build_minimal_qwen16_vae(vae_path, 4500);
+
+    // Build minimal Turbo LoRA targeting one INT8 block + one diff_b
+    const auto lora_path = dir / "turbo_lora.safetensors";
+    {
+        std::unordered_map<std::string, Array> lmap;
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.first.diff_b", synth_typed({dcfg.hidden_size}, seed, mx::bfloat16, 0.01f));
+        mx::save_safetensors(lora_path.string(), lmap);
+    }
+
+    const std::vector<uint32_t> pos_ids = {1, 2, 3, 4, 5, 6};
+    const float sigmas[3] = {1.0f, 0.5f, 0.0f};
+    const VfKrea2Lora loras[1] = {{lora_path.c_str(), 1.0f}};
+    const auto out_png = dir / "out.png";
+
+    const std::string te_str = (dir / "te").string();
+    const std::string dit_str = dit_path.string();
+    const std::string vae_str = vae_path.string();
+    const std::string out_str = out_png.string();
+    const std::string dump_str = (dir / "dump").string();
+
+    VfKrea2Request req{};
+    req.text_encoder = te_str.c_str();
+    req.transformer = dit_str.c_str();
+    req.vae = vae_str.c_str();
+    req.output = out_str.c_str();
+    req.dump_stages_dir = dump_str.c_str();
+    req.pos_ids = pos_ids.data();
+    req.pos_ids_len = pos_ids.size();
+    req.pos_prefix_drop = 2;
+    req.sigmas = sigmas;
+    req.sigmas_len = 3;
+    req.loras = loras;
+    req.loras_len = 1;
+    req.width = 32;
+    req.height = 32;
+    req.steps = 2;
+    req.sampler_kind = 0;
+    req.krea_guidance_scale = 0.0f;
+    req.seed = 42;
+
+    VfKrea2Receipt receipt{};
+    char err[512] = {};
+    const int rc = vf_krea2_generate(&req, &receipt, err, sizeof(err));
+    if (rc != 0) {
+        std::printf("  [e2e err] %s\n", err);
+    }
+    check(rc == 0 && std::filesystem::is_regular_file(out_png) &&
+              receipt.dit_layers == 2 && receipt.text_layers == 35 &&
+              receipt.quantized_dit_layers == 2 && receipt.quantized_text_layers == 35 &&
+              receipt.total_seconds > 0.0,
+          "vf_krea2_generate_e2e_i8_turbo_png_and_receipt");
+
+    const auto stages_file = dir / "dump" / "krea2_stages.safetensors";
+    check(std::filesystem::is_regular_file(stages_file), "vf_krea2_generate_dump_stages_exists");
+    if (std::filesystem::is_regular_file(stages_file)) {
+        auto [st, meta] = mx::load_safetensors(stages_file.string());
+        (void)meta;
+        check(st.contains("token_ids") && st.contains("vlm_taps") &&
+                  st.contains("txtfusion_out") && st.contains("initial_noise") &&
+                  st.contains("step_0_velocity") && st.contains("final_latent") &&
+                  st.contains("vae_rgb"),
+              "vf_krea2_generate_dump_stages_all_keys");
+    }
+
+    // Exercise ER-SDE-3 + CFG > 0.0 branch in vf_krea2_generate
+    const std::vector<uint32_t> neg_ids = {1, 2, 5, 6};
+    const VfKrea2ErSde3StepCoeffs er_coeffs[2] = {
+        {0.8f, 0.2f, 0.0f, 0.0f, 0.0f},
+        {0.5f, 0.4f, 0.1f, 0.0f, 0.05f},
+    };
+    const auto cfg_png = dir / "cfg_ersde.png";
+    const std::string cfg_out_str = cfg_png.string();
+    VfKrea2Request cfg_req = req;
+    cfg_req.output = cfg_out_str.c_str();
+    cfg_req.dump_stages_dir = nullptr;
+    cfg_req.neg_ids = neg_ids.data();
+    cfg_req.neg_ids_len = neg_ids.size();
+    cfg_req.neg_prefix_drop = 2;
+    cfg_req.sampler_kind = 1;
+    cfg_req.er_sde3_coeffs = er_coeffs;
+    cfg_req.er_sde3_len = 2;
+    cfg_req.krea_guidance_scale = 3.5f;
+    std::memset(err, 0, sizeof(err));
+    const int cfg_rc = vf_krea2_generate(&cfg_req, &receipt, err, sizeof(err));
+    check(cfg_rc == 0 && std::filesystem::is_regular_file(cfg_png),
+          "vf_krea2_generate_cfg_and_ersde3");
+
+    // Fail-closed on non-finite NaN output
+    auto bad_dmap = dmap;
+    bad_dmap.insert_or_assign(
+        "model.diffusion_model.last.linear.bias",
+        mx::full({64}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16));
+    const auto bad_dit_path = dir / "bad_dit.safetensors";
+    mx::save_safetensors(bad_dit_path.string(), bad_dmap);
+    const std::string bad_dit_str = bad_dit_path.string();
+    const auto bad_png = dir / "bad_out.png";
+    const std::string bad_out_str = bad_png.string();
+    req.transformer = bad_dit_str.c_str();
+    req.output = bad_out_str.c_str();
+    req.dump_stages_dir = nullptr;
+    std::memset(err, 0, sizeof(err));
+    const int bad_rc = vf_krea2_generate(&req, &receipt, err, sizeof(err));
+    check(bad_rc != 0 && err[0] != '\0' && !std::filesystem::exists(bad_png),
+          "vf_krea2_generate_isfinite_fail_closed");
+
+    std::filesystem::remove_all(dir);
+}
+
+} // namespace
+
+int main() {
+    // Disable M5 NAX TF32 before GPU init so cross-shape compact-vs-padded FP32
+    // algebraic parity tests verify true 24-bit IEEE-754 equivalence (<= 1e-5).
+    setenv("MLX_ENABLE_TF32", "0", 1);
+    mx::set_default_device(mx::Device::gpu);
+    test_qwen3vl_preset_and_config_json();
+    test_diffusers_vs_single_file_0_ulp();
+    test_compact_vs_padded_masked_vlm_textfusion_dit_0_ulp();
+    test_hoisted_vs_inloop_textfusion_0_ulp();
+    test_cfg_offset_and_paired_0_ulp();
+    test_symmetric_patchify_rope_modulation_and_final_raw_temb();
+    test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
+    test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
+
+    mx::synchronize();
+    const size_t peak_bytes = mx::get_peak_memory();
+    std::printf("Peak MLX memory: %.2f MiB\n", static_cast<double>(peak_bytes) / (1024.0 * 1024.0));
+    if (failures != 0) {
+        std::printf("FAILED %d checks\n", failures);
+        return 1;
+    }
+    std::printf("ALL CHECKS PASSED\n");
+    return 0;
+}

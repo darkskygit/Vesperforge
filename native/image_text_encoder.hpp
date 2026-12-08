@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace vf::image_text {
 
@@ -30,7 +31,8 @@ struct Qwen3TextConfig {
 
 // Returns true when a checkpoint tensor belongs to embed_tokens,
 // layers[0..keep_layers-1], or norm.weight (only when keep_final_norm is true).
-// Skips layers[keep_layers..], lm_head.* and visual.* tensors.
+// Preserves .weight_scale and .comfy_quant metadata for int8_convrot weights
+// and skips layers[keep_layers..], lm_head.* and visual.* tensors.
 bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_final_norm);
 
 // Loads only kept Qwen3 language-tower tensors from a single .safetensors file
@@ -54,5 +56,12 @@ Array encode_qwen3_text(const Weights& w, std::span<const uint32_t> token_ids,
 // Same as encode_qwen3_text with explicit [L, 3] int32 positions.
 Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
                                   const Array& positions, const Qwen3TextConfig& cfg = {});
+
+// Encodes token IDs with explicit [L, 3] int32 positions and returns hidden
+// states at the requested Hugging Face hidden_states tap indices (tap 0 is
+// embed_tokens output and tap l + 1 is layers.{l} output).
+std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
+                                     const Array& positions, std::span<const int> tap_indices,
+                                     const Qwen3TextConfig& cfg = {});
 
 } // namespace vf::image_text

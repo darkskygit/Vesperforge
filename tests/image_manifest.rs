@@ -1,12 +1,12 @@
-//! Integration tests for three-family image checkpoint detection and Anima path resolution.
+//! Integration tests for four-family image checkpoint detection and Anima / Krea 2 path resolution.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use vesperforge::image_manifest::{
-    ImageModelKind, detect_image_checkpoint, detect_image_checkpoint_with_components,
-    resolve_anima_paths,
+    ImageModelKind, Krea2Layout, Krea2Variant, detect_image_checkpoint,
+    detect_image_checkpoint_with_components, resolve_anima_paths, resolve_krea2_paths,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -41,7 +41,7 @@ impl Drop for TempDir {
     }
 }
 
-fn write_fake_safetensors(path: &Path, keys: &[&str]) {
+fn write_fake_safetensors_with_dtype(path: &Path, keys: &[&str], dtype: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
     }
@@ -51,7 +51,7 @@ fn write_fake_safetensors(path: &Path, keys: &[&str]) {
             json.push(',');
         }
         json.push_str(&format!(
-            "\"{key}\":{{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}"
+            "\"{key}\":{{\"dtype\":\"{dtype}\",\"shape\":[1],\"data_offsets\":[0,2]}}"
         ));
     }
     json.push('}');
@@ -59,6 +59,10 @@ fn write_fake_safetensors(path: &Path, keys: &[&str]) {
     bytes.extend_from_slice(json.as_bytes());
     bytes.extend_from_slice(&[0u8; 2]);
     fs::write(path, bytes).unwrap();
+}
+
+fn write_fake_safetensors(path: &Path, keys: &[&str]) {
+    write_fake_safetensors_with_dtype(path, keys, "BF16");
 }
 
 fn create_anima_diffusers(root: &Path) {
@@ -276,4 +280,267 @@ fn fails_closed_on_missing_unknown_incomplete_and_spiece_model() {
     )
     .unwrap_err();
     assert!(arg_err.contains("t5_tokenizer/tokenizer.json"), "{arg_err}");
+}
+
+#[test]
+fn detects_and_resolves_krea2_diffusers_layouts() {
+    let raw = TempDir::new("krea2-diffusers-raw");
+    for dir in ["transformer", "text_encoder", "vae", "tokenizer"] {
+        fs::create_dir_all(raw.path().join(dir)).unwrap();
+    }
+    fs::write(
+        raw.path().join("model_index.json"),
+        r#"{"_class_name":"Krea2Pipeline","is_distilled":false}"#,
+    )
+    .unwrap();
+    fs::write(raw.path().join("tokenizer/tokenizer.json"), "{}").unwrap();
+
+    assert_eq!(
+        detect_image_checkpoint(raw.path()).unwrap(),
+        ImageModelKind::Krea2
+    );
+    let tf_dir = raw.path().join("transformer");
+    let te_dir = raw.path().join("text_encoder");
+    let vae_dir = raw.path().join("vae");
+    assert_eq!(
+        detect_image_checkpoint_with_components(
+            raw.path(),
+            Some(&tf_dir),
+            Some(&te_dir),
+            Some(&vae_dir),
+        )
+        .unwrap(),
+        ImageModelKind::Krea2
+    );
+    let resolved = resolve_krea2_paths(raw.path(), None, None, None, None, None).unwrap();
+    assert_eq!(resolved.layout, Krea2Layout::Diffusers);
+    assert_eq!(resolved.variant, Krea2Variant::Raw);
+    assert_eq!(resolved.transformer, tf_dir);
+    assert_eq!(resolved.text_encoder, te_dir);
+    assert_eq!(resolved.vae, vae_dir);
+    assert_eq!(
+        resolved.tokenizer,
+        raw.path().join("tokenizer/tokenizer.json")
+    );
+
+    // Detection also works via transformer/config.json containing txtfusion/Krea2.
+    let cfg_only = TempDir::new("krea2-diffusers-cfg-turbo");
+    for dir in ["transformer", "text_encoder", "vae", "tokenizer"] {
+        fs::create_dir_all(cfg_only.path().join(dir)).unwrap();
+    }
+    fs::write(
+        cfg_only.path().join("transformer/config.json"),
+        r#"{"_class_name":"Krea2Transformer2DModel","txtfusion_layers":2}"#,
+    )
+    .unwrap();
+    fs::write(cfg_only.path().join("tokenizer/tokenizer.json"), "{}").unwrap();
+    assert_eq!(
+        detect_image_checkpoint(cfg_only.path()).unwrap(),
+        ImageModelKind::Krea2
+    );
+    let turbo = resolve_krea2_paths(
+        cfg_only.path(),
+        None,
+        None,
+        None,
+        None,
+        Some(Krea2Variant::Turbo),
+    )
+    .unwrap();
+    assert_eq!(turbo.layout, Krea2Layout::Diffusers);
+    assert_eq!(turbo.variant, Krea2Variant::Turbo);
+}
+
+#[test]
+fn detects_and_resolves_krea2_single_file_and_split_dirs() {
+    // Comfy-Org single-file / flat root layout with vae/qwen_image_vae.safetensors
+    // and external tokenizer passed via --tokenizer.
+    let single = TempDir::new("krea2-comfy-single");
+    let tf_turbo = single.path().join("krea2_turbo_bf16.safetensors");
+    let te_bf16 = single.path().join("qwen3vl_4b_bf16.safetensors");
+    let vae_file = single.path().join("vae/qwen_image_vae.safetensors");
+    let tok_dir = TempDir::new("krea2-ext-tok");
+    let ext_tok = tok_dir.path().join("tokenizer.json");
+    write_fake_safetensors(
+        &tf_turbo,
+        &[
+            "txtfusion.layerwise_blocks.0.attn.wq.weight",
+            "tproj.1.weight",
+        ],
+    );
+    write_fake_safetensors(&te_bf16, &["model.language_model.embed_tokens.weight"]);
+    write_fake_safetensors(&vae_file, &["decoder.upsamples.0.weight"]);
+    fs::write(&ext_tok, "{}").unwrap();
+
+    assert_eq!(
+        detect_image_checkpoint(&tf_turbo).unwrap(),
+        ImageModelKind::Krea2
+    );
+    assert_eq!(
+        detect_image_checkpoint(single.path()).unwrap(),
+        ImageModelKind::Krea2
+    );
+    let resolved_single = resolve_krea2_paths(
+        &tf_turbo,
+        None,
+        None,
+        None,
+        Some(&ext_tok),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved_single.layout, Krea2Layout::SingleFile);
+    assert_eq!(resolved_single.variant, Krea2Variant::Turbo);
+    assert_eq!(resolved_single.transformer, tf_turbo);
+    assert_eq!(resolved_single.text_encoder, te_bf16);
+    assert_eq!(resolved_single.vae, vae_file);
+    assert_eq!(resolved_single.tokenizer, ext_tok);
+
+    // Split-files layout with int8_convrot weights and text_encoders/tokenizer.json.
+    let split = TempDir::new("krea2-split-int8");
+    let split_tf = split
+        .path()
+        .join("split_files/diffusion_models/krea2_raw_int8_convrot.safetensors");
+    let split_te = split
+        .path()
+        .join("split_files/text_encoders/qwen3vl_4b_int8_convrot.safetensors");
+    let split_vae = split
+        .path()
+        .join("split_files/vae/qwen_image_vae.safetensors");
+    let split_tok = split
+        .path()
+        .join("split_files/text_encoders/tokenizer.json");
+    write_fake_safetensors(&split_tf, &["tproj.1.weight", "blocks.0.attn.wq.weight"]);
+    write_fake_safetensors(&split_te, &["model.language_model.embed_tokens.weight"]);
+    write_fake_safetensors(&split_vae, &["decoder.upsamples.0.weight"]);
+    fs::write(&split_tok, "{}").unwrap();
+
+    assert_eq!(
+        detect_image_checkpoint(split.path()).unwrap(),
+        ImageModelKind::Krea2
+    );
+    let resolved_split =
+        resolve_krea2_paths(split.path(), None, None, None, None, None).unwrap();
+    assert_eq!(resolved_split.layout, Krea2Layout::SingleFile);
+    assert_eq!(resolved_split.variant, Krea2Variant::Raw);
+    assert_eq!(resolved_split.transformer, split_tf);
+    assert_eq!(resolved_split.text_encoder, split_te);
+    assert_eq!(resolved_split.vae, split_vae);
+    assert_eq!(resolved_split.tokenizer, split_tok);
+}
+
+#[test]
+fn krea2_fails_closed_on_fp8_nvfp4_mxfp8_and_missing_tokenizer() {
+    // Reject FP8 detected by F8_E4M3 tensor dtype even without "fp8" in filename.
+    let fp8_dtype_dir = TempDir::new("krea2-fp8-dtype");
+    let fp8_tf = fp8_dtype_dir.path().join("krea2_raw_model.safetensors");
+    let te_file = fp8_dtype_dir.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+    let vae_file = fp8_dtype_dir.path().join("vae/qwen_image_vae.safetensors");
+    let tok_file = fp8_dtype_dir.path().join("tokenizer/tokenizer.json");
+    write_fake_safetensors_with_dtype(
+        &fp8_tf,
+        &["txtfusion.layerwise_blocks.0.attn.wq.weight", "blocks.0.attn.wq.weight"],
+        "F8_E4M3",
+    );
+    write_fake_safetensors(&te_file, &["model.language_model.embed_tokens.weight"]);
+    write_fake_safetensors(&vae_file, &["decoder.upsamples.0.weight"]);
+    fs::create_dir_all(tok_file.parent().unwrap()).unwrap();
+    fs::write(&tok_file, "{}").unwrap();
+
+    assert_eq!(
+        detect_image_checkpoint(&fp8_tf).unwrap(),
+        ImageModelKind::Krea2
+    );
+    let err_dtype = resolve_krea2_paths(fp8_dtype_dir.path(), None, None, None, None, None)
+        .unwrap_err();
+    assert!(
+        err_dtype.contains("bf16") && err_dtype.contains("int8_convrot"),
+        "{err_dtype}"
+    );
+
+    // Reject fp8, mxfp8, and nvfp4 by filename.
+    for (tag, fname) in [
+        ("fp8", "krea2_raw_fp8.safetensors"),
+        ("mxfp8", "krea2_turbo_mxfp8.safetensors"),
+        ("nvfp4", "krea2_turbo_nvfp4.safetensors"),
+    ] {
+        let dir = TempDir::new(&format!("krea2-{tag}"));
+        let tf = dir.path().join(fname);
+        write_fake_safetensors(&tf, &["tproj.1.weight"]);
+        let err = resolve_krea2_paths(&tf, None, None, None, None, None).unwrap_err();
+        assert!(
+            err.contains(tag) && err.contains("bf16") && err.contains("int8_convrot"),
+            "{err}"
+        );
+    }
+
+    // Reject missing tokenizer.json when --tokenizer is not passed.
+    let no_tok = TempDir::new("krea2-no-tok");
+    let tf = no_tok.path().join("krea2_turbo_bf16.safetensors");
+    let te = no_tok.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+    let vae = no_tok.path().join("vae/qwen_image_vae.safetensors");
+    write_fake_safetensors(&tf, &["tproj.1.weight"]);
+    write_fake_safetensors(&te, &["model.language_model.embed_tokens.weight"]);
+    write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+
+    let tok_err = resolve_krea2_paths(no_tok.path(), None, None, None, None, None).unwrap_err();
+    assert!(tok_err.contains("--tokenizer"), "{tok_err}");
+}
+
+#[test]
+fn anima_split_files_and_explicit_overrides_ignore_unrelated_root() {
+    let split = TempDir::new("anima-split-files");
+    let tf = split.path().join("split_files/diffusion_models/anima_base.safetensors");
+    let te = split.path().join("split_files/text_encoders/qwen_3_06b_base.safetensors");
+    let vae = split.path().join("split_files/vae/qwen_image_vae.safetensors");
+    let qtok = split.path().join("tokenizer/tokenizer.json");
+    let t5tok = split.path().join("t5_tokenizer/tokenizer.json");
+    write_fake_safetensors(&tf, &["net.llm_adapter.embed.weight", "net.blocks.0.self_attn.q_proj.weight"]);
+    write_fake_safetensors(&te, &["model.embed_tokens.weight"]);
+    write_fake_safetensors(&vae, &["decoder.upsamples.0.weight"]);
+    fs::create_dir_all(qtok.parent().unwrap()).unwrap();
+    fs::create_dir_all(t5tok.parent().unwrap()).unwrap();
+    fs::write(&qtok, "{}").unwrap();
+    fs::write(&t5tok, "{}").unwrap();
+
+    // Passing the file inside split_files/diffusion_models/ directly as --model-root must
+    // peel both diffusion_models and split_files to locate sibling tokenizers and components.
+    let resolved = resolve_anima_paths(&tf, None, None, None, None, None).unwrap();
+    assert!(!resolved.is_diffusers_layout);
+    assert_eq!(resolved.transformer, tf);
+    assert_eq!(resolved.text_encoder, te);
+    assert_eq!(resolved.vae, vae);
+    assert_eq!(resolved.qwen_tokenizer, qtok);
+    assert_eq!(resolved.t5_tokenizer, t5tok);
+
+    // Passing an unrelated existing directory (such as default ~/models/MOSS-Image) with an
+    // explicit --transformer file must resolve relative to the transformer, not the unrelated root.
+    let unrelated = TempDir::new("unrelated-moss-root");
+    let via_tf = resolve_anima_paths(unrelated.path(), Some(&tf), None, None, None, None).unwrap();
+    assert!(!via_tf.is_diffusers_layout);
+    assert_eq!(via_tf.transformer, tf);
+    assert_eq!(via_tf.text_encoder, te);
+    assert_eq!(via_tf.qwen_tokenizer, qtok);
+    assert_eq!(via_tf.t5_tokenizer, t5tok);
+
+    // Passing an explicit Diffusers transformer dir with a non-existent --model-root must still
+    // take the Diffusers layout using the transformer parent as diffusers_root.
+    let diff = TempDir::new("anima-diffusers-override");
+    for sub in ["transformer", "text_encoder", "text_conditioner", "vae", "tokenizer", "t5_tokenizer"] {
+        fs::create_dir_all(diff.path().join(sub)).unwrap();
+    }
+    fs::write(diff.path().join("transformer/config.json"), r#"{"_class_name":"CosmosTransformer3DModel"}"#).unwrap();
+    fs::write(diff.path().join("tokenizer/tokenizer.json"), "{}").unwrap();
+    fs::write(diff.path().join("t5_tokenizer/tokenizer.json"), "{}").unwrap();
+    let missing_root = diff.path().join("does-not-exist");
+    let diff_resolved = resolve_anima_paths(
+        &missing_root,
+        Some(&diff.path().join("transformer")),
+        None,
+        None,
+        None,
+        None,
+    ).unwrap();
+    assert!(diff_resolved.is_diffusers_layout);
+    assert_eq!(diff_resolved.text_conditioner.as_deref(), Some(diff.path().join("text_conditioner").as_path()));
 }

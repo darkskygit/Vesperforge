@@ -64,6 +64,34 @@ const SIMPLE_TRAIN_STEPS: usize = 1000;
 const ER_SDE_INTEGRATION_POINTS: usize = 200;
 const ER_SDE_MAX_SIGMA: f64 = 1.0 - 1.0e-5;
 
+pub const KREA2_BASE_SEQ_LEN: usize = 256;
+pub const KREA2_MAX_SEQ_LEN: usize = 6400;
+pub const KREA2_BASE_SHIFT: f32 = 0.5;
+pub const KREA2_MAX_SHIFT: f32 = 1.15;
+pub const KREA2_TURBO_MU: f32 = 1.15;
+
+/// Computes the Krea 2 resolution-dependent log-shift `mu`, clamped to `[0.5, 1.15]`.
+pub fn krea2_dynamic_mu(patch_count: usize, max_image_seq_len: usize) -> f32 {
+    if patch_count <= KREA2_BASE_SEQ_LEN {
+        return KREA2_BASE_SHIFT;
+    }
+    if max_image_seq_len <= KREA2_BASE_SEQ_LEN || patch_count >= max_image_seq_len {
+        return KREA2_MAX_SHIFT;
+    }
+    let span = (max_image_seq_len - KREA2_BASE_SEQ_LEN) as f64;
+    let offset = (patch_count - KREA2_BASE_SEQ_LEN) as f64;
+    let mu = 0.5f64 + ((1.15f64 - 0.5f64) / span) * offset;
+    (mu as f32).clamp(KREA2_BASE_SHIFT, KREA2_MAX_SHIFT)
+}
+
+/// Computes Krea 2 shifted flow sigmas using `shift = exp(mu)` on the linspace grid.
+pub fn krea2_sigmas(steps: usize, mu: f32) -> Result<Vec<f32>, String> {
+    if !mu.is_finite() {
+        return Err(format!("mu must be finite, got {mu}"));
+    }
+    static_shift_sigmas(steps, mu.exp(), FlowSchedule::Linspace)
+}
+
 #[inline]
 fn apply_static_shift_f32(t: f32, shift: f32) -> f32 {
     (shift * t) / (1.0f32 + (shift - 1.0f32) * t)
@@ -500,5 +528,48 @@ mod tests {
             er32 < 1.0e-4 && eu32 > 1.0e-3,
             "expected er32 ({er32}) << eu32 ({eu32})"
         );
+    }
+
+    #[test]
+    fn krea2_dynamic_mu_linear_interpolation_and_clamping() {
+        assert_eq!(krea2_dynamic_mu(256, KREA2_MAX_SEQ_LEN), 0.5);
+        assert_eq!(krea2_dynamic_mu(4096, KREA2_MAX_SEQ_LEN), 0.90625);
+        assert_eq!(
+            krea2_dynamic_mu(4096, KREA2_MAX_SEQ_LEN).to_bits(),
+            0.90625f32.to_bits()
+        );
+        assert_eq!(krea2_dynamic_mu(6400, KREA2_MAX_SEQ_LEN), 1.15);
+
+        // Clamp at lower and upper bounds, and handle degenerate max_image_seq_len safely.
+        assert_eq!(krea2_dynamic_mu(0, KREA2_MAX_SEQ_LEN), 0.5);
+        assert_eq!(krea2_dynamic_mu(64, KREA2_MAX_SEQ_LEN), 0.5);
+        assert_eq!(krea2_dynamic_mu(8192, KREA2_MAX_SEQ_LEN), 1.15);
+        assert_eq!(krea2_dynamic_mu(16384, KREA2_MAX_SEQ_LEN), 1.15);
+        assert_eq!(krea2_dynamic_mu(128, 256), 0.5);
+        assert_eq!(krea2_dynamic_mu(512, 256), 1.15);
+    }
+
+    #[test]
+    fn krea2_turbo_eight_step_sigmas_and_validation() {
+        let sigmas = krea2_sigmas(8, KREA2_TURBO_MU).unwrap();
+        assert_eq!(sigmas.len(), 9);
+        assert_eq!(sigmas[0], 1.0);
+        assert_eq!(sigmas[8], 0.0);
+        assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
+
+        let shift = KREA2_TURBO_MU.exp();
+        let expected = static_shift_sigmas(8, shift, FlowSchedule::Linspace).unwrap();
+        assert_f32_bits_eq(&sigmas, &expected);
+
+        let raw_1024_mu = krea2_dynamic_mu(4096, KREA2_MAX_SEQ_LEN);
+        let raw_sigmas = krea2_sigmas(52, raw_1024_mu).unwrap();
+        assert_eq!(raw_sigmas.len(), 53);
+        assert_eq!(raw_sigmas[0], 1.0);
+        assert_eq!(raw_sigmas[52], 0.0);
+
+        assert!(krea2_sigmas(0, KREA2_TURBO_MU).is_err());
+        assert!(krea2_sigmas(8, f32::NAN).is_err());
+        assert!(krea2_sigmas(8, f32::INFINITY).is_err());
+        assert!(krea2_sigmas(8, f32::NEG_INFINITY).is_err());
     }
 }

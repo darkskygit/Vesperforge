@@ -19,7 +19,12 @@ use vesperforge::h3_image::{
 };
 use vesperforge::image_flow::{FlowSampler, FlowSchedule, static_shift_sigmas};
 use vesperforge::image_manifest::{
-    ImageModelKind, detect_image_checkpoint_with_components, resolve_anima_paths,
+    ImageModelKind, Krea2Variant, detect_image_checkpoint_with_components, resolve_anima_paths,
+    resolve_krea2_paths,
+};
+use vesperforge::krea2::{
+    Krea2LoraSpec, Krea2Options, Krea2Request, compute_krea2_schedule, encode_krea2_prompt,
+    generate_krea2_image, load_krea2_tokenizer, validate_krea2_options,
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
@@ -34,36 +39,37 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const HELP: &str =
     "Usage: vesperforge-image --prompt TEXT (--output IMAGE.png | --queue FILE) [OPTIONS]
 
-Auto-detects MOSS-Image, MiniMax-H3-Image and Anima checkpoints from --model-root
-or component paths.
+Auto-detects MOSS-Image, MiniMax-H3-Image, Anima and Krea 2 checkpoints from
+--model-root or component paths.
 
   --model-root PATH    Model root directory or single-file checkpoint (default: ~/models/MOSS-Image)
-  --transformer PATH   Denoiser weights file (MOSS, Anima) or Diffusers transformer dir (H3, Anima)
-  --text-encoder PATH  Text encoder file (MOSS, Anima) or Diffusers text_encoder dir (H3, Anima)
-  --vae PATH           VAE weights file (MOSS, Anima) or Diffusers vae dir (H3, Anima)
+  --transformer PATH   Denoiser file (MOSS, Anima, Krea 2) or Diffusers transformer dir (H3, Anima, Krea 2)
+  --text-encoder PATH  Text encoder file (MOSS, Anima, Krea 2) or Diffusers text_encoder dir (H3, Anima, Krea 2)
+  --vae PATH           VAE weights file (MOSS, Anima, Krea 2) or Diffusers vae dir (H3, Anima, Krea 2)
   --tokenizer PATH     Tokenizer JSON file or tokenizer directory
   --t5-tokenizer PATH  T5 tokenizer.json file or t5_tokenizer directory (Anima)
+  --variant NAME       Krea 2 variant override: raw or turbo (auto-detected by default)
   --prompt TEXT        Prompt text
-  --negative TEXT      Negative prompt for MOSS-Image and Anima (default: empty)
-  --width N            Width in pixels (multiple of 16 for MOSS/Anima, 32 for H3, default: 1024)
-  --height N           Height in pixels (multiple of 16 for MOSS/Anima, 32 for H3, default: 1024)
-  --steps N            Denoising steps (default: 50 for MOSS, 30 for Anima, H3 uses 6-step PDD)
-  --sampler NAME       Sampler: euler (default), unipc (MOSS-Image), or er_sde (Anima)
+  --negative TEXT      Negative prompt for MOSS-Image, Anima and Krea 2 (default: empty)
+  --width N            Width in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
+  --height N           Height in pixels (multiple of 16 for MOSS/Anima/Krea 2, 32 for H3, default: 1024)
+  --steps N            Denoising steps (default: 50 MOSS, 30 Anima, 52 Krea 2 Raw, 8 Krea 2 Turbo, 6 PDD H3)
+  --sampler NAME       Sampler: euler (default), unipc (MOSS-Image), or er_sde (Anima, Krea 2)
   --schedule NAME      Flow sigma schedule for Anima: simple (default) or linspace
-  --cfg N              Classifier-free guidance (default: 3 for MOSS, 4 for Anima)
+  --cfg N              Classifier-free guidance (default: 3 MOSS, 4 Anima, 4.5 Krea 2 Raw, 1.0 Krea 2 Turbo)
   --shift N            Flow shift (default: 5 for MOSS, 3 for Anima)
   --seed N             Native noise seed (default: 42)
   --sigmas LIST        Custom comma-separated sigma schedule from 1.0 to 0.0 (MOSS-Image)
   --noise FILE         Use a float32 noise tensor (.safetensors or raw f32 binary)
   --dump FILE          Save MOSS-Image intermediate tensors
-  --dump-stages DIR    Save MiniMax-H3-Image or Anima per-stage tensors for parity verification
+  --dump-stages DIR    Save MiniMax-H3-Image, Anima or Krea 2 per-stage tensors for parity verification
   --queue FILE         Render a JSON array of {output, seed, noise?} jobs serially (MOSS-Image)
   --moss-route ROUTE   Select sequential, paired or paired-precast (MOSS-Image)
   --precision MODE     auto (default, prescaled FP16 on MOSS-Image), exact, or fast
   --experimental-d1c-bf16  Opt in to uncertified BF16 block projections (MOSS-Image)
   --d1c-fp32-edge-steps N  Use FP32 projections for the first and last N steps (default: 0)
   --fast-cache-delta N  Opt in to experimental Newton step cache when RMS delta <= N (fast only)
-  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter (MOSS-Image and Anima, repeatable)
+  --lora PATH[:SCALE]  Apply a SafeTensors LoRA adapter (MOSS-Image, Anima and Krea 2, repeatable)
   --lora-strict        Fail on any unknown or unsupported LoRA tensor key (default)
   --skip-uncond-layer N  Skip one zero-based denoiser block in the negative pass (MOSS-Image)
   --dry-run            Validate options and return token IDs plus the sigma schedule
@@ -84,7 +90,7 @@ impl CliSampler {
             "unipc" => Ok(Self::UniPc),
             "er_sde" | "er-sde" | "er_sde_3" | "er-sde-3" | "ersde3" => Ok(Self::ErSde3),
             _ => Err(format!(
-                "Unknown sampler `{raw}` (use euler, unipc for MOSS-Image, or er_sde for Anima)"
+                "Unknown sampler `{raw}` (use euler, unipc for MOSS-Image, or er_sde for Anima and Krea 2)"
             )
             .into()),
         }
@@ -117,6 +123,7 @@ struct Options {
     precision: Option<DenoisePrecision>,
     sampler: Option<CliSampler>,
     schedule: Option<FlowSchedule>,
+    variant: Option<Krea2Variant>,
     fp32_edge_steps: Option<usize>,
     cache_delta: Option<f32>,
     experimental_d1c: bool,
@@ -222,6 +229,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
             "--schedule" => {
                 options.schedule = Some(
                     FlowSchedule::parse(&text()?)
+                        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?,
+                );
+            }
+            "--variant" => {
+                options.variant = Some(
+                    Krea2Variant::parse(&text()?)
                         .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?,
                 );
             }
@@ -347,6 +360,7 @@ fn validate_h3_options(options: &Options) -> Result<()> {
         ("--sampler", options.sampler.is_some()),
         ("--schedule", options.schedule.is_some()),
         ("--t5-tokenizer", options.t5_tokenizer.is_some()),
+        ("--variant", options.variant.is_some()),
         ("--moss-route", options.route.is_some()),
         ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
@@ -373,8 +387,11 @@ fn validate_moss_options(options: &Options) -> Result<()> {
     if options.schedule.is_some() {
         return Err("--schedule is only supported for Anima".into());
     }
+    if options.variant.is_some() {
+        return Err("--variant is only supported for Krea 2".into());
+    }
     if options.sampler == Some(CliSampler::ErSde3) {
-        return Err("--sampler er_sde is only supported for Anima".into());
+        return Err("--sampler er_sde is only supported for Anima and Krea 2".into());
     }
     Ok(())
 }
@@ -383,6 +400,7 @@ fn validate_anima_options(options: &Options) -> Result<()> {
     let unsupported: &[(&str, bool)] = &[
         ("--queue", options.queue.is_some()),
         ("--precision", options.precision.is_some()),
+        ("--variant", options.variant.is_some()),
         ("--moss-route", options.route.is_some()),
         ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
@@ -399,6 +417,167 @@ fn validate_anima_options(options: &Options) -> Result<()> {
     if options.sampler == Some(CliSampler::UniPc) {
         return Err("--sampler unipc is only supported for MOSS-Image".into());
     }
+    Ok(())
+}
+
+fn validate_krea2_cli_options(options: &Options) -> Result<()> {
+    let unsupported: &[(&str, bool)] = &[
+        ("--queue", options.queue.is_some()),
+        ("--precision", options.precision.is_some()),
+        ("--moss-route", options.route.is_some()),
+        ("--skip-uncond-layer", options.skip.is_some()),
+        ("--dump", options.dump.is_some()),
+        ("--experimental-d1c-bf16", options.experimental_d1c),
+        ("--d1c-fp32-edge-steps", options.fp32_edge_steps.is_some()),
+        ("--fast-cache-delta", options.cache_delta.is_some()),
+        ("--sigmas", options.sigmas_override.is_some()),
+        ("--t5-tokenizer", options.t5_tokenizer.is_some()),
+        ("--schedule", options.schedule.is_some()),
+        ("--shift", options.shift.is_some()),
+    ];
+    for &(flag, present) in unsupported {
+        if present {
+            return Err(format!("{flag} is not supported for Krea 2").into());
+        }
+    }
+    if options.sampler == Some(CliSampler::UniPc) {
+        return Err("--sampler unipc is only supported for MOSS-Image".into());
+    }
+    Ok(())
+}
+
+fn run_krea2_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
+    validate_krea2_cli_options(&options)?;
+    let resolved = resolve_krea2_paths(
+        root,
+        options.transformer.as_deref(),
+        options.text_encoder.as_deref(),
+        options.vae.as_deref(),
+        options.tokenizer.as_deref(),
+        options.variant,
+    )
+    .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
+    let defaults = Krea2Options::for_variant(resolved.variant);
+    let width_i32 = options.width.unwrap_or(defaults.width as i32);
+    let height_i32 = options.height.unwrap_or(defaults.height as i32);
+    if width_i32 <= 0 || height_i32 <= 0 {
+        return Err("Krea 2 width and height must be multiples of 16 from 16 to 4096".into());
+    }
+    let sampler = match options.sampler.unwrap_or(CliSampler::Euler) {
+        CliSampler::Euler => FlowSampler::Euler,
+        CliSampler::ErSde3 => FlowSampler::ErSde3,
+        CliSampler::UniPc => {
+            return Err("--sampler unipc is only supported for MOSS-Image".into());
+        }
+    };
+    let negative = options.negative.as_deref().unwrap_or("");
+    let _ = options.lora_strict;
+    let loras: Vec<Krea2LoraSpec> = options
+        .loras
+        .iter()
+        .map(|l| {
+            let path = PathBuf::from(&l.path);
+            if !path.is_file() {
+                return Err(format!("Missing Krea 2 LoRA file {}", path.display()).into());
+            }
+            Ok(Krea2LoraSpec {
+                path,
+                scale: l.scale,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let lora_json: Vec<Value> = options
+        .loras
+        .iter()
+        .map(|l| json!({"path": l.path, "scale": l.scale}))
+        .collect();
+
+    let krea2_opts = Krea2Options {
+        width: width_i32 as u32,
+        height: height_i32 as u32,
+        steps: options.steps.unwrap_or(defaults.steps),
+        cfg: options.cfg.unwrap_or(defaults.cfg),
+        sampler,
+        variant: resolved.variant,
+        seed: options.seed.unwrap_or(defaults.seed),
+        noise: options.noise.clone(),
+        dump_stages: options.dump_stages.clone(),
+        loras,
+    };
+    let krea_guidance_scale = validate_krea2_options(&krea2_opts)?;
+    let (mu, sigmas) = compute_krea2_schedule(&krea2_opts)?;
+
+    if options.dry_run {
+        let tok = load_krea2_tokenizer(&resolved.tokenizer)?;
+        let pos = encode_krea2_prompt(&tok, prompt)?;
+        let neg = if krea_guidance_scale > 0.0 {
+            Some(encode_krea2_prompt(&tok, negative)?)
+        } else {
+            None
+        };
+        let result = json!({
+            "model": ImageModelKind::Krea2.as_str(),
+            "variant": resolved.variant.as_str(),
+            "layout": resolved.layout.as_str(),
+            "lifecycle": "staged",
+            "positive_ids": pos.ids,
+            "positive_prefix_drop": pos.prefix_drop,
+            "positive_user_tokens": pos.user_token_count,
+            "negative_ids": neg.as_ref().map(|n| &n.ids),
+            "sigmas": sigmas,
+            "mu": mu,
+            "steps": krea2_opts.steps,
+            "sampler": sampler.as_str(),
+            "width": krea2_opts.width,
+            "height": krea2_opts.height,
+            "cfg": krea2_opts.cfg,
+            "krea_guidance_scale": krea_guidance_scale,
+            "seed": krea2_opts.seed,
+            "loras": lora_json,
+        });
+        println!("{result}");
+        return Ok(());
+    }
+
+    let output = options
+        .output
+        .as_ref()
+        .ok_or("Pass a PNG path with --output")?;
+    let req = Krea2Request {
+        paths: &resolved,
+        prompt,
+        negative_prompt: negative,
+        output,
+        options: &krea2_opts,
+    };
+    let receipt = generate_krea2_image(&req)?;
+    let result = json!({
+        "model": receipt.model,
+        "variant": receipt.variant,
+        "layout": receipt.layout,
+        "lifecycle": "staged",
+        "output": receipt.output,
+        "width": receipt.width,
+        "height": receipt.height,
+        "steps": receipt.steps,
+        "sampler": receipt.sampler,
+        "cfg": receipt.cfg,
+        "krea_guidance_scale": receipt.krea_guidance_scale,
+        "mu": receipt.mu,
+        "seed": receipt.seed,
+        "dit_layers": receipt.dit_layers,
+        "text_layers": receipt.text_layers,
+        "quantized_dit_layers": receipt.quantized_dit_layers,
+        "quantized_text_layers": receipt.quantized_text_layers,
+        "seconds": receipt.total_seconds,
+        "encode_seconds": receipt.encode_seconds,
+        "denoise_seconds": receipt.denoise_seconds,
+        "decode_seconds": receipt.decode_seconds,
+        "noise": options.noise,
+        "dump_stages": options.dump_stages,
+        "loras": lora_json,
+    });
+    println!("{result}");
     Ok(())
 }
 
@@ -677,7 +856,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         CliSampler::Euler => MossSampler::Euler,
         CliSampler::UniPc => MossSampler::UniPc,
         CliSampler::ErSde3 => {
-            return Err("--sampler er_sde is only supported for Anima".into());
+            return Err("--sampler er_sde is only supported for Anima and Krea 2".into());
         }
     };
     let denoise = DenoiseOptions {
@@ -899,6 +1078,7 @@ fn run(options: Options) -> Result<()> {
             let allow_implicit_moss = !explicit_root
                 && options.t5_tokenizer.is_none()
                 && options.schedule.is_none()
+                && options.variant.is_none()
                 && options.sampler != Some(CliSampler::ErSde3)
                 && (options.dry_run
                     || (options.transformer.is_some()
@@ -915,6 +1095,7 @@ fn run(options: Options) -> Result<()> {
         ImageModelKind::MinimaxH3Image => run_h3_image(options, &root, &prompt),
         ImageModelKind::MossImage => run_moss_image(options, &root, &prompt),
         ImageModelKind::Anima => run_anima_image(options, &root, &prompt),
+        ImageModelKind::Krea2 => run_krea2_image(options, &root, &prompt),
     }
 }
 
@@ -1062,6 +1243,7 @@ mod tests {
             &["--sampler", "er_sde"],
             &["--schedule", "simple"],
             &["--t5-tokenizer", "t5.json"],
+            &["--variant", "turbo"],
             &["--moss-route", "paired"],
             &["--skip-uncond-layer", "22"],
             &["--dump", "x.st"],
@@ -1208,6 +1390,7 @@ mod tests {
         let rejected_anima_cases: &[&[&str]] = &[
             &["--queue", "jobs.json"],
             &["--precision", "fast"],
+            &["--variant", "raw"],
             &["--sampler", "unipc"],
             &["--moss-route", "paired"],
             &["--skip-uncond-layer", "5"],
@@ -1235,5 +1418,70 @@ mod tests {
         let resolved = resolve_model_root(Some(&path)).unwrap();
         assert_eq!(resolved, path);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_krea2_flags_and_rejects_cross_model_flags() {
+        let opts = parse(
+            [
+                "--model-root",
+                "/tmp/Krea-2",
+                "--variant",
+                "turbo",
+                "--prompt",
+                "coastal lighthouse at dawn",
+                "--negative",
+                "blurry",
+                "--steps",
+                "8",
+                "--cfg",
+                "1.0",
+                "--sampler",
+                "er_sde",
+                "--lora",
+                "darkbrush.safetensors:0.75",
+                "--dump-stages",
+                "/tmp/krea2-stages",
+                "--output",
+                "out.png",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.variant, Some(Krea2Variant::Turbo));
+        assert_eq!(opts.sampler, Some(CliSampler::ErSde3));
+        assert!(validate_krea2_cli_options(&opts).is_ok());
+        assert!(validate_moss_options(&opts).is_err());
+        assert!(validate_h3_options(&opts).is_err());
+        assert!(validate_anima_options(&opts).is_err());
+
+        let rejected_krea2_cases: &[&[&str]] = &[
+            &["--queue", "jobs.json"],
+            &["--precision", "fast"],
+            &["--sampler", "unipc"],
+            &["--moss-route", "paired"],
+            &["--skip-uncond-layer", "5"],
+            &["--dump", "x.st"],
+            &["--experimental-d1c-bf16"],
+            &["--d1c-fp32-edge-steps", "2"],
+            &["--fast-cache-delta", "0.05"],
+            &["--sigmas", "1.0,0.5,0.0"],
+            &["--t5-tokenizer", "t5.json"],
+            &["--schedule", "simple"],
+            &["--shift", "3.0"],
+        ];
+        for extra in rejected_krea2_cases {
+            let mut argv: Vec<OsString> = vec!["--prompt".into(), "test".into()];
+            argv.extend(extra.iter().map(OsString::from));
+            let parsed = parse(argv).unwrap().unwrap();
+            assert!(
+                validate_krea2_cli_options(&parsed).is_err(),
+                "expected Krea 2 to reject {extra:?}"
+            );
+        }
+        assert!(
+            parse(["--prompt", "test", "--variant", "unknown"].map(OsString::from)).is_err()
+        );
     }
 }

@@ -4,8 +4,8 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_anima.cpp \
-//     native/anima.cpp native/image_text_encoder.cpp native/image_vae_qwen16.cpp \
-//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     native/anima.cpp native/image_projection.cpp native/image_text_encoder.cpp \
+//     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
 //     -lmlx -lobjc -o target/native_anima
 //   target/native_anima
 
@@ -690,6 +690,211 @@ void test_standalone_diffusers_text_conditioner_without_prefix() {
     check(dit_rejected, "standalone_diffusers_conditioner_rejected_as_dit");
 }
 
+void quantize_convrot_entry(std::unordered_map<std::string, Array>& raw,
+                            const std::string& weight_key, bool with_per_row) {
+    const Array wf = mx::astype(raw.at(weight_key), mx::float32);
+    const Array w_rot = vf::image_proj::apply_conference_h256(wf);
+    const Array amax = mx::max(mx::abs(w_rot), -1, true);
+    const Array scale = mx::maximum(amax / Array(127.0f, mx::float32), Array(1e-12f, mx::float32));
+    const Array q = mx::astype(
+        mx::clip(mx::round(w_rot / scale), Array(-127.0f, mx::float32), Array(127.0f, mx::float32)),
+        mx::int8);
+    mx::eval(q, scale);
+
+    const std::string prefix = weight_key.substr(0, weight_key.size() - 7);
+    const std::string json = with_per_row
+        ? R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256, "per_row": true})"
+        : R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
+    std::vector<uint8_t> bytes(json.begin(), json.end());
+    Array cq(bytes.data(), {static_cast<int>(bytes.size())}, mx::uint8);
+    mx::eval(cq);
+
+    raw.insert_or_assign(weight_key, q);
+    raw.insert_or_assign(prefix + ".weight_scale", scale);
+    raw.insert_or_assign(prefix + ".comfy_quant", cq);
+}
+
+float cosine_sim_f32(const Array& a, const Array& b) {
+    const auto af = mx::reshape(mx::astype(a, mx::float32), {-1});
+    const auto bf = mx::reshape(mx::astype(b, mx::float32), {-1});
+    const auto dot = mx::sum(af * bf);
+    const auto na = mx::sqrt(mx::sum(af * af));
+    const auto nb = mx::sqrt(mx::sum(bf * bf));
+    mx::eval(dot, na, nb);
+    return dot.item<float>() / std::max(1e-12f, na.item<float>() * nb.item<float>());
+}
+
+void test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass() {
+    DitConfig cfg{};
+    cfg.num_layers = 2;
+    cfg.hidden_size = 256;
+    cfg.num_heads = 4;
+    cfg.head_dim = 64;
+    cfg.text_dim = 256;
+    cfg.ffn_size = 512;
+    cfg.adaln_rank = 256;
+    cfg.context_pad_len = 64;
+
+    auto raw_bf16 = build_raw_dit_single(cfg, "net.", true, true, 1500);
+    auto raw_mixed = raw_bf16;
+
+    // Quantize all 16 linear layers in block 0 (including all 6 M=1 adaln_modulation_* layers)
+    // and a subset of block 1 (testing mixed BF16 + I8 convrot and shared self_attn QKV).
+    const std::vector<std::string> blk0_layers = {
+        "net.blocks.0.self_attn.q_proj.weight",
+        "net.blocks.0.self_attn.k_proj.weight",
+        "net.blocks.0.self_attn.v_proj.weight",
+        "net.blocks.0.self_attn.output_proj.weight",
+        "net.blocks.0.cross_attn.q_proj.weight",
+        "net.blocks.0.cross_attn.k_proj.weight",
+        "net.blocks.0.cross_attn.v_proj.weight",
+        "net.blocks.0.cross_attn.output_proj.weight",
+        "net.blocks.0.mlp.layer1.weight",
+        "net.blocks.0.mlp.layer2.weight",
+        "net.blocks.0.adaln_modulation_self_attn.1.weight",
+        "net.blocks.0.adaln_modulation_self_attn.2.weight",
+        "net.blocks.0.adaln_modulation_cross_attn.1.weight",
+        "net.blocks.0.adaln_modulation_cross_attn.2.weight",
+        "net.blocks.0.adaln_modulation_mlp.1.weight",
+        "net.blocks.0.adaln_modulation_mlp.2.weight",
+    };
+    for (size_t idx = 0; idx < blk0_layers.size(); ++idx) {
+        quantize_convrot_entry(raw_mixed, blk0_layers[idx], (idx % 2) == 1);
+    }
+    quantize_convrot_entry(raw_mixed, "net.blocks.1.self_attn.q_proj.weight", false);
+    quantize_convrot_entry(raw_mixed, "net.blocks.1.mlp.layer1.weight", true);
+
+    Weights w_bf16, w_mixed;
+    DitConfig c_bf16{}, c_mixed{};
+    c_bf16.context_pad_len = 64;
+    c_mixed.context_pad_len = 64;
+    normalize_anima_tensors(raw_bf16, &w_bf16, nullptr, &c_bf16, nullptr);
+    normalize_anima_tensors(raw_mixed, &w_mixed, nullptr, &c_mixed, nullptr);
+
+    check(vf::image_proj::is_int8_convrot_layer(w_mixed, "blocks.0.adaln_modulation_self_attn.1") &&
+              vf::image_proj::is_int8_convrot_layer(w_mixed, "blocks.0.self_attn.q_proj") &&
+              !vf::image_proj::is_int8_convrot_layer(w_mixed, "blocks.1.self_attn.k_proj") &&
+              vf::image_proj::infer_activation_dtype(w_mixed.get("blocks.0.self_attn.q_proj.weight")) == mx::bfloat16,
+          "anima_mixed_i8_convrot_normalize_and_infer_dtype");
+
+    const Array lat = synth_f32({1, 16, 4, 4}, 1600, 0.3f);
+    const Array ctx1 = synth_f32({9, 256}, 1601, 0.3f);
+    const Array ctx2 = synth_f32({3, 256}, 1602, 0.3f);
+    const auto rope = build_3d_ntk_rope(2, 2, c_mixed);
+
+    const auto kv_bf16 = precompute_cross_kv(w_bf16, ctx1, c_bf16, true);
+    const auto kv_m1 = precompute_cross_kv(w_mixed, ctx1, c_mixed, true);
+    const auto kv_m2 = precompute_cross_kv(w_mixed, ctx2, c_mixed, true);
+
+    const Array v_bf16 = dit_forward_step(w_bf16, lat, kv_bf16, rope, 0.6f, c_bf16);
+    const Array v_m1 = dit_forward_step(w_mixed, lat, kv_m1, rope, 0.6f, c_mixed);
+    const Array v_m2 = dit_forward_step(w_mixed, lat, kv_m2, rope, 0.6f, c_mixed);
+    const auto [p_cond, p_uncond] = dit_forward_pair(w_mixed, lat, kv_m1, kv_m2, rope, 0.6f, c_mixed);
+
+    const auto fin = mx::all(mx::isfinite(v_m1));
+    mx::eval(v_bf16, v_m1, v_m2, p_cond, p_uncond, fin);
+    const float cos_sim = cosine_sim_f32(v_bf16, v_m1);
+    check(fin.item<bool>() && cos_sim >= 0.99f,
+          "anima_mixed_i8_convrot_matches_bf16_high_cosine");
+    check(bit_equal_f32(v_m1, p_cond) && bit_equal_f32(v_m2, p_uncond),
+          "anima_mixed_i8_convrot_paired_cfg_0ulp");
+
+    // Unrotated LoRA bypass on I8 layers (q_proj + M=1 adaln_modulation_self_attn.1)
+    // alongside static FP32 merge on dense BF16 layer (blocks.1.self_attn.k_proj).
+    const Array a_q0 = synth_f32({8, 256}, 1650, 0.15f);
+    const Array b_q0 = synth_f32({256, 8}, 1651, 0.15f);
+    const Array a_ad0 = synth_f32({8, 256}, 1652, 0.15f);
+    const Array b_ad0 = synth_f32({256, 8}, 1653, 0.15f);
+    const Array a_k1 = synth_f32({8, 256}, 1654, 0.15f);
+    const Array b_k1 = synth_f32({256, 8}, 1655, 0.15f);
+
+    std::unordered_map<std::string, Array> lora;
+    lora.emplace("diffusion_model.blocks.0.self_attn.q_proj.lora_A.weight", a_q0);
+    lora.emplace("diffusion_model.blocks.0.self_attn.q_proj.lora_B.weight", b_q0);
+    lora.emplace("diffusion_model.blocks.0.adaln_modulation_self_attn.1.lora_down.weight", a_ad0);
+    lora.emplace("diffusion_model.blocks.0.adaln_modulation_self_attn.1.lora_up.weight", b_ad0);
+    lora.emplace("diffusion_model.blocks.1.self_attn.k_proj.lora_A.weight", a_k1);
+    lora.emplace("diffusion_model.blocks.1.self_attn.k_proj.lora_B.weight", b_k1);
+
+    // Calling apply_lora_tensors on I8 layer without bypass table must fail closed.
+    bool missing_bypass_rejected = false;
+    try {
+        Weights w_copy = w_mixed;
+        apply_lora_tensors(w_copy, lora, 1.0f, LoraDomain::Dit, nullptr);
+    } catch (const std::runtime_error&) {
+        missing_bypass_rejected = true;
+    }
+    check(missing_bypass_rejected, "anima_i8_lora_without_bypasses_fail_closed");
+
+    Weights w_bf16_lora = w_bf16;
+    apply_lora_tensors(w_bf16_lora, lora, 1.0f, LoraDomain::Dit);
+
+    AnimaLoraBypasses bypasses;
+    apply_lora_tensors(w_mixed, lora, 1.0f, LoraDomain::Dit, &bypasses);
+    check(w_mixed.get("blocks.0.self_attn.q_proj.weight").dtype() == mx::int8 &&
+              w_mixed.get("blocks.0.adaln_modulation_self_attn.1.weight").dtype() == mx::int8 &&
+              bypasses.find("blocks.0.self_attn.q_proj").size() == 1 &&
+              bypasses.find("blocks.0.adaln_modulation_self_attn.1").size() == 1 &&
+              bypasses.find("blocks.1.self_attn.k_proj").empty(),
+          "anima_i8_lora_keeps_int8_and_records_unrotated_bypass");
+
+    const auto kv_bf16_l = precompute_cross_kv(w_bf16_lora, ctx1, c_bf16, true);
+    const auto kv_m_l = precompute_cross_kv(w_mixed, ctx1, c_mixed, true, &bypasses);
+    const Array v_bf16_l = dit_forward_step(w_bf16_lora, lat, kv_bf16_l, rope, 0.6f, c_bf16);
+    const Array v_m_l = dit_forward_step(w_mixed, lat, kv_m_l, rope, 0.6f, c_mixed, &bypasses);
+    mx::eval(v_bf16_l, v_m_l);
+    const float lora_cos = cosine_sim_f32(v_bf16_l, v_m_l);
+    const float lora_shift = max_abs_diff_f32(v_m1, v_m_l);
+    check(lora_cos >= 0.99f && lora_shift > 1e-3f,
+          "anima_i8_unrotated_lora_bypass_matches_bf16_lora");
+
+    // Fail-closed on norm .weight_scale or orphan .comfy_quant
+    bool bad_norm_scale_rejected = false;
+    try {
+        auto bad = raw_mixed;
+        bad.emplace("net.blocks.0.self_attn.q_norm.weight_scale", mx::ones({64, 1}, mx::float32));
+        Weights bw;
+        normalize_anima_tensors(bad, &bw, nullptr, nullptr, nullptr);
+    } catch (const std::runtime_error&) {
+        bad_norm_scale_rejected = true;
+    }
+    check(bad_norm_scale_rejected, "anima_norm_weight_scale_fail_closed");
+
+    // Verify llm_adapter int8_convrot normalization, forward, and LoRA bypass
+    ConditionerConfig ccfg{};
+    ccfg.num_layers = 1;
+    ccfg.hidden_size = 256;
+    ccfg.num_heads = 4;
+    ccfg.head_dim = 64;
+    ccfg.ffn_size = 512;
+    ccfg.vocab_size = 64;
+    auto raw_cond_f32 = build_raw_conditioner(ccfg, "net.llm_adapter.", 1700);
+    auto raw_cond_i8 = raw_cond_f32;
+    quantize_convrot_entry(raw_cond_i8, "net.llm_adapter.blocks.0.self_attn.q_proj.weight", false);
+    quantize_convrot_entry(raw_cond_i8, "net.llm_adapter.blocks.0.mlp.0.weight", true);
+    Weights wc_f32, wc_i8;
+    ConditionerConfig c_cf{}, c_ci{};
+    normalize_anima_tensors(raw_cond_f32, nullptr, &wc_f32, nullptr, &c_cf);
+    normalize_anima_tensors(raw_cond_i8, nullptr, &wc_i8, nullptr, &c_ci);
+    const Array qh = synth_f32({4, 256}, 1750, 0.4f);
+    const std::vector<int32_t> qm{1, 1, 1, 1};
+    const std::vector<uint32_t> tids{3, 7, 1};
+    const std::vector<int32_t> tmask{1, 1, 1};
+    const Array co_f32 = run_conditioner(wc_f32, qh, qm, tids, tmask, c_cf);
+    const Array co_i8 = run_conditioner(wc_i8, qh, qm, tids, tmask, c_ci);
+    check(cosine_sim_f32(co_f32, co_i8) >= 0.99f, "anima_conditioner_i8_convrot_matches_fp32");
+
+    // Out-of-range T5 token ID must fail closed on CPU before GPU mx::take.
+    bool oob_t5_rejected = false;
+    try {
+        const std::vector<uint32_t> bad_tids{3, static_cast<uint32_t>(c_cf.vocab_size), 1};
+        (void)run_conditioner(wc_f32, qh, qm, bad_tids, tmask, c_cf);
+    } catch (const std::runtime_error&) {
+        oob_t5_rejected = true;
+    }
+    check(oob_t5_rejected, "anima_t5_token_id_oob_fail_closed");
+}
+
 } // namespace
 
 int main() {
@@ -702,6 +907,7 @@ int main() {
     test_mlx_sinks_vs_explicit_zero_pad();
     test_dual_domain_lora_and_fail_closed();
     test_euler_and_er_sde3_samplers();
+    test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

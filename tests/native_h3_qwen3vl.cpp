@@ -1,8 +1,9 @@
 // Synthetic parity suite for the truncated 50-layer Qwen3-VL language encoder.
 //
-//   c++ -std=c++20 -O2 -Wall -Wextra -Inative -isystem "$MLX_ROOT/include" \
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_h3_qwen3vl.cpp \
-//     native/h3_qwen3vl.cpp native/image_text_encoder.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     native/h3_qwen3vl.cpp native/image_projection.cpp native/image_text_encoder.cpp \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
 //     -lmlx -lobjc -o target/native_h3_qwen3vl
 //   target/native_h3_qwen3vl
 //

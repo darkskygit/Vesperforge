@@ -91,9 +91,10 @@ reservation.
 
 ## Image generation
 
-`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image` and `Anima` checkpoints
-automatically from `--model-root` or component paths and runs `MiniMax-H3-Image` and
-`Anima` in staged sequential memory lifecycle mode (`vesperforge-serve` image jobs
+`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
+checkpoints automatically from `--model-root` or component paths and runs
+`MiniMax-H3-Image`, `Anima` and `Krea 2` in staged sequential memory lifecycle
+mode (`vesperforge-serve` image jobs
 currently support `MOSS-Image` only, with a bounded 4-entry / 64 MiB LRU prompt
 conditioning cache on the image worker thread invalidated by encoder and tokenizer file
 fingerprints). Official `MiniMax-H3-Image` weights

@@ -57,6 +57,7 @@ canonical reference arithmetic everywhere.
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
 | MiniMax-H3-Image | Image generation | 1024 × 1024 | Text to image | SafeTensors |
 | Anima (Base, Turbo, 2.9B) | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
+| Krea 2 (Raw, Turbo) | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | SafeTensors, PyTorch |
 
 Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (including regional and commercial or hosted-service restrictions), and Vesperforge does not distribute model weights (see the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
@@ -330,10 +331,14 @@ reads them and in [`docs/`](docs).
   --prompt 'A serene sunlit anime courtyard with cherry blossoms.' \
   --width 1024 --height 1024 --steps 30 --cfg 4 --shift 3 --sampler er_sde \
   --seed 42 --output anima_courtyard.png
+
+./target/release/vesperforge-image --model-root /path/to/models/Krea-2 \
+  --variant turbo --prompt 'A stone lighthouse overlooking calm turquoise cliffs at sunrise.' \
+  --width 1024 --height 1024 --steps 8 --cfg 1.0 --seed 42 --output krea2_lighthouse.png
 ```
 
-`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image` and `Anima` automatically
-from `--model-root` or explicit component paths. A `MOSS-Image` root holds
+`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
+automatically from `--model-root` or explicit component paths. A `MOSS-Image` root holds
 `DiffusionModels/moss_image_sft_bf16.safetensors`,
 `DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json`,
 `TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`. A
@@ -345,14 +350,20 @@ with matching composition and geometry, accepting multiples of 32 from 32 to
 4096). An `Anima` root accepts either the official 7-directory Diffusers layout
 (`text_encoder/`, `text_conditioner/`, `transformer/`, `vae/`, `tokenizer/`,
 `t5_tokenizer/`) or single-file `.safetensors` checkpoints (`net.*` or
-`model.diffusion_model.*`, including 28-layer Base/Turbo and 40-layer 2.9B
-variants) with `--t5-tokenizer`, `--schedule simple|linspace`,
-`--sampler euler|er_sde`, and dual-domain `--lora path[:scale]` adapters
-targeting both DiT blocks and `llm_adapter`. `--transformer`, `--text-encoder`,
-`--tokenizer`, `--t5-tokenizer` and `--vae` override single components. For
-`MOSS-Image`, `--precision auto` (default) uses single-copy prescaled `FP16`
-denoising (pass `--precision exact` for full `TF32`/`FP32` weights), `--sampler euler`
-(default, 50 steps) keeps exact Euler integration, while `--sampler unipc` selects a UniPC-style
+`model.diffusion_model.*`, including 28-layer Base/Turbo, 40-layer 2.9B, and
+Conference-4 `W8A8` `int8_convrot` weights) with `--t5-tokenizer`,
+`--schedule simple|linspace`, `--sampler euler|er_sde`, and dual-domain
+`--lora path[:scale]` adapters targeting both DiT blocks and `llm_adapter`.
+A `Krea 2` root accepts either Diffusers directories or single-file /
+`split_files/` `.safetensors` checkpoints (`BF16` or Conference-4 `W8A8`
+`int8_convrot` for Raw and Turbo variants) with `--variant raw|turbo`,
+`--sampler euler|er_sde`, unified `--cfg >= 1.0` (mapped to Krea guidance
+`cfg - 1.0`), and `--lora path[:scale]` adapters. `--transformer`,
+`--text-encoder`, `--tokenizer`, `--t5-tokenizer` and `--vae` override single
+components. For `MOSS-Image`, `--precision auto` (default) uses single-copy
+prescaled `FP16` denoising (pass `--precision exact` for full `TF32`/`FP32`
+weights), `--sampler euler` (default, 50 steps) keeps exact Euler integration,
+while `--sampler unipc` selects a UniPC-style
 second-order predictor-corrector (30 steps recommended, with trajectories that
 differ from 50-step Euler). `--queue jobs.json` renders a list of
 `{output, seed, noise?}` jobs with one shared prompt and schedule, and
@@ -360,9 +371,10 @@ differ from 50-step Euler). `--queue jobs.json` renders a list of
 (`0 ULP` pristine restoration between variant swaps, encoding text before
 loading DiT weights to lower peak memory). `--noise` injects a
 float32 initial noise tensor for reference parity comparisons,
-`--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image` and `Anima`, and
-`--dry-run` prints token IDs and the sigma schedule. `vesperforge-serve` image
-jobs currently serve `MOSS-Image` (with bounded conditioning reuse) only.
+`--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image`, `Anima`
+and `Krea 2`, and `--dry-run` prints token IDs and the sigma schedule.
+`vesperforge-serve` image jobs currently serve `MOSS-Image` (with bounded
+conditioning reuse) only.
 
 ### Super-resolution (`vesperforge-upscale`)
 

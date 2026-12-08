@@ -46,14 +46,33 @@ Array silu(const Array& x) {
     return x * mx::sigmoid(x);
 }
 
-Array linear_fp32(const Weights& w, const Array& x, const std::string& prefix) {
+std::span<const vf::image_proj::LoraBypass> bypasses_for(const AnimaLoraBypasses* bypasses,
+                                                         const std::string& prefix) {
+    if (bypasses == nullptr) {
+        return {};
+    }
+    return bypasses->find(prefix);
+}
+
+Array linear_fp32(const Weights& w, const Array& x, const std::string& prefix,
+                  const vf::image_proj::RotatedQuantActivation* shared_qx = nullptr,
+                  const AnimaLoraBypasses* bypasses = nullptr) {
     const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto loras = bypasses_for(bypasses, prefix);
+    if (vf::image_proj::is_int8_convrot_layer(w, prefix)) {
+        return vf::image_proj::linear_auto_shared(x32, shared_qx, w, prefix, loras);
+    }
     const auto& wt = w.get(prefix + ".weight");
     const auto wt32 = wt.dtype() == mx::float32 ? wt : mx::astype(wt, mx::float32);
     auto y = mx::matmul(x32, mx::transpose(wt32));
     if (w.has(prefix + ".bias")) {
         const auto& b = w.get(prefix + ".bias");
         y = y + (b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    for (const auto& l : loras) {
+        const auto d32 = l.down.dtype() == mx::float32 ? l.down : mx::astype(l.down, mx::float32);
+        const auto u32 = l.up.dtype() == mx::float32 ? l.up : mx::astype(l.up, mx::float32);
+        y = y + Array(l.coeff, mx::float32) * mx::matmul(mx::matmul(x32, mx::transpose(d32)), mx::transpose(u32));
     }
     return y;
 }
@@ -96,9 +115,29 @@ bool parse_nonneg_int(std::string_view s, int& out) {
     return true;
 }
 
+bool is_norm_weight_key(std::string_view canonical_weight_key) {
+    return canonical_weight_key == "t_embedding_norm.weight" ||
+           canonical_weight_key == "llm_adapter.norm.weight" ||
+           ends_with(canonical_weight_key, ".q_norm.weight") ||
+           ends_with(canonical_weight_key, ".k_norm.weight") ||
+           ends_with(canonical_weight_key, ".norm_self_attn.weight") ||
+           ends_with(canonical_weight_key, ".norm_cross_attn.weight") ||
+           ends_with(canonical_weight_key, ".norm_mlp.weight");
+}
+
 // Maps Diffusers or single-file llm_adapter keys (with llm_adapter. stripped)
 // to canonical "llm_adapter.<rest>". Returns empty string if unrecognized.
 std::string canonicalize_adapter_key(std::string_view k) {
+    for (std::string_view suffix : {std::string_view(".weight_scale"), std::string_view(".comfy_quant")}) {
+        if (ends_with(k, suffix)) {
+            const std::string as_weight = std::string(k.substr(0, k.size() - suffix.size())) + ".weight";
+            const std::string mapped = canonicalize_adapter_key(as_weight);
+            if (!mapped.empty() && !is_norm_weight_key(mapped)) {
+                return mapped.substr(0, mapped.size() - 7) + std::string(suffix);
+            }
+            return {};
+        }
+    }
     if (k == "embed.weight" || k == "out_proj.weight" || k == "out_proj.bias" ||
         k == "norm.weight") {
         return "llm_adapter." + std::string(k);
@@ -156,6 +195,16 @@ std::string canonicalize_adapter_key(std::string_view k) {
 // Maps Diffusers or single-file Cosmos DiT keys (prefix already stripped) to
 // canonical single-file keys. Returns empty string if unrecognized.
 std::string canonicalize_dit_key(std::string_view k) {
+    for (std::string_view suffix : {std::string_view(".weight_scale"), std::string_view(".comfy_quant")}) {
+        if (ends_with(k, suffix)) {
+            const std::string as_weight = std::string(k.substr(0, k.size() - suffix.size())) + ".weight";
+            const std::string mapped = canonicalize_dit_key(as_weight);
+            if (!mapped.empty() && !is_norm_weight_key(mapped)) {
+                return mapped.substr(0, mapped.size() - 7) + std::string(suffix);
+            }
+            return {};
+        }
+    }
     if (k == "x_embedder.proj.1.weight" || k == "patch_embed.proj.weight") {
         return "x_embedder.proj.1.weight";
     }
@@ -492,26 +541,55 @@ Array sdpa_with_optional_mask(const Array& q, const Array& k, const Array& v, fl
 struct TimestepCond {
     Array t_lora;  // [1, 3 * D]
     Array silu_et; // [1, D]
+    std::optional<vf::image_proj::RotatedQuantActivation> silu_et_qx;
 
     TimestepCond() : t_lora(0.0f), silu_et(0.0f) {}
 };
 
+bool any_adaln_stage1_quantized(const Weights& w, const DitConfig& cfg) {
+    if (vf::image_proj::is_int8_convrot_layer(w, "final_layer.adaln_modulation.1")) {
+        return true;
+    }
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        if (vf::image_proj::is_int8_convrot_layer(w, blk + ".adaln_modulation_self_attn.1") ||
+            vf::image_proj::is_int8_convrot_layer(w, blk + ".adaln_modulation_cross_attn.1") ||
+            vf::image_proj::is_int8_convrot_layer(w, blk + ".adaln_modulation_mlp.1")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TimestepCond compute_timestep_cond(const Weights& w, float sigma, const DitConfig& cfg,
-                                   mx::Dtype trunk_dtype) {
+                                   mx::Dtype trunk_dtype,
+                                   const AnimaLoraBypasses* bypasses = nullptr) {
     const auto gamma_f32 = timestep_sinusoidal_cos_sin(sigma, cfg.hidden_size);
     const auto gamma = gamma_f32.dtype() == trunk_dtype ? gamma_f32 : mx::astype(gamma_f32, trunk_dtype);
 
     TimestepCond out;
-    const auto t1 = silu(w.linear(gamma, "t_embedder.1.linear_1"));
-    out.t_lora = w.linear(t1, "t_embedder.1.linear_2");
+    const auto t1 = silu(vf::image_proj::linear_auto(
+        gamma, w, "t_embedder.1.linear_1", bypasses_for(bypasses, "t_embedder.1.linear_1")));
+    out.t_lora = vf::image_proj::linear_auto(
+        t1, w, "t_embedder.1.linear_2", bypasses_for(bypasses, "t_embedder.1.linear_2"));
     const auto e_t = mx::fast::rms_norm(gamma, w.get("t_embedding_norm.weight"), cfg.norm_eps);
     out.silu_et = silu(e_t);
+    if (any_adaln_stage1_quantized(w, cfg)) {
+        out.silu_et_qx = vf::image_proj::rotate_quantize_h256(out.silu_et);
+    }
     return out;
 }
 
 std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const TimestepCond& tc,
-                                                     const std::string& prefix, int d) {
-    const auto delta = w.linear(w.linear(tc.silu_et, prefix + ".1"), prefix + ".2");
+                                                     const std::string& prefix, int d,
+                                                     const AnimaLoraBypasses* bypasses = nullptr) {
+    const std::string p1 = prefix + ".1";
+    const std::string p2 = prefix + ".2";
+    const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
+    const auto mid = vf::image_proj::linear_auto_shared(
+        tc.silu_et, silu_qx, w, p1, bypasses_for(bypasses, p1));
+    const auto delta = vf::image_proj::linear_auto(
+        mid, w, p2, bypasses_for(bypasses, p2));
     const auto mod = delta + tc.t_lora;
     auto shift = mx::slice(mod, {0, 0}, {1, d});
     auto scale = mx::slice(mod, {0, d}, {1, 2 * d});
@@ -521,7 +599,8 @@ std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const Tim
 
 Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                           const CrossKvCache& cross_kv, const Rope3DTable& rope,
-                          const TimestepCond& tc, const DitConfig& cfg) {
+                          const TimestepCond& tc, const DitConfig& cfg,
+                          const AnimaLoraBypasses* bypasses = nullptr) {
     const int lat_h = latent_nchw.shape(2);
     const int lat_w = latent_nchw.shape(3);
     const int d = cfg.hidden_size;
@@ -529,10 +608,12 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
     const int dh = cfg.head_dim;
     const float scale = 1.0f / std::sqrt(static_cast<float>(dh));
 
-    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.self_attn.q_proj.weight"));
     const auto patches = patchify_latent_64(latent_nchw, cfg.patch_h, cfg.patch_w);
     const auto patches_typed = patches.dtype() == trunk_dtype ? patches : mx::astype(patches, trunk_dtype);
-    Array x = w.linear(patches_typed, "x_embedder.proj.1");
+    Array x = vf::image_proj::linear_auto(
+        patches_typed, w, "x_embedder.proj.1", bypasses_for(bypasses, "x_embedder.proj.1"));
     const int l_img = x.shape(0);
 
     std::optional<Array> sinks;
@@ -546,13 +627,29 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         // 1. Self-Attention
         {
             const auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d);
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d, bypasses);
             const auto h1 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
                                 (Array(1.0f, trunk_dtype) + sc) +
                             shift;
-            auto q = mx::reshape(w.linear(h1, blk + ".self_attn.q_proj"), {l_img, h, dh});
-            auto k = mx::reshape(w.linear(h1, blk + ".self_attn.k_proj"), {l_img, h, dh});
-            const auto v = mx::reshape(w.linear(h1, blk + ".self_attn.v_proj"), {l_img, h, dh});
+            const std::string q_key = blk + ".self_attn.q_proj";
+            const std::string k_key = blk + ".self_attn.k_proj";
+            const std::string v_key = blk + ".self_attn.v_proj";
+            std::optional<vf::image_proj::RotatedQuantActivation> h1_qx;
+            if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
+                vf::image_proj::is_int8_convrot_layer(w, k_key) ||
+                vf::image_proj::is_int8_convrot_layer(w, v_key)) {
+                h1_qx = vf::image_proj::rotate_quantize_h256(h1);
+            }
+            const auto* h1_qx_ptr = h1_qx ? &*h1_qx : nullptr;
+            auto q = mx::reshape(
+                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, q_key, bypasses_for(bypasses, q_key)),
+                {l_img, h, dh});
+            auto k = mx::reshape(
+                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
+                {l_img, h, dh});
+            const auto v = mx::reshape(
+                vf::image_proj::linear_auto_shared(h1, h1_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
+                {l_img, h, dh});
 
             q = mx::fast::rms_norm(q, w.get(blk + ".self_attn.q_norm.weight"), cfg.norm_eps);
             k = mx::fast::rms_norm(k, w.get(blk + ".self_attn.k_norm.weight"), cfg.norm_eps);
@@ -565,17 +662,21 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
             const auto attn = mx::fast::scaled_dot_product_attention(
                 pack(q), pack(k), pack(v), scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-            x = x + gate * w.linear(attn_flat, blk + ".self_attn.output_proj");
+            const std::string o_key = blk + ".self_attn.output_proj";
+            x = x + gate * vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
         }
 
         // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
         {
             const auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d);
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
             const auto h2 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
                                 (Array(1.0f, trunk_dtype) + sc) +
                             shift;
-            auto q = mx::reshape(w.linear(h2, blk + ".cross_attn.q_proj"), {l_img, h, dh});
+            const std::string cq_key = blk + ".cross_attn.q_proj";
+            auto q = mx::reshape(
+                vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
+                {l_img, h, dh});
             q = mx::fast::rms_norm(q, w.get(blk + ".cross_attn.q_norm.weight"), cfg.norm_eps);
             const auto q_packed = mx::transpose(mx::expand_dims(q, 0), {0, 2, 1, 3});
 
@@ -589,17 +690,22 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                 attn = mx::astype(attn, trunk_dtype);
             }
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
-            x = x + gate * w.linear(attn_flat, blk + ".cross_attn.output_proj");
+            const std::string co_key = blk + ".cross_attn.output_proj";
+            x = x + gate * vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
         }
 
         // 3. Exact erf GELU FFN (zero bias)
         {
             const auto [shift, sc, gate] =
-                compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d);
+                compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
             const auto h3 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
                                 (Array(1.0f, trunk_dtype) + sc) +
                             shift;
-            const auto ff = w.linear(exact_gelu(w.linear(h3, blk + ".mlp.layer1")), blk + ".mlp.layer2");
+            const std::string m1_key = blk + ".mlp.layer1";
+            const std::string m2_key = blk + ".mlp.layer2";
+            const auto ff_mid = exact_gelu(
+                vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
+            const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
             x = x + gate * ff;
         }
         if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
@@ -608,15 +714,21 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
     }
 
     // Final non-affine LayerNorm + AdaLN + linear + asymmetric unpatchify
-    const auto final_delta = w.linear(w.linear(tc.silu_et, "final_layer.adaln_modulation.1"),
-                                      "final_layer.adaln_modulation.2");
+    const auto* silu_qx = tc.silu_et_qx ? &*tc.silu_et_qx : nullptr;
+    const auto final_mid = vf::image_proj::linear_auto_shared(
+        tc.silu_et, silu_qx, w, "final_layer.adaln_modulation.1",
+        bypasses_for(bypasses, "final_layer.adaln_modulation.1"));
+    const auto final_delta = vf::image_proj::linear_auto(
+        final_mid, w, "final_layer.adaln_modulation.2",
+        bypasses_for(bypasses, "final_layer.adaln_modulation.2"));
     const auto final_mod = final_delta + mx::slice(tc.t_lora, {0, 0}, {1, 2 * d});
     const auto shift_f = mx::slice(final_mod, {0, 0}, {1, d});
     const auto scale_f = mx::slice(final_mod, {0, d}, {1, 2 * d});
     const auto h_final = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
                              (Array(1.0f, trunk_dtype) + scale_f) +
                          shift_f;
-    const auto out_tokens = w.linear(h_final, "final_layer.linear");
+    const auto out_tokens = vf::image_proj::linear_auto(
+        h_final, w, "final_layer.linear", bypasses_for(bypasses, "final_layer.linear"));
     const auto out_f32 = out_tokens.dtype() == mx::float32 ? out_tokens : mx::astype(out_tokens, mx::float32);
     return unpatchify_latent_asymmetric(out_f32, cfg.latent_channels, lat_h, lat_w, cfg.patch_h, cfg.patch_w);
 }
@@ -784,6 +896,14 @@ void normalize_anima_tensors(
     Weights* cond_out,
     DitConfig* dit_cfg,
     ConditionerConfig* cond_cfg) {
+    if (dit_out) {
+        dit_out->tensors.clear();
+        dit_out->validated_convrot_prefixes.clear();
+    }
+    if (cond_out) {
+        cond_out->tensors.clear();
+        cond_out->validated_convrot_prefixes.clear();
+    }
     bool has_prefixed_adapter = false;
     bool has_dit_root = false;
     bool has_bare_adapter_root = false;
@@ -825,7 +945,9 @@ void normalize_anima_tensors(
                 throw std::runtime_error("Unknown Anima text_conditioner tensor key: " + raw_key);
             }
             if (cond_out) {
-                cond_out->tensors.emplace(std::move(mapped), tensor);
+                if (!cond_out->tensors.emplace(std::move(mapped), tensor).second) {
+                    throw std::runtime_error("Duplicate canonical Anima text_conditioner tensor for key: " + raw_key);
+                }
             }
             continue;
         }
@@ -836,7 +958,9 @@ void normalize_anima_tensors(
                 throw std::runtime_error("Unknown Anima llm_adapter tensor key: " + raw_key);
             }
             if (cond_out) {
-                cond_out->tensors.emplace(std::move(mapped), tensor);
+                if (!cond_out->tensors.emplace(std::move(mapped), tensor).second) {
+                    throw std::runtime_error("Duplicate canonical Anima llm_adapter tensor for key: " + raw_key);
+                }
             }
             continue;
         }
@@ -848,7 +972,9 @@ void normalize_anima_tensors(
                 if (mapped == "x_embedder.proj.1.weight" && val.ndim() == 2 && val.shape(1) == 68) {
                     val = mx::slice(val, {0, 0}, {val.shape(0), 64});
                 }
-                dit_out->tensors.emplace(std::move(mapped), std::move(val));
+                if (!dit_out->tensors.emplace(std::move(mapped), std::move(val)).second) {
+                    throw std::runtime_error("Duplicate canonical Anima DiT tensor for key: " + raw_key);
+                }
             }
             continue;
         }
@@ -856,6 +982,12 @@ void normalize_anima_tensors(
         throw std::runtime_error("Unknown Anima tensor key: " + raw_key);
     }
 
+    if (dit_out) {
+        vf::image_proj::prepare_convrot_weights(*dit_out);
+    }
+    if (cond_out) {
+        vf::image_proj::prepare_convrot_weights(*cond_out);
+    }
     if (dit_out && dit_cfg) {
         infer_dit_config(*dit_out, *dit_cfg);
     }
@@ -882,7 +1014,8 @@ Weights load_dit_weights(const std::filesystem::path& path, DitConfig& cfg) {
 
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
-                        float scale, LoraDomain domain) {
+                        float scale, LoraDomain domain,
+                        AnimaLoraBypasses* bypasses) {
     struct LoraPair {
         std::optional<Array> down;
         std::optional<Array> up;
@@ -956,23 +1089,40 @@ void apply_lora_tensors(Weights& weights,
         }
 
         Array base = weights.get(canonical_key);
-        Array down = mx::astype(*pair.down, mx::float32);
-        Array up = mx::astype(*pair.up, mx::float32);
+        const std::string prefix =
+            ends_with(canonical_key, ".weight") ? canonical_key.substr(0, canonical_key.size() - 7) : canonical_key;
+        const bool is_i8_convrot = vf::image_proj::is_int8_convrot_layer(weights, prefix);
+
+        Array down_raw = *pair.down;
+        Array up_raw = *pair.up;
 
         // Slice 68->64 on patch embedder LoRA A matrix when base weight is sliced.
-        if (canonical_key == "x_embedder.proj.1.weight" && down.ndim() == 2 &&
-            down.shape(1) == 68 && base.shape(1) == 64) {
-            down = mx::slice(down, {0, 0}, {down.shape(0), 64});
+        if (canonical_key == "x_embedder.proj.1.weight" && down_raw.ndim() == 2 &&
+            down_raw.shape(1) == 68 && base.shape(1) == 64) {
+            down_raw = mx::slice(down_raw, {0, 0}, {down_raw.shape(0), 64});
         }
 
-        if (down.ndim() != 2 || up.ndim() != 2 || down.shape(0) != up.shape(1) ||
-            up.shape(0) != base.shape(0) || down.shape(1) != base.shape(1)) {
+        if (down_raw.ndim() != 2 || up_raw.ndim() != 2 || down_raw.shape(0) <= 0 ||
+            down_raw.shape(0) != up_raw.shape(1) || up_raw.shape(0) != base.shape(0) ||
+            down_raw.shape(1) != base.shape(1)) {
             throw std::runtime_error("Anima LoRA shape mismatch for " + canonical_key);
         }
 
-        const int rank = down.shape(0);
+        const int rank = down_raw.shape(0);
         const float alpha = pair.alpha.value_or(static_cast<float>(rank));
         const float coeff = scale * (alpha / static_cast<float>(rank));
+
+        if (is_i8_convrot) {
+            if (bypasses == nullptr) {
+                throw std::runtime_error(
+                    "Anima LoRA on int8_convrot layer requires AnimaLoraBypasses: " + canonical_key);
+            }
+            bypasses->layers[prefix].emplace_back(std::move(down_raw), std::move(up_raw), coeff);
+            continue;
+        }
+
+        const Array down = down_raw.dtype() == mx::float32 ? down_raw : mx::astype(down_raw, mx::float32);
+        const Array up = up_raw.dtype() == mx::float32 ? up_raw : mx::astype(up_raw, mx::float32);
         const auto delta = Array(coeff, mx::float32) * mx::matmul(up, down);
         const auto sum_f32 = mx::astype(base, mx::float32) + delta;
         // Keep llm_adapter fused weights in FP32 to match FP32 conditioner execution.
@@ -986,10 +1136,10 @@ void apply_lora_tensors(Weights& weights,
 }
 
 void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
-                     LoraDomain domain) {
+                     LoraDomain domain, AnimaLoraBypasses* bypasses) {
     auto [tensors, metadata] = mx::load_safetensors(path.string());
     (void)metadata;
-    apply_lora_tensors(weights, tensors, scale, domain);
+    apply_lora_tensors(weights, tensors, scale, domain, bypasses);
 }
 
 Array exact_gelu(const Array& x) {
@@ -1034,7 +1184,8 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
                       std::span<const int32_t> qwen_mask,
                       std::span<const uint32_t> t5_ids,
                       std::span<const int32_t> t5_mask,
-                      const ConditionerConfig& cfg) {
+                      const ConditionerConfig& cfg,
+                      const AnimaLoraBypasses* bypasses) {
     if (t5_ids.empty() || t5_ids.size() != t5_mask.size()) {
         throw std::runtime_error("Anima conditioner requires non-empty matching t5_ids and t5_mask");
     }
@@ -1050,11 +1201,21 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
 
     std::vector<int32_t> t5_i32(t5_ids.size());
     for (size_t i = 0; i < t5_ids.size(); ++i) {
+        if (cfg.vocab_size <= 0 || t5_ids[i] >= static_cast<uint32_t>(cfg.vocab_size)) {
+            throw std::runtime_error(
+                "Anima T5 token id out of range (check --tokenizer vs --t5-tokenizer): " +
+                std::to_string(t5_ids[i]) + " >= " + std::to_string(cfg.vocab_size));
+        }
         t5_i32[i] = static_cast<int32_t>(t5_ids[i]);
     }
     const Array idx_arr(t5_i32.data(), {t_t5}, mx::int32);
-    const auto embed_f32 = mx::astype(w.get("llm_adapter.embed.weight"), mx::float32);
-    Array x = mx::take(embed_f32, idx_arr, 0);
+    Array x(0.0f);
+    if (vf::image_proj::is_int8_convrot_layer(w, "llm_adapter.embed")) {
+        x = vf::image_proj::take_dequant_embed_h256(w, "llm_adapter.embed", idx_arr, mx::float32);
+    } else {
+        const auto embed_f32 = mx::astype(w.get("llm_adapter.embed.weight"), mx::float32);
+        x = mx::take(embed_f32, idx_arr, 0);
+    }
 
     // Mask Qwen hidden states in FP32.
     std::vector<float> qm_f32(qwen_mask.size());
@@ -1064,6 +1225,17 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
     const Array qwen_mask_col(qm_f32.data(), {s_qwen, 1}, mx::float32);
     const Array s = (qwen_hidden.dtype() == mx::float32 ? qwen_hidden : mx::astype(qwen_hidden, mx::float32)) *
                     qwen_mask_col;
+
+    std::optional<vf::image_proj::RotatedQuantActivation> s_qx;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "llm_adapter.blocks." + std::to_string(i);
+        if (vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.k_proj") ||
+            vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.v_proj")) {
+            s_qx = vf::image_proj::rotate_quantize_h256(s);
+            break;
+        }
+    }
+    const auto* s_qx_ptr = s_qx ? &*s_qx : nullptr;
 
     const auto self_key_mask = build_key_mask(t5_mask);
     const auto cross_key_mask = build_key_mask(qwen_mask);
@@ -1075,9 +1247,19 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
         {
             const auto norm_w = mx::astype(w.get(blk + ".norm_self_attn.weight"), mx::float32);
             const auto xn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
-            auto q = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.q_proj"), {t_t5, h, dh});
-            auto k = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.k_proj"), {t_t5, h, dh});
-            const auto v = mx::reshape(linear_fp32(w, xn, blk + ".self_attn.v_proj"), {t_t5, h, dh});
+            const std::string q_key = blk + ".self_attn.q_proj";
+            const std::string k_key = blk + ".self_attn.k_proj";
+            const std::string v_key = blk + ".self_attn.v_proj";
+            std::optional<vf::image_proj::RotatedQuantActivation> xn_qx;
+            if (vf::image_proj::is_int8_convrot_layer(w, q_key) ||
+                vf::image_proj::is_int8_convrot_layer(w, k_key) ||
+                vf::image_proj::is_int8_convrot_layer(w, v_key)) {
+                xn_qx = vf::image_proj::rotate_quantize_h256(xn);
+            }
+            const auto* xn_qx_ptr = xn_qx ? &*xn_qx : nullptr;
+            auto q = mx::reshape(linear_fp32(w, xn, q_key, xn_qx_ptr, bypasses), {t_t5, h, dh});
+            auto k = mx::reshape(linear_fp32(w, xn, k_key, xn_qx_ptr, bypasses), {t_t5, h, dh});
+            const auto v = mx::reshape(linear_fp32(w, xn, v_key, xn_qx_ptr, bypasses), {t_t5, h, dh});
 
             q = mx::fast::rms_norm(q, mx::astype(w.get(blk + ".self_attn.q_norm.weight"), mx::float32),
                                    cfg.rms_eps);
@@ -1087,16 +1269,16 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
             k = apply_1d_rope_fp32(k, cfg.rope_theta);
 
             const auto attn = sdpa_with_optional_mask(q, k, v, scale, self_key_mask);
-            x = x + linear_fp32(w, attn, blk + ".self_attn.o_proj");
+            x = x + linear_fp32(w, attn, blk + ".self_attn.o_proj", nullptr, bypasses);
         }
 
         // 2. Cross-Attention with 1D RoPE on BOTH Q (T5) and K (Qwen3)
         {
             const auto norm_w = mx::astype(w.get(blk + ".norm_cross_attn.weight"), mx::float32);
             const auto yn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
-            auto q = mx::reshape(linear_fp32(w, yn, blk + ".cross_attn.q_proj"), {t_t5, h, dh});
-            auto k = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.k_proj"), {s_qwen, h, dh});
-            const auto v = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.v_proj"), {s_qwen, h, dh});
+            auto q = mx::reshape(linear_fp32(w, yn, blk + ".cross_attn.q_proj", nullptr, bypasses), {t_t5, h, dh});
+            auto k = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.k_proj", s_qx_ptr, bypasses), {s_qwen, h, dh});
+            const auto v = mx::reshape(linear_fp32(w, s, blk + ".cross_attn.v_proj", s_qx_ptr, bypasses), {s_qwen, h, dh});
 
             q = mx::fast::rms_norm(q, mx::astype(w.get(blk + ".cross_attn.q_norm.weight"), mx::float32),
                                    cfg.rms_eps);
@@ -1106,19 +1288,19 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
             k = apply_1d_rope_fp32(k, cfg.rope_theta);
 
             const auto attn = sdpa_with_optional_mask(q, k, v, scale, cross_key_mask);
-            x = x + linear_fp32(w, attn, blk + ".cross_attn.o_proj");
+            x = x + linear_fp32(w, attn, blk + ".cross_attn.o_proj", nullptr, bypasses);
         }
 
         // 3. Biased exact erf GELU MLP
         {
             const auto norm_w = mx::astype(w.get(blk + ".norm_mlp.weight"), mx::float32);
             const auto zn = mx::fast::rms_norm(x, norm_w, cfg.rms_eps);
-            const auto h_mlp = exact_gelu(linear_fp32(w, zn, blk + ".mlp.0"));
-            x = x + linear_fp32(w, h_mlp, blk + ".mlp.2");
+            const auto h_mlp = exact_gelu(linear_fp32(w, zn, blk + ".mlp.0", nullptr, bypasses));
+            x = x + linear_fp32(w, h_mlp, blk + ".mlp.2", nullptr, bypasses);
         }
     }
 
-    const auto projected = linear_fp32(w, x, "llm_adapter.out_proj");
+    const auto projected = linear_fp32(w, x, "llm_adapter.out_proj", nullptr, bypasses);
     const auto normed = mx::fast::rms_norm(
         projected, mx::astype(w.get("llm_adapter.norm.weight"), mx::float32), cfg.rms_eps);
 
@@ -1253,11 +1435,13 @@ bool anima_sink_enabled() {
 }
 
 CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
-                                 const DitConfig& cfg, bool use_sink) {
+                                 const DitConfig& cfg, bool use_sink,
+                                 const AnimaLoraBypasses* bypasses) {
     const int t_valid = context_valid.shape(0);
     const int h = cfg.num_heads;
     const int dh = cfg.head_dim;
-    const auto trunk_dtype = w.get("blocks.0.cross_attn.k_proj.weight").dtype();
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.cross_attn.k_proj.weight"));
 
     CrossKvCache cache;
     cache.valid_tokens = t_valid;
@@ -1275,13 +1459,30 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
         }
     }
 
+    std::optional<vf::image_proj::RotatedQuantActivation> ctx_qx;
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "blocks." + std::to_string(i);
+        if (vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.k_proj") ||
+            vf::image_proj::is_int8_convrot_layer(w, blk + ".cross_attn.v_proj")) {
+            ctx_qx = vf::image_proj::rotate_quantize_h256(ctx);
+            break;
+        }
+    }
+    const auto* ctx_qx_ptr = ctx_qx ? &*ctx_qx : nullptr;
+
     const int t_ctx = ctx.shape(0);
     cache.layers.resize(static_cast<size_t>(cfg.num_layers));
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string blk = "blocks." + std::to_string(i);
-        auto k = mx::reshape(w.linear(ctx, blk + ".cross_attn.k_proj"), {t_ctx, h, dh});
+        const std::string k_key = blk + ".cross_attn.k_proj";
+        const std::string v_key = blk + ".cross_attn.v_proj";
+        auto k = mx::reshape(
+            vf::image_proj::linear_auto_shared(ctx, ctx_qx_ptr, w, k_key, bypasses_for(bypasses, k_key)),
+            {t_ctx, h, dh});
         k = mx::fast::rms_norm(k, w.get(blk + ".cross_attn.k_norm.weight"), cfg.norm_eps);
-        const auto v = mx::reshape(w.linear(ctx, blk + ".cross_attn.v_proj"), {t_ctx, h, dh});
+        const auto v = mx::reshape(
+            vf::image_proj::linear_auto_shared(ctx, ctx_qx_ptr, w, v_key, bypasses_for(bypasses, v_key)),
+            {t_ctx, h, dh});
 
         auto k_t = mx::transpose(mx::expand_dims(k, 0), {0, 2, 1, 3});
         auto v_t = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
@@ -1295,22 +1496,26 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
 
 Array dit_forward_step(const Weights& w, const Array& latent_nchw,
                        const CrossKvCache& cross_kv, const Rope3DTable& rope,
-                       float sigma, const DitConfig& cfg) {
-    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
-    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype);
-    return dit_forward_with_tc(w, latent_nchw, cross_kv, rope, tc, cfg);
+                       float sigma, const DitConfig& cfg,
+                       const AnimaLoraBypasses* bypasses) {
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.self_attn.q_proj.weight"));
+    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
+    return dit_forward_with_tc(w, latent_nchw, cross_kv, rope, tc, cfg, bypasses);
 }
 
 std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_nchw,
                                          const CrossKvCache& cond_kv,
                                          const CrossKvCache& uncond_kv,
                                          const Rope3DTable& rope, float sigma,
-                                         const DitConfig& cfg) {
-    const auto trunk_dtype = w.get("blocks.0.self_attn.q_proj.weight").dtype();
-    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype);
-    auto v_cond = dit_forward_with_tc(w, latent_nchw, cond_kv, rope, tc, cfg);
+                                         const DitConfig& cfg,
+                                         const AnimaLoraBypasses* bypasses) {
+    const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+        w.get("blocks.0.self_attn.q_proj.weight"));
+    const auto tc = compute_timestep_cond(w, sigma, cfg, trunk_dtype, bypasses);
+    auto v_cond = dit_forward_with_tc(w, latent_nchw, cond_kv, rope, tc, cfg, bypasses);
     mx::async_eval(v_cond);
-    auto v_uncond = dit_forward_with_tc(w, latent_nchw, uncond_kv, rope, tc, cfg);
+    auto v_uncond = dit_forward_with_tc(w, latent_nchw, uncond_kv, rope, tc, cfg, bypasses);
     return {std::move(v_cond), std::move(v_uncond)};
 }
 
@@ -1376,6 +1581,12 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
             write_error(error, error_cap, "Anima requires at least 2 sigma values");
             return -1;
         }
+        for (size_t i = 0; i < req.sigma_count; ++i) {
+            if (!std::isfinite(req.sigmas[i])) {
+                write_error(error, error_cap, "Anima sigma schedule contains nonfinite values");
+                return -1;
+            }
+        }
         if (req.sampler_kind == 1 && !req.er_sde_coeffs) {
             write_error(error, error_cap, "ER-SDE-3 sampler requires precomputed step coefficients");
             return -1;
@@ -1439,22 +1650,25 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
             ConditionerConfig ccfg{};
             Weights cw = load_conditioner_weights(cond_path, ccfg);
             receipt.conditioner_layers = ccfg.num_layers;
+            AnimaLoraBypasses cond_bypasses;
             for (size_t i = 0; i < req.lora_count; ++i) {
-                apply_lora_file(cw, req.lora_paths[i], req.lora_scales[i], LoraDomain::LlmAdapter);
+                apply_lora_file(cw, req.lora_paths[i], req.lora_scales[i],
+                                LoraDomain::LlmAdapter, &cond_bypasses);
             }
+            const auto* cond_bp = cond_bypasses.empty() ? nullptr : &cond_bypasses;
             pos_cond = run_conditioner(
                 cw, pos_qwen,
                 std::span<const int32_t>(req.pos_qwen_mask, req.pos_qwen_len),
                 std::span<const uint32_t>(req.pos_t5_ids, req.pos_t5_len),
                 std::span<const int32_t>(req.pos_t5_mask, req.pos_t5_len),
-                ccfg);
+                ccfg, cond_bp);
             if (use_cfg) {
                 neg_cond = run_conditioner(
                     cw, neg_qwen,
                     std::span<const int32_t>(req.neg_qwen_mask, req.neg_qwen_len),
                     std::span<const uint32_t>(req.neg_t5_ids, req.neg_t5_len),
                     std::span<const int32_t>(req.neg_t5_mask, req.neg_t5_len),
-                    ccfg);
+                    ccfg, cond_bp);
                 mx::eval(pos_cond, neg_cond);
             } else {
                 mx::eval(pos_cond);
@@ -1485,15 +1699,18 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
             DitConfig dcfg{};
             Weights dw = load_dit_weights(req.transformer, dcfg);
             receipt.dit_layers = dcfg.num_layers;
+            AnimaLoraBypasses dit_bypasses;
             for (size_t i = 0; i < req.lora_count; ++i) {
-                apply_lora_file(dw, req.lora_paths[i], req.lora_scales[i], LoraDomain::Dit);
+                apply_lora_file(dw, req.lora_paths[i], req.lora_scales[i],
+                                LoraDomain::Dit, &dit_bypasses);
             }
+            const auto* dit_bp = dit_bypasses.empty() ? nullptr : &dit_bypasses;
 
             const bool use_sink = anima_sink_enabled();
-            const auto pos_kv = precompute_cross_kv(dw, pos_cond, dcfg, use_sink);
+            const auto pos_kv = precompute_cross_kv(dw, pos_cond, dcfg, use_sink, dit_bp);
             std::optional<CrossKvCache> neg_kv;
             if (use_cfg) {
-                neg_kv = precompute_cross_kv(dw, neg_cond, dcfg, use_sink);
+                neg_kv = precompute_cross_kv(dw, neg_cond, dcfg, use_sink, dit_bp);
             }
             const auto rope = build_3d_ntk_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
 
@@ -1505,10 +1722,10 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
                 Array vel(0.0f);
                 if (use_cfg) {
                     auto [v_cond, v_uncond] = dit_forward_pair(
-                        dw, latents, pos_kv, *neg_kv, rope, sigma, dcfg);
+                        dw, latents, pos_kv, *neg_kv, rope, sigma, dcfg, dit_bp);
                     vel = v_uncond + Array(req.cfg_scale, mx::float32) * (v_cond - v_uncond);
                 } else {
-                    vel = dit_forward_step(dw, latents, pos_kv, rope, sigma, dcfg);
+                    vel = dit_forward_step(dw, latents, pos_kv, rope, sigma, dcfg, dit_bp);
                 }
 
                 if (req.sampler_kind == 1) {

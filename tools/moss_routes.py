@@ -29,6 +29,7 @@ def environment(arm):
     env = {k: v for k, v in os.environ.items() if not k.startswith("VESPERFORGE_")}
     env["VESPERFORGE_MOSS_TIMING"] = "1"
     env["VESPERFORGE_MOSS_PAIRED_CFG"] = "1"
+    env["VESPERFORGE_MOSS_PRECAST_FP32"] = "1" if arm == "precast_f32" else "0"
     if arm in FLAGS:
         env[FLAGS[arm]] = "1"
     return env
@@ -88,6 +89,7 @@ def single(args, fixture, arm, label, negative=None, skip=False):
     out = args.output/label
     out.mkdir()
     argv = native_args(args.binary, fixture, SEEDS[0], 1, out/"image.png")
+    argv.extend(("--precision", "exact"))
     if negative is not None:
         argv[argv.index("--negative")+1] = negative
     if skip:
@@ -132,6 +134,7 @@ def queue(args, fixture, arm, label, steps):
     out.mkdir()
     seeds = [SEEDS[0], *SEEDS]
     argv, paths = queue_command(args.binary, fixture, seeds, out)
+    argv.extend(("--precision", "exact"))
     argv[argv.index("--steps")+1] = str(steps)
     with (out/"native.log").open("w") as log, (out/"cli.json").open("w") as result:
         start = time.monotonic()

@@ -1,9 +1,11 @@
-//! Image checkpoint family detection and Anima component path resolution.
+//! Image checkpoint family detection and Anima / Krea 2 component path resolution.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 const MAX_CONFIG_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_SAFETENSORS_HEADER_BYTES: u64 = 16 * 1024 * 1024;
@@ -14,6 +16,7 @@ pub enum ImageModelKind {
     MossImage,
     MinimaxH3Image,
     Anima,
+    Krea2,
 }
 
 impl ImageModelKind {
@@ -22,8 +25,62 @@ impl ImageModelKind {
             Self::MossImage => "moss-image",
             Self::MinimaxH3Image => "minimax-h3-image",
             Self::Anima => "anima",
+            Self::Krea2 => "krea2",
         }
     }
+}
+
+/// Krea 2 checkpoint variant (`raw` base midtrain vs `turbo` few-step distilled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Krea2Variant {
+    Raw,
+    Turbo,
+}
+
+impl Krea2Variant {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Turbo => "turbo",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "raw" | "base" => Ok(Self::Raw),
+            "turbo" | "distilled" | "tdm" => Ok(Self::Turbo),
+            _ => Err(format!(
+                "unknown Krea 2 variant '{raw}' (expected raw or turbo)"
+            )),
+        }
+    }
+}
+
+/// Checkpoint directory layout for Krea 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Krea2Layout {
+    Diffusers,
+    SingleFile,
+}
+
+impl Krea2Layout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Diffusers => "diffusers",
+            Self::SingleFile => "single_file",
+        }
+    }
+}
+
+/// Resolved component paths for Diffusers or single-file Krea 2 checkpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Krea2Paths {
+    pub transformer: PathBuf,
+    pub text_encoder: PathBuf,
+    pub tokenizer: PathBuf,
+    pub vae: PathBuf,
+    pub layout: Krea2Layout,
+    pub variant: Krea2Variant,
 }
 
 /// Resolved component paths for Diffusers or single-file Anima checkpoints.
@@ -79,6 +136,16 @@ fn is_anima_safetensors(path: &Path) -> bool {
     let has_dit_prefix =
         header.contains("\"net.") || header.contains("\"model.diffusion_model.");
     has_dit_prefix && header.contains("llm_adapter")
+}
+
+fn is_krea2_safetensors(path: &Path) -> bool {
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    header.contains("txtfusion.layerwise_blocks.")
+        || header.contains("tproj.1.weight")
+        || header.contains("text_fusion.layerwise_blocks.")
+        || header.contains("time_mod_proj.weight")
 }
 
 fn file_name_lower(path: &Path) -> Option<String> {
@@ -181,6 +248,58 @@ fn has_anima_diffusers_layout(root: &Path, transformer: Option<&Path>) -> bool {
         && root.join("vae").is_dir()
 }
 
+fn is_krea2_transformer_config(path: &Path) -> bool {
+    let Some(text) = read_small_json(path) else {
+        return false;
+    };
+    text.contains("Krea2")
+        || text.contains("krea2")
+        || text.contains("txtfusion")
+        || text.contains("text_fusion")
+}
+
+fn has_krea2_diffusers_layout(root: &Path, transformer: Option<&Path>) -> bool {
+    if let Some(tf) = transformer {
+        let cfg = if tf.is_dir() {
+            Some(tf.join("config.json"))
+        } else if tf.extension() == Some(OsStr::new("json")) {
+            Some(tf.to_path_buf())
+        } else {
+            None
+        };
+        if cfg.as_deref().is_some_and(is_krea2_transformer_config) {
+            return true;
+        }
+    }
+    for index_name in ["modular_model_index.json", "model_index.json"] {
+        if let Some(text) = read_small_json(&root.join(index_name)) {
+            if text.contains("Krea2") || text.contains("krea2") {
+                return true;
+            }
+        }
+    }
+    is_krea2_transformer_config(&root.join("transformer/config.json"))
+}
+
+fn has_krea2_single_file(root: &Path) -> bool {
+    let candidates = [
+        root.join("split_files/diffusion_models"),
+        root.join("diffusion_models"),
+        root.to_path_buf(),
+    ];
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        for path in sorted_dir_entries(&dir) {
+            if path.is_file() && is_krea2_safetensors(&path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn has_h3_layout(
     root: &Path,
     transformer: Option<&Path>,
@@ -247,12 +366,18 @@ pub fn detect_image_checkpoint_with_components(
             if is_anima_safetensors(tf) {
                 return Ok(ImageModelKind::Anima);
             }
+            if is_krea2_safetensors(tf) {
+                return Ok(ImageModelKind::Krea2);
+            }
             if is_moss_weight_path(tf) {
                 return Ok(ImageModelKind::MossImage);
             }
         } else if tf.is_dir() {
             if has_anima_diffusers_layout(root, transformer) {
                 return Ok(ImageModelKind::Anima);
+            }
+            if has_krea2_diffusers_layout(root, transformer) {
+                return Ok(ImageModelKind::Krea2);
             }
             if has_h3_layout(root, transformer, text_encoder, vae) {
                 return Ok(ImageModelKind::MinimaxH3Image);
@@ -270,6 +395,9 @@ pub fn detect_image_checkpoint_with_components(
     if root.is_file() {
         if is_anima_safetensors(root) {
             return Ok(ImageModelKind::Anima);
+        }
+        if is_krea2_safetensors(root) {
+            return Ok(ImageModelKind::Krea2);
         }
         if is_moss_weight_path(root) {
             return Ok(ImageModelKind::MossImage);
@@ -291,6 +419,10 @@ pub fn detect_image_checkpoint_with_components(
         return Ok(ImageModelKind::Anima);
     }
 
+    if has_krea2_diffusers_layout(root, transformer) {
+        return Ok(ImageModelKind::Krea2);
+    }
+
     for index_name in ["modular_model_index.json", "model_index.json"] {
         if let Some(text) = read_small_json(&root.join(index_name)) {
             if text.contains("MiniMaxH3")
@@ -302,6 +434,9 @@ pub fn detect_image_checkpoint_with_components(
             if text.contains("MossImage") || text.contains("MOSSImage") {
                 return Ok(ImageModelKind::MossImage);
             }
+            if text.contains("Krea2") || text.contains("krea2") {
+                return Ok(ImageModelKind::Krea2);
+            }
         }
     }
 
@@ -311,6 +446,10 @@ pub fn detect_image_checkpoint_with_components(
 
     if has_anima_single_file(root) {
         return Ok(ImageModelKind::Anima);
+    }
+
+    if has_krea2_single_file(root) {
+        return Ok(ImageModelKind::Krea2);
     }
 
     if has_h3_layout(root, transformer, text_encoder, vae) {
@@ -429,15 +568,23 @@ fn resolve_t5_tokenizer_path(
 }
 
 fn single_file_base_dir(model_root: &Path, transformer: Option<&Path>) -> Option<PathBuf> {
+    if let Some(file) = transformer
+        .filter(|p| p.is_file())
+        .or_else(|| model_root.is_file().then_some(model_root))
+    {
+        let mut base = file.parent()?;
+        if base.file_name() == Some(OsStr::new("diffusion_models")) {
+            base = base.parent()?;
+            if base.file_name() == Some(OsStr::new("split_files")) {
+                base = base.parent()?;
+            }
+        }
+        return Some(base.to_path_buf());
+    }
     if model_root.is_dir() {
         return Some(model_root.to_path_buf());
     }
-    let file = transformer.or(Some(model_root))?;
-    let parent = file.parent()?;
-    if parent.file_name() == Some(OsStr::new("diffusion_models")) {
-        return parent.parent().map(Path::to_path_buf);
-    }
-    Some(parent.to_path_buf())
+    None
 }
 
 fn resolve_single_file_component(
@@ -458,7 +605,7 @@ fn resolve_single_file_component(
                 .ok_or_else(|| format!("Missing Anima {label} file, pass {flag} PATH"))?
         }
     };
-    if !path.is_file() {
+    if !path.is_file() && !(explicit.is_some() && path.is_dir()) {
         return Err(format!("Missing Anima {label} file: {}", path.display()));
     }
     Ok(path)
@@ -475,20 +622,27 @@ pub fn resolve_anima_paths(
 ) -> Result<AnimaPaths, String> {
     let force_single_file = model_root.is_file() || transformer.is_some_and(Path::is_file);
     let is_diffusers = !force_single_file
-        && model_root.is_dir()
+        && (model_root.is_dir() || transformer.is_some_and(Path::is_dir))
         && has_anima_diffusers_layout(model_root, transformer);
 
     if is_diffusers {
+        let diffusers_root = if model_root.is_dir() && has_anima_diffusers_layout(model_root, None) {
+            model_root
+        } else if let Some(tf_parent) = transformer.filter(|p| p.is_dir()).and_then(Path::parent) {
+            tf_parent
+        } else {
+            model_root
+        };
         let tf_path = transformer
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("transformer"));
+            .unwrap_or_else(|| diffusers_root.join("transformer"));
         let te_path = text_encoder
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("text_encoder"));
-        let tc_path = model_root.join("text_conditioner");
+            .unwrap_or_else(|| diffusers_root.join("text_encoder"));
+        let tc_path = diffusers_root.join("text_conditioner");
         let vae_path = vae
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("vae"));
+            .unwrap_or_else(|| diffusers_root.join("vae"));
 
         for (label, path) in [
             ("transformer", &tf_path),
@@ -504,8 +658,8 @@ pub fn resolve_anima_paths(
             }
         }
 
-        let qwen_tok = resolve_qwen_tokenizer_path(qwen_tokenizer, Some(model_root))?;
-        let t5_tok = resolve_t5_tokenizer_path(t5_tokenizer, Some(model_root))?;
+        let qwen_tok = resolve_qwen_tokenizer_path(qwen_tokenizer, Some(diffusers_root))?;
+        let t5_tok = resolve_t5_tokenizer_path(t5_tokenizer, Some(diffusers_root))?;
 
         return Ok(AnimaPaths {
             transformer: tf_path,
@@ -588,6 +742,472 @@ pub fn resolve_anima_paths(
         qwen_tokenizer: qwen_tok,
         t5_tokenizer: t5_tok,
         is_diffusers_layout: false,
+    })
+}
+
+fn unsupported_krea2_quant_in_file(path: &Path) -> Option<&'static str> {
+    if let Some(name) = file_name_lower(path) {
+        if name.contains("mxfp8") {
+            return Some("mxfp8");
+        }
+        if name.contains("nvfp4") {
+            return Some("nvfp4");
+        }
+        if name.contains("fp8") {
+            return Some("fp8");
+        }
+    }
+    let header = read_safetensors_header(path)?;
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&header) {
+        for (key, meta) in map {
+            if key == "__metadata__" {
+                continue;
+            }
+            let Some(dtype) = meta.get("dtype").and_then(Value::as_str) else {
+                continue;
+            };
+            match dtype.to_ascii_uppercase().as_str() {
+                "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => return Some("fp8"),
+                "F4_E2M1" => return Some("nvfp4"),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn check_krea2_weight_supported(path: &Path) -> Result<(), String> {
+    if path.is_file() {
+        if let Some(quant) = unsupported_krea2_quant_in_file(path) {
+            return Err(format!(
+                "Unsupported Krea 2 {quant} weights in {}: use bf16 or int8_convrot",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    if path.is_dir() {
+        for entry in sorted_dir_entries(path) {
+            if entry.is_file() && entry.extension() == Some(OsStr::new("safetensors")) {
+                if let Some(quant) = unsupported_krea2_quant_in_file(&entry) {
+                    return Err(format!(
+                        "Unsupported Krea 2 {quant} weights in {}: use bf16 or int8_convrot",
+                        entry.display()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if model_root.is_dir() {
+        push_unique(model_root.to_path_buf());
+    }
+    if let Some(file) = transformer.or(Some(model_root)) {
+        if let Some(parent) = file.parent() {
+            if !parent.as_os_str().is_empty() {
+                push_unique(parent.to_path_buf());
+                if parent.file_name() == Some(OsStr::new("diffusion_models")) {
+                    if let Some(grand) = parent.parent() {
+                        push_unique(grand.to_path_buf());
+                        if grand.file_name() == Some(OsStr::new("split_files")) {
+                            if let Some(great) = grand.parent() {
+                                push_unique(great.to_path_buf());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+fn resolve_krea2_tokenizer_path(
+    explicit: Option<&Path>,
+    search_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        let resolved = if path.is_dir() {
+            path.join("tokenizer.json")
+        } else {
+            path.to_path_buf()
+        };
+        if !resolved.is_file() {
+            return Err(format!(
+                "Missing Krea 2 tokenizer file: {}",
+                resolved.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+    for dir in search_roots {
+        for rel in [
+            "tokenizer/tokenizer.json",
+            "text_encoders/tokenizer.json",
+            "split_files/text_encoders/tokenizer.json",
+            "tokenizer.json",
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(
+        "Missing Krea 2 tokenizer JSON, pass --tokenizer /path/to/Qwen3-VL-4B/tokenizer.json"
+            .to_owned(),
+    )
+}
+
+fn infer_krea2_diffusers_variant(root: &Path, transformer: &Path) -> Krea2Variant {
+    for index_name in ["modular_model_index.json", "model_index.json"] {
+        if let Some(text) = read_small_json(&root.join(index_name)) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+                if let Some(Value::Bool(distilled)) = map.get("is_distilled") {
+                    return if *distilled {
+                        Krea2Variant::Turbo
+                    } else {
+                        Krea2Variant::Raw
+                    };
+                }
+            }
+        }
+    }
+    for path in [transformer, root] {
+        if let Some(name) = file_name_lower(path) {
+            if name.contains("turbo") || name.contains("distill") || name.contains("tdm") {
+                return Krea2Variant::Turbo;
+            }
+        }
+    }
+    Krea2Variant::Raw
+}
+
+fn infer_krea2_single_file_variant(root: &Path, transformer: &Path) -> Krea2Variant {
+    if let Some(name) = file_name_lower(transformer) {
+        if name.contains("turbo") || name.contains("distill") || name.contains("tdm") {
+            return Krea2Variant::Turbo;
+        }
+        if name.contains("raw") || name.contains("base") || name.contains("midtrain") {
+            return Krea2Variant::Raw;
+        }
+    }
+    if root.is_dir() {
+        if let Some(name) = file_name_lower(root) {
+            if name.contains("turbo") || name.contains("distill") {
+                return Krea2Variant::Turbo;
+            }
+        }
+    }
+    Krea2Variant::Raw
+}
+
+fn matches_krea2_variant_name(path: &Path, variant: Krea2Variant) -> bool {
+    let Some(name) = file_name_lower(path) else {
+        return false;
+    };
+    match variant {
+        Krea2Variant::Turbo => name.contains("turbo") || name.contains("distill"),
+        Krea2Variant::Raw => name.contains("raw") || name.contains("base"),
+    }
+}
+
+fn is_qwen3vl_text_encoder_safetensors(path: &Path) -> bool {
+    if path.extension() != Some(OsStr::new("safetensors")) || is_krea2_safetensors(path) {
+        return false;
+    }
+    if let Some(name) = file_name_lower(path) {
+        if name.contains("qwen3vl") || name.contains("qwen3_vl") || name.contains("qwen_3_vl") {
+            return true;
+        }
+    }
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    header.contains("embed_tokens.weight")
+        && !header.contains("decoder.upsamples.")
+        && !header.contains("decoder.up_blocks.")
+}
+
+fn is_vae_safetensors(path: &Path) -> bool {
+    if path.extension() != Some(OsStr::new("safetensors")) {
+        return false;
+    }
+    if let Some(name) = file_name_lower(path) {
+        if name.contains("vae") {
+            return true;
+        }
+    }
+    let Some(header) = read_safetensors_header(path) else {
+        return false;
+    };
+    header.contains("decoder.upsamples.") || header.contains("decoder.up_blocks.")
+}
+
+fn find_krea2_transformer(
+    search_roots: &[PathBuf],
+    variant: Option<Krea2Variant>,
+) -> Result<PathBuf, String> {
+    for root in search_roots {
+        for rel in ["split_files/diffusion_models", "diffusion_models", "."] {
+            let dir = if rel == "." {
+                root.clone()
+            } else {
+                root.join(rel)
+            };
+            if !dir.is_dir() {
+                continue;
+            }
+            let matches: Vec<PathBuf> = sorted_dir_entries(&dir)
+                .into_iter()
+                .filter(|p| p.is_file() && is_krea2_safetensors(p))
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                if let Some(v) = variant {
+                    let narrowed: Vec<PathBuf> = matches
+                        .iter()
+                        .filter(|p| matches_krea2_variant_name(p, v))
+                        .cloned()
+                        .collect();
+                    if narrowed.len() == 1 {
+                        return Ok(narrowed.into_iter().next().unwrap());
+                    }
+                }
+                return Err(format!(
+                    "Multiple Krea 2 transformer files found in {}, pass --transformer PATH",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err("Missing Krea 2 transformer safetensors, pass --transformer PATH".to_owned())
+}
+
+fn find_krea2_text_encoder(
+    search_roots: &[PathBuf],
+    tf_path: &Path,
+) -> Result<PathBuf, String> {
+    let tf_int8 = file_name_lower(tf_path).is_some_and(|n| n.contains("int8"));
+    let pick_matching = |matches: Vec<PathBuf>, dir: &Path| -> Result<Option<PathBuf>, String> {
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        if matches.len() == 1 {
+            return Ok(Some(matches.into_iter().next().unwrap()));
+        }
+        let narrowed: Vec<PathBuf> = matches
+            .iter()
+            .filter(|p| {
+                file_name_lower(p).is_some_and(|n| {
+                    if tf_int8 {
+                        n.contains("int8")
+                    } else {
+                        n.contains("bf16")
+                    }
+                })
+            })
+            .cloned()
+            .collect();
+        if narrowed.len() == 1 {
+            return Ok(Some(narrowed.into_iter().next().unwrap()));
+        }
+        Err(format!(
+            "Multiple text encoder safetensors files found in {}, pass --text-encoder PATH",
+            dir.display()
+        ))
+    };
+
+    for root in search_roots {
+        for rel in ["split_files/text_encoders", "text_encoders"] {
+            let dir = root.join(rel);
+            if !dir.is_dir() {
+                continue;
+            }
+            let matches: Vec<PathBuf> = sorted_dir_entries(&dir)
+                .into_iter()
+                .filter(|p| p.is_file() && p.extension() == Some(OsStr::new("safetensors")))
+                .collect();
+            if let Some(found) = pick_matching(matches, &dir)? {
+                return Ok(found);
+            }
+        }
+        if root.is_dir() {
+            let matches: Vec<PathBuf> = sorted_dir_entries(root)
+                .into_iter()
+                .filter(|p| p.is_file() && is_qwen3vl_text_encoder_safetensors(p))
+                .collect();
+            if let Some(found) = pick_matching(matches, root)? {
+                return Ok(found);
+            }
+        }
+    }
+    Err("Missing Krea 2 text encoder file, pass --text-encoder PATH".to_owned())
+}
+
+fn find_krea2_vae(search_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    for root in search_roots {
+        for rel in ["split_files/vae", "vae"] {
+            let dir = root.join(rel);
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Some(found) = find_single_safetensors(&[dir])? {
+                return Ok(found);
+            }
+        }
+        if root.is_dir() {
+            let matches: Vec<PathBuf> = sorted_dir_entries(root)
+                .into_iter()
+                .filter(|p| p.is_file() && is_vae_safetensors(p))
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches.into_iter().next().unwrap());
+            }
+            if matches.len() > 1 {
+                return Err(format!(
+                    "Multiple VAE safetensors files found in {}, pass --vae PATH",
+                    root.display()
+                ));
+            }
+        }
+    }
+    Err("Missing Krea 2 VAE file, pass --vae PATH".to_owned())
+}
+
+/// Resolves Diffusers or single-file component paths for a Krea 2 checkpoint.
+pub fn resolve_krea2_paths(
+    model_root: &Path,
+    transformer: Option<&Path>,
+    text_encoder: Option<&Path>,
+    vae: Option<&Path>,
+    tokenizer: Option<&Path>,
+    variant: Option<Krea2Variant>,
+) -> Result<Krea2Paths, String> {
+    let force_single_file = model_root.is_file() || transformer.is_some_and(Path::is_file);
+    let is_diffusers = !force_single_file
+        && model_root.is_dir()
+        && has_krea2_diffusers_layout(model_root, transformer);
+
+    if is_diffusers {
+        let tf_path = transformer
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| model_root.join("transformer"));
+        let te_path = text_encoder
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| model_root.join("text_encoder"));
+        let vae_path = vae
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| model_root.join("vae"));
+
+        for (label, path) in [
+            ("transformer", &tf_path),
+            ("text_encoder", &te_path),
+            ("vae", &vae_path),
+        ] {
+            if !path.is_dir() && !path.is_file() {
+                return Err(format!(
+                    "Missing Krea 2 {label} component at {}",
+                    path.display()
+                ));
+            }
+            check_krea2_weight_supported(path)?;
+        }
+
+        let tok_path = resolve_krea2_tokenizer_path(tokenizer, &[model_root.to_path_buf()])?;
+        let resolved_variant =
+            variant.unwrap_or_else(|| infer_krea2_diffusers_variant(model_root, &tf_path));
+
+        return Ok(Krea2Paths {
+            transformer: tf_path,
+            text_encoder: te_path,
+            tokenizer: tok_path,
+            vae: vae_path,
+            layout: Krea2Layout::Diffusers,
+            variant: resolved_variant,
+        });
+    }
+
+    if !model_root.exists()
+        && (transformer.is_none()
+            || text_encoder.is_none()
+            || vae.is_none()
+            || tokenizer.is_none())
+    {
+        return Err(format!(
+            "Krea 2 checkpoint path does not exist: {}",
+            model_root.display()
+        ));
+    }
+
+    let search_roots = krea2_search_roots(model_root, transformer);
+
+    let tf_path = match transformer {
+        Some(path) => path.to_path_buf(),
+        None if model_root.is_file() => model_root.to_path_buf(),
+        None => find_krea2_transformer(&search_roots, variant)?,
+    };
+    if !tf_path.is_file() {
+        return Err(format!(
+            "Missing Krea 2 transformer file: {}",
+            tf_path.display()
+        ));
+    }
+    if !is_krea2_safetensors(&tf_path) {
+        return Err(format!(
+            "Safetensors file is not a Krea 2 checkpoint: {}",
+            tf_path.display()
+        ));
+    }
+    check_krea2_weight_supported(&tf_path)?;
+
+    let te_path = match text_encoder {
+        Some(path) => {
+            if !path.is_file() && !path.is_dir() {
+                return Err(format!(
+                    "Missing Krea 2 text encoder path: {}",
+                    path.display()
+                ));
+            }
+            path.to_path_buf()
+        }
+        None => find_krea2_text_encoder(&search_roots, &tf_path)?,
+    };
+    check_krea2_weight_supported(&te_path)?;
+
+    let vae_path = match vae {
+        Some(path) => {
+            if !path.is_file() && !path.is_dir() {
+                return Err(format!("Missing Krea 2 VAE path: {}", path.display()));
+            }
+            path.to_path_buf()
+        }
+        None => find_krea2_vae(&search_roots)?,
+    };
+    check_krea2_weight_supported(&vae_path)?;
+
+    let tok_path = resolve_krea2_tokenizer_path(tokenizer, &search_roots)?;
+    let resolved_variant =
+        variant.unwrap_or_else(|| infer_krea2_single_file_variant(model_root, &tf_path));
+
+    Ok(Krea2Paths {
+        transformer: tf_path,
+        text_encoder: te_path,
+        tokenizer: tok_path,
+        vae: vae_path,
+        layout: Krea2Layout::SingleFile,
+        variant: resolved_variant,
     })
 }
 

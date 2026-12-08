@@ -2,15 +2,18 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_image_text_encoder.cpp \
-//     native/image_text_encoder.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
-//     -lmlx -lobjc -o target/native_image_text_encoder
+//     native/image_text_encoder.cpp native/image_projection.cpp -L"$MLX_ROOT/lib" \
+//     -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o target/native_image_text_encoder
 //   target/native_image_text_encoder
 
 #include "image_text_encoder.hpp"
+#include "image_projection.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -155,7 +158,12 @@ void test_prefix_and_final_norm_parity() {
 
     const std::vector<uint32_t> tokens = {2, 11, 7, 19, 4};
 
-    for (const std::string& root : {std::string("model."), std::string(""), std::string("model.language_model.")}) {
+    for (const std::string& root : {
+             std::string("model."),
+             std::string(""),
+             std::string("model.language_model."),
+             std::string("language_model."),
+         }) {
         std::unordered_map<std::string, Array> full_map;
         build_sentinel_checkpoint(root, 4, tiny_post, full_map);
 
@@ -311,11 +319,206 @@ void test_sharded_index_and_traversal_guard() {
     check(threw, "sharded_traversal_rejected");
 }
 
+void test_multitap_and_expanded_q_0_ulp() {
+    const Qwen3TextConfig cfg{
+        .num_layers = 4,
+        .hidden_size = 32,
+        .num_heads = 4,
+        .num_kv_heads = 2,
+        .head_dim = 16, // q_dim = 64 != hidden_size = 32
+        .ffn_size = 64,
+        .rms_eps = 1e-6f,
+        .rope_theta = 5000000.0f,
+        .mrope_section = {4, 2, 2},
+        .apply_final_norm = false,
+    };
+    const std::string root = "language_model.";
+    std::unordered_map<std::string, Array> full_map;
+    build_sentinel_checkpoint(root, 5, cfg, full_map);
+
+    const auto tmp_file = std::filesystem::temp_directory_path() /
+        ("vf_test_image_text_taps_" + std::to_string(static_cast<long>(getpid())) + ".safetensors");
+    mx::save_safetensors(tmp_file.string(), full_map);
+    const Weights truncated = load_qwen3_weights(tmp_file, 4, false);
+    std::filesystem::remove(tmp_file);
+
+    check(truncated.has("language_model.embed_tokens.weight"), "lm_prefix_keeps_embed");
+    check(truncated.has("language_model.layers.3.self_attn.q_proj.weight"), "lm_prefix_keeps_layer_3");
+    check(!truncated.has("language_model.layers.4.input_layernorm.weight"), "lm_prefix_skips_layer_4");
+    check(!truncated.has("language_model.norm.weight"), "lm_prefix_skips_norm");
+
+    const std::vector<uint32_t> tokens = {1, 5, 13, 9, 2};
+    const int rows = static_cast<int>(tokens.size());
+    const auto p = mx::arange(rows, mx::int32);
+    const auto pos = mx::stack({p, p, p}, 1);
+
+    const std::vector<int> tap_indices = {0, 2, 4};
+    const auto taps = encode_qwen3_taps(truncated, tokens, pos, tap_indices, cfg);
+    check(taps.size() == 3, "multitap_count_3");
+
+    Weights full_weights;
+    full_weights.tensors = std::move(full_map);
+    const auto ref0 = full_weights.embedding(Array(tokens.data(), {rows}, mx::uint32), root + "embed_tokens");
+    auto cfg2 = cfg;
+    cfg2.num_layers = 2;
+    const auto ref2 = stock_forward_ref(full_weights, root, tokens, cfg2);
+    const auto ref4 = stock_forward_ref(full_weights, root, tokens, cfg);
+    mx::eval(taps[0], taps[1], taps[2], ref0, ref2, ref4);
+
+    check(mx::array_equal(mx::view(taps[0], mx::uint16), mx::view(ref0, mx::uint16)).item<bool>(),
+          "multitap_0_embed_0_ulp");
+    check(mx::array_equal(mx::view(taps[1], mx::uint16), mx::view(ref2, mx::uint16)).item<bool>(),
+          "multitap_2_expanded_q64_0_ulp");
+    check(mx::array_equal(mx::view(taps[2], mx::uint16), mx::view(ref4, mx::uint16)).item<bool>(),
+          "multitap_4_expanded_q64_0_ulp");
+}
+
+void add_int8_convrot(std::unordered_map<std::string, Array>& m, const std::string& prefix,
+                      int n, int k, uint32_t& seed) {
+    const auto raw = mx::random::normal({n, k}, mx::float32, 0.0f, 30.0f, mx::random::key(seed++));
+    const auto q = mx::astype(mx::clip(mx::round(raw), Array(-127.0f), Array(127.0f)), mx::int8);
+    const auto sc = mx::abs(mx::random::normal({n, 1}, mx::float32, 0.02f, 0.005f, mx::random::key(seed++))) + 0.002f;
+    static constexpr char kComfyJson[] =
+        "{\"format\": \"int8_tensorwise\", \"convrot\": true, \"convrot_groupsize\": 256}";
+    std::vector<uint8_t> meta(std::begin(kComfyJson), std::end(kComfyJson) - 1);
+    m.emplace(prefix + ".weight", q);
+    m.emplace(prefix + ".weight_scale", sc);
+    m.emplace(prefix + ".comfy_quant", Array(meta.data(), {static_cast<int>(meta.size())}, mx::uint8));
+}
+
+void test_int8_convrot_embed_and_layers_parity() {
+    const Qwen3TextConfig cfg{
+        .num_layers = 2,
+        .hidden_size = 256,
+        .num_heads = 4,
+        .num_kv_heads = 2,
+        .head_dim = 128,
+        .ffn_size = 512,
+        .rms_eps = 1e-6f,
+        .rope_theta = 5000000.0f,
+        .mrope_section = {24, 20, 20},
+        .apply_final_norm = false,
+    };
+    const int vocab = 16;
+    const std::string root = "language_model.";
+    uint32_t seed = 900;
+    std::unordered_map<std::string, Array> full_map;
+    add_int8_convrot(full_map, root + "embed_tokens", vocab, cfg.hidden_size, seed);
+    for (int i = 0; i < 3; ++i) {
+        const std::string l = root + "layers." + std::to_string(i);
+        full_map.emplace(l + ".input_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+        add_int8_convrot(full_map, l + ".self_attn.q_proj", cfg.num_heads * cfg.head_dim, cfg.hidden_size, seed);
+        add_int8_convrot(full_map, l + ".self_attn.k_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+        add_int8_convrot(full_map, l + ".self_attn.v_proj", cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size, seed);
+        add_int8_convrot(full_map, l + ".self_attn.o_proj", cfg.hidden_size, cfg.num_heads * cfg.head_dim, seed);
+        full_map.emplace(l + ".self_attn.q_norm.weight", synth_norm(cfg.head_dim, seed++));
+        full_map.emplace(l + ".self_attn.k_norm.weight", synth_norm(cfg.head_dim, seed++));
+        full_map.emplace(l + ".post_attention_layernorm.weight", synth_norm(cfg.hidden_size, seed++));
+        add_int8_convrot(full_map, l + ".mlp.gate_proj", cfg.ffn_size, cfg.hidden_size, seed);
+        add_int8_convrot(full_map, l + ".mlp.up_proj", cfg.ffn_size, cfg.hidden_size, seed);
+        add_int8_convrot(full_map, l + ".mlp.down_proj", cfg.hidden_size, cfg.ffn_size, seed);
+    }
+    full_map.emplace(root + "norm.weight", synth_norm(cfg.hidden_size, seed++));
+    full_map.emplace("lm_head.weight", synth_bf16({vocab, cfg.hidden_size}, seed++));
+    full_map.emplace("visual.patch_embed.weight", synth_bf16({8, 8}, seed++));
+
+    const auto tmp_file = std::filesystem::temp_directory_path() /
+        ("vf_test_image_text_i8_" + std::to_string(static_cast<long>(getpid())) + ".safetensors");
+    mx::save_safetensors(tmp_file.string(), full_map);
+    const Weights w = load_qwen3_weights(tmp_file, 2, false);
+    std::filesystem::remove(tmp_file);
+
+    check(w.has(root + "embed_tokens.weight_scale") && w.has(root + "embed_tokens.comfy_quant"),
+          "i8_keeps_embed_quant_meta");
+    check(w.has(root + "layers.1.mlp.down_proj.weight_scale") &&
+              w.has(root + "layers.1.mlp.down_proj.comfy_quant"),
+          "i8_keeps_layer_quant_meta");
+    check(!w.has(root + "layers.2.self_attn.q_proj.weight_scale"), "i8_skips_layer2_quant_meta");
+    check(!w.has(root + "norm.weight") && !w.has("lm_head.weight") && !w.has("visual.patch_embed.weight"),
+          "i8_skips_norm_lm_head_visual");
+
+    const std::vector<uint32_t> tokens = {3, 11, 2, 14};
+    const int rows = static_cast<int>(tokens.size());
+    const auto p = mx::arange(rows, mx::int32);
+    const auto pos = mx::stack({p, p, p}, 1);
+    const std::vector<int> tap_indices = {0, 1, 2};
+    const auto taps = encode_qwen3_taps(w, tokens, pos, tap_indices, cfg);
+
+    // Independent unshared reference using inverse H_256 embed dequant and linear_auto.
+    const Array tok_arr(tokens.data(), {rows}, mx::uint32);
+    const auto emb_rows = mx::take(w.get(root + "embed_tokens.weight"), tok_arr, 0);
+    const auto emb_sc = mx::take(
+        mx::reshape(w.get(root + "embed_tokens.weight_scale"), {vocab}), tok_arr, 0);
+    const auto emb_ref = mx::astype(
+        vf::image_proj::apply_conference_h256(
+            mx::astype(emb_rows, mx::float32) * mx::expand_dims(emb_sc, -1)),
+        mx::bfloat16);
+    auto x = emb_ref;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+    std::vector<Array> refs = {emb_ref};
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string l = root + "layers." + std::to_string(i);
+        const auto h = mx::fast::rms_norm(x, w.get(l + ".input_layernorm.weight"), cfg.rms_eps);
+        const std::string a = l + ".self_attn";
+        auto q = mx::reshape(vf::image_proj::linear_auto(h, w, a + ".q_proj"),
+                             {rows, cfg.num_heads, cfg.head_dim});
+        auto k = mx::reshape(vf::image_proj::linear_auto(h, w, a + ".k_proj"),
+                             {rows, cfg.num_kv_heads, cfg.head_dim});
+        const auto v = mx::reshape(vf::image_proj::linear_auto(h, w, a + ".v_proj"),
+                                   {rows, cfg.num_kv_heads, cfg.head_dim});
+        q = apply_interleaved_mrope(
+            mx::fast::rms_norm(q, w.get(a + ".q_norm.weight"), cfg.rms_eps),
+            pos, cfg.mrope_section, cfg.rope_theta);
+        k = apply_interleaved_mrope(
+            mx::fast::rms_norm(k, w.get(a + ".k_norm.weight"), cfg.rms_eps),
+            pos, cfg.mrope_section, cfg.rope_theta);
+        const auto att = mx::fast::scaled_dot_product_attention(
+            pack(q), pack(k), pack(v), scale, -1, "causal");
+        const auto att2d = mx::reshape(mx::transpose(att, {0, 2, 1, 3}),
+                                       {rows, cfg.num_heads * cfg.head_dim});
+        x = x + vf::image_proj::linear_auto(att2d, w, a + ".o_proj");
+
+        const auto h2 = mx::fast::rms_norm(x, w.get(l + ".post_attention_layernorm.weight"), cfg.rms_eps);
+        const std::string m = l + ".mlp";
+        const auto gate_in = vf::image_proj::linear_auto(h2, w, m + ".gate_proj");
+        const auto gate = gate_in * mx::sigmoid(gate_in);
+        const auto up = vf::image_proj::linear_auto(h2, w, m + ".up_proj");
+        x = x + vf::image_proj::linear_auto(gate * up, w, m + ".down_proj");
+        mx::eval(x);
+        refs.push_back(x);
+    }
+
+    mx::eval(taps[0], taps[1], taps[2], refs[0], refs[1], refs[2]);
+    check(mx::array_equal(mx::view(taps[0], mx::uint16), mx::view(refs[0], mx::uint16)).item<bool>(),
+          "i8_embed_inverse_h256_0_ulp");
+    check(mx::array_equal(mx::view(taps[1], mx::uint16), mx::view(refs[1], mx::uint16)).item<bool>(),
+          "i8_layer0_convrot_shared_0_ulp");
+    check(mx::array_equal(mx::view(taps[2], mx::uint16), mx::view(refs[2], mx::uint16)).item<bool>(),
+          "i8_layer1_convrot_shared_0_ulp");
+
+    // Out-of-range Qwen3 token ID must fail closed on CPU before GPU embedding lookup.
+    bool oob_qwen_rejected = false;
+    try {
+        const std::vector<uint32_t> bad_tokens{0u, static_cast<uint32_t>(vocab)};
+        const Array bad_pos = mx::zeros({2, 3}, mx::int32);
+        const std::vector<int> bad_taps{0};
+        (void)encode_qwen3_taps(w, bad_tokens, bad_pos, bad_taps, cfg);
+    } catch (const std::runtime_error&) {
+        oob_qwen_rejected = true;
+    }
+    check(oob_qwen_rejected, "qwen3_token_id_oob_fail_closed");
+}
+
 } // namespace
 
 int main() {
     test_prefix_and_final_norm_parity();
     test_1d_and_mrope_0_ulp();
     test_sharded_index_and_traversal_guard();
+    test_multitap_and_expanded_q_0_ulp();
+    test_int8_convrot_embed_and_layers_parity();
     return failures == 0 ? 0 : 1;
 }

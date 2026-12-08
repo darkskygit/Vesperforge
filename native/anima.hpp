@@ -6,6 +6,7 @@
 // Numerical reference: huggingface/diffusers@e502c0c5da (Apache-2.0) and
 // mflux-community/mflux@a2874f24d1 (MIT).
 
+#include "image_projection.hpp"
 #include "text_weights.hpp"
 
 #include <array>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vf::anima {
@@ -57,6 +59,20 @@ enum class LoraDomain {
     All,
     LlmAdapter,
     Dit,
+};
+
+struct AnimaLoraBypasses {
+    std::unordered_map<std::string, std::vector<vf::image_proj::LoraBypass>> layers;
+
+    std::span<const vf::image_proj::LoraBypass> find(const std::string& prefix) const {
+        const auto it = layers.find(prefix);
+        if (it == layers.end()) {
+            return {};
+        }
+        return it->second;
+    }
+
+    bool empty() const { return layers.empty(); }
 };
 
 struct Rope3DTable {
@@ -114,14 +130,17 @@ void normalize_anima_tensors(
     DitConfig* dit_cfg,
     ConditionerConfig* cond_cfg);
 
-// Applies one or more LoRA safetensors files in FP32 to canonical weights for
-// the requested domain. Supports lora_A/B and lora_down/up, defaults alpha to
-// rank when .alpha is absent, and fails closed on unknown or unsupported keys.
+// Applies one or more LoRA safetensors files to canonical weights for the
+// requested domain. Dense BF16/FP32 layers merge statically in FP32 while
+// int8_convrot layers record unrotated LoRA entries in bypasses. Supports
+// lora_A/B and lora_down/up, defaults alpha to rank when .alpha is absent,
+// and fails closed on unknown or unsupported keys.
 void apply_lora_file(Weights& weights, const std::filesystem::path& path, float scale,
-                     LoraDomain domain);
+                     LoraDomain domain, AnimaLoraBypasses* bypasses = nullptr);
 void apply_lora_tensors(Weights& weights,
                         const std::unordered_map<std::string, Array>& lora_tensors,
-                        float scale, LoraDomain domain);
+                        float scale, LoraDomain domain,
+                        AnimaLoraBypasses* bypasses = nullptr);
 
 // Exact erf GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
 Array exact_gelu(const Array& x);
@@ -140,7 +159,8 @@ Array run_conditioner(const Weights& w, const Array& qwen_hidden,
                       std::span<const int32_t> qwen_mask,
                       std::span<const uint32_t> t5_ids,
                       std::span<const int32_t> t5_mask,
-                      const ConditionerConfig& cfg);
+                      const ConditionerConfig& cfg,
+                      const AnimaLoraBypasses* bypasses = nullptr);
 
 // Patchify [1, C, H_lat, W_lat] -> [H_p * W_p, C * p_h * p_w] in (c, p_t, p_h, p_w) order.
 Array patchify_latent_64(const Array& latent_nchw, int patch_h = 2, int patch_w = 2);
@@ -171,13 +191,15 @@ bool anima_sink_enabled();
 // MLX softmax sinks. When use_sink is false, zero-pads context to
 // max(T_t5, context_pad_len) and sets pad_tokens = 0.
 CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
-                                 const DitConfig& cfg, bool use_sink = true);
+                                 const DitConfig& cfg, bool use_sink = true,
+                                 const AnimaLoraBypasses* bypasses = nullptr);
 
 // Runs one CosmosTransformer3DModel forward step for a single condition.
 // latent: [1, C, H_lat, W_lat] float32 -> velocity [1, C, H_lat, W_lat] float32.
 Array dit_forward_step(const Weights& w, const Array& latent_nchw,
                        const CrossKvCache& cross_kv, const Rope3DTable& rope,
-                       float sigma, const DitConfig& cfg);
+                       float sigma, const DitConfig& cfg,
+                       const AnimaLoraBypasses* bypasses = nullptr);
 
 // Runs paired conditional and unconditional forward passes sharing timestep
 // embedding (t_lora and e_t) computation. Returns {v_cond, v_uncond}.
@@ -185,7 +207,8 @@ std::pair<Array, Array> dit_forward_pair(const Weights& w, const Array& latent_n
                                          const CrossKvCache& cond_kv,
                                          const CrossKvCache& uncond_kv,
                                          const Rope3DTable& rope, float sigma,
-                                         const DitConfig& cfg);
+                                         const DitConfig& cfg,
+                                         const AnimaLoraBypasses* bypasses = nullptr);
 
 // Euler step in FP32: x_next = x + (sigma_next - sigma) * velocity.
 Array euler_step(const Array& x, const Array& velocity, float sigma, float sigma_next);

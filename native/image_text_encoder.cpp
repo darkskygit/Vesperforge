@@ -3,13 +3,16 @@
 // Hugging Face Transformers Qwen3 and Qwen3-VL backbones (Apache-2.0).
 
 #include "image_text_encoder.hpp"
+#include "image_projection.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace vf::image_text {
@@ -20,7 +23,8 @@ Array silu(const Array& x) {
 }
 
 std::string detect_language_prefix(const Weights& w) {
-    for (const char* candidate : {"model.language_model.", "language_model.model.", "model.", ""}) {
+    for (const char* candidate :
+         {"model.language_model.", "language_model.model.", "language_model.", "model.", ""}) {
         if (w.has(std::string(candidate) + "embed_tokens.weight")) {
             return candidate;
         }
@@ -29,7 +33,8 @@ std::string detect_language_prefix(const Weights& w) {
 }
 
 std::string_view strip_language_prefix(std::string_view name) {
-    for (std::string_view prefix : {"model.language_model.", "language_model.model.", "model."}) {
+    for (std::string_view prefix :
+         {"model.language_model.", "language_model.model.", "language_model.", "model."}) {
         if (name.starts_with(prefix)) {
             return name.substr(prefix.size());
         }
@@ -150,7 +155,8 @@ bool should_keep_qwen3_tensor(std::string_view name, int keep_layers, bool keep_
     }
     const auto tail = strip_language_prefix(name);
     if (tail == "embed_tokens.weight" || tail == "embed_tokens.scales" ||
-        tail == "embed_tokens.biases") {
+        tail == "embed_tokens.biases" || tail == "embed_tokens.weight_scale" ||
+        tail == "embed_tokens.comfy_quant") {
         return true;
     }
     if (tail == "norm.weight" || tail.starts_with("norm.")) {
@@ -177,6 +183,7 @@ Weights load_qwen3_weights(const std::filesystem::path& path, int keep_layers, b
             }
         }
     }
+    vf::image_proj::prepare_convrot_weights(weights);
     return weights;
 }
 
@@ -232,24 +239,80 @@ Array apply_interleaved_mrope(const Array& x, const Array& positions,
     return mx::concatenate({rot1, rot2}, -1);
 }
 
-Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
-                                  const Array& positions, const Qwen3TextConfig& cfg) {
+std::vector<Array> encode_qwen3_taps(const Weights& w, std::span<const uint32_t> token_ids,
+                                     const Array& positions, std::span<const int> tap_indices,
+                                     const Qwen3TextConfig& cfg) {
     if (token_ids.empty()) {
         throw std::runtime_error("Qwen3 encoder requires at least one token");
     }
+    if (tap_indices.empty()) {
+        throw std::runtime_error("Qwen3 encoder requires at least one tap index");
+    }
+    std::set<int> wanted_taps;
+    for (int tap : tap_indices) {
+        if (tap < 0 || tap > cfg.num_layers) {
+            throw std::runtime_error("Qwen3 tap index out of range: " + std::to_string(tap));
+        }
+        wanted_taps.insert(tap);
+    }
+
     const std::string root = detect_language_prefix(w);
     const int rows = static_cast<int>(token_ids.size());
-    auto x = w.embedding(Array(token_ids.data(), {rows}, mx::uint32), root + "embed_tokens");
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    if (positions.ndim() != 2 || positions.shape(0) != rows || positions.shape(1) != 3) {
+        throw std::runtime_error("Qwen3 positions must have shape [rows, 3]");
+    }
 
+    const std::string embed_prefix = root + "embed_tokens";
+    const auto& embed_w = w.get(embed_prefix + ".weight");
+    const int64_t vocab_size = embed_w.ndim() == 2 ? embed_w.shape(0) : 0;
+    for (uint32_t id : token_ids) {
+        if (vocab_size <= 0 || static_cast<int64_t>(id) >= vocab_size) {
+            throw std::runtime_error(
+                "Qwen3 token id out of range (check --tokenizer): " +
+                std::to_string(id) + " >= " + std::to_string(vocab_size));
+        }
+    }
+    const Array token_arr(token_ids.data(), {rows}, mx::uint32);
+    Array x(0.0f);
+    if (vf::image_proj::is_int8_convrot_layer(w, embed_prefix)) {
+        mx::Dtype embed_dtype = mx::bfloat16;
+        if (cfg.num_layers > 0 && w.has(root + "layers.0.input_layernorm.weight")) {
+            embed_dtype = vf::image_proj::infer_activation_dtype(
+                w.get(root + "layers.0.input_layernorm.weight"));
+        }
+        x = vf::image_proj::take_dequant_embed_h256(w, embed_prefix, token_arr, embed_dtype);
+    } else {
+        x = w.embedding(token_arr, embed_prefix);
+    }
+
+    std::unordered_map<int, Array> captured;
+    if (wanted_taps.contains(0)) {
+        mx::eval(x);
+        captured.emplace(0, x);
+    }
+
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string layer = root + "layers." + std::to_string(i);
         const auto h = mx::fast::rms_norm(x, w.get(layer + ".input_layernorm.weight"), cfg.rms_eps);
 
         const std::string attn = layer + ".self_attn";
-        auto q = mx::reshape(w.linear(h, attn + ".q_proj"), {rows, cfg.num_heads, cfg.head_dim});
-        auto k = mx::reshape(w.linear(h, attn + ".k_proj"), {rows, cfg.num_kv_heads, cfg.head_dim});
-        const auto v = mx::reshape(w.linear(h, attn + ".v_proj"), {rows, cfg.num_kv_heads, cfg.head_dim});
+        const std::string q_prefix = attn + ".q_proj";
+        const std::string k_prefix = attn + ".k_proj";
+        const std::string v_prefix = attn + ".v_proj";
+        std::optional<vf::image_proj::RotatedQuantActivation> qh_attn;
+        if (vf::image_proj::is_int8_convrot_layer(w, q_prefix) ||
+            vf::image_proj::is_int8_convrot_layer(w, k_prefix) ||
+            vf::image_proj::is_int8_convrot_layer(w, v_prefix)) {
+            qh_attn.emplace(vf::image_proj::rotate_quantize_h256(h));
+        }
+        const auto* attn_shared = qh_attn ? &*qh_attn : nullptr;
+        auto q = mx::reshape(vf::image_proj::linear_auto_shared(h, attn_shared, w, q_prefix),
+                             {rows, cfg.num_heads, cfg.head_dim});
+        auto k = mx::reshape(vf::image_proj::linear_auto_shared(h, attn_shared, w, k_prefix),
+                             {rows, cfg.num_kv_heads, cfg.head_dim});
+        const auto v = mx::reshape(vf::image_proj::linear_auto_shared(h, attn_shared, w, v_prefix),
+                                   {rows, cfg.num_kv_heads, cfg.head_dim});
 
         q = mx::fast::rms_norm(q, w.get(attn + ".q_norm.weight"), cfg.rms_eps);
         k = mx::fast::rms_norm(k, w.get(attn + ".k_norm.weight"), cfg.rms_eps);
@@ -257,21 +320,49 @@ Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> to
         k = apply_interleaved_mrope(k, positions, cfg.mrope_section, cfg.rope_theta);
 
         const auto attended = sdpa_gqa(q, k, v, attn_scale);
-        x = x + w.linear(attended, attn + ".o_proj");
+        x = x + vf::image_proj::linear_auto(attended, w, attn + ".o_proj");
 
         const auto h2 = mx::fast::rms_norm(x, w.get(layer + ".post_attention_layernorm.weight"), cfg.rms_eps);
         const std::string mlp = layer + ".mlp";
-        const auto gate = silu(w.linear(h2, mlp + ".gate_proj"));
-        const auto up = w.linear(h2, mlp + ".up_proj");
-        x = x + w.linear(gate * up, mlp + ".down_proj");
+        const std::string gate_prefix = mlp + ".gate_proj";
+        const std::string up_prefix = mlp + ".up_proj";
+        std::optional<vf::image_proj::RotatedQuantActivation> qh_mlp;
+        if (vf::image_proj::is_int8_convrot_layer(w, gate_prefix) ||
+            vf::image_proj::is_int8_convrot_layer(w, up_prefix)) {
+            qh_mlp.emplace(vf::image_proj::rotate_quantize_h256(h2));
+        }
+        const auto* mlp_shared = qh_mlp ? &*qh_mlp : nullptr;
+        const auto gate = silu(vf::image_proj::linear_auto_shared(h2, mlp_shared, w, gate_prefix));
+        const auto up = vf::image_proj::linear_auto_shared(h2, mlp_shared, w, up_prefix);
+        x = x + vf::image_proj::linear_auto(gate * up, w, mlp + ".down_proj");
         mx::eval(x);
+
+        const int tap_idx = i + 1;
+        if (wanted_taps.contains(tap_idx) && !(cfg.apply_final_norm && tap_idx == cfg.num_layers)) {
+            captured.emplace(tap_idx, x);
+        }
     }
 
     if (cfg.apply_final_norm) {
         x = mx::fast::rms_norm(x, w.get(root + "norm.weight"), cfg.rms_eps);
         mx::eval(x);
+        if (wanted_taps.contains(cfg.num_layers)) {
+            captured.emplace(cfg.num_layers, x);
+        }
     }
-    return x;
+
+    std::vector<Array> out;
+    out.reserve(tap_indices.size());
+    for (int tap : tap_indices) {
+        out.push_back(captured.at(tap));
+    }
+    return out;
+}
+
+Array encode_qwen3_with_positions(const Weights& w, std::span<const uint32_t> token_ids,
+                                  const Array& positions, const Qwen3TextConfig& cfg) {
+    const std::array<int, 1> last_tap{cfg.num_layers};
+    return encode_qwen3_taps(w, token_ids, positions, last_tap, cfg).front();
 }
 
 Array encode_qwen3_text(const Weights& w, std::span<const uint32_t> token_ids,
