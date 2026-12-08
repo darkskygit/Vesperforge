@@ -1,4 +1,5 @@
 #include "moss_dit.hpp"
+#include "metal_kernel.hpp"
 #include "moss_cache.hpp"
 #include "moss_nax_proj.hpp"
 #include "moss_norm_residual.hpp"
@@ -35,6 +36,115 @@ Array trunk(const Array& x, bool bf16) {
     return bf16 ? mx::astype(x, mx::bfloat16) : x;
 }
 
+inline constexpr auto qk_norm_rope_header = R"metal(
+#include <metal_stdlib>
+using namespace metal;
+
+inline float vf_rope_sub(float a, float b, float c, float d) {
+#pragma clang fp contract(off)
+    return a * b - c * d;
+}
+
+inline float vf_rope_add(float a, float b, float c, float d) {
+#pragma clang fp contract(off)
+    return a * b + c * d;
+}
+)metal";
+
+inline constexpr auto qk_norm_rope_d128_source = R"metal(
+#pragma clang fp reassociate(off)
+const uint lid = thread_position_in_threadgroup.x;
+const uint y_idx = threadgroup_position_in_grid.y;
+const uint row = threadgroup_position_in_grid.z;
+const bool is_k = y_idx >= uint(H);
+const uint head = is_k ? (y_idx - uint(H)) : y_idx;
+const size_t qkv_step = size_t(qkv_strides[1]);
+const size_t qkv_base = size_t(row) * size_t(qkv_strides[0])
+    + size_t(((is_k ? uint(H) : 0u) + head) * 128u) * qkv_step;
+const uint base = lid * 4u;
+
+float vals[4];
+float sum = 0.0f;
+if (qkv_step == 1u) {
+    const device T* in_ptr = qkv + qkv_base + base;
+    for (uint i = 0u; i < 4u; ++i) {
+        const float v = float(in_ptr[i]);
+        vals[i] = v;
+        sum += v * v;
+    }
+} else {
+    for (uint i = 0u; i < 4u; ++i) {
+        const float v = float(qkv[qkv_base + size_t(base + i) * qkv_step]);
+        vals[i] = v;
+        sum += v * v;
+    }
+}
+sum = simd_sum(sum);
+const float inv = metal::precise::rsqrt(sum * (1.0f / 128.0f) + 1e-6f);
+
+float normed[4];
+if (is_k) {
+    const size_t kw_step = size_t(k_w_strides[0]);
+    for (uint i = 0u; i < 4u; ++i) {
+        const float wv = float(k_w[size_t(base + i) * kw_step]);
+        if constexpr (K_ROUND_T == 1) {
+            normed[i] = float(T(vals[i] * inv) * T(wv));
+        } else {
+            normed[i] = (vals[i] * inv) * wv;
+        }
+    }
+} else {
+    const size_t qw_step = size_t(q_w_strides[0]);
+    for (uint i = 0u; i < 4u; ++i) {
+        const float wv = float(q_w[size_t(base + i) * qw_step]);
+        if constexpr (Q_ROUND_T == 1) {
+            normed[i] = float(T(vals[i] * inv) * T(wv));
+        } else {
+            normed[i] = (vals[i] * inv) * wv;
+        }
+    }
+}
+
+const uint rot_col = (lid & 15u) * 4u;
+const size_t c_base = size_t(row) * size_t(cosine_strides[0]);
+const size_t c_step = size_t(cosine_strides[2]);
+const size_t s_base = size_t(row) * size_t(sine_strides[0]);
+const size_t s_step = size_t(sine_strides[2]);
+const size_t out_off = (size_t(row) * size_t(H) + size_t(head)) * 128u + size_t(base);
+device T* dst = (is_k ? k_out : q_out) + out_off;
+
+for (uint i = 0u; i < 4u; ++i) {
+    const float self_f = normed[i];
+    const float mate_f = simd_shuffle_xor(self_f, 16u);
+    const float c = float(cosine[c_base + size_t(rot_col + i) * c_step]);
+    const float s = float(sine[s_base + size_t(rot_col + i) * s_step]);
+    dst[i] = T(lid < 16u ? vf_rope_sub(self_f, c, mate_f, s) : vf_rope_add(self_f, c, mate_f, s));
+}
+)metal";
+
+bool fused_qk_rope_enabled() {
+    // Select stock RMSNorm + RoPE with VESPERFORGE_MOSS_FUSED_QK_ROPE=0 for A/B runs.
+    const char* value = std::getenv("VESPERFORGE_MOSS_FUSED_QK_ROPE");
+    return !(value && std::string_view(value) == "0");
+}
+
+bool qk_norm_rope_supported(
+    const Array& qkv,
+    const Array& q_w,
+    const Array& k_w,
+    const DitConfig& cfg) {
+    if (cfg.head_dim != 128) {
+        return false;
+    }
+    if (qkv.dtype() == mx::float32) {
+        return (q_w.dtype() == mx::float32 || q_w.dtype() == mx::bfloat16)
+            && (k_w.dtype() == mx::float32 || k_w.dtype() == mx::bfloat16);
+    }
+    return qkv.dtype() == mx::bfloat16
+        && q_w.dtype() == mx::bfloat16
+        && k_w.dtype() == mx::bfloat16;
+}
+
 Array rotate(const Array& x, const Array& cosine, const Array& sine, const DitConfig& cfg) {
     const int n = x.shape(0);
     const int half = cfg.head_dim / 2;
@@ -48,11 +158,21 @@ Array self_attention(const Weights& w, const Array& qkv, const std::string& name
                      bool fp16_sdpa = false, std::vector<Array>* sdpa_ok_flags = nullptr) {
     const int n = qkv.shape(0);
     const int h = cfg.hidden;
-    const auto q = mx::reshape(interval(qkv, 0, h), {n, cfg.heads, cfg.head_dim});
-    const auto k = mx::reshape(interval(qkv, h, 2 * h), q.shape());
-    const auto v = mx::reshape(interval(qkv, 2 * h, 3 * h), q.shape());
-    const auto q_rot = rotate(rms(w, q, name + ".q_norm"), cos, sin, cfg);
-    const auto k_rot = rotate(rms(w, k, name + ".k_norm"), cos, sin, cfg);
+    const auto v = mx::reshape(interval(qkv, 2 * h, 3 * h), {n, cfg.heads, cfg.head_dim});
+    const auto& q_w = w.get(name + ".q_norm.weight");
+    const auto& k_w = w.get(name + ".k_norm.weight");
+    Array q_rot(0.0f), k_rot(0.0f);
+    if (fused_qk_rope_enabled() && mx::default_device() == mx::Device::gpu
+        && qk_norm_rope_supported(qkv, q_w, k_w, cfg)) {
+        auto [qf, kf] = qk_norm_rope_fused(qkv, q_w, k_w, cos, sin, cfg);
+        q_rot = std::move(qf);
+        k_rot = std::move(kf);
+    } else {
+        const auto q = mx::reshape(interval(qkv, 0, h), {n, cfg.heads, cfg.head_dim});
+        const auto k = mx::reshape(interval(qkv, h, 2 * h), q.shape());
+        q_rot = rotate(rms(w, q, name + ".q_norm"), cos, sin, cfg);
+        k_rot = rotate(rms(w, k, name + ".k_norm"), cos, sin, cfg);
+    }
     const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     if (fp16_sdpa) {
         return fp16_nax::sdpa_prescaled_f16(q_rot, k_rot, v, scale, sdpa_ok_flags);
@@ -472,6 +592,65 @@ DitStepCursor begin_dit_step(
         cursor.total = cursor.x.shape(0);
     }
     return cursor;
+}
+
+std::pair<Array, Array> qk_norm_rope_fused(
+    const Array& qkv,
+    const Array& q_norm_weight,
+    const Array& k_norm_weight,
+    const Array& cosine,
+    const Array& sine,
+    const DitConfig& cfg,
+    mx::StreamOrDevice stream) {
+    if (!qk_norm_rope_supported(qkv, q_norm_weight, k_norm_weight, cfg)) {
+        throw std::invalid_argument(
+            "qk_norm_rope_fused requires head_dim == 128 with FP32 activations or matching BF16 inputs");
+    }
+    if (cfg.heads <= 0 || cfg.hidden != cfg.heads * cfg.head_dim) {
+        throw std::invalid_argument("qk_norm_rope_fused requires positive heads with hidden == heads * head_dim");
+    }
+    if (qkv.ndim() != 2 || qkv.shape(1) != 3 * cfg.hidden) {
+        throw std::invalid_argument("qk_norm_rope_fused expects 2D [N, 3*hidden] qkv");
+    }
+    if (q_norm_weight.ndim() != 1 || q_norm_weight.shape(0) != cfg.head_dim
+        || k_norm_weight.ndim() != 1 || k_norm_weight.shape(0) != cfg.head_dim) {
+        throw std::invalid_argument("qk_norm_rope_fused expects 1D [head_dim] Q/K norm weights");
+    }
+    const int n = qkv.shape(0);
+    const int half = cfg.head_dim / 2;
+    if (cosine.ndim() != 3 || sine.ndim() != 3
+        || cosine.shape(0) != n || cosine.shape(1) != 1 || cosine.shape(2) != half
+        || sine.shape() != cosine.shape()) {
+        throw std::invalid_argument("qk_norm_rope_fused expects [N, 1, head_dim/2] cos and sin");
+    }
+    if (n == 0) {
+        const mx::Shape out_shape{0, cfg.heads, cfg.head_dim};
+        return {mx::zeros(out_shape, qkv.dtype(), stream), mx::zeros(out_shape, qkv.dtype(), stream)};
+    }
+    const int q_round_t = (qkv.dtype() == q_norm_weight.dtype() && qkv.dtype() != mx::float32) ? 1 : 0;
+    const int k_round_t = (qkv.dtype() == k_norm_weight.dtype() && qkv.dtype() != mx::float32) ? 1 : 0;
+    const mx::Shape out_shape{n, cfg.heads, cfg.head_dim};
+    static const auto k_d128 = vf::metal_kernel(
+        "vf_moss_qk_norm_rope_d128",
+        {"qkv", "q_w", "k_w", "cosine", "sine"},
+        {"q_out", "k_out"},
+        qk_norm_rope_d128_source,
+        qk_norm_rope_header,
+        false);
+    auto outs = k_d128(
+        {qkv, q_norm_weight, k_norm_weight, cosine, sine},
+        {out_shape, out_shape},
+        {qkv.dtype(), qkv.dtype()},
+        {32, 2 * cfg.heads, n},
+        {32, 1, 1},
+        {{"T", qkv.dtype()},
+         {"H", cfg.heads},
+         {"Q_ROUND_T", q_round_t},
+         {"K_ROUND_T", k_round_t}},
+        std::nullopt,
+        false,
+        stream);
+    return {std::move(outs[0]), std::move(outs[1])};
 }
 
 bool advance_dit_blocks(
@@ -1095,7 +1274,8 @@ MossRun::MossRun(
     float cache_delta,
     bool record_dump,
     bool release_dit_on_finish,
-    bool timing)
+    bool timing,
+    Sampler sampler)
     : model_(model),
       pixels_(height_lat * width_lat),
       sigmas_(std::move(sigmas)),
@@ -1117,7 +1297,8 @@ MossRun::MossRun(
       pos_ctx_(build_denoiser_context(model.dit_weights(), model.config(), positive_encoded, height_lat, width_lat)),
       initial_noise_nchw_(initial_noise_nchw),
       latent_(mx::transpose(initial_noise_nchw, {0, 2, 3, 1})),
-      prev_latent_(latent_) {
+      prev_latent_(latent_),
+      sampler_(sampler) {
     if (total_steps_ == 0) {
         throw std::invalid_argument("MossRun requires at least 2 sigmas");
     }
@@ -1249,6 +1430,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             step_seconds_.clear();
             current_step_accum_seconds_ = 0.0;
             residual_samples_.clear();
+            sampler_.reset();
             flow_cond_0_.reset();
             flow_uncond_0_.reset();
             prev_flow_cond_0_.reset();
@@ -1297,25 +1479,82 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             if (collect && residual_ready(i)) {
                 auto [pred_pos, pred_neg] = predict_residual(i);
                 if (cache_delta_ < 0.0f || residual_within_delta(pred_pos, pred_neg)) {
-                    auto next = run_predicted_residual_step(
-                        model_.dit_weights(),
-                        model_.config(),
-                        pixels_,
-                        model_.options(),
-                        latent_,
-                        sigma,
-                        next_sigma,
-                        guidance_,
-                        paired_cfg_,
-                        pred_pos,
-                        pred_neg ? &*pred_neg : nullptr,
-                        record_dump_ && i == 0,
-                        &flow_cond_0_,
-                        &flow_uncond_0_);
+                    Array next(0.0f);
+                    if (sampler_.kind() == Sampler::euler) {
+                        next = run_predicted_residual_step(
+                            model_.dit_weights(),
+                            model_.config(),
+                            pixels_,
+                            model_.options(),
+                            latent_,
+                            sigma,
+                            next_sigma,
+                            guidance_,
+                            paired_cfg_,
+                            pred_pos,
+                            pred_neg ? &*pred_neg : nullptr,
+                            record_dump_ && i == 0,
+                            &flow_cond_0_,
+                            &flow_uncond_0_);
+                    } else {
+                        const auto dtype = pred_pos.dtype();
+                        const auto m = compute_modulation(model_.dit_weights(), sigma, dtype, model_.config());
+                        const auto image = image_projection(
+                            model_.dit_weights(), latent_, pixels_, dtype, false, model_.config());
+                        Array flow(0.0f);
+                        if (!paired_cfg_) {
+                            const auto flow_cond = mx::astype(
+                                mx::reshape(
+                                    output_projection(
+                                        model_.dit_weights(), model_.config(), image + pred_pos, m,
+                                        model_.options(), false),
+                                    latent_.shape()),
+                                mx::float32);
+                            flow = flow_cond;
+                            if (pred_neg) {
+                                const auto flow_uncond = mx::astype(
+                                    mx::reshape(
+                                        output_projection(
+                                            model_.dit_weights(), model_.config(), image + *pred_neg, m,
+                                            model_.options(), false),
+                                        latent_.shape()),
+                                    mx::float32);
+                                flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
+                                if (record_dump_ && i == 0) {
+                                    flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
+                                }
+                            }
+                            if (record_dump_ && i == 0) {
+                                flow_cond_0_.emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
+                            }
+                        } else {
+                            const auto images = mx::concatenate({image, image}, 0) + pred_pos;
+                            const auto flow_both = output_projection(
+                                model_.dit_weights(), model_.config(), images, m, model_.options(), false);
+                            const auto flow_cond = mx::astype(
+                                mx::reshape(rows(flow_both, 0, pixels_), latent_.shape()), mx::float32);
+                            const auto flow_uncond = mx::astype(
+                                mx::reshape(rows(flow_both, pixels_, 2 * pixels_), latent_.shape()),
+                                mx::float32);
+                            flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
+                            if (record_dump_ && i == 0) {
+                                flow_cond_0_.emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
+                                flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
+                            }
+                        }
+                        sampler_.begin_step(i);
+                        next = sampler_.step(i, latent_, flow, sigma, next_sigma);
+                    }
                     if (mx::all(mx::isfinite(next)).item<bool>()) {
                         latent_ = std::move(next);
+                        sampler_.commit_step();
+                        if (sampler_.kind() == Sampler::unipc) {
+                            eval_moss_sampler_state(sampler_, latent_);
+                        }
                         ++cached_steps_;
                         accepted = true;
+                    } else {
+                        sampler_.rollback_step();
                     }
                 }
                 probe_fallbacks_ += !accepted;
@@ -1488,13 +1727,18 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
             }
             const auto flow = flow_uncond + guidance_ * (flow_cond - flow_uncond);
-            candidate_latent = latent_ + (sigmas_[i + 1] - sigmas_[i]) * flow;
+            if (sampler_.kind() == Sampler::euler) {
+                candidate_latent = latent_ + (sigmas_[i + 1] - sigmas_[i]) * flow;
+            } else {
+                sampler_.begin_step(i);
+                candidate_latent = sampler_.step(i, latent_, flow, sigmas_[i], sigmas_[i + 1]);
+            }
             if (collect) {
                 measured_residual.emplace(pos_output_rows - cursor_.image);
                 neg_measured_residual.emplace(neg_output_rows - neg_cursor_->image);
             }
             neg_cursor_.reset();
-        } else {
+        } else if (sampler_.kind() == Sampler::euler) {
             DitStepOutput out = finish_dit_step(
                 model_.dit_weights(),
                 model_.config(),
@@ -1510,6 +1754,53 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             }
             candidate_latent = std::move(out.next_latent);
             measured_residual = std::move(out.measured_residual);
+        } else {
+            Array flow(0.0f);
+            if (!cursor_.paired) {
+                const auto output = rows(cursor_.x, 0, pixels_);
+                if (cursor_.record_residual) {
+                    measured_residual.emplace(output - cursor_.image);
+                }
+                const auto flow_raw = mx::reshape(
+                    output_projection(
+                        model_.dit_weights(), model_.config(), output, *cursor_.mod,
+                        model_.options(), model_.options().bf16_trunk),
+                    cursor_.latent.shape());
+                flow = mx::astype(flow_raw, mx::float32);
+                if (!model_.options().async_blocks) {
+                    mx::eval(flow);
+                    if (timing_) {
+                        ++stats_.flow_syncs;
+                    }
+                }
+                if (cursor_.dump_step0) {
+                    flow_cond_0_.emplace(mx::transpose(flow, {0, 3, 1, 2}));
+                }
+            } else {
+                if (timing_) {
+                    ++stats_.shared_steps;
+                }
+                const auto images = mx::concatenate(
+                    {rows(cursor_.x, 0, pixels_), rows(cursor_.x, cursor_.split, cursor_.split + pixels_)},
+                    0);
+                if (cursor_.record_residual) {
+                    measured_residual.emplace(images - mx::concatenate({cursor_.image, cursor_.image}, 0));
+                }
+                const auto flow_both = output_projection(
+                    model_.dit_weights(), model_.config(), images, *cursor_.mod, model_.options(), false);
+                const auto flow_cond = mx::astype(
+                    mx::reshape(rows(flow_both, 0, pixels_), cursor_.latent.shape()), mx::float32);
+                const auto flow_uncond = mx::astype(
+                    mx::reshape(rows(flow_both, pixels_, 2 * pixels_), cursor_.latent.shape()),
+                    mx::float32);
+                flow = flow_uncond + cursor_.guidance * (flow_cond - flow_uncond);
+                if (cursor_.dump_step0) {
+                    flow_cond_0_.emplace(mx::transpose(flow_cond, {0, 3, 1, 2}));
+                    flow_uncond_0_.emplace(mx::transpose(flow_uncond, {0, 3, 1, 2}));
+                }
+            }
+            sampler_.begin_step(i);
+            candidate_latent = sampler_.step(i, latent_, flow, sigmas_[i], sigmas_[i + 1]);
         }
 
         if (!step_sdpa_ok_flags_.empty()) {
@@ -1519,6 +1810,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                 stats_.fp16_sdpa_fallbacks += step_sdpa_ok_flags_.size();
                 step_sdpa_ok_flags_.clear();
                 step_proj_status_flags_.clear();
+                sampler_.rollback_step();
                 latent_ = prev_latent_;
                 flow_cond_0_ = prev_flow_cond_0_;
                 flow_uncond_0_ = prev_flow_uncond_0_;
@@ -1566,8 +1858,14 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
         }
 
         latent_ = std::move(candidate_latent);
+        sampler_.commit_step();
         if (collect && measured_residual) {
             record_residual(i, std::move(*measured_residual), std::move(neg_measured_residual));
+            if (sampler_.kind() == Sampler::unipc) {
+                eval_moss_sampler_state(sampler_, latent_);
+            }
+        } else if (sampler_.kind() == Sampler::unipc) {
+            eval_moss_sampler_state(sampler_, latent_);
         } else if (!fp16_proj_step && !fp16_sdpa_step) {
             mx::eval(latent_);
         }

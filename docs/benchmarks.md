@@ -1171,6 +1171,69 @@ passing `32` explicit native C++20 GPU test invocations (including `native_oqh_f
   - `GLM-5.3-Flash`: `W=4` `50.57` union (`53.61` timed active on cold first-load run after 1M sweep, `W=1` warm `56.67`, `ticks=[0, 254, 127, 0, 0]`, `172.52 GiB`), `4/4` raw `u32` match.
   - `DeepSeek-V4.1-Flash`: `W=4` `61.58` union (`84.37` timed active, `ticks=[0, 0, 0, 0, 127]`, `203.79 GiB`), `4/4` raw `u32` match.
 
+## `0.0.16` Verification (`MOSS-Image` QK-RoPE Fusion, LoRA Peak Memory, UniPC Sampler, and Deferred 1M Teardown)
+
+All measurements below ran on the `0.0.16` release binaries on Apple M5 Ultra
+(`256 GiB`, `0.0 MiB` host swap delta across every cell and suite), after
+compiling all `69` native C++20 `-Werror` suites (`65/65` synthetic GPU suites
+executed and passed via `tools/run_native_tests.py --all-synthetic`, plus
+`4/4` checkpoint-only suites compiled cleanly), passing both explicit
+`--timing-gate` suites (`native_decode_jit_prewarm` and `native_gdn_multistep`),
+all `35` Python unit tests, all `25` Rust workspace release test suites under
+`-D warnings`, and a live `vesperforge-serve` co-residency smoke test serving
+concurrent `Qwen4-35B-A3B` `/v1/responses` (`3.42s`, HTTP 200) and `MOSS-Image`
+`/v1/images/generations` (`9.76s`, HTTP 200).
+
+- **`MOSS-Image` `1024x1024` default 50-step Euler (`--precision auto`, bit-exact vs `0.0.15`):**
+  Fused stride-aware `QK-RMSNorm + 3-axis RoPE` (`head_dim = 128`, `0 ULP`
+  against stock MLX) and standalone CLI cache clearing after text encoding
+  preserve the exact `0.0.15` PNG `SHA-256` (`20ed1dd8afeec659...`):
+  - **`W=1` (`seed=42`):** `80.32 s/image` (`80.55 s` wall) at `23.22 GiB` peak
+    physical footprint, `5.30 s` (`+6.6%`) faster than the stock QK-RoPE path on
+    the same binary (`85.62 s/image`, identical PNG `SHA-256`) and `9.77 s`
+    faster than ComfyUI (`90.09 s @ 33.04 GiB`, saving `9.82 GiB`).
+  - **`W=4` (`--queue`, seeds `42..45`):** `79.19 s/image` (`316.75 s` total,
+    per-image `80.46 / 78.67 / 78.59 / 78.93 s`) at `32.12 GiB` peak physical
+    footprint (`seed=42` PNG `SHA-256` identical to `W=1`), `11.01 s/image`
+    faster than ComfyUI (`90.20 s/image @ 34.81 GiB`).
+  - **Real `FP32` LoRA (`W=1`, `--lora ...:0.8`):** `82.86 s/image` at
+    `25.55 GiB` peak physical footprint (down from `37.49 GiB` in `0.0.15`,
+    saving `11.94 GiB` / `31.8%` with bit-identical PNG `SHA-256`
+    `bdd14ae1d3bea0cd...`).
+  - **Opt-in `FP16` (`VESPERFORGE_MOSS_FP16_PROJ=1 VESPERFORGE_MOSS_FP16_SDPA=1`):**
+    `65.76 s/image` at `31.46 GiB` (`0` nonfinite fallbacks, identical PNG
+    `SHA-256` `f1c7ec7fd1d18e10...`).
+- **Opt-in `--sampler unipc` (`MOSS-Image` `1024x1024`, excluded from the 50-step Euler headline table):**
+  Clean-room UniPC-style second-order predictor-corrector (`--sampler unipc`,
+  default remains `--sampler euler`) renders finite outputs with `0` nonfinite
+  fallbacks on both `--precision auto` (`41.77 s` at 25 steps and `49.35 s` at
+  30 steps, `23.22 GiB` peak) and `--precision fast` (`37.29 s` at 25 steps,
+  `16.02 GiB` peak). Against 200-step Euler reference renders on three
+  `1024x1024` scenes (portrait, watercolor, and mixed Latin/CJK typography),
+  30-step UniPC (`49.0` to `49.5 s`) matched or exceeded 50-step Euler
+  (`30.54` vs `31.07 dB` portrait, `20.38` vs `17.83 dB` watercolor, `23.56` vs
+  `19.67 dB` text).
+- **Deferred same-thread session teardown (`Retired`, `1M W=4` zero-override default runs):**
+  Keeping ended `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` sessions queued on the
+  device thread until idle, admission, prefill, cache growth or memory pressure
+  moves session teardown stalls out of the active decode window without changing
+  decode arithmetic or raising steady peak memory (when queued requests wait for
+  admission, teardown runs before admission on the device thread):
+  - `Qwen4-35B-A3B` `1M W=4`: `6,054.4 tok/s` prefill, `317.99 tok/s` union
+    (`324.38` timed active, `24.47 ms/tick`, `ticks=[0, 0, 0, 0, 64]`),
+    `131.73 GiB` physical (`123.82 GiB` MLX), lane-0 digest `e78b386b58f1...`,
+    `retired_releases = {"idle": {"sessions": 8, "total_ms": 185.733}}`.
+  - `Qwen3.8-Flash-Next` `1M W=4`: `3,826.8 tok/s` prefill, `174.33 tok/s` union
+    (`175.92` timed active, `41.91 ms/tick`, `ticks=[0, 3, 0, 5, 64]`),
+    `210.17 GiB` physical (`202.30 GiB` MLX), lane-0 digest `0a5e6a543513...`,
+    `retired_releases = {"idle": {"sessions": 8, "total_ms": 219.283}}`.
+- **Unified five-family `4/4`-lane `--precision exact` raw `u32` Gate 2 (`0.0.16`, `0.0 MiB` swap delta):**
+  All `20/20` lanes (`2,560/2,560` raw `u32` token IDs across `Qwen4-35B-A3B`,
+  `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `GLM-5.3-Flash`, and
+  `DeepSeek-V4.1-Flash`) matched their `W=1` runs identically (`W=4` union /
+  timed active: `171.14 / 172.13`, `142.77 / 191.45`, `80.96 / 95.93`,
+  `60.86 / 67.77`, `54.64 / 83.36`).
+
 ## Third-party attribution
 
 Vesperforge links unmodified Apple MLX (`0.32.5`, MIT) and adapts select Metal

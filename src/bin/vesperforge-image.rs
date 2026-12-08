@@ -16,7 +16,7 @@ use vesperforge::h3_image::{
 };
 use vesperforge::moss::{
     DenoiseOptions, DenoisePrecision, DenoiseRoute, ImageOutput, ImageReceipt, ImageRequest,
-    generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
+    MossSampler, generate_with_options_and_loras, sgm_uniform_sigmas, validate_sigmas,
 };
 use vesperforge::moss_lora::{
     MossLoraLayer, SafetensorsHeader, TargetModel, normalize_lora_layers,
@@ -37,9 +37,10 @@ component paths.
   --tokenizer PATH     Tokenizer JSON file or tokenizer directory
   --prompt TEXT        Prompt text
   --negative TEXT      Negative prompt for MOSS-Image (default: empty)
-  --width N            Width in pixels (multiple of 16 for MOSS, 32 for H3-Image; default: 1024)
-  --height N           Height in pixels (multiple of 16 for MOSS, 32 for H3-Image; default: 1024)
-  --steps N            Euler steps for MOSS-Image (default: 50; H3-Image uses 6-step PDD)
+  --width N            Width in pixels (multiple of 16 for MOSS, 32 for H3-Image, default: 1024)
+  --height N           Height in pixels (multiple of 16 for MOSS, 32 for H3-Image, default: 1024)
+  --steps N            Denoising steps for MOSS-Image (default: 50, H3-Image uses 6-step PDD)
+  --sampler NAME       Sampler for MOSS-Image: euler (default) or unipc
   --cfg N              Classifier-free guidance for MOSS-Image (default: 3)
   --shift N            Flow shift for MOSS-Image (default: 5)
   --seed N             Native noise seed (default: 42)
@@ -83,6 +84,7 @@ struct Options {
     skip: Option<i32>,
     route: Option<DenoiseRoute>,
     precision: Option<DenoisePrecision>,
+    sampler: Option<MossSampler>,
     fp32_edge_steps: Option<usize>,
     cache_delta: Option<f32>,
     experimental_d1c: bool,
@@ -183,6 +185,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>> {
                     _ => return Err("Use exact, auto or fast for --precision.".into()),
                 });
             }
+            "--sampler" => options.sampler = Some(MossSampler::parse(&text()?)?),
             "--d1c-fp32-edge-steps" => options.fp32_edge_steps = Some(text()?.parse()?),
             "--fast-cache-delta" => options.cache_delta = Some(text()?.parse()?),
             "--experimental-d1c-bf16" => options.experimental_d1c = true,
@@ -302,6 +305,7 @@ fn validate_h3_options(options: &Options) -> Result<()> {
         ("--shift", options.shift.is_some()),
         ("--negative", options.negative.is_some()),
         ("--precision", options.precision.is_some()),
+        ("--sampler", options.sampler.is_some()),
         ("--moss-route", options.route.is_some()),
         ("--skip-uncond-layer", options.skip.is_some()),
         ("--dump", options.dump.is_some()),
@@ -451,11 +455,10 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         fp32_edge_steps,
         cache_delta: options.cache_delta,
         experimental_d1c: options.experimental_d1c || options.cache_delta.is_some(),
+        sampler: options.sampler.unwrap_or(MossSampler::Euler),
     };
 
-    let tokenizer = options
-        .tokenizer
-        .unwrap_or_else(|| root.join("DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json"));
+    let tokenizer = resolve_moss_tokenizer_path(options.tokenizer, root);
     let tokenizer = Tokenizer::from_file(&tokenizer)
         .map_err(|e| format!("Load {}: {e}", tokenizer.display()))?;
     let positive = prompt_ids(&tokenizer, prompt)?;
@@ -486,6 +489,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "width": width, "height": height, "cfg": guidance, "shift": shift, "seed": seed,
             "skip_uncond_layer": options.skip,
             "precision": {"requested": denoise.precision.as_str()},
+            "sampler": denoise.sampler.as_str(),
             "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
         });
         if !options.loras.is_empty() {
@@ -578,6 +582,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
             "seconds": started.elapsed().as_secs_f64(), "width": width, "height": height,
             "steps": effective_steps, "cfg": guidance, "shift": shift,
             "precision": {"requested": denoise.precision.as_str(), "used": used},
+            "sampler": denoise.sampler.as_str(),
             "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
         });
         if !options.loras.is_empty() {
@@ -597,6 +602,7 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         "output": output, "seconds": started.elapsed().as_secs_f64(), "seed": seed,
         "width": width, "height": height, "steps": effective_steps, "cfg": guidance,
         "shift": shift, "noise": options.noise, "dump": options.dump,
+        "sampler": denoise.sampler.as_str(),
         "d1c_fp32_edge_steps": denoise.fp32_edge_steps, "fast_cache_delta": denoise.cache_delta,
     });
     if !options.loras.is_empty() {
@@ -612,6 +618,33 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     Ok(())
 }
 
+fn resolve_moss_tokenizer_path(explicit: Option<PathBuf>, root: &Path) -> PathBuf {
+    match explicit {
+        Some(path) if path.is_dir() => path.join("tokenizer.json"),
+        Some(path) => path,
+        None => root.join("DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json"),
+    }
+}
+
+fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {
+    match explicit {
+        Some(root) => {
+            if !root.is_dir() {
+                return Err(format!(
+                    "Model root does not exist or is not a directory: {}",
+                    root.display()
+                )
+                .into());
+            }
+            Ok(root.to_path_buf())
+        }
+        None => Ok(
+            PathBuf::from(env::var_os("HOME").ok_or("Set HOME or pass --model-root")?)
+                .join("models/MOSS-Image"),
+        ),
+    }
+}
+
 fn run(options: Options) -> Result<()> {
     let prompt = options
         .prompt
@@ -619,11 +652,7 @@ fn run(options: Options) -> Result<()> {
         .filter(|p| !p.trim().is_empty())
         .ok_or("Pass text with --prompt")?
         .to_owned();
-    let root = match &options.root {
-        Some(root) => root.clone(),
-        None => PathBuf::from(env::var_os("HOME").ok_or("Set HOME or pass --model-root")?)
-            .join("models/MOSS-Image"),
-    };
+    let root = resolve_model_root(options.root.as_deref())?;
     let kind = detect_image_checkpoint(
         &root,
         options.transformer.as_deref(),
@@ -775,6 +804,8 @@ mod tests {
             &["--shift", "5"],
             &["--negative", "blurry"],
             &["--precision", "exact"],
+            &["--sampler", "unipc"],
+            &["--sampler", "euler"],
             &["--moss-route", "paired"],
             &["--skip-uncond-layer", "22"],
             &["--dump", "x.st"],
@@ -795,5 +826,73 @@ mod tests {
                 "expected H3 to reject {extra:?}"
             );
         }
+    }
+
+    #[test]
+    fn moss_tokenizer_directory_resolves_to_tokenizer_json() {
+        let dir = env::temp_dir().join(format!("vf-img-tok-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let resolved = resolve_moss_tokenizer_path(Some(dir.clone()), Path::new("/unused"));
+        assert_eq!(resolved, dir.join("tokenizer.json"));
+        let explicit_file = dir.join("custom.json");
+        assert_eq!(
+            resolve_moss_tokenizer_path(Some(explicit_file.clone()), Path::new("/unused")),
+            explicit_file
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_missing_model_root_fails_closed() {
+        let missing = env::temp_dir().join(format!("vf-missing-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let err = resolve_model_root(Some(&missing)).unwrap_err().to_string();
+        assert!(err.contains("Model root does not exist"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn sampler_option_defaults_to_euler_even_with_lora_or_custom_sigmas() {
+        let base = parse(
+            [
+                "--prompt",
+                "test",
+                "--output",
+                "out.png",
+                "--lora",
+                "style.safetensors",
+                "--sigmas",
+                "1.0,0.5,0.0",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(base.sampler, None);
+
+        let unipc = parse(
+            ["--prompt", "test", "--output", "out.png", "--sampler", "UniPC"].map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(unipc.sampler, Some(MossSampler::UniPc));
+
+        let euler = parse(
+            ["--prompt", "test", "--output", "out.png", "--sampler", "EULER"].map(OsString::from),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(euler.sampler, Some(MossSampler::Euler));
+
+        assert!(
+            parse(["--prompt", "test", "--sampler", "dpmpp"].map(OsString::from)).is_err()
+        );
+        assert!(parse(["--prompt", "test", "--sigmas", ""].map(OsString::from)).is_err());
+        assert!(
+            parse(["--prompt", "test", "--sigmas", "1.0,0.5,0.6,0.0"].map(OsString::from))
+                .is_err()
+        );
+        assert!(
+            parse(["--prompt", "test", "--sigmas", "1.0,-0.2,0.0"].map(OsString::from)).is_err()
+        );
     }
 }

@@ -52,7 +52,7 @@ void benchmark(Stock stock, Fused fused) {
     std::array<double, 9> baseline{}, candidate{};
     stock();
     fused();
-    for (int i = 0; i < baseline.size(); ++i) {
+    for (size_t i = 0; i < baseline.size(); ++i) {
         if (i % 2 == 0) {
             baseline[i] = time(stock);
             candidate[i] = time(fused);
@@ -77,7 +77,7 @@ void test_decode(const char* label, const std::array<int, 9>& bits) {
     const std::array out{w, w, w, d, d, hd, w, w, h};
     const std::array in{h, h, h, h, h, h, d, d, w};
     vf::Weights weights;
-    for (int i = 0; i < names.size(); ++i) {
+    for (size_t i = 0; i < names.size(); ++i) {
         const auto name = prefix + names[i];
         auto packed = mx::random::bits({out[i], in[i] * bits[i] / 32}, 4, mx::random::key(10 + i));
         auto scales = mx::astype(mx::random::uniform(

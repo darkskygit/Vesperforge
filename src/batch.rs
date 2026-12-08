@@ -27,7 +27,7 @@ use vesperforge::{
     sampling::StopRules,
     stream_parser::{EventEmitter, ParserConfig, Step, StreamParser},
     text::{SavepointId, TextModel, TextSession},
-    text_engine,
+    text_engine::{self, Retired},
 };
 
 use crate::{
@@ -687,7 +687,13 @@ fn memory() -> [u64; 16] {
     m
 }
 
-struct Run<'a> {
+fn emit_row(output: &mut dyn Write, row: &Value) -> CliResult<()> {
+    writeln!(output, "{row}")?;
+    output.flush()?;
+    Ok(())
+}
+
+struct Run<'a, 'model> {
     chat: &'a Chat,
     core: TextCore,
     output: &'a mut dyn Write,
@@ -700,13 +706,18 @@ struct Run<'a> {
     stats: Stats,
     sentinel: Sentinel,
     rotation: Rotation,
+    /// Sessions of finished lanes that wait for their release while others decode.
+    retired: Retired<TextSession<'model>>,
 }
 
-impl Run<'_> {
+impl<'a, 'model> Run<'a, 'model> {
+    /// End the run, with any session it still holds.
+    fn into_output(self) -> &'a mut dyn Write {
+        self.output
+    }
+
     fn emit(&mut self, row: Value) -> CliResult<()> {
-        writeln!(self.output, "{row}")?;
-        self.output.flush()?;
-        Ok(())
+        emit_row(self.output, &row)
     }
 
     fn token_event(&mut self, row: impl FnOnce() -> Value) -> CliResult<()> {
@@ -723,10 +734,41 @@ impl Run<'_> {
         self.emit(json!({"type":"request","id":id,"status":"error","stop_reason":reason}))
     }
 
+    /// Report a failed lane and take its session out of the run.
+    fn fail_lane(&mut self, lane: Lane<'model>, reason: &'static str) -> CliResult<()> {
+        self.fail(Some(&lane.id), reason)?;
+        if !lane.generation.ids.is_empty() {
+            self.retire(lane.session);
+        }
+        Ok(())
+    }
+
+    /// Keep the session of a lane that finished its prefill until [`Self::release_due`] or the
+    /// next admission, prefill step or idle run frees it. A session that shares deferred
+    /// prefill state is freed at once.
+    fn retire(&mut self, session: TextSession<'model>) {
+        if session.prefill_cohort_id().is_none() {
+            self.retired.push(session);
+        }
+    }
+
+    /// Free retired sessions before a decode step that can grow memory or runs under pressure.
+    fn release_due(&mut self, model: &TextModel, slots: &[Option<Lane<'model>>]) {
+        if self.retired.is_empty() {
+            return;
+        }
+        let live = || slots.iter().flatten().filter(|lane| !lane.generation.ids.is_empty());
+        let decoded = live().map(|lane| lane.generation.ids.len() > 1);
+        let device = || model.retired_due(live().map(|lane| &lane.session));
+        if let Some(reason) = text_engine::retired_due(decoded, device) {
+            self.retired.release(reason);
+        }
+    }
+
     fn finish(
         &mut self,
         slot: usize,
-        lane: Lane<'_>,
+        lane: Lane<'model>,
         reason: &'static str,
         ready_at: Duration,
     ) -> CliResult<()> {
@@ -766,7 +808,7 @@ impl Run<'_> {
             self.stats.deepseek_copy_accepted += dsv_copy.accepted;
             self.stats.deepseek_copy_committed += dsv_copy.committed;
         }
-        drop(session);
+        self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
             (Some(first.as_secs_f64()), Some(last.as_secs_f64()))
         } else {
@@ -869,7 +911,7 @@ impl Run<'_> {
 
     fn accept(
         &mut self,
-        slots: &mut [Option<Lane<'_>>],
+        slots: &mut [Option<Lane<'model>>],
         slot: usize,
         token: u32,
         margin: Option<f32>,
@@ -895,7 +937,7 @@ impl Run<'_> {
                 Ok(Step::Continue) => {}
                 Err(reason) => {
                     let lane = slots[slot].take().expect("active slot");
-                    return self.fail(Some(&lane.id), reason);
+                    return self.fail_lane(lane, reason);
                 }
             }
             if let Some(parser) = &mut lane.core.parser {
@@ -998,7 +1040,7 @@ impl Run<'_> {
     /// must stop handling the current token.
     fn trigger(
         &mut self,
-        slots: &mut [Option<Lane<'_>>],
+        slots: &mut [Option<Lane<'model>>],
         slot: usize,
         trigger: Trigger,
         ready_at: Duration,
@@ -1047,7 +1089,7 @@ impl Run<'_> {
 
     /// Roll a lossy lane back to its exact frontier and rerun it with `Plan::EXACT`. Only
     /// think tokens can have been streamed since the frontier.
-    fn rewind(&mut self, slots: &mut [Option<Lane<'_>>], slot: usize, trigger: Trigger) -> CliResult<()> {
+    fn rewind(&mut self, slots: &mut [Option<Lane<'model>>], slot: usize, trigger: Trigger) -> CliResult<()> {
         let lane = slots[slot].as_mut().expect("active slot");
         let frontier = lane.guard.frontier.take().expect("rewind needs a frontier");
         let restored = lane.session.rollback(frontier.savepoint)
@@ -1055,7 +1097,7 @@ impl Run<'_> {
             .and_then(|()| lane.session.set_plan(Plan::EXACT));
         if restored.is_err() {
             let lane = slots[slot].take().expect("active slot");
-            return self.fail(Some(&lane.id), "rewind");
+            return self.fail_lane(lane, "rewind");
         }
         lane.plan = Plan::EXACT;
         lane.generation.ids.truncate(frontier.ids);
@@ -1068,7 +1110,7 @@ impl Run<'_> {
         // tokens through fresh grammar and parser state.
         if let Err(reason) = lane.core.restart(self.chat, &lane.generation.ids) {
             let lane = slots[slot].take().expect("active slot");
-            return self.fail(Some(&lane.id), reason);
+            return self.fail_lane(lane, reason);
         }
         let (id, index) = (lane.id.clone(), frontier.ids);
         self.token_event(|| json!({"event":"rewind", "id":id, "index":index, "trigger":trigger}))
@@ -1085,7 +1127,7 @@ enum Read {
 fn read_request(
     input: &mut Input,
     can_wait: bool,
-    run: &mut Run<'_>,
+    run: &mut Run<'_, '_>,
     seen: &mut HashSet<String>,
 ) -> CliResult<Read> {
     loop {
@@ -1109,10 +1151,10 @@ fn read_request(
     }
 }
 
-fn decode_tick(
+fn decode_tick<'model>(
     model: &TextModel,
-    slots: &mut [Option<Lane<'_>>],
-    run: &mut Run<'_>,
+    slots: &mut [Option<Lane<'model>>],
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<bool> {
     // Lanes with different plans decode in plan groups that alternate 1:1 per tick.
     let plans: Vec<Plan> = slots.iter().flatten()
@@ -1186,11 +1228,11 @@ fn decode_tick(
     Ok(true)
 }
 
-fn decode_mtp_batch(
+fn decode_mtp_batch<'model>(
     model: &TextModel,
-    slots: &mut [Option<Lane<'_>>],
+    slots: &mut [Option<Lane<'model>>],
     verify: &[usize],
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let start = Instant::now();
     // A lane drafts on its own only on its first step; later drafts come from verification.
@@ -1202,7 +1244,7 @@ fn decode_mtp_batch(
             Ok(draft) => ready.push((slot, token, draft)),
             Err(_) => {
                 let lane = slots[slot].take().expect("ready slot");
-                run.fail(Some(&lane.id), "decode")?;
+                run.fail_lane(lane, "decode")?;
             }
         }
     }
@@ -1244,17 +1286,17 @@ fn decode_mtp_batch(
         Err(_) => {
             for (slot, _, _) in ready {
                 let lane = slots[slot].take().expect("ready slot");
-                run.fail(Some(&lane.id), "decode")?;
+                run.fail_lane(lane, "decode")?;
             }
         }
     }
     Ok(())
 }
 
-fn decode_mtp_greedy(
-    slots: &mut [Option<Lane<'_>>],
+fn decode_mtp_greedy<'model>(
+    slots: &mut [Option<Lane<'model>>],
     slot: usize,
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
@@ -1280,16 +1322,16 @@ fn decode_mtp_greedy(
         }
         Err(_) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail(Some(&lane.id), "decode")?;
+            run.fail_lane(lane, "decode")?;
         }
     }
     Ok(())
 }
 
-fn decode_deepseek_copy(
-    slots: &mut [Option<Lane<'_>>],
+fn decode_deepseek_copy<'model>(
+    slots: &mut [Option<Lane<'model>>],
     slot: usize,
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
@@ -1313,13 +1355,13 @@ fn decode_deepseek_copy(
         }
         Err(_) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail(Some(&lane.id), "decode")?;
+            run.fail_lane(lane, "decode")?;
         }
     }
     Ok(())
 }
 
-fn decode_sampled(slots: &mut [Option<Lane<'_>>], slot: usize, run: &mut Run<'_>) -> CliResult<()> {
+fn decode_sampled<'model>(slots: &mut [Option<Lane<'model>>], slot: usize, run: &mut Run<'_, 'model>) -> CliResult<()> {
     let lane = slots[slot].as_mut().expect("ready slot");
     let token = *lane.generation.ids.last().expect("decode input token");
     let mask = lane.core.mask();
@@ -1336,16 +1378,16 @@ fn decode_sampled(slots: &mut [Option<Lane<'_>>], slot: usize, run: &mut Run<'_>
         }
         Err(_) => {
             let lane = slots[slot].take().expect("ready slot");
-            run.fail(Some(&lane.id), "decode")
+            run.fail_lane(lane, "decode")
         }
     }
 }
 
-fn decode_group(
+fn decode_group<'model>(
     model: &TextModel,
-    slots: &mut [Option<Lane<'_>>],
+    slots: &mut [Option<Lane<'model>>],
     ready: &[usize],
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<()> {
     let mut inputs: Vec<_> = slots.iter_mut().enumerate()
         .filter(|(slot, _)| ready.contains(slot))
@@ -1389,7 +1431,7 @@ fn decode_group(
                     if !health[i].is_finite() {
                         if !run.trigger(slots, slot, Trigger::NonFinite, ready_at)? {
                             let lane = slots[slot].take().expect("active slot");
-                            run.fail(Some(&lane.id), "non_finite")?;
+                            run.fail_lane(lane, "non_finite")?;
                         }
                         continue;
                     }
@@ -1401,17 +1443,17 @@ fn decode_group(
         Err(_) => {
             for &slot in ready {
                 let lane = slots[slot].take().expect("active slot");
-                run.fail(Some(&lane.id), "decode")?;
+                run.fail_lane(lane, "decode")?;
             }
         }
     }
     Ok(())
 }
 
-fn prefill_tick(
-    slots: &mut [Option<Lane<'_>>],
+fn prefill_tick<'model>(
+    slots: &mut [Option<Lane<'model>>],
     cursor: &mut usize,
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
     observe_glm_hc: bool,
 ) -> CliResult<bool> {
     let width = slots.len();
@@ -1458,17 +1500,17 @@ fn prefill_tick(
         }
         Err(_) => {
             let lane = slots[slot].take().expect("prefilling slot");
-            run.fail(Some(&lane.id), "prefill")?;
+            run.fail_lane(lane, "prefill")?;
         }
     }
     Ok(true)
 }
 
-fn prefill_cohort(
+fn prefill_cohort<'model>(
     model: &TextModel,
-    slots: &mut [Option<Lane<'_>>],
+    slots: &mut [Option<Lane<'model>>],
     cursor: &mut usize,
-    run: &mut Run<'_>,
+    run: &mut Run<'_, 'model>,
 ) -> CliResult<bool> {
     let width = slots.len();
     let mut selected = Vec::with_capacity(width);
@@ -1517,7 +1559,7 @@ fn prefill_cohort(
         Err(_) => {
             for slot in selected {
                 let lane = slots[slot].take().expect("prefilling slot");
-                run.fail(Some(&lane.id), "prefill")?;
+                run.fail_lane(lane, "prefill")?;
             }
         }
     }
@@ -1767,6 +1809,12 @@ impl FlashBatchCache {
         Ok(())
     }
 
+    /// Free retired sessions before the prefill limit lets the cache keep more buffers.
+    fn prefill_after<T>(&mut self, retired: &mut Retired<T>, reason: &'static str) -> io::Result<()> {
+        retired.release(reason);
+        self.prefill()
+    }
+
     fn decode(&mut self) -> io::Result<()> {
         if self.previous_limit.is_some() && !self.decoding {
             if !unsafe { vf_bench_switch_cache_limit(GIB / 2) } {
@@ -1877,6 +1925,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         stats: Stats::default(),
         sentinel: Sentinel::new(options.sentinel),
         rotation: Rotation::default(),
+        retired: Retired::default(),
     };
     let think = (chat.tokenizer.token_to_id("<think>"), chat.tokenizer.token_to_id("</think>"));
     let mut pending = VecDeque::new();
@@ -1897,7 +1946,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     loop {
         let mut live = slots.iter().flatten().count();
         if live == 0 {
-            cache.prefill()?;
+            cache.prefill_after(&mut run.retired, "idle")?;
         }
         let mode_of = |request: &Request| request.precision.unwrap_or(options.precision);
         'fill: for slot in 0..slots.len() {
@@ -1934,7 +1983,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 let modes: Vec<_> = pending.iter().map(mode_of).collect();
                 let index = scheduler::next_admission(&modes).expect("a waiting request");
                 let request = pending.remove(index).expect("a waiting request");
-                cache.prefill()?;
+                cache.prefill_after(&mut run.retired, "admission")?;
                 let id = request.id.clone();
                 let admitted_at = run.started.elapsed();
                 // An auto request joins the exact plan of an active exact lane.
@@ -1961,6 +2010,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         run.stats.max_active_sessions = run.stats.max_active_sessions.max(live);
         let has_prefill = slots.iter().flatten().any(|lane| lane.generation.ids.is_empty());
         if !has_prefill {
+            run.release_due(&model, &slots);
             cache.decode()?;
         }
         // Return to admission after each decode-only tick so freed slots can be reused.
@@ -2007,6 +2057,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             1
         };
         for _ in 0..budget {
+            run.release_due(&model, &slots);
             let start = Instant::now();
             if !decode_tick(&model, &mut slots, &mut run)? {
                 break;
@@ -2014,6 +2065,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             last_decode_tick_s = start.elapsed().as_secs_f64();
         }
         if has_prefill {
+            run.retired.release("prefill");
             let start = Instant::now();
             if !batch_prefill || !prefill_cohort(&model, &mut slots, &mut cursor, &mut run)? {
                 prefill_tick(&mut slots, &mut cursor, &mut run, glm_hc_mix_origin.is_some())?;
@@ -2139,6 +2191,16 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             "committed": stats.deepseek_copy_committed,
             "tokens_per_step": stats.deepseek_copy_committed as f64 / stats.deepseek_copy_steps as f64,
         });
+    }
+    if !run.retired.stats().is_empty() {
+        let mut releases = serde_json::Map::new();
+        for (&reason, &(sessions, total_ms)) in run.retired.stats() {
+            releases.insert(
+                reason.to_string(),
+                json!({"sessions": sessions, "total_ms": (total_ms * 1e3).round() / 1e3}),
+            );
+        }
+        summary["retired_releases"] = Value::Object(releases);
     }
     let mut batch_kernels = [0u64; 18];
     unsafe { vf_batch_kernel_counts(batch_kernels.as_mut_ptr()) };
@@ -2272,6 +2334,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if let Some(memory) = glm_post_load_memory {
         summary["glm_post_load_memory"] = json!(memory);
     }
+    // No session may outlive the model.
+    let output = run.into_output();
     if let Some(scope) = wired {
         drop(slots);
         drop(model);
@@ -2280,10 +2344,10 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             Ok(receipt) => summary["glm_wired"] = json!(receipt),
             Err(_) => summary["glm_wired_restore_failed"] = json!(true),
         }
-        run.emit(summary)?;
+        emit_row(output, &summary)?;
         restored?;
     } else {
-        run.emit(summary)?;
+        emit_row(output, &summary)?;
     }
     if failed != 0 || completed == 0 {
         return Err("Batch ended with no requests or with request errors".into());
@@ -2294,6 +2358,38 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_runs_and_admissions_free_retired_sessions_before_the_prefill_cache_grows() {
+        static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = CACHE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Session;
+        static LIMIT_AT_DROP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn limit() -> u64 {
+            let mut current = 0;
+            assert!(unsafe { vf_bench_exchange_cache_limit(GIB / 2, &mut current) });
+            assert!(unsafe { vf_bench_set_cache_limit(current) });
+            current
+        }
+        impl Drop for Session {
+            fn drop(&mut self) {
+                LIMIT_AT_DROP.store(limit(), std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for reason in ["idle", "admission"] {
+            let mut cache = FlashBatchCache::default();
+            cache.enter().unwrap();
+            cache.decode().unwrap();
+            let mut retired = Retired::default();
+            retired.push(Session);
+            cache.prefill_after(&mut retired, reason).unwrap();
+            assert!(retired.is_empty());
+            assert_eq!(retired.stats().get(reason).map(|&(count, _)| count), Some(1));
+            assert_eq!(LIMIT_AT_DROP.load(std::sync::atomic::Ordering::Relaxed), GIB / 2);
+            assert_eq!(limit(), flash_prefill_cache_bytes());
+            cache.restore().unwrap();
+        }
+    }
 
     #[test]
     fn open_pipe_delivers_one_request_then_a_second_without_eof() {

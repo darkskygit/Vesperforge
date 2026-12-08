@@ -374,6 +374,14 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
     Ok((route, positions))
 }
 
+/// The memory half of [`TextModel::retired_due`], given `(reclaimable bytes, pressure level)`.
+fn retired_memory_due(memory: Option<(u64, u64)>, low_watermark: u64) -> Option<&'static str> {
+    memory
+        .is_none_or(|(reclaimable, pressure)| {
+            engram_stream::should_evict_at_runtime(StreamMode::Auto, reclaimable, pressure, low_watermark)
+        })
+        .then_some("memory")
+}
 pub struct VisionSpan<'a> {
     /// Index of the first image placeholder in the expanded token sequence.
     pub offset: usize,
@@ -1889,6 +1897,19 @@ impl TextModel {
         Ok(())
     }
 
+    /// Why the sessions of finished lanes must be freed before `live` decodes again, or `None`
+    /// while they can wait: no cache of `live` grows, system memory pressure is normal and the
+    /// host keeps its low watermark. An unknown memory state frees them.
+    pub fn retired_due<'s>(
+        &self,
+        live: impl IntoIterator<Item = &'s TextSession<'s>>,
+    ) -> Option<&'static str> {
+        if live.into_iter().any(|session| !session.decode_room()) {
+            return Some("growth");
+        }
+        retired_memory_due(crate::bench_memory::live_memory_pressure(), self.low_watermark_bytes)
+    }
+
     /// Evict resident PLE/Engram shards or GLM `embed_tokens` and switch live sessions
     /// to `F_NOCACHE` disk streaming without interrupting active generations.
     pub fn evict_resident_tables(&self) -> Result<bool, TextError> {
@@ -3144,6 +3165,12 @@ impl TextSession<'_> {
             let end = p.schedule.end(p.cursor, p.tokens.len());
             (end - p.cursor, end == p.tokens.len())
         })
+    }
+
+    /// Whether the next decode step fits the session's cache buffers.
+    fn decode_room(&self) -> bool {
+        // SAFETY: The native handle stays valid for the life of the session.
+        unsafe { vf_text_session_decode_room(self.native.as_ptr(), MTP_VERIFY_ROWS) }
     }
 
     /// The shared prefill cohort whose deferred device state this session still holds.
@@ -4616,6 +4643,7 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_text_session_decode_room(session: *const c_void, rows: usize) -> bool;
     fn vf_text_verify_mtp2(
         session: *mut c_void,
         token: u32,
@@ -4937,6 +4965,9 @@ fn verify_unchanged(source: &PinnedSource) -> Result<(), TextError> {
 #[cfg(test)]
 #[path = "../tests/support/deepseek41.rs"]
 mod deepseek41_fixture;
+
+#[cfg(test)]
+pub(crate) static CACHE_LIMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -5558,6 +5589,20 @@ mod tests {
                 assert_eq!(Full(2048).forward_mode_with_long_group8(len, true, setting), Prefill);
                 assert_eq!(Full(4096).forward_mode_with_long_group8(len, true, setting), Prefill);
             }
+        }
+    }
+
+    #[test]
+    fn retired_sessions_wait_only_with_known_normal_memory_above_the_watermark() {
+        let watermark = 20 << 30;
+        for (memory, due) in [
+            (Some((watermark, 1)), false),
+            (Some((watermark - 1, 1)), true),
+            (Some((u64::MAX, 2)), true),
+            (Some((u64::MAX, 4)), true),
+            (None, true),
+        ] {
+            assert_eq!(retired_memory_due(memory, watermark), due.then_some("memory"), "{memory:?}");
         }
     }
 
@@ -7350,6 +7395,7 @@ mod tests {
                 .count()
         };
 
+        let _cache_guard = CACHE_LIMIT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe extern "C" {
             fn vf_bench_switch_cache_limit(limit: u64) -> bool;
         }

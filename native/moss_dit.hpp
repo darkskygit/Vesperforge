@@ -2,6 +2,7 @@
 
 #include "moss.hpp"
 #include "moss_fp16.hpp"
+#include "moss_sampler.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -119,6 +120,15 @@ bool advance_dit_blocks(
     const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
     std::vector<Array>* proj_status_flags = nullptr,
     std::vector<Array>* sdpa_ok_flags = nullptr);
+
+std::pair<Array, Array> qk_norm_rope_fused(
+    const Array& qkv,
+    const Array& q_norm_weight,
+    const Array& k_norm_weight,
+    const Array& cosine,
+    const Array& sine,
+    const DitConfig& cfg,
+    mx::StreamOrDevice stream = {});
 
 DitStepOutput finish_dit_step(
     const Weights& w,
@@ -272,7 +282,8 @@ public:
         float cache_delta,
         bool record_dump,
         bool release_dit_on_finish,
-        bool timing);
+        bool timing,
+        Sampler sampler = Sampler::euler);
 
     MossRunStepProgress advance(size_t max_blocks);
     MossRunStepProgress progress() const;
@@ -351,6 +362,7 @@ private:
         std::optional<Array> neg;
     };
     std::vector<ResidualSample> residual_samples_;
+    MossSampler sampler_;
 
     bool residual_ready(size_t step) const;
     std::pair<Array, std::optional<Array>> predict_residual(size_t step) const;

@@ -78,12 +78,6 @@ uint64_t mismatches(const Array& actual, const Array& expected) {
     return count;
 }
 
-float max_abs_diff(const Array& a, const Array& b) {
-    auto d = mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32)));
-    mx::eval(d);
-    return d.item<float>();
-}
-
 Array normal(const mx::Shape& shape, uint64_t seed, float scale, mx::Dtype dtype = mx::bfloat16) {
     auto x = mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed));
     x = mx::astype(x, dtype);

@@ -197,10 +197,11 @@ bool check_cache_cpu() {
         !mx::all(saved_k == k).item<bool>()) {
         return false;
     }
+    const int64_t limit = qsa_native::effective_max_score_entries();
     for (const int blocks : {1890, 7972, 16384, 250000}) {
         const int tile = qsa_native::score_tile_rows(blocks);
-        if (tile * blocks > qsa_native::max_score_entries) {
-            std::cerr << "Native QSA score tile exceeds 128 MiB at " << blocks << " blocks\n";
+        if (int64_t{tile} * blocks > limit) {
+            std::cerr << "Native QSA score tile exceeds score budget at " << blocks << " blocks\n";
             return false;
         }
     }

@@ -15,6 +15,11 @@
 //!   An `exact` lane, a sampled or constrained lane and a lone lane run their own chunks on
 //!   the model's grid, so their state matches a prefill from zero.
 //!
+//! The device state of a lane that ends while others decode waits on this thread, so its
+//! release stalls no stream. It is freed before any admission, prefill or capture, before a
+//! decode step that can grow memory, under memory pressure, once no lane decodes and when the
+//! device drops. Such state therefore never overlaps new device state.
+//!
 //! Release, masks and stalls take effect between ticks and never inside a device call. A
 //! failed lane fails alone: devices report each lane's outcome, and a device call that fails
 //! as a whole fails only the lanes it carried.
@@ -62,6 +67,62 @@ pub fn decode_widths(width: usize) -> &'static [usize] {
     }
 }
 
+/// Why retired sessions must be freed before the next decode step, or `None` while they can
+/// wait. `decoded` tells for each lane that decodes whether it took a decode step before: a
+/// first step still allocates. `device` checks cache room and memory.
+pub fn retired_due(
+    decoded: impl IntoIterator<Item = bool>,
+    device: impl FnOnce() -> Option<&'static str>,
+) -> Option<&'static str> {
+    let mut lanes = 0;
+    for decoded in decoded {
+        if !decoded {
+            return Some("growth");
+        }
+        lanes += 1;
+    }
+    if lanes == 0 { Some("idle") } else { device() }
+}
+
+/// Sessions of finished lanes whose release waits. They stay on the device thread, because MLX
+/// state must not be freed on another one. Dropping the collection frees them.
+pub struct Retired<T> {
+    sessions: Vec<T>,
+    stats: std::collections::BTreeMap<&'static str, (usize, f64)>,
+}
+
+impl<T> Default for Retired<T> {
+    fn default() -> Self {
+        Self { sessions: Vec::new(), stats: std::collections::BTreeMap::new() }
+    }
+}
+
+impl<T> Retired<T> {
+    pub fn push(&mut self, session: T) {
+        self.sessions.push(session);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    pub fn stats(&self) -> &std::collections::BTreeMap<&'static str, (usize, f64)> {
+        &self.stats
+    }
+
+    /// Free every session now and record the count and wall milliseconds under `reason`.
+    pub fn release(&mut self, reason: &'static str) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let (count, start) = (self.sessions.len(), Instant::now());
+        self.sessions.clear();
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let entry = self.stats.entry(reason).or_insert((0, 0.0));
+        entry.0 += count;
+        entry.1 += ms;
+    }
+}
 /// How a lane draws its next token.
 #[derive(Clone, Debug)]
 pub struct Readout {
@@ -176,6 +237,18 @@ pub struct Facts {
 pub trait Device {
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError>;
     fn close(&mut self, slot: usize);
+    /// Empty the slot of a lane that finished its prefill. Returns true when the device keeps
+    /// the state until [`Self::release_retired`].
+    fn retire(&mut self, slot: usize) -> bool {
+        self.close(slot);
+        false
+    }
+    /// Why retired state must be freed before `slots` decode again, or `None` while it can wait.
+    fn retired_due(&self, _slots: &[usize]) -> Option<&'static str> {
+        Some("device")
+    }
+    /// Free all retired state.
+    fn release_retired(&mut self, _reason: &'static str) {}
     /// Raise the capacity limit of an open slot after its lease grows.
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
@@ -286,6 +359,10 @@ pub struct TextEngine {
     balance: i128,
     /// Lanes that failed in the last tick while their prefill cohort stayed held by peers.
     failed_cohorts: Vec<(LaneId, u64)>,
+    /// The device keeps state of lanes that ended.
+    retired: bool,
+    /// Lanes whose device state was retired rather than closed immediately.
+    retired_lanes: Vec<LaneId>,
 }
 
 impl TextEngine {
@@ -300,6 +377,8 @@ impl TextEngine {
             capture_cursor: 0,
             balance: 0,
             failed_cohorts: Vec::new(),
+            retired: false,
+            retired_lanes: Vec::new(),
         }
     }
 
@@ -308,6 +387,7 @@ impl TextEngine {
         let slot = self.lanes.iter().position(Option::is_none).unwrap_or(self.lanes.len());
         let slot_id = u32::try_from(slot).map_err(|_| TextError::other("too many text lanes".into()))?;
         let prompt = spec.open.prompt.len() as u64;
+        self.release_retired("admission");
         let opened = self.device.open(slot, spec.open)?;
         if slot == self.lanes.len() {
             self.lanes.push(None);
@@ -332,6 +412,36 @@ impl TextEngine {
     pub fn release(&mut self, lane: LaneId) -> Option<u64> {
         self.lane(lane)?;
         self.close(lane.slot as usize)
+    }
+
+    /// Whether the device still keeps state of lanes that ended.
+    pub fn holds_retired(&self) -> bool {
+        self.retired
+    }
+
+    /// Free the state of lanes that ended. Call before other work allocates on the device.
+    pub fn release_retired(&mut self, reason: &'static str) {
+        if std::mem::take(&mut self.retired) {
+            self.retired_lanes.clear();
+            self.device.release_retired(reason);
+        }
+    }
+
+    /// Take whether `lane`'s device state was retired on close (rather than freed immediately).
+    pub fn take_retired(&mut self, lane: LaneId) -> bool {
+        let Some(pos) = self.retired_lanes.iter().position(|&id| id == lane) else {
+            return false;
+        };
+        self.retired_lanes.swap_remove(pos);
+        true
+    }
+
+    /// Free the state of lanes that ended once no lane decodes. Call after the events of a
+    /// tick are handled, when every lane that ended in it is released.
+    pub fn settle(&mut self) {
+        if self.retired && !self.decoding() {
+            self.release_retired("idle");
+        }
     }
 
     /// Take the retained cohort id of a lane that failed during the last tick.
@@ -391,6 +501,7 @@ impl TextEngine {
 
     /// Release streamable resident tables. Call between ticks.
     pub fn evict(&mut self) -> u64 {
+        self.release_retired("memory");
         self.device.evict()
     }
 
@@ -414,11 +525,22 @@ impl TextEngine {
         let prefill = self.ready_prefill();
         let both = !decode.is_empty() && !prefill.is_empty();
         let run_decode = match (decode.is_empty(), prefill.is_empty()) {
-            (true, true) => return events,
+            (true, true) => {
+                self.settle();
+                return events;
+            }
             (false, true) => true,
             (true, false) => false,
             (false, false) => self.balance <= 0,
         };
+        if !run_decode {
+            self.release_retired("prefill");
+        } else if self.retired {
+            let decoded = decode.iter().map(|&slot| self.lanes[slot].as_ref().expect("open lane").produced > 1);
+            if let Some(reason) = retired_due(decoded, || self.device.retired_due(&decode)) {
+                self.release_retired(reason);
+            }
+        }
         let start = self.device.now();
         if run_decode {
             self.decode_step(&decode, &mut events);
@@ -464,7 +586,17 @@ impl TextEngine {
     /// Close a slot. Returns its prefill cohort id if open peers still hold that cohort.
     fn close(&mut self, slot: usize) -> Option<u64> {
         let cohort = self.device.facts(slot).prefill_cohort;
-        self.device.close(slot);
+        let lane = self.lanes[slot].as_ref().expect("open lane");
+        let id = LaneId { slot: slot as u32, generation: lane.generation };
+        let prefilled = matches!(lane.phase, Phase::Decode(_));
+        if prefilled && cohort.is_none() {
+            if self.device.retire(slot) {
+                self.retired = true;
+                self.retired_lanes.push(id);
+            }
+        } else {
+            self.device.close(slot);
+        }
         self.lanes[slot] = None;
         cohort.filter(|&cid| self.cohort_active(cid))
     }
@@ -507,6 +639,7 @@ impl TextEngine {
             .collect();
         let Some(slot) = rotated(&due, self.capture_cursor).next() else { return };
         self.capture_cursor = slot + 1;
+        self.release_retired("prefill");
         let ragged = self.slot(slot).ragged;
         match self.device.capture(slot, ragged) {
             Ok(Some(tip)) => events.push(Event::Captured { lane: self.id(slot), tip }),
@@ -730,12 +863,13 @@ struct ModelLane<'m> {
 pub struct ModelDevice<'m> {
     model: &'m TextModel,
     lanes: Vec<Option<ModelLane<'m>>>,
+    retired: Retired<TextSession<'m>>,
     origin: Instant,
 }
 
 impl<'m> ModelDevice<'m> {
     pub fn new(model: &'m TextModel) -> Self {
-        Self { model, lanes: Vec::new(), origin: Instant::now() }
+        Self { model, lanes: Vec::new(), retired: Retired::default(), origin: Instant::now() }
     }
 
     fn lane(&self, slot: usize) -> &ModelLane<'m> {
@@ -806,6 +940,19 @@ impl Device for ModelDevice<'_> {
 
     fn close(&mut self, slot: usize) {
         self.lanes[slot] = None;
+    }
+
+    fn retire(&mut self, slot: usize) -> bool {
+        self.retired.push(self.lanes[slot].take().expect("open model lane").session);
+        true
+    }
+
+    fn retired_due(&self, slots: &[usize]) -> Option<&'static str> {
+        self.model.retired_due(slots.iter().map(|&slot| &self.lane(slot).session))
+    }
+
+    fn release_retired(&mut self, reason: &'static str) {
+        self.retired.release(reason);
     }
 
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError> {
@@ -973,7 +1120,12 @@ mod tests {
         Verify(Vec<(usize, usize)>),
         Copy(usize),
         Capture(usize, bool),
+        Open(usize),
         Close(usize),
+        Retire(usize),
+        /// The reason and the retired slots it frees.
+        Release(&'static str, Vec<usize>),
+        Evict,
     }
 
     struct FakeLane {
@@ -1022,6 +1174,10 @@ mod tests {
         fail_cohort: Option<(usize, usize)>,
         /// Whether lanes report `copy_ready`.
         copy_ready: bool,
+        /// Keep the state of lanes that ended, and record opens and evictions (off when unset).
+        retired: Option<Vec<usize>>,
+        /// What the device answers when asked whether retired state can wait.
+        due: Rc<RefCell<Option<&'static str>>>,
     }
 
     impl Fake {
@@ -1094,6 +1250,9 @@ mod tests {
 
     impl Device for Fake {
         fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+            if self.retired.is_some() {
+                self.calls.borrow_mut().push(Call::Open(slot));
+            }
             if slot >= self.lanes.len() {
                 self.lanes.resize_with(slot + 1, || None);
             }
@@ -1113,6 +1272,23 @@ mod tests {
         fn close(&mut self, slot: usize) {
             self.calls.borrow_mut().push(Call::Close(slot));
             self.lanes[slot] = None;
+        }
+        fn retire(&mut self, slot: usize) -> bool {
+            let Some(retired) = &mut self.retired else {
+                self.close(slot);
+                return false;
+            };
+            retired.push(slot);
+            self.calls.borrow_mut().push(Call::Retire(slot));
+            self.lanes[slot] = None;
+            true
+        }
+        fn retired_due(&self, _: &[usize]) -> Option<&'static str> {
+            *self.due.borrow()
+        }
+        fn release_retired(&mut self, reason: &'static str) {
+            let slots = self.retired.as_mut().map(std::mem::take).unwrap_or_default();
+            self.calls.borrow_mut().push(Call::Release(reason, slots));
         }
         fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> {
             Ok(())
@@ -1214,11 +1390,31 @@ mod tests {
             Ok(Some([slot as u8; 32]))
         }
         fn evict(&mut self) -> u64 {
+            if self.retired.is_some() {
+                self.calls.borrow_mut().push(Call::Evict);
+            }
             0
         }
         fn now(&self) -> Duration {
             self.clock
         }
+    }
+
+    type Due = Rc<RefCell<Option<&'static str>>>;
+
+    /// `count` greedy lanes that each decoded twice on a device that keeps retired state.
+    fn decoding_lanes(count: usize) -> (TextEngine, Rc<RefCell<Vec<Call>>>, Due, Vec<LaneId>) {
+        let device = Fake { retired: Some(Vec::new()), ..Fake::default() };
+        let due = device.due.clone();
+        let (mut engine, calls) = engine_with(device);
+        let lanes: Vec<_> = (0..count)
+            .map(|_| engine.admit(spec(100, 100, PrecisionMode::Auto, true, false)).unwrap().0)
+            .collect();
+        while lanes.iter().any(|&lane| engine.tokens(lane) < Some(103)) {
+            engine.tick();
+        }
+        calls.borrow_mut().clear();
+        (engine, calls, due, lanes)
     }
 
     fn spec(prompt: usize, limit: u64, mode: PrecisionMode, greedy: bool, mtp: bool) -> LaneSpec {
@@ -1491,6 +1687,158 @@ mod tests {
         assert_ne!(reused, lanes[2]);
         engine.set_stalled(lanes[2], true);
         assert!(engine.has_work(), "a stale id leaves the new lane alone");
+    }
+
+    #[test]
+    fn retired_state_waits_while_settled_lanes_decode_and_goes_once_none_does() {
+        let (mut engine, calls, _, lanes) = decoding_lanes(3);
+        engine.release(lanes[1]);
+        engine.settle();
+        engine.tick();
+        engine.release(lanes[0]);
+        engine.settle();
+        engine.tick();
+        assert!(engine.holds_retired());
+        assert_eq!(*calls.borrow(), [
+            Call::Retire(1), Call::Decode(vec![0, 2]), Call::Retire(0), Call::Decode(vec![2]),
+        ]);
+        calls.borrow_mut().clear();
+        // The host delivers the last lane's end before the device frees anything.
+        engine.release(lanes[2]);
+        assert_eq!(*calls.borrow(), [Call::Retire(2)]);
+        engine.settle();
+        assert_eq!(calls.borrow()[1..], [Call::Release("idle", vec![1, 0, 2])]);
+        assert!(!engine.holds_retired());
+        engine.settle();
+        assert_eq!(calls.borrow().len(), 2, "an empty engine frees nothing twice");
+    }
+
+    #[test]
+    fn a_stalled_peer_does_not_hold_retired_state() {
+        let (mut engine, calls, _, lanes) = decoding_lanes(2);
+        engine.release(lanes[0]);
+        engine.set_stalled(lanes[1], true);
+        engine.tick();
+        assert_eq!(*calls.borrow(), [Call::Retire(0), Call::Release("idle", vec![0])]);
+    }
+
+    #[test]
+    fn retired_state_goes_before_admission_prefill_first_decode_and_eviction() {
+        let (mut engine, calls, _, lanes) = decoding_lanes(4);
+        engine.release(lanes[0]);
+        let mut joined = spec(300, 100, PrecisionMode::Auto, true, false);
+        joined.open.context = Some(400);
+        let joined = engine.admit(joined).unwrap().0;
+        assert_eq!(*calls.borrow(), [Call::Retire(0), Call::Release("admission", vec![0]), Call::Open(0)]);
+
+        // A lane ends between the new lane's steps. Every prefill step and capture finds no
+        // retired state, whatever decode steps run between them.
+        calls.borrow_mut().clear();
+        engine.release(lanes[1]);
+        while engine.tokens(joined) == Some(300) {
+            engine.tick();
+        }
+        let first = calls.borrow().iter().position(|call| matches!(call, Call::Prefill(_) | Call::Capture(..))).unwrap();
+        assert_eq!(calls.borrow()[first - 1], Call::Release("prefill", vec![1]));
+
+        // The new lane's first decode step still allocates.
+        calls.borrow_mut().clear();
+        engine.release(lanes[2]);
+        engine.tick();
+        assert_eq!(*calls.borrow(), [
+            Call::Retire(2), Call::Release("growth", vec![2]), Call::Decode(vec![0, 3]),
+        ]);
+
+        calls.borrow_mut().clear();
+        engine.release(lanes[3]);
+        engine.evict();
+        assert_eq!(*calls.borrow(), [Call::Retire(3), Call::Release("memory", vec![3]), Call::Evict]);
+    }
+
+    #[test]
+    fn a_capture_finds_no_retired_state() {
+        let (mut engine, calls, _, lanes) = decoding_lanes(2);
+        let mut open = spec(300, 100, PrecisionMode::Exact, true, false);
+        open.open.context = Some(400);
+        engine.admit(open).unwrap();
+        while !calls.borrow().contains(&Call::Prefill(2)) {
+            engine.tick();
+        }
+        calls.borrow_mut().clear();
+        engine.release(lanes[0]);
+        engine.tick();
+        assert_eq!(calls.borrow()[..3], [
+            Call::Retire(0), Call::Release("prefill", vec![0]), Call::Capture(2, false),
+        ]);
+    }
+
+    #[test]
+    fn retired_state_goes_before_the_decode_step_that_finds_pressure_or_growth() {
+        for reason in ["memory", "growth"] {
+            let (mut engine, calls, due, lanes) = decoding_lanes(2);
+            engine.release(lanes[0]);
+            engine.tick();
+            assert_eq!(*calls.borrow(), [Call::Retire(0), Call::Decode(vec![1])]);
+            *due.borrow_mut() = Some(reason);
+            engine.tick();
+            assert_eq!(calls.borrow()[2..], [Call::Release(reason, vec![0]), Call::Decode(vec![1])]);
+        }
+    }
+
+    #[test]
+    fn failed_decode_lanes_retire_and_prefilling_lanes_close_at_once() {
+        let device = Fake { retired: Some(Vec::new()), fail_decode: Some(1), ..Fake::default() };
+        let (mut engine, calls) = engine_with(device);
+        let first = engine.admit(spec(100, 9, PrecisionMode::Auto, true, false)).unwrap().0;
+        let failed = engine.admit(spec(100, 9, PrecisionMode::Auto, true, false)).unwrap().0;
+        let prefilling = engine.admit(spec(900, 9, PrecisionMode::Auto, true, false)).unwrap().0;
+        while !calls.borrow().contains(&Call::Retire(1)) {
+            engine.tick();
+        }
+        assert!(engine.take_retired(failed));
+        assert!(!engine.take_retired(failed));
+        assert!(!engine.take_retired(first));
+        engine.release(prefilling);
+        assert_eq!(calls.borrow().last(), Some(&Call::Close(2)));
+        assert!(!engine.take_retired(prefilling));
+    }
+
+    #[test]
+    fn retired_due_frees_without_decoding_lanes_and_before_first_steps() {
+        let cases: [(&[bool], Option<&'static str>, Option<&'static str>); 5] = [
+            (&[], None, Some("idle")),
+            (&[true, false], None, Some("growth")),
+            (&[true, true], None, None),
+            (&[true], Some("memory"), Some("memory")),
+            (&[false], Some("memory"), Some("growth")),
+        ];
+        for (decoded, device, expected) in cases {
+            assert_eq!(retired_due(decoded.iter().copied(), || device), expected, "{decoded:?} {device:?}");
+        }
+    }
+
+    #[test]
+    fn retired_sessions_are_freed_by_release_and_by_drop_on_their_own_thread() {
+        struct Session(Rc<RefCell<Vec<u32>>>, u32);
+        impl Drop for Session {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(self.1);
+            }
+        }
+        // `Rc` keeps `Retired` on one thread, as the native sessions require.
+        let freed = Rc::new(RefCell::new(Vec::new()));
+        let mut retired = Retired::default();
+        assert!(retired.is_empty());
+        retired.push(Session(freed.clone(), 1));
+        retired.push(Session(freed.clone(), 2));
+        assert!(freed.borrow().is_empty() && !retired.is_empty());
+        retired.release("admission");
+        assert_eq!(*freed.borrow(), [1, 2]);
+        assert!(retired.is_empty());
+        assert_eq!(retired.stats().get("admission").map(|&(sessions, _)| sessions), Some(2));
+        retired.push(Session(freed.clone(), 3));
+        drop(retired);
+        assert_eq!(*freed.borrow(), [1, 2, 3]);
     }
 
     #[test]

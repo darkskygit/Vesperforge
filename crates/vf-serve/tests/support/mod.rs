@@ -26,6 +26,9 @@ pub const CHUNK: usize = 100;
 pub enum Call {
     Open(u32),
     Close(u32),
+    Retire(u32),
+    /// The retired lanes that the device frees.
+    Release(Vec<u32>),
     Prefill(u32),
     Cohort(Vec<u32>),
     Decode(Vec<u32>),
@@ -169,6 +172,8 @@ pub struct Mock {
     forward_eviction: bool,
     evicted_on_forward: u64,
     cohorts: Option<Cohorts>,
+    /// Lanes that ended and whose state the device keeps (freed at once when unset).
+    retired: Option<Vec<u32>>,
     clock: Duration,
 }
 
@@ -190,6 +195,7 @@ impl Mock {
         let mock = Self {
             lanes: Vec::new(), probe: probe.clone(), holds, fail, evict_bytes, clock: Duration::ZERO,
             streamed_bytes: 0, forward_eviction: false, evicted_on_forward: 0, cohorts: None,
+            retired: None,
         };
         (mock, probe)
     }
@@ -203,6 +209,12 @@ impl Mock {
     #[allow(dead_code)]
     pub fn defer_cohorts(&mut self) {
         self.cohorts = Some(Cohorts::default());
+    }
+
+    /// Keep the state of lanes that ended until the engine frees it.
+    #[allow(dead_code)]
+    pub fn keep_retired(&mut self) {
+        self.retired = Some(Vec::new());
     }
 
     #[allow(dead_code)]
@@ -328,6 +340,28 @@ impl Device for Mock {
         self.record(Call::Close(self.tag(slot)));
         self.probe.open.fetch_sub(1, Ordering::Relaxed);
         self.lanes[slot] = None;
+    }
+
+    fn retire(&mut self, slot: usize) -> bool {
+        let tag = self.tag(slot);
+        let Some(retired) = &mut self.retired else {
+            self.close(slot);
+            return false;
+        };
+        retired.push(tag);
+        self.record(Call::Retire(tag));
+        self.lanes[slot] = None;
+        true
+    }
+
+    fn retired_due(&self, _: &[usize]) -> Option<&'static str> {
+        None
+    }
+
+    fn release_retired(&mut self, _: &'static str) {
+        let tags = self.retired.as_mut().map(std::mem::take).unwrap_or_default();
+        self.probe.open.fetch_sub(tags.len(), Ordering::Relaxed);
+        self.record(Call::Release(tags));
     }
 
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError> {

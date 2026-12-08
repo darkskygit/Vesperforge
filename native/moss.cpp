@@ -88,6 +88,7 @@ struct Request {
     size_t fp32_edge_steps;
     float cache_delta;
     bool experimental_d1c;
+    Sampler sampler;
 };
 
 struct EncodedConditioning {
@@ -253,6 +254,19 @@ void write_error(char* error, size_t capacity, const char* msg) {
     }
 }
 
+void validate_sigma_schedule(const float* sigmas, size_t sigma_count) {
+    if (!sigmas || sigma_count < 2 || sigmas[0] != 1.0f || sigmas[sigma_count - 1] != 0.0f) {
+        throw std::invalid_argument(
+            "Invalid MOSS sigma schedule (expected finite decreasing values from 1.0 to 0.0)");
+    }
+    for (size_t i = 0; i + 1 < sigma_count; ++i) {
+        if (!std::isfinite(sigmas[i]) || !std::isfinite(sigmas[i + 1]) || sigmas[i] <= sigmas[i + 1]) {
+            throw std::invalid_argument(
+                "Invalid MOSS sigma schedule (expected finite decreasing values from 1.0 to 0.0)");
+        }
+    }
+}
+
 struct ResolvedRouteConfig {
     DenoiseOptions options;
     bool paired = false;
@@ -346,10 +360,12 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
 }
 
 void generate(const Request& r) {
+    validate_sigma_schedule(r.sigmas, r.sigma_count);
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
     using Clock = std::chrono::steady_clock;
     const auto steps = r.sigma_count - 1;
+    const auto sampler = sampler_from_raw(static_cast<int32_t>(r.sampler));
     auto cfg = resolve_route_config(r.route, r.precision, r.experimental_d1c, r.fp32_edge_steps, steps);
     const auto report_seconds = [timing = cfg.timing](const char* stage, Clock::time_point start) {
         if (timing) {
@@ -385,6 +401,8 @@ void generate(const Request& r) {
             mx::eval(positive);
         }
     }
+    mx::synchronize();
+    mx::clear_cache();
     report_seconds("text_encoder", text_start);
     if (cfg.timing) {
         std::fprintf(stderr, "moss_model_load text_encoder\n");
@@ -447,7 +465,8 @@ void generate(const Request& r) {
             r.cache_delta,
             output.dump != nullptr,
             r.output_count == 1,
-            cfg.timing);
+            cfg.timing,
+            sampler);
         report_seconds("denoise_setup", denoise_start);
 
         const auto progress = run.advance(std::numeric_limits<size_t>::max());
@@ -814,21 +833,24 @@ extern "C" int vf_moss_encode_text(
         using namespace vf;
         using namespace vf::moss;
         mx::set_default_device(mx::Device::gpu);
-        const auto w = load(text_encoder_path, "model.language_model.");
-        auto pos = encode(w, {positive_ids, positive_length});
+        Array pos(0.0f);
         std::optional<Array> neg;
-        if (guidance != 1.0f) {
-            const bool identical = positive_length == negative_length
-                && std::equal(positive_ids, positive_ids + positive_length, negative_ids);
-            if (identical) {
-                neg.emplace(pos);
-                mx::eval(pos);
+        {
+            const auto w = load(text_encoder_path, "model.language_model.");
+            pos = encode(w, {positive_ids, positive_length});
+            if (guidance != 1.0f) {
+                const bool identical = positive_length == negative_length
+                    && std::equal(positive_ids, positive_ids + positive_length, negative_ids);
+                if (identical) {
+                    neg.emplace(pos);
+                    mx::eval(pos);
+                } else {
+                    neg.emplace(encode(w, {negative_ids, negative_length}));
+                    mx::eval(pos, *neg);
+                }
             } else {
-                neg.emplace(encode(w, {negative_ids, negative_length}));
-                mx::eval(pos, *neg);
+                mx::eval(pos);
             }
-        } else {
-            mx::eval(pos);
         }
         auto* cond = new EncodedConditioning();
         cond->positive = std::move(pos);
@@ -841,6 +863,14 @@ extern "C" int vf_moss_encode_text(
         vf::moss::write_error(error, capacity, "Unknown error encoding MOSS prompt");
     }
     return 1;
+}
+
+extern "C" void vf_moss_clear_cache() noexcept {
+    try {
+        mlx::core::synchronize();
+        mlx::core::clear_cache();
+    } catch (...) {
+    }
 }
 
 extern "C" int vf_moss_cond_synthetic(
@@ -931,6 +961,7 @@ extern "C" int vf_moss_run_create(
     float cache_delta,
     bool record_dump,
     bool release_dit_on_finish,
+    int32_t sampler_raw,
     void** out_run,
     char* error,
     size_t capacity) noexcept {
@@ -939,6 +970,8 @@ extern "C" int vf_moss_run_create(
         using namespace vf::moss;
         auto* mh = static_cast<NativeMossModelHandle*>(model);
         auto* ch = static_cast<EncodedConditioning*>(cond);
+        validate_sigma_schedule(sigmas, sigma_count);
+        const auto sampler = sampler_from_raw(sampler_raw);
         const int h = height / 16;
         const int w = width / 16;
         auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
@@ -962,7 +995,8 @@ extern "C" int vf_moss_run_create(
                 cache_delta,
                 record_dump,
                 release_dit_on_finish,
-                mh->timing),
+                mh->timing,
+                sampler),
             std::move(noise),
             ch->positive,
             ch->negative,

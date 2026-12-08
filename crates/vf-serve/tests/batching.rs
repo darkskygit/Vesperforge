@@ -363,6 +363,40 @@ async fn staggered_lanes_widen_from_one_to_four_and_narrow_back_to_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ended_lanes_wait_for_their_release_until_a_new_lane_opens_or_none_decodes() {
+    // The memory budget holds two lanes, so the third needs what the first gave back.
+    let lane = |tag: u32, limit: u32| format!("tag={tag} prompt=100 limit={limit} bytes=1 step=200");
+    let h = Harness::with_memory(Some(Hold::Open), None, Config::default(), 450, 0, 0, |mock| {
+        mock.keep_retired();
+        mock.then_hold(Hold::Tokens { tag: 2, tokens: 21 });
+    })
+    .await;
+    let long = h.respond(&lane(2, 61));
+    let short = h.respond(&lane(1, 5));
+    until(|| h.app.device.active_lanes() == 2 && h.probe.gate.reached()).await;
+    h.probe.gate.open();
+    assert_eq!(output(&short.await.unwrap()), text(1, 1..=5));
+    until(|| h.probe.gate.reached()).await;
+    // Lane 1 ended, lane 2 decodes on, and the device still keeps the state of lane 1.
+    assert!(h.probe.calls().contains(&Call::Retire(1)));
+    assert_eq!(h.probe.open_lanes(), 2);
+    assert_eq!(h.app.device.active_lanes(), 1, "the ended lane gave back its slot");
+    let next = h.respond(&lane(3, 5));
+    until(|| h.app.device.active_lanes() == 2).await;
+    h.probe.gate.open();
+    assert_eq!(output(&next.await.unwrap()), text(3, 1..=5));
+    assert_eq!(output(&long.await.unwrap()), text(2, 1..=61));
+    h.idle().await;
+    let calls = h.probe.calls();
+    let at = |call: &Call| calls.iter().position(|other| other == call).unwrap();
+    assert_eq!(at(&Call::Release(vec![1])) + 1, at(&Call::Open(3)));
+    assert!(calls[at(&Call::Retire(1))..at(&Call::Release(vec![1]))]
+        .iter()
+        .any(|call| *call == Call::Verify(vec![2])));
+    assert!(matches!(calls.last(), Some(Call::Release(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exact_lanes_prefill_alone_and_capture_only_canonical_state() {
     let h = Harness::start(Some(Hold::Open), None).await;
     let inputs: Vec<String> = [

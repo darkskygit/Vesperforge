@@ -73,7 +73,8 @@ impl Shared {
             .check_admission(
                 reserved.resident.wired.checked_add(wired).ok_or_else(memory_fault)?,
                 reserved.resident.peak.checked_add(peak).ok_or_else(memory_fault)?,
-                (peak - materialized).checked_add(pending_cache).ok_or_else(memory_fault)?,
+                // Retired leases count in `materialized` and no longer in `peak`.
+                peak.saturating_sub(materialized).checked_add(pending_cache).ok_or_else(memory_fault)?,
                 (self.available)(),
             )
             .map_err(|_| memory_fault())?;
@@ -119,6 +120,8 @@ pub(crate) struct Lease {
     shared: Arc<Shared>,
     memory: Memory,
     active: bool,
+    /// The lane ended and gave back its reservation. The device still keeps its state.
+    retired: bool,
 }
 
 impl Lease {
@@ -131,6 +134,21 @@ impl Lease {
         }
         reserved.active_peak += self.memory.peak;
         self.active = true;
+    }
+
+    /// Give back the reservation of a lane whose device state waits for its release. The device
+    /// frees that state before it runs new work, so new requests can reserve the memory now.
+    /// The lease still counts as active, because live headroom lacks the memory until then.
+    pub(crate) fn retire(&mut self) {
+        if !std::mem::replace(&mut self.retired, true) {
+            self.release_reservation(&mut self.shared.reserved.lock().unwrap());
+        }
+    }
+
+    fn release_reservation(&self, reserved: &mut Reserved) {
+        reserved.wired -= self.memory.wired;
+        reserved.peak -= self.memory.peak;
+        reserved.lanes -= 1;
     }
 
     /// Reserve `more` for a lane that grows.
@@ -154,12 +172,12 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut reserved = self.shared.reserved.lock().unwrap();
-        reserved.wired -= self.memory.wired;
-        reserved.peak -= self.memory.peak;
+        if !self.retired {
+            self.release_reservation(&mut reserved);
+        }
         if self.active {
             reserved.active_peak -= self.memory.peak;
         }
-        reserved.lanes -= 1;
     }
 }
 
@@ -299,7 +317,7 @@ impl Coordinator {
 
     fn lease(&self, memory: Memory) -> Result<Lease> {
         self.shared.reserve(memory, 1, false)?;
-        Ok(Lease { shared: self.shared.clone(), memory, active: false })
+        Ok(Lease { shared: self.shared.clone(), memory, active: false, retired: false })
     }
 
     pub(crate) fn submit(
@@ -395,6 +413,9 @@ fn run(
             Some((_, Some(i))) => {
                 let mut entry = entries.remove(i);
                 shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
+                if let Some(batch) = &mut text {
+                    batch.release_retired("work");
+                }
                 if !entry.lease.active {
                     entry.lease.activate();
                 }
@@ -440,6 +461,41 @@ impl Drop for CancelOnDrop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retired_lease_frees_its_reservation_and_keeps_live_headroom_exact() {
+        // Two active lanes of 100 bytes each allocated all of it, and 60 bytes remain free.
+        let shared = Arc::new(Shared {
+            budget: DualGateBudget {
+                metal_cap_bytes: 1000, policy_cap_bytes: 1000,
+                os_reserve_bytes: 10, max_active_lanes: 2,
+            },
+            available: Box::new(|| 60),
+            process_memory: || Some([200, 200]),
+            reserved: Mutex::new(Reserved {
+                wired: 200, peak: 200, active_peak: 200, lanes: 2,
+                baseline_process_memory: Some([0, 0]),
+                ..Reserved::default()
+            }),
+            device_failed: AtomicBool::new(false),
+            ticks: Default::default(),
+        });
+        let memory = Memory { wired: 100, peak: 100 };
+        let mut lease = Lease { shared: shared.clone(), memory, active: true, retired: false };
+        assert_eq!(shared.reserve(memory, 1, false).unwrap_err().code, "lane_limit");
+        lease.retire();
+        lease.retire();
+        {
+            let reserved = shared.reserved.lock().unwrap();
+            assert_eq!((reserved.wired, reserved.peak, reserved.active_peak, reserved.lanes), (100, 100, 200, 1));
+        }
+        // The ended lane's 100 bytes come back before the new lane runs: 100 + 60 - 10 fit.
+        assert_eq!(shared.reserve(Memory { wired: 151, peak: 151 }, 1, false).unwrap_err().code, "memory_pressure");
+        assert!(shared.reserve(Memory { wired: 150, peak: 150 }, 1, false).is_ok());
+        drop(lease);
+        let reserved = shared.reserved.lock().unwrap();
+        assert_eq!((reserved.wired, reserved.peak, reserved.active_peak, reserved.lanes), (250, 250, 100, 2));
+    }
 
     #[test]
     fn os_gate_counts_only_unspent_and_queued_memory() {

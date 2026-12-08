@@ -149,8 +149,8 @@ either upstream runtime on Apple silicon):
 
 | Model | Size | W | Vesperforge s/image | Memory GiB | ComfyUI s/image | ComfyUI memory GiB |
 | --- | --- | --: | --: | --: | --: | --: |
-| MOSS-Image, 50 steps | 1024×1024 | 1 | 83.72 | 32.56 | 90.09 | 33.04 |
-| MOSS-Image, 50 steps | 1024×1024 | 4 | 83.88 | 32.56 | 90.20 | 34.81 |
+| MOSS-Image, 50 steps | 1024×1024 | 1 | 80.32 | 23.22 | 90.09 | 33.04 |
+| MOSS-Image, 50 steps | 1024×1024 | 4 | 79.19 | 32.12 | 90.20 | 34.81 |
 
 Additional like-for-like runtimes on Apple M5 Ultra (256 GiB) at `1M` context
 (`Qwen4-35B-A3B` `oQ4e-mtp` across `Vesperforge`, `oMLX Lightning` with
@@ -324,10 +324,14 @@ runs staged 6-step PDD inference with 256px tiled ViT-VAE decoding (tested at
 `1024 × 1024` and non-square `1280 × 768` against the Diffusers BF16 reference
 with matching composition and geometry, accepting multiples of 32 from 32 to
 4096). `--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override
-single components. For `MOSS-Image`, `--queue jobs.json` renders a list of
+single components. For `MOSS-Image`, `--sampler euler` (default, 50 steps)
+keeps exact Euler integration, while `--sampler unipc` selects a UniPC-style
+second-order predictor-corrector (30 steps recommended, with trajectories that
+differ from 50-step Euler). `--queue jobs.json` renders a list of
 `{output, seed, noise?}` jobs with one shared prompt and schedule, and
 `--lora path[:scale]` fuses one or more `.safetensors` LoRA adapters in FP32
-(`0 ULP` pristine restoration between variant swaps). `--noise` injects a
+(`0 ULP` pristine restoration between variant swaps, encoding text before
+loading DiT weights to lower peak memory). `--noise` injects a
 float32 initial noise tensor for reference parity comparisons,
 `--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image`, and
 `--dry-run` prints token IDs and the sigma schedule. `vesperforge-serve` image

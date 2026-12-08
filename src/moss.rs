@@ -74,6 +74,31 @@ impl DenoisePrecision {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum MossSampler {
+    #[default]
+    Euler = 0,
+    UniPc = 1,
+}
+
+impl MossSampler {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Euler => "euler",
+            Self::UniPc => "unipc",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "euler" => Ok(Self::Euler),
+            "unipc" => Ok(Self::UniPc),
+            _ => Err(format!("Use euler or unipc for --sampler, got `{raw}`").into()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct DenoiseOptions {
     pub route: DenoiseRoute,
@@ -81,6 +106,7 @@ pub struct DenoiseOptions {
     pub fp32_edge_steps: usize,
     pub cache_delta: Option<f32>,
     pub experimental_d1c: bool,
+    pub sampler: MossSampler,
 }
 
 #[derive(Clone)]
@@ -250,6 +276,7 @@ struct Request {
     fp32_edge_steps: usize,
     cache_delta: f32,
     experimental_d1c: bool,
+    sampler: MossSampler,
 }
 
 #[repr(i32)]
@@ -405,6 +432,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_moss_cond_destroy(cond: *mut c_void);
+    fn vf_moss_clear_cache();
 
     fn vf_moss_run_create(
         model: *mut c_void,
@@ -422,6 +450,7 @@ unsafe extern "C" {
         cache_delta: f32,
         record_dump: bool,
         release_dit_on_finish: bool,
+        sampler: i32,
         out_run: *mut *mut c_void,
         error: *mut c_char,
         capacity: usize,
@@ -467,6 +496,43 @@ pub struct MossConditioning {
 }
 
 impl MossConditioning {
+    pub fn encode_text(
+        text_encoder: &Path,
+        positive: &[u32],
+        negative: &[u32],
+        guidance: f32,
+    ) -> Result<Self> {
+        if positive.is_empty()
+            || positive.len() > 4096
+            || !guidance.is_finite()
+            || guidance < 0.0
+            || (guidance != 1.0 && (negative.is_empty() || negative.len() > 4096))
+        {
+            return Err("Invalid MOSS text conditioning inputs".into());
+        }
+        let c_te = path_arg(text_encoder)?;
+        let mut raw = ptr::null_mut();
+        let mut error = [0u8; 2048];
+        let rc = unsafe {
+            vf_moss_encode_text(
+                c_te.as_ptr(),
+                positive.as_ptr(),
+                positive.len(),
+                negative.as_ptr(),
+                negative.len(),
+                guidance,
+                &mut raw,
+                error.as_mut_ptr().cast(),
+                error.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error).into());
+        }
+        let ptr = NonNull::new(raw).ok_or("null text conditioning handle")?;
+        Ok(Self { ptr })
+    }
+
     pub fn from_synthetic_f32(
         positive: &[f32],
         pos_rows: i32,
@@ -676,35 +742,7 @@ impl MossModel {
         negative: &[u32],
         guidance: f32,
     ) -> Result<MossConditioning> {
-        if positive.is_empty()
-            || positive.len() > 4096
-            || !guidance.is_finite()
-            || guidance < 0.0
-            || (guidance != 1.0 && (negative.is_empty() || negative.len() > 4096))
-        {
-            return Err("Invalid MOSS text conditioning inputs".into());
-        }
-        let c_te = path_arg(text_encoder)?;
-        let mut raw = ptr::null_mut();
-        let mut error = [0u8; 2048];
-        let rc = unsafe {
-            vf_moss_encode_text(
-                c_te.as_ptr(),
-                positive.as_ptr(),
-                positive.len(),
-                negative.as_ptr(),
-                negative.len(),
-                guidance,
-                &mut raw,
-                error.as_mut_ptr().cast(),
-                error.len(),
-            )
-        };
-        if rc != 0 {
-            return Err(c_error_string(&error).into());
-        }
-        let ptr = NonNull::new(raw).ok_or("null text conditioning handle")?;
-        Ok(MossConditioning { ptr })
+        MossConditioning::encode_text(text_encoder, positive, negative, guidance)
     }
 
     pub fn pristine_source(&self) -> &PristineSource {
@@ -1050,6 +1088,7 @@ impl MossModel {
                 self.options.cache_delta.unwrap_or(-1.0),
                 request.dump.is_some(),
                 release_dit_on_finish,
+                self.options.sampler as i32,
                 &mut raw_run,
                 error.as_mut_ptr().cast(),
                 error.len(),
@@ -1365,6 +1404,7 @@ pub fn generate_with_options(
         fp32_edge_steps: options.fp32_edge_steps,
         cache_delta: options.cache_delta.unwrap_or(-1.0),
         experimental_d1c: options.experimental_d1c,
+        sampler: options.sampler,
     };
     let mut error = [0u8; 2048];
     if unsafe { vf_moss_generate(&request, error.as_mut_ptr().cast(), error.len()) } != 0 {
@@ -1384,19 +1424,24 @@ pub fn generate_with_options_and_loras(
         return generate_with_options(input, followups, options);
     }
     validate_request(input, options)?;
-    // Validate LoRA files fail-closed before loading the large text encoder or transformer.
+    // Validate LoRA and VAE paths fail-closed before loading the large text encoder or transformer.
     let pristine = PristineSource::open(input.transformer)?;
     let target = TargetModel::from_header(pristine.header())?;
     let _ = normalize_lora_layers(loras, &target)?;
+    if !input.vae.is_file() {
+        return Err(format!("MOSS VAE file does not exist: {}", input.vae.display()).into());
+    }
 
     let started_all = Instant::now();
-    let mut model = MossModel::open(input.transformer, Some(input.vae), options)?;
-    let cond = model.encode_text(
+    // Encode text first and release standalone CLI buffer cache before DiT loads.
+    let cond = MossConditioning::encode_text(
         input.text_encoder,
         input.positive,
         input.negative,
         input.guidance,
     )?;
+    unsafe { vf_moss_clear_cache() };
+    let mut model = MossModel::open(input.transformer, Some(input.vae), options)?;
 
     let first = ImageOutput {
         output: input.output,
@@ -1438,4 +1483,36 @@ pub fn generate_with_options_and_loras(
         receipts.push(receipt);
     }
     Ok(receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sampler_parsing_normalizes_case_and_rejects_unknown_names() {
+        assert_eq!(MossSampler::default(), MossSampler::Euler);
+        assert_eq!(MossSampler::parse("euler").unwrap(), MossSampler::Euler);
+        assert_eq!(MossSampler::parse("EULER").unwrap(), MossSampler::Euler);
+        assert_eq!(MossSampler::parse("unipc").unwrap(), MossSampler::UniPc);
+        assert_eq!(MossSampler::parse("UniPC").unwrap(), MossSampler::UniPc);
+        assert_eq!(MossSampler::parse("  UniPc  ").unwrap(), MossSampler::UniPc);
+        assert!(MossSampler::parse("ddim").is_err());
+        assert!(MossSampler::parse("").is_err());
+    }
+
+    #[test]
+    fn validate_sigmas_enforces_nonempty_decreasing_nonnegative_bounds() {
+        assert!(validate_sigmas(&[1.0, 0.0]).is_ok());
+        assert!(validate_sigmas(&[1.0, 0.7, 0.3, 0.0]).is_ok());
+        assert!(validate_sigmas(&[]).is_err());
+        assert!(validate_sigmas(&[1.0]).is_err());
+        assert!(validate_sigmas(&[1.0, 0.5, 0.5, 0.0]).is_err());
+        assert!(validate_sigmas(&[1.0, 0.3, 0.6, 0.0]).is_err());
+        assert!(validate_sigmas(&[1.0, -0.1, 0.0]).is_err());
+        assert!(validate_sigmas(&[1.0, f32::NAN, 0.0]).is_err());
+        assert!(validate_sigmas(&[1.0, f32::INFINITY, 0.0]).is_err());
+        assert!(validate_sigmas(&[0.9, 0.5, 0.0]).is_err());
+        assert!(validate_sigmas(&[1.0, 0.5, 0.1]).is_err());
+    }
 }

@@ -1042,6 +1042,15 @@ impl Device for OwnedDevice {
     fn close(&mut self, slot: usize) {
         self.with_dependent_mut(|_, device| device.close(slot));
     }
+    fn retire(&mut self, slot: usize) -> bool {
+        self.with_dependent_mut(|_, device| device.retire(slot))
+    }
+    fn retired_due(&self, slots: &[usize]) -> Option<&'static str> {
+        self.with_dependent(|_, device| device.retired_due(slots))
+    }
+    fn release_retired(&mut self, reason: &'static str) {
+        self.with_dependent_mut(|_, device| device.release_retired(reason));
+    }
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> std::result::Result<(), TextError> {
         self.with_dependent_mut(|_, device| device.set_context_limit(slot, context_len))
     }

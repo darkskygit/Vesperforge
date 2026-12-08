@@ -537,11 +537,11 @@ export const machines = [
         image: true,
         runs: {
           1: {
-            vf: { seconds: 83.7, memory: 32.6 },
+            vf: { seconds: 80.3, memory: 23.2 },
             comfy: { seconds: 90.1, memory: 33.0 },
           },
           4: {
-            vf: { seconds: 83.9, memory: 32.6 },
+            vf: { seconds: 79.2, memory: 32.1 },
             comfy: { seconds: 90.2, memory: 34.8 },
           },
         },

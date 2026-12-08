@@ -51,6 +51,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -409,6 +410,35 @@ struct Session {
         savepoints.commit(id);
     }
 };
+
+// Whether `rows` more decode rows fit the buffers of a Flash session that has decoded before,
+// so its next steps allocate no cache. Sessions near the dense to sparse switch and other
+// model families answer false.
+bool decode_room(const Session& session, int rows) {
+    constexpr int settled_rows = 4096;
+    if (session.layers.empty() || session.model.dense_27b || session.model.glm || session.deepseek) {
+        return false;
+    }
+    const auto fits = [&](const AttentionCache& cache) {
+        if (cache.kv_length < settled_rows || !cache.keys || !cache.values || !cache.index_keys ||
+            !cache.index_bank_rows) {
+            return false;
+        }
+        const int wanted = cache.kv_length + rows;
+        const int end = session.context_len > 0 ? std::min(wanted, session.context_len) : wanted;
+        const int blocks = end / attention_detail::block_size;
+        return cache.keys->shape(1) >= end && cache.values->shape(1) >= end &&
+               cache.index_keys->shape(0) >= blocks &&
+               (!cache.index_keys_f32 ? (blocks <= qsa_block_keys::decode_max_blocks)
+                                      : (cache.index_keys_f32->shape(0) >= blocks));
+    };
+    for (size_t i = 0; i < session.layers.size(); ++i) {
+        if (!session.model.layers[i].linear && !fits(session.layers[i].attention)) {
+            return false;
+        }
+    }
+    return !session.flash_mtp || !session.flash_mtp->valid || fits(session.flash_mtp->attention);
+}
 
 struct VisionSpan {
     const void* embedding;
@@ -4548,6 +4578,10 @@ int vf_text_session_set_context_limit(void* handle, size_t new_limit, size_t con
 
 void vf_text_session_free(void* session) noexcept {
     delete static_cast<vf::Session*>(session);
+}
+
+bool vf_text_session_decode_room(const void* session, size_t rows) noexcept {
+    return vf::decode_room(*static_cast<const vf::Session*>(session), static_cast<int>(rows));
 }
 
 int vf_text_session_reset(void* handle, char* error, size_t capacity) noexcept {

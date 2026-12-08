@@ -16,12 +16,12 @@
     <meta property="og:image:type" content="image/png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
+    <meta property="og:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 6,935 tok/s 1M prefill, 314.3 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="Vesperforge" />
     <meta name="twitter:description" content="Frontier models at full speed, on the Mac on your desk." />
     <meta name="twitter:image" content="https://vesperforge.dev/og.png" />
-    <meta name="twitter:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 5,364 tok/s 1M prefill, 249.6 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
+    <meta name="twitter:image:alt" content="The Vesperforge mark and name on anodized silver, above measured figures: 6,935 tok/s 1M prefill, 314.3 tok/s across four 1M sessions, and up to 8.3x faster decode than oMLX." />
     <link rel="canonical" href="https://vesperforge.dev/" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -151,7 +151,7 @@
               </li>
               <li class="point">
                 <h3 class="title">Verified precision</h3>
-                <p class="body">Bit-exact fused kernels everywhere except one blind-tested fast plan for four-stream Qwen3.8-27B up to 64K. Pass <code class="inline">--precision exact</code> to lock reference arithmetic everywhere.</p>
+                <p class="body">Bit-exact fused kernels everywhere except two verified paths: a blind-tested fast plan for four-stream Qwen3.8-27B up to 64K, and sparse prefill attention with bit-exact block selection. Pass <code class="inline">--precision exact</code> to lock reference arithmetic everywhere.</p>
               </li>
               <li class="point">
                 <h3 class="title">Open source</h3>
@@ -241,12 +241,12 @@
               <p class="eyebrow"><span class="eyebrow-num">04</span>Models</p>
               <h2 class="headline">Open models, ready to run.</h2>
             </div>
-            <p class="lead section-lead">Language models load MLX SafeTensors, Hugging Face quantized SafeTensors (FP8, AWQ, GPTQ, FP4, BF16, FP16) and GGUF files directly. Images load ComfyUI weights with LoRA adapters, and upscalers load standard Real-ESRGAN and Real-CUGAN files.</p>
+            <p class="lead section-lead">Language models load MLX SafeTensors, Hugging Face quantized SafeTensors (FP8, AWQ, GPTQ, FP4, BF16, FP16) and GGUF files directly. Images load MOSS-Image weights with LoRA adapters and MiniMax-H3-Image Diffusers checkpoints, and upscalers load standard Real-ESRGAN and Real-CUGAN files.</p>
           </div>
           <div class="models">
             <!-- render:models -->
           </div>
-          <p class="fine models-note">Fused Metal kernels accelerate 4-bit and 8-bit profiles across 32, 64 and 128 group sizes, while other valid MLX affine settings fall back automatically to Apple MLX operators. Hugging Face SafeTensors and GGUF files repack before inference with zero runtime overhead, and <code class="inline">--quant-cache</code> saves the repacked shards for instant reload.</p>
+          <p class="fine models-note">Fused Metal kernels accelerate 4-bit, 5-bit, 6-bit and 8-bit profiles (including block Hadamard rotated checkpoints) across 32, 64 and 128 group sizes, while other valid MLX affine settings fall back automatically to Apple MLX operators. Hugging Face SafeTensors and GGUF files repack before inference with zero runtime overhead, and <code class="inline">--quant-cache</code> saves the repacked shards for instant reload.</p>
         </div>
       </section>
 

@@ -36,6 +36,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   - `GLM-5.3-Flash` `W=1` MTP fuses 2-row `hc_decode_v2`, 2-row `kda_decode_v2`, and batched `absorb_key` / `absorb_value` inside `trunk_pair`.
   - `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next` `W=1` MTP extends the draft pair with copy rows (`flash_mtp::CopyHistory`): when the last five committed inputs, the current input and the head's draft repeat an earlier span of the session (prompt, restored snapshot prefix and committed tokens, 128K window, 6-gram index), the step verifies the tokens that followed it as well, in `4`, `6` or `8` rows. The width starts at `4`, grows after a step keeps every row and drops back to `4` after a rejection. Every row runs the exact one-token route, so the output does not change. `VESPERFORGE_COPY_DRAFT=0` verifies only the pair.
   - Rejected drafts roll back in $O(1)$ via `SessionTransaction` without copying KV caches.
+- **Release of ended lanes (`Retired`)**: The session of a lane that ends while `Qwen4-35B-A3B` or `Qwen3.8-Flash-Next` lanes decode waits on the device thread. The engine frees it before any admission, prefill step, snapshot capture or image step, before a decode step that can grow a cache, under memory pressure or below the stream low watermark, and once no lane decodes. The other families free it before the next decode step. Batch summaries report retired session counts and release milliseconds by reason.
 
 ## 4. Transactional State, Precision Plans, and Memory Residency
 
@@ -66,7 +67,7 @@ the original BF16 values and the stock output probe bit for bit.
 
 ## 5. Image Generation Subsystems
 
-- **MOSS-Image (`native/moss*.cpp`, `src/moss*.rs`)**: Dual-stream paired CFG flow-matching denoiser (`BF16`/`FP32`), `Qwen3.5-9B` text conditioning, `FP32` FLUX.2 VAE, `FP32` static LoRA fusion with `0-ULP` pristine restoration, and cooperative block-group yielding for `vesperforge-serve`.
+- **MOSS-Image (`native/moss*.cpp`, `native/moss_sampler.hpp`, `src/moss*.rs`)**: Dual-stream paired CFG flow-matching denoiser (`BF16`/`FP32`) with fused stride-aware `QK-RMSNorm + 3-axis RoPE` (`head_dim = 128`), `Qwen3.5-9B` text conditioning encoded and cleared before DiT loading on standalone CLI runs, `FP32` FLUX.2 VAE, `FP32` static LoRA fusion with `0-ULP` pristine restoration, `--sampler euler` (default) and `--sampler unipc` (UniPC-style second-order predictor-corrector), and cooperative block-group yielding for `vesperforge-serve`.
 - **MiniMax-H3-Image (`native/h3_*.{hpp,cpp}`, `src/h3_{cond,image}.rs`)**: Staged sequential memory lifecycle in `vesperforge-image` (unloading each stage and clearing the MLX cache before loading the next): (1) truncated 50-layer `Qwen3-VL-32B` bare-token text encoder skipping `layers.50..63`, `visual.*`, `lm_head` and final norm via `model.safetensors.index.json`, (2) 50-layer single-stream `BF16` DiT with `TokenRefiner`, `Partial-96` 3D MM-RoPE, precomputed and immediately unloaded `AdaLN` projections, and 6-step PDD positive-velocity Euler readout heads (`pdd_proj_out.0..5`), and (3) 24-layer `FP32` 2D ViT-VAE with 256px Round-Robin tiled decoding and ImageNet denormalization.
 
 ## 6. Apple M5 Roofline Reference
