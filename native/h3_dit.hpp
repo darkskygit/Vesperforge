@@ -1,0 +1,87 @@
+#pragma once
+
+// 50-layer single-stream DiT backbone for MiniMax-H3-Image.
+// Numerical reference: huggingface/diffusers@9e047a04 (Apache-2.0) and
+// sgl-project/sglang@4c7038ea (Apache-2.0, AdaLN precomputation cache).
+
+#include "text_weights.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace vf::h3 {
+
+struct H3DitConfig {
+    int num_layers = 50;
+    int num_refiner_layers = 2;
+    int hidden_size = 5376;
+    int num_heads = 56;
+    int head_dim = 128;
+    int ffn_size = 14336;
+    int text_dim = 5120;
+    int latent_channels = 24;
+    int patch_size = 2;
+    int time_freq_dim = 256;
+    int time_hidden_dim = 5376;
+    int time_embed_dim = 2688;
+    int num_pdd_heads = 6;
+    float rms_eps = 1e-5f;
+    double rope_theta = 10000.0;
+    int rope_axes_freqs = 16; // 3 * 16 = 48 frequencies -> 96 rotated dims, 32 pass-through
+};
+
+struct H3RopeTable {
+    Array cos; // [N, 1, 48] float32
+    Array sin; // [N, 1, 48] float32
+};
+
+// Precomputed modulation tables across unique timesteps. Once populated,
+// blocks.{i}.adaln_proj.linear and norm_out.linear are erased from Weights.
+struct H3AdalnTable {
+    std::vector<float> timesteps;
+    std::vector<Array> blocks;   // [num_layers] each [U, 3, 6, D] bfloat16
+    Array norm_out;              // [U, 2, D] bfloat16 (index 0: shift, index 1: scale)
+
+    H3AdalnTable() : norm_out(0.0f) {}
+    int find_timestep(float t) const;
+};
+
+// Loads DiT weights from a single .safetensors file or a directory of shards.
+// Keeps BF16 weights in BF16 without FP32 upcasting.
+Weights load_h3_dit_weights(const std::filesystem::path& path);
+
+// Computes sinusoidal timestep embeddings [U, time_freq_dim] in FP32 with
+// cos first and sin second, without multiplying t by 1000.
+Array h3_timestep_sinusoidal(const std::vector<float>& timesteps, int freq_dim = 256);
+
+// Runs the FP32 time_embedder MLP (time_freq_dim -> time_hidden_dim -> time_embed_dim).
+Array h3_time_embed(const Weights& w, const std::vector<float>& timesteps, const H3DitConfig& cfg = {});
+
+// Precomputes all 50-layer AdaLN tables and norm_out tables for the unique
+// timesteps, evaluates them, and optionally unloads adaln_proj.linear and
+// norm_out.linear from Weights to free 24.34 GiB of BF16 weights.
+H3AdalnTable precompute_h3_adaln(Weights& w, const std::vector<float>& unique_timesteps,
+                                 const H3DitConfig& cfg = {}, bool unload_projections = true);
+
+// Builds the Partial-96 3D MM-RoPE cos/sin tables using an f64 endpoint=False
+// area-invariant [0, 32) spatial grid.
+H3RopeTable build_h3_mm_rope(int text_len, int lat_h, int lat_w, const H3DitConfig& cfg = {});
+
+// Applies Partial-96 3D MM-RoPE (c <-> c + 48 half-split pairing, last 32 dims
+// pass through) to x [N, H, head_dim].
+Array apply_h3_partial_rope(const Array& x, const H3RopeTable& rope, const H3DitConfig& cfg = {});
+
+// Runs context_embedder + 2-layer TokenRefiner (no RoPE, no AdaLN) + final RMSNorm.
+Array run_h3_token_refiner(const Weights& w, const Array& prompt_embeds, const H3DitConfig& cfg = {});
+
+// Runs one single-stream DiT denoising step using either a precomputed
+// H3AdalnTable (recommended, adaln_proj already unloaded) or online AdaLN
+// projection when adaln_table is nullptr.
+// latent: [1, C, lat_h, lat_w] float32 -> returns velocity [1, C, lat_h, lat_w] float32.
+Array h3_dit_forward_step(const Weights& w, const Array& latent, const Array& refined_text,
+                          const H3RopeTable& rope, float t_img, float t_text, int step_index,
+                          const H3AdalnTable* adaln_table, const H3DitConfig& cfg = {});
+
+} // namespace vf::h3

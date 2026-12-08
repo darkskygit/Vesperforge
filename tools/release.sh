@@ -15,7 +15,7 @@ TARGET=aarch64-apple-darwin
 BINARIES=(
   vesperforge
   vesperforge-serve
-  vesperforge-moss
+  vesperforge-image
   vesperforge-upscale
   vesperforge-bench
   vesperforge-check
@@ -116,7 +116,7 @@ smoke() {
   for file in "${RUNTIME_METAL_HEADERS[@]}"; do
     [[ -f $root/$file ]] || die "missing bundled runtime Metal header $file"
   done
-  for binary in vesperforge vesperforge-serve; do
+  for binary in vesperforge vesperforge-serve vesperforge-image; do
     "$root/bin/$binary" --help >/dev/null || die "$binary --help failed"
   done
   DYLD_PRINT_LIBRARIES=1 "$root/bin/vesperforge" --version 2>&1 \

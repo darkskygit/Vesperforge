@@ -9,6 +9,8 @@ mod glm53;
 mod glm_embed;
 pub mod governor;
 pub mod grammar;
+pub mod h3_cond;
+pub mod h3_image;
 pub mod image_job;
 pub mod load_policy;
 mod mapped_safetensors;

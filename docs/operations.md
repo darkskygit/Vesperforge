@@ -89,6 +89,16 @@ lane. The model shares one host Clock cache across lanes. Its budget comes from
 the Engram table size on disk. Evicting the Clock cache releases the host
 reservation.
 
+## Image generation
+
+`vesperforge-image` detects `MOSS-Image` and `MiniMax-H3-Image` checkpoints
+automatically from `--model-root` or component paths and runs `MiniMax-H3-Image`
+in staged sequential memory lifecycle mode (`vesperforge-serve` image jobs
+currently support `MOSS-Image` only). Official `MiniMax-H3-Image` weights
+are governed by the MiniMax Model License (including regional and commercial or
+hosted-service restrictions), and Vesperforge does not distribute weights (see
+the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
+
 ## Probes and shutdown
 
 - `GET /healthz` reports HTTP process liveness.

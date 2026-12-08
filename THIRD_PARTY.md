@@ -16,7 +16,7 @@ source.
 | `native/vendor/omlx_hc/` | Apache-2.0 | Singleton hyper-connection kernels from oMLX |
 | `native/vendor/omlx_router/` | Apache-2.0 | MoE router GEMV and precise softmax from oMLX |
 | `native/vendor/omlx_gdn/` | Apache-2.0; parts MIT | Fused GDN decode prework (MLX-Serve MIT notice kept in the header) and 12-token staging; license text in `native/vendor/omlx_qsa/` |
-| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile, and the segmented / double-buffered sorted NAX gather schedules (64/96/128-row tiles, 128-deep K steps, tile-on-x layout) for the GLM-5.3 prefill gate/up and down projections; license text in `native/vendor/omlx_qsa/` |
+| `native/vendor/omlx_moe/` | Apache-2.0 | Split gate/up expert prefill tile (`split_gate_up.hpp`), and the segmented / double-buffered sorted NAX gather schedules (`seg_nax.hpp`, 64/96/128-row tiles, 64/128-deep K steps, tile-on-x layout, extended locally with 5-bit and 6-bit TileLoader unpacking) shared across GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next prefill gate/up and down projections, license text in `native/vendor/omlx_qsa/` |
 | `native/vendor/omlx_row_exact_qmv/` | Apache-2.0 | Row-exact quantized projection and affine packing helpers; license text in `native/vendor/omlx_hc/` |
 | `tests/fixtures/deepseek41/chat_template_0909.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
 | `tests/fixtures/deepseek41/chat_template_1017.jinja` | MIT | Chat template from `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02`, copyright DeepSeek, license text in `tests/fixtures/deepseek41/LICENSE` |
@@ -49,7 +49,7 @@ and `mlx.metallib` from the `mlx-metal` `0.32.5` wheel
 | `serde`, `serde_json` | `1.0.229`, `1.0.154` | MIT OR Apache-2.0 | Config, request and report serialization |
 | `rayon` | `1.12.0` | MIT OR Apache-2.0 | Host-side parallel weight packing |
 | `libc` | `0.2.191` | MIT OR Apache-2.0 | Mach memory statistics and private pipes |
-| `cc` | `1.12.0` | MIT OR Apache-2.0 | Build-time C++ driver |
+| `cc` | `1.13.0` | MIT OR Apache-2.0 | Build-time C++ driver |
 
 `Cargo.lock` records the full graph, including the transitive `onig` and
 `onig_sys` crates.
@@ -76,6 +76,7 @@ oMLX `0.8.4` (app build `3980`, commit
 | Hyper-connections and MoE, `native/text.cpp`, `native/text_weights.hpp` | `qwen4_exp/language.py`, `qwen3_5_moe/language.py`, MLX-LM `switch_layers.py` |
 | Q/K preparation, `native/flash_qk_prep.hpp` | oMLX `attn_fused.py` (Apache-2.0) |
 | MOSS-Image, `native/moss*.cpp` | ComfyUI `comfy/ldm/moss_image/model.py`, `comfy/text_encoders/moss_image.py`, `comfy/text_encoders/qwen35.py`, FLUX.2 latent unpacking in `comfy/ldm/models/autoencoder.py`; SGM Uniform Euler schedule with flow shift 5. Model and training configuration by [OpenMOSS](https://github.com/OpenMOSS/MOSS-Image) |
+| MiniMax-H3-Image, `native/h3_*.{hpp,cpp}`, `tools/h3_export_reference.py` | `huggingface/diffusers` at commit `9e047a04` (Apache-2.0), Hugging Face Transformers `Qwen3-VL` text backbone (Apache-2.0), and `sgl-project/sglang` at commit `4c7038ea` (Apache-2.0, AdaLN precomputation cache) |
 | DeepSeek-V4.1-Flash model graph, sparse attention, MoE, Engram and DSML parser, `native/deepseek41*.{hpp,cpp}`, `src/deepseek41_*.rs`, `src/stream_parser.rs` | `deepseek-ai/DeepSeek-V4.1-Flash` at revision `314113f8a7` (MIT), `deepseek-ai/DeepSeek-V4.1-Flash-1017` at revision `08c8657f02` (MIT) and Apple MLX `0.32.5` (MIT) |
 
 ### Source hashes
@@ -127,6 +128,7 @@ Chat templates copied verbatim from `deepseek-ai/DeepSeek-V4.1-Flash` (`314113f8
 | `omlx_gdn/decode_source.hpp` | `omlx/patches/qwen35_gdn_prework.py` | `60062ff1…298ef9d` |
 | `omlx_gdn/tb12_source.hpp` | `custom_kernels/attention/gated_delta.py` | `ed383cc5…62a6c` |
 | `omlx_moe/split_gate_up.hpp` | `omlx/patches/m5_gather_qmm_nax.py` | `a5ca8e9f…b557` |
+| `omlx_moe/seg_nax.hpp` | `omlx/patches/m5_gather_qmm_nax.py` (segmented / double-buffered sorted NAX gather shared across GLM-5.3, Qwen4-35B-A3B and Qwen3.8-Flash-Next, locally extended with 5-bit and 6-bit unpacking) | `a5ca8e9f…b557` |
 | `omlx_hc/v2_source.hpp` | `hc_fused.py`, `hc_projection.py` | in header |
 | `omlx_row_exact_qmv/source.hpp` | `omlx/patches/row_exact_qmv.py`, `omlx/patches/moe_verify_gather.py` | in header |
 | `omlx_router/*.hpp` | `omlx/patches/qwen35_moe_router.py` | `7ae83d75…9d72` |

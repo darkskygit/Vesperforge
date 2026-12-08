@@ -58,7 +58,10 @@ Pass `--precision exact` to enforce deterministic canonical execution without
 | DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | MLX |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | MLX, Hugging Face SafeTensors, GGUF |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | `BF16` transformer and text encoder, `FP32` VAE, `LoRA` |
+| MiniMax-H3-Image | Image generation | 1024 × 1024 | Text to image | Official Diffusers `BF16` transformer and 50-layer Qwen3-VL encoder, `FP32` ViT-VAE |
 | Real-ESRGAN, Real-CUGAN | Super-resolution | 2×, 3×, 4× upscale | Image to image | `F32`, `F16` or `BF16` (`.safetensors`, `.pth`) |
+
+Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (including regional and commercial or hosted-service restrictions), and Vesperforge does not distribute model weights (see the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).
 
 Each format loads every variant except these:
 
@@ -85,8 +88,9 @@ Each format loads every variant except these:
   table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
   (`F8_E8M0`). A checkpoint that stores these tensors as `BF16` does not load.
 
-Fused Metal and M5 NAX kernels accelerate `4-bit` and `8-bit` profiles across
-`g32`, `g64` and `g128` group sizes, while other valid MLX `affine` settings
+Fused Metal and M5 NAX kernels accelerate `4-bit`, `5-bit`, `6-bit` and `8-bit`
+profiles across `g32`, `g64` and `g128` group sizes (including block Hadamard
+rotated routed experts), while other valid MLX `affine` settings
 fall back automatically to stock MLX operators. The `"quantization"` entries of
 `config.json` apply to the longest matching module prefix, and `false` keeps a
 module unquantized. MLX `mxfp4`, `nvfp4` and `mxfp8` layers run as stored, and
@@ -296,25 +300,38 @@ defaults are the qualified configuration and each switch exists to select
 the stock control in an A/B run. They are documented next to the code that
 reads them and in [`docs/`](docs).
 
-### Images
+### Images (`vesperforge-image`)
 
 ```sh
-./target/release/vesperforge-moss --model-root /path/to/models/MOSS-Image \
+./target/release/vesperforge-image --model-root /path/to/models/MOSS-Image \
   --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
   --width 1024 --height 1024 --steps 50 --cfg 3 --shift 5 --seed 42 \
   --output sphere.png
+
+./target/release/vesperforge-image --model-root /path/to/models/MiniMax-H3-Image \
+  --prompt 'A red sphere to the left of a blue cube on a matte gray surface.' \
+  --width 1024 --height 1024 --seed 42 --output h3_sphere.png
 ```
 
-The model root holds `DiffusionModels/moss_image_sft_bf16.safetensors`,
+`vesperforge-image` detects `MOSS-Image` and `MiniMax-H3-Image` automatically
+from `--model-root` or explicit component paths. A `MOSS-Image` root holds
+`DiffusionModels/moss_image_sft_bf16.safetensors`,
 `DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json`,
-`TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`;
-`--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override single
-files. `--queue jobs.json` renders a list of `{output, seed, noise?}` jobs
-with one shared prompt and schedule. `--lora path[:scale]` fuses one or more
-`.safetensors` LoRA adapters in FP32 (`0 ULP` pristine restoration between
-variant swaps). `--noise` takes the float32 initial noise of a ComfyUI run for
-pixel-matched comparisons, and `--dry-run` prints token IDs and the sigma
-schedule.
+`TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`. A
+`MiniMax-H3-Image` root holds the official Diffusers `text_encoder/`,
+`transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories and
+runs staged 6-step PDD inference with 256px tiled ViT-VAE decoding (tested at
+`1024 × 1024` and non-square `1280 × 768` against the Diffusers BF16 reference
+with matching composition and geometry, accepting multiples of 32 from 32 to
+4096). `--transformer`, `--text-encoder`, `--tokenizer` and `--vae` override
+single components. For `MOSS-Image`, `--queue jobs.json` renders a list of
+`{output, seed, noise?}` jobs with one shared prompt and schedule, and
+`--lora path[:scale]` fuses one or more `.safetensors` LoRA adapters in FP32
+(`0 ULP` pristine restoration between variant swaps). `--noise` injects a
+float32 initial noise tensor for reference parity comparisons,
+`--dump-stages DIR` exports per-stage tensors for `MiniMax-H3-Image`, and
+`--dry-run` prints token IDs and the sigma schedule. `vesperforge-serve` image
+jobs currently serve `MOSS-Image` only.
 
 ### Super-resolution (`vesperforge-upscale`)
 
@@ -365,7 +382,7 @@ configuration.
 | Path | Contents |
 | --- | --- |
 | `src/` | Rust runtime: CLI, dialects, streaming tool-call parser, grammar masks, `F_NOCACHE` context store, MOSS LoRA, upscaler, `ImageFrame` pipeline |
-| `src/bin/` | `vesperforge-moss`, `vesperforge-upscale`, benchmark, quality, lossy-gate and checkpoint tools |
+| `src/bin/` | `vesperforge-image`, `vesperforge-upscale`, benchmark, quality, lossy-gate and checkpoint tools |
 | `crates/vf-serve/` | `vesperforge-serve` HTTP/SSE + WebSocket `Responses API` and image-job daemon |
 | `native/` | C++20 model graphs and Metal kernels behind a small C ABI |
 | `native/vendor/` | Adapted third-party Metal kernels (Apache-2.0) |

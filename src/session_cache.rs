@@ -28,22 +28,32 @@ use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotRecord, TextError, TextSession};
 
 const DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-nax";
+const NAX_FP32_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-nax-fp32";
 const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v2-non-nax";
 const ANCHOR_HEADER: usize = 8;
 
 unsafe extern "C" {
+    fn vf_mlx_is_nax_available() -> bool;
     fn vf_mlx_use_nax_tf32() -> bool;
 }
 
-fn snapshot_dialect_for(nax: bool) -> &'static [u8] {
-    if nax { DIALECT } else { NON_NAX_DIALECT }
+fn snapshot_dialect_for(nax_hw: bool, nax_tf32: bool) -> &'static [u8] {
+    if !nax_hw {
+        NON_NAX_DIALECT
+    } else if nax_tf32 {
+        DIALECT
+    } else {
+        NAX_FP32_DIALECT
+    }
 }
 
 fn snapshot_dialect() -> &'static [u8] {
-    static NAX: OnceLock<bool> = OnceLock::new();
-    // SAFETY: vf_mlx_use_nax_tf32 queries MLX Metal device capability and TF32 config without mutating state.
-    let nax = *NAX.get_or_init(|| unsafe { vf_mlx_use_nax_tf32() });
-    snapshot_dialect_for(nax)
+    static DIALECT_BYTES: OnceLock<&'static [u8]> = OnceLock::new();
+    // SAFETY: vf_mlx_is_nax_available and vf_mlx_use_nax_tf32 query MLX Metal device
+    // capability and TF32 config without mutating state.
+    *DIALECT_BYTES.get_or_init(|| unsafe {
+        snapshot_dialect_for(vf_mlx_is_nax_available(), vf_mlx_use_nax_tf32())
+    })
 }
 /// Tiny 8-byte metadata record beside a ragged anchor recording how many leading tokens
 /// reuse canonical block keys instead of re-exporting them under the ragged domain.
@@ -1185,18 +1195,27 @@ mod tests {
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
         let nax = domain
-            .keys_for_dialect(snapshot_dialect_for(true))
+            .keys_for_dialect(snapshot_dialect_for(true, true))
+            .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
+            .unwrap();
+        let nax_fp32 = domain
+            .keys_for_dialect(snapshot_dialect_for(true, false))
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
         let non_nax = domain
-            .keys_for_dialect(snapshot_dialect_for(false))
+            .keys_for_dialect(snapshot_dialect_for(false, false))
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
-        assert_eq!(snapshot_dialect_for(true), DIALECT);
-        assert_eq!(snapshot_dialect_for(false), NON_NAX_DIALECT);
+        assert_eq!(snapshot_dialect_for(true, true), DIALECT);
+        assert_eq!(snapshot_dialect_for(true, false), NAX_FP32_DIALECT);
+        assert_eq!(snapshot_dialect_for(false, false), NON_NAX_DIALECT);
+        assert_eq!(snapshot_dialect_for(false, true), NON_NAX_DIALECT);
         assert_ne!(nax.key, v1.key);
+        assert_ne!(nax_fp32.key, v1.key);
         assert_ne!(non_nax.key, v1.key);
+        assert_ne!(nax.key, nax_fp32.key);
         assert_ne!(nax.key, non_nax.key);
+        assert_ne!(nax_fp32.key, non_nax.key);
 
         let dir = std::env::temp_dir().join(format!("vf-epoch-invalidation-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1221,7 +1240,7 @@ mod tests {
         assert!(scope.present(v1_block.key));
         assert!(scope.present(v1_anchor.key));
 
-        let nax_domain = domain.keys_for_dialect(snapshot_dialect_for(true));
+        let nax_domain = domain.keys_for_dialect(snapshot_dialect_for(true, true));
         let nax_block = nax_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
         let nax_anchor = nax_domain
             .anchor(Some(nax_block.key), SNAPSHOT_BLOCK as u64, &[], &[anchor_feature])
@@ -1229,7 +1248,11 @@ mod tests {
         assert!(!scope.present(nax_block.key));
         assert!(!scope.present(nax_anchor.key));
 
-        let non_nax_domain = domain.keys_for_dialect(snapshot_dialect_for(false));
+        let nax_fp32_domain = domain.keys_for_dialect(snapshot_dialect_for(true, false));
+        let nax_fp32_block = nax_fp32_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
+        assert!(!scope.present(nax_fp32_block.key));
+
+        let non_nax_domain = domain.keys_for_dialect(snapshot_dialect_for(false, false));
         let non_nax_block = non_nax_domain.attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[]).unwrap();
         assert!(!scope.present(non_nax_block.key));
 

@@ -47,6 +47,10 @@ fn main() {
             "native/moss_text.cpp",
             "native/moss_dit.cpp",
             "native/moss_vae.cpp",
+            "native/h3_qwen3vl.cpp",
+            "native/h3_dit.cpp",
+            "native/h3_vae.cpp",
+            "native/h3_image.cpp",
             "native/upscale.cpp",
         ]);
     if env::var_os("CARGO_FEATURE_FLASH_DECODE_EVAL").is_some() {

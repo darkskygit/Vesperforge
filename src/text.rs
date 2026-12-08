@@ -2443,11 +2443,8 @@ impl TextLayout {
             bytes.push(1);
         }
         if let Some(raw) = qsa_override {
-            let value = raw.as_encoded_bytes();
-            if !value.is_empty() {
-                bytes.extend_from_slice(b"qsa_native=");
-                bytes.extend_from_slice(value);
-            }
+            bytes.extend_from_slice(b"qsa_native=");
+            bytes.extend_from_slice(raw.as_encoded_bytes());
         }
         bytes
     }
@@ -5360,6 +5357,12 @@ mod tests {
         // Explicit VESPERFORGE_QSA_NATIVE overrides isolate diagnostic A/B snapshots without
         // altering default snapshot keys when the variable is unset.
         let unset = layout.snapshot_identity_with_qsa_override(Plan::EXACT, true, false, None);
+        let forced_empty = layout.snapshot_identity_with_qsa_override(
+            Plan::EXACT,
+            true,
+            false,
+            Some(std::ffi::OsStr::new("")),
+        );
         let forced_off = layout.snapshot_identity_with_qsa_override(
             Plan::EXACT,
             true,
@@ -5373,7 +5376,9 @@ mod tests {
             Some(std::ffi::OsStr::new("metal")),
         );
         assert_eq!(unset, canonical);
+        assert_ne!(forced_empty, unset);
         assert_ne!(forced_off, unset);
+        assert_ne!(forced_empty, forced_off);
         assert_ne!(forced_metal, unset);
         assert_ne!(forced_off, forced_metal);
         // A last chunk that starts off the 256-token grid has no snapshot point.

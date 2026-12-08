@@ -1,0 +1,407 @@
+// 24-layer 2D ViT-VAE decoder for MiniMax-H3-Image with mandatory 256px
+// Round-Robin spatial tiling, SwiGLU FFN, half-dim 2D RoPE and ImageNet
+// denormalization.
+// Numerical reference: huggingface/diffusers@9e047a04 (Apache-2.0).
+
+#include "h3_vae.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numbers>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace vf::h3 {
+namespace {
+
+Array silu(const Array& x) {
+    return x * mx::sigmoid(x);
+}
+
+Array linear_f32(const Weights& w, const Array& x, const std::string& prefix) {
+    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const auto& wt = w.get(prefix + ".weight");
+    const auto wt32 = wt.dtype() == mx::float32 ? wt : mx::astype(wt, mx::float32);
+    auto y = mx::matmul(x32, mx::transpose(wt32));
+    if (w.has(prefix + ".bias")) {
+        const auto& b = w.get(prefix + ".bias");
+        y = y + (b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    return y;
+}
+
+Array apply_post_quant_conv_1x1(const Weights& w, const Array& flat_hw_c) {
+    if (!w.has("post_quant_conv.weight")) {
+        return flat_hw_c;
+    }
+    const auto& wt = w.get("post_quant_conv.weight");
+    const int out_c = wt.shape(0);
+    const int in_c = wt.shape(1);
+    const auto wt2d = mx::reshape(wt.dtype() == mx::float32 ? wt : mx::astype(wt, mx::float32), {out_c, in_c});
+    auto y = mx::matmul(flat_hw_c, mx::transpose(wt2d));
+    if (w.has("post_quant_conv.bias")) {
+        const auto& b = w.get("post_quant_conv.bias");
+        y = y + (b.dtype() == mx::float32 ? b : mx::astype(b, mx::float32));
+    }
+    return y;
+}
+
+Array apply_partial_2d_rope(const Array& x, const Array& cos, const Array& sin) {
+    // x: [N, H, D], cos/sin: [N, 1, rotary_dim / 2]. Rotates leading rotary_dim channels.
+    const int n = x.shape(0);
+    const int heads = x.shape(1);
+    const int dim = x.shape(2);
+    const int half_rot = cos.shape(2);
+    const int rot_dim = 2 * half_rot;
+
+    const auto x1 = mx::slice(x, {0, 0, 0}, {n, heads, half_rot});
+    const auto x2 = mx::slice(x, {0, 0, half_rot}, {n, heads, rot_dim});
+    const auto r1 = x1 * cos - x2 * sin;
+    const auto r2 = x2 * cos + x1 * sin;
+    if (rot_dim == dim) {
+        return mx::concatenate({r1, r2}, -1);
+    }
+    const auto pass = mx::slice(x, {0, 0, rot_dim}, {n, heads, dim});
+    return mx::concatenate({r1, r2, pass}, -1);
+}
+
+Array sdpa_bidirectional_f32(const Array& q, const Array& k, const Array& v, float scale) {
+    const auto pack = [](const Array& a) {
+        return mx::transpose(mx::expand_dims(a, 0), {0, 2, 1, 3});
+    };
+    const auto y = mx::fast::scaled_dot_product_attention(pack(q), pack(k), pack(v), scale, -1, "");
+    return mx::reshape(mx::transpose(y, {0, 2, 1, 3}), {q.shape(0), q.shape(1) * q.shape(2)});
+}
+
+std::vector<std::filesystem::path> collect_vae_shards(const std::filesystem::path& path) {
+    if (std::filesystem::is_regular_file(path)) {
+        return {path};
+    }
+    if (!std::filesystem::is_directory(path)) {
+        throw std::runtime_error("H3 VAE path does not exist: " + path.string());
+    }
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".safetensors") {
+            files.push_back(entry.path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    if (files.empty()) {
+        throw std::runtime_error("No .safetensors files found in " + path.string());
+    }
+    return files;
+}
+
+// Linear blend along axis (0 = H, 1 = W) matching Diffusers AutoencoderKLMiniMaxH3Image._blend.
+Array blend_tiles_axis(const Array& a, const Array& b, int blend_extent, int axis) {
+    const int dim_a = a.shape(axis);
+    const int dim_b = b.shape(axis);
+    const int ext = std::min({dim_a, dim_b, blend_extent});
+    if (ext <= 0) {
+        return b;
+    }
+
+    std::vector<float> wa_host(static_cast<size_t>(ext));
+    std::vector<float> wb_host(static_cast<size_t>(ext));
+    for (int i = 0; i < ext; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(ext);
+        wa_host[static_cast<size_t>(i)] = 1.0f - t;
+        wb_host[static_cast<size_t>(i)] = t;
+    }
+    const mx::Shape w_shape = axis == 0 ? mx::Shape{ext, 1, 1} : mx::Shape{1, ext, 1};
+    const Array wa(wa_host.data(), w_shape, mx::float32);
+    const Array wb(wb_host.data(), w_shape, mx::float32);
+
+    const int h_a = a.shape(0), w_a = a.shape(1);
+    const int h_b = b.shape(0), w_b = b.shape(1);
+    Array slice_a(0.0f), slice_b(0.0f);
+    if (axis == 0) {
+        slice_a = mx::slice(a, {h_a - ext, 0, 0}, {h_a, w_a, 3});
+        slice_b = mx::slice(b, {0, 0, 0}, {ext, w_b, 3});
+    } else {
+        slice_a = mx::slice(a, {0, w_a - ext, 0}, {h_a, w_a, 3});
+        slice_b = mx::slice(b, {0, 0, 0}, {h_b, ext, 3});
+    }
+    const auto blended = slice_a * wa + slice_b * wb;
+    if (ext == dim_b) {
+        return blended;
+    }
+    const auto rest = axis == 0
+        ? mx::slice(b, {ext, 0, 0}, {h_b, w_b, 3})
+        : mx::slice(b, {0, ext, 0}, {h_b, w_b, 3});
+    return mx::concatenate({blended, rest}, axis);
+}
+
+Array stitch_tiles(const std::vector<std::vector<Array>>& tiles,
+                   const std::vector<int>& height_overlaps,
+                   const std::vector<int>& width_overlaps) {
+    std::vector<Array> result_rows;
+    result_rows.reserve(tiles.size());
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const auto& row = tiles[i];
+        std::vector<Array> result_row;
+        result_row.reserve(row.size());
+        for (size_t j = 0; j < row.size(); ++j) {
+            Array tile = row[j];
+            if (i > 0) {
+                tile = blend_tiles_axis(tiles[i - 1][j], tile, height_overlaps[i - 1], 0);
+            }
+            if (j > 0) {
+                tile = blend_tiles_axis(row[j - 1], tile, width_overlaps[j - 1], 1);
+            }
+            const int th = tile.shape(0);
+            const int tw = tile.shape(1);
+            const int h_end = i + 1 < tiles.size() ? th - height_overlaps[i] : th;
+            const int w_end = j + 1 < row.size() ? tw - width_overlaps[j] : tw;
+            if (h_end != th || w_end != tw) {
+                tile = mx::slice(tile, {0, 0, 0}, {h_end, w_end, 3});
+            }
+            result_row.push_back(std::move(tile));
+        }
+        result_rows.push_back(mx::concatenate(result_row, 1));
+    }
+    return mx::concatenate(result_rows, 0);
+}
+
+} // namespace
+
+Weights load_h3_vae_weights(const std::filesystem::path& path) {
+    Weights weights;
+    for (const auto& shard : collect_vae_shards(path)) {
+        auto [tensors, metadata] = mx::load_safetensors(shard.string());
+        (void)metadata;
+        for (auto& [name, tensor] : tensors) {
+            // Skip 3D encoder and quant_conv weights during text-to-image decoding.
+            if (name.starts_with("encoder.") || name.starts_with("quant_conv.")) {
+                continue;
+            }
+            weights.tensors.emplace(name, std::move(tensor));
+        }
+    }
+    return weights;
+}
+
+std::pair<Array, Array> build_h3_vae_2d_rope(int h_lat, int w_lat, int suffix_tokens,
+                                             int head_dim, double rope_dim_ratio,
+                                             double theta) {
+    const int rotary_dim = static_cast<int>(std::llround(static_cast<double>(head_dim) * rope_dim_ratio));
+    if (rotary_dim <= 0 || rotary_dim > head_dim || rotary_dim % 4 != 0) {
+        throw std::runtime_error("H3 ViT-VAE rotary_dim must be a positive multiple of 4 <= head_dim");
+    }
+    const int half_rot = rotary_dim / 2;
+    const int freqs = half_rot / 2; // 2 axes (h, w)
+    const int n_spatial = h_lat * w_lat;
+    const int n_total = n_spatial + suffix_tokens;
+
+    std::vector<double> inv_freq(static_cast<size_t>(freqs));
+    for (int m = 0; m < freqs; ++m) {
+        const double exponent = static_cast<double>(4 * m) / static_cast<double>(rotary_dim);
+        inv_freq[static_cast<size_t>(m)] = 1.0 / std::pow(theta, exponent);
+    }
+
+    constexpr double two_pi = 2.0 * std::numbers::pi;
+    std::vector<float> cos_host(static_cast<size_t>(n_total * half_rot), 1.0f);
+    std::vector<float> sin_host(static_cast<size_t>(n_total * half_rot), 0.0f);
+
+    int idx = 0;
+    for (int i = 0; i < h_lat; ++i) {
+        const double y = 2.0 * ((static_cast<double>(i) + 0.5) / static_cast<double>(h_lat)) - 1.0;
+        for (int j = 0; j < w_lat; ++j) {
+            const double x = 2.0 * ((static_cast<double>(j) + 0.5) / static_cast<double>(w_lat)) - 1.0;
+            const size_t base = static_cast<size_t>(idx * half_rot);
+            for (int m = 0; m < freqs; ++m) {
+                const double ay = two_pi * y * inv_freq[static_cast<size_t>(m)];
+                const double ax = two_pi * x * inv_freq[static_cast<size_t>(m)];
+                cos_host[base + m] = static_cast<float>(std::cos(ay));
+                sin_host[base + m] = static_cast<float>(std::sin(ay));
+                cos_host[base + freqs + m] = static_cast<float>(std::cos(ax));
+                sin_host[base + freqs + m] = static_cast<float>(std::sin(ax));
+            }
+            ++idx;
+        }
+    }
+    // Suffix tokens [n_spatial .. n_total) keep (0, 0) positions -> cos=1, sin=0.
+    return {
+        Array(cos_host.data(), {n_total, 1, half_rot}, mx::float32),
+        Array(sin_host.data(), {n_total, 1, half_rot}, mx::float32),
+    };
+}
+
+H3TilePlan h3_vae_split_tiles(int length_px, int tile_px, int min_overlap_px, int patch_pixels) {
+    if (length_px <= 0 || tile_px <= 0 || min_overlap_px < 0 || min_overlap_px >= tile_px ||
+        patch_pixels <= 0) {
+        throw std::runtime_error("Invalid H3 VAE tiling geometry");
+    }
+    if (tile_px >= length_px) {
+        return H3TilePlan{{0}, {length_px}, {}};
+    }
+
+    int num_tiles = (length_px + tile_px - 1) / tile_px;
+    while (tile_px * num_tiles - min_overlap_px * (num_tiles - 1) - length_px < 0) {
+        ++num_tiles;
+    }
+
+    std::vector<int> overlaps(static_cast<size_t>(num_tiles - 1), min_overlap_px);
+    int overlap_sum = min_overlap_px * (num_tiles - 1);
+    const int remaining = tile_px * num_tiles - overlap_sum - length_px;
+    const int steps = remaining / patch_pixels;
+    for (int i = 0; i < steps; ++i) {
+        overlaps[static_cast<size_t>(i % (num_tiles - 1))] += patch_pixels;
+    }
+
+    std::vector<int> starts;
+    starts.reserve(static_cast<size_t>(num_tiles));
+    starts.push_back(0);
+    for (int i = 0; i < num_tiles - 1; ++i) {
+        starts.push_back(starts.back() + tile_px - overlaps[static_cast<size_t>(i)]);
+    }
+    return H3TilePlan{std::move(starts), std::vector<int>(static_cast<size_t>(num_tiles), tile_px),
+                      std::move(overlaps)};
+}
+
+Array h3_imagenet_denormalize(const Array& raw_hwc,
+                              std::array<float, 3> mean,
+                              std::array<float, 3> std) {
+    const auto x = raw_hwc.dtype() == mx::float32 ? raw_hwc : mx::astype(raw_hwc, mx::float32);
+    const Array m(mean.data(), {1, 1, 3}, mx::float32);
+    const Array s(std.data(), {1, 1, 3}, mx::float32);
+    return mx::clip(x * s + m, Array(0.0f), Array(1.0f));
+}
+
+Array h3_vae_decode_tile(const Weights& w, const Array& tile_latent, const H3VaeConfig& cfg) {
+    const int c = tile_latent.shape(1);
+    const int h_lat = tile_latent.shape(2);
+    const int w_lat = tile_latent.shape(3);
+    const int n_spatial = h_lat * w_lat;
+
+    // Flatten [1, C, h_lat, w_lat] -> [h_lat * w_lat, C], apply post_quant_conv, then proj_in.
+    auto flat = mx::reshape(
+        mx::transpose(mx::squeeze(tile_latent, 0), {1, 2, 0}), {n_spatial, c});
+    flat = apply_post_quant_conv_1x1(w, flat);
+
+    const auto spatial_tokens = linear_f32(w, flat, "decoder.proj_in");
+
+    // Append required num_registers learned register tokens + 1 zero cls token (matching Diffusers).
+    const auto reg_tokens = mx::reshape(
+        mx::astype(w.get("decoder.register_tokens"), mx::float32),
+        {cfg.num_registers, cfg.hidden_size});
+    const auto cls_token = mx::zeros({1, cfg.hidden_size}, mx::float32);
+    const int suffix_tokens = cfg.num_registers + 1;
+    const int n_total = n_spatial + suffix_tokens;
+    auto x = mx::concatenate({spatial_tokens, reg_tokens, cls_token}, 0);
+
+    const auto [rope_cos, rope_sin] = build_h3_vae_2d_rope(
+        h_lat, w_lat, suffix_tokens, cfg.head_dim, cfg.rope_dim_ratio, cfg.rope_theta);
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const int ffn_inner = cfg.hidden_size * cfg.ffn_mult;
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "decoder.transformer_blocks." + std::to_string(i);
+
+        // Pre-attention affine RMSNorm.
+        const auto h1 = mx::fast::rms_norm(
+            x, mx::astype(w.get(blk + ".norm1.weight"), mx::float32), cfg.norm_eps);
+
+        auto q = mx::reshape(linear_f32(w, h1, blk + ".attn.to_q"), {n_total, cfg.num_heads, cfg.head_dim});
+        auto k = mx::reshape(linear_f32(w, h1, blk + ".attn.to_k"), {n_total, cfg.num_heads, cfg.head_dim});
+        const auto v = mx::reshape(linear_f32(w, h1, blk + ".attn.to_v"), {n_total, cfg.num_heads, cfg.head_dim});
+
+        // Weightless RMSNorm on Q and K (qk_norm_affine=false).
+        q = mx::fast::rms_norm(q, std::nullopt, cfg.norm_eps);
+        k = mx::fast::rms_norm(k, std::nullopt, cfg.norm_eps);
+        q = apply_partial_2d_rope(q, rope_cos, rope_sin);
+        k = apply_partial_2d_rope(k, rope_cos, rope_sin);
+
+        const auto attended = sdpa_bidirectional_f32(q, k, v, attn_scale);
+        auto attn_out = linear_f32(w, attended, blk + ".attn.to_out.0");
+        if (w.has(blk + ".scale1")) {
+            attn_out = attn_out * mx::astype(w.get(blk + ".scale1"), mx::float32);
+        }
+        x = x + attn_out;
+
+        // Pre-FFN affine RMSNorm + Diffusers SwiGLU ([value, gate] split) + scale2.
+        const auto h2 = mx::fast::rms_norm(
+            x, mx::astype(w.get(blk + ".norm2.weight"), mx::float32), cfg.norm_eps);
+        const auto uv = linear_f32(w, h2, blk + ".ff.net.0.proj");
+        const auto val = mx::slice(uv, {0, 0}, {n_total, ffn_inner});
+        const auto gate = mx::slice(uv, {0, ffn_inner}, {n_total, 2 * ffn_inner});
+        auto ff_out = linear_f32(w, val * silu(gate), blk + ".ff.net.2");
+        if (w.has(blk + ".scale2")) {
+            ff_out = ff_out * mx::astype(w.get(blk + ".scale2"), mx::float32);
+        }
+        x = x + ff_out;
+        mx::eval(x);
+    }
+
+    // Required final LayerNorm (decoder.norm_out) -> decoder.proj_out -> drop suffix tokens.
+    const auto nw = mx::astype(w.get("decoder.norm_out.weight"), mx::float32);
+    if (w.has("decoder.norm_out.bias")) {
+        const auto nb = mx::astype(w.get("decoder.norm_out.bias"), mx::float32);
+        x = mx::fast::layer_norm(x, nw, nb, cfg.norm_eps);
+    } else {
+        x = mx::fast::rms_norm(x, nw, cfg.norm_eps);
+    }
+
+    const auto spatial_out = mx::slice(x, {0, 0}, {n_spatial, cfg.hidden_size});
+    const auto patches = linear_f32(w, spatial_out, "decoder.proj_out");
+
+    // Unpatchify [h_lat * w_lat, 3 * p * p] -> [h_lat * p, w_lat * p, 3].
+    const int p = cfg.patch_pixels;
+    auto img = mx::reshape(patches, {h_lat, w_lat, 3, p, p});
+    img = mx::transpose(img, {0, 3, 1, 4, 2});
+    return mx::reshape(img, {h_lat * p, w_lat * p, 3});
+}
+
+Array h3_vae_decode(const Weights& w, const Array& latent, const H3VaeConfig& cfg) {
+    auto z = latent.dtype() == mx::float32 ? latent : mx::astype(latent, mx::float32);
+    const int c = z.shape(1);
+    const int lat_h = z.shape(2);
+    const int lat_w = z.shape(3);
+
+    // 24-channel latents_mean / latents_std denormalization (from config.json or weights).
+    if (c == 24) {
+        const Array std_arr = w.has("latents_std")
+            ? mx::reshape(mx::astype(w.get("latents_std"), mx::float32), {1, c, 1, 1})
+            : Array(cfg.latents_std.data(), {1, 24, 1, 1}, mx::float32);
+        const Array mean_arr = w.has("latents_mean")
+            ? mx::reshape(mx::astype(w.get("latents_mean"), mx::float32), {1, c, 1, 1})
+            : Array(cfg.latents_mean.data(), {1, 24, 1, 1}, mx::float32);
+        z = z * std_arr + mean_arr;
+    }
+
+    const int p = cfg.patch_pixels;
+    const int out_h = lat_h * p;
+    const int out_w = lat_w * p;
+    const auto y_plan = h3_vae_split_tiles(out_h, cfg.tile_px, cfg.overlap_px, p);
+    const auto x_plan = h3_vae_split_tiles(out_w, cfg.tile_px, cfg.overlap_px, p);
+
+    if (y_plan.starts.size() == 1 && x_plan.starts.size() == 1) {
+        const auto raw = h3_vae_decode_tile(w, z, cfg);
+        return h3_imagenet_denormalize(raw, cfg.imagenet_mean, cfg.imagenet_std);
+    }
+
+    std::vector<std::vector<Array>> rows;
+    rows.reserve(y_plan.starts.size());
+    for (size_t yi = 0; yi < y_plan.starts.size(); ++yi) {
+        const int y0 = y_plan.starts[yi] / p;
+        const int y1 = y0 + y_plan.lengths[yi] / p;
+        std::vector<Array> row;
+        row.reserve(x_plan.starts.size());
+        for (size_t xi = 0; xi < x_plan.starts.size(); ++xi) {
+            const int x0 = x_plan.starts[xi] / p;
+            const int x1 = x0 + x_plan.lengths[xi] / p;
+            const auto tile_z = mx::slice(z, {0, 0, y0, x0}, {1, c, y1, x1});
+            auto decoded = h3_vae_decode_tile(w, tile_z, cfg);
+            mx::eval(decoded);
+            row.push_back(std::move(decoded));
+        }
+        rows.push_back(std::move(row));
+    }
+
+    const auto stitched = stitch_tiles(rows, y_plan.overlaps, x_plan.overlaps);
+    return h3_imagenet_denormalize(stitched, cfg.imagenet_mean, cfg.imagenet_std);
+}
+
+} // namespace vf::h3

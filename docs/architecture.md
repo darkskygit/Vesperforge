@@ -26,7 +26,7 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 ## 3. Ragged Cohort Prefill and Multi-Stream Batched MTP Decode
 
 ### Ragged Cohort Prefill (`vf_text_cohort_prefill_p`)
-- **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=128, BK=128`) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`.
+- **Sorted NAX MoE (`seg_nax`)**: Both `GLM-5.3-Flash` (`BM=128, BK=128`) and `Qwen4-35B-A3B` / `Qwen3.8-Flash-Next` (`BM=64/96/128` selected by average expert density, `4/5/6/8-bit` affine including block Hadamard rotated routed experts) build a single counting-sort expert tile schedule per layer and reuse it across `gate_up` and `down_proj`.
 - **Fused HC and Routers**: Multi-stream hyper-connections fold pre/post mixing across adjacent sites in register-resident chains; MoE routers fuse `logits + top-k + normalization` and counting-sort dispatch maps.
 
 ### Concurrent Decode and `2W`-Row Batched MTP
@@ -64,14 +64,19 @@ budget, which defaults to 1024 MiB. `VESPERFORGE_DSV41_WOA8=0` keeps the
 BF16 output weights for comparison. Each packed replacement must preserve
 the original BF16 values and the stock output probe bit for bit.
 
-## 5. Apple M5 Roofline Reference
+## 5. Image Generation Subsystems
+
+- **MOSS-Image (`native/moss*.cpp`, `src/moss*.rs`)**: Dual-stream paired CFG flow-matching denoiser (`BF16`/`FP32`), `Qwen3.5-9B` text conditioning, `FP32` FLUX.2 VAE, `FP32` static LoRA fusion with `0-ULP` pristine restoration, and cooperative block-group yielding for `vesperforge-serve`.
+- **MiniMax-H3-Image (`native/h3_*.{hpp,cpp}`, `src/h3_{cond,image}.rs`)**: Staged sequential memory lifecycle in `vesperforge-image` (unloading each stage and clearing the MLX cache before loading the next): (1) truncated 50-layer `Qwen3-VL-32B` bare-token text encoder skipping `layers.50..63`, `visual.*`, `lm_head` and final norm via `model.safetensors.index.json`, (2) 50-layer single-stream `BF16` DiT with `TokenRefiner`, `Partial-96` 3D MM-RoPE, precomputed and immediately unloaded `AdaLN` projections, and 6-step PDD positive-velocity Euler readout heads (`pdd_proj_out.0..5`), and (3) 24-layer `FP32` 2D ViT-VAE with 256px Round-Robin tiled decoding and ImageNet denormalization.
+
+## 6. Apple M5 Roofline Reference
 
 | Chip | CPU / GPU Cores | Rated Bandwidth | Sustained MLX `1R+1W` | BF16 / Q4 NAX Peak | FP32 (TF32) NAX Peak | Sync Fence Penalty |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Apple M5 Max | 18C / 40C | 614 GB/s | 526 GB/s | 62.9 TFLOP/s | 48.4 TFLOP/s | ~128 µs |
 | Apple M5 Ultra | 30C / 64C | 1.2 TB/s | 980 GB/s | 98.8–99.5 TFLOP/s | 74.0 TFLOP/s | ~172 µs |
 
-## 6. Production Daemon and Subsystem Specifications
+## 7. Production Daemon and Subsystem Specifications
 
 Detailed contracts and wire invariants for the serving daemon and media/context pipelines live alongside this overview:
 
