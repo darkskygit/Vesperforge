@@ -540,31 +540,6 @@ void mla() {
         check(ok, "A4 MLA width=" + std::to_string(width) +
               " hoisted batch bitwise vs singleton lanes over 6 steps");
     }
-    {
-        // C_GLM_NATIVE_KVB: off by default; on, the packed checkpoint weights replace
-        // the BF16 absorb copies (close to them, not bitwise).
-        check(!precision::current().glm_native_kvb(), "A4 native kv_b_proj is off by default");
-        const auto run = [&](bool native) {
-            precision::Context context;
-            context.plan = native ? precision::c_glm_native_kvb : precision::exact;
-            const precision::Scope scope(context);
-            Parameters params;
-            Cache cache(4);
-            const auto x = normal({1, hidden}, 1200);
-            return glm::mla(w, params, 3, x, cache, true, 1, false, true);
-        };
-        const auto before = native_kvb_calls;
-        const auto exact = run(false);
-        const auto packed_out = run(true);
-        mx::eval(exact, packed_out);
-        const float diff = mx::max(mx::abs(mx::astype(exact, mx::float32) - mx::astype(packed_out, mx::float32)))
-                               .item<float>();
-        const float scale = mx::max(mx::abs(mx::astype(exact, mx::float32))).item<float>();
-        check(native_kvb_calls == before + 1, "A4 native kv_b_proj ran under C_GLM_NATIVE_KVB");
-        check(std::isfinite(diff) && diff <= 0.05f * std::max(scale, 1e-3f),
-              "A4 native kv_b_proj within 5% of the dequantized absorb (max |diff| " +
-              std::to_string(diff) + ", max |out| " + std::to_string(scale) + ")");
-    }
 }
 
 } // namespace

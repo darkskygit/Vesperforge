@@ -8,6 +8,7 @@
 // Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1.
 
 #include "metal_kernel.hpp"
+
 #include "deepseek41_profile.hpp"
 #include "text_weights.hpp"
 
@@ -53,7 +54,18 @@ inline float dsv41_load_vec_b2_v16(const device bfloat* x, thread float* xt) {
     return sum;
 }
 
-inline float dsv41_qdot_b2_v16_reg(uchar4 wb, const thread float* xt, float s, float b, float sum) {
+inline float dsv41_qdot_b2_v16_reg(uchar4 wb, const thread float* xt, float s, float b, float sum,
+                                 const threadgroup float4* lut, bool use_lut) {
+    if (use_lut) {
+        float accum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 q = lut[wb[i]];
+            const thread float* xv = xt + 4 * i;
+            accum += xv[0] * q.x + xv[1] * q.y + xv[2] * q.z + xv[3] * q.w;
+        }
+        return s * accum + sum * b;
+    }
     float accum = 0.0f;
     accum += (xt[0]  * (wb[0] & 0x03) + xt[1]  * (wb[0] & 0x0c) +
               xt[2]  * (wb[0] & 0x30) + xt[3]  * (wb[0] & 0xc0));
@@ -84,22 +96,27 @@ inline float dsv41_load_vec_b3_v16(const device bfloat* x, thread float* xt) {
     return sum;
 }
 
-inline float dsv41_qdot_b3_v16_reg(const thread uint8_t* w, const thread float* xt, float s, float b, float sum) {
+inline float dsv41_qdot_b3_v16_reg(const thread uint8_t* w, const thread float* xt, float s, float b,
+                                 float sum, const threadgroup float2* lut, bool use_lut) {
     float accum = 0.0f;
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const thread float* xv = xt + 8 * i;
         const thread uint8_t* wb = w + 3 * i;
-        accum += (wb[0] & 0x07) * xv[0];
-        accum += (wb[0] & 0x38) * xv[1];
+        // Keep both contributions of a code that crosses a byte boundary.
+        const float2 q01 = use_lut ? lut[wb[0] & 63] : float2(wb[0] & 7, wb[0] & 56);
+        const float2 q34 = use_lut ? lut[(wb[1] >> 1) & 63] : float2((wb[1] >> 1) & 7, (wb[1] >> 1) & 56);
+        const float2 q67 = use_lut ? lut[wb[2] >> 2] : float2((wb[2] >> 2) & 7, (wb[2] >> 2) & 56);
+        accum += q01.x * xv[0];
+        accum += q01.y * xv[1];
         accum += (wb[0] & 0xc0) * xv[2];
         accum += (wb[1] & 0x01) * (xv[2] * 256.0f);
-        accum += (wb[1] & 0x0e) * xv[3];
-        accum += (wb[1] & 0x70) * xv[4];
+        accum += (q34.x * 2.0f) * xv[3];
+        accum += (q34.y * 2.0f) * xv[4];
         accum += (wb[1] & 0x80) * xv[5];
         accum += (wb[2] & 0x03) * (xv[5] * 256.0f);
-        accum += (wb[2] & 0x1c) * xv[6];
-        accum += (wb[2] & 0xe0) * xv[7];
+        accum += (q67.x * 4.0f) * xv[6];
+        accum += (q67.y * 4.0f) * xv[7];
     }
     return s * accum + sum * b;
 }
@@ -125,6 +142,19 @@ const int lane = route / TOPK;
 const int sg = int(simdgroup_index_in_threadgroup);
 const int lid = int(thread_index_in_simdgroup);
 const int out_row = int(threadgroup_position_in_grid.x) * (SG * RPS) + sg * RPS;
+threadgroup float4 byte_lut[(USE_LUT && BITS == 2) ? 256 : 1];
+threadgroup float2 lut6[(USE_LUT && BITS == 3) ? 64 : 1];
+if (USE_LUT) {
+    const uint tid = thread_index_in_threadgroup;
+    if (BITS == 2) {
+        for (uint code = tid; code < 256u; code += SG * 32u) {
+            byte_lut[code] = float4(code & 3u, code & 12u, code & 48u, code & 192u);
+        }
+    } else if (tid < 64u) {
+        lut6[tid] = float2(tid & 7u, tid & 56u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
 if (out_row >= N_OUT) return;
 
 const uint exp_id = sidx[route];
@@ -166,8 +196,8 @@ for (int k = 0; k < K_IN; k += 512) {
             if (BITS == 2) {
                 const uchar4 w1b = as_type<uchar4>(*(const device uint32_t*)(w1p + rw_off));
                 const uchar4 w3b = as_type<uchar4>(*(const device uint32_t*)(w3p + rw_off));
-                acc1[r] += dsv41_qdot_b2_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum);
-                acc3[r] += dsv41_qdot_b2_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum);
+                acc1[r] += dsv41_qdot_b2_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum, byte_lut, USE_LUT);
+                acc3[r] += dsv41_qdot_b2_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum, byte_lut, USE_LUT);
             } else {
                 uint8_t w1b[6];
                 uint8_t w3b[6];
@@ -178,8 +208,8 @@ for (int k = 0; k < K_IN; k += 512) {
                     w1b[b] = p1[b];
                     w3b[b] = p3[b];
                 }
-                acc1[r] += dsv41_qdot_b3_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum);
-                acc3[r] += dsv41_qdot_b3_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum);
+                acc1[r] += dsv41_qdot_b3_v16_reg(w1b, xt, float(s1p[rg_off]), float(b1p[rg_off]), sum, lut6, USE_LUT);
+                acc3[r] += dsv41_qdot_b3_v16_reg(w3b, xt, float(s3p[rg_off]), float(b3p[rg_off]), sum, lut6, USE_LUT);
             }
         }
     }
@@ -215,7 +245,8 @@ inline Array project_w13_swiglu_single(const Array& x,
                                        const Array& sorted_idx,
                                        const Array& sorted_w,
                                        int bits,
-                                       float swiglu_limit) {
+                                       float swiglu_limit,
+                                       bool use_lut) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_moe_w13_swiglu",
         {"x", "w1_w", "w1_s", "w1_b", "w3_w", "w3_s", "w3_b", "sidx", "sw", "limit_arr"},
@@ -240,7 +271,7 @@ inline Array project_w13_swiglu_single(const Array& x,
         {mx::bfloat16},
         {static_cast<uint32_t>(tg_x * 32 * sg), 1u, static_cast<uint32_t>(w * topk)},
         {static_cast<uint32_t>(32 * sg), 1u, 1u},
-        {{"BITS", bits}, {"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}},
+        {{"BITS", bits}, {"SG", sg}, {"RPS", rps}, {"TOPK", topk}, {"K_IN", k}, {"N_OUT", n}, {"USE_LUT", use_lut}},
         std::nullopt,
         false,
         {})[0];
@@ -322,6 +353,11 @@ inline std::optional<int> check_layout(const Array& x,
     return q1.bits;
 }
 
+inline bool moe_lut_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_MOE_LUT");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
 // Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..4 by default
 // (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1), matching stock
 // gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit.
@@ -351,7 +387,8 @@ inline std::optional<Array> project_routed(const Array& x,
         profile->projection(weights, k3, x, "dsv41_moe_fused");
     }
     auto wact = project_w13_swiglu_single(x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b,
-                                          sorted_idx, sorted_w, *w13_bits, swiglu_limit);
+                                          sorted_idx, sorted_w, *w13_bits, swiglu_limit,
+                                          moe_lut_enabled());
     return mx::squeeze(decode_expert(weights, wact, sorted_idx, k2), 2);
 }
 

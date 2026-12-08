@@ -1366,6 +1366,48 @@ inline bool qsa_out_gate_qualified(int q_heads) {
     return false;
 }
 
+// Set VESPERFORGE_SDPA_TRANSITION_GUARD=0 to run stock MLX SDPA on the dense
+// transition band for A/B comparison.
+inline bool sdpa_transition_guard_enabled() {
+    const auto* value = std::getenv("VESPERFORGE_SDPA_TRANSITION_GUARD");
+    return !value || std::string_view(value) != "0";
+}
+
+// Guard MLX SDPA on the dense transition band (past < 2051): NAX GPUs force fused SDPA
+// for multi-row half-precision queries, while non-NAX GPUs slice T_q in [9, 64] into
+// T_q <= 8 chunks to avoid the steel_attention cliff.
+inline Array dense_transition_sdpa(const Array& dense_q, const Array& dense_k, const Array& dense_v,
+                                   int past, int dense_rows, float scale) {
+    const int q_heads = dense_q.shape(0);
+    const bool gpu = mx::default_device() == mx::Device::gpu;
+    const bool half = dense_q.dtype() == mx::bfloat16 || dense_q.dtype() == mx::float16;
+    const bool guard = gpu && half && sdpa_transition_guard_enabled();
+    const bool nax = guard && mx::metal::is_nax_available();
+    if (guard && !nax && dense_rows >= 9 && dense_rows <= 64) {
+        constexpr int sdpa_fast_max = 8;
+        std::vector<Array> slices;
+        slices.reserve((dense_rows + sdpa_fast_max - 1) / sdpa_fast_max);
+        for (int start = 0; start < dense_rows; start += sdpa_fast_max) {
+            const int count = std::min(sdpa_fast_max, dense_rows - start);
+            auto q_slice = mx::slice(dense_q, {0, start, 0}, {q_heads, start + count, full_head_dim});
+            auto k_slice = mx::slice(dense_k, {0, 0, 0}, {kv_heads, past + start + count, full_head_dim});
+            auto v_slice = mx::slice(dense_v, {0, 0, 0}, {kv_heads, past + start + count, full_head_dim});
+            auto part = mx::fast::scaled_dot_product_attention(
+                mx::expand_dims(q_slice, 0), mx::expand_dims(k_slice, 0),
+                mx::expand_dims(v_slice, 0), scale, -1, count == 1 ? "" : "causal",
+                {}, {}, false);
+            slices.push_back(mx::transpose(mx::squeeze(part, 0), {1, 0, 2}));
+        }
+        return slices.size() == 1 ? std::move(slices.front()) : mx::concatenate(std::move(slices), 0);
+    }
+    const bool force_fused = nax && dense_rows > 1;
+    auto out = mx::fast::scaled_dot_product_attention(
+        mx::expand_dims(dense_q, 0), mx::expand_dims(dense_k, 0),
+        mx::expand_dims(dense_v, 0), scale, -1, dense_rows == 1 ? "" : "causal",
+        {}, {}, force_fused);
+    return mx::transpose(mx::squeeze(out, 0), {1, 0, 2});
+}
+
 inline Array full_attention_state(const Weights& weights, const std::string& prefix,
                                   const FullInputs& input, const Array& positions,
                                   AttentionCache& cache, const RotaryEmbedding& rotary,
@@ -1442,10 +1484,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
                                      {1, 0, 2});
         auto dense_k = mx::slice(k, {0, 0, 0}, {kv_heads, past + dense_rows, full_head_dim});
         auto dense_v = mx::slice(v, {0, 0, 0}, {kv_heads, past + dense_rows, full_head_dim});
-        auto out = mx::fast::scaled_dot_product_attention(
-            mx::expand_dims(dense_q, 0), mx::expand_dims(dense_k, 0),
-            mx::expand_dims(dense_v, 0), scale, -1, dense_rows == 1 ? "" : "causal");
-        outputs.push_back(mx::transpose(mx::squeeze(out, 0), {1, 0, 2}));
+        outputs.push_back(dense_transition_sdpa(dense_q, dense_k, dense_v, past, dense_rows, scale));
     }
     if (dense_rows < rows) {
         auto index_q = mx::slice(index_proj, {dense_rows, 0, 0}, {rows, index_heads, index_head_dim});

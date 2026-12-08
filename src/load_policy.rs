@@ -27,6 +27,9 @@ const HOST_RESERVE_BYTES: u64 = 16 * GIB;
 pub const GLM_CACHE_LIMIT_BYTES: u64 = 2 * GIB;
 /// MLX buffer-cache limit for the other text families outside the Flash batch pool.
 pub const TEXT_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
+/// MLX buffer-cache limits for DeepSeek prefill and decode, respectively.
+pub const DEEPSEEK41_PREFILL_CACHE_BYTES: u64 = 3 * GIB / 2;
+pub const DEEPSEEK41_DECODE_CACHE_BYTES: u64 = GIB;
 /// Wired budgets (GiB, best first) for GLM with its NextN head loaded.
 pub const GLM_NEXTN_WIRED_GIB: &[u64] = &[192, 188, 184];
 /// Wired budgets (GiB, best first) for GLM without NextN.
@@ -267,7 +270,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
             glm_sparse_nax: false,
             load: ModelLoad::Plain,
             wired_candidates_gib: &[],
-            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+            cache_limit_bytes: Some(DEEPSEEK41_PREFILL_CACHE_BYTES),
         };
     }
     let auto = input.precision == PrecisionMode::Auto && !env.candidate_plan;
@@ -478,11 +481,24 @@ pub fn deepseek41_lane_memory_with_copy(
     }
 }
 
-/// Set VESPERFORGE_DSV41_ENGRAM_CACHE_MIB to change the shared Clock budget from 1024 MiB.
+fn deepseek41_default_engram_cache_bytes(weights: u64, working_set: u64) -> u64 {
+    // Keep the full 1 GiB shared Clock cache whenever at least HOST_RESERVE_BYTES (16 GiB)
+    // of the recommended Metal working set remains above the conservative unpacked trunk.
+    if working_set > 0 && working_set.saturating_sub(weights) < HOST_RESERVE_BYTES {
+        256 << 20
+    } else {
+        crate::engram_stream::RowTableReader::DEFAULT_CACHE_BYTES
+    }
+}
+
+/// VESPERFORGE_DSV41_ENGRAM_CACHE_MIB overrides the adaptive shared Clock budget.
 pub fn deepseek41_engram_cache_bytes(manifest: &crate::deepseek41_loader::DeepSeek41Manifest) -> u64 {
     std::env::var("VESPERFORGE_DSV41_ENGRAM_CACHE_MIB").ok()
         .and_then(|v| v.parse::<u64>().ok()).and_then(|v| v.checked_mul(1 << 20))
-        .unwrap_or(crate::engram_stream::RowTableReader::DEFAULT_CACHE_BYTES)
+        .unwrap_or_else(|| {
+            let working_set = crate::bench_memory::wired_limits().map_or(0, |limits| limits[0]);
+            deepseek41_default_engram_cache_bytes(manifest.resident_bytes(false), working_set)
+        })
         .min(manifest.streamable_table_bytes().disk.saturating_mul(2))
 }
 
@@ -781,6 +797,19 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_load_defaults_and_engram_headroom() {
+        let checkpoint = Checkpoint { deepseek41: true, ..Checkpoint::default() };
+        for entry in [Entry::Prompt, Entry::Batch { streams: 4 }, Entry::Serve] {
+            let policy = resolve(&input(entry), &checkpoint, &EnvKnobs::default());
+            assert_eq!(policy.cache_limit_bytes, Some(1536 << 20));
+        }
+        assert_eq!(deepseek41_default_engram_cache_bytes(200 * GIB, 240_000 << 20), GIB);
+        assert_eq!(deepseek41_default_engram_cache_bytes(240 * GIB, 256 * GIB), GIB);
+        assert_eq!(deepseek41_default_engram_cache_bytes(240 * GIB + 1, 256 * GIB), 256 << 20);
+        assert_eq!(deepseek41_default_engram_cache_bytes(200 * GIB, 0), GIB);
+    }
+
+    #[test]
     fn deepseek41_lane_memory_matches_execution_geometry() {
         let make_cfg = |layers: usize| -> crate::deepseek41_loader::DeepSeek41Config {
             serde_json::from_value(serde_json::json!({
@@ -813,12 +842,13 @@ mod tests {
         let prod = deepseek41_lane_memory(&make_cfg(40), false);
         assert_eq!(prod.per_token, 890);
         assert_eq!(prod.forward_workspace_peak_bytes(1), 579_584);
-        assert_eq!(prod.forward_workspace_peak_bytes(2048), 2048 * 579_584);
+        assert_eq!(prod.forward_workspace_peak_bytes(1024), 1024 * 579_584);
+        assert_eq!(prod.forward_workspace_peak_bytes(2048), 1024 * 579_584);
         let cone = deepseek41_lane_memory(&make_cfg(40), true);
-        assert_eq!(cone.base - prod.base, 193_242_816);
+        assert_eq!(cone.base - prod.base, 151_283_392);
         assert_eq!(deepseek41_lane_memory(&make_cfg(4), true).base - mini.base, 146_784);
         for tokens in [17, 512, 1024, 2048, 2541, 2668, 8192] {
-            assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(2048) * 579_584);
+            assert_eq!(cone.forward_workspace_peak_bytes(tokens), tokens.min(1024) * 579_584);
             assert_eq!(cone.forward_workspace_peak_bytes(tokens), prod.forward_workspace_peak_bytes(tokens));
         }
         assert_eq!(deepseek41_host_reserve(240 * GIB), HOST_RESERVE_BYTES);

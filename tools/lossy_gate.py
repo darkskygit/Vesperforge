@@ -27,6 +27,7 @@ import math
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 # Bit ranges of Plan(u32), kept in sync with src/precision.rs.
 C_MASK = 0x0000_00FF
@@ -278,10 +279,42 @@ def receipt(plan, lossy_class, records, suite_bytes=None, required=STAGES):
 def run_probes(binary, model, plan, probes, extra=()):
     command = [str(binary), "--model", str(model), "--plan", str(plan), *extra]
     payload = "".join(json.dumps(p) + "\n" for p in probes)
-    done = subprocess.run(command, input=payload, capture_output=True, text=True, check=False)
-    if done.returncode != 0:
-        raise RuntimeError(f"{binary} failed with {done.returncode}: {done.stderr.strip()[-2000:]}")
-    return [json.loads(line) for line in done.stdout.splitlines() if line.strip()]
+    stderr_lines = []
+    with subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        def _drain_stderr():
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+        def _feed_stdin():
+            assert proc.stdin is not None
+            try:
+                proc.stdin.write(payload)
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        in_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        err_thread.start()
+        in_thread.start()
+        assert proc.stdout is not None
+        stdout = proc.stdout.read()
+        proc.wait()
+        in_thread.join()
+        err_thread.join()
+        returncode = proc.returncode
+    if returncode != 0:
+        raise RuntimeError(f"{binary} failed with {returncode}: {''.join(stderr_lines).strip()[-2000:]}")
+    return [json.loads(line) for line in stdout.splitlines() if line.strip()]
 
 
 def write_json(path, value):

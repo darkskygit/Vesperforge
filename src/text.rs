@@ -34,11 +34,11 @@ use crate::{
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 const PREFILL_CHUNK: usize = 256;
-const DEEPSEEK_PREFILL_CHUNK: usize = 2048;
+const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
 /// Version of the DeepSeek prefill that shapes snapshot state. Version 1 could store state of
 /// shared `exact` chunks under the canonical keys. Raise it when equal keys would mix state
-/// from different prefill arithmetic.
-const DEEPSEEK_PREFILL_VERSION: u8 = 2;
+/// from different prefill arithmetic or chunk geometry.
+const DEEPSEEK_PREFILL_VERSION: u8 = 3;
 
 pub(crate) fn deepseek41_prefill_rows(config: &crate::deepseek41_loader::DeepSeek41Config) -> usize {
     if config.num_hidden_layers == 4 { SNAPSHOT_BLOCK } else { DEEPSEEK_PREFILL_CHUNK }
@@ -100,6 +100,28 @@ impl PrefillChunks {
             Self::Full(width) => start + width,
         }
         .min(len)
+    }
+
+    fn remaining_chunks(self, cursor: usize, len: usize) -> usize {
+        if cursor >= len {
+            return 0;
+        }
+        match self {
+            Self::Full(width) => (len - cursor).div_ceil(width.max(1)),
+            Self::Bounded(_) => {
+                let mut at = cursor;
+                let mut count = 0;
+                while at < len {
+                    let next = self.end(at, len);
+                    if next <= at {
+                        break;
+                    }
+                    at = next;
+                    count += 1;
+                }
+                count
+            }
+        }
     }
 }
 
@@ -479,13 +501,13 @@ unsafe extern "C" fn deepseek_engram_read(
                 (history[i] >= 0 && images[i] == 0).then_some(history[i] as u32)
             });
             rows.extend(engram.hash(table as usize, tokens, history));
-            if table == 0 && lane.next_rows > 0 {
+            if lane.next_rows > 0 {
                 for &token in &tokens[tokens.len().saturating_sub(3)..] {
                     history.rotate_left(1);
-                    history[2] = Some(token);
+                    history[2] = (token != crate::deepseek41_engram::IMAGE_ID).then_some(token);
                 }
                 let next = unsafe { std::slice::from_raw_parts(lane.next_tokens, lane.next_rows) };
-                next_rows.extend(engram.hash(0, next, history));
+                next_rows.extend(engram.hash(table as usize, next, history));
             }
         }
         let fetched = engram.rows.fetch_rows_ordered(table, generation, &rows)?;
@@ -503,7 +525,7 @@ unsafe extern "C" fn deepseek_engram_read(
         }
         if !next_rows.is_empty() {
             let next = generation + 1;
-            engram.rows.prefetch_deferred(0, next, &next_rows)?;
+            engram.rows.prefetch_deferred(table, next, &next_rows)?;
         }
         Ok(())
     });
@@ -531,7 +553,10 @@ unsafe extern "C" fn deepseek_engram_read(
 unsafe extern "C" fn deepseek_engram_start_deferred(reader: *const c_void) -> bool {
     let engram = unsafe { &*reader.cast::<DeepSeekEngram>() };
     let generation = engram.generation.load(Ordering::Relaxed) + 1;
-    match std::panic::catch_unwind(|| engram.rows.start_deferred(0, generation)) {
+    match std::panic::catch_unwind(|| {
+        engram.rows.start_deferred(0, generation)?;
+        engram.rows.start_deferred(1, generation)
+    }) {
         Ok(Ok(())) => true,
         _ => {
             engram.cancel();
@@ -687,7 +712,7 @@ impl TextModel {
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
-            ModelKind::DeepSeek41 => (1, 8192, DEEPSEEK_PREFILL_CHUNK),
+            ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
             ModelKind::Glm53 => {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
                 ((4096 / seg).max(1), 4096, seg)
@@ -716,9 +741,12 @@ impl TextModel {
             .unwrap_or(0);
         self.maybe_evict_resident_tables(false, projected_tokens)?;
         let layout = if self.kind == ModelKind::DeepSeek41 {
-            pending.iter().enumerate().map(|(lane, p)| {
-                (lane, p.deepseek_chunk(p.cursor))
-            }).collect()
+            let mut layout = deepseek_cohort_layout(&pending);
+            // Keep DeepSeek multi-lane calls in a stable session order across round-robin
+            // scheduler rotations so dual-table Engram lookahead (`pending.rows == rows`)
+            // and ConeCohort lane identity stay aligned on every steady-state chunk.
+            layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
+            layout
         } else if matches!(
             self.kind(),
             ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53
@@ -2059,6 +2087,11 @@ impl TextModel {
         self.kind
     }
 
+    /// Whether this model family maintains recurrent GDN/KDA state tracked by `state_probe_*`.
+    pub fn has_recurrent_state(&self) -> bool {
+        self.kind != ModelKind::DeepSeek41
+    }
+
     /// Return whether this checkpoint uses the Flash batch and cohort paths.
     pub fn is_flash_next(&self) -> bool {
         matches!(self.kind, ModelKind::FlashNext | ModelKind::Qwen4Moe35B)
@@ -2767,6 +2800,48 @@ fn longest_remaining_layout(
     layout
 }
 
+/// Bounded whole-chunk right-alignment for DeepSeek-V4.1 cohort prefill.
+///
+/// Advances only the lanes with the maximum remaining canonical chunk count
+/// (measured to `tokens.len()`, never `stop`, so snapshot holds do not hide the
+/// final tail) while the prompt spread stays within `max(4096, min_rem / 2)`.
+/// Every lane keeps its canonical 1024-token (`SNAPSHOT_BLOCK`-aligned) chunk
+/// grid, nearby prompts finish on the same final cohort step with zero stagger,
+/// and bimodal mixes fall back to advancing every lane so short requests do not
+/// starve behind long prompts.
+fn deepseek_cohort_layout(pending: &[&TextPrefill]) -> Vec<(usize, std::ops::Range<usize>)> {
+    if pending.len() >= 2
+        && pending
+            .iter()
+            .all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= DEEPSEEK_PREFILL_CHUNK))
+    {
+        let mut min_rem = usize::MAX;
+        let mut max_rem = 0usize;
+        for p in pending {
+            let rem = p.tokens.len().saturating_sub(p.cursor);
+            min_rem = min_rem.min(rem);
+            max_rem = max_rem.max(rem);
+        }
+        let align_window = 4096usize.max(min_rem / 2);
+        if max_rem > min_rem && max_rem - min_rem <= align_window {
+            let chunks: Vec<usize> = pending
+                .iter()
+                .map(|p| p.schedule.remaining_chunks(p.cursor, p.tokens.len()))
+                .collect();
+            let max_chunks = chunks.iter().copied().max().unwrap_or(0);
+            if chunks.iter().any(|&c| c < max_chunks) {
+                return pending
+                    .iter()
+                    .enumerate()
+                    .filter(|&(lane, _)| chunks[lane] == max_chunks)
+                    .map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor)))
+                    .collect();
+            }
+        }
+    }
+    pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor))).collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForwardMode {
     Prefill,
@@ -2980,6 +3055,35 @@ impl TextSession<'_> {
         native_call(|err, cap| unsafe {
             vf_text_session_state_probe(self.native.as_ptr(), 2, 0, &mut unused, err, cap)
         })
+    }
+
+    /// Prefill `token_ids` while capturing the final readout logits in `slot` (0 exact, 1 cand).
+    pub fn prefill_capture(&mut self, token_ids: &[u32], slot: i32) -> Result<u32, TextError> {
+        self.capture_scores(slot)?;
+        let res = self.prefill(token_ids);
+        let _ = self.capture_scores(-1);
+        res.map(|out| out.token_id)
+    }
+
+    /// Decode `token` greedily while capturing the readout logits in `slot` (0 exact, 1 cand).
+    pub fn decode_greedy_capture(&mut self, token: u32, slot: i32) -> Result<u32, TextError> {
+        self.capture_scores(slot)?;
+        let res = self.decode_greedy(token);
+        let _ = self.capture_scores(-1);
+        res
+    }
+
+    /// Compare `exact` (slot 0) against `cand` (slot 1) on the device and release both captures.
+    pub fn compare_captured(
+        exact: &mut Self, cand: &mut Self, target: Option<u32>,
+    ) -> Result<DualStats, TextError> {
+        let mut stats = DualStats::default();
+        native_call(|err, cap| unsafe {
+            vf_text_sessions_compare(
+                exact.native.as_ptr(), cand.native.as_ptr(), target.unwrap_or(u32::MAX), &mut stats, err, cap,
+            )
+        })?;
+        Ok(stats)
     }
 
     fn capture_scores(&mut self, slot: i32) -> Result<(), TextError> {
@@ -4943,6 +5047,10 @@ unsafe extern "C" {
     fn vf_text_session_compare(
         session: *mut c_void, target: u32, out: *mut DualStats, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_text_sessions_compare(
+        exact: *mut c_void, cand: *mut c_void, target: u32, out: *mut DualStats,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_text_session_state_probe(
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
@@ -5398,6 +5506,85 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_cohort_right_aligns_nearby_prompts_and_protects_bimodal_and_snapshot_stops() {
+        // Real 200K natural prompt lengths: 196, 197, 195, 195 canonical 1024-token chunks.
+        let lens = [199_752usize, 200_879, 198_822, 199_484];
+        let mut prompts: Vec<_> = lens.iter().map(|&len| TextPrefill {
+            schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            cursor: 0,
+            next_position: len as i32,
+            stop: Some((len / DEEPSEEK_PREFILL_CHUNK) * DEEPSEEK_PREFILL_CHUNK),
+        }).collect();
+        let mut steps = Vec::new();
+        while prompts.iter().any(|p| p.cursor < p.tokens.len()) {
+            let pending: Vec<_> = prompts.iter().collect();
+            let layout = deepseek_cohort_layout(&pending);
+            for &(lane, ref range) in &layout {
+                // Every chunk starts on the canonical 1024-token (and SNAPSHOT_BLOCK) grid.
+                assert_eq!(range.start % DEEPSEEK_PREFILL_CHUNK, 0);
+                prompts[lane].cursor = range.end;
+                if prompts[lane].stop == Some(range.end) {
+                    prompts[lane].stop = None;
+                }
+            }
+            steps.push(layout);
+        }
+        assert_eq!(steps.len(), 197);
+        assert_eq!(steps[0].iter().map(|(l, _)| *l).collect::<Vec<_>>(), [1]);
+        assert_eq!(steps[1].iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1]);
+        assert!(steps[2..196].iter().all(|s| s.len() == 4 && s.iter().all(|(_, r)| r.len() == 1024)));
+        // All four unequal lanes emit their final tail in the exact same step.
+        let last = steps.last().unwrap();
+        assert_eq!(last.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(last.iter().map(|(_, r)| r.len()).collect::<Vec<_>>(), [72, 175, 166, 828]);
+
+        // Bimodal mix (512 vs 200K): spread exceeds max(4096, min_rem/2), so the short
+        // request advances immediately instead of starving behind the 200K prompt.
+        let bimodal = [
+            TextPrefill {
+                schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+                tokens: vec![0; 512],
+                positions: Vec::new(),
+                cursor: 0,
+                next_position: 512,
+                stop: None,
+            },
+            TextPrefill {
+                schedule: PrefillChunks::Full(DEEPSEEK_PREFILL_CHUNK),
+                tokens: vec![0; 200_000],
+                positions: Vec::new(),
+                cursor: 0,
+                next_position: 200_000,
+                stop: None,
+            },
+        ];
+        let pending: Vec<_> = bimodal.iter().collect();
+        let first = deepseek_cohort_layout(&pending);
+        assert_eq!(first, vec![(0, 0..512), (1, 0..1024)]);
+
+        // Small synthetic fixtures (`width < DEEPSEEK_PREFILL_CHUNK`) keep advancing every lane
+        // on the first cohort call, matching `flash_cohort_tail_layout`'s `>= 1024` gate.
+        let synthetic: Vec<_> = [257usize, 256, 255, 254]
+            .iter()
+            .map(|&len| TextPrefill {
+                schedule: PrefillChunks::Full(SNAPSHOT_BLOCK),
+                tokens: vec![0; len],
+                positions: Vec::new(),
+                cursor: 0,
+                next_position: len as i32,
+                stop: None,
+            })
+            .collect();
+        let pending_syn: Vec<_> = synthetic.iter().collect();
+        assert_eq!(
+            deepseek_cohort_layout(&pending_syn),
+            vec![(0, 0..256), (1, 0..256), (2, 0..255), (3, 0..254)]
+        );
+    }
+
+    #[test]
     fn layout_identity_marks_ragged_state_and_keeps_canonical_bytes() {
         let layout = TextLayout {
             kind: ModelKind::Qwen4Moe35B,
@@ -5432,7 +5619,11 @@ mod tests {
         // Only DeepSeek identities carry a prefill version. State that an earlier version stored
         // without the version byte never matches a canonical or ragged key.
         let deepseek = TextLayout { kind: ModelKind::DeepSeek41, ..layout };
-        let legacy = [canonical.clone(), [&canonical[..], &[1]].concat()];
+        let legacy = [
+            canonical.clone(),
+            [&canonical[..], &[1]].concat(),
+            [&canonical[..], &[2]].concat(),
+        ];
         let weights = [7; 32];
         for ragged in [false, true] {
             let identity = deepseek.snapshot_identity(Plan::EXACT, true, ragged);

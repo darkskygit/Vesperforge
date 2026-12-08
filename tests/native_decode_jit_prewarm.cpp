@@ -463,7 +463,6 @@ void test_glm_mtp_dual_row_sparse_prewarm() {
     const auto saved_prefill_select = glm_prefill_select::calls;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
-    const auto saved_kvb = glm53::native_kvb_calls;
     const auto saved_dense = dense_stock_m4_projection_calls;
     const auto saved_kda = glm_kda_decode::counts;
     const auto saved_hoisted = glm53::mla_hoisted_layers;
@@ -499,7 +498,6 @@ void test_glm_mtp_dual_row_sparse_prewarm() {
     check(glm_proj::counts.probes == saved_proj.probes &&
               glm_proj::counts.probe_failures == saved_proj.probe_failures,
           "glm_proj::counts mutated by prewarm_pair");
-    check(glm53::native_kvb_calls == saved_kvb, "native_kvb_calls mutated by prewarm_pair");
     check(dense_stock_m4_projection_calls == saved_dense,
           "dense_stock_m4_projection_calls mutated by prewarm_pair");
     check(glm_kda_decode::counts.probes == saved_kda.probes &&

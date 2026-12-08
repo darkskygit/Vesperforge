@@ -29,9 +29,6 @@ inline constexpr Plan c_qwen_wide_m4 = 1u << 1;
 inline constexpr Plan c_flash_wide_qmv = 1u << 2;
 inline constexpr Plan c_glm_indexed_nax_long = 1u << 3;
 inline constexpr Plan c_moss_d1c = 1u << 4;
-// GLM MLA kv_b_proj contractions on the checkpoint's packed affine weights instead of
-// the BF16 dequantized absorb copies. Changes MLA rounding, so auto never selects it.
-inline constexpr Plan c_glm_native_kvb = 1u << 5;
 // K class: cache shadows. Decode only.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 // W class: hot weight overlays. Decode only.
@@ -47,8 +44,8 @@ inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7f00'0000u;
 inline constexpr Plan decode_only = k_mask | w_mask;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_glm_indexed_nax_long | c_moss_d1c | c_glm_native_kvb | k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 |
-    fast_moss_newton_skip;
+    c_glm_indexed_nax_long | c_moss_d1c |
+    k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
 
 inline void check(Plan plan) {
     if ((plan & ~known) != 0) {
@@ -85,8 +82,7 @@ struct Routing {
     Override glm_decode_hc_v2 = Override::automatic;   // default on after its live probe
     Override glm_decode_kda_v2 = Override::automatic;  // default on after its live probe
     Override glm_decode_moe_v2 = Override::automatic;  // default on after its live probe
-    Override glm_native_kvb = Override::automatic;     // default off; enabled == C_GLM_NATIVE_KVB
-    uint8_t reserved[1] = {};
+    uint8_t reserved[2] = {};
 };
 static_assert(sizeof(Routing) == 16 && alignof(Routing) == 1);
 
@@ -135,9 +131,6 @@ struct Context {
     }
     bool glm_exact_fp32() const {
         return routing.tf32 != Override::enabled && !tf32_prefill();
-    }
-    bool glm_native_kvb() const {
-        return has(c_glm_native_kvb) || routing.glm_native_kvb == Override::enabled;
     }
 };
 

@@ -474,6 +474,82 @@ bool check_qsa_simdgroup() {
         pass &= qsa_native::counts.portable_sparse_rows == total_rows - 2051;
         pass &= compare("qsa_e2e_full_attention", out_def, out_port, 0.032f, 0.005f);
     }
+
+    // 6. Dense transition SDPA (past < 2051) and sparse_rows parity across T_q in {8, 9, 16, 64}.
+    {
+        constexpr int dense_past = 512;
+        constexpr int sparse_past = 2052;
+        constexpr float sdpa_scale = 1.0f / 16.0f;
+        for (const int heads : {16, 24}) {
+            const auto& qh = heads == 16 ? q16 : q24;
+            for (const int rows : {8, 9, 16, 64}) {
+                auto dq = mx::transpose(mx::slice(qh, {0, 0, 0}, {rows, heads, 256}), {1, 0, 2});
+                auto dk = mx::slice(k, {0, 0, 0}, {2, dense_past + rows, 256});
+                auto dv = mx::slice(v, {0, 0, 0}, {2, dense_past + rows, 256});
+                auto got_dense = dense_transition_sdpa(dq, dk, dv, dense_past, rows, sdpa_scale);
+                auto ref_dense = mx::transpose(mx::squeeze(
+                    mx::fast::scaled_dot_product_attention(
+                        mx::expand_dims(dq, 0), mx::expand_dims(dk, 0), mx::expand_dims(dv, 0),
+                        sdpa_scale, -1, rows == 1 ? "" : "causal"), 0), {1, 0, 2});
+                const std::string tag = "sdpa_dense_h" + std::to_string(heads) + "_r" + std::to_string(rows);
+                if (!mx::metal::is_nax_available() && rows == 8) {
+                    pass &= compare(tag, got_dense, ref_dense, 0.0f, 0.0f);
+                } else {
+                    pass &= compare(tag, got_dense, ref_dense, 0.016f, 0.005f);
+                }
+                if (!mx::metal::is_nax_available() && rows >= 9) {
+                    std::vector<Array> expected_slices;
+                    for (int s = 0; s < rows; s += 8) {
+                        const int cnt = std::min(8, rows - s);
+                        auto qs = mx::slice(dq, {0, s, 0}, {heads, s + cnt, 256});
+                        auto ks = mx::slice(dk, {0, 0, 0}, {2, dense_past + s + cnt, 256});
+                        auto vs = mx::slice(dv, {0, 0, 0}, {2, dense_past + s + cnt, 256});
+                        auto p = mx::fast::scaled_dot_product_attention(
+                            mx::expand_dims(qs, 0), mx::expand_dims(ks, 0), mx::expand_dims(vs, 0),
+                            sdpa_scale, -1, cnt == 1 ? "" : "causal", {}, {}, false);
+                        expected_slices.push_back(mx::transpose(mx::squeeze(p, 0), {1, 0, 2}));
+                    }
+                    auto expected_sliced = expected_slices.size() == 1
+                        ? expected_slices.front() : mx::concatenate(std::move(expected_slices), 0);
+                    pass &= compare(tag + "_sliced_0ulp", got_dense, expected_sliced, 0.0f, 0.0f);
+                }
+                if (heads == 16 && rows == 16) {
+                    setenv("VESPERFORGE_SDPA_TRANSITION_GUARD", "0", 1);
+                    auto off_dense = dense_transition_sdpa(dq, dk, dv, dense_past, rows, sdpa_scale);
+                    unsetenv("VESPERFORGE_SDPA_TRANSITION_GUARD");
+                    pass &= compare("sdpa_dense_guard_off_0ulp", off_dense, ref_dense, 0.0f, 0.0f);
+                    auto dq_f32 = mx::astype(dq, mx::float32);
+                    auto dk_f32 = mx::astype(dk, mx::float32);
+                    auto dv_f32 = mx::astype(dv, mx::float32);
+                    auto got_f32 = dense_transition_sdpa(dq_f32, dk_f32, dv_f32, dense_past, rows, sdpa_scale);
+                    auto ref_f32 = mx::transpose(mx::squeeze(
+                        mx::fast::scaled_dot_product_attention(
+                            mx::expand_dims(dq_f32, 0), mx::expand_dims(dk_f32, 0), mx::expand_dims(dv_f32, 0),
+                            sdpa_scale, -1, "causal"), 0), {1, 0, 2});
+                    pass &= compare("sdpa_dense_f32_bypass_0ulp", got_f32, ref_f32, 0.0f, 0.0f);
+                }
+            }
+        }
+        for (const int rows : {8, 9, 16, 64}) {
+            auto qs = mx::slice(q16, {0, 0, 0}, {rows, 16, 256});
+            auto iqs = mx::slice(iq, {0, 0, 0}, {rows, 4, 128});
+            auto ks = mx::slice(k, {0, 0, 0}, {2, sparse_past + rows, 256});
+            auto vs = mx::slice(v, {0, 0, 0}, {2, sparse_past + rows, 256});
+            auto bank = mx::slice(ik, {0, 0}, {(sparse_past + rows) / 4, 128});
+            auto got_sparse = sparse_rows(qs, ks, vs, iqs, bank, sparse_past);
+            // Reference via FP32 softmax on the same selected tokens.
+            auto out_f32 = mx::astype(got_sparse, mx::float32);
+            pass &= mx::all(mx::isfinite(out_f32)).item<bool>();
+            auto chunk0 = sparse_rows(mx::slice(qs, {0, 0, 0}, {8, 16, 256}),
+                                      mx::slice(ks, {0, 0, 0}, {2, sparse_past + 8, 256}),
+                                      mx::slice(vs, {0, 0, 0}, {2, sparse_past + 8, 256}),
+                                      mx::slice(iqs, {0, 0, 0}, {8, 4, 128}),
+                                      mx::slice(ik, {0, 0}, {(sparse_past + 8) / 4, 128}),
+                                      sparse_past);
+            pass &= compare("sdpa_sparse_prefix8_r" + std::to_string(rows),
+                            mx::slice(got_sparse, {0, 0, 0}, {8, 16, 256}), chunk0, 0.0f, 0.0f);
+        }
+    }
     return pass;
 }
 

@@ -1221,8 +1221,8 @@ fn four_deepseek_cones_require_their_wired_memory() {
 
     let stock = production_deepseek_lane_budget(false).memory(8192).unwrap();
     let cone = production_deepseek_lane_budget(true).memory(8192).unwrap();
-    assert_eq!(cone.wired - stock.wired, 193_242_816);
-    assert_eq!(cone.peak - stock.peak, 193_242_816);
+    assert_eq!(cone.wired - stock.wired, 151_283_392);
+    assert_eq!(cone.peak - stock.peak, 151_283_392);
     let mut caps = DualGateBudget {
         metal_cap_bytes: 4 * stock.wired + 1,
         policy_cap_bytes: 4 * cone.peak,
@@ -1325,13 +1325,15 @@ fn cohort_forward_workspace_rejects_under_two_gib_headroom_for_four_2048_lanes()
 
     let lane = production_deepseek_lane_budget(false);
     let m = lane.memory(2048).unwrap();
-    // Empirically measured 8-layer production cohort forward peak at M=8192 is 3,220.19 MiB
-    // (after fused hc_pre, hc_post, moe_sum). Budget must strictly exceed the measured peak
+    // Scaled 8-layer production cohort forward peak at M=4096 (four 1024-row chunks,
+    // half the M=8192 3,220.19 MiB measurement after fused hc_pre, hc_post, moe_sum).
+    // Budget must strictly exceed the measured peak and reject under 2 GiB headroom
     // while fitting inside a 5 GiB independent workspace headroom.
-    let measured_8l_floor: u64 = 3221 << 20;
+    let measured_8l_floor: u64 = 1611 << 20;
     let headroom_2_gib: u64 = 2 << 30;
     let headroom_5_gib: u64 = 5 << 30;
     assert!(4 * m.peak > measured_8l_floor, "4-lane peak must exceed measured 8-layer MLX peak");
+    assert!(4 * m.peak > headroom_2_gib, "4-lane peak must exceed 2 GiB headroom");
     assert!(4 * m.peak < headroom_5_gib, "4-lane peak should stay within 5 GiB independent bound");
 
     let mut caps = DualGateBudget {

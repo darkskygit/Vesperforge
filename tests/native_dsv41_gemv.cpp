@@ -197,9 +197,18 @@ void require_zero_diff(const BitDiff& d, const std::string& label) {
 void test_bf16_head_parity() {
     const int k = 5120;
     const int n = 129280;
-    auto w = make_rand_bf16({n, k}, 7001);
+    auto weights = mx::allocator::malloc(size_t(n) * k * sizeof(mx::bfloat16_t));
+    auto* dest = static_cast<mx::bfloat16_t*>(weights.buffer().raw_ptr());
+    constexpr int chunk_rows = 4096;
+    for (int offset = 0; offset < n; offset += chunk_rows) {
+        const int rows = std::min(chunk_rows, n - offset);
+        auto block = make_rand_bf16({rows, k}, 7001u + static_cast<uint64_t>(offset));
+        mx::eval(block);
+        std::memcpy(dest + size_t(offset) * k, block.data<mx::bfloat16_t>(),
+                    size_t(rows) * k * sizeof(mx::bfloat16_t));
+    }
+    const array w(std::move(weights), {n, k}, mx::bfloat16);
     auto wt = mx::transpose(w);
-    mx::eval(w);
 
     for (int width : {2, 3, 4}) {
         auto x = make_distinct_lanes_bf16(width, k, 7100u + static_cast<uint64_t>(width));
@@ -598,8 +607,8 @@ void test_woa8_dispatch_full_range_parity() {
             require_zero_diff(compare_bf16(ref, got), "woa8_exact_transposed_m" + std::to_string(m));
         }
 
-        // Verify exact_lanes=false across M in {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049}.
-        for (int m : {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 2047, 2048, 2049}) {
+        // Verify exact_lanes=false across M in {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}.
+        for (int m : {1, 2, 3, 4, 5, 16, 31, 32, 33, 63, 64, 65, 256, 1024, 2047, 2048, 2049}) {
             auto x_gmk = make_rand_bf16({groups, m, k}, 9700u + static_cast<uint64_t>(m));
             auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
             mx::eval(x_gmk);
@@ -616,6 +625,10 @@ void test_woa8_dispatch_full_range_parity() {
             if (m >= 32 && policy.allow_mxfp8_prefill &&
                 route != vf::dsv41::Woa8Route::mxfp8_qmm_prefill) {
                 throw std::runtime_error("M>=32 with certified policy did not route to mxfp8_qmm_prefill");
+            }
+            if (m >= 32 && !policy.allow_mxfp8_prefill &&
+                route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
+                throw std::runtime_error("M>=32 without certified policy did not keep dequant_bf16_fallback");
             }
             require_zero_diff(compare_bf16(ref, got), "woa8_prefill_m" + std::to_string(m));
             mx::clear_cache();
@@ -690,8 +703,8 @@ void test_woa8_dispatch_full_range_parity() {
             throw std::runtime_error("woa8_enabled must default to true");
         }
 
-        std::printf("PASS [woa8_dispatch_prod]: policy(wide_small_m=%d, mxfp8_prefill=%d) M=1..2049 + cohort 0-ULP\n",
-                    policy.allow_gemv_wide_small_m ? 1 : 0, policy.allow_mxfp8_prefill ? 1 : 0);
+        std::printf("PASS [woa8_dispatch_prod]: policy(mxfp8_prefill=%d) M=1..2049 + cohort 0-ULP\n",
+                    policy.allow_mxfp8_prefill ? 1 : 0);
     }
     mx::clear_cache();
 
@@ -718,16 +731,20 @@ void test_woa8_dispatch_full_range_parity() {
         if (!policy_opt) {
             throw std::runtime_error("woa8_probe_policy failed on G=1 large-M fixture");
         }
-        for (int m : {8191, 8192}) {
+        for (int m : {4096, 8191, 8192}) {
             auto x_gmk = make_rand_bf16({groups, m, k}, 9950u + static_cast<uint64_t>(m));
             auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
             mx::eval(x_gmk);
+            vf::dsv41::Woa8Route route = vf::dsv41::Woa8Route::dequant_bf16_fallback;
             auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, false);
-            auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, false, *policy_opt);
+            auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, false, *policy_opt, &route);
+            if (policy_opt->allow_mxfp8_prefill && route != vf::dsv41::Woa8Route::mxfp8_qmm_prefill) {
+                throw std::runtime_error("large-M with certified policy did not route to mxfp8_qmm_prefill");
+            }
             require_zero_diff(compare_bf16(ref, got), "woa8_large_m" + std::to_string(m));
             mx::clear_cache();
         }
-        std::printf("PASS [woa8_dispatch_large_m]: M=8191,8192 (1x[1024,4096]) 0-ULP\n");
+        std::printf("PASS [woa8_dispatch_large_m]: M=4096,8191,8192 (1x[1024,4096]) 0-ULP\n");
     }
     mx::clear_cache();
 }
@@ -1162,6 +1179,7 @@ void run_bench_moe() {
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(128 << 20);
         bool bench_bf16 = false;
         bool bench_mxfp8 = false;
         bool bench_moe = false;

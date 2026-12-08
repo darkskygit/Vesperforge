@@ -1333,14 +1333,66 @@ All runs below use public checkpoints and a single-image resolution sweep (`512x
 - **Apple M5 Pro (`64 GiB`) `Krea 2` Turbo (`8` steps, `CFG=1`):**
   - Vesperforge `int8_convrot`: `512^2 7.83 s (14.0 GiB)`, `768^2 18.10 s (14.2 GiB)`, `1024^2 33.78 s (14.8 GiB)`, `1536^2 105.84 s (16.9 GiB)`, `2048^2 227.66 s (19.9 GiB)`.
   - Vesperforge `BF16`: `512^2 12.62 s (24.8 GiB)`, `768^2 26.42 s (25.0 GiB)`, `1024^2 47.53 s (25.7 GiB)`, `1536^2 120.41 s (27.6 GiB)`, `2048^2 245.25 s (30.5 GiB)`.
-  - `stable-diffusion.cpp` `BF16`: `512^2 77.62 s (26.8 GiB)`, `768^2 141.81 s (26.9 GiB)`, `1024^2 237.98 s (27.0 GiB)`, `1536^2` timed out past `900 s`. `stable-diffusion.cpp` crashed with `SIGSEGV` loading `qwen3vl_4b_int8_convrot.safetensors`.
+  - `mflux 0.24.0` `8-bit`: `512^2 17.77 s (32.9 GiB)`, `768^2 38.57 s (40.3 GiB)`, `1024^2 74.33 s (49.5 GiB)`, `1536^2 201.48 s (49.9 GiB)`, `2048^2` aborted at `53.1 GiB` (`>52 GiB` memory guard, `0.0 MiB` swap). `mflux 0.24.0` `BF16`: `512^2 29.42 s (44.1 GiB)`, `768^2 50.49 s (49.8 GiB)`, `1024^2 83.57 s (50.0 GiB)`, `1536^2 203.30 s (51.3 GiB, +0.25 MiB swap)`, `2048^2` aborted on swap guard.
+  - `stable-diffusion.cpp` `BF16` (`--attn-type flash`): `512^2 67.17 s (26.8 GiB)`, `768^2 140.31 s (26.9 GiB)`, `1024^2 218.26 s (27.0 GiB)`, `1536^2` timed out past `900 s`.
 - **Apple M5 Pro (`64 GiB`) `Anima` (`Euler`, `shift=3`):**
-  - `Anima Turbo` (`10` steps, `CFG=1`): Vesperforge `2.57 / 6.22 / 11.28 / 31.26 / 70.82 s` (`4.9 / 5.5 / 10.1 / 6.0 / 7.6 GiB`, tiled VAE above `1024^2`) vs `mflux 0.24.0` `4.33 / 8.02 / 13.63 / 32.21 / 74.10 s` (`24.1 / 31.4 / 49.1 / 51.2 / 49.7 GiB`) vs `stable-diffusion.cpp` `33.53 / 74.25 / 133.81 s` (`4.4 / 4.5 / 4.6 GiB`, `1536^2` timed out past `900 s`).
-  - `Anima Base` (`30` steps, `CFG=4`): Vesperforge `13.89 / 33.14 / 64.06 / 176.12 / 405.72 s` (`4.9 / 5.7 / 10.1 / 6.0 / 7.6 GiB`) vs `mflux 0.24.0` `13.69 / 30.55 / 60.38 / 161.33 / 382.07 s` (`24.1 / 31.4 / 49.1 / 51.4 / 49.6 GiB`) vs `stable-diffusion.cpp` `53.26 / 120.76 / 221.78 s` (`4.4 / 4.5 / 4.6 GiB`, `1536^2` timed out past `900 s`).
+  - `Anima Turbo` (`10` steps, `CFG=1`): Vesperforge `2.57 / 6.22 / 11.28 / 31.26 / 70.82 s` (`4.9 / 5.5 / 10.1 / 6.0 / 7.6 GiB`, tiled VAE above `1024^2`) vs `mflux 0.24.0` `4.33 / 8.02 / 13.63 / 32.21 / 74.10 s` (`24.1 / 31.4 / 49.1 / 51.2 / 49.7 GiB`) vs `stable-diffusion.cpp` (`--attn-type flash --vae-on-cpu`) `19.89 / 46.55 / 85.97 / 542.66 s` (`4.4 / 4.8 / 8.0 / 4.9 GiB`, `2048^2` timed out past `900 s`, default Metal 3D VAE fallback was `33.53 / 74.25 / 133.81 s`).
+  - `Anima Base` (`30` steps, `CFG=4`): Vesperforge `13.89 / 33.14 / 64.06 / 176.12 / 405.72 s` (`4.9 / 5.7 / 10.1 / 6.0 / 7.6 GiB`) vs `mflux 0.24.0` `13.69 / 30.55 / 60.38 / 161.33 / 382.07 s` (`24.1 / 31.4 / 49.1 / 51.4 / 49.6 GiB`) vs `stable-diffusion.cpp` (`--attn-type flash --vae-on-cpu`) `40.34 / 93.90 / 189.34 / 831.83 s` (`4.4 / 4.8 / 8.0 / 4.9 GiB`, `2048^2` timed out past `900 s`, default Metal 3D VAE fallback was `53.26 / 120.76 / 221.78 s`).
+- **Apple M5 Max (`64 GiB`) `Krea 2` and `Anima` (`0.0 MiB` swap):**
+  - `Krea 2` Turbo (`8` steps, `CFG=1`): Vesperforge `int8_convrot` `3.51 / 7.81 / 14.27 / 40.79 / 96.67 s` (`14.1 / 14.4 / 14.9 / 17.0 / 20.0 GiB`), Vesperforge `BF16` `8.12 / 13.60 / 22.56 / 54.26 / 114.54 s` (`24.9 / 25.1 / 25.8 / 27.7 / 30.6 GiB`), vs `stable-diffusion.cpp` (`--attn-type flash`) `8-bit` `24.45 / 54.43 / 99.84 s` (`14.0 / 14.1 / 14.2 GiB`, `1536^2` timed out past `600 s`) and `BF16` `60.16 / 100.32 / 355.68 s` (`27.0 / 27.1 / 27.2 GiB`, `1536^2` timed out past `600 s`).
+  - `Anima Turbo` (`10` steps, `CFG=1`): Vesperforge `1.28 / 2.76 / 5.12 / 13.58 / 30.26 s` (`5.0 / 5.8 / 10.2 / 6.1 / 7.8 GiB`) vs `stable-diffusion.cpp` (`--attn-type flash --vae-on-cpu`) `15.19 / 31.92 / 57.61 s` (`4.5 / 4.8 / 8.0 GiB`, default Metal VAE `17.82 / 41.88 / 66.01 / 379.89 / 700.38 s`).
+  - `Anima Base` (`30` steps, `CFG=4`): Vesperforge `6.25 / 14.78 / 28.31 / 76.86 / 192.35 s` (`5.1 / 5.8 / 10.2 / 6.1 / 7.8 GiB`) vs `stable-diffusion.cpp` `23.35 / 50.35 / 92.14 / 477.80 s` (`4.5 / 4.5 / 4.7 / 5.0 GiB`, `2048^2` timed out past `900 s`, `--vae-on-cpu` `22.64 / 49.58 / 103.72 s`).
+- **Apple M5 Pro (`64 GiB`) language models (`0.0 MiB` swap across all published cells, `52 GiB` memory guard):**
+  - `Qwen4-35B-A3B` `W=1` (`8K / 32K / 128K / 256K`):
+    - Vesperforge SafeTensors: `2,322.2/88.9 (35.3 GiB)`, `2,009.4/83.9 (24.8 GiB)`, `2,106.2/79.2 (39.1 GiB)`, `1,766.3/76.8 (40.2 GiB)`.
+    - Vesperforge GGUF `Q4_K_M` (no MTP): `2,119.2/54.6 (24.9 GiB)`, `2,143.0/53.7 (26.1 GiB)`, `2,069.9/51.3 (33.8 GiB)`, `1,973.8/49.4 (37.1 GiB)`.
+    - Vesperforge GGUF `UD-Q4_K_XL` (MTP): `2,163.2/71.8 (29.5 GiB)`, `2,155.1/73.1 (30.6 GiB)`, `2,080.0/68.2 (38.5 GiB)`, `1,952.8/68.0 (41.8 GiB)`.
+    - `oMLX 0.8.5`: `1,662.4/69.7 (37.0 GiB)`, `2,056.4/65.6 (38.0 GiB)`, `1,912.4/57.9 (41.2 GiB)`, `1,748.0/55.1 (47.7 GiB)`.
+    - `oMLX Lightning 0.8.5`: `2,119.3/51.2 (37.8 GiB)`, `1,974.3/73.2 (38.7 GiB)`, `1,761.2/54.5 (42.1 GiB)`, `1,642.7/39.0 (48.3 GiB)`.
+    - `llama.cpp b13077` (`Q4_K_M`): `924.3/54.1 (21.6 GiB)`, `889.7/51.3 (24.6 GiB)`, `808.0/45.7 (30.6 GiB)`, `744.9/38.6 (36.7 GiB)`.
+  - `Qwen4-35B-A3B` `W=4` (`8K / 32K / 128K`):
+    - Vesperforge SafeTensors: `1,917.2/111.5 (28.0 GiB)`, `1,947.4/109.0 (29.5 GiB)`, `2,100.0/81.0 (105.7 act, 41.9 GiB)`.
+    - Vesperforge GGUF `Q4_K_M`: `2,125.8/116.2 (29.3 GiB)`, `2,141.7/116.3 (30.6 GiB)`, `2,130.4/80.7 (111.8 act, 42.5 GiB)`.
+    - Vesperforge GGUF `UD-Q4_K_XL`: `2,154.0/101.7 (33.9 GiB)`, `2,144.9/99.1 (35.4 GiB)`, `2,149.4/73.7 (97.9 act, 47.9 GiB)`.
+    - `oMLX 0.8.5`: `1,563.2/33.2 (95.0 act, 37.4 GiB)`, `1,898.6/33.7 (81.4 act, 42.3 GiB)`, `128K` aborted (`52.8 GiB > 52 GiB` guard).
+    - `oMLX Lightning 0.8.5`: `32K 1,752.8/29.0 (74.4 act, 43.4 GiB)`, `128K` aborted (`52.04 GiB > 52 GiB` guard, `8K` omitted after `+0.31 MiB` swap).
+    - `llama.cpp b13077` (`Q4_K_M`): `920.7/20.1 (25.0 GiB)`, `873.2/4.8 (31.1 GiB)`, `801.3/0.9 (44.3 GiB)`.
+  - `Qwen3.8-27B` (`8K / 64K / 200K` `W=1`, `8K / 64K` `W=4`):
+    - Vesperforge SafeTensors: `W=1` `453.3/17.3 (17.1 GiB)`, `333.4/13.9 (20.5 GiB)`, `199.8/8.7 (29.7 GiB)`, `W=4` `425.6/52.7 (21.0 GiB)`, `314.9/16.6 (35.4 GiB)`.
+    - `oMLX 0.8.5`: `W=1` `407.7/16.9 (19.2 GiB)`, `324.1/13.6 (22.6 GiB)`, `207.5/8.5 (32.2 GiB)`, `W=4` `360.6/16.4 (33.0 act, 22.7 GiB)`, `302.5/6.0 (24.5 act, 38.4 GiB)`.
+    - `llama.cpp b13077` (`Q4_0` GGUF): `W=1` `306.9/16.0 (16.0 GiB)`, `221.1/12.4 (20.1 GiB)`, `200K` timed out past `1200 s`, `W=4` `8K 302.5/7.3 (19.2 GiB)`, `64K` HTTP 400 error.
 - **Apple M5 Max and M5 Pro (`64 GiB`) `MOSS-Image-SFT` (`50` steps, `CFG=3`, all `84` layers per step with `--uncond-skip-layers` empty on `mflux`):**
   Vesperforge `--precision auto` runs an `FP32` residual trunk with dynamically prescaled `FP16` projections and staged model unloading (`15.8` to `23.5 GiB`), while `mflux 0.24.0` runs unscaled `BF16` keeping the `9B` text encoder resident (`25.2` to `40.1 GiB`).
   - M5 Max (`64 GiB`): Vesperforge `25.98 / 61.36 / 131.96 s` (`15.9 / 15.9 / 15.9 GiB`, `0.0 MiB` swap across `512^2` to `1024^2`). Higher-resolution `1536^2` and `mflux` comparisons on M5 Max are deferred for a clean zero-swap host run because background host swap (`7.02 GiB` pre-existing) induced memory compression and cold weight reloads during that sweep.
   - M5 Pro (`64 GiB`, clean `0.0 MiB` baseline swap): Vesperforge `59.40 / 154.36 / 317.15 / 891.12 s` (`15.8 / 15.8 / 15.8 / 23.5 GiB`, `0.0 MiB` swap, `2048^2` timed out past `1200 s`) vs `mflux 0.24.0` `58.60 / 134.66 / 255.51 / 735.19 s` (`25.2 / 25.2 / 25.4 / 40.1 GiB`, `2048^2` timed out past `1200 s`).
+
+## `0.0.20` Verification (`DeepSeek-V4.1` `0-ULP` Cohort Right-Alignment, `WOA8` Prefill, `GLM-5.3` `1R+1W` KDA and Multi-Machine Coverage)
+
+Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across every run, default `--precision auto` with zero `VESPERFORGE_*` environment overrides) after `cargo test --release --workspace` and all `7/7` touched native C++20 `-Werror` NAX suites (`native_dsv41_gemv`, `native_deepseek41`, `native_glm_decode`, `native_decode_jit_prewarm`, `native_glm_mla_dense`, `native_glm_batch_mtp`, `native_attention`) passed with `0.0 MiB` swap:
+
+- **`DeepSeek-V4.1-Flash` (`3`-bit MLX SafeTensors, `0 ULP` exact default with `1024`-row bounded LRCF cohort right-alignment, stable `W >= 2` dual-table Engram prefetch, `0-ULP` `WOA8` `mxfp8` prefill, compact candidate cone, `2`-bit/`3`-bit `w13` byte LUT, and `1 GiB` decode cache):**
+
+| Context | W | Prefill tok/s | TG union (active) tok/s | First-token spread | Peak GiB | Host swap delta |
+| --- | --: | --: | --: | --: | --: | --: |
+| `8K` (`6.1K`) | 1 | `1,072.0` | `55.2 (55.3)` | `0.000 s` | `203.3` | `0.0 MiB` |
+| `32K` (`33.2K`) | 1 | `1,362.6` | `50.5 (50.7)` | `0.000 s` | `203.6` | `0.0 MiB` |
+| `64K` (`67.9K`) | 1 | `1,415.9` | `27.6 (27.7)` | `0.000 s` | `203.9` | `0.0 MiB` |
+| `128K` (`132.3K`) | 1 | `1,392.9` | `26.6 (26.6)` | `0.000 s` | `204.6` | `0.0 MiB` |
+| `200K` (`199.8K`) | 1 | `1,355.6` | `27.8 (27.8)` | `0.000 s` | `205.2` | `0.0 MiB` |
+| `8K` (`6.1K` to `9.2K`) | 4 | `831.1` | `80.2 (80.2)` | `0.000 s` | `205.7` | `0.0 MiB` |
+| `32K` (`31.3K` to `34.1K`) | 4 | `1,347.4` | `75.6 (75.6)` | `0.000 s` | `205.8` | `0.0 MiB` |
+| `64K` (`63.2K` to `67.9K`) | 4 | `1,397.8` | `72.2 (72.3)` | `0.000 s` | `205.9` | `0.0 MiB` |
+| `128K` (`130.5K` to `133.1K`) | 4 | `1,444.0` | `67.0 (67.0)` | `0.000 s` | `207.2` | `0.0 MiB` |
+| `200K` (`198.8K` to `200.9K`) | 4 | `1,453.1` | `60.2 (60.3)` | `0.000 s` | `208.6` | `0.0 MiB` |
+
+  Relative to `0.0.19` (`200K W=4`: `1,398.0` PP, `53.2 (58.0)` TG, `215.7 GiB`), four-stream `200K` improves union generation throughput by `+13.2%` (`53.2` to `60.2 tok/s`), prefill by `+3.9%`, and peak physical memory by `-7.1 GiB`, while `8K` to `128K` four-stream union throughput rises `+50.3%` to `+165.6%` (`spread = 0.000 s` across every depth).
+- **`GLM-5.3-Flash` (`4`-bit MLX SafeTensors, default `--precision auto` with auto-MTP, `W=2..4` `1R+1W` rank-1 KDA `step_pairs`, `max_pools=512`, `rows<=8` `glm_mla_proj`, and `sibling_converge(4096)`):**
+  - `8K W=1`: `1,852.5` PP, `71.1 (71.1)` TG (`82.7%` MTP acceptance), `177.3 GiB`, `0.0 MiB` swap.
+  - `8K W=4`: `1,946.5` PP (`+17.8%` vs `0.0.19`), `112.2 (112.3)` TG (`+10.1%` vs `0.0.19`, `84.3%` MTP acceptance, `0.000 s` spread), `178.0 GiB`, `0.0 MiB` swap.
+  - `200K W=1`: `1,910.8` PP, `63.6 (63.6)` TG (`71.6%` MTP acceptance), `178.4 GiB` (`-0.5 GiB`), `0.0 MiB` swap.
+  - `200K W=4`: `1,917.2` PP, `95.9 (96.2)` TG (`76.6%` MTP acceptance, `0.000 s` spread), `185.6 GiB` (`-0.1 GiB`), `0.0 MiB` swap.
+- **`Qwen4-35B-A3B` sanity (`8K W=1` zero-env):** `9,916.9` PP, `231.8 (235.4)` TG (`85.5%` MTP acceptance), `36.2 GiB`, `0.0 MiB` swap.
+- **Additional compatibility and tooling fixes included in `0.0.20`:** GGUF `post_attention_norm.weight` alias support for `Qwen3.8-27B` GGUF checkpoints, `resolve_krea2_paths` explicit `--transformer` directory resolution, `vesperforge-lossy-gate` automatic DeepSeek wired-pool setup and lazy weight loading, and the `20` zero-swap Apple M5 Pro and M5 Max benchmark sweeps summarized above.
 
 ## Third-party attribution
 

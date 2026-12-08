@@ -108,6 +108,50 @@ void clone_switch_mlp(Weights& w, const std::string& dst, const std::string& src
     }
 }
 
+void add_kda_weights(Weights& w, std::mt19937& rng, const std::string& lp, uint64_t seed,
+                     int gate_bits = 8) {
+    const std::string ap = lp + ".self_attn.";
+    add_q_proj(w, rng, ap + "q_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+    add_q_proj(w, rng, ap + "k_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+    add_q_proj(w, rng, ap + "v_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
+    add_q_proj(w, rng, ap + "f_a_proj", glm::kda_dim, glm::hidden, 8);
+    add_q_proj(w, rng, ap + "g_a_proj", glm::kda_dim, glm::hidden, 8);
+    add_q_proj(w, rng, ap + "b_proj", glm::heads, glm::hidden, 8);
+    add_q_proj(w, rng, ap + "f_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, gate_bits);
+    add_q_proj(w, rng, ap + "g_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, gate_bits);
+    add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::kda_dim, 4);
+    w.tensors.emplace(ap + "q_conv1d.weight",
+                      random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed, 0.05f));
+    w.tensors.emplace(ap + "k_conv1d.weight",
+                      random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 1, 0.05f));
+    w.tensors.emplace(ap + "v_conv1d.weight",
+                      random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 2, 0.05f));
+    w.tensors.emplace(ap + "A_log", random_fp32({glm::heads}, seed + 3, 0.2f));
+    w.tensors.emplace(ap + "dt_bias", random_fp32({glm::heads * glm::kda_dim}, seed + 4, 0.1f));
+    w.tensors.emplace(ap + "o_norm.weight", mx::ones({glm::kda_dim}, mx::bfloat16));
+}
+
+void add_mla_weights(Weights& w, std::mt19937& rng, const std::string& lp, uint64_t seed) {
+    const std::string ap = lp + ".self_attn.";
+    const std::string ix = ap + "indexer";
+    add_q_proj(w, rng, ap + "q_a_proj", 1536, glm::hidden, 4);
+    w.tensors.emplace(ap + "q_a_layernorm.weight", mx::ones({1536}, mx::bfloat16));
+    add_q_proj(w, rng, ap + "q_b_proj", glm::heads * glm::q_dim, 1536, 4);
+    add_q_proj(w, rng, ap + "kv_a_proj_with_mqa", glm::rank, glm::hidden, 4);
+    w.tensors.emplace(ap + "kv_a_layernorm.weight", mx::ones({glm::rank}, mx::bfloat16));
+    add_q_proj(w, rng, ap + "kv_b_proj", glm::heads * 2 * glm::q_dim, glm::rank, 4);
+    add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::q_dim, 4);
+    add_q_proj(w, rng, ix + ".wk", glm::index_dim, glm::hidden, 8);
+    add_q_proj(w, rng, ix + ".weights_proj", glm::index_heads, glm::hidden, 8);
+    add_q_proj(w, rng, ix + ".wq_b", glm::index_heads * glm::index_dim, 1536, 4);
+    w.tensors.emplace(ix + ".k_norm.weight", mx::ones({glm::index_dim}, mx::bfloat16));
+    w.tensors.emplace(ix + ".k_norm.bias", mx::zeros({glm::index_dim}, mx::bfloat16));
+    w.tensors.emplace(ix + ".index_kpool_compress_gate",
+                      random_bf16({glm::index_dim, glm::hidden}, seed, 0.04f));
+    w.tensors.emplace(ix + ".index_kpool_compress_ape",
+                      random_bf16({glm::pool_width, glm::index_dim}, seed + 1, 0.05f));
+}
+
 struct SyntheticModel {
     Weights weights;
     glm::Parameters trunk;
@@ -143,49 +187,6 @@ SyntheticModel build_synthetic_model() {
     };
 
     // Layer 0 (KDA + dense MLP) and Layer 1 (KDA + MoE), Layer 3 (MLA + MoE)
-    auto add_kda_weights = [&](const std::string& lp, uint64_t seed) {
-        const std::string ap = lp + ".self_attn.";
-        add_q_proj(w, rng, ap + "q_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
-        add_q_proj(w, rng, ap + "k_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
-        add_q_proj(w, rng, ap + "v_proj", glm::heads * glm::kda_dim, glm::hidden, 4);
-        add_q_proj(w, rng, ap + "f_a_proj", glm::kda_dim, glm::hidden, 8);
-        add_q_proj(w, rng, ap + "g_a_proj", glm::kda_dim, glm::hidden, 8);
-        add_q_proj(w, rng, ap + "b_proj", glm::heads, glm::hidden, 8);
-        add_q_proj(w, rng, ap + "f_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, 8);
-        add_q_proj(w, rng, ap + "g_b_proj", glm::heads * glm::kda_dim, glm::kda_dim, 8);
-        add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::kda_dim, 4);
-        w.tensors.emplace(ap + "q_conv1d.weight",
-                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed, 0.05f));
-        w.tensors.emplace(ap + "k_conv1d.weight",
-                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 1, 0.05f));
-        w.tensors.emplace(ap + "v_conv1d.weight",
-                          random_bf16({glm::heads * glm::kda_dim, 1, 4}, seed + 2, 0.05f));
-        w.tensors.emplace(ap + "A_log", random_fp32({glm::heads}, seed + 3, 0.2f));
-        w.tensors.emplace(ap + "dt_bias", random_fp32({glm::heads * glm::kda_dim}, seed + 4, 0.1f));
-        w.tensors.emplace(ap + "o_norm.weight", mx::ones({glm::kda_dim}, mx::bfloat16));
-    };
-
-    auto add_mla_weights = [&](const std::string& lp, uint64_t seed) {
-        const std::string ap = lp + ".self_attn.";
-        const std::string ix = ap + "indexer";
-        add_q_proj(w, rng, ap + "q_a_proj", 1536, glm::hidden, 4);
-        w.tensors.emplace(ap + "q_a_layernorm.weight", mx::ones({1536}, mx::bfloat16));
-        add_q_proj(w, rng, ap + "q_b_proj", glm::heads * glm::q_dim, 1536, 4);
-        add_q_proj(w, rng, ap + "kv_a_proj_with_mqa", glm::rank, glm::hidden, 4);
-        w.tensors.emplace(ap + "kv_a_layernorm.weight", mx::ones({glm::rank}, mx::bfloat16));
-        add_q_proj(w, rng, ap + "kv_b_proj", glm::heads * 2 * glm::q_dim, glm::rank, 4);
-        add_q_proj(w, rng, ap + "o_proj", glm::hidden, glm::heads * glm::q_dim, 4);
-        add_q_proj(w, rng, ix + ".wk", glm::index_dim, glm::hidden, 8);
-        add_q_proj(w, rng, ix + ".weights_proj", glm::index_heads, glm::hidden, 8);
-        add_q_proj(w, rng, ix + ".wq_b", glm::index_heads * glm::index_dim, 1536, 4);
-        w.tensors.emplace(ix + ".k_norm.weight", mx::ones({glm::index_dim}, mx::bfloat16));
-        w.tensors.emplace(ix + ".k_norm.bias", mx::zeros({glm::index_dim}, mx::bfloat16));
-        w.tensors.emplace(ix + ".index_kpool_compress_gate",
-                          random_bf16({glm::index_dim, glm::hidden}, seed, 0.04f));
-        w.tensors.emplace(ix + ".index_kpool_compress_ape",
-                          random_bf16({glm::pool_width, glm::index_dim}, seed + 1, 0.05f));
-    };
-
     auto add_dense_mlp = [&](const std::string& mp) {
         add_q_proj(w, rng, mp + ".gate_proj", glm_decode_moe::intermediate, glm::hidden, 4);
         add_q_proj(w, rng, mp + ".up_proj", glm_decode_moe::intermediate, glm::hidden, 4);
@@ -215,14 +216,14 @@ SyntheticModel build_synthetic_model() {
     add_hc(p0 + ".hc_ffn_", 2010);
     w.tensors.emplace(p0 + ".input_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
     w.tensors.emplace(p0 + ".post_attention_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
-    add_kda_weights(p0, 2100);
+    add_kda_weights(w, rng, p0, 2100);
     add_dense_mlp(p0 + ".mlp");
 
     add_hc(p3 + ".hc_attn_", 3000);
     add_hc(p3 + ".hc_ffn_", 3010);
     w.tensors.emplace(p3 + ".input_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
     w.tensors.emplace(p3 + ".post_attention_layernorm.weight", mx::ones({glm::hidden}, mx::bfloat16));
-    add_mla_weights(p3, 3100);
+    add_mla_weights(w, rng, p3, 3100);
     add_moe_weights(p3 + ".mlp", 3200, true);
 
     for (int i = 0; i < glm::layers; ++i) {
@@ -416,6 +417,185 @@ void compare_lane_state(std::span<const glm::Cache> a_trunk, const glm_mtp::Stat
 
 constexpr uint32_t schedule_flags =
     1 | 2 | 8 | 32 | 64 | glm_schedule::Decode::early_eval_flag;
+
+// One KDA layer verified for two to four lanes against the singleton steps of each lane.
+// Every round accepts some drafts and rejects others, and the rounds also cover a savepoint
+// taken on a deferred state, a direct read, a singleton step and a plain batched step.
+void test_kda_lane_pairs() {
+    namespace kda = glm_kda_decode;
+    const auto prefix = glm::layer_name(0) + ".self_attn.";
+    for (const int gate_bits : {4, 6, 8}) {
+        Weights w;
+        w.defaults = {64, 4};
+        std::mt19937 rng(20261208u + gate_bits);
+        add_kda_weights(w, rng, glm::layer_name(0), 2100, gate_bits);
+        glm::Parameters params;
+        for (int width = 2; width <= 4; ++width) {
+            std::vector<std::vector<glm::Cache>> batch(width), serial(width);
+            for (int n = 0; n < width; ++n) {
+                batch[n].push_back(seed_layer_cache(0, 1, 64, 100 + n));
+                serial[n].push_back(seed_layer_cache(0, 1, 64, 100 + n));
+            }
+            for (int round = 0; round < 8; ++round) {
+                const auto tag = "kda gates=Q" + std::to_string(gate_bits) + " width=" +
+                    std::to_string(width) + " round=" + std::to_string(round);
+                glm_schedule::Decode schedule(schedule_flags, 8);
+                const auto x = random_bf16({2 * width, glm::hidden}, 7000 + 10 * round + width, 1.f);
+                std::vector<glm_mtp::BatchVerifyLane> lanes;
+                std::vector<transaction::GlmMark> before;
+                for (int n = 0; n < width; ++n) {
+                    lanes.push_back({batch[n], nullptr, 0, 0, 1, 64, {}});
+                    before.push_back(transaction::capture(batch[n][0]));
+                }
+                std::vector<glm_mtp::TrunkMark> first(width);
+                const auto launches = kda::counts.layers;
+                const auto run = [&] {
+                    auto out = glm_mtp::detail::batch_kda_pairs(
+                        w, params, 0, prefix, x, lanes, first, schedule);
+                    std::vector<Array> roots{out};
+                    for (int n = 0; n < width; ++n) {
+                        glm::retain_cache(batch[n][0], roots, nullptr);
+                    }
+                    mx::eval(std::move(roots));
+                    mx::synchronize();
+                    for (int n = 0; n < width; ++n) {
+                        const auto* record = kda::deferred_record(*batch[n][0].recurrent);
+                        check(record && record->is_available(), tag + " wrote the second state");
+                    }
+                    return out;
+                };
+                auto out = run();
+                check(kda::counts.layers == launches + 1, tag + " needs one step launch");
+                if (round == 3) {
+                    // Undo the whole verification and repeat it from the restored states.
+                    for (int n = 0; n < width; ++n) {
+                        transaction::restore(batch[n][0], before[n]);
+                    }
+                    out = run();
+                }
+                for (int n = 0; n < width; ++n) {
+                    const auto lane = tag + " lane=" + std::to_string(n);
+                    auto& cache = serial[n][0];
+                    const auto row = [&](int r) { return glm::row_slice(x, 2 * n + r, 2 * n + r + 1); };
+                    const auto out0 = glm::kda(w, params, 0, row(0), cache, &schedule);
+                    const auto after_first = transaction::capture(cache);
+                    const auto out1 = glm::kda(w, params, 0, row(1), cache, &schedule);
+                    compare_bits(glm::row_slice(out, 2 * n, 2 * n + 2),
+                                 mx::concatenate({out0, out1}, 0), lane + " output");
+                    if ((round + n) % 3 == 1) {
+                        transaction::restore(batch[n][0], first[n][0]);
+                        transaction::restore(cache, after_first);
+                    }
+                    if (round % 2 == 1) {
+                        // A direct read, as a snapshot does. It leaves a plain state behind.
+                        compare_opt_bits(batch[n][0].recurrent, cache.recurrent, lane + " state");
+                        check(!kda::deferred_record(*batch[n][0].recurrent), lane + " still deferred");
+                    }
+                    compare_opt_bits(batch[n][0].conv, cache.conv, lane + " conv");
+                }
+                if (round == 4) {
+                    // One lane drains through a singleton step while the others stay deferred.
+                    const auto next = random_bf16({1, glm::hidden}, 7900 + width, 1.f);
+                    compare_bits(glm::kda(w, params, 0, next, batch[0][0], &schedule),
+                                 glm::kda(w, params, 0, next, serial[0][0], &schedule),
+                                 tag + " singleton step");
+                }
+                if (round == 6) {
+                    // Batched decode without verification reads the deferred states too.
+                    const auto next = random_bf16({width, glm::hidden}, 7950 + width, 1.f);
+                    std::vector<std::span<glm::Cache>> views(batch.begin(), batch.end());
+                    const auto joined = glm::batch_kda(w, params, 0, next, views, schedule);
+                    for (int n = 0; n < width; ++n) {
+                        compare_bits(glm::row_slice(joined, n, n + 1),
+                                     glm::kda(w, params, 0, glm::row_slice(next, n, n + 1),
+                                              serial[n][0], &schedule),
+                                     tag + " batched step");
+                    }
+                }
+            }
+            for (int n = 0; n < width; ++n) {
+                compare_opt_bits(batch[n][0].recurrent, serial[n][0].recurrent, "kda final state");
+            }
+            std::printf("PASS kda_lane_pairs gates=Q%d width=%d rounds=8 (0 ULP)\n", gate_bits, width);
+        }
+    }
+}
+
+// One MLA layer verified for two to four lanes (four to eight rows) against the singleton
+// decode of each lane, on dense, boundary and sparse positions.
+void test_mla_lane_pairs() {
+    constexpr int layer = 3;
+    constexpr int context = 2100;
+    const auto prefix = glm::layer_name(layer) + ".self_attn.";
+    Weights w;
+    w.defaults = {64, 4};
+    std::mt19937 rng(20261209u);
+    add_mla_weights(w, rng, glm::layer_name(layer), 3100);
+    glm::Parameters params;
+    for (const auto& positions : {std::vector{2050, 2051}, std::vector{128, 2047, 2053},
+                                  std::vector{2050, 2051, 2052, 2053},
+                                  std::vector{128, 2047, 2051, 2060}}) {
+        const int width = static_cast<int>(positions.size());
+        const auto x = random_bf16({2 * width, glm::hidden}, 8000 + width, 1.f);
+        std::vector<std::vector<glm::Cache>> batch(width), serial(width);
+        std::vector<glm_mtp::BatchVerifyLane> lanes;
+        for (int n = 0; n < width; ++n) {
+            for (int i = 0; i <= layer; ++i) {
+                batch[n].emplace_back(context);
+                serial[n].emplace_back(context);
+            }
+            batch[n][layer] = seed_layer_cache(layer, positions[n], context, 8100 + n);
+            serial[n][layer] = seed_layer_cache(layer, positions[n], context, 8100 + n);
+            lanes.push_back({batch[n], nullptr, 0, 0, positions[n], context, {}});
+        }
+        glm_schedule::Decode schedule(schedule_flags, 8);
+        std::vector<glm_mtp::TrunkMark> first(width);
+        const auto shared = glm_proj::counts.multi[2 * width];
+        const auto out = glm_mtp::detail::batch_mla_pairs(
+            w, params, layer, prefix, x, lanes, first, schedule);
+        // q_a | kv_a, wk | weights_proj, and q_b | wq_b.
+        check(glm_proj::counts.multi[2 * width] == shared + 3,
+              "batched MLA pairs must share their projections at " + std::to_string(2 * width) + " rows");
+        std::vector<Array> roots{out};
+        for (int n = 0; n < width; ++n) {
+            glm::retain_cache(batch[n][layer], roots, nullptr);
+        }
+        mx::eval(std::move(roots));
+        for (int n = 0; n < width; ++n) {
+            const auto tag = "mla width=" + std::to_string(width) + " lane=" + std::to_string(n);
+            auto& a = batch[n][layer];
+            auto& b = serial[n][layer];
+            for (int r = 2 * n; r < 2 * n + 2; ++r) {
+                compare_bits(glm::row_slice(out, r, r + 1),
+                             glm::mla(w, params, layer, glm::row_slice(x, r, r + 1), b,
+                                      schedule.defer_sparse(), 1, false, true),
+                             tag + " output row " + std::to_string(r));
+            }
+            compare_bits(a.latent.active(), b.latent.active(), tag + " latent");
+            compare_bits(a.pools.active(), b.pools.active(), tag + " pools");
+            compare_opt_bits(a.keys_tail, b.keys_tail, tag + " keys_tail");
+            compare_opt_bits(a.gate_tail, b.gate_tail, tag + " gate_tail");
+        }
+        std::printf("PASS mla_lane_pairs rows=%d (0 ULP)\n", 2 * width);
+    }
+}
+
+void test_readout_rows() {
+    const auto weight = random_bf16({glm::hidden}, 8500, 0.5f);
+    for (int rows = 1; rows <= 8; ++rows) {
+        const auto x = random_bf16({rows, glm::streams, glm::hidden}, 8510 + rows, 2.f);
+        const auto [raw, normed] = glm_mtp::detail::hoisted_readout_rows(x, weight);
+        for (int r = 0; r < rows; ++r) {
+            const auto row = mx::slice(x, {r, 0, 0}, {r + 1, glm::streams, glm::hidden});
+            const auto mean = mx::mean(row, 1);
+            const auto tag = "readout rows=" + std::to_string(rows) + " row=" + std::to_string(r);
+            compare_bits(glm::row_slice(raw, r, r + 1), mean, tag + " mean");
+            compare_bits(glm::row_slice(normed, r, r + 1), mx::fast::rms_norm(mean, weight, glm::eps),
+                         tag + " norm");
+        }
+    }
+    std::printf("PASS readout_rows rows=1..8 (0 ULP)\n");
+}
 
 void test_batch_mtp_nonfinite(SyntheticModel& model) {
     constexpr int position = 31;
@@ -898,6 +1078,14 @@ int main(int argc, char** argv) {
         test_grouped_decode_donation_stress(200);
         if (argc == 2 && std::string_view(argv[1]) == "donation-stress") {
             std::printf("ALL PASSED\n");
+            return 0;
+        }
+        // The layer tests hold a few hundred MiB. The full model below holds several GiB.
+        test_kda_lane_pairs();
+        test_mla_lane_pairs();
+        test_readout_rows();
+        if (argc == 2 && std::string_view(argv[1]) == "layers") {
+            std::printf("ALL PASSED peak_bytes=%zu\n", mx::get_peak_memory());
             return 0;
         }
         auto model = build_synthetic_model();

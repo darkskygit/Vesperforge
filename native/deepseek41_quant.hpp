@@ -3,6 +3,7 @@
 #include "dsv41_bf16_gemv.hpp"
 
 #include <mlx/mlx.h>
+#include <mlx/backend/metal/device.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -19,7 +20,6 @@ inline bool woa8_enabled() {
 
 // Certified fast-path capabilities for one adopted WOA8 layer on this device.
 struct Woa8Policy {
-    bool allow_gemv_wide_small_m = false;
     bool allow_mxfp8_prefill = false;
 };
 
@@ -76,10 +76,7 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
 
     // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..4.
-    const bool use_gemv =
-        (exact_lanes && total_n >= 1 && total_n <= 4) ||
-        (!exact_lanes &&
-         (total_n == 1 || (policy.allow_gemv_wide_small_m && total_n >= 2 && total_n <= 4)));
+    const bool use_gemv = total_n == 1 || (exact_lanes && total_n >= 2 && total_n <= 4);
     if (use_gemv) {
         if (auto out = bf16_gemv::project_grouped_woa8_wgn(o_wgn, w_c, s_c)) {
             if (route_out) *route_out = Woa8Route::gemv_q8_to_bf16;
@@ -90,7 +87,8 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
     auto o_g = mx::transpose(o_wgn, {1, 0, 2}, stream);
 
     // Tier 2: native MLX mxfp8 quantized_matmul for M >= 32 prefill when certified 0-ULP.
-    if (!exact_lanes && total_n >= 32 && policy.allow_mxfp8_prefill) {
+    if (!exact_lanes && total_n >= 32 && policy.allow_mxfp8_prefill &&
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available()) {
         auto w_g = mx::reshape(w_c, {o_groups, o_lora_rank, group_in_dim / 4}, stream);
         auto s_g = mx::reshape(s_c, {o_groups, o_lora_rank, group_in_dim / 32}, stream);
         auto o_proj = mx::quantized_matmul(o_g, w_g, s_g, std::nullopt, true,
@@ -160,14 +158,13 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
         return same_bits(ref, got);
     };
 
-    // Step 2: probe optional fast paths on this device and shape.
+    // Step 2: probe optional fast paths on this device and shape (covering multi-tile NAX M).
     Woa8Policy policy{};
-    policy.allow_gemv_wide_small_m =
-        matches(2, false, Woa8Policy{true, false}) &&
-        matches(4, false, Woa8Policy{true, false});
     policy.allow_mxfp8_prefill =
-        matches(32, false, Woa8Policy{false, true}) &&
-        matches(65, false, Woa8Policy{false, true});
+        mx::default_device() == mx::Device::gpu && mx::metal::is_nax_available() &&
+        matches(32, false, Woa8Policy{true}) &&
+        matches(65, false, Woa8Policy{true}) &&
+        matches(256, false, Woa8Policy{true});
 
     // Step 3: verify decode (exact_lanes = true/false) and prefill through woa8_dispatch.
     for (int width : {1, 2, 3, 4}) {
@@ -175,7 +172,7 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
             return std::nullopt;
         }
     }
-    for (int width : {1, 4, 16, 32, 65}) {
+    for (int width : {1, 4, 16, 32, 65, 256}) {
         if (!matches(width, false, policy)) {
             return std::nullopt;
         }

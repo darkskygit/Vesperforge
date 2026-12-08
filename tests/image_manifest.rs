@@ -349,6 +349,32 @@ fn detects_and_resolves_krea2_diffusers_layouts() {
     .unwrap();
     assert_eq!(turbo.layout, Krea2Layout::Diffusers);
     assert_eq!(turbo.variant, Krea2Variant::Turbo);
+
+    // Explicit --transformer <diffusers/transformer> resolves sibling Diffusers components
+    // even when --model-root is omitted (missing path or an unrelated model directory).
+    let missing_root = raw.path().join("does-not-exist");
+    let unrelated_root = TempDir::new("unrelated-moss-root");
+    fs::create_dir_all(unrelated_root.path().join("DiffusionModels")).unwrap();
+    for fallback_root in [missing_root.as_path(), unrelated_root.path()] {
+        let from_tf = resolve_krea2_paths(
+            fallback_root,
+            Some(&cfg_only.path().join("transformer")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_tf.layout, Krea2Layout::Diffusers);
+        assert_eq!(from_tf.variant, Krea2Variant::Turbo);
+        assert_eq!(from_tf.transformer, cfg_only.path().join("transformer"));
+        assert_eq!(from_tf.text_encoder, cfg_only.path().join("text_encoder"));
+        assert_eq!(from_tf.vae, cfg_only.path().join("vae"));
+        assert_eq!(
+            from_tf.tokenizer,
+            cfg_only.path().join("tokenizer/tokenizer.json")
+        );
+    }
 }
 
 #[test]
@@ -427,6 +453,29 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
     assert_eq!(resolved_split.text_encoder, split_te);
     assert_eq!(resolved_split.vae, split_vae);
     assert_eq!(resolved_split.tokenizer, split_tok);
+
+    // Explicit --transformer <split_files/diffusion_models/*.safetensors> resolves sibling
+    // components via krea2_search_roots even when --model-root is missing or unrelated.
+    let missing_root = split.path().join("does-not-exist");
+    let unrelated_root = TempDir::new("krea2-unrelated-single-root");
+    fs::create_dir_all(unrelated_root.path().join("DiffusionModels")).unwrap();
+    for fallback_root in [missing_root.as_path(), unrelated_root.path()] {
+        let from_tf = resolve_krea2_paths(
+            fallback_root,
+            Some(&split_tf),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(from_tf.layout, Krea2Layout::SingleFile);
+        assert_eq!(from_tf.variant, Krea2Variant::Raw);
+        assert_eq!(from_tf.transformer, split_tf);
+        assert_eq!(from_tf.text_encoder, split_te);
+        assert_eq!(from_tf.vae, split_vae);
+        assert_eq!(from_tf.tokenizer, split_tok);
+    }
 }
 
 #[test]

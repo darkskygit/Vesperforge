@@ -684,10 +684,11 @@ inline std::vector<int32_t> select_topk_positions(const float* logits, int compr
 // GPU shared attention state passed from kv/index source layers to consumer layers.
 struct LaneSharedAttn {
     std::optional<Array> topk_idxs;   // [seqlen, topk_k] int32 on GPU (-1 for invalid)
+    std::optional<Array> cand_blocks; // Ascending global block IDs, for compact index scoring.
     std::optional<Array> cand_mask;   // [seqlen, mask_words] uint32 bitmask on GPU (Layer 20 -> 24/28/32/36)
     std::vector<Array> topk_by_row;   // Per-row [1, topk_k] for row-exact multi-row verify
+    std::vector<Array> cand_blocks_by_row;
     std::vector<Array> cand_by_row;   // Per-row [1, mask_words] for row-exact multi-row verify
-    int cand_num_blocks = 0;
     int swa_valid_start = 0;
 };
 
@@ -832,8 +833,10 @@ inline void compress_and_append_owner(const Array& x_norm,
 }
 
 // GPU Metal kernel: unpack FP4 (E2M1FN + UE8M0) packed index_k [rows, idx_stride] -> [rows, hdim] bf16.
-inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int gs) {
-    const int rows = index_k_packed.shape(0);
+inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int gs,
+                                        const Array* row_ids = nullptr) {
+    const int packed_rows = index_k_packed.shape(0);
+    const int rows = row_ids ? static_cast<int>(row_ids->size()) : packed_rows;
     const int idx_stride = index_k_packed.shape(1);
     const int half_dim = hdim / 2;
     const int total = rows * half_dim;
@@ -842,7 +845,7 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
     }
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_dequant_index_k",
-        {"index_k", "total_pairs"},
+        {"index_k", "total_pairs", "row_ids", "packed_rows"},
         {"out"},
         R"metal(
         const uint gid = thread_position_in_grid.x;
@@ -850,7 +853,9 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
         const uint row = gid / uint(HALF_DIM);
         const uint pair = gid % uint(HALF_DIM);
         const uint d = pair * 2u;
-        const auto k_row = index_k + size_t(row) * uint(IDX_STRIDE);
+        // Causal selection will discard the padding in a final partial block.
+        const uint src = GATHERED ? min(uint(row_ids[row]), uint(packed_rows) - 1u) : row;
+        const auto k_row = index_k + size_t(src) * uint(IDX_STRIDE);
         const float sc = dsv41_ue8m0_to_f32(k_row[uint(HALF_DIM) + (d / uint(GS))]);
         const uchar pk = k_row[pair];
         const size_t dst = size_t(row) * uint(HDIM) + d;
@@ -859,10 +864,12 @@ inline Array dequant_index_k_bf16_gpu(const Array& index_k_packed, int hdim, int
         )metal",
         quant::kQuantMetalHeader);
     const uint32_t gx = static_cast<uint32_t>(((total + 255) / 256) * 256);
-    return kernel({mx::contiguous(index_k_packed), Array(total, mx::int32)},
+    return kernel({mx::contiguous(index_k_packed), Array(total, mx::int32),
+                   row_ids ? mx::contiguous(*row_ids) : Array({0, 0}, mx::int32), Array(packed_rows, mx::int32)},
                   {{rows, hdim}}, {mx::bfloat16},
                   {gx, 1u, 1u}, {256u, 1u, 1u},
-                  {{"HDIM", hdim}, {"HALF_DIM", half_dim}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
+                  {{"HDIM", hdim}, {"HALF_DIM", half_dim}, {"GS", gs}, {"IDX_STRIDE", idx_stride},
+                   {"GATHERED", row_ids != nullptr}},
                   std::nullopt, false, {})[0];
 }
 
@@ -880,10 +887,11 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
     int ratio,
     int block_size,
     int mask_words,
-    bool uses_cands) {
+    bool uses_cands,
+    const Array* row_ids = nullptr) {
     static const auto kernel = vf::metal_kernel(
         "vf_dsv41_indexer_reduce_dots",
-        {"dots", "iw", "cand_mask", "params"},
+        {"dots", "iw", "cand_mask", "params", "row_ids"},
         {"scores", "keys"},
         R"metal(
         const uint g_loc = thread_position_in_grid.x;
@@ -891,9 +899,9 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
         const uint kn = uint(params[0]);
         const uint q_len = uint(params[1]);
         if (g_loc >= kn || t >= q_len) return;
-        const uint g = uint(params[7]) + g_loc;
-        const int comp_len = (params[2] + int(t) + 1) / params[3];
         const size_t out_idx = size_t(t) * kn + g_loc;
+        const uint g = GATHERED ? uint(row_ids[out_idx]) : uint(params[7]) + g_loc;
+        const int comp_len = (params[2] + int(t) + 1) / params[3];
         if (int(g) >= comp_len) {
             scores[out_idx] = -INFINITY;
             keys[out_idx] = dsv41_score_to_sort_key(-INFINITY, g);
@@ -931,10 +939,11 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
 
     const uint32_t gx = static_cast<uint32_t>(((kn + 63) / 64) * 64);
     const uint32_t gy = static_cast<uint32_t>(q_len);
-    auto res = kernel({mx::contiguous(dots), mx::contiguous(iw), mx::contiguous(cand_mask), params},
+    auto res = kernel({mx::contiguous(dots), mx::contiguous(iw), mx::contiguous(cand_mask), params,
+                       row_ids ? mx::contiguous(*row_ids) : params},
                       {{q_len, kn}, {q_len, kn}}, {mx::float32, mx::uint64},
                       {gx, gy, 1u}, {64u, 1u, 1u},
-                      {{"N_HEADS", n_heads}},
+                      {{"N_HEADS", n_heads}, {"GATHERED", row_ids != nullptr}},
                       std::nullopt, false, {});
     return {res[0], res[1]};
 }
@@ -1188,6 +1197,34 @@ inline Array select_topk_gpu(const Array& scores, const Array& keys, int k_limit
     auto gathered = mx::take_along_axis(scores, top_idx, -1);
     auto valid = mx::greater(gathered, Array(-std::numeric_limits<float>::infinity(), mx::float32));
     return mx::where(valid, top_idx, Array(-1, mx::int32));
+}
+
+// The blocks are unique and sorted before expanding them, so the compact
+// column order is the same as global row order, including tied scores.
+inline Array select_cone_index_gpu(const Array& iq, const Array& iw, const Array& packed,
+                                   const Array& blocks, const Array& mask, int start_pos,
+                                   int ratio, int gs, int topk) {
+    constexpr int block_size = 8;
+    const int q_len = iq.shape(0);
+    const int heads = iq.shape(1);
+    const int dim = iq.shape(2);
+    const int rows = blocks.shape(1) * block_size;
+    auto offsets = mx::arange(0, block_size, mx::int32);
+    auto ids = mx::reshape(mx::add(mx::expand_dims(mx::multiply(blocks, Array(block_size)), -1),
+                                    offsets), {q_len, rows});
+    // Gather and dequantize only the selected 68-byte rows in a single pass.
+    auto keys_bf16 = mx::reshape(dequant_index_k_bf16_gpu(packed, dim, gs, &ids), {q_len, rows, dim});
+    auto dots = mx::matmul(iq, mx::transpose(keys_bf16, {0, 2, 1}));
+    auto [scores, keys] = indexer_reduce_dots_and_keys_gpu(
+        dots, iw, mask, q_len, heads, rows, 0, start_pos, ratio, block_size, mask.shape(1), true, &ids);
+    auto local = select_topk_gpu(scores, keys, topk);
+    auto global = mx::take_along_axis(ids, mx::maximum(local, Array(0)), -1);
+    return mx::where(mx::less(local, Array(0)), Array(-1), global);
+}
+
+inline bool use_compact_cone(const Config& cfg, int max_vis) {
+    return cfg.candidate_block_size == 8 && cfg.candidate_topk_blocks == 2048 &&
+           cfg.index_head_dim == 128 && cfg.index_topk <= 16384 && max_vis > 16384;
 }
 
 // GPU Metal kernel: CSA2 Sparse Attention (SWA FP8 + Global FP4 + attn_sink FP32 online softmax).
@@ -2411,7 +2448,7 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
             shared.topk_idxs = mx::full({seqlen, 1}, -1, mx::int32);
             if (layer == cfg.candidate_source_layer) {
                 shared.cand_mask = mx::zeros({seqlen, 1}, mx::uint32);
-                shared.cand_num_blocks = 0;
+                shared.cand_blocks.reset();
             }
         } else {
             const auto& pool = session.global_pools[static_cast<size_t>(owner_idx)];
@@ -2424,50 +2461,60 @@ inline SparseAttnLane attention_prepare_lane(const Array& x_norm,
             const bool uses_cands = (cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer);
             Array idx_k_view = pool.index_view(max_vis_len);
 
-            // Pre-dequantize index_k once per layer when <= 64 MiB (<= 262144 rows),
-            // so all query tiles share the BF16 key buffer without re-unpacking FP4.
-            std::optional<Array> pre_dequant_k;
-            if (max_vis_len >= 256 && max_vis_len <= 262144) {
-                pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_view, cfg.index_head_dim, cfg.index_k_group_size);
-            }
-
-            // Tile along queries so intermediate [tile, max_vis_len] score buffers stay bounded
-            // even at 1M context (never materializing B x T x T).
-            const int q_tile = std::max(1, std::min(seqlen, (max_vis_len > 65536) ? 16 : 64));
-            std::vector<Array> topk_tiles;
-            std::vector<Array> cand_tiles;
-            const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
-            const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
-
-            for (int q0 = 0; q0 < seqlen; q0 += q_tile) {
-                const int qn = std::min(q_tile, seqlen - q0);
-                auto iq_t = (q0 == 0 && qn == seqlen) ? iq : mx::slice(iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
-                auto iw_t = (q0 == 0 && qn == seqlen) ? iw : mx::slice(iw, {q0, 0}, {q0 + qn, cfg.index_n_heads});
-                Array cm_t = uses_cands && shared.cand_mask
-                                 ? ((q0 == 0 && qn == seqlen)
-                                        ? *shared.cand_mask
-                                        : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
-                                 : mx::zeros({1, 1}, mx::uint32);
-
-                auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
-                    iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio,
-                    cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
-                    pre_dequant_k ? &(*pre_dequant_k) : nullptr);
-
-                if (is_cand_src) {
-                    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
-                    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
-                    Array top_b = (k_blk < num_blocks)
-                                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
-                                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
-                    cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
+            if (uses_cands && seqlen == 1 && shared.cand_blocks && shared.cand_mask &&
+                use_compact_cone(cfg, max_vis_len)) {
+                shared.topk_idxs = select_cone_index_gpu(
+                    iq, iw, idx_k_view, *shared.cand_blocks, *shared.cand_mask, start_pos,
+                    ratio, cfg.index_k_group_size, cfg.index_topk);
+            } else {
+                // Pre-dequantize index_k once per layer when <= 64 MiB (<= 262144 rows),
+                // so all query tiles share the BF16 key buffer without re-unpacking FP4.
+                std::optional<Array> pre_dequant_k;
+                if (max_vis_len >= 256 && max_vis_len <= 262144) {
+                    pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_view, cfg.index_head_dim, cfg.index_k_group_size);
                 }
-                topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
-            }
-            shared.topk_idxs = (topk_tiles.size() == 1) ? topk_tiles[0] : mx::concatenate(topk_tiles, 0);
-            if (is_cand_src) {
-                shared.cand_mask = (cand_tiles.size() == 1) ? cand_tiles[0] : mx::concatenate(cand_tiles, 0);
-                shared.cand_num_blocks = num_blocks;
+
+                // Tile along queries so intermediate [tile, max_vis_len] score buffers stay bounded
+                // even at 1M context (never materializing B x T x T).
+                const int q_tile = std::max(1, std::min(seqlen, (max_vis_len > 65536) ? 16 : 64));
+                std::vector<Array> topk_tiles;
+                std::vector<Array> cand_tiles;
+                const int num_blocks = (max_vis_len + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                const int cand_words = uses_cands && shared.cand_mask ? shared.cand_mask->shape(1) : 1;
+
+                if (is_cand_src) shared.cand_blocks.reset();
+                for (int q0 = 0; q0 < seqlen; q0 += q_tile) {
+                    const int qn = std::min(q_tile, seqlen - q0);
+                    auto iq_t = (q0 == 0 && qn == seqlen) ? iq : mx::slice(iq, {q0, 0, 0}, {q0 + qn, cfg.index_n_heads, cfg.index_head_dim});
+                    auto iw_t = (q0 == 0 && qn == seqlen) ? iw : mx::slice(iw, {q0, 0}, {q0 + qn, cfg.index_n_heads});
+                    Array cm_t = uses_cands && shared.cand_mask
+                                     ? ((q0 == 0 && qn == seqlen)
+                                            ? *shared.cand_mask
+                                            : mx::slice(*shared.cand_mask, {q0, 0}, {q0 + qn, cand_words}))
+                                     : mx::zeros({1, 1}, mx::uint32);
+
+                    auto [sc_t, keys_t] = indexer_score_and_keys_gpu(
+                        iq_t, iw_t, idx_k_view, cm_t, start_pos + q0, ratio,
+                        cfg.candidate_block_size, cand_words, uses_cands, cfg.index_k_group_size,
+                        pre_dequant_k ? &(*pre_dequant_k) : nullptr);
+
+                    if (is_cand_src) {
+                        auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_t, start_pos + q0, ratio, cfg.candidate_block_size);
+                        const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks);
+                        Array top_b = (k_blk < num_blocks)
+                                          ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {qn, k_blk}), mx::int32)
+                                          : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks, mx::int32), 0), {qn, num_blocks});
+                        cand_tiles.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks));
+                        if (seqlen == 1 && use_compact_cone(cfg, max_vis_len)) {
+                            shared.cand_blocks = mx::sort(top_b, -1);
+                        }
+                    }
+                    topk_tiles.push_back(select_topk_gpu(sc_t, keys_t, cfg.index_topk));
+                }
+                shared.topk_idxs = (topk_tiles.size() == 1) ? topk_tiles[0] : mx::concatenate(topk_tiles, 0);
+                if (is_cand_src) {
+                    shared.cand_mask = (cand_tiles.size() == 1) ? cand_tiles[0] : mx::concatenate(cand_tiles, 0);
+                }
             }
         }
     }
@@ -2573,6 +2620,8 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
         shared.topk_by_row.clear();
         shared.topk_by_row.reserve(static_cast<size_t>(seqlen));
         if (is_cand_src) {
+            shared.cand_blocks_by_row.clear();
+            shared.cand_blocks_by_row.reserve(static_cast<size_t>(seqlen));
             shared.cand_by_row.clear();
             shared.cand_by_row.reserve(static_cast<size_t>(seqlen));
         }
@@ -2581,6 +2630,7 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                 shared.topk_by_row.push_back(mx::full({1, 1}, -1, mx::int32));
                 if (is_cand_src) {
                     shared.cand_by_row.push_back(mx::zeros({1, 1}, mx::uint32));
+                    shared.cand_blocks_by_row.push_back(mx::zeros({1, 1}, mx::int32));
                 }
             }
         } else {
@@ -2591,51 +2641,80 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
             Array idx_k_full = pool.index_view(max_vis_len);
 
             std::optional<Array> pre_dequant_k;
-            if (max_vis_len >= 256 && max_vis_len <= 262144) {
-                pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_full, cfg.index_head_dim, cfg.index_k_group_size);
-            }
-
-            for (int r = 0; r < seqlen; ++r) {
-                const int vis_r = (start_pos + r + 1) / ratio;
-                if (vis_r == 0) {
-                    shared.topk_by_row.push_back(mx::full({1, 1}, -1, mx::int32));
-                    if (is_cand_src) {
-                        shared.cand_by_row.push_back(mx::zeros({1, 1}, mx::uint32));
+            const bool all_compact = uses_cands &&
+                shared.cand_blocks_by_row.size() == static_cast<size_t>(seqlen) &&
+                use_compact_cone(cfg, (start_pos + 1) / ratio);
+            if (all_compact) {
+                const int words = shared.cand_by_row.back().shape(1);
+                auto masks = shared.cand_by_row;
+                for (auto& row : masks) {
+                    if (row.shape(1) < words) {
+                        row = mx::concatenate({row, mx::zeros({1, words - row.shape(1)}, mx::uint32)}, 1);
                     }
-                    continue;
                 }
-                auto iq_r = mx::slice(iq, {r, 0, 0}, {r + 1, cfg.index_n_heads, cfg.index_head_dim});
-                auto iw_r = mx::slice(iw, {r, 0}, {r + 1, cfg.index_n_heads});
-                Array idx_k_r = (vis_r == max_vis_len) ? idx_k_full : pool.index_view(vis_r);
-                std::optional<Array> pre_k_r;
-                if (vis_r >= 256 && pre_dequant_k.has_value()) {
-                    pre_k_r = (vis_r == max_vis_len)
-                                  ? *pre_dequant_k
-                                  : mx::slice(*pre_dequant_k, {0, 0}, {vis_r, cfg.index_head_dim});
+                auto picks = select_cone_index_gpu(
+                    iq, iw, idx_k_full, mx::concatenate(shared.cand_blocks_by_row, 0),
+                    mx::concatenate(masks, 0), start_pos, ratio, cfg.index_k_group_size, cfg.index_topk);
+                for (int r = 0; r < seqlen; ++r) {
+                    shared.topk_by_row.push_back(mx::slice(picks, {r, 0}, {r + 1, picks.shape(1)}));
                 }
-                const bool has_cm = uses_cands && r < static_cast<int>(shared.cand_by_row.size());
-                const Array cm_r = has_cm ? shared.cand_by_row[static_cast<size_t>(r)]
-                                          : mx::zeros({1, 1}, mx::uint32);
-                const int cand_words_r = has_cm ? cm_r.shape(1) : 1;
+            } else {
+                if (max_vis_len >= 256 && max_vis_len <= 262144) {
+                    pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_full, cfg.index_head_dim, cfg.index_k_group_size);
+                }
 
-                auto [sc_r, keys_r] = indexer_score_and_keys_gpu(
-                    iq_r, iw_r, idx_k_r, cm_r, start_pos + r, ratio,
-                    cfg.candidate_block_size, cand_words_r, uses_cands, cfg.index_k_group_size,
-                    pre_k_r ? &(*pre_k_r) : nullptr);
+                for (int r = 0; r < seqlen; ++r) {
+                    const int vis_r = (start_pos + r + 1) / ratio;
+                    if (vis_r == 0) {
+                        shared.topk_by_row.push_back(mx::full({1, 1}, -1, mx::int32));
+                        if (is_cand_src) {
+                            shared.cand_by_row.push_back(mx::zeros({1, 1}, mx::uint32));
+                            shared.cand_blocks_by_row.push_back(mx::zeros({1, 1}, mx::int32));
+                        }
+                        continue;
+                    }
+                    auto iq_r = mx::slice(iq, {r, 0, 0}, {r + 1, cfg.index_n_heads, cfg.index_head_dim});
+                    auto iw_r = mx::slice(iw, {r, 0}, {r + 1, cfg.index_n_heads});
+                    Array idx_k_r = (vis_r == max_vis_len) ? idx_k_full : pool.index_view(vis_r);
+                    const bool has_cm = uses_cands && r < static_cast<int>(shared.cand_by_row.size());
+                    if (has_cm && r < static_cast<int>(shared.cand_blocks_by_row.size()) &&
+                        use_compact_cone(cfg, vis_r)) {
+                        shared.topk_by_row.push_back(select_cone_index_gpu(
+                            iq_r, iw_r, idx_k_r, shared.cand_blocks_by_row[r], shared.cand_by_row[r],
+                            start_pos + r, ratio, cfg.index_k_group_size, cfg.index_topk));
+                        continue;
+                    }
+                    std::optional<Array> pre_k_r;
+                    if (vis_r >= 256 && pre_dequant_k.has_value()) {
+                        pre_k_r = (vis_r == max_vis_len)
+                                      ? *pre_dequant_k
+                                      : mx::slice(*pre_dequant_k, {0, 0}, {vis_r, cfg.index_head_dim});
+                    }
+                    const Array cm_r = has_cm ? shared.cand_by_row[static_cast<size_t>(r)]
+                                              : mx::zeros({1, 1}, mx::uint32);
+                    const int cand_words_r = has_cm ? cm_r.shape(1) : 1;
 
-                if (is_cand_src) {
-                    const int num_blocks_r = (vis_r + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
-                    auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_r, start_pos + r, ratio,
-                                                                    cfg.candidate_block_size);
-                    const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks_r);
-                    Array top_b = (k_blk < num_blocks_r)
-                                      ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}),
-                                                   mx::int32)
-                                      : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks_r, mx::int32), 0),
-                                                         {1, num_blocks_r});
-                    shared.cand_by_row.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks_r));
+                    auto [sc_r, keys_r] = indexer_score_and_keys_gpu(
+                        iq_r, iw_r, idx_k_r, cm_r, start_pos + r, ratio,
+                        cfg.candidate_block_size, cand_words_r, uses_cands, cfg.index_k_group_size,
+                        pre_k_r ? &(*pre_k_r) : nullptr);
+
+                    if (is_cand_src) {
+                        const int num_blocks_r = (vis_r + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
+                        auto [b_sc, b_keys] = block_scores_and_keys_gpu(sc_r, start_pos + r, ratio,
+                                                                        cfg.candidate_block_size);
+                        const int k_blk = std::min(cfg.candidate_topk_blocks, num_blocks_r);
+                        Array top_b = (k_blk < num_blocks_r)
+                                          ? mx::astype(mx::slice(mx::argpartition(b_keys, k_blk, -1), {0, 0}, {1, k_blk}),
+                                                       mx::int32)
+                                          : mx::broadcast_to(mx::expand_dims(mx::arange(0, num_blocks_r, mx::int32), 0),
+                                                             {1, num_blocks_r});
+                        shared.cand_by_row.push_back(pack_candidate_bitmask_gpu(top_b, b_sc, num_blocks_r));
+                        shared.cand_blocks_by_row.push_back(use_compact_cone(cfg, vis_r)
+                            ? mx::sort(top_b, -1) : mx::zeros({1, 1}, mx::int32));
+                    }
+                    shared.topk_by_row.push_back(select_topk_gpu(sc_r, keys_r, cfg.index_topk));
                 }
-                shared.topk_by_row.push_back(select_topk_gpu(sc_r, keys_r, cfg.index_topk));
             }
         }
     }

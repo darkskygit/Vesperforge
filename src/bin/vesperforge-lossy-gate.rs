@@ -17,15 +17,18 @@
 mod chat;
 
 use std::{
+    cell::OnceCell,
     env,
     io::{self, BufRead, Write},
     path::PathBuf,
     process::ExitCode,
+    time::Instant,
 };
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vesperforge::{
+    load_policy,
     precision::{Plan, VfHealth},
     text::{TextModel, TextSession},
 };
@@ -139,14 +142,33 @@ enum Probe {
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct Gate {
-    model: TextModel,
+    model_path: PathBuf,
+    sparse_nax: bool,
+    wired_explicit: bool,
+    model: OnceCell<TextModel>,
     chat: Option<chat::Chat>,
     plan: Plan,
 }
 
 impl Gate {
+    fn model(&self) -> Result<&TextModel> {
+        if let Some(m) = self.model.get() {
+            return Ok(m);
+        }
+        if !self.wired_explicit && load_policy::Checkpoint::probe(&self.model_path).deepseek41 {
+            load_policy::configure_deepseek41_wired(&self.model_path, 1)?;
+        }
+        let loaded = if self.sparse_nax {
+            TextModel::load_glm_sparse_nax(&self.model_path)?
+        } else {
+            TextModel::load(&self.model_path)?
+        };
+        let _ = self.model.set(loaded);
+        Ok(self.model.get().expect("model initialized"))
+    }
+
     fn session(&self, context: usize, plan: Plan) -> Result<TextSession<'_>> {
-        let mut session = self.model.session(context)?;
+        let mut session = self.model()?.session(context)?;
         session.set_plan(plan)?;
         Ok(session)
     }
@@ -178,11 +200,33 @@ impl Gate {
         Ok(json!({"id": id, "op": "rollback", "steps": steps, "bit_mismatches": mismatches}))
     }
 
+    fn prefill_differs(&self) -> bool {
+        !self.plan.for_prefill().is_exact()
+    }
+
     fn teacher(&self, id: &str, prompt: &[u32], targets: &[u32]) -> Result<Value> {
         if targets.len() < 2 {
             return Err("teacher needs at least two target tokens".into());
         }
-        let mut session = self.session(prompt.len() + targets.len() + 1, Plan::EXACT)?;
+        let ctx = prompt.len() + targets.len() + 1;
+        if self.prefill_differs() {
+            let mut exact = self.session(ctx, Plan::EXACT)?;
+            let mut cand = self.session(ctx, self.plan)?;
+            let mut steps = Vec::with_capacity(targets.len());
+            exact.prefill_capture(prompt, 0)?;
+            cand.prefill_capture(prompt, 1)?;
+            let seed_stats = TextSession::compare_captured(&mut exact, &mut cand, Some(targets[0]))?;
+            steps.push(json!({"depth": prompt.len().saturating_sub(1), "stats": seed_stats}));
+            for (index, pair) in targets.windows(2).enumerate() {
+                let depth = prompt.len() + index;
+                exact.decode_greedy_capture(pair[0], 0)?;
+                cand.decode_greedy_capture(pair[0], 1)?;
+                let stats = TextSession::compare_captured(&mut exact, &mut cand, Some(pair[1]))?;
+                steps.push(json!({"depth": depth, "stats": stats}));
+            }
+            return Ok(json!({"id": id, "op": "teacher", "steps": steps}));
+        }
+        let mut session = self.session(ctx, Plan::EXACT)?;
         session.prefill(prompt)?;
         let mut steps = Vec::with_capacity(targets.len() - 1);
         for (index, pair) in targets.windows(2).enumerate() {
@@ -197,7 +241,31 @@ impl Gate {
         if steps == 0 || every == 0 || steps / every > 64 {
             return Err("fr256 needs 1..=64 probes".into());
         }
-        let mut session = self.session(prompt.len() + 2 * steps + 2, self.plan)?;
+        let ctx = prompt.len() + 2 * steps + 2;
+        let track_state = self.model()?.has_recurrent_state();
+        if self.prefill_differs() {
+            let mut cand = self.session(ctx, self.plan)?;
+            let seed = cand.prefill(prompt)?.token_id;
+            let frontier = cand.savepoint()?;
+            let mut trajectory = vec![seed];
+            for _ in 0..steps {
+                let next = cand.decode_greedy(*trajectory.last().expect("seed"))?;
+                trajectory.push(next);
+            }
+            cand.rollback(frontier)?;
+            let mut exact = self.session(ctx, Plan::EXACT)?;
+            exact.prefill(prompt)?;
+            let mut records = Vec::with_capacity(steps);
+            for step in 0..steps {
+                exact.decode_greedy_capture(trajectory[step], 0)?;
+                cand.decode_greedy_capture(trajectory[step], 1)?;
+                let stats = TextSession::compare_captured(&mut exact, &mut cand, Some(trajectory[step + 1]))?;
+                records.push(json!(stats));
+            }
+            cand.commit(frontier)?;
+            return Ok(json!({"id": id, "op": "fr256", "steps": records, "states": [], "trajectory": trajectory}));
+        }
+        let mut session = self.session(ctx, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
         let frontier = session.savepoint()?;
         // Candidate free run y_L with state probes.
@@ -205,7 +273,7 @@ impl Gate {
         for step in 0..steps {
             let next = session.decode_greedy(*trajectory.last().expect("seed"))?;
             trajectory.push(next);
-            if (step + 1) % every == 0 {
+            if track_state && (step + 1) % every == 0 {
                 session.state_probe_capture(((step + 1) / every - 1) as u32)?;
             }
         }
@@ -217,12 +285,14 @@ impl Gate {
         for step in 0..steps {
             let (_, stats) = session.dual_decode(trajectory[step], self.plan, Some(trajectory[step + 1]))?;
             records.push(json!(stats));
-            if (step + 1) % every == 0 {
+            if track_state && (step + 1) % every == 0 {
                 let distance = session.state_probe_distance(((step + 1) / every - 1) as u32)?;
                 distances.push(json!({"step": step + 1, "relative_frobenius": distance}));
             }
         }
-        session.state_probe_clear()?;
+        if track_state {
+            session.state_probe_clear()?;
+        }
         session.commit(frontier)?;
         Ok(json!({"id": id, "op": "fr256", "steps": records, "states": distances, "trajectory": trajectory}))
     }
@@ -242,9 +312,9 @@ impl Gate {
         for step in 0..steps {
             // Alternate slot order so both lanes run in both slots.
             let next = if step % 2 == 0 {
-                self.model.decode_batch_greedy(&mut [(&mut a, token_a), (&mut b, token_b)])?
+                self.model()?.decode_batch_greedy(&mut [(&mut a, token_a), (&mut b, token_b)])?
             } else {
-                let swapped = self.model.decode_batch_greedy(&mut [(&mut b, token_b), (&mut a, token_a)])?;
+                let swapped = self.model()?.decode_batch_greedy(&mut [(&mut b, token_b), (&mut a, token_a)])?;
                 vec![swapped[1], swapped[0]]
             };
             (token_a, token_b) = (next[0], next[1]);
@@ -315,11 +385,6 @@ impl Gate {
             lcp = 1;
         }
         let shared = &full_prompts[0][..lcp];
-        let mut session = self.session(max_len + max_tokens + 4, Plan::EXACT)?;
-        session.prefill(shared)?;
-        let prefix_frontier = session.savepoint()?;
-        let mut results = Vec::with_capacity(questions.len());
-
         let decode_until_eos = |sess: &mut TextSession<'_>, seed: u32| -> Result<String> {
             let mut ids = Vec::with_capacity(max_tokens);
             ids.push(seed);
@@ -337,6 +402,43 @@ impl Gate {
             }
             chat.tokenizer.decode(&ids, true).map_err(|e| e.to_string().into())
         };
+
+        if self.prefill_differs() {
+            let run_pass = |plan: Plan| -> Result<Vec<String>> {
+                let mut session = self.session(max_len + max_tokens + 4, plan)?;
+                session.prefill(shared)?;
+                let prefix_frontier = session.savepoint()?;
+                let mut outs = Vec::with_capacity(questions.len());
+                for full in &full_prompts {
+                    let suffix = &full[lcp..];
+                    let seed = session.extend_greedy(suffix)?;
+                    outs.push(decode_until_eos(&mut session, seed)?);
+                    session.rollback(prefix_frontier)?;
+                }
+                session.commit(prefix_frontier)?;
+                Ok(outs)
+            };
+            let exact_outs = run_pass(Plan::EXACT)?;
+            let cand_outs = run_pass(self.plan)?;
+            let results: Vec<_> = questions
+                .iter()
+                .zip(exact_outs)
+                .zip(cand_outs)
+                .map(|((q, ex), ca)| {
+                    json!({
+                        "question_id": q.question_id,
+                        "exact_response": ex,
+                        "candidate_response": ca,
+                    })
+                })
+                .collect();
+            return Ok(json!({"id": id, "op": "session_prefix", "shared_tokens": lcp, "results": results}));
+        }
+
+        let mut session = self.session(max_len + max_tokens + 4, Plan::EXACT)?;
+        session.prefill(shared)?;
+        let prefix_frontier = session.savepoint()?;
+        let mut results = Vec::with_capacity(questions.len());
 
         for (q, full) in questions.iter().zip(&full_prompts) {
             let suffix = &full[lcp..];
@@ -370,25 +472,18 @@ impl Gate {
         if !(1..=4).contains(&items.len()) {
             return Err("session_batch requires 1 to 4 items".into());
         }
-        let mut sessions = Vec::with_capacity(items.len());
-        let mut seeds = Vec::with_capacity(items.len());
-        let mut frontiers = Vec::with_capacity(items.len());
+        let mut prompt_ids = Vec::with_capacity(items.len());
         for item in items {
             let (_, ids) = chat.prompt(&item.prompt, None, 0, thinking).map_err(|e| e.to_string())?;
-            let mut session = self.session(ids.len() + max_tokens + 4, Plan::EXACT)?;
-            let seed = session.prefill(&ids)?.token_id;
-            let frontier = session.savepoint()?;
-            sessions.push(session);
-            seeds.push(seed);
-            frontiers.push(frontier);
+            prompt_ids.push(ids);
         }
 
-        let run_lanes = |sessions: &mut [TextSession<'_>], plan: Plan| -> Result<Vec<String>> {
+        let run_lanes = |sessions: &mut [TextSession<'_>], seeds: &[u32], plan: Plan| -> Result<Vec<String>> {
             for s in sessions.iter_mut() {
                 s.set_plan(plan)?;
             }
             let n = sessions.len();
-            let mut cur = seeds.clone();
+            let mut cur = seeds.to_vec();
             let mut done = vec![false; n];
             let mut out_ids: Vec<Vec<u32>> = vec![Vec::with_capacity(max_tokens); n];
             for i in 0..n {
@@ -427,7 +522,7 @@ impl Gate {
                         rest = tail;
                         base = idx + 1;
                     }
-                    let nexts = self.model.decode_batch_greedy(&mut pairs)?;
+                    let nexts = self.model()?.decode_batch_greedy(&mut pairs)?;
                     for (&idx, next) in active.iter().zip(nexts) {
                         cur[idx] = next;
                         if chat.eos_token_ids.contains(&next) {
@@ -447,14 +542,41 @@ impl Gate {
                 .collect()
         };
 
-        let exact_texts = run_lanes(&mut sessions, Plan::EXACT)?;
-        for (s, &f) in sessions.iter_mut().zip(&frontiers) {
-            s.rollback(f)?;
-        }
-        let cand_texts = run_lanes(&mut sessions, self.plan)?;
-        for (s, &f) in sessions.iter_mut().zip(&frontiers) {
-            s.commit(f)?;
-        }
+        let (exact_texts, cand_texts) = if self.prefill_differs() {
+            let run_pass = |plan: Plan| -> Result<Vec<String>> {
+                let mut sessions = Vec::with_capacity(prompt_ids.len());
+                let mut seeds = Vec::with_capacity(prompt_ids.len());
+                for ids in &prompt_ids {
+                    let mut session = self.session(ids.len() + max_tokens + 4, plan)?;
+                    let seed = session.prefill(ids)?.token_id;
+                    sessions.push(session);
+                    seeds.push(seed);
+                }
+                run_lanes(&mut sessions, &seeds, plan)
+            };
+            (run_pass(Plan::EXACT)?, run_pass(self.plan)?)
+        } else {
+            let mut sessions = Vec::with_capacity(prompt_ids.len());
+            let mut seeds = Vec::with_capacity(prompt_ids.len());
+            let mut frontiers = Vec::with_capacity(prompt_ids.len());
+            for ids in &prompt_ids {
+                let mut session = self.session(ids.len() + max_tokens + 4, Plan::EXACT)?;
+                let seed = session.prefill(ids)?.token_id;
+                let frontier = session.savepoint()?;
+                sessions.push(session);
+                seeds.push(seed);
+                frontiers.push(frontier);
+            }
+            let exact_texts = run_lanes(&mut sessions, &seeds, Plan::EXACT)?;
+            for (s, &f) in sessions.iter_mut().zip(&frontiers) {
+                s.rollback(f)?;
+            }
+            let cand_texts = run_lanes(&mut sessions, &seeds, self.plan)?;
+            for (s, &f) in sessions.iter_mut().zip(&frontiers) {
+                s.commit(f)?;
+            }
+            (exact_texts, cand_texts)
+        };
         let results: Vec<_> = items
             .iter()
             .zip(exact_texts)
@@ -482,8 +604,8 @@ impl Gate {
             return Err("session_prefix_batch requires 1 to 4 non-empty prefix lanes".into());
         }
         let n = lanes.len();
-        let mut sessions = Vec::with_capacity(n);
-        let mut prefix_frontiers = Vec::with_capacity(n);
+        let mut shared_prefixes: Vec<Vec<u32>> = Vec::with_capacity(n);
+        let mut lane_max_lens: Vec<usize> = Vec::with_capacity(n);
         let mut suffixes: Vec<Vec<Vec<u32>>> = Vec::with_capacity(n);
         let mut max_rounds = 0;
 
@@ -508,12 +630,8 @@ impl Gate {
             if lcp == 0 {
                 lcp = 1;
             }
-            let shared = &full_prompts[0][..lcp];
-            let mut session = self.session(max_len + max_tokens + 4, Plan::EXACT)?;
-            session.prefill(shared)?;
-            let pf = session.savepoint()?;
-            sessions.push(session);
-            prefix_frontiers.push(pf);
+            shared_prefixes.push(full_prompts[0][..lcp].to_vec());
+            lane_max_lens.push(max_len);
             suffixes.push(full_prompts.iter().map(|ids| ids[lcp..].to_vec()).collect());
             max_rounds = max_rounds.max(lane.questions.len());
         }
@@ -547,7 +665,7 @@ impl Gate {
                 } else {
                     let mut pairs: Vec<(&mut TextSession<'_>, u32)> =
                         sessions.iter_mut().zip(cur.iter().copied()).collect();
-                    let nexts = self.model.decode_batch_greedy(&mut pairs)?;
+                    let nexts = self.model()?.decode_batch_greedy(&mut pairs)?;
                     for i in 0..n {
                         cur[i] = nexts[i];
                         if !eos_seen[i] {
@@ -566,6 +684,59 @@ impl Gate {
                 .map(|ids| chat.tokenizer.decode(ids, true).map_err(|e| e.to_string().into()))
                 .collect()
         };
+
+        if self.prefill_differs() {
+            let run_pass = |plan: Plan| -> Result<Vec<Vec<String>>> {
+                let mut sessions = Vec::with_capacity(n);
+                let mut prefix_frontiers = Vec::with_capacity(n);
+                for i in 0..n {
+                    let mut session = self.session(lane_max_lens[i] + max_tokens + 4, plan)?;
+                    session.prefill(&shared_prefixes[i])?;
+                    prefix_frontiers.push(session.savepoint()?);
+                    sessions.push(session);
+                }
+                let mut rounds_out = Vec::with_capacity(max_rounds);
+                for round in 0..max_rounds {
+                    let mut seeds = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let q_idx = round % suffixes[i].len();
+                        seeds.push(sessions[i].extend_greedy(&suffixes[i][q_idx])?);
+                    }
+                    rounds_out.push(decode_wide(&mut sessions, &seeds, plan)?);
+                    for i in 0..n {
+                        sessions[i].rollback(prefix_frontiers[i])?;
+                    }
+                }
+                for i in 0..n {
+                    sessions[i].commit(prefix_frontiers[i])?;
+                }
+                Ok(rounds_out)
+            };
+            let exact_rounds = run_pass(Plan::EXACT)?;
+            let cand_rounds = run_pass(self.plan)?;
+            let mut results = Vec::new();
+            for round in 0..max_rounds {
+                for i in 0..n {
+                    if round < lanes[i].questions.len() {
+                        results.push(json!({
+                            "question_id": lanes[i].questions[round].question_id,
+                            "exact_response": exact_rounds[round][i],
+                            "candidate_response": cand_rounds[round][i],
+                        }));
+                    }
+                }
+            }
+            return Ok(json!({"id": id, "op": "session_prefix_batch", "results": results}));
+        }
+
+        let mut sessions = Vec::with_capacity(n);
+        let mut prefix_frontiers = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut session = self.session(lane_max_lens[i] + max_tokens + 4, Plan::EXACT)?;
+            session.prefill(&shared_prefixes[i])?;
+            prefix_frontiers.push(session.savepoint()?);
+            sessions.push(session);
+        }
 
         let mut results = Vec::new();
         for round in 0..max_rounds {
@@ -671,8 +842,14 @@ fn run() -> Result<()> {
         return Err("could not set the MLX cache limit".into());
     }
     let chat_opt = chat::Chat::load(&model).ok();
-    let model = if sparse_nax { TextModel::load_glm_sparse_nax(&model)? } else { TextModel::load(&model)? };
-    let gate = Gate { model, chat: chat_opt, plan };
+    let gate = Gate {
+        model_path: model,
+        sparse_nax,
+        wired_explicit: glm_wired_gib.is_some(),
+        model: OnceCell::new(),
+        chat: chat_opt,
+        plan,
+    };
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -682,6 +859,8 @@ fn run() -> Result<()> {
         let row = match serde_json::from_str::<Probe>(&line) {
             Err(error) => json!({"error": format!("probe: {error}")}),
             Ok(probe) => {
+                let started = Instant::now();
+                let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
                 let (id, result) = match &probe {
                     Probe::Rollback { id, prompt_ids, steps } => (id, gate.rollback(id, prompt_ids, *steps)),
                     Probe::Teacher { id, prompt_ids, targets } => (id, gate.teacher(id, prompt_ids, targets)),
@@ -703,6 +882,9 @@ fn run() -> Result<()> {
                         (id, gate.encode(id, text, *raw, *thinking, *teacher_steps))
                     }
                 };
+                if log_progress {
+                    eprintln!("lossy-gate probe {id} wall={:.2}s", started.elapsed().as_secs_f64());
+                }
                 result.unwrap_or_else(|error| json!({"id": id, "error": error.to_string()}))
             }
         };

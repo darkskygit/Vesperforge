@@ -2,6 +2,7 @@
 #include "mlx/config.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -282,6 +283,41 @@ void test_hc() {
     }
 }
 
+// Ragged cohort runs past 2,048 cached rows. A segment that the indexed NAX route takes
+// (nine to 2,048 rows) may join a merged run, and its compact selector must accept the
+// segment's shapes. A tail of one to eight rows keeps the whole run on the per-segment
+// route, which never asks the NAX kernels for it.
+void test_merged_rows() {
+    using namespace glm53;
+    using cohort::Span;
+    constexpr int past = 4 * 1024;
+    static_assert(past >= cohort::merged_mla_min_past);
+    for (const int tail : {1, 7, 8, 9, 1024}) {
+        const std::array<Span, 2> run{Span{0, 1024}, Span{1024, tail}};
+        const bool nax_rows = tail >= glm_sparse_nax::min_queries;
+        for (const bool long_route : {false, true}) {
+            const bool merged = cohort::merged_mla_rows(past, run, long_route);
+            const int pools = (past + 1024 + tail) / pool_width;
+            const bool expected = nax_rows && (long_route || pools <= glm_sparse_nax::max_pools);
+            std::cout << "B5 tail_rows=" << tail << " pools=" << pools << " long_route=" << long_route
+                      << " merged=" << merged << std::endl;
+            check(merged == expected, "B5 merged run admits a segment the NAX route refuses");
+            // The compact selector also needs a NAX GPU, as merged_mla_supported does.
+            if (merged && pools > glm_sparse_nax::max_pools && mx::metal::is_nax_available()) {
+                auto query = random_array({tail, index_heads, index_dim}, 40 + tail);
+                auto weights = random_array({tail, index_heads}, 50 + tail);
+                auto bank = random_array({pools, index_dim}, 60 + tail);
+                check(glm_sparse_nax::supports_long_selector(query, weights, bank),
+                      "B5 merged segment refused by the compact selector");
+            }
+        }
+        // One segment of the run starting past 2,048 rows with a short tail alone.
+        const std::array<Span, 1> single{Span{0, tail}};
+        check(cohort::merged_mla_rows(2048, single, true) == nax_rows,
+              "B5 single segment route differs from the NAX row bound");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -293,7 +329,8 @@ int main() {
     for (const auto& [name, test] : {std::pair{"B1 scores", &test_selector},
                                     std::pair{"B1 NAX entry", &test_selector_entry},
                                     std::pair{"B2", &test_pipeline}, std::pair{"B3", &test_kda},
-                                    std::pair{"B4", &test_hc}}) {
+                                    std::pair{"B4", &test_hc},
+                                    std::pair{"B5", &test_merged_rows}}) {
         mx::reset_peak_memory();
         test();
         mx::synchronize();

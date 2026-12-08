@@ -209,7 +209,7 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
     // Lane-independent work runs once over all lanes: both norms, the pool gate GEMV
     // and, with the BF16 absorb weights, embed_q and unembed_out.
     // Lanes that keep their own head contractions count native kv_b_proj use themselves.
-    const auto packed = packed_kv_b(w, prefix, false);
+    const auto packed = packed_kv_b(w, prefix);
     if (!packed) {
         prepare_mla_weights(w, params.absorb_key[layer], params.absorb_value[layer], prefix);
     }

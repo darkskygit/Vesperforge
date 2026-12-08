@@ -80,6 +80,7 @@ fn main() {
         ("vesperforge", "_vf_gguf_load_tensor"),
         ("vesperforge-bench", "_vf_bench_memory"),
         ("vesperforge-check", "_vf_vision_encode"),
+        ("vesperforge-lossy-gate", "_vf_text_sessions_compare"),
     ] {
         println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
     }

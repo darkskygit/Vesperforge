@@ -84,7 +84,7 @@ struct Config {
     int global_page_rows = kDefaultGlobalPageRows;
     int swa_ring_size = 136;  // window_size + 8 slack for zero-copy verify
     int cone_rows = default_cone_rows();
-    int prefill_chunk_rows = 2048;
+    int prefill_chunk_rows = 1024;
 
     int swa_main_group_size = 32;
     int global_kv_group_size = 16;

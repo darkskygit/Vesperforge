@@ -13,8 +13,13 @@ namespace vf::glm_sparse_nax {
 
 inline constexpr int latent_width = 512;
 inline constexpr int q_heads = 64;
+// The NAX kernels take at least nine query rows. Shorter segments keep the SIMD route.
+inline constexpr int min_queries = 9;
 inline constexpr int max_queries = 2048;
-inline constexpr int max_pools = 2048;
+// Banks of up to 512 pools select every visible pool, so a context of 2,049 to 2,051 tokens
+// takes the short selector. Every larger bank scores in one NAX launch that writes BF16
+// scores only, instead of a [32, rows, pools] FP32 intermediate.
+inline constexpr int max_pools = 512;
 // Bound of the long (compact) prefill selector: the radix pool selector's
 // 1,048,576 pools (4M tokens), past the model's 1M-token context. Larger
 // banks take the stock selector.
@@ -23,7 +28,7 @@ inline constexpr int index_heads = 32;
 inline constexpr int index_dim = 128;
 
 inline bool supports_long_selector(const Array& query, const Array& weights, const Array& bank) {
-    return query.ndim() == 3 && query.shape(0) > 8 && query.shape(0) <= max_queries &&
+    return query.ndim() == 3 && query.shape(0) >= min_queries && query.shape(0) <= max_queries &&
         query.shape(1) == index_heads && query.shape(2) == index_dim &&
         weights.shape() == mx::Shape{query.shape(0), index_heads} &&
         bank.ndim() == 2 && bank.shape(0) > max_pools && bank.shape(0) <= max_long_pools &&
@@ -133,7 +138,7 @@ inline Array long_negative_scores(const Array& query, const Array& weights, cons
 
 inline bool supported(const Array& queries, const Array& latent) {
     return queries.ndim() == 3 && queries.shape(0) == q_heads &&
-        queries.shape(1) > 8 && queries.shape(1) <= max_queries &&
+        queries.shape(1) >= min_queries && queries.shape(1) <= max_queries &&
         queries.shape(2) == latent_width && queries.dtype() == mx::bfloat16 &&
         latent.ndim() == 2 && latent.shape(1) == latent_width &&
         latent.dtype() == queries.dtype() && mx::default_device() == mx::Device::gpu &&

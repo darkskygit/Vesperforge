@@ -429,20 +429,18 @@ void kda_temporal_pair() {
     const auto ref = mx::concatenate(mixed, 0);
     bool exact = false;
     for (int mode : {0, 1}) {
-        const auto fused = vf::glm_mtp::detail::batch_kda_step_pair_kernel()(
-            {signal, fa, ga, beta, f.packed, f.scales, f.biases, g.packed, g.scales, g.biases,
-             conv_weight, a_log, dt_bias, norm, conv, conv, state, state},
-            {{4, kda::width}, conv.shape(), conv.shape(), conv.shape(), conv.shape(),
-             state.shape(), state.shape(), state.shape(), state.shape()},
-            {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16,
-             mx::float32, mx::float32, mx::float32, mx::float32},
-            {512 * kda::heads, 2, 1}, {512, 1, 1},
-            {{"T", mx::bfloat16}, {"FB", mode}, {"BITS", 8}, {"FG", 32}, {"GG", 32}},
-            std::nullopt, false, {});
-        exact = same(fused[0], ref);
+        const kda::Layer layer{conv_weight, a_log, dt_bias, norm,
+                               {f.packed, f.scales, f.biases, {32, 8}},
+                               {g.packed, g.scales, g.biases, {32, 8}}};
+        const std::array<kda::Lane, 2> lanes{kda::Lane{conv, state}, kda::Lane{conv, state}};
+        const auto fused = kda::step_pairs({signal, fa, ga, beta}, lanes, layer,
+                                           kda::pair_constants(layer), mode);
+        exact = same(fused.mixed, ref);
         for (int lane = 0; lane < 2; ++lane) {
-            exact &= same(fused[1 + lane], conv_first[lane]) && same(fused[3 + lane], conv_last[lane]) &&
-                same(fused[5 + lane], state_first[lane]) && same(fused[7 + lane], state_last[lane]);
+            exact &= same(fused.first[lane].conv, conv_first[lane]) &&
+                same(fused.second[lane].conv, conv_last[lane]) &&
+                same(fused.first[lane].state, state_first[lane]) &&
+                same(fused.second[lane].state, state_last[lane]);
         }
         if (exact) break;
     }

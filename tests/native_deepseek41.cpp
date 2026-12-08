@@ -11,6 +11,7 @@
 #include "deepseek41.hpp"
 #include "deepseek41_reference.hpp"
 #include "flash_mtp.hpp"
+#include "text_readout.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1064,10 +1065,10 @@ void test_cone_chunk_grid() {
         std::fflush(stdout);
     };
 
-    for (int chunk : {512, 1024, 2048}) {
+    for (int chunk : {256, 512, 1024}) {
         for (int width : {1, 2, 3, 4}) run(model, chunk, chunk + 17, width);
     }
-    for (int rows : {2541, 2668, 2669}) run(model, 2048, rows, 1);
+    for (int rows : {2541, 2668, 2669}) run(model, 1024, rows, 1);
     for (int width : {1, 4}) {
         run(model, 512, 6 * 512 + 17, width);
         run(model, 512, 8 * 512 + 17, width, 2);
@@ -2583,7 +2584,10 @@ void test_split_attn_decode_batch() {
 }
 
 void test_woa8_model_lifecycle() {
-    const auto cfg = Config::mini_4();
+    auto cfg = Config::mini_4();
+    // Keep the small trunk while meeting the grouped GEMV input and output tile sizes.
+    cfg.num_heads = 32;
+    cfg.o_lora_rank = 1024;
     const int cols = (cfg.num_heads / cfg.o_groups) * cfg.head_dim;
     const auto make_probe = [&](int width) {
         auto pattern = mx::arange(cfg.o_groups * width * cols);
@@ -2611,7 +2615,8 @@ void test_woa8_model_lifecycle() {
         scales_by_layer.push_back(std::move(scales));
     }
 
-    auto run_eval = [&](const Model& model, int width) {
+    auto run_eval = [&](const Model& model, int width,
+                        vf::precision::Plan decode_plan = vf::precision::exact) {
         std::vector<Session> storage;
         storage.reserve(static_cast<size_t>(width));
         std::vector<Session*> sessions;
@@ -2632,7 +2637,7 @@ void test_woa8_model_lifecycle() {
             next_tokens.push_back((i * 13 + 7) % cfg.vocab_size);
         }
         Array decode_logits(0.0f);
-        forward_decode_batch(model, sessions, next_tokens, nullptr, nullptr, vf::precision::exact, decode_logits);
+        forward_decode_batch(model, sessions, next_tokens, nullptr, nullptr, decode_plan, decode_logits);
         mx::eval(prefill_logits[0], decode_logits);
         return std::pair<Array, Array>{prefill_logits[0], decode_logits};
     };
@@ -2691,9 +2696,20 @@ void test_woa8_model_lifecycle() {
                      "reloaded WOA8 prefill W=2 diverged");
         require_true(compare_exact_f32(ref_dec2, dec2, "woa8_cycle_dec2").equal,
                      "reloaded WOA8 decode W=2 diverged");
+        if (cycle == 0) {
+            for (int width : {1, 2, 3, 4}) {
+                const auto expected = run_eval(ref_model, width).second;
+                const auto before = bf16_gemv::woa8_calls;
+                const auto actual = run_eval(loaded, width, vf::precision::c_tf32_prefill).second;
+                require_true(compare_exact_f32(expected, actual, "woa8_auto_decode").equal,
+                             "a non-exact plan changed row-exact WOA8 decode");
+                require_true(bf16_gemv::woa8_calls == before + static_cast<uint64_t>(cfg.num_layers),
+                             "a non-exact plan bypassed the WOA8 decode kernel");
+            }
+        }
     }
 
-    std::printf("[WOA8 lifecycle] partial load + repeated reload 0-ULP\n");
+    std::printf("[WOA8 lifecycle] partial load, repeated reload and candidate-plan W=1..4 decode 0-ULP\n");
 }
 
 void test_copy_history_unanchored() {
@@ -3089,6 +3105,77 @@ void test_speculative_verify_zero_ulp() {
     std::printf("[speculative verify] K=1..4 type23+type33+mxfp8+woa8+engram+SWA wrap+snapshot 0-ULP PASS\n");
 }
 
+void test_compact_candidate_cone() {
+    constexpr int rows = 32771;
+    constexpr int heads = 32;
+    constexpr int dim = 128;
+    constexpr int gs = 32;
+    constexpr int widths = 4;
+    constexpr int k = 512;
+    constexpr int blocks = (rows + 7) / 8;
+    std::vector<int32_t> unsorted;
+    for (int r = 0; r < widths; ++r) {
+        for (int j = 2047; j >= 0; --j) {
+            unsorted.push_back(2 * j + r % 2 + 1);
+        }
+    }
+    auto query_blocks = mx::sort(Array(unsorted.data(), {widths, 2048}, mx::int32), -1);
+    auto block_scores = mx::zeros({widths, blocks}, mx::float32);
+    auto mask = pack_candidate_bitmask_gpu(query_blocks, block_scores, blocks);
+    auto keys = synth_array({rows, dim}, mx::bfloat16, 811u, 0.7f);
+    auto packed = quant::pack_fp4_ue8m0_gpu(keys, gs);
+    for (bool tied : {false, true}) {
+        auto iq = tied ? mx::zeros({widths, heads, dim}, mx::bfloat16)
+                       : synth_array({widths, heads, dim}, mx::bfloat16, 812u, 0.7f);
+        auto iw = synth_array({widths, heads}, mx::bfloat16, 813u, 0.7f);
+        auto got = select_cone_index_gpu(iq, iw, packed, query_blocks, mask, rows - widths, 1, gs, k);
+        for (int r = 0; r < widths; ++r) {
+            const int visible = rows - widths + r + 1;
+            auto iq_r = mx::slice(iq, {r, 0, 0}, {r + 1, heads, dim});
+            auto iw_r = mx::slice(iw, {r, 0}, {r + 1, heads});
+            auto packed_r = mx::slice(packed, {0, 0}, {visible, packed.shape(1)});
+            auto mask_r = mx::slice(mask, {r, 0}, {r + 1, mask.shape(1)});
+            auto [scores, sort_keys] = indexer_score_and_keys_gpu(
+                iq_r, iw_r, packed_r, mask_r, visible - 1, 1, 8, mask.shape(1), true, gs);
+            auto expected = select_topk_gpu(scores, sort_keys, k);
+            auto actual = mx::slice(got, {r, 0}, {r + 1, k});
+            require_true(mx::array_equal(expected, actual).item<bool>(),
+                         "compact candidate selection differs from the masked global selector");
+            if (tied) {
+                auto exact = mx::contiguous(actual);
+                mx::eval(exact);
+                for (int i = 0; i < k; ++i) {
+                    const int want = (2 * (i / 8) + r % 2 + 1) * 8 + i % 8;
+                    require_true(exact.data<int32_t>()[i] == want, "tied candidates must prefer lower global IDs");
+                }
+            }
+        }
+    }
+    require_true(!use_compact_cone(Config::checkpoint(40), 16384), "full cone must avoid gather");
+    require_true(use_compact_cone(Config::checkpoint(40), 16385), "long cone must gather");
+    std::puts("[candidate cone] masked full vs compact, four rows and global ties, exact");
+}
+
+void test_verify_readout() {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::array<float, 15> values{0.0f, -0.0f, -1.0f, 2.0f, 2.0f,
+                                       -3.0f, -3.0f, -5.0f, -9.0f, -3.0f,
+                                       -inf, nan, 3.0f, inf, 5.0f};
+    auto logits = Array(values.data(), {3, 5}, mx::float32);
+    for (auto dtype : {mx::float32, mx::bfloat16, mx::float16}) {
+        auto input = mx::astype(logits, dtype);
+        auto got = vf::verify_readout(input);
+        auto finite = mx::astype(mx::all(mx::isfinite(input), -1), mx::uint32);
+        auto stock = mx::argmax(mx::slice(input, {0, 0}, {2, 5}), -1);
+        require_true(mx::array_equal(mx::squeeze(mx::slice(got, {0, 0}, {3, 1}), 1), finite).item<bool>(),
+                     "verify readout changed the all-finite flags");
+        require_true(mx::array_equal(mx::squeeze(mx::slice(got, {0, 1}, {2, 2}), 1), stock).item<bool>(),
+                     "verify readout changed finite argmax or tie order");
+    }
+    std::puts("[verify readout] exact finite flags and argmax");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3099,6 +3186,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        test_compact_candidate_cone();
+        test_verify_readout();
         test_single_row_mqa8(false);
         test_mqa8_decode_batch();
         test_split_attn_decode_batch();

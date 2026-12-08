@@ -74,8 +74,6 @@ impl Plan {
     pub const C_FLASH_WIDE_QMV: Self = Self(1 << 2);
     pub const C_GLM_INDEXED_NAX_LONG: Self = Self(1 << 3);
     pub const C_MOSS_D1C: Self = Self(1 << 4);
-    /// GLM MLA `kv_b_proj` on the packed checkpoint weights. Experimental, never in auto.
-    pub const C_GLM_NATIVE_KVB: Self = Self(1 << 5);
     // K class.
     pub const K_QWEN_KV_Q8: Self = Self(1 << 8);
     // W class.
@@ -93,13 +91,12 @@ impl Plan {
     pub const DECODE_ONLY: Self = Self(Self::K_MASK.0 | Self::W_MASK.0);
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 11] = [
+    pub const KNOWN: [(Self, &'static str); 10] = [
         (Self::C_TF32_PREFILL, "C_TF32_PREFILL"),
         (Self::C_QWEN_WIDE_M4, "C_QWEN_WIDE_M4"),
         (Self::C_FLASH_WIDE_QMV, "C_FLASH_WIDE_QMV"),
         (Self::C_GLM_INDEXED_NAX_LONG, "C_GLM_INDEXED_NAX_LONG"),
         (Self::C_MOSS_D1C, "C_MOSS_D1C"),
-        (Self::C_GLM_NATIVE_KVB, "C_GLM_NATIVE_KVB"),
         (Self::K_QWEN_KV_Q8, "K_QWEN_KV_Q8"),
         (Self::W_HOT_HI6, "W_HOT_HI6"),
         (Self::W_HOT_HI5, "W_HOT_HI5"),
@@ -315,9 +312,7 @@ pub struct KernelRouting {
     pub glm_decode_kda_v2: Override,
     /// `VESPERFORGE_GLM_DECODE_MOE_V2`: only "0" disables.
     pub glm_decode_moe_v2: Override,
-    /// `VESPERFORGE_GLM_NATIVE_KVB`: only "1" enables (same as plan `C_GLM_NATIVE_KVB`).
-    pub glm_native_kvb: Override,
-    pub reserved: [u8; 1],
+    pub reserved: [u8; 2],
 }
 
 impl KernelRouting {
@@ -371,8 +366,7 @@ impl KernelRouting {
             glm_decode_hc_v2: off_if_zero("VESPERFORGE_GLM_DECODE_HC_V2"),
             glm_decode_kda_v2: off_if_zero("VESPERFORGE_GLM_DECODE_KDA_V2"),
             glm_decode_moe_v2: off_if_zero("VESPERFORGE_GLM_DECODE_MOE_V2"),
-            glm_native_kvb: on_if_one("VESPERFORGE_GLM_NATIVE_KVB"),
-            reserved: [0; 1],
+            reserved: [0; 2],
         }
     }
 }
@@ -537,8 +531,6 @@ mod tests {
         assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_KDA_V2", "0")]).glm_decode_kda_v2, Disabled);
         assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_MOE_V2", "0")]).glm_decode_moe_v2, Disabled);
         assert_eq!(env(&[("VESPERFORGE_GLM_DECODE_HC_V2", "1")]).glm_decode_hc_v2, Enabled);
-        assert_eq!(env(&[("VESPERFORGE_GLM_NATIVE_KVB", "1")]).glm_native_kvb, Enabled);
-        assert_eq!(env(&[("VESPERFORGE_GLM_NATIVE_KVB", "yes")]).glm_native_kvb, Disabled);
         assert_eq!(env(&[("MLX_ENABLE_TF32", "0")]).tf32, Disabled);
         assert_eq!(env(&[("MLX_ENABLE_TF32", "1")]).tf32, Enabled);
     }
@@ -558,6 +550,8 @@ mod tests {
         assert_eq!(plan.names(), ["C_TF32_PREFILL", "W_HOT_HI6"]);
         assert_eq!(format!("{:?}", Plan::EXACT), "Plan::EXACT");
         assert_eq!(serde_json::to_string(&plan).unwrap(), "4097");
+        assert_eq!(resolve(PrecisionMode::Auto, ModelKind::DeepSeek41, 204_800, 4), Plan::EXACT);
+        assert_eq!(resolve(PrecisionMode::Fast, ModelKind::DeepSeek41, 204_800, 4), Plan::EXACT);
     }
 
     #[test]

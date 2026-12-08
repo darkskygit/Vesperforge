@@ -1122,7 +1122,9 @@ impl Checkpoint {
         };
         let simple = match leaf {
             "attn_norm.weight" => "input_layernorm.weight",
-            "attn_post_norm.weight" | "ffn_norm.weight" => "post_attention_layernorm.weight",
+            "attn_post_norm.weight" | "ffn_norm.weight" | "post_attention_norm.weight" => {
+                "post_attention_layernorm.weight"
+            }
             "attn_q.weight" => "self_attn.q_proj.weight",
             "attn_k.weight" => "self_attn.k_proj.weight",
             "attn_v.weight" => "self_attn.v_proj.weight",
@@ -2248,5 +2250,67 @@ mod tests {
             let err = Encoding::new(kind).unwrap_err().to_string();
             assert!(err.contains(name), "expected {name} in {err}");
         }
+    }
+
+    #[test]
+    fn gguf_maps_post_attention_norm_for_trunk_and_mtp_draft() {
+        let dir = std::env::temp_dir().join(format!("vf-gguf-post-attn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qwen35_mtp.gguf");
+        let mut bytes = b"GGUF".to_vec();
+        let push_u32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+        let push_u64 = |out: &mut Vec<u8>, v: u64| out.extend_from_slice(&v.to_le_bytes());
+        let push_str = |out: &mut Vec<u8>, s: &str| {
+            push_u64(out, s.len() as u64);
+            out.extend_from_slice(s.as_bytes());
+        };
+        let norm_data = vec![0u8; 64 * 4];
+        let tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
+            ("blk.0.post_attention_norm.weight", &[64], 0, &norm_data),
+            ("blk.4.post_attention_norm.weight", &[64], 0, &norm_data),
+        ];
+        push_u32(&mut bytes, 3);
+        push_u64(&mut bytes, tensors.len() as u64);
+        push_u64(&mut bytes, 2);
+        push_str(&mut bytes, "general.architecture");
+        push_u32(&mut bytes, 8);
+        push_str(&mut bytes, "qwen35");
+        push_str(&mut bytes, "qwen35.block_count");
+        push_u32(&mut bytes, 4);
+        push_u32(&mut bytes, 4);
+        let mut offset = 0usize;
+        for (name, dims, kind, data) in &tensors {
+            push_str(&mut bytes, name);
+            push_u32(&mut bytes, dims.len() as u32);
+            for &d in *dims {
+                push_u64(&mut bytes, d);
+            }
+            push_u32(&mut bytes, *kind);
+            push_u64(&mut bytes, offset as u64);
+            offset += data.len().next_multiple_of(32);
+        }
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        for (_, _, _, data) in &tensors {
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().next_multiple_of(32), 0);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let cp = Checkpoint::open(&path).unwrap();
+        let names: Vec<String> = cp.shards[0]
+            .tensors
+            .iter()
+            .flat_map(|t| cp.import_specs(t, 4, true).unwrap())
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "language_model.model.layers.0.post_attention_layernorm.weight",
+                "language_model.mtp.layers.0.post_attention_layernorm.weight",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

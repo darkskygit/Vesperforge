@@ -19,6 +19,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -313,8 +314,8 @@ void add_shared_experts(vf::Weights& weights,
     add_bf16(sp + ".w2", {hidden, inter}, seed + 20u);
 }
 
-void run_production_type_suite(const char* label, int w13_bits, int w2_bits, float swiglu_limit) {
-    constexpr int num_experts = 384;
+void run_production_type_suite(const char* label, int w13_bits, int w2_bits, float swiglu_limit,
+                               int num_experts) {
     constexpr int hidden = 5120;
     constexpr int inter = 2304;
     constexpr int topk = 6;
@@ -378,7 +379,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
             mx::bfloat16);
 
         array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
-            x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit);
+            x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sorted_idx, sorted_w, w13_bits, swiglu_limit, true);
         const std::string tag = std::string(label) + "_W" + std::to_string(width) + "_" + overlap_name;
         require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid_wact");
 
@@ -398,6 +399,11 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
         require_true(vf::dsv41::moe_fused::calls == calls_off,
                      tag + " VESPERFORGE_DSV41_MOE_FUSED=0 did not bypass fused MoE");
 
+        setenv("VESPERFORGE_DSV41_MOE_LUT", "0", 1);
+        auto no_lut_out = vf::dsv41::moe_forward_routed(x, sel, weights, ffn, cfg, width > 1, 1);
+        unsetenv("VESPERFORGE_DSV41_MOE_LUT");
+        require_zero_diff(compare_bf16(stock_out, no_lut_out), tag + "_no_lut_out");
+
         require_zero_diff(compare_bf16(stock_out, fused_out), tag + "_final_out");
     };
 
@@ -416,7 +422,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
 // Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
 // position including bits 30..31, plus w2 V16 (inter % 512 == 0) and limit=0/7.
 void run_exhaustive_codes_and_guards() {
-    constexpr int num_experts = 16;
+    constexpr int num_experts = 384;
     constexpr int hidden = 512;
     constexpr int inter = 512;
     constexpr int topk = 6;
@@ -477,7 +483,7 @@ void run_exhaustive_codes_and_guards() {
                 mx::bfloat16);
 
             array wact_got = vf::dsv41::moe_fused::project_w13_swiglu_single(
-                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sidx, sw, w13_bits, lim);
+                x, w1_w, w1_s, w1_b, w3_w, w3_s, w3_b, sidx, sw, w13_bits, lim, true);
             const std::string tag = "exhaustive_b" + std::to_string(w13_bits) + "_" +
                                     std::to_string(w2_bits) + "_W1";
             require_zero_diff(compare_bf16(wact_ref, wact_got), tag + "_mid");
@@ -545,12 +551,20 @@ void run_exhaustive_codes_and_guards() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool full_experts = argc == 2 && std::string_view(argv[1]) == "--full-experts";
+        if (argc != 1 && !full_experts) {
+            std::fprintf(stderr, "usage: %s [--full-experts]\n", argv[0]);
+            return 2;
+        }
         mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(128 << 20);
         run_exhaustive_codes_and_guards();
-        run_production_type_suite("prod_type23_lim7", 2, 3, 7.0f);
-        run_production_type_suite("prod_type33_lim10", 3, 3, 10.0f);
+        // Keep production matrix dimensions for each expert while bounding local memory.
+        const int experts = full_experts ? 384 : 32;
+        run_production_type_suite("prod_type23_lim7", 2, 3, 7.0f, experts);
+        run_production_type_suite("prod_type33_lim10", 3, 3, 10.0f, experts);
         std::printf("ALL native_dsv41_moe_fused TESTS PASSED (0-ULP)\n");
         return 0;
     } catch (const std::exception& err) {

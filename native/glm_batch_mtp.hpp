@@ -133,187 +133,19 @@ inline void batch_hc_site(const Weights& w, const std::string& prefix, glm53::Hi
     carry.x = glm53::batch_hyper(w, prefix, carry.value(), norm_weight, schedule, branch);
 }
 
-inline std::string batch_kda_step_pair_source(int sequences) {
-    std::string select;
-    for (int s = 0; s < sequences; ++s) {
-        const auto idx = std::to_string(s);
-        select += (s == 0 ? "        if" : "        else if");
-        select += " (sequence == " + idx + ") { conv = conv" + idx + "; state = state" + idx +
-            "; conv_next = conv_first" + idx + "; state_next = state_first" + idx +
-            "; conv_second = conv_second" + idx + "; state_second = state_second" + idx + "; }\n";
-    }
-    return R"metal(
-        constexpr uint width = 8192, channels = 24576;
-        const uint tid = thread_position_in_threadgroup.x;
-        const uint lane = thread_index_in_simdgroup;
-        const uint sg = simdgroup_index_in_threadgroup;
-        const uint head = threadgroup_position_in_grid.x;
-        const uint sequence = threadgroup_position_in_grid.y;
-        const device T* conv = conv0;
-        const device float* state = state0;
-        device T* conv_next = conv_first0;
-        device float* state_next = state_first0;
-        device T* conv_second = conv_second0;
-        device float* state_second = state_second0;
-)metal" + select + R"metal(
-        threadgroup T forget[128];
-        threadgroup T gate[128];
-        threadgroup T signal[3][128];
-        threadgroup T output[128];
-        threadgroup float decay[128];
-
-        float previous[8][4];
-        for (uint token = 0; token < 2; ++token) {
-            const uint row = sequence * 2 + token;
-            const device T* qkv = qkv_all + row * channels;
-            const device T* fa_row = fa + row * 128;
-            const device T* ga_row = ga + row * 128;
-            if constexpr (FB == 0 && BITS != 6) {
-              const uint quad = tid / 4;
-              const uint quad_lid = tid % 4;
-              const T f = vf_kda_gate_qmv<T, BITS, true, FG>(fbw, fbs, fbb, fa_row, head * 128 + quad, quad_lid);
-              const T g = vf_kda_gate_qmv<T, BITS, true, GG>(gbw, gbs, gbb, ga_row, head * 128 + quad, quad_lid);
-              if (quad_lid == 0) {
-                forget[quad] = f;
-                gate[quad] = g;
-              }
-            } else {
-              for (uint r = sg; r < 128; r += 16) {
-                const T f = vf_kda_gate_qmv<T, BITS, false, FG>(fbw, fbs, fbb, fa_row, head * 128 + r, lane);
-                const T g = vf_kda_gate_qmv<T, BITS, false, GG>(gbw, gbs, gbb, ga_row, head * 128 + r, lane);
-                if (lane == 0) {
-                  forget[r] = f;
-                  gate[r] = g;
-                }
-              }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (tid < 384) {
-                const uint part = tid / 128;
-                const uint d = tid % 128;
-                const uint c = part * width + head * 128 + d;
-                const T input0 = conv[token * channels + c];
-                const T input1 = conv[(token + 1) * channels + c];
-                const T input2 = token == 0 ? conv[2 * channels + c] : qkv_all[(sequence * 2) * channels + c];
-                const T input3 = qkv[c];
-                const T input[4] = {input0, input1, input2, input3};
-                float value = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    value += float(input[t]) * float(conv_weight[c * 4 + t]);
-                }
-                const T cval = static_cast<T>(value);
-                signal[part][d] = cval * vf_glm_sigmoid<T>(cval);
-                device T* tail = token == 0 ? conv_next : conv_second;
-                tail[c] = input1;
-                tail[channels + c] = input2;
-                tail[2 * channels + c] = input3;
-            }
-            if (tid < 128) {
-                const uint c = head * 128 + tid;
-                const float rate = metal::precise::exp(float(a_log[head]));
-                const float offset = float(forget[tid]) + float(dt_bias[c]);
-                decay[tid] = metal::precise::exp(-5.0f * vf_glm_sigmoid<float>(offset * rate));
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg < 2) {
-                float v[4];
-                float sum = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    v[t] = float(signal[sg][4 * lane + t]);
-                    sum += v[t] * v[t];
-                }
-                const float inv = metal::precise::rsqrt(simd_sum(sum) + 1e-6f);
-                for (uint t = 0; t < 4; ++t) {
-                    const float normalized = v[t] * inv;
-                    signal[sg][4 * lane + t] = static_cast<T>(
-                        normalized * (sg == 0 ? 0.0883883461356163f : 1.0f));
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            const float b = float(vf_glm_sigmoid<T>(beta[row * 64 + head]));
-            for (uint c = sg; c < 128; c += 16) {
-                const uint key = 4 * lane;
-                const uint base = (head * 128 + c) * 128 + key;
-                float memory[4];
-                float prediction = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    const float stored = token == 0 ? state[base + t] : previous[c / 16][t];
-                    memory[t] = stored * decay[key + t];
-                    prediction += memory[t] * float(signal[1][key + t]);
-                }
-                const float delta = (float(signal[2][c]) - simd_sum(prediction)) * b;
-                float value = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    memory[t] += float(signal[1][key + t]) * delta;
-                    value += memory[t] * float(signal[0][key + t]);
-                    if (token == 0) {
-                        state_next[base + t] = memory[t];
-                        previous[c / 16][t] = memory[t];
-                    } else {
-                        state_second[base + t] = memory[t];
-                    }
-                }
-                value = simd_sum(value);
-                if (lane == 0) {
-                    output[c] = static_cast<T>(value);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (sg == 0) {
-                float v[4];
-                float sum = 0.0f;
-                for (uint t = 0; t < 4; ++t) {
-                    v[t] = float(output[4 * lane + t]);
-                    sum += v[t] * v[t];
-                }
-                const float inv = metal::precise::rsqrt(simd_sum(sum) / 128.0f + 1e-5f);
-                for (uint t = 0; t < 4; ++t) {
-                    const uint c = 4 * lane + t;
-                    const float normalized = v[t] * inv;
-                    const float weighted = float(norm[c]) * normalized;
-                    const float gated = weighted * vf_glm_sigmoid<float>(float(gate[c]));
-                    mixed[row * width + head * 128 + c] = static_cast<T>(gated);
-                }
-            }
-            if (token == 0) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
-        }
-)metal";
-}
-
 inline glm_kda_decode::Inputs batch_kda_project(
     const Array& x, const std::array<glm_kda_decode::Projection, 6>& p) {
     const int rows = x.shape(0);
     return glm_kda_decode::project(x, p, rows > 4 ? (rows == 6 ? 2 : 4) : rows);
 }
 
-inline const glm_kda_decode::KernelFunction& batch_kda_step_pair_kernel() {
-    static const auto kernel = [] {
-        const auto header = std::string("#define ROW_EXACT_UNROLL\n") +
-            glm_kda_decode::row_exact_header(4, false) +
-            glm_kda_decode::row_exact_header(6, false) +
-            glm_kda_decode::row_exact_header(8, false) +
-            glm_kda_decode::step_header;
-        constexpr int s = 2;
-        std::vector<std::string> inputs{"qkv_all", "fa", "ga", "beta", "fbw", "fbs", "fbb",
-                                        "gbw", "gbs", "gbb", "conv_weight", "a_log",
-                                        "dt_bias", "norm"};
-        std::vector<std::string> outputs{"mixed"};
-        for (int l = 0; l < s; ++l) inputs.push_back("conv" + std::to_string(l));
-        for (int l = 0; l < s; ++l) inputs.push_back("state" + std::to_string(l));
-        for (int l = 0; l < s; ++l) outputs.push_back("conv_first" + std::to_string(l));
-        for (int l = 0; l < s; ++l) outputs.push_back("conv_second" + std::to_string(l));
-        for (int l = 0; l < s; ++l) outputs.push_back("state_first" + std::to_string(l));
-        for (int l = 0; l < s; ++l) outputs.push_back("state_second" + std::to_string(l));
-        return vf::metal_kernel(
-            "vf_glm_kda_decode_step_batch_pair_2",
-            inputs, outputs, batch_kda_step_pair_source(s), header);
-    }();
-    return kernel;
+inline const Array& kda_pair_constants(glm53::Parameters& params, int layer,
+                                       const glm_kda_decode::Layer& desc) {
+    auto& constants = params.kda_pair_constants[layer];
+    if (!constants) {
+        constants = glm_kda_decode::pair_constants(desc);
+    }
+    return *constants;
 }
 
 inline Array batch_kda_pairs(Weights& w, glm53::Parameters& params, int layer,
@@ -341,78 +173,26 @@ inline Array batch_kda_pairs(Weights& w, glm53::Parameters& params, int layer,
         }
         if (lanes_ok) {
             if (const auto bound = glm53::bind_kda_decode(w, params, layer, p)) {
-                if (kda::pair_ready(bound->inputs, bound->layer, bound->fb_mode)) {
-                    const auto projected = batch_kda_project(input, bound->inputs);
-                    const auto& desc = bound->layer;
-                    std::vector<Array> mixed_parts;
-                    mixed_parts.reserve((width + 1) / 2);
-                    for (int base = 0; base < width; base += 2) {
-                        const int chunk = std::min(2, width - base);
-                        const int r0 = 2 * base;
-                        const int r1 = 2 * (base + chunk);
-                        auto slice_in = [&](const Array& arr) {
-                            return base == 0 && chunk == width
-                                ? arr
-                                : glm53::row_slice(arr, r0, r1);
-                        };
-                        if (chunk == 2) {
-                            std::vector<Array> inputs{
-                                slice_in(projected.combined), slice_in(projected.fa),
-                                slice_in(projected.ga), slice_in(projected.beta),
-                                desc.fb.weight, desc.fb.scales, desc.fb.biases,
-                                desc.gb.weight, desc.gb.scales, desc.gb.biases,
-                                desc.conv_weight, desc.a_log, desc.dt_bias, desc.norm,
-                                *lanes[base].cache[layer].conv, *lanes[base + 1].cache[layer].conv,
-                                *lanes[base].cache[layer].recurrent,
-                                *lanes[base + 1].cache[layer].recurrent};
-                            const auto& c_shape = lanes[base].cache[layer].conv->shape();
-                            const auto c_dtype = lanes[base].cache[layer].conv->dtype();
-                            const auto& s_shape = lanes[base].cache[layer].recurrent->shape();
-                            std::vector<mx::Shape> shapes{
-                                {4, kda::width}, c_shape, c_shape, c_shape, c_shape,
-                                s_shape, s_shape, s_shape, s_shape};
-                            std::vector<mx::Dtype> dtypes{
-                                projected.combined.dtype(), c_dtype, c_dtype, c_dtype, c_dtype,
-                                mx::float32, mx::float32, mx::float32, mx::float32};
-                            auto out = batch_kda_step_pair_kernel()(
-                                inputs, shapes, dtypes,
-                                {512 * kda::heads, 2, 1}, {512, 1, 1},
-                                {{"T", projected.combined.dtype()},
-                                 {"FB", bound->fb_mode},
-                                 {"BITS", desc.fb.quant.bits}, {"FG", desc.fb.quant.group_size},
-                                 {"GG", desc.gb.quant.group_size}},
-                                std::nullopt, false, {});
-                            for (int c = 0; c < 2; ++c) {
-                                auto& state = lanes[base + c].cache[layer];
-                                first[base + c][layer] = transaction::capture(state);
-                                first[base + c][layer].conv = std::move(out[1 + c]);
-                                first[base + c][layer].recurrent = std::move(out[5 + c]);
-                                state.conv = std::move(out[3 + c]);
-                                state.recurrent = std::move(out[7 + c]);
-                            }
-                            mixed_parts.push_back(std::move(out[0]));
-                        } else {
-                            const kda::Inputs single_in{
-                                slice_in(projected.combined), slice_in(projected.fa),
-                                slice_in(projected.ga), slice_in(projected.beta)};
-                            auto& state = lanes[base].cache[layer];
-                            const kda::Lane lane{*state.conv, *state.recurrent};
-                            auto out = kda::step(single_in, {&lane, 1}, desc, bound->fb_mode, true);
-                            first[base][layer] = transaction::capture(state);
-                            first[base][layer].conv = std::move(out.conv[0]);
-                            first[base][layer].recurrent = std::move(out.state[0]);
-                            state.conv = std::move(out.conv[1]);
-                            state.recurrent = std::move(out.state[1]);
-                            mixed_parts.push_back(std::move(out.mixed));
-                        }
+                const auto& desc = bound->layer;
+                const auto& constants = kda_pair_constants(params, layer, desc);
+                if (kda::pairs_ready(bound->inputs, desc, constants, bound->fb_mode)) {
+                    std::vector<kda::Lane> states;
+                    states.reserve(width);
+                    for (const auto& lane : lanes) {
+                        states.push_back({*lane.cache[layer].conv, *lane.cache[layer].recurrent});
                     }
-                    auto mixed = mixed_parts.size() == 1
-                        ? std::move(mixed_parts[0])
-                        : mx::concatenate(std::move(mixed_parts), 0);
-                    ++kda::counts.layers;
-                    kda::counts.temporal_pairs += width;
+                    auto out = kda::step_pairs(batch_kda_project(input, bound->inputs), states, desc,
+                                               constants, bound->fb_mode);
+                    for (int n = 0; n < width; ++n) {
+                        auto& state = lanes[n].cache[layer];
+                        first[n][layer] = transaction::capture(state);
+                        first[n][layer].conv = std::move(out.first[n].conv);
+                        first[n][layer].recurrent = std::move(out.first[n].state);
+                        state.conv = std::move(out.second[n].conv);
+                        state.recurrent = std::move(out.second[n].state);
+                    }
                     glm_g6::counts[glm_g6::kda_calls] += rows;
-                    return linear(mixed, p + "o_proj");
+                    return linear(out.mixed, p + "o_proj");
                 }
             }
         }
@@ -470,17 +250,15 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
     }
     const std::array input_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
                                  indexer + ".wk", indexer + ".weights_proj"};
-    const auto projected = rows <= 4
-        ? mla_pair_projections(w, input, std::span(input_names).first(any_sparse ? 4 : 3))
-        : std::array<std::optional<Array>, 4>{};
+    const auto projected = mla_pair_projections(
+        w, input, std::span(input_names).first(any_sparse ? 4 : 3));
     const auto projection = [&](size_t idx) {
         return projected[idx] ? *projected[idx] : linear(input, input_names[idx]);
     };
     const auto q_norm = norm_rows(projection(0), w.get(p + "q_a_layernorm.weight"));
     const std::array query_names{p + "q_b_proj", indexer + ".wq_b"};
-    const auto views = (any_sparse && rows <= 4)
-        ? mla_pair_projections(w, q_norm, query_names)
-        : std::array<std::optional<Array>, 4>{};
+    const auto views = any_sparse ? mla_pair_projections(w, q_norm, query_names)
+                                  : std::array<std::optional<Array>, 4>{};
     const auto query = [&](size_t idx) {
         return views[idx] ? *views[idx] : linear(q_norm, query_names[idx]);
     };
@@ -732,6 +510,44 @@ inline Array batch_moe_rows(const Weights& w, const std::string& name, const Arr
     return fuse_shared ? result : separate(result);
 }
 
+// The stream mean and final norm of every row in two dispatches.
+inline std::pair<Array, Array> hoisted_readout_rows(const Array& residual, const Array& weight) {
+    auto raw = mx::mean(residual, 1);
+    auto normed = mx::fast::rms_norm(raw, weight, glm53::eps);
+    return {std::move(raw), std::move(normed)};
+}
+
+inline std::pair<Array, Array> readout_rows(const Array& residual, const Array& weight) {
+    const auto separate = [](const Array& rows, const Array& norm_weight) {
+        auto raw = glm53::map_rows(rows, [](int, const Array& row) { return mx::mean(row, 1); });
+        auto normed = glm53::map_rows(raw, [&](int, const Array& row) {
+            return mx::fast::rms_norm(row, norm_weight, glm53::eps);
+        });
+        return std::pair{std::move(raw), std::move(normed)};
+    };
+    // One-time bitwise check of the hoisted rows against the operators of each row.
+    static const bool hoisted = [&] {
+        try {
+            const auto stream = mx::new_stream(mx::Device::gpu);
+            mx::StreamContext context(stream);
+            for (int rows : {4, 6, 8}) {
+                const auto x = glm_proj::random_rows({rows, glm53::streams, glm53::hidden},
+                                                     0x6d747070u + rows);
+                const auto [raw, normed] = hoisted_readout_rows(x, weight);
+                const auto [ref_raw, ref_normed] = separate(x, weight);
+                if (!glm_g6::same_bits(raw, ref_raw) || !glm_g6::same_bits(normed, ref_normed)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }();
+    return hoisted && residual.dtype() == mx::bfloat16 ? hoisted_readout_rows(residual, weight)
+                                                       : separate(residual, weight);
+}
+
 inline TrunkRows trunk_pairs_batch(Weights& w, glm53::Parameters& params,
                                    std::span<const BatchVerifyLane> lanes,
                                    const Array& embedded, glm_schedule::Decode& schedule,
@@ -793,10 +609,8 @@ inline TrunkRows trunk_pairs_batch(Weights& w, glm53::Parameters& params,
             ++glm_schedule::counts.layer_sync;
         }
     }
-    auto raw = map_rows(hidden_state.value(), [](int, const Array& row) { return mx::mean(row, 1); });
-    auto normed = map_rows(raw, [&](int, const Array& row) {
-        return mx::fast::rms_norm(row, w.get(std::string(trunk) + "norm.weight"), eps);
-    });
+    auto [raw, normed] = readout_rows(hidden_state.value(),
+                                      w.get(std::string(trunk) + "norm.weight"));
     return {raw, batch_linear(w, "lm_head", normed, ProjectionFamily::head)};
 }
 
@@ -1122,8 +936,32 @@ inline void prewarm_batch_shapes(Weights& w) {
         }
     }
 
-    // Prewarm KDA project for rows = 3, 4, 6, 8 and batch_kda_step_pair for 2..4 lanes
-    // across every unique KDA bit-width signature.
+    // Prewarm and probe the shared MLA projections for the NextN draft (2..4 rows) and the
+    // trunk (4, 6 and 8 rows). Layers with the same shapes and quantization share a verdict.
+    for (int i = 0; i <= layers; ++i) {
+        const auto p = layer_name(i) + ".self_attn.";
+        if ((i < layers && !sparse(i)) || !w.has(p + "q_a_proj.weight") ||
+            !w.has(p + "q_a_layernorm.weight")) {
+            continue;
+        }
+        const std::array input_names{p + "q_a_proj", p + "kv_a_proj_with_mqa",
+                                     p + "indexer.wk", p + "indexer.weights_proj"};
+        const std::array query_names{p + "q_b_proj", p + "indexer.wq_b"};
+        const int qa_k = w.get(p + "q_a_layernorm.weight").shape(0);
+        for (int r : {2, 3, 4, 6, 8}) {
+            const auto x = glm_proj::random_rows({r, hidden}, 0x6d747080u + r);
+            mla_pair_projections(w, x, input_names);
+            mla_pair_projections(w, x, std::span(input_names).first(3));
+            mla_pair_projections(w, glm_proj::random_rows({r, qa_k}, 0x6d747090u + r), query_names);
+        }
+    }
+    if (w.has(std::string(trunk) + "norm.weight")) {
+        readout_rows(glm_proj::random_rows({4, streams, hidden}, 0x6d7470a0u),
+                     w.get(std::string(trunk) + "norm.weight"));
+    }
+
+    // Prewarm KDA project for rows = 3, 4, 6, 8 and step_pairs for 2..4 lanes (its probe runs
+    // every width) across every unique KDA bit-width signature.
     glm53::Parameters scratch;
     std::vector<int> seen_kda_bits;
     for (int i = 0; i < layers; ++i) {
@@ -1132,7 +970,8 @@ inline void prewarm_batch_shapes(Weights& w) {
         }
         const auto p = layer_name(i) + ".self_attn.";
         if (const auto bound = bind_kda_decode(w, scratch, i, p)) {
-            glm_kda_decode::pair_ready(bound->inputs, bound->layer, bound->fb_mode);
+            glm_kda_decode::pairs_ready(bound->inputs, bound->layer,
+                                        kda_pair_constants(scratch, i, bound->layer), bound->fb_mode);
             int sig = bound->fb_mode;
             const auto add = [&](Quant q) {
                 sig = (sig << 3) | (q.bits == 4 ? 0 : q.bits == 6 ? 1 : 2) |
@@ -1156,41 +995,6 @@ inline void prewarm_batch_shapes(Weights& w) {
                 mx::eval(x);
                 auto proj = batch_kda_project(x, bound->inputs);
                 mx::eval(proj.combined, proj.fa, proj.ga, proj.beta);
-            }
-            const auto conv = glm_proj::random_rows({3, glm_kda_decode::channels}, 0x6d747059u);
-            const auto state = mx::astype(
-                mx::random::normal({glm_kda_decode::heads, glm_kda_decode::dim, glm_kda_decode::dim},
-                                   mx::float32, 0.f, 0.05f, mx::random::key(0x6d74705au)),
-                mx::float32);
-            const auto& desc = bound->layer;
-            {
-                constexpr int seqs = 2;
-                const auto x = glm_proj::random_rows({2 * seqs, hidden}, 0x6d74705bu + seqs);
-                mx::eval(x, conv, state);
-                auto proj = glm_kda_decode::project(x, bound->inputs);
-                std::vector<Array> inputs{
-                    proj.combined, proj.fa, proj.ga, proj.beta,
-                    desc.fb.weight, desc.fb.scales, desc.fb.biases,
-                    desc.gb.weight, desc.gb.scales, desc.gb.biases,
-                    desc.conv_weight, desc.a_log, desc.dt_bias, desc.norm,
-                    conv, conv, state, state};
-                std::vector<mx::Shape> out_shapes{
-                    {2 * seqs, glm_kda_decode::width},
-                    conv.shape(), conv.shape(), conv.shape(), conv.shape(),
-                    state.shape(), state.shape(), state.shape(), state.shape()};
-                std::vector<mx::Dtype> out_dtypes{
-                    proj.combined.dtype(),
-                    conv.dtype(), conv.dtype(), conv.dtype(), conv.dtype(),
-                    mx::float32, mx::float32, mx::float32, mx::float32};
-                auto out = batch_kda_step_pair_kernel()(
-                    inputs, out_shapes, out_dtypes,
-                    {512 * glm_kda_decode::heads, seqs, 1}, {512, 1, 1},
-                    {{"T", proj.combined.dtype()},
-                     {"FB", bound->fb_mode},
-                     {"BITS", desc.fb.quant.bits}, {"FG", desc.fb.quant.group_size},
-                                 {"GG", desc.gb.quant.group_size}},
-                    std::nullopt, false, {});
-                mx::eval(std::move(out));
             }
         }
     }

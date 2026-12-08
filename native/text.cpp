@@ -965,12 +965,17 @@ std::vector<uint8_t> deepseek_image_mask(const Model& model, std::span<const int
     return mask;
 }
 
+inline bool deepseek_plan_supported(precision::Plan plan) {
+    return plan == precision::exact;
+}
+
 void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
                       std::span<float> logits, uint32_t* seed, bool decoding) {
     if (ids.empty() || (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid DeepSeek forward length");
     }
     deepseek_validate(state, ids, positions, true);
+    const auto plan = precision::current().effective();
     auto& session = *state.deepseek;
     std::vector<dsv41::Session*> sessions{&session};
     std::vector<int32_t> tokens(ids.begin(), ids.end());
@@ -981,14 +986,14 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     if (decoding) {
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
-                                   precision::exact, scores);
+                                   plan, scores);
     } else {
         std::vector<Array> result;
         const bool emit = seed != nullptr;
         const bool flush = emit || session.active_turn || session.active_step;
         dsv41::forward_prefill_cohort(*state.model.deepseek, sessions,
             {{.tokens = tokens, .is_image = std::move(image_mask), .flush_cone = flush, .emit_logits = emit}},
-                                     &engram, precision::exact, state.model.deepseek_cone, result);
+                                     &engram, plan, state.model.deepseek_cone, result);
         scores = std::move(result.front());
     }
     if (seed) {
@@ -1009,8 +1014,8 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
              bool allow_fast_weights = true) {
     const auto& model = session.model;
     if (model.deepseek) {
-        if (precision::current().effective() != precision::exact) {
-            throw std::invalid_argument("DeepSeek requires an exact precision plan");
+        if (!deepseek_plan_supported(precision::current().effective())) {
+            throw std::invalid_argument("unsupported DeepSeek precision plan");
         }
         if (!vision.empty()) {
             throw std::invalid_argument("DeepSeek text sessions require text tokens");
@@ -1620,7 +1625,8 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         throw std::invalid_argument("invalid prefill cohort size");
     }
     if (model.deepseek) {
-        if (precision::current().effective() != precision::exact || segments.size() > 4) {
+        const auto plan = precision::current().effective();
+        if (!deepseek_plan_supported(plan) || segments.size() > 4) {
             throw std::invalid_argument("DeepSeek cohorts support up to four sessions");
         }
         std::vector<dsv41::Session*> sessions;
@@ -1656,7 +1662,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         const auto engram = deepseek_engram(model, lanes);
         std::vector<Array> scores;
         dsv41::forward_prefill_cohort(*model.deepseek, sessions, inputs, &engram,
-                                     precision::exact, model.deepseek_cone, scores);
+                                     plan, model.deepseek_cone, scores);
         for (size_t i = 0; i < segments.size(); ++i) {
             if (segments[i].flags & vf_cohort_emit_seed) {
                 seeds[i] = read_scores(scores[i], {});
@@ -1811,7 +1817,8 @@ void prefill_lanes(std::span<const PrefillLane> lanes, int rows, std::span<uint3
 
 void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                            std::span<float> margins, const Model& model) {
-    if (precision::current().effective() != precision::exact || lanes.empty() || lanes.size() > 4) {
+    const auto plan = precision::current().effective();
+    if (!deepseek_plan_supported(plan) || lanes.empty() || lanes.size() > 4) {
         throw std::invalid_argument("invalid DeepSeek decode plan or width");
     }
     std::vector<dsv41::Session*> sessions;
@@ -1834,7 +1841,7 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto image_mask = deepseek_image_mask(model, tokens);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
-                               precision::exact, scores);
+                               plan, scores);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.deepseek->config.vocab_size, "DeepSeek");
     for (const auto& lane : lanes) {
@@ -4648,6 +4655,31 @@ int vf_text_session_compare(void* handle, uint32_t target, vf::plan_compare::Dua
     });
 }
 
+// Compare the captured exact readout (slot 0 on exact_handle) against the candidate readout
+// (slot 1 on cand_handle) across two sessions of one model, releasing both slots even on error.
+int vf_text_sessions_compare(void* exact_handle, void* cand_handle, uint32_t target,
+                             vf::plan_compare::DualStats* out, char* error,
+                             size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!exact_handle || !cand_handle || !out) {
+            throw std::invalid_argument("invalid two-session comparison arguments");
+        }
+        auto& exact = *static_cast<vf::Session*>(exact_handle);
+        auto& cand = *static_cast<vf::Session*>(cand_handle);
+        auto exact_scores = std::move(exact.captured[0]);
+        auto cand_scores = std::move(cand.captured[1]);
+        exact.captured[0].reset();
+        cand.captured[1].reset();
+        if (&exact.model != &cand.model) {
+            throw std::invalid_argument("compared sessions must belong to the same model");
+        }
+        if (!exact_scores || !cand_scores) {
+            throw std::invalid_argument("comparison needs an exact and a candidate readout");
+        }
+        *out = vf::plan_compare::compare(*exact_scores, *cand_scores, target);
+    });
+}
+
 // Recurrent-state probes: op 0 keeps the current states in `slot` (handles, no copy), op 1
 // writes the relative Frobenius distance ||S_slot - S|| / ||S|| of the current states, op 2
 // releases every slot.
@@ -5020,6 +5052,10 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
 
         vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
                                                     nullptr, 1));
+        const auto effective_plan = vf::precision::current().effective();
+        if (!vf::deepseek_plan_supported(effective_plan)) {
+            throw std::invalid_argument("unsupported DeepSeek precision plan");
+        }
         if (draft_count == 0) {
             std::vector<vf::dsv41::Session*> sessions{&ds};
             std::vector<int32_t> ids{static_cast<int32_t>(token)};
@@ -5029,7 +5065,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             vf::Array scores(0.0f);
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
-                                            vf::precision::exact, scores);
+                                            effective_plan, scores);
             const uint32_t next = vf::read_scores(scores, {});
             if (state.deepseek_copy) {
                 state.deepseek_copy->append({&token, 1});
@@ -5056,7 +5092,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
         auto result = vf::dsv41::forward_verify_step(
             *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
-            &engram, plan, max_emit, state.stop_ids);
+            &engram, effective_plan, max_emit, state.stop_ids);
         if (state.deepseek_copy && result.kept_inputs > 0) {
             state.deepseek_copy->append(
                 {u32_tokens.data(), static_cast<size_t>(result.kept_inputs)});

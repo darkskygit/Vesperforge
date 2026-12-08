@@ -1,4 +1,5 @@
 #include "deepseek41.hpp"
+#include "text_readout.hpp"
 
 #include <mlx/backend/metal/device.h>
 #include <mlx/primitives.h>
@@ -165,7 +166,8 @@ struct ConeCohort {
         bool has_image_mask;
     };
 
-    ConeCohort(uint64_t id, size_t width) : id(id), lanes(width) {}
+    ConeCohort(uint64_t id, size_t width)
+        : id(id), lanes(width) {}
 
     // Nonzero and unique in the process, so a caller can tell a new cohort from a flushed one.
     uint64_t id;
@@ -354,7 +356,8 @@ void append_state_roots(const Session& session, std::vector<Array>& roots) {
 
 std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Session*>& sessions) {
     static std::atomic<uint64_t> next_id{1};
-    auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed), sessions.size());
+    auto cohort = std::make_shared<ConeCohort>(next_id.fetch_add(1, std::memory_order_relaxed),
+                                                sessions.size());
     const int mid = cfg.candidate_source_layer;
     for (size_t i = 0; i < sessions.size(); ++i) {
         auto& lane = cohort->lanes[i];
@@ -725,7 +728,7 @@ void forward_decode_batch(const Model& model,
     // Set VESPERFORGE_DSV41_SPLIT_ATTN=0 to compare against the one-dispatch-per-lane kernel.
     const char* split_env = std::getenv("VESPERFORGE_DSV41_SPLIT_ATTN");
     const bool split_attn = split_env == nullptr || std::strcmp(split_env, "0") != 0;
-    const bool exact_lanes = (plan == vf::precision::exact) && w > 1;
+    const bool exact_lanes = w > 1;
 
     std::vector<int> start_positions(static_cast<size_t>(w), 0);
     std::vector<int> lane_lengths(static_cast<size_t>(w), 1);
@@ -870,10 +873,8 @@ VerifyStepResult forward_verify_step(const Model& model,
         session.cursor += rows;
 
         Array logits = final_readout(model, h, pre_mix, exact_lanes);
-        Array pred_arr = mx::contiguous(mx::argmax(logits, -1));
-        Array finite_arr = mx::contiguous(mx::all(mx::isfinite(logits), -1));
-
-        std::vector<Array> eval_roots{pred_arr, finite_arr};
+        Array readout = vf::verify_readout(logits);
+        std::vector<Array> eval_roots{readout};
         if (out_logits != nullptr) {
             eval_roots.push_back(logits);
         }
@@ -890,12 +891,11 @@ VerifyStepResult forward_verify_step(const Model& model,
 
         VerifyStepResult result;
         result.argmax.resize(static_cast<size_t>(rows));
-        const uint32_t* pred_ptr = pred_arr.data<uint32_t>();
-        const bool* finite_ptr = finite_arr.data<bool>();
+        const uint32_t* selected = readout.data<uint32_t>();
         for (int r = 0; r < rows; ++r) {
-            result.argmax[static_cast<size_t>(r)] = pred_ptr[r];
+            result.argmax[static_cast<size_t>(r)] = selected[2 * r + 1];
         }
-        if (!finite_ptr[0]) {
+        if (!selected[0]) {
             throw std::runtime_error("non-finite text logits");
         }
 
@@ -905,7 +905,7 @@ VerifyStepResult forward_verify_step(const Model& model,
                result.argmax[static_cast<size_t>(accepted)] ==
                    static_cast<uint32_t>(tokens[static_cast<size_t>(accepted + 1)])) {
             ++accepted;
-            if (!finite_ptr[accepted]) {
+            if (!selected[2 * accepted]) {
                 throw std::runtime_error("non-finite text logits");
             }
         }

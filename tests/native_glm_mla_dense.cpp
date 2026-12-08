@@ -3,10 +3,10 @@
 //   C1  dense MLP gate_proj + up_proj + clamped SwiGLU in one dispatch (glm_proj::gate_up)
 //   C2  MLA multi-QMV: q_a | kv_a | indexer.wk | indexer.weights_proj on x, and
 //       q_b | indexer.wq_b on q_resid (glm_proj::multi_qmv)
-//   C3  C_GLM_NATIVE_KVB head contractions on the packed kv_b_proj (unembed_out, embed_q)
+//   C3  packed kv_b_proj head contractions for W_HOT_HI* overlays (unembed_out, embed_q)
 //   C4  cached FP32 hyper-connection weights and the decode prewarm
 //
-// Every comparison is bitwise at rows 1..4 on synthetic checkpoint-shaped tensors: rows 1
+// Every comparison is bitwise at rows 1..4 (C2: rows 1..8) on synthetic checkpoint-shaped tensors: rows 1
 // against the singleton stock QMV (mx::quantized_matmul), rows 2..4 against both the
 // singleton-path stock (quantized_matmul over the rows) and row_exact_qmv. With --bench the
 // test times stock against fused chains over 11 MLA / 3 dense layers of distinct weights
@@ -88,6 +88,15 @@ Array stock(const Array& x, const proj::Projection& p) {
 std::optional<Array> row_exact(const Array& x, const proj::Projection& p) {
     return vf::row_exact_qmv::project(x, p.weight, p.scales, p.biases, p.quant.group_size,
                                       p.quant.bits);
+}
+
+// The singleton stock QMV of each row, the reference at every row count.
+Array stock_per_row(const Array& x, const proj::Projection& p) {
+    std::vector<Array> parts;
+    for (int r = 0; r < x.shape(0); ++r) {
+        parts.push_back(stock(mx::slice(x, {r, 0}, {r + 1, x.shape(1)}), p));
+    }
+    return mx::concatenate(parts, 0);
 }
 
 std::string at(int rows) { return " rows=" + std::to_string(rows); }
@@ -239,7 +248,7 @@ void mla() {
     const std::vector<std::string> resid_names{p + "q_b_proj", p + "indexer.wq_b"};
     for (int i = 0; i < 4; ++i) insert(w, in_names[i], m.in[i]);
     for (int i = 0; i < 2; ++i) insert(w, resid_names[i], m.resid[i]);
-    for (int rows = 1; rows <= 4; ++rows) {
+    for (int rows = 1; rows <= proj::max_rows; ++rows) {
         const auto x = normal({rows, glm::hidden}, 0x77321000u + rows);
         const auto r = normal({rows, 1536}, 0x77322000u + rows);
         mx::eval(x, r);
@@ -250,16 +259,13 @@ void mla() {
             for (int i = 0; i < active; ++i) {
                 ok = ok && same(out[i], stock(x, m.in[i]));
                 stock_diffs += mismatches(out[i], stock(x, m.in[i]));
-                if (rows > 1) {
-                    auto e = row_exact(x, m.in[i]);
-                    exact_ok = exact_ok && e && same(out[i], *e);
-                }
+                exact_ok = exact_ok && same(out[i], stock_per_row(x, m.in[i]));
             }
             const auto label = "C2 multi_qmv 4x(K=4096) active=" + std::to_string(active) + at(rows);
             if (rows == 1) {
                 check(ok, label + " vs quantized_matmul");
             } else {
-                check(exact_ok, label + " vs row_exact_qmv");
+                check(exact_ok, label + " vs singleton quantized_matmul per row");
                 std::printf("INFO %s vs multi-row quantized_matmul: %llu differing elements\n",
                             label.c_str(), (unsigned long long)stock_diffs);
             }
@@ -271,16 +277,13 @@ void mla() {
             for (int i = 0; i < active; ++i) {
                 ok = ok && same(out[i], stock(r, m.resid[i]));
                 stock_diffs += mismatches(out[i], stock(r, m.resid[i]));
-                if (rows > 1) {
-                    auto e = row_exact(r, m.resid[i]);
-                    exact_ok = exact_ok && e && same(out[i], *e);
-                }
+                exact_ok = exact_ok && same(out[i], stock_per_row(r, m.resid[i]));
             }
             const auto label = "C2 multi_qmv 2x(K=1536) active=" + std::to_string(active) + at(rows);
             if (rows == 1) {
                 check(ok, label + " vs quantized_matmul");
             } else {
-                check(exact_ok, label + " vs row_exact_qmv");
+                check(exact_ok, label + " vs singleton quantized_matmul per row");
                 std::printf("INFO %s vs multi-row quantized_matmul: %llu differing elements\n",
                             label.c_str(), (unsigned long long)stock_diffs);
             }
@@ -305,7 +308,11 @@ void bench_mla() {
     for (int l = 0; l < layers; ++l) {
         m.push_back(mla_weights(0x77330000u + 16 * l));
     }
-    for (int rows : {1, 4}) {
+    // Above one row batch_linear runs row_exact_qmv, so that is the arm to beat.
+    const auto separate = [](const Array& x, const proj::Projection& p) {
+        return x.shape(0) == 1 ? stock(x, p) : *row_exact(x, p);
+    };
+    for (int rows : {1, 4, 6, 8}) {
         const auto x = normal({rows, glm::hidden}, 0x77331000u + rows);
         const auto r = normal({rows, 1536}, 0x77332000u + rows);
         mx::eval(x, r);
@@ -314,7 +321,7 @@ void bench_mla() {
                 [&] {
                     std::vector<Array> out;
                     for (int l = 0; l < layers; ++l)
-                        for (int i = 0; i < active; ++i) out.push_back(stock(x, m[l].in[i]));
+                        for (int i = 0; i < active; ++i) out.push_back(separate(x, m[l].in[i]));
                     return out;
                 },
                 [&] {
@@ -330,7 +337,7 @@ void bench_mla() {
             [&] {
                 std::vector<Array> out;
                 for (int l = 0; l < layers; ++l)
-                    for (int i = 0; i < 2; ++i) out.push_back(stock(r, m[l].resid[i]));
+                    for (int i = 0; i < 2; ++i) out.push_back(separate(r, m[l].resid[i]));
                 return out;
             },
             [&] {

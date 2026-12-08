@@ -1573,6 +1573,7 @@ const SHORT_TAIL_REMAINING_MAX: usize = 128;
 const SHORT_TAIL_PREFILL_MIN_S: f64 = 0.5;
 const QWEN4_SHORT_TAIL_PREFILL_MIN_S: f64 = 0.15;
 const FLASH_MTP_CONVERGE_PREFILL_TOKENS: usize = 8192;
+const GLM53_CONVERGE_PREFILL_TOKENS: usize = 4096;
 const DEEPSEEK41_CONVERGE_PREFILL_TOKENS: usize = 4096;
 
 /// How ready lanes wait for a sibling that is about to finish its prefill.
@@ -1584,15 +1585,19 @@ struct SiblingConverge {
     drain_far_short_tails: bool,
 }
 
-/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and DeepSeek-V4.1 waits up to
-/// 4096 prefill tokens (two chunks) so nearby natural-length lanes converge into shared-weight
-/// batched decode instead of draining serially at width one. Slower dense/MLA models keep disjoint
-/// ready-lane decode windows.
-fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool) -> Option<SiblingConverge> {
+/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and GLM-5.3 with NextN MTP
+/// or DeepSeek-V4.1 waits up to 4096 prefill tokens so nearby natural-length lanes converge into
+/// shared-weight batched decode instead of draining serially at width one. Slower dense/MLA
+/// models keep disjoint ready-lane decode windows.
+fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) -> Option<SiblingConverge> {
     use precision::ModelKind::*;
     match kind {
         FlashNext | Qwen4Moe35B if flash_mtp => Some(SiblingConverge {
             prefill_tokens: FLASH_MTP_CONVERGE_PREFILL_TOKENS,
+            drain_far_short_tails: true,
+        }),
+        Glm53 if glm_mtp => Some(SiblingConverge {
+            prefill_tokens: GLM53_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
         DeepSeek41 => Some(SiblingConverge {
@@ -1724,8 +1729,8 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     assert_eq!(decode_budget(2.66, 0.0244, [127], 32), 32);
     // Batched Flash MTP holds ready lanes briefly when a sibling has <=8192 prefill tokens left,
     // and drains converged ready pairs together when remaining prefill lanes are still far away.
-    let flash = sibling_converge(precision::ModelKind::FlashNext, true).unwrap();
-    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, true), Some(flash));
+    let flash = sibling_converge(precision::ModelKind::FlashNext, true, false).unwrap();
+    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, true, false), Some(flash));
     assert_eq!(sibling_converge_decode_budget(Some(3_712), [127], 256, flash), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(8_192), [127], 256, flash), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(20_000), [127, 127], 256, flash), Some(127));
@@ -1733,12 +1738,12 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     assert_eq!(sibling_converge_decode_budget(Some(20_000), [512], 256, flash), None);
     assert_eq!(sibling_converge_decode_budget(None, [127], 256, flash), None);
     // Flash without batched MTP keeps the time-sliced budget.
-    assert_eq!(sibling_converge(precision::ModelKind::FlashNext, false), None);
-    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, false), None);
+    assert_eq!(sibling_converge(precision::ModelKind::FlashNext, false, false), None);
+    assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, false, false), None);
     // DeepSeek-V4.1 converges nearby siblings within two prefill chunks (4096 tokens) and
     // still drains short tails when remaining prefill lanes are farther away.
-    let dsv41 = sibling_converge(precision::ModelKind::DeepSeek41, false).unwrap();
-    assert_eq!(sibling_converge(precision::ModelKind::DeepSeek41, true), Some(dsv41));
+    let dsv41 = sibling_converge(precision::ModelKind::DeepSeek41, false, false).unwrap();
+    assert_eq!(sibling_converge(precision::ModelKind::DeepSeek41, true, false), Some(dsv41));
     assert_eq!(sibling_converge_decode_budget(Some(2_158), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(4_096), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(12_000), [127], 256, dsv41), Some(127));
@@ -1746,11 +1751,31 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
 
 #[cfg(test)]
 #[test]
+fn glm53_mtp_converges_heterogeneous_w4_siblings_within_4096_tokens() {
+    let glm = sibling_converge(precision::ModelKind::Glm53, false, true).unwrap();
+    assert_eq!(glm.prefill_tokens, 4096);
+    assert!(glm.drain_far_short_tails);
+    // W=4 heterogeneous prompt lengths: ready lanes wait when the closest sibling has <= 4096
+    // prefill tokens left so they join a shared W=4 batched MTP decode.
+    assert_eq!(sibling_converge_decode_budget(Some(1_024), [127, 127, 127], 256, glm), Some(0));
+    assert_eq!(sibling_converge_decode_budget(Some(4_096), [64, 127], 256, glm), Some(0));
+    // Farther prefill sibling (> 4096 tokens): short tails (<= 128) drain together, while
+    // longer generations fall back to time-sliced decode budgets.
+    assert_eq!(sibling_converge_decode_budget(Some(4_097), [48, 127], 256, glm), Some(127));
+    assert_eq!(sibling_converge_decode_budget(Some(16_384), [48, 127], 64, glm), Some(64));
+    assert_eq!(sibling_converge_decode_budget(Some(16_384), [256, 512], 256, glm), None);
+    assert_eq!(sibling_converge_decode_budget(None, [127, 127, 127], 256, glm), None);
+}
+
+#[cfg(test)]
+#[test]
 fn slow_prefill_models_do_not_hold_ready_lanes_across_prefill_chunks() {
-    for kind in [precision::ModelKind::Qwen27, precision::ModelKind::Glm53, precision::ModelKind::Moss] {
-        assert_eq!(sibling_converge(kind, false), None);
-        assert_eq!(sibling_converge(kind, true), None);
+    for kind in [precision::ModelKind::Qwen27, precision::ModelKind::Moss] {
+        assert_eq!(sibling_converge(kind, false, false), None);
+        assert_eq!(sibling_converge(kind, true, true), None);
     }
+    assert_eq!(sibling_converge(precision::ModelKind::Glm53, false, false), None);
+    assert_eq!(sibling_converge(precision::ModelKind::Glm53, true, false), None);
 }
 
 #[cfg(test)]
@@ -1780,19 +1805,42 @@ fn flash_prefill_cache_bytes() -> u64 {
         * GIB
 }
 
-#[derive(Default)]
-struct FlashBatchCache {
+struct BatchPhaseCache {
+    prefill_limit: u64,
+    decode_limit: u64,
     previous_limit: Option<u64>,
     decoding: bool,
     decode_transitions: u64,
     prefill_restores: u64,
 }
 
-impl FlashBatchCache {
+impl BatchPhaseCache {
+    fn new(prefill_limit: u64, decode_limit: u64) -> Self {
+        Self {
+            prefill_limit,
+            decode_limit,
+            previous_limit: None,
+            decoding: false,
+            decode_transitions: 0,
+            prefill_restores: 0,
+        }
+    }
+
+    fn flash() -> Self {
+        Self::new(flash_prefill_cache_bytes(), GIB / 2)
+    }
+
+    fn deepseek41() -> Self {
+        Self::new(
+            load_policy::DEEPSEEK41_PREFILL_CACHE_BYTES,
+            load_policy::DEEPSEEK41_DECODE_CACHE_BYTES,
+        )
+    }
+
     fn enter(&mut self) -> io::Result<()> {
         let mut previous = 0;
-        if !unsafe { vf_bench_exchange_cache_limit(flash_prefill_cache_bytes(), &mut previous) } {
-            return Err(io::Error::other("Could not set the Flash prefill cache limit"));
+        if !unsafe { vf_bench_exchange_cache_limit(self.prefill_limit, &mut previous) } {
+            return Err(io::Error::other("Could not set the batch prefill cache limit"));
         }
         self.previous_limit = Some(previous);
         Ok(())
@@ -1800,8 +1848,8 @@ impl FlashBatchCache {
 
     fn prefill(&mut self) -> io::Result<()> {
         if self.decoding {
-            if !unsafe { vf_bench_set_cache_limit(flash_prefill_cache_bytes()) } {
-                return Err(io::Error::other("Could not restore the Flash prefill cache limit"));
+            if !unsafe { vf_bench_set_cache_limit(self.prefill_limit) } {
+                return Err(io::Error::other("Could not restore the batch prefill cache limit"));
             }
             self.decoding = false;
             self.prefill_restores += 1;
@@ -1817,8 +1865,8 @@ impl FlashBatchCache {
 
     fn decode(&mut self) -> io::Result<()> {
         if self.previous_limit.is_some() && !self.decoding {
-            if !unsafe { vf_bench_switch_cache_limit(GIB / 2) } {
-                return Err(io::Error::other("Could not set the Flash decode cache limit"));
+            if !unsafe { vf_bench_switch_cache_limit(self.decode_limit) } {
+                return Err(io::Error::other("Could not set the batch decode cache limit"));
             }
             self.decoding = true;
             self.decode_transitions += 1;
@@ -1838,7 +1886,7 @@ impl FlashBatchCache {
     }
 }
 
-impl Drop for FlashBatchCache {
+impl Drop for BatchPhaseCache {
     fn drop(&mut self) {
         let _ = self.restore();
     }
@@ -1858,8 +1906,12 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let swap_before = memory()[13];
     let m1_requested =
         std::env::var_os("VESPERFORGE_FLASH_BATCH_M1_CACHE").is_none_or(|v| v == "1");
-    let mut cache = FlashBatchCache::default();
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&path), Checkpoint::from_gguf);
+    let mut cache = if checkpoint.deepseek41 {
+        BatchPhaseCache::deepseek41()
+    } else {
+        BatchPhaseCache::flash()
+    };
     let policy = load_policy::resolve(
         &LoadPolicyInput {
             entry: Entry::Batch { streams: options.streams },
@@ -1876,7 +1928,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
     let flash_mtp = policy.flash_mtp;
     let configure_cache = |is_flash| {
-        if is_flash && m1_requested {
+        if (is_flash && m1_requested) || checkpoint.deepseek41 {
             cache.enter()?;
         } else if let Some(bytes) = policy.cache_limit_bytes
             && !unsafe { vf_bench_set_cache_limit(bytes) }
@@ -2031,7 +2083,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
                 .min();
             let converge = std::env::var_os("VESPERFORGE_DECODE_SLICE_MAX")
                 .is_none()
-                .then(|| sibling_converge(model.kind(), flash_mtp))
+                .then(|| sibling_converge(model.kind(), flash_mtp, model.mtp_loaded()))
                 .flatten()
                 .and_then(|converge| {
                     sibling_converge_decode_budget(min_pending_prefill, ready_remaining(), slice_max, converge)
@@ -2377,7 +2429,7 @@ mod tests {
             }
         }
         for reason in ["idle", "admission"] {
-            let mut cache = FlashBatchCache::default();
+            let mut cache = BatchPhaseCache::flash();
             cache.enter().unwrap();
             cache.decode().unwrap();
             let mut retired = Retired::default();
@@ -2389,6 +2441,16 @@ mod tests {
             assert_eq!(limit(), flash_prefill_cache_bytes());
             cache.restore().unwrap();
         }
+        let mut dsv = BatchPhaseCache::deepseek41();
+        dsv.enter().unwrap();
+        assert_eq!(limit(), load_policy::DEEPSEEK41_PREFILL_CACHE_BYTES);
+        dsv.decode().unwrap();
+        assert_eq!(limit(), load_policy::DEEPSEEK41_DECODE_CACHE_BYTES);
+        dsv.prefill().unwrap();
+        assert_eq!(limit(), load_policy::DEEPSEEK41_PREFILL_CACHE_BYTES);
+        assert_eq!(dsv.decode_transitions, 1);
+        assert_eq!(dsv.prefill_restores, 1);
+        dsv.restore().unwrap();
     }
 
     #[test]

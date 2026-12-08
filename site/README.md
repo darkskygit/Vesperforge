@@ -21,7 +21,7 @@ readout, the memory map, the benchmark panels and the full table at build time (
 replaces each `<!-- render:name -->` in `index.html`), so the page paints complete without script.
 The leads (`+42%`, `2.9×`) are computed from the values; change a value and rebuild.
 
-A `machines` array holds each hardware profile (256 GB M5 Ultra and 64 GB M5 Max) with its own
+A `machines` array holds each hardware profile (256 GB M5 Ultra, 64 GB M5 Max and 64 GB M5 Pro) with its own
 unified memory ceiling, safety guard and model list. The benchmark panel switches between machines
 and models without script layout shift, and the expandable full table renders every machine in its
 own `<tbody>`.

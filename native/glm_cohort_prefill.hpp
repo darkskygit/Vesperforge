@@ -316,11 +316,11 @@ inline Array kda(const Weights& w, Parameters& params, int layer, const Array& x
 // finds the cache buffer still referenced by the previous segment's pending
 // attention, so MLX copies the whole [context, 512] latent (and the pool bank)
 // instead of updating it in place: three ~200 MB copies per MLA layer at 200K.
-// Past 8,192 cached rows (all segments on the indexed NAX route) the run's
+// Past 2,048 cached rows (all segments on the indexed NAX route) the run's
 // appends are issued first, chained so each update consumes the last, then
 // every segment attends through leading-row views of the cache cut at its own
 // end. Each kernel sees the shapes and values the per-segment calls give it.
-inline constexpr int merged_mla_min_past = 8192;
+inline constexpr int merged_mla_min_past = 2048;
 
 struct MlaCounts {
     uint64_t merged_runs = 0;
@@ -330,6 +330,23 @@ inline thread_local MlaCounts mla_counts;
 
 inline bool merged_mla_requested() {
     return glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_PREFILL_MLA_MERGE", true);
+}
+
+// The row counts of a run whose segments all take the indexed NAX route. A segment of up
+// to eight rows stays on the tiled SIMD route of mla_attention, and one such segment (the
+// tail of a ragged cohort) keeps its whole run unmerged.
+inline bool merged_mla_rows(int past, std::span<const Span> run, bool long_route) {
+    int context = past;
+    for (const auto& span : run) {
+        context += span.rows;
+        const int pools = context / pool_width;
+        if (span.rows < glm_sparse_nax::min_queries || span.rows > glm_sparse_nax::max_queries ||
+            pools > glm_sparse_nax::max_long_pools ||
+            (pools > glm_sparse_nax::max_pools && !long_route)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // True when every segment of the run would take the indexed NAX route of
@@ -350,17 +367,7 @@ inline bool merged_mla_supported(const Parameters& params, const Cache& cache, m
     if (cache.pools.size() * pool_width + tail != cache.latent.size()) {
         return false;
     }
-    int context = cache.latent.size();
-    for (const auto& span : run) {
-        context += span.rows;
-        const int pools = context / pool_width;
-        if (span.rows <= 8 || span.rows > glm_sparse_nax::max_queries ||
-            pools > glm_sparse_nax::max_long_pools ||
-            (pools > glm_sparse_nax::max_pools && !params.long_indexed_prefill && !plan_nax_long)) {
-            return false;
-        }
-    }
-    return true;
+    return merged_mla_rows(cache.latent.size(), run, params.long_indexed_prefill || plan_nax_long);
 }
 
 inline Array mla(const Weights& w, Parameters& params, int layer, const Array& x,

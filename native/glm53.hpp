@@ -161,6 +161,7 @@ struct Cache {
 
 struct Parameters {
     std::array<std::optional<Array>, layers> conv, absorb_key, absorb_value;
+    std::array<std::optional<Array>, layers> kda_pair_constants;
     std::array<bool, layers> experts_ready{};
     bool sort_prefill = false;
     bool own_conv_tail = false;
@@ -209,8 +210,6 @@ struct LongIndexedPrefillCounts {
     uint64_t max_score_bytes = 0;
 };
 inline thread_local LongIndexedPrefillCounts long_indexed_prefill_counts;
-// MLA head contraction pairs that ran on the checkpoint's packed kv_b_proj.
-inline thread_local uint64_t native_kvb_calls = 0;
 
 inline Array row_slice(const Array& x, int start, int end) {
     return mx::slice(x, {start, 0}, {end, x.shape(1)});
@@ -1847,7 +1846,7 @@ inline Array attend_sparse(const Array& q, const Array& latent, const Array& ind
 
 static_assert(glm_sparse_nax::max_long_pools <= glm_prefill_select::max_radix_pools);
 
-// Batch the transition-band (past < 8192) selector across all segment rows
+// Batch the short selector (up to max_pools pools) across all segment rows
 // instead of looping over 8-row slices. Set VESPERFORGE_GLM_SHORT_TILED_BATCH=0
 // for the stock 8-row loop.
 inline bool short_tiled_batch_requested() {
@@ -1930,19 +1929,11 @@ inline Array mla_index_weights(const Array& weights) {
     return weights * Array(1.0f/std::sqrt(static_cast<float>(index_heads*index_dim)), weights.dtype());
 }
 
-// The packed affine kv_b_proj the MLA head contractions use instead of the BF16
-// absorb copies: the decode hot overlay, or with C_GLM_NATIVE_KVB the checkpoint's
-// own weights (which skips the 352 MiB dequantized copy and changes MLA rounding).
-inline std::optional<AffineProjection> packed_kv_b(const Weights& w, const std::string& p,
-                                                   bool count = true) {
+// The packed affine kv_b_proj from the decode hot weight overlay when active.
+inline std::optional<AffineProjection> packed_kv_b(const Weights& w, const std::string& p) {
     const auto kv = p + "kv_b_proj";
     if (w.has_fast(kv)) {
         return w.fast_projection(kv);
-    }
-    if (precision::current().glm_native_kvb() && w.has(kv + ".scales") && w.has(kv + ".biases")) {
-        native_kvb_calls += count;
-        return AffineProjection{w.get(kv + ".weight"), w.get(kv + ".scales"),
-                                w.get(kv + ".biases"), w.quant(kv)};
     }
     return std::nullopt;
 }
@@ -1987,6 +1978,14 @@ inline Array mla_head_projection(const std::optional<AffineProjection>& packed,
     return stock(input, value);
 }
 
+// Whether the dense prefix attention asks MLX for its fused kernel. MLX has one for head
+// dimension 512 only on a NAX GPU, for BF16 and more than eight query rows. It throws when
+// asked anywhere else: its vector kernel takes query rows * 64 heads per K/V head <= 32.
+inline bool dense_mla_fused(int rows, mx::Dtype dtype) {
+    return rows > 8 && dtype == mx::bfloat16 && mx::default_device() == mx::Device::gpu &&
+        mx::metal::is_nax_available();
+}
+
 // Cache appends and attention for embedded [heads, rows, rank] queries; returns the
 // attention output [heads, rows, rank] before unembed_out.
 template<class Indices>
@@ -2007,8 +2006,10 @@ Array mla_attention(const Weights& w, bool long_indexed_prefill, const std::stri
     }
     if (past + rows <= 2048) {
         auto kv = mx::reshape(latent,{1,1,past+rows,rank});
+        const bool force_fused = dense_mla_fused(rows, embedded.dtype());
         auto out = mx::squeeze(mx::fast::scaled_dot_product_attention(
-            mx::expand_dims(embedded,0),kv,kv,0.0625f,-1,rows == 1 ? "" : "causal"),0);
+            mx::expand_dims(embedded,0),kv,kv,0.0625f,-1,rows == 1 ? "" : "causal",
+            {}, {}, force_fused),0);
         glm_prefill_phases::charge(glm_prefill_phases::mla_sdpa, out);
         return out;
     }
@@ -2148,7 +2149,10 @@ inline void retain_cache(const Cache& cache, std::vector<Array>& roots, glm_sche
     };
     for (const auto& [kind, entry] : parts) {
         if (*entry) {
-            roots.push_back(**entry);
+            // Evaluate what a deferred KDA state is made of, not the state itself.
+            const auto* record = kind == Root::recurrent
+                ? glm_kda_decode::deferred_record(**entry) : nullptr;
+            roots.push_back(record ? *record : **entry);
             if (decode) {
                 decode->remember(kind);
             }
@@ -2179,7 +2183,6 @@ inline void prewarm_decode(const Weights& w) {
     const auto saved_select = fast_select_counts;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
-    const auto saved_kvb = native_kvb_calls;
     const auto saved_rows = row_exact_qmv::calls;
     const auto saved_dense = dense_stock_m4_projection_calls;
     try {
@@ -2224,7 +2227,7 @@ inline void prewarm_decode(const Weights& w) {
                     outputs.insert(outputs.end(), resid->begin(), resid->end());
                 }
             }
-            if (const auto packed = packed_kv_b(w, p, false)) {
+            if (const auto packed = packed_kv_b(w, p)) {
                 const std::optional<Array> none;
                 outputs.push_back(mla_head_projection(
                     packed, none, none, glm_proj::random_rows({heads, 1, q_dim}, 0x70726537u), false));
@@ -2244,7 +2247,6 @@ inline void prewarm_decode(const Weights& w) {
     glm_proj::counts = saved_proj;
     glm_proj::counts.probes = probes;
     glm_proj::counts.probe_failures = failures;
-    native_kvb_calls = saved_kvb;
     row_exact_qmv::calls = saved_rows;
     dense_stock_m4_projection_calls = saved_dense;
     prewarm_counts.ms += std::chrono::duration<double, std::milli>(

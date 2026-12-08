@@ -1,6 +1,6 @@
 #pragma once
 
-// GLM-5.3 decode projections for one to four rows.
+// GLM-5.3 decode projections for one to four rows (multi_qmv: one to eight).
 //
 //   C1 gate_up   : dense / shared-expert MLP gate_proj and up_proj in one dispatch.
 //                  Each 32-lane simdgroup loads its x block once and accumulates four
@@ -10,9 +10,11 @@
 //                  input (same K, bits and group). Every output keeps its own
 //                  [rows, N_i] array. The dispatch grid covers a prefix of the
 //                  matrices, so optional trailing outputs (the indexer projections in
-//                  dense MLA) cost nothing when unused and share one pipeline.
-//   C3 head      : the MLA kv_b_proj head contractions on the packed checkpoint
-//                  weights (C_GLM_NATIVE_KVB): unembed_out as a 64-head batched
+//                  dense MLA) cost nothing when unused and share one pipeline. Five to
+//                  eight rows run as two threadgroups of at most four rows per weight
+//                  tile, so a thread holds no more registers than at four rows.
+//   C3 head      : the MLA kv_b_proj head contractions on a packed decode hot
+//                  weight overlay (W_HOT_HI*): unembed_out as a 64-head batched
 //                  qmv_fast, embed_q as a 64-head batched qvm. Both index the packed
 //                  [heads * 512, rank] weights in place.
 //
@@ -55,7 +57,12 @@ namespace mx = mlx::core;
 using Array = mx::array;
 using KernelFunction = decltype(vf::metal_kernel("", {}, {}, ""));
 
-inline constexpr int max_rows = 4;
+inline constexpr int max_rows = 8;
+// Rows one threadgroup accumulates. Eight rows in one threadgroup spill registers.
+inline constexpr int max_tile_rows = 4;
+inline constexpr int tile_rows(int rows) {
+    return rows <= max_tile_rows ? rows : (rows + 1) / 2;
+}
 inline constexpr float swiglu_limit = 10.0f;
 
 struct Projection {
@@ -66,10 +73,10 @@ struct Projection {
 };
 
 struct Counts {
-    std::array<uint64_t, max_rows + 1> gate_up{};
+    std::array<uint64_t, max_tile_rows + 1> gate_up{};
     std::array<uint64_t, max_rows + 1> multi{};
-    std::array<uint64_t, max_rows + 1> unembed{};
-    std::array<uint64_t, max_rows + 1> embed{};
+    std::array<uint64_t, max_tile_rows + 1> unembed{};
+    std::array<uint64_t, max_tile_rows + 1> embed{};
     uint64_t multi_matrices = 0;
     uint64_t probes = 0;
     uint64_t probe_failures = 0;
@@ -350,12 +357,17 @@ inline const KernelFunction& multi_kernel(int count, int bits, int group) {
         }
         body += R"metal(
         const int out_row = tile * 8 + int(sg) * 4;
+        // An odd row count makes the second tile start on the last row of the first. Only the
+        // first tile writes that row.
+        const bool second = TOTAL > ROWS && threadgroup_position_in_grid.y > 0;
+        const int first_row = second ? TOTAL - ROWS : 0;
+        const int skip = second ? 2 * ROWS - TOTAL : 0;
         float result[ROWS * 4];
-        vf_proj_rows<T, K, ROWS, 4>(x, w, s, b, out_row, lane, result);
+        vf_proj_rows<T, K, ROWS, 4>(x + first_row * K, w, s, b, out_row, lane, result);
         if (lane == 0) {
-          for (int i = 0; i < ROWS; i++) {
+          for (int i = skip; i < ROWS; i++) {
             for (int r = 0; r < 4; r++) {
-              y[i * n + out_row + r] = static_cast<T>(result[i * 4 + r]);
+              y[(first_row + i) * n + out_row + r] = static_cast<T>(result[i * 4 + r]);
             }
           }
         }
@@ -502,7 +514,8 @@ inline std::vector<Array> multi_qmv(const Array& x, std::span<const Projection> 
     std::vector<mx::Shape> shapes;
     std::vector<mx::Dtype> dtypes;
     std::vector<std::pair<std::string, mx::fast::TemplateArg>> args{
-        {"T", x.dtype()}, {"K", k}, {"ROWS", rows}};
+        {"T", x.dtype()}, {"K", k}, {"ROWS", tile_rows(rows)}, {"TOTAL", rows}};
+    const int row_tiles = rows > max_tile_rows ? 2 : 1;
     int tiles = 0;
     for (int i = 0; i < count; ++i) {
         const auto& p = ps[i];
@@ -518,7 +531,7 @@ inline std::vector<Array> multi_qmv(const Array& x, std::span<const Projection> 
     const auto& kernel = multi_kernel(count, ps[0].quant.bits, ps[0].quant.group_size);
     ++counts.multi[rows];
     counts.multi_matrices += active;
-    return kernel(inputs, shapes, dtypes, {32, 2, tiles}, {32, 2, 1}, args, std::nullopt, false, {});
+    return kernel(inputs, shapes, dtypes, {32, 2 * row_tiles, tiles}, {32, 2, 1}, args, std::nullopt, false, {});
 }
 
 inline Array gate_up(const Array& x, const Projection& gate, const Projection& up) {

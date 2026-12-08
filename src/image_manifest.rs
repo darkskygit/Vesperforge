@@ -808,9 +808,6 @@ fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<Path
             roots.push(p);
         }
     };
-    if model_root.is_dir() {
-        push_unique(model_root.to_path_buf());
-    }
     if let Some(file) = transformer.or(Some(model_root)) {
         if let Some(parent) = file.parent() {
             if !parent.as_os_str().is_empty() {
@@ -827,6 +824,9 @@ fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<Path
                 }
             }
         }
+    }
+    if model_root.is_dir() {
+        push_unique(model_root.to_path_buf());
     }
     roots
 }
@@ -1097,19 +1097,26 @@ pub fn resolve_krea2_paths(
 ) -> Result<Krea2Paths, String> {
     let force_single_file = model_root.is_file() || transformer.is_some_and(Path::is_file);
     let is_diffusers = !force_single_file
-        && model_root.is_dir()
+        && (model_root.is_dir() || transformer.is_some_and(Path::is_dir))
         && has_krea2_diffusers_layout(model_root, transformer);
 
     if is_diffusers {
+        let diffusers_root = if model_root.is_dir() && has_krea2_diffusers_layout(model_root, None) {
+            model_root
+        } else if let Some(tf_parent) = transformer.filter(|p| p.is_dir()).and_then(Path::parent) {
+            tf_parent
+        } else {
+            model_root
+        };
         let tf_path = transformer
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("transformer"));
+            .unwrap_or_else(|| diffusers_root.join("transformer"));
         let te_path = text_encoder
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("text_encoder"));
+            .unwrap_or_else(|| diffusers_root.join("text_encoder"));
         let vae_path = vae
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| model_root.join("vae"));
+            .unwrap_or_else(|| diffusers_root.join("vae"));
 
         for (label, path) in [
             ("transformer", &tf_path),
@@ -1125,9 +1132,9 @@ pub fn resolve_krea2_paths(
             check_krea2_weight_supported(path)?;
         }
 
-        let tok_path = resolve_krea2_tokenizer_path(tokenizer, &[model_root.to_path_buf()])?;
+        let tok_path = resolve_krea2_tokenizer_path(tokenizer, &[diffusers_root.to_path_buf()])?;
         let resolved_variant =
-            variant.unwrap_or_else(|| infer_krea2_diffusers_variant(model_root, &tf_path));
+            variant.unwrap_or_else(|| infer_krea2_diffusers_variant(diffusers_root, &tf_path));
 
         return Ok(Krea2Paths {
             transformer: tf_path,
@@ -1139,12 +1146,7 @@ pub fn resolve_krea2_paths(
         });
     }
 
-    if !model_root.exists()
-        && (transformer.is_none()
-            || text_encoder.is_none()
-            || vae.is_none()
-            || tokenizer.is_none())
-    {
+    if !model_root.exists() && transformer.is_none() {
         return Err(format!(
             "Krea 2 checkpoint path does not exist: {}",
             model_root.display()

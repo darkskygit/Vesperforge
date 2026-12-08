@@ -96,10 +96,17 @@ fn high_rows_cross_pages_in_both_extents_and_scatter_in_order() {
     );
     let table_one_calls = reader.pread_calls();
     assert_eq!(table_one_calls, 6);
+    reader.prefetch_deferred(1, 1, &rows).unwrap();
+    assert_eq!(reader.pread_calls(), table_one_calls);
     reader.start_deferred(0, 1).unwrap();
+    reader.start_deferred(1, 1).unwrap();
     assert_eq!(
         reader.fetch_rows_ordered(0, 1, &rows).unwrap(),
         reference(&specs[0])
+    );
+    assert_eq!(
+        reader.fetch_rows_ordered(1, 1, &rows).unwrap(),
+        reference(&specs[1])
     );
     assert_eq!(reader.pread_calls(), table_one_calls * 2);
     assert_eq!(
@@ -133,6 +140,14 @@ fn high_rows_cross_pages_in_both_extents_and_scatter_in_order() {
     reader.cancel(0, 5);
     assert!(reader.fetch_rows_ordered(0, 5, &rows).is_err());
     assert!(reader.fetch_rows_ordered(0, 6, &[TABLE_ROWS[0]]).is_err());
+    reader.prefetch_deferred(1, 7, &rows).unwrap();
+    assert_eq!(reader.pread_calls(), table_one_calls * 3);
+    reader.start_deferred(1, 7).unwrap();
+    assert_eq!(
+        reader.fetch_rows_ordered(1, 7, &rows).unwrap(),
+        reference(&specs[1])
+    );
+    assert_eq!(reader.pread_calls(), table_one_calls * 4);
 
     let mut malformed = specs[0].clone();
     malformed.extents[0].base = u64::MAX - 8;

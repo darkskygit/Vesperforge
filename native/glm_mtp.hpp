@@ -827,7 +827,6 @@ inline void prewarm_pair(Weights& w) {
     const auto saved_prefill_select = glm_prefill_select::calls;
     const auto saved_sdpa = glm_mla_decode_sdpa::counts;
     const auto saved_proj = glm_proj::counts;
-    const auto saved_kvb = native_kvb_calls;
     const auto saved_dense = dense_stock_m4_projection_calls;
     const auto saved_kda = glm_kda_decode::counts;
     const auto saved_hoisted = mla_hoisted_layers;
@@ -898,7 +897,7 @@ inline void prewarm_pair(Weights& w) {
             const auto normalized = glm_proj::random_rows({2, norm.shape(0)}, 0x6d747032u);
             mla_pair_projections(w, x, input_names);
             mla_pair_projections(w, normalized, query_names);
-            if (i == 3 && !packed_kv_b(w, p, false) && w.has(p + "kv_b_proj.weight")) {
+            if (i == 3 && !packed_kv_b(w, p) && w.has(p + "kv_b_proj.weight")) {
                 std::optional<Array> key, value;
                 prepare_mla_weights(w, key, value, p);
                 mla_hoist_status(w, p, *key, *value);
@@ -920,7 +919,6 @@ inline void prewarm_pair(Weights& w) {
     glm_prefill_select::calls = saved_prefill_select;
     glm_mla_decode_sdpa::counts = saved_sdpa;
     glm_proj::counts = saved_proj;
-    native_kvb_calls = saved_kvb;
     dense_stock_m4_projection_calls = saved_dense;
     glm_kda_decode::counts = saved_kda;
     mla_hoisted_layers = saved_hoisted;
