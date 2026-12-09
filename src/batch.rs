@@ -1987,6 +1987,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             entry: Entry::Batch { streams: options.streams },
             precision: options.precision,
             mtp: options.mtp,
+            no_mtp: options.no_mtp,
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: comparison.is_some(),
         },
@@ -2024,7 +2025,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if checkpoint.deepseek41 {
         load_policy::configure_deepseek41_wired(&path, options.streams)?;
     }
-    let load = if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
+    let load = policy.load;
     let mut model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
         // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
         let max_requested = if matches!(input, Input::File(_)) {

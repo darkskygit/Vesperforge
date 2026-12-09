@@ -256,6 +256,7 @@ pub struct NativeText {
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
+    policy_cap_bytes: Option<u64>,
     checkpoint_bytes: u64,
     startup_memory: Memory,
     streamable_table_bytes: u64,
@@ -690,6 +691,7 @@ impl NativeText {
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
+            policy_cap_bytes,
             checkpoint_bytes,
             startup_memory,
             streamable_table_bytes,
@@ -755,6 +757,10 @@ impl NativeText {
                 Arc::new(Vocabulary::new(bytes))
             })
             .clone()
+    }
+
+    fn draft_head_cap_bytes(&self, wired_limit: Option<u64>) -> Option<u64> {
+        self.policy_cap_bytes.into_iter().chain(wired_limit).min()
     }
 
     /// Called on the device owner before any session is created. Limits left open by the
@@ -893,6 +899,9 @@ impl NativeText {
                         &self.checkpoint,
                         streams,
                         &self.convert_options,
+                        vesperforge::text::TextLoadOptions {
+                            policy_cap_bytes: self.draft_head_cap_bytes(planned_wired.or(wired_limit)),
+                        },
                     )
                 };
                 match result {
@@ -3658,6 +3667,25 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     let draft = load_policy::inkling2_mtp_enabled();
     assert_eq!(native.inkling2_mtp, Some(draft));
     assert_eq!(native.lane_bytes_per_token, if draft { 9 * 4096 } else { 8 * 4096 });
+    assert_eq!(native.policy_cap_bytes, None);
+    assert_eq!(native.draft_head_cap_bytes(None), None);
+    assert_eq!(native.draft_head_cap_bytes(Some(32 * gib)), Some(32 * gib));
+    let capped = NativeText::load_with_host(config(), Some(30 * gib), None, 4, limits).unwrap();
+    assert_eq!(capped.policy_cap_bytes, Some(30 * gib));
+    assert_eq!(capped.draft_head_cap_bytes(None), Some(30 * gib));
+    assert_eq!(capped.draft_head_cap_bytes(Some(48 * gib)), Some(30 * gib));
+    assert_eq!(capped.draft_head_cap_bytes(Some(24 * gib)), Some(24 * gib));
+    let head_bytes = load_policy::flash_mtp_draft_head_bytes(248_320, 2048, 3);
+    assert!(!load_policy::flash_mtp_draft_head_admitted(
+        29 * gib, head_bytes, 1, limits(), Some((29 * gib, 48 * gib)),
+        capped.draft_head_cap_bytes(Some(48 * gib)), false,
+    ));
+    assert!(!load_policy::flash_mtp_draft_head_admitted(
+        29 * gib, head_bytes, 4, limits(), Some((29 * gib, 48 * gib)), None, false,
+    ));
+    assert!(!load_policy::flash_mtp_draft_head_admitted(
+        29 * gib, head_bytes, 1, limits(), Some((29 * gib, 48 * gib)), None, true,
+    ));
     assert!(NativeText::load_with_host(config(), Some(16 * gib), None, 1, limits).is_err());
 }
 

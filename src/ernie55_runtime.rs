@@ -167,6 +167,7 @@ impl TextModel {
             source_weight_fingerprint: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
+            policy_cap_bytes: None,
         };
         load_weights(native, &manifest, with_dspark).map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };

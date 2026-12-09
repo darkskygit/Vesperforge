@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -52,12 +53,24 @@ inline constexpr int hidden = 2560;
 inline constexpr int streams = 4;
 inline constexpr int width = hidden * streams;
 
+// Optional quantized draft-only lm_head copy for lossless greedy MTP.
+struct DraftHead {
+    Array weight = Array(0.0f);
+    Array scales = Array(0.0f);
+    Array biases = Array(0.0f);
+    int group_size = 64;
+    int bits = 0;
+    int vocab = 0;
+    uint64_t bytes = 0;
+};
+
 // Tensor names of the head, resolved once from the loaded checkpoint.
 struct Layout {
     std::string root;   // e.g. "mtp"
     std::string layer;  // root + ".layers.0"
     std::string mixer;  // root + ".hyper_connection_mixer"
     int top_k = 10;     // `mtp_num_experts_per_tok`, else the trunk's top-k.
+    std::optional<DraftHead> draft_head = std::nullopt;
 
     std::string attn() const { return layer + ".self_attn"; }
 };
@@ -97,6 +110,143 @@ struct Stats {
 // Process totals for run summaries (sessions keep their own Stats).
 inline thread_local Stats totals;
 inline thread_local uint64_t checked_steps = 0;
+inline thread_local uint64_t draft_head_calls = 0;
+
+// Set VESPERFORGE_MTP_DRAFT_HEAD_BITS=0 to disable the 3-bit draft head or =3 to force it.
+// When unset, single-stream checkpoints on non-Ultra GPUs with >4-bit lm_head enable the 3-bit draft head under host headroom.
+inline std::optional<int> draft_head_bits_from_env() {
+    const char* raw = std::getenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    if (!raw || !*raw) {
+        return std::nullopt;
+    }
+    const std::string_view sv(raw);
+    int val = 0;
+    const auto [next, err] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (err != std::errc{} || next != sv.data() + sv.size()) {
+        throw std::invalid_argument(
+            std::string("invalid integer for VESPERFORGE_MTP_DRAFT_HEAD_BITS: ") + raw);
+    }
+    if (val != 0 && val != 2 && val != 3 && val != 4 && val != 6 && val != 8) {
+        throw std::invalid_argument("VESPERFORGE_MTP_DRAFT_HEAD_BITS must be 0, 2, 3, 4, 6 or 8");
+    }
+    return val;
+}
+
+inline std::optional<DraftHead> build_draft_head(const Weights& weights, const std::string& head_name,
+                                                 bool allow_default, int expected_hidden = 0) {
+    const auto bits_opt = draft_head_bits_from_env();
+    if (bits_opt && *bits_opt == 0) {
+        return std::nullopt;
+    }
+    if (weights.is_iq4_nl(head_name)) {
+        return std::nullopt;
+    }
+    const auto& full_w = weights.get(head_name + ".weight");
+    if (full_w.ndim() != 2 || full_w.shape(0) <= 0 || full_w.shape(1) <= 0) {
+        throw std::runtime_error("invalid lm_head weight shape for MTP draft head");
+    }
+    const int vocab = full_w.shape(0);
+    const bool has_scales = weights.has(head_name + ".scales");
+    if (!has_scales) {
+        const auto dt = full_w.dtype();
+        if (dt != mx::bfloat16 && dt != mx::float16 && dt != mx::float32) {
+            return std::nullopt;
+        }
+    }
+    const int hidden_dim = has_scales
+        ? weights.get(head_name + ".scales").shape(1) * weights.quant(head_name).group_size
+        : full_w.shape(1);
+    if (expected_hidden > 0 && hidden_dim != expected_hidden) {
+        return std::nullopt;
+    }
+    constexpr int group_size = 64;
+    const int bits = bits_opt.value_or(3);
+    const bool aligned = hidden_dim % group_size == 0 && (hidden_dim * bits) % 32 == 0;
+    if (!bits_opt) {
+        const int source_bits = has_scales ? weights.quant(head_name).bits
+                                           : static_cast<int>(full_w.dtype().size() * 8);
+        if (!allow_default || source_bits <= 4 || !aligned) {
+            return std::nullopt;
+        }
+    } else if (!aligned) {
+        throw std::invalid_argument("lm_head width does not align with 64-group draft quantization");
+    }
+
+    constexpr int chunk_rows = 16384;
+    std::vector<Array> w_chunks;
+    std::vector<Array> s_chunks;
+    std::vector<Array> b_chunks;
+    const auto slice_rows = [](const Array& a, int r0, int r1) {
+        return mx::slice(a, {r0, 0}, {r1, a.shape(1)});
+    };
+
+    for (int r0 = 0; r0 < vocab; r0 += chunk_rows) {
+        const int r1 = std::min(vocab, r0 + chunk_rows);
+        Array dense(0.0f);
+        if (!has_scales) {
+            dense = slice_rows(full_w, r0, r1);
+            if (dense.dtype() != mx::bfloat16) {
+                dense = mx::astype(std::move(dense), mx::bfloat16);
+            }
+        } else {
+            const auto q = weights.quant(head_name);
+            const auto& s = weights.get(head_name + ".scales");
+            if (weights.affine(head_name)) {
+                const auto& b = weights.get(head_name + ".biases");
+                dense = mx::dequantize(slice_rows(full_w, r0, r1), slice_rows(s, r0, r1),
+                                       slice_rows(b, r0, r1), q.group_size, q.bits);
+            } else {
+                dense = mx::dequantize(slice_rows(full_w, r0, r1), slice_rows(s, r0, r1),
+                                       std::nullopt, q.group_size, q.bits,
+                                       mode_name(weights.mode(head_name)),
+                                       weights.global_scale(head_name), mx::bfloat16);
+            }
+            if (dense.dtype() != mx::bfloat16) {
+                dense = mx::astype(std::move(dense), mx::bfloat16);
+            }
+        }
+        auto packed = mx::quantize(dense, group_size, bits);
+        mx::eval(packed);
+        w_chunks.push_back(std::move(packed[0]));
+        s_chunks.push_back(std::move(packed[1]));
+        b_chunks.push_back(std::move(packed[2]));
+    }
+
+    Array weight = w_chunks.size() == 1 ? std::move(w_chunks[0]) : mx::concatenate(std::move(w_chunks), 0);
+    Array scales = s_chunks.size() == 1 ? std::move(s_chunks[0]) : mx::concatenate(std::move(s_chunks), 0);
+    Array biases = b_chunks.size() == 1 ? std::move(b_chunks[0]) : mx::concatenate(std::move(b_chunks), 0);
+    mx::eval(weight, scales, biases);
+    mx::synchronize();
+    mx::clear_cache();
+    const uint64_t bytes = static_cast<uint64_t>(weight.nbytes() + scales.nbytes() + biases.nbytes());
+    return DraftHead{
+        std::move(weight),
+        std::move(scales),
+        std::move(biases),
+        group_size,
+        bits,
+        vocab,
+        bytes,
+    };
+}
+
+inline Array project_draft_head(const DraftHead& head, const Array& x, bool exact_lanes,
+                                bool pair_exact_four = true) {
+    if (!exact_lanes) {
+        return mx::quantized_matmul(x, head.weight, head.scales, head.biases, true,
+                                    head.group_size, head.bits);
+    }
+    if (row_exact_qmv::enabled()) {
+        if (auto shared = row_exact_qmv::project(x, head.weight, head.scales, head.biases,
+                                                 head.group_size, head.bits, pair_exact_four)) {
+            return *shared;
+        }
+    }
+    auto lanes = mx::quantized_matmul(mx::expand_dims(x, 1), mx::expand_dims(head.weight, 0),
+                                      mx::expand_dims(head.scales, 0), mx::expand_dims(head.biases, 0),
+                                      true, head.group_size, head.bits);
+    return mx::squeeze(lanes, 1);
+}
 
 // Committed trunk inputs of one session and an n-gram index over them. A verification step
 // copies the tokens that followed the newest earlier match of the current n-gram as extra

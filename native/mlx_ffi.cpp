@@ -3,6 +3,7 @@
 
 #include <mlx/backend/metal/device.h>
 #include <mlx/config.h>
+#include <mlx/device.h>
 #include <mlx/memory.h>
 #include <mlx/stream.h>
 #include <os/signpost.h>
@@ -10,7 +11,38 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <string>
 #include <string_view>
+#include <variant>
+
+extern "C" bool vf_device_is_ultra() noexcept {
+    static const bool ultra = []() noexcept -> bool {
+        try {
+            const auto& info = mlx::core::device_info(mlx::core::Device::gpu);
+            const auto arch_it = info.find("architecture");
+            const auto* arch =
+                arch_it == info.end() ? nullptr : std::get_if<std::string>(&arch_it->second);
+            if (arch && !arch->empty() && arch->back() == 'd') {
+                return true;
+            }
+            const auto name_it = info.find("device_name");
+            const auto* name =
+                name_it == info.end() ? nullptr : std::get_if<std::string>(&name_it->second);
+            if (name && name->find("Ultra") != std::string::npos) {
+                return true;
+            }
+            if (arch && !arch->empty()) {
+                const char tail = arch->back();
+                if (tail == 'g' || tail == 'p' || tail == 's') {
+                    return false;
+                }
+            }
+        } catch (...) {
+        }
+        return false;
+    }();
+    return ultra;
+}
 
 extern "C" bool vf_mlx_is_nax_available() noexcept {
     try {

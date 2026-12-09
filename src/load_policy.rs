@@ -57,6 +57,74 @@ pub const GLM_NEXTN_WIRED_GIB: &[u64] = &[192, 188, 184];
 pub const GLM_WIRED_GIB: &[u64] = &[188, 184];
 /// Wired budgets (GiB, best first) for Flash-Next.
 pub const FLASH_NEXT_WIRED_GIB: &[u64] = &[188, 184, 176];
+const FLASH_DRAFT_HEAD_BUILD_SCRATCH_BYTES: u64 = 128 << 20;
+const FLASH_DRAFT_HEAD_HOST_RESERVE_BYTES: u64 = 4 * GIB;
+const FLASH_DRAFT_HEAD_PER_STREAM_BYTES: u64 = GIB;
+
+/// Byte size of an affine 64-group quantized MTP draft head copy (`vocab x hidden`).
+pub fn flash_mtp_draft_head_bytes(vocab_size: usize, hidden_size: usize, bits: usize) -> u64 {
+    const GROUP_SIZE: usize = 64;
+    if vocab_size == 0
+        || hidden_size == 0
+        || bits == 0
+        || !hidden_size.is_multiple_of(GROUP_SIZE)
+        || !(hidden_size * bits).is_multiple_of(32)
+    {
+        return 0;
+    }
+    let packed_bytes = (hidden_size * bits / 32) * 4;
+    let group_bytes = (hidden_size / GROUP_SIZE) * 2;
+    (vocab_size as u64).saturating_mul((packed_bytes + 2 * group_bytes) as u64)
+}
+
+/// Admit the independent 3-bit MTP draft head only for single-stream runs (`streams == 1`)
+/// on non-Ultra GPUs when host reclaimable memory and Metal wired headroom leave zero-swap margin.
+pub fn flash_mtp_draft_head_admitted(
+    resident_bytes: u64,
+    draft_head_bytes: u64,
+    streams: usize,
+    limits: Option<[u64; 4]>,
+    metal_headroom: Option<(u64, u64)>,
+    cap_bytes: Option<u64>,
+    is_ultra_gpu: bool,
+) -> bool {
+    if draft_head_bytes == 0 || streams != 1 || is_ultra_gpu {
+        return false;
+    }
+    let needed = draft_head_bytes
+        .saturating_add(FLASH_DRAFT_HEAD_BUILD_SCRATCH_BYTES)
+        .saturating_add(FLASH_DRAFT_HEAD_PER_STREAM_BYTES);
+    let used = metal_headroom.map_or(resident_bytes, |(active_plus_cache, _)| {
+        active_plus_cache.max(resident_bytes)
+    });
+    if let Some(cap) = cap_bytes
+        && used.saturating_add(needed) > cap
+    {
+        return false;
+    }
+    if let Some([recommended, reclaimable, pressure, override_limit]) = limits {
+        if pressure != 1 {
+            return false;
+        }
+        let reserve = FLASH_DRAFT_HEAD_HOST_RESERVE_BYTES.min(recommended / 4);
+        if reclaimable < needed.saturating_add(reserve) {
+            return false;
+        }
+        let wired_cap = if override_limit > 0 {
+            recommended.min(override_limit)
+        } else {
+            recommended
+        };
+        if used.saturating_add(needed) > wired_cap {
+            return false;
+        }
+    } else if let Some((_, recommended)) = metal_headroom
+        && used.saturating_add(needed) > recommended
+    {
+        return false;
+    }
+    true
+}
 
 /// What the checkpoint directory declares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,6 +255,8 @@ pub struct LoadPolicyInput {
     pub precision: PrecisionMode,
     /// `--mtp` (or `--mtp-probe` / `VESPERFORGE_MTP` for a prompt run).
     pub mtp: bool,
+    /// `--no-mtp`.
+    pub no_mtp: bool,
     /// `--glm-sparse-nax`.
     pub glm_sparse_nax: bool,
     /// A token-comparison harness is attached (batch only): no opportunistic defaults.
@@ -200,6 +270,7 @@ impl LoadPolicyInput {
             entry: Entry::Serve,
             precision,
             mtp: false,
+            no_mtp: false,
             glm_sparse_nax: false,
             comparison: false,
         }
@@ -280,6 +351,7 @@ impl ModelLoad {
         path: &Path,
         streams: usize,
         convert: &crate::quant_convert::Options,
+        options: crate::text::TextLoadOptions,
     ) -> Result<TextModel, TextError> {
         let (sparse_nax, mtp, auto_dense, auto_flash) = match self {
             Self::GlmSparseNax { mtp } => (true, mtp, false, false),
@@ -295,6 +367,7 @@ impl ModelLoad {
             auto_dense,
             auto_flash,
             convert,
+            options,
         )
     }
 
@@ -346,7 +419,7 @@ pub struct ResolvedLoadPolicy {
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
     if checkpoint.ernie55 {
-        let mtp = !env.mtp_disabled() && !input.comparison;
+        let mtp = !input.no_mtp && !env.mtp_disabled() && !input.comparison;
         return ResolvedLoadPolicy {
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
@@ -358,7 +431,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         };
     }
     if checkpoint.inkling2 {
-        let mtp = !env.mtp_disabled() && !input.comparison;
+        let mtp = !input.no_mtp && !env.mtp_disabled() && !input.comparison;
         return ResolvedLoadPolicy {
             auto_mtp: mtp && !input.mtp,
             flash_mtp: false,
@@ -370,7 +443,7 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
         };
     }
     if checkpoint.bailing {
-        let mtp = !env.mtp_disabled() && match input.entry {
+        let mtp = !input.no_mtp && !env.mtp_disabled() && match input.entry {
             Entry::Prompt => input.mtp,
             Entry::Batch { .. } => input.mtp || !input.comparison,
             Entry::Serve => true,
@@ -399,21 +472,26 @@ pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs)
     let auto = input.precision == PrecisionMode::Auto && !env.candidate_plan;
     let (defaults, auto_mtp, flash_mtp, glm_mtp, load_mtp) = match input.entry {
         Entry::Batch { streams } => {
-            let auto_mtp = auto && !input.comparison && !env.mtp_disabled();
+            let defaults = auto && !input.comparison && !env.mtp_disabled();
+            let auto_mtp = !input.no_mtp && defaults;
             let lanes = (1..=4).contains(&streams);
-            let flash_mtp = switch(env.flash_mtp.as_deref()).unwrap_or(auto_mtp && lanes);
-            let glm_mtp = switch(env.glm_mtp.as_deref())
-                .unwrap_or_else(|| auto_mtp && lanes && checkpoint.glm_nextn);
-            (auto_mtp, auto_mtp, flash_mtp, glm_mtp, input.mtp || glm_mtp)
+            let flash_mtp = !input.no_mtp && switch(env.flash_mtp.as_deref()).unwrap_or(auto_mtp && lanes);
+            let glm_mtp = !input.no_mtp
+                && switch(env.glm_mtp.as_deref()).unwrap_or_else(|| auto_mtp && lanes && checkpoint.glm_nextn);
+            (defaults, auto_mtp, flash_mtp, glm_mtp, !input.no_mtp && (input.mtp || glm_mtp))
         }
         // A prompt run loads the head only when asked (`--mtp`, `--mtp-probe`, `VESPERFORGE_MTP`).
-        Entry::Prompt => (auto, false, false, input.mtp && checkpoint.glm, input.mtp),
+        Entry::Prompt => {
+            let mtp = !input.no_mtp && input.mtp;
+            (auto, false, false, mtp && checkpoint.glm, mtp)
+        }
         // The server always tries the head; GLM only when NextN ships and is not switched off.
         Entry::Serve => {
-            let glm_mtp = checkpoint.glm
+            let glm_mtp = !input.no_mtp
+                && checkpoint.glm
                 && switch(env.glm_mtp.as_deref())
                     .unwrap_or_else(|| checkpoint.glm_nextn && !env.mtp_disabled());
-            (auto, false, false, glm_mtp, !checkpoint.glm || glm_mtp)
+            (auto, false, false, glm_mtp, !input.no_mtp && (!checkpoint.glm || glm_mtp))
         }
     };
     let glm_sparse_nax = switch(env.glm_sparse_nax.as_deref())
@@ -1226,7 +1304,14 @@ mod tests {
     const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
-        LoadPolicyInput { entry, precision: PrecisionMode::Auto, mtp: false, glm_sparse_nax: false, comparison: false }
+        LoadPolicyInput {
+            entry,
+            precision: PrecisionMode::Auto,
+            mtp: false,
+            no_mtp: false,
+            glm_sparse_nax: false,
+            comparison: false,
+        }
     }
 
     fn os(value: &str) -> Option<OsString> {
@@ -1483,5 +1568,64 @@ mod tests {
         assert_eq!(result, None);
         assert!(start.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_no_mtp_disables_mtp_across_all_families() {
+        let env = EnvKnobs {
+            flash_mtp: os("1"),
+            glm_mtp: os("1"),
+            ..EnvKnobs::default()
+        };
+        let bailing = Checkpoint { bailing: true, ..Checkpoint::default() };
+        let inkling2 = Checkpoint { inkling2: true, ..Checkpoint::default() };
+        let ernie55 = Checkpoint { ernie55: true, ..Checkpoint::default() };
+        for streams in [1, 2, 4] {
+            let off = LoadPolicyInput {
+                mtp: true,
+                no_mtp: true,
+                ..input(Entry::Batch { streams })
+            };
+            for (name, checkpoint, expected_load) in [
+                ("flash_next", FLASH, ModelLoad::Plain),
+                ("qwen27", DENSE, ModelLoad::Plain),
+                ("glm", GLM, ModelLoad::GlmSparseNax { mtp: false }),
+                ("bailing", bailing, ModelLoad::Plain),
+                ("inkling2", inkling2, ModelLoad::Plain),
+                ("ernie55", ernie55, ModelLoad::Plain),
+            ] {
+                let resolved = resolve(&off, &checkpoint, &env);
+                assert!(!resolved.auto_mtp, "{name} streams={streams} kept auto_mtp");
+                assert!(!resolved.flash_mtp, "{name} streams={streams} kept flash_mtp");
+                assert!(!resolved.glm_mtp, "{name} streams={streams} kept glm_mtp");
+                assert_eq!(resolved.load, expected_load, "{name} streams={streams} load mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn flash_mtp_draft_head_gate_respects_headroom_and_concurrency() {
+        let head_bytes = flash_mtp_draft_head_bytes(248_320, 2048, 3);
+        assert_eq!(head_bytes, 248_320 * 896);
+        // 64G host with 29 GiB model loaded, 20 GiB reclaimable, 48 GiB recommended admits W=1 only.
+        let limits_64g = [48 * GIB, 20 * GIB, 1, 0];
+        let used_64g = (29 * GIB, 48 * GIB);
+        assert!(flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some(limits_64g), Some(used_64g), None, false));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 0, Some(limits_64g), Some(used_64g), None, false));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 2, Some(limits_64g), Some(used_64g), None, false));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 4, Some(limits_64g), Some(used_64g), None, false));
+        // Ultra GPUs skip the default 3-bit draft head copy regardless of host headroom.
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some(limits_64g), Some(used_64g), None, true));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, None, None, Some(32 * GIB), true));
+        // Tight host headroom or elevated VM pressure or high concurrency falls back to 0 B shared lm_head.
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some([48 * GIB, 4 * GIB, 1, 0]), Some(used_64g), None, false));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some([48 * GIB, 20 * GIB, 2, 0]), Some(used_64g), None, false));
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 20, Some(limits_64g), Some(used_64g), None, false));
+        // Explicit server cap tighter than host wired headroom rejects optional DraftHead, roomy cap admits.
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some(limits_64g), Some(used_64g), Some(30 * GIB), false));
+        assert!(flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, Some(limits_64g), Some(used_64g), Some(32 * GIB), false));
+        // Tight server cap still rejects even when host limits are omitted.
+        assert!(!flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, None, None, Some(30 * GIB), false));
+        assert!(flash_mtp_draft_head_admitted(29 * GIB, head_bytes, 1, None, None, Some(32 * GIB), false));
     }
 }

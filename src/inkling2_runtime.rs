@@ -312,6 +312,7 @@ impl TextModel {
             glm_prefill_width: None,
             streams,
             mtp: budget.with_mtp,
+            policy_cap_bytes: None,
             source_weight_fingerprint: None,
             source: None,
             effective_weight_fingerprint: [0; 32],

@@ -616,6 +616,7 @@ pub struct TextModel {
     glm_prefill_width: Option<usize>,
     streams: usize,
     mtp: bool,
+    policy_cap_bytes: Option<u64>,
     /// The DeepSeek fingerprint, which the loader computes from its pinned shards.
     source_weight_fingerprint: Option<[u8; 32]>,
     /// The checkpoint files every other loader read, which name the source weights.
@@ -635,6 +636,13 @@ struct AutoMtp {
 
 impl AutoMtp {
     const OFF: Self = Self { dense: false, flash: false };
+}
+
+/// Optional controls for loading a text checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextLoadOptions {
+    /// Tighter resident-weight cap from the caller policy or device wired limit.
+    pub policy_cap_bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1080,11 +1088,12 @@ impl TextModel {
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
-        Self::load_checkpoint_source(
+        Self::load_checkpoint_source_with_options(
             path,
             mode,
             mtp,
             auto_mtp,
+            TextLoadOptions::default(),
             before_weights,
             checkpoint.as_ref(),
             convert,
@@ -1100,15 +1109,17 @@ impl TextModel {
         auto_dense: bool,
         auto_flash: bool,
         convert: &quant_convert::Options,
+        options: TextLoadOptions,
     ) -> Result<Self, TextError> {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(streams) };
         let auto_mtp = AutoMtp { dense: auto_dense, flash: auto_flash };
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
-        Self::load_checkpoint_source(
+        Self::load_checkpoint_source_with_options(
             path,
             mode,
             mtp,
             auto_mtp,
+            options,
             |_| Ok(()),
             checkpoint.as_ref(),
             convert,
@@ -1136,11 +1147,14 @@ impl TextModel {
         mtp: bool,
     ) -> Result<Self, TextError> {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(1) };
-        Self::load_checkpoint_source(path, mode, mtp, AutoMtp::OFF, |_| Ok(()), Some(checkpoint), convert, true)
+        Self::load_checkpoint_source_with_options(
+            path, mode, mtp, AutoMtp::OFF, TextLoadOptions::default(), |_| Ok(()), Some(checkpoint), convert, true,
+        )
     }
 
-    fn load_checkpoint_source(
+    fn load_checkpoint_source_with_options(
         path: &Path, mode: LoadMode, mtp: bool, auto_mtp: AutoMtp,
+        options: TextLoadOptions,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
         gguf: Option<&gguf::Checkpoint>, convert: &quant_convert::Options, clamp_glm_cache: bool,
     ) -> Result<Self, TextError> {
@@ -1258,6 +1272,7 @@ impl TextModel {
             glm_prefill_width: None,
             streams: mode.streams(),
             mtp,
+            policy_cap_bytes: options.policy_cap_bytes,
             spatial_merge_size: cfg.vision_config.map_or(2, |vision| vision.spatial_merge_size),
             source_weight_fingerprint: None,
             source: None,
@@ -1483,6 +1498,7 @@ impl TextModel {
             // TextModel::mtp is reserved for Qwen/Flash/GLM vf_text_mtp_* hooks.
             // DeepSeek DSpark runs through vf_dsv41_copy_step instead.
             mtp: false,
+            policy_cap_bytes: None,
             source_weight_fingerprint: Some(source),
             source: None,
             effective_weight_fingerprint: [0; 32],
@@ -1719,6 +1735,7 @@ impl TextModel {
             last_memory_probe_ns: AtomicU64::new(0),
             last_kv_probe_bucket: AtomicU64::new(0),
             mtp,
+            policy_cap_bytes: None,
             glm_prefill_width: Some(width),
             streams: 1,
             source_weight_fingerprint: None,
@@ -1833,6 +1850,7 @@ impl TextModel {
         self.resident_tables_evicted
             .store(!self.has_standby_tables, Ordering::Release);
         if check_model {
+            self.apply_flash_draft_head_policy();
             native_call(|err, cap| unsafe { vf_text_model_check(model, err, cap) })?;
         }
         let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
@@ -1902,6 +1920,7 @@ impl TextModel {
                     &layouts,
                 );
                 model.send_layouts(&layouts, defaults)?;
+                model.apply_flash_draft_head_policy();
                 native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
                 let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
                 model.loaded_weight_bytes = if actual_resident > 0 { actual_resident } else { loaded_bytes };
@@ -2062,6 +2081,7 @@ impl TextModel {
             }
             model.load_shard(&file, &shard, &names)?;
         }
+        model.apply_flash_draft_head_policy();
         native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;
         let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
         if actual_resident > 0 {
@@ -2160,6 +2180,27 @@ impl TextModel {
             }
         }
         self.ple_tables = Some(engine);
+    }
+
+    fn apply_flash_draft_head_policy(&self) {
+        if !self.mtp || !self.is_flash_next() {
+            return;
+        }
+        let native = self.native.as_ptr();
+        let hidden = unsafe { vf_flash_model_hidden_size(native) };
+        let draft_bytes = crate::load_policy::flash_mtp_draft_head_bytes(self.vocab_size, hidden, 3);
+        let resident = unsafe { vf_text_model_weight_bytes(native) };
+        let is_ultra_gpu = unsafe { vf_device_is_ultra() };
+        let allowed = crate::load_policy::flash_mtp_draft_head_admitted(
+            resident,
+            draft_bytes,
+            self.streams,
+            crate::bench_memory::wired_limits(),
+            crate::bench_memory::live_metal_headroom(),
+            self.policy_cap_bytes,
+            is_ultra_gpu,
+        );
+        unsafe { vf_flash_mtp_draft_head_policy(native, allowed) };
     }
 
     fn maybe_evict_resident_tables(
@@ -5301,6 +5342,9 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
+    fn vf_flash_model_hidden_size(model: *const c_void) -> usize;
+    fn vf_device_is_ultra() -> bool;
+    fn vf_flash_mtp_draft_head_policy(model: *mut c_void, allowed: bool);
     fn vf_glm_mtp_set_eos(
         model: *mut c_void,
         ids: *const u32,
@@ -6611,6 +6655,7 @@ mod tests {
             glm_prefill_width: None,
             streams: 1,
             mtp: false,
+            policy_cap_bytes: None,
             source_weight_fingerprint: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
@@ -6825,6 +6870,7 @@ mod tests {
                 glm_prefill_width: None,
                 streams: 1,
                 mtp: false,
+                policy_cap_bytes: None,
                 source_weight_fingerprint: None,
                 source: None,
                 effective_weight_fingerprint: effective_weights_fingerprint(
@@ -7228,6 +7274,7 @@ mod tests {
             glm_prefill_width: None,
             streams: 1,
             mtp: true,
+            policy_cap_bytes: None,
             source_weight_fingerprint: None,
             source: None,
             effective_weight_fingerprint: [0; 32],
@@ -8119,6 +8166,7 @@ mod tests {
                 glm_prefill_width: None,
                 streams: 1,
                 mtp: false,
+                policy_cap_bytes: None,
                 source_weight_fingerprint: None,
                 source: None,
                 effective_weight_fingerprint: [0; 32],
@@ -8379,6 +8427,7 @@ mod tests {
             glm_prefill_width: None,
             streams: 1,
             mtp: false,
+            policy_cap_bytes: None,
             source_weight_fingerprint: None,
             source: None,
             effective_weight_fingerprint: [0; 32],

@@ -409,6 +409,15 @@ pub(crate) struct Hash {
 }
 
 impl Hash {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        multipliers: [i64; 3],
+        sizes: [i64; HEADS],
+        offsets: [i64; HEADS],
+    ) -> Self {
+        Self { multipliers, sizes, offsets }
+    }
+
     pub(crate) fn indices(
         &self,
         token: u32,

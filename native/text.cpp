@@ -160,6 +160,7 @@ struct Model {
     // Flash head geometry from config.json (`mtp_num_experts{,_per_tok}`) and its tensor names.
     int flash_mtp_experts = experts;
     int flash_mtp_top_k = 0;
+    bool flash_draft_head_allowed = true;
     std::optional<flash_mtp::Layout> flash_mtp;
     mutable std::optional<glm53::Parameters> glm;
     mutable std::optional<glm_mtp::Parameters> glm_nextn;
@@ -1469,6 +1470,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     const auto* eager_setting = flash_decode ? std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC") : nullptr;
     const bool eager_decode = flash_decode && group == layers && x.dtype() == mx::bfloat16 &&
         (!eager_setting || std::string_view(eager_setting) == "1");
+    const int eager_stride = eager_decode ? flash_decode_eval::eager_stride_from_env(rows) : 0;
 
     std::optional<flash_decode_eval::Pending> pending;
     if (flash_decode) {
@@ -1574,7 +1576,7 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
                 }
                 ++flash_decode_eval::counts.layer_barriers;
             }
-            if (eager_decode && flash_decode_eval::eager_boundary(static_cast<int>(i), layers)) {
+            if (eager_decode && flash_decode_eval::eager_boundary(static_cast<int>(i), layers, eager_stride)) {
                 // The token readout still waits for the cache roots kept by Pending.
                 if (hc_residual) {
                     mx::async_eval(x, hc_residual->first, hc_residual->second);
@@ -2711,7 +2713,12 @@ Array flash_mtp_draft_token(const Model& model, flash_mtp::State& head, const Ar
     const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
     auto mixed = readout ? readout->mixed
                          : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")));
-    auto scores = w.linear(mixed, head_name);
+    auto scores = layout.draft_head
+        ? flash_mtp::project_draft_head(*layout.draft_head, mixed, false, w.pair_exact_four)
+        : w.linear(mixed, head_name);
+    if (layout.draft_head) {
+        ++flash_mtp::draft_head_calls;
+    }
     ++head.stats.draft_rows;
     ++head.stats.drafts;
     ++flash_mtp::totals.draft_rows;
@@ -2789,8 +2796,35 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
     head.consumed = true;
     std::vector<Array> roots{draft};
     flash_mtp::retain(roots, head);
+    const bool early_ple = ple_detail::early_prefetch_enabled() && !session.stops(token);
+    if (early_ple) {
+        mx::async_eval(roots);
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            if (model.layers[i].has_ple && session.layers[i].ple.hash_tables) {
+                if (const auto& src = model.ple_source(i); src && src.prefetch) {
+                    ple_detail::prefetch(model.weights, model.layers[i].prefix, {&token, 1},
+                                         model.eos, session.layers[i].ple, src);
+                }
+            }
+        }
+    }
     mx::eval(std::move(roots));
-    return draft.item<uint32_t>();
+    const uint32_t draft_id = draft.item<uint32_t>();
+    if (early_ple) {
+        for (size_t i = 0; i < model.layers.size(); ++i) {
+            if (model.layers[i].has_ple && session.layers[i].ple.hash_tables) {
+                if (const auto& src = model.ple_source(i); src && src.prefetch) {
+                    const std::array<uint32_t, 2> draft_hist{
+                        session.layers[i].ple.token_history[1],
+                        token,
+                    };
+                    ple_detail::prefetch_at(model.weights, model.layers[i].prefix, {&draft_id, 1},
+                                            model.eos, session.layers[i].ple, src, draft_hist);
+                }
+            }
+        }
+    }
+    return draft_id;
 }
 
 bool flash_mtp_check() {
@@ -2863,9 +2897,11 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         throw std::runtime_error("Flash MTP verification requires BF16 activations");
     }
     const int layers = static_cast<int>(model.layers.size());
+    bool has_ple_prefetch = false;
     for (int i = 0; i < layers; ++i) {
         if (model.layers[i].has_ple) {
             if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                has_ple_prefetch = true;
                 ple_detail::prefetch(w, model.layers[i].prefix, ids, model.eos, session.layers[i].ple, src);
             }
         }
@@ -2881,6 +2917,8 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    const int eager_stride = eager ? flash_decode_eval::eager_stride_from_env(rows) : 0;
+    const bool early_ple = has_ple_prefetch && ple_detail::early_prefetch_enabled();
     HcResidual hc_residual;
     flash_decode_eval::Pending pending(layers, false);
     // Marks after row r (r < rows - 1) of layer i at i * (rows - 1) + r.
@@ -2976,7 +3014,7 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         };
         x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
         keep_cache_roots(pending, state);
-        if (eager && flash_decode_eval::eager_boundary(i, layers)) {
+        if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
                 mx::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
@@ -3022,6 +3060,25 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
             flash_mtp::totals = totals_before;
         }
     };
+    const auto launch_ple_stage1 = [&](uint32_t next_tok0, int kept_rows) {
+        if (!early_ple || check || session.stops(next_tok0)) {
+            return;
+        }
+        for (int i = 0; i < layers; ++i) {
+            if (model.layers[i].has_ple) {
+                if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                    const auto post_history =
+                        (kept_rows < rows && ple_after_row[i * marks + kept_rows - 1])
+                            ? ple_after_row[i * marks + kept_rows - 1]->token_history
+                            : session.layers[i].ple.token_history;
+                    ple_detail::prefetch_at(w, model.layers[i].prefix, {&next_tok0, 1},
+                                            model.eos, session.layers[i].ple, src, post_history);
+                }
+            }
+        }
+    };
+    bool readout_parsed = false;
+    int count = 1;
     if (logits.empty() && !host_verify_readout()) {
         // Each device row holds a finite flag and the lowest argmax index.
         auto readout = verify_readout(scores);
@@ -3048,8 +3105,34 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
                 for (const auto& root : roots) {
                     pending.keep(root);
                 }
-                pending.eval(readout, head_rows, *draft, *predicted_pending);
+                if (early_ple) {
+                    // Submit trunk readout and speculative draft asynchronously so the GPU never
+                    // stalls, then wake as soon as readout completes to start Stage 1 PLE I/O.
+                    mx::async_eval(readout);
+                    auto [submitted, cache_arrays] = pending.take(head_rows, *draft, *predicted_pending);
+                    mx::async_eval(submitted);
+                    mx::eval(readout);
+                    const auto* words = readout.data<uint32_t>();
+                    for (int r = 0; r < rows; ++r) {
+                        if (!words[2 * r]) {
+                            pending.finish(submitted, cache_arrays);
+                            throw NonFiniteMtpLogits();
+                        }
+                        verified[r] = words[2 * r + 1];
+                    }
+                    count = 1;
+                    while (count < rows && verified[count - 1] == ids[count] &&
+                           !session.stops(verified[count - 1])) {
+                        ++count;
+                    }
+                    readout_parsed = true;
+                    launch_ple_stage1(verified[count - 1], count);
+                    pending.finish(submitted, cache_arrays);
+                } else {
+                    pending.eval(readout, head_rows, *draft, *predicted_pending);
+                }
             } catch (...) {
+                mx::synchronize();
                 session.restore_trunk(before);
                 restore_head();
                 throw;
@@ -3059,14 +3142,16 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
             hot.reset();
         }
         ++verify_device_readouts;
-        const auto* words = readout.data<uint32_t>();
-        for (int r = 0; r < rows; ++r) {
-            if (!words[2 * r]) {
-                session.restore_trunk(before);
-                restore_head();
-                throw NonFiniteMtpLogits();
+        if (!readout_parsed) {
+            const auto* words = readout.data<uint32_t>();
+            for (int r = 0; r < rows; ++r) {
+                if (!words[2 * r]) {
+                    session.restore_trunk(before);
+                    restore_head();
+                    throw NonFiniteMtpLogits();
+                }
+                verified[r] = words[2 * r + 1];
             }
-            verified[r] = words[2 * r + 1];
         }
     } else {
         // Host readout matches the one-token path.
@@ -3086,9 +3171,12 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
         }
     }
     // Row k + 1 holds while row k verified its input and that token does not end the request.
-    int count = 1;
-    while (count < rows && verified[count - 1] == ids[count] && !session.stops(verified[count - 1])) {
-        ++count;
+    if (!readout_parsed) {
+        count = 1;
+        while (count < rows && verified[count - 1] == ids[count] && !session.stops(verified[count - 1])) {
+            ++count;
+        }
+        launch_ple_stage1(verified[count - 1], count);
     }
     if (count < rows && draft) {
         restore_head();
@@ -3172,6 +3260,20 @@ void verify_flash_mtp_rows(Session& session, std::span<const uint32_t> ids, int3
     }
     result.draft = draft->item<uint32_t>();
     head.copy.append(ids.first(count));
+    if (early_ple && !check && !session.stops(verified[count - 1])) {
+        for (int i = 0; i < layers; ++i) {
+            if (model.layers[i].has_ple) {
+                if (const auto& src = model.ple_source(static_cast<size_t>(i)); src && src.prefetch) {
+                    const std::array<uint32_t, 2> draft_hist{
+                        session.layers[i].ple.token_history[1],
+                        verified[count - 1],
+                    };
+                    ple_detail::prefetch_at(w, model.layers[i].prefix, {&result.draft, 1},
+                                            model.eos, session.layers[i].ple, src, draft_hist);
+                }
+            }
+        }
+    }
 }
 
 // Set VESPERFORGE_COPY_DRAFT=0 to verify only the head's draft pair (the stock control of an
@@ -3312,6 +3414,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     const bool hc_cross = hc_v2 && flash_hc_v2::cross_write_enabled(model.scoped_batch_defaults);
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    const int eager_stride = eager ? flash_decode_eval::eager_stride_from_env(rows) : 0;
     HcResidual hc_residual;
     flash_decode_eval::Pending pending(layers, false);
     // A lane with non-finite scores can restore its frontier before both rows.
@@ -3456,7 +3559,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         for (const auto& lane : lanes) {
             keep_cache_roots(pending, lane.session->layers[i]);
         }
-        if (eager && flash_decode_eval::eager_boundary(i, layers)) {
+        if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
                 mx::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
@@ -3650,6 +3753,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
     HcResidual hc_residual;
     const auto* eager_setting = std::getenv("VESPERFORGE_FLASH_DECODE_ASYNC");
     const bool eager = !eager_setting || std::string_view(eager_setting) == "1";
+    const int eager_stride = eager ? flash_decode_eval::eager_stride_from_env(static_cast<int>(width)) : 0;
     const int layers = static_cast<int>(model.layers.size());
     for (int i = 0; i < layers; ++i) {
         if (model.layers[i].has_ple) {
@@ -3728,7 +3832,7 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         for (const auto& lane : lanes) {
             keep_cache_roots(pending, lane.session->layers[i]);
         }
-        if (eager && flash_decode_eval::eager_boundary(i, layers)) {
+        if (eager && flash_decode_eval::eager_boundary(i, layers, eager_stride)) {
             if (hc_residual) {
                 mx::async_eval(x, hc_residual->first, hc_residual->second);
             } else {
@@ -3993,6 +4097,7 @@ void check_flash_mtp(Model& model) {
     check_hc(w, layout->layer + ".mlp_hyper_connection", true, g);
     check_attention(w, Layer{layout->layer, false, false}, g.hidden_size, false, g);
     check_flash_moe(w, layout->layer, model.flash_mtp_experts, g);
+    layout->draft_head = flash_mtp::build_draft_head(w, head_name, model.flash_draft_head_allowed, g.hidden_size);
     model.flash_mtp = std::move(layout);
 }
 
@@ -4313,7 +4418,7 @@ void prewarm_flash_mtp(const Model& model) {
         qsa_singleton::topk_rows, qsa_singleton::bank_updates, qsa_singleton::bank_grows,
         attention_detail::flash_kv_reuse_calls, attention_detail::index_f32_builds,
         attention_detail::index_f32_rows_converted, gdn::decode_calls, qsa_native::counts,
-        verify_device_readouts, precision::detail::last_routing);
+        verify_device_readouts, precision::detail::last_routing, flash_mtp::draft_head_calls);
     std::array<uint64_t, 9> hc_widths, hc_writes;
     std::copy_n(flash_hc_v2::calls_by_width, hc_widths.size(), hc_widths.begin());
     std::copy_n(flash_hc_v2::writes_by_width, hc_writes.size(), hc_writes.begin());
@@ -4544,6 +4649,39 @@ void vf_text_model_set_max_context(void* model, size_t max_context) noexcept {
 
 void vf_text_model_free(void* model) noexcept {
     delete static_cast<vf::Model*>(model);
+}
+
+extern "C" size_t vf_flash_model_hidden_size(const void* handle) noexcept {
+    if (!handle) {
+        return 0;
+    }
+    return static_cast<size_t>(static_cast<const vf::Model*>(handle)->width());
+}
+
+extern "C" void vf_flash_mtp_draft_head_policy(void* handle, bool allowed) noexcept {
+    if (handle) {
+        static_cast<vf::Model*>(handle)->flash_draft_head_allowed = allowed;
+    }
+}
+
+extern "C" void vf_flash_mtp_draft_head_stats(const void* handle, uint64_t* out) noexcept {
+    if (!out) {
+        return;
+    }
+    std::fill_n(out, 6, 0);
+    if (!handle) {
+        return;
+    }
+    const auto& model = *static_cast<const vf::Model*>(handle);
+    if (model.flash_mtp && model.flash_mtp->draft_head) {
+        const auto& dh = *model.flash_mtp->draft_head;
+        out[0] = 1;
+        out[1] = static_cast<uint64_t>(dh.bits);
+        out[2] = static_cast<uint64_t>(dh.vocab);
+        out[3] = static_cast<uint64_t>(dh.group_size);
+        out[4] = dh.bytes;
+    }
+    out[5] = vf::flash_mtp::draft_head_calls;
 }
 
 void vf_glm_set_mmap_embedding(void* handle, const uint8_t* weight, const uint8_t* scales,
@@ -5174,6 +5312,9 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
             }
         }
         total += tensor.nbytes();
+    }
+    if (model.flash_mtp && model.flash_mtp->draft_head) {
+        total += model.flash_mtp->draft_head->bytes;
     }
     return total;
 }

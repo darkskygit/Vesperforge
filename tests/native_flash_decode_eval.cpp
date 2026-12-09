@@ -2,6 +2,7 @@
 #include "text_readout.hpp"
 
 #include <cassert>
+#include <cstdlib>
 
 namespace mx = mlx::core;
 namespace decode = vf::flash_decode_eval;
@@ -19,12 +20,44 @@ int main() {
     assert(decode::boundary(8, 48, 8));
     assert(!decode::boundary(48, 48, 8));
 
+    unsetenv("VESPERFORGE_FLASH_DECODE_ASYNC_STRIDE");
+    assert(decode::eager_stride_from_env(1, /*ultra_gpu=*/false) == 12);
+    assert(decode::eager_stride_from_env(2, /*ultra_gpu=*/false) == 12);
+    assert(decode::eager_stride_from_env(3, /*ultra_gpu=*/false) == 3);
+    assert(decode::eager_stride_from_env(4, /*ultra_gpu=*/false) == 3);
+    assert(decode::eager_stride_from_env(8, /*ultra_gpu=*/false) == 3);
+    assert(decode::eager_stride_from_env(1, /*ultra_gpu=*/true) == 3);
+    assert(decode::eager_stride_from_env(2, /*ultra_gpu=*/true) == 3);
+
     int submissions = 0;
     for (int layer = 0; layer < 48; ++layer) {
-        submissions += decode::eager_boundary(layer, 48);
+        submissions += decode::eager_boundary(
+            layer, 48, decode::eager_stride_from_env(2, /*ultra_gpu=*/false));
     }
-    assert(submissions == 20);
-    assert(!decode::eager_boundary(47, 48));
+    assert(submissions == 6);
+    assert(!decode::eager_boundary(47, 48, decode::eager_stride_from_env(2, /*ultra_gpu=*/false)));
+
+    int submissions_40 = 0;
+    for (int layer = 0; layer < 40; ++layer) {
+        submissions_40 += decode::eager_boundary(
+            layer, 40, decode::eager_stride_from_env(1, /*ultra_gpu=*/false));
+    }
+    assert(submissions_40 == 5);
+
+    int batch_48 = 0;
+    for (int layer = 0; layer < 48; ++layer) {
+        batch_48 += decode::eager_boundary(
+            layer, 48, decode::eager_stride_from_env(4, /*ultra_gpu=*/false));
+    }
+    assert(batch_48 == 20);
+
+    setenv("VESPERFORGE_FLASH_DECODE_ASYNC_STRIDE", "12", 1);
+    assert(decode::eager_stride_from_env(4, /*ultra_gpu=*/false) == 12);
+    assert(decode::eager_stride_from_env(1, /*ultra_gpu=*/true) == 12);
+    assert(decode::eager_stride_from_env(4, /*ultra_gpu=*/true) == 12);
+    setenv("VESPERFORGE_FLASH_DECODE_ASYNC_STRIDE", "3", 1);
+    assert(decode::eager_stride_from_env(1, /*ultra_gpu=*/false) == 3);
+    unsetenv("VESPERFORGE_FLASH_DECODE_ASYNC_STRIDE");
 
     {
         decode::Pending pending(48, true);

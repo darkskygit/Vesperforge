@@ -580,6 +580,134 @@ void check_streamed_rows(const Weights& w, const StreamedLayer& layer, std::span
                 static_cast<unsigned long long>(diff));
 }
 
+struct TwoStagePrefetchSim {
+    const StreamedLayer* layer = nullptr;
+    struct Entry {
+        std::vector<uint32_t> tokens;
+        std::array<uint32_t, 2> history;
+        std::vector<uint64_t> row_keys;
+    };
+    std::vector<Entry> inflight;
+    std::vector<uint64_t> cached_keys;
+    uint64_t launches = 0;
+    uint64_t hits = 0;
+    uint64_t fallback_misses = 0;
+};
+
+void sim_prefetch_rows(const void* tables, const ple_detail::Hash* hash, const uint32_t* tokens,
+                       size_t count, uint32_t eos, const uint32_t* history_two) {
+    auto* sim = const_cast<TwoStagePrefetchSim*>(static_cast<const TwoStagePrefetchSim*>(tables));
+    const ple_detail::HashTables tables_with_rows{*hash, sim->layer->rows};
+    std::array<uint32_t, 2> history{history_two[0], history_two[1]};
+    std::vector<uint64_t> keys;
+    keys.reserve(count * ple_detail::heads);
+    for (size_t i = 0; i < count; ++i) {
+        ple_detail::hash_token(tokens[i], eos, tables_with_rows, history, [&](int32_t shard, int32_t row) {
+            keys.push_back((uint64_t(shard) << 32) | uint32_t(row));
+        });
+    }
+    ++sim->launches;
+    sim->inflight.push_back({std::vector<uint32_t>(tokens, tokens + count),
+                             {history_two[0], history_two[1]}, std::move(keys)});
+}
+
+bool sim_pack_rows(const void* tables, const ple_detail::Hash* hash, const uint32_t* tokens,
+                   size_t count, uint32_t eos, uint32_t* history_two, uint8_t* weight,
+                   uint8_t* scales, uint8_t* biases) {
+    auto* sim = const_cast<TwoStagePrefetchSim*>(static_cast<const TwoStagePrefetchSim*>(tables));
+    const ple_detail::HashTables tables_with_rows{*hash, sim->layer->rows};
+    std::array<uint32_t, 2> history{history_two[0], history_two[1]};
+    std::vector<uint64_t> needed;
+    needed.reserve(count * ple_detail::heads);
+    for (size_t i = 0; i < count; ++i) {
+        ple_detail::hash_token(tokens[i], eos, tables_with_rows, history, [&](int32_t shard, int32_t row) {
+            needed.push_back((uint64_t(shard) << 32) | uint32_t(row));
+        });
+    }
+    bool merged = false;
+    for (const auto& entry : sim->inflight) {
+        for (uint64_t k : entry.row_keys) {
+            if (std::find(needed.begin(), needed.end(), k) != needed.end()) {
+                merged = true;
+            }
+            sim->cached_keys.push_back(k);
+        }
+    }
+    sim->inflight.clear();
+    if (merged) {
+        ++sim->hits;
+    }
+    for (uint64_t k : needed) {
+        if (std::find(sim->cached_keys.begin(), sim->cached_keys.end(), k) == sim->cached_keys.end()) {
+            ++sim->fallback_misses;
+        }
+    }
+    return streamed_pack(sim->layer, hash, tokens, count, eos, history_two, weight, scales, biases);
+}
+
+void test_two_stage_prefetch_and_fallback() {
+    Weights w;
+    StreamedLayer layer;
+    add_streamed_layer(w, layer, "language_model.model.layers.1", 128, 32, 4, true, 515);
+
+    TwoStagePrefetchSim sim;
+    sim.layer = &layer;
+    auto src = layer.source;
+    src.tables = &sim;
+    src.pack = sim_pack_rows;
+    src.prefetch = sim_prefetch_rows;
+
+    constexpr uint32_t eos = 248044;
+    PleCache cache;
+    cache.hash_tables = layer.hash;
+    cache.token_history = {eos, 41};
+    PleCache ref_cache;
+    ref_cache.hash_tables = layer.hash;
+    ref_cache.token_history = {eos, 41};
+
+    // 1) Two-stage prefetch: Stage 1 [tok0=101], Stage 2 [draft1=202], prepare [101, 202].
+    const std::array<uint32_t, 2> pair{101, 202};
+    ple_detail::prefetch_at(w, "language_model.model.layers.1", {&pair[0], 1}, eos, cache, src,
+                            cache.token_history);
+    ple_detail::prefetch_at(w, "language_model.model.layers.1", {&pair[1], 1}, eos, cache, src,
+                            {cache.token_history[1], pair[0]});
+    check(sim.launches == 2, "two-stage prefetch should launch both tokens");
+
+    auto got = ple_detail::prepare(w, "language_model.model.layers.1.ple.", pair, eos, cache, src, true);
+    cache.token_history = got.token_history;
+    auto ref = ple_detail::prepare(w, "language_model.model.layers.1.ple.", pair, eos, ref_cache,
+                                   layer.source, true);
+    ref_cache.token_history = ref.token_history;
+    check(sim.hits == 1 && sim.fallback_misses == 0, "two-stage prefetch should satisfy full pair");
+    check(got.token_history == ref.token_history, "two-stage prefetch history");
+    check(same_bits(got.embedded, ref.embedded), "two-stage prefetch 0-ULP");
+
+    // 2) Token mismatch fallback: prefetch [303, 404], consume [303, 505].
+    const uint32_t tok0 = 303;
+    const uint32_t draft_stale = 404;
+    const std::array<uint32_t, 2> actual{303, 505};
+    ple_detail::prefetch_at(w, "language_model.model.layers.1", {&tok0, 1}, eos, cache, src,
+                            cache.token_history);
+    ple_detail::prefetch_at(w, "language_model.model.layers.1", {&draft_stale, 1}, eos, cache, src,
+                            {cache.token_history[1], tok0});
+    auto fallback_got = ple_detail::prepare(w, "language_model.model.layers.1.ple.", actual, eos, cache,
+                                            src, true);
+    cache.token_history = fallback_got.token_history;
+    auto fallback_ref = ple_detail::prepare(w, "language_model.model.layers.1.ple.", actual, eos,
+                                            ref_cache, layer.source, true);
+    ref_cache.token_history = fallback_ref.token_history;
+    check(sim.hits == 2 && sim.fallback_misses > 0, "token mismatch falls back for missed rows");
+    check(fallback_got.token_history == fallback_ref.token_history, "mismatch fallback history");
+    check(same_bits(fallback_got.embedded, fallback_ref.embedded), "mismatch fallback 0-ULP");
+
+    // 3) Early prefetch env switch check.
+    setenv("VESPERFORGE_PLE_PREFETCH_EARLY", "0", 1);
+    check(!ple_detail::early_prefetch_enabled(), "VESPERFORGE_PLE_PREFETCH_EARLY=0 disables");
+    unsetenv("VESPERFORGE_PLE_PREFETCH_EARLY");
+    check(ple_detail::early_prefetch_enabled(), "unset VESPERFORGE_PLE_PREFETCH_EARLY enables");
+    std::printf("PASS two-stage PLE prefetch and token-change fallback (0-ULP)\n");
+}
+
 void test_streamed_affine_groups() {
     const std::array<uint32_t, 3> tokens{101, 248044, 7};
     for (const int width : {128, 160}) {
@@ -785,6 +913,7 @@ int main(int argc, char** argv) {
     test_f16_to_bf16_matches_gpu_cast();
     test_streamed_affine_groups();
     test_streamed_layers_with_mixed_group_dtypes();
+    test_two_stage_prefetch_and_fallback();
 
     if (bench) {
         run_bench();

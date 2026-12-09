@@ -1,0 +1,660 @@
+// Synthetic C++20 -Werror suite for the gated 3-bit MTP draft lm_head and
+// early two-stage F_NOCACHE PLE prefetch on Qwen4-35B-A3B geometry.
+//
+// c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" -DVESPERFORGE_EXPERIMENT_FLASH_DECODE_EVAL \
+//   native/deepseek41.cpp native/bailing.cpp native/inkling2.cpp tests/native_flash_draft_head.cpp \
+//   -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//   -framework Foundation -framework Metal -o target/native_flash_draft_head
+// target/native_flash_draft_head
+
+#include "text.cpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+const mlx::core::array& vf_vision_embedding_array(const void*) {
+    throw std::logic_error("no vision embeddings in this test");
+}
+
+namespace {
+namespace mx = mlx::core;
+using vf::Array;
+using vf::Quant;
+using vf::Weights;
+
+int failures = 0;
+
+#define CHECK(cond, ...)                                                     \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            ++failures;                                                      \
+            std::printf("FAIL %s:%d: ", __FILE__, __LINE__);                 \
+            std::printf(__VA_ARGS__);                                        \
+            std::printf("\n");                                               \
+        }                                                                    \
+    } while (0)
+
+char error_buffer[1024];
+
+void ok(int status, const char* what) {
+    if (status != 0) {
+        throw std::runtime_error(std::string(what) + ": " + error_buffer);
+    }
+}
+
+Array normal(const mx::Shape& shape, uint64_t seed, float scale, mx::Dtype dtype = mx::bfloat16) {
+    auto x = mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed));
+    x = mx::astype(x, dtype);
+    mx::eval(x);
+    return x;
+}
+
+void affine(Weights& w, const std::string& name, const mx::Shape& shape, int group, int bits,
+            uint64_t seed, float scale = 0.02f) {
+    if (shape.size() == 2 && shape[0] > 32768) {
+        std::vector<Array> w_parts, s_parts, b_parts;
+        for (int r0 = 0; r0 < shape[0]; r0 += 32768) {
+            const int r1 = std::min(shape[0], r0 + 32768);
+            auto dense = mx::random::normal({r1 - r0, shape[1]}, mx::bfloat16, 0.0f, scale,
+                                            mx::random::key(seed + static_cast<uint64_t>(r0)));
+            auto packed = mx::quantize(dense, group, bits);
+            mx::eval(packed);
+            w_parts.push_back(std::move(packed[0]));
+            s_parts.push_back(std::move(packed[1]));
+            b_parts.push_back(std::move(packed[2]));
+        }
+        auto pw = mx::concatenate(std::move(w_parts), 0);
+        auto ps = mx::concatenate(std::move(s_parts), 0);
+        auto pb = mx::concatenate(std::move(b_parts), 0);
+        mx::eval(pw, ps, pb);
+        mx::synchronize();
+        mx::clear_cache();
+        w.overrides.insert_or_assign(name, Quant{group, bits});
+        w.tensors.insert_or_assign(name + ".weight", std::move(pw));
+        w.tensors.insert_or_assign(name + ".scales", std::move(ps));
+        w.tensors.insert_or_assign(name + ".biases", std::move(pb));
+        return;
+    }
+    auto dense = mx::random::normal(shape, mx::bfloat16, 0.0f, scale, mx::random::key(seed));
+    auto packed = mx::quantize(dense, group, bits);
+    mx::eval(packed);
+    mx::synchronize();
+    mx::clear_cache();
+    w.overrides.insert_or_assign(name, Quant{group, bits});
+    w.tensors.insert_or_assign(name + ".weight", packed[0]);
+    w.tensors.insert_or_assign(name + ".scales", packed[1]);
+    w.tensors.insert_or_assign(name + ".biases", packed[2]);
+}
+
+void dense(Weights& w, const std::string& name, Array value) {
+    w.tensors.insert_or_assign(name, std::move(value));
+}
+
+struct Geo {
+    int hidden, rank, q_heads, value_heads, experts, top_k, inner, ple_width;
+};
+
+constexpr Geo a3b{2048, 256, 16, 32, 256, 8, 512, 128};
+constexpr uint32_t eos_token = 248046;
+constexpr int num_layers = 2;
+
+void hyper_connection(Weights& w, const std::string& prefix, const Geo& g, bool inject, uint64_t seed) {
+    const int width = 4 * g.hidden;
+    dense(w, prefix + ".hc_norm.weight", normal({width}, seed, 0.1f));
+    affine(w, prefix + ".input_mix_weight_down", {g.rank, width}, 64, 8, seed + 1, 0.02f);
+    affine(w, prefix + ".input_mix_weight_up", {width, g.rank}, 64, 8, seed + 2, 0.05f);
+    if (inject) {
+        affine(w, prefix + ".block_inject_weight", {4, width}, 64, 8, seed + 3, 0.02f);
+    }
+}
+
+void moe_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto mlp = prefix + ".mlp";
+    dense(w, mlp + ".gate.weight", normal({g.experts, g.hidden}, seed, 0.03f));
+    affine(w, mlp + ".switch_mlp.gate_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 1);
+    affine(w, mlp + ".switch_mlp.up_proj", {g.experts, g.inner, g.hidden}, 64, 4, seed + 2);
+    affine(w, mlp + ".switch_mlp.down_proj", {g.experts, g.hidden, g.inner}, 64, 4, seed + 3);
+    affine(w, mlp + ".shared_expert.gate_proj", {g.inner, g.hidden}, 128, 8, seed + 4);
+    affine(w, mlp + ".shared_expert.up_proj", {g.inner, g.hidden}, 128, 8, seed + 5);
+    affine(w, mlp + ".shared_expert.down_proj", {g.hidden, g.inner}, 128, 8, seed + 6);
+    affine(w, mlp + ".shared_expert_gate", {1, g.hidden}, 64, 8, seed + 7, 0.05f);
+}
+
+void gdn_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".linear_attn";
+    const int value_width = g.value_heads * 128;
+    const int channels = 2 * 16 * 128 + value_width;
+    affine(w, name + ".in_proj_qkv", {channels, g.hidden}, 64, 8, seed);
+    affine(w, name + ".in_proj_z", {value_width, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".in_proj_a", {g.value_heads, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".in_proj_b", {g.value_heads, g.hidden}, 64, 8, seed + 3);
+    affine(w, name + ".out_proj", {g.hidden, value_width}, 64, 8, seed + 4);
+    dense(w, name + ".conv1d.weight", normal({channels, 4, 1}, seed + 5, 0.3f));
+    dense(w, name + ".A_log", normal({g.value_heads}, seed + 6, 0.5f, mx::float32));
+    dense(w, name + ".dt_bias", normal({g.value_heads}, seed + 7, 0.5f));
+    dense(w, name + ".norm.weight",
+          mx::astype(mx::add(normal({128}, seed + 8, 0.1f), Array(1.0f)), mx::bfloat16));
+}
+
+void qsa_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto name = prefix + ".self_attn";
+    affine(w, name + ".q_proj", {2 * g.q_heads * 256, g.hidden}, 64, 8, seed);
+    affine(w, name + ".k_proj", {512, g.hidden}, 64, 8, seed + 1);
+    affine(w, name + ".v_proj", {512, g.hidden}, 64, 8, seed + 2);
+    affine(w, name + ".o_proj", {g.hidden, g.q_heads * 256}, 64, 8, seed + 3);
+    dense(w, name + ".q_norm.weight", normal({256}, seed + 4, 0.1f));
+    dense(w, name + ".k_norm.weight", normal({256}, seed + 5, 0.1f));
+    affine(w, name + ".indexer.index_qk_proj", {640, g.hidden}, 64, 8, seed + 6, 0.03f);
+    dense(w, name + ".indexer.q_layernorm.weight", normal({128}, seed + 7, 0.1f));
+    dense(w, name + ".indexer.k_layernorm.weight", normal({128}, seed + 8, 0.1f));
+}
+
+int ple_layer(Weights& w, const std::string& prefix, const Geo& g, uint64_t seed) {
+    const auto ple = prefix + ".ple.";
+    const int width = 4 * g.hidden;
+    affine(w, ple + "key_proj", {width, g.hidden}, 64, 8, seed);
+    affine(w, ple + "value_proj", {g.hidden, g.hidden}, 64, 8, seed + 1);
+    for (const auto* leaf : {"norm_key.weight", "norm_query.weight", "norm_conv.weight"}) {
+        dense(w, ple + leaf, normal({width}, seed + 2, 0.1f));
+        ++seed;
+    }
+    dense(w, ple + "conv1d.weight", normal({width, 4, 1}, seed + 5, 0.3f));
+    const auto embedding = ple + "ple_embedding";
+    const int64_t multipliers[] = {1000003, 2000029, 3000017};
+    std::vector<int64_t> sizes, offsets;
+    int64_t rows = 0;
+    for (int head = 0; head < 16; ++head) {
+        sizes.push_back(997 + 13 * head);
+        offsets.push_back(rows);
+        rows += sizes.back();
+    }
+    dense(w, embedding + ".layer_multipliers", Array(multipliers, {3}, mx::int64));
+    dense(w, embedding + ".ngram_heads_vocab_sizes", Array(sizes.data(), {16}, mx::int64));
+    dense(w, embedding + ".ngram_heads_offsets", Array(offsets.data(), {16}, mx::int64));
+    dense(w, embedding + ".weight_scale", Array(1.0f, mx::bfloat16));
+    const int shard_rows = static_cast<int>(((rows + 511) / 512 * 512) / 128);
+    for (int shard = 0; shard < 128; ++shard) {
+        affine(w, embedding + ".ngram_embedding.shards." + std::to_string(shard),
+               {shard_rows, g.ple_width}, 32, 4, seed + 100 + shard, 0.5f);
+    }
+    return shard_rows;
+}
+
+void mtp_head(Weights& w, const Geo& g, uint64_t seed) {
+    affine(w, "mtp.fc_embedding", {g.hidden, g.hidden}, 64, 8, seed);
+    affine(w, "mtp.fc_hidden", {g.hidden, g.hidden}, 64, 8, seed + 1);
+    dense(w, "mtp.pre_fc_norm_embedding.weight", normal({g.hidden}, seed + 2, 0.1f));
+    dense(w, "mtp.pre_fc_norm_hidden.weight", normal({4 * g.hidden}, seed + 3, 0.1f));
+    hyper_connection(w, "mtp.hyper_connection_mixer", g, false, seed + 10);
+    hyper_connection(w, "mtp.layers.0.attn_hyper_connection", g, true, seed + 20);
+    hyper_connection(w, "mtp.layers.0.mlp_hyper_connection", g, true, seed + 30);
+    qsa_layer(w, "mtp.layers.0", g, seed + 40);
+    moe_layer(w, "mtp.layers.0", g, seed + 60);
+}
+
+struct SynthPleStream {
+    uint64_t prefetches_launched = 0;
+    uint64_t prefetches_hit = 0;
+    uint64_t fallback_reads = 0;
+    int shard_rows = 8;
+    int head_width = 128;
+    std::vector<uint64_t> cached_keys;
+    std::vector<std::vector<uint64_t>> inflight_keys;
+};
+
+std::vector<uint64_t> compute_keys(const SynthPleStream& st, const vf::ple_detail::Hash* hash,
+                                   const uint32_t* tokens, size_t count, uint32_t eos,
+                                   const uint32_t* history_two) {
+    const vf::ple_detail::HashTables tables{*hash, st.shard_rows};
+    std::array<uint32_t, 2> history{history_two[0], history_two[1]};
+    std::vector<uint64_t> keys;
+    keys.reserve(count * vf::ple_detail::heads);
+    for (size_t i = 0; i < count; ++i) {
+        vf::ple_detail::hash_token(tokens[i], eos, tables, history, [&](int32_t shard, int32_t row) {
+            keys.push_back((static_cast<uint64_t>(shard) << 32) | static_cast<uint32_t>(row));
+        });
+    }
+    return keys;
+}
+
+bool synth_pack_rows(const void* tables, const vf::ple_detail::Hash* hash, const uint32_t* tokens,
+                     size_t count, uint32_t eos, uint32_t* history_two,
+                     uint8_t* weight, uint8_t* scales, uint8_t* biases) {
+    auto* st = const_cast<SynthPleStream*>(static_cast<const SynthPleStream*>(tables));
+    const auto needed = compute_keys(*st, hash, tokens, count, eos, history_two);
+    bool hit_any = false;
+    for (const auto& entry : st->inflight_keys) {
+        for (uint64_t k : entry) {
+            if (std::find(needed.begin(), needed.end(), k) != needed.end()) {
+                hit_any = true;
+            }
+            st->cached_keys.push_back(k);
+        }
+    }
+    st->inflight_keys.clear();
+    if (hit_any) {
+        ++st->prefetches_hit;
+    }
+    for (uint64_t k : needed) {
+        if (std::find(st->cached_keys.begin(), st->cached_keys.end(), k) == st->cached_keys.end()) {
+            ++st->fallback_reads;
+            st->cached_keys.push_back(k);
+        }
+    }
+    const size_t rows = count * vf::ple_detail::heads;
+    const size_t w_bytes = rows * (st->head_width * 4 / 32) * 4;
+    const size_t g_bytes = rows * (st->head_width / 32) * 2;
+    std::memset(weight, 0x22, w_bytes);
+    std::memset(scales, 0x3c, g_bytes);
+    std::memset(biases, 0x00, g_bytes);
+    for (size_t i = 0; i < count; ++i) {
+        history_two[0] = history_two[1];
+        history_two[1] = tokens[i];
+    }
+    return true;
+}
+
+void synth_prefetch_rows(const void* tables, const vf::ple_detail::Hash* hash, const uint32_t* tokens,
+                         size_t count, uint32_t eos, const uint32_t* history_two) {
+    auto* st = const_cast<SynthPleStream*>(static_cast<const SynthPleStream*>(tables));
+    const auto keys = compute_keys(*st, hash, tokens, count, eos, history_two);
+    const bool already_inflight = std::all_of(keys.begin(), keys.end(), [&](uint64_t k) {
+        if (std::find(st->cached_keys.begin(), st->cached_keys.end(), k) != st->cached_keys.end()) {
+            return true;
+        }
+        return std::any_of(st->inflight_keys.begin(), st->inflight_keys.end(), [&](const auto& entry) {
+            return std::find(entry.begin(), entry.end(), k) != entry.end();
+        });
+    });
+    if (already_inflight) {
+        return;
+    }
+    ++st->prefetches_launched;
+    st->inflight_keys.push_back(keys);
+}
+
+void* make_model(bool mtp, int head_bits = 6, SynthPleStream* stream_ple = nullptr,
+                 bool draft_head_allowed = true) {
+    std::vector<uint8_t> plan;
+    for (int i = 0; i < num_layers; ++i) {
+        const bool is_qsa = (i % 2 == 1);
+        plan.push_back(static_cast<uint8_t>((is_qsa ? 0 : 1) | (i == 0 ? 2 : 0)));
+    }
+    void* handle = nullptr;
+    ok(vf_text_model_new(plan.data(), plan.size(), eos_token, a3b.top_k, true, 64, 8, 0,
+                         false, false, &handle, error_buffer, sizeof(error_buffer)),
+       "model");
+    auto& model = *static_cast<vf::Model*>(handle);
+    vf_text_flash_batch_defaults(handle);
+    vf_flash_mtp_draft_head_policy(handle, draft_head_allowed);
+    auto& w = model.weights;
+    affine(w, vf::embedding_name, {vf::vocabulary, a3b.hidden}, 64, 8, 11, 1.0f);
+    affine(w, vf::head_name, {vf::vocabulary, a3b.hidden}, 64, head_bits, 12, 0.03f);
+    hyper_connection(w, vf::mixer_name, a3b, false, 20);
+    int ple_shard_rows = 0;
+    for (int i = 0; i < num_layers; ++i) {
+        const auto prefix = "language_model.model.layers." + std::to_string(i);
+        const uint64_t seed = 1000 + 100 * static_cast<uint64_t>(i);
+        hyper_connection(w, prefix + ".attn_hyper_connection", a3b, true, seed);
+        hyper_connection(w, prefix + ".mlp_hyper_connection", a3b, true, seed + 10);
+        if (i % 2 == 1) {
+            qsa_layer(w, prefix, a3b, seed + 20);
+        } else {
+            gdn_layer(w, prefix, a3b, seed + 20);
+        }
+        if (i == 0) {
+            ple_shard_rows = ple_layer(w, prefix, a3b, seed + 40);
+        }
+        moe_layer(w, prefix, a3b, seed + 60);
+    }
+    mtp_head(w, a3b, 9000);
+    if (stream_ple) {
+        stream_ple->shard_rows = ple_shard_rows;
+        vf_text_set_ple_stream_layer(handle, 0, stream_ple, static_cast<size_t>(ple_shard_rows),
+                                     a3b.ple_width, 32, 4, UINT32_MAX, false,
+                                     synth_pack_rows, synth_prefetch_rows, true);
+    }
+    if (mtp) {
+        ok(vf_text_mtp_request(handle, error_buffer, sizeof(error_buffer)), "mtp request");
+    }
+    ok(vf_text_model_check(handle, error_buffer, sizeof(error_buffer)), "model check");
+    return handle;
+}
+
+std::vector<uint32_t> make_prompt(int length, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint32_t> ids(length);
+    for (auto& id : ids) {
+        id = rng() % 248000;
+    }
+    ids[length / 3] = eos_token;
+    return ids;
+}
+
+std::vector<int32_t> make_positions(int first, int count) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < count; ++i) {
+        p.insert(p.end(), 3, first + i);
+    }
+    return p;
+}
+
+uint32_t prefill(void* session, const std::vector<uint32_t>& ids) {
+    uint32_t seed = 0;
+    const auto pos = make_positions(0, static_cast<int>(ids.size()));
+    ok(vf_text_forward(session, ids.data(), pos.data(), ids.size(), nullptr, 0, nullptr,
+                       vf::vocabulary, &seed, error_buffer, sizeof(error_buffer)),
+       "prefill");
+    return seed;
+}
+
+std::vector<uint32_t> decode_plain(void* model, const std::vector<uint32_t>& prompt, int count) {
+    void* session = nullptr;
+    ok(vf_text_session_new_bounded(model, prompt.size() + count + 16, &session,
+                                   error_buffer, sizeof(error_buffer)),
+       "session plain");
+    std::vector<uint32_t> out;
+    uint32_t tok = prefill(session, prompt);
+    out.push_back(tok);
+    int pos = static_cast<int>(prompt.size());
+    for (int i = 1; i < count; ++i) {
+        const auto p = make_positions(pos, 1);
+        uint32_t next = 0;
+        ok(vf_text_decode(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
+                          error_buffer, sizeof(error_buffer)),
+           "plain decode");
+        out.push_back(next);
+        tok = next;
+        ++pos;
+    }
+    vf_text_session_free(session);
+    return out;
+}
+
+std::vector<uint32_t> decode_mtp(void* model, const std::vector<uint32_t>& prompt, int count) {
+    void* session = nullptr;
+    ok(vf_text_session_new_bounded(model, prompt.size() + count + 16, &session,
+                                   error_buffer, sizeof(error_buffer)),
+       "session mtp");
+    ok(vf_text_mtp_enable(session, error_buffer, sizeof(error_buffer)), "mtp enable");
+    std::vector<uint32_t> out;
+    uint32_t tok = prefill(session, prompt);
+    out.push_back(tok);
+    uint32_t draft = 0;
+    ok(vf_text_mtp_draft(session, tok, &draft, error_buffer, sizeof(error_buffer)), "mtp draft");
+    int pos = static_cast<int>(prompt.size());
+    while (static_cast<int>(out.size()) < count) {
+        const int rem = count - static_cast<int>(out.size());
+        if (rem >= 2) {
+            vf::MtpStep step{};
+            ok(vf_text_verify_mtp2(session, tok, draft, pos,
+                                   static_cast<uint32_t>(std::min(rem, 8)), &step, nullptr, 0,
+                                   error_buffer, sizeof(error_buffer)),
+               "mtp verify");
+            for (uint32_t k = 0; k < step.count; ++k) {
+                out.push_back(step.tokens[k]);
+            }
+            tok = step.tokens[step.count - 1];
+            draft = step.draft;
+            pos += static_cast<int>(step.count);
+        } else {
+            const auto p = make_positions(pos, 1);
+            uint32_t next = 0;
+            ok(vf_text_decode(session, &tok, p.data(), 1, nullptr, 0, nullptr, vf::vocabulary, &next,
+                              error_buffer, sizeof(error_buffer)),
+               "tail decode");
+            out.push_back(next);
+            ++pos;
+        }
+    }
+    vf_text_session_free(session);
+    return out;
+}
+
+std::vector<std::vector<uint32_t>> decode_mtp_batch2(
+    void* model, const std::vector<uint32_t>& p0, const std::vector<uint32_t>& p1, int steps) {
+    std::array<void*, 2> sessions{};
+    std::array<uint32_t, 2> tok{};
+    std::array<uint32_t, 2> draft{};
+    std::array<int, 2> pos{};
+    std::vector<std::vector<uint32_t>> out(2);
+    const std::array<const std::vector<uint32_t>*, 2> prompts{&p0, &p1};
+    for (int n = 0; n < 2; ++n) {
+        ok(vf_text_session_new_bounded(model, prompts[n]->size() + 2 * steps + 16, &sessions[n],
+                                       error_buffer, sizeof(error_buffer)),
+           "batch session");
+        ok(vf_text_mtp_enable(sessions[n], error_buffer, sizeof(error_buffer)), "batch mtp enable");
+        tok[n] = prefill(sessions[n], *prompts[n]);
+        out[n].push_back(tok[n]);
+        ok(vf_text_mtp_draft(sessions[n], tok[n], &draft[n], error_buffer, sizeof(error_buffer)),
+           "batch draft");
+        pos[n] = static_cast<int>(prompts[n]->size());
+    }
+    for (int s = 0; s < steps; ++s) {
+        std::array<vf::MtpLane, 2> lanes{
+            vf::MtpLane{static_cast<vf::Session*>(sessions[0]), tok[0], draft[0], pos[0], 2},
+            vf::MtpLane{static_cast<vf::Session*>(sessions[1]), tok[1], draft[1], pos[1], 2},
+        };
+        std::array<vf::MtpStep, 2> res{};
+        ok(vf_flash_verify_mtp2_batch(lanes.data(), 2, res.data(), error_buffer, sizeof(error_buffer)),
+           "batch verify");
+        for (int n = 0; n < 2; ++n) {
+            for (uint32_t k = 0; k < res[n].count; ++k) {
+                out[n].push_back(res[n].tokens[k]);
+            }
+            tok[n] = res[n].tokens[res[n].count - 1];
+            draft[n] = res[n].draft;
+            pos[n] += static_cast<int>(res[n].count);
+        }
+    }
+    for (auto* s : sessions) {
+        vf_text_session_free(s);
+    }
+    return out;
+}
+
+void test_draft_head_policy_and_zero_ulp() {
+    const auto p0 = make_prompt(32, 101);
+    const auto p1 = make_prompt(40, 202);
+    constexpr int decode_count = 16;
+
+    // 2048 * 3 / 32 = 192 u32 (768 B) + 32 scales (64 B) + 32 biases (64 B) = 896 B/row.
+    constexpr uint64_t bytes_per_row_3b = 896;
+    constexpr uint64_t expected_248k_bytes = uint64_t{vf::vocabulary} * bytes_per_row_3b;
+
+    // 1) Baseline --no-mtp (6-bit lm_head) and default MTP (auto-enables 3-bit 248K draft head).
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    unsetenv("VESPERFORGE_PLE_PREFETCH_EARLY");
+
+    void* plain_model = make_model(false, 6);
+    const uint64_t base_bytes = vf_text_model_weight_bytes(plain_model);
+    const auto plain_tokens0 = decode_plain(plain_model, p0, decode_count);
+    const auto plain_tokens1 = decode_plain(plain_model, p1, decode_count);
+    vf_text_model_free(plain_model);
+    mx::synchronize();
+    mx::clear_cache();
+
+    void* default_mtp = make_model(true, 6);
+    std::array<uint64_t, 6> default_stats{};
+    vf_flash_mtp_draft_head_stats(default_mtp, default_stats.data());
+    const uint64_t default_bytes = vf_text_model_weight_bytes(default_mtp);
+    CHECK(default_stats[0] == 1 && default_stats[1] == 3 && default_stats[2] == vf::vocabulary &&
+          default_stats[3] == 64 && default_stats[4] == expected_248k_bytes,
+          "default 6-bit checkpoint should enable full 248K 3-bit draft head");
+    CHECK(default_bytes == base_bytes + expected_248k_bytes,
+          "default 3-bit total weight bytes mismatch: %llu vs %llu",
+          (unsigned long long)default_bytes, (unsigned long long)(base_bytes + expected_248k_bytes));
+
+    const auto mtp_default_tokens = decode_mtp(default_mtp, p0, decode_count);
+    CHECK(mtp_default_tokens == plain_tokens0, "default 3-bit MTP W=1 output differs from --no-mtp");
+    vf_flash_mtp_draft_head_stats(default_mtp, default_stats.data());
+    CHECK(default_stats[5] > 0, "default 3-bit draft head was not invoked on W=1");
+    const uint64_t calls_after_w1 = default_stats[5];
+    const auto mtp_default_batch = decode_mtp_batch2(default_mtp, p0, p1, 4);
+    CHECK(std::equal(mtp_default_batch[0].begin(), mtp_default_batch[0].end(), plain_tokens0.begin()),
+          "default 3-bit MTP W=2 lane 0 differs");
+    CHECK(std::equal(mtp_default_batch[1].begin(), mtp_default_batch[1].end(), plain_tokens1.begin()),
+          "default 3-bit MTP W=2 lane 1 differs");
+    vf_flash_mtp_draft_head_stats(default_mtp, default_stats.data());
+    CHECK(default_stats[5] == calls_after_w1 + 2, "W>1 batch draft must use shared lm_head");
+    vf_text_model_free(default_mtp);
+    mx::synchronize();
+    mx::clear_cache();
+
+    // 2) VESPERFORGE_MTP_DRAFT_HEAD_BITS=0 disables the 3-bit draft head (0 B extra).
+    setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "0", 1);
+    void* off_mtp = make_model(true, 6);
+    std::array<uint64_t, 6> off_stats{};
+    vf_flash_mtp_draft_head_stats(off_mtp, off_stats.data());
+    CHECK(off_stats[0] == 0 && off_stats[4] == 0, "BITS=0 should disable draft head");
+    CHECK(vf_text_model_weight_bytes(off_mtp) == base_bytes, "BITS=0 should add 0 B");
+    CHECK(decode_mtp(off_mtp, p0, decode_count) == plain_tokens0, "BITS=0 W=1 differs");
+    const auto off_batch = decode_mtp_batch2(off_mtp, p0, p1, 4);
+    CHECK(std::equal(off_batch[0].begin(), off_batch[0].end(), plain_tokens0.begin()), "BITS=0 W=2 lane 0");
+    CHECK(std::equal(off_batch[1].begin(), off_batch[1].end(), plain_tokens1.begin()), "BITS=0 W=2 lane 1");
+    vf_text_model_free(off_mtp);
+    mx::synchronize();
+    mx::clear_cache();
+
+    // 3) Tight-memory policy fallback (draft_head_allowed=false) keeps 0 B shared lm_head.
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    void* tight_mtp = make_model(true, 6, nullptr, false);
+    std::array<uint64_t, 6> tight_stats{};
+    vf_flash_mtp_draft_head_stats(tight_mtp, tight_stats.data());
+    CHECK(tight_stats[0] == 0 && tight_stats[4] == 0, "tight-memory policy should disable draft head");
+    CHECK(vf_text_model_weight_bytes(tight_mtp) == base_bytes, "tight-memory policy should add 0 B");
+    CHECK(decode_mtp(tight_mtp, p0, decode_count) == plain_tokens0, "tight-memory W=1 differs");
+    vf_text_model_free(tight_mtp);
+    mx::synchronize();
+    mx::clear_cache();
+
+    // 4) <=4-bit shared lm_head defaults to 0 B shared lm_head, while BITS=3 forces it on.
+    void* plain_4b = make_model(false, 4);
+    const uint64_t base_4b_bytes = vf_text_model_weight_bytes(plain_4b);
+    const auto plain_4b_tokens = decode_plain(plain_4b, p0, decode_count);
+    vf_text_model_free(plain_4b);
+    mx::synchronize();
+    mx::clear_cache();
+
+    void* default_4b = make_model(true, 4);
+    std::array<uint64_t, 6> stats_4b{};
+    vf_flash_mtp_draft_head_stats(default_4b, stats_4b.data());
+    CHECK(stats_4b[0] == 0 && stats_4b[4] == 0, "4-bit lm_head should default to 0 B shared head");
+    CHECK(vf_text_model_weight_bytes(default_4b) == base_4b_bytes, "4-bit lm_head changed bytes");
+    CHECK(decode_mtp(default_4b, p0, decode_count) == plain_4b_tokens, "4-bit default W=1 differs");
+    vf_text_model_free(default_4b);
+    mx::synchronize();
+    mx::clear_cache();
+
+    setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "3", 1);
+    void* forced_4b = make_model(true, 4);
+    vf_flash_mtp_draft_head_stats(forced_4b, stats_4b.data());
+    CHECK(stats_4b[0] == 1 && stats_4b[1] == 3 && stats_4b[4] == expected_248k_bytes,
+          "BITS=3 should force 3-bit draft head on 4-bit lm_head");
+    CHECK(decode_mtp(forced_4b, p0, decode_count) == plain_4b_tokens, "forced 3-bit on 4-bit W=1 differs");
+    vf_text_model_free(forced_4b);
+    mx::synchronize();
+    mx::clear_cache();
+
+    // 5) Two-stage / cross-step PLE prefetch end-to-end (early on vs early off).
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    unsetenv("VESPERFORGE_PLE_PREFETCH_EARLY");
+    SynthPleStream early_ple;
+    void* early_model = make_model(true, 6, &early_ple);
+    const auto early_plain = decode_plain(early_model, p0, 8);
+    const auto early_mtp = decode_mtp(early_model, p0, 8);
+    CHECK(early_plain == early_mtp, "early PLE prefetch MTP W=1 differs from plain");
+    const auto early_batch = decode_mtp_batch2(early_model, p0, p1, 3);
+    CHECK(std::equal(early_batch[0].begin(), early_batch[0].end(), early_plain.begin()),
+          "early PLE prefetch W=2 lane 0 differs");
+    CHECK(early_ple.prefetches_launched > 0 && early_ple.prefetches_hit > 0,
+          "early PLE prefetch was not exercised: launched=%llu hits=%llu",
+          (unsigned long long)early_ple.prefetches_launched,
+          (unsigned long long)early_ple.prefetches_hit);
+    vf_text_model_free(early_model);
+    mx::synchronize();
+    mx::clear_cache();
+
+    setenv("VESPERFORGE_PLE_PREFETCH_EARLY", "0", 1);
+    SynthPleStream late_ple;
+    void* late_model = make_model(true, 6, &late_ple);
+    const auto late_plain = decode_plain(late_model, p0, 8);
+    const auto late_mtp = decode_mtp(late_model, p0, 8);
+    CHECK(late_plain == early_plain, "PREFETCH_EARLY=0 plain differs");
+    CHECK(late_mtp == early_plain, "PREFETCH_EARLY=0 MTP differs");
+    vf_text_model_free(late_model);
+    mx::synchronize();
+    mx::clear_cache();
+
+    unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    unsetenv("VESPERFORGE_PLE_PREFETCH_EARLY");
+
+    // 6) Unpacked hidden=2560 (6-bit lm_head has 480 packed uint32 cols, 480 % 64 != 0).
+    // build_draft_head must inspect unpacked hidden width (2560) rather than packed cols.
+    {
+        Weights w2560;
+        affine(w2560, vf::head_name, {vf::vocabulary, 2560}, 64, 6, 777, 0.03f);
+        CHECK(w2560.get(std::string(vf::head_name) + ".weight").shape(1) == 480,
+              "expected 480 packed uint32 cols for hidden=2560 6-bit");
+        auto dh2560 = vf::flash_mtp::build_draft_head(w2560, vf::head_name, true, 2560);
+        // 2560 * 3 / 32 * 4 = 960 B + 40 * 2 * 2 = 160 B -> 1120 B/row.
+        constexpr uint64_t expected_2560_bytes = uint64_t{vf::vocabulary} * 1120;
+        CHECK(dh2560.has_value() && dh2560->bits == 3 && dh2560->vocab == vf::vocabulary &&
+              dh2560->group_size == 64 && dh2560->bytes == expected_2560_bytes,
+              "hidden=2560 6-bit lm_head should default-enable 3-bit draft head");
+
+        // Negative guards: IQ4_NL, non-floating unquantized weight, and mismatched hidden_size.
+        Weights w_iq4;
+        w_iq4.iq4_nl.insert(std::string(vf::head_name));
+        w_iq4.tensors.emplace(std::string(vf::head_name) + ".weight", mx::zeros({64, 128}, mx::uint8));
+        Weights w_int;
+        w_int.tensors.emplace(std::string(vf::head_name) + ".weight", mx::zeros({64, 2048}, mx::int8));
+        CHECK(!vf::flash_mtp::build_draft_head(w_iq4, vf::head_name, true, 2048).has_value(),
+              "IQ4_NL lm_head must return nullopt");
+        CHECK(!vf::flash_mtp::build_draft_head(w_int, vf::head_name, true, 2048).has_value(),
+              "non-floating unquantized lm_head must return nullopt");
+        CHECK(!vf::flash_mtp::build_draft_head(w2560, vf::head_name, true, 2048).has_value(),
+              "mismatched expected_hidden must return nullopt");
+        setenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS", "3", 1);
+        CHECK(!vf::flash_mtp::build_draft_head(w_iq4, vf::head_name, true, 2048).has_value(),
+              "IQ4_NL lm_head must still return nullopt when BITS=3");
+        CHECK(!vf::flash_mtp::build_draft_head(w_int, vf::head_name, true, 2048).has_value(),
+              "non-floating lm_head must still return nullopt when BITS=3");
+        CHECK(!vf::flash_mtp::build_draft_head(w2560, vf::head_name, true, 2048).has_value(),
+              "mismatched expected_hidden must still return nullopt when BITS=3");
+        unsetenv("VESPERFORGE_MTP_DRAFT_HEAD_BITS");
+    }
+    mx::synchronize();
+    mx::clear_cache();
+
+    std::printf("   draft_head 248K 3-bit=%.2f MiB | early_ple launched=%llu hits=%llu fallback=%llu\n",
+                static_cast<double>(expected_248k_bytes) / (1 << 20),
+                (unsigned long long)early_ple.prefetches_launched,
+                (unsigned long long)early_ple.prefetches_hit,
+                (unsigned long long)early_ple.fallback_reads);
+}
+
+} // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        mx::set_cache_limit(size_t{128} << 20);
+        test_draft_head_policy_and_zero_ulp();
+    } catch (const std::exception& e) {
+        std::printf("FAIL: %s\n", e.what());
+        return 1;
+    }
+    std::printf("%s: %d failure(s)\n", failures ? "FAIL" : "PASS", failures);
+    return failures ? 1 : 0;
+}

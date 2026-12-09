@@ -683,6 +683,23 @@ inline void ensure_hash_tables(const Weights& weights, const std::string& embedd
     }
 }
 
+// Set VESPERFORGE_PLE_PREFETCH_EARLY=0 to disable cross-step and two-stage PLE prefetching.
+inline bool early_prefetch_enabled() {
+    const auto* flag = std::getenv("VESPERFORGE_PLE_PREFETCH_EARLY");
+    return !flag || std::string_view(flag) != "0";
+}
+
+inline void prefetch_at(const Weights& weights, const std::string& layer_prefix,
+                        std::span<const uint32_t> tokens, uint32_t eos_id, PleCache& cache,
+                        const MappedSource& source, std::array<uint32_t, 2> history) {
+    if (!source || !source.prefetch || tokens.empty() || tokens.size() > 16) {
+        return;
+    }
+    ensure_hash_tables(weights, layer_prefix + ".ple.ple_embedding", eos_id, cache, source);
+    source.prefetch(source.tables, &*cache.hash_tables, tokens.data(), tokens.size(), eos_id,
+                    history.data());
+}
+
 inline void prefetch(const Weights& weights, const std::string& layer_prefix,
                      std::span<const uint32_t> tokens, uint32_t eos_id, PleCache& cache,
                      const MappedSource& source) {
@@ -690,8 +707,7 @@ inline void prefetch(const Weights& weights, const std::string& layer_prefix,
         return;
     }
     ensure_hash_tables(weights, layer_prefix + ".ple.ple_embedding", eos_id, cache, source);
-    source.prefetch(source.tables, &*cache.hash_tables, tokens.data(), tokens.size(), eos_id,
-                    cache.token_history.data());
+    prefetch_at(weights, layer_prefix, tokens, eos_id, cache, source, cache.token_history);
 }
 
 inline Step prepare(const Weights& weights, const std::string& prefix,

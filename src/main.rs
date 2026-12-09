@@ -448,6 +448,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             entry: Entry::Prompt,
             precision: options.precision,
             mtp: options.mtp != MtpMode::Off,
+            no_mtp: options.no_mtp,
             glm_sparse_nax: options.glm_sparse_nax,
             comparison: false,
         },
@@ -503,7 +504,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             |limit| context_len(prompt_tokens, limit),
         )?;
         vesperforge::text::TextModel::load_inkling2_for_context(
-            &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
+            &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
             requested, options.glm_wired_gib.map(|gib| gib << 30),
         )?
     } else if checkpoint.bailing {
