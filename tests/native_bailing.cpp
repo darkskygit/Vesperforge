@@ -530,6 +530,31 @@ void test_mla_multipage_streaming_online_softmax() {
         check(max_abs_diff(streamed, ref_exp) < 0.02f,
               "streaming paged absorbed must match expanded reference");
     }
+
+    // Verify 0-ULP bit-exact parity between multi-row MTP verify (seq_q = 2..4) and
+    // sequential single-row decode across SIMD/page boundaries (31, 63, 64, 127, 128).
+    for (int start_pos : {31, 63, 64, 127, 128}) {
+        constexpr int seq_q = 3;
+        PagedLatentKvPool pool_ver(cfg.kv_lora_rank, cfg.qk_rope_dim, 32, 1024, LatentKvMode::bf16);
+        PagedLatentKvPool pool_seq(cfg.kv_lora_rank, cfg.qk_rope_dim, 32, 1024, LatentKvMode::bf16);
+        Array c_hist = rand_bf16({start_pos, cfg.kv_lora_rank}, rng, 0.3f);
+        Array k_hist = rand_bf16({start_pos, cfg.qk_rope_dim}, rng, 0.3f);
+        pool_ver.append(c_hist, k_hist);
+        pool_seq.append(c_hist, k_hist);
+
+        Array x_ver = rand_bf16({seq_q, cfg.hidden_size}, rng, 0.3f);
+        Array out_ver = mla_layer_forward(x_ver, mla, pool_ver, start_pos, cfg, true,
+                                          MlaExecPath::force_absorbed);
+        std::vector<Array> seq_rows;
+        for (int q = 0; q < seq_q; ++q) {
+            Array xq = mx::slice(x_ver, {q, 0}, {q + 1, cfg.hidden_size});
+            seq_rows.push_back(mla_layer_forward(xq, mla, pool_seq, start_pos + q, cfg, true,
+                                                 MlaExecPath::force_absorbed));
+        }
+        Array out_seq = mx::concatenate(seq_rows, 0);
+        check(bits_equal(out_ver, out_seq),
+              "MLA absorbed verify rows must match sequential single-row decode at 0 ULP");
+    }
     std::cout << "PASS test_mla_multipage_streaming_online_softmax\n";
 }
 

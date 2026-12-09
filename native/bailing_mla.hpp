@@ -207,23 +207,37 @@ inline std::pair<Array, Array> mla_decompose_kv_b(const MlaLayerWeights& weights
     return {w_uk, w_uv};
 }
 
+// Row-exact batched matmul for decode/verify widths (2 <= M <= 8): keeps M=1 GEMV
+// reduction order on every query row so MTP verify matches plain decode at 0 ULP.
+inline Array row_exact_matmul(const Array& a, const Array& b, bool exact_rows) {
+    if (!exact_rows || a.shape(-2) <= 1 || a.shape(-2) > 8) {
+        return mx::matmul(a, b);
+    }
+    Array ac = a.flags().row_contiguous ? a : mx::contiguous(a);
+    Array a4 = mx::expand_dims(ac, -2);
+    Array b4 = b.ndim() == 2 ? b : mx::expand_dims(b, -3);
+    return mx::squeeze(mx::matmul(a4, b4), -2);
+}
+
 // Streaming paged absorbed latent MLA attention with Online Softmax.
 // Reads and dequantizes at most one page (<= page_rows) at a time with zero
 // full-history concatenation and zero full-history Q8_0 -> BF16 expansion.
 inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
                                     const PagedLatentKvPool& kv_pool,
                                     const Array& g_gate, const Array& w_uk,
-                                    const Array& w_uv, int start_pos, float scale) {
+                                    const Array& w_uv, int start_pos, float scale,
+                                    bool exact_lanes = true) {
     const int seq_q = q_nope.shape(0);
     const int num_heads = q_nope.shape(1);
     const int total_k = kv_pool.length();
     const int r_kv = kv_pool.kv_lora_rank();
     const int page_rows = kv_pool.page_rows();
+    const bool exact_rows = exact_lanes && seq_q > 1 && seq_q <= 8;
 
     // Absorb W_uk into q_nope: [H, T, nope] @ [H, nope, r_kv] -> [H, T, r_kv].
     Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
     Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
-    Array q_abs = mx::matmul(qn_h, w_uk);  // [H, T, r_kv]
+    Array q_abs = row_exact_matmul(qn_h, w_uk, exact_rows);  // [H, T, r_kv]
 
     // Process in query blocks of 128 rows to cap peak score memory for long S.
     constexpr int kQueryBlock = 128;
@@ -239,9 +253,10 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
         Array l_run = mx::zeros({num_heads, qlen, 1}, mx::float32);
         Array acc_lat = mx::zeros({num_heads, qlen, r_kv}, mx::float32);
 
-        const int q_max_pos = start_pos + qb + qlen - 1;
+        const int q_min_pos = start_pos + qb;
+        const int q_max_pos = q_min_pos + qlen - 1;
         Array q_pos = seq_q > 1
-            ? mx::arange(start_pos + qb, start_pos + qb + qlen, mx::int32)
+            ? mx::arange(q_min_pos, q_max_pos + 1, mx::int32)
             : Array(0);
 
         for (size_t p = 0; p < kv_pool.page_count(); ++p) {
@@ -258,10 +273,50 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
             Array c_f = mx::astype(c_page, mx::float32);  // [rows, r_kv]
             Array k_f = mx::astype(k_page, mx::float32);  // [rows, r_pe]
 
-            Array scores = (mx::matmul(qa_b, mx::transpose(c_f)) +
-                            mx::matmul(qp_b, mx::transpose(k_f))) * Array(scale);
+            if (exact_rows && page_start + rows > q_min_pos) {
+                // On tail page(s) where each verify query has a distinct causal length,
+                // evaluate each row against its exact prefix so K-dimension GEMV tiling
+                // matches sequential seq_q == 1 decode at 0 ULP.
+                std::vector<Array> m_parts, l_parts, a_parts;
+                m_parts.reserve(static_cast<size_t>(qlen));
+                l_parts.reserve(static_cast<size_t>(qlen));
+                a_parts.reserve(static_cast<size_t>(qlen));
+                for (int q = 0; q < qlen; ++q) {
+                    Array m_q = mx::slice(m_run, {0, q, 0}, {num_heads, q + 1, 1});
+                    Array l_q = mx::slice(l_run, {0, q, 0}, {num_heads, q + 1, 1});
+                    Array a_q = mx::slice(acc_lat, {0, q, 0}, {num_heads, q + 1, r_kv});
+                    const int valid = std::min(rows, (q_min_pos + q) - page_start + 1);
+                    if (valid <= 0) {
+                        m_parts.push_back(m_q);
+                        l_parts.push_back(l_q);
+                        a_parts.push_back(a_q);
+                        continue;
+                    }
+                    Array c_sub = (valid == rows) ? c_f : mx::slice(c_f, {0, 0}, {valid, r_kv});
+                    Array k_sub = (valid == rows) ? k_f : mx::slice(k_f, {0, 0}, {valid, k_f.shape(1)});
+                    Array qa_q = mx::contiguous(mx::slice(qa_b, {0, q, 0}, {num_heads, q + 1, r_kv}));
+                    Array qp_q = mx::contiguous(mx::slice(qp_b, {0, q, 0}, {num_heads, q + 1, qp_b.shape(2)}));
+                    Array scores = (mx::matmul(qa_q, mx::transpose(c_sub)) +
+                                    mx::matmul(qp_q, mx::transpose(k_sub))) * Array(scale);
+                    Array m_page = mx::max(scores, -1, true);
+                    Array m_new = mx::maximum(m_q, m_page);
+                    Array safe_m = mx::where(mx::isfinite(m_new), m_new, Array(0.0f));
+                    Array alpha = mx::where(mx::isfinite(m_q), mx::exp(m_q - safe_m), Array(0.0f));
+                    Array p_exp = mx::where(mx::isfinite(scores), mx::exp(scores - safe_m), Array(0.0f));
+                    m_parts.push_back(m_new);
+                    l_parts.push_back(l_q * alpha + mx::sum(p_exp, -1, true));
+                    a_parts.push_back(a_q * alpha + mx::matmul(p_exp, c_sub));
+                }
+                m_run = mx::concatenate(m_parts, 1);
+                l_run = mx::concatenate(l_parts, 1);
+                acc_lat = mx::concatenate(a_parts, 1);
+                continue;
+            }
 
-            if (seq_q > 1) {
+            Array scores = (row_exact_matmul(qa_b, mx::transpose(c_f), exact_rows) +
+                            row_exact_matmul(qp_b, mx::transpose(k_f), exact_rows)) * Array(scale);
+
+            if (seq_q > 1 && page_start + rows > q_min_pos) {
                 Array k_pos = mx::arange(page_start, page_start + rows, mx::int32);
                 Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos, 1));
                 scores = mx::where(mx::expand_dims(mask, 0), Array(neg_inf), scores);
@@ -274,7 +329,7 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
             Array p_exp = mx::where(mx::isfinite(scores), mx::exp(scores - safe_m), Array(0.0f));
 
             l_run = l_run * alpha + mx::sum(p_exp, -1, true);
-            acc_lat = acc_lat * alpha + mx::matmul(p_exp, c_f);
+            acc_lat = acc_lat * alpha + row_exact_matmul(p_exp, c_f, exact_rows);
             m_run = m_new;
         }
 
@@ -286,7 +341,7 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
         o_lat = o_lat * mx::expand_dims(g_b, -1);
 
         // Project latent output back to v_head_dim: [H, qlen, r_kv] @ [H, r_kv, vdim].
-        Array y_b = mx::matmul(o_lat, mx::transpose(w_uv, {0, 2, 1}));  // [H, qlen, vdim]
+        Array y_b = row_exact_matmul(o_lat, mx::transpose(w_uv, {0, 2, 1}), exact_rows);
         out_blocks.push_back(mx::transpose(y_b, {1, 0, 2}));            // [qlen, H, vdim]
     }
 
@@ -401,7 +456,7 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     Array attn_out = Array(0.0f);
     if (use_absorbed) {
         attn_out = mla_attention_absorbed(q_nope, q_pe_rot, kv_pool,
-                                          g_gate, w_uk, w_uv, start_pos, scale);
+                                          g_gate, w_uk, w_uv, start_pos, scale, exact_lanes);
     } else {
         auto [c_kv_all, k_pe_all] = kv_pool.read_latent(total_k);
         attn_out = mla_attention_expanded(q_nope, q_pe_rot, c_kv_all, k_pe_all,
