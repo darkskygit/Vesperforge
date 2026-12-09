@@ -35,14 +35,17 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    `C_QWEN_WIDE_M4` for `Qwen3.8-27B` four-stream decode up to `64K` context.
    Every other model, context length and batch width runs bit-exact (`0 ULP`)
    fused kernels under `--precision auto`, including all `1M` and `200K`
-   headline benchmarks, with two approved exceptions: QSA sparse prefill
+   headline benchmarks, with three approved exceptions: QSA sparse prefill
    attention on NAX and non-NAX GPUs keeps bit-exact block selection and
    chunk/cohort self-consistency while verifying attention output against stock
-   within tolerance, and `MOSS-Image` `--precision auto` defaults to
+   within tolerance, `MOSS-Image` `--precision auto` defaults to
    single-copy prescaled `FP16` denoising (`64x64x64` NAX block projections on
    NAX GPUs plus prescaled `FP16` SDPA, while `--precision exact` keeps
-   `TF32`/`FP32`). Pass `--precision exact` to disable `AUTO_CERTIFIED` plans
-   and both fast paths.
+   `TF32`/`FP32`), and `Ling-3.2` fused Metal kernels (paged Flash-MLA prefill,
+   block-`FP8` matrix MoE prefill and 2-pass paged MLA decode) keep bit-exact
+   single-row, batched-decode and `NextN` verify self-consistency while verifying
+   output against the `FP32` reference within tolerance. Pass `--precision exact`
+   to disable `AUTO_CERTIFIED` plans and fast paths.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions truncated to each target token length (`8K` to `1M`),
    never repeated filler tokens. Each stream in a `W=4` run receives a distinct
@@ -1428,6 +1431,58 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta 
   - `W=1`: `8K` `452.7/22.1 (20.0 GiB)`, `64K` `342.2/17.9 (23.2 GiB)`, `200K` `205.8/11.5 (32.3 GiB)` (`+38%` to `+44%` faster decode and `+47%` to `+55%` faster prefill than `llama.cpp b13077` `Q4_0`, while completing `200K` where `llama.cpp` timed out past `1200 s`).
   - `W=4`: `8K` `429.7/24.0 (24.3 GiB)`, `64K` `325.0/18.3 (40.1 GiB)` (`3.29x` faster `8K W=4` decode than `llama.cpp` `7.3 tok/s`, completing `64K W=4` where `llama.cpp` returned HTTP 400).
 - **Additional `0-ULP` foundations included in `0.0.21`:** Paginated KV capacity allocation (`native/kv_capacity.hpp`) avoiding over-doubling jumps, GDN rollback replay (`native/gdn_multi_step.hpp`) replacing full recurrent-state rollback snapshots (`64x` less rollback write traffic), fail-closed rejection of mixed nonfinite states in `tools/lossy_gate.py`, fused `Anima` rotary/residual/modulate and `Krea 2` `rms_modulate_rotate_quantize_h256` kernels, and staged `image_vae_qwen16` memory bounds.
+
+### `0.0.22` Verification (`Ling-3.2-air`, `Inkling-2-Mini`, and M5 Ultra / M5 Max / M5 Pro 5-stop image scaling)
+
+All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and Apple M5 Pro (`64 GiB`) with `0.0 MiB` host swap delta across every published Vesperforge cell.
+
+- **`Ling-3.2-air` (`inclusionAI/Ling-3.2-air`, `120.42 GiB` native block-`FP8` SafeTensors, M5 Ultra, `0.0 MiB` swap):**
+  - Native `NextN` speculative head active at `W=1` (`7/7` `0-bit-diff` vs `--no-mtp`), `4x` YaRN automatic above `256K`, `0-ULP` self-consistent across `W=1`, `W=4` and `NextN` verify.
+
+| Context | W | Prefill tok/s | TG union (active) tok/s | NextN acc | Peak GiB |
+| --- | --: | --: | --: | --: | --: |
+| `8K` | 1 | `3,313.9` | `83.0 (82.3)` | `87.0%` | `126.2` |
+| `8K` | 4 | `3,406.0` | `138.5 (137.4)` | n/a (`W=4`) | `123.3` |
+| `200K` | 1 | `2,011.5` | `54.8 (54.4)` | `77.8%` | `126.7` |
+| `200K` | 4 | `1,885.1` | `78.6 (78.0)` | n/a (`W=4`) | `127.3` |
+| `1M` (`4x` YaRN) | 1 | `746.8` | `19.2 (19.0)` | `60.0%` | `132.7` |
+| `1M` (`4x` YaRN) | 4 | `652.0` | `28.4 (28.1)` | n/a (`W=4`) | `152.2` |
+
+- **`Inkling-2-Mini` (`thinkingmachines/Inkling-2-Mini`, `18.28 GiB` native `NVFP4`/`MXFP8` SafeTensors + `606 MiB` 3-layer DSpark, M5 Ultra & M5 Pro, `0.0 MiB` swap):**
+  - `7/7` `0-bit-diff` (`W=1` DSpark vs `--no-mtp`, `W=4` vs `W=1`), Metal 4 NAX FlashAttention prefill with `step <= 32` `K=32` V-tail NaN guard, 8-page batched global Split-K decode (`kGlobalSplitBlockK = 1024`) and zero-copy DSpark global attention.
+  - On `64 GiB` Apple M5 Pro (`tha-1`, `0.00 MiB` swap), `18.3K` needle retrieval (`22.99 ms`) completed at `989 tok/s` PP / `33.5 tok/s` TG (`W=1`, `23.5 GiB`) and `1,275 tok/s` PP / `51.7 tok/s` TG (`W=4`, `24.6 GiB`), and `318K W=1` completed at `585 tok/s` PP / `12.7 tok/s` TG in `34.2 GiB`.
+
+| Context | W | Prefill tok/s | TG union (active) tok/s | Peak GiB |
+| --- | --: | --: | --: | --: |
+| `8K` | 1 | `2,880.6` | `71.7 (71.1)` | `23.9` |
+| `8K` | 4 | `4,902.8` | `91.5 (90.8)` | `24.8` |
+| `200K` | 1 | `2,548.6` | `55.3 (54.8)` | `30.0` |
+| `200K` | 4 | `2,804.1` | `51.4 (51.0)` | `47.5` |
+| `1M` | 1 | `980.3` | `6.7 (6.7)` | `58.2` |
+
+- **Apple M5 Ultra (`256 GiB`) 5-stop image scaling (`512^2` to `2048^2`, `0.0 MiB` host swap across every published cell):**
+  - **`MOSS-Image-SFT` (`50` steps, `CFG=3`, all `84` layers per step):**
+    - Vesperforge (`--precision auto`): `16.3 / 34.7 / 63.9 / 177.8 / 394.8 s` (`16.0 / 16.0 / 16.0 / 31.6 / 43.9 GiB`, saving `21%` to `38%` memory across all five stops while leading `mflux` in speed at `512^2` to `1024^2` and tying at `1536^2`).
+    - `mflux 0.24.0` (`BF16`, `--uncond-skip-layers` empty): `19.1 / 36.2 / 64.8 / 177.8 / 385.7 s` (`25.3 / 25.3 / 25.6 / 40.2 / 66.0 GiB`).
+  - **`Anima Turbo` (`10` steps, `CFG=1`, Euler):**
+    - Vesperforge: `0.8 / 1.7 / 2.7 / 7.1 / 15.6 s` (`5.0 / 5.0 / 5.0 / 5.2 / 6.0 GiB`).
+    - `mflux 0.24.0`: `2.8 / 4.3 / 5.6 / 10.7 / 20.9 s` (`24.3 / 31.6 / 50.3 / 80.0 / 142.6 GiB`, up to `23.8x` higher peak memory than Vesperforge).
+    - `stable-diffusion.cpp` (`baf0da07`, `--attn-type flash --vae-on-cpu`): `39.3 / 27.2 / 43.8 / 229.8 / 438.8 s` (`4.7 / 5.1 / 8.3 / 5.2 / 5.6 GiB`, first `512^2` stop recorded a cold CPU VAE spike of `36.2 s`).
+  - **`Anima Base` (`30` steps, `CFG=4`, Euler):**
+    - Vesperforge: `3.2 / 7.4 / 13.5 / 37.3 / 85.0 s` (`5.0 / 5.0 / 5.1 / 5.3 / 5.9 GiB`).
+    - `mflux 0.24.0`: `5.5 / 10.1 / 17.0 / 42.0 / 93.8 s` (`24.3 / 31.6 / 50.3 / 80.0 / 142.6 GiB`, up to `24.1x` higher peak memory than Vesperforge).
+    - `stable-diffusion.cpp`: `17.0 / 35.1 / 61.7 / 323.8 / 666.3 s` (`4.7 / 5.1 / 8.3 / 5.2 / 5.6 GiB`).
+  - **`Krea 2` Turbo (`8` steps, `CFG=1`):**
+    - Vesperforge `8-bit` (`int8_convrot`): `2.5 / 4.4 / 9.3 / 22.7 / 48.2 s` (`14.1 / 14.2 / 14.8 / 16.7 / 19.4 GiB`).
+    - Vesperforge `BF16`: `3.8 / 7.1 / 12.6 / 31.1 / 62.2 s` (`25.0 / 25.1 / 25.8 / 27.5 / 30.3 GiB`).
+    - `mflux 0.24.0` `8-bit`: `6.9 / 12.0 / 20.3 / 48.5 / 101.1 s` (`33.1 / 40.5 / 59.3 / 89.0 / 151.6 GiB`), and `BF16`: `8.1 / 13.1 / 20.7 / 48.8 / 100.0 s` (`44.3 / 51.7 / 70.5 / 100.2 / 162.8 GiB`).
+    - `stable-diffusion.cpp` `8-bit`: `39.8 / 48.0 / 77.6 / 336.4 / 664.2 s` (`14.6 / 14.6 / 14.7 / 15.1 / 15.5 GiB`), and `BF16`: `30.8 / 50.4 / 80.4 / 324.6 / 645.0 s` (`28.1 / 28.1 / 28.3 / 28.6 / 29.0 GiB`).
+- **Apple M5 Max (`64 GiB`) `mflux 0.24.0` additions & M5 Pro (`64 GiB`) `Anima 1024^2` tiled-VAE memory drop (`0.0 MiB` swap):**
+  - M5 Max `MOSS-Image-SFT` (`50` steps) `mflux 0.24.0` (`BF16`): `30.3 / 58.7 / 112.7 / 397.1 s` (`25.2 / 25.2 / 25.5 / 40.2 GiB`, `2048^2` aborted on host swap growth).
+  - M5 Max `Krea 2` Turbo (`8` steps) `mflux 0.24.0` (`8-bit`): `13.2 / 19.7 s` at `512^2 / 768^2` (`33.0 / 40.4 GiB`, `1024^2` aborted on host swap growth, while `BF16` ran `23.2 s` at `512^2` in `44.2 GiB` and swapped at `768^2`).
+  - M5 Max `Anima` `mflux 0.24.0`: `Turbo` `3.6 / 4.7 s` at `512^2 / 768^2` (`24.2 / 31.5 GiB`, `1024^2` aborted on host swap growth at `49.2 GiB`), and `Base` `8.5 / 15.2 s` at `512^2 / 768^2` (`24.2 / 31.5 GiB`, `1024^2` halted by host memory pressure at `49.2 GiB`).
+  - M5 Pro `Anima 1024x1024` tiled VAE: `Turbo` `9.3 s` at `4.8 GiB` (`-51.1%` vs `9.9 GiB`), `Base` `52.3 s` at `4.8 GiB` (`-50.6%` vs `9.8 GiB`).
+- **Additional `0-ULP` and correctness improvements in `0.0.22`:** GGUF `MXFP4` (type 39) matrix support and full-shard unsupported type reporting, `flash_decode_moe` arbitrary expert geometry and shared-expert generalization, `DeepSeek-V4.1` `200K W=4` `-7.5 GiB` memory reduction (`208.7 GiB`) and 1-dispatch shared-K NAX indexer, and Apple Metal 4 MPP `matmul2d` `step <= 32` `K=32` V-tail NaN guard across both `bailing_mla_prefill.hpp` and `inkling2_attn_prefill.hpp`.
 
 ## Third-party attribution
 

@@ -53,6 +53,7 @@ canonical reference arithmetic everywhere.
 | Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | SafeTensors, GGUF |
 | GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | SafeTensors, GGUF |
 | DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | SafeTensors |
+| Ling-3.2-air | Mixture of experts | 1M tokens | Text | SafeTensors |
 | Inkling-2-Mini | Looped mixture of experts | 1M tokens | Text | SafeTensors |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | SafeTensors, GGUF |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
@@ -93,6 +94,11 @@ Each format loads every variant except these:
   `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
   table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
   (`F8_E8M0`). Official upstream `FP8`/`FP4` snapshots do not load directly.
+- Ling-3.2-air loads the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`,
+  `bailing_moe_v3_vl` / `bailing_hybrid`) directly without offline conversion,
+  activates its native `NextN` speculative head at single-stream when wired
+  memory headroom allows, switches automatically to `4x` YaRN scaling past
+  `256K` through `1M`, and supports optional `Q8` KV caching.
 - Inkling-2-Mini uses the checkpoint's packed NVFP4 and MXFP8 expert weights
   directly. The loader validates `hf_quant_config.json` and skips the vision
   tower. The optional `mtp.safetensors` draft head uses DSpark when the wired
@@ -161,6 +167,10 @@ and full `8K` to `1M` scaling curves.
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 193.1 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.7 | 40.5 | 212.7 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 216.2 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.2 (19.0) | 132.7 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.4 (28.1) | 152.2 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 58.2 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,804.1 | 51.4 (51.0) | 47.5 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 870.6 | 39.9 | 30.4 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 71.7 |
@@ -218,14 +228,24 @@ oMLX Lightning).
 
 | Host | Model | Format | Size | W | Runtime | s/image | Memory GiB |
 | --- | --- | --- | --- | --: | --- | --: | --: |
-| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 65.3 | 16.0 |
+| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 63.9 | 16.0 |
+| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 64.8 | 25.6 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | ComfyUI | 90.1 | 33.0 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 64.2 | 23.3 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | ComfyUI | 90.2 | 34.8 |
-| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 10.5 | 15.0 |
-| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 12.8 | 25.9 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 9.3 | 14.8 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 12.6 | 25.8 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `mflux 0.24.0` | 20.3 | 59.3 |
+| M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 77.6 | 14.7 |
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Diffusers MPS `0.43.0` | 29.5 | 28.5 |
+| M5 Ultra (256 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 2.7 | 5.0 |
+| M5 Ultra (256 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 5.6 | 50.3 |
+| M5 Ultra (256 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 43.8 | 8.3 |
+| M5 Ultra (256 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 13.5 | 5.1 |
+| M5 Ultra (256 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 17.0 | 50.3 |
+| M5 Ultra (256 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 61.7 | 8.3 |
 | M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 122.9 | 17.0 |
+| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 112.7 | 25.5 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 14.3 | 14.9 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 22.6 | 25.8 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 99.8 | 14.2 |
@@ -238,10 +258,10 @@ oMLX Lightning).
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `mflux 0.24.0` | 74.3 | 49.5 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | `mflux 0.24.0` | 83.6 | 50.0 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 218.3 | 27.0 |
-| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 9.2 | 9.9 |
+| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 9.3 | 4.8 |
 | M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 13.6 | 49.1 |
 | M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 86.0 | 8.0 |
-| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 51.9 | 9.8 |
+| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 52.3 | 4.8 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 60.4 | 49.1 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 189.3 | 8.0 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 312.8 | 15.8 |
@@ -251,7 +271,12 @@ All rows run the release binaries with default flags (`--precision auto`) and
 no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
 `GLM-5.3-Flash` SafeTensors rows run 4-bit quantized MLX checkpoints with a
 speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
-native 3-layer DSpark speculative drafter (`0 ULP` verification). `Qwen3.8-27B`
+native 3-layer DSpark speculative drafter (`0 ULP` verification). `Ling-3.2-air`
+runs the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`) with its native
+`NextN` speculative head at `W=1` (hitting `2,011.5 / 54.8 tok/s` at `200K W=1`
+and `1,885.1 / 78.6 tok/s` at `200K W=4` in `126.7` to `127.3 GiB`). `Inkling-2-Mini`
+runs the native `NVFP4`/`MXFP8` SafeTensors checkpoint (`18.3 GiB`) with its native
+3-layer DSpark speculative head at `W=1`. `Qwen3.8-27B`
 SafeTensors rows run a 4-bit MLX checkpoint, and its GGUF rows run the Unsloth
 `Q4_0` checkpoint (where Vesperforge automatically activates the embedded
 speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run the three-shard `Q4_K_M` checkpoint
@@ -450,7 +475,7 @@ ephemeral state and `response.interrupt`), `POST /v1/chat/completions`,
 concurrent batched text scheduling (shared ragged cohort prefill, `2W` MTP
 decode verification, per-lane non-finite isolation on plain decode and
 Flash/Qwen4 MTP, and incremental lane memory reservation), streaming parallel
-tool calls across all five text dialects (including DeepSeek DSML),
+tool calls across all six text dialects (including DeepSeek DSML, Bailing V3 and Inkling 2),
 JSON Schema constrained decoding, `POST /v1/images/generations`,
 `POST /vf/v1/images/upscale` and asynchronous `/vf/v1/image-jobs`. See
 [`docs/text-api.md`](docs/text-api.md), [`docs/runtime.md`](docs/runtime.md)

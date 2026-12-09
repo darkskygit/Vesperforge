@@ -31,6 +31,7 @@ const ABORTED = Object.freeze({ aborted: true });
 
 const STOPS_1M = ["8K", "32K", "64K", "128K", "256K", "512K", "1M"];
 const STOPS_200K = ["8K", "32K", "64K", "128K", "200K"];
+const STOPS_3_1M = ["8K", "200K", "1M"];
 const STOPS_M5MAX_QWEN4 = ["8K", "32K", "128K", "256K"];
 const STOPS_M5MAX_Q27 = ["8K", "64K", "200K"];
 const STOPS_IMG_3 = ["512×512", "768×768", "1024×1024"];
@@ -364,6 +365,160 @@ const Q27_ULTRA_SCALING = {
   },
 };
 
+const LING32_ULTRA_SCALING = {
+  stops: STOPS_3_1M,
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on the native FP8 SafeTensors checkpoint (120.4 GiB) with its native NextN speculative head at one session (87.0% acceptance at 8K, 77.8% at 200K, 60.0% at 1M with 4x YaRN). Four-session runs decode without drafting across 4M live tokens in 152.2 GiB.",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 3313.9, decode: 83.0, memory: 126.2 },
+      { ctx: "200K", prefill: 2011.5, decode: 54.8, memory: 126.7 },
+      { ctx: "1M", prefill: 746.8, decode: 19.2, memory: 132.7 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 3406.0, decode: 138.5, memory: 123.3 },
+      { ctx: "200K", prefill: 1885.1, decode: 78.6, memory: 127.3 },
+      { ctx: "1M", prefill: 652.0, decode: 28.4, memory: 152.2 },
+    ],
+  },
+};
+
+const INKLING2_ULTRA_SCALING = {
+  stops: STOPS_3_1M,
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on the native NVFP4 and MXFP8 SafeTensors checkpoint (18.3 GiB) with its native 3-layer DSpark speculative head at one session. Four-session runs decode without drafting. 1M was measured on one session only.",
+  1: {
+    vf: [
+      { ctx: "8K", prefill: 2880.6, decode: 71.7, memory: 23.9 },
+      { ctx: "200K", prefill: 2548.6, decode: 55.3, memory: 30.0 },
+      { ctx: "1M", prefill: 980.3, decode: 6.7, memory: 58.2 },
+    ],
+  },
+  4: {
+    vf: [
+      { ctx: "8K", prefill: 4902.8, decode: 91.5, memory: 24.8 },
+      { ctx: "200K", prefill: 2804.1, decode: 51.4, memory: 47.5 },
+      null,
+    ],
+  },
+};
+
+const MOSS_ULTRA_SCALING = {
+  stops: STOPS_IMG_5,
+  defaultStop: "1024×1024",
+  note: "Measured on 256 GB Apple M5 Ultra at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs an FP32 residual trunk with dynamically prescaled FP16 projections and staged unloading (16.0 to 43.9 GiB, saving 21% to 38% memory vs mflux across all five resolutions while leading in speed at 512×512 to 1024×1024 and tying at 1536×1536). mflux runs unscaled BF16 with the 9B text encoder resident (25.3 to 66.0 GiB). Single-image and four-image queue ComfyUI baselines (1024×1024) appear in the full table below.",
+  1: {
+    vf: [
+      { res: "512×512", seconds: 16.3, memory: 16.0 },
+      { res: "768×768", seconds: 34.7, memory: 16.0 },
+      { res: "1024×1024", seconds: 63.9, memory: 16.0 },
+      { res: "1536×1536", seconds: 177.8, memory: 31.6 },
+      { res: "2048×2048", seconds: 394.8, memory: 43.9 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 19.1, memory: 25.3 },
+      { res: "768×768", seconds: 36.2, memory: 25.3 },
+      { res: "1024×1024", seconds: 64.8, memory: 25.6 },
+      { res: "1536×1536", seconds: 177.8, memory: 40.2 },
+      { res: "2048×2048", seconds: 385.7, memory: 66.0 },
+    ],
+  },
+};
+
+const KREA2_ULTRA_SCALING = {
+  stops: STOPS_IMG_5,
+  defaultStop: "1024×1024",
+  note: "Measured on 256 GB Apple M5 Ultra at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. mflux is plotted in 8-bit (in BF16 mflux measured 8.1 s at 512×512, 13.1 s at 768×768, 20.7 s at 1024×1024 in 70.5 GiB, 48.8 s at 1536×1536 and 100.0 s at 2048×2048 in 162.8 GiB). stable-diffusion.cpp is plotted in 8-bit with flash attention and CPU VAE offloading (in BF16 it measured 30.8 s to 645.0 s across 512×512 to 2048×2048 in 28.1 to 29.0 GiB). Diffusers MPS 0.43.0 (BF16, 1024×1024) appears in the full table below.",
+  1: {
+    vf: [
+      { res: "512×512", seconds: 2.5, memory: 14.1 },
+      { res: "768×768", seconds: 4.4, memory: 14.2 },
+      { res: "1024×1024", seconds: 9.3, memory: 14.8 },
+      { res: "1536×1536", seconds: 22.7, memory: 16.7 },
+      { res: "2048×2048", seconds: 48.2, memory: 19.4 },
+    ],
+    vf_bf16: [
+      { res: "512×512", seconds: 3.8, memory: 25.0 },
+      { res: "768×768", seconds: 7.1, memory: 25.1 },
+      { res: "1024×1024", seconds: 12.6, memory: 25.8 },
+      { res: "1536×1536", seconds: 31.1, memory: 27.5 },
+      { res: "2048×2048", seconds: 62.2, memory: 30.3 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 6.9, memory: 33.1 },
+      { res: "768×768", seconds: 12.0, memory: 40.5 },
+      { res: "1024×1024", seconds: 20.3, memory: 59.3 },
+      { res: "1536×1536", seconds: 48.5, memory: 89.0 },
+      { res: "2048×2048", seconds: 101.1, memory: 151.6 },
+    ],
+    sdcpp: [
+      { res: "512×512", seconds: 39.8, memory: 14.6 },
+      { res: "768×768", seconds: 48.0, memory: 14.6 },
+      { res: "1024×1024", seconds: 77.6, memory: 14.7 },
+      { res: "1536×1536", seconds: 336.4, memory: 15.1 },
+      { res: "2048×2048", seconds: 664.2, memory: 15.5 },
+    ],
+  },
+};
+
+const ANIMA_TURBO_ULTRA_SCALING = {
+  stops: STOPS_IMG_5,
+  defaultStop: "1024×1024",
+  note: "Measured on 256 GB Apple M5 Ultra at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps Vesperforge between 5.0 and 6.0 GiB across all five resolutions (up to 23.8× less memory than mflux at 2048×2048, while leading mflux in speed at every stop). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (its first 512×512 stop recorded a cold CPU VAE spike of 36.2 s before settling to 21.9 s at 768×768).",
+  1: {
+    vf: [
+      { res: "512×512", seconds: 0.8, memory: 5.0 },
+      { res: "768×768", seconds: 1.7, memory: 5.0 },
+      { res: "1024×1024", seconds: 2.7, memory: 5.0 },
+      { res: "1536×1536", seconds: 7.1, memory: 5.2 },
+      { res: "2048×2048", seconds: 15.6, memory: 6.0 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 2.8, memory: 24.3 },
+      { res: "768×768", seconds: 4.3, memory: 31.6 },
+      { res: "1024×1024", seconds: 5.6, memory: 50.3 },
+      { res: "1536×1536", seconds: 10.7, memory: 80.0 },
+      { res: "2048×2048", seconds: 20.9, memory: 142.6 },
+    ],
+    sdcpp: [
+      { res: "512×512", seconds: 39.3, memory: 4.7 },
+      { res: "768×768", seconds: 27.2, memory: 5.1 },
+      { res: "1024×1024", seconds: 43.8, memory: 8.3 },
+      { res: "1536×1536", seconds: 229.8, memory: 5.2 },
+      { res: "2048×2048", seconds: 438.8, memory: 5.6 },
+    ],
+  },
+};
+
+const ANIMA_BASE_ULTRA_SCALING = {
+  stops: STOPS_IMG_5,
+  defaultStop: "1024×1024",
+  note: "Measured on 256 GB Apple M5 Ultra at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge leads mflux at every resolution while using 4.9× to 24.1× less unified memory (5.9 GiB vs 142.6 GiB at 2048×2048). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading.",
+  1: {
+    vf: [
+      { res: "512×512", seconds: 3.2, memory: 5.0 },
+      { res: "768×768", seconds: 7.4, memory: 5.0 },
+      { res: "1024×1024", seconds: 13.5, memory: 5.1 },
+      { res: "1536×1536", seconds: 37.3, memory: 5.3 },
+      { res: "2048×2048", seconds: 85.0, memory: 5.9 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 5.5, memory: 24.3 },
+      { res: "768×768", seconds: 10.1, memory: 31.6 },
+      { res: "1024×1024", seconds: 17.0, memory: 50.3 },
+      { res: "1536×1536", seconds: 42.0, memory: 80.0 },
+      { res: "2048×2048", seconds: 93.8, memory: 142.6 },
+    ],
+    sdcpp: [
+      { res: "512×512", seconds: 17.0, memory: 4.7 },
+      { res: "768×768", seconds: 35.1, memory: 5.1 },
+      { res: "1024×1024", seconds: 61.7, memory: 8.3 },
+      { res: "1536×1536", seconds: 323.8, memory: 5.2 },
+      { res: "2048×2048", seconds: 666.3, memory: 5.6 },
+    ],
+  },
+};
+
 const QWEN4_M5MAX_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
   note: "Measured on 64 GB unified memory with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head, streaming per-layer embedding tables from disk to save 7.5 to 13.5 GiB against oMLX (up to 14.2 GiB against oMLX Lightning, which hit the 52 GiB memory guard at four 128K sessions). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head). SafeTensors 256K was measured on one session only, and GGUF was measured at 8K and 128K. Dotted spans bridge unmeasured stops.",
@@ -473,7 +628,7 @@ const Q27_M5MAX_SCALING = {
 const MOSS_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB unified memory at 50 steps (CFG 3, default auto precision: FP32 residual trunk with dynamically prescaled FP16 128×64 cooperative projections, sequential CFG above 4,096 latent tokens, and staged unloading) with 0.0 MiB host swap growth across all five resolutions through 2048×2048.",
+  note: "Measured on 64 GB unified memory at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth for every published point. Vesperforge runs an FP32 residual trunk with dynamically prescaled FP16 128×64 cooperative projections, sequential CFG above 4,096 latent tokens and staged unloading through 2048×2048 (15.9 to 34.5 GiB, saving 33% to 41% memory vs mflux). mflux runs unscaled BF16 with the 9B text encoder resident (25.2 to 40.2 GiB) and tripped the host swap guard at 2048×2048.",
   1: {
     vf: [
       { res: "512×512", seconds: 25.4, memory: 15.9 },
@@ -482,13 +637,20 @@ const MOSS_M5MAX_SCALING = {
       { res: "1536×1536", seconds: 434.6, memory: 23.6 },
       { res: "2048×2048", seconds: 1102.3, memory: 34.5 },
     ],
+    mflux: [
+      { res: "512×512", seconds: 30.3, memory: 25.2 },
+      { res: "768×768", seconds: 58.7, memory: 25.2 },
+      { res: "1024×1024", seconds: 112.7, memory: 25.5 },
+      { res: "1536×1536", seconds: 397.1, memory: 40.2 },
+      { res: "2048×2048", aborted: true },
+    ],
   },
 };
 
 const KREA2_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. stable-diffusion.cpp (with flash attention enabled) ran the 8-bit checkpoint at 512×512 to 1024×1024 (and 355.7 s at 1024×1024 in BF16, 27.2 GiB) before exceeding the 600 s wall cap at 1536×1536.",
+  note: "Measured on 64 GB Apple M5 Max at 8 steps (Turbo, CFG 1) with 0.0 MiB host swap growth for every published point. Vesperforge runs both the 8-bit rotated checkpoint and the BF16 checkpoint across all five resolutions. mflux is plotted in 8-bit (completing 512×512 and 768×768 in 33.0 to 40.4 GiB before tripping the host swap guard at 1024×1024, and in BF16 it measured 23.2 s at 512×512 in 44.2 GiB before swapping at 768×768). stable-diffusion.cpp (with flash attention enabled) ran the 8-bit checkpoint at 512×512 to 1024×1024 (and 355.7 s at 1024×1024 in BF16, 27.2 GiB) before exceeding the 600 s wall cap at 1536×1536.",
   1: {
     vf: [
       { res: "512×512", seconds: 3.5, memory: 14.1 },
@@ -504,6 +666,13 @@ const KREA2_M5MAX_SCALING = {
       { res: "1536×1536", seconds: 54.3, memory: 27.7 },
       { res: "2048×2048", seconds: 114.5, memory: 30.6 },
     ],
+    mflux: [
+      { res: "512×512", seconds: 13.2, memory: 33.0 },
+      { res: "768×768", seconds: 19.7, memory: 40.4 },
+      { res: "1024×1024", aborted: true },
+      null,
+      null,
+    ],
     sdcpp: [
       { res: "512×512", seconds: 24.4, memory: 14.0 },
       { res: "768×768", seconds: 54.4, memory: 14.1 },
@@ -517,7 +686,7 @@ const KREA2_M5MAX_SCALING = {
 const ANIMA_TURBO_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding engages above 1024×1024, keeping 1536×1536 and 2048×2048 under 5.8 GiB. stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its Metal 3D VAE fallback: 66.0 s at 1024×1024, 379.9 s at 1536×1536 and 700.4 s at 2048×2048).",
+  note: "Measured on 64 GB Apple M5 Max at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth for every published point. Tiled VAE decoding keeps 1536×1536 and 2048×2048 under 5.8 GiB. mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB before tripping the host swap guard at 1024×1024 (49.2 GiB peak). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its Metal 3D VAE fallback: 66.0 s at 1024×1024, 379.9 s at 1536×1536 and 700.4 s at 2048×2048).",
   1: {
     vf: [
       { res: "512×512", seconds: 1.1, memory: 4.8 },
@@ -525,6 +694,13 @@ const ANIMA_TURBO_M5MAX_SCALING = {
       { res: "1024×1024", seconds: 4.1, memory: 9.9 },
       { res: "1536×1536", seconds: 11.4, memory: 5.1 },
       { res: "2048×2048", seconds: 26.3, memory: 5.8 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 3.6, memory: 24.2 },
+      { res: "768×768", seconds: 4.7, memory: 31.5 },
+      { res: "1024×1024", aborted: true },
+      null,
+      null,
     ],
     sdcpp: [
       { res: "512×512", seconds: 15.2, memory: 4.5 },
@@ -539,7 +715,7 @@ const ANIMA_TURBO_M5MAX_SCALING = {
 const ANIMA_BASE_M5MAX_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Max at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. stable-diffusion.cpp exceeded the 900 s wall cap at 2048×2048 (with CPU VAE offloading it measured 22.6 s at 512×512, 49.6 s at 768×768 and 103.7 s at 1024×1024).",
+  note: "Measured on 64 GB Apple M5 Max at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth for every published point. mflux ran 512×512 and 768×768 in 24.2 to 31.5 GiB before being halted by host memory pressure at 1024×1024 (49.2 GiB peak). stable-diffusion.cpp exceeded the 900 s wall cap at 2048×2048 (with CPU VAE offloading it measured 22.6 s at 512×512, 49.6 s at 768×768 and 103.7 s at 1024×1024).",
   1: {
     vf: [
       { res: "512×512", seconds: 5.0, memory: 4.8 },
@@ -547,6 +723,13 @@ const ANIMA_BASE_M5MAX_SCALING = {
       { res: "1024×1024", seconds: 22.1, memory: 9.9 },
       { res: "1536×1536", seconds: 64.9, memory: 5.2 },
       { res: "2048×2048", seconds: 171.8, memory: 5.8 },
+    ],
+    mflux: [
+      { res: "512×512", seconds: 8.5, memory: 24.2 },
+      { res: "768×768", seconds: 15.2, memory: 31.5 },
+      { res: "1024×1024", aborted: true },
+      null,
+      null,
     ],
     sdcpp: [
       { res: "512×512", seconds: 23.4, memory: 4.5 },
@@ -715,12 +898,12 @@ const KREA2_M5PRO_SCALING = {
 const ANIMA_TURBO_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding engages above 1024×1024, keeping 1536×1536 and 2048×2048 at 5.0 to 5.7 GiB (8.7× to 10.2× less memory than mflux, while outperforming mflux across all five resolutions). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 133.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
+  note: "Measured on 64 GB Apple M5 Pro at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps 1024×1024 through 2048×2048 at 4.8 to 5.7 GiB (8.7× to 10.2× less memory than mflux, while outperforming mflux across all five resolutions). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 133.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
   1: {
     vf: [
       { res: "512×512", seconds: 2.1, memory: 4.7 },
       { res: "768×768", seconds: 4.8, memory: 5.5 },
-      { res: "1024×1024", seconds: 9.2, memory: 9.9 },
+      { res: "1024×1024", seconds: 9.3, memory: 4.8 },
       { res: "1536×1536", seconds: 26.5, memory: 5.0 },
       { res: "2048×2048", seconds: 62.1, memory: 5.7 },
     ],
@@ -744,12 +927,12 @@ const ANIMA_TURBO_M5PRO_SCALING = {
 const ANIMA_BASE_M5PRO_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge beats mflux across all five resolutions (1.06× to 1.25× faster) while using 5× to 10.2× less unified memory. stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 221.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
+  note: "Measured on 64 GB Apple M5 Pro at 30 steps (Base, CFG 4, Euler) with 0.0 MiB host swap growth. Vesperforge beats mflux across all five resolutions (1.06× to 1.25× faster) while using 5.1× to 10.1× less unified memory (4.8 GiB vs 49.1 GiB at 1024×1024). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (faster than its default Metal 3D VAE fallback: 221.8 s at 1024×1024) and exceeded the 900 s wall cap at 2048×2048.",
   1: {
     vf: [
       { res: "512×512", seconds: 11.0, memory: 4.7 },
       { res: "768×768", seconds: 26.3, memory: 5.5 },
-      { res: "1024×1024", seconds: 51.9, memory: 9.8 },
+      { res: "1024×1024", seconds: 52.3, memory: 4.8 },
       { res: "1536×1536", seconds: 149.9, memory: 5.1 },
       { res: "2048×2048", seconds: 359.2, memory: 5.7 },
     ],
@@ -857,6 +1040,29 @@ export const machines = [
         runs: headlineRuns(DSV41_ULTRA_SCALING),
       },
       {
+        id: "ling32",
+        name: "Ling-3.2-air",
+        kind: "Mixture of experts",
+        inputs: "Text",
+        weights: "SafeTensors",
+        context: "1M",
+        contextNote: "8K to 1M engineering sessions (native FP8 checkpoint)",
+        scaling: LING32_ULTRA_SCALING,
+        runs: headlineRuns(LING32_ULTRA_SCALING),
+      },
+      {
+        id: "inkling2",
+        name: "Inkling-2-Mini",
+        kind: "Looped mixture of experts",
+        inputs: "Text",
+        weights: "SafeTensors",
+        context: "200K / 1M",
+        contextNote: "8K to 1M engineering sessions (native NVFP4 and MXFP8 checkpoint)",
+        contextByStream: { 1: "1M", 4: "200K" },
+        scaling: INKLING2_ULTRA_SCALING,
+        runs: headlineRuns(INKLING2_ULTRA_SCALING),
+      },
+      {
         id: "q27",
         name: "Qwen3.8-27B",
         kind: "Dense",
@@ -883,13 +1089,15 @@ export const machines = [
         inputs: "Text to image",
         weights: "SafeTensors, LoRA",
         context: "1024 × 1024",
-        contextNote: "1024 × 1024, 50 steps",
+        contextNote: "512² to 2048², 50 steps (CFG 3, Euler)",
         image: true,
+        scaling: MOSS_ULTRA_SCALING,
         runs: {
-          1: {
-            vf: { seconds: 65.3, memory: 16.0 },
-            comfy: { seconds: 90.1, memory: 33.0 },
-          },
+          ...headlineRuns(MOSS_ULTRA_SCALING, {
+            1: {
+              comfy: { seconds: 90.1, memory: 33.0 },
+            },
+          }),
           4: {
             vf: { seconds: 64.2, memory: 23.3 },
             comfy: { seconds: 90.2, memory: 34.8 },
@@ -903,20 +1111,45 @@ export const machines = [
         inputs: "Text to image",
         weights: "SafeTensors, LoRA",
         context: "1024 × 1024",
-        contextNote: "1024 × 1024, 8 steps (Turbo, 8-bit vs BF16)",
+        contextNote: "512² to 2048², 8 steps (Turbo, 8-bit vs BF16)",
         image: true,
         seriesFormat: {
           vf: "8-bit",
           vf_bf16: "BF16",
+          mflux: "8-bit",
+          sdcpp: "8-bit",
           diffusers: "BF16",
         },
-        runs: {
+        scaling: KREA2_ULTRA_SCALING,
+        runs: headlineRuns(KREA2_ULTRA_SCALING, {
           1: {
-            vf: { seconds: 10.5, memory: 15.0 },
-            vf_bf16: { seconds: 12.8, memory: 25.9 },
             diffusers: { seconds: 29.5, memory: 28.5 },
           },
-        },
+        }),
+      },
+      {
+        id: "anima-turbo",
+        name: "Anima Turbo",
+        kind: "Image generation",
+        inputs: "Text to image",
+        weights: "SafeTensors, LoRA",
+        context: "1024 × 1024",
+        contextNote: "512² to 2048², 10 steps (CFG 1)",
+        image: true,
+        scaling: ANIMA_TURBO_ULTRA_SCALING,
+        runs: headlineRuns(ANIMA_TURBO_ULTRA_SCALING),
+      },
+      {
+        id: "anima-base",
+        name: "Anima Base",
+        kind: "Image generation",
+        inputs: "Text to image",
+        weights: "SafeTensors, LoRA",
+        context: "1024 × 1024",
+        contextNote: "512² to 2048², 30 steps (CFG 4)",
+        image: true,
+        scaling: ANIMA_BASE_ULTRA_SCALING,
+        runs: headlineRuns(ANIMA_BASE_ULTRA_SCALING),
       },
     ],
   },
@@ -978,6 +1211,7 @@ export const machines = [
         seriesFormat: {
           vf: "8-bit",
           vf_bf16: "BF16",
+          mflux: "8-bit",
           sdcpp: "8-bit",
         },
         scaling: KREA2_M5MAX_SCALING,
@@ -1117,14 +1351,6 @@ export const catalogExtras = [
     kind: "Image generation",
     inputs: "Text to image",
     weights: "SafeTensors",
-    context: "1024 × 1024",
-  },
-  {
-    name: "Anima",
-    stripNames: ["Anima"],
-    kind: "Image generation",
-    inputs: "Text to image",
-    weights: "SafeTensors, LoRA",
     context: "1024 × 1024",
   },
   {
