@@ -5,7 +5,7 @@ use std::error::Error;
 use std::ffi::{CString, OsStr, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 
@@ -70,6 +70,69 @@ pub struct AnimaReceipt {
     pub conditioner_layers: i32,
 }
 
+/// Execution stage reported by [`AnimaRun::advance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum AnimaRunStage {
+    EncodeText = 0,
+    EncodeConditioner = 1,
+    PrepareDit = 2,
+    DenoiseStep = 3,
+    DecodeVae = 4,
+    Done = 5,
+}
+
+impl TryFrom<i32> for AnimaRunStage {
+    type Error = Box<dyn Error + Send + Sync>;
+
+    fn try_from(value: i32) -> Result<Self> {
+        match value {
+            0 => Ok(Self::EncodeText),
+            1 => Ok(Self::EncodeConditioner),
+            2 => Ok(Self::PrepareDit),
+            3 => Ok(Self::DenoiseStep),
+            4 => Ok(Self::DecodeVae),
+            5 => Ok(Self::Done),
+            _ => Err(format!("Unknown Anima run stage code: {value}").into()),
+        }
+    }
+}
+
+/// Step snapshot returned by each [`AnimaRun::advance`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimaRunStep {
+    pub stage: AnimaRunStage,
+    pub done: bool,
+    pub step_index: usize,
+    pub total_steps: usize,
+}
+
+impl AnimaRunStep {
+    /// Returns true once VAE decoding has finished and the host RGB8 frame is ready.
+    pub fn is_done(self) -> bool {
+        self.done
+    }
+}
+
+/// Request parameters for constructing a stepped [`AnimaRun`].
+pub struct AnimaRunRequest<'a> {
+    pub paths: &'a AnimaPaths,
+    pub positive: &'a AnimaPromptTokens,
+    pub negative: Option<&'a AnimaPromptTokens>,
+    pub noise_file: Option<&'a Path>,
+    pub dump_stages_dir: Option<&'a Path>,
+    pub loras: &'a [AnimaLoraSpec],
+    pub sampler: FlowSampler,
+    pub schedule: FlowSchedule,
+    pub steps: usize,
+    pub cfg_scale: f32,
+    pub shift: f32,
+    pub width: i32,
+    pub height: i32,
+    pub seed: u64,
+    pub manage_cache_limit: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct NativeErSde3StepCoeffs {
@@ -124,15 +187,53 @@ struct NativeAnimaRequest {
     width: i32,
     height: i32,
     seed: u64,
+    manage_cache_limit: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct NativeAnimaRunStep {
+    stage: i32,
+    done: bool,
+    step_index: usize,
+    total_steps: usize,
 }
 
 unsafe extern "C" {
-    fn vf_anima_generate(
-        req: *const c_void,
-        receipt: *mut c_void,
+    fn vf_anima_run_new(
+        req: *const NativeAnimaRequest,
+        out_run: *mut *mut c_void,
         error: *mut c_char,
         error_cap: usize,
     ) -> i32;
+    fn vf_anima_run_step(
+        run: *mut c_void,
+        out_step: *mut NativeAnimaRunStep,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+    fn vf_anima_run_take_rgb8(
+        run: *mut c_void,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_len: *mut usize,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> *mut u8;
+    fn vf_anima_free_u8_buf(ptr: *mut u8);
+    fn vf_anima_run_write_png(
+        run: *mut c_void,
+        output_path: *const c_char,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+    fn vf_anima_run_receipt(
+        run: *const c_void,
+        out_receipt: *mut AnimaReceipt,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> i32;
+    fn vf_anima_run_free(run: *mut c_void);
 }
 
 /// Loads a `tokenizer.json` file for Qwen3 or T5. Rejects bare `spiece.model`
@@ -265,124 +366,296 @@ fn build_er_sde3_step_coeffs(sigmas: &[f32]) -> Vec<NativeErSde3StepCoeffs> {
     out
 }
 
+fn validate_token_pair(tokens: &AnimaPromptTokens, branch: &str) -> Result<()> {
+    if tokens.qwen_ids.is_empty() || tokens.qwen_ids.len() != tokens.qwen_mask.len() {
+        return Err(format!("Anima {branch} Qwen tokens and mask must be non-empty and equal length").into());
+    }
+    if tokens.t5_ids.is_empty() || tokens.t5_ids.len() != tokens.t5_mask.len() {
+        return Err(format!("Anima {branch} T5 tokens and mask must be non-empty and equal length").into());
+    }
+    Ok(())
+}
+
+/// Stateful staged Anima generation handle yielding at stage and denoising-step boundaries.
+pub struct AnimaRun {
+    ptr: NonNull<c_void>,
+    last_step: Option<AnimaRunStep>,
+}
+
+impl Drop for AnimaRun {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `vf_anima_run_new` and is freed once on drop.
+        unsafe { vf_anima_run_free(self.ptr.as_ptr()) };
+    }
+}
+
+impl AnimaRun {
+    /// Creates a new idle Anima run handle without allocating GPU tensors until [`Self::advance`].
+    pub fn new(request: &AnimaRunRequest<'_>) -> Result<Self> {
+        if [request.width, request.height]
+            .into_iter()
+            .any(|n| !(ANIMA_MIN_DIM..=ANIMA_MAX_DIM).contains(&n) || n % 16 != 0)
+        {
+            return Err("Anima width and height must be multiples of 16 from 16 to 4096".into());
+        }
+        if request.steps == 0 {
+            return Err("Anima steps must be at least 1".into());
+        }
+        if !request.cfg_scale.is_finite() || request.cfg_scale < 0.0 {
+            return Err("Anima cfg_scale must be finite and non-negative".into());
+        }
+        if !request.shift.is_finite() || request.shift <= 0.0 {
+            return Err("Anima shift must be finite and positive".into());
+        }
+
+        validate_token_pair(request.positive, "positive")?;
+        let use_cfg = (request.cfg_scale - 1.0).abs() > 1e-6;
+        let neg = if use_cfg {
+            let neg = request
+                .negative
+                .ok_or("Anima cfg_scale != 1.0 requires negative prompt tokens")?;
+            validate_token_pair(neg, "negative")?;
+            Some(neg)
+        } else {
+            None
+        };
+
+        let sigmas = static_shift_sigmas(request.steps, request.shift, request.schedule)
+            .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
+
+        let (sampler_kind, er_sde_coeffs) = match request.sampler {
+            FlowSampler::Euler => (0, Vec::new()),
+            FlowSampler::ErSde3 => (1, build_er_sde3_step_coeffs(&sigmas)),
+        };
+
+        let text_encoder = c_path(&request.paths.text_encoder)?;
+        let conditioner = request
+            .paths
+            .text_conditioner
+            .as_deref()
+            .map(c_path)
+            .transpose()?;
+        let transformer = c_path(&request.paths.transformer)?;
+        let vae = c_path(&request.paths.vae)?;
+        let noise_file = request.noise_file.map(c_path).transpose()?;
+        let dump_dir = request.dump_stages_dir.map(c_path).transpose()?;
+
+        let lora_cpaths: Vec<CString> = request
+            .loras
+            .iter()
+            .map(|l| c_path(&l.path))
+            .collect::<Result<_>>()?;
+        let lora_ptrs: Vec<*const c_char> = lora_cpaths.iter().map(|s| s.as_ptr()).collect();
+        let lora_scales: Vec<f32> = request.loras.iter().map(|l| l.scale).collect();
+
+        let native_req = NativeAnimaRequest {
+            text_encoder: text_encoder.as_ptr(),
+            conditioner: conditioner.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            transformer: transformer.as_ptr(),
+            vae: vae.as_ptr(),
+            output: ptr::null(),
+            noise_file: noise_file.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            dump_stages_dir: dump_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            lora_paths: if lora_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                lora_ptrs.as_ptr()
+            },
+            lora_scales: if lora_scales.is_empty() {
+                ptr::null()
+            } else {
+                lora_scales.as_ptr()
+            },
+            lora_count: lora_ptrs.len(),
+            pos_qwen_ids: request.positive.qwen_ids.as_ptr(),
+            pos_qwen_mask: request.positive.qwen_mask.as_ptr(),
+            pos_qwen_len: request.positive.qwen_ids.len(),
+            pos_t5_ids: request.positive.t5_ids.as_ptr(),
+            pos_t5_mask: request.positive.t5_mask.as_ptr(),
+            pos_t5_len: request.positive.t5_ids.len(),
+            neg_qwen_ids: neg.map_or(ptr::null(), |n| n.qwen_ids.as_ptr()),
+            neg_qwen_mask: neg.map_or(ptr::null(), |n| n.qwen_mask.as_ptr()),
+            neg_qwen_len: neg.map_or(0, |n| n.qwen_ids.len()),
+            neg_t5_ids: neg.map_or(ptr::null(), |n| n.t5_ids.as_ptr()),
+            neg_t5_mask: neg.map_or(ptr::null(), |n| n.t5_mask.as_ptr()),
+            neg_t5_len: neg.map_or(0, |n| n.t5_ids.len()),
+            sigmas: sigmas.as_ptr(),
+            sigma_count: sigmas.len(),
+            er_sde_coeffs: if er_sde_coeffs.is_empty() {
+                ptr::null()
+            } else {
+                er_sde_coeffs.as_ptr()
+            },
+            sampler_kind,
+            cfg_scale: request.cfg_scale,
+            width: request.width,
+            height: request.height,
+            seed: request.seed,
+            manage_cache_limit: request.manage_cache_limit,
+        };
+
+        let mut raw_run: *mut c_void = ptr::null_mut();
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `vf_anima_run_new` copies all request slices and strings before returning.
+        let rc = unsafe {
+            vf_anima_run_new(
+                &native_req,
+                &mut raw_run,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        let ptr = NonNull::new(raw_run)
+            .ok_or("vf_anima_run_new succeeded with null handle")?;
+        Ok(Self {
+            ptr,
+            last_step: None,
+        })
+    }
+
+    /// Tokenizes a high-level [`AnimaRequest`] and creates a stepped [`AnimaRun`].
+    pub fn from_request(request: &AnimaRequest<'_>, manage_cache_limit: bool) -> Result<Self> {
+        let qwen_tok = load_anima_tokenizer(&request.paths.qwen_tokenizer, "Qwen3")?;
+        let t5_tok = load_anima_tokenizer(&request.paths.t5_tokenizer, "T5")?;
+        let pos = encode_anima_prompt(&qwen_tok, &t5_tok, request.prompt)?;
+
+        let use_cfg = (request.cfg_scale - 1.0).abs() > 1e-6;
+        let neg = if use_cfg {
+            Some(encode_anima_prompt(&qwen_tok, &t5_tok, request.negative_prompt)?)
+        } else {
+            None
+        };
+
+        let run_req = AnimaRunRequest {
+            paths: request.paths,
+            positive: &pos,
+            negative: neg.as_ref(),
+            noise_file: request.noise_file,
+            dump_stages_dir: request.dump_stages_dir,
+            loras: request.loras,
+            sampler: request.sampler,
+            schedule: request.schedule,
+            steps: request.steps,
+            cfg_scale: request.cfg_scale,
+            shift: request.shift,
+            width: request.width,
+            height: request.height,
+            seed: request.seed,
+            manage_cache_limit,
+        };
+        Self::new(&run_req)
+    }
+
+    /// Advances execution by one stage or one denoising step and yields at the boundary.
+    pub fn advance(&mut self) -> Result<AnimaRunStep> {
+        let mut raw = NativeAnimaRunStep::default();
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.ptr` is a valid non-null handle owned exclusively by `&mut self`.
+        let rc = unsafe {
+            vf_anima_run_step(
+                self.ptr.as_ptr(),
+                &mut raw,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        let step = AnimaRunStep {
+            stage: AnimaRunStage::try_from(raw.stage)?,
+            done: raw.done,
+            step_index: raw.step_index,
+            total_steps: raw.total_steps,
+        };
+        self.last_step = Some(step);
+        Ok(step)
+    }
+
+    /// Returns the most recent completed step reported by [`Self::advance`], if any.
+    pub fn last_step(&self) -> Option<AnimaRunStep> {
+        self.last_step
+    }
+
+    /// Takes the evaluated host `RGB8` image bytes (`width * height * 3`) once decoding is done.
+    pub fn take_rgb8(&mut self) -> Result<(u32, u32, Vec<u8>)> {
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut len = 0usize;
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.ptr` is valid and `vf_anima_free_u8_buf` frees the returned allocation.
+        let raw = unsafe {
+            vf_anima_run_take_rgb8(
+                self.ptr.as_ptr(),
+                &mut width,
+                &mut height,
+                &mut len,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if raw.is_null() {
+            return Err(c_error_string(&error_buf).into());
+        }
+        let data = if len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: `raw` points to `len` initialized `u8` bytes from `vf_anima_run_take_rgb8`.
+            unsafe { std::slice::from_raw_parts(raw, len) }.to_vec()
+        };
+        // SAFETY: `raw` was allocated by `vf_anima_run_take_rgb8`.
+        unsafe { vf_anima_free_u8_buf(raw) };
+        Ok((width, height, data))
+    }
+
+    /// Writes the decoded `RGB8` image as a PNG file.
+    pub fn write_png(&mut self, output: &Path) -> Result<()> {
+        let c_out = c_path(output)?;
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.ptr` and `c_out` are valid for the duration of the synchronous call.
+        let rc = unsafe {
+            vf_anima_run_write_png(
+                self.ptr.as_ptr(),
+                c_out.as_ptr(),
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        Ok(())
+    }
+
+    /// Reads the current timing and architecture receipt for this run.
+    pub fn receipt(&self) -> Result<AnimaReceipt> {
+        let mut receipt = AnimaReceipt::default();
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.ptr` and `&mut receipt` are valid for the duration of the call.
+        let rc = unsafe {
+            vf_anima_run_receipt(
+                self.ptr.as_ptr(),
+                &mut receipt,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        Ok(receipt)
+    }
+}
+
 /// Runs the staged sequential Anima pipeline natively on Apple MLX.
 pub fn generate_anima_image(request: &AnimaRequest<'_>) -> Result<AnimaReceipt> {
-    if [request.width, request.height]
-        .into_iter()
-        .any(|n| !(ANIMA_MIN_DIM..=ANIMA_MAX_DIM).contains(&n) || n % 16 != 0)
-    {
-        return Err("Anima width and height must be multiples of 16 from 16 to 4096".into());
-    }
-    if request.steps == 0 {
-        return Err("Anima steps must be at least 1".into());
-    }
-    if !request.cfg_scale.is_finite() || request.cfg_scale < 0.0 {
-        return Err("Anima cfg_scale must be finite and non-negative".into());
-    }
-    if !request.shift.is_finite() || request.shift <= 0.0 {
-        return Err("Anima shift must be finite and positive".into());
-    }
-
-    let sigmas = static_shift_sigmas(request.steps, request.shift, request.schedule)
-        .map_err(|e| -> Box<dyn Error + Send + Sync> { e.into() })?;
-
-    let (sampler_kind, er_sde_coeffs) = match request.sampler {
-        FlowSampler::Euler => (0, Vec::new()),
-        FlowSampler::ErSde3 => (1, build_er_sde3_step_coeffs(&sigmas)),
-    };
-
-    let qwen_tok = load_anima_tokenizer(&request.paths.qwen_tokenizer, "Qwen3")?;
-    let t5_tok = load_anima_tokenizer(&request.paths.t5_tokenizer, "T5")?;
-    let pos = encode_anima_prompt(&qwen_tok, &t5_tok, request.prompt)?;
-
-    let use_cfg = (request.cfg_scale - 1.0).abs() > 1e-6;
-    let neg = if use_cfg {
-        Some(encode_anima_prompt(&qwen_tok, &t5_tok, request.negative_prompt)?)
-    } else {
-        None
-    };
-
-    let text_encoder = c_path(&request.paths.text_encoder)?;
-    let conditioner = request
-        .paths
-        .text_conditioner
-        .as_deref()
-        .map(c_path)
-        .transpose()?;
-    let transformer = c_path(&request.paths.transformer)?;
-    let vae = c_path(&request.paths.vae)?;
-    let output = c_path(request.output)?;
-    let noise_file = request.noise_file.map(c_path).transpose()?;
-    let dump_dir = request.dump_stages_dir.map(c_path).transpose()?;
-
-    let lora_cpaths: Vec<CString> = request
-        .loras
-        .iter()
-        .map(|l| c_path(&l.path))
-        .collect::<Result<_>>()?;
-    let lora_ptrs: Vec<*const c_char> = lora_cpaths.iter().map(|s| s.as_ptr()).collect();
-    let lora_scales: Vec<f32> = request.loras.iter().map(|l| l.scale).collect();
-
-    let native_req = NativeAnimaRequest {
-        text_encoder: text_encoder.as_ptr(),
-        conditioner: conditioner.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        transformer: transformer.as_ptr(),
-        vae: vae.as_ptr(),
-        output: output.as_ptr(),
-        noise_file: noise_file.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        dump_stages_dir: dump_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        lora_paths: if lora_ptrs.is_empty() {
-            ptr::null()
-        } else {
-            lora_ptrs.as_ptr()
-        },
-        lora_scales: if lora_scales.is_empty() {
-            ptr::null()
-        } else {
-            lora_scales.as_ptr()
-        },
-        lora_count: lora_ptrs.len(),
-        pos_qwen_ids: pos.qwen_ids.as_ptr(),
-        pos_qwen_mask: pos.qwen_mask.as_ptr(),
-        pos_qwen_len: pos.qwen_ids.len(),
-        pos_t5_ids: pos.t5_ids.as_ptr(),
-        pos_t5_mask: pos.t5_mask.as_ptr(),
-        pos_t5_len: pos.t5_ids.len(),
-        neg_qwen_ids: neg.as_ref().map_or(ptr::null(), |n| n.qwen_ids.as_ptr()),
-        neg_qwen_mask: neg.as_ref().map_or(ptr::null(), |n| n.qwen_mask.as_ptr()),
-        neg_qwen_len: neg.as_ref().map_or(0, |n| n.qwen_ids.len()),
-        neg_t5_ids: neg.as_ref().map_or(ptr::null(), |n| n.t5_ids.as_ptr()),
-        neg_t5_mask: neg.as_ref().map_or(ptr::null(), |n| n.t5_mask.as_ptr()),
-        neg_t5_len: neg.as_ref().map_or(0, |n| n.t5_ids.len()),
-        sigmas: sigmas.as_ptr(),
-        sigma_count: sigmas.len(),
-        er_sde_coeffs: if er_sde_coeffs.is_empty() {
-            ptr::null()
-        } else {
-            er_sde_coeffs.as_ptr()
-        },
-        sampler_kind,
-        cfg_scale: request.cfg_scale,
-        width: request.width,
-        height: request.height,
-        seed: request.seed,
-    };
-
-    let mut receipt = AnimaReceipt::default();
-    let mut error_buf = vec![0u8; 1024];
-    // SAFETY: all pointers live for the duration of the synchronous FFI call.
-    let rc = unsafe {
-        vf_anima_generate(
-            (&native_req as *const NativeAnimaRequest).cast(),
-            (&mut receipt as *mut AnimaReceipt).cast(),
-            error_buf.as_mut_ptr().cast(),
-            error_buf.len(),
-        )
-    };
-    if rc != 0 {
-        return Err(c_error_string(&error_buf).into());
-    }
-    Ok(receipt)
+    let mut run = AnimaRun::from_request(request, true)?;
+    while !run.advance()?.is_done() {}
+    run.write_png(request.output)?;
+    run.receipt()
 }
 
 #[cfg(test)]
@@ -509,5 +782,100 @@ mod tests {
         // Step k=3 must differ from passing oldest-first [sigmas[0], sigmas[1]].
         let wrong = er_sde3_step_coeffs(sigmas[3], sigmas[4], &sigmas[..3]);
         assert_ne!(coeffs[3].d1_scale.to_bits(), wrong.d1_scale.to_bits());
+    }
+
+    #[test]
+    fn anima_run_stage_and_step_helpers() {
+        assert_eq!(AnimaRunStage::try_from(0).unwrap(), AnimaRunStage::EncodeText);
+        assert_eq!(AnimaRunStage::try_from(1).unwrap(), AnimaRunStage::EncodeConditioner);
+        assert_eq!(AnimaRunStage::try_from(2).unwrap(), AnimaRunStage::PrepareDit);
+        assert_eq!(AnimaRunStage::try_from(3).unwrap(), AnimaRunStage::DenoiseStep);
+        assert_eq!(AnimaRunStage::try_from(4).unwrap(), AnimaRunStage::DecodeVae);
+        assert_eq!(AnimaRunStage::try_from(5).unwrap(), AnimaRunStage::Done);
+        assert!(AnimaRunStage::try_from(6).is_err());
+
+        let pending = AnimaRunStep {
+            stage: AnimaRunStage::DenoiseStep,
+            done: false,
+            step_index: 1,
+            total_steps: 4,
+        };
+        assert!(!pending.is_done());
+
+        let finished = AnimaRunStep {
+            stage: AnimaRunStage::DecodeVae,
+            done: true,
+            step_index: 4,
+            total_steps: 4,
+        };
+        assert!(finished.is_done());
+        assert_eq!(
+            std::mem::size_of::<NativeAnimaRunStep>(),
+            std::mem::size_of::<usize>() * 3
+        );
+    }
+
+    #[test]
+    fn anima_run_new_validates_inputs_and_fails_closed_before_done() {
+        let paths = AnimaPaths {
+            text_encoder: PathBuf::from("/nonexistent/te"),
+            text_conditioner: None,
+            transformer: PathBuf::from("/nonexistent/dit.safetensors"),
+            vae: PathBuf::from("/nonexistent/vae.safetensors"),
+            qwen_tokenizer: PathBuf::from("/nonexistent/qwen/tokenizer.json"),
+            t5_tokenizer: PathBuf::from("/nonexistent/t5/tokenizer.json"),
+            is_diffusers_layout: false,
+        };
+        let pos = AnimaPromptTokens {
+            qwen_ids: vec![2, 3],
+            qwen_mask: vec![1, 1],
+            t5_ids: vec![4, 1],
+            t5_mask: vec![1, 1],
+        };
+        let base_req = || AnimaRunRequest {
+            paths: &paths,
+            positive: &pos,
+            negative: None,
+            noise_file: None,
+            dump_stages_dir: None,
+            loras: &[],
+            sampler: FlowSampler::ErSde3,
+            schedule: FlowSchedule::Simple,
+            steps: 4,
+            cfg_scale: 1.0,
+            shift: ANIMA_DEFAULT_SHIFT,
+            width: 64,
+            height: 64,
+            seed: 42,
+            manage_cache_limit: false,
+        };
+
+        let mut bad_dim = base_req();
+        bad_dim.width = 24;
+        assert!(AnimaRun::new(&bad_dim).is_err());
+
+        let mut zero_steps = base_req();
+        zero_steps.steps = 0;
+        assert!(AnimaRun::new(&zero_steps).is_err());
+
+        let mut bad_cfg = base_req();
+        bad_cfg.cfg_scale = 3.5;
+        assert!(AnimaRun::new(&bad_cfg).is_err());
+
+        let bad_toks = AnimaPromptTokens {
+            qwen_ids: vec![1, 2],
+            qwen_mask: vec![1],
+            t5_ids: vec![1],
+            t5_mask: vec![1],
+        };
+        let mut mismatch_req = base_req();
+        mismatch_req.positive = &bad_toks;
+        assert!(AnimaRun::new(&mismatch_req).is_err());
+
+        let mut run = AnimaRun::new(&base_req()).unwrap();
+        assert!(run.last_step().is_none());
+        assert!(run.take_rgb8().is_err());
+        assert!(run.write_png(Path::new("/tmp/unused.png")).is_err());
+        assert!(run.advance().is_err());
     }
 }

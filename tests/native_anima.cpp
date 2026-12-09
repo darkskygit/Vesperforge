@@ -15,8 +15,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -910,6 +913,542 @@ void test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass() {
     check(oob_t5_rejected, "anima_t5_token_id_oob_fail_closed");
 }
 
+void build_minimal_qwen16_vae_file(const std::filesystem::path& path, uint32_t seed_base) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t s = seed_base;
+    const int base_dim = 8;
+    const int z_dim = 16;
+    const std::array<int, 4> chs = {32, 32, 16, 8};
+
+    auto add_conv3d = [&](const std::string& p, int oc, int ic, int kh, int kw) {
+        m.emplace(p + ".weight", synth_f32({oc, ic, 1, kh, kw}, s++, 0.02f));
+        m.emplace(p + ".bias", synth_f32({oc}, s++, 0.01f));
+    };
+    auto add_res = [&](const std::string& p, int ic, int oc) {
+        m.emplace(p + ".norm1.gamma", 1.0f + synth_f32({ic, 1, 1, 1}, s++, 0.05f));
+        add_conv3d(p + ".conv1", oc, ic, 3, 3);
+        m.emplace(p + ".norm2.gamma", 1.0f + synth_f32({oc, 1, 1, 1}, s++, 0.05f));
+        add_conv3d(p + ".conv2", oc, oc, 3, 3);
+        if (ic != oc) {
+            add_conv3d(p + ".conv_shortcut", oc, ic, 1, 1);
+        }
+    };
+
+    add_conv3d("post_quant_conv", z_dim, z_dim, 1, 1);
+    add_conv3d("decoder.conv_in", chs[0], z_dim, 3, 3);
+    add_res("decoder.mid_block.resnets.0", chs[0], chs[0]);
+    m.emplace("decoder.mid_block.attentions.0.norm.gamma", 1.0f + synth_f32({chs[0], 1, 1}, s++, 0.05f));
+    m.emplace("decoder.mid_block.attentions.0.to_qkv.weight", synth_f32({3 * chs[0], chs[0], 1, 1}, s++, 0.02f));
+    m.emplace("decoder.mid_block.attentions.0.to_qkv.bias", synth_f32({3 * chs[0]}, s++, 0.01f));
+    m.emplace("decoder.mid_block.attentions.0.proj.weight", synth_f32({chs[0], chs[0], 1, 1}, s++, 0.02f));
+    m.emplace("decoder.mid_block.attentions.0.proj.bias", synth_f32({chs[0]}, s++, 0.01f));
+    add_res("decoder.mid_block.resnets.1", chs[0], chs[0]);
+
+    int cur = chs[0];
+    for (int st = 0; st < 4; ++st) {
+        const int target = chs[static_cast<size_t>(st)];
+        for (int r = 0; r < 3; ++r) {
+            add_res("decoder.up_blocks." + std::to_string(st) + ".resnets." + std::to_string(r),
+                    cur, target);
+            cur = target;
+        }
+        if (st < 3) {
+            const std::string up = "decoder.up_blocks." + std::to_string(st) + ".upsamplers.0.resample.1";
+            m.emplace(up + ".weight", synth_f32({cur / 2, cur, 3, 3}, s++, 0.02f));
+            m.emplace(up + ".bias", synth_f32({cur / 2}, s++, 0.01f));
+            cur = cur / 2;
+        }
+    }
+    m.emplace("decoder.norm_out.gamma", 1.0f + synth_f32({base_dim, 1, 1, 1}, s++, 0.05f));
+    add_conv3d("decoder.conv_out", 3, base_dim, 3, 3);
+    mx::save_safetensors(path.string(), m);
+}
+
+struct SynthAnimaFixture {
+    std::filesystem::path dir;
+    std::filesystem::path text_encoder;
+    std::filesystem::path transformer;
+    std::filesystem::path vae;
+    std::filesystem::path lora;
+    std::vector<uint32_t> pos_qwen_ids{2, 3};
+    std::vector<int32_t> pos_qwen_mask{1, 1};
+    std::vector<uint32_t> pos_t5_ids{4, 5, 1};
+    std::vector<int32_t> pos_t5_mask{1, 1, 1};
+    std::vector<uint32_t> neg_qwen_ids{0};
+    std::vector<int32_t> neg_qwen_mask{0};
+    std::vector<uint32_t> neg_t5_ids{1};
+    std::vector<int32_t> neg_t5_mask{1};
+};
+
+SynthAnimaFixture create_synth_anima_fixture() {
+    SynthAnimaFixture f;
+    f.dir = std::filesystem::temp_directory_path() /
+            ("vf_anima_run_test_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(f.dir);
+    f.text_encoder = f.dir / "text_encoder";
+    f.transformer = f.dir / "transformer.safetensors";
+    f.vae = f.dir / "vae.safetensors";
+    f.lora = f.dir / "lora.safetensors";
+    std::filesystem::create_directories(f.text_encoder);
+
+    // 1. Minimal 2-layer Qwen3 encoder with head_dim=128 matching mrope_section {24, 20, 20}.
+    {
+        std::ofstream cfg(f.text_encoder / "config.json");
+        cfg << R"({"num_hidden_layers": 2, "hidden_size": 256, "intermediate_size": 256, )"
+            << R"("num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128})";
+    }
+    {
+        std::unordered_map<std::string, Array> qmap;
+        uint32_t s = 2100;
+        const int h = 256;
+        const std::string r = "model.language_model.";
+        qmap.emplace(r + "embed_tokens.weight", synth_bf16({16, h}, s++));
+        for (int i = 0; i < 2; ++i) {
+            const std::string l = r + "layers." + std::to_string(i);
+            qmap.emplace(l + ".input_layernorm.weight", synth_norm_bf16(h, s++));
+            qmap.emplace(l + ".self_attn.q_proj.weight", synth_bf16({256, h}, s++));
+            qmap.emplace(l + ".self_attn.k_proj.weight", synth_bf16({128, h}, s++));
+            qmap.emplace(l + ".self_attn.v_proj.weight", synth_bf16({128, h}, s++));
+            qmap.emplace(l + ".self_attn.o_proj.weight", synth_bf16({h, 256}, s++));
+            qmap.emplace(l + ".self_attn.q_norm.weight", synth_norm_bf16(128, s++));
+            qmap.emplace(l + ".self_attn.k_norm.weight", synth_norm_bf16(128, s++));
+            qmap.emplace(l + ".post_attention_layernorm.weight", synth_norm_bf16(h, s++));
+            qmap.emplace(l + ".mlp.gate_proj.weight", synth_bf16({h, h}, s++));
+            qmap.emplace(l + ".mlp.up_proj.weight", synth_bf16({h, h}, s++));
+            qmap.emplace(l + ".mlp.down_proj.weight", synth_bf16({h, h}, s++));
+        }
+        qmap.emplace(r + "norm.weight", synth_norm_bf16(h, s++));
+        mx::save_safetensors((f.text_encoder / "model.safetensors").string(), qmap);
+    }
+
+    // 2. Single-file DiT + embedded llm_adapter.
+    ConditionerConfig ccfg{};
+    ccfg.num_layers = 2;
+    ccfg.hidden_size = 256;
+    ccfg.num_heads = 4;
+    ccfg.head_dim = 64;
+    ccfg.ffn_size = 512;
+    ccfg.vocab_size = 64;
+
+    DitConfig dcfg{};
+    dcfg.num_layers = 2;
+    dcfg.hidden_size = 256;
+    dcfg.num_heads = 4;
+    dcfg.head_dim = 64;
+    dcfg.text_dim = 256;
+    dcfg.ffn_size = 512;
+    dcfg.adaln_rank = 256;
+    dcfg.context_pad_len = 64;
+
+    auto combined = build_raw_dit_single(dcfg, "net.", true, true, 2400);
+    auto cond = build_raw_conditioner(ccfg, "net.llm_adapter.", 2700);
+    for (auto& [k, v] : cond) {
+        combined.emplace(k, std::move(v));
+    }
+    mx::save_safetensors(f.transformer.string(), combined);
+
+    // 3. Minimal VAE.
+    build_minimal_qwen16_vae_file(f.vae, 3000);
+
+    // 4. Dual-domain LoRA (llm_adapter + DiT).
+    {
+        std::unordered_map<std::string, Array> lmap;
+        uint32_t s = 3300;
+        lmap.emplace("llm_adapter.blocks.0.self_attn.q_proj.lora_A.weight", synth_f32({4, 256}, s++, 0.1f));
+        lmap.emplace("llm_adapter.blocks.0.self_attn.q_proj.lora_B.weight", synth_f32({256, 4}, s++, 0.1f));
+        lmap.emplace("llm_adapter.blocks.0.self_attn.q_proj.alpha", Array(6.0f, mx::float32));
+        lmap.emplace("diffusion_model.blocks.0.self_attn.q_proj.lora_A.weight", synth_bf16({4, 256}, s++, 0.1f));
+        lmap.emplace("diffusion_model.blocks.0.self_attn.q_proj.lora_B.weight", synth_bf16({256, 4}, s++, 0.1f));
+        lmap.emplace("diffusion_model.blocks.0.mlp.layer1.lora_down.weight", synth_bf16({4, 256}, s++, 0.1f));
+        lmap.emplace("diffusion_model.blocks.0.mlp.layer1.lora_up.weight", synth_bf16({512, 4}, s++, 0.1f));
+        mx::save_safetensors(f.lora.string(), lmap);
+    }
+
+    return f;
+}
+
+std::vector<uint8_t> run_sync_reference_rgb8(
+    const SynthAnimaFixture& f,
+    const std::vector<float>& sigmas,
+    const std::vector<ErSde3StepCoeffs>& er_coeffs,
+    int32_t sampler_kind,
+    float cfg_scale,
+    float lora_scale,
+    int32_t width,
+    int32_t height,
+    uint64_t seed) {
+    const bool use_cfg = std::fabs(cfg_scale - 1.0f) > 1e-6f;
+    Array pos_cond(0.0f);
+    Array neg_cond(0.0f);
+    {
+        Array pos_qwen(0.0f);
+        Array neg_qwen(0.0f);
+        {
+            const auto qcfg = vf::anima::load_qwen3_text_config(f.text_encoder);
+            Weights qw = vf::image_text::load_qwen3_weights(
+                f.text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
+            pos_qwen = vf::image_text::encode_qwen3_text(qw, f.pos_qwen_ids, qcfg);
+            if (use_cfg) {
+                neg_qwen = vf::image_text::encode_qwen3_text(qw, f.neg_qwen_ids, qcfg);
+                mx::eval(pos_qwen, neg_qwen);
+            } else {
+                mx::eval(pos_qwen);
+            }
+        }
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+
+        ConditionerConfig ccfg{};
+        Weights cw = load_conditioner_weights(f.transformer, ccfg);
+        apply_lora_file(cw, f.lora, lora_scale, LoraDomain::LlmAdapter, nullptr);
+        pos_cond = run_conditioner(cw, pos_qwen, f.pos_qwen_mask, f.pos_t5_ids, f.pos_t5_mask, ccfg);
+        if (use_cfg) {
+            neg_cond = run_conditioner(cw, neg_qwen, f.neg_qwen_mask, f.neg_t5_ids, f.neg_t5_mask, ccfg);
+            mx::eval(pos_cond, neg_cond);
+        } else {
+            mx::eval(pos_cond);
+        }
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const int lat_h = height / 8;
+    const int lat_w = width / 8;
+    Array latents = mx::random::normal({1, 16, lat_h, lat_w}, mx::float32, mx::random::key(seed));
+    mx::eval(latents);
+    {
+        DitConfig dcfg{};
+        Weights dw = load_dit_weights(f.transformer, dcfg);
+        apply_lora_file(dw, f.lora, lora_scale, LoraDomain::Dit, nullptr);
+        const bool use_sink = anima_sink_enabled();
+        const auto pos_kv = precompute_cross_kv(dw, pos_cond, dcfg, use_sink);
+        std::optional<CrossKvCache> neg_kv;
+        if (use_cfg) {
+            neg_kv = precompute_cross_kv(dw, neg_cond, dcfg, use_sink);
+        }
+        const auto rope = build_3d_ntk_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
+        std::optional<Array> prev_d1;
+        std::optional<Array> prev_d2;
+        const size_t num_steps = sigmas.size() - 1;
+        for (size_t k = 0; k < num_steps; ++k) {
+            const float sigma = sigmas[k];
+            const float sigma_next = sigmas[k + 1];
+            Array vel(0.0f);
+            if (use_cfg) {
+                auto [vc, vu] = dit_forward_pair(dw, latents, pos_kv, *neg_kv, rope, sigma, dcfg);
+                vel = vu + Array(cfg_scale, mx::float32) * (vc - vu);
+            } else {
+                vel = dit_forward_step(dw, latents, pos_kv, rope, sigma, dcfg);
+            }
+            if (sampler_kind == 1) {
+                const auto& c = er_coeffs[k];
+                const Array d0 = latents - Array(sigma, mx::float32) * vel;
+                std::optional<Array> noise;
+                if (c.noise_scale > 0.0f) {
+                    uint64_t z_seed = seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
+                    z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
+                    z_seed ^= (z_seed >> 31);
+                    noise.emplace(mx::random::normal(latents.shape(), mx::float32, mx::random::key(z_seed)));
+                }
+                latents = er_sde3_step(latents, d0, prev_d1, prev_d2, c, noise);
+                mx::eval(vel, d0, latents);
+                prev_d2 = std::move(prev_d1);
+                prev_d1 = d0;
+            } else {
+                latents = euler_step(latents, vel, sigma, sigma_next);
+                mx::eval(vel, latents);
+            }
+        }
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    std::vector<uint8_t> out;
+    {
+        vf::image_vae16::Qwen16VaeConfig vcfg{};
+        vcfg.tile_size = 0;
+        vcfg.latents_mean = {
+            -0.7571f, -0.7089f, -0.9113f, 0.1075f,
+            -0.1745f,  0.9653f, -0.1517f, 1.5508f,
+             0.4134f, -0.0715f,  0.5517f, -0.3632f,
+            -0.1922f, -0.9497f,  0.2503f, -0.2921f,
+        };
+        vcfg.latents_std = {
+            2.8184f, 1.4541f, 2.3275f, 2.6558f,
+            1.2196f, 1.7708f, 2.6052f, 2.0743f,
+            3.2687f, 2.1526f, 2.8652f, 1.5579f,
+            1.6382f, 1.1253f, 2.8251f, 1.9160f,
+        };
+        auto vae = vf::image_vae16::load_qwen16_vae(f.vae, vcfg);
+        const auto decoded = vf::image_vae16::decode_qwen16_latent(vae, latents);
+        const auto x32 = decoded.dtype() == mx::float32 ? decoded : mx::astype(decoded, mx::float32);
+        const auto rgb_hwc = mx::clip(
+            (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f,
+            Array(0.0f), Array(1.0f));
+        const Array rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
+        mx::eval(rgb8);
+        const uint8_t* p = rgb8.data<uint8_t>();
+        out.assign(p, p + static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+    return out;
+}
+
+int max_abs_diff_u8(const std::vector<uint8_t>& a, const uint8_t* b, size_t n) {
+    if (a.size() != n) {
+        return 255;
+    }
+    int worst = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int d = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+        if (d > worst) {
+            worst = d;
+        }
+    }
+    return worst;
+}
+
+VfAnimaRequest make_run_request(
+    const SynthAnimaFixture& f,
+    const char* te,
+    const char* tf,
+    const char* vae,
+    const char* const* lora_paths,
+    const float* lora_scales,
+    size_t lora_count,
+    const std::vector<float>& sigmas,
+    const std::vector<ErSde3StepCoeffs>& er_coeffs,
+    int32_t sampler_kind,
+    float cfg_scale,
+    int32_t width,
+    int32_t height,
+    uint64_t seed,
+    bool manage_cache_limit) {
+    VfAnimaRequest req{};
+    req.text_encoder = te;
+    req.conditioner = nullptr;
+    req.transformer = tf;
+    req.vae = vae;
+    req.output = nullptr;
+    req.noise_file = nullptr;
+    req.dump_stages_dir = nullptr;
+    req.lora_paths = lora_paths;
+    req.lora_scales = lora_scales;
+    req.lora_count = lora_count;
+    req.pos_qwen_ids = f.pos_qwen_ids.data();
+    req.pos_qwen_mask = f.pos_qwen_mask.data();
+    req.pos_qwen_len = f.pos_qwen_ids.size();
+    req.pos_t5_ids = f.pos_t5_ids.data();
+    req.pos_t5_mask = f.pos_t5_mask.data();
+    req.pos_t5_len = f.pos_t5_ids.size();
+    req.neg_qwen_ids = f.neg_qwen_ids.data();
+    req.neg_qwen_mask = f.neg_qwen_mask.data();
+    req.neg_qwen_len = f.neg_qwen_ids.size();
+    req.neg_t5_ids = f.neg_t5_ids.data();
+    req.neg_t5_mask = f.neg_t5_mask.data();
+    req.neg_t5_len = f.neg_t5_ids.size();
+    req.sigmas = sigmas.data();
+    req.sigma_count = sigmas.size();
+    req.er_sde_coeffs = er_coeffs.empty() ? nullptr : er_coeffs.data();
+    req.sampler_kind = sampler_kind;
+    req.cfg_scale = cfg_scale;
+    req.width = width;
+    req.height = height;
+    req.seed = seed;
+    req.manage_cache_limit = manage_cache_limit;
+    return req;
+}
+
+void test_run_handle_parity_and_cancellation() {
+    const SynthAnimaFixture f = create_synth_anima_fixture();
+    const std::string te_s = f.text_encoder.string();
+    const std::string tf_s = f.transformer.string();
+    const std::string vae_s = f.vae.string();
+    const std::string lora_s = f.lora.string();
+    const char* lora_paths[1] = {lora_s.c_str()};
+    const float lora_scales[1] = {0.75f};
+
+    constexpr int32_t kWidth = 32;
+    constexpr int32_t kHeight = 32;
+    constexpr float kCfg = 3.5f;
+    constexpr uint64_t kSeed = 12345ULL;
+
+    // Drain any prior test allocations before checking zero-residual invariants.
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    // 1. Default Euler sampler + CFG + LoRA: 0-pixel-diff and cache_limit isolation.
+    {
+        const std::vector<float> sigmas{1.0f, 0.65f, 0.30f, 0.0f};
+        const std::vector<ErSde3StepCoeffs> no_coeffs;
+        const auto ref = run_sync_reference_rgb8(
+            f, sigmas, no_coeffs, 0, kCfg, lora_scales[0], kWidth, kHeight, kSeed);
+        const size_t baseline_active = mx::get_active_memory();
+        std::printf("AnimaRun baseline active MLX memory (compiled graph constants): %zu B\n",
+                    baseline_active);
+
+        constexpr size_t kCallerCap = size_t{768} << 20;
+        const size_t saved_cap = mx::set_cache_limit(kCallerCap);
+
+        const VfAnimaRequest req = make_run_request(
+            f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+            lora_paths, lora_scales, 1, sigmas, no_coeffs,
+            0, kCfg, kWidth, kHeight, kSeed, false);
+
+        void* run = nullptr;
+        char err[512] = {};
+        check(vf_anima_run_new(&req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              "anima_run_new_euler_succeeds");
+        check(mx::get_active_memory() == baseline_active, "anima_run_new_idle_zero_active_memory");
+
+        const std::vector<std::pair<int32_t, bool>> expected_stages = {
+            {VF_ANIMA_STAGE_ENCODE_TEXT, false},
+            {VF_ANIMA_STAGE_ENCODE_CONDITIONER, false},
+            {VF_ANIMA_STAGE_PREPARE_DIT, false},
+            {VF_ANIMA_STAGE_DENOISE_STEP, false},
+            {VF_ANIMA_STAGE_DENOISE_STEP, false},
+            {VF_ANIMA_STAGE_DENOISE_STEP, false},
+            {VF_ANIMA_STAGE_DECODE_VAE, true},
+        };
+        std::vector<std::pair<int32_t, bool>> seen_stages;
+        std::vector<size_t> seen_steps;
+        VfAnimaRunStep step{};
+        while (!step.done) {
+            check(vf_anima_run_step(run, &step, err, sizeof(err)) == 0, "anima_run_step_euler_ok");
+            seen_stages.emplace_back(step.stage, step.done);
+            if (step.stage == VF_ANIMA_STAGE_DENOISE_STEP) {
+                seen_steps.push_back(step.step_index);
+            }
+        }
+        check(seen_stages == expected_stages, "anima_run_euler_exact_stage_yield_sequence");
+        check(seen_steps == (std::vector<size_t>{0, 1, 2}), "anima_run_euler_denoise_step_indices");
+
+        // Verify RunHandle with manage_cache_limit=false never overwrote caller's cache_limit.
+        check(mx::set_cache_limit(saved_cap) == kCallerCap, "anima_run_does_not_trample_cache_limit");
+
+        uint32_t w = 0;
+        uint32_t h = 0;
+        size_t len = 0;
+        uint8_t* rgb = vf_anima_run_take_rgb8(run, &w, &h, &len, err, sizeof(err));
+        check(rgb != nullptr && w == kWidth && h == kHeight && len == ref.size(),
+              "anima_run_take_rgb8_euler_dimensions");
+        const int diff = rgb ? max_abs_diff_u8(ref, rgb, len) : 255;
+        vf_anima_free_u8_buf(rgb);
+        check(diff == 0, "anima_run_euler_lora_0_pixel_diff");
+
+        // Second take_rgb8 fails closed after buffer is consumed.
+        check(vf_anima_run_take_rgb8(run, &w, &h, &len, err, sizeof(err)) == nullptr,
+              "anima_run_take_rgb8_twice_fails_closed");
+
+        VfAnimaReceipt receipt{};
+        check(vf_anima_run_receipt(run, &receipt, err, sizeof(err)) == 0 &&
+                  receipt.steps == 3 && receipt.dit_layers == 2 && receipt.conditioner_layers == 2,
+              "anima_run_receipt_euler_valid");
+
+        vf_anima_run_free(run);
+        check(mx::get_active_memory() == baseline_active && mx::get_cache_memory() == 0,
+              "anima_run_euler_free_zero_memory");
+    }
+
+    // 2. ER-SDE-3 sampler (multi-step history d1/d2 + stochastic noise) + CFG + LoRA: 0-pixel-diff.
+    {
+        const std::vector<float> sigmas{1.0f, 0.78f, 0.52f, 0.25f, 0.0f};
+        const std::vector<ErSde3StepCoeffs> coeffs = {
+            {1.0f, 0.22f, 0.0f, 0.0f, 0.0f},
+            {0.88f, 0.30f, -0.18f, 0.0f, 0.04f},
+            {0.82f, 0.35f, -0.21f, 0.04f, 0.03f},
+            {0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const auto ref = run_sync_reference_rgb8(
+            f, sigmas, coeffs, 1, kCfg, lora_scales[0], kWidth, kHeight, kSeed + 7);
+        const size_t baseline_active = mx::get_active_memory();
+
+        const VfAnimaRequest req = make_run_request(
+            f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+            lora_paths, lora_scales, 1, sigmas, coeffs,
+            1, kCfg, kWidth, kHeight, kSeed + 7, false);
+
+        void* run = nullptr;
+        char err[512] = {};
+        check(vf_anima_run_new(&req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              "anima_run_new_ersde3_succeeds");
+
+        VfAnimaRunStep step{};
+        while (!step.done) {
+            check(vf_anima_run_step(run, &step, err, sizeof(err)) == 0, "anima_run_step_ersde3_ok");
+        }
+        uint32_t w = 0;
+        uint32_t h = 0;
+        size_t len = 0;
+        uint8_t* rgb = vf_anima_run_take_rgb8(run, &w, &h, &len, err, sizeof(err));
+        const int diff = rgb ? max_abs_diff_u8(ref, rgb, len) : 255;
+        vf_anima_free_u8_buf(rgb);
+        check(diff == 0, "anima_run_ersde3_lora_0_pixel_diff");
+
+        // Synchronous vf_anima_generate wrapper produces valid PNG and receipt.
+        const auto png_path = f.dir / "sync_out.png";
+        VfAnimaRequest sync_req = req;
+        const std::string png_str = png_path.string();
+        sync_req.output = png_str.c_str();
+        sync_req.manage_cache_limit = true;
+        VfAnimaReceipt sync_receipt{};
+        check(vf_anima_generate(&sync_req, &sync_receipt, err, sizeof(err)) == 0 &&
+                  std::filesystem::is_regular_file(png_path) &&
+                  std::filesystem::file_size(png_path) > 0 &&
+                  sync_receipt.steps == 4,
+              "anima_sync_generate_dogfoods_run_handle");
+
+        vf_anima_run_free(run);
+        check(mx::get_active_memory() == baseline_active && mx::get_cache_memory() == 0,
+              "anima_run_ersde3_free_zero_memory");
+    }
+
+    // 3. Mid-run cancellation after EncodeText, DenoiseStep(0), and DenoiseStep(1).
+    {
+        const size_t baseline_active = mx::get_active_memory();
+        const std::vector<float> sigmas{1.0f, 0.7f, 0.35f, 0.0f};
+        const std::vector<ErSde3StepCoeffs> coeffs = {
+            {1.0f, 0.3f, 0.0f, 0.0f, 0.0f},
+            {0.85f, 0.35f, -0.2f, 0.0f, 0.03f},
+            {0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        };
+        const VfAnimaRequest req = make_run_request(
+            f, te_s.c_str(), tf_s.c_str(), vae_s.c_str(),
+            lora_paths, lora_scales, 1, sigmas, coeffs,
+            1, kCfg, kWidth, kHeight, kSeed + 19, false);
+
+        struct CancelTarget {
+            int steps_before_free;
+            int32_t expected_stage;
+            size_t expected_step_index;
+            const char* label;
+        };
+        const CancelTarget targets[] = {
+            {1, VF_ANIMA_STAGE_ENCODE_TEXT, 0, "anima_cancel_after_encode_text_zero_mem"},
+            {4, VF_ANIMA_STAGE_DENOISE_STEP, 0, "anima_cancel_after_denoise_step0_zero_mem"},
+            {5, VF_ANIMA_STAGE_DENOISE_STEP, 1, "anima_cancel_after_denoise_step1_zero_mem"},
+        };
+
+        for (const auto& t : targets) {
+            void* run = nullptr;
+            char err[512] = {};
+            check(vf_anima_run_new(&req, &run, err, sizeof(err)) == 0 && run != nullptr, t.label);
+            VfAnimaRunStep step{};
+            for (int i = 0; i < t.steps_before_free; ++i) {
+                check(vf_anima_run_step(run, &step, err, sizeof(err)) == 0, t.label);
+            }
+            check(step.stage == t.expected_stage && step.step_index == t.expected_step_index && !step.done,
+                  t.label);
+            vf_anima_run_free(run);
+            check(mx::get_active_memory() == baseline_active && mx::get_cache_memory() == 0, t.label);
+        }
+    }
+
+    std::filesystem::remove_all(f.dir);
+}
+
 } // namespace
 
 int main() {
@@ -924,6 +1463,7 @@ int main() {
     test_dual_domain_lora_and_fail_closed();
     test_euler_and_er_sde3_samplers();
     test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass();
+    test_run_handle_parity_and_cancellation();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

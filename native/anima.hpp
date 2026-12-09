@@ -223,3 +223,82 @@ Array er_sde3_step(const Array& x, const Array& d0,
                    const std::optional<Array>& unit_noise = std::nullopt);
 
 } // namespace vf::anima
+
+extern "C" {
+
+enum VfAnimaRunStage : int32_t {
+    VF_ANIMA_STAGE_ENCODE_TEXT = 0,
+    VF_ANIMA_STAGE_ENCODE_CONDITIONER = 1,
+    VF_ANIMA_STAGE_PREPARE_DIT = 2,
+    VF_ANIMA_STAGE_DENOISE_STEP = 3,
+    VF_ANIMA_STAGE_DECODE_VAE = 4,
+    VF_ANIMA_STAGE_DONE = 5,
+};
+
+struct VfAnimaRequest {
+    const char* text_encoder;
+    const char* conditioner;
+    const char* transformer;
+    const char* vae;
+    const char* output;
+    const char* noise_file;
+    const char* dump_stages_dir;
+    const char* const* lora_paths;
+    const float* lora_scales;
+    size_t lora_count;
+    const uint32_t* pos_qwen_ids;
+    const int32_t* pos_qwen_mask;
+    size_t pos_qwen_len;
+    const uint32_t* pos_t5_ids;
+    const int32_t* pos_t5_mask;
+    size_t pos_t5_len;
+    const uint32_t* neg_qwen_ids;
+    const int32_t* neg_qwen_mask;
+    size_t neg_qwen_len;
+    const uint32_t* neg_t5_ids;
+    const int32_t* neg_t5_mask;
+    size_t neg_t5_len;
+    const float* sigmas;
+    size_t sigma_count;
+    const vf::anima::ErSde3StepCoeffs* er_sde_coeffs;
+    int32_t sampler_kind; // 0 = Euler, 1 = ErSde3
+    float cfg_scale;
+    int32_t width;
+    int32_t height;
+    uint64_t seed;
+    bool manage_cache_limit;
+};
+
+struct VfAnimaReceipt {
+    double total_seconds;
+    double encode_seconds;
+    double denoise_seconds;
+    double decode_seconds;
+    size_t steps;
+    int32_t dit_layers;
+    int32_t conditioner_layers;
+};
+
+struct VfAnimaRunStep {
+    int32_t stage;
+    bool done;
+    size_t step_index;
+    size_t total_steps;
+};
+
+int vf_anima_run_new(const VfAnimaRequest* req, void** out_run,
+                     char* error, size_t error_cap) noexcept;
+int vf_anima_run_step(void* run, VfAnimaRunStep* out_step,
+                      char* error, size_t error_cap) noexcept;
+uint8_t* vf_anima_run_take_rgb8(void* run, uint32_t* out_width, uint32_t* out_height,
+                                size_t* out_len, char* error, size_t error_cap) noexcept;
+void vf_anima_free_u8_buf(uint8_t* ptr) noexcept;
+int vf_anima_run_write_png(void* run, const char* output_path,
+                           char* error, size_t error_cap) noexcept;
+int vf_anima_run_receipt(const void* run, VfAnimaReceipt* out_receipt,
+                         char* error, size_t error_cap) noexcept;
+void vf_anima_run_free(void* run) noexcept;
+int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
+                      char* error, size_t error_cap) noexcept;
+
+} // extern "C"

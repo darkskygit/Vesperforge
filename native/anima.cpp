@@ -3,6 +3,7 @@
 // mflux-community/mflux@a2874f24d1 (MIT).
 
 #include "anima.hpp"
+#include "stream_sync.hpp"
 
 #include <mlx/compile.h>
 
@@ -766,12 +767,7 @@ std::string canonicalize_lora_target(std::string_view raw_target) {
 template <class T>
 using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
 
-void write_png_rgb8(const std::string& path, const Array& rgb8_hwc) {
-    const int h = rgb8_hwc.shape(0);
-    const int w = rgb8_hwc.shape(1);
-    const auto u8 = mx::contiguous(rgb8_hwc.dtype() == mx::uint8 ? rgb8_hwc : mx::astype(rgb8_hwc, mx::uint8));
-    mx::eval(u8);
-    const uint8_t* src = u8.data<uint8_t>();
+void write_png_rgb8_bytes(const std::string& path, const uint8_t* src, int h, int w) {
     const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
     std::vector<uint8_t> rgba(pixels * 4, 255);
     for (size_t i = 0; i < pixels; ++i) {
@@ -857,48 +853,492 @@ void write_error(char* error, size_t capacity, const char* msg) {
     }
 }
 
-struct NativeAnimaRequest {
-    const char* text_encoder;
-    const char* conditioner;
-    const char* transformer;
-    const char* vae;
-    const char* output;
-    const char* noise_file;
-    const char* dump_stages_dir;
-    const char* const* lora_paths;
-    const float* lora_scales;
-    size_t lora_count;
-    const uint32_t* pos_qwen_ids;
-    const int32_t* pos_qwen_mask;
-    size_t pos_qwen_len;
-    const uint32_t* pos_t5_ids;
-    const int32_t* pos_t5_mask;
-    size_t pos_t5_len;
-    const uint32_t* neg_qwen_ids;
-    const int32_t* neg_qwen_mask;
-    size_t neg_qwen_len;
-    const uint32_t* neg_t5_ids;
-    const int32_t* neg_t5_mask;
-    size_t neg_t5_len;
-    const float* sigmas;
-    size_t sigma_count;
-    const ErSde3StepCoeffs* er_sde_coeffs;
-    int32_t sampler_kind; // 0 = Euler, 1 = ErSde3
-    float cfg_scale;
-    int32_t width;
-    int32_t height;
-    uint64_t seed;
-};
+#if VF_ANIMA_HAS_SHARED_STAGES
+vf::image_text::Qwen3TextConfig load_qwen3_text_config(const std::filesystem::path& path) {
+    vf::image_text::Qwen3TextConfig qcfg{};
+    qcfg.apply_final_norm = true;
+    if (!std::filesystem::is_directory(path)) {
+        return qcfg;
+    }
+    const auto cfg_path = path / "config.json";
+    if (!std::filesystem::is_regular_file(cfg_path)) {
+        return qcfg;
+    }
+    std::ifstream in(cfg_path);
+    if (!in) {
+        return qcfg;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string json = ss.str();
+    if (auto v = find_json_int(json, "num_hidden_layers"); v && *v > 0) {
+        qcfg.num_layers = *v;
+    }
+    if (auto v = find_json_int(json, "hidden_size"); v && *v > 0) {
+        qcfg.hidden_size = *v;
+    }
+    if (auto v = find_json_int(json, "intermediate_size"); v && *v > 0) {
+        qcfg.ffn_size = *v;
+    }
+    if (auto v = find_json_int(json, "num_attention_heads"); v && *v > 0) {
+        qcfg.num_heads = *v;
+    }
+    if (auto v = find_json_int(json, "num_key_value_heads"); v && *v > 0) {
+        qcfg.num_kv_heads = *v;
+    }
+    if (auto v = find_json_int(json, "head_dim"); v && *v > 0) {
+        qcfg.head_dim = *v;
+    }
+    return qcfg;
+}
 
-struct NativeAnimaReceipt {
-    double total_seconds;
-    double encode_seconds;
-    double denoise_seconds;
-    double decode_seconds;
-    size_t steps;
-    int32_t dit_layers;
-    int32_t conditioner_layers;
+class AnimaRun {
+public:
+    enum class Stage {
+        EncodeText,
+        EncodeConditioner,
+        PrepareDit,
+        DenoiseStep,
+        DecodeVae,
+        Done,
+        Failed,
+    };
+
+    explicit AnimaRun(const VfAnimaRequest& req)
+        : text_encoder_(req.text_encoder),
+          conditioner_((req.conditioner && req.conditioner[0] != '\0') ? req.conditioner : req.transformer),
+          transformer_(req.transformer),
+          vae_(req.vae),
+          noise_file_(req.noise_file ? req.noise_file : ""),
+          dump_stages_dir_(req.dump_stages_dir ? req.dump_stages_dir : ""),
+          dump_(!dump_stages_dir_.empty()),
+          pos_qwen_ids_(req.pos_qwen_ids, req.pos_qwen_ids + req.pos_qwen_len),
+          pos_qwen_mask_(req.pos_qwen_mask, req.pos_qwen_mask + req.pos_qwen_len),
+          pos_t5_ids_(req.pos_t5_ids, req.pos_t5_ids + req.pos_t5_len),
+          pos_t5_mask_(req.pos_t5_mask, req.pos_t5_mask + req.pos_t5_len),
+          sigmas_(req.sigmas, req.sigmas + req.sigma_count),
+          num_steps_(req.sigma_count - 1),
+          sampler_kind_(req.sampler_kind),
+          cfg_scale_(req.cfg_scale),
+          use_cfg_(std::fabs(req.cfg_scale - 1.0f) > 1e-6f),
+          width_(req.width),
+          height_(req.height),
+          seed_(req.seed),
+          manage_cache_limit_(req.manage_cache_limit) {
+        if (use_cfg_) {
+            neg_qwen_ids_.assign(req.neg_qwen_ids, req.neg_qwen_ids + req.neg_qwen_len);
+            neg_qwen_mask_.assign(req.neg_qwen_mask, req.neg_qwen_mask + req.neg_qwen_len);
+            neg_t5_ids_.assign(req.neg_t5_ids, req.neg_t5_ids + req.neg_t5_len);
+            neg_t5_mask_.assign(req.neg_t5_mask, req.neg_t5_mask + req.neg_t5_len);
+        }
+        if (sampler_kind_ == 1) {
+            er_sde_coeffs_.assign(req.er_sde_coeffs, req.er_sde_coeffs + num_steps_);
+        }
+        loras_.reserve(req.lora_count);
+        for (size_t i = 0; i < req.lora_count; ++i) {
+            loras_.push_back(LoraSpec{req.lora_paths[i], req.lora_scales[i]});
+        }
+        receipt_.steps = num_steps_;
+    }
+
+    ~AnimaRun() {
+        release_all();
+    }
+
+    AnimaRun(const AnimaRun&) = delete;
+    AnimaRun& operator=(const AnimaRun&) = delete;
+
+    void release_all() noexcept {
+        pos_qwen_.reset();
+        neg_qwen_.reset();
+        pos_cond_.reset();
+        neg_cond_.reset();
+        latents_.reset();
+        dit_weights_.reset();
+        dit_bypasses_.layers.clear();
+        pos_kv_.reset();
+        neg_kv_.reset();
+        rope_.reset();
+        prev_d1_.reset();
+        prev_d2_.reset();
+        stage_dump_.clear();
+        std::vector<uint8_t>{}.swap(rgb8_host_);
+        try {
+            vf::sync_current_thread_streams();
+        } catch (...) {}
+        try {
+            mx::clear_cache();
+        } catch (...) {}
+    }
+
+    VfAnimaRunStep step() {
+        using Clock = std::chrono::steady_clock;
+        mx::set_default_device(mx::Device::gpu);
+        if (stage_ == Stage::Done) {
+            return VfAnimaRunStep{VF_ANIMA_STAGE_DONE, true, num_steps_, num_steps_};
+        }
+        if (stage_ == Stage::Failed) {
+            throw std::runtime_error("Anima run already failed");
+        }
+        if (!started_) {
+            started_at_ = Clock::now();
+            started_ = true;
+        }
+
+        try {
+            switch (stage_) {
+            case Stage::EncodeText:
+                return run_encode_text();
+            case Stage::EncodeConditioner:
+                return run_encode_conditioner();
+            case Stage::PrepareDit:
+                return run_prepare_dit();
+            case Stage::DenoiseStep:
+                return run_denoise_step();
+            case Stage::DecodeVae:
+                return run_decode_vae();
+            case Stage::Done:
+                return VfAnimaRunStep{VF_ANIMA_STAGE_DONE, true, num_steps_, num_steps_};
+            case Stage::Failed:
+                throw std::runtime_error("Anima run already failed");
+            }
+        } catch (...) {
+            stage_ = Stage::Failed;
+            release_all();
+            throw;
+        }
+        return VfAnimaRunStep{VF_ANIMA_STAGE_DONE, true, num_steps_, num_steps_};
+    }
+
+    std::vector<uint8_t> take_rgb8(uint32_t& out_width, uint32_t& out_height) {
+        if (stage_ != Stage::Done || rgb8_host_.empty()) {
+            throw std::runtime_error("Anima run has no available RGB8 frame");
+        }
+        out_width = static_cast<uint32_t>(width_);
+        out_height = static_cast<uint32_t>(height_);
+        std::vector<uint8_t> out;
+        out.swap(rgb8_host_);
+        return out;
+    }
+
+    void write_png(const std::string& output_path) {
+        using Clock = std::chrono::steady_clock;
+        if (stage_ != Stage::Done || rgb8_host_.empty()) {
+            throw std::runtime_error("Anima run has no available RGB8 frame to write");
+        }
+        const auto t0 = Clock::now();
+        write_png_rgb8_bytes(output_path, rgb8_host_.data(), height_, width_);
+        const auto now = Clock::now();
+        receipt_.decode_seconds += std::chrono::duration<double>(now - t0).count();
+        if (started_) {
+            receipt_.total_seconds = std::chrono::duration<double>(now - started_at_).count();
+        }
+    }
+
+    const VfAnimaReceipt& receipt() const noexcept {
+        return receipt_;
+    }
+
+private:
+    VfAnimaRunStep run_encode_text() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        if (dump_) {
+            std::vector<int32_t> q_ids(pos_qwen_ids_.size());
+            for (size_t i = 0; i < pos_qwen_ids_.size(); ++i) {
+                q_ids[i] = static_cast<int32_t>(pos_qwen_ids_[i]);
+            }
+            std::vector<int32_t> t_ids(pos_t5_ids_.size());
+            for (size_t i = 0; i < pos_t5_ids_.size(); ++i) {
+                t_ids[i] = static_cast<int32_t>(pos_t5_ids_[i]);
+            }
+            stage_dump_.emplace("qwen_ids", Array(q_ids.data(), {static_cast<int>(pos_qwen_ids_.size())}, mx::int32));
+            stage_dump_.emplace("t5_ids", Array(t_ids.data(), {static_cast<int>(pos_t5_ids_.size())}, mx::int32));
+        }
+
+        {
+            const auto qcfg = load_qwen3_text_config(text_encoder_);
+            Weights qw = vf::image_text::load_qwen3_weights(
+                text_encoder_, qcfg.num_layers, qcfg.apply_final_norm);
+            pos_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, pos_qwen_ids_, qcfg));
+            if (use_cfg_) {
+                neg_qwen_.emplace(vf::image_text::encode_qwen3_text(qw, neg_qwen_ids_, qcfg));
+                mx::eval(*pos_qwen_, *neg_qwen_);
+            } else {
+                mx::eval(*pos_qwen_);
+            }
+        }
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+
+        if (dump_) {
+            stage_dump_.emplace("qwen_hidden", mx::astype(*pos_qwen_, mx::float32));
+        }
+        receipt_.encode_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        stage_ = Stage::EncodeConditioner;
+        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_TEXT, false, 0, num_steps_};
+    }
+
+    VfAnimaRunStep run_encode_conditioner() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        {
+            ConditionerConfig ccfg{};
+            Weights cw = load_conditioner_weights(conditioner_, ccfg);
+            receipt_.conditioner_layers = ccfg.num_layers;
+            AnimaLoraBypasses cond_bypasses;
+            for (const auto& lora : loras_) {
+                apply_lora_file(cw, lora.path, lora.scale, LoraDomain::LlmAdapter, &cond_bypasses);
+            }
+            const auto* cond_bp = cond_bypasses.empty() ? nullptr : &cond_bypasses;
+            pos_cond_.emplace(run_conditioner(
+                cw, *pos_qwen_, pos_qwen_mask_, pos_t5_ids_, pos_t5_mask_, ccfg, cond_bp));
+            if (use_cfg_) {
+                neg_cond_.emplace(run_conditioner(
+                    cw, *neg_qwen_, neg_qwen_mask_, neg_t5_ids_, neg_t5_mask_, ccfg, cond_bp));
+                mx::eval(*pos_cond_, *neg_cond_);
+            } else {
+                mx::eval(*pos_cond_);
+            }
+        }
+        pos_qwen_.reset();
+        neg_qwen_.reset();
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+
+        if (dump_) {
+            stage_dump_.emplace("conditioner_out", mx::astype(*pos_cond_, mx::float32));
+        }
+        receipt_.encode_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        stage_ = Stage::PrepareDit;
+        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_CONDITIONER, false, 0, num_steps_};
+    }
+
+    VfAnimaRunStep run_prepare_dit() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const int lat_h = height_ / 8;
+        const int lat_w = width_ / 8;
+        latents_.emplace(load_initial_noise(
+            noise_file_.empty() ? nullptr : noise_file_.c_str(), seed_, 16, lat_h, lat_w));
+        mx::eval(*latents_);
+        if (dump_) {
+            stage_dump_.emplace("initial_noise", *latents_);
+        }
+
+        dit_cfg_ = DitConfig{};
+        Weights dw = load_dit_weights(transformer_, dit_cfg_);
+        receipt_.dit_layers = dit_cfg_.num_layers;
+        dit_bypasses_.layers.clear();
+        for (const auto& lora : loras_) {
+            apply_lora_file(dw, lora.path, lora.scale, LoraDomain::Dit, &dit_bypasses_);
+        }
+        const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
+
+        const bool use_sink = anima_sink_enabled();
+        pos_kv_.emplace(precompute_cross_kv(dw, *pos_cond_, dit_cfg_, use_sink, dit_bp));
+        if (use_cfg_) {
+            neg_kv_.emplace(precompute_cross_kv(dw, *neg_cond_, dit_cfg_, use_sink, dit_bp));
+        }
+        pos_cond_.reset();
+        neg_cond_.reset();
+
+        rope_.emplace(build_3d_ntk_rope(lat_h / dit_cfg_.patch_h, lat_w / dit_cfg_.patch_w, dit_cfg_));
+        mx::eval(rope_->cos, rope_->sin);
+        dit_weights_.emplace(std::move(dw));
+        denoise_step_index_ = 0;
+        prev_d1_.reset();
+        prev_d2_.reset();
+
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+
+        receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        stage_ = Stage::DenoiseStep;
+        return VfAnimaRunStep{VF_ANIMA_STAGE_PREPARE_DIT, false, 0, num_steps_};
+    }
+
+    VfAnimaRunStep run_denoise_step() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const size_t k = denoise_step_index_;
+        const float sigma = sigmas_[k];
+        const float sigma_next = sigmas_[k + 1];
+        const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
+
+        Array vel(0.0f);
+        if (use_cfg_) {
+            auto [v_cond, v_uncond] = dit_forward_pair(
+                *dit_weights_, *latents_, *pos_kv_, *neg_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+            vel = v_uncond + Array(cfg_scale_, mx::float32) * (v_cond - v_uncond);
+        } else {
+            vel = dit_forward_step(
+                *dit_weights_, *latents_, *pos_kv_, *rope_, sigma, dit_cfg_, dit_bp);
+        }
+
+        if (sampler_kind_ == 1) {
+            const auto& step_coeffs = er_sde_coeffs_[k];
+            const Array d0 = *latents_ - Array(sigma, mx::float32) * vel;
+            std::optional<Array> step_noise;
+            if (step_coeffs.noise_scale > 0.0f) {
+                uint64_t z_seed = seed_ ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
+                z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
+                z_seed ^= (z_seed >> 31);
+                step_noise.emplace(
+                    mx::random::normal(latents_->shape(), mx::float32, mx::random::key(z_seed)));
+            }
+            *latents_ = er_sde3_step(*latents_, d0, prev_d1_, prev_d2_, step_coeffs, step_noise);
+            mx::eval(vel, d0, *latents_);
+            prev_d2_ = std::move(prev_d1_);
+            prev_d1_ = d0;
+        } else {
+            *latents_ = euler_step(*latents_, vel, sigma, sigma_next);
+            mx::eval(vel, *latents_);
+        }
+
+        if (dump_ && k == 0) {
+            stage_dump_.emplace("step_0_velocity", vel);
+        }
+
+        ++denoise_step_index_;
+        if (denoise_step_index_ == num_steps_) {
+            dit_weights_.reset();
+            dit_bypasses_.layers.clear();
+            pos_kv_.reset();
+            neg_kv_.reset();
+            rope_.reset();
+            prev_d1_.reset();
+            prev_d2_.reset();
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+            if (dump_) {
+                stage_dump_.emplace("final_latent", *latents_);
+            }
+            stage_ = Stage::DecodeVae;
+        }
+
+        receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        return VfAnimaRunStep{VF_ANIMA_STAGE_DENOISE_STEP, false, k, num_steps_};
+    }
+
+    VfAnimaRunStep run_decode_vae() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        {
+            std::unique_ptr<vf::moss::MossCacheLimit> cache_limit;
+            if (manage_cache_limit_) {
+                cache_limit = std::make_unique<vf::moss::MossCacheLimit>(size_t{512} << 20);
+            }
+            vf::image_vae16::Qwen16VaeConfig vcfg{};
+            // Decode up to 1M pixels untiled for global mid-block attention parity.
+            // Enable 256px tiled decoding for larger images.
+            const int64_t pixel_count = static_cast<int64_t>(width_) * static_cast<int64_t>(height_);
+            vcfg.tile_size = (pixel_count <= 1024LL * 1024LL) ? 0 : 256;
+            vcfg.tile_overlap = 64;
+            vcfg.latents_mean = {
+                -0.7571f, -0.7089f, -0.9113f, 0.1075f,
+                -0.1745f,  0.9653f, -0.1517f, 1.5508f,
+                 0.4134f, -0.0715f,  0.5517f, -0.3632f,
+                -0.1922f, -0.9497f,  0.2503f, -0.2921f,
+            };
+            vcfg.latents_std = {
+                2.8184f, 1.4541f, 2.3275f, 2.6558f,
+                1.2196f, 1.7708f, 2.6052f, 2.0743f,
+                3.2687f, 2.1526f, 2.8652f, 1.5579f,
+                1.6382f, 1.1253f, 2.8251f, 1.9160f,
+            };
+            auto vae = vf::image_vae16::load_qwen16_vae(vae_, vcfg);
+            const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, *latents_);
+            const auto x32 = decoded_nchw.dtype() == mx::float32
+                                 ? decoded_nchw
+                                 : mx::astype(decoded_nchw, mx::float32);
+            const auto rgb_hwc = mx::clip(
+                (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f,
+                Array(0.0f), Array(1.0f));
+            const Array rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
+            if (dump_) {
+                mx::eval(rgb_hwc, rgb8);
+                stage_dump_.emplace("vae_rgb", rgb_hwc);
+            } else {
+                mx::eval(rgb8);
+            }
+            const size_t expected_bytes =
+                static_cast<size_t>(width_) * static_cast<size_t>(height_) * 3;
+            if (rgb8.ndim() != 3 || rgb8.shape(0) != height_ || rgb8.shape(1) != width_ ||
+                rgb8.shape(2) != 3 || rgb8.size() != expected_bytes) {
+                throw std::runtime_error("Anima VAE RGB8 shape mismatch");
+            }
+            const uint8_t* src = rgb8.data<uint8_t>();
+            rgb8_host_.assign(src, src + expected_bytes);
+        }
+        latents_.reset();
+        if (dump_) {
+            std::filesystem::create_directories(dump_stages_dir_);
+            mx::save_safetensors((dump_stages_dir_ / "anima_stages.safetensors").string(), stage_dump_);
+            stage_dump_.clear();
+        }
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+
+        const auto now = Clock::now();
+        receipt_.decode_seconds += std::chrono::duration<double>(now - t0).count();
+        receipt_.total_seconds = std::chrono::duration<double>(now - started_at_).count();
+        stage_ = Stage::Done;
+        return VfAnimaRunStep{VF_ANIMA_STAGE_DECODE_VAE, true, num_steps_, num_steps_};
+    }
+
+    std::filesystem::path text_encoder_;
+    std::filesystem::path conditioner_;
+    std::filesystem::path transformer_;
+    std::filesystem::path vae_;
+    std::string noise_file_;
+    std::filesystem::path dump_stages_dir_;
+    bool dump_ = false;
+    std::vector<LoraSpec> loras_;
+
+    std::vector<uint32_t> pos_qwen_ids_;
+    std::vector<int32_t> pos_qwen_mask_;
+    std::vector<uint32_t> pos_t5_ids_;
+    std::vector<int32_t> pos_t5_mask_;
+    std::vector<uint32_t> neg_qwen_ids_;
+    std::vector<int32_t> neg_qwen_mask_;
+    std::vector<uint32_t> neg_t5_ids_;
+    std::vector<int32_t> neg_t5_mask_;
+    std::vector<float> sigmas_;
+    std::vector<ErSde3StepCoeffs> er_sde_coeffs_;
+    size_t num_steps_ = 0;
+    int32_t sampler_kind_ = 0;
+    float cfg_scale_ = 1.0f;
+    bool use_cfg_ = false;
+    int32_t width_ = 0;
+    int32_t height_ = 0;
+    uint64_t seed_ = 0;
+    bool manage_cache_limit_ = false;
+
+    Stage stage_ = Stage::EncodeText;
+    size_t denoise_step_index_ = 0;
+    bool started_ = false;
+    std::chrono::steady_clock::time_point started_at_{};
+    VfAnimaReceipt receipt_{};
+
+    std::optional<Array> pos_qwen_;
+    std::optional<Array> neg_qwen_;
+    std::optional<Array> pos_cond_;
+    std::optional<Array> neg_cond_;
+    std::optional<Array> latents_;
+    DitConfig dit_cfg_{};
+    std::optional<Weights> dit_weights_;
+    AnimaLoraBypasses dit_bypasses_;
+    std::optional<CrossKvCache> pos_kv_;
+    std::optional<CrossKvCache> neg_kv_;
+    std::optional<Rope3DTable> rope_;
+    std::optional<Array> prev_d1_;
+    std::optional<Array> prev_d2_;
+    std::unordered_map<std::string, Array> stage_dump_;
+    std::vector<uint8_t> rgb8_host_;
 };
+#endif
 
 } // namespace
 
@@ -1578,9 +2018,230 @@ Array er_sde3_step(const Array& x, const Array& d0,
 
 } // namespace vf::anima
 
+extern "C" int vf_anima_run_new(const VfAnimaRequest* req, void** out_run,
+                                char* error, size_t error_cap) noexcept {
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)req;
+    if (out_run) *out_run = nullptr;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return -1;
+#else
+    if (out_run) *out_run = nullptr;
+    try {
+        if (!req || !out_run) {
+            write_error(error, error_cap, "Null request or output handle pointer");
+            return -1;
+        }
+        if (!req->text_encoder || req->text_encoder[0] == '\0' ||
+            !req->transformer || req->transformer[0] == '\0' ||
+            !req->vae || req->vae[0] == '\0') {
+            write_error(error, error_cap, "Anima requires text_encoder, transformer, and vae paths");
+            return -1;
+        }
+        if (req->width < 16 || req->width > 4096 || req->height < 16 || req->height > 4096 ||
+            req->width % 16 != 0 || req->height % 16 != 0) {
+            write_error(error, error_cap, "Anima width and height must be multiples of 16 from 16 to 4096");
+            return -1;
+        }
+        if (!req->sigmas || req->sigma_count < 2) {
+            write_error(error, error_cap, "Anima requires at least 2 sigma values");
+            return -1;
+        }
+        for (size_t i = 0; i < req->sigma_count; ++i) {
+            if (!std::isfinite(req->sigmas[i])) {
+                write_error(error, error_cap, "Anima sigma schedule contains nonfinite values");
+                return -1;
+            }
+        }
+        if (req->sampler_kind != 0 && req->sampler_kind != 1) {
+            write_error(error, error_cap, "Anima sampler_kind must be 0 (Euler) or 1 (ErSde3)");
+            return -1;
+        }
+        if (req->sampler_kind == 1 && !req->er_sde_coeffs) {
+            write_error(error, error_cap, "ER-SDE-3 sampler requires precomputed step coefficients");
+            return -1;
+        }
+        if (!std::isfinite(req->cfg_scale) || req->cfg_scale < 0.0f) {
+            write_error(error, error_cap, "Anima cfg_scale must be finite and non-negative");
+            return -1;
+        }
+        if (req->lora_count > 0) {
+            if (!req->lora_paths || !req->lora_scales) {
+                write_error(error, error_cap, "Anima lora_paths and lora_scales must be non-null");
+                return -1;
+            }
+            for (size_t i = 0; i < req->lora_count; ++i) {
+                if (!req->lora_paths[i] || req->lora_paths[i][0] == '\0') {
+                    write_error(error, error_cap, "Anima lora_paths entry must be non-empty");
+                    return -1;
+                }
+            }
+        }
+        if (!req->pos_qwen_ids || !req->pos_qwen_mask || req->pos_qwen_len == 0 ||
+            !req->pos_t5_ids || !req->pos_t5_mask || req->pos_t5_len == 0) {
+            write_error(error, error_cap, "Anima requires non-empty positive Qwen and T5 token sequences");
+            return -1;
+        }
+        const bool use_cfg = std::fabs(req->cfg_scale - 1.0f) > 1e-6f;
+        if (use_cfg && (!req->neg_qwen_ids || !req->neg_qwen_mask || req->neg_qwen_len == 0 ||
+                        !req->neg_t5_ids || !req->neg_t5_mask || req->neg_t5_len == 0)) {
+            write_error(error, error_cap, "Anima CFG != 1.0 requires non-empty negative token sequences");
+            return -1;
+        }
+
+        auto run = std::make_unique<AnimaRun>(*req);
+        *out_run = run.release();
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception creating Anima run");
+        return -1;
+    }
+#endif
+}
+
+extern "C" int vf_anima_run_step(void* run, VfAnimaRunStep* out_step,
+                                 char* error, size_t error_cap) noexcept {
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)run;
+    (void)out_step;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return -1;
+#else
+    try {
+        if (!run) {
+            write_error(error, error_cap, "Null Anima run handle");
+            return -1;
+        }
+        auto* r = static_cast<AnimaRun*>(run);
+        const VfAnimaRunStep step = r->step();
+        if (out_step) {
+            *out_step = step;
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception stepping Anima run");
+        return -1;
+    }
+#endif
+}
+
+extern "C" uint8_t* vf_anima_run_take_rgb8(void* run, uint32_t* out_width, uint32_t* out_height,
+                                           size_t* out_len, char* error, size_t error_cap) noexcept {
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)run;
+    (void)out_width;
+    (void)out_height;
+    (void)out_len;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return nullptr;
+#else
+    try {
+        if (!run) {
+            write_error(error, error_cap, "Null Anima run handle");
+            return nullptr;
+        }
+        auto* r = static_cast<AnimaRun*>(run);
+        uint32_t w = 0;
+        uint32_t h = 0;
+        auto bytes = r->take_rgb8(w, h);
+        auto buf = std::make_unique<uint8_t[]>(bytes.size());
+        if (!bytes.empty()) {
+            std::memcpy(buf.get(), bytes.data(), bytes.size());
+        }
+        if (out_width) *out_width = w;
+        if (out_height) *out_height = h;
+        if (out_len) *out_len = bytes.size();
+        return buf.release();
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return nullptr;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception reading Anima RGB8 frame");
+        return nullptr;
+    }
+#endif
+}
+
+extern "C" void vf_anima_free_u8_buf(uint8_t* ptr) noexcept {
+    delete[] ptr;
+}
+
+extern "C" int vf_anima_run_write_png(void* run, const char* output_path,
+                                      char* error, size_t error_cap) noexcept {
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)run;
+    (void)output_path;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return -1;
+#else
+    try {
+        if (!run || !output_path || output_path[0] == '\0') {
+            write_error(error, error_cap, "Null Anima run handle or empty output path");
+            return -1;
+        }
+        static_cast<AnimaRun*>(run)->write_png(output_path);
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception writing Anima PNG");
+        return -1;
+    }
+#endif
+}
+
+extern "C" int vf_anima_run_receipt(const void* run, VfAnimaReceipt* out_receipt,
+                                    char* error, size_t error_cap) noexcept {
+    using namespace vf::anima;
+#if !VF_ANIMA_HAS_SHARED_STAGES
+    (void)run;
+    (void)out_receipt;
+    write_error(error, error_cap,
+                "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
+    return -1;
+#else
+    try {
+        if (!run || !out_receipt) {
+            write_error(error, error_cap, "Null Anima run handle or receipt pointer");
+            return -1;
+        }
+        *out_receipt = static_cast<const AnimaRun*>(run)->receipt();
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown non-standard exception reading Anima receipt");
+        return -1;
+    }
+#endif
+}
+
+extern "C" void vf_anima_run_free(void* run) noexcept {
+#if VF_ANIMA_HAS_SHARED_STAGES
+    delete static_cast<vf::anima::AnimaRun*>(run);
+#else
+    (void)run;
+#endif
+}
+
 extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
                                  char* error, size_t error_cap) noexcept {
-    using namespace vf;
     using namespace vf::anima;
 #if !VF_ANIMA_HAS_SHARED_STAGES
     (void)req_ptr;
@@ -1589,266 +2250,36 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
                 "Anima full pipeline requires image_text_encoder.hpp and image_vae_qwen16.hpp");
     return -1;
 #else
-    try {
-        if (!req_ptr || !receipt_ptr) {
-            write_error(error, error_cap, "Null request or receipt pointer");
-            return -1;
-        }
-        mx::set_default_device(mx::Device::gpu);
-        const auto& req = *static_cast<const NativeAnimaRequest*>(req_ptr);
-        auto& receipt = *static_cast<NativeAnimaReceipt*>(receipt_ptr);
-        receipt = NativeAnimaReceipt{};
-
-        if (req.width < 16 || req.width > 4096 || req.height < 16 || req.height > 4096 ||
-            req.width % 16 != 0 || req.height % 16 != 0) {
-            write_error(error, error_cap, "Anima width and height must be multiples of 16 from 16 to 4096");
-            return -1;
-        }
-        if (!req.sigmas || req.sigma_count < 2) {
-            write_error(error, error_cap, "Anima requires at least 2 sigma values");
-            return -1;
-        }
-        for (size_t i = 0; i < req.sigma_count; ++i) {
-            if (!std::isfinite(req.sigmas[i])) {
-                write_error(error, error_cap, "Anima sigma schedule contains nonfinite values");
-                return -1;
-            }
-        }
-        if (req.sampler_kind == 1 && !req.er_sde_coeffs) {
-            write_error(error, error_cap, "ER-SDE-3 sampler requires precomputed step coefficients");
-            return -1;
-        }
-        if (!req.pos_qwen_ids || !req.pos_qwen_mask || req.pos_qwen_len == 0 ||
-            !req.pos_t5_ids || !req.pos_t5_mask || req.pos_t5_len == 0) {
-            write_error(error, error_cap, "Anima requires non-empty positive Qwen and T5 token sequences");
-            return -1;
-        }
-        const bool use_cfg = std::fabs(req.cfg_scale - 1.0f) > 1e-6f;
-        if (use_cfg && (!req.neg_qwen_ids || !req.neg_qwen_mask || req.neg_qwen_len == 0 ||
-                        !req.neg_t5_ids || !req.neg_t5_mask || req.neg_t5_len == 0)) {
-            write_error(error, error_cap, "Anima CFG != 1.0 requires non-empty negative token sequences");
-            return -1;
-        }
-
-        const auto t_total_start = std::chrono::steady_clock::now();
-        const bool dump = req.dump_stages_dir && req.dump_stages_dir[0] != '\0';
-        std::unordered_map<std::string, Array> stage_dump;
-
-        if (dump) {
-            std::vector<int32_t> q_ids(req.pos_qwen_len);
-            for (size_t i = 0; i < req.pos_qwen_len; ++i) q_ids[i] = static_cast<int32_t>(req.pos_qwen_ids[i]);
-            std::vector<int32_t> t_ids(req.pos_t5_len);
-            for (size_t i = 0; i < req.pos_t5_len; ++i) t_ids[i] = static_cast<int32_t>(req.pos_t5_ids[i]);
-            stage_dump.emplace("qwen_ids", Array(q_ids.data(), {static_cast<int>(req.pos_qwen_len)}, mx::int32));
-            stage_dump.emplace("t5_ids", Array(t_ids.data(), {static_cast<int>(req.pos_t5_len)}, mx::int32));
-        }
-
-        // Stage 1: Qwen3-0.6B (native checkpoint dtype) + AnimaTextConditioner (FP32) -> unload + fence + clear_cache
-        const auto t_enc_start = std::chrono::steady_clock::now();
-        Array pos_cond(0.0f);
-        Array neg_cond(0.0f);
-        {
-            Array pos_qwen(0.0f);
-            Array neg_qwen(0.0f);
-            {
-                vf::image_text::Qwen3TextConfig qcfg{};
-                qcfg.apply_final_norm = true;
-                Weights qw = vf::image_text::load_qwen3_weights(
-                    req.text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
-                pos_qwen = vf::image_text::encode_qwen3_text(
-                    qw, std::span<const uint32_t>(req.pos_qwen_ids, req.pos_qwen_len), qcfg);
-                if (use_cfg) {
-                    neg_qwen = vf::image_text::encode_qwen3_text(
-                        qw, std::span<const uint32_t>(req.neg_qwen_ids, req.neg_qwen_len), qcfg);
-                    mx::eval(pos_qwen, neg_qwen);
-                } else {
-                    mx::eval(pos_qwen);
-                }
-            }
-            mx::synchronize();
-            mx::clear_cache();
-
-            if (dump) {
-                stage_dump.emplace("qwen_hidden", mx::astype(pos_qwen, mx::float32));
-            }
-
-            const std::filesystem::path cond_path =
-                (req.conditioner && req.conditioner[0] != '\0') ? req.conditioner : req.transformer;
-            ConditionerConfig ccfg{};
-            Weights cw = load_conditioner_weights(cond_path, ccfg);
-            receipt.conditioner_layers = ccfg.num_layers;
-            AnimaLoraBypasses cond_bypasses;
-            for (size_t i = 0; i < req.lora_count; ++i) {
-                apply_lora_file(cw, req.lora_paths[i], req.lora_scales[i],
-                                LoraDomain::LlmAdapter, &cond_bypasses);
-            }
-            const auto* cond_bp = cond_bypasses.empty() ? nullptr : &cond_bypasses;
-            pos_cond = run_conditioner(
-                cw, pos_qwen,
-                std::span<const int32_t>(req.pos_qwen_mask, req.pos_qwen_len),
-                std::span<const uint32_t>(req.pos_t5_ids, req.pos_t5_len),
-                std::span<const int32_t>(req.pos_t5_mask, req.pos_t5_len),
-                ccfg, cond_bp);
-            if (use_cfg) {
-                neg_cond = run_conditioner(
-                    cw, neg_qwen,
-                    std::span<const int32_t>(req.neg_qwen_mask, req.neg_qwen_len),
-                    std::span<const uint32_t>(req.neg_t5_ids, req.neg_t5_len),
-                    std::span<const int32_t>(req.neg_t5_mask, req.neg_t5_len),
-                    ccfg, cond_bp);
-                mx::eval(pos_cond, neg_cond);
-            } else {
-                mx::eval(pos_cond);
-            }
-        }
-        mx::synchronize();
-        mx::clear_cache();
-        receipt.encode_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_enc_start).count();
-        if (dump) {
-            stage_dump.emplace("conditioner_out", mx::astype(pos_cond, mx::float32));
-        }
-
-        // Stage 2: CosmosTransformer3DModel -> unload + fence + clear_cache
-        const auto t_denoise_start = std::chrono::steady_clock::now();
-        const int lat_h = req.height / 8;
-        const int lat_w = req.width / 8;
-        const size_t num_steps = req.sigma_count - 1;
-        receipt.steps = num_steps;
-
-        Array latents = load_initial_noise(req.noise_file, req.seed, 16, lat_h, lat_w);
-        mx::eval(latents);
-        if (dump) {
-            stage_dump.emplace("initial_noise", latents);
-        }
-
-        {
-            DitConfig dcfg{};
-            Weights dw = load_dit_weights(req.transformer, dcfg);
-            receipt.dit_layers = dcfg.num_layers;
-            AnimaLoraBypasses dit_bypasses;
-            for (size_t i = 0; i < req.lora_count; ++i) {
-                apply_lora_file(dw, req.lora_paths[i], req.lora_scales[i],
-                                LoraDomain::Dit, &dit_bypasses);
-            }
-            const auto* dit_bp = dit_bypasses.empty() ? nullptr : &dit_bypasses;
-
-            const bool use_sink = anima_sink_enabled();
-            const auto pos_kv = precompute_cross_kv(dw, pos_cond, dcfg, use_sink, dit_bp);
-            std::optional<CrossKvCache> neg_kv;
-            if (use_cfg) {
-                neg_kv = precompute_cross_kv(dw, neg_cond, dcfg, use_sink, dit_bp);
-            }
-            const auto rope = build_3d_ntk_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
-
-            std::optional<Array> prev_d1;
-            std::optional<Array> prev_d2;
-            for (size_t k = 0; k < num_steps; ++k) {
-                const float sigma = req.sigmas[k];
-                const float sigma_next = req.sigmas[k + 1];
-                Array vel(0.0f);
-                if (use_cfg) {
-                    auto [v_cond, v_uncond] = dit_forward_pair(
-                        dw, latents, pos_kv, *neg_kv, rope, sigma, dcfg, dit_bp);
-                    vel = v_uncond + Array(req.cfg_scale, mx::float32) * (v_cond - v_uncond);
-                } else {
-                    vel = dit_forward_step(dw, latents, pos_kv, rope, sigma, dcfg, dit_bp);
-                }
-
-                if (req.sampler_kind == 1) {
-                    const auto& step_coeffs = req.er_sde_coeffs[k];
-                    const Array d0 = latents - Array(sigma, mx::float32) * vel;
-                    std::optional<Array> step_noise;
-                    if (step_coeffs.noise_scale > 0.0f) {
-                        uint64_t z_seed = req.seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
-                        z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                        z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
-                        z_seed ^= (z_seed >> 31);
-                        step_noise.emplace(
-                            mx::random::normal(latents.shape(), mx::float32, mx::random::key(z_seed)));
-                    }
-                    latents = er_sde3_step(latents, d0, prev_d1, prev_d2, step_coeffs, step_noise);
-                    mx::eval(vel, d0, latents);
-                    prev_d2 = std::move(prev_d1);
-                    prev_d1 = d0;
-                } else {
-                    latents = euler_step(latents, vel, sigma, sigma_next);
-                    mx::eval(vel, latents);
-                }
-
-                if (dump && k == 0) {
-                    stage_dump.emplace("step_0_velocity", vel);
-                }
-            }
-        }
-        mx::synchronize();
-        mx::clear_cache();
-        receipt.denoise_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_denoise_start).count();
-        if (dump) {
-            stage_dump.emplace("final_latent", latents);
-        }
-
-        // Stage 3: z16 QwenImage VAE -> RGB8 PNG -> unload + fence + clear_cache
-        const auto t_dec_start = std::chrono::steady_clock::now();
-        Array rgb8(0.0f);
-        {
-            const vf::moss::MossCacheLimit cache_limit(size_t{512} << 20);
-            vf::image_vae16::Qwen16VaeConfig vcfg{};
-            // Decode up to 1M pixels untiled for global mid-block attention parity.
-            // Enable 256px tiled decoding for larger images.
-            const int64_t pixel_count = static_cast<int64_t>(req.width) * static_cast<int64_t>(req.height);
-            vcfg.tile_size = (pixel_count <= 1024LL * 1024LL) ? 0 : 256;
-            vcfg.tile_overlap = 64;
-            vcfg.latents_mean = {
-                -0.7571f, -0.7089f, -0.9113f, 0.1075f,
-                -0.1745f,  0.9653f, -0.1517f, 1.5508f,
-                 0.4134f, -0.0715f,  0.5517f, -0.3632f,
-                -0.1922f, -0.9497f,  0.2503f, -0.2921f,
-            };
-            vcfg.latents_std = {
-                2.8184f, 1.4541f, 2.3275f, 2.6558f,
-                1.2196f, 1.7708f, 2.6052f, 2.0743f,
-                3.2687f, 2.1526f, 2.8652f, 1.5579f,
-                1.6382f, 1.1253f, 2.8251f, 1.9160f,
-            };
-            auto vae = vf::image_vae16::load_qwen16_vae(req.vae, vcfg);
-            const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, latents);
-            const auto x32 = decoded_nchw.dtype() == mx::float32
-                                 ? decoded_nchw
-                                 : mx::astype(decoded_nchw, mx::float32);
-            const auto rgb_hwc = mx::clip(
-                (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f,
-                Array(0.0f), Array(1.0f));
-            rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
-            if (dump) {
-                mx::eval(rgb_hwc, rgb8);
-                stage_dump.emplace("vae_rgb", rgb_hwc);
-            } else {
-                mx::eval(rgb8);
-            }
-        }
-        mx::synchronize();
-        mx::clear_cache();
-        write_png_rgb8(req.output, rgb8);
-        receipt.decode_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_dec_start).count();
-
-        if (dump) {
-            const std::filesystem::path dump_dir(req.dump_stages_dir);
-            std::filesystem::create_directories(dump_dir);
-            mx::save_safetensors((dump_dir / "anima_stages.safetensors").string(), stage_dump);
-        }
-
-        receipt.total_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_total_start).count();
-        return 0;
-    } catch (const std::exception& ex) {
-        write_error(error, error_cap, ex.what());
-        return -1;
-    } catch (...) {
-        write_error(error, error_cap, "Unknown non-standard exception in Anima");
+    if (!req_ptr || !receipt_ptr) {
+        write_error(error, error_cap, "Null request or receipt pointer");
         return -1;
     }
+    const auto& req = *static_cast<const VfAnimaRequest*>(req_ptr);
+    auto& receipt = *static_cast<VfAnimaReceipt*>(receipt_ptr);
+    receipt = VfAnimaReceipt{};
+    if (!req.output || req.output[0] == '\0') {
+        write_error(error, error_cap, "Anima synchronous generation requires an output path");
+        return -1;
+    }
+
+    void* raw_run = nullptr;
+    if (vf_anima_run_new(&req, &raw_run, error, error_cap) != 0) {
+        return -1;
+    }
+    std::unique_ptr<void, decltype(&vf_anima_run_free)> guard(raw_run, &vf_anima_run_free);
+
+    VfAnimaRunStep step{};
+    while (!step.done) {
+        if (vf_anima_run_step(guard.get(), &step, error, error_cap) != 0) {
+            return -1;
+        }
+    }
+    if (vf_anima_run_write_png(guard.get(), req.output, error, error_cap) != 0) {
+        return -1;
+    }
+    if (vf_anima_run_receipt(guard.get(), &receipt, error, error_cap) != 0) {
+        return -1;
+    }
+    return 0;
 #endif
 }
