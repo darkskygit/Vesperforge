@@ -10,6 +10,8 @@
 
 #include "bailing.hpp"
 
+#include <mlx/config.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -360,6 +362,7 @@ void test_alf_lb_unbiased_router() {
 }
 
 void test_kda_c16_wy_and_rs_replay() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     auto cfg = BailingV3Config::mini_air();
     std::mt19937 rng(404);
     auto kda = build_synth_kda(cfg, rng);
@@ -463,6 +466,7 @@ void test_mla_yarn_and_absorbed_prefill() {
 }
 
 void test_mla_multipage_streaming_online_softmax() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     auto cfg = BailingV3Config::mini_flash();
     cfg.num_heads = 4;
     cfg.kv_lora_rank = 64;

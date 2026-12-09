@@ -1,5 +1,7 @@
 #include "bailing.hpp"
 
+#include <mlx/config.h>
+
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -198,6 +200,7 @@ Array forward_prefill(const BailingModel& model,
 Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillLane> lanes,
                              vf::precision::Plan plan, bool full_logits) {
     vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     if (lanes.empty() || lanes.size() > 4) {
         throw std::invalid_argument("Bailing prefill needs one to four lanes");
     }
@@ -271,6 +274,7 @@ Array forward_decode_batch(const BailingModel& model,
                            std::span<const int32_t> tokens,
                            vf::precision::Plan plan) {
     vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     const int width = static_cast<int>(sessions.size());
     if (width <= 0 || width > 4 || static_cast<int>(tokens.size()) != width) {
         throw std::invalid_argument("forward_decode_batch requires 1..4 matching sessions and tokens");
@@ -318,6 +322,7 @@ MtpDraftResult forward_mtp_draft(const BailingModel& model,
                                  int position,
                                  vf::precision::Plan plan) {
     vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     if (!model.mtp) {
         throw std::invalid_argument("model has no NextN MTP layer");
     }
@@ -349,6 +354,7 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
                                    vf::precision::Plan plan,
                                    std::span<const uint32_t> stop_ids) {
     vf::precision::check(plan);
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     const int seq_len = static_cast<int>(tokens.size());
     if (seq_len < 2 || seq_len > 8) {
         throw std::invalid_argument("forward_mtp_verify supports 2..8 tokens");
