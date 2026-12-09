@@ -167,12 +167,12 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "1M", prefill: 5711.3, decode: 198.2, memory: 124.2, tg_active: 200.9, e2e: 730.9, ttft_min: 728.4, ttft_max: 728.4 },
     ],
     omlx: [
-      { ctx: "8K", prefill: 7604.6, decode: 110.3, memory: 36.4, tg_active: 216.9, e2e: null, ttft_min: null, ttft_max: 4.3 },
-      { ctx: "32K", prefill: 9155.6, decode: 105.4, memory: 41.3, tg_active: 202.1, e2e: null, ttft_min: null, ttft_max: 14.3 },
-      { ctx: "64K", prefill: 9165.9, decode: 95.3, memory: 46.5, tg_active: 184.1, e2e: null, ttft_min: null, ttft_max: 28.6 },
-      { ctx: "128K", prefill: 8896.8, decode: 78.7, memory: 55.6, tg_active: 152.0, e2e: null, ttft_min: null, ttft_max: 58.9 },
-      { ctx: "256K", prefill: 8215.7, decode: 57.9, memory: 74.1, tg_active: 110.2, e2e: null, ttft_min: null, ttft_max: 127.6 },
-      { ctx: "512K", prefill: 6993.2, decode: 36.9, memory: 118.5, tg_active: 68.7, e2e: null, ttft_min: null, ttft_max: 299.9 },
+      { ctx: "8K", prefill: 7604.6, decode: 110.3, memory: 36.4, tg_active: 216.9, e2e: 5.7, ttft_min: null, ttft_max: 4.3 },
+      { ctx: "32K", prefill: 9155.6, decode: 105.4, memory: 41.3, tg_active: 202.1, e2e: 15.9, ttft_min: null, ttft_max: 14.3 },
+      { ctx: "64K", prefill: 9165.9, decode: 95.3, memory: 46.5, tg_active: 184.1, e2e: 30.3, ttft_min: null, ttft_max: 28.6 },
+      { ctx: "128K", prefill: 8896.8, decode: 78.7, memory: 55.6, tg_active: 152.0, e2e: 61.0, ttft_min: null, ttft_max: 58.9 },
+      { ctx: "256K", prefill: 8215.7, decode: 57.9, memory: 74.1, tg_active: 110.2, e2e: 130.5, ttft_min: null, ttft_max: 127.6 },
+      { ctx: "512K", prefill: 6993.2, decode: 36.9, memory: 118.5, tg_active: 68.7, e2e: 304.7, ttft_min: null, ttft_max: 299.9 },
       { ctx: "1M", aborted: true },
     ],
     omlx_spec: [
@@ -248,12 +248,12 @@ const FLASH_ULTRA_SCALING = {
       { ctx: "1M", prefill: 3833.9, decode: 169.6, memory: 210.2, tg_active: 178.4, e2e: 1044.2, ttft_min: 1041.2, ttft_max: 1041.2 },
     ],
     omlx: [
-      { ctx: "8K", prefill: 3438.0, decode: 58.9, memory: 103.2, tg_active: 138.2, e2e: null, ttft_min: null, ttft_max: 9.5 },
-      { ctx: "32K", prefill: 4795.2, decode: 58.6, memory: 108.3, tg_active: 127.0, e2e: null, ttft_min: null, ttft_max: 27.3 },
-      { ctx: "64K", prefill: 4876.5, decode: 54.0, memory: 112.5, tg_active: 116.5, e2e: null, ttft_min: null, ttft_max: 53.8 },
-      { ctx: "128K", prefill: 4823.7, decode: 47.0, memory: 124.6, tg_active: 101.4, e2e: null, ttft_min: null, ttft_max: 108.7 },
-      { ctx: "256K", prefill: 4579.9, decode: 36.5, memory: 146.9, tg_active: 76.8, e2e: null, ttft_min: null, ttft_max: 229.0 },
-      { ctx: "512K", prefill: 4077.7, decode: 25.9, memory: 194.4, tg_active: 53.3, e2e: null, ttft_min: null, ttft_max: 514.3 },
+      { ctx: "8K", prefill: 3438.0, decode: 58.9, memory: 103.2, tg_active: 138.2, e2e: 11.5, ttft_min: null, ttft_max: 9.5 },
+      { ctx: "32K", prefill: 4795.2, decode: 58.6, memory: 108.3, tg_active: 127.0, e2e: 29.6, ttft_min: null, ttft_max: 27.3 },
+      { ctx: "64K", prefill: 4876.5, decode: 54.0, memory: 112.5, tg_active: 116.5, e2e: 56.3, ttft_min: null, ttft_max: 53.8 },
+      { ctx: "128K", prefill: 4823.7, decode: 47.0, memory: 124.6, tg_active: 101.4, e2e: 111.6, ttft_min: null, ttft_max: 108.7 },
+      { ctx: "256K", prefill: 4579.9, decode: 36.5, memory: 146.9, tg_active: 76.8, e2e: 232.9, ttft_min: null, ttft_max: 229.0 },
+      { ctx: "512K", prefill: 4077.7, decode: 25.9, memory: 194.4, tg_active: 53.3, e2e: 520.2, ttft_min: null, ttft_max: 514.3 },
       { ctx: "1M", aborted: true },
     ],
     omlx_spec: [
@@ -406,14 +406,14 @@ const INKLING2_ULTRA_SCALING = {
 const MOSS_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs an FP32 residual trunk with dynamically prescaled FP16 projections and staged unloading (16.0 to 43.9 GiB, saving 21% to 38% memory vs mflux across all five resolutions while leading in speed at 512×512 to 1024×1024 and tying at 1536×1536). mflux runs unscaled BF16 with the 9B text encoder resident (25.3 to 66.0 GiB). Single-image and four-image queue ComfyUI baselines (1024×1024) appear in the full table below.",
+  note: "Measured on 256 GB Apple M5 Ultra at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs native BF16 block projections with an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (16.0 to 43.9 GiB, leading mflux in speed by 7.4% to 12.7% while saving 21% to 38% memory across all five resolutions). mflux runs unscaled BF16 with the 9B text encoder resident (25.3 to 66.0 GiB). Single-image and four-image queue ComfyUI baselines (1024×1024) appear in the full table below.",
   1: {
     vf: [
-      { res: "512×512", seconds: 16.3, memory: 16.0 },
-      { res: "768×768", seconds: 34.7, memory: 16.0 },
-      { res: "1024×1024", seconds: 63.9, memory: 16.0 },
-      { res: "1536×1536", seconds: 177.8, memory: 31.6 },
-      { res: "2048×2048", seconds: 394.8, memory: 43.9 },
+      { res: "512×512", seconds: 17.2, memory: 16.0 },
+      { res: "768×768", seconds: 31.6, memory: 16.0 },
+      { res: "1024×1024", seconds: 58.4, memory: 16.0 },
+      { res: "1536×1536", seconds: 156.3, memory: 31.6 },
+      { res: "2048×2048", seconds: 357.3, memory: 43.9 },
     ],
     mflux: [
       { res: "512×512", seconds: 19.1, memory: 25.3 },

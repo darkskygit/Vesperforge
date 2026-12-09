@@ -32,12 +32,15 @@ canonical reference arithmetic everywhere.
   recurrent state in GPU registers across steps. Four 1M-token sessions run in
   `131.7 GiB` instead of aborting past `218 GiB`.
 - **Zero-padding interleaved prefill.** In `vesperforge-serve`, prompts of
-  different lengths pack into ragged cohorts without padding, schedule longest
-  remaining work first, and interleave chunk by chunk with active generation
-  with no sibling hold so a 1M-token prompt never stalls live streams. Offline
-  CLI `--streams` batch mode adds a bounded `sibling_converge` window (`4096`
-  or `8192` tokens, see `docs/runtime.md`) to align near-matched lanes into
-  shared decode steps.
+  different lengths pack into ragged cohorts without padding using fair
+  short-priority scheduling (`CohortOrder::Fair`, prioritizing prompts with
+  `<= 2048` remaining tokens for at most `3` consecutive steps before forcing
+  a long-prompt turn so short tails pack without stalling and long prompts
+  never starve), and interleave chunk by chunk with active generation with no
+  sibling hold. Offline CLI `--streams` batch mode keeps
+  `CohortOrder::LongestRemaining` with a bounded `sibling_converge` window
+  (`4096` or `8192` tokens, see `docs/runtime.md`) to align near-matched lanes
+  into shared decode steps.
 - **Zero double-residency memory management.** Large embedding and Engram PLE
   tables (SafeTensors and GGUF `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
   `Q8_0`) stay resident while memory headroom allows, and automatically stream
@@ -146,7 +149,9 @@ active `[first_token, last_token]` decode intervals (with steady-state
 batch wall time from admission to last token, `TTFT` is `min / max` time to
 first token (`n/a` when upstream receipts omitted per-stream first tokens), and
 memory is peak process physical footprint (`0.0 MiB` host swap delta across every
-Vesperforge cell). See [`docs/benchmarks.md`](docs/benchmarks.md) for
+Vesperforge cell). See [`docs/benchmarks.md`](docs/benchmarks.md) for the full
+[per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables)
+(with collapsed runtime commands and flags),
 continuous-batching tradeoffs, reproduction commands and full `8K` to `1M`
 scaling curves.
 
@@ -241,7 +246,7 @@ oMLX Lightning).
 
 | Host | Model | Format | Size | W | Runtime | s/image | Memory GiB |
 | --- | --- | --- | --- | --: | --- | --: | --: |
-| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 63.9 | 16.0 |
+| M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 58.4 | 16.0 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 64.8 | 25.6 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | ComfyUI | 90.1 | 33.0 |
 | M5 Ultra (256 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 4 | Vesperforge | 64.2 | 23.3 |
@@ -296,7 +301,7 @@ speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows ru
 (without a speculative head). On a GGUF checkpoint with a native speculative
 head (`Unsloth UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
 `69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.0` pre-allocates a static `186.6` to
-`186.7 GiB` pool at startup (`1M` memory cells were not separately probed). Full `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
+`186.7 GiB` pool at startup (`1M` memory cells were not separately probed). `MOSS-Image` on M5 Ultra runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` by `7.4%` to `12.7%` in speed and `21%` to `38%` in memory across `512×512` to `2048×2048` (the `W=4` queue row keeps its prior baseline). Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
 and reproduction steps live in [`docs/benchmarks.md`](docs/benchmarks.md) and
 interactively on [vesperforge.dev](https://vesperforge.dev/).
 
@@ -391,7 +396,7 @@ counts. Batch requests are text-only.
 
 | Flag | Values | Effect |
 | --- | --- | --- |
-| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs canonical exact kernels (`TF32`/`FP32` for `MOSS-Image`). `auto` enables ragged cohort prefill sharing, `AUTO_CERTIFIED` plans in `src/precision.rs`, the approved sparse QSA prefill attention kernel with bit-exact block selection, and single-copy prescaled `FP16` denoising for `MOSS-Image`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag, and while an exact request is active, new `auto` requests also run exact. |
+| `--precision` | `auto` (default), `exact`, `fast` | `exact` runs canonical exact kernels (`TF32`/`FP32` for `MOSS-Image`). `auto` enables ragged cohort prefill sharing, `AUTO_CERTIFIED` plans in `src/precision.rs`, the approved sparse QSA prefill attention kernel with bit-exact block selection, and native `BF16` block projections with an `FP32` residual trunk for `MOSS-Image`. `fast` allows any implemented lossy plan. A request's `"precision"` overrides the flag, and while an exact request is active, new `auto` requests also run exact. |
 | `--sentinel` | `off`, `shadow` (default), `active` | Watches each lane for non-finite logits, repeated-token loops and a broken output `"contract"` (`"json"` or `{"json_schema": …}`). `shadow` counts; `active` replays a lossy lane with the exact plan from its prompt frontier if nothing was streamed yet, otherwise marks it `fallback_recommended`. |
 | `--mtp` | | Draft and verify two tokens per trunk step (Qwen, Flash-Next, GLM). A single Flash-Next or Qwen4 MoE stream also verifies up to six tokens copied from a 6-gram history match anchored on the draft (`VESPERFORGE_COPY_DRAFT=0` turns this off). `--mtp-probe` reports the head's hit rate without using it. |
 | `--convert-target` | `auto` (default), `bf16`, `q8`, `oq4` | Layout of Hugging Face `FP8` and activation-order `GPTQ` weights. `auto` picks the widest layout whose weights fit in half of the host memory. `oq4` packs routed experts at `4-bit` and the other weights at `8-bit`. |
@@ -428,7 +433,8 @@ reads them and in [`docs/`](docs).
 automatically from `--model-root` or explicit component paths. A `MOSS-Image` root holds
 `DiffusionModels/moss_image_sft_bf16.safetensors`,
 `DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json`,
-`TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`. A
+`TextEncoders/qwen3.5_9b_bf16.safetensors` and `VAE/flux2-vae.safetensors`
+(or Diffusers compact `VAE/flux2-vae_small.safetensors` / `vae/diffusion_pytorch_model.safetensors`). A
 `MiniMax-H3-Image` root holds the official Diffusers `text_encoder/`,
 `transformer_diffusers/`, `vae_diffusers/` and `tokenizer/` directories and
 runs staged 6-step PDD inference with 256px tiled ViT-VAE decoding (tested at
@@ -447,8 +453,8 @@ A `Krea 2` root accepts either Diffusers directories or single-file /
 `--sampler euler|er_sde`, unified `--cfg >= 1.0` (mapped to Krea guidance
 `cfg - 1.0`), and `--lora path[:scale]` adapters. `--transformer`,
 `--text-encoder`, `--tokenizer`, `--t5-tokenizer` and `--vae` override single
-components. For `MOSS-Image`, `--precision auto` (default) uses single-copy
-prescaled `FP16` denoising (pass `--precision exact` for full `TF32`/`FP32`
+components. For `MOSS-Image`, `--precision auto` (default) uses native `BF16`
+block projections with an `FP32` residual trunk (pass `--precision exact` for full `TF32`/`FP32`
 weights), `--sampler euler` (default, 50 steps) keeps exact Euler integration,
 while `--sampler unipc` selects a UniPC-style
 second-order predictor-corrector (30 steps recommended, with trajectories that

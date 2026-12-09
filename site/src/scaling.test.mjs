@@ -419,6 +419,9 @@ test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em
         for (const p of pts) {
           if (!p || p.aborted || p.stalled) continue;
           if (p.tg_active != null) assert.ok(p.decode <= p.tg_active, `${mod.id} W=${w} ${id} ${p.ctx}: decode ${p.decode} > tg_active ${p.tg_active}`);
+          if (p.ttft_min != null && p.ttft_max != null) assert.ok(p.ttft_min <= p.ttft_max, `${mod.id} W=${w} ${id} ${p.ctx}: ttft_min ${p.ttft_min} > ttft_max ${p.ttft_max}`);
+          if (p.ttft_max != null && p.e2e != null) assert.ok(p.ttft_max <= p.e2e, `${mod.id} W=${w} ${id} ${p.ctx}: ttft_max ${p.ttft_max} > e2e ${p.e2e}`);
+          if (p.ttft_min != null && p.e2e != null) assert.ok(p.ttft_min <= p.e2e, `${mod.id} W=${w} ${id} ${p.ctx}: ttft_min ${p.ttft_min} > e2e ${p.e2e}`);
         }
       }
     }
