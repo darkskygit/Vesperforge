@@ -1,0 +1,607 @@
+// Synthetic parity and cancellation suite for stepped MiniMax-H3-Image RunHandle.
+//
+//   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_h3_run.cpp \
+//     native/h3_image.cpp native/h3_dit.cpp native/h3_qwen3vl.cpp native/h3_vae.cpp \
+//     native/image_projection.cpp native/image_text_encoder.cpp \
+//     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
+//     -framework Foundation -framework CoreFoundation -framework CoreGraphics \
+//     -framework ImageIO -lmlx -lobjc -o target/native_h3_run
+//   target/native_h3_run
+//
+// 1. Verifies stepped vf_h3_run_step + vf_h3_run_take_rgb8 matches synchronous
+//    end-to-end execution at max_abs_diff == 0 (0-pixel-diff), including the
+//    Diffusers * 255.0f truncation rounding boundary.
+// 2. Verifies mid-run cancellation via vf_h3_run_free after EncodeText,
+//    PrepareDit, and DenoiseStep(0) leaves zero MLX active and cache memory.
+
+#include "h3_image.hpp"
+#include "stream_sync.hpp"
+
+#include <mlx/memory.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::h3;
+
+int failures = 0;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        ++failures;
+        std::printf("FAIL %s\n", what);
+    } else {
+        std::printf("PASS %s\n", what);
+    }
+}
+
+constexpr std::array<float, 7> kPddSigmas = {
+    1.0f,
+    0.9675236940383911f,
+    0.8875485062599182f,
+    0.75f,
+    0.5327739119529724f,
+    0.23200887441635132f,
+    0.0f,
+};
+
+Array synth_bf16(mx::Shape shape, uint32_t seed, float scale = 0.04f) {
+    return mx::astype(
+        mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed)),
+        mx::bfloat16);
+}
+
+Array synth_f32(mx::Shape shape, uint32_t seed, float scale = 0.04f) {
+    return mx::random::normal(shape, mx::float32, 0.0f, scale, mx::random::key(seed));
+}
+
+Array synth_norm_bf16(int dim, uint32_t seed) {
+    return mx::astype(1.0f + synth_f32({dim}, seed, 0.05f), mx::bfloat16);
+}
+
+std::unordered_map<std::string, Array> build_qwen_tensors(const Qwen3VlConfig& cfg, int vocab) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t seed = 100;
+    const std::string root = "model.language_model.";
+    m.emplace(root + "embed_tokens.weight", synth_bf16({vocab, cfg.hidden_size}, seed++, 0.1f));
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string l = root + "layers." + std::to_string(i);
+        m.emplace(l + ".input_layernorm.weight", synth_norm_bf16(cfg.hidden_size, seed++));
+        m.emplace(l + ".self_attn.q_proj.weight",
+                  synth_bf16({cfg.num_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+        m.emplace(l + ".self_attn.k_proj.weight",
+                  synth_bf16({cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+        m.emplace(l + ".self_attn.v_proj.weight",
+                  synth_bf16({cfg.num_kv_heads * cfg.head_dim, cfg.hidden_size}, seed++));
+        m.emplace(l + ".self_attn.o_proj.weight",
+                  synth_bf16({cfg.hidden_size, cfg.num_heads * cfg.head_dim}, seed++));
+        m.emplace(l + ".self_attn.q_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(l + ".self_attn.k_norm.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(l + ".post_attention_layernorm.weight", synth_norm_bf16(cfg.hidden_size, seed++));
+        m.emplace(l + ".mlp.gate_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, seed++));
+        m.emplace(l + ".mlp.up_proj.weight", synth_bf16({cfg.ffn_size, cfg.hidden_size}, seed++));
+        m.emplace(l + ".mlp.down_proj.weight", synth_bf16({cfg.hidden_size, cfg.ffn_size}, seed++));
+    }
+    return m;
+}
+
+std::unordered_map<std::string, Array> build_dit_tensors(const H3DitConfig& cfg) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t seed = 500;
+    const int d = cfg.hidden_size;
+    const int inner = cfg.num_heads * cfg.head_dim;
+    const int patch_dim = cfg.latent_channels * cfg.patch_size * cfg.patch_size;
+
+    m.emplace("proj_in.weight", synth_f32({d, patch_dim}, seed++));
+    m.emplace("proj_in.bias", synth_f32({d}, seed++, 0.01f));
+    m.emplace("context_embedder.weight", synth_bf16({d, cfg.text_dim}, seed++));
+    m.emplace("context_embedder.bias", synth_bf16({d}, seed++, 0.01f));
+    m.emplace("time_embedder.linear_1.weight", synth_f32({cfg.time_hidden_dim, cfg.time_freq_dim}, seed++));
+    m.emplace("time_embedder.linear_1.bias", synth_f32({cfg.time_hidden_dim}, seed++, 0.01f));
+    m.emplace("time_embedder.linear_2.weight", synth_f32({cfg.time_embed_dim, cfg.time_hidden_dim}, seed++));
+    m.emplace("time_embedder.linear_2.bias", synth_f32({cfg.time_embed_dim}, seed++, 0.01f));
+
+    auto add_attn_ff = [&](const std::string& p) {
+        m.emplace(p + ".norm1.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".attn.to_q.weight", synth_bf16({inner, d}, seed++));
+        m.emplace(p + ".attn.to_k.weight", synth_bf16({inner, d}, seed++));
+        m.emplace(p + ".attn.to_v.weight", synth_bf16({inner, d}, seed++));
+        m.emplace(p + ".attn.norm_q.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.norm_k.weight", synth_norm_bf16(cfg.head_dim, seed++));
+        m.emplace(p + ".attn.to_out.0.weight", synth_bf16({d, inner}, seed++));
+        m.emplace(p + ".norm2.weight", synth_norm_bf16(d, seed++));
+        m.emplace(p + ".ff.net.0.proj.weight", synth_bf16({2 * cfg.ffn_size, d}, seed++));
+        m.emplace(p + ".ff.net.2.weight", synth_bf16({d, cfg.ffn_size}, seed++));
+    };
+
+    for (int i = 0; i < cfg.num_refiner_layers; ++i) {
+        add_attn_ff("token_refiner.refiner_blocks." + std::to_string(i));
+    }
+    m.emplace("token_refiner.final_norm.weight", synth_norm_bf16(d, seed++));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string blk = "transformer_blocks." + std::to_string(i);
+        add_attn_ff(blk);
+        m.emplace(blk + ".adaln_proj.linear.weight", synth_bf16({3 * 6 * d, cfg.time_embed_dim}, seed++));
+        m.emplace(blk + ".adaln_proj.linear.bias", synth_bf16({3 * 6 * d}, seed++, 0.01f));
+    }
+
+    m.emplace("norm_out.norm.weight", synth_norm_bf16(d, seed++));
+    m.emplace("norm_out.linear.weight", synth_bf16({2 * d, cfg.time_embed_dim}, seed++));
+    m.emplace("norm_out.linear.bias", synth_bf16({2 * d}, seed++, 0.01f));
+
+    for (int k = 0; k < cfg.num_pdd_heads; ++k) {
+        const std::string hp = "pdd_proj_out." + std::to_string(k);
+        m.emplace(hp + ".weight", synth_f32({patch_dim, d}, seed++));
+        m.emplace(hp + ".bias", synth_f32({patch_dim}, seed++, 0.02f));
+    }
+    return m;
+}
+
+std::unordered_map<std::string, Array> build_vae_tensors(const H3VaeConfig& cfg) {
+    std::unordered_map<std::string, Array> m;
+    uint32_t seed = 1200;
+    const int d = cfg.hidden_size;
+    const int ffn_inner = d * cfg.ffn_mult;
+    const int out_dim = 3 * cfg.patch_pixels * cfg.patch_pixels;
+
+    m.emplace("post_quant_conv.weight", synth_f32({cfg.latent_channels, cfg.latent_channels, 1, 1}, seed++, 0.1f));
+    m.emplace("post_quant_conv.bias", synth_f32({cfg.latent_channels}, seed++, 0.01f));
+    m.emplace("decoder.proj_in.weight", synth_f32({d, cfg.latent_channels}, seed++));
+    m.emplace("decoder.proj_in.bias", synth_f32({d}, seed++, 0.01f));
+    m.emplace("decoder.register_tokens", synth_f32({1, cfg.num_registers, d}, seed++, 0.1f));
+
+    for (int i = 0; i < cfg.num_layers; ++i) {
+        const std::string b = "decoder.transformer_blocks." + std::to_string(i);
+        m.emplace(b + ".norm1.weight", 1.0f + synth_f32({d}, seed++, 0.02f));
+        m.emplace(b + ".attn.to_q.weight", synth_f32({d, d}, seed++));
+        m.emplace(b + ".attn.to_q.bias", synth_f32({d}, seed++, 0.01f));
+        m.emplace(b + ".attn.to_k.weight", synth_f32({d, d}, seed++));
+        m.emplace(b + ".attn.to_k.bias", synth_f32({d}, seed++, 0.01f));
+        m.emplace(b + ".attn.to_v.weight", synth_f32({d, d}, seed++));
+        m.emplace(b + ".attn.to_v.bias", synth_f32({d}, seed++, 0.01f));
+        m.emplace(b + ".attn.to_out.0.weight", synth_f32({d, d}, seed++));
+        m.emplace(b + ".attn.to_out.0.bias", synth_f32({d}, seed++, 0.01f));
+        m.emplace(b + ".scale1", 0.5f + synth_f32({d}, seed++, 0.05f));
+        m.emplace(b + ".norm2.weight", 1.0f + synth_f32({d}, seed++, 0.02f));
+        m.emplace(b + ".ff.net.0.proj.weight", synth_f32({2 * ffn_inner, d}, seed++));
+        m.emplace(b + ".ff.net.0.proj.bias", synth_f32({2 * ffn_inner}, seed++, 0.01f));
+        m.emplace(b + ".ff.net.2.weight", synth_f32({d, ffn_inner}, seed++));
+        m.emplace(b + ".ff.net.2.bias", synth_f32({d}, seed++, 0.01f));
+        m.emplace(b + ".scale2", 0.5f + synth_f32({d}, seed++, 0.05f));
+    }
+
+    m.emplace("decoder.norm_out.weight", 1.0f + synth_f32({d}, seed++, 0.02f));
+    m.emplace("decoder.norm_out.bias", synth_f32({d}, seed++, 0.01f));
+    m.emplace("decoder.proj_out.weight", synth_f32({out_dim, d}, seed++));
+    m.emplace("decoder.proj_out.bias", synth_f32({out_dim}, seed++, 0.01f));
+    return m;
+}
+
+struct SynthFixture {
+    std::filesystem::path dir;
+    std::filesystem::path enc_file;
+    std::filesystem::path dit_file;
+    std::filesystem::path vae_file;
+    std::filesystem::path png_file;
+    Qwen3VlConfig enc_cfg;
+    H3DitConfig dit_cfg;
+    H3VaeConfig vae_cfg;
+
+    ~SynthFixture() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+SynthFixture make_fixture(const char* tag) {
+    SynthFixture fx;
+    fx.dir = std::filesystem::temp_directory_path() /
+             ("vf_test_h3_run_" + std::string(tag) + "_" + std::to_string(getpid()));
+    std::filesystem::remove_all(fx.dir);
+    std::filesystem::create_directories(fx.dir);
+    fx.enc_file = fx.dir / "text_encoder.safetensors";
+    fx.dit_file = fx.dir / "transformer.safetensors";
+    fx.vae_file = fx.dir / "vae.safetensors";
+    fx.png_file = fx.dir / "out.png";
+
+    fx.enc_cfg = Qwen3VlConfig{
+        .num_layers = 2,
+        .hidden_size = 64,
+        .num_heads = 4,
+        .num_kv_heads = 2,
+        .head_dim = 16,
+        .ffn_size = 128,
+        .rms_eps = 1e-6f,
+        .rope_theta = 5000000.0f,
+        .mrope_section = {4, 2, 2},
+    };
+    fx.dit_cfg = H3DitConfig{
+        .num_layers = 2,
+        .num_refiner_layers = 2,
+        .hidden_size = 128,
+        .num_heads = 2,
+        .head_dim = 128,
+        .ffn_size = 256,
+        .text_dim = 64,
+        .latent_channels = 24,
+        .patch_size = 2,
+        .time_freq_dim = 32,
+        .time_hidden_dim = 64,
+        .time_embed_dim = 64,
+        .num_pdd_heads = 6,
+        .rms_eps = 1e-5f,
+        .rope_theta = 10000.0,
+        .rope_axes_freqs = 16,
+    };
+    fx.vae_cfg = H3VaeConfig{
+        .num_layers = 2,
+        .hidden_size = 64,
+        .num_heads = 4,
+        .head_dim = 16,
+        .ffn_mult = 4,
+        .latent_channels = 24,
+        .patch_pixels = 16,
+        .num_registers = 4,
+        .tile_px = 256,
+        .overlap_px = 64,
+        .norm_eps = 1e-5f,
+        .rope_theta = 100.0,
+        .rope_dim_ratio = 0.5,
+    };
+    for (int i = 0; i < 24; ++i) {
+        fx.vae_cfg.latents_mean[static_cast<size_t>(i)] = static_cast<float>(i) * 0.02f - 0.2f;
+        fx.vae_cfg.latents_std[static_cast<size_t>(i)] = 1.0f + static_cast<float>(i) * 0.01f;
+    }
+
+    mx::save_safetensors(fx.enc_file.string(), build_qwen_tensors(fx.enc_cfg, 32));
+    mx::save_safetensors(fx.dit_file.string(), build_dit_tensors(fx.dit_cfg));
+    mx::save_safetensors(fx.vae_file.string(), build_vae_tensors(fx.vae_cfg));
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+    return fx;
+}
+
+std::vector<uint8_t> run_sync_reference(
+    const SynthFixture& fx,
+    const std::vector<uint32_t>& tokens,
+    int width,
+    int height,
+    uint64_t seed) {
+    mx::set_default_device(mx::Device::gpu);
+    Array hidden_50(0.0f);
+    {
+        Weights enc_w = load_qwen3vl_weights(fx.enc_file, fx.enc_cfg.num_layers);
+        hidden_50 = encode_qwen3vl_text(enc_w, tokens, fx.enc_cfg);
+        mx::eval(hidden_50);
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const int lat_h = height / 16;
+    const int lat_w = width / 16;
+    Array latents = mx::random::normal({1, 24, lat_h, lat_w}, mx::float32, mx::random::key(seed));
+    mx::eval(latents);
+
+    {
+        Weights dit_w = load_h3_dit_weights(fx.dit_file);
+        const auto refined_text = run_h3_token_refiner(dit_w, hidden_50, fx.dit_cfg);
+        const auto rope = build_h3_mm_rope(static_cast<int>(tokens.size()), lat_h, lat_w, fx.dit_cfg);
+
+        std::vector<float> t_steps(kPddSigmas.size());
+        std::vector<float> sigma_eff(kPddSigmas.size());
+        for (size_t i = 0; i < kPddSigmas.size(); ++i) {
+            const float t = 1.0f - kPddSigmas[i];
+            t_steps[i] = t;
+            sigma_eff[i] = 1.0f - t;
+        }
+        std::vector<float> unique_ts;
+        for (size_t k = 0; k + 1 < kPddSigmas.size(); ++k) {
+            bool seen = false;
+            for (float existing : unique_ts) {
+                if (std::fabs(existing - t_steps[k]) <= 1e-6f) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                unique_ts.push_back(t_steps[k]);
+            }
+        }
+        const auto adaln = precompute_h3_adaln(dit_w, unique_ts, fx.dit_cfg, true);
+
+        for (size_t k = 0; k + 1 < kPddSigmas.size(); ++k) {
+            const auto vel = h3_dit_forward_step(
+                dit_w, latents, refined_text, rope, t_steps[k], t_steps[k],
+                static_cast<int>(k), &adaln, fx.dit_cfg);
+            const float dt = sigma_eff[k] - sigma_eff[k + 1];
+            latents = latents + Array(dt) * vel;
+            mx::eval(vel, latents);
+        }
+    }
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    std::vector<uint8_t> out;
+    {
+        Weights vae_w = load_h3_vae_weights(fx.vae_file);
+        const auto rgb_hwc = h3_vae_decode(vae_w, latents, fx.vae_cfg);
+        mx::eval(rgb_hwc);
+        const auto u8 = mx::contiguous(mx::astype(
+            mx::clip(255.0f * rgb_hwc, Array(0.0f), Array(255.0f)), mx::uint8));
+        mx::eval(u8);
+        const uint8_t* src = u8.data<uint8_t>();
+        out.assign(src, src + static_cast<size_t>(width) * static_cast<size_t>(height) * 3);
+    }
+    return out;
+}
+
+void test_stepped_run_matches_sync_zero_pixel_diff() {
+    const auto fx = make_fixture("parity");
+    const std::vector<uint32_t> tokens = {1, 5, 12, 23, 7};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const int width = 64;
+    const int height = 64;
+    const uint64_t seed = 42;
+
+    std::vector<uint8_t> sync_rgb8 = run_sync_reference(fx, tokens, width, height, seed);
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const H3RunRequest req{
+        .text_encoder = fx.enc_file.c_str(),
+        .transformer = fx.dit_file.c_str(),
+        .vae = fx.vae_file.c_str(),
+        .noise_file = nullptr,
+        .dump_stages_dir = nullptr,
+        .token_ids = tokens.data(),
+        .token_count = tokens.size(),
+        .token_tags = tags.data(),
+        .sigmas = kPddSigmas.data(),
+        .sigma_count = kPddSigmas.size(),
+        .latents_mean = fx.vae_cfg.latents_mean.data(),
+        .latents_std = fx.vae_cfg.latents_std.data(),
+        .width = width,
+        .height = height,
+        .seed = seed,
+    };
+
+    void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+    check(run != nullptr, "create_h3_run_with_configs_non_null");
+
+    char err[256] = {};
+    H3RunStep step{};
+    uint8_t* early_buf = nullptr;
+    check(vf_h3_run_take_rgb8(run, &early_buf, nullptr, nullptr, nullptr, nullptr, err, sizeof(err)) != 0,
+          "take_rgb8_before_done_fails_closed");
+
+    // 1. EncodeText
+    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_1_encode_text_ok");
+    check(step.stage == H3RunStage::PrepareDit && step.step_index == 0 && step.total_steps == 6 && !step.done,
+          "after_encode_text_stage_is_prepare_dit");
+
+    // 2. PrepareDit
+    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_2_prepare_dit_ok");
+    check(step.stage == H3RunStage::DenoiseStep && step.step_index == 0 && step.total_steps == 6 && !step.done,
+          "after_prepare_dit_stage_is_denoise_step_0");
+
+    // 3..8. DenoiseStep(0..5)
+    for (uint32_t k = 0; k < 6; ++k) {
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_denoise_ok");
+        if (k < 5) {
+            check(step.stage == H3RunStage::DenoiseStep && step.step_index == k + 1 && !step.done,
+                  "denoise_step_increments_step_index");
+        } else {
+            check(step.stage == H3RunStage::DecodeVae && step.step_index == 6 && !step.done,
+                  "after_final_denoise_step_stage_is_decode_vae");
+        }
+    }
+
+    // 9. DecodeVae -> Done
+    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "step_9_decode_vae_ok");
+    check(step.stage == H3RunStage::Done && step.step_index == 6 && step.total_steps == 6 &&
+              step.width == static_cast<uint32_t>(width) && step.height == static_cast<uint32_t>(height) &&
+              step.done,
+          "after_decode_vae_stage_is_done");
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "done_releases_all_gpu_active_and_cache_memory");
+
+    // Idempotent step after Done.
+    check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0 && step.done && step.stage == H3RunStage::Done,
+          "step_after_done_is_idempotent");
+
+    uint8_t* step_buf = nullptr;
+    size_t step_len = 0;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    H3RunStep out_step{};
+    check(vf_h3_run_take_rgb8(run, &step_buf, &step_len, &out_w, &out_h, &out_step, err, sizeof(err)) == 0,
+          "take_rgb8_after_done_ok");
+    check(out_w == static_cast<uint32_t>(width) && out_h == static_cast<uint32_t>(height) &&
+              step_len == sync_rgb8.size(),
+          "take_rgb8_dimensions_match");
+    check(out_step.stage == H3RunStage::Done && out_step.step_index == 6 && out_step.total_steps == 6 &&
+              out_step.done,
+          "take_rgb8_reports_step_progress");
+
+    int max_abs_diff = 0;
+    for (size_t i = 0; i < step_len; ++i) {
+        const int diff = std::abs(static_cast<int>(sync_rgb8[i]) - static_cast<int>(step_buf[i]));
+        max_abs_diff = std::max(max_abs_diff, diff);
+    }
+    std::printf("sync_vs_stepped max_abs_diff=%d\n", max_abs_diff);
+    check(max_abs_diff == 0, "sync_vs_stepped_zero_pixel_diff");
+
+    // Second take_rgb8 fails closed.
+    uint8_t* second_buf = nullptr;
+    check(vf_h3_run_take_rgb8(run, &second_buf, nullptr, nullptr, nullptr, nullptr, err, sizeof(err)) != 0,
+          "double_take_rgb8_fails_closed");
+
+    vf_h3_free_u8_buf(step_buf);
+    vf_h3_run_free(run);
+    check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+          "free_after_done_keeps_zero_memory");
+
+    // Also verify CLI write_png path produces a valid PNG and receipt.
+    void* png_run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+    for (int i = 0; i < 9; ++i) {
+        check(vf_h3_run_step(png_run, &step, err, sizeof(err)) == 0, "png_run_step_ok");
+    }
+    H3ImageReceipt receipt{};
+    check(vf_h3_run_write_png(png_run, fx.png_file.c_str(), &receipt, err, sizeof(err)) == 0,
+          "write_png_ok");
+    check(std::filesystem::is_regular_file(fx.png_file) && std::filesystem::file_size(fx.png_file) > 0,
+          "write_png_created_nonempty_file");
+    check(receipt.steps == 6 && receipt.total_seconds >= 0.0, "write_png_receipt_valid");
+    vf_h3_run_free(png_run);
+}
+
+void test_diffusers_truncation_boundary() {
+    auto fx = make_fixture("truncation");
+    // Override VAE weights so proj_out.bias directly determines pre-denorm pixels,
+    // and set imagenet_mean=0, imagenet_std=1 so decoded RGB equals clamped proj_out.bias.
+    const int d = fx.vae_cfg.hidden_size;
+    const int out_dim = 3 * fx.vae_cfg.patch_pixels * fx.vae_cfg.patch_pixels;
+    std::unordered_map<std::string, Array> vae_m = build_vae_tensors(fx.vae_cfg);
+    vae_m.insert_or_assign("decoder.proj_out.weight", mx::zeros({out_dim, d}, mx::float32));
+
+    // Channel pattern exercising truncation (not +0.5 rounding) and [0, 255] clipping:
+    // R: 0.99/255 -> 0 (not 1), G: 127.9/255 -> 127 (not 128), B: 254.99/255 -> 254 (not 255).
+    // proj_out layout per patch is [3, patch_pixels, patch_pixels].
+    std::vector<float> bias(static_cast<size_t>(out_dim));
+    const std::array<float, 3> target_f = {0.99f / 255.0f, 127.9f / 255.0f, 254.99f / 255.0f};
+    const int plane = fx.vae_cfg.patch_pixels * fx.vae_cfg.patch_pixels;
+    for (int i = 0; i < out_dim; ++i) {
+        bias[static_cast<size_t>(i)] = target_f[static_cast<size_t>(i / plane)];
+    }
+    vae_m.insert_or_assign("decoder.proj_out.bias", Array(bias.data(), {out_dim}, mx::float32));
+    mx::save_safetensors(fx.vae_file.string(), vae_m);
+    fx.vae_cfg.imagenet_mean = {0.0f, 0.0f, 0.0f};
+    fx.vae_cfg.imagenet_std = {1.0f, 1.0f, 1.0f};
+
+    const std::vector<uint32_t> tokens = {1, 5, 12};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const H3RunRequest req{
+        .text_encoder = fx.enc_file.c_str(),
+        .transformer = fx.dit_file.c_str(),
+        .vae = fx.vae_file.c_str(),
+        .noise_file = nullptr,
+        .dump_stages_dir = nullptr,
+        .token_ids = tokens.data(),
+        .token_count = tokens.size(),
+        .token_tags = tags.data(),
+        .sigmas = kPddSigmas.data(),
+        .sigma_count = kPddSigmas.size(),
+        .latents_mean = fx.vae_cfg.latents_mean.data(),
+        .latents_std = fx.vae_cfg.latents_std.data(),
+        .width = 64,
+        .height = 64,
+        .seed = 99,
+    };
+
+    const std::vector<uint8_t> sync_rgb8 = run_sync_reference(fx, tokens, 64, 64, 99);
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+    char err[256] = {};
+    H3RunStep step{};
+    for (int i = 0; i < 9; ++i) {
+        check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, "trunc_step_ok");
+    }
+    uint8_t* buf = nullptr;
+    size_t len = 0;
+    check(vf_h3_run_take_rgb8(run, &buf, &len, nullptr, nullptr, nullptr, err, sizeof(err)) == 0,
+          "trunc_take_rgb8_ok");
+
+    int max_abs_diff = 0;
+    bool trunc_exact = (len == 64 * 64 * 3);
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t expected = static_cast<uint8_t>((i % 3 == 0) ? 0 : (i % 3 == 1) ? 127 : 254);
+        if (buf[i] != expected) {
+            trunc_exact = false;
+        }
+        max_abs_diff = std::max(max_abs_diff, std::abs(static_cast<int>(sync_rgb8[i]) - static_cast<int>(buf[i])));
+    }
+    check(trunc_exact, "diffusers_truncation_floor_matches_0_127_254");
+    check(max_abs_diff == 0, "diffusers_truncation_sync_vs_stepped_zero_pixel_diff");
+
+    vf_h3_free_u8_buf(buf);
+    vf_h3_run_free(run);
+}
+
+void test_mid_run_cancel_zero_memory() {
+    const auto fx = make_fixture("cancel");
+    const std::vector<uint32_t> tokens = {1, 5, 12, 23, 7};
+    const std::vector<int32_t> tags(tokens.size(), 1);
+    const H3RunRequest req{
+        .text_encoder = fx.enc_file.c_str(),
+        .transformer = fx.dit_file.c_str(),
+        .vae = fx.vae_file.c_str(),
+        .noise_file = nullptr,
+        .dump_stages_dir = nullptr,
+        .token_ids = tokens.data(),
+        .token_count = tokens.size(),
+        .token_tags = tags.data(),
+        .sigmas = kPddSigmas.data(),
+        .sigma_count = kPddSigmas.size(),
+        .latents_mean = fx.vae_cfg.latents_mean.data(),
+        .latents_std = fx.vae_cfg.latents_std.data(),
+        .width = 64,
+        .height = 64,
+        .seed = 7,
+    };
+
+    const struct CancelPoint {
+        int steps;
+        H3RunStage expected_stage;
+        const char* label;
+    } cases[] = {
+        {1, H3RunStage::PrepareDit, "cancel_after_encode_text"},
+        {2, H3RunStage::DenoiseStep, "cancel_after_prepare_dit"},
+        {3, H3RunStage::DenoiseStep, "cancel_after_denoise_step_0"},
+    };
+
+    char err[256] = {};
+    for (const auto& tc : cases) {
+        vf::sync_current_thread_streams();
+        mx::clear_cache();
+        void* run = create_h3_run_with_configs(req, fx.enc_cfg, fx.dit_cfg, fx.vae_cfg);
+        H3RunStep step{};
+        for (int s = 0; s < tc.steps; ++s) {
+            check(vf_h3_run_step(run, &step, err, sizeof(err)) == 0, tc.label);
+        }
+        check(step.stage == tc.expected_stage && !step.done, tc.label);
+        check(mx::get_active_memory() > 0, "mid_run_has_active_memory_before_cancel");
+        vf_h3_run_free(run);
+        const size_t active = mx::get_active_memory();
+        const size_t cache = mx::get_cache_memory();
+        std::printf("%s after free: active=%zu cache=%zu\n", tc.label, active, cache);
+        check(active == 0 && cache == 0, tc.label);
+    }
+
+    vf_h3_free_u8_buf(nullptr);
+    vf_h3_run_free(nullptr);
+    check(true, "free_null_handles_no_crash");
+}
+
+} // namespace
+
+int main() {
+    test_stepped_run_matches_sync_zero_pixel_diff();
+    test_diffusers_truncation_boundary();
+    test_mid_run_cancel_zero_memory();
+    return failures == 0 ? 0 : 1;
+}
