@@ -412,7 +412,7 @@ Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillL
     }
     const auto& cfg = model.config;
     const int d = cfg.hidden_size;
-    constexpr bool exact_lanes = false;
+    const bool exact_lanes = (plan & precision::c_bailing_prefill) == 0;
     std::vector<int32_t> tokens;
     std::vector<int> ends{0};
     for (const auto& lane : lanes) {

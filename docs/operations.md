@@ -45,7 +45,8 @@ mounts. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
 the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM=1`.
 Ling-3.2 text checkpoints keep FP8 weights in their native layout.
 Requests beyond the native context activate the checkpoint's extended YaRN
-in single-prompt runs and JSONL request files. Set
+in single-prompt runs and JSONL request files, up to the declared checkpoint
+limit. Set
 `VESPERFORGE_BAILING_YARN_1M=1` for the server or batch pipes when long
 requests can arrive after startup.
 The loader checks the Metal working set and host staging headroom before

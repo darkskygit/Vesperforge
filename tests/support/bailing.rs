@@ -265,6 +265,7 @@ pub fn session_fixture(tag: &str, flash: bool, literal_stop: bool) -> BailingFix
     let vocab = 32;
     let experts = 4;
     let mut raw = mini_streaming_config(layers, experts, layers, 1, h);
+    raw["max_position_embeddings"] = json!(1_048_576);
     let t = raw["text_config"].as_object_mut().unwrap();
     for (name, value) in [
         ("hidden_size", json!(d)),

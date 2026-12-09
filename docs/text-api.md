@@ -29,6 +29,9 @@ terminals discard the partial output. When a memory reservation fails after
 generation starts, `response.incomplete` preserves the partial output and
 sets `incomplete_details.reason` to `memory_pressure`. The same failure
 before any output produces `response.failed` with code `memory_pressure`.
+Malformed or unclosed tool calls produce `response.failed` with code
+`output_parse_error`. The failed turn discards partial output and cannot be
+replayed. The server emits argument completion only for validated calls.
 
 Concurrent requests share batched device steps. Greedy unconstrained requests
 prefill in shared cohorts and decode or verify MTP pairs together. Sampled and

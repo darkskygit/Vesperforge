@@ -166,7 +166,7 @@ and full `8K` to `1M` scaling curves.
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,936.1 | 96.5 (96.9) | 185.7 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 193.1 |
 | DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.7 | 40.5 | 212.7 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 216.2 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 208.7 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.2 (19.0) | 132.7 |
 | Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.4 (28.1) | 152.2 |
 | Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 58.2 |

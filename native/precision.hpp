@@ -29,6 +29,7 @@ inline constexpr Plan c_qwen_wide_m4 = 1u << 1;
 inline constexpr Plan c_flash_wide_qmv = 1u << 2;
 inline constexpr Plan c_glm_indexed_nax_long = 1u << 3;
 inline constexpr Plan c_moss_d1c = 1u << 4;
+inline constexpr Plan c_bailing_prefill = 1u << 5;
 // K class: cache shadows. Decode only.
 inline constexpr Plan k_qwen_kv_q8 = 1u << 8;
 // W class: hot weight overlays. Decode only.
@@ -44,7 +45,7 @@ inline constexpr Plan w_mask = 0x000f'f000u;
 inline constexpr Plan fast_mask = 0x7f00'0000u;
 inline constexpr Plan decode_only = k_mask | w_mask;
 inline constexpr Plan known = c_tf32_prefill | c_qwen_wide_m4 | c_flash_wide_qmv |
-    c_glm_indexed_nax_long | c_moss_d1c |
+    c_glm_indexed_nax_long | c_moss_d1c | c_bailing_prefill |
     k_qwen_kv_q8 | w_hot_hi6 | w_hot_hi5 | w_hot_hi4 | fast_moss_newton_skip;
 
 inline void check(Plan plan) {
@@ -60,7 +61,7 @@ inline void check(Plan plan) {
 enum class Phase : uint8_t { prefill, decode };
 
 inline constexpr Plan for_phase(Plan plan, Phase phase) {
-    return phase == Phase::prefill ? plan & ~decode_only : plan;
+    return phase == Phase::prefill ? plan & ~decode_only : plan & ~c_bailing_prefill;
 }
 
 enum class Override : uint8_t { automatic = 0, disabled = 1, enabled = 2 };

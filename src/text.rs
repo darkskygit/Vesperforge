@@ -2707,7 +2707,7 @@ impl TextModel {
             next_position: 0,
             ready: false,
             pending_prefill: None,
-            plan: Plan::EXACT,
+            plan: self.default_session_plan(),
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
             mtp: false,
@@ -2732,13 +2732,17 @@ impl TextModel {
             next_position: 0,
             ready: false,
             pending_prefill: None,
-            plan: Plan::EXACT,
+            plan: self.default_session_plan(),
             precision_mode: PrecisionMode::Auto,
             savepoints: Vec::new(),
             mtp: false,
             glm_decode_schedule: self.glm_prefill_width.map(|_| crate::glm53::decode_schedule()),
             device_argmax: device_argmax(env::var_os("VESPERFORGE_DECODE_DEVICE_ARGMAX").as_deref()),
         })
+    }
+
+    fn default_session_plan(&self) -> Plan {
+        if self.kind == ModelKind::Bailing { Plan::C_BAILING_PREFILL } else { Plan::EXACT }
     }
 }
 
@@ -3990,7 +3994,7 @@ impl TextSession<'_> {
             .maybe_evict_resident_tables(false, self.consumed + rows)?;
         let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
         if self.model.kind == ModelKind::Bailing {
-            if !self.plan.is_exact() {
+            if !self.plan.for_decode().is_exact() {
                 return Err(TextError::other("Bailing NextN requires an exact precision plan".into()));
             }
             self.ready = false;

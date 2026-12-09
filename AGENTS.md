@@ -51,9 +51,10 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
   stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to single-copy prescaled `FP16` denoising
   (`64x64x64` NAX block projections on NAX GPUs plus prescaled `FP16` SDPA, while `--precision exact` keeps `TF32`/`FP32`),
-  and Ling-3.2 fused Metal kernels (paged Flash-MLA prefill, block-FP8 matrix MoE prefill, and 2-pass paged MLA decode)
-  keep bit-exact single-row, batched-decode, and NextN verify self-consistency while verifying outputs against the FP32
-  reference within tolerance.
+  and Ling-3.2 fused Metal kernels. Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
+  `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
+  path keeps bit-exact single-row, batched-decode, and NextN verify self-consistency in every mode,
+  with outputs verified against the FP32 reference within tolerance.
 - Rust parses precision routing (`src/precision.rs`) and passes it through the FFI. Library code never includes
   `native/precision_env.hpp`. That header is for test and probe harnesses only.
 - Do not latch precision routing in a process-wide `static`. Pass `Plan` on each call so exact replays stay isolated

@@ -94,7 +94,7 @@ impl DualGateBudget {
             });
         }
         let os_after_reserve = os_available_bytes.saturating_sub(self.os_reserve_bytes);
-        if pending_increment_bytes > os_after_reserve {
+        if os_available_bytes < self.os_reserve_bytes || pending_increment_bytes > os_after_reserve {
             return Err(AdmissionDeny::OsReserveExceeded {
                 pending_increment: pending_increment_bytes,
                 available_after_reserve: os_after_reserve,
@@ -759,5 +759,18 @@ mod tests {
         assert_eq!(arbiter.current_limits(), (Some(12 * gib), Some(6 * gib)));
         arbiter.complete_unload_barrier(slot_b).unwrap();
         assert_eq!(arbiter.current_limits(), (None, None));
+    }
+
+    #[test]
+    fn admission_keeps_os_reserve_even_without_pending_allocations() {
+        let budget = DualGateBudget {
+            metal_cap_bytes: 100,
+            policy_cap_bytes: 100,
+            os_reserve_bytes: 20,
+            max_active_lanes: 1,
+        };
+        for (pending, available, admitted) in [(0, 19, false), (0, 20, true), (1, 20, false), (1, 21, true)] {
+            assert_eq!(budget.check_admission(0, 0, pending, available).is_ok(), admitted);
+        }
     }
 }

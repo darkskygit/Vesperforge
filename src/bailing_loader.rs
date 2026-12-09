@@ -19,7 +19,6 @@ use crate::{
 
 const DEFAULT_ROPE_THETA: f64 = 6_000_000.0;
 const DEFAULT_NATIVE_MAX_POS: usize = 262_144;
-const YARN_1M_MAX_POS: usize = 1_048_576;
 const YARN_1M_FACTOR: f64 = 4.0;
 const FLASH_SENSITIVE_START_LAYER: usize = 64;
 const FLASH_SENSITIVE_SWIGLU_LIMIT: f32 = 10.0;
@@ -482,33 +481,26 @@ impl BailingConfig {
     pub fn apply_runtime_context(&mut self, requested: usize) -> Result<(), String> {
         // Set VESPERFORGE_BAILING_YARN_1M=1 when the request horizon is not known at startup.
         let override_yarn = std::env::var_os("VESPERFORGE_BAILING_YARN_1M").is_some_and(|v| v == "1");
-        if self.rope_scaling.is_none() && (override_yarn || requested > self.native_max_position_embeddings) {
-            if let Some(yarn) = self.extended_rope_scaling.clone() {
-                self.rope_scaling = Some(yarn);
-                self.max_position_embeddings = self.extended_max_position_embeddings.max(requested);
-            } else {
-                self.enable_1m_yarn()?;
-            }
+        let extended = self.extended_max_position_embeddings;
+        if requested > extended {
+            return Err(format!(
+                "requested context length {requested} exceeds the Bailing checkpoint limit {extended}"
+            ));
         }
-        Ok(())
-    }
-
-    /// Inject YaRN 4x scaling for 1M context when the checkpoint omitted top-level YaRN.
-    pub fn enable_1m_yarn(&mut self) -> Result<(), String> {
-        let yarn = BailingYarnConfig {
-            rope_type: "yarn".into(),
-            factor: YARN_1M_FACTOR,
-            original_max_position_embeddings: self.native_max_position_embeddings,
-            mscale: 1.0,
-            mscale_all_dim: 0.0,
-        };
-        let target_max = self
-            .native_max_position_embeddings
-            .saturating_mul(4)
-            .max(YARN_1M_MAX_POS);
-        validate_yarn(&yarn, target_max)?;
-        self.rope_scaling = Some(yarn);
-        self.max_position_embeddings = target_max;
+        if self.rope_scaling.is_none() && extended > self.native_max_position_embeddings
+            && (override_yarn || requested > self.native_max_position_embeddings)
+        {
+            let yarn = self.extended_rope_scaling.clone().unwrap_or_else(|| BailingYarnConfig {
+                rope_type: "yarn".into(),
+                factor: YARN_1M_FACTOR,
+                original_max_position_embeddings: self.native_max_position_embeddings,
+                mscale: 1.0,
+                mscale_all_dim: 0.0,
+            });
+            validate_yarn(&yarn, extended)?;
+            self.rope_scaling = Some(yarn);
+            self.max_position_embeddings = extended;
+        }
         Ok(())
     }
 
@@ -1177,8 +1169,12 @@ impl BailingManifest {
             .saturating_mul(4)
     }
 
-    /// Maximum simultaneously staged payload from the shard order used by the bank assembler.
-    pub(crate) fn staging_bytes(&self) -> u64 {
+    /// Resident weights and the maximum payload staged while assembling weight banks.
+    pub fn load_peak_bytes(&self) -> u64 {
+        self.resident_bytes().saturating_add(self.staging_bytes())
+    }
+
+    fn staging_bytes(&self) -> u64 {
         let mut banks = BTreeMap::<_, (u64, usize)>::new();
         let mut by_shard = vec![Vec::new(); self.shards.len()];
         let mut peak = 0;

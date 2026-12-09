@@ -52,7 +52,7 @@ pub fn lane_plan(kind: ModelKind, mtp_loaded: bool, mode: PrecisionMode, context
 
 /// Whether a lane drafts with the MTP head: greedy unconstrained lanes on the exact plan.
 pub fn lane_mtp(mtp_loaded: bool, plan: Plan, greedy: bool) -> bool {
-    mtp_loaded && plan.is_exact() && greedy
+    mtp_loaded && plan.for_decode().is_exact() && greedy
 }
 
 /// Widths of the batched decode calls for `width` ready lanes.

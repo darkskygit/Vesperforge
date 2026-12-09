@@ -824,6 +824,47 @@ struct Projection {
     cached_tokens: u64,
 }
 
+#[cfg(test)]
+pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: SemanticEvent) -> Vec<Value> {
+    use crate::{config::Config, coordinator::Coordinator, governor::DualGateBudget, native::{NoImages, NoText}};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { database: dir.path().join("response.sqlite"), ..Config::default() };
+    let device = Coordinator::new(
+        DualGateBudget::for_host_memory(64 << 30), Duration::from_secs(1), || 64 << 30,
+    ).unwrap();
+    let app = App::new(config, None, Arc::new(NoText), Arc::new(NoImages), device).await.unwrap();
+    let request = serde_json::from_value(json!({"model":"test", "stream":true})).unwrap();
+    let (send, events_rx) = mpsc::channel(events.len().max(1));
+    for event in events {
+        let credit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        send.try_send((event, credit)).unwrap();
+    }
+    drop(send);
+    let (send_terminal, terminal_rx) = oneshot::channel();
+    send_terminal.send(terminal).unwrap();
+    let response = responses_sse(Execution {
+        app: app.clone(),
+        request,
+        id: "test".into(),
+        input: json!("prompt"),
+        events: events_rx,
+        terminal: terminal_rx,
+        cancel: CancelOnDrop(CancellationToken::new()),
+        previous_ephemeral: None,
+        history_bytes: 0,
+        scope: None,
+    });
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let frames = std::str::from_utf8(&body).unwrap().lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let error = app.store.chain("test".into(), "test".into(), 4096).await.unwrap_err();
+    assert_eq!(error.code, "previous_response_not_found");
+    frames
+}
+
 impl Projection {
     fn new(id: String, request: &Create) -> Self {
         let response = json!({
@@ -1040,6 +1081,7 @@ impl Projection {
     fn completed_items(&self) -> Vec<Value> {
         self.items
             .values()
+            .filter(|item| item.closed || item.value["type"] != "function_call")
             .map(|item| {
                 let mut value = item.value.clone();
                 value["status"] = json!("completed");
@@ -1081,6 +1123,8 @@ impl Projection {
         };
         if discard {
             self.items.clear();
+        } else {
+            self.items.retain(|_, item| item.closed || item.value["type"] != "function_call");
         }
         for index in self.items.keys().copied().collect::<Vec<_>>() {
             self.close(index, item_status, &mut frames);
@@ -1114,16 +1158,7 @@ pub(crate) async fn responses(
     let streaming = request.stream;
     let execution = start(app.clone(), request, None, app.shutdown.child_token(), None).await?;
     if streaming {
-        let stream = execution.frames(false).map(|frame| {
-            Ok::<_, std::convert::Infallible>(
-                Event::default()
-                    .event(frame.wire["type"].as_str().unwrap())
-                    .data(frame.wire.to_string()),
-            )
-        });
-        return Ok(Sse::new(stream)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-            .into_response());
+        return Ok(responses_sse(execution));
     }
     let stream = execution.frames(false);
     pin_mut!(stream);
@@ -1132,6 +1167,19 @@ pub(crate) async fn responses(
         .await
         .map(|f| Json(f.wire["response"].clone()).into_response())
         .ok_or_else(Fault::internal)
+}
+
+fn responses_sse(execution: Execution) -> Response {
+    let stream = execution.frames(false).map(|frame| {
+        Ok::<_, std::convert::Infallible>(
+            Event::default()
+                .event(frame.wire["type"].as_str().unwrap())
+                .data(frame.wire.to_string()),
+        )
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
 }
 
 #[derive(Deserialize)]

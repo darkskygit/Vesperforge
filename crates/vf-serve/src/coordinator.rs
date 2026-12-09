@@ -221,20 +221,18 @@ impl Coordinator {
     }
 
     /// Load the text model on the thread that runs requests. `startup` returns the device
-    /// that every text lane shares. `min_resident` is the pre-load lower bound after
-    /// subtracting tables that may stream from disk: startup rejects before loading weights
-    /// if even that lower bound exceeds current headroom, then reconciles against the exact
-    /// resident footprint after the loader finishes.
+    /// that every text lane shares. Startup checks the estimated load footprint against
+    /// current headroom before loading weights, then checks the measured resident footprint.
     pub fn with_text(
         budget: DualGateBudget,
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
         resident: Memory,
-        min_resident: Memory,
+        preflight: Memory,
         options: TextOptions,
         startup: impl FnOnce() -> Result<Box<dyn Device>> + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(budget, max_wait, available, resident, min_resident, move || {
+        Self::start(budget, max_wait, available, resident, preflight, move || {
             startup().map(|device| Some(TextBatch::new(device, options.stall_limit)))
         })
     }
@@ -244,18 +242,14 @@ impl Coordinator {
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
         resident: Memory,
-        min_resident: Memory,
+        preflight: Memory,
         startup: impl FnOnce() -> Result<Option<TextBatch>> + Send + 'static,
     ) -> std::io::Result<Self> {
-        let lower = Memory {
-            wired: min_resident.wired.min(resident.wired),
-            peak: min_resident.peak.min(resident.peak),
-        };
-        if lower.wired > 0 || lower.peak > 0 {
+        if preflight.wired > 0 || preflight.peak > 0 {
             budget
-                .check_admission(lower.wired, lower.peak, lower.peak, available())
+                .check_admission(preflight.wired, preflight.peak, preflight.peak, available())
                 .map_err(|_| {
-                    std::io::Error::other("The resident model exceeds current memory headroom")
+                    std::io::Error::other("The model load exceeds current memory headroom")
                 })?;
         }
         let shared = Arc::new(Shared {

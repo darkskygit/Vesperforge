@@ -155,6 +155,24 @@ fn yarn_1m_expansion_preserves_baseline_rotary_attention_scale() {
 }
 
 #[test]
+fn runtime_context_stays_within_the_checkpoint_window() {
+    let raw = air_prod_config();
+    for requested in [262_145, 1_048_576] {
+        let mut config = BailingConfig::from_value(&raw).unwrap();
+        config.apply_runtime_context(requested).unwrap();
+        assert_eq!(config.max_position_embeddings, 1_048_576);
+        assert_eq!(config.rope_scaling.as_ref().unwrap().factor, 4.0);
+        let error = config.apply_runtime_context(1_048_577).unwrap_err();
+        assert_eq!(error, "requested context length 1048577 exceeds the Bailing checkpoint limit 1048576");
+        assert_eq!(config.max_position_embeddings, 1_048_576);
+    }
+    let mut native_only = BailingConfig::from_value(&raw["text_config"]).unwrap();
+    assert!(native_only.apply_runtime_context(262_145).is_err());
+    assert!(native_only.rope_scaling.is_none());
+    assert_eq!(native_only.max_position_embeddings, 262_144);
+}
+
+#[test]
 fn inspect_detects_hidden_mtp_and_validates_non_128_tail_blocks() {
     let fix = BailingFixture::new("mtp_tail");
     fix.write_config(&mini_streaming_config(4, 2, 2, 2, 32));

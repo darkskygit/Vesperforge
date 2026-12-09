@@ -816,6 +816,56 @@ void test_mla_bf16_nax_prefill_and_cohort_parity() {
     std::cout << "PASS test_mla_bf16_nax_prefill_and_cohort_parity\n";
 }
 
+void test_mla_prefill_precision_plan() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.num_hidden_layers = 1;
+    cfg.num_nextn_layers = 0;
+    cfg.layer_group_size = 1;
+    cfg.qk_nope_dim = 128;
+    cfg.qk_rope_dim = 64;
+    cfg.v_head_dim = 128;
+    cfg.kv_lora_rank = 512;
+    cfg.kv_page_rows = 32;
+    const bool flash_supported = mla_prefill_flash_supported(cfg.qk_nope_dim, cfg.qk_rope_dim, cfg.v_head_dim);
+    const auto model = build_synth_model(cfg, 916, false);
+    std::vector<int32_t> tokens(35);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int32_t>(i * 13 % cfg.vocab_size);
+    }
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    const auto reference = [&](bool exact, MlaExecPath path) {
+        const auto add = [](const Array& a, const Array& b) {
+            return mx::astype(mx::astype(a, mx::float32) + mx::astype(b, mx::float32), mx::bfloat16);
+        };
+        BailingSession session(cfg, LatentKvMode::bf16);
+        const auto& layer = model.layers[0];
+        Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
+        Array h = mx::take(model.word_embeddings, ids, 0);
+        Array u = rms_norm(h, layer.input_layernorm, cfg.rms_norm_eps);
+        h = add(h, mla_layer_forward(u, *layer.mla, session.mla_kv(0), 0, cfg, exact, path));
+        Array v = rms_norm(h, layer.post_attention_layernorm, cfg.rms_norm_eps);
+        h = add(h, dense_mlp_forward(v, *layer.dense_mlp, cfg.shared_swiglu_limit(0), exact));
+        Array logits = linear_project(rms_norm(h, model.final_norm, cfg.rms_norm_eps),
+                                      model.lm_head, exact, mx::float32);
+        mx::eval(logits);
+        return logits;
+    };
+    BailingSession exact(cfg, LatentKvMode::bf16);
+    BailingSession automatic(cfg, LatentKvMode::bf16);
+    Array exact_logits = forward_prefill(model, exact, tokens, precision::exact, true);
+    Array auto_logits = forward_prefill(model, automatic, tokens, precision::c_bailing_prefill, true);
+    check(bits_equal(exact_logits, reference(true, MlaExecPath::force_expanded)),
+          "exact prefill must match expanded reference attention at 0 ULP");
+    check(bits_equal(auto_logits, reference(false, MlaExecPath::auto_select)),
+          "auto prefill must match the selected attention route at 0 ULP");
+    if (flash_supported) {
+        check(!bits_equal(auto_logits, reference(false, MlaExecPath::force_expanded)),
+              "auto prefill must use paged Flash-MLA for a supported long chunk");
+    }
+    std::cout << "PASS test_mla_prefill_precision_plan ("
+              << (flash_supported ? "paged Flash-MLA" : "reference only") << ")\n";
+}
+
 }  // namespace
 
 int main() {
@@ -831,6 +881,7 @@ int main() {
     test_full_graph_w1_vs_w4_parity("air-fp8", BailingV3Config::mini_air(), 801, false);
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
     test_mla_bf16_nax_prefill_and_cohort_parity();
+    test_mla_prefill_precision_plan();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

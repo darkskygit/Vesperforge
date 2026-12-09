@@ -270,7 +270,7 @@ const FLASH_ULTRA_SCALING = {
 
 const DSV41_ULTRA_SCALING = {
   stops: STOPS_200K,
-  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth on the 3-bit mixed-precision SafeTensors checkpoint with its native 3-layer DSpark speculative drafter (bit-exact verification, adaptive 4 drafts below 64K / 3 drafts at 64K and above, confidence cutoff 0.4). Four-session throughput is measured over the union of active decode windows (200K W=4 holds DSpark weights resident at 216.2 GiB, while 8K to 128K W=4 curves are from the 0.0.20 baseline). oMLX did not serve this checkpoint.",
+  note: "Measured on real multi-turn sessions cut at natural conversation turns with 0.0 MiB host swap growth. Single-session runs use the 3-bit mixed-precision SafeTensors checkpoint with its native 3-layer DSpark speculative drafter (bit-exact verification, adaptive 4 drafts below 64K / 3 drafts at 64K and above, confidence cutoff 0.4). Four-session throughput is measured over the union of active decode windows. The 200K W=4 run peaks at 208.7 GiB with DSpark disabled. The 8K to 128K W=4 curves are from the 0.0.20 baseline. oMLX did not serve this checkpoint.",
   1: {
     vf: [
       { ctx: "8K", prefill: 1073.1, decode: 65.1, memory: 210.8 },
@@ -286,7 +286,7 @@ const DSV41_ULTRA_SCALING = {
       { ctx: "32K", prefill: 1347.4, decode: 75.6, memory: 205.8 },
       { ctx: "64K", prefill: 1397.8, decode: 72.2, memory: 205.9 },
       { ctx: "128K", prefill: 1444.0, decode: 67.0, memory: 207.2 },
-      { ctx: "200K", prefill: 1406.7, decode: 60.4, memory: 216.2 },
+      { ctx: "200K", prefill: 1406.7, decode: 60.4, memory: 208.7 },
     ],
   },
 };

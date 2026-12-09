@@ -1256,7 +1256,8 @@ void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_
                      std::span<float> logits, uint32_t* seed, bool decoding) {
     bailing_validate(state, ids, positions, 3);
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+    if ((plan & ~precision::c_bailing_prefill) != precision::exact ||
+        (decoding && ids.size() != 1)) {
         throw std::invalid_argument("invalid Bailing decode length or precision plan");
     }
     std::vector<int32_t> tokens(ids.begin(), ids.end());
@@ -1926,7 +1927,7 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     }
     if (model.bailing) {
         const auto plan = precision::current().effective();
-        if (plan != precision::exact || segments.size() > 4) {
+        if ((plan & ~precision::c_bailing_prefill) != precision::exact || segments.size() > 4) {
             throw std::invalid_argument("invalid Bailing prefill plan or width");
         }
         std::vector<bailing::PrefillLane> lanes;

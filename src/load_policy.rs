@@ -923,7 +923,7 @@ pub fn plan_bailing_wired(
     if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
         return Err(unavailable());
     }
-    let load_peak = resident.saturating_add(manifest.staging_bytes());
+    let load_peak = manifest.load_peak_bytes();
     let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
     if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
         return Err(unavailable());
@@ -945,7 +945,7 @@ pub fn configure_bailing_wired(
     if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
         return Err(unavailable());
     }
-    let load_peak = resident.saturating_add(manifest.staging_bytes());
+    let load_peak = manifest.load_peak_bytes();
     let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
     if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
         return Err(unavailable());

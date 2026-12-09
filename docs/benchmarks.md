@@ -44,8 +44,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    `TF32`/`FP32`), and `Ling-3.2` fused Metal kernels (paged Flash-MLA prefill,
    block-`FP8` matrix MoE prefill and 2-pass paged MLA decode) keep bit-exact
    single-row, batched-decode and `NextN` verify self-consistency while verifying
-   output against the `FP32` reference within tolerance. Pass `--precision exact`
-   to disable `AUTO_CERTIFIED` plans and fast paths.
+   output against the `FP32` reference within tolerance. In `--precision exact`,
+   Ling-3.2 uses reference attention for long prefill chunks and keeps the
+   same row-exact decode path.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
    engineering sessions truncated to each target token length (`8K` to `1M`),
    never repeated filler tokens. Each stream in a `W=4` run receives a distinct

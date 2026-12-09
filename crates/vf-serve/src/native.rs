@@ -237,13 +237,13 @@ pub struct NativeText {
     lane_bytes_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_dspark: bool,
-    bailing: bool,
     inkling2_mtp: Option<bool>,
     inkling2_plain_lane_memory: Option<(u64, u64)>,
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
     checkpoint_bytes: u64,
+    startup_memory: Memory,
     streamable_table_bytes: u64,
     loaded_resident: OnceLock<Memory>,
     /// Set once the device thread loads the model, with the lanes one batched call takes.
@@ -529,6 +529,14 @@ impl NativeText {
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))
         }).transpose()?;
         let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
+        let startup_memory = if let Some(budget) = inkling2_budget {
+            Memory { wired: budget.resident_bytes, peak: budget.peak_bytes }
+        } else if let Some(manifest) = &bailing {
+            Memory { wired: checkpoint_bytes, peak: manifest.load_peak_bytes() }
+        } else {
+            let wired = checkpoint_bytes - streamable_table_bytes;
+            Memory { wired, peak: wired.saturating_add(host_cache_bytes) }
+        };
         Ok(Self {
             checkpoint,
             digest_cache: config.quant_cache_dir.clone(),
@@ -545,13 +553,13 @@ impl NativeText {
             lane_bytes_per_token,
             deepseek41_lane_memory,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
-            bailing: bailing.is_some(),
             inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
             inkling2_plain_lane_memory,
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
             checkpoint_bytes,
+            startup_memory,
             streamable_table_bytes,
             loaded_resident: OnceLock::new(),
             layout: OnceLock::new(),
@@ -577,12 +585,7 @@ impl NativeText {
     }
 
     pub fn startup_preflight_memory(&self) -> Memory {
-        if self.bailing || self.inkling2_mtp.is_some() {
-            // The family-specific loader checks live host and device headroom.
-            // The coordinator still reconciles the loaded footprint before serving.
-            return Memory::default();
-        }
-        self.minimum_resident_memory()
+        self.startup_memory
     }
 
     fn vocabulary(&self) -> Arc<Vocabulary> {
@@ -1488,6 +1491,12 @@ impl NativeRun {
         let (stop_reason, replay) = if let Some(parser) = self.parser.as_mut() {
             let outcome = parser.finish(stop_token, reason);
             events.extend(parser.take_events());
+            if let Some(message) = outcome.errors.into_iter().next() {
+                return Ok(TextStep::Finished {
+                    events,
+                    terminal: SemanticEvent::Failed { code: "output_parse_error".into(), message },
+                });
+            }
             (outcome.stop_reason, outcome.replay)
         } else {
             let replay = if self.tokens.is_empty() {
@@ -2212,7 +2221,8 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     assert_eq!(native.models()[0].max_position_embeddings, 1048576);
     assert_eq!(native.vocab_size, 200058);
     assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Inkling2);
-    assert_eq!(native.startup_preflight_memory().wired, 0);
+    assert_eq!(native.startup_preflight_memory().wired, native.resident_memory().wired);
+    assert!(native.startup_preflight_memory().peak > native.resident_memory().peak);
     assert!(native.minimum_resident_memory().wired > 17 * gib);
     assert!(native.lane_base_bytes > (162 << 20));
     let draft = load_policy::inkling2_mtp_enabled();
@@ -2245,9 +2255,134 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn responses_reject_streamed_tool_arguments_cut_off_by_eos() {
+    let fixture = inkling2_fixture::session_fixture();
+    let chat = Arc::new(tokenizer::Chat::load(&fixture.0).unwrap());
+    let eos = chat.eos_ids()[0];
+    for kind in [DialectKind::Inkling2, DialectKind::Qwen4] {
+        let ids = ControlIds::resolve(kind, |token| {
+            match token {
+                "<think>" => Some(300_000),
+                "</think>" => Some(300_001),
+                "<tool_call>" => Some(300_002),
+                "</tool_call>" => Some(300_003),
+                "<|im_start|>" => Some(300_004),
+                "<|im_end|>" => Some(300_005),
+                _ => chat.tokenizer.token_to_id(token),
+            }
+        }, &[eos]).unwrap();
+        let tool = ToolDef::from_value(&json!({"name":"lookup", "strict":false})).unwrap();
+        let parser = || {
+            let mut parser = StreamParser::new(ParserConfig {
+                dialect: Dialect::new(kind, ids.clone()).unwrap(),
+                tools: vec![tool.clone()],
+                starts_in_reasoning: false,
+                reasoning_prefix: vec![],
+                parallel_tool_calls: true,
+                tools_enabled: true,
+                call_id_prefix: "call".into(),
+            });
+            if kind == DialectKind::Inkling2 {
+                parser.push(ids.role_assistant.unwrap(), b"");
+                parser.push(300_010, b"lookup");
+                parser.push(ids.tool_open, b"");
+                parser.push(300_011, br#"{"name":"lookup","args":{"query":"unfinished"#);
+            } else {
+                parser.push(ids.tool_open, b"");
+                parser.push(300_010, b"<function=lookup><parameter=query>unfinished");
+            }
+            parser
+        };
+        let outcome = parser().finish(Some(eos), StopReason::EndTurn);
+        assert!(!outcome.errors.is_empty(), "{kind:?}");
+        assert!(outcome.tool_calls.is_empty(), "{kind:?}");
+        assert!(outcome.replay.iter().all(|segment| !matches!(segment.kind, ReplaySegKind::ToolCall { .. })), "{kind:?}");
+
+        let decoder = Decoder::new(chat.clone(), |chat| {
+            let mut stream = chat.tokenizer.decode_stream(true);
+            Box::new(move |id| stream.step(id))
+        });
+        let mut run = NativeRun {
+            chat: chat.clone(),
+            decoder,
+            parser: Some(parser()),
+            constraint: None,
+            stop_rules: StopRules::from_spec(&Default::default(), &[eos]),
+            id: "test".into(),
+            input_tokens: 1,
+            cached_tokens: 0,
+            tip: None,
+            limit: 100,
+            tokens: vec![300_010],
+            text: String::new(),
+        };
+        let TextStep::Finished { events, terminal } = run.accept(eos).unwrap() else {
+            panic!("EOS must end the response");
+        };
+        let frames = crate::text_api::stream_test_response(events, terminal).await;
+        assert!(frames.iter().any(|frame| frame["type"] == "response.output_item.added"
+            && frame["item"]["type"] == "function_call"), "{kind:?}");
+        if kind == DialectKind::Inkling2 {
+            assert!(frames.iter().any(|frame| frame["type"] == "response.function_call_arguments.delta"));
+        }
+        assert!(frames.iter().all(|frame| !matches!(frame["type"].as_str(),
+            Some("response.function_call_arguments.done" | "response.output_item.done" | "response.completed"))),
+            "{kind:?}: {frames:?}");
+        let last = frames.last().unwrap();
+        assert_eq!(last["type"], "response.failed");
+        assert_eq!(last["response"]["error"]["code"], "output_parse_error");
+        assert_eq!(last["response"]["output"], json!([]));
+    }
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../../tests/support/bailing.rs"]
 mod bailing_fixture;
+
+#[cfg(test)]
+#[test]
+fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
+    use crate::coordinator::{Coordinator, TextOptions};
+    use vesperforge::governor::DualGateBudget;
+
+    let ling = bailing_fixture::session_fixture("serve-reserve", false, false);
+    let inkling = inkling2_fixture::session_fixture();
+    let gib = 1_u64 << 30;
+    let available = 56 * gib;
+    let budget = DualGateBudget {
+        metal_cap_bytes: 64 * gib,
+        policy_cap_bytes: 64 * gib,
+        os_reserve_bytes: 16 * gib,
+        max_active_lanes: 1,
+    };
+    for checkpoint in [ling.root(), inkling.0.as_path()] {
+        let native = NativeText::load_with_host(TextModelConfig {
+            id: "test".into(),
+            checkpoint: checkpoint.into(),
+            lane_base_bytes: 1,
+            lane_bytes_per_token: 1,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Auto,
+            convert_target: None,
+            quant_cache_dir: None,
+        }, Some(budget.policy_cap_bytes), Some(budget.metal_cap_bytes), 1,
+            || Some([64 * gib, available, 1, 0]),
+        ).unwrap();
+        let resident = native.resident_memory();
+        let preflight = native.startup_preflight_memory();
+        assert!(preflight.peak > resident.peak);
+        assert!(budget.check_admission(preflight.wired, preflight.peak, preflight.peak, available).is_ok());
+        let configured = DualGateBudget { os_reserve_bytes: available - resident.peak + 1, ..budget };
+        let error = Coordinator::with_text(
+            configured, Duration::ZERO, move || available, resident, preflight,
+            TextOptions { stall_limit: Duration::ZERO },
+            || panic!("startup must reject before loading weights"),
+        ).err().expect("the checkpoint must leave the configured OS reserve");
+        assert_eq!(error.to_string(), "The model load exceeds current memory headroom");
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -2265,7 +2400,7 @@ fn native_bailing_stream_stops_at_the_literal_marker() {
     }).unwrap();
     assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Bailing);
     assert!(native.minimum_resident_memory().wired > 0);
-    assert_eq!(native.startup_preflight_memory().wired, 0);
+    assert_eq!(native.startup_preflight_memory().wired, native.resident_memory().wired);
     let mut device = native.start_device(None, None, 1).unwrap();
     let mut prepared = native.prepare(TextRequest {
         scope: ContextScope::Durable,

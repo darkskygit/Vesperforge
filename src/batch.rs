@@ -182,6 +182,32 @@ fn batch_context(input: usize, limit: usize) -> Option<usize> {
     input.checked_add(limit.checked_sub(1)?)
 }
 
+fn request_file_context(
+    reader: impl BufRead,
+    default_limit: usize,
+    render_tokens: impl Fn(&Request) -> Option<usize>,
+) -> io::Result<usize> {
+    let mut horizon = 0;
+    for line in reader.lines() {
+        let Ok(request) = serde_json::from_str::<Request>(&line?) else { continue };
+        if !request.valid() {
+            continue;
+        }
+        let tokens = match &request.prompt_ids {
+            Some(ids) => ids.len(),
+            None => match render_tokens(&request) {
+                Some(tokens) => tokens,
+                None => continue,
+            },
+        };
+        let limit = request.max_tokens.unwrap_or(default_limit);
+        let requested = batch_context(tokens, limit)
+            .ok_or_else(|| io::Error::other("Batch request context length is out of range"))?;
+        horizon = horizon.max(requested);
+    }
+    Ok(horizon)
+}
+
 struct Generation {
     ids: Vec<u32>,
     first_eos: Option<usize>,
@@ -1002,7 +1028,7 @@ impl<'a, 'model> Run<'a, 'model> {
                     let _ = lane.session.commit(frontier.savepoint);
                 }
             } else if previous == 0 && stop.is_none() && self.sentinel.mode == SentinelMode::Active
-                && !lane.plan.is_exact() && lane.guard.frontier.is_none()
+                && !lane.plan.for_decode().is_exact() && lane.guard.frontier.is_none()
                 && lane.guard.rewound_for.is_none()
             {
                 // Without a frontier a trigger only marks `fallback_recommended`.
@@ -1081,7 +1107,7 @@ impl<'a, 'model> Run<'a, 'model> {
         let lane = slots[slot].as_mut().expect("active slot");
         lane.guard.record(trigger);
         let facts = LaneFacts {
-            lossy: !lane.plan.is_exact(),
+            lossy: !lane.plan.for_decode().is_exact(),
             rerun: lane.guard.rewound_for.is_some(),
             visible: lane.guard.visibility.visible(),
             rerun_cost: lane.decode_seconds,
@@ -1213,7 +1239,7 @@ fn decode_tick<'model>(
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
     }
-    if model.mtp_loaded() && plan.is_exact() && !run.observe_margins
+    if text_engine::lane_mtp(model.mtp_loaded(), plan, !run.observe_margins)
         && (model.kind() != precision::ModelKind::Bailing || ready.len() == 1)
     {
         // Each MTP lane verifies its own two rows; lanes off their head timeline
@@ -1431,7 +1457,8 @@ fn decode_group<'model>(
             (&mut lane.session, *lane.generation.ids.last().expect("decode input token"))
         })
         .collect();
-    let observe = run.sentinel.enabled() && inputs.iter().any(|(session, _)| !session.plan().is_exact());
+    let observe = run.sentinel.enabled()
+        && inputs.iter().any(|(session, _)| !session.plan().for_decode().is_exact());
     let mut health = vec![VfHealth::default(); inputs.len()];
     let start = Instant::now();
     let result = if observe {
@@ -1994,27 +2021,16 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     let load = if (checkpoint.bailing || checkpoint.inkling2) && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
     let mut model = if checkpoint.bailing || checkpoint.inkling2 {
         // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
-        let mut max_requested = 0;
-        if matches!(input, Input::File(_)) {
+        let max_requested = if matches!(input, Input::File(_)) {
             let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
-            for line in BufReader::new(File::open(&options.requests)?).lines() {
-                if let Ok(request) = serde_json::from_str::<Request>(&line?)
-                    && request.valid()
-                {
-                    let tokens = match &request.prompt_ids {
-                        Some(ids) => ids.len(),
-                        None => {
-                            let Ok(tools) = dialect::canonical_tools(&request.tools) else { continue };
-                            let Ok((ids, _)) = render_request_prompt(&chat, &core, &request, &tools) else { continue };
-                            ids.len()
-                        }
-                    };
-                    max_requested = max_requested.max(tokens.saturating_add(
-                        request.max_tokens.unwrap_or(options.max_tokens),
-                    ));
-                }
-            }
-        }
+            request_file_context(BufReader::new(File::open(&options.requests)?), options.max_tokens, |request| {
+                let tools = dialect::canonical_tools(&request.tools).ok()?;
+                let (ids, _) = render_request_prompt(&chat, &core, request, &tools).ok()?;
+                Some(ids.len())
+            })?
+        } else {
+            0
+        };
         configure_cache(false)?;
         let mtp = matches!(load, load_policy::ModelLoad::Mtp);
         if checkpoint.inkling2 {
@@ -2665,6 +2681,18 @@ mod tests {
         assert_eq!(batch_context(8192, 256), Some(8447));
         assert_eq!(batch_context(8192, 0), None);
         assert_eq!(batch_context(usize::MAX, 2), None);
+    }
+
+    #[test]
+    fn request_file_counts_the_prefill_seed_at_the_context_boundary() {
+        let max_context = 8;
+        for (request_limit, default_limit, fits) in [(Some(1), 2, true), (None, 1, true), (Some(2), 1, false)] {
+            let line = json!({"id": "edge", "prompt_ids": vec![1; max_context], "max_tokens": request_limit})
+                .to_string();
+            let context = request_file_context(line.as_bytes(), default_limit, |_| unreachable!()).unwrap();
+            assert_eq!(context, max_context + request_limit.unwrap_or(default_limit) - 1);
+            assert_eq!(context <= max_context, fits);
+        }
     }
 
     #[test]
