@@ -1253,6 +1253,9 @@ private:
             const auto x32 = decoded_nchw.dtype() == mx::float32
                                  ? decoded_nchw
                                  : mx::astype(decoded_nchw, mx::float32);
+            if (!mx::all(mx::isfinite(x32)).item<bool>()) {
+                throw std::runtime_error("Anima VAE produced non-finite pixels");
+            }
             const auto rgb_hwc = mx::clip(
                 (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f,
                 Array(0.0f), Array(1.0f));

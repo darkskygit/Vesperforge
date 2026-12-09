@@ -85,27 +85,6 @@ pub enum ModelKindConfig {
     H3Image,
 }
 
-impl ModelKindConfig {
-    pub(crate) fn validate_supported(self, id: &str) -> Result<()> {
-        let family = match self {
-            Self::Anima => "anima",
-            Self::Krea2 => "krea2",
-            Self::H3Image => "h3-image",
-            _ => return Ok(()),
-        };
-        Err(unsupported_image_family(id, family))
-    }
-}
-
-pub(crate) fn unsupported_image_family(id: &str, family: &str) -> Fault {
-    Fault::new(
-        "invalid_config",
-        format!(
-            "Model `{id}` uses unsupported image family `{family}`. The server supports moss-image and upscale."
-        ),
-    )
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyModeConfig {
@@ -161,6 +140,8 @@ pub struct ModelEntryConfig {
     pub vae: Option<PathBuf>,
     #[serde(default)]
     pub tokenizer: Option<PathBuf>,
+    #[serde(default)]
+    pub t5_tokenizer: Option<PathBuf>,
     #[serde(default)]
     pub lora_dir: Option<PathBuf>,
     #[serde(default)]
@@ -358,12 +339,8 @@ impl Config {
                 ));
             }
         }
-        let config: Self = toml::from_str(raw)
-            .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))?;
-        for (id, entry) in &config.models {
-            entry.kind.validate_supported(id)?;
-        }
-        Ok(config)
+        toml::from_str(raw)
+            .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))
     }
 
     pub fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -512,17 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_image_families_fail_during_config_parsing() {
-        for family in ["anima", "krea2", "h3-image"] {
-            let error = Config::parse_toml(&format!(
-                r#"[models.image]
-kind = "{family}"
-path = "/checkpoint""#
+    fn staged_image_families_parse() {
+        for (family, kind) in [
+            ("anima", ModelKindConfig::Anima),
+            ("krea2", ModelKindConfig::Krea2),
+            ("h3-image", ModelKindConfig::H3Image),
+        ] {
+            let config = Config::parse_toml(&format!(
+                "[models.image]\nkind = \"{family}\"\npath = \"/checkpoint\""
             ))
-            .unwrap_err();
-            assert_eq!(error.code, "invalid_config");
-            assert!(error.message.contains(family));
-            assert!(error.message.contains("supports moss-image and upscale"));
+            .unwrap();
+            assert_eq!(config.models["image"].kind, kind);
         }
     }
 

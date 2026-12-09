@@ -365,7 +365,9 @@ fn has_krea2_diffusers_layout(root: &Path, transformer: Option<&Path>) -> bool {
             }
         }
     }
-    is_krea2_transformer_config(&root.join("transformer/config.json"))
+    ["transformer", "transformer_diffusers"]
+        .into_iter()
+        .any(|dir| is_krea2_transformer_config(&root.join(dir).join("config.json")))
 }
 
 fn has_krea2_single_file(root: &Path) -> bool {
@@ -431,9 +433,12 @@ fn has_h3_layout(
     {
         return true;
     }
-    transformer.is_some_and(Path::is_dir)
-        && text_encoder.is_some_and(Path::is_dir)
-        && vae.is_some_and(Path::is_dir)
+    transformer.is_some_and(|path| {
+        path.is_dir() && path.file_name() == Some(OsStr::new("transformer_diffusers"))
+    }) && text_encoder.is_some_and(Path::is_dir)
+        && vae.is_some_and(|path| {
+            path.is_dir() && path.file_name() == Some(OsStr::new("vae_diffusers"))
+        })
 }
 
 /// Detects the image checkpoint family from a root path.
@@ -1208,13 +1213,29 @@ pub fn resolve_krea2_paths(
         };
         let tf_path = transformer
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| diffusers_root.join("transformer"));
+            .unwrap_or_else(|| {
+                ["transformer", "transformer_diffusers"]
+                    .map(|dir| diffusers_root.join(dir))
+                    .into_iter()
+                    .find(|dir| is_krea2_transformer_config(&dir.join("config.json")))
+                    .unwrap_or_else(|| {
+                        let transformer = diffusers_root.join("transformer");
+                        if transformer.exists() {
+                            transformer
+                        } else {
+                            diffusers_root.join("transformer_diffusers")
+                        }
+                    })
+            });
         let te_path = text_encoder
             .map(Path::to_path_buf)
             .unwrap_or_else(|| diffusers_root.join("text_encoder"));
         let vae_path = vae
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| diffusers_root.join("vae"));
+            .unwrap_or_else(|| {
+                let vae = diffusers_root.join("vae");
+                if vae.exists() { vae } else { diffusers_root.join("vae_diffusers") }
+            });
 
         for (label, path) in [
             ("transformer", &tf_path),

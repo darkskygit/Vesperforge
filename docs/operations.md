@@ -114,13 +114,26 @@ reservation.
 
 ## Image generation
 
-`vesperforge-image` detects `MOSS-Image`, `MiniMax-H3-Image`, `Anima` and `Krea 2`
-checkpoints automatically from `--model-root` or component paths and runs
-`MiniMax-H3-Image`, `Anima` and `Krea 2` in staged sequential memory lifecycle
-mode (`vesperforge-serve` image jobs
-currently support `MOSS-Image` only, with a bounded 4-entry / 64 MiB LRU prompt
-conditioning cache on the image worker thread invalidated by encoder and tokenizer file
-fingerprints). Official `MiniMax-H3-Image` weights
+`vesperforge-image` and `vesperforge-serve` support MOSS-Image, Anima, Krea 2
+and MiniMax-H3-Image. Configure the latter three with `kind = "anima"`,
+`"krea2"` or `"h3-image"` under `[models.<id>]`. Set `path` to the
+checkpoint root or use `transformer`, `text_encoder`, `vae` and `tokenizer`
+for separate components. Anima also accepts `t5_tokenizer`. The server
+uses staged residency for these three families and estimates each run from
+the largest checkpoint component plus workspace headroom.
+
+Anima and Krea 2 accept dimensions from 16 through 4096 in multiples of 16,
+`steps` from 1 through 1000, `sampler` set to `"euler"` or `"er_sde"`, and
+finite `cfg` (at least 0 for Anima and 1 for Krea 2). For LoRA, configure a
+server-side `lora_dir` and submit adapter paths within it. MiniMax-H3-Image
+uses six PDD steps and accepts dimensions from 32 through 4096 in multiples
+of 32. These families support text-to-image, including generation followed
+by a configured upscaler. MiniMax-H3-Image accepts no LoRA or negative
+prompt. MOSS-Image uses the server sampling preset. Resident MOSS-Image
+keeps a bounded prompt conditioning cache that
+invalidates when the encoder or tokenizer changes.
+
+Official `MiniMax-H3-Image` weights
 are governed by the MiniMax Model License (including regional and commercial or
 hosted-service restrictions), and Vesperforge does not distribute weights (see
 the [official model card](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)).

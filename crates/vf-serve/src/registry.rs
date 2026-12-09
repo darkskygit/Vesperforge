@@ -1,7 +1,7 @@
 //! Immutable multi-model specifications, POSIX disk fingerprints, and in-process
 //! memory calibration buckets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -11,6 +11,11 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vesperforge::governor::DualGateBudget;
+use vesperforge::h3_image::{H3CheckpointPaths, resolve_h3_paths};
+use vesperforge::image_manifest::{
+    AnimaPaths, ImageModelKind, Krea2Paths, detect_image_checkpoint_with_components,
+    resolve_anima_paths, resolve_krea2_paths,
+};
 use vesperforge::precision::PrecisionMode;
 
 use crate::backend::{Fault, Memory, Result};
@@ -96,21 +101,23 @@ pub struct DiskFingerprint {
     pub root: PathBuf,
     pub entries: Vec<(PathBuf, FileRegionKey)>,
     pub weights_digest: String,
+    components: Vec<PathBuf>,
 }
 
 impl DiskFingerprint {
     pub fn capture(root: &Path) -> std::io::Result<Self> {
-        let files = Self::collect_tracked_paths(root)?;
-        let mut entries = Vec::with_capacity(files.len());
+        Self::capture_components(root, Vec::new())
+    }
+
+    fn capture_components(root: &Path, components: Vec<PathBuf>) -> std::io::Result<Self> {
+        let entries = Self::collect_keys(root, &components)?;
         let mut hasher = Sha256::new();
-        for path in files {
-            let key = FileRegionKey::from_path(&path)?;
-            entries.push((path.clone(), key));
+        for (path, key) in &entries {
             hasher.update(path.to_string_lossy().as_bytes());
             hasher.update(key.size.to_le_bytes());
             // Hash a bounded prefix plus metadata so large checkpoints stay fast
             // while still catching in-place content or header replacements.
-            let mut file = File::open(&path)?;
+            let mut file = File::open(path)?;
             let mut buf = vec![0u8; (key.size as usize).min(64 * 1024)];
             if !buf.is_empty() {
                 file.read_exact(&mut buf)?;
@@ -125,19 +132,20 @@ impl DiskFingerprint {
             root: root.to_path_buf(),
             entries,
             weights_digest: digest,
+            components,
         })
     }
 
     /// Check whether any tracked checkpoint file changed on disk using `stat` metadata
     /// alone, avoiding file reads and SHA-256 unless metadata actually diverged.
     pub fn has_changed(&self) -> bool {
-        let Ok(current) = Self::collect_keys(&self.root) else {
+        let Ok(current) = Self::collect_keys(&self.root, &self.components) else {
             return true;
         };
         current != self.entries
     }
 
-    fn collect_tracked_paths(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    fn collect_tracked_paths(root: &Path, directories: &mut HashSet<(u64, u64)>) -> std::io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         let meta = fs::metadata(root)?;
         if meta.is_file() {
@@ -152,27 +160,40 @@ impl DiskFingerprint {
             return Ok(files);
         }
         if meta.is_dir() {
-            Self::collect_dir_paths(root, &mut files)?;
             for sub in [
+                "",
+                "engram",
                 "transformer",
+                "transformer_diffusers",
                 "text_encoder",
+                "text_conditioner",
                 "vae",
+                "vae_diffusers",
                 "tokenizer",
                 "tokenizer-compat",
+                "t5_tokenizer",
                 "diffusion_models",
                 "text_encoders",
                 "DiffusionModels",
                 "TextEncoders",
                 "VAE",
+                "split_files",
+                "split_files/diffusion_models",
+                "split_files/text_encoders",
+                "split_files/vae",
+                "split_files/tokenizer",
+                "split_files/t5_tokenizer",
                 "DiffusionModels/MOSS-Image-SFT/tokenizer",
                 "diffusion_models/MOSS-Image-SFT/tokenizer",
             ] {
                 let subdir = root.join(sub);
-                if subdir.is_dir() {
+                if let Ok(meta) = fs::metadata(&subdir)
+                    && meta.is_dir()
+                    && directories.insert((meta.dev(), meta.ino()))
+                {
                     Self::collect_dir_paths(&subdir, &mut files)?;
                 }
             }
-            files.sort();
         }
         Ok(files)
     }
@@ -181,9 +202,6 @@ impl DiskFingerprint {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -193,7 +211,10 @@ impl DiskFingerprint {
                 || name == "generation_config.json"
                 || name == "chat_template.jinja"
                 || name == "tiktoken.model"
-                || name == "model.safetensors.index.json"
+                || name == "spiece.model"
+                || name == "model_index.json"
+                || name == "modular_model_index.json"
+                || name.ends_with(".safetensors.index.json")
                 || name.ends_with(".safetensors")
                 || name.ends_with(".gguf")
                 || name.ends_with(".pth")
@@ -204,15 +225,32 @@ impl DiskFingerprint {
         Ok(())
     }
 
-    fn collect_keys(root: &Path) -> std::io::Result<Vec<(PathBuf, FileRegionKey)>> {
-        let files = Self::collect_tracked_paths(root)?;
+    fn collect_keys(root: &Path, components: &[PathBuf]) -> std::io::Result<Vec<(PathBuf, FileRegionKey)>> {
+        let mut directories = HashSet::new();
+        let mut files = Self::collect_tracked_paths(root, &mut directories)?;
+        for path in components {
+            let meta = fs::metadata(path)?;
+            if meta.is_dir() {
+                if directories.insert((meta.dev(), meta.ino())) {
+                    Self::collect_dir_paths(path, &mut files)?;
+                }
+            } else {
+                files.push(path.clone());
+            }
+        }
+        files.sort();
+        files.dedup();
+        let mut identities = HashSet::new();
         let mut entries = Vec::with_capacity(files.len());
         for path in files {
-            let key = FileRegionKey::from_path(&path)?;
-            entries.push((path, key));
+            let meta = fs::metadata(&path)?;
+            if meta.is_file() && identities.insert((meta.dev(), meta.ino())) {
+                entries.push((path, FileRegionKey::from_metadata(&meta)));
+            }
         }
         Ok(entries)
     }
+
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -372,8 +410,7 @@ impl ModelSpec {
             .clone()
             .or_else(|| entry.transformer.clone())
             .ok_or_else(|| Fault::new("invalid_config", format!("Model `{id}` requires a path")))?;
-        let disk_fingerprint = DiskFingerprint::capture(&path).ok();
-        Self::inspect_config_entry(id, entry, config, path, disk_fingerprint)
+        Self::inspect_config_entry(id, entry, config, path)
     }
 
     fn inspect_config_entry(
@@ -381,15 +418,31 @@ impl ModelSpec {
         entry: &ModelEntryConfig,
         config: &Config,
         path: PathBuf,
-        disk_fingerprint: Option<DiskFingerprint>,
     ) -> Result<Self> {
-        let (kind, family) = infer_kind_and_family(id, &path, entry)?;
+        let (kind, family) = infer_kind_and_family(&path, entry);
+        let staged = StagedImagePaths::resolve(&family, &path, entry)
+            .map_err(|err| Fault::new("invalid_config", format!("Model `{id}`: {err}")))?;
+        if staged.is_some() && entry.residency_mode == ResidencyModeConfig::ResidentDit {
+            return Err(Fault::new("invalid_config", format!("Model `{id}` requires staged residency")));
+        }
+        let disk_fingerprint = match &staged {
+            Some(paths) => Some(DiskFingerprint::capture_components(&path, paths.components()).map_err(
+                |err| Fault::new("invalid_config", format!("Cannot inspect model `{id}`: {err}")),
+            )?),
+            None if kind == ModelKind::Image => {
+                let components = entry.to_image_model_config(id).ok().into_iter()
+                    .flat_map(|cfg| [cfg.transformer, cfg.text_encoder, cfg.vae, cfg.tokenizer])
+                    .filter(|p| p.exists()).collect();
+                DiskFingerprint::capture_components(&path, components).ok()
+            }
+            None => DiskFingerprint::capture(&path).ok(),
+        };
         let weights_digest = disk_fingerprint
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
             .unwrap_or_else(|| format!("synthetic-{id}"));
         let (max_pos, est_wired, est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
-            inspect_header_estimates(&path, kind, entry);
+            inspect_header_estimates(&path, kind, entry, staged.as_ref());
         let full_wired = est_wired;
         let full_peak = est_peak.max(full_wired);
         let min_wired = full_wired.saturating_sub(l1_reclaimable);
@@ -410,7 +463,11 @@ impl ModelSpec {
             precision: entry.precision,
             convert_target: entry.convert_target.clone().unwrap_or_else(|| "auto".into()),
             quant_cache_dir: entry.quant_cache_dir.clone(),
-            residency_mode: entry.residency_mode.into(),
+            residency_mode: if staged.is_some() {
+                ResidencyMode::StagedStreaming
+            } else {
+                entry.residency_mode.into()
+            },
             preload: entry.preload.unwrap_or(config.defaults.preload),
             pinned: entry.pin.unwrap_or(config.defaults.pin),
             idle_ttl_ms: entry
@@ -445,36 +502,73 @@ impl ModelSpec {
     }
 }
 
-fn infer_kind_and_family(
-    id: &str,
-    path: &Path,
-    entry: &ModelEntryConfig,
-) -> Result<(ModelKind, String)> {
-    use vesperforge::image_manifest::{ImageModelKind, detect_image_checkpoint_with_components};
+pub enum StagedImagePaths {
+    Anima(AnimaPaths),
+    Krea2(Krea2Paths),
+    H3(H3CheckpointPaths),
+}
 
-    entry.kind.validate_supported(id)?;
-    if matches!(
-        entry.kind,
-        ModelKindConfig::Auto | ModelKindConfig::Image | ModelKindConfig::MossImage
-    ) && let Ok(image) = detect_image_checkpoint_with_components(
-        path,
-        entry.transformer.as_deref(),
-        entry.text_encoder.as_deref(),
-        entry.vae.as_deref(),
-    ) {
-        return match image {
-            ImageModelKind::MossImage => Ok((ModelKind::Image, "moss-image".into())),
-            _ => Err(crate::config::unsupported_image_family(id, image.as_str())),
-        };
+impl StagedImagePaths {
+    pub fn resolve(family: &str, path: &Path, entry: &ModelEntryConfig) -> std::result::Result<Option<Self>, String> {
+        let transformer = entry.transformer.as_deref();
+        let text_encoder = entry.text_encoder.as_deref();
+        let vae = entry.vae.as_deref();
+        let tokenizer = entry.tokenizer.as_deref();
+        match family {
+            "anima" => resolve_anima_paths(
+                path, transformer, text_encoder, vae, tokenizer, entry.t5_tokenizer.as_deref(),
+            ).map(Self::Anima).map(Some),
+            "krea2" => resolve_krea2_paths(path, transformer, text_encoder, vae, tokenizer, None)
+                .map(Self::Krea2).map(Some),
+            "h3-image" => Ok(Some(Self::H3(resolve_h3_paths(
+                path, entry.transformer.clone(), entry.text_encoder.clone(),
+                entry.vae.clone(), entry.tokenizer.clone(),
+            )))),
+            _ => Ok(None),
+        }
     }
-    Ok(match entry.kind {
+
+    fn weight_components(&self) -> Vec<&Path> {
+        match self {
+            Self::Anima(p) => [&p.text_encoder, &p.transformer, &p.vae]
+                .into_iter().map(PathBuf::as_path)
+                .chain(p.text_conditioner.as_deref()).collect(),
+            Self::Krea2(p) => vec![&p.text_encoder, &p.transformer, &p.vae],
+            Self::H3(p) => vec![&p.text_encoder, &p.transformer, &p.vae],
+        }
+    }
+
+    fn components(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = self.weight_components().into_iter().map(Path::to_path_buf).collect();
+        match self {
+            Self::Anima(p) => paths.extend([p.qwen_tokenizer.clone(), p.t5_tokenizer.clone()]),
+            Self::Krea2(p) => paths.push(p.tokenizer.clone()),
+            Self::H3(p) => paths.push(p.tokenizer.clone()),
+        }
+        paths
+    }
+}
+
+fn infer_kind_and_family(path: &Path, entry: &ModelEntryConfig) -> (ModelKind, String) {
+    if matches!(entry.kind, ModelKindConfig::Auto | ModelKindConfig::Image)
+        && let Ok(image) = detect_image_checkpoint_with_components(
+            path, entry.transformer.as_deref(), entry.text_encoder.as_deref(), entry.vae.as_deref(),
+        )
+    {
+        let family = match image {
+            ImageModelKind::MinimaxH3Image => "h3-image",
+            other => other.as_str(),
+        };
+        return (ModelKind::Image, family.into());
+    }
+    match entry.kind {
         ModelKindConfig::Text => (ModelKind::Text, "text".into()),
         ModelKindConfig::Image => (ModelKind::Image, "image".into()),
         ModelKindConfig::Upscale => (ModelKind::Upscale, "upscale".into()),
         ModelKindConfig::MossImage => (ModelKind::Image, "moss-image".into()),
-        ModelKindConfig::Anima | ModelKindConfig::Krea2 | ModelKindConfig::H3Image => {
-            unreachable!()
-        }
+        ModelKindConfig::Anima => (ModelKind::Image, "anima".into()),
+        ModelKindConfig::Krea2 => (ModelKind::Image, "krea2".into()),
+        ModelKindConfig::H3Image => (ModelKind::Image, "h3-image".into()),
         ModelKindConfig::Auto => {
             if path.is_file()
                 && path
@@ -505,14 +599,23 @@ fn infer_kind_and_family(
                 (ModelKind::Text, family)
             }
         }
-    })
+    }
 }
 
 fn inspect_header_estimates(
     path: &Path,
     kind: ModelKind,
     entry: &ModelEntryConfig,
+    staged: Option<&StagedImagePaths>,
 ) -> (u64, u64, u64, u64, u64, u64) {
+    if let Some(paths) = staged {
+        let weights = paths.weight_components().into_iter().map(directory_weight_bytes)
+            .max().unwrap_or(0);
+        let wired = entry.lane_wired_bytes.unwrap_or(weights.max(64 << 20));
+        let margin = (wired / 3).max(64 << 20);
+        let peak = entry.lane_peak_bytes.unwrap_or_else(|| wired.saturating_add(margin));
+        return (0, wired, peak, 0, 0, 0);
+    }
     match kind {
         ModelKind::Image => {
             let paths = vesperforge::image_manifest::resolve_moss_weight_paths(
@@ -871,12 +974,6 @@ impl ModelRegistry {
         if !fp.has_changed() {
             return Ok(None);
         }
-        let refreshed = DiskFingerprint::capture(&fp.root).map_err(|err| {
-            Fault::new(
-                "device_unavailable",
-                format!("Failed to inspect checkpoint `{id}` on disk: {err}"),
-            )
-        })?;
         let updated = match self
             .config
             .as_ref()
@@ -887,21 +984,110 @@ impl ModelRegistry {
                 entry,
                 config,
                 current.path.clone(),
-                Some(refreshed),
             )?,
             None => {
+                let refreshed = DiskFingerprint::capture_components(&fp.root, fp.components.clone())
+                    .map_err(|err| Fault::new(
+                        "device_unavailable",
+                        format!("Failed to inspect checkpoint `{id}` on disk: {err}"),
+                    ))?;
                 let mut updated = (*current).clone();
                 updated.weights_digest = refreshed.weights_digest.clone();
                 updated.disk_fingerprint = Some(refreshed);
                 updated
             }
         };
-        if updated.kind != current.kind {
+        if updated.kind != current.kind || updated.family != current.family {
             return Err(Fault::new(
                 "invalid_config",
-                format!("Checkpoint `{id}` changed model kind"),
+                format!("Checkpoint `{id}` changed model family"),
             ));
         }
         Ok(Some(updated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sparse_weight(path: &Path, size: u64, header: &str) {
+        use std::io::Write;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(header.as_bytes()).unwrap();
+        file.set_len(size).unwrap();
+    }
+
+    #[test]
+    fn staged_families_use_largest_resolved_component() {
+        let mib = 1 << 20;
+        for (family, header) in [
+            ("anima", r#"{"net.llm_adapter.weight": {}}"#),
+            ("krea2", r#"{"model.diffusion_model.txtfusion.layerwise_blocks.0.weight": {}}"#),
+            ("h3-image", "{}"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let dit = root.join("transformer.safetensors");
+            let te = root.join("text_encoder");
+            let vae = root.join("vae.safetensors");
+            let tokenizer = root.join("tokenizer.json");
+            let t5 = root.join("t5_tokenizer.json");
+            sparse_weight(&dit, 512 * mib, header);
+            sparse_weight(&te.join("model-00001.safetensors"), 640 * mib, "{}");
+            sparse_weight(&te.join("model-00002.safetensors"), 384 * mib, "{}");
+            sparse_weight(&vae, 128 * mib, "{}");
+            fs::write(&tokenizer, "{}").unwrap();
+            fs::write(&t5, "{}").unwrap();
+            let entry = if family == "h3-image" {
+                let transformer = root.join("transformer_diffusers");
+                let vae = root.join("vae_diffusers");
+                sparse_weight(&transformer.join("model.safetensors"), 512 * mib, "{}");
+                sparse_weight(&vae.join("model.safetensors"), 128 * mib, "{}");
+                ModelEntryConfig { path: Some(root.to_path_buf()), tokenizer: Some(tokenizer), ..Default::default() }
+            } else {
+                ModelEntryConfig {
+                    path: Some(dit),
+                    text_encoder: Some(te),
+                    vae: Some(vae),
+                    tokenizer: Some(tokenizer),
+                    t5_tokenizer: Some(t5),
+                    ..Default::default()
+                }
+            };
+            let spec = ModelSpec::from_config_entry("image", &entry, &Config::default()).unwrap();
+            assert_eq!(spec.kind, ModelKind::Image);
+            assert_eq!(spec.family, family);
+            assert_eq!(spec.residency_mode, ResidencyMode::StagedStreaming);
+            let wired = 1024 * mib;
+            assert_eq!(spec.full_wired_bytes, wired);
+            assert_eq!(spec.full_peak_bytes, wired + wired / 3);
+            let fp = spec.disk_fingerprint.unwrap();
+            assert!(fp.entries.iter().any(|(path, _)| path.ends_with("model-00002.safetensors")));
+            assert!(!fp.has_changed());
+        }
+    }
+
+    #[test]
+    fn fingerprints_track_engram_and_hash_file_aliases_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let engram = root.join("engram/table.safetensors");
+        sparse_weight(&engram, 64, "{}");
+        let transformer = root.join("diffusion_models");
+        fs::create_dir(&transformer).unwrap();
+        let first = transformer.join("dit.safetensors");
+        let alias = transformer.join("alias.safetensors");
+        fs::write(&first, "weights").unwrap();
+        fs::hard_link(first, alias).unwrap();
+
+        let fingerprint = DiskFingerprint::capture(root).unwrap();
+        assert_eq!(fingerprint.entries.len(), 2);
+        assert!(!fingerprint.has_changed());
+        fs::write(engram, "changed").unwrap();
+        assert!(fingerprint.has_changed());
+        assert_ne!(fingerprint.weights_digest, DiskFingerprint::capture(root).unwrap().weights_digest);
     }
 }

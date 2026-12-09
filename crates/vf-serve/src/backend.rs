@@ -98,6 +98,19 @@ pub struct TextRequest {
     pub generate: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GenerationOptions {
+    pub steps: Option<usize>,
+    pub cfg: Option<f32>,
+    pub sampler: Option<String>,
+}
+
+impl GenerationOptions {
+    fn is_empty(&self) -> bool {
+        self.steps.is_none() && self.cfg.is_none() && self.sampler.is_none()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum ImageJob {
@@ -117,6 +130,8 @@ pub enum ImageJob {
         #[serde(default)]
         post_processors: Vec<ProcessorSpec>,
         seed: Option<u64>,
+        #[serde(flatten, default, skip_serializing_if = "GenerationOptions::is_empty")]
+        options: GenerationOptions,
     },
     Upscale {
         model: String,

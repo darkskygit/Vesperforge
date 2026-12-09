@@ -2219,6 +2219,7 @@ async fn scenario_7_async_image_jobs_sync_rejection_and_handoff_bounds() {
                 }),
             ],
             seed: None,
+            options: Default::default(),
         })
         .unwrap()
     else {
@@ -2536,6 +2537,7 @@ async fn scenario_8_single_model_resident_accounting_and_spec_sync() {
             loras: Vec::new(),
             post_processors: Vec::new(),
             seed: None,
+            options: Default::default(),
         })
         .unwrap()
     else {
@@ -2845,4 +2847,80 @@ fn scenario_9_admit_ready_queues_no_same_batch_evict_or_drain_admit() {
             "must not emit Admit for b-llm in same batch as TightenStallLimit: {rel:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn image_phase_a_rejects_unsupported_requests_without_loading_models() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers", "tokenizer"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("tokenizer/tokenizer.json"), r#"{
+        "version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"test":1},"unk_token":"[UNK]"}
+    }"#).unwrap();
+    let moss = root.join("moss");
+    fs::create_dir_all(&moss).unwrap();
+    let weights = moss.join("fixture.safetensors");
+    fs::write(&weights, "weights").unwrap();
+    let tokenizer = root.join("tokenizer/tokenizer.json");
+    let config = Config::parse_toml(&format!(
+        "database = {:?}\n[models.h3]\nkind = \"h3-image\"\npath = {root:?}\n\
+        [models.moss]\nkind = \"moss-image\"\npath = {moss:?}\ntransformer = {weights:?}\n\
+        text_encoder = {weights:?}\nvae = {weights:?}\ntokenizer = {tokenizer:?}",
+        root.join("jobs.sqlite"),
+    )).unwrap();
+    let registry = ModelRegistry::from_config(&config).unwrap();
+    let budget = budget_64g(2);
+    let mut images = NativeImages::load(None, BTreeMap::new()).unwrap();
+    images.add_staged_model(&registry.get("h3").unwrap(), &config.models["h3"], &budget).unwrap();
+    images.add_moss_model(&registry.get("moss").unwrap(), &config.models["moss"], &budget).unwrap();
+    images.configure_budget(budget, registry.specs().map(Arc::as_ref));
+    let images = Arc::new(images);
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget),
+        Duration::from_millis(25),
+        || 128 * GIB,
+        TextOptions { stall_limit: Duration::from_secs(5) },
+        registry.clone(),
+        images.clone(),
+    ).unwrap();
+    let app = App::with_context_and_registry(
+        config, None, Arc::new(vf_serve::native::NoText), images, device,
+        Arc::new(vf_serve::backend::NoContextStore), Some(Arc::new(registry)),
+    ).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+    for (model, route, options, message) in [
+        ("h3", "/v1/images/generations", json!({"size":"48x32"}), "multiple of 32"),
+        ("h3", "/vf/v1/image-jobs", json!({"steps":7}), "exactly 6 steps"),
+        ("h3", "/v1/images/generations", json!({"steps":0}), "exactly 6 steps"),
+        ("h3", "/v1/images/generations", json!({"loras":[{"path":"adapter.safetensors","scale":1}]}), "LoRA"),
+        ("h3", "/v1/images/edits", json!({"image":"asset_test"}), "editing"),
+        ("h3", "/v1/images/generations", json!({"sampler":"euler"}), "fixed PDD"),
+        ("h3", "/v1/images/generations", json!({"output":"/output.png"}), "file output"),
+        ("h3", "/v1/images/generations", json!({"noise":"fixture.npy"}), "noise files"),
+        ("h3", "/vf/v1/image-jobs", json!({"noise_path":"fixture.npy"}), "noise files"),
+        ("moss", "/v1/images/generations", json!({"steps":0}), "custom steps, cfg or sampler"),
+        ("moss", "/v1/images/generations", json!({"cfg":-10}), "custom steps, cfg or sampler"),
+        ("moss", "/v1/images/generations", json!({"sampler":"bogus"}), "custom steps, cfg or sampler"),
+    ] {
+        let size = if model == "moss" { "256x256" } else { "32x32" };
+        let mut body = json!({"model":model,"size":size,"prompt":"test"});
+        body.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let response = client.post(format!("{base}{route}")).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "invalid_request", "{error}");
+        assert!(error["error"]["message"].as_str().unwrap().contains(message), "{error}");
+    }
+    assert!(app.device.model_snapshots().iter().all(|model| model.load_count == 0));
+    assert_eq!(app.device.active_lanes(), 0);
+    app.begin_shutdown();
+    server.abort();
+    let _ = server.await;
+    app.drained().await;
 }

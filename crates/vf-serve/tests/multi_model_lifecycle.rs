@@ -3054,3 +3054,32 @@ async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
     app.begin_shutdown();
     server.abort();
 }
+
+#[test]
+fn releasing_a_lane_rejects_the_expired_head_before_granting_the_next_waiter() {
+    let mut model = spec("checkpoint", 1);
+    model.queue_wait_timeout_ms = 10;
+    let registry = ModelRegistry::new(vec![model]).unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(1)), registry).unwrap();
+    let available = 128 * GIB;
+    engine.mark_preloaded("checkpoint", GIB, GIB, 0, 0, 0).unwrap();
+    let mut enqueue = |at| engine.enqueue(QueueRequest {
+        model_id: "checkpoint".into(),
+        lane_memory: Memory::default(),
+        payload_bytes: 1,
+        enqueued_at_ms: at,
+    }, at, available).unwrap();
+    let (_, actions) = enqueue(1);
+    let [Action::Admit(grant)] = actions.as_slice() else {
+        panic!("expected first grant, got {actions:?}");
+    };
+    let (expired, blocked) = enqueue(2);
+    assert!(blocked.is_empty());
+    let (ready, blocked) = enqueue(5);
+    assert!(blocked.is_empty());
+    let actions = engine.release_grant(grant.grant_id, 12, 12, available);
+    assert!(matches!(actions.as_slice(), [
+        Action::Reject { ticket_id, code: "queue_timeout", .. },
+        Action::Admit(next),
+    ] if *ticket_id == expired && next.ticket_id == ready), "{actions:?}");
+}

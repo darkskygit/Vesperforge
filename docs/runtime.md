@@ -20,8 +20,9 @@ owner.
 The coordinator chooses one runnable operation at each fence. All text lanes
 share one operation, the text scheduler (`src/text_engine.rs`), whose step is one
 tick. It runs as text decode while some lane can decode and as text prefill
-otherwise, ahead of image work. Image work yields after a bounded DiT block
-group, upscale tile or global-statistics barrier. Once an operation exceeds
+otherwise, ahead of image work. Image work yields after a staged model phase,
+denoise step, MOSS-Image DiT block group, upscale tile or global-statistics
+barrier. Once an operation exceeds
 `device_max_wait_ms`, it competes in arrival order ahead of the normal
 priorities. A turn can still wait for the current fence and earlier overdue
 operations.
@@ -118,7 +119,11 @@ turn start.
 
 `TextEngineBackend` prepares a lane: its session parameters, its memory budget
 and its protocol state (`TextRun`), which turns committed tokens into events.
-`ImageEngineBackend` prepares device-local runs. `ContextStoreBackend` tracks
+`ImageEngineBackend` validates and tokenizes image prompts before work enters
+the device queue. Anima, Krea 2 and MiniMax-H3-Image load their weights in
+stages and retain zero device bytes while idle. A finished run can pass an
+RGB8 frame through the bounded host handoff pool to a configured upscaler.
+`ContextStoreBackend` tracks
 optional durable or connection-scoped cache tips and hands the checkpoint
 adapter the session snapshots of a request's scope. The checkpoint adapter runs
 every lane through the text scheduler and restores prompt prefixes from

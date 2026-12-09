@@ -377,6 +377,11 @@ async fn submit(
         .clone()
         .try_acquire_owned()
         .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?;
+    if let ImageJob::Generate { model, .. } = &job
+        && app.registry.as_ref().is_some_and(|registry| registry.get(model).is_some())
+    {
+        app.device.refresh_image_checkpoint(model.clone()).await?;
+    }
     let input = job.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let _admission = admission;
@@ -656,7 +661,7 @@ async fn read_payload(app: &Arc<App>, req: Request, route: Route) -> Result<Valu
                 .await
                 .map_err(|_| invalid("Invalid multipart text field"))?;
             match name.as_str() {
-                "n" | "scale" | "seed" | "strength" | "tile_size" => serde_json::from_str(&text)
+                "n" | "scale" | "seed" | "strength" | "tile_size" | "steps" | "cfg" => serde_json::from_str(&text)
                     .map_err(|_| invalid("Expected a numeric multipart field"))?,
                 "references" | "controls" | "loras" | "post_processors" => {
                     serde_json::from_str(&text)
@@ -691,6 +696,11 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
     }
     if !value["n"].is_null() && value["n"].as_u64() != Some(1) {
         return Err(invalid("One output per image job is supported"));
+    }
+    if ["output", "output_path", "dump_stages", "dump_stages_dir", "noise", "noise_file", "noise_path", "sigmas"]
+        .into_iter().any(|key| !value[key].is_null())
+    {
+        return Err(invalid("Image requests cannot specify file output, noise files or a custom sigma schedule"));
     }
     let operation = value["operation"].as_str().unwrap_or("generate");
     if matches!(route, Route::Job) && !matches!(operation, "generate" | "upscale") {
@@ -786,6 +796,8 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
         .map_err(|_| invalid("Invalid post_processors"))?
         .unwrap_or_default(),
         seed: serde_json::from_value(value["seed"].clone()).map_err(|_| invalid("Invalid seed"))?,
+        options: serde_json::from_value(value)
+            .map_err(|_| invalid("Invalid steps, cfg or sampler"))?,
     })
 }
 

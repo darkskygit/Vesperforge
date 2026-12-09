@@ -574,18 +574,23 @@ impl AdmissionEngine {
             .collect()
     }
 
-    /// Update a model's immutable spec (for example after detecting a disk `FileRegionKey` change).
-    pub fn update_spec(&mut self, spec: Arc<ModelSpec>) {
+    /// Replace a model spec and report whether to drop its idle staged device.
+    pub fn update_spec(&mut self, spec: Arc<ModelSpec>) -> bool {
+        let mut drop_staged_device = false;
         if let Some(slot) = self.slots.get_mut(&spec.id) {
-            if let SlotState::FailedPermanent { weights_digest, .. } = &slot.state
-                && weights_digest != &spec.weights_digest
-            {
+            drop_staged_device = slot.effective_residency == ResidencyMode::StagedStreaming
+                && slot.is_idle()
+                && matches!(slot.state, SlotState::Loaded { draining_for_evict: false, .. });
+            let retry_failed = matches!(&slot.state, SlotState::FailedPermanent { weights_digest, .. }
+                if weights_digest != &spec.weights_digest);
+            if drop_staged_device || retry_failed {
                 slot.state = SlotState::Cold;
             }
             slot.effective_residency = spec.effective_residency_mode(&self.config.budget);
             slot.spec = spec.clone();
         }
         self.registry.insert_or_replace((*spec).clone());
+        drop_staged_device
     }
 
     /// Seed an already-loaded model at startup (used by single-model or preloaded harnesses).
@@ -1007,11 +1012,18 @@ impl AdmissionEngine {
         ))
     }
 
-    pub(crate) fn poll_load_deadlines(&mut self, now_ms: u64) -> Vec<Action> {
+    pub(crate) fn poll_load_deadlines(&mut self, now_ms: u64, os_available_bytes: impl FnOnce() -> u64) -> Vec<Action> {
         let mut actions = Vec::new();
-        self.expire_timeouts(now_ms, &mut actions);
-        self.expire_orphan_loads(now_ms, &mut actions);
+        self.expire_deadlines(now_ms, &mut actions);
+        if !actions.is_empty() {
+            self.schedule_ready(now_ms, os_available_bytes(), &mut actions);
+        }
         actions
+    }
+
+    fn expire_deadlines(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        self.expire_timeouts(now_ms, actions);
+        self.expire_orphan_loads(now_ms, actions);
     }
 
     /// Preserve the reservation when a checkpoint changes after scheduling.
@@ -1099,7 +1111,7 @@ impl AdmissionEngine {
         unix_ms: u64,
         os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
-        let mut actions = self.poll_load_deadlines(now_ms);
+        let mut actions = self.poll_load_deadlines(now_ms, || os_available_bytes);
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1434,7 +1446,8 @@ impl AdmissionEngine {
         os_available_bytes: u64,
         memory_pressure_level: u64,
     ) -> Vec<Action> {
-        let mut actions = self.poll_load_deadlines(now_ms);
+        let mut actions = Vec::new();
+        self.expire_deadlines(now_ms, &mut actions);
         self.handle_passive_os_pressure(
             now_ms,
             os_available_bytes,
@@ -1442,7 +1455,7 @@ impl AdmissionEngine {
             &mut actions,
         );
         self.expire_idle_ttls(now_ms, &mut actions);
-        self.schedule(now_ms, os_available_bytes, &mut actions);
+        self.schedule_ready(now_ms, os_available_bytes, &mut actions);
         actions
     }
 
@@ -1719,6 +1732,11 @@ impl AdmissionEngine {
     }
 
     fn schedule(&mut self, now_ms: u64, os_available_bytes: u64, actions: &mut Vec<Action>) {
+        self.expire_deadlines(now_ms, actions);
+        self.schedule_ready(now_ms, os_available_bytes, actions);
+    }
+
+    fn schedule_ready(&mut self, now_ms: u64, os_available_bytes: u64, actions: &mut Vec<Action>) {
         // 0. If the starved model that triggered draining cancelled, unlatch warm drains.
         self.unlatch_obsolete_drains(now_ms, os_available_bytes, actions);
 
@@ -2428,5 +2446,61 @@ impl AdmissionEngine {
             proj_peak.saturating_sub(self.config.budget.policy_cap_bytes),
             os_shortfall,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_a_load_deadline_wakes_a_waiting_model() {
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.first]
+            path = "/example/first"
+            kind = "text"
+            load_timeout_ms = 10
+
+            [models.waiting]
+            path = "/example/waiting"
+            kind = "text"
+            "#,
+        ).unwrap();
+        let mut engine = AdmissionEngine::new(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: 80 << 20,
+                    policy_cap_bytes: 80 << 20,
+                    os_reserve_bytes: 0,
+                    max_active_lanes: 2,
+                },
+                max_queued: 4,
+                max_queue_bytes: 1024,
+                max_stall_ms: 1000,
+            },
+            ModelRegistry::from_config(&config).unwrap(),
+        ).unwrap();
+        let available = 1 << 30;
+        let mut enqueue = |id: &str, now_ms| engine.enqueue(
+            QueueRequest {
+                model_id: id.into(),
+                lane_memory: Memory::default(),
+                payload_bytes: 1,
+                enqueued_at_ms: now_ms,
+            },
+            now_ms,
+            available,
+        ).unwrap();
+        let (_, first) = enqueue("first", 0);
+        assert!(matches!(first.as_slice(), [Action::StartLoad { model_id, .. }] if model_id == "first"));
+        let (_, waiting) = enqueue("waiting", 1);
+        assert!(waiting.is_empty());
+        let actions = engine.poll_load_deadlines(10, || available);
+        assert!(matches!(actions.as_slice(), [
+            Action::AbortLoad { model_id: expired, .. },
+            Action::Reject { code: "load_timeout", .. },
+            Action::StartLoad { model_id: next, .. },
+        ] if expired == "first" && next == "waiting"), "{actions:?}");
     }
 }

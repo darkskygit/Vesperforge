@@ -89,6 +89,10 @@ enum Submission {
         grant_tx: oneshot::Sender<Result<AdmittedGrant>>,
         reply: oneshot::Sender<Result<u64>>,
     },
+    RefreshCheckpoint {
+        model_id: String,
+        reply: oneshot::Sender<Result<()>>,
+    },
     ValidateEnvelope {
         model_id: String,
         lane_memory: Memory,
@@ -789,6 +793,15 @@ impl Coordinator {
         self.send(Submission::Work(Box::new(factory), lease))
     }
 
+    pub(crate) async fn refresh_image_checkpoint(&self, model_id: String) -> Result<()> {
+        if !self.shared.multi_model {
+            return Ok(());
+        }
+        let (reply, result) = oneshot::channel();
+        self.send(Submission::RefreshCheckpoint { model_id, reply })?;
+        result.await.map_err(|_| device_unavailable())?
+    }
+
     pub(crate) async fn validate_model_request(&self, model_id: String, memory: Memory) -> Result<()> {
         if !self.shared.multi_model {
             return Ok(());
@@ -1268,11 +1281,13 @@ fn run_multi(
         *shared.snapshots.write().unwrap() = engine.snapshots();
     };
 
-    let refresh_checkpoint = |engine: &mut AdmissionEngine, id: &str| -> Result<Arc<ModelSpec>> {
+    let refresh_checkpoint = |engine: &mut AdmissionEngine, state: &mut DeviceState, id: &str| -> Result<Arc<ModelSpec>> {
         if let Some(mut spec) = engine.registry_mut().inspect_disk_change(id)? {
             model_loader.refresh_spec(&mut spec, &engine.budget())?;
             let spec = Arc::new(spec);
-            engine.update_spec(spec.clone());
+            if engine.update_spec(spec.clone()) {
+                state.image_devices.remove(id);
+            }
             model_loader.sync_spec(&spec);
             refresh_shared(engine);
             return Ok(spec);
@@ -1283,16 +1298,18 @@ fn run_multi(
             .ok_or_else(device_unavailable)
     };
 
-    let refresh_unloaded = |engine: &mut AdmissionEngine, id: &str| -> Result<()> {
+    let refresh_unloaded = |engine: &mut AdmissionEngine, state: &mut DeviceState, id: &str| -> Result<()> {
         if engine.slot(id).is_some_and(|slot| {
             matches!(
                 slot.state,
                 SlotState::Cold
                     | SlotState::FailedPermanent { .. }
                     | SlotState::FailedTransient { .. }
-            )
+            ) || matches!(slot.state, SlotState::Loaded { draining_for_evict: false, .. })
+                && slot.effective_residency == crate::registry::ResidencyMode::StagedStreaming
+                && slot.is_idle()
         }) {
-            refresh_checkpoint(engine, id)?;
+            refresh_checkpoint(engine, state, id)?;
         }
         Ok(())
     };
@@ -1342,7 +1359,7 @@ fn run_multi(
                     if !engine.is_current_load(&model_id, generation, op_id) {
                         continue;
                     }
-                    let load = refresh_checkpoint(engine, &model_id).and_then(|spec| {
+                    let load = refresh_checkpoint(engine, state, &model_id).and_then(|spec| {
                         engine.refresh_load_reservation(&model_id, (shared.available)())?;
                         let loader =
                             model_loader.start_load_with_budget(&spec, &engine.budget())?;
@@ -1467,7 +1484,7 @@ fn run_multi(
     }
 
     let load_deadline_actions = |engine: &mut AdmissionEngine, state: &mut DeviceState, now_ms| {
-        let mut actions = engine.poll_load_deadlines(now_ms);
+        let mut actions = engine.poll_load_deadlines(now_ms, shared.available.as_ref());
         let cancelled: Vec<_> = state
             .waiters
             .iter()
@@ -1531,7 +1548,7 @@ fn run_multi(
                     return;
                 }
                 let aging = aging_at_ms.unwrap_or(request.enqueued_at_ms);
-                let result = refresh_unloaded(engine, &request.model_id).and_then(|()| {
+                let result = refresh_unloaded(engine, state, &request.model_id).and_then(|()| {
                     engine.enqueue_with_aging(request, aging, now_ms, (shared.available)())
                 });
                 match result {
@@ -1558,12 +1575,15 @@ fn run_multi(
                     }
                 }
             }
+            Submission::RefreshCheckpoint { model_id, reply } => {
+                let _ = reply.send(refresh_unloaded(engine, state, &model_id));
+            }
             Submission::ValidateEnvelope {
                 model_id,
                 lane_memory,
                 reply,
             } => {
-                let res = refresh_unloaded(engine, &model_id)
+                let res = refresh_unloaded(engine, state, &model_id)
                     .and_then(|()| engine.validate_envelope(&model_id, lane_memory));
                 refresh_shared(engine);
                 let _ = reply.send(res);
@@ -1602,7 +1622,7 @@ fn run_multi(
                 process_actions(actions, engine, state);
             }
             Submission::ControlLoad { model_id, reply } => {
-                let result = refresh_unloaded(engine, &model_id).and_then(|()| {
+                let result = refresh_unloaded(engine, state, &model_id).and_then(|()| {
                     engine.request_manual_load(&model_id, now_ms, (shared.available)())
                 });
                 match result {
@@ -2078,6 +2098,97 @@ mod tests {
         let snap = device.control_unload("text".into(), false).await.unwrap();
         assert_eq!(snap.state, "cold");
         assert_eq!(snap.resident_wired_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn refreshing_idle_staged_image_drops_device_and_readmits_resident_weights() {
+        struct RecordingLoader(Arc<AtomicUsize>);
+        struct RecordingDevice(Memory, Arc<AtomicUsize>);
+
+        impl ModelLoader for RecordingLoader {
+            fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+                unreachable!("multi-model loading supplies a budget")
+            }
+
+            fn start_load_with_budget(
+                &self, spec: &ModelSpec, budget: &DualGateBudget,
+            ) -> Result<Box<dyn ShardLoader>> {
+                let memory = if spec.effective_residency_mode(budget) == crate::registry::ResidencyMode::StagedStreaming {
+                    Memory::default()
+                } else {
+                    spec.full_memory()
+                };
+                Ok(Box::new(RecordingDevice(memory, self.0.clone())))
+            }
+        }
+
+        impl ShardLoader for RecordingDevice {
+            fn advance(&mut self) -> Result<LoadStep> {
+                Ok(LoadStep::ReadyImage {
+                    device: Box::new(RecordingImage(self.1.clone())),
+                    resident_wired: self.0.wired,
+                    resident_peak: self.0.peak,
+                })
+            }
+        }
+
+        struct RecordingImage(Arc<AtomicUsize>);
+
+        impl ImageDevice for RecordingImage {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        impl Drop for RecordingImage {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let weights = directory.path().join("model.safetensors");
+        std::fs::File::create(&weights).unwrap().set_len(600 << 20).unwrap();
+        let config = crate::config::Config::parse_toml(&format!(
+            "[models.moss]\nkind = \"moss-image\"\npath = {:?}\ntransformer = {weights:?}",
+            directory.path(),
+        )).unwrap();
+        let registry = ModelRegistry::from_config(&config).unwrap();
+        let capacity = 1 << 30;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let device = Coordinator::with_multi_model(
+            AdmissionConfig {
+                budget: DualGateBudget {
+                    metal_cap_bytes: capacity, policy_cap_bytes: capacity,
+                    os_reserve_bytes: 0, max_active_lanes: 1,
+                },
+                max_queued: 1, max_queue_bytes: 1024, max_stall_ms: 1000,
+            },
+            Duration::from_secs(1), move || capacity * 2,
+            TextOptions { stall_limit: Duration::from_secs(1) },
+            registry, Arc::new(RecordingLoader(drops.clone())),
+        ).unwrap();
+        let admit = || device.admit_model("moss".into(), Memory::default(), 1, None, CancellationToken::new());
+        drop(admit().await.unwrap());
+        let initial = &device.model_snapshots()[0];
+        assert_eq!(initial.resident_wired_bytes, 0);
+        assert_eq!(initial.state, "loaded");
+
+        let replacement = directory.path().join("replacement");
+        std::fs::File::create(&replacement).unwrap().set_len(64 << 20).unwrap();
+        std::fs::rename(replacement, weights).unwrap();
+        device.refresh_image_checkpoint("moss".into()).await.unwrap();
+        assert_eq!(device.model_snapshots()[0].state, "cold");
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+        let error = device.validate_model_request("moss".into(), Memory { wired: capacity, peak: capacity })
+            .await.unwrap_err();
+        assert_eq!(error.code, "request_too_large_for_model");
+        assert_eq!(device.model_snapshots()[0].load_count, 1);
+        let _lease = admit().await.unwrap();
+        let refreshed = &device.model_snapshots()[0];
+        assert_eq!(refreshed.resident_wired_bytes, 64 << 20);
+        assert_eq!(refreshed.load_count, 2);
     }
 
     #[test]
