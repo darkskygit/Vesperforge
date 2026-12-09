@@ -828,6 +828,15 @@ const QWEN_PARAM: &[u8] = b"<parameter=";
 const QWEN_FUNC_END: &[u8] = b"</function>";
 const QWEN_VALUE_END: &[u8] = b"\n</parameter>";
 
+const BAILING_THINK_END: &[u8] = b"</think>";
+const BAILING_TOOL_OPEN: &[u8] = b"<tool_call>";
+const BAILING_TOOL_END: &[u8] = b"</tool_call>";
+const BAILING_KEY_OPEN: &[u8] = b"<arg_key>";
+const BAILING_KEY_END: &[u8] = b"</arg_key>";
+const BAILING_VAL_OPEN: &[u8] = b"<arg_value>";
+const BAILING_VAL_END: &[u8] = b"</arg_value>";
+const BAILING_ROLE_END: &[u8] = b"<|role_end|>";
+
 const DSML_CALLS_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c calls>\n";
 const DSML_CALLS_END: &[u8] = b"</\xef\xbd\x9cDSML\xef\xbd\x9c calls>";
 const DSML_INVOKE_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c invoke name=\"";
@@ -878,6 +887,18 @@ pub enum GrammarState {
     DParamNl { tool: u16, seen: u64 },
     DInvokeNl,
     DAfterInvoke { buf: Vec<u8> },
+    BReason { buf: Vec<u8> },
+    BHead { pos: u8 },
+    BName { buf: Vec<u8> },
+    BTag { tool: u16, seen: u64, buf: Vec<u8>, ws: u8 },
+    BKey { tool: u16, seen: u64, buf: Vec<u8> },
+    BKeyClose { tool: u16, seen: u64, param: u16, pos: u8 },
+    BAwait { tool: u16, seen: u64, param: u16, pos: u8, nl: bool },
+    BStr { tool: u16, seen: u64, k: u8, utf8: u8 },
+    BJson { tool: u16, seen: u64, stack: Vec<Frame> },
+    BEnd { tool: u16, seen: u64, pos: u8 },
+    BAfterLt,
+    BAfterEnd { pos: u8 },
     After { ws: u8 },
     Dead,
 }
@@ -993,6 +1014,8 @@ impl Grammar {
             Some((dialect, _, _)) if self.starts_in_reasoning => {
                 if dialect.kind == DialectKind::DeepSeek41 {
                     GrammarState::DReason { pos: 0 }
+                } else if dialect.kind == DialectKind::Bailing {
+                    GrammarState::BReason { buf: Vec::new() }
                 } else {
                     GrammarState::Reasoning
                 }
@@ -1020,8 +1043,19 @@ impl Grammar {
     fn open_call(&self) -> GrammarState {
         match self.dialect().kind {
             DialectKind::Glm53 => GrammarState::GName { buf: Vec::new() },
+            DialectKind::Bailing => GrammarState::BName { buf: Vec::new() },
             DialectKind::DeepSeek41 => GrammarState::DCallsHead { pos: 0 },
             DialectKind::Qwen4 | DialectKind::Qwen38 => GrammarState::QHead { pos: 0 },
+        }
+    }
+
+    fn bailing_value_state(&self, tool: u16, seen: u64, param: u16) -> GrammarState {
+        let (_, node, string) = self.tools()[tool as usize].params[param as usize];
+        let seen = seen | 1 << param;
+        if string {
+            GrammarState::BStr { tool, seen, k: 0, utf8: 0 }
+        } else {
+            GrammarState::BJson { tool, seen, stack: vec![Frame::Value { node, ws: 0 }] }
         }
     }
 
@@ -1063,16 +1097,30 @@ impl Grammar {
         };
         let satisfied = |tool: u16, seen: u64| tools[tool as usize].required & !seen == 0;
         match state {
-            GrammarState::Reasoning | GrammarState::DReason { .. } if id == ids.think_close => {
+            GrammarState::Reasoning | GrammarState::DReason { .. } | GrammarState::BReason { .. }
+                if id != u32::MAX && id == ids.think_close =>
+            {
                 Some(GrammarState::Before { ws: 0 })
             }
+            GrammarState::BReason { .. }
+                if dialect.kind == DialectKind::Bailing
+                    && id != u32::MAX
+                    && id == ids.tool_open =>
+            {
+                Some(self.open_call())
+            }
             GrammarState::Before { .. }
-                if dialect.kind != DialectKind::DeepSeek41 && id == ids.tool_open =>
+                if dialect.kind != DialectKind::DeepSeek41
+                    && id != u32::MAX
+                    && id == ids.tool_open =>
             {
                 Some(self.open_call())
             }
             GrammarState::After { .. }
-                if dialect.kind != DialectKind::DeepSeek41 && id == ids.tool_open && *parallel =>
+                if dialect.kind != DialectKind::DeepSeek41
+                    && id != u32::MAX
+                    && id == ids.tool_open
+                    && *parallel =>
             {
                 Some(self.open_call())
             }
@@ -1153,10 +1201,23 @@ impl Grammar {
                 {
                     return Some(S::DCallsHead { pos: 1 });
                 }
+                if self.tool_mode.as_ref().is_some_and(|(d, _, _)| d.kind == DialectKind::Bailing)
+                    && b == BAILING_TOOL_OPEN[0]
+                {
+                    return Some(S::BHead { pos: 1 });
+                }
                 None
             }
             S::After { ws: count } => {
-                (ws(b) && *count < MAX_WS).then(|| S::After { ws: count + 1 })
+                if ws(b) && *count < MAX_WS {
+                    return Some(S::After { ws: count + 1 });
+                }
+                if self.tool_mode.as_ref().is_some_and(|(d, _, _)| d.kind == DialectKind::Bailing)
+                    && b == b'<'
+                {
+                    return Some(S::BAfterLt);
+                }
+                None
             }
             S::QHead { pos } => {
                 (QWEN_HEAD[*pos as usize] == b).then(|| {
@@ -1427,6 +1488,170 @@ impl Grammar {
                 }
                 None
             }
+            S::BReason { buf } => {
+                let mut next = buf.clone();
+                next.push(b);
+                if next == BAILING_THINK_END {
+                    return Some(S::Before { ws: 0 });
+                }
+                if next == BAILING_TOOL_OPEN {
+                    return Some(S::BName { buf: Vec::new() });
+                }
+                if BAILING_THINK_END.starts_with(&next) || BAILING_TOOL_OPEN.starts_with(&next) {
+                    return Some(S::BReason { buf: next });
+                }
+                let mut trimmed = Vec::new();
+                for start in 1..next.len() {
+                    let tail = &next[start..];
+                    if BAILING_THINK_END.starts_with(tail) || BAILING_TOOL_OPEN.starts_with(tail) {
+                        trimmed = tail.to_vec();
+                        break;
+                    }
+                }
+                Some(S::BReason { buf: trimmed })
+            }
+            S::BHead { pos } => {
+                (BAILING_TOOL_OPEN[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == BAILING_TOOL_OPEN.len() {
+                        S::BName { buf: Vec::new() }
+                    } else {
+                        S::BHead { pos: pos + 1 }
+                    }
+                })
+            }
+            S::BName { buf } => {
+                let tools = self.tools();
+                if b == b'\n' {
+                    let tool = tools.iter().position(|t| t.name == *buf)? as u16;
+                    return Some(S::BTag { tool, seen: 0, buf: Vec::new(), ws: 0 });
+                }
+                if b == b'<' {
+                    let tool = tools.iter().position(|t| t.name == *buf)? as u16;
+                    return Some(S::BTag { tool, seen: 0, buf: vec![b'<'], ws: 0 });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                tools.iter().any(|t| t.name.starts_with(&next)).then_some(S::BName { buf: next })
+            }
+            S::BTag { tool, seen, buf, ws: count } => {
+                let wire = &self.tools()[*tool as usize];
+                let can_param = wire.params.iter().enumerate().any(|(i, _)| seen >> i & 1 == 0);
+                let can_end = wire.required & !seen == 0;
+                if buf.is_empty() && ws(b) && *count < MAX_WS {
+                    return Some(S::BTag { tool: *tool, seen: *seen, buf: Vec::new(), ws: count + 1 });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                if can_param && BAILING_KEY_OPEN.starts_with(&next) {
+                    return Some(if next == BAILING_KEY_OPEN {
+                        S::BKey { tool: *tool, seen: *seen, buf: Vec::new() }
+                    } else {
+                        S::BTag { tool: *tool, seen: *seen, buf: next, ws: 0 }
+                    });
+                }
+                if can_end && BAILING_TOOL_END.starts_with(&next) {
+                    return Some(if next == BAILING_TOOL_END {
+                        S::After { ws: 0 }
+                    } else {
+                        S::BTag { tool: *tool, seen: *seen, buf: next, ws: 0 }
+                    });
+                }
+                None
+            }
+            S::BKey { tool, seen, buf } => {
+                let wire = &self.tools()[*tool as usize];
+                if b == b'<' {
+                    let param = wire
+                        .params
+                        .iter()
+                        .enumerate()
+                        .position(|(i, (name, _, _))| name == buf && seen >> i & 1 == 0)?
+                        as u16;
+                    return Some(S::BKeyClose { tool: *tool, seen: *seen, param, pos: 1 });
+                }
+                let mut next = buf.clone();
+                next.push(b);
+                wire.params
+                    .iter()
+                    .enumerate()
+                    .any(|(i, (name, _, _))| seen >> i & 1 == 0 && name.starts_with(&next))
+                    .then_some(S::BKey { tool: *tool, seen: *seen, buf: next })
+            }
+            S::BKeyClose { tool, seen, param, pos } => {
+                (BAILING_KEY_END[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == BAILING_KEY_END.len() {
+                        S::BAwait { tool: *tool, seen: *seen, param: *param, pos: 0, nl: true }
+                    } else {
+                        S::BKeyClose { tool: *tool, seen: *seen, param: *param, pos: pos + 1 }
+                    }
+                })
+            }
+            S::BAwait { tool, seen, param, pos, nl } => {
+                if *pos == 0 && *nl && ws(b) {
+                    return Some(S::BAwait { tool: *tool, seen: *seen, param: *param, pos: 0, nl: false });
+                }
+                (BAILING_VAL_OPEN[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == BAILING_VAL_OPEN.len() {
+                        self.bailing_value_state(*tool, *seen, *param)
+                    } else {
+                        S::BAwait { tool: *tool, seen: *seen, param: *param, pos: pos + 1, nl: false }
+                    }
+                })
+            }
+            S::BStr { tool, seen, k, utf8 } => {
+                let k = *k as usize;
+                if *utf8 == 0 && BAILING_VAL_END[k] == b {
+                    return Some(if k + 1 == BAILING_VAL_END.len() {
+                        S::BTag { tool: *tool, seen: *seen, buf: Vec::new(), ws: 0 }
+                    } else {
+                        S::BStr { tool: *tool, seen: *seen, k: k as u8 + 1, utf8: 0 }
+                    });
+                }
+                let utf8 = utf8_step(*utf8, b)?;
+                Some(S::BStr {
+                    tool: *tool,
+                    seen: *seen,
+                    k: u8::from(utf8 == 0 && b == b'<'),
+                    utf8,
+                })
+            }
+            S::BJson { tool, seen, stack } => {
+                let mut stack = stack.clone();
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok if stack.is_empty() => Some(S::BEnd { tool: *tool, seen: *seen, pos: 0 }),
+                    Fed::Ok => Some(S::BJson { tool: *tool, seen: *seen, stack }),
+                    Fed::Replay => self.step_byte(&S::BEnd { tool: *tool, seen: *seen, pos: 0 }, b),
+                    Fed::Reject => None,
+                }
+            }
+            S::BEnd { tool, seen, pos } => {
+                (BAILING_VAL_END[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == BAILING_VAL_END.len() {
+                        S::BTag { tool: *tool, seen: *seen, buf: Vec::new(), ws: 0 }
+                    } else {
+                        S::BEnd { tool: *tool, seen: *seen, pos: pos + 1 }
+                    }
+                })
+            }
+            S::BAfterLt => {
+                let parallel = self.tool_mode.as_ref().is_some_and(|(_, _, p)| *p);
+                if parallel && b == b't' {
+                    Some(S::BHead { pos: 2 })
+                } else if b == b'|' {
+                    Some(S::BAfterEnd { pos: 2 })
+                } else {
+                    None
+                }
+            }
+            S::BAfterEnd { pos } => {
+                (BAILING_ROLE_END[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == BAILING_ROLE_END.len() {
+                        S::Dead
+                    } else {
+                        S::BAfterEnd { pos: pos + 1 }
+                    }
+                })
+            }
         }
     }
 
@@ -1448,13 +1673,16 @@ impl Grammar {
         match state {
             GrammarState::Reasoning => Some(0),
             GrammarState::DReason { pos: 0 } => Some(FLAG_NO_LT),
+            GrammarState::BReason { buf } if buf.is_empty() => Some(FLAG_NO_LT),
             GrammarState::GStr { utf8: 0, .. } => Some(FLAG_UTF8),
             GrammarState::QStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_NEWLINE | FLAG_UTF8),
-            GrammarState::DStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
+            GrammarState::DStr { k: 0, utf8: 0, .. }
+            | GrammarState::BStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
             GrammarState::Json { stack, .. }
             | GrammarState::QJson { stack, .. }
             | GrammarState::GJson { stack, .. }
             | GrammarState::DJson { stack, .. }
+            | GrammarState::BJson { stack, .. }
                 if Schemas::plain_string_top(stack) =>
             {
                 Some(FLAG_JSON_STRING_SAFE)
@@ -1646,5 +1874,61 @@ mod tests {
         assert_eq!(byte_level_decode("Ġhello").unwrap(), b" hello");
         assert_eq!(byte_level_decode("Ċ").unwrap(), b"\n");
         assert_eq!(byte_level_decode("ä½ł").unwrap(), "你".as_bytes());
+    }
+
+    #[test]
+    fn bailing_grammar_allows_thinking_direct_tool_call_and_role_end() {
+        let ids = crate::dialect::ControlIds::resolve(
+            DialectKind::Bailing,
+            |tok| (tok == "<|role_end|>").then_some(300),
+            &[300],
+        )
+        .unwrap();
+        let dialect = Dialect::new(DialectKind::Bailing, ids).unwrap();
+        let tools = vec![ToolDef {
+            name: "lookup".into(),
+            canonical: serde_json::json!({
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["city"]
+                }
+            }),
+        }];
+        let g = Grammar::compile(
+            &GrammarSpec::ToolCalls { tools, parallel: true, starts_in_reasoning: true },
+            Some(&dialect),
+            byte_vocab(),
+            &[300],
+        )
+        .unwrap();
+
+        let feed_bytes = |text: &str, expect_dead: bool| {
+            let mut state = g.start();
+            for &b in text.as_bytes() {
+                state = g.step_byte(&state, b).unwrap_or_else(|| panic!("rejected byte {b:?} in {text:?}"));
+            }
+            if expect_dead {
+                assert_eq!(state, GrammarState::Dead, "{text:?}");
+            } else {
+                assert!(g.step_special(&state, 300).is_some(), "stop not allowed after {text:?}");
+            }
+        };
+
+        feed_bytes("thought</think>\n<tool_call>lookup\n<arg_key>city</arg_key>\n<arg_value>Tokyo</arg_value>\n<arg_key>limit</arg_key>\n<arg_value>3</arg_value>\n</tool_call><|role_end|>", true);
+        feed_bytes("unclosed thought<tool_call>lookup<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>", false);
+
+        let mut bad = g.start();
+        for &b in b"thought<tool_call>unknown" {
+            bad = match g.step_byte(&bad, b) {
+                Some(next) => next,
+                None => return,
+            };
+        }
+        panic!("unknown tool name should have been rejected by bailing grammar");
     }
 }

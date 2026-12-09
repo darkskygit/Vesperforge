@@ -1,0 +1,326 @@
+#[allow(dead_code)]
+#[path = "support/bailing.rs"]
+mod support;
+
+use serde_json::{Value, json};
+use std::process::Command;
+use vesperforge::{
+    precision::{ModelKind, Plan},
+    text::{TextModel, TextSession},
+};
+
+#[test]
+fn air_and_flash_prefill_and_batch_decode_are_exact() {
+    for flash in [false, true] {
+        let fixture = support::session_fixture("width-parity", flash, false);
+        let model = TextModel::load(fixture.root()).unwrap();
+        assert_eq!(model.kind(), ModelKind::Bailing);
+        assert!(!model.mtp_loaded());
+        let mut sessions: Vec<_> = (0..4)
+            .map(|i| {
+                let mut plain = model.session(64).unwrap();
+                let mut batch = model.session(64).unwrap();
+                plain.set_plan(Plan::EXACT).unwrap();
+                batch.set_plan(Plan::EXACT).unwrap();
+                let tokens = [1, 4 + i, 7, 16 - i, 26, 9];
+                let prompt = &tokens[..3 + i as usize];
+                let seed = plain.prefill(prompt).unwrap();
+                batch.start_text_prefill(prompt.to_vec()).unwrap();
+                (plain, batch, seed.token_id)
+            })
+            .collect();
+        let mut received = [None; 4];
+        let mut rows = [0; 4];
+        while received.iter().any(Option::is_none) {
+            let (indexes, mut prefills): (Vec<_>, Vec<_>) = sessions
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| received[*i].is_none())
+                .map(|(i, (_, batch, _))| (i, batch))
+                .unzip();
+            let outcomes = model.prefill_cohort(&mut prefills).unwrap();
+            assert!(outcomes.iter().any(|outcome| !outcome.chunks.is_empty()));
+            for (i, outcome) in indexes.into_iter().zip(outcomes) {
+                received[i] = outcome.seed;
+                rows[i] += outcome.chunks.iter().sum::<usize>();
+            }
+        }
+        for (i, (_, _, seed)) in sessions.iter().enumerate() {
+            assert_eq!(received[i], Some(*seed));
+            assert_eq!(rows[i], 3 + i);
+        }
+        for step in 0..8 {
+            let mut expected = Vec::new();
+            let mut lanes = Vec::new();
+            for (i, (plain, batch, input)) in sessions.iter_mut().enumerate() {
+                let key = if step % 2 == 0 {
+                    *input
+                } else {
+                    4 + i as u32 + step
+                };
+                expected.push(plain.decode(key).unwrap());
+                lanes.push((batch, key));
+            }
+            let mut health = [vesperforge::precision::VfHealth::default(); 4];
+            let actual = model
+                .decode_batch_observed(&mut lanes, None, &mut health)
+                .unwrap();
+            for (i, (token, expected)) in actual.into_iter().zip(expected).enumerate() {
+                assert_eq!(token, expected.token_id);
+                let top1 = expected.logits[token as usize];
+                assert_eq!(health[i].top1_logit.to_bits(), top1.to_bits());
+                sessions[i].2 = token;
+            }
+        }
+    }
+}
+
+#[test]
+fn nextn_accepts_tokens_and_keeps_exact_plain_state() {
+    for flash in [false, true] {
+        let fixture = support::session_fixture("mtp-parity", flash, false);
+        let plain_model = TextModel::load(fixture.root()).unwrap();
+        let model = TextModel::load_mtp(fixture.root()).unwrap();
+        assert!(model.mtp_loaded());
+        assert!(model.has_recurrent_state());
+        let mut peer = model.session(64).unwrap();
+        let mut plain = plain_model.session(64).unwrap();
+        let mut speculative = model.session(64).unwrap();
+        speculative.enable_mtp().unwrap();
+        let prompt: &[u32] = if flash { &[1] } else { &[1, 6, 11, 23, 4] };
+        let mut input = speculative.prefill(prompt).unwrap().token_id;
+        assert_eq!(input, plain.prefill(prompt).unwrap().token_id);
+        assert_eq!(input, peer.prefill(prompt).unwrap().token_id);
+        for i in 0..7 {
+            if i == 3 {
+                let expected = plain.decode_greedy(input).unwrap();
+                let tokens = model
+                    .decode_batch_greedy(&mut [(&mut speculative, input), (&mut peer, input)])
+                    .unwrap();
+                assert_eq!(tokens, [expected, expected]);
+                for session in [&mut speculative, &mut peer] {
+                    session.state_probe_capture(0).unwrap();
+                    assert_eq!(session.state_probe_distance(0).unwrap(), 0.0);
+                }
+                assert_eq!(
+                    TextSession::compare_state(&speculative, &peer).unwrap(),
+                    0.0
+                );
+                input = expected;
+            }
+            assert!(speculative.mtp_ready());
+            let draft = speculative.mtp_draft(input).unwrap();
+            let draft = if i == 2 { (draft + 1) % 32 } else { draft };
+            let step = speculative.mtp_verify(input, draft, 2).unwrap();
+            for &token in step.committed() {
+                assert_eq!(token, plain.decode_greedy(input).unwrap());
+                if i < 3 {
+                    assert_eq!(token, peer.decode_greedy(input).unwrap());
+                }
+                input = token;
+            }
+        }
+        let stats = speculative.mtp_stats();
+        assert!(
+            stats.accepted > 0 && stats.accepted < stats.verify_steps,
+            "{stats:?}"
+        );
+        let after = speculative.decode(input).unwrap();
+        let expected = plain.decode(input).unwrap();
+        assert_eq!(after.token_id, expected.token_id);
+        assert_eq!(
+            after.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected
+                .logits
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn batch_stream_stops_inside_literal_without_leaking_it() {
+    let fixture = support::session_fixture("batch-stop", false, true);
+    let requests = fixture.root().join("requests.jsonl");
+    std::fs::write(
+        &requests,
+        format!(
+            "{}\n",
+            json!({
+                "id": "stop", "prompt_ids": [1], "stream": true, "max_tokens": 5
+            })
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+        .args([
+            "--model",
+            fixture.root().to_str().unwrap(),
+            "--requests",
+            requests.to_str().unwrap(),
+            "--streams",
+            "1",
+            "--no-mtp",
+            "--precision",
+            "exact",
+        ])
+        .env("VESPERFORGE_MTP", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains("<|role_end|>") && !stdout.contains("trailing"),
+        "{stdout}"
+    );
+    let row = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|value| value["type"] == "request")
+        .unwrap();
+    assert_eq!(row["status"], "completed", "{stdout}");
+    assert_eq!(row["stop_reason"], "stop", "{stdout}");
+    assert_eq!(row["output_tokens"], 1, "{stdout}");
+    assert_eq!(row["output"]["content"], "visible", "{stdout}");
+}
+
+#[test]
+fn cli_nextn_matches_both_disable_switches() {
+    let fixture = support::session_fixture("cli-mtp", false, false);
+    let run = |env: &str, flag: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+            .args([
+                "--model",
+                fixture.root().to_str().unwrap(),
+                "--prompt",
+                "prompt",
+                "--json",
+                "--max-tokens",
+                "9",
+                "--precision",
+                "exact",
+                flag,
+            ])
+            .env("VESPERFORGE_MTP", env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let draft = run("1", "--mtp");
+    assert!(draft["mtp"]["head"]["accepted"].as_u64().unwrap() > 0);
+    for plain in [run("0", "--mtp"), run("1", "--no-mtp")] {
+        assert!(plain["mtp"].is_null());
+        for key in ["text", "generated_tokens", "stop_reason"] {
+            assert_eq!(draft[key], plain[key]);
+        }
+    }
+}
+
+#[test]
+fn requested_context_above_native_enables_yarn() {
+    let fixture = support::session_fixture("yarn", false, false);
+    let model = TextModel::load_bailing_for_context(fixture.root(), 1, false, 4097, None).unwrap();
+    assert_eq!(model.max_context(), 1_048_576);
+    let mut session = model.session(4097).unwrap();
+    assert_eq!(session.prefill(&[1, 3, 7]).unwrap().token_id, 3);
+}
+
+#[test]
+fn prompt_cli_stops_before_publishing_a_literal_marker() {
+    let fixture = support::session_fixture("prompt-stop", false, true);
+    for json in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vesperforge"));
+        cmd.args([
+            "--model",
+            fixture.root().to_str().unwrap(),
+            "--prompt",
+            "prompt",
+            "--max-tokens",
+            "5",
+        ]);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        if json {
+            let row: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(row["text"], "visible");
+            assert_eq!(row["stop_reason"], "eos");
+            assert_eq!(row["generated_tokens"], 1);
+        } else {
+            assert_eq!(text, "visible\n");
+        }
+    }
+}
+
+#[test]
+fn packed_affine_f16_banks_load_and_decode() {
+    let fixture = support::session_fixture("affine-f16", true, false);
+    let model = TextModel::load(fixture.root()).unwrap();
+    let mut session = model.session(32).unwrap();
+    let seed = session.prefill(&[1, 4, 7]).unwrap().token_id;
+    let decoded = session.decode(seed).unwrap();
+    assert!(decoded.logits.iter().all(|logit| logit.is_finite()));
+}
+
+#[test]
+fn request_file_selects_yarn_before_loading() {
+    let fixture = support::session_fixture("batch-yarn", false, false);
+    let config_file = fixture.root().join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_file).unwrap()).unwrap();
+    config["text_config"]["max_position_embeddings"] = json!(8);
+    std::fs::write(config_file, config.to_string()).unwrap();
+    let requests = fixture.root().join("requests.jsonl");
+    std::fs::write(
+        &requests,
+        format!(
+            "{}\n",
+            json!({
+                "id": "long", "prompt_ids": vec![1; 10], "max_tokens": 1
+            })
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_vesperforge"))
+        .args([
+            "--model",
+            fixture.root().to_str().unwrap(),
+            "--requests",
+            requests.to_str().unwrap(),
+            "--streams",
+            "1",
+            "--no-mtp",
+        ])
+        .env_remove("VESPERFORGE_BAILING_YARN_1M")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let row = rows.iter().find(|row| row["type"] == "request").unwrap();
+    assert_eq!(row["status"], "completed");
+    assert_eq!(row["input_tokens"], 10);
+}

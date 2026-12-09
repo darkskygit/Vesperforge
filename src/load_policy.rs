@@ -49,6 +49,7 @@ pub struct Checkpoint {
     /// GLM with the NextN (`layers.45.eh_proj`) head in its weight index.
     pub glm_nextn: bool,
     pub deepseek41: bool,
+    pub bailing: bool,
 }
 
 impl Checkpoint {
@@ -63,6 +64,7 @@ impl Checkpoint {
         };
         let config = read("config.json").unwrap_or_default();
         let deepseek41 = crate::deepseek41_loader::DeepSeek41Config::recognizes(&config);
+        let bailing = crate::bailing_loader::BailingConfig::recognizes(&config);
         let model_type = config["model_type"].as_str();
         let glm = model_type == Some("glm5_next");
         let glm_nextn = glm
@@ -75,7 +77,7 @@ impl Checkpoint {
                 .iter()
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
-        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41 }
+        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing }
     }
 
     pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
@@ -85,6 +87,7 @@ impl Checkpoint {
             flash_next: checkpoint.is_flash_next(),
             glm_nextn: glm && checkpoint.has_mtp(),
             deepseek41: false,
+            bailing: false,
         }
     }
 }
@@ -264,6 +267,22 @@ pub struct ResolvedLoadPolicy {
 }
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
+    if checkpoint.bailing {
+        let mtp = !env.mtp_disabled() && match input.entry {
+            Entry::Prompt => input.mtp,
+            Entry::Batch { .. } => input.mtp || !input.comparison,
+            Entry::Serve => true,
+        };
+        return ResolvedLoadPolicy {
+            auto_mtp: mtp && !input.mtp,
+            flash_mtp: false,
+            glm_mtp: false,
+            glm_sparse_nax: false,
+            load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
+            wired_candidates_gib: &[],
+            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+        };
+    }
     if checkpoint.deepseek41 {
         return ResolvedLoadPolicy {
             auto_mtp: false,
@@ -662,6 +681,80 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     }
 }
 
+/// Disable mapping the Bailing NextN weights with `VESPERFORGE_MTP=0`.
+pub fn bailing_mtp_enabled() -> bool {
+    std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
+}
+
+/// Opt into Q8 latent MLA KV with `VESPERFORGE_BAILING_KV_Q8=1`.
+pub fn bailing_kv_q8() -> bool {
+    std::env::var_os("VESPERFORGE_BAILING_KV_Q8").is_some_and(|mode| mode == "1")
+}
+
+/// Fixed per-lane recurrent state and the incremental MLA cache cost.
+pub fn bailing_lane_memory(
+    config: &crate::bailing_loader::BailingConfig, mtp: bool, q8: bool,
+) -> (u64, u64) {
+    let per_token = if q8 {
+        config.mla_kv_q8_bytes_per_token(mtp)
+    } else {
+        config.mla_kv_bf16_bytes_per_token(mtp)
+    };
+    // An active page can have up to 4095 unused rows.
+    (config.kda_state_bytes_per_seq().saturating_add(4095 * per_token), per_token)
+}
+
+/// Check the static cap during preflight. The loader checks live headroom before allocating.
+pub fn bailing_wired_fits_host(floor: u64, limits: [u64; 4]) -> bool {
+    floor < static_wired_cap(limits)
+}
+
+fn bailing_wired_bytes(floor: u64, limits: [u64; 4], cap: Option<u64>) -> Option<u64> {
+    let available = wired_limit_for_floor(floor, limits)?;
+    let bytes = cap.map_or(available, |cap| available.min(cap));
+    (bytes >= floor).then_some(bytes)
+}
+
+/// Check device and host headroom before copying checkpoint tensors into Metal.
+pub fn configure_bailing_wired(
+    manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
+) -> Result<(), TextError> {
+    let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
+    let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
+    let resident = manifest.resident_bytes();
+    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
+    if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
+        return Err(unavailable());
+    }
+    let load_peak = resident.saturating_add(manifest.staging_bytes());
+    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
+        return Err(unavailable());
+    }
+    let admitted = |limits: [u64; 4]| {
+        bailing_wired_bytes(floor, limits, requested)
+            .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
+    };
+    // IOGPU can release a previous process's wired pool after the process exits.
+    for _ in 0..120 {
+        if admitted(limits).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(updated) = crate::bench_memory::wired_limits() {
+            limits = updated;
+        }
+    }
+    let bytes = admitted(limits).ok_or_else(unavailable)?;
+    let mut previous = 0;
+    if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
+        Ok(())
+    } else {
+        Err(TextError::other("MLX rejected the Bailing wired limit".into()))
+    }
+}
+
 /// Default wired budget for `path` in bytes, or `None` when no candidate fits this host.
 /// Filters against Metal/system static caps first so smaller hosts return immediately, then
 /// waits up to 30 s for the GPU driver to unpin a previous large process's pool.
@@ -725,10 +818,21 @@ pub fn exchange_cache_limit(bytes: u64) -> Result<u64, TextError> {
 mod tests {
     use super::*;
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false };
+    #[test]
+    fn bailing_wired_cap_clamps_available_headroom() {
+        let gib = 1 << 30;
+        let limits = [64 * gib, 48 * gib, 1, 0];
+        let floor = 16 * gib;
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(64 * gib)), Some(32 * gib));
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(40 * gib)), Some(32 * gib));
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(24 * gib)), Some(24 * gib));
+        assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
+    }
+
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput { entry, precision: PrecisionMode::Auto, mtp: false, glm_sparse_nax: false, comparison: false }

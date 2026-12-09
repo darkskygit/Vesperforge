@@ -181,6 +181,7 @@ pub enum ModelKind {
     Qwen4Moe35B,
     Glm53,
     DeepSeek41,
+    Bailing,
     Moss,
 }
 

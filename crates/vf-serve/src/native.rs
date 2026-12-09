@@ -240,6 +240,7 @@ pub struct NativeText {
     lane_bytes_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_dspark: bool,
+    bailing: bool,
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
@@ -383,6 +384,31 @@ impl NativeText {
             },
             &EnvKnobs::from_env(),
         );
+        let bailing = if vesperforge::bailing_loader::BailingConfig::recognizes(&raw) {
+            let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
+                &checkpoint, matches!(policy.load, load_policy::ModelLoad::Mtp),
+            ).map_err(|error| {
+                eprintln!("Checkpoint resident weight estimation failed: {error}");
+                unavailable()
+            })?;
+            manifest.config.apply_runtime_context(0).map_err(|err| Fault::new("invalid_config", &err))?;
+            let q8 = load_policy::bailing_kv_q8();
+            let (base, _) = load_policy::bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
+            let streams = lanes.clamp(1, text_engine::MAX_BATCH);
+            let floor = manifest.resident_bytes().saturating_add(base.saturating_mul(streams as u64));
+            if policy_cap_bytes.is_some_and(|cap| floor > cap)
+                || metal_cap_bytes.is_some_and(|cap| floor > cap)
+                || vesperforge::bench_memory::wired_limits().is_none_or(|limits|
+                    !load_policy::bailing_wired_fits_host(floor, limits))
+            {
+                return Err(Fault::new("invalid_config", "Bailing checkpoint exceeds available unified memory"));
+            }
+            Some(manifest)
+        } else {
+            None
+        };
+        let max_position_embeddings = bailing.as_ref().map_or(max_position_embeddings,
+            |manifest| manifest.config.max_position_embeddings as u64);
         let deepseek = if vesperforge::deepseek41_loader::DeepSeek41Config::recognizes(&raw) {
             let mut manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
                 &checkpoint, load_policy::deepseek41_dspark_enabled_env(),
@@ -401,7 +427,9 @@ impl NativeText {
         } else {
             None
         };
-        let checkpoint_bytes = if let Some(manifest) = &deepseek {
+        let checkpoint_bytes = if let Some(manifest) = &bailing {
+            manifest.resident_bytes()
+        } else if let Some(manifest) = &deepseek {
             manifest.device_projection_bytes(false, false, 0)
         } else if let Some(gguf) = &gguf {
             let mut load = policy.load;
@@ -444,7 +472,7 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes = if deepseek.is_some() {
+        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() {
             0
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
@@ -455,6 +483,12 @@ impl NativeText {
         let (lane_base_bytes, lane_bytes_per_token) = deepseek41_lane_memory.map_or(
             (config.lane_base_bytes, config.lane_bytes_per_token),
             |lane| (lane.base, lane.per_token),
+        );
+        let (lane_base_bytes, lane_bytes_per_token) = bailing.as_ref().map_or(
+            (lane_base_bytes, lane_bytes_per_token),
+            |manifest| load_policy::bailing_lane_memory(
+                &manifest.config, manifest.has_mtp_weights(), load_policy::bailing_kv_q8(),
+            ),
         );
         let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
         Ok(Self {
@@ -472,6 +506,7 @@ impl NativeText {
             lane_bytes_per_token,
             deepseek41_lane_memory,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
+            bailing: bailing.is_some(),
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
@@ -498,6 +533,15 @@ impl NativeText {
                 peak: bytes.saturating_add(self.host_cache_bytes),
             }
         })
+    }
+
+    pub fn startup_preflight_memory(&self) -> Memory {
+        if self.bailing {
+            // The Bailing loader checks live headroom and gives IOGPU time to unpin.
+            // The coordinator still reconciles the loaded footprint before serving.
+            return Memory::default();
+        }
+        self.minimum_resident_memory()
     }
 
     fn vocabulary(&self) -> Arc<Vocabulary> {
@@ -541,7 +585,7 @@ impl NativeText {
         });
         let cache_limit = cache_limit.or(policy.cache_limit_bytes);
         let mut previous = 0;
-        if wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) })
+        if (!checkpoint.bailing && wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) }))
             || cache_limit.is_some_and(|limit| load_policy::exchange_cache_limit(limit).is_err())
         {
             return Err(Fault::new(
@@ -551,7 +595,11 @@ impl NativeText {
         }
         let mut load = policy.load;
         let model = loop {
-            let result = if deepseek41 {
+            let result = if checkpoint.bailing {
+                vesperforge::text::TextModel::load_bailing_for_context(
+                    &self.checkpoint, streams, matches!(load, load_policy::ModelLoad::Mtp), 0, wired_limit,
+                )
+            } else if deepseek41 {
                 vesperforge::text::TextModel::load_deepseek41_admitted(
                     &self.checkpoint, streams, self.deepseek41_dspark, self.checkpoint_bytes,
                     wired_limit.is_none(),
@@ -561,7 +609,7 @@ impl NativeText {
             };
             match result {
                 Ok(model) => break model,
-                Err(error) => match if deepseek41 { None } else { load.degrade() } {
+                Err(error) => match if deepseek41 || checkpoint.bailing { None } else { load.degrade() } {
                     Some(next) => {
                         eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
                         load = next;
@@ -574,15 +622,22 @@ impl NativeText {
             }
         };
         let resident = model.resident_weight_bytes();
+        if checkpoint.bailing && (resident > self.checkpoint_bytes
+            || model.max_context() as u64 != self.model.max_position_embeddings)
+        {
+            return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
+        }
         let _ = self.loaded_resident.set(Memory {
             wired: resident,
             peak: resident.saturating_add(self.host_cache_bytes),
         });
         // Snapshots name the weights by the files this model loaded, never by the paths.
-        model.fingerprint_source_weights(self.digest_cache.as_deref()).map_err(|error| {
-            eprintln!("Checkpoint weights changed during startup: {error}");
-            unavailable()
-        })?;
+        if !checkpoint.bailing {
+            model.fingerprint_source_weights(self.digest_cache.as_deref()).map_err(|error| {
+                eprintln!("Checkpoint weights changed during startup: {error}");
+                unavailable()
+            })?;
+        }
         let _ = self.layout.set((model.layout(), streams));
         let _ = self.streaming_weights.set(model.streaming_weights());
         Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
@@ -872,16 +927,7 @@ impl TextEngineBackend for NativeText {
                         &ChatCodec(&self.chat),
                     )
                     .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-                let prefix = if plan.starts_in_reasoning {
-                    plan.ids
-                        .iter()
-                        .rposition(|&id| id == dialect.ids.think_open)
-                        .map(|at| plan.ids[at..].to_vec())
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                (plan.ids, plan.starts_in_reasoning, prefix)
+                (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix)
             } else {
                 if tools_enabled {
                     return Err(unsupported(
@@ -1064,6 +1110,10 @@ self_cell::self_cell! {
 }
 
 impl Device for OwnedDevice {
+    fn batch_mtp(&self) -> bool {
+        self.with_dependent(|_, device| device.batch_mtp())
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
         self.with_dependent_mut(|_, device| device.open(slot, open))
     }
@@ -1233,11 +1283,13 @@ impl TextRun for NativeRun {
         self.tokens.push(token);
 
         let mut events = Vec::new();
-        let mut stop_after_call = false;
+        let mut parser_stop = None;
         if let Some(parser) = self.parser.as_mut() {
             let raw = self.chat.tokenizer.raw_token_bytes(token).unwrap_or_default();
             if parser.push(token, &raw) == Step::StopAfterFirstCall {
-                stop_after_call = true;
+                parser_stop = Some(StopReason::ToolCalls);
+            } else if parser.hit_literal_stop() {
+                parser_stop = Some(StopReason::StopSequence);
             }
             events.extend(parser.take_events());
         } else {
@@ -1254,8 +1306,8 @@ impl TextRun for NativeRun {
             }
         }
 
-        if stop_after_call {
-            return self.finish(None, StopReason::ToolCalls, events);
+        if let Some(reason) = parser_stop {
+            return self.finish(None, reason, events);
         }
         if self.tokens.len() as u64 >= self.limit {
             return self.finish(None, StopReason::MaxOutputTokens, events);
@@ -1864,6 +1916,63 @@ pub fn host_available_bytes() -> u64 {
             0
         }
     }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tests/support/bailing.rs"]
+mod bailing_fixture;
+
+#[cfg(test)]
+#[test]
+fn native_bailing_stream_stops_at_the_literal_marker() {
+    let fixture = bailing_fixture::session_fixture("serve-stop", false, true);
+    let native = NativeText::load(TextModelConfig {
+        id: "bailing-test".into(),
+        checkpoint: fixture.root().into(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    }).unwrap();
+    assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Bailing);
+    assert!(native.minimum_resident_memory().wired > 0);
+    assert_eq!(native.startup_preflight_memory().wired, 0);
+    let mut device = native.start_device(None, None, 1).unwrap();
+    let mut prepared = native.prepare(TextRequest {
+        scope: ContextScope::Durable,
+        context_store: Arc::new(NoContextStore),
+        id: "bailing-test".into(),
+        model: native.models().remove(0),
+        input: json!("prompt"),
+        instructions: None,
+        reasoning: Value::Null,
+        history: Vec::new(),
+        tools: Vec::new(),
+        tool_choice: json!("none"),
+        parallel_tool_calls: true,
+        sampling: vesperforge::protocol::SamplingSpec {
+            max_output_tokens: Some(5),
+            ..Default::default()
+        },
+        generate: true,
+    }).unwrap();
+    let opened = device.open(0, prepared.lane.open).unwrap();
+    let seed = device.prefill(0, &prepared.lane.readout).unwrap().unwrap();
+    assert_eq!(seed, 2, "synthetic checkpoint must choose the marker token");
+    let TextStep::Finished { events, terminal } = prepared.run.start(opened, seed).unwrap() else {
+        panic!("the literal stop must close the stream at the seed");
+    };
+    let visible: String = events.iter().filter_map(|event| match event {
+        SemanticEvent::OutputTextDelta { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(visible, "visible");
+    assert!(matches!(terminal, SemanticEvent::Completed {
+        output_tokens: 1, stop_reason: StopReason::StopSequence, ..
+    }));
 }
 
 #[cfg(test)]

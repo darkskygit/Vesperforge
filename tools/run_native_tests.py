@@ -74,6 +74,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     ],
     "native_sampling_readout": [(["readout"], {}), (["s1"], {})],
     "native_glm_prefill_moe": [([], {}), (["--check-headers"], {})],
+    "native_bailing": [([], {})],
 }
 
 # Suites whose default mode reads an external checkpoint or fixture, with what it needs.

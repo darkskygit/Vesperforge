@@ -1,4 +1,6 @@
 pub mod anima;
+pub mod bailing_loader;
+pub mod bailing_quant;
 pub mod bench_memory;
 pub mod context_store;
 pub mod deepseek41_engram;

@@ -1,0 +1,415 @@
+#pragma once
+
+// Head-Wise Gated Multi-Head Latent Attention (MLA) for Ling-3.2:
+// - Parameterized Q-LoRA (flash: q_lora_rank=1536, air: nullopt direct q_proj)
+// - Interleaved RoPE (rope_theta = 6,000,000) with YaRN mscale_all_dim = 0:
+//   softmax temperature stays 1 / sqrt(qk_nope_dim + qk_rope_dim), and
+//   mscale = 1 + 0.1 * ln(factor) scales cos/sin only
+// - Matrix absorption with head-wise sigmoid gate commutativity
+// - Mandatory absorbed latent prefill when S > 2048 to avoid [B, H, S, 128] blowup
+// - Output projection named .dense (distinct from KDA .o_proj)
+
+#include "bailing_kda.hpp"
+#include "bailing_quant.hpp"
+#include "bailing_state.hpp"
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace vf::bailing {
+
+enum class MlaExecPath : uint8_t {
+    auto_select = 0,
+    force_absorbed = 1,
+    force_expanded = 2,
+};
+
+struct MlaLayerWeights {
+    // When q_lora_rank is set (flash), q_a_proj + q_a_layernorm + q_b_proj are used.
+    // When q_lora_rank is nullopt (air), q_proj is used directly.
+    std::optional<LinearWeight> q_a_proj;
+    std::optional<Array> q_a_layernorm;
+    std::optional<LinearWeight> q_b_proj;
+    std::optional<LinearWeight> q_proj;
+
+    LinearWeight kv_a_proj_with_mqa;  // [576, D] (tail block: 64 rows in FP8 block 4)
+    Array kv_a_layernorm;             // [512] BF16
+    LinearWeight kv_b_proj;           // [H * (qk_nope_dim + v_head_dim), 512]
+    LinearWeight g_proj;              // [H, D] (BF16 in trunk, FP8 tail block in MTP)
+    LinearWeight dense;               // [D, H * v_head_dim] (MLA output projection)
+
+    // Lazily cached FP32 split of kv_b_proj into W_uk and W_uv to avoid
+    // repeated dequantization on every decode step.
+    mutable std::optional<Array> cached_w_uk;
+    mutable std::optional<Array> cached_w_uv;
+
+    MlaLayerWeights() : kv_a_layernorm(Array(0.0f)) {}
+
+    void invalidate_kv_b_cache() const {
+        cached_w_uk.reset();
+        cached_w_uv.reset();
+    }
+
+    size_t nbytes() const {
+        size_t total = kv_a_proj_with_mqa.nbytes() + kv_a_layernorm.nbytes() +
+                       kv_b_proj.nbytes() + g_proj.nbytes() + dense.nbytes();
+        if (q_a_proj) total += q_a_proj->nbytes();
+        if (q_a_layernorm) total += q_a_layernorm->nbytes();
+        if (q_b_proj) total += q_b_proj->nbytes();
+        if (q_proj) total += q_proj->nbytes();
+        return total;
+    }
+};
+
+inline float yarn_get_mscale(float factor, float mscale) {
+    if (factor <= 1.0f) {
+        return 1.0f;
+    }
+    return 0.1f * mscale * std::log(factor) + 1.0f;
+}
+
+inline float yarn_find_correction_dim(float num_rotations, int dim, float base, int max_pos) {
+    constexpr double kTwoPi = 6.28318530717958647692;
+    return static_cast<float>(
+        (static_cast<double>(dim) *
+         std::log(static_cast<double>(max_pos) / (static_cast<double>(num_rotations) * kTwoPi))) /
+        (2.0 * std::log(static_cast<double>(base))));
+}
+
+// Compute YaRN inverse frequencies [rope_dim / 2] and cos/sin amplitude scale.
+// When mscale_all_dim == 0, attention temperature stays 1 / sqrt(qk_head_dim),
+// and mscale = 1 + 0.1 * ln(factor) is applied solely to cos and sin.
+inline std::pair<Array, float> yarn_inv_freq_and_scale(const BailingV3Config& config) {
+    const int dim = config.qk_rope_dim;
+    const int half = dim / 2;
+    std::vector<float> inv_freq(static_cast<size_t>(half));
+
+    const float factor = config.yarn_factor;
+    if (factor <= 1.0f) {
+        for (int i = 0; i < half; ++i) {
+            const double exp = static_cast<double>(2 * i) / static_cast<double>(dim);
+            inv_freq[static_cast<size_t>(i)] =
+                static_cast<float>(1.0 / std::pow(static_cast<double>(config.rope_theta), exp));
+        }
+        return {Array(inv_freq.data(), {half}, mx::float32), 1.0f};
+    }
+
+    const float low = std::max(
+        std::floor(yarn_find_correction_dim(
+            config.yarn_beta_fast, dim, config.rope_theta,
+            config.original_max_position_embeddings)),
+        0.0f);
+    const float high = std::min(
+        std::ceil(yarn_find_correction_dim(
+            config.yarn_beta_slow, dim, config.rope_theta,
+            config.original_max_position_embeddings)),
+        static_cast<float>(dim - 1));
+    const float span = std::max(high - low, 0.001f);
+
+    for (int i = 0; i < half; ++i) {
+        const double exp = static_cast<double>(2 * i) / static_cast<double>(dim);
+        const float extrap =
+            static_cast<float>(1.0 / std::pow(static_cast<double>(config.rope_theta), exp));
+        const float interp = extrap / factor;
+        const float ramp = std::clamp((static_cast<float>(i) - low) / span, 0.0f, 1.0f);
+        // ramp = 0 keeps high-frequency extrapolation, ramp = 1 uses interpolation.
+        inv_freq[static_cast<size_t>(i)] = interp * ramp + extrap * (1.0f - ramp);
+    }
+
+    const float mscale = yarn_get_mscale(factor, config.yarn_mscale);
+    const float mscale_all = (config.yarn_mscale_all_dim == 0.0f)
+        ? 1.0f
+        : yarn_get_mscale(factor, config.yarn_mscale_all_dim);
+    const float cos_sin_scale = mscale / mscale_all;
+    return {Array(inv_freq.data(), {half}, mx::float32), cos_sin_scale};
+}
+
+// MLA attention softmax scale.
+// When yarn_mscale_all_dim == 0, returns 1 / sqrt(qk_nope_dim + qk_rope_dim)
+// without multiplying by mscale^2.
+inline float mla_softmax_scale(const BailingV3Config& config) {
+    float scale = 1.0f / std::sqrt(static_cast<float>(config.qk_head_dim()));
+    if (config.yarn_factor > 1.0f && config.yarn_mscale_all_dim != 0.0f) {
+        const float m = yarn_get_mscale(config.yarn_factor, config.yarn_mscale_all_dim);
+        scale *= (m * m);
+    }
+    return scale;
+}
+
+// Apply odd-even interleaved YaRN RoPE to x [T, ..., rope_dim] at positions
+// [start_pos, start_pos + T).
+inline Array apply_interleaved_yarn_rope(const Array& x, int start_pos,
+                                         const BailingV3Config& config) {
+    const int seq_len = x.shape(0);
+    const int rope_dim = config.qk_rope_dim;
+    const int half = rope_dim / 2;
+
+    auto [inv_freq, cos_sin_scale] = yarn_inv_freq_and_scale(config);
+    Array pos = mx::astype(mx::arange(start_pos, start_pos + seq_len, mx::int32), mx::float32);
+    Array angles = mx::expand_dims(pos, -1) * mx::expand_dims(inv_freq, 0);  // [T, half]
+    Array cos_v = mx::cos(angles) * Array(cos_sin_scale);
+    Array sin_v = mx::sin(angles) * Array(cos_sin_scale);
+
+    Array xf = mx::astype(x, mx::float32);
+    mx::Shape pair_shape = xf.shape();
+    pair_shape.back() = half;
+    pair_shape.push_back(2);
+    Array pairs = mx::reshape(xf, pair_shape);
+
+    mx::Shape start_even(pair_shape.size(), 0);
+    mx::Shape stop_even = pair_shape;
+    stop_even.back() = 1;
+    mx::Shape start_odd(pair_shape.size(), 0);
+    start_odd.back() = 1;
+    mx::Shape stop_odd = pair_shape;
+
+    Array x_even = mx::squeeze(mx::slice(pairs, start_even, stop_even), -1);
+    Array x_odd = mx::squeeze(mx::slice(pairs, start_odd, stop_odd), -1);
+
+    mx::Shape trig_shape(x_even.ndim(), 1);
+    trig_shape[0] = seq_len;
+    trig_shape.back() = half;
+    Array c = mx::reshape(cos_v, trig_shape);
+    Array s = mx::reshape(sin_v, trig_shape);
+
+    Array r_even = x_even * c - x_odd * s;
+    Array r_odd = x_odd * c + x_even * s;
+    Array stacked = mx::stack({r_even, r_odd}, -1);
+    return mx::astype(mx::reshape(stacked, xf.shape()), x.dtype());
+}
+
+// Decompose kv_b_proj [H * (qk_nope_dim + v_head_dim), kv_lora_rank] into
+// W_uk [H, qk_nope_dim, kv_lora_rank] and W_uv [H, v_head_dim, kv_lora_rank] in FP32.
+// Cached lazily on MlaLayerWeights so subsequent decode steps reuse it directly.
+inline std::pair<Array, Array> mla_decompose_kv_b(const MlaLayerWeights& weights,
+                                                  const BailingV3Config& config) {
+    if (weights.cached_w_uk && weights.cached_w_uv) {
+        return {*weights.cached_w_uk, *weights.cached_w_uv};
+    }
+    Array kv_b = weights.kv_b_proj.dequantize_f32();
+    const int num_heads = config.num_heads;
+    const int nope = config.qk_nope_dim;
+    const int vdim = config.v_head_dim;
+    const int r_kv = config.kv_lora_rank;
+    Array r = mx::reshape(kv_b, {num_heads, nope + vdim, r_kv});
+    Array w_uk = mx::contiguous(mx::slice(r, {0, 0, 0}, {num_heads, nope, r_kv}));
+    Array w_uv = mx::contiguous(mx::slice(r, {0, nope, 0}, {num_heads, nope + vdim, r_kv}));
+    mx::eval({w_uk, w_uv});
+    weights.cached_w_uk = w_uk;
+    weights.cached_w_uv = w_uv;
+    return {w_uk, w_uv};
+}
+
+// Streaming paged absorbed latent MLA attention with Online Softmax.
+// Reads and dequantizes at most one page (<= page_rows) at a time with zero
+// full-history concatenation and zero full-history Q8_0 -> BF16 expansion.
+inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
+                                    const PagedLatentKvPool& kv_pool,
+                                    const Array& g_gate, const Array& w_uk,
+                                    const Array& w_uv, int start_pos, float scale) {
+    const int seq_q = q_nope.shape(0);
+    const int num_heads = q_nope.shape(1);
+    const int total_k = kv_pool.length();
+    const int r_kv = kv_pool.kv_lora_rank();
+    const int page_rows = kv_pool.page_rows();
+
+    // Absorb W_uk into q_nope: [H, T, nope] @ [H, nope, r_kv] -> [H, T, r_kv].
+    Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
+    Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
+    Array q_abs = mx::matmul(qn_h, w_uk);  // [H, T, r_kv]
+
+    // Process in query blocks of 128 rows to cap peak score memory for long S.
+    constexpr int kQueryBlock = 128;
+    std::vector<Array> out_blocks;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    for (int qb = 0; qb < seq_q; qb += kQueryBlock) {
+        const int qlen = std::min(kQueryBlock, seq_q - qb);
+        Array qa_b = mx::slice(q_abs, {0, qb, 0}, {num_heads, qb + qlen, r_kv});
+        Array qp_b = mx::slice(qp_h, {0, qb, 0}, {num_heads, qb + qlen, qp_h.shape(2)});
+
+        Array m_run = mx::full({num_heads, qlen, 1}, neg_inf, mx::float32);
+        Array l_run = mx::zeros({num_heads, qlen, 1}, mx::float32);
+        Array acc_lat = mx::zeros({num_heads, qlen, r_kv}, mx::float32);
+
+        const int q_max_pos = start_pos + qb + qlen - 1;
+        Array q_pos = seq_q > 1
+            ? mx::arange(start_pos + qb, start_pos + qb + qlen, mx::int32)
+            : Array(0);
+
+        for (size_t p = 0; p < kv_pool.page_count(); ++p) {
+            const int rows = kv_pool.page_valid_rows(p, total_k);
+            if (rows <= 0) {
+                break;
+            }
+            const int page_start = static_cast<int>(p) * page_rows;
+            if (seq_q > 1 && page_start > q_max_pos) {
+                break;
+            }
+
+            auto [c_page, k_page] = kv_pool.read_page(p, rows);
+            Array c_f = mx::astype(c_page, mx::float32);  // [rows, r_kv]
+            Array k_f = mx::astype(k_page, mx::float32);  // [rows, r_pe]
+
+            Array scores = (mx::matmul(qa_b, mx::transpose(c_f)) +
+                            mx::matmul(qp_b, mx::transpose(k_f))) * Array(scale);
+
+            if (seq_q > 1) {
+                Array k_pos = mx::arange(page_start, page_start + rows, mx::int32);
+                Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos, 1));
+                scores = mx::where(mx::expand_dims(mask, 0), Array(neg_inf), scores);
+            }
+
+            Array m_page = mx::max(scores, -1, true);
+            Array m_new = mx::maximum(m_run, m_page);
+            Array safe_m = mx::where(mx::isfinite(m_new), m_new, Array(0.0f));
+            Array alpha = mx::where(mx::isfinite(m_run), mx::exp(m_run - safe_m), Array(0.0f));
+            Array p_exp = mx::where(mx::isfinite(scores), mx::exp(scores - safe_m), Array(0.0f));
+
+            l_run = l_run * alpha + mx::sum(p_exp, -1, true);
+            acc_lat = acc_lat * alpha + mx::matmul(p_exp, c_f);
+            m_run = m_new;
+        }
+
+        Array o_lat = acc_lat / l_run;  // [H, qlen, r_kv]
+
+        // Head-wise scalar sigmoid gate commutes with W_uv.
+        Array g_b = mx::transpose(
+            mx::slice(g_gate, {qb, 0}, {qb + qlen, num_heads}), {1, 0});  // [H, qlen]
+        o_lat = o_lat * mx::expand_dims(g_b, -1);
+
+        // Project latent output back to v_head_dim: [H, qlen, r_kv] @ [H, r_kv, vdim].
+        Array y_b = mx::matmul(o_lat, mx::transpose(w_uv, {0, 2, 1}));  // [H, qlen, vdim]
+        out_blocks.push_back(mx::transpose(y_b, {1, 0, 2}));            // [qlen, H, vdim]
+    }
+
+    Array y = out_blocks.size() == 1 ? out_blocks[0] : mx::concatenate(out_blocks, 0);
+    return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
+}
+
+// Expanded MLA attention (used for short prefill S <= 2048 and parity checks).
+inline Array mla_attention_expanded(const Array& q_nope, const Array& q_pe,
+                                    const Array& c_kv_all, const Array& k_pe_all,
+                                    const Array& g_gate, const Array& w_uk,
+                                    const Array& w_uv, int start_pos, float scale) {
+    const int seq_q = q_nope.shape(0);
+    const int num_heads = q_nope.shape(1);
+    const int seq_k = c_kv_all.shape(0);
+
+    Array c_f = mx::astype(c_kv_all, mx::float32);  // [S, r_kv]
+    Array k_pe_f = mx::astype(k_pe_all, mx::float32);  // [S, r_pe]
+    Array c_b = mx::expand_dims(c_f, 0);  // [1, S, r_kv]
+
+    Array k_nope = mx::matmul(c_b, mx::transpose(w_uk, {0, 2, 1}));  // [H, S, nope]
+    Array v_exp = mx::matmul(c_b, mx::transpose(w_uv, {0, 2, 1}));   // [H, S, vdim]
+
+    Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
+    Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
+
+    Array scores = (mx::matmul(qn_h, mx::transpose(k_nope, {0, 2, 1})) +
+                    mx::matmul(qp_h, mx::transpose(k_pe_f))) * Array(scale);
+
+    if (seq_q > 1) {
+        Array q_pos = mx::arange(start_pos, start_pos + seq_q, mx::int32);
+        Array k_pos = mx::arange(seq_k, mx::int32);
+        Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos, 1));
+        scores = mx::where(mx::expand_dims(mask, 0),
+                           Array(-std::numeric_limits<float>::infinity()), scores);
+    }
+
+    Array probs = mx::softmax(scores, -1, true);
+    Array y_h = mx::matmul(probs, v_exp);  // [H, T, vdim]
+    Array g_h = mx::transpose(g_gate, {1, 0});  // [H, T]
+    y_h = y_h * mx::expand_dims(g_h, -1);
+
+    Array y = mx::transpose(y_h, {1, 0, 2});  // [T, H, vdim]
+    return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
+}
+
+// Forward pass for one Head-Wise Gated MLA layer.
+// Appends [c_kv, k_pe] to the paged 576-dim latent KV pool.
+// When S_total > config.absorb_prefill_threshold (2048), auto_select forces
+// absorbed latent attention.
+inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
+                               PagedLatentKvPool& kv_pool, int start_pos,
+                               const BailingV3Config& config,
+                               bool exact_lanes = true,
+                               MlaExecPath path = MlaExecPath::auto_select,
+                               bool* used_absorbed_out = nullptr) {
+    const int seq_len = x.shape(0);
+    const int num_heads = config.num_heads;
+    const int qk_dim = config.qk_head_dim();
+    const int nope_dim = config.qk_nope_dim;
+    const int rope_dim = config.qk_rope_dim;
+    const int r_kv = config.kv_lora_rank;
+
+    // 1. Parameterized Q projection (Q-LoRA for flash, direct q_proj for air).
+    Array q_flat = Array(0.0f);
+    if (config.q_lora_rank.has_value()) {
+        if (!weights.q_a_proj || !weights.q_a_layernorm || !weights.q_b_proj) {
+            throw std::invalid_argument("flash MLA requires q_a_proj, q_a_layernorm, and q_b_proj");
+        }
+        Array qa = linear_project(x, *weights.q_a_proj, exact_lanes);
+        Array qa_norm = rms_norm(qa, *weights.q_a_layernorm, config.rms_norm_eps);
+        q_flat = linear_project(qa_norm, *weights.q_b_proj, exact_lanes);
+    } else {
+        if (!weights.q_proj) {
+            throw std::invalid_argument("air MLA requires q_proj");
+        }
+        q_flat = linear_project(x, *weights.q_proj, exact_lanes);
+    }
+
+    Array q_h = mx::reshape(q_flat, {seq_len, num_heads, qk_dim});
+    Array q_nope = mx::slice(q_h, {0, 0, 0}, {seq_len, num_heads, nope_dim});
+    Array q_pe = mx::slice(q_h, {0, 0, nope_dim}, {seq_len, num_heads, qk_dim});
+
+    // 2. Latent KV compression [576, D] -> split (512, 64) + RMSNorm(512).
+    Array kv_a = linear_project(x, weights.kv_a_proj_with_mqa, exact_lanes);
+    Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
+    Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
+    Array c_kv = rms_norm(c_kv_raw, weights.kv_a_layernorm, config.rms_norm_eps);
+
+    // 3. Odd-even interleaved YaRN RoPE (mscale_all_dim = 0 scales cos/sin only).
+    Array q_pe_rot = apply_interleaved_yarn_rope(q_pe, start_pos, config);
+    Array k_pe_rot = apply_interleaved_yarn_rope(k_pe_raw, start_pos, config);
+
+    // 4. Append 576-dim latent to paged KV pool.
+    kv_pool.append(c_kv, k_pe_rot);
+    const int total_k = kv_pool.length();
+
+    // 5. Head-wise sigmoid gate: g = sigmoid(g_proj(x)) in FP32 [T, H].
+    Array g_raw = linear_project(x, weights.g_proj, exact_lanes, mx::float32);
+    Array g_gate = mx::sigmoid(g_raw);
+
+    // 6. Attention dispatch: force absorbed when S > 2048 or decode (T <= 8).
+    auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+    const float scale = mla_softmax_scale(config);
+    const bool use_absorbed = (path == MlaExecPath::force_absorbed) ||
+                              (path == MlaExecPath::auto_select &&
+                               (total_k > config.absorb_prefill_threshold || seq_len <= 8));
+    if (used_absorbed_out) {
+        *used_absorbed_out = use_absorbed;
+    }
+
+    Array attn_out = Array(0.0f);
+    if (use_absorbed) {
+        attn_out = mla_attention_absorbed(q_nope, q_pe_rot, kv_pool,
+                                          g_gate, w_uk, w_uv, start_pos, scale);
+    } else {
+        auto [c_kv_all, k_pe_all] = kv_pool.read_latent(total_k);
+        attn_out = mla_attention_expanded(q_nope, q_pe_rot, c_kv_all, k_pe_all,
+                                          g_gate, w_uk, w_uv, start_pos, scale);
+    }
+
+    // 7. MLA output projection (.dense).
+    return linear_project(attn_out, weights.dense, exact_lanes);
+}
+
+}  // namespace vf::bailing

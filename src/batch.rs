@@ -43,6 +43,7 @@ pub struct Options {
     pub glm_wired_gib: Option<u64>,
     pub glm_sparse_nax: bool,
     pub mtp: bool,
+    pub no_mtp: bool,
     pub stream: bool,
     pub precision: PrecisionMode,
     pub sentinel: SentinelMode,
@@ -367,6 +368,9 @@ impl LaneCore {
             constraint.advance(id).map_err(|_| "grammar")?;
         }
         let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
+        if self.parser_cfg.as_ref().is_some_and(|cfg| cfg.dialect.kind == DialectKind::Bailing) {
+            return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
+        }
         let text = self.detok.step(chat, id).map_err(|_| "detokenize")?;
         Ok(parser.push(id, text.as_bytes()))
     }
@@ -420,11 +424,31 @@ impl Lane<'_> {
     }
 }
 
+fn render_request_prompt(
+    chat: &Chat, core: &TextCore, request: &Request, tools: &[dialect::ToolDef],
+) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
+    let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
+    if tools.is_empty() {
+        let (_, ids) = chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
+            .map_err(|_| "prompt_render")?;
+        return Ok((ids, Vec::new()));
+    }
+    let dialect = core.dialect.as_ref().ok_or("tools_unsupported")?;
+    let mut history = Vec::new();
+    if let Some(system) = &request.system {
+        history.push(HistoryItem::System(system.clone()));
+    }
+    history.push(HistoryItem::User(prompt.to_owned()));
+    let options = RenderOptions { tools: tools.to_vec(), thinking: request.thinking, ..Default::default() };
+    let plan = dialect.assemble(&history, &options, &ChatCodec(chat)).map_err(|_| "prompt_render")?;
+    Ok((plan.ids, plan.reasoning_prefix))
+}
+
 fn admit<'model>(
     model: &'model TextModel,
     chat: &Chat,
     core: &TextCore,
-    request: Request,
+    mut request: Request,
     default_limit: usize,
     admitted_at: Duration,
     (requested, mode): (PrecisionMode, PrecisionMode),
@@ -432,35 +456,21 @@ fn admit<'model>(
     think: (Option<u32>, Option<u32>),
 ) -> Result<Lane<'model>, &'static str> {
     let tools = dialect::canonical_tools(&request.tools).map_err(|_| "tools")?;
-    let tokens = match request.prompt_ids {
-        Some(ids) => ids,
-        // Tools go through the dialect so the declaration block is byte-identical every turn.
-        None if !tools.is_empty() => {
-            let dialect = core.dialect.as_ref().ok_or("tools_unsupported")?;
-            let mut history = Vec::new();
-            if let Some(system) = &request.system {
-                history.push(HistoryItem::System(system.clone()));
-            }
-            history.push(HistoryItem::User(request.prompt.clone().ok_or("invalid_request")?));
-            let options = RenderOptions { tools: tools.clone(), thinking: request.thinking, ..Default::default() };
-            dialect.assemble(&history, &options, &ChatCodec(chat)).map_err(|_| "prompt_render")?.ids
-        }
-        None => {
-            let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
-            chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
-                .map_err(|_| "prompt_render")?
-                .1
-        }
+    let (tokens, rendered_reasoning) = match request.prompt_ids.take() {
+        Some(ids) => (ids, Vec::new()),
+        None => render_request_prompt(chat, core, &request, &tools)?,
     };
     let input_tokens = tokens.len();
-    // The prompt can end inside a think block that the model closes.
     let last = |token: Option<u32>| token.and_then(|token| tokens.iter().rposition(|&id| id == token));
-    let prompt_opens_think = last(think.0) > last(think.1);
-    let reasoning_prefix = if prompt_opens_think {
-        last(think.0).map(|at| tokens[at..].to_vec()).unwrap_or_default()
+    let reasoning_prefix = if !rendered_reasoning.is_empty() {
+        rendered_reasoning
+    } else if last(think.0) > last(think.1) {
+        tokens[last(think.0).expect("open think marker")..].to_vec()
     } else {
-        Vec::new()
+        core.dialect.as_ref().map_or_else(Vec::new, |dialect|
+            dialect.literal_reasoning_prefix(&tokens, &ChatCodec(chat)))
     };
+    let prompt_opens_think = !reasoning_prefix.is_empty();
     let limit = request.max_tokens.unwrap_or(default_limit);
 
     let sampling = request.sampling.as_ref();
@@ -497,7 +507,7 @@ fn admit<'model>(
         .map_err(|_| "output_grammar")?;
     let special = !spec.is_greedy_unconstrained() || grammar.is_some();
     let stream = request.stream || core.stream_all;
-    let parser_cfg = (stream || !tools.is_empty())
+    let parser_cfg = (stream || !tools.is_empty() || model.kind() == precision::ModelKind::Bailing)
         .then(|| -> Result<ParserConfig, &'static str> {
             Ok(ParserConfig {
                 dialect: core.dialect.clone().ok_or("stream_unsupported")?,
@@ -875,6 +885,7 @@ impl<'a, 'model> Run<'a, 'model> {
             row["terminal_ready_s"] = json!(seconds);
         }
         if let Some(mut parser) = core.parser.take() {
+            let literal_stop = parser.hit_literal_stop();
             let stop = match reason {
                 "eos" => StopReason::EndTurn,
                 "stop" => StopReason::StopSequence,
@@ -887,6 +898,9 @@ impl<'a, 'model> Run<'a, 'model> {
                 "tool_calls": outcome.tool_calls, "stop_reason": outcome.stop_reason,
                 "replay_segments": outcome.replay, "parse_errors": outcome.errors,
             });
+            if literal_stop {
+                row["text"] = row["output"]["content"].clone();
+            }
             if core.stream {
                 let mut events = parser.take_events();
                 events.push(SemanticEvent::Completed {
@@ -908,7 +922,7 @@ impl<'a, 'model> Run<'a, 'model> {
             }
             serde_json::to_writer(&mut *pipe, &trace)?;
             pipe.write_all(b"\n")?;
-        } else {
+        } else if row.get("text").is_none() {
             row["text"] = json!(self.chat.tokenizer.decode(&generation.ids, true)?);
         }
         self.stats.completed += 1;
@@ -955,6 +969,9 @@ impl<'a, 'model> Run<'a, 'model> {
             }
             if let Some(parser) = &mut lane.core.parser {
                 // Non-streamed lanes only keep the final outcome.
+                if parser.hit_literal_stop() {
+                    stop = Some("stop");
+                }
                 let events = parser.take_events();
                 if lane.core.stream {
                     lane.core.outbox.extend(events);
@@ -1193,7 +1210,9 @@ fn decode_tick<'model>(
     for slot in sampled {
         decode_sampled(slots, slot, run)?;
     }
-    if model.mtp_loaded() && plan.is_exact() && !run.observe_margins {
+    if model.mtp_loaded() && plan.is_exact() && !run.observe_margins
+        && (model.kind() != precision::ModelKind::Bailing || ready.len() == 1)
+    {
         // Each MTP lane verifies its own two rows; lanes off their head timeline
         // (rollback, plain batch step) and final tokens decode plainly.
         let mut plain = Vec::new();
@@ -1940,7 +1959,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     // in one 2W-row trunk pass (M5 Ultra, Qwen4-35B-A3B 200K W=4: 210.2 tok/s with MTP vs
     // 178.9 batched one-row decode). VESPERFORGE_FLASH_MTP=0|1 decides explicitly.
     let flash_mtp = policy.flash_mtp;
-    let configure_cache = |is_flash| {
+    let mut configure_cache = |is_flash| {
         if (is_flash && m1_requested) || checkpoint.deepseek41 {
             cache.enter()?;
         } else if let Some(bytes) = policy.cache_limit_bytes
@@ -1967,7 +1986,37 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if checkpoint.deepseek41 {
         load_policy::configure_deepseek41_wired(&path, options.streams)?;
     }
-    let mut model = policy.load.load_batch(&path, options.streams, configure_cache)?;
+    let load = if checkpoint.bailing && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
+    let mut model = if checkpoint.bailing {
+        // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
+        let mut max_requested = 0;
+        if matches!(input, Input::File(_)) {
+            let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
+            for line in BufReader::new(File::open(&options.requests)?).lines() {
+                if let Ok(request) = serde_json::from_str::<Request>(&line?)
+                    && request.valid()
+                {
+                    let tokens = match &request.prompt_ids {
+                        Some(ids) => ids.len(),
+                        None => {
+                            let Ok(tools) = dialect::canonical_tools(&request.tools) else { continue };
+                            let Ok((ids, _)) = render_request_prompt(&chat, &core, &request, &tools) else { continue };
+                            ids.len()
+                        }
+                    };
+                    max_requested = max_requested.max(tokens.saturating_add(
+                        request.max_tokens.unwrap_or(options.max_tokens),
+                    ));
+                }
+            }
+        }
+        configure_cache(false)?;
+        TextModel::load_bailing_for_context(
+            &path, options.streams, matches!(load, load_policy::ModelLoad::Mtp), max_requested, None,
+        )?
+    } else {
+        load.load_batch(&path, options.streams, configure_cache)?
+    };
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }

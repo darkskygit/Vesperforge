@@ -20,6 +20,7 @@
 //! | `qwen3_5` | Qwen3.8-27B | [`DialectKind::Qwen38`] |
 //! | `glm5_next` | GLM-5.3-Flash | [`DialectKind::Glm53`] |
 //! | `deepseek_v41` | DeepSeek-V4.1-Flash | [`DialectKind::DeepSeek41`] |
+//! | `bailing_hybrid` | Ling-3.2-air / Ling-3.2-flash | [`DialectKind::Bailing`] |
 //!
 //! Nothing here limits context length: every position and length is a `usize`.
 
@@ -62,6 +63,10 @@ pub enum DialectKind {
     /// blocks inside `<｜User｜>`, `<｜System｜>` / `<｜User｜>` / `<｜Assistant｜>` roles,
     /// `<｜end▁of▁sentence｜>` turn end, and `<｜begin▁of▁sentence｜>` prompt prefix.
     DeepSeek41,
+    /// Bailing V3 (`Ling-3.2-air` / `Ling-3.2-flash`): `<role>SYSTEM/HUMAN/ASSISTANT/OBSERVATION</role>`
+    /// framing, `<|role_end|>` turn end, `<tool_call>name\n<arg_key>...</arg_key>\n<arg_value>...</arg_value>\n</tool_call>`
+    /// tool calls, and optional unclosed `<think>` before `<tool_call>`.
+    Bailing,
 }
 
 impl DialectKind {
@@ -74,6 +79,7 @@ impl DialectKind {
             "deepseek_v41" | "deepseek_v41_text" | "deepseek_v41_flash" | "deepseek41" => {
                 Some(Self::DeepSeek41)
             }
+            "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => Some(Self::Bailing),
             _ => None,
         }
     }
@@ -85,8 +91,20 @@ impl DialectKind {
             || template.contains("<!effort=")
         {
             Some(Self::DeepSeek41)
+        } else if template.contains("<|role_end|>")
+            && (template.contains("<role>ASSISTANT</role>") || template.contains("<role>HUMAN</role>"))
+        {
+            Some(Self::Bailing)
         } else {
             None
+        }
+    }
+
+    /// Extra literal stop sequences that must terminate generation even when emitted as text.
+    pub fn literal_stop_strings(self) -> &'static [&'static str] {
+        match self {
+            Self::Bailing => &["<|role_end|>"],
+            _ => &[],
         }
     }
 
@@ -134,13 +152,30 @@ impl ControlIds {
         stop: &[u32],
     ) -> Result<Self, DialectError> {
         let need = |token: &str| lookup(token).ok_or_else(|| error(format!("tokenizer lacks control token {token}")));
-        let (tool_open, tool_close) = match kind {
-            DialectKind::DeepSeek41 => (u32::MAX, u32::MAX),
-            _ => (need("<tool_call>")?, need("</tool_call>")?),
+        let (think_open, think_close, tool_open, tool_close) = match kind {
+            DialectKind::DeepSeek41 => (need("<think>")?, need("</think>")?, u32::MAX, u32::MAX),
+            DialectKind::Bailing => (
+                lookup("<think>").unwrap_or(u32::MAX),
+                lookup("</think>").unwrap_or(u32::MAX),
+                lookup("<tool_call>").unwrap_or(u32::MAX),
+                lookup("</tool_call>").unwrap_or(u32::MAX),
+            ),
+            _ => (
+                need("<think>")?,
+                need("</think>")?,
+                need("<tool_call>")?,
+                need("</tool_call>")?,
+            ),
         };
+        let mut stop_vec = stop.to_vec();
+        if kind == DialectKind::Bailing && stop_vec.is_empty()
+            && let Some(role_end) = lookup("<|role_end|>")
+        {
+            stop_vec.push(role_end);
+        }
         let mut ids = Self {
-            think_open: need("<think>")?,
-            think_close: need("</think>")?,
+            think_open,
+            think_close,
             tool_open,
             tool_close,
             arg_key_open: None,
@@ -154,7 +189,7 @@ impl ControlIds {
             role_assistant: None,
             role_observation: None,
             prompt_prefix: Vec::new(),
-            stop: stop.to_vec(),
+            stop: stop_vec,
         };
         match kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
@@ -183,6 +218,13 @@ impl ControlIds {
                 );
                 ids.prompt_prefix = vec![need("<｜begin▁of▁sentence｜>")?];
             }
+            DialectKind::Bailing => {
+                ids.arg_key_open = lookup("<arg_key>");
+                ids.arg_key_close = lookup("</arg_key>");
+                ids.arg_value_open = lookup("<arg_value>");
+                ids.arg_value_close = lookup("</arg_value>");
+                ids.turn_end = lookup("<|role_end|>").or_else(|| ids.stop.first().copied());
+            }
         }
         if ids.stop.is_empty() {
             return Err(error("a dialect needs at least one stop token"));
@@ -192,8 +234,8 @@ impl ControlIds {
 
     /// Whether `id` is any structural control token of this dialect.
     pub fn is_control(&self, id: u32) -> bool {
-        id == self.think_open
-            || id == self.think_close
+        (self.think_open != u32::MAX && id == self.think_open)
+            || (self.think_close != u32::MAX && id == self.think_close)
             || (self.tool_open != u32::MAX && id == self.tool_open)
             || (self.tool_close != u32::MAX && id == self.tool_close)
             || [
@@ -485,6 +527,8 @@ pub struct PromptPlan {
     pub turn_start: usize,
     /// The generation prefix leaves the model inside an open think block.
     pub starts_in_reasoning: bool,
+    /// Prompt tokens from the opening think marker, kept for replay.
+    pub reasoning_prefix: Vec<u32>,
     /// Retention applied to each assistant turn, in order.
     pub retention: Vec<ThinkingRetention>,
 }
@@ -560,8 +604,35 @@ impl Dialect {
                     return Err(error("DeepSeek41 dialect needs BOS, role, and turn-end control tokens"));
                 }
             }
+            DialectKind::Bailing => {
+                if ids.stop.is_empty() {
+                    return Err(error("Bailing dialect needs at least one stop token"));
+                }
+            }
         }
         Ok(Self { kind, ids })
+    }
+
+    /// Match a think opener in a prompt rendered by an external template.
+    pub fn literal_reasoning_prefix(&self, tokens: &[u32], codec: &dyn Codec) -> Vec<u32> {
+        if self.kind != DialectKind::Bailing || self.ids.think_open != u32::MAX {
+            return Vec::new();
+        }
+        let open = codec.encode_text("<think>");
+        let close = codec.encode_text("</think>");
+        let last = |marker: &[u32]| (!marker.is_empty())
+            .then(|| tokens.windows(marker.len()).rposition(|part| part == marker)).flatten();
+        let Some(start) = last(&open) else { return Vec::new() };
+        if last(&close).is_some_and(|end| end >= start)
+            || !codec.decode(&tokens[start + open.len()..]).trim().is_empty()
+        {
+            return Vec::new();
+        }
+        tokens[start..].to_vec()
+    }
+
+    pub fn literal_stop_strings(&self) -> &'static [&'static str] {
+        self.kind.literal_stop_strings()
     }
 
     /// Map a DeepSeek-V4.1 `1017` `reasoning_effort` string (`none`/`minimal`/`low`/`medium`/
@@ -583,7 +654,7 @@ impl Dialect {
         match (policy, after_last_user) {
             (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
             (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
-                DialectKind::Glm53 => ThinkingRetention::EmptyPair,
+                DialectKind::Glm53 | DialectKind::Bailing => ThinkingRetention::EmptyPair,
                 DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 => ThinkingRetention::Drop,
             },
         }
@@ -636,6 +707,41 @@ impl Dialect {
                 }
                 out.text("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
             }
+            DialectKind::Bailing => {
+                out.text("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>");
+                for tool in tools {
+                    out.text("\n");
+                    out.text(&template_json(&serde_json::json!({"type":"function","function":tool.canonical})));
+                }
+                out.text("\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n");
+                Self::ctrl_or_text(out, Some(self.ids.tool_open), "<tool_call>");
+                out.text("{function-name}\n");
+                Self::ctrl_or_text(out, self.ids.arg_key_open, "<arg_key>");
+                out.text("{arg-key-1}");
+                Self::ctrl_or_text(out, self.ids.arg_key_close, "</arg_key>");
+                out.text("\n");
+                Self::ctrl_or_text(out, self.ids.arg_value_open, "<arg_value>");
+                out.text("{arg-value-1}");
+                Self::ctrl_or_text(out, self.ids.arg_value_close, "</arg_value>");
+                out.text("\n");
+                Self::ctrl_or_text(out, self.ids.arg_key_open, "<arg_key>");
+                out.text("{arg-key-2}");
+                Self::ctrl_or_text(out, self.ids.arg_key_close, "</arg_key>");
+                out.text("\n");
+                Self::ctrl_or_text(out, self.ids.arg_value_open, "<arg_value>");
+                out.text("{arg-value-2}");
+                Self::ctrl_or_text(out, self.ids.arg_value_close, "</arg_value>");
+                out.text("\n...\n");
+                Self::ctrl_or_text(out, Some(self.ids.tool_close), "</tool_call>");
+                out.text("\n");
+            }
+        }
+    }
+
+    fn ctrl_or_text(out: &mut Pieces<'_>, id: Option<u32>, fallback: &str) {
+        match id {
+            Some(tok) if tok != u32::MAX => out.ctrl(tok),
+            _ => out.text(fallback),
         }
     }
 
@@ -680,6 +786,23 @@ impl Dialect {
             Value::String(text) => text.clone(),
             other => template_json(other),
         };
+        if self.kind == DialectKind::Bailing {
+            Self::ctrl_or_text(out, Some(self.ids.tool_open), "<tool_call>");
+            out.text(&call.name);
+            for key in keys {
+                out.text("\n");
+                Self::ctrl_or_text(out, self.ids.arg_key_open, "<arg_key>");
+                out.text(key);
+                Self::ctrl_or_text(out, self.ids.arg_key_close, "</arg_key>");
+                out.text("\n");
+                Self::ctrl_or_text(out, self.ids.arg_value_open, "<arg_value>");
+                out.text(&render(&args[key.as_str()]));
+                Self::ctrl_or_text(out, self.ids.arg_value_close, "</arg_value>");
+            }
+            out.text("\n");
+            Self::ctrl_or_text(out, Some(self.ids.tool_close), "</tool_call>");
+            return Ok(());
+        }
         out.ctrl(self.ids.tool_open);
         match self.kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
@@ -700,7 +823,7 @@ impl Dialect {
                     out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
                 }
             }
-            DialectKind::DeepSeek41 => unreachable!(),
+            DialectKind::DeepSeek41 | DialectKind::Bailing => unreachable!(),
         }
         out.ctrl(self.ids.tool_close);
         Ok(())
@@ -741,10 +864,23 @@ impl Dialect {
                 };
                 out.ctrl(id.expect("DeepSeek41 ids"));
             }
+            DialectKind::Bailing => {
+                let tag = match role {
+                    "system" => "<role>SYSTEM</role>",
+                    "user" => "<role>HUMAN</role>",
+                    "assistant" => "<role>ASSISTANT</role>",
+                    _ => "<role>OBSERVATION</role>",
+                };
+                out.text(tag);
+            }
         }
     }
 
     fn end_turn(&self, out: &mut Pieces<'_>) {
+        if self.kind == DialectKind::Bailing {
+            Self::ctrl_or_text(out, self.ids.turn_end, "<|role_end|>");
+            return;
+        }
         if let Some(end) = self.ids.turn_end {
             out.ctrl(end);
             if self.kind != DialectKind::DeepSeek41 {
@@ -803,6 +939,32 @@ impl Dialect {
                         self.tools_block(&mut out, &options.tools);
                     }
                 }
+            }
+            DialectKind::Bailing => {
+                self.role(&mut out, "system");
+                let has_thinking_inst = system.is_some_and(|s| {
+                    s.contains("detailed thinking on") || s.contains("detailed thinking off")
+                });
+                if let Some(system) = system {
+                    out.text(system);
+                    if (!options.tools.is_empty() || !has_thinking_inst)
+                        && !system.is_empty()
+                        && !system.ends_with('\n')
+                    {
+                        out.text("\n");
+                    }
+                }
+                if !options.tools.is_empty() {
+                    self.tools_block(&mut out, &options.tools);
+                }
+                if !has_thinking_inst {
+                    out.text(if options.thinking {
+                        "detailed thinking on"
+                    } else {
+                        "detailed thinking off"
+                    });
+                }
+                self.end_turn(&mut out);
             }
             _ => {
                 if system.is_some() || !options.tools.is_empty() {
@@ -883,14 +1045,28 @@ impl Dialect {
 
         plan.turn_start = out.len();
         self.role(&mut out, "assistant");
+        let mut reasoning_start = None;
         if self.kind == DialectKind::DeepSeek41 {
             if ds_thinking {
+                reasoning_start = Some(out.len());
                 out.ctrl(self.ids.think_open);
                 plan.starts_in_reasoning = true;
             } else {
                 out.ctrl(self.ids.think_close);
             }
+        } else if self.kind == DialectKind::Bailing {
+            out.text("\n");
+            if options.thinking {
+                reasoning_start = Some(out.len());
+            }
+            Self::ctrl_or_text(&mut out, Some(self.ids.think_open), "<think>");
+            if options.thinking {
+                plan.starts_in_reasoning = true;
+            } else {
+                Self::ctrl_or_text(&mut out, Some(self.ids.think_close), "</think>");
+            }
         } else if options.thinking || self.kind == DialectKind::Glm53 {
+            reasoning_start = Some(out.len());
             out.ctrl(self.ids.think_open);
             if self.kind == DialectKind::Qwen38 {
                 out.text("\n");
@@ -898,6 +1074,9 @@ impl Dialect {
             plan.starts_in_reasoning = true;
         }
         out.flush();
+        if let Some(start) = reasoning_start {
+            plan.reasoning_prefix = out.ids[start..].to_vec();
+        }
         plan.replayed_tokens = out.replayed;
         plan.ids = out.ids;
         Ok(plan)
@@ -944,6 +1123,15 @@ impl Dialect {
                     out.text("</tool_result>");
                 }
             }
+            DialectKind::Bailing => {
+                self.role(out, "observation");
+                for (_, output) in results {
+                    out.text("\n<tool_response>\n");
+                    out.text(output);
+                    out.text("\n</tool_response>");
+                }
+                self.end_turn(out);
+            }
         }
     }
 
@@ -963,18 +1151,33 @@ impl Dialect {
         match retention {
             ThinkingRetention::Keep if has_reasoning => {
                 match reasoning_seg {
-                    Some(seg) if seg.item_hash == reasoning_item_hash(reasoning_text) => out.replay(&seg.token_ids),
+                    Some(seg) if seg.item_hash == reasoning_item_hash(reasoning_text) => {
+                        if self.kind == DialectKind::Bailing {
+                            out.text("\n");
+                        }
+                        out.replay(&seg.token_ids);
+                    }
                     _ => self.render_reasoning(out, reasoning_text),
                 }
             }
             ThinkingRetention::Keep | ThinkingRetention::Drop => {
                 if self.kind == DialectKind::DeepSeek41 {
                     out.ctrl(self.ids.think_close);
+                } else if self.kind == DialectKind::Bailing {
+                    out.text("\n");
+                    Self::ctrl_or_text(out, Some(self.ids.think_open), "<think>");
+                    Self::ctrl_or_text(out, Some(self.ids.think_close), "</think>");
                 }
             }
             ThinkingRetention::EmptyPair => {
-                out.ctrl(self.ids.think_open);
-                out.ctrl(self.ids.think_close);
+                if self.kind == DialectKind::Bailing {
+                    out.text("\n");
+                    Self::ctrl_or_text(out, Some(self.ids.think_open), "<think>");
+                    Self::ctrl_or_text(out, Some(self.ids.think_close), "</think>");
+                } else {
+                    out.ctrl(self.ids.think_open);
+                    out.ctrl(self.ids.think_close);
+                }
             }
         }
         let kept = retention == ThinkingRetention::Keep && has_reasoning;
@@ -985,7 +1188,7 @@ impl Dialect {
                     ReplaySegKind::Content | ReplaySegKind::ToolCall { .. } => out.replay(&seg.token_ids),
                     ReplaySegKind::End if self.ids.turn_end.is_some() => {
                         out.replay(&seg.token_ids);
-                        if self.kind != DialectKind::DeepSeek41 {
+                        if !matches!(self.kind, DialectKind::DeepSeek41 | DialectKind::Bailing) {
                             out.text("\n");
                         }
                     }
@@ -998,10 +1201,17 @@ impl Dialect {
             return Ok(true);
         }
         // Canonical re-render.
-        let content = if self.kind == DialectKind::Qwen38 {
-            turn.content.trim_start_matches('\n')
-        } else {
-            turn.content.as_str()
+        let content = match self.kind {
+            DialectKind::Qwen38 => turn.content.trim_start_matches('\n'),
+            DialectKind::Bailing => {
+                let c = turn.content.trim_start_matches('\n');
+                if !turn.tool_calls.is_empty() {
+                    c.trim_end_matches('\n')
+                } else {
+                    c
+                }
+            }
+            _ => turn.content.as_str(),
         };
         if self.kind == DialectKind::Qwen38 && kept {
             out.text("\n\n");
@@ -1026,6 +1236,10 @@ impl Dialect {
                     } else if !content.trim().is_empty() {
                         out.text("\n\n");
                     }
+                } else if self.kind == DialectKind::Bailing
+                    && ((i == 0 && !content.is_empty()) || i > 0)
+                {
+                    out.text("\n");
                 }
                 self.tool_call(out, call)?;
             }
@@ -1035,6 +1249,13 @@ impl Dialect {
     }
 
     fn render_reasoning(&self, out: &mut Pieces<'_>, text: &str) {
+        if self.kind == DialectKind::Bailing {
+            out.text("\n");
+            Self::ctrl_or_text(out, Some(self.ids.think_open), "<think>");
+            out.text(text.trim_matches('\n'));
+            Self::ctrl_or_text(out, Some(self.ids.think_close), "</think>");
+            return;
+        }
         out.ctrl(self.ids.think_open);
         if self.kind == DialectKind::Qwen38 {
             out.text("\n");
@@ -1106,6 +1327,59 @@ mod tests {
     }
 
     #[test]
+    fn bailing_replays_a_multi_token_think_opening() {
+        use crate::protocol::{ReplaySegKind, StopReason};
+        use crate::stream_parser::{ParserConfig, StreamParser};
+
+        struct Bytes;
+        impl Codec for Bytes {
+            fn encode_text(&self, text: &str) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+
+            fn decode(&self, ids: &[u32]) -> String {
+                String::from_utf8(ids.iter().map(|&id| id as u8).collect()).unwrap()
+            }
+        }
+        let codec = Bytes;
+        let kind = DialectKind::Bailing;
+        let dialect = Dialect::new(kind, ControlIds::resolve(kind, |_| None, &[256]).unwrap()).unwrap();
+        let options = RenderOptions { thinking: true, ..Default::default() };
+        let plan = dialect.assemble(&[HistoryItem::User("hello".into())], &options, &codec).unwrap();
+        let opener = codec.encode_text("<think>");
+        assert!(plan.starts_in_reasoning);
+        assert!(plan.ids.ends_with(&opener));
+        assert_eq!(plan.reasoning_prefix, opener);
+        assert_eq!(dialect.literal_reasoning_prefix(&plan.ids, &codec), opener);
+        assert!(dialect.literal_reasoning_prefix(&codec.encode_text("<think>x</think>"), &codec).is_empty());
+
+        let mut parser = StreamParser::new(ParserConfig {
+            dialect: dialect.clone(), tools: Vec::new(), starts_in_reasoning: plan.starts_in_reasoning,
+            reasoning_prefix: plan.reasoning_prefix, parallel_tool_calls: true,
+            tools_enabled: false, call_id_prefix: "call".into(),
+        });
+        for byte in b"check</think>answer" {
+            parser.push(u32::from(*byte), std::slice::from_ref(byte));
+        }
+        let outcome = parser.finish(None, StopReason::EndTurn);
+        assert_eq!(outcome.reasoning, "check");
+        assert_eq!(outcome.content, "answer");
+        let replay = outcome.replay.iter().find(|seg| seg.kind == ReplaySegKind::Reasoning).unwrap();
+        assert!(replay.token_ids.starts_with(&opener));
+        let history = [
+            HistoryItem::User("hello".into()),
+            HistoryItem::Assistant(AssistantTurn {
+                reasoning: Some(outcome.reasoning), content: outcome.content,
+                replay: outcome.replay, ..Default::default()
+            }),
+            HistoryItem::User("continue".into()),
+        ];
+        let plan = dialect.assemble(&history, &options, &codec).unwrap();
+        assert_eq!(plan.replayed_turns, 1);
+        assert!(plan.ids.windows(opener.len()).any(|ids| ids == opener));
+    }
+
+    #[test]
     fn model_types_and_templates_map_to_dialects() {
         assert_eq!(DialectKind::from_model_type("qwen4_moe"), Some(DialectKind::Qwen4));
         assert_eq!(DialectKind::from_model_type("qwen4_exp"), Some(DialectKind::Qwen38));
@@ -1119,6 +1393,14 @@ mod tests {
         assert_eq!(DialectKind::from_template("<｜DSML｜ calls>"), Some(DialectKind::DeepSeek41));
         assert_eq!(DialectKind::from_template("<!effort=75!>"), Some(DialectKind::DeepSeek41));
         assert_eq!(DialectKind::detect(None, Some("<｜DSML｜ calls>")), Some(DialectKind::DeepSeek41));
+        assert_eq!(DialectKind::from_model_type("bailing_hybrid"), Some(DialectKind::Bailing));
+        assert_eq!(DialectKind::from_model_type("bailing_moe_v3_vl"), Some(DialectKind::Bailing));
+        assert_eq!(DialectKind::from_model_type("bailing_moe_v3"), Some(DialectKind::Bailing));
+        assert_eq!(
+            DialectKind::from_template("<role>SYSTEM</role>hi<|role_end|><role>ASSISTANT</role>"),
+            Some(DialectKind::Bailing)
+        );
+        assert_eq!(DialectKind::Bailing.literal_stop_strings(), &["<|role_end|>"]);
         assert_eq!(DialectKind::from_model_type("llama"), None);
     }
 }

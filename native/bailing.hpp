@@ -1,0 +1,114 @@
+#pragma once
+
+// Public C++ interface for the parameterized Ling-3.2 (Bailing V3) family
+// covering both Ling-3.2-air and Ling-3.2-flash with zero operator duplication.
+
+#include "bailing_kda.hpp"
+#include "bailing_mla.hpp"
+#include "bailing_moe.hpp"
+#include "bailing_mtp.hpp"
+#include "bailing_quant.hpp"
+#include "bailing_state.hpp"
+#include "precision.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <vector>
+
+namespace vf::bailing {
+
+struct BailingLayerWeights {
+    Array input_layernorm;
+    Array post_attention_layernorm;
+    std::optional<KdaLayerWeights> kda;
+    std::optional<MlaLayerWeights> mla;
+    std::optional<DenseMlpWeights> dense_mlp;
+    std::optional<MoeLayerWeights> moe;
+
+    BailingLayerWeights()
+        : input_layernorm(Array(0.0f)), post_attention_layernorm(Array(0.0f)) {}
+
+    size_t nbytes() const {
+        size_t total = input_layernorm.nbytes() + post_attention_layernorm.nbytes();
+        if (kda) total += kda->nbytes();
+        if (mla) total += mla->nbytes();
+        if (dense_mlp) total += dense_mlp->nbytes();
+        if (moe) total += moe->nbytes();
+        return total;
+    }
+};
+
+struct BailingModel {
+    BailingV3Config config;
+    Array word_embeddings;  // [vocab_size, hidden_size] BF16
+    Array final_norm;       // [hidden_size] BF16
+    LinearWeight lm_head;   // [vocab_size, hidden_size] BF16
+    std::vector<BailingLayerWeights> layers;
+    std::optional<MtpLayerWeights> mtp;
+
+    BailingModel() : word_embeddings(Array(0.0f)), final_norm(Array(0.0f)) {}
+    explicit BailingModel(BailingV3Config cfg)
+        : config(std::move(cfg)),
+          word_embeddings(Array(0.0f)),
+          final_norm(Array(0.0f)) {
+        config.validate();
+        layers.resize(static_cast<size_t>(config.num_hidden_layers));
+    }
+
+    uint64_t weight_bytes() const;
+    void validate() const;
+};
+
+// Prefill a single session over tokens[0..S-1].
+// Returns [1, vocab_size] FP32 logits (or [S, vocab_size] when full_logits is true).
+Array forward_prefill(const BailingModel& model,
+                      BailingSession& session,
+                      std::span<const int32_t> tokens,
+                      vf::precision::Plan plan = vf::precision::exact,
+                      bool full_logits = false);
+
+struct PrefillLane {
+    BailingSession* session;
+    std::span<const int32_t> tokens;
+};
+
+// Share the embedding, normalization, MLP and readout across ragged segments.
+Array forward_prefill_cohort(const BailingModel& model, std::span<const PrefillLane> lanes,
+                             vf::precision::Plan plan = vf::precision::exact,
+                             bool full_logits = false);
+
+// Batched decode across W = 1..4 active sessions sharing weights in one pass.
+// Preserves 0-ULP parity against W = 1 when plan is exact.
+// Returns [W, vocab_size] FP32 logits.
+Array forward_decode_batch(const BailingModel& model,
+                           std::vector<BailingSession*>& sessions,
+                           std::span<const int32_t> tokens,
+                           vf::precision::Plan plan = vf::precision::exact);
+
+// Run one NextN MTP draft step using the built-in L=N MTP layer.
+MtpDraftResult forward_mtp_draft(const BailingModel& model,
+                                 BailingSession& session,
+                                 const Array& trunk_hidden,
+                                 int32_t token_id,
+                                 int position,
+                                 vf::precision::Plan plan = vf::precision::exact);
+
+// KV-only prefix catch-up for the NextN MTP layer (skips Q, attention, and MoE).
+void forward_mtp_cache_prefix_kv_only(const BailingModel& model,
+                                      BailingSession& session,
+                                      const Array& trunk_hiddens,
+                                      std::span<const int32_t> token_ids,
+                                      int start_pos,
+                                      vf::precision::Plan plan = vf::precision::exact);
+
+// Speculative multi-step verification over tokens = [t0, d1, ..., dK] (2 <= T <= 8).
+// Uses zero-snapshot rs_replay for KDA layers and O(1) truncate for MLA KV pools,
+// guaranteeing 0-ULP state parity at every accept/reject point.
+MtpVerifyResult forward_mtp_verify(const BailingModel& model,
+                                   BailingSession& session,
+                                   std::span<const int32_t> tokens,
+                                   vf::precision::Plan plan = vf::precision::exact,
+                                   std::span<const uint32_t> stop_ids = {});
+
+}  // namespace vf::bailing

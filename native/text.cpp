@@ -1,3 +1,4 @@
+#include "bailing_load.hpp"
 #include "deepseek41.hpp"
 #include "deepseek41_quant.hpp"
 #include "cohort_types.hpp"
@@ -118,6 +119,10 @@ using DeepSeekEngramRead = bool (*)(const void*, uint32_t, const DeepSeekEngramL
 struct Model {
     mutable Weights weights;
     std::optional<dsv41::Model> deepseek;
+    std::optional<bailing::BailingModel> bailing;
+    bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
+    int bailing_shared_size = 0;
+    bool bailing_finished = false;
     const void* deepseek_reader = nullptr;
     DeepSeekEngramRead deepseek_read = nullptr;
     bool (*deepseek_start_deferred)(const void*) = nullptr;
@@ -302,6 +307,8 @@ struct Session {
     std::vector<Cache> layers;
     std::vector<glm53::Cache> glm;
     std::optional<dsv41::Session> deepseek;
+    std::optional<bailing::BailingSession> bailing;
+    transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
     std::optional<flash_mtp::CopyHistory> deepseek_copy;
     DeepSeekCopyStats deepseek_copy_stats{};
     DeepSeekDsparkStats deepseek_dspark_stats{};
@@ -373,6 +380,14 @@ struct Session {
 
     void reset() {
         savepoints.clear();
+        bailing_savepoints.clear();
+        if (model.bailing) {
+            if (!model.bailing_finished) throw std::invalid_argument("Bailing weights are incomplete");
+            const bool mtp_enabled = bailing && bailing->mtp_enabled;
+            bailing.emplace(model.bailing->config, model.bailing_kv_mode);
+            bailing->mtp_enabled = mtp_enabled;
+            return;
+        }
         if (model.deepseek) {
             deepseek.emplace(model.deepseek->config, context_len);
             if (deepseek_copy_draft_k() > 0) {
@@ -425,6 +440,7 @@ struct Session {
     }
 
     uint64_t savepoint() {
+        if (bailing) return bailing_savepoints.push(*bailing);
         if (deepseek) {
             return transaction::savepoint(*deepseek, *model.deepseek);
         }
@@ -433,6 +449,10 @@ struct Session {
 
     // A rollback moves the trunk off the head's timeline: the head stops drafting.
     void rollback(uint64_t id) {
+        if (bailing) {
+            bailing = bailing_savepoints.rollback_to(id);
+            return;
+        }
         if (deepseek) {
             transaction::rollback(*deepseek, id);
             if (deepseek_copy) {
@@ -463,6 +483,10 @@ struct Session {
     void restore_trunk(uint64_t id) { restore_trunk(savepoints.rollback_to(id)); }
 
     void commit(uint64_t id) {
+        if (bailing) {
+            bailing_savepoints.commit(id);
+            return;
+        }
         if (deepseek) {
             transaction::commit(*deepseek, id);
             return;
@@ -1067,6 +1091,38 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     }
 }
 
+void bailing_validate(const Session& state, std::span<const uint32_t> tokens,
+                      const int32_t* positions, size_t stride) {
+    const auto& session = *state.bailing;
+    const auto vocab = static_cast<uint32_t>(session.config().vocab_size);
+    const size_t position = session.position();
+    const size_t capacity = state.context_len > 0 ? state.context_len : state.model.max_context;
+    if (tokens.empty() || position > capacity || tokens.size() > capacity - position) {
+        throw std::invalid_argument("invalid Bailing input length");
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] >= vocab || (positions && positions[i * stride] != static_cast<int32_t>(position + i))) {
+            throw std::invalid_argument("invalid Bailing token or position");
+        }
+    }
+}
+
+void bailing_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
+                     std::span<float> logits, uint32_t* seed, bool decoding) {
+    bailing_validate(state, ids, positions, 3);
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+        throw std::invalid_argument("invalid Bailing decode length or precision plan");
+    }
+    std::vector<int32_t> tokens(ids.begin(), ids.end());
+    std::vector<bailing::BailingSession*> sessions{&*state.bailing};
+    const auto& model = *state.model.bailing;
+    const auto scores = decoding
+        ? bailing::forward_decode_batch(model, sessions, tokens, plan)
+        : bailing::forward_prefill(model, *state.bailing, tokens, plan);
+    if (seed) *seed = read_scores(scores, logits);
+}
+
 void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* position_ids,
              std::span<const VisionSpan> vision, std::span<float> logits, size_t vocab_size,
              uint32_t* token_id, bool decoding = false,
@@ -1074,6 +1130,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
              glm_schedule::Decode* glm_decode = nullptr,
              bool allow_fast_weights = true) {
     const auto& model = session.model;
+    if (model.bailing) {
+        if (!vision.empty()) throw std::invalid_argument("Bailing text sessions require text tokens");
+        bailing_forward(session, tokens, position_ids, logits, token_id, decoding);
+        return;
+    }
     if (model.deepseek) {
         if (!deepseek_plan_supported(precision::current().effective())) {
             throw std::invalid_argument("unsupported DeepSeek precision plan");
@@ -1685,6 +1746,34 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
     if (segments.empty() || segments.size() > 16) {
         throw std::invalid_argument("invalid prefill cohort size");
     }
+    if (model.bailing) {
+        const auto plan = precision::current().effective();
+        if (plan != precision::exact || segments.size() > 4) {
+            throw std::invalid_argument("invalid Bailing prefill plan or width");
+        }
+        std::vector<bailing::PrefillLane> lanes;
+        std::vector<std::vector<int32_t>> tokens;
+        tokens.reserve(segments.size());
+        for (const auto& segment : segments) {
+            auto* state = static_cast<Session*>(segment.session);
+            if (!state || &state->model != &model || std::any_of(lanes.begin(), lanes.end(),
+                [&](const auto& lane) { return lane.session == &*state->bailing; })) {
+                throw std::invalid_argument("invalid Bailing prefill lane");
+            }
+            const std::span<const uint32_t> ids{segment.tokens, segment.rows};
+            bailing_validate(*state, ids, segment.positions, 3);
+            tokens.emplace_back(ids.begin(), ids.end());
+            lanes.push_back({&*state->bailing, tokens.back()});
+        }
+        const auto logits = bailing::forward_prefill_cohort(*model.bailing, lanes, plan);
+        for (size_t i = 0; i < seeds.size(); ++i) {
+            if (segments[i].flags & vf_cohort_emit_seed) {
+                seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
+                    {static_cast<int>(i + 1), model.bailing->config.vocab_size}), {});
+            }
+        }
+        return;
+    }
     if (model.deepseek) {
         const auto plan = precision::current().effective();
         if (!deepseek_plan_supported(plan) || segments.size() > 4) {
@@ -1874,6 +1963,30 @@ void prefill_lanes(std::span<const PrefillLane> lanes, int rows, std::span<uint3
                             next.empty() ? 0 : vf_cohort_emit_seed});
     }
     prefill_cohort(lanes.front().session->model, segments, next);
+}
+
+void decode_bailing_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
+                          std::span<float> margins, const Model& model) {
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
+        throw std::invalid_argument("invalid Bailing decode plan or width");
+    }
+    std::vector<bailing::BailingSession*> sessions;
+    std::array<int32_t, 4> tokens{};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        auto* state = lane.session;
+        if (!state || &state->model != &model ||
+            std::find(sessions.begin(), sessions.end(), &*state->bailing) != sessions.end()) {
+            throw std::invalid_argument("invalid Bailing decode lane");
+        }
+        bailing_validate(*state, {&lane.token, 1}, &lane.position, 1);
+        sessions.push_back(&*state->bailing);
+        tokens[i] = static_cast<int32_t>(lane.token);
+    }
+    auto scores = bailing::forward_decode_batch(*model.bailing, sessions, {tokens.data(), lanes.size()}, plan);
+    read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
+                      model.bailing->config.vocab_size, "Bailing");
 }
 
 void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -3910,6 +4023,12 @@ bool text_name(std::string_view name, bool mtp) {
 
 template<class Visit>
 void visit_recurrent(Session& session, Visit&& visit) {
+    if (session.bailing) {
+        const auto& config = session.bailing->config();
+        for (int layer = 0; layer < config.num_hidden_layers; ++layer) {
+            if (config.is_kda_layer(layer)) visit(session.bailing->kda_state(layer).recurrent);
+        }
+    }
     for (auto& cache : session.layers) {
         for (auto* state : {&cache.attention.recurrent, &cache.dense.delta.recurrent}) {
             if (*state) {
@@ -4204,6 +4323,56 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
     });
 }
 
+int vf_bailing_model_new(const vf::bailing::NativeConfig* config, uint32_t kv_mode,
+                         void** output, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!config || !output || kv_mode > 1 || config->shared_inter_size <= 0 ||
+            (config->routed_count && !config->routed_limits) ||
+            (config->shared_count && !config->shared_limits)) {
+            throw std::invalid_argument("invalid Bailing model configuration");
+        }
+        vf::mx::set_default_device(vf::mx::Device::gpu);
+        auto model = std::make_unique<vf::Model>(false, false);
+        model->max_context = config->max_position_embeddings;
+        model->bailing_kv_mode = static_cast<vf::bailing::LatentKvMode>(kv_mode);
+        model->bailing_shared_size = config->shared_inter_size;
+        model->bailing.emplace(config->config());
+        vf::bailing::initialize_weights(*model->bailing);
+        *output = model.release();
+    });
+}
+
+int vf_bailing_load_tensor(void* handle, int32_t layer, const char* name,
+                           const vf::bailing::TensorView* tensor, const vf::bailing::TensorView* scales,
+                           char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !name || !tensor) throw std::invalid_argument("invalid Bailing tensor arguments");
+        auto& model = *static_cast<vf::Model*>(handle);
+        if (model.bailing_finished) throw std::invalid_argument("Bailing model is already loaded");
+        vf::bailing::load_tensor(model.bailing.value(), layer, model.bailing_shared_size, name, *tensor, scales);
+    });
+}
+
+int vf_bailing_load_expert_bank(void* handle, int32_t layer, int32_t projection, int32_t bits,
+                                const vf::bailing::TensorView* weight, const vf::bailing::TensorView* scales,
+                                const vf::bailing::TensorView* biases, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !weight || !scales) throw std::invalid_argument("invalid Bailing expert bank arguments");
+        auto& model = *static_cast<vf::Model*>(handle);
+        if (model.bailing_finished) throw std::invalid_argument("Bailing model is already loaded");
+        vf::bailing::load_expert_bank(model.bailing.value(), layer, projection, bits, *weight, *scales, biases);
+    });
+}
+
+int vf_bailing_finish(void* handle, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle) throw std::invalid_argument("invalid Bailing model");
+        auto& model = *static_cast<vf::Model*>(handle);
+        vf::bailing::finish_weights(model.bailing.value(), model.bailing_shared_size);
+        model.bailing_finished = true;
+    });
+}
+
 int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
                        bool cone, int32_t image_token, void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -4489,6 +4658,7 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
         return 0;
     }
     const auto& model = *static_cast<const vf::Model*>(handle);
+    if (model.bailing) return model.bailing->weight_bytes();
     if (model.deepseek) {
         return model.deepseek->weight_bytes();
     }
@@ -5040,7 +5210,9 @@ extern "C" int vf_text_decode_batch_p(const vf::DecodeLane* lanes, size_t count,
         vf::precision::Scope scope(vf::call_context(vf::lane_model(lanes, count), plan,
                                                     vf::precision::Phase::decode, health, count));
         const auto* model = vf::lane_model(lanes, count);
-        if (model && model->deepseek) {
+        if (model && model->bailing) {
+            vf::decode_bailing_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
+        } else if (model && model->deepseek) {
             if (!next) {
                 throw std::invalid_argument("missing DeepSeek decode output");
             }
@@ -5736,6 +5908,47 @@ extern "C" int vf_flash_mtp_config(void* handle, size_t experts, size_t top_k, c
     });
 }
 
+extern "C" int vf_bailing_mtp_ready(const void* handle, bool* ready, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !ready) throw std::invalid_argument("invalid Bailing MTP readiness arguments");
+        const auto& state = static_cast<const vf::Session*>(handle)->bailing.value();
+        *ready = state.mtp_enabled && state.has_last_hidden();
+    });
+}
+
+extern "C" int vf_bailing_mtp_step(void* handle, uint32_t token, uint32_t draft, int32_t position,
+                                   vf::MtpStep* step, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !step) throw std::invalid_argument("invalid Bailing MTP step arguments");
+        auto& state = *static_cast<vf::Session*>(handle);
+        auto& session = state.bailing.value();
+        const uint32_t ids[] = {token, draft};
+        vf::bailing_validate(state, ids, nullptr, 1);
+        if (position != session.position() || !session.mtp_enabled || session.mla_kv(session.config().num_hidden_layers).length() != position) {
+            throw std::invalid_argument("Bailing MTP draft is not aligned");
+        }
+        const int32_t tokens[] = {static_cast<int32_t>(token), static_cast<int32_t>(draft)};
+        auto result = vf::bailing::forward_mtp_verify(*state.model.bailing, session, tokens,
+                                                     vf::precision::exact, state.stop_ids);
+        step->count = result.kept_inputs;
+        step->draft = UINT32_MAX;
+        std::copy(result.emitted.begin(), result.emitted.end(), step->tokens);
+        ++session.mtp_stats[1];
+        session.mtp_stats[2] += result.accepted_drafts;
+        session.mtp_stats[3] += result.kept_inputs;
+    });
+}
+
+extern "C" int vf_bailing_mtp_stats(const void* handle, uint64_t* out, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || !out) throw std::invalid_argument("invalid Bailing MTP stats arguments");
+        const auto& state = static_cast<const vf::Session*>(handle)->bailing.value();
+        std::copy_n(state.mtp_stats, 6, out);
+        out[6] = state.mtp_enabled && state.has_last_hidden();
+        out[7] = 0;
+    });
+}
+
 // Start an MTP timeline. Call before the session's prefill. Options are read
 // from VESPERFORGE_MTP_DRAFT_VOCAB, VESPERFORGE_MTP_HIDDEN and
 // VESPERFORGE_MTP_PAIR_SDPA.
@@ -5743,6 +5956,13 @@ extern "C" int vf_text_mtp_enable(void* handle, char* error, size_t capacity) no
     return vf::call(error, capacity, [&] {
         auto& session = *static_cast<vf::Session*>(handle);
         const auto& model = session.model;
+        if (session.bailing) {
+            if (!model.bailing->mtp || session.bailing->position() != 0) {
+                throw std::invalid_argument("enable Bailing MTP before prefill with NextN weights loaded");
+            }
+            session.bailing->mtp_enabled = true;
+            return;
+        }
         if (model.glm) {
             if (!model.mtp_requested || !model.glm_nextn || model.glm_mtp_eos.empty()) {
                 throw std::invalid_argument("the model was loaded without its GLM NextN head");
@@ -5772,6 +5992,19 @@ extern "C" int vf_text_mtp_draft(void* session, uint32_t token, uint32_t* draft,
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
                                                     vf::precision::Phase::decode, nullptr, 0));
+        if (state.bailing) {
+            auto& session = *state.bailing;
+            vf::bailing_validate(state, {&token, 1}, nullptr, 1);
+            if (!session.mtp_enabled || !session.has_last_hidden() || session.position() <= 0) {
+                throw std::invalid_argument("Bailing MTP is not ready");
+            }
+            auto result = vf::bailing::forward_mtp_draft(*state.model.bailing, session, session.last_hidden(),
+                                                        static_cast<int32_t>(token), session.position() - 1);
+            *draft = result.draft_token;
+            ++session.mtp_stats[0];
+            ++session.mtp_stats[5];
+            return;
+        }
         if (state.flash_mtp) {
             *draft = vf::flash_mtp_draft(state, token);
             return;
@@ -6069,6 +6302,7 @@ extern "C" int vf_text_session_snapshot_export(
             throw std::invalid_argument("invalid snapshot export arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
+        if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
         const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
         };
@@ -6092,6 +6326,7 @@ extern "C" int vf_text_session_snapshot_import(
             throw std::invalid_argument("invalid snapshot import arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
+        if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
         std::vector<std::span<const uint8_t>> records;
         records.reserve(count);
         for (size_t i = 0; i < count; ++i) {

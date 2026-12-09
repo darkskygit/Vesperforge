@@ -1,0 +1,165 @@
+#pragma once
+
+// Ling-3.2 MoE and Dense FFN:
+// - Decoupled asymmetric ClipSwiGLU: min(silu(g), L) * clamp(u, -L, +L) when L > 0
+// - Routed experts and shared expert read independent per-layer limits and are never merged
+// - ALF-LB grouped sigmoid router: 8 groups, top-2 sum per group -> top-4 groups -> top-8
+//   experts by (p + expert_bias), aggregated with UNBIASED p * 2.5 / (sum(p) + 1e-20)
+// - Continuous 3D expert bank [num_experts, out, in] supporting FP8 and affine Q2/Q3/Q4/Q8
+
+#include "bailing_quant.hpp"
+#include "bailing_state.hpp"
+
+#include <mlx/mlx.h>
+
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace vf::bailing {
+
+// Decoupled asymmetric ClipSwiGLU:
+//   limit <= 0: silu(g) * u
+//   limit >  0: min(silu(g), limit) * clamp(u, -limit, +limit)
+inline Array clip_swiglu(const Array& gate, const Array& up, float limit,
+                         mx::Dtype out_dtype = mx::bfloat16) {
+    Array gf = mx::astype(gate, mx::float32);
+    Array uf = mx::astype(up, mx::float32);
+    Array act = gf * mx::sigmoid(gf);
+    if (limit > 0.0f) {
+        act = mx::minimum(act, Array(limit));
+        uf = mx::clip(uf, Array(-limit), Array(limit));
+    }
+    Array y = act * uf;
+    return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
+}
+
+struct DenseMlpWeights {
+    LinearWeight gate_proj;
+    LinearWeight up_proj;
+    LinearWeight down_proj;
+
+    size_t nbytes() const {
+        return gate_proj.nbytes() + up_proj.nbytes() + down_proj.nbytes();
+    }
+};
+
+struct MoeLayerWeights {
+    LinearWeight gate;       // [num_experts, D] BF16 spine router
+    Array expert_bias;       // [num_experts] F32 routing bias
+
+    // Continuous 3D routed expert banks [num_experts, out, in].
+    ExpertBank3D gate_bank;  // [E, moe_inter, D]
+    ExpertBank3D up_bank;    // [E, moe_inter, D]
+    ExpertBank3D down_bank;  // [E, D, moe_inter]
+
+    // Independent shared expert (never merged as expert #513).
+    LinearWeight shared_gate;
+    LinearWeight shared_up;
+    LinearWeight shared_down;
+
+    MoeLayerWeights() : expert_bias(Array(0.0f)) {}
+
+    size_t nbytes() const {
+        return gate.nbytes() + expert_bias.nbytes() +
+               gate_bank.nbytes() + up_bank.nbytes() + down_bank.nbytes() +
+               shared_gate.nbytes() + shared_up.nbytes() + shared_down.nbytes();
+    }
+};
+
+struct RouterOutput {
+    Array expert_ids;  // [M, top_k] uint32
+    Array weights;     // [M, top_k] float32 (computed from unbiased sigmoid p)
+    Array raw_p;       // [M, E] float32 (unbiased sigmoid probability)
+};
+
+// ALF-LB grouped sigmoid router:
+// 1. p = sigmoid(x @ gate^T) in FP32
+// 2. s = p + expert_bias (used for group and expert selection only)
+// 3. Split E experts into n_group groups, score each group by sum of its top-2 biased scores
+// 4. Keep topk_group groups, mask out all other experts, pick top_k experts by biased s
+// 5. Gather UNBIASED p at selected expert_ids and normalize:
+//    weights = p_sel * routed_scaling_factor / (sum(p_sel) + 1e-20)
+inline RouterOutput alf_lb_route(const Array& x, const LinearWeight& gate,
+                                 const Array& expert_bias,
+                                 const BailingV3Config& config,
+                                 bool exact_lanes = true) {
+    const int m_rows = x.shape(0);
+    const int num_experts = config.num_experts;
+    const int n_group = config.n_group;
+    const int group_size = num_experts / n_group;
+    const int topk_group = config.topk_group;
+    const int top_k = config.top_k;
+
+    Array logits = linear_project(x, gate, exact_lanes, mx::float32);  // [M, E]
+    Array p = mx::sigmoid(logits);                                     // [M, E] unbiased
+    Array bias_f = mx::reshape(mx::astype(expert_bias, mx::float32), {1, num_experts});
+    Array s = p + bias_f;                                              // [M, E] biased
+
+    // Group scores: sum of top-2 biased scores within each group.
+    Array s_grouped = mx::reshape(s, {m_rows, n_group, group_size});
+    Array sorted_desc = mx::sort(-s_grouped, -1);
+    Array top2_sum = -(mx::slice(sorted_desc, {0, 0, 0}, {m_rows, n_group, 1}) +
+                       mx::slice(sorted_desc, {0, 0, 1}, {m_rows, n_group, 2}));
+    Array group_scores = mx::squeeze(top2_sum, -1);  // [M, n_group]
+
+    // Select topk_group groups per token.
+    Array group_order = mx::argsort(-group_scores, -1);
+    Array top_groups = mx::slice(group_order, {0, 0}, {m_rows, topk_group});  // [M, topk_group]
+
+    // Build boolean mask [M, n_group] for selected groups.
+    Array g_arange = mx::reshape(mx::arange(n_group, mx::int32), {1, n_group, 1});
+    Array top_g_exp = mx::expand_dims(mx::astype(top_groups, mx::int32), 1);  // [M, 1, topk_group]
+    Array group_mask = mx::any(mx::equal(g_arange, top_g_exp), -1);           // [M, n_group]
+
+    Array expert_mask = mx::reshape(
+        mx::broadcast_to(mx::expand_dims(group_mask, -1), {m_rows, n_group, group_size}),
+        {m_rows, num_experts});
+
+    Array masked_s = mx::where(expert_mask, s, Array(-std::numeric_limits<float>::infinity()));
+    Array expert_order = mx::argsort(-masked_s, -1);
+    Array expert_ids = mx::contiguous(
+        mx::astype(mx::slice(expert_order, {0, 0}, {m_rows, top_k}), mx::uint32));
+
+    // Gather UNBIASED sigmoid probabilities p (never biased s).
+    Array p_sel = mx::take_along_axis(p, mx::astype(expert_ids, mx::int32), -1);
+    Array denom = mx::sum(p_sel, -1, true) + Array(1e-20f);
+    Array weights = p_sel * Array(config.routed_scaling_factor) / denom;
+
+    return {expert_ids, weights, p};
+}
+
+inline Array dense_mlp_forward(const Array& x, const DenseMlpWeights& w,
+                               float swiglu_limit, bool exact_lanes = true) {
+    Array g = linear_project(x, w.gate_proj, exact_lanes);
+    Array u = linear_project(x, w.up_proj, exact_lanes);
+    Array act = clip_swiglu(g, u, swiglu_limit);
+    return linear_project(act, w.down_proj, exact_lanes);
+}
+
+inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
+                               const BailingV3Config& config, int layer_idx,
+                               bool exact_lanes = true) {
+    const float routed_limit = config.routed_swiglu_limit(layer_idx);
+    const float shared_limit = config.shared_swiglu_limit(layer_idx);
+
+    // 1. Routed experts via ALF-LB router + 3D expert bank.
+    RouterOutput route = alf_lb_route(x, w.gate, w.expert_bias, config, exact_lanes);
+    Array r_gate = expert_bank_project(x, w.gate_bank, route.expert_ids);
+    Array r_up = expert_bank_project(x, w.up_bank, route.expert_ids);
+    Array r_act = clip_swiglu(r_gate, r_up, routed_limit);
+    Array r_down = expert_bank_project(r_act, w.down_bank, route.expert_ids);  // [M, top_k, D]
+
+    Array routed_out = mx::sum(
+        mx::astype(r_down, mx::float32) * mx::expand_dims(route.weights, -1), 1);
+
+    // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
+    Array s_gate = linear_project(x, w.shared_gate, exact_lanes);
+    Array s_up = linear_project(x, w.shared_up, exact_lanes);
+    Array s_act = clip_swiglu(s_gate, s_up, shared_limit);
+    Array s_down = linear_project(s_act, w.shared_down, exact_lanes, mx::float32);
+
+    return mx::astype(routed_out + s_down, mx::bfloat16);
+}
+
+}  // namespace vf::bailing

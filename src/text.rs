@@ -14,6 +14,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+#[path = "bailing_runtime.rs"]
+mod bailing_runtime;
+
 use crate::{
     deepseek41_engram::DeepSeek41EngramHasher,
     deepseek41_loader::{DeepSeek41Config, DeepSeek41Manifest, PinnedShard, RowTableReader},
@@ -385,6 +388,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
             MtpBatchRoute::Glm { flags }
         }
         ModelKind::DeepSeek41 => return Err(TextError::other("DeepSeek has no draft head".into())),
+        ModelKind::Bailing => return Err(TextError::other("Bailing MTP needs a single lane".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
@@ -723,6 +727,7 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
+            ModelKind::Bailing => (1, PREFILL_CHUNK, PREFILL_CHUNK),
             ModelKind::Glm53 => {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
                 ((4096 / seg).max(1), 4096, seg)
@@ -986,6 +991,10 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
+        if crate::bailing_loader::BailingConfig::recognizes(&raw) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::load_bailing_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+        }
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
@@ -2228,7 +2237,7 @@ impl TextModel {
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
     ) -> Result<Vec<u32>, TextError> {
-        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41) || self.is_glm())
+        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing) || self.is_glm())
             || !(1..=4).contains(&lanes.len()) {
             return Err(TextError::other(
                 "batch decode needs one to four sessions of a supported model".into(),
@@ -2283,7 +2292,7 @@ impl TextModel {
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
                 )
             } else {
-                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
@@ -2307,6 +2316,15 @@ impl TextModel {
     ) -> Result<Vec<MtpStep>, TextError> {
         if !self.mtp {
             return Err(TextError::other("batched MTP verification needs a model loaded with its MTP head".into()));
+        }
+        if self.kind == ModelKind::Bailing {
+            let [(session, token, draft, rows)] = lanes else {
+                return Err(TextError::other("Bailing MTP needs a single lane".into()));
+            };
+            if !std::ptr::eq(session.model, self) {
+                return Err(TextError::other("MTP lanes must be sessions of one model".into()));
+            }
+            return session.mtp_verify(*token, *draft, *rows).map(|step| vec![step]);
         }
         let mut facts = Vec::with_capacity(lanes.len());
         for (session, token, draft, _) in lanes.iter() {
@@ -3727,7 +3745,17 @@ impl TextSession<'_> {
         self.model
             .maybe_evict_resident_tables(false, self.consumed + rows)?;
         let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
-        if let Some(flags) = self.glm_decode_schedule {
+        if self.model.kind == ModelKind::Bailing {
+            if !self.plan.is_exact() {
+                return Err(TextError::other("Bailing NextN requires an exact precision plan".into()));
+            }
+            self.ready = false;
+            native_call(|err, cap| unsafe {
+                bailing_runtime::vf_bailing_mtp_step(
+                    self.native.as_ptr(), token, draft, self.next_position, &mut step, err, cap,
+                )
+            })?;
+        } else if let Some(flags) = self.glm_decode_schedule {
             if !self.plan.is_exact() {
                 return Err(TextError::other("GLM NextN requires an exact precision plan".into()));
             }
@@ -3772,7 +3800,16 @@ impl TextSession<'_> {
     /// Whether the next decode step can draft: the session's MTP timeline follows the
     /// trunk. A rollback or a plain batch step ends the timeline; such lanes decode plainly.
     pub fn mtp_ready(&self) -> bool {
-        self.ready && unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
+        if !self.ready {
+            return false;
+        }
+        if self.model.kind == ModelKind::Bailing {
+            let mut ready = false;
+            return native_call(|err, cap| unsafe {
+                bailing_runtime::vf_bailing_mtp_ready(self.native.as_ptr(), &mut ready, err, cap)
+            }).is_ok() && ready;
+        }
+        unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
     }
 
     /// Whether this DeepSeek session can run a lossless n-gram copy-draft step.
@@ -3847,7 +3884,15 @@ impl TextSession<'_> {
     /// Head counters of this session.
     pub fn mtp_stats(&self) -> MtpStats {
         let mut out = [0u64; 8];
-        unsafe { vf_text_mtp_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        if self.model.kind == ModelKind::Bailing {
+            if native_call(|err, cap| unsafe {
+                bailing_runtime::vf_bailing_mtp_stats(self.native.as_ptr(), out.as_mut_ptr(), err, cap)
+            }).is_err() {
+                return MtpStats::default();
+            }
+        } else {
+            unsafe { vf_text_mtp_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        }
         MtpStats {
             drafts: out[0],
             verify_steps: out[1],
@@ -3944,7 +3989,7 @@ impl TextSession<'_> {
                     plan, health, err, cap,
                 ),
                 ForwardMode::Decode
-                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41)
+                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing)
                         || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
                 {
                     vf_text_decode_p(
@@ -4462,6 +4507,11 @@ pub fn safetensors_checkpoint_bytes(
     raw: &serde_json::Value,
     accepts: &dyn Fn(&str) -> bool,
 ) -> Result<u64, TextError> {
+    if crate::bailing_loader::BailingConfig::recognizes(raw) {
+        return crate::bailing_loader::BailingManifest::inspect(path, crate::load_policy::bailing_mtp_enabled())
+            .map(|manifest| manifest.resident_bytes())
+            .map_err(|err| file_error(path, err));
+    }
     if DeepSeek41Config::recognizes(raw) {
         return DeepSeek41Manifest::inspect(path, crate::load_policy::deepseek41_dspark_enabled_env())
             .map(|manifest| manifest.device_projection_bytes(false, false, 0))

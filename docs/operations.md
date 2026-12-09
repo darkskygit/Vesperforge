@@ -43,6 +43,18 @@ under `quant_cache_dir`, `$XDG_CACHE_HOME/vesperforge` or
 shard on filesystems with weaker metadata semantics such as exFAT or network
 mounts. GGUF IQ4_NL, Q4_0, Q4_1, Q5_0, Q5_1 and Q8_0 PLE tables stream
 the original blocks under memory pressure or when `VESPERFORGE_ENGRAM_STREAM=1`.
+Ling-3.2 text checkpoints keep FP8 weights in their native layout.
+Requests beyond the native context activate the checkpoint's extended YaRN
+in single-prompt runs and JSONL request files. Set
+`VESPERFORGE_BAILING_YARN_1M=1` for the server or batch pipes when long
+requests can arrive after startup.
+The loader checks the Metal working set and host staging headroom before
+loading. BF16 latent KV is the default. Set `VESPERFORGE_BAILING_KV_Q8=1`
+to use Q8 latent KV with BF16 rotary keys. Batch runs and the server load
+NextN when the checkpoint includes it. Set `VESPERFORGE_MTP=0` to skip
+NextN weights, or use `--no-mtp` for the CLI. The CLI uses `--mtp` to enable
+NextN in a single prompt run.
+
 A conversion cache built in streaming mode holds the other weights and still
 requires the original GGUF files. Set `VESPERFORGE_ENGRAM_STREAM=0` to keep
 the tables resident. In automatic mode, a four-lane server streams the tables

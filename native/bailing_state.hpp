@@ -1,0 +1,703 @@
+#pragma once
+
+// Parameterized Ling-3.2 (Bailing V3) configuration, 4096-row paged 576-dim
+// latent MLA KV pool (lossless BF16 and three-plane Q8_0), KDA recurrent and
+// short-conv state, and zero-snapshot rs_replay rollback structures.
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vf::bailing {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+inline constexpr int kDefaultKvPageRows = 4096;
+inline constexpr int kQ8BlockSize = 32;
+inline constexpr int kKdaChunkSize = 16;
+inline constexpr int kAbsorbPrefillThreshold = 2048;
+
+enum class LatentKvMode : uint8_t {
+    bf16 = 0,
+    q8_0 = 1,
+};
+
+struct BailingV3Config {
+    int vocab_size = 157184;
+    int hidden_size = 2560;
+    int num_hidden_layers = 42;
+    int num_nextn_layers = 1;
+    int layer_group_size = 6;
+    int first_k_dense_replace = 2;
+    int num_heads = 32;
+    int head_dim = 128;
+    int dense_inter_size = 6144;
+    int moe_inter_size = 768;
+    int num_experts = 512;
+    int top_k = 8;
+    int n_group = 8;
+    int topk_group = 4;
+    float routed_scaling_factor = 2.5f;
+    int num_shared_experts = 1;
+
+    // Optional Q-LoRA rank: nullopt for air, 1536 for flash.
+    std::optional<int> q_lora_rank = std::nullopt;
+    int kv_lora_rank = 512;
+    int qk_nope_dim = 128;
+    int qk_rope_dim = 64;
+    int v_head_dim = 128;
+
+    int short_conv_kernel_size = 4;
+    float kda_lower_bound = -5.0f;
+    int kda_chunk_size = kKdaChunkSize;
+    float rms_norm_eps = 1e-6f;
+
+    float rope_theta = 6000000.0f;
+    int max_position_embeddings = 1048576;
+    int original_max_position_embeddings = 262144;
+    float yarn_factor = 4.0f;
+    float yarn_mscale = 1.0f;
+    float yarn_mscale_all_dim = 0.0f;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+
+    int kv_page_rows = kDefaultKvPageRows;
+    int absorb_prefill_threshold = kAbsorbPrefillThreshold;
+
+    // Independent per-layer SwiGLU limits (0.0f disables clipping).
+    std::vector<float> routed_swiglu_limits;
+    std::vector<float> shared_swiglu_limits;
+
+    int total_layers() const { return num_hidden_layers + num_nextn_layers; }
+    int latent_dim() const { return kv_lora_rank + qk_rope_dim; }
+    int qk_head_dim() const { return qk_nope_dim + qk_rope_dim; }
+    int kda_proj_dim() const { return num_heads * head_dim; }
+    int conv_history_len() const { return short_conv_kernel_size - 1; }
+
+    bool is_mla_layer(int layer) const {
+        if (layer == num_hidden_layers && num_nextn_layers > 0) {
+            return true;
+        }
+        return ((layer + 1) % layer_group_size) == 0;
+    }
+
+    bool is_kda_layer(int layer) const {
+        return layer >= 0 && layer < num_hidden_layers && !is_mla_layer(layer);
+    }
+
+    bool is_moe_layer(int layer) const {
+        return layer >= first_k_dense_replace;
+    }
+
+    float routed_swiglu_limit(int layer) const {
+        if (layer < 0 || layer >= static_cast<int>(routed_swiglu_limits.size())) {
+            return 0.0f;
+        }
+        return routed_swiglu_limits[static_cast<size_t>(layer)];
+    }
+
+    float shared_swiglu_limit(int layer) const {
+        if (layer < 0 || layer >= static_cast<int>(shared_swiglu_limits.size())) {
+            return 0.0f;
+        }
+        return shared_swiglu_limits[static_cast<size_t>(layer)];
+    }
+
+    int mla_slot(int layer) const {
+        if (!is_mla_layer(layer)) {
+            return -1;
+        }
+        int slot = 0;
+        for (int i = 0; i < layer; ++i) {
+            if (is_mla_layer(i)) {
+                ++slot;
+            }
+        }
+        return slot;
+    }
+
+    int kda_slot(int layer) const {
+        if (!is_kda_layer(layer)) {
+            return -1;
+        }
+        int slot = 0;
+        for (int i = 0; i < layer; ++i) {
+            if (is_kda_layer(i)) {
+                ++slot;
+            }
+        }
+        return slot;
+    }
+
+    int num_mla_slots() const {
+        int count = 0;
+        for (int i = 0; i < total_layers(); ++i) {
+            if (is_mla_layer(i)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    int num_kda_slots() const {
+        int count = 0;
+        for (int i = 0; i < num_hidden_layers; ++i) {
+            if (is_kda_layer(i)) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    static BailingV3Config ling32_air() {
+        BailingV3Config c;
+        c.vocab_size = 157184;
+        c.hidden_size = 2560;
+        c.num_hidden_layers = 42;
+        c.num_nextn_layers = 1;
+        c.layer_group_size = 6;
+        c.first_k_dense_replace = 2;
+        c.num_heads = 32;
+        c.head_dim = 128;
+        c.dense_inter_size = 6144;
+        c.moe_inter_size = 768;
+        c.num_experts = 512;
+        c.top_k = 8;
+        c.n_group = 8;
+        c.topk_group = 4;
+        c.routed_scaling_factor = 2.5f;
+        c.num_shared_experts = 1;
+        c.q_lora_rank = std::nullopt;
+        c.kv_lora_rank = 512;
+        c.qk_nope_dim = 128;
+        c.qk_rope_dim = 64;
+        c.v_head_dim = 128;
+        c.routed_swiglu_limits.assign(static_cast<size_t>(c.total_layers()), 0.0f);
+        c.shared_swiglu_limits.assign(static_cast<size_t>(c.total_layers()), 0.0f);
+        for (int l = 35; l <= 41; ++l) {
+            c.routed_swiglu_limits[static_cast<size_t>(l)] = 4.0f;
+        }
+        for (int l = 34; l <= 39; ++l) {
+            c.shared_swiglu_limits[static_cast<size_t>(l)] = 5.0f;
+        }
+        for (int l = 40; l <= 41; ++l) {
+            c.shared_swiglu_limits[static_cast<size_t>(l)] = 7.0f;
+        }
+        return c;
+    }
+
+    static BailingV3Config ling32_flash() {
+        BailingV3Config c = ling32_air();
+        c.hidden_size = 4096;
+        c.num_hidden_layers = 72;
+        c.num_nextn_layers = 1;
+        c.layer_group_size = 8;
+        c.first_k_dense_replace = 4;
+        c.num_heads = 64;
+        c.dense_inter_size = 10240;
+        c.moe_inter_size = 1280;
+        c.q_lora_rank = 1536;
+        c.routed_swiglu_limits.assign(static_cast<size_t>(c.total_layers()), 0.0f);
+        c.shared_swiglu_limits.assign(static_cast<size_t>(c.total_layers()), 0.0f);
+        for (int l = 64; l <= 71; ++l) {
+            c.routed_swiglu_limits[static_cast<size_t>(l)] = 10.0f;
+            c.shared_swiglu_limits[static_cast<size_t>(l)] = 10.0f;
+        }
+        return c;
+    }
+
+    static BailingV3Config mini_air() {
+        BailingV3Config c;
+        c.vocab_size = 256;
+        c.hidden_size = 256;
+        c.num_hidden_layers = 3;
+        c.num_nextn_layers = 1;
+        c.layer_group_size = 3;
+        c.first_k_dense_replace = 1;
+        c.num_heads = 4;
+        c.head_dim = 32;
+        c.dense_inter_size = 256;
+        c.moe_inter_size = 128;
+        c.num_experts = 16;
+        c.top_k = 4;
+        c.n_group = 4;
+        c.topk_group = 2;
+        c.routed_scaling_factor = 2.5f;
+        c.num_shared_experts = 1;
+        c.q_lora_rank = std::nullopt;
+        c.kv_lora_rank = 64;
+        c.qk_nope_dim = 32;
+        c.qk_rope_dim = 16;
+        c.v_head_dim = 32;
+        c.kv_page_rows = kDefaultKvPageRows;
+        c.routed_swiglu_limits = {0.0f, 0.0f, 4.0f, 0.0f};
+        c.shared_swiglu_limits = {0.0f, 5.0f, 7.0f, 0.0f};
+        return c;
+    }
+
+    static BailingV3Config mini_flash() {
+        BailingV3Config c = mini_air();
+        c.hidden_size = 256;
+        c.num_hidden_layers = 4;
+        c.num_nextn_layers = 1;
+        c.layer_group_size = 4;
+        c.first_k_dense_replace = 1;
+        c.q_lora_rank = 96;
+        c.routed_swiglu_limits = {0.0f, 0.0f, 10.0f, 10.0f, 0.0f};
+        c.shared_swiglu_limits = {0.0f, 0.0f, 10.0f, 10.0f, 0.0f};
+        return c;
+    }
+
+    void validate() const {
+        if (vocab_size <= 0 || hidden_size <= 0 || num_hidden_layers <= 0 ||
+            num_nextn_layers < 0 || num_nextn_layers > 1) {
+            throw std::invalid_argument("invalid BailingV3 base dimensions");
+        }
+        if (layer_group_size <= 0 || first_k_dense_replace < 0 ||
+            first_k_dense_replace > num_hidden_layers) {
+            throw std::invalid_argument("invalid BailingV3 layer topology");
+        }
+        if (num_heads <= 0 || head_dim <= 0 || kv_lora_rank <= 0 ||
+            qk_nope_dim <= 0 || qk_rope_dim <= 0 || (qk_rope_dim % 2) != 0 ||
+            v_head_dim <= 0 || (kv_lora_rank % kQ8BlockSize) != 0) {
+            throw std::invalid_argument("invalid BailingV3 attention dimensions");
+        }
+        if (q_lora_rank.has_value() && *q_lora_rank <= 0) {
+            throw std::invalid_argument("q_lora_rank must be positive when set");
+        }
+        if (num_experts <= 0 || top_k <= 0 || top_k > num_experts ||
+            n_group <= 0 || (num_experts % n_group) != 0 ||
+            topk_group <= 0 || topk_group > n_group ||
+            (num_experts / n_group) < 2 ||
+            top_k > topk_group * (num_experts / n_group)) {
+            throw std::invalid_argument("invalid BailingV3 MoE routing geometry");
+        }
+        if (short_conv_kernel_size < 2 || kda_chunk_size <= 0 || kda_chunk_size > 16 ||
+            kda_lower_bound >= 0.0f) {
+            throw std::invalid_argument("invalid BailingV3 KDA parameters");
+        }
+        if (kv_page_rows <= 0 || max_position_embeddings <= 0) {
+            throw std::invalid_argument("invalid BailingV3 KV paging configuration");
+        }
+    }
+};
+
+// Quantize [rows, kv_lora_rank] BF16/F32 latent c_kv into symmetric INT8 block=32
+// values and BF16 scales, keeping k_pe lossless in BF16.
+inline std::pair<Array, Array> quantize_latent_c_kv_q8(const Array& c_kv) {
+    const int rows = c_kv.shape(0);
+    const int dim = c_kv.shape(1);
+    const int blocks = dim / kQ8BlockSize;
+    Array f = mx::astype(mx::reshape(c_kv, {rows, blocks, kQ8BlockSize}), mx::float32);
+    Array amax = mx::max(mx::abs(f), -1, true);
+    Array scale = mx::maximum(amax / Array(127.0f), Array(1e-8f));
+    Array q = mx::astype(mx::clip(mx::round(f / scale), Array(-127.0f), Array(127.0f)), mx::int8);
+    return {mx::reshape(q, {rows, dim}),
+            mx::astype(mx::reshape(scale, {rows, blocks}), mx::bfloat16)};
+}
+
+inline Array dequantize_latent_c_kv_q8(const Array& q8, const Array& scales) {
+    const int rows = q8.shape(0);
+    const int dim = q8.shape(1);
+    const int blocks = dim / kQ8BlockSize;
+    Array qf = mx::astype(mx::reshape(q8, {rows, blocks, kQ8BlockSize}), mx::float32);
+    Array sf = mx::astype(mx::reshape(scales, {rows, blocks, 1}), mx::float32);
+    return mx::astype(mx::reshape(qf * sf, {rows, dim}), mx::bfloat16);
+}
+
+// Single page of the 4096-row paged 576-dim latent MLA KV pool.
+struct LatentKvPage {
+    // BF16 mode stores [page_rows, kv_lora_rank + qk_rope_dim] BF16.
+    Array bf16_latent;
+    // Q8_0 three-plane mode stores INT8 c_kv, BF16 block-32 scales, and lossless BF16 k_pe.
+    Array c_kv_q8;
+    Array c_kv_scales;
+    Array k_pe_bf16;
+    int capacity_rows = 0;
+
+    LatentKvPage(int rows, int kv_lora_rank, int qk_rope_dim, LatentKvMode mode)
+        : bf16_latent(mode == LatentKvMode::bf16
+                          ? mx::zeros({rows, kv_lora_rank + qk_rope_dim}, mx::bfloat16)
+                          : Array(0.0f)),
+          c_kv_q8(mode == LatentKvMode::q8_0
+                      ? mx::zeros({rows, kv_lora_rank}, mx::int8)
+                      : Array(0.0f)),
+          c_kv_scales(mode == LatentKvMode::q8_0
+                          ? mx::zeros({rows, kv_lora_rank / kQ8BlockSize}, mx::bfloat16)
+                          : Array(0.0f)),
+          k_pe_bf16(mode == LatentKvMode::q8_0
+                        ? mx::zeros({rows, qk_rope_dim}, mx::bfloat16)
+                        : Array(0.0f)),
+          capacity_rows(rows) {}
+};
+
+// Demand-paged latent MLA KV pool. Starts at 0 pages and appends fixed
+// page_rows (default 4096) pages on demand without ever jumping to max_rows.
+class PagedLatentKvPool {
+public:
+    PagedLatentKvPool() = default;
+    PagedLatentKvPool(int kv_lora_rank, int qk_rope_dim, int page_rows, int max_rows,
+                      LatentKvMode mode = LatentKvMode::bf16)
+        : kv_lora_rank_(kv_lora_rank),
+          qk_rope_dim_(qk_rope_dim),
+          page_rows_(page_rows),
+          max_rows_(max_rows),
+          mode_(mode) {}
+
+    LatentKvMode mode() const { return mode_; }
+    int kv_lora_rank() const { return kv_lora_rank_; }
+    int qk_rope_dim() const { return qk_rope_dim_; }
+    int latent_dim() const { return kv_lora_rank_ + qk_rope_dim_; }
+    int page_rows() const { return page_rows_; }
+    int max_rows() const { return max_rows_; }
+    int length() const { return length_; }
+    size_t page_count() const { return pages_.size(); }
+    int capacity_rows() const {
+        int cap = 0;
+        for (const auto& p : pages_) {
+            cap += p->capacity_rows;
+        }
+        return cap;
+    }
+
+    size_t allocated_bytes() const {
+        const size_t cap = static_cast<size_t>(capacity_rows());
+        if (mode_ == LatentKvMode::bf16) {
+            return cap * static_cast<size_t>(latent_dim()) * 2u;
+        }
+        const size_t q8_bytes = static_cast<size_t>(kv_lora_rank_);
+        const size_t scale_bytes = static_cast<size_t>(kv_lora_rank_ / kQ8BlockSize) * 2u;
+        const size_t pe_bytes = static_cast<size_t>(qk_rope_dim_) * 2u;
+        return cap * (q8_bytes + scale_bytes + pe_bytes);
+    }
+
+    void ensure_capacity(int needed) {
+        if (max_rows_ > 0 && needed > max_rows_) {
+            throw std::length_error("latent KV append exceeds max_position_embeddings");
+        }
+        while (capacity_rows() < needed) {
+            const int remaining = max_rows_ > 0 ? (max_rows_ - capacity_rows()) : page_rows_;
+            const int alloc_rows = std::min(page_rows_, remaining);
+            pages_.push_back(std::make_shared<LatentKvPage>(
+                alloc_rows, kv_lora_rank_, qk_rope_dim_, mode_));
+        }
+    }
+
+    void append(const Array& c_kv, const Array& k_pe) {
+        const int count = c_kv.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        const int end = length_ + count;
+        ensure_capacity(end);
+
+        Array c_bf16 = c_kv.dtype() == mx::bfloat16 ? c_kv : mx::astype(c_kv, mx::bfloat16);
+        Array k_bf16 = k_pe.dtype() == mx::bfloat16 ? k_pe : mx::astype(k_pe, mx::bfloat16);
+
+        int src_off = 0;
+        int dst_pos = length_;
+        while (src_off < count) {
+            const int page_idx = dst_pos / page_rows_;
+            const int page_off = dst_pos % page_rows_;
+            auto& owner = pages_[static_cast<size_t>(page_idx)];
+            if (owner.use_count() > 1) owner = std::make_shared<LatentKvPage>(*owner);
+            auto& page = *owner;
+            const int take = std::min(count - src_off, page.capacity_rows - page_off);
+
+            Array c_part = mx::slice(c_bf16, {src_off, 0}, {src_off + take, kv_lora_rank_});
+            Array k_part = mx::slice(k_bf16, {src_off, 0}, {src_off + take, qk_rope_dim_});
+
+            if (mode_ == LatentKvMode::bf16) {
+                Array packed = mx::concatenate({c_part, k_part}, -1);
+                page.bf16_latent = mx::slice_update(
+                    page.bf16_latent, packed, {page_off, 0}, {page_off + take, latent_dim()});
+            } else {
+                auto [q8, sc] = quantize_latent_c_kv_q8(c_part);
+                page.c_kv_q8 = mx::slice_update(
+                    page.c_kv_q8, q8, {page_off, 0}, {page_off + take, kv_lora_rank_});
+                page.c_kv_scales = mx::slice_update(
+                    page.c_kv_scales, sc, {page_off, 0},
+                    {page_off + take, kv_lora_rank_ / kQ8BlockSize});
+                page.k_pe_bf16 = mx::slice_update(
+                    page.k_pe_bf16, k_part, {page_off, 0}, {page_off + take, qk_rope_dim_});
+            }
+
+            src_off += take;
+            dst_pos += take;
+        }
+        length_ = end;
+    }
+
+    void retain_append_roots(int start, std::vector<Array>& out) const {
+        for (int row = start; row < length_; row = (row / page_rows_ + 1) * page_rows_) {
+            const auto& page = *pages_[static_cast<size_t>(row / page_rows_)];
+            if (mode_ == LatentKvMode::bf16) {
+                out.push_back(page.bf16_latent);
+            } else {
+                out.push_back(page.c_kv_q8);
+                out.push_back(page.c_kv_scales);
+                out.push_back(page.k_pe_bf16);
+            }
+        }
+    }
+
+    int page_valid_rows(size_t page_idx, int total_count) const {
+        if (page_idx >= pages_.size() || total_count <= 0) {
+            return 0;
+        }
+        const int page_start = static_cast<int>(page_idx) * page_rows_;
+        if (page_start >= total_count) {
+            return 0;
+        }
+        return std::min(total_count - page_start, pages_[page_idx]->capacity_rows);
+    }
+
+    // Read up to `rows` (<= page_rows) from a single page without concatenating
+    // or dequantizing any other page.
+    std::pair<Array, Array> read_page(size_t page_idx, int rows) const {
+        if (page_idx >= pages_.size()) {
+            throw std::out_of_range("latent KV page index out of range");
+        }
+        const auto& page = *pages_[page_idx];
+        if (rows < 0 || rows > page.capacity_rows) {
+            throw std::out_of_range("latent KV page row count out of range");
+        }
+        if (rows == 0) {
+            return {mx::zeros({0, kv_lora_rank_}, mx::bfloat16),
+                    mx::zeros({0, qk_rope_dim_}, mx::bfloat16)};
+        }
+        if (mode_ == LatentKvMode::bf16) {
+            return {mx::slice(page.bf16_latent, {0, 0}, {rows, kv_lora_rank_}),
+                    mx::slice(page.bf16_latent, {0, kv_lora_rank_}, {rows, latent_dim()})};
+        }
+        Array q_slice = mx::slice(page.c_kv_q8, {0, 0}, {rows, kv_lora_rank_});
+        Array s_slice = mx::slice(
+            page.c_kv_scales, {0, 0}, {rows, kv_lora_rank_ / kQ8BlockSize});
+        return {dequantize_latent_c_kv_q8(q_slice, s_slice),
+                mx::slice(page.k_pe_bf16, {0, 0}, {rows, qk_rope_dim_})};
+    }
+
+    // Read [0, count) as (c_kv_bf16 [count, kv_lora_rank], k_pe_bf16 [count, qk_rope_dim]).
+    std::pair<Array, Array> read_latent(int count) const {
+        if (count <= 0) {
+            return {mx::zeros({0, kv_lora_rank_}, mx::bfloat16),
+                    mx::zeros({0, qk_rope_dim_}, mx::bfloat16)};
+        }
+        if (count > length_) {
+            throw std::out_of_range("latent KV read exceeds length");
+        }
+
+        std::vector<Array> c_parts;
+        std::vector<Array> k_parts;
+        for (size_t i = 0; i < pages_.size(); ++i) {
+            const int take = page_valid_rows(i, count);
+            if (take <= 0) {
+                break;
+            }
+            auto [cp, kp] = read_page(i, take);
+            c_parts.push_back(std::move(cp));
+            k_parts.push_back(std::move(kp));
+        }
+
+        if (c_parts.size() == 1) {
+            return {c_parts[0], k_parts[0]};
+        }
+        return {mx::concatenate(c_parts, 0), mx::concatenate(k_parts, 0)};
+    }
+
+    void truncate(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("latent KV rollback past current length");
+        }
+        length_ = new_length;
+    }
+
+    void reset() {
+        pages_.clear();
+        length_ = 0;
+    }
+
+private:
+    int kv_lora_rank_ = 512;
+    int qk_rope_dim_ = 64;
+    int page_rows_ = kDefaultKvPageRows;
+    int max_rows_ = 1048576;
+    LatentKvMode mode_ = LatentKvMode::bf16;
+    int length_ = 0;
+    std::vector<std::shared_ptr<LatentKvPage>> pages_;
+};
+
+// Constant-size KDA recurrent and short-conv state for one KDA layer.
+struct KdaLayerState {
+    Array conv_q;    // [conv_history, H * d] BF16
+    Array conv_k;    // [conv_history, H * d] BF16
+    Array conv_v;    // [conv_history, H * d] BF16
+    Array recurrent; // [H, d, d] FP32
+
+    KdaLayerState()
+        : conv_q(Array(0.0f)),
+          conv_k(Array(0.0f)),
+          conv_v(Array(0.0f)),
+          recurrent(Array(0.0f)) {}
+
+    KdaLayerState(int num_heads, int head_dim, int conv_history)
+        : conv_q(mx::zeros({conv_history, num_heads * head_dim}, mx::bfloat16)),
+          conv_k(mx::zeros({conv_history, num_heads * head_dim}, mx::bfloat16)),
+          conv_v(mx::zeros({conv_history, num_heads * head_dim}, mx::bfloat16)),
+          recurrent(mx::zeros({num_heads, head_dim, head_dim}, mx::float32)) {}
+
+    void collect_roots(std::vector<Array>& out) const {
+        out.insert(out.end(), {recurrent, conv_q, conv_k, conv_v});
+    }
+
+    size_t allocated_bytes() const {
+        return conv_q.nbytes() + conv_k.nbytes() + conv_v.nbytes() + recurrent.nbytes();
+    }
+};
+
+// Compact micro-batch record for zero-snapshot rs_replay rollback.
+// Stores only the T projected input rows (no T-way snapshot of [H, d, d]).
+struct KdaReplayRecord {
+    Array q_raw;  // [T, H * d] BF16
+    Array k_raw;  // [T, H * d] BF16
+    Array v_raw;  // [T, H * d] BF16
+    Array f_raw;  // [T, H * d] BF16
+    Array b_raw;  // [T, H] BF16
+
+    KdaReplayRecord()
+        : q_raw(Array(0.0f)),
+          k_raw(Array(0.0f)),
+          v_raw(Array(0.0f)),
+          f_raw(Array(0.0f)),
+          b_raw(Array(0.0f)) {}
+};
+
+// Mutable inference session for one Ling-3.2 sequence.
+class BailingSession {
+public:
+    explicit BailingSession(const BailingV3Config& config,
+                            LatentKvMode kv_mode = LatentKvMode::bf16)
+        : config_(config), kv_mode_(kv_mode), last_hidden_(Array(0.0f)) {
+        config_.validate();
+        reset();
+    }
+
+    const BailingV3Config& config() const { return config_; }
+    LatentKvMode kv_mode() const { return kv_mode_; }
+    int position() const { return position_; }
+    void set_position(int pos) { position_ = pos; }
+
+    KdaLayerState& kda_state(int layer) {
+        const int slot = config_.kda_slot(layer);
+        if (slot < 0) {
+            throw std::out_of_range("layer is not a KDA layer");
+        }
+        return kda_states_[static_cast<size_t>(slot)];
+    }
+
+    const KdaLayerState& kda_state(int layer) const {
+        const int slot = config_.kda_slot(layer);
+        if (slot < 0) {
+            throw std::out_of_range("layer is not a KDA layer");
+        }
+        return kda_states_[static_cast<size_t>(slot)];
+    }
+
+    PagedLatentKvPool& mla_kv(int layer) {
+        const int slot = config_.mla_slot(layer);
+        if (slot < 0) {
+            throw std::out_of_range("layer is not an MLA layer");
+        }
+        return mla_kv_[static_cast<size_t>(slot)];
+    }
+
+    const PagedLatentKvPool& mla_kv(int layer) const {
+        const int slot = config_.mla_slot(layer);
+        if (slot < 0) {
+            throw std::out_of_range("layer is not an MLA layer");
+        }
+        return mla_kv_[static_cast<size_t>(slot)];
+    }
+
+    int mla_kv_capacity_rows(int mla_slot_idx = 0) const {
+        if (mla_slot_idx < 0 || mla_slot_idx >= static_cast<int>(mla_kv_.size())) {
+            return 0;
+        }
+        return mla_kv_[static_cast<size_t>(mla_slot_idx)].capacity_rows();
+    }
+
+    size_t mla_kv_page_count(int mla_slot_idx = 0) const {
+        if (mla_slot_idx < 0 || mla_slot_idx >= static_cast<int>(mla_kv_.size())) {
+            return 0;
+        }
+        return mla_kv_[static_cast<size_t>(mla_slot_idx)].page_count();
+    }
+
+    size_t state_bytes() const {
+        size_t total = 0;
+        for (const auto& s : kda_states_) {
+            total += s.allocated_bytes();
+        }
+        for (const auto& kv : mla_kv_) {
+            total += kv.allocated_bytes();
+        }
+        return total;
+    }
+
+    void collect_state_roots(std::vector<Array>& out) const {
+        for (const auto& state : kda_states_) {
+            state.collect_roots(out);
+        }
+        out.push_back(last_hidden_);
+    }
+
+    bool mtp_enabled = false;
+    uint64_t mtp_stats[6]{};
+
+    bool has_last_hidden() const { return has_last_hidden_; }
+    const Array& last_hidden() const { return last_hidden_; }
+    void set_last_hidden(const Array& h) {
+        last_hidden_ = h;
+        has_last_hidden_ = true;
+    }
+
+    void reset() {
+        position_ = 0;
+        has_last_hidden_ = false;
+        last_hidden_ = Array(0.0f);
+        kda_states_.clear();
+        kda_states_.reserve(static_cast<size_t>(config_.num_kda_slots()));
+        for (int i = 0; i < config_.num_kda_slots(); ++i) {
+            kda_states_.emplace_back(
+                config_.num_heads, config_.head_dim, config_.conv_history_len());
+        }
+        mla_kv_.clear();
+        mla_kv_.reserve(static_cast<size_t>(config_.num_mla_slots()));
+        for (int i = 0; i < config_.num_mla_slots(); ++i) {
+            mla_kv_.emplace_back(config_.kv_lora_rank, config_.qk_rope_dim,
+                                 config_.kv_page_rows, config_.max_position_embeddings,
+                                 kv_mode_);
+        }
+    }
+
+private:
+    BailingV3Config config_;
+    LatentKvMode kv_mode_ = LatentKvMode::bf16;
+    int position_ = 0;
+    bool has_last_hidden_ = false;
+    Array last_hidden_;
+    std::vector<KdaLayerState> kda_states_;
+    std::vector<PagedLatentKvPool> mla_kv_;
+};
+
+}  // namespace vf::bailing

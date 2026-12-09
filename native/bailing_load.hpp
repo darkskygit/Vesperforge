@@ -1,0 +1,300 @@
+#pragma once
+
+#include "bailing.hpp"
+
+#include <cstring>
+#include <limits>
+#include <string_view>
+
+namespace vf::bailing {
+
+struct NativeConfig {
+    int32_t vocab_size, hidden_size, num_hidden_layers, num_nextn_layers;
+    int32_t layer_group_size, first_k_dense_replace, num_heads, head_dim;
+    int32_t dense_inter_size, moe_inter_size, shared_inter_size, num_experts;
+    int32_t top_k, n_group, topk_group, num_shared_experts;
+    int32_t q_lora_rank, kv_lora_rank, qk_nope_dim, qk_rope_dim, v_head_dim;
+    int32_t short_conv_kernel_size, max_position_embeddings, original_max_position_embeddings;
+    float routed_scaling_factor, kda_lower_bound, rms_norm_eps, rope_theta;
+    float yarn_factor, yarn_mscale, yarn_mscale_all_dim;
+    const float* routed_limits;
+    size_t routed_count;
+    const float* shared_limits;
+    size_t shared_count;
+
+    BailingV3Config config() const {
+        BailingV3Config c{
+            .vocab_size = vocab_size, .hidden_size = hidden_size,
+            .num_hidden_layers = num_hidden_layers, .num_nextn_layers = num_nextn_layers,
+            .layer_group_size = layer_group_size, .first_k_dense_replace = first_k_dense_replace,
+            .num_heads = num_heads, .head_dim = head_dim,
+            .dense_inter_size = dense_inter_size, .moe_inter_size = moe_inter_size,
+            .num_experts = num_experts, .top_k = top_k, .n_group = n_group, .topk_group = topk_group,
+            .routed_scaling_factor = routed_scaling_factor, .num_shared_experts = num_shared_experts,
+            .q_lora_rank = q_lora_rank ? std::optional<int>{q_lora_rank} : std::nullopt,
+            .kv_lora_rank = kv_lora_rank, .qk_nope_dim = qk_nope_dim, .qk_rope_dim = qk_rope_dim,
+            .v_head_dim = v_head_dim, .short_conv_kernel_size = short_conv_kernel_size,
+            .kda_lower_bound = kda_lower_bound, .rms_norm_eps = rms_norm_eps,
+            .rope_theta = rope_theta, .max_position_embeddings = max_position_embeddings,
+            .original_max_position_embeddings = original_max_position_embeddings,
+            .yarn_factor = yarn_factor, .yarn_mscale = yarn_mscale, .yarn_mscale_all_dim = yarn_mscale_all_dim,
+            .routed_swiglu_limits = {}, .shared_swiglu_limits = {},
+        };
+        if (routed_count) c.routed_swiglu_limits.assign(routed_limits, routed_limits + routed_count);
+        if (shared_count) c.shared_swiglu_limits.assign(shared_limits, shared_limits + shared_count);
+        return c;
+    }
+};
+
+struct TensorView {
+    const void* data;
+    size_t bytes;
+    const int32_t* dims;
+    size_t rank;
+    uint32_t dtype;
+
+    Array copy() const {
+        mx::Dtype type = mx::float32;
+        switch (dtype) {
+            case 0: type = mx::bfloat16; break;
+            case 1: break;
+            case 2: type = mx::uint8; break;
+            case 3: type = mx::uint32; break;
+            case 4: type = mx::float16; break;
+            default: throw std::invalid_argument("invalid Bailing tensor dtype");
+        }
+        if (!data || !dims || rank == 0 || rank > 4) {
+            throw std::invalid_argument("invalid Bailing tensor data");
+        }
+        size_t size = type.size();
+        for (size_t i = 0; i < rank; ++i) {
+            if (dims[i] <= 0 || size > bytes / static_cast<size_t>(dims[i])) {
+                throw std::invalid_argument("invalid Bailing tensor shape");
+            }
+            size *= dims[i];
+        }
+        if (size != bytes) throw std::invalid_argument("invalid Bailing tensor size");
+        Array out(mx::allocator::malloc(bytes), mx::Shape(dims, dims + rank), type);
+        std::memcpy(out.data<uint8_t>(), data, bytes);
+        return out;
+    }
+};
+
+inline void initialize_weights(BailingModel& model) {
+    const auto& cfg = model.config;
+    for (int i = 0; i < cfg.num_hidden_layers; ++i) {
+        auto& layer = model.layers[i];
+        if (cfg.is_mla_layer(i)) layer.mla.emplace();
+        else layer.kda.emplace();
+        if (cfg.is_moe_layer(i)) layer.moe.emplace();
+        else layer.dense_mlp.emplace();
+    }
+    if (cfg.num_nextn_layers) model.mtp.emplace();
+}
+
+template <typename Visit>
+void visit_top(BailingModel& model, const Visit& slot) {
+    const auto& c = model.config;
+    slot("word_embeddings.weight", model.word_embeddings, {c.vocab_size, c.hidden_size});
+    slot("norm.weight", model.final_norm, {c.hidden_size});
+    slot("lm_head.weight", model.lm_head, {c.vocab_size, c.hidden_size});
+}
+
+template <typename Visit>
+void visit_layer(BailingModel& model, int index, int shared_size, const Visit& slot) {
+    const auto& c = model.config;
+    const int d = c.hidden_size;
+    const auto visit_mla = [&](MlaLayerWeights& w) {
+        const int q = c.num_heads * c.qk_head_dim();
+        if (c.q_lora_rank) {
+            slot("attention.q_a_proj.weight", w.q_a_proj, {*c.q_lora_rank, d});
+            slot("attention.q_a_layernorm.weight", w.q_a_layernorm, {*c.q_lora_rank});
+            slot("attention.q_b_proj.weight", w.q_b_proj, {q, *c.q_lora_rank});
+        } else {
+            slot("attention.q_proj.weight", w.q_proj, {q, d});
+        }
+        slot("attention.kv_a_proj_with_mqa.weight", w.kv_a_proj_with_mqa, {c.latent_dim(), d});
+        slot("attention.kv_a_layernorm.weight", w.kv_a_layernorm, {c.kv_lora_rank});
+        slot("attention.kv_b_proj.weight", w.kv_b_proj,
+             {c.num_heads * (c.qk_nope_dim + c.v_head_dim), c.kv_lora_rank});
+        slot("attention.g_proj.weight", w.g_proj, {c.num_heads, d});
+        slot("attention.dense.weight", w.dense, {d, c.num_heads * c.v_head_dim});
+    };
+    const auto visit_moe = [&](MoeLayerWeights& w) {
+        slot("mlp.gate.weight", w.gate, {c.num_experts, d});
+        slot("mlp.gate.expert_bias", w.expert_bias, {c.num_experts});
+        slot("mlp.shared_experts.gate_proj.weight", w.shared_gate, {shared_size, d});
+        slot("mlp.shared_experts.up_proj.weight", w.shared_up, {shared_size, d});
+        slot("mlp.shared_experts.down_proj.weight", w.shared_down, {d, shared_size});
+    };
+    if (model.mtp && index == c.num_hidden_layers) {
+        auto& w = *model.mtp;
+        slot("enorm.weight", w.enorm, {d});
+        slot("hnorm.weight", w.hnorm, {d});
+        slot("eh_proj.weight", w.eh_proj, {d, 2 * d});
+        slot("final_layernorm.weight", w.final_layernorm, {d});
+        slot("input_layernorm.weight", w.input_layernorm, {d});
+        slot("post_attention_layernorm.weight", w.post_attention_layernorm, {d});
+        visit_mla(w.mla);
+        visit_moe(w.moe);
+        return;
+    }
+    auto& w = model.layers.at(index);
+    slot("input_layernorm.weight", w.input_layernorm, {d});
+    slot("post_attention_layernorm.weight", w.post_attention_layernorm, {d});
+    if (w.mla) {
+        visit_mla(*w.mla);
+    } else {
+        auto& k = *w.kda;
+        const int p = c.kda_proj_dim();
+        slot("attention.q_proj.weight", k.q_proj, {p, d});
+        slot("attention.k_proj.weight", k.k_proj, {p, d});
+        slot("attention.v_proj.weight", k.v_proj, {p, d});
+        slot("attention.f_proj.weight", k.f_proj, {p, d});
+        slot("attention.g_proj.weight", k.g_proj, {p, d});
+        slot("attention.b_proj.weight", k.b_proj, {c.num_heads, d});
+        slot("attention.o_proj.weight", k.o_proj, {d, p});
+        slot("attention.q_conv1d.weight", k.q_conv1d, {p, 1, c.short_conv_kernel_size});
+        slot("attention.k_conv1d.weight", k.k_conv1d, {p, 1, c.short_conv_kernel_size});
+        slot("attention.v_conv1d.weight", k.v_conv1d, {p, 1, c.short_conv_kernel_size});
+        slot("attention.A_log", k.a_log, {c.num_heads});
+        slot("attention.dt_bias", k.dt_bias, {p});
+        slot("attention.o_norm.weight", k.o_norm, {c.head_dim});
+    }
+    if (w.moe) {
+        visit_moe(*w.moe);
+    } else {
+        const int n = c.dense_inter_size;
+        slot("mlp.gate_proj.weight", w.dense_mlp->gate_proj, {n, d});
+        slot("mlp.up_proj.weight", w.dense_mlp->up_proj, {n, d});
+        slot("mlp.down_proj.weight", w.dense_mlp->down_proj, {d, n});
+    }
+}
+
+inline const Array& storage(const Array& value) { return value; }
+inline const Array& storage(const LinearWeight& value) { return value.weight; }
+template <typename T>
+const Array& storage(const std::optional<T>& value) {
+    static const Array missing(0.0f);
+    return value ? storage(*value) : missing;
+}
+
+inline Array unpack_tensor(Array weight, mx::Shape shape, std::string_view name, bool linear) {
+    if (shape.size() == 3 && weight.ndim() == 2 && weight.shape() == mx::Shape{shape[0], shape[2]}) {
+        weight = mx::reshape(weight, shape);
+    }
+    if (weight.shape() != shape || (weight.dtype() != mx::bfloat16 && weight.dtype() != mx::float32
+                                    && !(linear && weight.dtype() == mx::uint8))) {
+        throw std::invalid_argument("invalid Bailing tensor " + std::string(name));
+    }
+    return weight;
+}
+
+inline void assign_tensor(Array& dst, Array value, const TensorView* scales) {
+    if (scales) throw std::invalid_argument("unexpected Bailing tensor scale");
+    dst = std::move(value);
+}
+
+inline void assign_tensor(LinearWeight& dst, Array value, const TensorView* scales) {
+    if (value.dtype() != mx::uint8) {
+        if (scales) throw std::invalid_argument("unexpected Bailing dense weight scale");
+        dst = LinearWeight::make_dense(value);
+        return;
+    }
+    if (!scales) throw std::invalid_argument("missing Bailing FP8 weight scale");
+    auto scale = scales->copy();
+    if (scale.shape() != mx::Shape{(value.shape(0) + 127) / 128, (value.shape(1) + 127) / 128}
+        || (scale.dtype() != mx::float32 && scale.dtype() != mx::bfloat16)) {
+        throw std::invalid_argument("invalid Bailing FP8 weight scale");
+    }
+    dst = LinearWeight::make_fp8_block(value, mx::astype(scale, mx::float32));
+    mx::eval(dst.scales);
+}
+
+template <typename T>
+void assign_tensor(std::optional<T>& dst, Array value, const TensorView* scales) {
+    if constexpr (std::is_same_v<T, Array>) {
+        if (scales) throw std::invalid_argument("unexpected Bailing tensor scale");
+        dst.emplace(std::move(value));
+    } else {
+        assign_tensor(dst.emplace(), std::move(value), scales);
+    }
+}
+
+template <typename T>
+inline constexpr bool linear_slot = std::is_same_v<T, LinearWeight>
+                                    || std::is_same_v<T, std::optional<LinearWeight>>;
+
+inline void load_tensor(BailingModel& model, int layer, int shared_size, std::string_view name,
+                        const TensorView& tensor, const TensorView* scales) {
+    bool found = false;
+    const auto assign = [&](std::string_view key, auto& value, mx::Shape shape) {
+        if (key != name) return;
+        if (storage(value).ndim() != 0) {
+            throw std::invalid_argument("duplicate Bailing tensor " + std::string(name));
+        }
+        using T = std::remove_reference_t<decltype(value)>;
+        assign_tensor(value, unpack_tensor(tensor.copy(), shape, name, linear_slot<T>), scales);
+        found = true;
+    };
+    if (layer == -1) visit_top(model, assign);
+    else visit_layer(model, layer, shared_size, assign);
+    if (!found) throw std::invalid_argument("unknown Bailing tensor " + std::string(name));
+}
+
+inline MoeLayerWeights& moe_at(BailingModel& model, int index) {
+    if (model.mtp && index == model.config.num_hidden_layers) return model.mtp->moe;
+    return model.layers.at(index).moe.value();
+}
+
+inline void load_expert_bank(BailingModel& model, int layer, int projection, int bits,
+                             const TensorView& weight, const TensorView& scales,
+                             const TensorView* biases) {
+    auto& moe = moe_at(model, layer);
+    const auto& c = model.config;
+    ExpertBank3D* banks[] = {&moe.gate_bank, &moe.up_bank, &moe.down_bank};
+    if (projection < 0 || projection >= 3 || banks[projection]->num_experts) {
+        throw std::invalid_argument("invalid or duplicate Bailing expert bank");
+    }
+    const int rows = projection == 2 ? c.hidden_size : c.moe_inter_size;
+    const int cols = projection == 2 ? c.moe_inter_size : c.hidden_size;
+    auto w = weight.copy();
+    auto s = scales.copy();
+    if (bits == 0 && !biases && w.dtype() == mx::uint8 && s.dtype() == mx::float32 &&
+        w.shape() == mx::Shape{c.num_experts, rows, cols} &&
+        s.shape() == mx::Shape{c.num_experts, (rows + 127) / 128, (cols + 127) / 128}) {
+        *banks[projection] = ExpertBank3D::make_fp8_block(w, s);
+        return;
+    }
+    if (biases && (bits == 2 || bits == 3 || bits == 4 || bits == 6 || bits == 8) && cols % 64 == 0) {
+        auto b = biases->copy();
+        if (w.dtype() == mx::uint32 && w.shape() == mx::Shape{c.num_experts, rows, cols / 32 * bits} &&
+            (s.dtype() == mx::bfloat16 || s.dtype() == mx::float32 || s.dtype() == mx::float16) && b.dtype() == s.dtype() &&
+            s.shape() == mx::Shape{c.num_experts, rows, cols / 64} && b.shape() == s.shape()) {
+            *banks[projection] = ExpertBank3D::make_affine(w, s, b, bits, 64);
+            return;
+        }
+    }
+    throw std::invalid_argument("invalid Bailing expert bank layout");
+}
+
+inline void finish_weights(BailingModel& model, int shared_size) {
+    model.validate();
+    const auto require = [](std::string_view name, const auto& value, const mx::Shape& shape) {
+        if (storage(value).shape() != shape) {
+            throw std::invalid_argument("missing Bailing tensor " + std::string(name));
+        }
+    };
+    visit_top(model, require);
+    for (int i = 0; i < model.config.total_layers(); ++i) {
+        visit_layer(model, i, shared_size, require);
+        if (model.config.is_moe_layer(i)) {
+            const auto& moe = moe_at(model, i);
+            if (!moe.gate_bank.num_experts || !moe.up_bank.num_experts || !moe.down_bank.num_experts) {
+                throw std::invalid_argument("missing Bailing expert bank");
+            }
+        }
+    }
+}
+
+}  // namespace vf::bailing

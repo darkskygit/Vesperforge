@@ -1,0 +1,714 @@
+// Parameterized Ling-3.2 (Bailing V3) air + flash native kernel and synthetic
+// end-to-end parity suite.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/bailing.cpp tests/native_bailing.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing
+//   /tmp/native_bailing
+
+#include "bailing.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::bailing;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Array rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    size_t count = 1;
+    for (int d : shape) {
+        count *= static_cast<size_t>(d);
+    }
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (size_t i = 0; i < count; ++i) {
+        buf[i] = dist(rng);
+    }
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    return mx::astype(rand_f32(shape, rng, scale), mx::bfloat16);
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) {
+        return false;
+    }
+    if (ac.dtype() == mx::float32) {
+        return mx::array_equal(mx::view(ac, mx::uint32), mx::view(bc, mx::uint32)).item<bool>();
+    }
+    if (ac.dtype() == mx::bfloat16) {
+        return mx::array_equal(mx::view(ac, mx::uint16), mx::view(bc, mx::uint16)).item<bool>();
+    }
+    return mx::array_equal(ac, bc).item<bool>();
+}
+
+float max_abs_diff(const Array& a, const Array& b) {
+    Array diff = mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32)));
+    mx::eval(diff);
+    return diff.item<float>();
+}
+
+LinearWeight make_fp8_linear(int out_dim, int in_dim, std::mt19937& rng, float scale = 0.15f) {
+    auto [w_u8, s_inv] = quantize_fp8_block_128(rand_f32({out_dim, in_dim}, rng, scale));
+    return LinearWeight::make_fp8_block(w_u8, s_inv);
+}
+
+LinearWeight make_dense_linear(int out_dim, int in_dim, std::mt19937& rng, float scale = 0.15f) {
+    return LinearWeight::make_dense(rand_bf16({out_dim, in_dim}, rng, scale));
+}
+
+MlaLayerWeights build_synth_mla(const BailingV3Config& cfg, std::mt19937& rng, bool fp8_g_proj) {
+    MlaLayerWeights mla;
+    const int d = cfg.hidden_size;
+    const int h = cfg.num_heads;
+    const int qk = cfg.qk_head_dim();
+    if (cfg.q_lora_rank.has_value()) {
+        const int rq = *cfg.q_lora_rank;
+        mla.q_a_proj = make_fp8_linear(rq, d, rng);
+        mla.q_a_layernorm = mx::ones({rq}, mx::bfloat16);
+        mla.q_b_proj = make_fp8_linear(h * qk, rq, rng);
+    } else {
+        mla.q_proj = make_fp8_linear(h * qk, d, rng);
+    }
+    mla.kv_a_proj_with_mqa = make_fp8_linear(cfg.latent_dim(), d, rng);
+    mla.kv_a_layernorm = mx::ones({cfg.kv_lora_rank}, mx::bfloat16);
+    mla.kv_b_proj = make_fp8_linear(h * (cfg.qk_nope_dim + cfg.v_head_dim), cfg.kv_lora_rank, rng);
+    mla.g_proj = fp8_g_proj ? make_fp8_linear(h, d, rng) : make_dense_linear(h, d, rng);
+    mla.dense = make_fp8_linear(d, h * cfg.v_head_dim, rng);
+    return mla;
+}
+
+KdaLayerWeights build_synth_kda(const BailingV3Config& cfg, std::mt19937& rng) {
+    KdaLayerWeights kda;
+    const int d = cfg.hidden_size;
+    const int p = cfg.kda_proj_dim();
+    const int h = cfg.num_heads;
+    kda.q_proj = make_fp8_linear(p, d, rng);
+    kda.k_proj = make_fp8_linear(p, d, rng);
+    kda.v_proj = make_fp8_linear(p, d, rng);
+    kda.f_proj = make_fp8_linear(p, d, rng);
+    kda.g_proj = make_fp8_linear(p, d, rng);
+    kda.b_proj = make_dense_linear(h, d, rng);
+    kda.o_proj = make_fp8_linear(d, p, rng);
+    kda.q_conv1d = rand_bf16({p, 1, cfg.short_conv_kernel_size}, rng, 0.3f);
+    kda.k_conv1d = rand_bf16({p, 1, cfg.short_conv_kernel_size}, rng, 0.3f);
+    kda.v_conv1d = rand_bf16({p, 1, cfg.short_conv_kernel_size}, rng, 0.3f);
+    kda.a_log = rand_f32({h}, rng, 0.2f);
+    kda.dt_bias = rand_f32({p}, rng, 0.2f);
+    kda.o_norm = mx::ones({cfg.head_dim}, mx::bfloat16);
+    return kda;
+}
+
+MoeLayerWeights build_synth_moe(const BailingV3Config& cfg, std::mt19937& rng,
+                                bool use_affine_experts, int affine_bits = 4) {
+    MoeLayerWeights moe;
+    const int d = cfg.hidden_size;
+    const int inter = cfg.moe_inter_size;
+    const int e = cfg.num_experts;
+    moe.gate = make_dense_linear(e, d, rng, 0.2f);
+    moe.expert_bias = rand_f32({e}, rng, 0.1f);
+
+    Array wg = rand_f32({e, inter, d}, rng, 0.15f);
+    Array wu = rand_f32({e, inter, d}, rng, 0.15f);
+    Array wd = rand_f32({e, d, inter}, rng, 0.15f);
+    if (use_affine_experts) {
+        moe.gate_bank = quantize_expert_bank_affine(wg, affine_bits, 64);
+        moe.up_bank = quantize_expert_bank_affine(wu, affine_bits, 64);
+        moe.down_bank = quantize_expert_bank_affine(wd, affine_bits, 64);
+    } else {
+        auto [gw, gs] = quantize_fp8_block_128_3d(wg);
+        auto [uw, us] = quantize_fp8_block_128_3d(wu);
+        auto [dw, ds] = quantize_fp8_block_128_3d(wd);
+        moe.gate_bank = ExpertBank3D::make_fp8_block(gw, gs);
+        moe.up_bank = ExpertBank3D::make_fp8_block(uw, us);
+        moe.down_bank = ExpertBank3D::make_fp8_block(dw, ds);
+    }
+
+    moe.shared_gate = make_fp8_linear(inter, d, rng);
+    moe.shared_up = make_fp8_linear(inter, d, rng);
+    moe.shared_down = make_fp8_linear(d, inter, rng);
+    return moe;
+}
+
+BailingModel build_synth_model(const BailingV3Config& cfg, uint32_t seed,
+                               bool use_affine_experts, int affine_bits = 4) {
+    std::mt19937 rng(seed);
+    BailingModel model(cfg);
+    const int d = cfg.hidden_size;
+    model.word_embeddings = rand_bf16({cfg.vocab_size, d}, rng, 0.25f);
+    model.final_norm = mx::ones({d}, mx::bfloat16);
+    model.lm_head = make_dense_linear(cfg.vocab_size, d, rng, 0.15f);
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = model.layers[static_cast<size_t>(l)];
+        lw.input_layernorm = mx::ones({d}, mx::bfloat16);
+        lw.post_attention_layernorm = mx::ones({d}, mx::bfloat16);
+        if (cfg.is_mla_layer(l)) {
+            lw.mla = build_synth_mla(cfg, rng, false);
+        } else {
+            lw.kda = build_synth_kda(cfg, rng);
+        }
+        if (cfg.is_moe_layer(l)) {
+            lw.moe = build_synth_moe(cfg, rng, use_affine_experts, affine_bits);
+        } else {
+            DenseMlpWeights dm;
+            dm.gate_proj = make_fp8_linear(cfg.dense_inter_size, d, rng);
+            dm.up_proj = make_fp8_linear(cfg.dense_inter_size, d, rng);
+            dm.down_proj = make_fp8_linear(d, cfg.dense_inter_size, rng);
+            lw.dense_mlp = std::move(dm);
+        }
+    }
+
+    if (cfg.num_nextn_layers > 0) {
+        MtpLayerWeights mtp;
+        mtp.enorm = mx::ones({d}, mx::bfloat16);
+        mtp.hnorm = mx::ones({d}, mx::bfloat16);
+        mtp.final_layernorm = mx::ones({d}, mx::bfloat16);
+        mtp.eh_proj = make_dense_linear(d, 2 * d, rng, 0.15f);
+        mtp.input_layernorm = mx::ones({d}, mx::bfloat16);
+        mtp.post_attention_layernorm = mx::ones({d}, mx::bfloat16);
+        // MTP attention.g_proj is FP8 single tail block in both air and flash.
+        mtp.mla = build_synth_mla(cfg, rng, true);
+        mtp.moe = build_synth_moe(cfg, rng, use_affine_experts, affine_bits);
+        model.mtp = std::move(mtp);
+    }
+
+    model.validate();
+    return model;
+}
+
+void test_production_configs() {
+    auto air = BailingV3Config::ling32_air();
+    air.validate();
+    check(!air.q_lora_rank.has_value(), "air q_lora_rank must be nullopt");
+    check(air.layer_group_size == 6 && air.first_k_dense_replace == 2, "air topology mismatch");
+    check(air.num_hidden_layers == 42 && air.num_experts == 512 && air.top_k == 8, "air sizes");
+    check(air.num_kda_slots() == 35 && air.num_mla_slots() == 8, "air KDA/MLA slot counts");
+    check(air.routed_swiglu_limit(34) == 0.0f && air.shared_swiglu_limit(34) == 5.0f,
+          "air L=34 asymmetric swiglu limits");
+    check(air.routed_swiglu_limit(35) == 4.0f && air.shared_swiglu_limit(40) == 7.0f,
+          "air L=35/40 swiglu limits");
+
+    auto flash = BailingV3Config::ling32_flash();
+    flash.validate();
+    check(flash.q_lora_rank.has_value() && *flash.q_lora_rank == 1536, "flash q_lora_rank=1536");
+    check(flash.layer_group_size == 8 && flash.first_k_dense_replace == 4, "flash topology");
+    check(flash.num_hidden_layers == 72 && flash.num_kda_slots() == 63 &&
+              flash.num_mla_slots() == 10,
+          "flash KDA/MLA slot counts");
+    check(flash.routed_swiglu_limit(63) == 0.0f && flash.routed_swiglu_limit(64) == 10.0f &&
+              flash.shared_swiglu_limit(71) == 10.0f,
+          "flash L=64..71 swiglu limits");
+    std::cout << "PASS test_production_configs\n";
+}
+
+void test_fp8_tail_blocks_and_expert_banks() {
+    std::mt19937 rng(101);
+    // Test kv_a_proj_with_mqa [576, 256] (64-row tail block 4) and MTP g_proj [64, 512], [32, 256].
+    struct Case {
+        int m_out;
+        int k_in;
+    };
+    const std::vector<Case> cases = {{576, 256}, {64, 512}, {32, 256}, {130, 192}};
+    for (const auto& tc : cases) {
+        Array wf = rand_f32({tc.m_out, tc.k_in}, rng, 0.5f);
+        auto [w_u8, s_inv] = quantize_fp8_block_128(wf);
+        LinearWeight lw = LinearWeight::make_fp8_block(w_u8, s_inv);
+        Array w_ref = dequantize_fp8_block_128_metal(w_u8, s_inv);
+
+        Array x4 = rand_bf16({4, tc.k_in}, rng, 0.5f);
+        Array y4 = linear_project(x4, lw, true, mx::bfloat16);
+        Array ref4 = mx::astype(
+            mx::matmul(mx::astype(x4, mx::float32), mx::transpose(w_ref)), mx::bfloat16);
+        check(max_abs_diff(y4, ref4) < 0.05f, "FP8 tail-block linear vs reference mismatch");
+
+        // Verify W=4 matches W=1 at 0 ULP for every row.
+        for (int lane = 0; lane < 4; ++lane) {
+            Array x1 = mx::slice(x4, {lane, 0}, {lane + 1, tc.k_in});
+            Array y1 = linear_project(x1, lw, true, mx::bfloat16);
+            Array y4_row = mx::slice(y4, {lane, 0}, {lane + 1, tc.m_out});
+            check(bits_equal(y1, y4_row), "FP8 tail-block W=4 vs W=1 must be 0 ULP");
+        }
+    }
+
+    // Verify 3D expert bank in FP8 and affine Q2, Q3, Q4, Q8.
+    Array w3d = rand_f32({8, 128, 256}, rng, 0.25f);
+    Array x = rand_bf16({2, 256}, rng, 0.5f);
+    Array ids = Array({0u, 3u, 5u, 7u, 1u, 2u, 4u, 6u}, {2, 4}, mx::uint32);
+
+    auto [ew_u8, es_inv] = quantize_fp8_block_128_3d(w3d);
+    ExpertBank3D fp8_bank = ExpertBank3D::make_fp8_block(ew_u8, es_inv);
+    Array fp8_out = expert_bank_project(x, fp8_bank, ids);
+    mx::eval(fp8_out);
+    check(fp8_out.shape() == mx::Shape{2, 4, 128}, "FP8 3D expert bank output shape");
+
+    for (int bits : {2, 3, 4, 8}) {
+        ExpertBank3D aff_bank = quantize_expert_bank_affine(w3d, bits, 64);
+        Array aff_out = expert_bank_project(x, aff_bank, ids);
+        mx::eval(aff_out);
+        check(aff_out.shape() == mx::Shape{2, 4, 128}, "Affine 3D expert bank output shape");
+        check(mx::all(mx::isfinite(mx::astype(aff_out, mx::float32))).item<bool>(),
+              "Affine 3D expert bank must be finite");
+    }
+    std::cout << "PASS test_fp8_tail_blocks_and_expert_banks\n";
+}
+
+void test_asymmetric_clip_swiglu() {
+    Array g = Array({20.0f, -20.0f, 3.0f, 12.0f}, {1, 4}, mx::float32);
+    Array u = Array({15.0f, -15.0f, 2.0f, -12.0f}, {1, 4}, mx::float32);
+
+    Array unclamped = clip_swiglu(g, u, 0.0f, mx::float32);
+    Array clamped = clip_swiglu(g, u, 5.0f, mx::float32);
+    mx::eval({unclamped, clamped});
+
+    const float* uc = unclamped.data<float>();
+    const float* cl = clamped.data<float>();
+    // g=20 -> silu(20)~=20, u=15 -> unclamped ~= 300, clamped = min(20, 5) * clamp(15, -5, 5) = 25.
+    check(uc[0] > 290.0f, "unclamped ClipSwiGLU must not clip");
+    check(std::fabs(cl[0] - 25.0f) < 1e-4f, "clamped ClipSwiGLU upper bound mismatch");
+    // g=12 -> min(silu(12), 5) = 5, u=-12 -> clamp(-12, -5, 5) = -5 -> -25.
+    check(std::fabs(cl[3] - (-25.0f)) < 1e-4f, "clamped ClipSwiGLU negative up clamp mismatch");
+    // Negative silu(g) is NOT lower-clamped (asymmetric min(silu(g), L)).
+    const float expected_g_neg = (-20.0f / (1.0f + std::exp(20.0f))) * (-5.0f);
+    check(std::fabs(cl[1] - expected_g_neg) < 1e-5f, "asymmetric ClipSwiGLU negative gate");
+
+    // Verify independent routed vs shared limits on air L=34 (routed=0, shared=5).
+    auto cfg = BailingV3Config::mini_air();
+    cfg.routed_swiglu_limits[1] = 0.0f;
+    cfg.shared_swiglu_limits[1] = 5.0f;
+    std::mt19937 rng(202);
+    auto moe = build_synth_moe(cfg, rng, false);
+    Array x = rand_bf16({2, cfg.hidden_size}, rng, 4.0f);
+    Array out_asym = moe_layer_forward(x, moe, cfg, 1, true);
+    cfg.shared_swiglu_limits[1] = 0.0f;
+    Array out_unclamped = moe_layer_forward(x, moe, cfg, 1, true);
+    check(max_abs_diff(out_asym, out_unclamped) > 1e-4f,
+          "shared expert must read independent shared_swiglu_limit");
+    std::cout << "PASS test_asymmetric_clip_swiglu\n";
+}
+
+void test_alf_lb_unbiased_router() {
+    BailingV3Config cfg = BailingV3Config::ling32_air();
+    cfg.hidden_size = 16;
+    std::mt19937 rng(303);
+
+    Array gate_w = rand_bf16({512, 16}, rng, 0.2f);
+    LinearWeight gate = LinearWeight::make_dense(gate_w);
+    // Construct large expert_bias on groups 1, 3, 5, 7 to steer selection while
+    // verifying aggregation weights use UNBIASED sigmoid(logits).
+    std::vector<float> bias_v(512, -10.0f);
+    for (int g : {1, 3, 5, 7}) {
+        for (int i = 0; i < 64; ++i) {
+            bias_v[static_cast<size_t>(g * 64 + i)] = 10.0f + 0.01f * static_cast<float>(i);
+        }
+    }
+    Array bias(bias_v.data(), {512}, mx::float32);
+    Array x = rand_bf16({2, 16}, rng, 0.5f);
+
+    RouterOutput out = alf_lb_route(x, gate, bias, cfg, true);
+    mx::eval({out.expert_ids, out.weights, out.raw_p});
+
+    const uint32_t* ids = out.expert_ids.data<uint32_t>();
+    const float* wts = out.weights.data<float>();
+    const float* raw_p = out.raw_p.data<float>();
+
+    for (int m = 0; m < 2; ++m) {
+        float p_sum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t eid = ids[m * 8 + k];
+            const int grp = static_cast<int>(eid) / 64;
+            check(grp == 1 || grp == 3 || grp == 5 || grp == 7,
+                  "ALF-LB selected expert outside top-4 groups");
+            p_sum += raw_p[m * 512 + eid];
+        }
+        float w_sum = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t eid = ids[m * 8 + k];
+            const float expected_w = raw_p[m * 512 + eid] * 2.5f / (p_sum + 1e-20f);
+            check(std::fabs(wts[m * 8 + k] - expected_w) < 1e-5f,
+                  "ALF-LB weight must use unbiased sigmoid p, not p + expert_bias");
+            w_sum += wts[m * 8 + k];
+        }
+        check(std::fabs(w_sum - 2.5f) < 1e-4f, "ALF-LB weight sum must equal 2.5");
+    }
+    std::cout << "PASS test_alf_lb_unbiased_router\n";
+}
+
+void test_kda_c16_wy_and_rs_replay() {
+    auto cfg = BailingV3Config::mini_air();
+    std::mt19937 rng(404);
+    auto kda = build_synth_kda(cfg, rng);
+
+    // 1. Worst-case Safe-Gate (-5.0 per step) over T=40 tokens: C=16 WY vs scalar reference.
+    // Worst cumulative log decay in C=16 is -80.0 > ln(FLT_MIN) = -87.34 (zero underflow).
+    const int seq = 40;
+    Array q = kda_l2_norm(rand_f32({seq, cfg.num_heads, cfg.head_dim}, rng, 1.0f),
+                          1.0f / std::sqrt(static_cast<float>(cfg.head_dim)), cfg.rms_norm_eps);
+    Array k = kda_l2_norm(rand_f32({seq, cfg.num_heads, cfg.head_dim}, rng, 1.0f),
+                          1.0f, cfg.rms_norm_eps);
+    Array v = rand_f32({seq, cfg.num_heads, cfg.head_dim}, rng, 0.5f);
+    Array f_extreme = mx::full({seq, cfg.kda_proj_dim()}, 50.0f, mx::float32);
+    Array g_log = kda_safe_gate_log_decay(
+        f_extreme, kda.a_log, kda.dt_bias, cfg.num_heads, cfg.head_dim, cfg.kda_lower_bound);
+    Array beta = mx::sigmoid(rand_f32({seq, cfg.num_heads}, rng, 1.0f));
+    Array s0 = rand_f32({cfg.num_heads, cfg.head_dim, cfg.head_dim}, rng, 0.1f);
+
+    auto [o_ref, s_ref] = kda_recurrence_scalar(q, k, v, g_log, beta, s0);
+    auto [o_wy, s_wy] = kda_recurrence_chunk_wy(q, k, v, g_log, beta, s0, 16);
+    check(mx::all(mx::isfinite(o_wy)).item<bool>() && mx::all(mx::isfinite(s_wy)).item<bool>(),
+          "KDA C=16 WY must remain finite under worst-case -5.0 gate");
+    check(max_abs_diff(o_ref, o_wy) < 1e-5f, "KDA C=16 WY output must match scalar reference");
+    check(max_abs_diff(s_ref, s_wy) < 1e-5f, "KDA C=16 WY state must match scalar reference");
+
+    // 2. Verify rs_replay zero-snapshot rollback at EVERY acceptance point kept = 0..5.
+    Array x_ver = rand_bf16({5, cfg.hidden_size}, rng, 0.5f);
+    KdaLayerState base_state(cfg.num_heads, cfg.head_dim, cfg.conv_history_len());
+    Array warm = rand_bf16({3, cfg.hidden_size}, rng, 0.5f);
+    (void)kda_layer_forward(warm, kda, base_state, cfg, true, true);
+    mx::eval({base_state.conv_q, base_state.conv_k, base_state.conv_v, base_state.recurrent});
+
+    auto [ver_out, rec] = kda_layer_verify_forward(x_ver, kda, base_state, cfg);
+    mx::eval(ver_out);
+
+    for (int kept = 0; kept <= 5; ++kept) {
+        KdaLayerState replay_state = base_state;
+        kda_commit_replay(replay_state, kda, cfg, rec, kept);
+
+        KdaLayerState seq_state = base_state;
+        for (int t = 0; t < kept; ++t) {
+            Array xt = mx::slice(x_ver, {t, 0}, {t + 1, cfg.hidden_size});
+            Array ot = kda_layer_forward(xt, kda, seq_state, cfg, true, true);
+            Array vt = mx::slice(ver_out, {t, 0}, {t + 1, cfg.hidden_size});
+            check(bits_equal(ot, vt), "KDA verify output must match sequential decode at 0 ULP");
+        }
+        check(bits_equal(replay_state.conv_q, seq_state.conv_q), "rs_replay conv_q 0-ULP");
+        check(bits_equal(replay_state.conv_k, seq_state.conv_k), "rs_replay conv_k 0-ULP");
+        check(bits_equal(replay_state.conv_v, seq_state.conv_v), "rs_replay conv_v 0-ULP");
+        check(bits_equal(replay_state.recurrent, seq_state.recurrent), "rs_replay recurrent 0-ULP");
+    }
+    std::cout << "PASS test_kda_c16_wy_and_rs_replay\n";
+}
+
+void test_mla_yarn_and_absorbed_prefill() {
+    auto prod = BailingV3Config::ling32_flash();
+    const float expected_scale = 1.0f / std::sqrt(192.0f);
+    check(std::fabs(mla_softmax_scale(prod) - expected_scale) < 1e-7f,
+          "YaRN mscale_all_dim=0 must keep softmax scale 1/sqrt(192)");
+    auto [inv_f, cos_scale] = yarn_inv_freq_and_scale(prod);
+    (void)inv_f;
+    const float expected_cos_scale = 1.0f + 0.1f * std::log(4.0f);
+    check(std::fabs(cos_scale - expected_cos_scale) < 1e-6f,
+          "YaRN mscale_all_dim=0 must scale cos/sin by 1 + 0.1*ln(4)");
+
+    // Test S = 2056 > 2048: auto_select must force absorbed latent prefill, and
+    // absorbed output must match expanded reference tightly.
+    auto cfg = BailingV3Config::mini_flash();
+    cfg.num_heads = 2;
+    cfg.kv_lora_rank = 64;
+    cfg.qk_nope_dim = 16;
+    cfg.qk_rope_dim = 8;
+    cfg.v_head_dim = 16;
+    cfg.hidden_size = 64;
+    cfg.q_lora_rank = 32;
+
+    std::mt19937 rng(505);
+    auto mla = build_synth_mla(cfg, rng, false);
+
+    const int s_long = 2056;
+    Array x_long = rand_bf16({s_long, cfg.hidden_size}, rng, 0.2f);
+    PagedLatentKvPool pool_auto(cfg.kv_lora_rank, cfg.qk_rope_dim, cfg.kv_page_rows,
+                                cfg.max_position_embeddings, LatentKvMode::bf16);
+    bool used_absorbed = false;
+    Array out_auto = mla_layer_forward(x_long, mla, pool_auto, 0, cfg, false,
+                                       MlaExecPath::auto_select, &used_absorbed);
+    check(used_absorbed, "S > 2048 must force absorbed latent MLA prefill");
+    check(pool_auto.capacity_rows() == 4096 && pool_auto.page_count() == 1,
+          "S=2056 must allocate exactly 1 page of 4096 rows");
+
+    // Compare absorbed vs expanded on S = 2056 (last 16 rows check to keep test fast).
+    PagedLatentKvPool pool_exp(cfg.kv_lora_rank, cfg.qk_rope_dim, cfg.kv_page_rows,
+                               cfg.max_position_embeddings, LatentKvMode::bf16);
+    Array out_exp = mla_layer_forward(x_long, mla, pool_exp, 0, cfg, false,
+                                      MlaExecPath::force_expanded);
+    check(max_abs_diff(out_auto, out_exp) < 0.05f,
+          "Absorbed vs expanded MLA at S > 2048 must agree closely");
+    check(mla.cached_w_uk.has_value() && mla.cached_w_uv.has_value(),
+          "MlaLayerWeights must lazily cache decomposed W_uk and W_uv");
+    std::cout << "PASS test_mla_yarn_and_absorbed_prefill\n";
+}
+
+void test_mla_multipage_streaming_online_softmax() {
+    auto cfg = BailingV3Config::mini_flash();
+    cfg.num_heads = 4;
+    cfg.kv_lora_rank = 64;
+    cfg.qk_nope_dim = 16;
+    cfg.qk_rope_dim = 8;
+    cfg.v_head_dim = 16;
+    cfg.hidden_size = 64;
+    cfg.q_lora_rank = 32;
+    cfg.kv_page_rows = 32;
+
+    std::mt19937 rng(555);
+    auto mla = build_synth_mla(cfg, rng, false);
+    auto [w_uk, w_uv] = mla_decompose_kv_b(mla, cfg);
+    const float scale = mla_softmax_scale(cfg);
+
+    // 100 tokens across 4 pages (32 + 32 + 32 + 4) in both BF16 and Q8_0 modes.
+    const int total_k = 100;
+    Array c_all = rand_bf16({total_k, cfg.kv_lora_rank}, rng, 0.4f);
+    Array k_all = rand_bf16({total_k, cfg.qk_rope_dim}, rng, 0.4f);
+    Array q_nope = rand_bf16({4, cfg.num_heads, cfg.qk_nope_dim}, rng, 0.4f);
+    Array q_pe = rand_bf16({4, cfg.num_heads, cfg.qk_rope_dim}, rng, 0.4f);
+    Array g_gate = mx::sigmoid(rand_f32({4, cfg.num_heads}, rng, 0.5f));
+
+    for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 32, 1024, mode);
+        pool.append(c_all, k_all);
+        check(pool.page_count() == 4 && pool.length() == total_k,
+              "multipage pool must span 4 pages of 32 rows");
+
+        // Compare streaming paged absorbed attention against full contiguous reference
+        // read from the same pool (isolating online softmax vs full-table softmax).
+        Array streamed = mla_attention_absorbed(
+            q_nope, q_pe, pool, g_gate, w_uk, w_uv, total_k - 4, scale);
+        auto [c_full, k_full] = pool.read_latent(total_k);
+        Array ref_exp = mla_attention_expanded(
+            q_nope, q_pe, c_full, k_full, g_gate, w_uk, w_uv, total_k - 4, scale);
+
+        // Also compare FP32 absorbed single-shot reference against streamed (strict < 1e-5).
+        Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
+        Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
+        Array q_abs = mx::matmul(qn_h, w_uk);
+        Array cf = mx::astype(c_full, mx::float32);
+        Array kf = mx::astype(k_full, mx::float32);
+        Array scores = (mx::matmul(q_abs, mx::transpose(cf)) +
+                        mx::matmul(qp_h, mx::transpose(kf))) * Array(scale);
+        Array q_pos = mx::arange(total_k - 4, total_k, mx::int32);
+        Array k_pos = mx::arange(total_k, mx::int32);
+        Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos, 1));
+        scores = mx::where(mx::expand_dims(mask, 0),
+                           Array(-std::numeric_limits<float>::infinity()), scores);
+        Array probs = mx::softmax(scores, -1, true);
+        Array o_lat = mx::matmul(probs, cf) *
+                      mx::expand_dims(mx::transpose(g_gate, {1, 0}), -1);
+        Array ref_abs = mx::astype(
+            mx::reshape(mx::transpose(mx::matmul(o_lat, mx::transpose(w_uv, {0, 2, 1})), {1, 0, 2}),
+                        {4, cfg.num_heads * cfg.v_head_dim}),
+            mx::bfloat16);
+
+        check(max_abs_diff(streamed, ref_abs) < 1e-5f,
+              "streaming paged online softmax must match contiguous absorbed within 1e-5");
+        check(max_abs_diff(streamed, ref_exp) < 0.02f,
+              "streaming paged absorbed must match expanded reference");
+    }
+    std::cout << "PASS test_mla_multipage_streaming_online_softmax\n";
+}
+
+void test_paged_latent_kv_pools() {
+    std::mt19937 rng(606);
+    // Verify 4096-row demand paging for both BF16 and Q8_0 three-plane pools.
+    for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        PagedLatentKvPool pool(512, 64, 4096, 1048576, mode);
+        check(pool.page_count() == 0 && pool.capacity_rows() == 0, "pool must start empty");
+
+        Array c1 = rand_bf16({100, 512}, rng, 0.5f);
+        Array k1 = rand_bf16({100, 64}, rng, 0.5f);
+        pool.append(c1, k1);
+        check(pool.length() == 100 && pool.page_count() == 1 && pool.capacity_rows() == 4096,
+              "first append must allocate exactly 1 page of 4096 rows");
+
+        Array c2 = rand_bf16({4000, 512}, rng, 0.5f);
+        Array k2 = rand_bf16({4000, 64}, rng, 0.5f);
+        pool.append(c2, k2);
+        check(pool.length() == 4100 && pool.page_count() == 2 && pool.capacity_rows() == 8192,
+              "crossing 4096 must allocate page 2 (8192 rows, never 1M)");
+
+        const size_t expected_b_per_row = (mode == LatentKvMode::bf16) ? (576u * 2u) : 672u;
+        check(pool.allocated_bytes() == 8192u * expected_b_per_row,
+              "allocated bytes must match exact BF16/Q8_0 three-plane layout");
+
+        auto [rc, rk] = pool.read_latent(100);
+        check(bits_equal(rk, k1), "k_pe must be lossless 0-ULP in both BF16 and Q8_0 modes");
+        if (mode == LatentKvMode::bf16) {
+            check(bits_equal(rc, c1), "BF16 c_kv must be lossless 0-ULP");
+        } else {
+            check(max_abs_diff(rc, c1) < 0.02f, "Q8_0 c_kv block-32 roundtrip error too large");
+        }
+
+        pool.truncate(100);
+        check(pool.length() == 100, "O(1) truncate length mismatch");
+    }
+    std::cout << "PASS test_paged_latent_kv_pools\n";
+}
+
+void test_mtp_shifted_embeddings_and_verify_rollback() {
+    auto cfg = BailingV3Config::mini_air();
+    cfg.layer_group_size = 2;
+    auto model = build_synth_model(cfg, 707, false);
+    std::mt19937 rng(708);
+    const int mtp_layer = cfg.num_hidden_layers;
+
+    BailingSession single(cfg);
+    single.mtp_enabled = true;
+    const int32_t first = 1;
+    (void)forward_prefill(model, single, {&first, 1});
+    check(single.mla_kv(mtp_layer).length() == 0, "one-token prompt has no NextN pairs");
+    Array emb_a = mtp_embed_fuse(model.word_embeddings, 5, single.last_hidden(), *model.mtp, cfg);
+    Array emb_b = mtp_embed_fuse(model.word_embeddings, 42, single.last_hidden(), *model.mtp, cfg);
+    check(!bits_equal(emb_a, emb_b), "first NextN pair must use the real next-token embedding");
+    const int32_t next = 5;
+    BailingSession expected_kv(cfg);
+    forward_mtp_cache_prefix_kv_only(model, expected_kv, single.last_hidden(), {&next, 1}, 0);
+    (void)forward_mtp_draft(model, single, single.last_hidden(), next, single.position() - 1);
+    check(single.mla_kv(mtp_layer).length() == 1, "first draft must write slot zero");
+    auto [first_c, first_k] = single.mla_kv(mtp_layer).read_latent(1);
+    auto [expected_c, expected_k] = expected_kv.mla_kv(mtp_layer).read_latent(1);
+    check(bits_equal(first_c, expected_c) && bits_equal(first_k, expected_k), "first draft KV differs from the real embedding pair");
+
+    BailingSession sess_ver(cfg, LatentKvMode::bf16);
+    BailingSession sess_ref(cfg, LatentKvMode::bf16);
+    sess_ver.mtp_enabled = true;
+    const std::vector<int32_t> prompt = {1, 7, 19, 33, 51};
+    Array p_ver = forward_prefill(model, sess_ver, prompt, vf::precision::exact);
+    Array p_ref = forward_prefill(model, sess_ref, prompt, vf::precision::exact);
+    check(bits_equal(p_ver, p_ref), "prefill parity");
+    check(sess_ver.mla_kv(mtp_layer).length() == sess_ver.position() - 1, "shifted prefill length");
+
+    const int32_t t0 = static_cast<int32_t>(mx::argmax(p_ver, -1).item<uint32_t>());
+    auto draft = forward_mtp_draft(model, sess_ver, sess_ver.last_hidden(), t0,
+                                   sess_ver.position() - 1, vf::precision::exact);
+    // Construct a 4-token verify window with an intentionally wrong tail token to
+    // exercise partial/zero-accept rollback.
+    const std::vector<int32_t> verify_toks = {t0, draft.draft_token, (draft.draft_token + 1) % 256,
+                                              (draft.draft_token + 2) % 256};
+    check(sess_ver.mla_kv(mtp_layer).length() == sess_ver.position(), "draft KV length");
+    auto vres = forward_mtp_verify(model, sess_ver, verify_toks, vf::precision::exact);
+    check(sess_ver.mla_kv(mtp_layer).length() == sess_ver.position() - 1, "verify commit KV length");
+
+    // Run sequential single-token decode on sess_ref for the exact kept prefix.
+    for (int i = 0; i < vres.kept_inputs; ++i) {
+        std::vector<BailingSession*> one = {&sess_ref};
+        std::vector<int32_t> tok = {verify_toks[static_cast<size_t>(i)]};
+        Array l_ref = forward_decode_batch(model, one, tok, vf::precision::exact);
+        const int32_t arg_ref = static_cast<int32_t>(mx::argmax(l_ref, -1).item<uint32_t>());
+        check(arg_ref == vres.argmax[static_cast<size_t>(i)],
+              "MTP verify argmax must match sequential decode");
+    }
+
+    check(sess_ver.position() == sess_ref.position(), "post-rollback position mismatch");
+    // Next decode step after rollback must match at 0 ULP!
+    const int32_t next_tok = vres.emitted.back();
+    std::vector<BailingSession*> sv = {&sess_ver};
+    std::vector<BailingSession*> sr = {&sess_ref};
+    std::vector<int32_t> nt = {next_tok};
+    Array post_ver = forward_decode_batch(model, sv, nt, vf::precision::exact);
+    Array post_ref = forward_decode_batch(model, sr, nt, vf::precision::exact);
+    check(bits_equal(post_ver, post_ref), "post-MTP-rollback next logits must be 0-ULP");
+
+    // 3. KV-only prefix catch-up must populate mtp_kv at 0-ULP parity vs full MTP steps.
+    BailingSession sess_kv_only(cfg, LatentKvMode::bf16);
+    BailingSession sess_full_mtp(cfg, LatentKvMode::bf16);
+    const std::vector<int32_t> prefix_toks = {4, 12, 23, 37, 55};
+    Array h_prefix = rand_bf16({5, cfg.hidden_size}, rng, 0.4f);
+
+    forward_mtp_cache_prefix_kv_only(model, sess_kv_only, h_prefix, prefix_toks, 0,
+                                     vf::precision::exact);
+    for (int pos = 0; pos < 5; ++pos) {
+        Array h_row = mx::slice(h_prefix, {pos, 0}, {pos + 1, cfg.hidden_size});
+        (void)forward_mtp_draft(model, sess_full_mtp, h_row, prefix_toks[static_cast<size_t>(pos)],
+                                pos, vf::precision::exact);
+    }
+
+    auto& kv_fast = sess_kv_only.mla_kv(mtp_layer);
+    auto& kv_full = sess_full_mtp.mla_kv(mtp_layer);
+    check(kv_fast.length() == 5 && kv_full.length() == 5, "MTP prefix KV length mismatch");
+    auto [c_fast, k_fast] = kv_fast.read_latent(5);
+    auto [c_full, k_full] = kv_full.read_latent(5);
+    check(bits_equal(c_fast, c_full), "MTP KV-only prefix c_kv must be 0-ULP vs full MTP");
+    check(bits_equal(k_fast, k_full), "MTP KV-only prefix k_pe must be 0-ULP vs full MTP");
+    std::cout << "PASS test_mtp_shifted_embeddings_and_verify_rollback\n";
+}
+
+void test_full_graph_w1_vs_w4_parity(const std::string& label, const BailingV3Config& cfg,
+                                     uint32_t seed, bool use_affine_experts) {
+    auto model = build_synth_model(cfg, seed, use_affine_experts, 4);
+
+    const std::vector<std::vector<int32_t>> prompts = {
+        {3, 11, 27},
+        {5, 13, 29, 41, 59},
+        {2, 8},
+        {9, 17, 25, 33},
+    };
+
+    std::vector<BailingSession> s_w1;
+    std::vector<BailingSession> s_w4;
+    for (int w = 0; w < 4; ++w) {
+        s_w1.emplace_back(cfg, LatentKvMode::bf16);
+        s_w4.emplace_back(cfg, LatentKvMode::bf16);
+        (void)forward_prefill(model, s_w1[static_cast<size_t>(w)],
+                              prompts[static_cast<size_t>(w)], vf::precision::exact);
+        (void)forward_prefill(model, s_w4[static_cast<size_t>(w)],
+                              prompts[static_cast<size_t>(w)], vf::precision::exact);
+    }
+
+    std::vector<BailingSession*> ptrs_w4 = {&s_w4[0], &s_w4[1], &s_w4[2], &s_w4[3]};
+    for (int step = 0; step < 3; ++step) {
+        std::vector<int32_t> step_toks = {
+            10 + step, 20 + step, 30 + step, 40 + step,
+        };
+        Array logits_w4 = forward_decode_batch(model, ptrs_w4, step_toks, vf::precision::exact);
+
+        for (int w = 0; w < 4; ++w) {
+            std::vector<BailingSession*> ptr_one = {&s_w1[static_cast<size_t>(w)]};
+            std::vector<int32_t> tok_one = {step_toks[static_cast<size_t>(w)]};
+            Array logits_w1 = forward_decode_batch(model, ptr_one, tok_one, vf::precision::exact);
+            Array lane_row = mx::slice(logits_w4, {w, 0}, {w + 1, cfg.vocab_size});
+            check(bits_equal(logits_w1, lane_row),
+                  label + " W=4 vs W=1 full-graph decode must be 0 ULP");
+        }
+    }
+    std::cout << "PASS test_full_graph_w1_vs_w4_parity(" << label << ")\n";
+}
+
+}  // namespace
+
+int main() {
+    test_production_configs();
+    test_fp8_tail_blocks_and_expert_banks();
+    test_asymmetric_clip_swiglu();
+    test_alf_lb_unbiased_router();
+    test_kda_c16_wy_and_rs_replay();
+    test_mla_yarn_and_absorbed_prefill();
+    test_mla_multipage_streaming_online_softmax();
+    test_paged_latent_kv_pools();
+    test_mtp_shifted_embeddings_and_verify_rollback();
+    test_full_graph_w1_vs_w4_parity("air-fp8", BailingV3Config::mini_air(), 801, false);
+    test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
+    std::cout << "ALL native_bailing TESTS PASSED\n";
+    return 0;
+}

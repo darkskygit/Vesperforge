@@ -1,0 +1,446 @@
+use super::*;
+use crate::bailing_loader::{
+    BailingConfig, BailingManifest, BailingTensor, ExpertProjection, fp8_scale_name,
+    parse_expert_key, parse_layer_index, read_tensor_bytes,
+};
+use std::os::unix::fs::FileExt;
+
+#[repr(C)]
+struct NativeConfig {
+    vocab_size: i32,
+    hidden_size: i32,
+    num_hidden_layers: i32,
+    num_nextn_layers: i32,
+    layer_group_size: i32,
+    first_k_dense_replace: i32,
+    num_heads: i32,
+    head_dim: i32,
+    dense_inter_size: i32,
+    moe_inter_size: i32,
+    shared_inter_size: i32,
+    num_experts: i32,
+    top_k: i32,
+    n_group: i32,
+    topk_group: i32,
+    num_shared_experts: i32,
+    q_lora_rank: i32,
+    kv_lora_rank: i32,
+    qk_nope_dim: i32,
+    qk_rope_dim: i32,
+    v_head_dim: i32,
+    short_conv_kernel_size: i32,
+    max_position_embeddings: i32,
+    original_max_position_embeddings: i32,
+    routed_scaling_factor: f32,
+    kda_lower_bound: f32,
+    rms_norm_eps: f32,
+    rope_theta: f32,
+    yarn_factor: f32,
+    yarn_mscale: f32,
+    yarn_mscale_all_dim: f32,
+    routed_limits: *const f32,
+    routed_count: usize,
+    shared_limits: *const f32,
+    shared_count: usize,
+}
+
+impl NativeConfig {
+    fn new(c: &BailingConfig) -> Result<Self, TextError> {
+        if c.fp8_block_size != [128, 128]
+            || c.num_attention_heads != c.num_key_value_heads
+            || c.num_shared_experts != 1
+            || !c.norm_topk_prob
+            || !c.no_kda_lora
+            || !c.kda_safe_gate
+            || c.intermediate_size == 0
+            || c.moe_intermediate_size == 0
+            || c.rotary_dim != c.qk_rope_head_dim
+        {
+            return Err(TextError::other(
+                "unsupported Bailing checkpoint geometry".into(),
+            ));
+        }
+        let yarn = c.rope_scaling.as_ref();
+        let int = |value| {
+            i32::try_from(value)
+                .map_err(|_| TextError::other("Bailing dimension exceeds i32".into()))
+        };
+        Ok(Self {
+            vocab_size: int(c.vocab_size)?,
+            hidden_size: int(c.hidden_size)?,
+            num_hidden_layers: int(c.num_hidden_layers)?,
+            num_nextn_layers: int(c.num_nextn_predict_layers)?,
+            layer_group_size: int(c.layer_group_size)?,
+            first_k_dense_replace: int(c.first_k_dense_replace)?,
+            num_heads: int(c.num_attention_heads)?,
+            head_dim: int(c.head_dim)?,
+            dense_inter_size: int(c.intermediate_size)?,
+            moe_inter_size: int(c.moe_intermediate_size)?,
+            shared_inter_size: int(c.moe_shared_expert_intermediate_size)?,
+            num_experts: int(c.num_experts)?,
+            top_k: int(c.num_experts_per_tok)?,
+            n_group: int(c.n_group)?,
+            topk_group: int(c.topk_group)?,
+            num_shared_experts: int(c.num_shared_experts)?,
+            q_lora_rank: int(c.q_lora_rank.unwrap_or(0))?,
+            kv_lora_rank: int(c.kv_lora_rank)?,
+            qk_nope_dim: int(c.qk_nope_head_dim)?,
+            qk_rope_dim: int(c.qk_rope_head_dim)?,
+            v_head_dim: int(c.v_head_dim)?,
+            short_conv_kernel_size: int(c.short_conv_kernel_size)?,
+            max_position_embeddings: int(c.max_position_embeddings)?,
+            original_max_position_embeddings: int(yarn
+                .map_or(c.native_max_position_embeddings, |y| {
+                    y.original_max_position_embeddings
+                }))?,
+            routed_scaling_factor: c.routed_scaling_factor as f32,
+            kda_lower_bound: c.kda_lower_bound,
+            rms_norm_eps: c.rms_norm_eps as f32,
+            rope_theta: c.rope_theta as f32,
+            yarn_factor: yarn.map_or(1.0, |y| y.factor) as f32,
+            yarn_mscale: yarn.map_or(1.0, |y| y.mscale) as f32,
+            yarn_mscale_all_dim: yarn.map_or(0.0, |y| y.mscale_all_dim) as f32,
+            routed_limits: c.routed_swiglu_limits.as_ptr(),
+            routed_count: c.routed_swiglu_limits.len(),
+            shared_limits: c.shared_swiglu_limits.as_ptr(),
+            shared_count: c.shared_swiglu_limits.len(),
+        })
+    }
+}
+
+#[repr(C)]
+struct TensorView<'a> {
+    data: *const c_void,
+    bytes: usize,
+    dims: *const i32,
+    rank: usize,
+    dtype: u32,
+    borrowed: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> TensorView<'a> {
+    fn new<T>(data: &'a [T], dims: &'a [i32], dtype: u32) -> Self {
+        Self {
+            data: data.as_ptr().cast(),
+            bytes: std::mem::size_of_val(data),
+            dims: dims.as_ptr(),
+            rank: dims.len(),
+            dtype,
+            borrowed: std::marker::PhantomData,
+        }
+    }
+}
+
+struct HostTensor {
+    data: Vec<u8>,
+    shape: Vec<i32>,
+    dtype: u32,
+}
+
+impl HostTensor {
+    fn read(tensor: &BailingTensor, file: Option<&fs::File>) -> Result<Self, String> {
+        let dtype = match tensor.dtype.as_str() {
+            "BF16" => 0,
+            "F32" => 1,
+            "F8_E4M3" => 2,
+            "U32" => 3,
+            "F16" => 4,
+            dtype => return Err(format!("unsupported dtype {dtype} in {}", tensor.name)),
+        };
+        let shape = tensor
+            .shape
+            .iter()
+            .map(|&dim| i32::try_from(dim))
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("invalid shape in {}", tensor.name))?;
+        let data = if let Some(file) = file {
+            let bytes = usize::try_from(tensor.bytes())
+                .map_err(|_| "Bailing tensor size overflows usize")?;
+            let mut data = vec![0; bytes];
+            file.read_exact_at(&mut data, tensor.range.start)
+                .map_err(|e| format!("could not read {}: {e}", tensor.name))?;
+            data
+        } else {
+            read_tensor_bytes(tensor)?
+        };
+        Ok(Self { data, shape, dtype })
+    }
+
+    fn view(&self) -> TensorView<'_> {
+        TensorView::new(&self.data, &self.shape, self.dtype)
+    }
+}
+
+fn checkpoint_slot(name: &str) -> Result<Option<(i32, &str)>, String> {
+    if parse_expert_key(name).is_some() {
+        return Ok(None);
+    }
+    if let Some((layer, name)) = parse_layer_index(name) {
+        let layer = i32::try_from(layer).map_err(|_| "Bailing layer index exceeds i32")?;
+        let name = match name {
+            "mlp.expert_bias" => "mlp.gate.expert_bias",
+            "attention.o_norm" => "attention.o_norm.weight",
+            name => name,
+        };
+        return Ok(Some((layer, name)));
+    }
+    let name = name.strip_prefix("model.").unwrap_or(name);
+    Ok(match name {
+        "word_embeddings.weight" | "embed_tokens.weight" => Some((-1, "word_embeddings.weight")),
+        "norm.weight" => Some((-1, name)),
+        "lm_head.weight" => Some((-1, name)),
+        _ => None,
+    })
+}
+
+fn projection_id(projection: ExpertProjection) -> i32 {
+    match projection {
+        ExpertProjection::Gate => 0,
+        ExpertProjection::Up => 1,
+        ExpertProjection::Down => 2,
+    }
+}
+
+fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), String> {
+    let paired_scales: std::collections::BTreeSet<_> = manifest
+        .tensors
+        .iter()
+        .filter(|(_, tensor)| tensor.dtype == "F8_E4M3")
+        .filter_map(|(name, _)| fp8_scale_name(&manifest.tensors, name))
+        .collect();
+    let mut by_shard = vec![Vec::new(); manifest.shards.len()];
+    for (key, tensor) in &manifest.tensors {
+        if paired_scales.contains(key) {
+            continue;
+        }
+        if let Some((layer, name)) = checkpoint_slot(key)? {
+            by_shard[tensor.shard_idx].push((key, tensor, layer, name));
+        }
+    }
+    for (index, tensors) in by_shard.into_iter().enumerate() {
+        if tensors.is_empty() {
+            continue;
+        }
+        let file = fs::File::open(&manifest.shards[index]).map_err(|err| err.to_string())?;
+        for (key, tensor, layer, name) in tensors {
+            if let Some(packed) = name.strip_prefix("mlp.experts.") {
+                let Some(projection) = packed
+                    .strip_suffix(".weight")
+                    .and_then(ExpertProjection::from_suffix)
+                else {
+                    if packed.ends_with(".scales") || packed.ends_with(".biases") {
+                        continue;
+                    }
+                    return Err(format!("unknown packed Bailing expert key {key}"));
+                };
+                let value = HostTensor::read(tensor, Some(&file))?;
+                let base = key.strip_suffix(".weight").expect("weight suffix");
+                let read = |key: String| {
+                    let t = manifest
+                        .tensors
+                        .get(&key)
+                        .ok_or_else(|| format!("missing {key}"))?;
+                    HostTensor::read(t, (t.shard_idx == index).then_some(&file))
+                };
+                let scales = read(format!("{base}.scales"))?;
+                let biases = read(format!("{base}.biases"))?;
+                let input = if projection == ExpertProjection::Down {
+                    manifest.config.moe_intermediate_size
+                } else {
+                    manifest.config.hidden_size
+                };
+                let packed_width = value
+                    .shape
+                    .get(2)
+                    .copied()
+                    .ok_or("invalid packed Bailing expert shape")?;
+                let packed_bits = usize::try_from(packed_width)
+                    .ok()
+                    .and_then(|width| width.checked_mul(32))
+                    .filter(|&bits| bits > 0 && bits.is_multiple_of(input))
+                    .ok_or_else(|| format!("invalid packed Bailing expert width in {key}"))?;
+                let bits = i32::try_from(packed_bits / input)
+                    .map_err(|_| "invalid Bailing expert bits")?;
+                native_call(|err, cap| unsafe {
+                    vf_bailing_load_expert_bank(
+                        handle,
+                        layer,
+                        projection_id(projection),
+                        bits,
+                        &value.view(),
+                        &scales.view(),
+                        &biases.view(),
+                        err,
+                        cap,
+                    )
+                })
+                .map_err(|e| format!("{key}: {e}"))?;
+                continue;
+            }
+            let value = HostTensor::read(tensor, Some(&file))?;
+            let scale = fp8_scale_name(&manifest.tensors, key)
+                .filter(|_| value.dtype == 2)
+                .map(|name| {
+                    let tensor = &manifest.tensors[&name];
+                    HostTensor::read(tensor, (tensor.shard_idx == index).then_some(&file))
+                })
+                .transpose()?;
+            let scale_view = scale.as_ref().map(HostTensor::view);
+            let name = CString::new(name).map_err(|_| "Bailing tensor name contains a NUL")?;
+            native_call(|err, cap| unsafe {
+                vf_bailing_load_tensor(
+                    handle,
+                    layer,
+                    name.as_ptr(),
+                    &value.view(),
+                    scale_view
+                        .as_ref()
+                        .map_or(std::ptr::null(), std::ptr::from_ref),
+                    err,
+                    cap,
+                )
+            })
+            .map_err(|e| format!("{key}: {e}"))?;
+        }
+    }
+    manifest.stream_expert_banks(|bank| {
+        // The native call copies directly into the resident Metal arrays.
+        let dims = |shape: [usize; 3]| {
+            shape
+                .map(i32::try_from)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "Bailing bank dimension overflows i32")
+        };
+        let shape = dims([bank.num_experts, bank.out_dim, bank.in_dim])?;
+        let scale_shape = dims(bank.scale_shape())?;
+        let weight = TensorView::new(&bank.weight_fp8, &shape, 2);
+        let scales = TensorView::new(&bank.scale_inv_f32, &scale_shape, 1);
+        let layer = i32::try_from(bank.layer).map_err(|_| "Bailing layer index exceeds i32")?;
+        native_call(|err, cap| unsafe {
+            vf_bailing_load_expert_bank(
+                handle,
+                layer,
+                projection_id(bank.projection),
+                0,
+                &weight,
+                &scales,
+                std::ptr::null(),
+                err,
+                cap,
+            )
+        })
+        .map_err(|e| format!("layer {layer} {}: {e}", bank.projection.as_str()))
+    })?;
+    native_call(|err, cap| unsafe { vf_bailing_finish(handle, err, cap) })
+        .map_err(|e| e.to_string())
+}
+
+impl TextModel {
+    /// Load the Bailing checkpoint for the advertised or requested text context.
+    pub fn load_bailing_for_context(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+    ) -> Result<Self, TextError> {
+        let mut manifest =
+            BailingManifest::inspect(path, mtp && crate::load_policy::bailing_mtp_enabled())
+                .map_err(|err| file_error(path, err))?;
+        manifest
+            .config
+            .apply_runtime_context(requested)
+            .map_err(|err| file_error(path, err))?;
+        let cfg = &manifest.config;
+        let kv_q8 = crate::load_policy::bailing_kv_q8();
+        let native_config = NativeConfig::new(cfg)?;
+        crate::load_policy::configure_bailing_wired(&manifest, streams, kv_q8, wired_limit)?;
+        let mut native = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)
+        })?;
+        let mut model = Self {
+            native: NonNull::new(native).expect("successful native Bailing model creation"),
+            routing: KernelRouting::from_env(),
+            vocab_size: cfg.vocab_size,
+            max_context: cfg.max_position_embeddings,
+            spatial_merge_size: 2,
+            kind: ModelKind::Bailing,
+            ple_tables: None,
+            glm_embedding: None,
+            deepseek_engram: None,
+            stream_mode: StreamMode::Always,
+            low_watermark_bytes: 0,
+            has_standby_tables: false,
+            resident_tables_evicted: Arc::new(AtomicBool::new(true)),
+            loaded_weight_bytes: 0,
+            streamed_table_bytes: 0,
+            evicted_table_bytes: AtomicU64::new(0),
+            last_memory_probe_ns: AtomicU64::new(0),
+            last_kv_probe_bucket: AtomicU64::new(0),
+            glm_prefill_width: None,
+            streams,
+            mtp: manifest.has_mtp_weights(),
+            source_weight_fingerprint: None,
+            source: None,
+            effective_weight_fingerprint: [0; 32],
+        };
+        load_weights(native, &manifest).map_err(|err| file_error(path, err))?;
+        model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) }
+            .saturating_add(manifest.mla_expansion_bytes());
+        Ok(model)
+    }
+}
+
+unsafe extern "C" {
+    fn vf_bailing_model_new(
+        config: *const NativeConfig,
+        kv_mode: u32,
+        out: *mut *mut c_void,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_bailing_load_tensor(
+        model: *mut c_void,
+        layer: i32,
+        name: *const c_char,
+        tensor: *const TensorView<'_>,
+        scales: *const TensorView<'_>,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_bailing_load_expert_bank(
+        model: *mut c_void,
+        layer: i32,
+        projection: i32,
+        bits: i32,
+        weight: *const TensorView<'_>,
+        scales: *const TensorView<'_>,
+        biases: *const TensorView<'_>,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_bailing_finish(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
+    pub(super) fn vf_bailing_mtp_ready(
+        session: *const c_void,
+        ready: *mut bool,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    pub(super) fn vf_bailing_mtp_step(
+        session: *mut c_void,
+        token: u32,
+        draft: u32,
+        pos: i32,
+        step: *mut NativeMtpStep,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    pub(super) fn vf_bailing_mtp_stats(
+        session: *const c_void,
+        out: *mut u64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+}

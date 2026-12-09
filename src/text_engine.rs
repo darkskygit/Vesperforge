@@ -252,6 +252,8 @@ pub trait Device {
     /// Raise the capacity limit of an open slot after its lease grows.
     fn set_context_limit(&mut self, slot: usize, context_len: usize) -> Result<(), TextError>;
     fn facts(&self, slot: usize) -> Facts;
+    /// Whether the device can verify multiple draft pairs in one trunk pass.
+    fn batch_mtp(&self) -> bool { true }
     /// Run the next chunk of one lane's own prefill. The last chunk returns the first token.
     fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError>;
     /// Run one cohort step of two to four greedy lanes.
@@ -711,6 +713,7 @@ impl TextEngine {
             .take(MAX_BATCH)
             .collect();
         self.decode_cursor = group.last().expect("a ready lane") + 1;
+        let allow_mtp = group.len() == 1 || self.device.batch_mtp();
         let (mut sampled, mut verify, mut plain) = (Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
@@ -722,7 +725,7 @@ impl TextEngine {
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
             if !lane.readout.greedy() {
                 sampled.push((slot, token));
-            } else if facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
+            } else if allow_mtp && facts.mtp_ready && facts.context_left >= 2 && lane.remaining() >= 2 {
                 let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
                 verify.push((slot, token, max_rows));
             } else {
@@ -889,6 +892,10 @@ impl<'m> ModelDevice<'m> {
 }
 
 impl Device for ModelDevice<'_> {
+    fn batch_mtp(&self) -> bool {
+        self.model.kind() != ModelKind::Bailing
+    }
+
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
         self.model.verify_streaming_weights()?;
         let mut session = match open.context {

@@ -46,6 +46,7 @@ Options:
                      VESPERFORGE_MTP=1). Flash batch runs enable it for --streams 1 unless
                      VESPERFORGE_FLASH_MTP=0 (VESPERFORGE_FLASH_MTP=1 also enables it for
                      more streams; VESPERFORGE_GLM_MTP=1 enables GLM NextN in batch runs)
+  --no-mtp           Disable Bailing NextN for a prompt or batch run
   --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                      reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
   --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
@@ -269,6 +270,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             "--precision" => precision = text()?.parse::<PrecisionMode>()?,
             "--sentinel" => sentinel = Some(text()?.parse::<SentinelMode>()?),
             "--mtp" => mtp = Some(MtpMode::Draft),
+            "--no-mtp" => mtp = Some(MtpMode::Off),
             "--mtp-probe" => mtp = Some(MtpMode::Probe),
             "--convert-target" => convert.target = text()?.parse()?,
             "--quant-cache" => convert.cache = Some(PathBuf::from(value()?)),
@@ -301,6 +303,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             glm_wired_gib,
             glm_sparse_nax,
             mtp: mtp == Some(MtpMode::Draft),
+            no_mtp: mtp == Some(MtpMode::Off),
             stream,
             precision,
             sentinel: sentinel.unwrap_or_default(),
@@ -363,6 +366,18 @@ fn context_len(prompt_tokens: usize, max_tokens: usize) -> CliResult<usize> {
         .ok_or_else(|| "Prompt length plus --max-tokens exceeds the supported size".into())
 }
 
+fn literal_stop_boundary(text: &str, markers: &[&str]) -> (usize, bool) {
+    if let Some(offset) = markers.iter().filter_map(|marker| text.find(marker)).min() {
+        return (offset, true);
+    }
+    let held = markers.iter().filter_map(|marker| {
+        (1..marker.len()).rev().find(|&len| {
+            marker.is_char_boundary(len) && text.ends_with(&marker[..len])
+        })
+    }).max().unwrap_or(0);
+    (text.len() - held, false)
+}
+
 fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let user = match options.prompt {
         PromptInput::Text(text) => text,
@@ -418,6 +433,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
+    if checkpoint.bailing && options.context_cache.is_some() {
+        return Err("Bailing sessions do not support disk snapshots".into());
+    }
     let policy = load_policy::resolve(
         &LoadPolicyInput {
             entry: Entry::Prompt,
@@ -464,8 +482,19 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         vesperforge::text::TextModel::load_gguf_prompt(
             &model_path, checkpoint, None, sparse_nax, options.mtp != MtpMode::Off,
         )?
+    } else if checkpoint.bailing {
+        let requested = options.max_tokens.map_or(Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit))?;
+        vesperforge::text::TextModel::load_bailing_for_context(
+            &model_path, 1, matches!(policy.load, load_policy::ModelLoad::Mtp),
+            requested, None,
+        )?
     } else {
         policy.load.load_single(&model_path)?
+    };
+    let mtp = if checkpoint.bailing && !load_policy::bailing_mtp_enabled() {
+        MtpMode::Off
+    } else {
+        options.mtp
     };
     let (mut session, max_tokens, plan_context) = match options.max_tokens {
         Some(limit) => {
@@ -487,10 +516,10 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     };
     session.set_plan(precision::resolve(options.precision, model.kind(), plan_context, 1))?;
     session.set_stop_ids(chat.eos_ids());
-    if options.mtp != MtpMode::Off {
+    if mtp != MtpMode::Off {
         session.enable_mtp()?;
     }
-    let mut decoder = Decoder::new(options.mtp);
+    let mut decoder = Decoder::new(mtp);
     let cache = options.context_cache.as_deref().map(SessionCache::open).transpose()
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
@@ -518,26 +547,47 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let mut stop_reason = "length";
     let mut stream = chat.tokenizer.decode_stream(true);
     let mut streamed = String::new();
+    let mut pending_stop = String::new();
+    let literal_stops = if checkpoint.bailing {
+        vesperforge::dialect::DialectKind::Bailing.literal_stop_strings()
+    } else {
+        &[]
+    };
+    let literal_stop_ids: Vec<_> = literal_stops.iter()
+        .filter_map(|marker| chat.tokenizer.token_to_id(marker)).collect();
 
     for index in 0..max_tokens {
-        if chat.is_eos(next_token) {
+        if chat.is_eos(next_token) || literal_stop_ids.contains(&next_token) {
             stop_reason = "eos";
             break;
         }
         generated.push(next_token);
-        if !options.json
-            && let Some(text) = stream.step(next_token)?
-        {
-            output.write_all(text.as_bytes())?;
-            output.flush()?;
-            streamed.push_str(&text);
+        if (!options.json || !literal_stops.is_empty()) && let Some(text) = stream.step(next_token)? {
+            pending_stop.push_str(&text);
+            let (safe, stopped) = literal_stop_boundary(&pending_stop, literal_stops);
+            if !options.json && safe > 0 {
+                let visible = &pending_stop[..safe];
+                output.write_all(visible.as_bytes())?;
+                output.flush()?;
+                streamed.push_str(visible);
+            }
+            pending_stop.drain(..safe);
+            if stopped {
+                stop_reason = "eos";
+                break;
+            }
         }
         if index + 1 < max_tokens {
             next_token = decoder.next(&mut session, next_token, max_tokens - index - 1)?;
         }
     }
 
-    let text = chat.tokenizer.decode(&generated, true)?;
+    let mut text = chat.tokenizer.decode(&generated, true)?;
+    let (end, stopped) = literal_stop_boundary(&text, literal_stops);
+    if stopped {
+        stop_reason = "eos";
+        text.truncate(end);
+    }
     let generation_seconds = start.elapsed().as_secs_f64();
     let generated_tokens = generated.len();
     let wired_receipt = wired.map(glm_wired::Scope::finish).transpose()?;
@@ -557,7 +607,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         if let Some(receipt) = wired_receipt {
             result["glm_wired"] = json!(receipt);
         }
-        if options.mtp != MtpMode::Off {
+        if mtp != MtpMode::Off {
             result["mtp"] = decoder.report(&session);
         }
         writeln!(output, "{result}")?;
@@ -572,7 +622,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         eprintln!(
             "{prompt_tokens} prompt tokens ({cached_tokens} cached), {generated_tokens} generated tokens ({stop_reason}), prefill {prefill_seconds:.3}s, generation {generation_seconds:.3}s"
         );
-        if options.mtp != MtpMode::Off {
+        if mtp != MtpMode::Off {
             eprintln!("mtp {}", decoder.report(&session));
         }
     }
@@ -640,6 +690,14 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod batch_cli_tests {
+    #[test]
+    fn literal_stop_holds_an_incomplete_marker() {
+        let marker = &["<|role_end|>"];
+        assert_eq!(super::literal_stop_boundary("visible<|role", marker), (7, false));
+        assert_eq!(super::literal_stop_boundary("<|role_end|>trailing", marker), (0, true));
+        assert_eq!(super::literal_stop_boundary("<|role_else", marker), (11, false));
+    }
+
     use super::*;
 
     fn parse(args: &[&str]) -> CliResult<Command> {

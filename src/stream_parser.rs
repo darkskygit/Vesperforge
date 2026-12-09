@@ -556,6 +556,9 @@ pub struct StreamParser {
     dsml_call_buf: String,
     dsml_prose: DsmlProseFilter,
     orphan_removed: usize,
+    bailing_buf: String,
+    bailing_pending_ids: Vec<u32>,
+    bailing_stopped: bool,
 }
 
 fn json_string(text: &str) -> String {
@@ -592,6 +595,9 @@ impl StreamParser {
             dsml_call_buf: String::new(),
             dsml_prose: DsmlProseFilter::default(),
             orphan_removed: 0,
+            bailing_buf: String::new(),
+            bailing_pending_ids: Vec::new(),
+            bailing_stopped: false,
             cfg,
         };
         if mode == Mode::Reasoning {
@@ -610,6 +616,10 @@ impl StreamParser {
         &self.calls
     }
 
+    pub fn hit_literal_stop(&self) -> bool {
+        self.bailing_stopped
+    }
+
     /// Feed one generated token: its ID and its raw bytes (control tokens' bytes ignored).
     pub fn push(&mut self, id: u32, bytes: &[u8]) -> Step {
         if self.mode == Mode::Done {
@@ -617,6 +627,9 @@ impl StreamParser {
         }
         if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
             return self.dsml_push(id, bytes);
+        }
+        if self.cfg.dialect.kind == DialectKind::Bailing {
+            return self.bailing_push(id, bytes);
         }
         let ids = self.cfg.dialect.ids.clone();
         if id == ids.think_open && matches!(self.mode, Mode::Content | Mode::AfterCall)
@@ -712,6 +725,8 @@ impl StreamParser {
     pub fn finish(&mut self, stop_token: Option<u32>, reason: StopReason) -> ParseOutcome {
         if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
             self.dsml_finish();
+        } else if self.cfg.dialect.kind == DialectKind::Bailing {
+            self.bailing_finish();
         } else {
             self.flush_text();
         }
@@ -776,7 +791,9 @@ impl StreamParser {
             replay.push(ReplaySeg { kind: ReplaySegKind::End, token_ids: vec![stop], item_hash: end_item_hash() });
         }
         let stop_reason = match reason {
-            StopReason::EndTurn | StopReason::StopSequence if !self.calls.is_empty() => StopReason::ToolCalls,
+            StopReason::EndTurn if !self.calls.is_empty() => StopReason::ToolCalls,
+            StopReason::EndTurn if self.bailing_stopped => StopReason::StopSequence,
+            StopReason::StopSequence if !self.calls.is_empty() => StopReason::ToolCalls,
             other => other,
         };
         ParseOutcome {
@@ -1247,7 +1264,7 @@ impl StreamParser {
         let ids = self.cfg.dialect.ids.clone();
         let _ = ids;
         // GLM: a call without arguments closes straight from the name.
-        if self.cfg.dialect.kind == DialectKind::Glm53 {
+        if self.cfg.dialect.kind == DialectKind::Glm53 || self.cfg.dialect.kind == DialectKind::Bailing {
             let header = self.call.as_ref().is_some_and(|c| c.stage == CallStage::Header && c.broken.is_none());
             if header {
                 let call = self.call.as_mut().expect("open call");
@@ -1277,7 +1294,7 @@ impl StreamParser {
         let complete = call.broken.is_none()
             && call.added
             && match self.cfg.dialect.kind {
-                DialectKind::Glm53 => call.stage == CallStage::BetweenArgs,
+                DialectKind::Glm53 | DialectKind::Bailing => call.stage == CallStage::BetweenArgs,
                 _ => call.stage == CallStage::AfterFunction,
             };
         if !complete {
@@ -1847,6 +1864,478 @@ impl StreamParser {
             }
         } else {
             self.flush_dsml_ids_to_current();
+        }
+    }
+
+    // -- Bailing / Ling-3.2 streaming parser ---------------------------------------------
+
+    fn bailing_flush_ids(&mut self) {
+        if self.bailing_pending_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.bailing_pending_ids);
+        for id in ids {
+            self.record(id);
+        }
+    }
+
+    fn bailing_emit_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.mode {
+            Mode::Reasoning => {
+                self.bailing_flush_ids();
+                self.emit_reasoning(text);
+            }
+            Mode::Content => {
+                self.bailing_flush_ids();
+                self.emit_visible(text);
+            }
+            Mode::AfterCall => {
+                if text.chars().all(char::is_whitespace) {
+                    self.held_space.push_str(text);
+                    self.loose.extend(std::mem::take(&mut self.bailing_pending_ids));
+                } else {
+                    self.mode = Mode::Content;
+                    self.open_seg(SegBuilder::Content);
+                    self.bailing_flush_ids();
+                    self.emit_visible(text);
+                }
+            }
+            Mode::Call | Mode::Done => {}
+        }
+    }
+
+    fn enter_bailing_call(&mut self, control_id: Option<u32>) {
+        self.flush_text();
+        self.held_space.clear();
+        self.open_seg(SegBuilder::ToolCall);
+        self.bailing_flush_ids();
+        if let Some(id) = control_id {
+            self.record(id);
+        }
+        let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.calls.len());
+        self.call = Some(CallState {
+            stage: CallStage::Header,
+            framing: QwenFraming::Function,
+            utf8: Utf8Pending::default(),
+            buf: String::new(),
+            name: None,
+            call_id,
+            item_index: u32::MAX,
+            added: false,
+            key: String::new(),
+            keys: Vec::new(),
+            value_kind: ValueKind::String,
+            value: String::new(),
+            arguments: String::new(),
+            broken: None,
+        });
+        self.mode = Mode::Call;
+    }
+
+    fn bailing_push(&mut self, id: u32, bytes: &[u8]) -> Step {
+        if self.bailing_stopped {
+            return Step::Continue;
+        }
+        let ids = self.cfg.dialect.ids.clone();
+        if self.mode == Mode::Call {
+            self.record(id);
+            if id != u32::MAX && id == ids.tool_close {
+                return self.close_call();
+            }
+            if id != u32::MAX && ids.is_control(id) {
+                if ids.stop.contains(&id) || ids.turn_end == Some(id) {
+                    self.bailing_stopped = true;
+                    return Step::Continue;
+                }
+                self.glm_control_or_text(id, bytes);
+                return Step::Continue;
+            }
+            let text = {
+                let call = self.call.as_mut().expect("open call");
+                call.utf8.push(bytes)
+            };
+            if !text.is_empty() {
+                self.call.as_mut().expect("open call").buf.push_str(&text);
+            }
+            let step = self.bailing_call_loop();
+            if step == Step::StopAfterFirstCall {
+                return Step::StopAfterFirstCall;
+            }
+            if self.mode != Mode::Call && !self.bailing_stopped && !self.bailing_buf.is_empty() {
+                return self.bailing_text_loop();
+            }
+            return Step::Continue;
+        }
+
+        if id != u32::MAX && (ids.stop.contains(&id) || ids.turn_end == Some(id)) {
+            self.flush_text();
+            self.bailing_flush_ids();
+            self.record(id);
+            self.bailing_stopped = true;
+            return Step::Continue;
+        }
+        if id != u32::MAX
+            && id == ids.think_open
+            && self.mode == Mode::Content
+            && self.content.is_empty()
+            && self.calls.is_empty()
+            && self.call.is_none()
+        {
+            self.flush_text();
+            self.bailing_flush_ids();
+            self.mode = Mode::Reasoning;
+            self.open_seg(SegBuilder::Reasoning);
+            self.record(id);
+            return Step::Continue;
+        }
+        if id != u32::MAX && id == ids.think_close && self.mode == Mode::Reasoning {
+            self.flush_text();
+            self.bailing_flush_ids();
+            self.record(id);
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+            return Step::Continue;
+        }
+        if id != u32::MAX
+            && id == ids.tool_open
+            && self.cfg.tools_enabled
+            && matches!(self.mode, Mode::Reasoning | Mode::Content | Mode::AfterCall)
+        {
+            self.enter_bailing_call(Some(id));
+            return Step::Continue;
+        }
+        if id != u32::MAX && ids.is_control(id) {
+            self.bailing_pending_ids.push(id);
+            self.bailing_flush_ids();
+            return Step::Continue;
+        }
+
+        let text = self.text_utf8.push(bytes);
+        self.bailing_pending_ids.push(id);
+        self.bailing_buf.push_str(&text);
+        self.bailing_text_loop()
+    }
+
+    fn bailing_text_loop(&mut self) -> Step {
+        const ROLE_END: &str = "<|role_end|>";
+        const THINK_OPEN: &str = "<think>";
+        const THINK_CLOSE: &str = "</think>";
+        const TOOL_OPEN: &str = "<tool_call>";
+
+        loop {
+            if self.bailing_stopped {
+                self.bailing_buf.clear();
+                return Step::Continue;
+            }
+            if self.mode == Mode::Call {
+                if !self.bailing_buf.is_empty() {
+                    let carry = std::mem::take(&mut self.bailing_buf);
+                    if let Some(call) = self.call.as_mut() {
+                        call.buf.push_str(&carry);
+                    }
+                }
+                let step = self.bailing_call_loop();
+                if step == Step::StopAfterFirstCall {
+                    return Step::StopAfterFirstCall;
+                }
+                if self.mode == Mode::Call {
+                    return Step::Continue;
+                }
+                continue;
+            }
+
+            let Some(pos) = self.bailing_buf.find('<') else {
+                let text = std::mem::take(&mut self.bailing_buf);
+                self.bailing_emit_text(&text);
+                break;
+            };
+            if pos > 0 {
+                let prefix = self.bailing_buf[..pos].to_string();
+                self.bailing_buf.drain(..pos);
+                self.bailing_emit_text(&prefix);
+            }
+
+            if self.bailing_buf.starts_with(ROLE_END) {
+                self.bailing_buf.clear();
+                self.bailing_pending_ids.clear();
+                self.bailing_stopped = true;
+                return Step::Continue;
+            }
+
+            let allow_think_open = self.mode == Mode::Content
+                && self.content.is_empty()
+                && self.calls.is_empty()
+                && self.call.is_none();
+            if self.mode == Mode::Reasoning {
+                if self.bailing_buf.starts_with(THINK_CLOSE) {
+                    self.bailing_buf.drain(..THINK_CLOSE.len());
+                    self.bailing_flush_ids();
+                    self.mode = Mode::Content;
+                    self.open_seg(SegBuilder::Content);
+                    continue;
+                }
+                if self.cfg.tools_enabled && self.bailing_buf.starts_with(TOOL_OPEN) {
+                    self.bailing_buf.drain(..TOOL_OPEN.len());
+                    self.enter_bailing_call(None);
+                    continue;
+                }
+            } else if matches!(self.mode, Mode::Content | Mode::AfterCall) {
+                if allow_think_open && self.bailing_buf.starts_with(THINK_OPEN) {
+                    self.bailing_buf.drain(..THINK_OPEN.len());
+                    self.bailing_flush_ids();
+                    self.mode = Mode::Reasoning;
+                    self.open_seg(SegBuilder::Reasoning);
+                    continue;
+                }
+                if self.cfg.tools_enabled && self.bailing_buf.starts_with(TOOL_OPEN) {
+                    self.bailing_buf.drain(..TOOL_OPEN.len());
+                    self.enter_bailing_call(None);
+                    continue;
+                }
+            }
+
+            let wait_partial = ROLE_END.starts_with(&self.bailing_buf)
+                || (self.mode == Mode::Reasoning
+                    && (THINK_CLOSE.starts_with(&self.bailing_buf)
+                        || (self.cfg.tools_enabled && TOOL_OPEN.starts_with(&self.bailing_buf))))
+                || (matches!(self.mode, Mode::Content | Mode::AfterCall)
+                    && ((allow_think_open && THINK_OPEN.starts_with(&self.bailing_buf))
+                        || (self.cfg.tools_enabled && TOOL_OPEN.starts_with(&self.bailing_buf))));
+            if wait_partial {
+                break;
+            }
+
+            self.bailing_buf.drain(..1);
+            self.bailing_emit_text("<");
+        }
+        Step::Continue
+    }
+
+    fn bailing_call_loop(&mut self) -> Step {
+        const TOOL_CLOSE: &str = "</tool_call>";
+        const ARG_KEY_OPEN: &str = "<arg_key>";
+        const ARG_KEY_CLOSE: &str = "</arg_key>";
+        const ARG_VAL_OPEN: &str = "<arg_value>";
+        const ARG_VAL_CLOSE: &str = "</arg_value>";
+        const ROLE_END: &str = "<|role_end|>";
+
+        loop {
+            let Some(call) = self.call.as_ref() else {
+                return Step::Continue;
+            };
+            if call.broken.is_some() {
+                if let Some(end) = call.buf.find(TOOL_CLOSE) {
+                    let rest = call.buf[end + TOOL_CLOSE.len()..].to_string();
+                    let failed = self.call.take().expect("open call");
+                    let why = failed.broken.unwrap_or_else(|| "malformed tool call".into());
+                    self.errors.push(format!("tool call {}: {why}", failed.call_id));
+                    self.mode = Mode::AfterCall;
+                    if !rest.is_empty() {
+                        self.bailing_buf.push_str(&rest);
+                    }
+                }
+                return Step::Continue;
+            }
+
+            let stage = call.stage.clone();
+            match stage {
+                CallStage::Header => {
+                    let buf = &self.call.as_ref().expect("open call").buf;
+                    let key_pos = buf.find(ARG_KEY_OPEN).map(|p| (p, 0usize));
+                    let close_pos = buf.find(TOOL_CLOSE).map(|p| (p, 1usize));
+                    let stop_pos = buf.find(ROLE_END).map(|p| (p, 2usize));
+                    let next = [key_pos, close_pos, stop_pos].into_iter().flatten().min_by_key(|x| x.0);
+                    match next {
+                        Some((pos, 0)) => {
+                            let name = buf[..pos].trim().to_string();
+                            let rest = buf[pos + ARG_KEY_OPEN.len()..].to_string();
+                            self.call.as_mut().expect("open call").buf = rest;
+                            self.add_call(name);
+                            if let Some(c) = self.call.as_mut().filter(|c| c.broken.is_none()) {
+                                c.stage = CallStage::Key;
+                            }
+                        }
+                        Some((pos, 1)) => {
+                            let name = buf[..pos].trim().to_string();
+                            let rest = buf[pos + TOOL_CLOSE.len()..].to_string();
+                            self.call.as_mut().expect("open call").buf.clear();
+                            self.add_call(name);
+                            if let Some(c) = self.call.as_mut().filter(|c| c.broken.is_none()) {
+                                c.stage = CallStage::BetweenArgs;
+                            }
+                            let step = self.close_call();
+                            if step == Step::StopAfterFirstCall {
+                                return Step::StopAfterFirstCall;
+                            }
+                            if !rest.is_empty() {
+                                self.bailing_buf.push_str(&rest);
+                            }
+                            return Step::Continue;
+                        }
+                        Some((_, 2)) => {
+                            self.call.as_mut().expect("open call").buf.clear();
+                            self.bailing_stopped = true;
+                            self.break_call("tool call closed before </tool_call>".into());
+                            return Step::Continue;
+                        }
+                        _ => return Step::Continue,
+                    }
+                }
+                CallStage::Key => {
+                    let buf = &self.call.as_ref().expect("open call").buf;
+                    if let Some(pos) = buf.find(ARG_KEY_CLOSE) {
+                        let key = buf[..pos].trim().to_string();
+                        let rest = buf[pos + ARG_KEY_CLOSE.len()..].to_string();
+                        let c = self.call.as_mut().expect("open call");
+                        c.key = key;
+                        c.buf = rest;
+                        c.stage = CallStage::AwaitValue;
+                    } else if buf.contains(ROLE_END) {
+                        self.call.as_mut().expect("open call").buf.clear();
+                        self.bailing_stopped = true;
+                        self.break_call("unterminated <arg_key>".into());
+                        return Step::Continue;
+                    } else {
+                        return Step::Continue;
+                    }
+                }
+                CallStage::AwaitValue => {
+                    let trimmed = self.call.as_ref().expect("open call").buf.trim_start().to_string();
+                    if trimmed.is_empty() {
+                        self.call.as_mut().expect("open call").buf.clear();
+                        return Step::Continue;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix(ARG_VAL_OPEN) {
+                        let rest = rest.to_string();
+                        let key = self.call.as_ref().expect("open call").key.clone();
+                        self.call.as_mut().expect("open call").buf = rest;
+                        self.open_value(key);
+                    } else if trimmed.starts_with(ROLE_END) {
+                        self.call.as_mut().expect("open call").buf.clear();
+                        self.bailing_stopped = true;
+                        self.break_call("missing <arg_value>".into());
+                        return Step::Continue;
+                    } else if ARG_VAL_OPEN.starts_with(&trimmed) || ROLE_END.starts_with(&trimmed) {
+                        self.call.as_mut().expect("open call").buf = trimmed;
+                        return Step::Continue;
+                    } else {
+                        self.break_call("unexpected text before <arg_value>".into());
+                        return Step::Continue;
+                    }
+                }
+                CallStage::Value { .. } => {
+                    let buf = self.call.as_ref().expect("open call").buf.clone();
+                    let close_pos = buf.find(ARG_VAL_CLOSE).map(|p| (p, 0usize));
+                    let stop_pos = buf.find(ROLE_END).map(|p| (p, 1usize));
+                    match [close_pos, stop_pos].into_iter().flatten().min_by_key(|x| x.0) {
+                        Some((pos, 0)) => {
+                            let val = buf[..pos].to_string();
+                            let rest = buf[pos + ARG_VAL_CLOSE.len()..].to_string();
+                            self.call.as_mut().expect("open call").buf = rest;
+                            self.value_text(&val);
+                            self.close_value();
+                        }
+                        Some((_, 1)) => {
+                            self.call.as_mut().expect("open call").buf.clear();
+                            self.bailing_stopped = true;
+                            self.break_call("unterminated <arg_value>".into());
+                            return Step::Continue;
+                        }
+                        _ => {
+                            let mut keep = 0usize;
+                            for delim in [ARG_VAL_CLOSE, ROLE_END] {
+                                for len in (1..delim.len()).rev() {
+                                    if len > keep
+                                        && buf.len() >= len
+                                        && buf.is_char_boundary(buf.len() - len)
+                                        && delim.starts_with(&buf[buf.len() - len..])
+                                    {
+                                        keep = len;
+                                        break;
+                                    }
+                                }
+                            }
+                            let emit = buf[..buf.len() - keep].to_string();
+                            let held = buf[buf.len() - keep..].to_string();
+                            self.value_text(&emit);
+                            self.call.as_mut().expect("open call").buf = held;
+                            return Step::Continue;
+                        }
+                    }
+                }
+                CallStage::BetweenArgs => {
+                    let trimmed = self.call.as_ref().expect("open call").buf.trim_start().to_string();
+                    if trimmed.is_empty() {
+                        self.call.as_mut().expect("open call").buf.clear();
+                        return Step::Continue;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix(ARG_KEY_OPEN) {
+                        let rest = rest.to_string();
+                        let c = self.call.as_mut().expect("open call");
+                        c.buf = rest;
+                        c.stage = CallStage::Key;
+                    } else if let Some(rest) = trimmed.strip_prefix(TOOL_CLOSE) {
+                        let rest = rest.to_string();
+                        self.call.as_mut().expect("open call").buf.clear();
+                        let step = self.close_call();
+                        if step == Step::StopAfterFirstCall {
+                            return Step::StopAfterFirstCall;
+                        }
+                        if !rest.is_empty() {
+                            self.bailing_buf.push_str(&rest);
+                        }
+                        return Step::Continue;
+                    } else if trimmed.starts_with(ROLE_END) {
+                        self.call.as_mut().expect("open call").buf.clear();
+                        self.bailing_stopped = true;
+                        self.break_call("tool call closed before </tool_call>".into());
+                        return Step::Continue;
+                    } else if ARG_KEY_OPEN.starts_with(&trimmed)
+                        || TOOL_CLOSE.starts_with(&trimmed)
+                        || ROLE_END.starts_with(&trimmed)
+                    {
+                        self.call.as_mut().expect("open call").buf = trimmed;
+                        return Step::Continue;
+                    } else {
+                        self.break_call("unexpected text inside tool call".into());
+                        return Step::Continue;
+                    }
+                }
+                CallStage::AfterFunction => unreachable!("Bailing call stage"),
+            }
+        }
+    }
+
+    fn bailing_finish(&mut self) {
+        if self.bailing_stopped {
+            return;
+        }
+        if self.mode == Mode::Call {
+            let tail = self.text_utf8.finish();
+            if let Some(call) = self.call.as_mut() {
+                let call_tail = call.utf8.finish();
+                call.buf.push_str(&tail);
+                call.buf.push_str(&call_tail);
+            }
+            let _ = self.bailing_call_loop();
+            if self.mode == Mode::Call {
+                return;
+            }
+        } else {
+            let tail = self.text_utf8.finish();
+            self.bailing_buf.push_str(&tail);
+        }
+        if !self.bailing_buf.is_empty() && !self.bailing_stopped {
+            let _ = self.bailing_text_loop();
+        }
+        if !self.bailing_stopped && !self.bailing_buf.is_empty() {
+            let leftover = std::mem::take(&mut self.bailing_buf);
+            self.bailing_emit_text(&leftover);
+        } else {
+            self.bailing_flush_ids();
         }
     }
 }

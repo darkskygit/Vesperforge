@@ -47,6 +47,13 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
   - Every streamed read checks the open files against the identity the model loaded, once per file and batch: before the read, before cold rows enter the cache and when a finished prefetch is used. An atomic replacement keeps the old open file valid when its bytes still hash to the digest that the source fingerprint read, because an unlink hides the ctime of an earlier write. The check reads the file once, on that first unlink. Any other metadata change latches a failure for the whole model, drops the hot rows and stops reads in flight from filling the cache. Resident tables stay in use when their file changed, and only the switch to streaming fails.
   - Large indexed checkpoints (`GLM-5.3-Flash` and `Qwen3.8-Flash-Next`) automatically negotiate `192 / 188 / 184 / 176 GiB` Metal wired budgets on `>= 256 GiB` hosts (waiting up to `15s` for XNU `IOGPU` asynchronous unpinning after prior heavy processes) so active weights and KV caches remain wired without triggering macOS swap.
 
+Ling-3.2 text checkpoints stream native block-FP8 experts into one 3D bank
+per projection and layer. Packed affine G64 expert banks can load directly.
+KDA uses recurrent state and MLA grows a paged latent cache on demand.
+The exact plan shares projections across up to four decode lanes. NextN
+verifies two rows at width one and maintains its prefix across wider decode.
+Disk prompt snapshots are unavailable for this family.
+
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
 cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).
