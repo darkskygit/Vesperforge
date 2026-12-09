@@ -101,6 +101,19 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
 
+    // Dedicated K=32 descriptors for partial tails with k_tile_valid <= 32 so
+    // the second K=32 hardware sub-tile of BK=64 cannot read unmasked tail memory
+    // beyond k_tile_valid (guards against 0 * NaN = NaN on recycled Metal buffers).
+    constexpr auto qk32_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 64, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk32_desc, metal::execution_simdgroup> qk32_op;
+
+    constexpr auto pv32_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 64, 32, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv32_desc, metal::execution_simdgroup> pv32_op;
+
     const device bfloat* qn_ptr =
         sg_active ? (q_nope + (size_t(head) * size_t(seq_q) + size_t(q_sg)) * D_NOPE) : q_nope;
     const device bfloat* qp_ptr =
@@ -112,11 +125,10 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
     DevBf qp_dev((device bfloat*)qp_ptr, Extents(D_ROPE, max(q_valid, 1)), Strides{1, D_ROPE});
     DevBf kv_proto((device bfloat*)kv_head, Extents(KV_STRIDE, max(sub_rows, 1)), Strides{1, KV_STRIDE});
 
-    using QSlice = decltype(qn_dev.template slice<64, 16>(0, 0));
-    using KSlice = decltype(kv_proto.template slice<64, BK>(0, 0));
     using VSlice = decltype(kv_proto.template slice<64, BK>(0, 0));
 
     auto p_reg = pv_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto p32_reg = pv32_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
     using PReg = metal::remove_addrspace_t<decltype(p_reg)>;
     auto o0 = pv_op.template get_destination_cooperative_tensor<PReg, VSlice, float>();
     auto o1 = pv_op.template get_destination_cooperative_tensor<PReg, VSlice, float>();
@@ -165,6 +177,9 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
     const int q_pos0 = start_pos + q_sg + r0;
     const int q_pos1 = start_pos + q_sg + r1;
 
+    struct FullTile {};
+    struct TailTile {};
+
     for (int k_off = 0; k_off < k_limit; k_off += BK) {
         // Keep all 4 simdgroups lockstep on the same 32 KiB KV tile in L1 cache.
         threadgroup_barrier(mem_flags::mem_none);
@@ -173,146 +188,170 @@ inline constexpr auto kFlashMlaStepNaxSource = R"metal(
         const bool sg_work = sg_active && (sub_start + k_off <= sg_q_max_pos);
         const device bfloat* kv_tile_ptr = kv_head + size_t(k_off) * KV_STRIDE;
 
-        if (sg_work) {
-            const device bfloat* kp_tile_ptr = k_pe + size_t(k_off) * D_ROPE;
+        auto run_tile = [&](auto& cur_qk, auto& cur_pv, auto& cur_p, auto full_tag) {
+            constexpr bool ALLOW_FULL = metal::is_same_v<decltype(full_tag), FullTile>;
+            if (sg_work) {
+                const device bfloat* kp_tile_ptr = k_pe + size_t(k_off) * D_ROPE;
 
-            // Compute S = Q_nope @ K_nope^T + Q_pe @ K_pe^T directly from L1/L2 device tensors.
-            auto s_acc = qk_op.template get_destination_cooperative_tensor<QSlice, KSlice, float>();
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                s_acc[i] = 0.0f;
-            }
-
-            if (q_valid == 16 && k_tile_valid == BK) {
-                DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
-                DevBf kp_t((device bfloat*)kp_tile_ptr, Extents(D_ROPE, BK), Strides{1, D_ROPE});
-                auto qn0 = qn_dev.template slice<64, 16>(0, 0);
-                auto qn1 = qn_dev.template slice<64, 16>(64, 0);
-                auto qp0 = qp_dev.template slice<64, 16>(0, 0);
-                auto kn0 = kv_t.template slice<64, BK>(0, 0);
-                auto kn1 = kv_t.template slice<64, BK>(64, 0);
-                auto kp0 = kp_t.template slice<64, BK>(0, 0);
-                qk_op.run(qn0, kn0, s_acc);
-                qk_op.run(qn1, kn1, s_acc);
-                qk_op.run(qp0, kp0, s_acc);
-            } else {
-                DevBf kn_lo((device bfloat*)kv_tile_ptr, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                DevBf kn_hi((device bfloat*)kv_tile_ptr + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                DevBf kp_sl((device bfloat*)kp_tile_ptr, Extents(64, k_tile_valid), Strides{1, D_ROPE});
-                DevBf qn_lo((device bfloat*)qn_ptr, Extents(64, q_valid), Strides{1, D_NOPE});
-                DevBf qn_hi((device bfloat*)qn_ptr + 64, Extents(64, q_valid), Strides{1, D_NOPE});
-                DevBf qp_sl((device bfloat*)qp_ptr, Extents(64, q_valid), Strides{1, D_ROPE});
-                qk_op.run(qn_lo, kn_lo, s_acc);
-                qk_op.run(qn_hi, kn_hi, s_acc);
-                qk_op.run(qp_sl, kp_sl, s_acc);
-            }
-
-            // Register-level FP32 online softmax directly from s_acc into p_reg.
-            float m_tile[2] = {-INFINITY, -INFINITY};
-            const bool full_unmasked =
-                (q_valid == 16) && (k_tile_valid == BK) &&
-                (sub_start + k_off + BK - 1 <= start_pos + q_sg);
-
-            if (full_unmasked) {
+                // Compute S = Q_nope @ K_nope^T + Q_pe @ K_pe^T directly from L1/L2 device tensors.
+                auto s_acc = cur_qk.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
                 #pragma clang loop unroll(full)
                 for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                    const auto idx = s_acc.get_multidimensional_index(i);
+                    s_acc[i] = 0.0f;
+                }
+
+                auto run_qk_dynamic = [&]() {
+                    DevBf kn_lo((device bfloat*)kv_tile_ptr, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                    DevBf kn_hi((device bfloat*)kv_tile_ptr + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                    DevBf kp_sl((device bfloat*)kp_tile_ptr, Extents(64, k_tile_valid), Strides{1, D_ROPE});
+                    DevBf qn_lo((device bfloat*)qn_ptr, Extents(64, q_valid), Strides{1, D_NOPE});
+                    DevBf qn_hi((device bfloat*)qn_ptr + 64, Extents(64, q_valid), Strides{1, D_NOPE});
+                    DevBf qp_sl((device bfloat*)qp_ptr, Extents(64, q_valid), Strides{1, D_ROPE});
+                    cur_qk.run(qn_lo, kn_lo, s_acc);
+                    cur_qk.run(qn_hi, kn_hi, s_acc);
+                    cur_qk.run(qp_sl, kp_sl, s_acc);
+                };
+
+                if constexpr (ALLOW_FULL) {
+                    if (q_valid == 16 && k_tile_valid == BK) {
+                        DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
+                        DevBf kp_t((device bfloat*)kp_tile_ptr, Extents(D_ROPE, BK), Strides{1, D_ROPE});
+                        auto qn0 = qn_dev.template slice<64, 16>(0, 0);
+                        auto qn1 = qn_dev.template slice<64, 16>(64, 0);
+                        auto qp0 = qp_dev.template slice<64, 16>(0, 0);
+                        auto kn0 = kv_t.template slice<64, BK>(0, 0);
+                        auto kn1 = kv_t.template slice<64, BK>(64, 0);
+                        auto kp0 = kp_t.template slice<64, BK>(0, 0);
+                        cur_qk.run(qn0, kn0, s_acc);
+                        cur_qk.run(qn1, kn1, s_acc);
+                        cur_qk.run(qp0, kp0, s_acc);
+                    } else {
+                        run_qk_dynamic();
+                    }
+                } else {
+                    run_qk_dynamic();
+                }
+
+                // Register-level FP32 online softmax directly from s_acc into cur_p.
+                float m_tile[2] = {-INFINITY, -INFINITY};
+                const bool full_unmasked =
+                    ALLOW_FULL && (q_valid == 16) && (k_tile_valid == BK) &&
+                    (sub_start + k_off + BK - 1 <= start_pos + q_sg);
+
+                if (full_unmasked) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                        const auto idx = s_acc.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float val = s_acc[i] * scale_log2;
+                        s_acc[i] = val;
+                        m_tile[slot] = max(m_tile[slot], val);
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                        const auto idx = s_acc.get_multidimensional_index(i);
+                        const int r = int(idx[1]);
+                        const int c = int(idx[0]);
+                        const int slot = (r >= 8) ? 1 : 0;
+                        const bool rv = (slot == 0) ? valid0 : valid1;
+                        const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
+                        const int k_global = sub_start + k_off + c;
+                        const float val = (rv && c < k_tile_valid && k_global <= q_pos)
+                            ? (s_acc[i] * scale_log2)
+                            : -INFINITY;
+                        s_acc[i] = val;
+                        m_tile[slot] = max(m_tile[slot], val);
+                    }
+                }
+
+                float safe_m[2];
+                float alpha[2];
+                #pragma clang loop unroll(full)
+                for (int s = 0; s < 2; ++s) {
+                    float mt = m_tile[s];
+                    mt = max(mt, simd_shuffle_xor(mt, ushort(1)));
+                    mt = max(mt, simd_shuffle_xor(mt, ushort(8)));
+                    const float m_old = m_row[s];
+                    const float m_new = max(m_old, mt);
+                    const float sm = isfinite(m_new) ? m_new : 0.0f;
+                    const float al = isfinite(m_old) ? fast::exp2(m_old - sm) : 0.0f;
+                    m_row[s] = m_new;
+                    l_row[s] *= al;
+                    safe_m[s] = sm;
+                    alpha[s] = al;
+                }
+
+                float l_tile[2] = {0.0f, 0.0f};
+                if (full_unmasked) {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                        const auto idx = s_acc.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float p = fast::exp2(s_acc[i] - safe_m[slot]);
+                        l_tile[slot] += p;
+                        cur_p[i] = bfloat(p);
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+                        const auto idx = s_acc.get_multidimensional_index(i);
+                        const int slot = (int(idx[1]) >= 8) ? 1 : 0;
+                        const float val = s_acc[i];
+                        const float p = isfinite(val) ? fast::exp2(val - safe_m[slot]) : 0.0f;
+                        l_tile[slot] += p;
+                        cur_p[i] = bfloat(p);
+                    }
+                }
+
+                #pragma clang loop unroll(full)
+                for (int s = 0; s < 2; ++s) {
+                    float lt = l_tile[s];
+                    lt += simd_shuffle_xor(lt, ushort(1));
+                    lt += simd_shuffle_xor(lt, ushort(8));
+                    l_row[s] += lt;
+                }
+
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+                    const auto idx = o0.get_multidimensional_index(i);
                     const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float val = s_acc[i] * scale_log2;
-                    s_acc[i] = val;
-                    m_tile[slot] = max(m_tile[slot], val);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                    const auto idx = s_acc.get_multidimensional_index(i);
-                    const int r = int(idx[1]);
-                    const int c = int(idx[0]);
-                    const int slot = (r >= 8) ? 1 : 0;
-                    const bool rv = (slot == 0) ? valid0 : valid1;
-                    const int q_pos = (slot == 0) ? q_pos0 : q_pos1;
-                    const int k_global = sub_start + k_off + c;
-                    const float val = (rv && c < k_tile_valid && k_global <= q_pos)
-                        ? (s_acc[i] * scale_log2)
-                        : -INFINITY;
-                    s_acc[i] = val;
-                    m_tile[slot] = max(m_tile[slot], val);
+                    const float a = alpha[slot];
+                    o0[i] *= a;
+                    o1[i] *= a;
                 }
             }
 
-            float safe_m[2];
-            float alpha[2];
-            #pragma clang loop unroll(full)
-            for (int s = 0; s < 2; ++s) {
-                float mt = m_tile[s];
-                mt = max(mt, simd_shuffle_xor(mt, ushort(1)));
-                mt = max(mt, simd_shuffle_xor(mt, ushort(8)));
-                const float m_old = m_row[s];
-                const float m_new = max(m_old, mt);
-                const float sm = isfinite(m_new) ? m_new : 0.0f;
-                const float al = isfinite(m_old) ? fast::exp2(m_old - sm) : 0.0f;
-                m_row[s] = m_new;
-                l_row[s] *= al;
-                safe_m[s] = sm;
-                alpha[s] = al;
-            }
+            // Align all 4 simdgroups on the same 16 KiB V tile in L1 before PV.
+            threadgroup_barrier(mem_flags::mem_none);
 
-            float l_tile[2] = {0.0f, 0.0f};
-            if (full_unmasked) {
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                    const auto idx = s_acc.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float p = fast::exp2(s_acc[i] - safe_m[slot]);
-                    l_tile[slot] += p;
-                    p_reg[i] = bfloat(p);
-                }
-            } else {
-                #pragma clang loop unroll(full)
-                for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-                    const auto idx = s_acc.get_multidimensional_index(i);
-                    const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                    const float val = s_acc[i];
-                    const float p = isfinite(val) ? fast::exp2(val - safe_m[slot]) : 0.0f;
-                    l_tile[slot] += p;
-                    p_reg[i] = bfloat(p);
+            if (sg_work) {
+                auto run_pv_dynamic = [&]() {
+                    DevBf v0((device bfloat*)kv_tile_ptr + D_NOPE, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                    DevBf v1((device bfloat*)kv_tile_ptr + D_NOPE + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
+                    cur_pv.run(cur_p, v0, o0);
+                    cur_pv.run(cur_p, v1, o1);
+                };
+                if constexpr (ALLOW_FULL) {
+                    if (k_tile_valid == BK) {
+                        DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
+                        auto v0 = kv_t.template slice<64, BK>(D_NOPE, 0);
+                        auto v1 = kv_t.template slice<64, BK>(D_NOPE + 64, 0);
+                        cur_pv.run(cur_p, v0, o0);
+                        cur_pv.run(cur_p, v1, o1);
+                    } else {
+                        run_pv_dynamic();
+                    }
+                } else {
+                    run_pv_dynamic();
                 }
             }
+        };
 
-            #pragma clang loop unroll(full)
-            for (int s = 0; s < 2; ++s) {
-                float lt = l_tile[s];
-                lt += simd_shuffle_xor(lt, ushort(1));
-                lt += simd_shuffle_xor(lt, ushort(8));
-                l_row[s] += lt;
-            }
-
-            #pragma clang loop unroll(full)
-            for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
-                const auto idx = o0.get_multidimensional_index(i);
-                const int slot = (int(idx[1]) >= 8) ? 1 : 0;
-                const float a = alpha[slot];
-                o0[i] *= a;
-                o1[i] *= a;
-            }
-        }
-
-        // Align all 4 simdgroups on the same 16 KiB V tile in L1 before PV.
-        threadgroup_barrier(mem_flags::mem_none);
-
-        if (sg_work) {
-            if (k_tile_valid == BK) {
-                DevBf kv_t((device bfloat*)kv_tile_ptr, Extents(KV_STRIDE, BK), Strides{1, KV_STRIDE});
-                auto v0 = kv_t.template slice<64, BK>(D_NOPE, 0);
-                auto v1 = kv_t.template slice<64, BK>(D_NOPE + 64, 0);
-                pv_op.run(p_reg, v0, o0);
-                pv_op.run(p_reg, v1, o1);
-            } else {
-                DevBf v0((device bfloat*)kv_tile_ptr + D_NOPE, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                DevBf v1((device bfloat*)kv_tile_ptr + D_NOPE + 64, Extents(64, k_tile_valid), Strides{1, KV_STRIDE});
-                pv_op.run(p_reg, v0, o0);
-                pv_op.run(p_reg, v1, o1);
-            }
+        if (k_tile_valid <= 32) {
+            run_tile(qk32_op, pv32_op, p32_reg, TailTile{});
+        } else {
+            run_tile(qk_op, pv_op, p_reg, FullTile{});
         }
     }
 

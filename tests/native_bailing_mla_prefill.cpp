@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -285,6 +286,136 @@ void test_memory_watermark_200k() {
     std::cout << "[PASS] test_memory_watermark_200k\n";
 }
 
+void test_v_tail_nan_regression() {
+    constexpr int nope_dim = 128;
+    constexpr int rope_dim = 64;
+    constexpr int v_dim = 128;
+    constexpr int r_kv = 512;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(nope_dim + rope_dim));
+    std::mt19937 rng(323232);
+
+    // 1. Direct flash_mla_page_step sweep with explicit qNaN immediately after sub_rows
+    //    (H=1 so head 0's trailing rows [step..63] sit contiguously in memory).
+    {
+        constexpr int num_heads = 1;
+        constexpr int seq_q = 64;
+        const std::vector<int> steps = {1, 15, 16, 17, 31, 32, 33, 48, 63, 64};
+        Array q_nope_h = rand_bf16({num_heads, seq_q, nope_dim}, rng, 0.25f);
+        Array q_pe_h = rand_bf16({num_heads, seq_q, rope_dim}, rng, 0.25f);
+        Array z_o = mx::zeros({num_heads, seq_q, v_dim}, mx::float32);
+        Array z_m = mx::zeros({num_heads, seq_q}, mx::float32);
+        Array z_l = mx::zeros({num_heads, seq_q}, mx::float32);
+        Array nan_bf = mx::astype(mx::full({1, 64, nope_dim + v_dim},
+                                           std::numeric_limits<float>::quiet_NaN(), mx::float32),
+                                  mx::bfloat16);
+        Array nan_kp = mx::astype(mx::full({64, rope_dim},
+                                           std::numeric_limits<float>::quiet_NaN(), mx::float32),
+                                  mx::bfloat16);
+        mx::eval({q_nope_h, q_pe_h, z_o, z_m, z_l, nan_bf, nan_kp});
+
+        for (int step : steps) {
+            Array kv_valid = rand_bf16({1, step, nope_dim + v_dim}, rng, 0.25f);
+            Array kp_valid = rand_bf16({step, rope_dim}, rng, 0.25f);
+            Array kv_buf = (step < 64)
+                ? mx::concatenate({kv_valid, mx::slice(nan_bf, {0, step, 0}, {1, 64, nope_dim + v_dim})}, 1)
+                : kv_valid;
+            Array kp_buf = (step < 64)
+                ? mx::concatenate({kp_valid, mx::slice(nan_kp, {step, 0}, {64, rope_dim})}, 0)
+                : kp_valid;
+            mx::eval({kv_buf, kp_buf});
+
+            auto res = vf::bailing::mla_prefill_detail::flash_mla_page_step(
+                q_nope_h, q_pe_h, kv_buf, kp_buf, z_o, z_m, z_l,
+                num_heads, seq_q, step, 0, 0, scale, 1);
+            Array out_o = res[0];
+            Array out_l = mx::maximum(mx::expand_dims(res[2], -1), Array(1e-30f, mx::float32));
+            Array actual = mx::astype(out_o / out_l, mx::bfloat16);
+            mx::eval(actual);
+
+            // Reference FP32 causal attention over the valid [0..step-1] prefix.
+            Array qn_f = mx::astype(mx::squeeze(q_nope_h, 0), mx::float32);
+            Array qp_f = mx::astype(mx::squeeze(q_pe_h, 0), mx::float32);
+            Array kv_f = mx::astype(mx::squeeze(kv_valid, 0), mx::float32);
+            Array kn_f = mx::slice(kv_f, {0, 0}, {step, nope_dim});
+            Array v_f = mx::slice(kv_f, {0, nope_dim}, {step, nope_dim + v_dim});
+            Array kp_f = mx::astype(kp_valid, mx::float32);
+            Array scores = (mx::matmul(qn_f, mx::transpose(kn_f)) +
+                            mx::matmul(qp_f, mx::transpose(kp_f))) * scale;
+            Array qi = mx::expand_dims(mx::arange(seq_q, mx::int32), 1);
+            Array ki = mx::expand_dims(mx::arange(step, mx::int32), 0);
+            Array masked = mx::where(ki <= qi, scores, Array(-std::numeric_limits<float>::infinity(), mx::float32));
+            Array probs = mx::softmax(masked, -1, true);
+            Array expected = mx::expand_dims(mx::astype(mx::matmul(probs, v_f), mx::bfloat16), 0);
+            mx::eval(expected);
+
+            const auto stats = compare_outputs(actual, expected);
+            check(stats.all_finite, "direct V-tail NaN failed finiteness at step=" + std::to_string(step));
+            check(stats.max_abs < 0.03f, "direct V-tail NaN max_abs too large at step=" + std::to_string(step));
+            check(stats.rel_rms < 0.005f, "direct V-tail NaN rel_rms too large at step=" + std::to_string(step));
+        }
+    }
+
+    // 2. End-to-end mla_prefill_flash_paged with recycled Metal buffer NaN poisoning
+    //    across short single-page lengths and multi-page 32-row tail pages.
+    {
+        constexpr int num_heads = 32;
+        Array kv_b = rand_bf16({num_heads * (nope_dim + v_dim), r_kv}, rng, 0.12f);
+        auto [w_uk, w_uv] = split_kv_b_f32(kv_b, num_heads, nope_dim, v_dim, r_kv);
+        mx::eval(kv_b);
+
+        const std::vector<std::tuple<int, int, int, int>> shapes = {
+            {16, 16, 256, 0},
+            {17, 17, 256, 0},
+            {24, 24, 256, 0},
+            {31, 31, 256, 0},
+            {32, 32, 256, 0},
+            {33, 33, 256, 0},
+            {39, 39, 256, 0},
+            {43, 43, 256, 0},
+            {64, 64, 256, 0},
+            {65, 65, 256, 0},
+            {32, 288, 256, 256},
+            {40, 288, 256, 248},
+        };
+        for (const auto& [seq_q, total_k, page_rows, start_pos] : shapes) {
+            {
+                Array poison = mx::astype(
+                    mx::full({32, 64, nope_dim + v_dim}, std::numeric_limits<float>::quiet_NaN(), mx::float32),
+                    mx::bfloat16);
+                mx::eval(poison);
+                mx::synchronize();
+            }
+            Array q_nope = rand_bf16({seq_q, num_heads, nope_dim}, rng, 0.25f);
+            Array q_pe = rand_bf16({seq_q, num_heads, rope_dim}, rng, 0.25f);
+            Array g_gate = mx::sigmoid(rand_f32({seq_q, num_heads}, rng, 1.0f));
+            Array c_kv = rand_bf16({total_k, r_kv}, rng, 0.25f);
+            Array k_pe = rand_bf16({total_k, rope_dim}, rng, 0.25f);
+
+            PagedLatentKvPool pool(r_kv, rope_dim, page_rows, total_k + 256, LatentKvMode::bf16);
+            pool.append(c_kv, k_pe);
+            std::vector<Array> roots = {q_nope, q_pe, g_gate};
+            pool.retain_append_roots(0, roots);
+            mx::eval(roots);
+
+            Array actual = mla_prefill_flash_paged(
+                q_nope, q_pe, pool, g_gate, kv_b, start_pos, scale, nope_dim, v_dim);
+            Array expected = mla_attention_absorbed(
+                q_nope, q_pe, pool, g_gate, w_uk, w_uv, start_pos, scale, true);
+            mx::eval({actual, expected});
+
+            const auto stats = compare_outputs(actual, expected);
+            check(stats.all_finite,
+                  "recycled-pool V-tail NaN failed finiteness at seq_q=" + std::to_string(seq_q) +
+                  " total_k=" + std::to_string(total_k));
+            check(stats.max_abs < 0.03f,
+                  "recycled-pool V-tail max_abs failed at seq_q=" + std::to_string(seq_q));
+            check(stats.rel_rms < 0.005f,
+                  "recycled-pool V-tail rel_rms failed at seq_q=" + std::to_string(seq_q));
+        }
+    }
+    std::cout << "[PASS] test_v_tail_nan_regression\n";
+}
+
 void run_ab_benchmark(int max_old_pages, int seq_q, const std::vector<int>& page_counts) {
     constexpr int num_heads = 32;
     constexpr int nope_dim = 128;
@@ -431,6 +562,7 @@ int main(int argc, char** argv) {
     if (!do_bench) {
         test_supported_predicate();
         test_parity_matrix();
+        test_v_tail_nan_regression();
         test_memory_watermark_200k();
     } else if (bench_seq_q > 0) {
         run_ab_benchmark(max_old_pages, bench_seq_q, {2, 16, 50});
