@@ -48,9 +48,18 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
    Ling-3.2 uses reference attention for long prefill chunks and keeps the
    same row-exact decode path.
 4. **Real multi-turn sessions:** Text prompts come from long multi-turn
-   engineering sessions truncated to each target token length (`8K` to `1M`),
-   never repeated filler tokens. Each stream in a `W=4` run receives a distinct
-   session so prefix caching cannot collapse the four prompts into one.
+   engineering sessions: (1) `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`,
+   `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B` and M5 Max `Qwen4-35B-A3B` GGUF cut at
+   natural conversation turn boundaries (`~8K` to `1M` tokens), (2) M5 Ultra
+   and M5 Max SafeTensors `Qwen4-35B-A3B` (`8192` through `524288`, plus
+   `1,040,000` at `1M`) and `Qwen3.8-Flash-Next` (`8192` through `524288`, plus
+   `998,000` at `1M`) slice transcripts to fixed target token lengths, and (3)
+   re-tokenized and `target - 256` capped (`7,936`, `199,744`, `999,744`) sets
+   are used by `Ling-3.2-air` (upper-bound truncation of longer transcripts
+   without repetition) and `Inkling-2-Mini` (all `8K`, `200K` and `1M` stops
+   concatenate shorter transcripts as `ids + ids` before truncating to
+   `target - 256`). Each stream in a `W=4` run receives a distinct session so
+   prefix caching cannot collapse the four prompts into one.
 5. **oMLX baseline configuration:** The main `oMLX` (`0.8.5` at `8K` to `1M`,
    `0.8.4` at `200K`) columns run oMLX with its default server settings
    (Lightning MTP disabled). Notes below record the separate comparison with
@@ -58,16 +67,37 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
 
 ## Metric definitions
 
+- **Harness scope (Offline CLI Microbench):** Primary scaling curves and
+  headline text tables below measure **Offline CLI Microbench** runs via
+  `vesperforge --streams W`, which closes over bounded `sibling_converge`
+  alignment (`docs/runtime.md`). Multi-turn continuous-batch HTTP serving via
+  `vesperforge-serve` (no sibling hold window) is reported separately against
+  `oMLX` and `SGLang` serving baselines.
 - **Prefill (`tok/s`):** Total prompt tokens across active streams divided by
   the prefill wall time from first admission to last first-token timestamp
   (`tools/bench_guard.py: prefill_tok_s`).
-- **Generation (`TG`, `tok/s`):** At `W=1`, generated tokens divided by decode
-  wall time. At `W=4`, total generated tokens across all four streams divided by
-  the strict union of per-stream `[first_token, last_token]` decode intervals
-  with idle gaps excluded (`tools/bench_guard.py: decode_union_seconds`). The
-  first token of each stream comes from its prefill and does not count. The
-  parenthetical value in `README.md` reports the active-step rate while decode
-  steps execute.
+- **Generation (`TG union`, `tok/s`):** At `W=1`, `output_tokens - 1` generated
+  tokens divided by decode wall time (`[first_token, last_token]`). At `W=4`,
+  `sum(output_tokens - 1)` across all four streams divided by the strict union
+  of per-stream `[first_token, last_token]` decode intervals with idle gaps
+  excluded (`tools/bench_guard.py: decode_union_seconds`,
+  `decode_union_tok_s`). The first token of each stream comes from its prefill
+  and does not count. On continuous-batch HTTP servers that release an earlier
+  stream into decode while sibling prefill still runs, `TG union` spans one
+  decoding lane alongside much heavier concurrent prefill compute, which
+  lowers `TG union` relative to right-aligned CLI cohorts even when steady
+  per-step decode rate is high, in exchange for earlier first-lane TTFT on
+  heterogeneous prompts (the TTFT versus TPOT scheduling tradeoff).
+- **Steady Decode (`tg_active`, `tok/s`):** Sum of generated tokens (`out - 1`)
+  divided by GPU decode-step time while decode steps are executing
+  (`timed_native_tg_active`, or `tg_active_tok_s` on continuous-batch servers),
+  excluding prefill and convergence waits (`TG union <= tg_active`).
+- **Batch Wall Time (`E2E`, `s`) and TTFT (`Min / Max`, `s`):** Elapsed time
+  from batch admission to final token completion (`E2E`) and time to first
+  token of the earliest (`TTFT Min`) and latest (`TTFT Max`) stream. Where
+  upstream continuous-batch receipts only recorded aggregate prefill throughput
+  (`total_in / ttft_max`) without per-stream timestamps, `TTFT Max` is shown
+  and unrecorded `TTFT Min` / `E2E` cells are left blank (`n/a` / `null`).
 - **Warm-up isolation:** A request with `"warmup": true` stays out of the
   `timed_*` summary fields. A decode call that carries at least one other
   request counts once at its full wall time in `timed_decode_ticks_by_width` and
@@ -75,8 +105,9 @@ default `8K W=1` cell recorded `+0.50 MiB` host swap delta.
   those other requests committed by that time, and it equals `native_tg_active`
   without warm-up requests. The `decode_seconds_by_width` of a request row is
   that request's even share of each call, which is a cost split and not a rate
-  denominator. The `0.0.8` active rates below include three warm-up decode
-  steps. Later measurements use `timed_native_tg_active`.
+  denominator. Pre-`0.0.12` CLI `native_tg_active` measurements without warm-up
+  isolation are omitted from steady `tg_active` summaries (`n/a` / `null`).
+  Later measurements use `timed_native_tg_active`.
 - **Peak memory (`GiB`):** Maximum process `phys_footprint` (`task_vm_info`)
   observed over the full lifetime of the run, in binary gibibytes (`1024^3`).
 - **Memory safety abort (`>218 GiB`):** On the 256 GiB Mac Studio, a benchmark
@@ -133,8 +164,14 @@ Create a JSONL file with four distinct sessions (`id`, `prompt` or `prompt_ids`,
   --streams 4
 ```
 
-The final JSONL summary object reports `prefill_tok_s`, `decode_union_tok_s`,
-`decode_active_tok_s`, peak `phys_footprint` and sentinel counters.
+The final JSONL summary object (`src/batch.rs`) reports `completed`, `failed`,
+`decode_steps`, `decode_seconds` / `tg_active_seconds`, `native_tg_active`,
+`timed_decode_steps`, `timed_native_tg_active`, `wall_seconds`,
+`physical_peak_bytes`, `mlx_peak_bytes`, `swap_increase_bytes` and sentinel
+counters, while per-request JSONL records emit `input_tokens`, `output_tokens`,
+`first_token_s` and `last_token_s` from which `tools/bench_guard.py` derives
+`prefill_tok_s` and `decode_union_tok_s` (`sum(output_tokens - 1)` over the
+strict interval union).
 
 ### Diffusion image generation (`MOSS-Image`)
 
@@ -1442,12 +1479,12 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
 
 | Context | W | Prefill tok/s | TG union (active) tok/s | NextN acc | Peak GiB |
 | --- | --: | --: | --: | --: | --: |
-| `8K` | 1 | `3,313.9` | `83.0 (82.3)` | `87.0%` | `126.2` |
-| `8K` | 4 | `3,406.0` | `138.5 (137.4)` | n/a (`W=4`) | `123.3` |
-| `200K` | 1 | `2,011.5` | `54.8 (54.4)` | `77.8%` | `126.7` |
-| `200K` | 4 | `1,885.1` | `78.6 (78.0)` | n/a (`W=4`) | `127.3` |
-| `1M` (`4x` YaRN) | 1 | `746.8` | `19.2 (19.0)` | `60.0%` | `132.7` |
-| `1M` (`4x` YaRN) | 4 | `652.0` | `28.4 (28.1)` | n/a (`W=4`) | `152.2` |
+| `8K` | 1 | `3,313.9` | `82.3 (82.3)` | `87.0%` | `126.2` |
+| `8K` | 4 | `3,406.0` | `137.4 (137.4)` | n/a (`W=4`) | `123.3` |
+| `200K` | 1 | `2,011.5` | `54.4 (54.4)` | `77.8%` | `126.7` |
+| `200K` | 4 | `1,885.1` | `78.0 (78.0)` | n/a (`W=4`) | `127.3` |
+| `1M` (`4x` YaRN) | 1 | `746.8` | `19.0 (19.0)` | `60.0%` | `132.7` |
+| `1M` (`4x` YaRN) | 4 | `652.0` | `28.1 (28.1)` | n/a (`W=4`) | `152.2` |
 
 - **`Inkling-2-Mini` (`thinkingmachines/Inkling-2-Mini`, `18.28 GiB` native `NVFP4`/`MXFP8` SafeTensors + `606 MiB` 3-layer DSpark, M5 Ultra & M5 Pro, `0.0 MiB` swap):**
   - `7/7` `0-bit-diff` (`W=1` DSpark vs `--no-mtp`, `W=4` vs `W=1`), Metal 4 NAX FlashAttention prefill with `step <= 32` `K=32` V-tail NaN guard, 2-pass Split-K decode (`kDecodeSplitBlockK = 256`) and fused projection and DSpark kernels.
@@ -1455,10 +1492,10 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
 
 | Context | W | Prefill tok/s | TG union (active) tok/s | Peak GiB |
 | --- | --: | --: | --: | --: |
-| `8K` | 1 | `2,880.6` | `71.7 (71.1)` | `23.9` |
-| `8K` | 4 | `4,902.8` | `91.5 (90.8)` | `24.8` |
-| `200K` | 1 | `2,548.6` | `55.3 (54.8)` | `30.0` |
-| `200K` | 4 | `2,804.1` | `51.4 (51.0)` | `47.5` |
+| `8K` | 1 | `2,880.6` | `71.1 (71.1)` | `23.9` |
+| `8K` | 4 | `4,902.8` | `90.7 (90.8)` | `24.8` |
+| `200K` | 1 | `2,548.6` | `54.8 (54.8)` | `30.0` |
+| `200K` | 4 | `2,804.1` | `51.0 (51.0)` | `47.5` |
 | `1M` | 1 | `980.3` | `6.7 (6.7)` | `58.2` |
 
 - **Apple M5 Ultra (`256 GiB`) 5-stop image scaling (`512^2` to `2048^2`, `0.0 MiB` host swap across every published cell):**

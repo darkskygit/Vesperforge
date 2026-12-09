@@ -50,8 +50,9 @@ function metricBlock(model, m, hw) {
   const self = run.vf[m.key];
   const others = ids.filter((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled && run[id][m.key] != null).map((id) => run[id][m.key]);
   const anyStopped = ids.some((id) => !isSelf(id) && (run[id].aborted || run[id].stalled));
+  const anyRivalFinished = ids.some((id) => !isSelf(id) && !run[id].aborted && !run[id].stalled);
   const best = others.length ? (m.lowerWins ? Math.min(...others) : Math.max(...others)) : null;
-  const lead = best != null ? leadTag(self, best, m.lowerWins) : anyStopped ? `<span class="lead-tag">Others stopped</span>` : "";
+  const lead = self != null && best != null ? leadTag(self, best, m.lowerWins) : self != null && anyStopped && !anyRivalFinished ? `<span class="lead-tag">Others stopped</span>` : "";
 
   const rows = ids
     .map((id) => {
@@ -255,7 +256,7 @@ export function benchNote() {
     .filter(([id, e]) => !e.self && used.has(id))
     .map(([, e]) => (e.version ? `${esc(e.name)} (${esc(e.version)})` : esc(e.name)))
     .join(", ");
-  return `Measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint, four-session text speed is total tokens over the union of active decode windows, and image generation reports seconds per image. <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
+  return `Offline CLI Microbench results measured on ${hosts}, with each Vesperforge cell verified at 0.0 MiB host swap delta. Built on Apple MLX with select Metal kernels adapted from oMLX. Release binaries run default flags against ${others}. Peak memory is the process physical footprint. Union generation speed is generated tokens (excluding the first token) over the active decode interval union, while Steady decode measures active decode-step throughput, Batch E2E measures wall time from admission to last token, TTFT reports earliest and latest first-token latency (unrecorded cells render as &mdash;), and image generation reports seconds per image. Right-aligned offline batch runs trade earlier first-stream TTFT for shared full-width decode steps within a bounded convergence window, whereas continuous-batch HTTP servers release finished lanes early alongside ongoing sibling prefill (lowering union generation speed under active prefill overlap). <a href="https://github.com/darkskygit/Vesperforge/blob/main/docs/benchmarks.md" class="text-link">Methodology</a>.`;
 }
 
 /**

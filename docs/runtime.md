@@ -28,13 +28,21 @@ operations.
 
 ## Text scheduler
 
-A tick exports at most one due prompt snapshot and then runs one decode step or
-one prefill step. Wall-clock deficit round robin gives decode and prefill equal
-device time while both have work and all of it to the side with work when the
-other has none. A decoding lane waits at most one prefill step between two of
-its decode steps, and a pending cohort prompt joins the next prefill step once
-earlier solo prompts have drained. There is no fixed aging threshold and no
-hold that keeps ready lanes waiting for a sibling.
+In `vesperforge-serve` (`src/text_engine.rs`), a tick exports at most one due
+prompt snapshot and then runs one decode step or one prefill step. Wall-clock
+deficit round robin gives decode and prefill equal device time while both have
+work and all of it to the side with work when the other has none. A decoding
+lane waits at most one prefill step between two of its decode steps, and a
+pending cohort prompt joins the next prefill step once earlier solo prompts
+have drained. There is no fixed aging threshold and no hold that keeps ready
+lanes waiting for a sibling in `vesperforge-serve`.
+
+In offline CLI `--streams` batch mode (`src/batch.rs`), a bounded
+`sibling_converge` window (`4096` remaining tokens, or `8192` for MoE
+checkpoints with a speculative head loaded) may align prefill completion of
+nearly matched lanes so concurrent generation shares full-width batched decode
+steps instead of stranding one lane alone. Lanes further apart than that window
+proceed without unbounded blocking.
 
 - Decode takes the ready lanes of one precision plan, at most four per tick from
   a rotating cursor, so every lane advances when more than four are ready.

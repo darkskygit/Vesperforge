@@ -384,3 +384,68 @@ test("headlineRuns never mutates shared ABORTED entries across models when falli
   assert.equal(maxQ27.runs[1].inferd_fast, undefined);
   assert.ok(maxQ27.runs[4].inferd);
 });
+
+test("transparency metrics (tg_active, e2e, ttft_max) render cleanly and show em-dash when unmeasured", () => {
+  const keys = METRICS.map((m) => m.key);
+  assert.deepEqual(keys, ["decode", "tg_active", "prefill", "e2e", "ttft_max", "memory"]);
+  const m = {
+    id: "synth-tr",
+    name: "SynthTr",
+    scaling: {
+      stops: ["8K", "64K"],
+      1: {
+        vf: [
+          { ctx: "8K", prefill: 1000, decode: 100, memory: 20, tg_active: 102, e2e: 9.5, ttft_min: 8.2, ttft_max: 8.2 },
+          { ctx: "64K", prefill: 900, decode: 80, memory: 30, tg_active: null, e2e: null, ttft_min: null, ttft_max: 71.1 },
+        ],
+        omlx: [
+          { ctx: "8K", prefill: 950, decode: 60, memory: 22, tg_active: 90, e2e: 11.2, ttft_min: 5.0, ttft_max: 9.8 },
+          { ctx: "64K", prefill: 850, decode: 40, memory: 34, tg_active: 65, e2e: null, ttft_min: null, ttft_max: 75.3 },
+        ],
+      },
+    },
+  };
+  const roTtft = readout(m, "1", "ttft_max", 0, machine);
+  assert.ok(roTtft.includes(">8.2 / 8.2<"));
+  assert.ok(roTtft.includes(">5.0 / 9.8<"));
+  const roMiss = readout(m, "1", "e2e", 1, machine);
+  assert.ok(roMiss.includes(">&mdash;<"));
+  const roTtftMiss = readout(m, "1", "ttft_max", 1, machine);
+  assert.ok(roTtftMiss.includes(">&mdash; / 71.1<"));
+  for (const mod of machines.flatMap((h) => h.models).filter((x) => !x.image && x.scaling)) {
+    for (const w of ["1", "4"]) {
+      for (const [id, pts] of Object.entries(mod.scaling[w] ?? {})) {
+        if (!Array.isArray(pts)) continue;
+        for (const p of pts) {
+          if (!p || p.aborted || p.stalled) continue;
+          if (p.tg_active != null) assert.ok(p.decode <= p.tg_active, `${mod.id} W=${w} ${id} ${p.ctx}: decode ${p.decode} > tg_active ${p.tg_active}`);
+        }
+      }
+    }
+  }
+  for (const hw of machines) {
+    for (const mod of hw.models.filter((x) => x.scaling)) {
+      const rivals = seriesIds(mod.scaling).filter((id) => !isSelf(id));
+      for (const w of ["1", "4"].filter((k) => mod.scaling[k]?.vf)) {
+        const pts = mod.scaling[w];
+        for (let i = 0; i < mod.scaling.stops.length; i++) {
+          const self = pts.vf?.[i];
+          const anyRivalFinished = rivals.some((id) => {
+            const rp = pts[id]?.[i];
+            return Boolean(rp && !rp.aborted && !rp.stalled);
+          });
+          for (const metric of metricsForScaling(mod)) {
+            const selfVal = self && !self.aborted && !self.stalled ? self[metric.key] : null;
+            if (selfVal == null || anyRivalFinished) {
+              const html = readout(mod, w, metric.key, i, hw);
+              assert.ok(
+                !html.includes("Others stopped") && !html.includes("Other stalled"),
+                `${hw.id}/${mod.id} W=${w} stop=${mod.scaling.stops[i]} metric=${metric.key} must not show stopped/stalled badge`,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+});

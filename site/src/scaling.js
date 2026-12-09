@@ -19,7 +19,10 @@ import { esc, num, leadTag } from "./format.js";
 /** The metrics a scaling panel switches between; the first is shown on first paint. */
 export const METRICS = [
   { key: "decode", label: "Generation speed", short: "Generation", unit: "tok/s" },
+  { key: "tg_active", label: "Steady decode", short: "Steady decode", unit: "tok/s" },
   { key: "prefill", label: "Prefill speed", short: "Prefill", unit: "tok/s" },
+  { key: "e2e", label: "Batch wall time", short: "Batch E2E", unit: "s", lowerWins: true },
+  { key: "ttft_max", label: "TTFT (min / max)", short: "TTFT min/max", unit: "s", lowerWins: true },
   { key: "memory", label: "Peak memory", short: "Peak memory", unit: "GiB", lowerWins: true },
 ];
 
@@ -217,6 +220,18 @@ const streamTitle = (model, streams) =>
       ? "One session"
       : "Four sessions at once";
 
+/** Format one metric reading for a finished point, showing `&mdash;` when unmeasured. */
+function formatMetricCell(p, m) {
+  if (m.key === "ttft_max") {
+    if (p?.ttft_max == null) return { text: "&mdash;", unit: "", missing: true };
+    const minStr = p.ttft_min != null ? num(p.ttft_min) : "&mdash;";
+    return { text: `${minStr} / ${num(p.ttft_max)}`, unit: esc(m.unit), missing: false };
+  }
+  const v = p?.[m.key];
+  if (v == null) return { text: "&mdash;", unit: "", missing: true };
+  return { text: num(v), unit: esc(m.unit), missing: false };
+}
+
 /** Format one series cell in the readout, keeping fixed vertical rhythm across all stops. */
 function figureRow(id, p, m, hw, model) {
   const tone = toneClass(id);
@@ -238,11 +253,8 @@ function figureRow(id, p, m, hw, model) {
     const unit = m.key === "memory" && p.memory != null ? esc(m.unit) : "";
     return `<span class="scale-fig${rowCls} is-stopped"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${val}</span><span class="scale-fig-unit">${unit}</span></span>`;
   }
-  const v = p[m.key];
-  if (v == null) {
-    return `<span class="scale-fig${rowCls} is-untested"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">n/a</span><span class="scale-fig-unit"></span></span>`;
-  }
-  return `<span class="scale-fig${rowCls}"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${num(v)}</span><span class="scale-fig-unit">${esc(m.unit)}</span></span>`;
+  const fmt = formatMetricCell(p, m);
+  return `<span class="scale-fig${rowCls}${fmt.missing ? " is-untested" : ""}"><span class="scale-fig-name">${swatch}${name}</span><span class="scale-fig-num">${fmt.text}</span><span class="scale-fig-unit">${fmt.unit}</span></span>`;
 }
 
 /** The readout above a chart: the metric at stop `i`, the lead against the best finished rival, and Vesperforge's other figures. */
@@ -281,30 +293,28 @@ export function readout(model, streams, key, i, hw = DEFAULT_HW()) {
     const p = pts[id]?.[i];
     return Boolean(p && (p.aborted || p.stalled));
   });
+  const anyRivalFinished = rivals.some((id) => isFinished(pts[id]?.[i]));
   let lead = "";
   if (selfVal != null && rivalValues.length) {
     const best = m.lowerWins ? Math.min(...rivalValues) : Math.max(...rivalValues);
     lead = leadTag(selfVal, best, m.lowerWins);
-  } else if (anyStopped) {
+  } else if (selfVal != null && anyStopped && !anyRivalFinished) {
     const allStalledOnly = rivals.every((id) => !pts[id]?.[i]?.aborted);
     lead = `<span class="lead-tag">${allStalledOnly ? "Other stalled" : "Others stopped"}</span>`;
   }
 
-  const selfText = selfVal == null ? "n/a" : num(selfVal);
-  const selfUnit = selfVal == null ? "" : esc(m.unit);
+  const selfFmt = formatMetricCell(self, m);
   const otherMarkup = others.map((id) => figureRow(id, pts[id]?.[i] ?? null, m, hw, model)).join("");
   const also = metrics
     .filter((x) => x.key !== m.key)
     .map((x) => {
-      const v = self[x.key];
-      const txt = v == null ? "n/a" : num(v);
-      const u = v == null ? "" : esc(x.unit);
-      return `<span class="scale-also-item"><span class="scale-also-label">${esc(x.short)}</span><span class="scale-also-num">${txt}</span><span class="scale-also-unit">${u}</span></span>`;
+      const fmt = formatMetricCell(self, x);
+      return `<span class="scale-also-item"><span class="scale-also-label">${esc(x.short)}</span><span class="scale-also-num">${fmt.text}</span><span class="scale-also-unit">${fmt.unit}</span></span>`;
     })
     .join("");
   return `<span class="scale-head"><span class="scale-head-main"><span class="scale-title">${title}</span>${dirHint}</span>${lead}</span>
 <span class="${figCls}">
-  <span class="scale-fig is-self${selfVal == null ? " is-untested" : ""}"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(seriesLabel(model, "vf"))}</span><span class="scale-fig-num">${selfText}</span><span class="scale-fig-unit">${selfUnit}</span></span>
+  <span class="scale-fig is-self${selfFmt.missing ? " is-untested" : ""}"><span class="scale-fig-name"><span class="fig-swatch is-self" aria-hidden="true"></span>${esc(seriesLabel(model, "vf"))}</span><span class="scale-fig-num">${selfFmt.text}</span><span class="scale-fig-unit">${selfFmt.unit}</span></span>
   ${otherMarkup}
 </span>
 <span class="scale-also"><span class="scale-also-at">At ${esc(stops[i])}</span>${also}</span>`;

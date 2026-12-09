@@ -1632,6 +1632,7 @@ pre,
 .segs,
 .stops {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 3px;
   border: 1px solid var(--line-soft);
@@ -2213,7 +2214,10 @@ pre,
 }
 
 .scale[data-show="decode"] :is(.scale-layer, .scale-ticks):not([data-metric="decode"]),
+.scale[data-show="tg_active"] :is(.scale-layer, .scale-ticks):not([data-metric="tg_active"]),
 .scale[data-show="prefill"] :is(.scale-layer, .scale-ticks):not([data-metric="prefill"]),
+.scale[data-show="e2e"] :is(.scale-layer, .scale-ticks):not([data-metric="e2e"]),
+.scale[data-show="ttft_max"] :is(.scale-layer, .scale-ticks):not([data-metric="ttft_max"]),
 .scale[data-show="seconds"] :is(.scale-layer, .scale-ticks):not([data-metric="seconds"]),
 .scale[data-show="memory"] :is(.scale-layer, .scale-ticks):not([data-metric="memory"]) {
   display: none;

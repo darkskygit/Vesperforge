@@ -31,10 +31,13 @@ canonical reference arithmetic everywhere.
   allocating multi-gigabyte FP32 index mirrors, and keep linear-attention
   recurrent state in GPU registers across steps. Four 1M-token sessions run in
   `131.7 GiB` instead of aborting past `218 GiB`.
-- **Zero-padding interleaved prefill.** Prompts of different lengths pack into
-  ragged cohorts without padding, schedule longest remaining work first so
-  concurrent streams converge together, and interleave chunk by chunk with
-  active generation so a 1M-token prompt never stalls live streams.
+- **Zero-padding interleaved prefill.** In `vesperforge-serve`, prompts of
+  different lengths pack into ragged cohorts without padding, schedule longest
+  remaining work first, and interleave chunk by chunk with active generation
+  with no sibling hold so a 1M-token prompt never stalls live streams. Offline
+  CLI `--streams` batch mode adds a bounded `sibling_converge` window (`4096`
+  or `8192` tokens, see `docs/runtime.md`) to align near-matched lanes into
+  shared decode steps.
 - **Zero double-residency memory management.** Large embedding and Engram PLE
   tables (SafeTensors and GGUF `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
   `Q8_0`) stay resident while memory headroom allows, and automatically stream
@@ -124,61 +127,71 @@ layouts match. Pass `--quant-cache DIR` (or `quant_cache_dir` in
 
 ## Performance
 
-Measured on real multi-turn engineering sessions (`1,040,000` tokens for
-`Qwen4-35B-A3B`, `998,000` tokens for `Qwen3.8-Flash-Next`, and `200K` for
-`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash` and `Qwen3.8-27B`) and `1024×1024`
-image generation (`50` steps). `W` is the number of concurrent streams, `TG`
-at `W=4` is total tokens over the union of active decode windows (with active-step
-rate in parentheses), and memory is peak process physical footprint (`0.0 MiB`
-host swap delta across every Vesperforge cell). Same checkpoints, prompts and
-greedy settings against `oMLX` (`0.8.5` at 1M, M5 Max and M5 Pro, `0.8.4` at 200K),
-`oMLX Lightning` (`0.8.5`), `inferd 0.7.0` (`--agents 4 --context 1048576
---spill off`), `llama.cpp` (`b13019` on M5 Ultra, `b13077` on M5 Max and M5 Pro) Metal, `vllm-metal 0.34.0`, `SGLang-MLX` and
-ComfyUI. See [`docs/benchmarks.md`](docs/benchmarks.md) for reproduction commands
-and full `8K` to `1M` scaling curves.
+Primary text tables below report **Offline CLI Microbench** runs (`vesperforge
+--streams W`) against HTTP/CLI baselines on the same checkpoints and greedy
+settings (`oMLX` `0.8.5` at `1M`, M5 Max and M5 Pro, `0.8.4` at `200K`, `oMLX
+Lightning` `0.8.5`, `inferd 0.7.0`, `llama.cpp` `b13019` on M5 Ultra and `b13077`
+on M5 Max and M5 Pro, `vllm-metal 0.34.0`, `SGLang-MLX` and ComfyUI).
+`GLM-5.3-Flash`, `DeepSeek-V4.1-Flash`, `Qwen3.8-27B`, M5 Pro `Qwen4-35B-A3B`
+and M5 Max `Qwen4-35B-A3B` GGUF use natural conversation turn cuts (`~200K` to
+`1M`), M5 Ultra/Max SafeTensors `Qwen4-35B-A3B` (`1,040,000` at `1M`) and
+`Qwen3.8-Flash-Next` (`998,000` at `1M`) use fixed target-length slices, and
+re-tokenized `target - 256` capped transcripts (`7,936`, `199,744` and
+`999,744`) are used by `Ling-3.2-air` (upper-bound truncated without
+repetition) and `Inkling-2-Mini` (all `8K`, `200K` and `1M` stops concat
+shorter transcripts via `ids + ids` before truncating to `target - 256`). `W` is the number of
+concurrent streams, `TG` is generated tokens (`out - 1`) over the union of
+active `[first_token, last_token]` decode intervals (with steady-state
+`tg_active` in parentheses where clean post-warmup isolation exists), `E2E` is
+batch wall time from admission to last token, `TTFT` is `min / max` time to
+first token (`n/a` when upstream receipts omitted per-stream first tokens), and
+memory is peak process physical footprint (`0.0 MiB` host swap delta across every
+Vesperforge cell). See [`docs/benchmarks.md`](docs/benchmarks.md) for
+continuous-batching tradeoffs, reproduction commands and full `8K` to `1M`
+scaling curves.
 
 ### Apple M5 Ultra (256 GiB): language models
 
-| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | Memory GiB |
-| --- | --- | --- | --: | --- | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 6,934.9 | 235.3 | 64.1 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX | 5,325.7 | 90.6 | 96.5 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX Lightning | 4,989.7 | 43.1 | 83.6 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.0` (`exact`, BF16 KV) | 2,205.3 | 157.0 | n/a |
-| Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.0` (`fast`, 8-bit KV) | 2,222.2 | 158.0 | n/a |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,082.2 | 314.3 (320.1) | 131.7 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | >218 (aborted) |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 4,903.6 | 11.9 (17.5) | 183.2 |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`exact`, BF16 KV) | 2,944.5 | 2.5 | n/a |
-| Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`fast`, 8-bit KV) | 2,883.4 | 3.5 | n/a |
-| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,565.2 | 91.2 | 63.0 |
-| Qwen4-35B-A3B | GGUF | 1M | 1 | `llama.cpp b13019` | 1,580.5 | 33.5 | 56.5 |
-| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 5,711.3 | 198.2 (200.9) | 124.2 |
-| Qwen4-35B-A3B | GGUF | 1M | 4 | `llama.cpp b13019` | stalled | stalled | 122.7 (0% GPU) |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | Vesperforge | 4,115.7 | 146.5 | 134.1 |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX | 3,408.0 | 65.4 | 163.5 |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX Lightning | 3,253.5 | 33.5 | 152.7 |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | Vesperforge | 3,833.9 | 169.6 (178.4) | 210.2 |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX | n/a | n/a | >218 (aborted) |
-| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX Lightning | n/a | n/a | >218 (aborted) |
-| GLM-5.3-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,906.3 | 64.8 | 178.9 |
-| GLM-5.3-Flash | SafeTensors | 200K | 1 | oMLX | 1,936.5 | 55.2 | 180.1 |
-| GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,936.1 | 96.5 (96.9) | 185.7 |
-| GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 193.1 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.7 | 40.5 | 212.7 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 208.7 |
-| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.2 (19.0) | 132.7 |
-| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.4 (28.1) | 152.2 |
-| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 58.2 |
-| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,804.1 | 51.4 (51.0) | 47.5 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 870.6 | 39.9 | 30.4 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 34.0 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 71.7 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | `SGLang-MLX` | 815.5 | 29.4 | 58.1 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 839.4 | 43.1 (43.0) | 75.4 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | oMLX | 833.1 | 5.2 (21.9) | 105.6 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | `vllm-metal 0.34.0` | 548.1 | 0.4 (1.6) | 97.8 |
-| Qwen3.8-27B | SafeTensors | 200K | 4 | `SGLang-MLX` | n/a | n/a | >218 (aborted) |
+| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
+| --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | Vesperforge | 6,934.9 | 235.3 (248.7) | 150.5 | 150.0 | 64.1 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX | 5,325.7 | 90.6 | 196.7 | 195.3 | 96.5 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | oMLX Lightning | 4,989.7 | 43.1 | 211.4 | 208.4 | 83.6 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.0` (`exact`, BF16 KV) | 2,205.3 | 157.0 | 472.4 | 471.6 | n/a |
+| Qwen4-35B-A3B | SafeTensors | 1M | 1 | `inferd 0.7.0` (`fast`, 8-bit KV) | 2,222.2 | 158.0 | 468.8 | 468.0 | n/a |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,082.2 | 314.3 (320.1) | 685.6 | 684.0 / 684.0 | 131.7 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 4,903.6 | 11.9 (17.5) | 872.3 | 829.8 / 848.4 | 183.2 |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`exact`, BF16 KV) | 2,944.5 | 2.5 | n/a | n/a / 1,412.8 | n/a |
+| Qwen4-35B-A3B | SafeTensors | 1M | 4 | `inferd 0.7.0` (`fast`, 8-bit KV) | 2,883.4 | 3.5 | n/a | n/a / 1,442.7 | n/a |
+| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,565.2 | 91.2 (92.9) | 159.8 | 158.4 | 63.0 |
+| Qwen4-35B-A3B | GGUF | 1M | 1 | `llama.cpp b13019` | 1,580.5 | 33.5 | 661.6 | 657.8 | 56.5 |
+| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 5,711.3 | 198.2 (200.9) | 730.9 | 728.4 / 728.4 | 124.2 |
+| Qwen4-35B-A3B | GGUF | 1M | 4 | `llama.cpp b13019` | stalled | stalled | n/a | n/a | 122.7 (0% GPU) |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | Vesperforge | 4,115.7 | 146.5 (148.0) | 243.4 | 242.5 | 134.1 |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX | 3,408.0 | 65.4 | 294.8 | 292.8 | 163.5 |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX Lightning | 3,253.5 | 33.5 | 310.6 | 306.7 | 152.7 |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | Vesperforge | 3,833.9 | 169.6 (178.4) | 1,044.2 | 1,041.2 / 1,041.2 | 210.2 |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
+| Qwen3.8-Flash-Next | SafeTensors | 1M | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | >218 (aborted) |
+| GLM-5.3-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,906.3 | 64.8 | 105.7 | 103.7 | 178.9 |
+| GLM-5.3-Flash | SafeTensors | 200K | 1 | oMLX | 1,936.5 | 55.2 | 104.4 | 102.1 | 180.1 |
+| GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,936.1 | 96.5 (96.9) | 398.0 | 392.7 / 392.7 | 185.7 |
+| GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 395.3 | 373.9 / 390.0 | 193.1 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.7 | 40.5 | 150.5 | 147.3 | 212.7 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 576.4 | 567.9 / 567.9 | 208.7 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 1 | Vesperforge | 746.8 | 19.0 (19.0) | 1,345.5 | 1,338.8 | 132.7 |
+| Ling-3.2-air | SafeTensors (`FP8`) | 1M | 4 | Vesperforge | 652.0 | 28.1 (28.1) | 6,151.6 | 6,133.6 / 6,133.6 | 152.2 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 1M | 1 | Vesperforge | 980.3 | 6.7 (6.7) | 1,038.9 | 1,019.9 | 58.2 |
+| Inkling-2-Mini | SafeTensors (`NVFP4`/`MXFP8`) | 200K | 4 | Vesperforge | 2,804.1 | 51.0 (51.0) | 294.9 | 284.9 / 284.9 | 47.5 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 870.6 | 39.9 (40.0) | 233.5 | 230.2 | 30.4 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 237.3 | 232.5 | 34.0 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 314.6 | 310.0 | 71.7 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | `SGLang-MLX` | 815.5 | 29.4 | 250.1 | 245.7 | 58.1 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | Vesperforge | 839.4 | 43.1 | 1,019.7 | 1,007.8 / 1,007.8 | 75.4 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | oMLX | 833.1 | 5.2 (21.9) | 1,028.8 | 931.2 / 1,015.3 | 105.6 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | `vllm-metal 0.34.0` | 548.1 | 0.4 (1.6) | 1,548.7 | 397.5 / 1,543.5 | 97.8 |
+| Qwen3.8-27B | SafeTensors | 200K | 4 | `SGLang-MLX` | n/a | n/a | n/a | n/a | >218 (aborted) |
 
 ### Apple M5 Max (64 GiB): language models
 
@@ -186,43 +199,43 @@ On 64 GiB unified memory (`52 GiB` safety guard), automatic `F_NOCACHE` disk
 streaming saves `7.5` to `13.5 GiB` against oMLX default (up to `14.2 GiB` vs
 oMLX Lightning).
 
-| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | Memory GiB |
-| --- | --- | --- | --: | --- | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 3,269.4 | 104.0 | 35.3 |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX | 5,162.8 | 96.7 | 45.3 |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX Lightning | 4,914.6 | 91.9 | 45.3 |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | Vesperforge | 3,843.1 | 229.2 | 41.1 |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX | 5,443.4 | 46.7 | 52.0 |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX Lightning | n/a | n/a | >52 (aborted) |
-| Qwen4-35B-A3B | GGUF | 128K | 1 | Vesperforge | 4,374.8 | 69.5 | 34.0 |
-| Qwen4-35B-A3B | GGUF | 128K | 4 | Vesperforge | 4,497.5 | 105.1 (128.8) | 41.8 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 482.4 | 18.1 | 28.2 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 486.0 | 16.9 | 31.3 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 679.8 | 40.1 | 32.8 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX | 670.8 | 9.2 | 42.9 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`exact`) | 916.9 | 1.7 | 51.4 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`fast`) | n/a | n/a | stopped at 51.4 |
+| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
+| --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 3,269.4 | 104.0 | 81.4 | 80.2 | 35.3 |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX | 5,162.8 | 96.7 | 52.1 | 50.8 | 45.3 |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX Lightning | 4,914.6 | 91.9 | 54.7 | 53.3 | 45.3 |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | Vesperforge | 3,843.1 | 229.2 | 138.6 | 136.4 / 136.4 | 41.1 |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX | 5,443.4 | 46.7 (87.6) | n/a | n/a / 96.3 | 52.0 |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX Lightning | n/a | n/a | n/a | n/a | >52 (aborted) |
+| Qwen4-35B-A3B | GGUF | 128K | 1 | Vesperforge | 4,374.8 | 69.5 | 31.8 | 30.0 | 34.0 |
+| Qwen4-35B-A3B | GGUF | 128K | 4 | Vesperforge | 4,497.5 | 105.1 | n/a | n/a / 116.7 | 41.8 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 482.4 | 18.1 | 421.6 | 414.6 | 28.2 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 486.0 | 16.9 | 419.0 | 411.5 | 31.3 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 679.8 | 40.1 | 398.3 | 385.6 / 385.6 | 32.8 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX | 670.8 | 9.2 (13.8) | n/a | n/a / 390.8 | 42.9 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`exact`) | 916.9 | 1.7 | n/a | n/a / 286.1 | 51.4 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | `inferd 0.7.0` (`fast`) | n/a | n/a | n/a | n/a | stopped at 51.4 |
 
 ### Apple M5 Pro (64 GiB): language models
 
-| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | Memory GiB |
-| --- | --- | --- | --: | --- | --: | --: | --: |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 1,766.3 | 76.8 | 40.2 |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX `0.8.5` | 1,748.0 | 55.1 | 47.7 |
-| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX Lightning `0.8.5` | 1,642.7 | 39.0 | 48.3 |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | Vesperforge | 2,100.0 | 81.0 (105.7) | 41.9 |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX `0.8.5` | n/a | n/a | >52 (aborted) |
-| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX Lightning `0.8.5` | n/a | n/a | >52 (aborted) |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | Vesperforge | 1,973.8 | 49.4 | 37.1 |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | `llama.cpp b13077` | 744.9 | 38.6 | 36.7 |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | Vesperforge | 2,130.4 | 80.7 (111.8) | 42.5 |
-| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | `llama.cpp b13077` | 801.3 | 0.9 | 44.3 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 199.8 | 8.7 | 29.7 |
-| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX `0.8.5` | 207.5 | 8.5 | 32.2 |
-| Qwen3.8-27B | GGUF (`Q4_0`) | 200K | 1 | Vesperforge | 205.8 | 11.5 | 32.3 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 314.9 | 16.6 | 35.4 |
-| Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX `0.8.5` | 302.5 | 6.0 (24.5) | 38.4 |
-| Qwen3.8-27B | GGUF (`Q4_0`) | 64K | 4 | Vesperforge | 325.0 | 18.3 | 40.1 |
+| Model | Format | Ctx | W | Runtime | Prefill tok/s | TG tok/s | E2E s | TTFT s | Memory GiB |
+| --- | --- | --- | --: | --- | --: | --: | --: | --: | --: |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | Vesperforge | 1,766.3 | 76.8 (78.0) | 159.5 | 157.9 | 40.2 |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX `0.8.5` | 1,748.0 | 55.1 | 161.8 | 159.5 | 47.7 |
+| Qwen4-35B-A3B | SafeTensors | 256K | 1 | oMLX Lightning `0.8.5` | 1,642.7 | 39.0 | 173.0 | 169.7 | 48.3 |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | Vesperforge | 2,100.0 | 81.0 (105.7) | n/a | n/a / 267.8 | 41.9 |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX `0.8.5` | n/a | n/a | n/a | n/a | >52 (aborted) |
+| Qwen4-35B-A3B | SafeTensors | 128K | 4 | oMLX Lightning `0.8.5` | n/a | n/a | n/a | n/a | >52 (aborted) |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | Vesperforge | 1,973.8 | 49.4 (50.1) | 143.8 | 141.2 | 37.1 |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 256K | 1 | `llama.cpp b13077` | 744.9 | 38.6 | 377.5 | 374.2 | 36.7 |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | Vesperforge | 2,130.4 | 80.7 (111.8) | n/a | n/a / 263.9 | 42.5 |
+| Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | `llama.cpp b13077` | 801.3 | 0.9 | n/a | n/a / 701.6 | 44.3 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 199.8 | 8.7 | 1,113.1 | 1,098.5 | 29.7 |
+| Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX `0.8.5` | 207.5 | 8.5 | 1,072.4 | 1,057.7 | 32.2 |
+| Qwen3.8-27B | GGUF (`Q4_0`) | 200K | 1 | Vesperforge | 205.8 | 11.5 | 1,051.5 | 1,040.5 | 32.3 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 314.9 | 16.6 (16.6) | 895.6 | 865.0 / 865.0 | 35.4 |
+| Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX `0.8.5` | 302.5 | 6.0 (24.5) | 910.3 | 825.6 / 900.3 | 38.4 |
+| Qwen3.8-27B | GGUF (`Q4_0`) | 64K | 4 | Vesperforge | 325.0 | 18.3 (18.3) | 865.8 | 838.1 / 838.1 | 40.1 |
 
 ### Image generation (M5 Ultra, M5 Max and M5 Pro)
 
@@ -273,8 +286,8 @@ no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
 speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
 native 3-layer DSpark speculative drafter (`0 ULP` verification). `Ling-3.2-air`
 runs the native block-`FP8` SafeTensors checkpoint (`120.4 GiB`) with its native
-`NextN` speculative head at `W=1` (hitting `2,011.5 / 54.8 tok/s` at `200K W=1`
-and `1,885.1 / 78.6 tok/s` at `200K W=4` in `126.7` to `127.3 GiB`). `Inkling-2-Mini`
+`NextN` speculative head at `W=1` (hitting `2,011.5 / 54.4 tok/s` at `200K W=1`
+and `1,885.1 / 78.0 tok/s` at `200K W=4` in `126.7` to `127.3 GiB`). `Inkling-2-Mini`
 runs the native `NVFP4`/`MXFP8` SafeTensors checkpoint (`18.3 GiB`) with its native
 3-layer DSpark speculative head at `W=1`. `Qwen3.8-27B`
 SafeTensors rows run a 4-bit MLX checkpoint, and its GGUF rows run the Unsloth
