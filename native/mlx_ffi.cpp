@@ -1,5 +1,6 @@
 #include "moss_cache_limit.hpp"
 #include "quant_repack.hpp"
+#include "stream_sync.hpp"
 
 #include <mlx/backend/metal/device.h>
 #include <mlx/config.h>
@@ -94,16 +95,7 @@ extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous
 
 extern "C" bool vf_device_sync_all_streams() noexcept {
     try {
-        for (const auto& stream : mlx::core::get_streams()) {
-            try {
-                mlx::core::synchronize(stream);
-            } catch (const std::exception& e) {
-                if (std::string_view(e.what()).find("in current thread") == std::string_view::npos) {
-                    return false;
-                }
-            }
-        }
-        mlx::core::synchronize();
+        vf::sync_current_thread_streams();
         return true;
     } catch (...) {
         return false;

@@ -6963,6 +6963,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn table_eviction_ignores_foreign_thread_streams() {
+        use std::sync::{Arc, Barrier};
+        let checkpoint = TableCheckpoint::new("evict-foreign-stream");
+        let model = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+
+        let foreign_ready = Arc::new(Barrier::new(2));
+        let release_foreign = Arc::new(Barrier::new(2));
+        let ready = Arc::clone(&foreign_ready);
+        let release = Arc::clone(&release_foreign);
+        let worker = std::thread::spawn(move || {
+            let foreign_checkpoint = TableCheckpoint::new("evict-foreign-worker");
+            let _foreign_model = ple_stream_model(&foreign_checkpoint, foreign_checkpoint.pin(), false);
+            ready.wait();
+            release.wait();
+        });
+
+        foreign_ready.wait();
+        let evicted = model.evict_resident_tables_bytes().unwrap();
+        release_foreign.wait();
+        worker.join().unwrap();
+
+        assert_eq!(evicted, checkpoint.bytes);
+        assert_eq!(model.resident_table_bytes(), 0);
+
+        let after_exit = ple_stream_model(&checkpoint, checkpoint.pin(), false);
+        assert_eq!(after_exit.evict_resident_tables_bytes().unwrap(), checkpoint.bytes);
+        assert_eq!(after_exit.resident_table_bytes(), 0);
+    }
+
     fn overwrite_last_byte(path: &Path) {
         use std::os::unix::fs::FileExt;
         let file = fs::File::options().write(true).open(path).unwrap();

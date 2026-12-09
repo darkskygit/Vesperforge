@@ -41,6 +41,7 @@
 #include "session_snapshot.hpp"
 #include "plan_compare.hpp"
 #include "pinned_fd_reader.hpp"
+#include "stream_sync.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1108,10 +1109,7 @@ thread_local SampledReadout sampled_readout_storage{};
 thread_local std::vector<uint32_t> sampled_readout_mask;
 
 void sync_all_streams() {
-    for (const auto& stream : mx::get_streams()) {
-        mx::synchronize(stream);
-    }
-    mx::synchronize();
+    vf::sync_current_thread_streams();
 }
 
 template <class Eval>
