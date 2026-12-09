@@ -360,6 +360,7 @@ void fold_mtp_prefix(const BailingModel& model, BailingSession& session, const A
 
 uint64_t BailingModel::weight_bytes() const {
     uint64_t total = word_embeddings.nbytes() + final_norm.nbytes() + lm_head.nbytes();
+    if (draft_lm_head) total += draft_lm_head->nbytes();
     for (const auto& layer : layers) {
         total += layer.nbytes();
     }
@@ -521,8 +522,9 @@ MtpDraftResult forward_mtp_draft(const BailingModel& model,
     if (!model.mtp) {
         throw std::invalid_argument("model has no NextN MTP layer");
     }
+    const auto& draft_head = model.draft_lm_head ? *model.draft_lm_head : model.lm_head;
     return mtp_draft_step(
-        model.word_embeddings, model.lm_head, *model.mtp,
+        model.word_embeddings, draft_head, *model.mtp,
         session.mla_kv(model.config.num_hidden_layers),
         trunk_hidden, token_id, position, model.config);
 }
@@ -588,16 +590,15 @@ MtpVerifyResult forward_mtp_verify(const BailingModel& model,
 
     Array h_norm = rms_norm(h, model.final_norm, cfg.rms_norm_eps);
     Array logits = linear_project(h_norm, model.lm_head, true, mx::float32);
-    Array argmax_arr = mx::argmax(logits, -1);
-    auto finite = mx::all(mx::isfinite(logits));
-    mx::eval({logits, argmax_arr, finite});
-    if (!finite.item<bool>()) throw std::runtime_error("non-finite Bailing verification logits");
+    auto readout = mtp_logit_readout(logits);
+    mx::eval(readout);
 
     MtpVerifyResult res;
-    res.argmax.resize(static_cast<size_t>(seq_len));
-    const uint32_t* arg_ptr = argmax_arr.data<uint32_t>();
+    res.argmax.reserve(static_cast<size_t>(seq_len));
+    const auto* summary = readout.data<uint32_t>();
     for (int i = 0; i < seq_len; ++i) {
-        res.argmax[static_cast<size_t>(i)] = static_cast<int32_t>(arg_ptr[i]);
+        if (!summary[i * 2 + 1]) throw std::runtime_error("non-finite Bailing verification logits");
+        res.argmax.push_back(static_cast<int32_t>(summary[i * 2]));
     }
 
     int accepted = 0;

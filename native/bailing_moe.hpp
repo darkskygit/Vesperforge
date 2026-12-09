@@ -56,6 +56,7 @@ struct MoeLayerWeights {
     // Independent shared expert (never merged as expert #513).
     LinearWeight shared_gate;
     LinearWeight shared_up;
+    LinearWeight shared_gate_up;
     LinearWeight shared_down;
 
     MoeLayerWeights() : expert_bias(Array(0.0f)) {}
@@ -63,7 +64,7 @@ struct MoeLayerWeights {
     size_t nbytes() const {
         return gate.nbytes() + expert_bias.nbytes() +
                gate_bank.nbytes() + up_bank.nbytes() + down_bank.nbytes() +
-               shared_gate.nbytes() + shared_up.nbytes() + shared_down.nbytes();
+               shared_gate.nbytes() + shared_up.nbytes() + shared_gate_up.nbytes() + shared_down.nbytes();
     }
 };
 
@@ -80,18 +81,15 @@ struct RouterOutput {
 // 4. Keep topk_group groups, mask out all other experts, pick top_k experts by biased s
 // 5. Gather UNBIASED p at selected expert_ids and normalize:
 //    weights = p_sel * routed_scaling_factor / (sum(p_sel) + 1e-20)
-inline RouterOutput alf_lb_route(const Array& x, const LinearWeight& gate,
-                                 const Array& expert_bias,
-                                 const BailingV3Config& config,
-                                 bool exact_lanes = true) {
-    const int m_rows = x.shape(0);
+inline RouterOutput alf_lb_route_ref(const Array& logits, const Array& expert_bias,
+                                     const BailingV3Config& config) {
+    const int m_rows = logits.shape(0);
     const int num_experts = config.num_experts;
     const int n_group = config.n_group;
     const int group_size = num_experts / n_group;
     const int topk_group = config.topk_group;
     const int top_k = config.top_k;
 
-    Array logits = linear_project(x, gate, exact_lanes, mx::float32);  // [M, E]
     Array p = mx::sigmoid(logits);                                     // [M, E] unbiased
     Array bias_f = mx::reshape(mx::astype(expert_bias, mx::float32), {1, num_experts});
     Array s = p + bias_f;                                              // [M, E] biased
@@ -127,6 +125,98 @@ inline RouterOutput alf_lb_route(const Array& x, const LinearWeight& gate,
     Array weights = p_sel * Array(config.routed_scaling_factor) / denom;
 
     return {expert_ids, weights, p};
+}
+
+inline RouterOutput alf_lb_route_metal(const Array& logits, const Array& expert_bias,
+                                       float route_scale) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_alf_lb_route", {"logits", "bias", "route_scale"}, {"ids", "weights", "p"},
+        R"metal(
+        const int row = int(threadgroup_position_in_grid.x);
+        const uint lane = thread_index_in_simdgroup;
+        threadgroup float biased[512];
+        threadgroup float probs[512];
+        threadgroup float group_scores[8];
+        threadgroup float selected[8];
+        const size_t base = size_t(row) * 512;
+        for (uint e = lane; e < 512; e += 32) {
+            const float prob = vf_bailing_sigmoid_f32(logits[base + e]);
+            p[base + e] = prob;
+            probs[e] = prob;
+            biased[e] = vf_bailing_router_score(prob + float(bias[e]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane < 8) {
+            float first = -INFINITY;
+            float second = -INFINITY;
+            for (uint j = 0; j < 64; ++j) {
+                const float value = biased[lane * 64 + j];
+                second = max(second, min(first, value));
+                first = max(first, value);
+            }
+            group_scores[lane] = vf_bailing_router_score(first + second);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint groups = 0;
+        for (int k = 0; k < 4; ++k) {
+            const bool eligible = lane < 8 && (groups & (1u << lane)) == 0;
+            const float score = eligible ? group_scores[lane] : -INFINITY;
+            const float best = simd_max(score);
+            const uint winner = simd_min(eligible && score == best ? lane : 32u);
+            if (winner < 8) groups |= 1u << winner;
+        }
+
+        uint used = 0;
+        for (uint k = 0; k < 8; ++k) {
+            uint best_id = 512;
+            float best_score = -INFINITY;
+            for (uint e = lane; e < 512; e += 32) {
+                if ((groups & (1u << (e / 64))) == 0 || (used & (1u << (e / 32)))) continue;
+                const float score = biased[e];
+                if (score > best_score || (score == best_score && e < best_id)) {
+                    best_score = score;
+                    best_id = e;
+                }
+            }
+            const float best = simd_max(best_score);
+            const uint winner = simd_min(best_score == best ? best_id : 512u);
+            if (best_id == winner && winner < 512) {
+                ids[size_t(row) * 8 + k] = winner;
+                selected[k] = probs[winner];
+                used |= 1u << (winner / 32);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (lane < 8) {
+            float sum = 0.0f;
+            for (uint k = 0; k < 8; ++k) sum += selected[k];
+            weights[size_t(row) * 8 + lane] = (selected[lane] * route_scale) / (sum + 1e-20f);
+        }
+        )metal", std::string(bailing_sigmoid_source) + R"metal(
+        inline float vf_bailing_router_score(float score) {
+            // Treat NaNs as the lowest score so even a poisoned row writes valid IDs.
+            return (as_type<uint>(score) & 0x7fffffffu) > 0x7f800000u ? -INFINITY : score;
+        }
+        )metal");
+    const int rows = logits.shape(0);
+    auto out = kernel({logits, expert_bias, Array(route_scale)},
+                      {{rows, 8}, {rows, 8}, {rows, 512}},
+                      {mx::uint32, mx::float32, mx::float32},
+                      {rows * 32, 1, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+    return {out[0], out[1], out[2]};
+}
+
+inline RouterOutput alf_lb_route(const Array& x, const LinearWeight& gate, const Array& expert_bias,
+                                const BailingV3Config& config, bool exact_lanes = true) {
+    Array logits = linear_project(x, gate, exact_lanes, mx::float32);
+    if (mx::default_device() == mx::Device::gpu && config.num_experts == 512 &&
+        config.n_group == 8 && config.topk_group == 4 && config.top_k == 8) {
+        return alf_lb_route_metal(logits, expert_bias, config.routed_scaling_factor);
+    }
+    return alf_lb_route_ref(logits, expert_bias, config);
 }
 
 inline Array dense_mlp_forward(const Array& x, const DenseMlpWeights& w,
@@ -189,8 +279,8 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
         mx::astype(r_down, mx::float32) * mx::expand_dims(route.weights, -1), 1);
 
     // 2. Independent shared expert with its own per-layer ClipSwiGLU limit.
-    Array s_gate = linear_project(x, w.shared_gate, exact_lanes);
-    Array s_up = linear_project(x, w.shared_up, exact_lanes);
+    auto [s_gate, s_up] = project_fp8_parts(
+        x, w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up}, exact_lanes);
     Array s_act = clip_swiglu(s_gate, s_up, shared_limit);
     Array s_down = linear_project(s_act, w.shared_down, exact_lanes, mx::float32);
 

@@ -4,16 +4,17 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    os::unix::fs::FileExt,
+    io,
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
     path::{Component, Path, PathBuf},
-    ptr::NonNull,
 };
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    deepseek41_loader::{FileIdentity, PinnedShard},
+    deepseek41_loader::PinnedShard,
     mapped_safetensors::{Entry, Header},
 };
 
@@ -677,10 +678,12 @@ impl AssembledExpertBank {
 pub struct AssemblerStats {
     pub shards_opened: usize,
     pub shards_skipped_mtp: usize,
+    /// Historical field name for the number of open source shards.
     pub max_concurrent_shard_mmaps: usize,
     pub banks_emitted: usize,
     pub total_bank_bytes_emitted: u64,
     pub max_in_flight_bank_bytes: u64,
+    /// Historical field name for the largest source shard size on disk.
     pub max_shard_mmap_bytes: u64,
     pub peak_streaming_bytes: u64,
     pub peak_retained_bytes: u64,
@@ -883,84 +886,130 @@ pub fn validate_fp8_scales(
     Ok(())
 }
 
-/// RAII read-only mmap wrapper that releases the virtual mapping immediately on drop.
-struct MappedShard {
-    ptr: NonNull<u8>,
-    len: usize,
-    _file: File,
-    identity: FileIdentity,
+const SHARD_READ_CHUNK: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const SHARD_PAGE_MASK: u64 = 16 * 1024 - 1;
+#[cfg(not(target_os = "macos"))]
+const SHARD_PAGE_MASK: u64 = 0;
+
+#[cfg(target_os = "macos")]
+#[repr(align(16384))]
+struct AlignedChunk([MaybeUninit<u8>; SHARD_READ_CHUNK]);
+
+pub(crate) struct ShardReader {
+    pinned: PinnedShard,
+    #[cfg(target_os = "macos")]
+    scratch: Box<AlignedChunk>,
 }
 
-impl MappedShard {
-    fn open(path: &Path) -> Result<Self, String> {
+impl ShardReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let pinned = PinnedShard::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
-        let len = usize::try_from(pinned.identity.size)
-            .map_err(|_| format!("{} exceeds address space", path.display()))?;
-        if len == 0 {
-            return Err(format!("{} is empty", path.display()));
-        }
-        use std::os::fd::AsRawFd;
-        // SAFETY: mapping `len` read-only private bytes from a verified regular file descriptor.
-        let addr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                pinned.file.as_raw_fd(),
-                0,
-            )
-        };
-        if addr == libc::MAP_FAILED {
-            return Err(format!(
-                "mmap {}: {}",
-                path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `addr != MAP_FAILED` and `len > 0`.
-        let ptr = unsafe { NonNull::new_unchecked(addr.cast::<u8>()) };
         #[cfg(target_os = "macos")]
-        unsafe {
-            let _ = libc::madvise(addr, len, libc::MADV_SEQUENTIAL);
+        {
+            // SAFETY: The pinned descriptor stays open for the duration of the call.
+            if unsafe { libc::fcntl(pinned.file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+                return Err(format!("{}: {}", path.display(), io::Error::last_os_error()));
+            }
         }
-        let file = pinned
-            .file
-            .try_clone()
-            .map_err(|err| format!("{}: {err}", path.display()))?;
         Ok(Self {
-            ptr,
-            len,
-            _file: file,
-            identity: pinned.identity,
+            pinned,
+            #[cfg(target_os = "macos")]
+            // SAFETY: every byte in AlignedChunk is MaybeUninit and needs no initialization.
+            scratch: unsafe { Box::<AlignedChunk>::new_uninit().assume_init() },
         })
     }
 
-    fn slice(&self, range: &std::ops::Range<u64>) -> Result<&[u8], String> {
-        let start = usize::try_from(range.start).map_err(|_| "range start overflow")?;
-        let end = usize::try_from(range.end).map_err(|_| "range end overflow")?;
-        if end > self.len || start > end {
-            return Err("tensor range out of shard bounds".into());
-        }
-        // SAFETY: `self.ptr` owns a valid read-only mapping of `self.len` bytes.
-        Ok(unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(start), end - start) })
+    pub(crate) fn read(&mut self, tensor: &BailingTensor, bytes: &mut Vec<u8>) -> Result<(), String> {
+        let len = self.tensor_len(tensor)?;
+        bytes.clear();
+        bytes.try_reserve_exact(len).map_err(|err| format!("{}: {err}", tensor.name))?;
+        self.pread(tensor, &mut bytes.spare_capacity_mut()[..len])?;
+        // SAFETY: pread initialized every byte in the new length.
+        unsafe { bytes.set_len(len) };
+        Ok(())
     }
 
-    fn verify_unchanged(&self) -> Result<(), String> {
-        let current = FileIdentity::of(&self._file).map_err(|err| err.to_string())?;
-        if current != self.identity {
-            return Err("checkpoint shard changed while streaming".into());
+    fn read_into(&mut self, tensor: &BailingTensor, bytes: &mut [u8]) -> Result<(), String> {
+        if self.tensor_len(tensor)? != bytes.len() {
+            return Err(format!("unexpected bytes for {}", tensor.name));
+        }
+        // SAFETY: initialized u8s can be viewed as MaybeUninit<u8> of the same length.
+        // pread only writes bytes and leaves any bytes past a short read initialized.
+        let buffer = unsafe {
+            std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), bytes.len())
+        };
+        self.pread(tensor, buffer)
+    }
+
+    fn tensor_len(&self, tensor: &BailingTensor) -> Result<usize, String> {
+        if tensor.range.start > tensor.range.end || tensor.range.end > self.pinned.identity.size {
+            return Err(format!("tensor {} exceeds shard bounds", tensor.name));
+        }
+        usize::try_from(tensor.bytes()).map_err(|_| "tensor byte length overflow".into())
+    }
+
+    fn pread(&mut self, tensor: &BailingTensor, buffer: &mut [MaybeUninit<u8>]) -> Result<(), String> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let file = &self.pinned.file;
+        #[cfg(target_os = "macos")]
+        {
+            // APFS can bypass the cache only when both the offset and buffer are page aligned.
+            let start = tensor.range.start;
+            let end = tensor.range.end;
+            let file_len = self.pinned.identity.size;
+            let mut cursor = start & !SHARD_PAGE_MASK;
+            let aligned_end = end.checked_add(SHARD_PAGE_MASK)
+                .map_or(file_len, |n| (n & !SHARD_PAGE_MASK).min(file_len));
+            while cursor < aligned_end {
+                let count = (aligned_end - cursor).min(SHARD_READ_CHUNK as u64) as usize;
+                let chunk = &mut self.scratch.0[..count];
+                Self::pread_chunk(file, &tensor.name, cursor, chunk)?;
+                let first = start.max(cursor);
+                let last = end.min(cursor + count as u64);
+                let src = (first - cursor) as usize..(last - cursor) as usize;
+                let dst = (first - start) as usize..(last - start) as usize;
+                buffer[dst].copy_from_slice(&chunk[src]);
+                cursor += count as u64;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        for (index, chunk) in buffer.chunks_mut(SHARD_READ_CHUNK).enumerate() {
+            let offset = tensor.range.start + (index * SHARD_READ_CHUNK) as u64;
+            Self::pread_chunk(file, &tensor.name, offset, chunk)?;
         }
         Ok(())
     }
-}
 
-impl Drop for MappedShard {
-    fn drop(&mut self) {
-        // SAFETY: `self.ptr` and `self.len` came from a successful `libc::mmap` call.
-        unsafe {
-            let _ = libc::munmap(self.ptr.as_ptr().cast(), self.len);
+    fn pread_chunk(file: &File, name: &str, offset: u64, chunk: &mut [MaybeUninit<u8>]) -> Result<(), String> {
+        let mut done = 0;
+        while done < chunk.len() {
+            // Re-read the partial page after a short read to keep the offset and pointer aligned.
+            let start = done & !(SHARD_PAGE_MASK as usize);
+            let at = libc::off_t::try_from(offset + start as u64).map_err(|_| "tensor offset overflow")?;
+            // SAFETY: the slice provides the stated number of writable bytes.
+            let dst = &mut chunk[start..];
+            let n = unsafe { libc::pread(file.as_raw_fd(), dst.as_mut_ptr().cast(), dst.len(), at) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("could not read {name}: {error}"));
+            }
+            let initialized = start + n as usize;
+            if initialized <= done {
+                return Err(format!("unexpected EOF reading {name}"));
+            }
+            done = initialized;
         }
+        Ok(())
+    }
+
+    pub(crate) fn verify_unchanged(&self) -> Result<(), String> {
+        self.pinned.verify().map_err(|err| err.to_string())
     }
 }
 
@@ -1209,13 +1258,26 @@ impl BailingManifest {
         peak
     }
 
+    /// The optional full-vocabulary affine Q3-g64 draft payload, including scales and biases.
+    pub fn q3_draft_head_bytes(&self) -> Option<u64> {
+        if !self.has_mtp_weights() || !self.config.hidden_size.is_multiple_of(64) {
+            return None;
+        }
+        let head = self.tensors.get("model.lm_head.weight").or_else(|| self.tensors.get("lm_head.weight"))?;
+        if head.dtype != "BF16" || head.shape != [self.config.vocab_size, self.config.hidden_size] {
+            return None;
+        }
+        let row_bytes = (self.config.hidden_size / 64) as u64 * (24 + 4);
+        Some((self.config.vocab_size as u64).saturating_mul(row_bytes))
+    }
+
     pub fn has_mtp_weights(&self) -> bool {
         self.config.num_nextn_predict_layers > 0
     }
 
     /// Stream source shards one by one, assemble each layer's 512 dispersed 2D experts into
     /// contiguous 3D `[num_experts, out, in]` weight and scale banks, emit completed banks
-    /// immediately, and release each shard's mmap handle before opening the next shard.
+    /// immediately, and close each shard before opening the next one.
     pub fn stream_expert_banks(
         &self,
         mut on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
@@ -1270,12 +1332,13 @@ impl BailingManifest {
                 continue;
             }
             let shard_path = &self.shards[shard_idx];
-            let mapped = MappedShard::open(shard_path)?;
+            let mut shard = ShardReader::open(shard_path)?;
             stats.shards_opened += 1;
             stats.max_concurrent_shard_mmaps = stats.max_concurrent_shard_mmaps.max(1);
-            let shard_bytes = mapped.len as u64;
+            let shard_bytes = shard.pinned.identity.size;
             stats.max_shard_mmap_bytes = stats.max_shard_mmap_bytes.max(shard_bytes);
 
+            let mut bytes = Vec::new();
             for &(layer, expert_idx, proj, is_scale, tensor) in items {
                 let bank_key = (layer, proj);
                 if !staging.contains_key(&bank_key) {
@@ -1291,18 +1354,12 @@ impl BailingManifest {
                     in_flight_bytes += bank.bytes_allocated();
                     stats.max_in_flight_bank_bytes =
                         stats.max_in_flight_bank_bytes.max(in_flight_bytes);
-                    stats.peak_streaming_bytes = stats
-                        .peak_streaming_bytes
-                        .max(in_flight_bytes + shard_bytes);
-                    stats.peak_retained_bytes = stats
-                        .peak_retained_bytes
-                        .max(emitted_bytes + in_flight_bytes + shard_bytes);
                     staging.insert(bank_key, bank);
                 }
 
                 let bank = staging.get_mut(&bank_key).expect("bank staged");
-                let bytes = mapped.slice(&tensor.range)?;
                 if is_scale {
+                    shard.read(tensor, &mut bytes)?;
                     let scale_rows = bank.out_dim.div_ceil(bank.block_size[0]);
                     let scale_cols = bank.in_dim.div_ceil(bank.block_size[1]);
                     let per_expert = scale_rows * scale_cols;
@@ -1336,9 +1393,6 @@ impl BailingManifest {
                     bank.seen_scales[expert_idx] = true;
                 } else {
                     let per_expert = bank.out_dim * bank.in_dim;
-                    if bytes.len() != per_expert {
-                        return Err(format!("truncated expert weight bytes for {}", tensor.name));
-                    }
                     if bank.seen_weights[expert_idx] {
                         return Err(format!(
                             "duplicate expert weight for layer {layer} expert {expert_idx} {}",
@@ -1347,9 +1401,12 @@ impl BailingManifest {
                     }
                     let dst =
                         &mut bank.weight_fp8[expert_idx * per_expert..(expert_idx + 1) * per_expert];
-                    dst.copy_from_slice(bytes);
+                    shard.read_into(tensor, dst)?;
                     bank.seen_weights[expert_idx] = true;
                 }
+                let staged = in_flight_bytes.saturating_add(bytes.capacity() as u64);
+                stats.peak_streaming_bytes = stats.peak_streaming_bytes.max(staged);
+                stats.peak_retained_bytes = stats.peak_retained_bytes.max(emitted_bytes + staged);
 
                 bank.remaining -= 1;
                 if bank.remaining == 0 {
@@ -1372,8 +1429,7 @@ impl BailingManifest {
                     stats.total_bank_bytes_emitted += bank_bytes;
                 }
             }
-            mapped.verify_unchanged()?;
-            // `mapped` drops here, unmapping the shard before opening the next one.
+            shard.verify_unchanged()?;
         }
 
         if let Some(((layer, proj), leftover)) = staging.into_iter().next() {
@@ -1422,12 +1478,53 @@ fn validate_bailing_layer_shapes(
     Ok(())
 }
 
-/// Read an open shard tensor directly via `FileExt::read_exact_at` without retaining an mmap.
+/// Read one checkpoint tensor with positional I/O.
 pub fn read_tensor_bytes(tensor: &BailingTensor) -> Result<Vec<u8>, String> {
-    let file = File::open(&tensor.path).map_err(|err| format!("{}: {err}", tensor.path.display()))?;
-    let len = usize::try_from(tensor.bytes()).map_err(|_| "tensor byte length overflow")?;
-    let mut buf = vec![0u8; len];
-    file.read_exact_at(&mut buf, tensor.range.start)
-        .map_err(|err| format!("{}: {err}", tensor.name))?;
-    Ok(buf)
+    let mut shard = ShardReader::open(&tensor.path)?;
+    let mut bytes = Vec::new();
+    shard.read(tensor, &mut bytes)?;
+    shard.verify_unchanged()?;
+    Ok(bytes)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_reader_preserves_unaligned_ranges_across_chunks_and_rejects_short_files() {
+        let path = std::env::temp_dir().join(format!("vf-bailing-pread-{}", std::process::id()));
+        let start = 37;
+        let end = SHARD_READ_CHUNK + 119;
+        let payload: Vec<_> = (0..end + 37).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let result = (|| -> Result<(), String> {
+            let mut shard = ShardReader::open(&path)?;
+            #[cfg(target_os = "macos")]
+            assert_eq!(shard.scratch.0.as_ptr().addr() & SHARD_PAGE_MASK as usize, 0);
+            let tensor = BailingTensor {
+                name: "weights".into(),
+                shard_idx: 0,
+                path: path.clone(),
+                dtype: "U8".into(),
+                shape: vec![end - start],
+                range: start as u64..end as u64,
+            };
+            let mut received = Vec::new();
+            shard.read(&tensor, &mut received)?;
+            assert_eq!(received, &payload[start..end]);
+            let mut bank = vec![0; end - start];
+            shard.read_into(&tensor, &mut bank)?;
+            assert_eq!(bank, received);
+            File::options().write(true).open(&path).unwrap().set_len(256).unwrap();
+            let error = shard.read(&tensor, &mut received).unwrap_err();
+            assert!(error.contains("unexpected EOF"));
+            assert!(received.is_empty());
+            assert!(shard.verify_unchanged().is_err());
+            Ok(())
+        })();
+        fs::remove_file(path).unwrap();
+        result.unwrap();
+    }
 }

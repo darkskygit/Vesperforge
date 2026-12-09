@@ -47,11 +47,90 @@ struct MtpLayerWeights {
 };
 
 struct MtpDraftResult {
-    Array logits;            // [1, vocab_size] FP32
     int32_t draft_token = 0;
-
-    MtpDraftResult() : logits(Array(0.0f)) {}
 };
+
+// Each group reduces a vocabulary tile. Long rows then reduce only the tile
+// summaries. The result contains the argmax and finite flag for each row.
+inline Array mtp_logit_readout(const Array& logits) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_mtp_logit_readout", {"input", "count"}, {"result"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint tid = thread_index_in_threadgroup;
+        const uint row = threadgroup_position_in_grid.x;
+        const uint tile = threadgroup_position_in_grid.y;
+        threadgroup float maxima[8];
+        threadgroup uint indices[8];
+        threadgroup uint errors[8];
+        float best = -INFINITY;
+        uint id = UINT_MAX;
+        uint invalid = 0;
+        const uint start = tile * TILE;
+        const uint end = min(start + TILE, count);
+        for (uint i = start + tid; i < end; i += 256) {
+            float value;
+            uint index = i;
+            if constexpr (PARTIALS) {
+                const size_t src = (size_t(row) * count + i) * 3;
+                value = as_type<float>(input[src]);
+                index = input[src + 1];
+                invalid |= uint(input[src + 2]);
+            } else {
+                value = input[size_t(row) * count + i];
+                if ((as_type<uint>(value) & 0x7f800000u) == 0x7f800000u) {
+                    invalid = 1;
+                    continue;
+                }
+            }
+            if (value > best || (value == best && index < id)) {
+                best = value;
+                id = index;
+            }
+        }
+        const float maximum = simd_max(best);
+        const uint index = simd_min(best == maximum ? id : UINT_MAX);
+        const uint any_invalid = simd_max(invalid);
+        if (lane == 0) {
+            maxima[sg] = maximum;
+            indices[sg] = index;
+            errors[sg] = any_invalid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            best = lane < 8 ? maxima[lane] : -INFINITY;
+            const float top = simd_max(best);
+            const uint winner = simd_min(lane < 8 && best == top ? indices[lane] : UINT_MAX);
+            const uint bad = simd_max(lane < 8 ? errors[lane] : 0u);
+            if (lane == 0) {
+                if constexpr (FINAL) {
+                    result[row * 2] = winner;
+                    result[row * 2 + 1] = bad == 0;
+                } else {
+                    const uint tiles = threadgroups_per_grid.y;
+                    const size_t dst = (size_t(row) * tiles + tile) * 3;
+                    result[dst] = as_type<uint>(top);
+                    result[dst + 1] = winner;
+                    result[dst + 2] = bad;
+                }
+            }
+        }
+        )metal");
+    constexpr int tile_width = 2048;
+    const int rows = logits.shape(0);
+    const int width = logits.shape(1);
+    const int tiles = (width - 1) / tile_width + 1;
+    const auto reduce = [&](const Array& input, int count, int tile, int groups, bool partials, bool final) {
+        const auto shape = final ? mx::Shape{rows, 2} : mx::Shape{rows, groups, 3};
+        return kernel({input, Array(static_cast<uint32_t>(count))},
+                      {shape}, {mx::uint32}, {rows * 256, groups, 1}, {256, 1, 1},
+                      {{"TILE", tile}, {"PARTIALS", partials}, {"FINAL", final}},
+                      std::nullopt, false, {})[0];
+    };
+    auto out = reduce(logits, width, tile_width, tiles, false, tiles == 1);
+    return tiles == 1 ? out : reduce(out, tiles, tiles, 1, true, true);
+}
 
 struct MtpVerifyResult {
     int accepted_drafts = 0;
@@ -129,7 +208,7 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
 }
 
 // Run one NextN MTP draft step aligned to trunk cache_prefix at `position`.
-// Uses the MTP layer's own paged 576-dim latent KV pool and shared lm_head.
+// Uses the MTP layer's own paged latent KV pool and the selected draft head.
 inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
                                      const LinearWeight& lm_head,
                                      const MtpLayerWeights& mtp,
@@ -156,15 +235,11 @@ inline MtpDraftResult mtp_draft_step(const Array& word_embeddings,
     Array normed = rms_norm(out, mtp.final_layernorm, config.rms_norm_eps);
     Array logits = linear_project(normed, lm_head, true, mx::float32);
 
-    Array tok_arr = mx::argmax(logits, -1);
-    Array finite = mx::all(mx::isfinite(logits));
-    mx::eval({logits, tok_arr, finite});
-    if (!finite.item<bool>()) throw std::runtime_error("non-finite Bailing MTP logits");
-
-    MtpDraftResult res;
-    res.logits = logits;
-    res.draft_token = static_cast<int32_t>(tok_arr.item<uint32_t>());
-    return res;
+    auto readout = mtp_logit_readout(logits);
+    mx::eval(readout);
+    const auto* result = readout.data<uint32_t>();
+    if (!result[1]) throw std::runtime_error("non-finite Bailing MTP logits");
+    return {static_cast<int32_t>(result[0])};
 }
 
 }  // namespace vf::bailing

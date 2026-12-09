@@ -21,8 +21,9 @@ struct NativeConfig {
     size_t routed_count;
     const float* shared_limits;
     size_t shared_count;
+    uint32_t q3_draft_head;
 
-    BailingV3Config config() const {
+    BailingModel::LoadConfig config() const {
         BailingV3Config c{
             .vocab_size = vocab_size, .hidden_size = hidden_size,
             .num_hidden_layers = num_hidden_layers, .num_nextn_layers = num_nextn_layers,
@@ -42,7 +43,7 @@ struct NativeConfig {
         };
         if (routed_count) c.routed_swiglu_limits.assign(routed_limits, routed_limits + routed_count);
         if (shared_count) c.shared_swiglu_limits.assign(shared_limits, shared_limits + shared_count);
-        return c;
+        return {std::move(c), q3_draft_head != 0};
     }
 };
 
@@ -278,7 +279,56 @@ inline void load_expert_bank(BailingModel& model, int layer, int projection, int
     throw std::invalid_argument("invalid Bailing expert bank layout");
 }
 
+template <size_t N>
+void pack_fp8_parts(LinearWeight& dst, const std::array<LinearWeight*, N>& parts) {
+    const auto& first = *parts.front();
+    if (first.out_dim <= 0 || first.out_dim % 128 != 0) return;
+    std::vector<Array> weights;
+    std::vector<Array> scales;
+    for (auto* part : parts) {
+        if (part->format != WeightFormat::fp8_block_128 || part->out_dim != first.out_dim ||
+            part->in_dim != first.in_dim) return;
+        weights.push_back(part->weight);
+        scales.push_back(part->scales);
+    }
+    auto packed = LinearWeight::make_fp8_block(mx::concatenate(weights, 0), mx::concatenate(scales, 0));
+    mx::eval(packed.weight, packed.scales);
+    mx::synchronize();
+    for (auto* part : parts) *part = LinearWeight{};
+    dst = std::move(packed);
+}
+
+inline LinearWeight make_q3_draft_head(const LinearWeight& head) {
+    constexpr int group = 64;
+    constexpr int bits = 3;
+    const int rows = head.out_dim;
+    const int cols = head.in_dim;
+    const auto allocate = [rows](int width, mx::Dtype dtype) {
+        return Array(mx::allocator::malloc(size_t(rows) * width * dtype.size()), {rows, width}, dtype);
+    };
+    auto weight = allocate(cols / 32 * bits, mx::uint32);
+    auto scales = allocate(cols / group, mx::bfloat16);
+    auto biases = allocate(cols / group, mx::bfloat16);
+    // Quantize whole rows in tiles to bound scratch while keeping the full vocabulary.
+    const int tile = std::max(1, (2 * 1024 * 1024) / cols);
+    for (int row = 0; row < rows;) {
+        const int end = row + std::min(tile, rows - row);
+        auto src = mx::slice(head.weight, {row, 0}, {end, cols});
+        auto packed = mx::quantize(src, group, bits, "affine");
+        mx::eval(packed);
+        mx::synchronize();
+        for (auto [dst, index] : {std::pair{&weight, 0}, {&scales, 1}, {&biases, 2}}) {
+            const size_t row_bytes = size_t(dst->shape(1)) * dst->dtype().size();
+            std::memcpy(dst->data<uint8_t>() + size_t(row) * row_bytes,
+                        packed[index].data<uint8_t>(), packed[index].nbytes());
+        }
+        row = end;
+    }
+    return LinearWeight::make_affine(weight, scales, biases, bits, group);
+}
+
 inline void finish_weights(BailingModel& model, int shared_size) {
+    if (model.weights_finished) return;
     model.validate();
     const auto require = [](std::string_view name, const auto& value, const mx::Shape& shape) {
         if (storage(value).shape() != shape) {
@@ -295,6 +345,26 @@ inline void finish_weights(BailingModel& model, int shared_size) {
             }
         }
     }
+    for (auto& layer : model.layers) {
+        if (layer.kda) {
+            auto& w = *layer.kda;
+            pack_fp8_parts(w.qkvfg_proj, std::array{&w.q_proj, &w.k_proj, &w.v_proj, &w.f_proj, &w.g_proj});
+        }
+        if (layer.moe) {
+            auto& w = *layer.moe;
+            pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
+        }
+    }
+    if (model.mtp) {
+        auto& w = model.mtp->moe;
+        pack_fp8_parts(w.shared_gate_up, std::array{&w.shared_gate, &w.shared_up});
+    }
+    if (model.build_q3_draft_head && model.mtp && model.lm_head.format == WeightFormat::dense &&
+        model.lm_head.weight.dtype() == mx::bfloat16 && model.lm_head.in_dim % 64 == 0) {
+        model.draft_lm_head = make_q3_draft_head(model.lm_head);
+    }
+    model.weights_finished = true;
+
 }
 
 }  // namespace vf::bailing

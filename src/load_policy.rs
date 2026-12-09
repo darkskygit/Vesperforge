@@ -1034,6 +1034,12 @@ pub fn plan_bailing_wired(
 pub fn configure_bailing_wired(
     manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
 ) -> Result<(), TextError> {
+    configure_bailing_wired_bytes(manifest, streams, q8, requested).map(|_| ())
+}
+
+pub(crate) fn configure_bailing_wired_bytes(
+    manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
+) -> Result<u64, TextError> {
     let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
     let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
@@ -1064,10 +1070,48 @@ pub fn configure_bailing_wired(
     let bytes = admitted(limits).ok_or_else(unavailable)?;
     let mut previous = 0;
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
-        Ok(())
+        Ok(bytes)
     } else {
         Err(TextError::other("MLX rejected the Bailing wired limit".into()))
     }
+}
+
+/// Optional weights and their admission cap for a Bailing load.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BailingLoadOptions {
+    pub allow_draft_head: bool,
+    pub policy_cap_bytes: Option<u64>,
+}
+
+pub(crate) fn bailing_mtp_draft_head_admitted(
+    manifest: &crate::bailing_loader::BailingManifest,
+    streams: usize,
+    q8: bool,
+    options: BailingLoadOptions,
+) -> bool {
+    // VESPERFORGE_BAILING_Q3_DRAFT_HEAD=0 selects the BF16 control.
+    if streams != 1 || !options.allow_draft_head
+        || std::env::var_os("VESPERFORGE_BAILING_Q3_DRAFT_HEAD").is_some_and(|mode| mode == "0")
+    {
+        return false;
+    }
+    let Some(draft) = manifest.q3_draft_head_bytes() else {
+        return false;
+    };
+    let Some((metal_used, _)) = crate::bench_memory::live_metal_headroom() else {
+        return false;
+    };
+    let Some(limits) = crate::bench_memory::wired_limits() else {
+        return false;
+    };
+    let resident = manifest.resident_bytes();
+    let (lane, _) = bailing_lane_memory(&manifest.config, true, q8);
+    let scratch = 64 * 1024 * 1024;
+    let projected = resident.saturating_add(lane).saturating_add(draft).saturating_add(scratch);
+    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    projected <= static_wired_cap(limits).saturating_sub(metal_used)
+        && manifest.load_peak_bytes() <= limits[1].saturating_sub(host_reserve)
+        && bailing_wired_bytes(projected, limits, options.policy_cap_bytes).is_some()
 }
 
 /// Non-blocking wired budget selection for `path` using a single live headroom sample.

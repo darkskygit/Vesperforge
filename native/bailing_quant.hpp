@@ -9,12 +9,14 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vf::bailing {
@@ -23,6 +25,13 @@ namespace mx = mlx::core;
 using Array = mx::array;
 
 inline constexpr int kFp8BlockSize = 128;
+
+inline constexpr char bailing_sigmoid_source[] = R"metal(
+inline float vf_bailing_sigmoid_f32(float x) {
+    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : (1.0f - y);
+}
+)metal";
 
 inline constexpr char fp8_decode_source[] = R"metal(
         inline float decode_e4m3_f(uint8_t b) {
@@ -231,7 +240,7 @@ inline const std::string fp8_projection_header = std::string(fp8_decode_source) 
 // across input rows without changing any one row's reduction.
 inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
                                     const Array& scale_inv,
-                                    mx::Dtype out_dtype = mx::bfloat16) {
+                                    mx::Dtype out_dtype = mx::bfloat16, int parts = 1) {
     static const auto kernel = vf::metal_kernel(
         "vf_bailing_fp8_block_linear", {"x", "w", "scales", "dims"}, {"y"},
         R"metal(
@@ -239,14 +248,19 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
         const int n_out = dims[1];
         const int k_in = dims[2];
         const int kb = dims[3];
+        const int width = dims[4];
         const int lid = int(thread_index_in_simdgroup);
         const int first = int(threadgroup_position_in_grid.x) * W_LANES;
         const int row = int(threadgroup_position_in_grid.y) * SG +
                         int(simdgroup_index_in_threadgroup);
-        if (row >= n_out) return;
+        const bool valid_row = row < n_out;
+        constexpr bool staged = VECTOR && W_LANES >= 4 && metal::is_same_v<T, bfloat16_t>;
+        if (!staged && !valid_row) return;
         const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
-        device const uint8_t* w_row = w + size_t(row) * k_in;
-        const size_t s_base = size_t(row / 128) * kb;
+        const int safe_row = min(row, n_out - 1);
+        device const uint8_t* w_row = w + size_t(safe_row) * k_in;
+        const size_t s_base = size_t(safe_row / 128) * kb;
+        threadgroup ushort4 tile[staged ? 2 * W_LANES * 32 : 1];
 
         float acc[W_LANES] = {};
         for (int b = 0; b < kb; ++b) {
@@ -255,13 +269,28 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
             const float scale = scales[s_base + b];
             if constexpr (VECTOR) {
                 const int k = block + lid * 4;
-                if (FULL_BLOCKS || k < end) {
+                // Double-buffer raw BF16 so adjacent blocks use different storage.
+                // A single barrier publishes this block and retires the previous one.
+                const int slot = (b & 1) * W_LANES * 32 + lid;
+                if constexpr (staged) {
+                    for (int m = int(simdgroup_index_in_threadgroup); m < count; m += SG) {
+                        if (FULL_BLOCKS || k < end) {
+                            const auto src = x + size_t(first + m) * k_in + k;
+                            tile[slot + m * 32] = ushort4(*reinterpret_cast<device const packed_ushort4*>(src));
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (valid_row && (FULL_BLOCKS || k < end)) {
                     const float4 weight = fp8_quad(w_row + k);
+                    const float s256 = scale * 256.0f;
                     #pragma unroll
                     for (int m = 0; m < W_LANES; ++m) {
                         if (m >= count) break;
-                        const float4 input = read_quad(x + size_t(first + m) * k_in + k);
-                        acc[m] += accumulate_quad(0.0f, input, weight) * (scale * 256.0f);
+                        const float4 input = staged
+                            ? as_type<float4>(uint4(tile[slot + m * 32]) << 16)
+                            : read_quad(x + size_t(first + m) * k_in + k);
+                        acc[m] += accumulate_quad(0.0f, input, weight) * s256;
                     }
                 }
             } else {
@@ -279,11 +308,17 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
                 }
             }
         }
+        if (!valid_row) return;
         #pragma unroll
         for (int m = 0; m < W_LANES; ++m) {
             if (m >= count) break;
             const float total = simd_sum(acc[m]);
-            if (lid == 0) y[size_t(first + m) * n_out + row] = static_cast<OUT_T>(total);
+            if (lid == 0) {
+                const size_t offset = PACKED
+                    ? (size_t(row / width) * m_rows + first + m) * width + row % width
+                    : size_t(first + m) * n_out + row;
+                y[offset] = static_cast<OUT_T>(total);
+            }
         }
         )metal", fp8_projection_header, true);
 
@@ -298,14 +333,17 @@ inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
         throw std::invalid_argument("FP8 scale_inv shape does not match [ceil(M/128), ceil(K/128)]");
     }
 
-    constexpr int sg = 4;
     const int lanes = std::clamp(m_rows, 1, 8);
-    const int32_t dims[] = {m_rows, n_out, k_in, kb};
-    return kernel({x, w_u8, scale_inv, Array(dims, {4}, mx::int32)}, {{m_rows, n_out}}, {out_dtype},
+    const bool vector = k_in % 4 == 0;
+    // Wider groups reuse each loaded tile across eight output rows on large projections.
+    const int sg = lanes >= 4 && vector && x.dtype() == mx::bfloat16 && n_out >= 8 * kFp8BlockSize ? 8 : 4;
+    const int32_t dims[] = {m_rows, n_out, k_in, kb, n_out / parts};
+    const auto shape = parts == 1 ? mx::Shape{m_rows, n_out} : mx::Shape{parts, m_rows, n_out / parts};
+    return kernel({x, w_u8, scale_inv, Array(dims, {5}, mx::int32)}, {shape}, {out_dtype},
                   {32 * ((m_rows + lanes - 1) / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
                   {{"T", x.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"W_LANES", lanes},
-                   {"VECTOR", k_in % 4 == 0}, {"FULL_BLOCKS", k_in % 128 == 0},
-                   {"FULL_ROWS", m_rows % lanes == 0}}, std::nullopt, false, {})[0];
+                   {"VECTOR", vector}, {"FULL_BLOCKS", k_in % 128 == 0},
+                   {"FULL_ROWS", m_rows % lanes == 0}, {"PACKED", parts != 1 && m_rows > 1}}, std::nullopt, false, {})[0];
 }
 
 inline constexpr int fp8_max_bucket_experts = 2048;
@@ -865,6 +903,7 @@ struct LinearWeight {
     }
 
     size_t nbytes() const {
+        if (out_dim == 0) return 0;
         if (format == WeightFormat::dense) {
             return weight.nbytes();
         }
@@ -983,6 +1022,40 @@ inline Array linear_project(const Array& x, const LinearWeight& w,
     Array wf_t = mx::transpose(mx::astype(w.weight, mx::float32));
     Array y = mx::matmul(xf, wf_t);
     return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
+}
+
+// All matrix rows in the packed weight retain their original 128-row scale block.
+template <size_t N>
+std::array<Array, N> project_fp8_parts(const Array& x, const LinearWeight& packed,
+                                       const std::array<const LinearWeight*, N>& parts,
+                                       bool exact_lanes) {
+    if (packed.out_dim == 0) {
+        return [&]<size_t... I>(std::index_sequence<I...>) {
+            return std::array{linear_project(x, *parts[I], exact_lanes)...};
+        }(std::make_index_sequence<N>{});
+    }
+    const int width = packed.out_dim / static_cast<int>(N);
+    if (!exact_lanes && x.shape(0) >= 16 && mx::default_device() == mx::Device::gpu &&
+        size_t(width) * packed.in_dim * sizeof(uint16_t) <= fp8_prefill_budget) {
+        // Preserve each original MLX matmul shape and prefill allocation budget.
+        const auto project = [&](int part) {
+            const int start = part * width;
+            const int end = start + width;
+            auto w = mx::slice(packed.weight, {start, 0}, {end, packed.in_dim});
+            auto scale = mx::slice(packed.scales, {start / 128, 0},
+                                   {end / 128, packed.scales.shape(1)});
+            return linear_project(x, LinearWeight::make_fp8_block(w, scale), false);
+        };
+        return [&]<size_t... I>(std::index_sequence<I...>) {
+            return std::array{project(static_cast<int>(I))...};
+        }(std::make_index_sequence<N>{});
+    }
+    const auto out = fp8_block_linear_metal(x, packed.weight, packed.scales, mx::bfloat16,
+                                           static_cast<int>(N));
+    return [&]<size_t... I>(std::index_sequence<I...>) {
+        return std::array{mx::squeeze(mx::slice(out, {static_cast<int>(I), 0, 0},
+                                                  {static_cast<int>(I) + 1, x.shape(0), width}), 0)...};
+    }(std::make_index_sequence<N>{});
 }
 
 // Contiguous 3D expert weight bank [num_experts, out_dim, in_dim].

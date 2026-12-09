@@ -3,7 +3,7 @@
 //   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_bailing_quant.cpp \
 //   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing_quant
 
-#include "bailing_moe.hpp"
+#include "bailing_load.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -84,6 +84,60 @@ void exact_rows(const Array& x, Project project, const char* name) {
         }
     }
     std::cout << "PASS " << name << " M=2..8 0 ULP\n";
+}
+
+template <size_t N>
+void packed_projection_parity(int width, const char* name) {
+    constexpr int k = 2560;
+    std::array<LinearWeight, N> parts;
+    std::array<const LinearWeight*, N> originals;
+    std::array<LinearWeight*, N> sources;
+    for (size_t i = 0; i < N; ++i) {
+        parts[i] = LinearWeight::make_fp8_block(fp8({width, k}, 201 + i),
+                                               scales({width / 128, k / 128}, 101 + i));
+        mx::eval(parts[i].weight, parts[i].scales);
+        originals[i] = &parts[i];
+    }
+    auto unpacked = parts;
+    size_t original_bytes = 0;
+    for (size_t i = 0; i < N; ++i) {
+        sources[i] = &parts[i];
+        original_bytes += parts[i].nbytes();
+    }
+    mx::synchronize();
+    const size_t resident = mx::get_active_memory();
+    mx::reset_peak_memory();
+    LinearWeight packed;
+    pack_fp8_parts(packed, sources);
+    const size_t peak_bytes = mx::get_peak_memory() - resident;
+    check(peak_bytes < 64 * 1024 * 1024, "one layer packs with under 64 MiB of extra active memory");
+    check(packed.out_dim == static_cast<int>(N) * width, "packed output width");
+    check(packed.nbytes() == original_bytes, "packing preserves total resident bytes");
+    for (auto* part : sources) check(part->nbytes() == 0, "packing releases source weights");
+
+    auto x = bf16({8, k}, 301);
+    for (int m = 1; m <= 8; ++m) {
+        auto input = rows(x, 0, m);
+        auto results = project_fp8_parts(input, packed, originals, true);
+        for (size_t i = 0; i < N; ++i) {
+            check(results[i].flags().row_contiguous, "packed output slice has contiguous rows");
+            check(bits_equal(results[i], linear_project(input, unpacked[i])), name);
+        }
+        if constexpr (N == 2) {
+            check(bits_equal(clip_swiglu(results[0], results[1], 0.65f),
+                             clip_swiglu(linear_project(input, unpacked[0]),
+                                         linear_project(input, unpacked[1]), 0.65f)),
+                  "packed shared projection preserves ClipSwiGLU");
+        }
+    }
+    auto prefill = bf16({16, k}, 302);
+    auto prefill_parts = project_fp8_parts(prefill, packed, originals, false);
+    for (size_t i = 0; i < N; ++i) {
+        check(bits_equal(prefill_parts[i], linear_project(prefill, unpacked[i], false)),
+              "packed checkpoint preserves the original MLX prefill result");
+    }
+    std::cout << "PASS " << name << " M=1..8 0 ULP, packing peak "
+              << peak_bytes / (1024.0 * 1024.0) << " MiB\n";
 }
 
 void decode() {
@@ -437,6 +491,8 @@ void prefill_model_shapes() {
 int main() {
     std::cout << std::unitbuf << "NAX available=" << mx::metal::is_nax_available() << "\n";
     dequant();
+    packed_projection_parity<5>(4096, "packed KDA qkvfg");
+    packed_projection_parity<2>(768, "packed shared gate/up");
     decode();
     prefill();
     packed_routes();

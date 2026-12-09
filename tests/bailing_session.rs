@@ -5,6 +5,8 @@ mod support;
 use serde_json::{Value, json};
 use std::process::Command;
 use vesperforge::{
+    bailing_loader::BailingManifest,
+    load_policy::BailingLoadOptions,
     precision::{ModelKind, Plan, PrecisionMode},
     text::{TextModel, TextSession},
 };
@@ -226,6 +228,55 @@ fn cli_nextn_matches_both_disable_switches() {
             assert_eq!(draft[key], plain[key]);
         }
     }
+}
+
+#[test]
+fn q3_draft_head_admission_controls_resident_bytes() {
+    const CHILD: &str = "VESPERFORGE_TEST_BAILING_Q3_CHILD";
+    const DRAFT_ENV: &str = "VESPERFORGE_BAILING_Q3_DRAFT_HEAD";
+    if std::env::var_os(CHILD).is_none() {
+        for mode in [None, Some("0"), Some("1")] {
+            // Isolate allocator limits and environment variables from parallel tests.
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "q3_draft_head_admission_controls_resident_bytes", "--nocapture"])
+                .env(CHILD, "1")
+                .env("VESPERFORGE_MTP", "1")
+                .env_remove(DRAFT_ENV);
+            if let Some(mode) = mode {
+                child.env(DRAFT_ENV, mode);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "mode {mode:?}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+
+    let fixture = support::session_fixture("q3-admission", false, false);
+    let path = fixture.root();
+    let manifest = BailingManifest::inspect(path, true).unwrap();
+    let trunk = manifest.resident_bytes();
+    let draft = manifest.q3_draft_head_bytes().unwrap();
+    let enabled = std::env::var_os(DRAFT_ENV).is_none_or(|mode| mode != "0");
+    let load = |streams| {
+        TextModel::load_bailing_for_context(path, streams, true, 0, None)
+            .unwrap().resident_weight_bytes()
+    };
+    assert_eq!(load(1), trunk + if enabled { draft } else { 0 });
+    assert_eq!(load(2), trunk);
+
+    let limited = TextModel::load_bailing_for_context_with_options(
+        path, 1, true, 0, None, true,
+        BailingLoadOptions { allow_draft_head: true, policy_cap_bytes: Some(trunk) },
+    ).unwrap();
+    assert_eq!(limited.resident_weight_bytes(), trunk);
+    let served = TextModel::load_bailing_for_context_admitted(path, 1, true, 0, None, false).unwrap();
+    assert_eq!(served.resident_weight_bytes(), trunk);
 }
 
 #[test]

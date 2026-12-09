@@ -8,7 +8,7 @@
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing
 //   /tmp/native_bailing
 
-#include "bailing.hpp"
+#include "bailing_load.hpp"
 
 #include <mlx/config.h>
 
@@ -361,6 +361,84 @@ void test_alf_lb_unbiased_router() {
     std::cout << "PASS test_alf_lb_unbiased_router\n";
 }
 
+void test_alf_lb_fused_parity() {
+    auto cfg = BailingV3Config::ling32_air();
+    std::mt19937 rng(304);
+    const auto compare = [&](const Array& logits, const Array& bias) {
+        auto fused = alf_lb_route_metal(logits, bias, cfg.routed_scaling_factor);
+        auto ref = alf_lb_route_ref(logits, bias, cfg);
+        check(bits_equal(fused.raw_p, ref.raw_p), "ALF-LB sigmoid 0 ULP");
+        check(bits_equal(fused.expert_ids, ref.expert_ids), "ALF-LB expert order parity");
+        check(bits_equal(fused.weights, ref.weights), "ALF-LB normalized weights 0 ULP");
+        return fused.expert_ids;
+    };
+    (void)compare(rand_f32({1024, 512}, rng, 18.0f), rand_f32({512}, rng, 0.5f));
+
+    auto zero_logits = mx::zeros({2, 512}, mx::float32);
+    std::vector<float> bias(512, 0.0f);
+    // Equal group scores force group 0 through group 3 to win. The best expert
+    // in each group ties, with two equal second-place experts from each group.
+    for (int g = 0; g < 8; ++g) {
+        bias[g * 64 + 62] = 1.0f;
+        bias[g * 64 + 63] = 1.0f;
+        bias[g * 64 + 61] = 2.0f;
+    }
+    auto ids = compare(zero_logits, Array(bias.data(), {512}, mx::float32));
+    const uint32_t expected[] = {61, 125, 189, 253, 62, 63, 126, 127};
+    mx::eval(ids);
+    check(std::equal(std::begin(expected), std::end(expected), ids.data<uint32_t>()),
+          "ALF-LB descending score and lower-index tie break");
+    auto poisoned = alf_lb_route_metal(
+        mx::full({1, 512}, std::numeric_limits<float>::quiet_NaN(), mx::float32),
+        mx::zeros({512}, mx::float32), cfg.routed_scaling_factor);
+    check(bits_equal(poisoned.expert_ids, mx::reshape(mx::arange(8, mx::uint32), {1, 8})),
+          "non-finite router rows still write valid expert IDs");
+    std::cout << "PASS test_alf_lb_fused_parity (0 ULP)\n";
+}
+
+void test_mtp_logit_readout() {
+    constexpr int vocab = 157184;
+    std::vector<float> values(2 * vocab, -17.0f);
+    values[13] = 42.0f;
+    values[vocab - 1] = 42.0f;
+    values[2 * vocab - 1] = -0.0f;
+    Array logits(values.data(), {2, vocab}, mx::float32);
+    auto summary = mtp_logit_readout(logits);
+    mx::eval(summary);
+    const uint32_t expected[] = {13, 1, vocab - 1, 1};
+    check(summary.nbytes() == 16 && std::equal(std::begin(expected), std::end(expected),
+                                               summary.data<uint32_t>()),
+          "NextN 16-byte argmax and finite flags");
+    check(bits_equal(mx::reshape(mx::slice(summary, {0, 0}, {2, 1}), {2}),
+                     mx::argmax(logits, -1)), "NextN matches MLX argmax");
+
+    values[511] = std::numeric_limits<float>::quiet_NaN();
+    values[vocab + 3] = std::numeric_limits<float>::infinity();
+    values[vocab + 4] = -std::numeric_limits<float>::infinity();
+    auto bad = mtp_logit_readout(Array(values.data(), {2, vocab}, mx::float32));
+    mx::eval(bad);
+    check(bad.data<uint32_t>()[1] == 0 && bad.data<uint32_t>()[3] == 0,
+          "NextN detects NaN and infinities");
+    std::cout << "PASS test_mtp_logit_readout (0 ULP)\n";
+}
+
+void test_q3_draft_head() {
+    std::mt19937 rng(305);
+    auto dense = LinearWeight::make_dense(rand_bf16({2101, 2560}, rng));
+    auto q3 = make_q3_draft_head(dense);
+    auto ref = mx::quantize(dense.weight, 64, 3, "affine");
+    check(bits_equal(q3.weight, ref[0]) && bits_equal(q3.scales, ref[1]) &&
+          bits_equal(q3.biases, ref[2]), "tiled Q3-g64 draft head 0 ULP vs MLX quantize");
+    auto x = rand_bf16({1, 2560}, rng);
+    auto proposal = linear_project(x, q3, true, mx::float32);
+    auto summary = mtp_logit_readout(proposal);
+    mx::eval(summary);
+    check(summary.data<uint32_t>()[1] == 1 &&
+          summary.data<uint32_t>()[0] == mx::argmax(proposal, -1).item<uint32_t>(),
+          "full-vocabulary Q3 draft agrees with stock argmax");
+    std::cout << "PASS test_q3_draft_head (0 ULP)\n";
+}
+
 void test_kda_c16_wy_and_rs_replay() {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
     auto cfg = BailingV3Config::mini_air();
@@ -599,6 +677,7 @@ void test_mtp_shifted_embeddings_and_verify_rollback() {
     auto cfg = BailingV3Config::mini_air();
     cfg.layer_group_size = 2;
     auto model = build_synth_model(cfg, 707, false);
+    model.draft_lm_head = make_q3_draft_head(model.lm_head);
     std::mt19937 rng(708);
     const int mtp_layer = cfg.num_hidden_layers;
 
@@ -873,6 +952,9 @@ int main() {
     test_fp8_tail_blocks_and_expert_banks();
     test_asymmetric_clip_swiglu();
     test_alf_lb_unbiased_router();
+    test_alf_lb_fused_parity();
+    test_mtp_logit_readout();
+    test_q3_draft_head();
     test_kda_c16_wy_and_rs_replay();
     test_mla_yarn_and_absorbed_prefill();
     test_mla_multipage_streaming_online_softmax();

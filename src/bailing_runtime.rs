@@ -1,9 +1,9 @@
 use super::*;
+use crate::load_policy::BailingLoadOptions;
 use crate::bailing_loader::{
-    BailingConfig, BailingManifest, BailingTensor, ExpertProjection, fp8_scale_name,
+    BailingConfig, BailingManifest, BailingTensor, ExpertProjection, ShardReader, fp8_scale_name,
     parse_expert_key, parse_layer_index, read_tensor_bytes,
 };
-use std::os::unix::fs::FileExt;
 
 #[repr(C)]
 struct NativeConfig {
@@ -42,6 +42,7 @@ struct NativeConfig {
     routed_count: usize,
     shared_limits: *const f32,
     shared_count: usize,
+    q3_draft_head: u32,
 }
 
 impl NativeConfig {
@@ -104,6 +105,7 @@ impl NativeConfig {
             routed_count: c.routed_swiglu_limits.len(),
             shared_limits: c.shared_swiglu_limits.as_ptr(),
             shared_count: c.shared_swiglu_limits.len(),
+            q3_draft_head: 0,
         })
     }
 }
@@ -138,7 +140,7 @@ struct HostTensor {
 }
 
 impl HostTensor {
-    fn read(tensor: &BailingTensor, file: Option<&fs::File>) -> Result<Self, String> {
+    fn read(tensor: &BailingTensor, file: Option<&mut ShardReader>) -> Result<Self, String> {
         let dtype = match tensor.dtype.as_str() {
             "BF16" => 0,
             "F32" => 1,
@@ -154,11 +156,8 @@ impl HostTensor {
             .collect::<Result<_, _>>()
             .map_err(|_| format!("invalid shape in {}", tensor.name))?;
         let data = if let Some(file) = file {
-            let bytes = usize::try_from(tensor.bytes())
-                .map_err(|_| "Bailing tensor size overflows usize")?;
-            let mut data = vec![0; bytes];
-            file.read_exact_at(&mut data, tensor.range.start)
-                .map_err(|e| format!("could not read {}: {e}", tensor.name))?;
+            let mut data = Vec::new();
+            file.read(tensor, &mut data)?;
             data
         } else {
             read_tensor_bytes(tensor)?
@@ -221,7 +220,7 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
         if tensors.is_empty() {
             continue;
         }
-        let file = fs::File::open(&manifest.shards[index]).map_err(|err| err.to_string())?;
+        let mut file = ShardReader::open(&manifest.shards[index])?;
         for (key, tensor, layer, name) in tensors {
             if let Some(packed) = name.strip_prefix("mlp.experts.") {
                 let Some(projection) = packed
@@ -233,14 +232,14 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
                     }
                     return Err(format!("unknown packed Bailing expert key {key}"));
                 };
-                let value = HostTensor::read(tensor, Some(&file))?;
+                let value = HostTensor::read(tensor, Some(&mut file))?;
                 let base = key.strip_suffix(".weight").expect("weight suffix");
-                let read = |key: String| {
+                let mut read = |key: String| {
                     let t = manifest
                         .tensors
                         .get(&key)
                         .ok_or_else(|| format!("missing {key}"))?;
-                    HostTensor::read(t, (t.shard_idx == index).then_some(&file))
+                    HostTensor::read(t, (t.shard_idx == index).then_some(&mut file))
                 };
                 let scales = read(format!("{base}.scales"))?;
                 let biases = read(format!("{base}.biases"))?;
@@ -277,12 +276,12 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
                 .map_err(|e| format!("{key}: {e}"))?;
                 continue;
             }
-            let value = HostTensor::read(tensor, Some(&file))?;
+            let value = HostTensor::read(tensor, Some(&mut file))?;
             let scale = fp8_scale_name(&manifest.tensors, key)
                 .filter(|_| value.dtype == 2)
                 .map(|name| {
                     let tensor = &manifest.tensors[&name];
-                    HostTensor::read(tensor, (tensor.shard_idx == index).then_some(&file))
+                    HostTensor::read(tensor, (tensor.shard_idx == index).then_some(&mut file))
                 })
                 .transpose()?;
             let scale_view = scale.as_ref().map(HostTensor::view);
@@ -302,6 +301,7 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
             })
             .map_err(|e| format!("{key}: {e}"))?;
         }
+        file.verify_unchanged()?;
     }
     manifest.stream_expert_banks(|bank| {
         // The native call copies directly into the resident Metal arrays.
@@ -345,7 +345,15 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
     ) -> Result<Self, TextError> {
-        Self::load_bailing_for_context_admitted(path, streams, mtp, requested, wired_limit, true)
+        Self::load_bailing_for_context_with_options(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            true,
+            BailingLoadOptions { allow_draft_head: streams == 1, policy_cap_bytes: wired_limit },
+        )
     }
 
     /// Load the Bailing checkpoint, optionally skipping direct wired-limit writes and waits
@@ -358,6 +366,31 @@ impl TextModel {
         wired_limit: Option<u64>,
         apply_wired: bool,
     ) -> Result<Self, TextError> {
+        // The caller owns the wired limit when it has admitted the checkpoint.
+        // It must also opt in to budgeting the derived head through the options API.
+        let allow_draft_head = apply_wired
+            && std::env::var_os("VESPERFORGE_BAILING_Q3_DRAFT_HEAD").is_some_and(|mode| mode == "1");
+        Self::load_bailing_for_context_with_options(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            apply_wired,
+            BailingLoadOptions { allow_draft_head, policy_cap_bytes: wired_limit },
+        )
+    }
+
+    /// Load with caller-provided admission for the optional NextN draft projection.
+    pub fn load_bailing_for_context_with_options(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+        mut options: BailingLoadOptions,
+    ) -> Result<Self, TextError> {
         let mut manifest =
             BailingManifest::inspect(path, mtp && crate::load_policy::bailing_mtp_enabled())
                 .map_err(|err| file_error(path, err))?;
@@ -367,21 +400,25 @@ impl TextModel {
             .map_err(|err| file_error(path, err))?;
         let cfg = &manifest.config;
         let kv_q8 = crate::load_policy::bailing_kv_q8();
-        let native_config = NativeConfig::new(cfg)?;
-        if apply_wired {
-            crate::load_policy::configure_bailing_wired(&manifest, streams, kv_q8, wired_limit)?;
+        let mut native_config = NativeConfig::new(cfg)?;
+        let applied = if apply_wired {
+            crate::load_policy::configure_bailing_wired_bytes(&manifest, streams, kv_q8, wired_limit)?
         } else {
             let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
                 TextError::other("Bailing checkpoint exceeds available unified memory".into())
             })?;
-            let _ = crate::load_policy::plan_bailing_wired(
+            crate::load_policy::plan_bailing_wired(
                 &manifest,
                 limits,
                 streams,
                 kv_q8,
                 wired_limit,
-            )?;
-        }
+            )?
+        };
+        options.policy_cap_bytes = Some(options.policy_cap_bytes.map_or(applied, |cap| cap.min(applied)));
+        native_config.q3_draft_head = u32::from(crate::load_policy::bailing_mtp_draft_head_admitted(
+            &manifest, streams, kv_q8, options,
+        ));
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)

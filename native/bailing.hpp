@@ -46,6 +46,14 @@ struct BailingModel {
     LinearWeight lm_head;   // [vocab_size, hidden_size] BF16
     std::vector<BailingLayerWeights> layers;
     std::optional<MtpLayerWeights> mtp;
+    std::optional<LinearWeight> draft_lm_head;
+    bool build_q3_draft_head = false;
+    bool weights_finished = false;
+
+    struct LoadConfig {
+        BailingV3Config geometry;
+        bool q3_draft_head;
+    };
 
     BailingModel() : word_embeddings(Array(0.0f)), final_norm(Array(0.0f)) {}
     explicit BailingModel(BailingV3Config cfg)
@@ -54,6 +62,10 @@ struct BailingModel {
           final_norm(Array(0.0f)) {
         config.validate();
         layers.resize(static_cast<size_t>(config.num_hidden_layers));
+    }
+
+    explicit BailingModel(LoadConfig load) : BailingModel(std::move(load.geometry)) {
+        build_q3_draft_head = load.q3_draft_head;
     }
 
     uint64_t weight_bytes() const;

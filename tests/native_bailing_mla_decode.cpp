@@ -154,6 +154,90 @@ void test_reference(LatentKvMode mode, int heads, std::mt19937& rng) {
                 mode_name(mode), heads, rows, diff);
 }
 
+void test_q8_single_buffer_dequant(std::mt19937& rng) {
+    constexpr int rows = 530;
+    constexpr int capacity = 256;
+    PagedLatentKvPool pool(latent, rope, capacity, rows, LatentKvMode::q8_0);
+    std::vector<Array> ref_c, ref_pe;
+    for (int start = 0; start < rows; start += capacity) {
+        const int count = std::min(capacity, rows - start);
+        Array c_in = mx::astype(random_array({count, latent}, rng, 1.0f), mx::bfloat16);
+        Array pe_in = mx::astype(random_array({count, rope}, rng, 1.0f), mx::bfloat16);
+        auto [q8, sc] = quantize_latent_c_kv_q8(c_in);
+        ref_c.push_back(dequantize_latent_c_kv_q8(q8, sc));
+        ref_pe.push_back(pe_in);
+        pool.append(c_in, pe_in);
+        std::vector<Array> roots;
+        pool.retain_append_roots(start, roots);
+        mx::eval(roots);
+    }
+    check(pool.q8_row_bytes() == 672, "unexpected Q8_0 packed row stride");
+    for (size_t p = 0; p < pool.page_count(); ++p) {
+        const int valid = pool.page_valid_rows(p, rows);
+        Array packed = pool.read_page_q8_packed(p, valid);
+        check(packed.ndim() == 2 && packed.shape(0) == valid && packed.shape(1) == 672 &&
+                  packed.dtype() == mx::uint8,
+              "unexpected Q8_0 packed page shape or dtype");
+        auto [got_c, got_pe] = pool.read_page(p, valid);
+        check(mx::array_equal(got_c, ref_c[p]).item<bool>(), "Q8_0 packed c_kv dequant mismatch");
+        check(mx::array_equal(got_pe, ref_pe[p]).item<bool>(), "Q8_0 packed k_pe mismatch");
+    }
+    std::puts("PASS q8_0 single-buffer packed page exact dequantization parity");
+}
+
+void test_nan_poisoned_tail_boundaries(LatentKvMode mode, std::mt19937& rng) {
+    // Poison the Metal allocator pool with NaNs before allocating KV pages and partials.
+    {
+        std::vector<Array> poison;
+        for (int i = 0; i < 8; ++i) {
+            poison.push_back(mx::full({1024, 576}, std::numeric_limits<float>::quiet_NaN(), mx::float32));
+        }
+        mx::eval(poison);
+        mx::synchronize();
+    }
+    // Exercise BK=16, BK=32, block_rows=1024, page, and 22-page batch transitions
+    // with distinct non-aliased pages across 1, 2, 17, and 49 pages.
+    constexpr int heads = 32;
+    constexpr int cap = 256;
+    const std::vector<int> page_counts = {1, 2, 17, 49};
+    for (int np : page_counts) {
+        const int length = np * cap;
+        auto pool = make_pool(length, cap, mode, rng);
+        auto qa = random_array({heads, 8, latent}, rng, 1.0f);
+        auto qp = random_array({heads, 8, rope}, rng, 1.0f);
+        std::vector<int> positions;
+        for (int p : {0, 15, 31, 63, cap - 1, length - 8, length - 2}) {
+            if (p >= 0 && p + 8 <= length) {
+                positions.push_back(p);
+            }
+        }
+        for (int pos : positions) {
+            std::vector<Array> single;
+            for (int q = 0; q < 8; ++q) {
+                auto prefix = pool;
+                prefix.truncate(pos + q + 1);
+                single.push_back(mla_decode_paged_2pass(query_slice(qa, q, 1),
+                                                        query_slice(qp, q, 1), prefix, pos + q, scale));
+            }
+            auto expected = mx::concatenate(single, 1);
+            mx::eval(expected);
+            check(mx::all(mx::isfinite(expected)).item<bool>(), "nonfinite singleton MLA output");
+            for (int width : {1, 2, 4, 8}) {
+                auto actual = mla_decode_paged_2pass(query_slice(qa, 0, width),
+                                                     query_slice(qp, 0, width), pool, pos, scale);
+                mx::eval(actual);
+                check(mx::all(mx::isfinite(actual)).item<bool>(), "nonfinite batched MLA output");
+                check(bits_equal(actual, query_slice(expected, 0, width)),
+                      std::string(mode_name(mode)) + " NaN-pool boundary mismatch pages=" +
+                          std::to_string(np) + " pos=" + std::to_string(pos) +
+                          " width=" + std::to_string(width));
+            }
+        }
+    }
+    std::printf("PASS %s NaN-poisoned pool and 1/2/17/49-page causal boundaries 0-ULP\n",
+                mode_name(mode));
+}
+
 uint64_t swap_bytes() {
     struct xsw_usage usage {};
     size_t size = sizeof(usage);
@@ -259,12 +343,14 @@ int main(int argc, char** argv) {
         }
         check(argc == 1, "usage: native_bailing_mla_decode [--bench bf16|q8_0 rows seq_q]");
         const auto swap_start = swap_bytes();
+        test_q8_single_buffer_dequant(rng);
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
-                             {0, 1, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
-            test_causal_rows(mode, 256, 64, {1790, 1791, 3583, 4094, 4095, 5119, 5375}, rng);
+                             {0, 1, 15, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
+            test_causal_rows(mode, 256, 64, {1790, 1791, 3583, 4094, 4095, 5119, 5375, 5631}, rng);
             test_causal_rows(mode, 1030, 4, {513, 514, 1029}, rng);
             test_causal_rows(mode, 1030, 32, {204, 205, 513, 514, 1029}, rng);
+            test_nan_poisoned_tail_boundaries(mode, rng);
             test_reference(mode, 32, rng);
             test_reference(mode, 64, rng);
         }

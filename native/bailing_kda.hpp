@@ -43,6 +43,7 @@ struct KdaLayerWeights {
     LinearWeight v_proj;
     LinearWeight f_proj;
     LinearWeight g_proj;
+    LinearWeight qkvfg_proj;
     LinearWeight b_proj;  // BF16 spine
     LinearWeight o_proj;  // KDA output projection is named o_proj
     Array q_conv1d;       // [H * d, 1, 4] or [H * d, 4] BF16
@@ -62,7 +63,7 @@ struct KdaLayerWeights {
 
     size_t nbytes() const {
         return q_proj.nbytes() + k_proj.nbytes() + v_proj.nbytes() +
-               f_proj.nbytes() + g_proj.nbytes() + b_proj.nbytes() + o_proj.nbytes() +
+               f_proj.nbytes() + g_proj.nbytes() + qkvfg_proj.nbytes() + b_proj.nbytes() + o_proj.nbytes() +
                q_conv1d.nbytes() + k_conv1d.nbytes() + v_conv1d.nbytes() +
                a_log.nbytes() + dt_bias.nbytes() + o_norm.nbytes();
     }
@@ -105,13 +106,6 @@ inline bool kda_metal_dim_supported(int head_dim) {
     return mx::default_device() == mx::Device::gpu &&
            head_dim > 0 && (head_dim % 32) == 0 && head_dim <= 256;
 }
-
-inline constexpr auto kBailingKdaMetalHeader = R"metal(
-inline float vf_bailing_sigmoid_f32(float x) {
-    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-    return (x < 0.0f) ? y : (1.0f - y);
-}
-)metal";
 
 // Reference per-head L2 norm: q scaled by 1 / sqrt(head_dim), k unit norm.
 inline Array kda_l2_norm_ref(const Array& x, float scale, float eps) {
@@ -418,7 +412,7 @@ inline KdaPreworkResult vf_bailing_kda_prework_metal(
             }
         }
         )metal",
-        kBailingKdaMetalHeader, true);
+        bailing_sigmoid_source, true);
 
     const int seq_len = q_raw.shape(0);
     const int proj_dim = num_heads * head_dim;
@@ -635,7 +629,7 @@ inline Array vf_bailing_kda_output_gate_metal(const Array& o_f32, const Array& g
             gated[base + col] = T(normed * g);
         }
         )metal",
-        kBailingKdaMetalHeader, true);
+        bailing_sigmoid_source, true);
 
     const int seq_len = o_f32.shape(0);
     const int elems = head_dim / 32;
@@ -698,6 +692,13 @@ inline Array kda_output_gate(const Array& o_f32, const Array& g_raw,
     return kda_output_gate_ref(o_f32, g_raw, o_norm, num_heads, head_dim, eps);
 }
 
+inline std::array<Array, 5> kda_project_inputs(const Array& x, const KdaLayerWeights& w,
+                                               bool exact_lanes) {
+    return project_fp8_parts(x, w.qkvfg_proj,
+                             std::array{&w.q_proj, &w.k_proj, &w.v_proj, &w.f_proj, &w.g_proj},
+                             exact_lanes);
+}
+
 // Forward pass for one KDA layer (updates state in place).
 // Uses the 3-launch fused Metal pipeline on GPU for supported head dimensions.
 inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
@@ -709,11 +710,7 @@ inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
     const int k_conv = config.short_conv_kernel_size;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-    Array q_raw = linear_project(x, weights.q_proj, exact_lanes);
-    Array k_raw = linear_project(x, weights.k_proj, exact_lanes);
-    Array v_raw = linear_project(x, weights.v_proj, exact_lanes);
-    Array f_raw = linear_project(x, weights.f_proj, exact_lanes);
-    Array g_raw = linear_project(x, weights.g_proj, exact_lanes);
+    auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
 
     if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
@@ -775,13 +772,13 @@ inline std::pair<Array, KdaReplayRecord> kda_layer_verify_forward(
     const int k_conv = config.short_conv_kernel_size;
     const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
+    auto [q_raw, k_raw, v_raw, f_raw, g_raw] = kda_project_inputs(x, weights, true);
     KdaReplayRecord rec;
-    rec.q_raw = linear_project(x, weights.q_proj, true);
-    rec.k_raw = linear_project(x, weights.k_proj, true);
-    rec.v_raw = linear_project(x, weights.v_proj, true);
-    rec.f_raw = linear_project(x, weights.f_proj, true);
+    rec.q_raw = std::move(q_raw);
+    rec.k_raw = std::move(k_raw);
+    rec.v_raw = std::move(v_raw);
+    rec.f_raw = std::move(f_raw);
     rec.b_raw = linear_project(x, weights.b_proj, true);
-    Array g_raw = linear_project(x, weights.g_proj, true);
 
     if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
         KdaPreworkResult pre = vf_bailing_kda_prework_metal(

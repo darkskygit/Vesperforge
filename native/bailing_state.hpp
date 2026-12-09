@@ -320,24 +320,20 @@ inline Array dequantize_latent_c_kv_q8(const Array& q8, const Array& scales) {
 struct LatentKvPage {
     // BF16 mode stores [page_rows, kv_lora_rank + qk_rope_dim] BF16.
     Array bf16_latent;
-    // Q8_0 three-plane mode stores INT8 c_kv, BF16 block-32 scales, and lossless BF16 k_pe.
-    Array c_kv_q8;
-    Array c_kv_scales;
-    Array k_pe_bf16;
+    // Q8_0 single-buffer mode packs each row as [c_kv_q8 (int8), scales (bf16), k_pe (bf16)] bytes.
+    Array q8_packed;
     int capacity_rows = 0;
+
+    static int q8_row_bytes(int kv_lora_rank, int qk_rope_dim) {
+        return kv_lora_rank + (kv_lora_rank / kQ8BlockSize) * 2 + qk_rope_dim * 2;
+    }
 
     LatentKvPage(int rows, int kv_lora_rank, int qk_rope_dim, LatentKvMode mode)
         : bf16_latent(mode == LatentKvMode::bf16
                           ? mx::zeros({rows, kv_lora_rank + qk_rope_dim}, mx::bfloat16)
                           : Array(0.0f)),
-          c_kv_q8(mode == LatentKvMode::q8_0
-                      ? mx::zeros({rows, kv_lora_rank}, mx::int8)
-                      : Array(0.0f)),
-          c_kv_scales(mode == LatentKvMode::q8_0
-                          ? mx::zeros({rows, kv_lora_rank / kQ8BlockSize}, mx::bfloat16)
-                          : Array(0.0f)),
-          k_pe_bf16(mode == LatentKvMode::q8_0
-                        ? mx::zeros({rows, qk_rope_dim}, mx::bfloat16)
+          q8_packed(mode == LatentKvMode::q8_0
+                        ? mx::zeros({rows, q8_row_bytes(kv_lora_rank, qk_rope_dim)}, mx::uint8)
                         : Array(0.0f)),
           capacity_rows(rows) {}
 };
@@ -359,6 +355,7 @@ public:
     int kv_lora_rank() const { return kv_lora_rank_; }
     int qk_rope_dim() const { return qk_rope_dim_; }
     int latent_dim() const { return kv_lora_rank_ + qk_rope_dim_; }
+    int q8_row_bytes() const { return LatentKvPage::q8_row_bytes(kv_lora_rank_, qk_rope_dim_); }
     int page_rows() const { return page_rows_; }
     int max_rows() const { return max_rows_; }
     int length() const { return length_; }
@@ -376,10 +373,7 @@ public:
         if (mode_ == LatentKvMode::bf16) {
             return cap * static_cast<size_t>(latent_dim()) * 2u;
         }
-        const size_t q8_bytes = static_cast<size_t>(kv_lora_rank_);
-        const size_t scale_bytes = static_cast<size_t>(kv_lora_rank_ / kQ8BlockSize) * 2u;
-        const size_t pe_bytes = static_cast<size_t>(qk_rope_dim_) * 2u;
-        return cap * (q8_bytes + scale_bytes + pe_bytes);
+        return cap * static_cast<size_t>(q8_row_bytes());
     }
 
     void ensure_capacity(int needed) {
@@ -424,13 +418,13 @@ public:
                     page.bf16_latent, packed, {page_off, 0}, {page_off + take, latent_dim()});
             } else {
                 auto [q8, sc] = quantize_latent_c_kv_q8(c_part);
-                page.c_kv_q8 = mx::slice_update(
-                    page.c_kv_q8, q8, {page_off, 0}, {page_off + take, kv_lora_rank_});
-                page.c_kv_scales = mx::slice_update(
-                    page.c_kv_scales, sc, {page_off, 0},
-                    {page_off + take, kv_lora_rank_ / kQ8BlockSize});
-                page.k_pe_bf16 = mx::slice_update(
-                    page.k_pe_bf16, k_part, {page_off, 0}, {page_off + take, qk_rope_dim_});
+                Array packed = mx::concatenate(
+                    {mx::view(mx::contiguous(q8), mx::uint8),
+                     mx::view(mx::contiguous(sc), mx::uint8),
+                     mx::view(mx::contiguous(k_part), mx::uint8)},
+                    -1);
+                page.q8_packed = mx::slice_update(
+                    page.q8_packed, packed, {page_off, 0}, {page_off + take, q8_row_bytes()});
             }
 
             src_off += take;
@@ -445,9 +439,7 @@ public:
             if (mode_ == LatentKvMode::bf16) {
                 out.push_back(page.bf16_latent);
             } else {
-                out.push_back(page.c_kv_q8);
-                out.push_back(page.c_kv_scales);
-                out.push_back(page.k_pe_bf16);
+                out.push_back(page.q8_packed);
             }
         }
     }
@@ -481,25 +473,25 @@ public:
             return {mx::slice(page.bf16_latent, {0, 0}, {rows, kv_lora_rank_}),
                     mx::slice(page.bf16_latent, {0, kv_lora_rank_}, {rows, latent_dim()})};
         }
-        Array q_slice = mx::slice(page.c_kv_q8, {0, 0}, {rows, kv_lora_rank_});
-        Array s_slice = mx::slice(
-            page.c_kv_scales, {0, 0}, {rows, kv_lora_rank_ / kQ8BlockSize});
-        return {dequantize_latent_c_kv_q8(q_slice, s_slice),
-                mx::slice(page.k_pe_bf16, {0, 0}, {rows, qk_rope_dim_})};
+        const int q_end = kv_lora_rank_;
+        const int s_end = q_end + (kv_lora_rank_ / kQ8BlockSize) * 2;
+        const int pe_end = s_end + qk_rope_dim_ * 2;
+        Array q_slice = mx::view(mx::contiguous(mx::slice(page.q8_packed, {0, 0}, {rows, q_end})), mx::int8);
+        Array s_slice = mx::view(mx::contiguous(mx::slice(page.q8_packed, {0, q_end}, {rows, s_end})), mx::bfloat16);
+        Array pe_slice = mx::view(mx::contiguous(mx::slice(page.q8_packed, {0, s_end}, {rows, pe_end})), mx::bfloat16);
+        return {dequantize_latent_c_kv_q8(q_slice, s_slice), pe_slice};
     }
 
-    // Read the three Q8_0 planes as row slices for direct use by Metal.
-    std::tuple<Array, Array, Array> read_page_q8_raw(size_t page_idx, int rows) const {
+    // Read the contiguous packed Q8_0 page as a row slice for direct use by Metal.
+    Array read_page_q8_packed(size_t page_idx, int rows) const {
         if (mode_ != LatentKvMode::q8_0) {
-            throw std::invalid_argument("raw latent KV planes require Q8_0 mode");
+            throw std::invalid_argument("packed Q8 latent KV requires Q8_0 mode");
         }
         const auto& page = *pages_.at(page_idx);
         if (rows < 0 || rows > page.capacity_rows) {
             throw std::out_of_range("latent KV page row count out of range");
         }
-        return {mx::slice(page.c_kv_q8, {0, 0}, {rows, kv_lora_rank_}),
-                mx::slice(page.c_kv_scales, {0, 0}, {rows, kv_lora_rank_ / kQ8BlockSize}),
-                mx::slice(page.k_pe_bf16, {0, 0}, {rows, qk_rope_dim_})};
+        return mx::slice(page.q8_packed, {0, 0}, {rows, q8_row_bytes()});
     }
 
     // Read up to `rows` (<= page_rows) from a single page as packed [rows, latent_dim] BF16.

@@ -12,9 +12,8 @@ inline bool mla_decode_paged_supported(int r_kv, int rope_dim, int page_rows) {
 
 namespace mla_decode_detail {
 
-inline constexpr int bf16_batch_pages = 16;
-inline constexpr int q8_batch_pages = 7;
-static_assert(q8_batch_pages * 3 + 4 + 3 < 31);
+inline constexpr int batch_pages = 22;
+static_assert(batch_pages + 4 + 3 < 31);
 
 inline constexpr auto register_geometry = R"metal(
     const int block = int(threadgroup_position_in_grid.z);
@@ -91,7 +90,7 @@ inline constexpr auto register_loop = R"metal(
             const float s0 = simd_sum(d0) * scale;
             const float s1 = simd_sum(d1) * scale;
             const float next = max(m, max(s0, s1));
-            const float keep = fast::exp(m - next);
+            const float keep = (m == -INFINITY) ? 0.0f : fast::exp(m - next);
             const float w0 = fast::exp(s0 - next);
             const float w1 = paired ? fast::exp(s1 - next) : 0.0f;
             m = next;
@@ -138,7 +137,7 @@ inline constexpr auto shared_loop = R"metal(
                 const float s0 = simd_sum(d0) * scale;
                 const float s1 = simd_sum(d1) * scale;
                 const float next = max(m, paired ? max(s0, s1) : s0);
-                const float keep = fast::exp(m - next);
+                const float keep = (m == -INFINITY) ? 0.0f : fast::exp(m - next);
                 const float w0 = fast::exp(s0 - next);
                 const float w1 = paired ? fast::exp(s1 - next) : 0.0f;
                 m = next;
@@ -174,37 +173,46 @@ inline constexpr auto nax_header = R"metal(
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 )metal";
 
+// 8-SG (256-thread) H=32 geometry: shares each KV block across 32 heads in one TG,
+// while multi-query batches dispatch one TG per query along grid.x for SLC reuse and
+// full GPU core occupancy at both short and 1M contexts.
 inline constexpr auto nax_geometry = R"metal(
     const int block = int(threadgroup_position_in_grid.y);
-    const int groups = dims[0] / 16;
+    const int head_groups = dims[0] / 32;
     const int group = int(threadgroup_position_in_grid.x);
-    const int head = (group % groups) * 16;
-    const int query = group / groups;
+    const int head_base = (group % head_groups) * 32;
+    const int query = group / head_groups;
+    const int heads = dims[0];
     const int queries = dims[1];
     const int block_rows = dims[2];
     const int page_rows = dims[3];
+    const int start = dims[4];
+    const int total = dims[5];
+    const int batch_start = dims[6];
     const int local_start = block * block_rows;
     const int page = local_start / page_rows;
     const int row_start = local_start % page_rows;
-    const int count = min(block_rows, min(dims[5], dims[4] + query + 1) - dims[6] - local_start);
-    const size_t partial = (size_t(block) * dims[0] + head) * queries + query;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint hg = sg >> 2;
+    const uint sg_col = sg & 3u;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tid = thread_index_in_threadgroup;
+    const int head = head_base + int(hg) * 16;
+    const int col_base = int(sg_col) * 128;
+    const int count = min(block_rows, min(total, start + query + 1) - batch_start - local_start);
+    const size_t partial = (size_t(block) * heads + head) * queries + query;
 )metal";
 
-inline constexpr auto nax_loop = R"metal(
+inline constexpr auto nax_bf16_loop = R"metal(
     constexpr int H = 16;
-    constexpr int BK = Q8 ? 16 : 32;
+    constexpr int BK = 32;
     constexpr int D = 512;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const uint lane = thread_index_in_simdgroup;
-    const int col_base = int(sg) * 128;
+    constexpr int kv_stride = 576;
 
-    // Q8 uses 21 KiB + 64 bytes of threadgroup memory and decodes each
-    // latent tile once for both products. BF16 reads the backing page directly.
-    threadgroup float scores[4][H][BK];
-    threadgroup bfloat prob_hi[H][BK];
-    threadgroup bfloat prob_lo[H][BK];
-    threadgroup float keep[H];
-    threadgroup bfloat c_q8[Q8 ? BK * D : 1];
+    // 18.125 KiB TG SRAM (scores 16 KiB + prob_hi 2 KiB + keep 128 B).
+    threadgroup float scores[2][4][H][BK];
+    threadgroup bfloat prob_hi[2][H][BK];
+    threadgroup float keep[2][H];
 
     using Extents = metal::dextents<int32_t, 2>;
     using Strides = metal::array<int32_t, 2>;
@@ -217,31 +225,29 @@ inline constexpr auto nax_loop = R"metal(
     mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
     mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
 
-    const auto split_query = [&](auto& hi, auto& lo, const device float* q, int stride, int col) {
+    const auto load_q = [&](auto& dst, const device float* q, int stride, int col) {
         #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < hi.get_capacity(); ++i) {
-            if (hi.is_valid_element(i)) {
-                const auto idx = hi.get_multidimensional_index(i);
-                const float v = q[(size_t(idx[1]) * queries + query) * stride + col + idx[0]];
-                hi[i] = bfloat(v);
-                lo[i] = bfloat(v - float(hi[i]));
+        for (uint16_t i = 0; i < dst.get_capacity(); ++i) {
+            if (dst.is_valid_element(i)) {
+                const auto idx = dst.get_multidimensional_index(i);
+                dst[i] = bfloat(q[(size_t(idx[1]) * queries + query) * stride + col + idx[0]]);
             }
         }
     };
     using Q = decltype(qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>());
-    Q q0_hi, q0_lo, q1_hi, q1_lo, qp_hi, qp_lo;
+    Q q0, q1, qp;
     if (count > 0) {
-        const auto qa = q_abs + size_t(head) * queries * D;
-        split_query(q0_hi, q0_lo, qa, D, col_base);
-        split_query(q1_hi, q1_lo, qa, D, col_base + 64);
-        if (sg == 0) {
-            split_query(qp_hi, qp_lo, q_pe + size_t(head) * queries * 64, 64, 0);
+        const auto qa_head = q_abs + size_t(head) * queries * D;
+        const auto qp_head = q_pe + size_t(head) * queries * 64;
+        load_q(q0, qa_head, D, col_base);
+        load_q(q1, qa_head, D, col_base + 64);
+        if (sg_col == 0) {
+            load_q(qp, qp_head, 64, 0);
         }
     }
 
-    ShF s_sh(&scores[sg][0][0], Extents(BK, H), Strides{1, BK});
-    ShBf hi_sh(&prob_hi[0][0], Extents(BK, H), Strides{1, BK});
-    ShBf lo_sh(&prob_lo[0][0], Extents(BK, H), Strides{1, BK});
+    ShF s_sh(&scores[hg][sg_col][0][0], Extents(BK, H), Strides{1, BK});
+    ShBf hi_sh(&prob_hi[hg][0][0], Extents(BK, H), Strides{1, BK});
     using P = decltype(hi_sh.template slice<BK, H>(0, 0));
     auto s_acc = qk_op.template get_destination_cooperative_tensor<DevBf, DevBf, float>();
     auto o0 = pv_op.template get_destination_cooperative_tensor<P, DevBf, float>();
@@ -251,75 +257,207 @@ inline constexpr auto nax_loop = R"metal(
         o0[i] = 0.0f;
         o1[i] = 0.0f;
     }
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
 
-    // One lane per head retains that head's normalizer. Each simdgroup
-    // computes probabilities for four heads and writes them for all groups.
-    float m = -INFINITY;
-    float l = 0.0f;
     for (int base = 0; base < count; base += BK) {
-        const int tile_count = min(BK, count - base);
+        const int tc = min(BK, count - base);
         const int row = row_start + base;
-        constexpr int kv_stride = Q8 ? 64 : 576;
-
-        if constexpr (Q8) {
-            // Decode one contiguous packed row at a time into the tile that
-            // both matrix products consume.
-            for (uint r = 0; r < BK; ++r) {
-                const uint c = thread_index_in_threadgroup * 4;
-                const bfloat4 v = int(r) < tile_count
-                    ? read_c_vector(row + r, c) : bfloat4(bfloat(0.0f));
-                *reinterpret_cast<threadgroup bfloat4*>(&c_q8[r * D + c]) = v;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
+        const auto ptr = (device bfloat*)kv + size_t(row) * kv_stride + col_base;
+        DevBf k0(ptr, Extents(64, tc), Strides{1, kv_stride});
+        DevBf k1(ptr + 64, Extents(64, tc), Strides{1, kv_stride});
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
             s_acc[i] = 0.0f;
         }
-        // A dynamic row extent protects the last tile at a page or causal edge.
-        const auto qk_pair = [&](auto& hi, auto& lo, auto k) {
-            qk_op.run(hi, k, s_acc);
-            qk_op.run(lo, k, s_acc);
-        };
-        if constexpr (Q8) {
-            ShBf tile(c_q8, Extents(D, BK), Strides{1, D});
-            qk_pair(q0_hi, q0_lo, tile.template slice<64, BK>(col_base, 0));
-            qk_pair(q1_hi, q1_lo, tile.template slice<64, BK>(col_base + 64, 0));
-        } else {
-            const auto ptr = (device bfloat*)kv + size_t(row) * kv_stride + col_base;
-            qk_pair(q0_hi, q0_lo, DevBf(ptr, Extents(64, tile_count), Strides{1, kv_stride}));
-            qk_pair(q1_hi, q1_lo, DevBf(ptr + 64, Extents(64, tile_count), Strides{1, kv_stride}));
-        }
-        if (sg == 0) {
-            const auto ptr = (device bfloat*)kv + size_t(row) * kv_stride + (Q8 ? 0 : D);
-            qk_pair(qp_hi, qp_lo, DevBf(ptr, Extents(64, tile_count), Strides{1, kv_stride}));
+        qk_op.run(q0, k0, s_acc);
+        qk_op.run(q1, k1, s_acc);
+        if (sg_col == 0) {
+            const auto pe_ptr = (device bfloat*)kv + size_t(row) * kv_stride + D;
+            DevBf pe(pe_ptr, Extents(64, tc), Strides{1, kv_stride});
+            qk_op.run(qp, pe, s_acc);
         }
         s_acc.store(s_sh.template slice<BK, H>(0, 0));
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
         for (uint r = 0; r < 4; ++r) {
-            const uint h = sg * 4 + r;
-            const float s = int(lane) < tile_count
-                ? ((scores[0][h][lane] + scores[1][h][lane]) +
-                   (scores[2][h][lane] + scores[3][h][lane])) * scale
+            const uint h = sg_col * 4 + r;
+            const float s = int(lane) < tc
+                ? ((scores[hg][0][h][lane] + scores[hg][1][h][lane]) +
+                   (scores[hg][2][h][lane] + scores[hg][3][h][lane])) * scale
                 : -INFINITY;
-            const float old_m = simd_broadcast(m, r);
-            const float old_l = simd_broadcast(l, r);
+            const float old_m = simd_broadcast(m_val, r);
+            const float old_l = simd_broadcast(l_val, r);
             const float next_m = max(old_m, simd_max(s));
-            const float alpha = fast::exp(old_m - next_m);
-            const float p = fast::exp(s - next_m);
+            const float alpha = (old_m == -INFINITY) ? 0.0f : fast::exp(old_m - next_m);
+            const float p = (s == -INFINITY) ? 0.0f : fast::exp(s - next_m);
             const float next_l = fma(old_l, alpha, simd_sum(p));
             if (lane == r) {
-                m = next_m;
-                l = next_l;
-                keep[h] = alpha;
+                m_val = next_m;
+                l_val = next_l;
+                keep[hg][h] = alpha;
+            }
+            prob_hi[hg][h][lane] = bfloat(p);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+            if (o0.is_valid_element(i)) {
+                const float alpha = keep[hg][o0.get_multidimensional_index(i)[1]];
+                o0[i] *= alpha;
+                o1[i] *= alpha;
+            }
+        }
+        auto p_hi = hi_sh.template slice<BK, H>(0, 0);
+        pv_op.run(p_hi, k0, o0);
+        pv_op.run(p_hi, k1, o1);
+        // Barrier 1 of next tile protects prob_hi and keep before overwrite.
+    }
+
+    if (lane < 4) {
+        const size_t p = partial + (sg_col * 4 + lane) * queries;
+        part_m[p] = m_val;
+        part_l[p] = l_val;
+    }
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+        if (o0.is_valid_element(i)) {
+            const auto idx = o0.get_multidimensional_index(i);
+            const size_t dst = (partial + size_t(idx[1]) * queries) * D + col_base + idx[0];
+            part_o[dst] = o0[i];
+            part_o[dst + 64] = o1[i];
+        }
+    }
+)metal";
+
+inline constexpr auto nax_q8_loop = R"metal(
+    constexpr int H = 16;
+    constexpr int BK = 16;
+    constexpr int D = 512;
+    constexpr int D_PAD = 520;
+    constexpr int q8_row_bytes = 672;
+    constexpr int pe_stride_bf = 336;
+
+    // Padded 16.25 KiB c_q8 + 8 KiB scores + 1 KiB prob_hi = 25.4 KiB (<= 32 KiB).
+    threadgroup float scores[2][4][H][BK];
+    threadgroup bfloat prob_hi[2][H][BK];
+    threadgroup float keep[2][H];
+    alignas(16) threadgroup bfloat c_q8[BK * D_PAD];
+
+    using Extents = metal::dextents<int32_t, 2>;
+    using Strides = metal::array<int32_t, 2>;
+    using DevBf = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+    using ShBf = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+    using ShF = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+    constexpr auto accumulate = mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate;
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(H, BK, 64, false, true, true, accumulate);
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(H, 64, BK, false, false, true, accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+
+    const auto load_q = [&](auto& dst, const device float* q, int stride, int col) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < dst.get_capacity(); ++i) {
+            if (dst.is_valid_element(i)) {
+                const auto idx = dst.get_multidimensional_index(i);
+                dst[i] = bfloat(q[(size_t(idx[1]) * queries + query) * stride + col + idx[0]]);
+            }
+        }
+    };
+    using Q = decltype(qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>());
+    Q q0, q1, qp;
+    if (count > 0) {
+        const auto qa_head = q_abs + size_t(head) * queries * D;
+        const auto qp_head = q_pe + size_t(head) * queries * 64;
+        load_q(q0, qa_head, D, col_base);
+        load_q(q1, qa_head, D, col_base + 64);
+        if (sg_col == 0) {
+            load_q(qp, qp_head, 64, 0);
+        }
+    }
+
+    ShF s_sh(&scores[hg][sg_col][0][0], Extents(BK, H), Strides{1, BK});
+    ShBf hi_sh(&prob_hi[hg][0][0], Extents(BK, H), Strides{1, BK});
+    using P = decltype(hi_sh.template slice<BK, H>(0, 0));
+    auto s_acc = qk_op.template get_destination_cooperative_tensor<ShBf, ShBf, float>();
+    auto o0 = pv_op.template get_destination_cooperative_tensor<P, ShBf, float>();
+    decltype(o0) o1;
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
+        o0[i] = 0.0f;
+        o1[i] = 0.0f;
+    }
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+
+    // 256 threads unpack 16 rows x 32 chunks of 16 bytes in 2 iterations per thread.
+    const uint u_row0 = tid >> 5;
+    const uint u_c16 = tid & 31;
+    const uint u_col = u_c16 * 16;
+    const uint u_scale_idx = u_c16 >> 1;
+
+    for (int base = 0; base < count; base += BK) {
+        const int tc = min(BK, count - base);
+        const int row = row_start + base;
+
+        #pragma clang loop unroll(full)
+        for (uint r = u_row0; r < BK; r += 8) {
+            threadgroup bfloat4* dst = reinterpret_cast<threadgroup bfloat4*>(&c_q8[r * D_PAD + u_col]);
+            if (int(r) < tc) {
+                const device uint8_t* rp = kv + size_t(row + int(r)) * q8_row_bytes;
+                const float s = float(reinterpret_cast<const device bfloat*>(rp + 512)[u_scale_idx]);
+                const device char4* qp4 = reinterpret_cast<const device char4*>(rp + u_col);
+                dst[0] = bfloat4(float4(qp4[0]) * s);
+                dst[1] = bfloat4(float4(qp4[1]) * s);
+                dst[2] = bfloat4(float4(qp4[2]) * s);
+                dst[3] = bfloat4(float4(qp4[3]) * s);
+            } else {
+                dst[0] = bfloat4(bfloat(0.0f));
+                dst[1] = bfloat4(bfloat(0.0f));
+                dst[2] = bfloat4(bfloat(0.0f));
+                dst[3] = bfloat4(bfloat(0.0f));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ShBf k0(&c_q8[col_base], Extents(64, tc), Strides{1, D_PAD});
+        ShBf k1(&c_q8[col_base + 64], Extents(64, tc), Strides{1, D_PAD});
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+            s_acc[i] = 0.0f;
+        }
+        qk_op.run(q0, k0, s_acc);
+        qk_op.run(q1, k1, s_acc);
+        if (sg_col == 0) {
+            const auto pe_ptr = (device bfloat*)(kv + size_t(row) * q8_row_bytes + 544);
+            DevBf pe(pe_ptr, Extents(64, tc), Strides{1, pe_stride_bf});
+            qk_op.run(qp, pe, s_acc);
+        }
+        s_acc.store(s_sh.template slice<BK, H>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < 4; ++r) {
+            const uint h = sg_col * 4 + r;
+            const float s = int(lane) < tc
+                ? ((scores[hg][0][h][lane] + scores[hg][1][h][lane]) +
+                   (scores[hg][2][h][lane] + scores[hg][3][h][lane])) * scale
+                : -INFINITY;
+            const float old_m = simd_broadcast(m_val, r);
+            const float old_l = simd_broadcast(l_val, r);
+            const float next_m = max(old_m, simd_max(s));
+            const float alpha = (old_m == -INFINITY) ? 0.0f : fast::exp(old_m - next_m);
+            const float p = (s == -INFINITY) ? 0.0f : fast::exp(s - next_m);
+            const float next_l = fma(old_l, alpha, simd_sum(p));
+            if (lane == r) {
+                m_val = next_m;
+                l_val = next_l;
+                keep[hg][h] = alpha;
             }
             if (lane < BK) {
-                const bfloat hi = bfloat(p);
-                prob_hi[h][lane] = hi;
-                prob_lo[h][lane] = bfloat(p - float(hi));
+                prob_hi[hg][h][lane] = bfloat(p);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -327,33 +465,21 @@ inline constexpr auto nax_loop = R"metal(
         #pragma clang loop unroll(full)
         for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
             if (o0.is_valid_element(i)) {
-                const float alpha = keep[o0.get_multidimensional_index(i)[1]];
+                const float alpha = keep[hg][o0.get_multidimensional_index(i)[1]];
                 o0[i] *= alpha;
                 o1[i] *= alpha;
             }
         }
         auto p_hi = hi_sh.template slice<BK, H>(0, 0);
-        auto p_lo = lo_sh.template slice<BK, H>(0, 0);
-        const auto pv_pair = [&](auto v, auto& out) {
-            pv_op.run(p_hi, v, out);
-            pv_op.run(p_lo, v, out);
-        };
-        if constexpr (Q8) {
-            ShBf tile(c_q8, Extents(D, BK), Strides{1, D});
-            pv_pair(tile.template slice<64, BK>(col_base, 0), o0);
-            pv_pair(tile.template slice<64, BK>(col_base + 64, 0), o1);
-        } else {
-            const auto ptr = (device bfloat*)kv + size_t(row) * kv_stride + col_base;
-            pv_pair(DevBf(ptr, Extents(64, tile_count), Strides{1, kv_stride}), o0);
-            pv_pair(DevBf(ptr + 64, Extents(64, tile_count), Strides{1, kv_stride}), o1);
-        }
+        pv_op.run(p_hi, k0, o0);
+        pv_op.run(p_hi, k1, o1);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if (lane < 4) {
-        const size_t p = partial + (sg * 4 + lane) * queries;
-        part_m[p] = m;
-        part_l[p] = l;
+        const size_t p = partial + (sg_col * 4 + lane) * queries;
+        part_m[p] = m_val;
+        part_l[p] = l_val;
     }
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < o0.get_capacity(); ++i) {
@@ -373,44 +499,21 @@ inline mx::fast::CustomKernelFunction make_partial_kernel(bool q8, bool nax) {
     if (!nax) {
         source += partial_begin;
     }
-    source += "        const device bfloat16_t* kv;\n";
-    if (q8) {
-        source += "        const device int8_t* quants;\n"
-                  "        const device bfloat16_t* scales;\n";
-    }
+    source += q8 ? "        const device uint8_t* kv;\n"
+                 : "        const device bfloat16_t* kv;\n";
 
     // Select the bound page once per simdgroup before reading its block.
-    const int pages = q8 ? q8_batch_pages : bf16_batch_pages;
     source += "        switch (page) {\n";
-    for (int p = 0; p < pages; ++p) {
+    for (int p = 0; p < batch_pages; ++p) {
         const auto suffix = std::to_string(p);
         const auto kv = "kv" + suffix;
         inputs.push_back(kv);
         source += p == 0 ? "        default: " : "        case " + suffix + ": ";
-        source += "kv = " + kv + "; ";
-        if (q8) {
-            const auto quant = "quants" + suffix;
-            const auto scale = "scales" + suffix;
-            inputs.push_back(quant);
-            inputs.push_back(scale);
-            source += "quants = " + quant + "; scales = " + scale + "; ";
-        }
-        source += "break;\n";
+        source += "kv = " + kv + "; break;\n";
     }
     source += "        }\n";
     if (nax) {
-        if (q8) {
-            source += R"metal(
-        const auto read_c_vector = [&](int row, int col) {
-            const auto q = reinterpret_cast<const device char4*>(quants);
-            const float s = float(scales[size_t(row) * 16 + col / 32]);
-            return bfloat4(float4(q[size_t(row) * 128 + col / 4]) * s);
-        };
-)metal";
-        } else {
-            source += "        const auto read_c_vector = [](int, int) { return bfloat4(bfloat(0.0f)); };\n";
-        }
-        source += nax_loop;
+        source += q8 ? nax_q8_loop : nax_bf16_loop;
         return vf::metal_kernel(q8 ? "vf_bailing_mla_nax_q8" : "vf_bailing_mla_nax_bf16",
                                inputs, {"part_o", "part_m", "part_l"}, source, nax_header);
     }
@@ -418,13 +521,14 @@ inline mx::fast::CustomKernelFunction make_partial_kernel(bool q8, bool nax) {
         source += R"metal(
         auto read_c = [&](int row, int col) {
             // Match the pool's BF16 dequantization before FP32 attention.
-            const auto q = reinterpret_cast<const device char4*>(quants);
-            const float scale = float(scales[size_t(row) * 16 + col / 32]);
-            return vec<bfloat16_t, 4>(float4(q[size_t(row) * 128 + col / 4]) * scale);
+            const device uint8_t* rp = kv + size_t(row) * 672;
+            const char4 q = *reinterpret_cast<const device char4*>(rp + col);
+            const float s = float(reinterpret_cast<const device bfloat16_t*>(rp + 512)[col / 32]);
+            return vec<bfloat16_t, 4>(float4(q) * s);
         };
         auto read_pe4 = [&](int row, int col) {
-            const auto packed = reinterpret_cast<const device vec<bfloat16_t, 4>*>(kv);
-            return packed[size_t(row) * 16 + col / 4];
+            const device uint8_t* rp = kv + size_t(row) * 672;
+            return *reinterpret_cast<const device vec<bfloat16_t, 4>*>(rp + 544 + col * 2);
         };
 )metal";
     } else {
@@ -442,7 +546,7 @@ inline mx::fast::CustomKernelFunction make_partial_kernel(bool q8, bool nax) {
                            inputs, {"part_o", "part_m", "part_l"}, source);
 }
 
-inline constexpr auto reduce_source = R"metal(
+inline constexpr auto reduce_stage1_source = R"metal(
     const size_t col = thread_index_in_threadgroup;
     const size_t q = threadgroup_position_in_grid.y;
     const size_t queries = dims[0];
@@ -467,6 +571,49 @@ inline constexpr auto reduce_source = R"metal(
         l = fma(w, part_l[p], l);
         accum = fma(w, parts[p * 128 + col], accum);
     }
+    if (col == 0) {
+        out_m[q] = m;
+        out_l[q] = l;
+    }
+    auto dest = reinterpret_cast<device float4*>(out_o);
+    dest[q * 128 + col] = accum;
+)metal";
+
+inline constexpr auto reduce_source = R"metal(
+    const size_t col = thread_index_in_threadgroup;
+    const size_t q = threadgroup_position_in_grid.y;
+    const size_t queries = dims[0];
+    const int blocks = dims[1];
+    float m = -INFINITY;
+    int valid_count = 0;
+    int only_b = 0;
+    for (int b = 0; b < blocks; ++b) {
+        const size_t p = size_t(b) * queries + q;
+        if (part_l[p] != 0.0f) {
+            m = max(m, part_m[p]);
+            only_b = b;
+            ++valid_count;
+        }
+    }
+
+    const auto parts = reinterpret_cast<const device float4*>(part_o);
+    float l = 0.0f;
+    float4 accum = 0.0f;
+    if (valid_count == 1) {
+        const size_t p = size_t(only_b) * queries + q;
+        l = part_l[p];
+        accum = parts[p * 128 + col];
+    } else {
+        for (int b = 0; b < blocks; ++b) {
+            const size_t p = size_t(b) * queries + q;
+            if (part_l[p] == 0.0f) {
+                continue;
+            }
+            const float w = fast::exp(part_m[p] - m);
+            l = fma(w, part_l[p], l);
+            accum = fma(w, parts[p * 128 + col], accum);
+        }
+    }
     auto dest = reinterpret_cast<device float4*>(out);
     dest[q * 128 + col] = accum / l;
 )metal";
@@ -490,20 +637,20 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
     const int total = start_pos + queries;
     const int pages = (total - 1) / page_rows + 1;
     const bool q8 = kv_pool.mode() == LatentKvMode::q8_0;
-    // Fixed per format so each absolute block has the same reduction order
-    // at every decode width. The narrower Q8 tile needs more blocks at 8K.
-    int block_rows = std::min(page_rows, nax && q8 ? 512 : 1024);
+    const bool use_nax = nax && (heads % 32 == 0);
+    int block_rows = std::min(page_rows, 1024);
     while (page_rows % block_rows != 0) {
         --block_rows;
     }
 
     static const auto reduce = vf::metal_kernel(
         "vf_bailing_mla_reduce", {"part_o", "part_m", "part_l", "dims"}, {"out"}, reduce_source);
+    static const auto reduce_stage1 = vf::metal_kernel(
+        "vf_bailing_mla_reduce_stage1", {"part_o", "part_m", "part_l", "dims"},
+        {"out_o", "out_m", "out_l"}, reduce_stage1_source);
 
-    const int pages_per_batch = q8 ? q8_batch_pages : bf16_batch_pages;
-    const int planes = q8 ? 3 : 1;
     const auto& partial = [&]() -> const mx::fast::CustomKernelFunction& {
-        if (nax) {
+        if (use_nax) {
             static const auto nax_bf16 = make_partial_kernel(false, true);
             static const auto nax_q8 = make_partial_kernel(true, true);
             return q8 ? nax_q8 : nax_bf16;
@@ -512,13 +659,15 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
         static const auto shared_q8 = make_partial_kernel(true, false);
         return q8 ? shared_q8 : scalar_bf16;
     }();
+
     const Array qa = mx::contiguous(q_abs);
     const Array qp = mx::contiguous(q_pe);
     const Array softmax_scale(scale);
+    const bool multi_batch = pages > batch_pages;
     std::vector<Array> all_o, all_m, all_l;
 
     for (int first = 0; first < pages;) {
-        const int real_pages = std::min(pages_per_batch, pages - first);
+        const int real_pages = std::min(batch_pages, pages - first);
         const int batch_start = first * page_rows;
         const int blocks = (std::min<int64_t>(total - batch_start, real_pages * int64_t(page_rows)) - 1) /
             block_rows + 1;
@@ -530,28 +679,36 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
             const int page = first + p;
             const int rows = kv_pool.page_valid_rows(page, total);
             if (q8) {
-                auto [quants, scales, pe] = kv_pool.read_page_q8_raw(page, rows);
-                inputs.insert(inputs.end(), {pe, quants, scales});
+                inputs.push_back(kv_pool.read_page_q8_packed(page, rows));
             } else {
                 inputs.push_back(kv_pool.read_page_packed_bf16(page, rows));
             }
         }
-        for (int p = real_pages; p < pages_per_batch; ++p) {
-            for (int plane = 0; plane < planes; ++plane) {
-                inputs.push_back(inputs[4 + plane]);
-            }
+        for (int p = real_pages; p < batch_pages; ++p) {
+            inputs.push_back(inputs[4]);
         }
-        const auto grid = nax ? std::tuple{128 * (heads / 16) * queries, blocks, 1} :
+        const auto grid = use_nax ? std::tuple{256 * (heads / 32) * queries, blocks, 1} :
             q8 ? std::tuple{256 * ((heads + 7) / 8) * queries, blocks, 1} :
             std::tuple{32 * queries, heads, blocks};
-        const auto group = nax ? std::tuple{128, 1, 1} : q8 ? std::tuple{256, 1, 1} : std::tuple{32, 4, 1};
+        const auto group = use_nax ? std::tuple{256, 1, 1} : q8 ? std::tuple{256, 1, 1} : std::tuple{32, 4, 1};
         auto parts = partial(inputs, {{blocks, heads, queries, 512}, stats, stats},
                              {mx::float32, mx::float32, mx::float32},
                              grid, group,
                              {}, std::nullopt, false, {});
-        all_o.push_back(std::move(parts[0]));
-        all_m.push_back(std::move(parts[1]));
-        all_l.push_back(std::move(parts[2]));
+        if (multi_batch) {
+            auto batch_red = reduce_stage1(
+                {parts[0], parts[1], parts[2], Array({heads * queries, blocks})},
+                {{1, heads, queries, 512}, {1, heads, queries}, {1, heads, queries}},
+                {mx::float32, mx::float32, mx::float32},
+                {128, heads * queries, 1}, {128, 1, 1}, {}, std::nullopt, false, {});
+            all_o.push_back(std::move(batch_red[0]));
+            all_m.push_back(std::move(batch_red[1]));
+            all_l.push_back(std::move(batch_red[2]));
+        } else {
+            all_o.push_back(std::move(parts[0]));
+            all_m.push_back(std::move(parts[1]));
+            all_l.push_back(std::move(parts[2]));
+        }
         first += real_pages;
     }
 
@@ -571,7 +728,7 @@ inline Array run(const Array& q_abs, const Array& q_pe, const PagedLatentKvPool&
 // absolute position inclusive, even when the pool holds a longer prefix.
 inline Array mla_decode_paged_2pass(const Array& q_abs, const Array& q_pe,
                                    const PagedLatentKvPool& kv_pool, int start_pos, float scale) {
-    const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 16 == 0 && mx::metal::is_nax_available();
+    const bool nax = q_abs.ndim() == 3 && q_abs.shape(0) % 32 == 0 && mx::metal::is_nax_available();
     return mla_decode_detail::run(q_abs, q_pe, kv_pool, start_pos, scale, nax);
 }
 
