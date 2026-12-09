@@ -856,6 +856,15 @@ Array run_w8a8_simd(const Array& a_i8, const Array& x_scale_1d, const Array& b_i
 bool probe_w8a8_nax(mx::Device device) {
     try {
         const auto stream = mx::new_stream(device);
+        struct StreamDrainGuard {
+            mx::Stream stream;
+            ~StreamDrainGuard() noexcept {
+                try {
+                    mx::synchronize(stream);
+                } catch (...) {
+                }
+            }
+        } drain_guard{stream};
         // Probe sg1 (M=35, N=33), sg4 boundary (M=129, N=65), sg4 16-bit BF16
         // interior cooperative store (M=128, N=64), and K=16384 full-scale int32
         // non-overflow (+127 x +127 x 16384 = 264,241,152).

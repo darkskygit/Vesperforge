@@ -3,10 +3,10 @@
 //! Prompt template reference: huggingface/diffusers Krea2Pipeline (Apache-2.0).
 
 use std::error::Error;
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::ptr::{self, NonNull};
 
 use serde::Serialize;
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
@@ -100,6 +100,77 @@ pub struct Krea2Request<'a> {
     pub negative_prompt: &'a str,
     pub output: &'a Path,
     pub options: &'a Krea2Options,
+}
+
+/// Request parameters for stateful stepped `Krea2Run` execution.
+pub struct Krea2RunRequest<'a> {
+    pub paths: &'a Krea2Paths,
+    pub prompt: &'a str,
+    pub negative_prompt: &'a str,
+    pub output: Option<&'a Path>,
+    pub options: &'a Krea2Options,
+}
+
+impl<'a> From<&'a Krea2Request<'a>> for Krea2RunRequest<'a> {
+    fn from(req: &'a Krea2Request<'a>) -> Self {
+        Self {
+            paths: req.paths,
+            prompt: req.prompt,
+            negative_prompt: req.negative_prompt,
+            output: Some(req.output),
+            options: req.options,
+        }
+    }
+}
+
+/// Execution stage reported by `Krea2Run::advance` and `Krea2Run::take_rgb8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Krea2RunStage {
+    EncodeText = 0,
+    PrepareDit = 1,
+    DenoiseStep = 2,
+    DecodeVae = 3,
+    Done = 4,
+}
+
+impl Krea2RunStage {
+    fn from_raw(raw: u32) -> Result<Self> {
+        match raw {
+            0 => Ok(Self::EncodeText),
+            1 => Ok(Self::PrepareDit),
+            2 => Ok(Self::DenoiseStep),
+            3 => Ok(Self::DecodeVae),
+            4 => Ok(Self::Done),
+            other => Err(format!("Unknown Krea 2 run stage {other}").into()),
+        }
+    }
+}
+
+/// Progress snapshot returned after each `Krea2Run::advance` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Krea2RunStep {
+    pub stage: Krea2RunStage,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub done: bool,
+}
+
+impl Krea2RunStep {
+    pub fn is_done(self) -> bool {
+        self.done
+    }
+}
+
+/// Host-side RGB8 image exported by `Krea2Run::take_rgb8` without a temporary PNG file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Krea2ImageFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgb_u8: Vec<u8>,
+    pub stage: Krea2RunStage,
+    pub step_index: u32,
+    pub total_steps: u32,
 }
 
 /// Timing, guidance, and quantization receipt returned by `generate_krea2_image`.
@@ -196,13 +267,41 @@ struct NativeKrea2Receipt {
     quantized_text_layers: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct NativeKrea2RunStep {
+    stage: u32,
+    step_index: u32,
+    total_steps: u32,
+    done: bool,
+}
+
 unsafe extern "C" {
-    fn vf_krea2_generate(
+    fn vf_krea2_run_new(
         req: *const NativeKrea2Request,
-        receipt: *mut NativeKrea2Receipt,
+        out_run: *mut *mut c_void,
         error: *mut c_char,
         error_cap: usize,
     ) -> c_int;
+    fn vf_krea2_run_step(
+        run: *mut c_void,
+        out_step: *mut NativeKrea2RunStep,
+        out_receipt: *mut NativeKrea2Receipt,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> c_int;
+    fn vf_krea2_run_take_rgb8(
+        run: *mut c_void,
+        dst: *mut u8,
+        dst_cap: usize,
+        out_len: *mut usize,
+        out_width: *mut u32,
+        out_height: *mut u32,
+        out_step: *mut NativeKrea2RunStep,
+        error: *mut c_char,
+        error_cap: usize,
+    ) -> c_int;
+    fn vf_krea2_run_free(run: *mut c_void);
 }
 
 /// Loads `tokenizer.json` for Qwen3-VL-4B from a file or tokenizer directory.
@@ -376,134 +475,290 @@ fn build_er_sde3_step_coeffs(sigmas: &[f32]) -> Vec<NativeKrea2ErSde3StepCoeffs>
     out
 }
 
+/// Stateful staged-streaming Krea 2 run handle that yields at stage and denoise step boundaries.
+pub struct Krea2Run {
+    raw: NonNull<c_void>,
+    meta: Krea2Receipt,
+    last_raw_receipt: NativeKrea2Receipt,
+    last_step: Option<Krea2RunStep>,
+}
+
+impl Krea2Run {
+    /// Creates an idle Krea 2 run handle from pre-tokenized prompt sequences without loading weights yet.
+    pub fn from_tokens(
+        paths: &Krea2Paths,
+        pos: &Krea2PromptTokens,
+        neg: Option<&Krea2PromptTokens>,
+        output: Option<&Path>,
+        options: &Krea2Options,
+    ) -> Result<Self> {
+        let krea_guidance_scale = validate_krea2_options(options)?;
+        let (mu, sigmas) = compute_krea2_schedule(options)?;
+
+        if krea_guidance_scale > 0.0 && neg.is_none() {
+            return Err(
+                "Krea 2 guidance > 0 requires pre-tokenized negative prompt tokens".into(),
+            );
+        }
+
+        if let Some(noise) = options.noise.as_deref() {
+            if !noise.is_file() {
+                return Err(format!("Missing Krea 2 noise file {}", noise.display()).into());
+            }
+        }
+        for lora in &options.loras {
+            if !lora.path.is_file() {
+                return Err(format!("Missing Krea 2 LoRA file {}", lora.path.display()).into());
+            }
+        }
+
+        let (sampler_kind, er_sde3_coeffs) = match options.sampler {
+            FlowSampler::Euler => (0u32, Vec::new()),
+            FlowSampler::ErSde3 => (1u32, build_er_sde3_step_coeffs(&sigmas)),
+        };
+
+        let text_encoder = c_path(&paths.text_encoder)?;
+        let transformer = c_path(&paths.transformer)?;
+        let vae = c_path(&paths.vae)?;
+        let output_cstr = output.map(c_path).transpose()?;
+        let noise_path = options.noise.as_deref().map(c_path).transpose()?;
+        let dump_dir = options.dump_stages.as_deref().map(c_path).transpose()?;
+
+        let lora_cpaths: Vec<CString> = options
+            .loras
+            .iter()
+            .map(|l| c_path(&l.path))
+            .collect::<Result<_>>()?;
+        let native_loras: Vec<NativeKrea2Lora> = lora_cpaths
+            .iter()
+            .zip(options.loras.iter())
+            .map(|(p, l)| NativeKrea2Lora {
+                path: p.as_ptr(),
+                scale: l.scale,
+            })
+            .collect();
+
+        let neg_active = if krea_guidance_scale > 0.0 { neg } else { None };
+        let native_req = NativeKrea2Request {
+            text_encoder: text_encoder.as_ptr(),
+            transformer: transformer.as_ptr(),
+            vae: vae.as_ptr(),
+            output: output_cstr.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            noise_path: noise_path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            dump_stages_dir: dump_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+            pos_ids: pos.ids.as_ptr(),
+            pos_ids_len: pos.ids.len(),
+            pos_prefix_drop: pos.prefix_drop,
+            neg_ids: neg_active.map_or(ptr::null(), |n| n.ids.as_ptr()),
+            neg_ids_len: neg_active.map_or(0, |n| n.ids.len()),
+            neg_prefix_drop: neg_active.map_or(0, |n| n.prefix_drop),
+            sigmas: sigmas.as_ptr(),
+            sigmas_len: sigmas.len(),
+            er_sde3_coeffs: if er_sde3_coeffs.is_empty() {
+                ptr::null()
+            } else {
+                er_sde3_coeffs.as_ptr()
+            },
+            er_sde3_len: er_sde3_coeffs.len(),
+            loras: if native_loras.is_empty() {
+                ptr::null()
+            } else {
+                native_loras.as_ptr()
+            },
+            loras_len: native_loras.len(),
+            width: options.width,
+            height: options.height,
+            steps: options.steps as u32,
+            sampler_kind,
+            krea_guidance_scale,
+            seed: options.seed,
+        };
+
+        let mut raw: *mut c_void = ptr::null_mut();
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `vf_krea2_run_new` copies all request buffers before returning.
+        let rc = unsafe {
+            vf_krea2_run_new(
+                &native_req,
+                &mut raw,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        let raw = NonNull::new(raw).ok_or("vf_krea2_run_new returned null handle")?;
+
+        let meta = Krea2Receipt {
+            model: ImageModelKind::Krea2.as_str().to_owned(),
+            variant: options.variant.as_str().to_owned(),
+            layout: paths.layout.as_str().to_owned(),
+            output: output.map(Path::to_path_buf).unwrap_or_default(),
+            width: options.width,
+            height: options.height,
+            steps: options.steps,
+            sampler: options.sampler.as_str().to_owned(),
+            cfg: options.cfg,
+            krea_guidance_scale,
+            mu,
+            seed: options.seed,
+            encode_seconds: 0.0,
+            denoise_seconds: 0.0,
+            decode_seconds: 0.0,
+            total_seconds: 0.0,
+            dit_layers: 0,
+            text_layers: 0,
+            quantized_dit_layers: 0,
+            quantized_text_layers: 0,
+        };
+
+        Ok(Self {
+            raw,
+            meta,
+            last_raw_receipt: NativeKrea2Receipt::default(),
+            last_step: None,
+        })
+    }
+
+    /// Tokenizes the prompt and creates an idle Krea 2 run handle via `from_tokens`.
+    pub fn new(request: &Krea2RunRequest<'_>) -> Result<Self> {
+        let krea_guidance_scale = validate_krea2_options(request.options)?;
+        let tokenizer = load_krea2_tokenizer(&request.paths.tokenizer)?;
+        let pos = encode_krea2_prompt(&tokenizer, request.prompt)?;
+        let neg = if krea_guidance_scale > 0.0 {
+            Some(encode_krea2_prompt(&tokenizer, request.negative_prompt)?)
+        } else {
+            None
+        };
+        Self::from_tokens(
+            request.paths,
+            &pos,
+            neg.as_ref(),
+            request.output,
+            request.options,
+        )
+    }
+
+    /// Advances the Krea 2 pipeline by one stage or one denoising step.
+    pub fn advance(&mut self) -> Result<Krea2RunStep> {
+        let mut raw_step = NativeKrea2RunStep::default();
+        let mut raw_receipt = self.last_raw_receipt;
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: `self.raw` is a live `VfKrea2Run` handle owned exclusively by `self`.
+        let rc = unsafe {
+            vf_krea2_run_step(
+                self.raw.as_ptr(),
+                &mut raw_step,
+                &mut raw_receipt,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        self.last_raw_receipt = raw_receipt;
+        let step = Krea2RunStep {
+            stage: Krea2RunStage::from_raw(raw_step.stage)?,
+            step_index: raw_step.step_index,
+            total_steps: raw_step.total_steps,
+            done: raw_step.done,
+        };
+        self.last_step = Some(step);
+        Ok(step)
+    }
+
+    /// Extracts the decoded host-side RGB8 image once the run reaches `Done`.
+    pub fn take_rgb8(&mut self) -> Result<Krea2ImageFrame> {
+        let mut required_len = 0usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut raw_step = NativeKrea2RunStep::default();
+        let mut error_buf = vec![0u8; 1024];
+        // SAFETY: passing null `dst` queries dimensions and buffer length without consuming.
+        let query_rc = unsafe {
+            vf_krea2_run_take_rgb8(
+                self.raw.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut required_len,
+                &mut width,
+                &mut height,
+                &mut raw_step,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if query_rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+
+        let mut rgb_u8 = vec![0u8; required_len];
+        let mut copied_len = 0usize;
+        error_buf.fill(0);
+        // SAFETY: `rgb_u8` has capacity `required_len` for the decoded RGB8 image.
+        let copy_rc = unsafe {
+            vf_krea2_run_take_rgb8(
+                self.raw.as_ptr(),
+                rgb_u8.as_mut_ptr(),
+                rgb_u8.len(),
+                &mut copied_len,
+                &mut width,
+                &mut height,
+                &mut raw_step,
+                error_buf.as_mut_ptr().cast(),
+                error_buf.len(),
+            )
+        };
+        if copy_rc != 0 {
+            return Err(c_error_string(&error_buf).into());
+        }
+        rgb_u8.truncate(copied_len);
+        Ok(Krea2ImageFrame {
+            width,
+            height,
+            rgb_u8,
+            stage: Krea2RunStage::from_raw(raw_step.stage)?,
+            step_index: raw_step.step_index,
+            total_steps: raw_step.total_steps,
+        })
+    }
+
+    /// Returns the most recent `Krea2RunStep` snapshot, if `advance` has been called.
+    pub fn last_step(&self) -> Option<Krea2RunStep> {
+        self.last_step
+    }
+
+    /// Returns the current timing, guidance, and quantization receipt.
+    pub fn receipt(&self) -> Krea2Receipt {
+        let mut r = self.meta.clone();
+        r.encode_seconds = self.last_raw_receipt.encode_seconds;
+        r.denoise_seconds = self.last_raw_receipt.denoise_seconds;
+        r.decode_seconds = self.last_raw_receipt.decode_seconds;
+        r.total_seconds = self.last_raw_receipt.total_seconds;
+        r.dit_layers = self.last_raw_receipt.dit_layers;
+        r.text_layers = self.last_raw_receipt.text_layers;
+        r.quantized_dit_layers = self.last_raw_receipt.quantized_dit_layers;
+        r.quantized_text_layers = self.last_raw_receipt.quantized_text_layers;
+        r
+    }
+}
+
+impl Drop for Krea2Run {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was created by `vf_krea2_run_new` and is freed once here.
+        unsafe {
+            vf_krea2_run_free(self.raw.as_ptr());
+        }
+    }
+}
+
 /// Runs the staged sequential Krea 2 pipeline natively on Apple MLX.
 pub fn generate_krea2_image(request: &Krea2Request<'_>) -> Result<Krea2Receipt> {
-    let krea_guidance_scale = validate_krea2_options(request.options)?;
-    let (mu, sigmas) = compute_krea2_schedule(request.options)?;
-
-    if let Some(noise) = request.options.noise.as_deref() {
-        if !noise.is_file() {
-            return Err(format!("Missing Krea 2 noise file {}", noise.display()).into());
-        }
-    }
-    for lora in &request.options.loras {
-        if !lora.path.is_file() {
-            return Err(format!("Missing Krea 2 LoRA file {}", lora.path.display()).into());
-        }
-    }
-
-    let (sampler_kind, er_sde3_coeffs) = match request.options.sampler {
-        FlowSampler::Euler => (0u32, Vec::new()),
-        FlowSampler::ErSde3 => (1u32, build_er_sde3_step_coeffs(&sigmas)),
-    };
-
-    let tokenizer = load_krea2_tokenizer(&request.paths.tokenizer)?;
-    let pos = encode_krea2_prompt(&tokenizer, request.prompt)?;
-    let neg = if krea_guidance_scale > 0.0 {
-        Some(encode_krea2_prompt(&tokenizer, request.negative_prompt)?)
-    } else {
-        None
-    };
-
-    let text_encoder = c_path(&request.paths.text_encoder)?;
-    let transformer = c_path(&request.paths.transformer)?;
-    let vae = c_path(&request.paths.vae)?;
-    let output = c_path(request.output)?;
-    let noise_path = request.options.noise.as_deref().map(c_path).transpose()?;
-    let dump_dir = request
-        .options
-        .dump_stages
-        .as_deref()
-        .map(c_path)
-        .transpose()?;
-
-    let lora_cpaths: Vec<CString> = request
-        .options
-        .loras
-        .iter()
-        .map(|l| c_path(&l.path))
-        .collect::<Result<_>>()?;
-    let native_loras: Vec<NativeKrea2Lora> = lora_cpaths
-        .iter()
-        .zip(request.options.loras.iter())
-        .map(|(p, l)| NativeKrea2Lora {
-            path: p.as_ptr(),
-            scale: l.scale,
-        })
-        .collect();
-
-    let native_req = NativeKrea2Request {
-        text_encoder: text_encoder.as_ptr(),
-        transformer: transformer.as_ptr(),
-        vae: vae.as_ptr(),
-        output: output.as_ptr(),
-        noise_path: noise_path.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        dump_stages_dir: dump_dir.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-        pos_ids: pos.ids.as_ptr(),
-        pos_ids_len: pos.ids.len(),
-        pos_prefix_drop: pos.prefix_drop,
-        neg_ids: neg.as_ref().map_or(ptr::null(), |n| n.ids.as_ptr()),
-        neg_ids_len: neg.as_ref().map_or(0, |n| n.ids.len()),
-        neg_prefix_drop: neg.as_ref().map_or(0, |n| n.prefix_drop),
-        sigmas: sigmas.as_ptr(),
-        sigmas_len: sigmas.len(),
-        er_sde3_coeffs: if er_sde3_coeffs.is_empty() {
-            ptr::null()
-        } else {
-            er_sde3_coeffs.as_ptr()
-        },
-        er_sde3_len: er_sde3_coeffs.len(),
-        loras: if native_loras.is_empty() {
-            ptr::null()
-        } else {
-            native_loras.as_ptr()
-        },
-        loras_len: native_loras.len(),
-        width: request.options.width,
-        height: request.options.height,
-        steps: request.options.steps as u32,
-        sampler_kind,
-        krea_guidance_scale,
-        seed: request.options.seed,
-    };
-
-    let mut raw_receipt = NativeKrea2Receipt::default();
-    let mut error_buf = vec![0u8; 1024];
-    // SAFETY: all pointers remain valid for the duration of the synchronous FFI call.
-    let rc = unsafe {
-        vf_krea2_generate(
-            &native_req,
-            &mut raw_receipt,
-            error_buf.as_mut_ptr().cast(),
-            error_buf.len(),
-        )
-    };
-    if rc != 0 {
-        return Err(c_error_string(&error_buf).into());
-    }
-
-    Ok(Krea2Receipt {
-        model: ImageModelKind::Krea2.as_str().to_owned(),
-        variant: request.options.variant.as_str().to_owned(),
-        layout: request.paths.layout.as_str().to_owned(),
-        output: request.output.to_path_buf(),
-        width: request.options.width,
-        height: request.options.height,
-        steps: request.options.steps,
-        sampler: request.options.sampler.as_str().to_owned(),
-        cfg: request.options.cfg,
-        krea_guidance_scale,
-        mu,
-        seed: request.options.seed,
-        encode_seconds: raw_receipt.encode_seconds,
-        denoise_seconds: raw_receipt.denoise_seconds,
-        decode_seconds: raw_receipt.decode_seconds,
-        total_seconds: raw_receipt.total_seconds,
-        dit_layers: raw_receipt.dit_layers,
-        text_layers: raw_receipt.text_layers,
-        quantized_dit_layers: raw_receipt.quantized_dit_layers,
-        quantized_text_layers: raw_receipt.quantized_text_layers,
-    })
+    let mut run = Krea2Run::new(&Krea2RunRequest::from(request))?;
+    while !run.advance()?.is_done() {}
+    Ok(run.receipt())
 }
 
 #[cfg(test)]
@@ -710,5 +965,51 @@ mod tests {
         assert_eq!(json["krea_guidance_scale"], 3.5);
         assert_eq!(json["quantized_dit_layers"], 28);
         assert_eq!(json["quantized_text_layers"], 35);
+    }
+
+    #[test]
+    fn run_stage_mapping_and_step_done_flag() {
+        assert_eq!(Krea2RunStage::from_raw(0).unwrap(), Krea2RunStage::EncodeText);
+        assert_eq!(Krea2RunStage::from_raw(1).unwrap(), Krea2RunStage::PrepareDit);
+        assert_eq!(Krea2RunStage::from_raw(2).unwrap(), Krea2RunStage::DenoiseStep);
+        assert_eq!(Krea2RunStage::from_raw(3).unwrap(), Krea2RunStage::DecodeVae);
+        assert_eq!(Krea2RunStage::from_raw(4).unwrap(), Krea2RunStage::Done);
+        assert!(Krea2RunStage::from_raw(99).is_err());
+
+        let mid = Krea2RunStep {
+            stage: Krea2RunStage::DenoiseStep,
+            step_index: 1,
+            total_steps: 8,
+            done: false,
+        };
+        assert!(!mid.is_done());
+
+        let done = Krea2RunStep {
+            stage: Krea2RunStage::DecodeVae,
+            step_index: 8,
+            total_steps: 8,
+            done: true,
+        };
+        assert!(done.is_done());
+    }
+
+    #[test]
+    fn from_tokens_rejects_missing_negative_when_cfg_enabled() {
+        let tok = synthetic_qwen3vl_tokenizer();
+        let pos = encode_krea2_prompt(&tok, "red fox").unwrap();
+        let paths = Krea2Paths {
+            layout: crate::image_manifest::Krea2Layout::SingleFile,
+            variant: Krea2Variant::Raw,
+            text_encoder: PathBuf::from("/nonexistent/te"),
+            transformer: PathBuf::from("/nonexistent/dit.safetensors"),
+            vae: PathBuf::from("/nonexistent/vae.safetensors"),
+            tokenizer: PathBuf::from("/nonexistent/tokenizer.json"),
+        };
+        let opts = Krea2Options::for_variant(Krea2Variant::Raw);
+        let err = Krea2Run::from_tokens(&paths, &pos, None, None, &opts)
+            .err()
+            .expect("cfg > 1.0 without negative tokens must fail")
+            .to_string();
+        assert!(err.contains("pre-tokenized negative prompt tokens"), "{err}");
     }
 }

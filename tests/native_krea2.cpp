@@ -11,6 +11,11 @@
 
 #include "krea2.hpp"
 #include "image_vae_qwen16.hpp"
+#include "stream_sync.hpp"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 
 #include <algorithm>
 #include <array>
@@ -1092,6 +1097,268 @@ void test_vf_krea2_generate_e2e_and_isfinite_fail_closed() {
     std::filesystem::remove_all(dir);
 }
 
+std::vector<uint8_t> read_png_rgb8(const std::filesystem::path& path, uint32_t expected_w, uint32_t expected_h) {
+    const std::string s = path.string();
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        nullptr, reinterpret_cast<const UInt8*>(s.c_str()), static_cast<CFIndex>(s.size()), false);
+    if (!url) {
+        throw std::runtime_error("Failed to create CFURL for PNG read");
+    }
+    CGImageSourceRef src = CGImageSourceCreateWithURL(url, nullptr);
+    CFRelease(url);
+    if (!src) {
+        throw std::runtime_error("Failed to open PNG image source");
+    }
+    CGImageRef cg = CGImageSourceCreateImageAtIndex(src, 0, nullptr);
+    CFRelease(src);
+    if (!cg) {
+        throw std::runtime_error("Failed to decode PNG image");
+    }
+    const size_t w = CGImageGetWidth(cg);
+    const size_t h = CGImageGetHeight(cg);
+    if (w != expected_w || h != expected_h) {
+        CGImageRelease(cg);
+        throw std::runtime_error("Unexpected decoded PNG dimensions");
+    }
+    std::vector<uint8_t> rgba(w * h * 4, 0);
+    CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(
+        rgba.data(), w, h, 8, w * 4, colors,
+        static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast));
+    CGColorSpaceRelease(colors);
+    if (!ctx) {
+        CGImageRelease(cg);
+        throw std::runtime_error("Failed to create bitmap context for PNG decode");
+    }
+    CGContextDrawImage(ctx, CGRectMake(0, 0, static_cast<CGFloat>(w), static_cast<CGFloat>(h)), cg);
+    CGContextRelease(ctx);
+    CGImageRelease(cg);
+
+    std::vector<uint8_t> rgb(w * h * 3, 0);
+    for (size_t i = 0; i < w * h; ++i) {
+        rgb[3 * i + 0] = rgba[4 * i + 0];
+        rgb[3 * i + 1] = rgba[4 * i + 1];
+        rgb[3 * i + 2] = rgba[4 * i + 2];
+    }
+    return rgb;
+}
+
+void test_vf_krea2_run_stepped_parity_and_cancel() {
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("vf_krea2_run_" + std::to_string(static_cast<long>(getpid())));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "te");
+
+    const int te_h = 256;
+    const int te_layers = 35;
+    uint32_t seed = 5100;
+    {
+        std::ofstream cfg(dir / "te" / "config.json");
+        cfg << R"({"text_config": {"num_hidden_layers": 36, "hidden_size": 256, "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "rope_theta": 5000000, "rms_norm_eps": 1e-6, "rope_scaling": {"mrope_section": [24, 20, 20]}}})";
+    }
+    {
+        std::unordered_map<std::string, Array> qmap;
+        const std::string r = "model.language_model.";
+        add_int8_convrot(qmap, r + "embed_tokens", 16, te_h, seed);
+        for (int i = 0; i < te_layers; ++i) {
+            const std::string l = r + "layers." + std::to_string(i);
+            qmap.emplace(l + ".input_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".self_attn.q_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.k_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.v_proj", 128, te_h, seed);
+            add_int8_convrot(qmap, l + ".self_attn.o_proj", te_h, 256, seed);
+            qmap.emplace(l + ".self_attn.q_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".self_attn.k_norm.weight", 1.0f + synth_typed({128}, seed, mx::bfloat16, 0.02f));
+            qmap.emplace(l + ".post_attention_layernorm.weight", 1.0f + synth_typed({te_h}, seed, mx::bfloat16, 0.02f));
+            add_int8_convrot(qmap, l + ".mlp.gate_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.up_proj", 256, te_h, seed);
+            add_int8_convrot(qmap, l + ".mlp.down_proj", te_h, 256, seed);
+        }
+        mx::save_safetensors((dir / "te" / "model.safetensors").string(), qmap);
+    }
+
+    DitConfig dcfg = make_synth_dit_cfg();
+    const auto dit_path = dir / "dit.safetensors";
+    {
+        const auto dmap = build_krea2_single_file(dcfg, "model.diffusion_model.", mx::bfloat16, mx::bfloat16, true, 5900);
+        mx::save_safetensors(dit_path.string(), dmap);
+    }
+
+    const auto vae_path = dir / "vae.safetensors";
+    build_minimal_qwen16_vae(vae_path, 6500);
+
+    const auto lora_path = dir / "turbo_lora.safetensors";
+    {
+        std::unordered_map<std::string, Array> lmap;
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_down.weight", synth_typed({4, dcfg.hidden_size}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.blocks.0.attn.wq.lora_up.weight", synth_typed({dcfg.hidden_size, 4}, seed, mx::bfloat16));
+        lmap.emplace("diffusion_model.first.diff_b", synth_typed({dcfg.hidden_size}, seed, mx::bfloat16, 0.01f));
+        mx::save_safetensors(lora_path.string(), lmap);
+    }
+
+    // Drain any arrays constructed above before measuring memory invariants.
+    vf::sync_current_thread_streams();
+    mx::clear_cache();
+
+    const std::string te_str = (dir / "te").string();
+    const std::string dit_str = dit_path.string();
+    const std::string vae_str = vae_path.string();
+    const std::string lora_str = lora_path.string();
+    const std::vector<uint32_t> pos_ids = {1, 2, 3, 4, 5, 6};
+    const std::vector<uint32_t> neg_ids = {1, 2, 5, 6};
+    const float sigmas[3] = {1.0f, 0.5f, 0.0f};
+    const VfKrea2Lora loras[1] = {{lora_str.c_str(), 1.0f}};
+    const VfKrea2ErSde3StepCoeffs er_coeffs[2] = {
+        {0.8f, 0.2f, 0.0f, 0.0f, 0.0f},
+        {0.5f, 0.4f, 0.1f, 0.0f, 0.05f},
+    };
+
+    auto verify_zero_pixel_diff = [&](const char* label, bool with_lora, bool with_cfg_ersde) {
+        const auto sync_png = dir / (std::string(label) + "_sync.png");
+        const std::string sync_out = sync_png.string();
+
+        VfKrea2Request sync_req{};
+        sync_req.text_encoder = te_str.c_str();
+        sync_req.transformer = dit_str.c_str();
+        sync_req.vae = vae_str.c_str();
+        sync_req.output = sync_out.c_str();
+        sync_req.pos_ids = pos_ids.data();
+        sync_req.pos_ids_len = pos_ids.size();
+        sync_req.pos_prefix_drop = 2;
+        sync_req.sigmas = sigmas;
+        sync_req.sigmas_len = 3;
+        sync_req.width = 32;
+        sync_req.height = 32;
+        sync_req.steps = 2;
+        sync_req.seed = 42;
+        if (with_lora) {
+            sync_req.loras = loras;
+            sync_req.loras_len = 1;
+        }
+        if (with_cfg_ersde) {
+            sync_req.neg_ids = neg_ids.data();
+            sync_req.neg_ids_len = neg_ids.size();
+            sync_req.neg_prefix_drop = 2;
+            sync_req.sampler_kind = 1;
+            sync_req.er_sde3_coeffs = er_coeffs;
+            sync_req.er_sde3_len = 2;
+            sync_req.krea_guidance_scale = 3.5f;
+        }
+
+        VfKrea2Receipt sync_receipt{};
+        char err[512] = {};
+        const int sync_rc = vf_krea2_generate(&sync_req, &sync_receipt, err, sizeof(err));
+        check(sync_rc == 0 && std::filesystem::is_regular_file(sync_png),
+              (std::string(label) + "_sync_ok").c_str());
+
+        // Stepped run without output path (zero temporary PNG)
+        VfKrea2Request step_req = sync_req;
+        step_req.output = nullptr;
+
+        VfKrea2Run* run = nullptr;
+        std::memset(err, 0, sizeof(err));
+        const int new_rc = vf_krea2_run_new(&step_req, &run, err, sizeof(err));
+        check(new_rc == 0 && run != nullptr, (std::string(label) + "_run_new_ok").c_str());
+        check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+              (std::string(label) + "_idle_zero_memory").c_str());
+
+        std::vector<uint32_t> observed_stages;
+        std::vector<uint32_t> observed_steps;
+        VfKrea2RunStep step{};
+        VfKrea2Receipt step_receipt{};
+        while (!step.done) {
+            std::memset(err, 0, sizeof(err));
+            const int rc = vf_krea2_run_step(run, &step, &step_receipt, err, sizeof(err));
+            check(rc == 0, (std::string(label) + "_step_ok").c_str());
+            if (rc != 0) break;
+            observed_stages.push_back(step.stage);
+            observed_steps.push_back(step.step_index);
+        }
+        const std::vector<uint32_t> expected_stages = {
+            VF_KREA2_STAGE_ENCODE_TEXT,
+            VF_KREA2_STAGE_PREPARE_DIT,
+            VF_KREA2_STAGE_DENOISE_STEP,
+            VF_KREA2_STAGE_DENOISE_STEP,
+            VF_KREA2_STAGE_DECODE_VAE,
+        };
+        const std::vector<uint32_t> expected_steps = {0, 0, 0, 1, 2};
+        check(observed_stages == expected_stages && observed_steps == expected_steps &&
+                  step.total_steps == 2 && step.done,
+              (std::string(label) + "_stage_sequence").c_str());
+
+        // Size query + RGB8 extraction + double-take fail-closed
+        size_t rgb_len = 0;
+        uint32_t out_w = 0, out_h = 0;
+        VfKrea2RunStep take_step{};
+        check(vf_krea2_run_take_rgb8(run, nullptr, 0, &rgb_len, &out_w, &out_h, &take_step, err, sizeof(err)) == 0 &&
+                  rgb_len == 32u * 32u * 3u && out_w == 32u && out_h == 32u &&
+                  take_step.stage == VF_KREA2_STAGE_DONE && take_step.step_index == 2 &&
+                  take_step.total_steps == 2 && take_step.done,
+              (std::string(label) + "_take_rgb8_query").c_str());
+
+        std::vector<uint8_t> stepped_rgb(rgb_len, 0);
+        check(vf_krea2_run_take_rgb8(run, stepped_rgb.data(), stepped_rgb.size(), &rgb_len, &out_w, &out_h, &take_step, err, sizeof(err)) == 0,
+              (std::string(label) + "_take_rgb8_copy").c_str());
+        check(vf_krea2_run_take_rgb8(run, stepped_rgb.data(), stepped_rgb.size(), &rgb_len, &out_w, &out_h, &take_step, err, sizeof(err)) != 0,
+              (std::string(label) + "_double_take_fails_closed").c_str());
+
+        vf_krea2_run_free(run);
+        check(mx::get_active_memory() == 0 && mx::get_cache_memory() == 0,
+              (std::string(label) + "_post_free_zero_memory").c_str());
+
+        const auto sync_rgb = read_png_rgb8(sync_png, 32, 32);
+        int max_abs_diff = 0;
+        for (size_t i = 0; i < sync_rgb.size(); ++i) {
+            const int d = std::abs(static_cast<int>(sync_rgb[i]) - static_cast<int>(stepped_rgb[i]));
+            if (d > max_abs_diff) max_abs_diff = d;
+        }
+        check(max_abs_diff == 0, (std::string(label) + "_0_pixel_diff").c_str());
+    };
+
+    verify_zero_pixel_diff("default_cfg_ersde3", false, true);
+    verify_zero_pixel_diff("lora_euler", true, false);
+
+    // Mid-run cancellation after EncodeText (1 step), PrepareDit (2 steps), and DenoiseStep(0) (3 steps)
+    for (int cancel_after : {1, 2, 3}) {
+        VfKrea2Request cancel_req{};
+        cancel_req.text_encoder = te_str.c_str();
+        cancel_req.transformer = dit_str.c_str();
+        cancel_req.vae = vae_str.c_str();
+        cancel_req.pos_ids = pos_ids.data();
+        cancel_req.pos_ids_len = pos_ids.size();
+        cancel_req.pos_prefix_drop = 2;
+        cancel_req.sigmas = sigmas;
+        cancel_req.sigmas_len = 3;
+        cancel_req.loras = loras;
+        cancel_req.loras_len = 1;
+        cancel_req.width = 32;
+        cancel_req.height = 32;
+        cancel_req.steps = 2;
+        cancel_req.seed = 42;
+
+        VfKrea2Run* run = nullptr;
+        char err[512] = {};
+        check(vf_krea2_run_new(&cancel_req, &run, err, sizeof(err)) == 0 && run != nullptr,
+              ("cancel_after_" + std::to_string(cancel_after) + "_new").c_str());
+
+        VfKrea2RunStep step{};
+        for (int s = 0; s < cancel_after; ++s) {
+            check(vf_krea2_run_step(run, &step, nullptr, err, sizeof(err)) == 0 && !step.done,
+                  ("cancel_after_" + std::to_string(cancel_after) + "_step_" + std::to_string(s)).c_str());
+        }
+        vf_krea2_run_free(run);
+        const size_t active = mx::get_active_memory();
+        const size_t cache = mx::get_cache_memory();
+        if (active != 0 || cache != 0) {
+            std::printf("  [cancel_%d] active=%zu cache=%zu\n", cancel_after, active, cache);
+        }
+        check(active == 0 && cache == 0,
+              ("cancel_after_" + std::to_string(cancel_after) + "_active0_cache0").c_str());
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -1107,6 +1374,7 @@ int main() {
     test_symmetric_patchify_rope_modulation_and_final_raw_temb();
     test_three_lora_dialects_and_7_diff_b_bf16_and_i8();
     test_vf_krea2_generate_e2e_and_isfinite_fail_closed();
+    test_vf_krea2_run_stepped_parity_and_cancel();
 
     mx::synchronize();
     const size_t peak_bytes = mx::get_peak_memory();

@@ -3,6 +3,7 @@
 
 #include "krea2.hpp"
 #include "image_vae_qwen16.hpp"
+#include "stream_sync.hpp"
 
 #include <mlx/compile.h>
 
@@ -810,12 +811,7 @@ Array dit_forward_with_mod(const Weights& w,
 template <class T>
 using CFObject = std::unique_ptr<std::remove_pointer_t<T>, decltype(&CFRelease)>;
 
-void write_png_rgb8(const std::string& path, const Array& rgb8_hwc) {
-    const int h = rgb8_hwc.shape(0);
-    const int w = rgb8_hwc.shape(1);
-    const auto u8 = mx::contiguous(rgb8_hwc.dtype() == mx::uint8 ? rgb8_hwc : mx::astype(rgb8_hwc, mx::uint8));
-    mx::eval(u8);
-    const uint8_t* src = u8.data<uint8_t>();
+void write_png_rgb8_bytes(const std::string& path, const uint8_t* src, int w, int h) {
     const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
     std::vector<uint8_t> rgba(pixels * 4, 255);
     for (size_t i = 0; i < pixels; ++i) {
@@ -1204,6 +1200,7 @@ void apply_lora_tensors(Weights& weights,
             }
         }
     }
+    vf::sync_current_thread_streams();
     mx::clear_cache();
 }
 
@@ -1224,16 +1221,24 @@ Array zero_center_rms_norm(const Array& x, const Array& weight, float eps) {
 }
 
 Array gelu_tanh(const Array& x) {
+    // Pass scalar constants as inputs so MLX's compile cache retains 0 bytes of GPU memory.
     static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
         const auto& x = inputs[0];
         const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-        const auto t = mx::clip(x32, Array(-10.0f, mx::float32), Array(10.0f, mx::float32));
-        const auto inner = Array(0.7978845608028654f, mx::float32) *
-                           (t + Array(0.044715f, mx::float32) * t * t * t);
-        const auto y32 = Array(0.5f, mx::float32) * x32 * (Array(1.0f, mx::float32) + mx::tanh(inner));
+        const auto t = mx::clip(x32, inputs[1], inputs[2]);
+        const auto inner = inputs[3] * (t + inputs[4] * t * t * t);
+        const auto y32 = inputs[5] * x32 * (inputs[6] + mx::tanh(inner));
         return std::vector<Array>{x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype())};
     });
-    return compiled({x})[0];
+    return compiled({
+        x,
+        Array(-10.0f, mx::float32),
+        Array(10.0f, mx::float32),
+        Array(0.7978845608028654f, mx::float32),
+        Array(0.044715f, mx::float32),
+        Array(0.5f, mx::float32),
+        Array(1.0f, mx::float32),
+    })[0];
 }
 
 Array patchify_symmetric(const Array& latent_nchw, int patch_h, int patch_w) {
@@ -1422,7 +1427,7 @@ void unload_text_fusion(Weights& w, LoraBypassMap* loras) {
             }
         }
     }
-    mx::synchronize();
+    vf::sync_current_thread_streams();
     mx::clear_cache();
 }
 
@@ -1485,23 +1490,100 @@ Array er_sde3_step(const Array& x,
 
 } // namespace vf::krea2
 
-extern "C" int vf_krea2_generate(const VfKrea2Request* req,
-                                 VfKrea2Receipt* receipt,
-                                 char* error,
-                                 size_t error_cap) noexcept {
+struct VfKrea2Run {
+    std::string text_encoder;
+    std::string transformer;
+    std::string vae;
+    std::string output;
+    std::string noise_path;
+    std::string dump_stages_dir;
+    std::vector<uint32_t> pos_ids;
+    size_t pos_prefix_drop = 0;
+    std::vector<uint32_t> neg_ids;
+    size_t neg_prefix_drop = 0;
+    std::vector<float> sigmas;
+    std::vector<vf::krea2::ErSde3StepCoeffs> er_sde3_coeffs;
+    std::vector<std::pair<std::string, float>> loras;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t steps = 0;
+    uint32_t sampler_kind = 0;
+    float krea_guidance_scale = 0.0f;
+    uint64_t seed = 0;
+    bool use_cfg = false;
+    bool dump = false;
+
+    std::chrono::steady_clock::time_point t_total_start{};
+    bool started = false;
+    VfKrea2Receipt receipt{};
+
+    VfKrea2RunStage next_stage = VF_KREA2_STAGE_ENCODE_TEXT;
+    uint32_t next_denoise_step = 0;
+    bool failed = false;
+
+    std::optional<vf::Array> pos_vlm_taps;
+    std::optional<vf::Array> neg_vlm_taps;
+
+    vf::krea2::DitConfig dcfg{};
+    std::optional<vf::Weights> dit_weights;
+    vf::krea2::LoraBypassMap bypasses;
+    std::optional<vf::Array> pos_txt;
+    std::optional<vf::Array> neg_txt;
+    std::optional<vf::krea2::Rope3DTable> rope;
+    std::optional<vf::Array> latents;
+    std::optional<vf::Array> prev_d1;
+    std::optional<vf::Array> prev_d2;
+
+    std::unordered_map<std::string, vf::Array> stage_dump;
+
+    std::vector<uint8_t> rgb8_host;
+    bool rgb8_ready = false;
+    bool rgb8_taken = false;
+
+    void release_gpu_state() noexcept {
+        pos_vlm_taps.reset();
+        neg_vlm_taps.reset();
+        dit_weights.reset();
+        bypasses.clear();
+        pos_txt.reset();
+        neg_txt.reset();
+        rope.reset();
+        latents.reset();
+        prev_d1.reset();
+        prev_d2.reset();
+        stage_dump.clear();
+        try {
+            vf::sync_current_thread_streams();
+            vf::mx::clear_cache();
+        } catch (...) {
+        }
+    }
+
+    ~VfKrea2Run() noexcept {
+        release_gpu_state();
+    }
+};
+
+extern "C" int vf_krea2_run_new(const VfKrea2Request* req,
+                                VfKrea2Run** out_run,
+                                char* error,
+                                size_t error_cap) noexcept {
     using namespace vf;
     using namespace vf::krea2;
     try {
-        if (!req || !receipt) {
-            write_error(error, error_cap, "Null Krea 2 request or receipt pointer");
+        if (!out_run) {
+            write_error(error, error_cap, "Null Krea 2 run output pointer");
             return -1;
         }
-        *receipt = VfKrea2Receipt{};
+        *out_run = nullptr;
+        if (!req) {
+            write_error(error, error_cap, "Null Krea 2 request pointer");
+            return -1;
+        }
         if (!req->text_encoder || !req->text_encoder[0] ||
             !req->transformer || !req->transformer[0] ||
-            !req->vae || !req->vae[0] ||
-            !req->output || !req->output[0]) {
-            write_error(error, error_cap, "Krea 2 requires text_encoder, transformer, vae, and output paths");
+            !req->vae || !req->vae[0]) {
+            write_error(error, error_cap, "Krea 2 requires text_encoder, transformer, and vae paths");
             return -1;
         }
         if (req->width < 16 || req->width > 4096 || req->height < 16 || req->height > 4096 ||
@@ -1538,217 +1620,66 @@ extern "C" int vf_krea2_generate(const VfKrea2Request* req,
             write_error(error, error_cap, "Krea 2 guidance > 0 requires negative token sequence exceeding neg_prefix_drop");
             return -1;
         }
-
-        mx::set_default_device(mx::Device::gpu);
-        const auto t_total_start = std::chrono::steady_clock::now();
-        const bool dump = req->dump_stages_dir && req->dump_stages_dir[0] != '\0';
-        std::unordered_map<std::string, Array> stage_dump;
-
-        if (dump) {
-            std::vector<int32_t> pos_i32(req->pos_ids_len);
-            for (size_t i = 0; i < req->pos_ids_len; ++i) {
-                pos_i32[i] = static_cast<int32_t>(req->pos_ids[i]);
-            }
-            stage_dump.emplace("token_ids", Array(pos_i32.data(), {static_cast<int>(req->pos_ids_len)}, mx::int32));
+        if (req->loras_len > 0 && !req->loras) {
+            write_error(error, error_cap, "Null Krea 2 LoRA list pointer");
+            return -1;
         }
 
-        // Stage 1: Qwen3-VL-4B 12-tap extraction -> unload + synchronize + clear_cache
-        const auto t_enc_start = std::chrono::steady_clock::now();
-        Array pos_vlm_taps(0.0f);
-        Array neg_vlm_taps(0.0f);
-        {
-            const auto qcfg = krea2_qwen3vl_config(req->text_encoder);
-            receipt->text_layers = qcfg.num_layers;
-            const Weights qw = vf::image_text::load_qwen3_weights(
-                req->text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
-            receipt->quantized_text_layers = count_quantized_text_layers(qw, qcfg.num_layers);
-
-            auto encode_compact_taps = [&](const uint32_t* ids_ptr, size_t ids_len, size_t drop) {
-                const int rows = static_cast<int>(ids_len);
-                const int d_drop = static_cast<int>(drop);
-                const auto p = mx::arange(rows, mx::int32);
-                const auto positions = mx::stack({p, p, p}, 1);
-                auto taps = vf::image_text::encode_qwen3_taps(
-                    qw, std::span<const uint32_t>(ids_ptr, ids_len),
-                    positions, kKrea2TapIndices, qcfg);
-                for (auto& t : taps) {
-                    t = mx::slice(t, {d_drop, 0}, {rows, t.shape(1)});
-                }
-                return mx::stack(taps, 1);
-            };
-
-            pos_vlm_taps = encode_compact_taps(req->pos_ids, req->pos_ids_len, req->pos_prefix_drop);
-            if (use_cfg) {
-                neg_vlm_taps = encode_compact_taps(req->neg_ids, req->neg_ids_len, req->neg_prefix_drop);
-                mx::eval(pos_vlm_taps, neg_vlm_taps);
-            } else {
-                mx::eval(pos_vlm_taps);
+        auto run = std::make_unique<VfKrea2Run>();
+        run->text_encoder = req->text_encoder;
+        run->transformer = req->transformer;
+        run->vae = req->vae;
+        if (req->output && req->output[0] != '\0') {
+            run->output = req->output;
+        }
+        if (req->noise_path && req->noise_path[0] != '\0') {
+            run->noise_path = req->noise_path;
+        }
+        if (req->dump_stages_dir && req->dump_stages_dir[0] != '\0') {
+            run->dump_stages_dir = req->dump_stages_dir;
+            run->dump = true;
+        }
+        run->pos_ids.assign(req->pos_ids, req->pos_ids + req->pos_ids_len);
+        run->pos_prefix_drop = req->pos_prefix_drop;
+        if (use_cfg) {
+            run->neg_ids.assign(req->neg_ids, req->neg_ids + req->neg_ids_len);
+            run->neg_prefix_drop = req->neg_prefix_drop;
+        }
+        run->sigmas.assign(req->sigmas, req->sigmas + static_cast<size_t>(req->steps) + 1);
+        if (req->sampler_kind == 1) {
+            run->er_sde3_coeffs.reserve(static_cast<size_t>(req->steps));
+            for (size_t i = 0; i < static_cast<size_t>(req->steps); ++i) {
+                const auto& c = req->er_sde3_coeffs[i];
+                run->er_sde3_coeffs.push_back(ErSde3StepCoeffs{
+                    .x_scale = c.x_scale,
+                    .d0_scale = c.d0_scale,
+                    .d1_scale = c.d1_scale,
+                    .d2_scale = c.d2_scale,
+                    .noise_scale = c.noise_scale,
+                });
             }
         }
-        mx::synchronize();
-        mx::clear_cache();
-        receipt->encode_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_enc_start).count();
-        if (dump) {
-            stage_dump.emplace("vlm_taps", mx::astype(pos_vlm_taps, mx::float32));
-        }
-
-        // Stage 2: Load DiT + LoRA -> Hoist TextFusion + txt_in -> Unload TextFusion -> Denoise -> Unload DiT
-        const auto t_denoise_start = std::chrono::steady_clock::now();
-        const int lat_h = static_cast<int>(req->height / 8);
-        const int lat_w = static_cast<int>(req->width / 8);
-        Array latents = load_initial_noise(req->noise_path, req->seed, 16, lat_h, lat_w);
-        mx::eval(latents);
-        if (dump) {
-            stage_dump.emplace("initial_noise", latents);
-        }
-
-        {
-            DitConfig dcfg{};
-            Weights dw = load_krea2_dit_weights(req->transformer, dcfg);
-            receipt->dit_layers = dcfg.num_layers;
-            receipt->quantized_dit_layers = count_quantized_dit_layers(dw, dcfg.num_layers);
-
-            LoraBypassMap bypasses;
-            for (size_t i = 0; i < req->loras_len; ++i) {
-                if (!req->loras[i].path || !req->loras[i].path[0]) {
-                    write_error(error, error_cap, "Null Krea 2 LoRA path");
-                    return -1;
-                }
-                apply_lora_file(dw, req->loras[i].path, req->loras[i].scale, &bypasses);
-            }
-
-            // Hoist TextFusion + txt_in outside the denoising loop and immediately unload fusion weights.
-            const Array pos_txt = run_text_fusion_and_txt_in(dw, pos_vlm_taps, dcfg, &bypasses);
-            Array neg_txt(0.0f);
-            if (use_cfg) {
-                neg_txt = run_text_fusion_and_txt_in(dw, neg_vlm_taps, dcfg, &bypasses);
-                mx::eval(pos_txt, neg_txt);
-            } else {
-                mx::eval(pos_txt);
-            }
-            pos_vlm_taps = Array(0.0f);
-            neg_vlm_taps = Array(0.0f);
-            unload_text_fusion(dw, &bypasses);
-
-            if (dump) {
-                stage_dump.emplace("txtfusion_out", mx::astype(pos_txt, mx::float32));
-            }
-
-            std::vector<Array> static_modulations;
-            for (auto& [name, value] : dw.tensors) {
-                if ((ends_with(name, ".mod.lin") || name == "last.modulation.lin") &&
-                    value.dtype() != mx::float32) {
-                    value = mx::astype(value, mx::float32);
-                    static_modulations.push_back(value);
-                }
-            }
-            mx::eval(static_modulations);
-
-            const auto rope = build_3d_interleaved_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
-            std::optional<Array> prev_d1;
-            std::optional<Array> prev_d2;
-            const size_t num_steps = static_cast<size_t>(req->steps);
-
-            for (size_t k = 0; k < num_steps; ++k) {
-                const float sigma = req->sigmas[k];
-                const float sigma_next = req->sigmas[k + 1];
-                Array vel(0.0f);
-                if (use_cfg) {
-                    auto [v_cond, v_uncond] = dit_forward_pair(
-                        dw, latents, pos_txt, neg_txt, rope, sigma, dcfg, &bypasses);
-                    vel = v_cond + Array(req->krea_guidance_scale, mx::float32) * (v_cond - v_uncond);
-                } else {
-                    vel = dit_forward_step(dw, latents, pos_txt, rope, sigma, dcfg, &bypasses);
-                }
-
-                if (req->sampler_kind == 1) {
-                    const auto& c = req->er_sde3_coeffs[k];
-                    const ErSde3StepCoeffs coeffs{
-                        .x_scale = c.x_scale,
-                        .d0_scale = c.d0_scale,
-                        .d1_scale = c.d1_scale,
-                        .d2_scale = c.d2_scale,
-                        .noise_scale = c.noise_scale,
-                    };
-                    const Array d0 = latents - Array(sigma, mx::float32) * vel;
-                    std::optional<Array> step_noise;
-                    if (coeffs.noise_scale > 0.0f) {
-                        uint64_t z_seed = req->seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
-                        z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
-                        z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
-                        z_seed ^= (z_seed >> 31);
-                        step_noise.emplace(
-                            mx::random::normal(latents.shape(), mx::float32, mx::random::key(z_seed)));
-                    }
-                    latents = er_sde3_step(latents, d0, prev_d1, prev_d2, coeffs, step_noise);
-                    mx::eval(vel, d0, latents);
-                    prev_d2 = std::move(prev_d1);
-                    prev_d1 = d0;
-                } else {
-                    latents = euler_step(latents, vel, sigma, sigma_next);
-                    mx::eval(vel, latents);
-                }
-                if (dump && k == 0) {
-                    stage_dump.emplace("step_0_velocity", vel);
-                }
-            }
-            const auto lat_finite = mx::all(mx::isfinite(latents));
-            mx::eval(lat_finite);
-            if (!lat_finite.item<bool>()) {
-                write_error(error, error_cap, "Krea 2 DiT produced non-finite latent values");
+        run->loras.reserve(req->loras_len);
+        for (size_t i = 0; i < req->loras_len; ++i) {
+            if (!req->loras[i].path || !req->loras[i].path[0]) {
+                write_error(error, error_cap, "Null Krea 2 LoRA path");
                 return -1;
             }
-        }
-        mx::synchronize();
-        mx::clear_cache();
-        receipt->denoise_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_denoise_start).count();
-        if (dump) {
-            stage_dump.emplace("final_latent", latents);
-        }
-
-        // Stage 3: z16 QwenImage VAE -> RGB8 PNG -> unload + synchronize + clear_cache
-        const auto t_dec_start = std::chrono::steady_clock::now();
-        Array rgb8(0.0f);
-        {
-            const auto vcfg = build_krea2_vae_config(req->vae, req->width, req->height);
-            auto vae = vf::image_vae16::load_qwen16_vae(req->vae, vcfg);
-            const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, latents);
-            const auto x32 = decoded_nchw.dtype() == mx::float32
-                                 ? decoded_nchw
-                                 : mx::astype(decoded_nchw, mx::float32);
-            const auto rgb_hwc_raw = (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f;
-            const auto finite_ok = mx::all(mx::isfinite(rgb_hwc_raw));
-            const auto rgb_hwc = mx::clip(rgb_hwc_raw, Array(0.0f), Array(1.0f));
-            rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
-            if (dump) {
-                mx::eval(finite_ok, rgb_hwc, rgb8);
-            } else {
-                mx::eval(finite_ok, rgb8);
-            }
-            if (!finite_ok.item<bool>()) {
-                write_error(error, error_cap, "Krea 2 VAE decoded non-finite RGB values");
+            if (!std::isfinite(req->loras[i].scale)) {
+                write_error(error, error_cap, "Non-finite Krea 2 LoRA scale");
                 return -1;
             }
-            if (dump) {
-                stage_dump.emplace("vae_rgb", rgb_hwc);
-            }
+            run->loras.emplace_back(req->loras[i].path, req->loras[i].scale);
         }
-        mx::synchronize();
-        mx::clear_cache();
-        write_png_rgb8(req->output, rgb8);
-        receipt->decode_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_dec_start).count();
+        run->width = req->width;
+        run->height = req->height;
+        run->steps = req->steps;
+        run->sampler_kind = req->sampler_kind;
+        run->krea_guidance_scale = req->krea_guidance_scale;
+        run->seed = req->seed;
+        run->use_cfg = use_cfg;
 
-        if (dump) {
-            const std::filesystem::path dump_dir(req->dump_stages_dir);
-            std::filesystem::create_directories(dump_dir);
-            mx::save_safetensors((dump_dir / "krea2_stages.safetensors").string(), stage_dump);
-        }
-
-        receipt->total_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - t_total_start).count();
+        *out_run = run.release();
         return 0;
     } catch (const std::exception& ex) {
         write_error(error, error_cap, ex.what());
@@ -1757,4 +1688,433 @@ extern "C" int vf_krea2_generate(const VfKrea2Request* req,
         write_error(error, error_cap, "Unknown Krea 2 C++ exception");
         return -1;
     }
+}
+
+extern "C" int vf_krea2_run_step(VfKrea2Run* run,
+                                 VfKrea2RunStep* out_step,
+                                 VfKrea2Receipt* out_receipt,
+                                 char* error,
+                                 size_t error_cap) noexcept {
+    using namespace vf;
+    using namespace vf::krea2;
+    try {
+        if (!run) {
+            write_error(error, error_cap, "Null Krea 2 run handle");
+            return -1;
+        }
+        if (run->failed) {
+            write_error(error, error_cap, "Krea 2 run already failed");
+            return -1;
+        }
+
+        mx::set_default_device(mx::Device::gpu);
+        if (!run->started) {
+            run->t_total_start = std::chrono::steady_clock::now();
+            run->started = true;
+        }
+
+        VfKrea2RunStep step_out{};
+        switch (run->next_stage) {
+            case VF_KREA2_STAGE_ENCODE_TEXT: {
+                if (run->dump) {
+                    std::vector<int32_t> pos_i32(run->pos_ids.size());
+                    for (size_t i = 0; i < run->pos_ids.size(); ++i) {
+                        pos_i32[i] = static_cast<int32_t>(run->pos_ids[i]);
+                    }
+                    run->stage_dump.emplace(
+                        "token_ids",
+                        Array(pos_i32.data(), {static_cast<int>(run->pos_ids.size())}, mx::int32));
+                }
+
+                // Stage 1: Qwen3-VL-4B 12-tap extraction -> unload + stream sync + clear_cache
+                const auto t_enc_start = std::chrono::steady_clock::now();
+                {
+                    const auto qcfg = krea2_qwen3vl_config(run->text_encoder);
+                    run->receipt.text_layers = qcfg.num_layers;
+                    const Weights qw = vf::image_text::load_qwen3_weights(
+                        run->text_encoder, qcfg.num_layers, qcfg.apply_final_norm);
+                    run->receipt.quantized_text_layers =
+                        count_quantized_text_layers(qw, qcfg.num_layers);
+
+                    auto encode_compact_taps = [&](const std::vector<uint32_t>& ids, size_t drop) {
+                        const int rows = static_cast<int>(ids.size());
+                        const int d_drop = static_cast<int>(drop);
+                        const auto p = mx::arange(rows, mx::int32);
+                        const auto positions = mx::stack({p, p, p}, 1);
+                        auto taps = vf::image_text::encode_qwen3_taps(
+                            qw, std::span<const uint32_t>(ids.data(), ids.size()),
+                            positions, kKrea2TapIndices, qcfg);
+                        for (auto& t : taps) {
+                            t = mx::slice(t, {d_drop, 0}, {rows, t.shape(1)});
+                        }
+                        return mx::stack(taps, 1);
+                    };
+
+                    run->pos_vlm_taps.emplace(
+                        encode_compact_taps(run->pos_ids, run->pos_prefix_drop));
+                    if (run->use_cfg) {
+                        run->neg_vlm_taps.emplace(
+                            encode_compact_taps(run->neg_ids, run->neg_prefix_drop));
+                        mx::eval(*run->pos_vlm_taps, *run->neg_vlm_taps);
+                    } else {
+                        mx::eval(*run->pos_vlm_taps);
+                    }
+                }
+                vf::sync_current_thread_streams();
+                mx::clear_cache();
+                run->receipt.encode_seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_enc_start).count();
+                if (run->dump) {
+                    run->stage_dump.emplace("vlm_taps", mx::astype(*run->pos_vlm_taps, mx::float32));
+                }
+
+                run->next_stage = VF_KREA2_STAGE_PREPARE_DIT;
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_ENCODE_TEXT,
+                    .step_index = 0,
+                    .total_steps = run->steps,
+                    .done = false,
+                };
+                break;
+            }
+
+            case VF_KREA2_STAGE_PREPARE_DIT: {
+                // Stage 2a: Load DiT + LoRA -> Hoist TextFusion + txt_in -> Unload TextFusion
+                const auto t_prep_start = std::chrono::steady_clock::now();
+                const int lat_h = static_cast<int>(run->height / 8);
+                const int lat_w = static_cast<int>(run->width / 8);
+                const char* noise_cstr = run->noise_path.empty() ? nullptr : run->noise_path.c_str();
+                run->latents.emplace(load_initial_noise(noise_cstr, run->seed, 16, lat_h, lat_w));
+                mx::eval(*run->latents);
+                if (run->dump) {
+                    run->stage_dump.emplace("initial_noise", *run->latents);
+                }
+
+                run->dcfg = DitConfig{};
+                run->dit_weights.emplace(load_krea2_dit_weights(run->transformer, run->dcfg));
+                run->receipt.dit_layers = run->dcfg.num_layers;
+                run->receipt.quantized_dit_layers =
+                    count_quantized_dit_layers(*run->dit_weights, run->dcfg.num_layers);
+
+                run->bypasses.clear();
+                for (const auto& [lora_path, lora_scale] : run->loras) {
+                    apply_lora_file(*run->dit_weights, lora_path, lora_scale, &run->bypasses);
+                }
+
+                run->pos_txt.emplace(run_text_fusion_and_txt_in(
+                    *run->dit_weights, *run->pos_vlm_taps, run->dcfg, &run->bypasses));
+                if (run->use_cfg) {
+                    run->neg_txt.emplace(run_text_fusion_and_txt_in(
+                        *run->dit_weights, *run->neg_vlm_taps, run->dcfg, &run->bypasses));
+                    mx::eval(*run->pos_txt, *run->neg_txt);
+                } else {
+                    mx::eval(*run->pos_txt);
+                }
+                run->pos_vlm_taps.reset();
+                run->neg_vlm_taps.reset();
+                unload_text_fusion(*run->dit_weights, &run->bypasses);
+
+                if (run->dump) {
+                    run->stage_dump.emplace("txtfusion_out", mx::astype(*run->pos_txt, mx::float32));
+                }
+
+                std::vector<Array> static_modulations;
+                for (auto& [name, value] : run->dit_weights->tensors) {
+                    if ((ends_with(name, ".mod.lin") || name == "last.modulation.lin") &&
+                        value.dtype() != mx::float32) {
+                        value = mx::astype(value, mx::float32);
+                        static_modulations.push_back(value);
+                    }
+                }
+                mx::eval(static_modulations);
+
+                run->rope.emplace(build_3d_interleaved_rope(
+                    lat_h / run->dcfg.patch_h, lat_w / run->dcfg.patch_w, run->dcfg));
+                mx::eval(run->rope->cos, run->rope->sin);
+                run->prev_d1.reset();
+                run->prev_d2.reset();
+                run->next_denoise_step = 0;
+                run->next_stage = VF_KREA2_STAGE_DENOISE_STEP;
+                run->receipt.denoise_seconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_prep_start).count();
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_PREPARE_DIT,
+                    .step_index = 0,
+                    .total_steps = run->steps,
+                    .done = false,
+                };
+                break;
+            }
+
+            case VF_KREA2_STAGE_DENOISE_STEP: {
+                // Stage 2b: One denoising step k (0..N-1), preserving per-step mx::eval boundary.
+                const auto t_step_start = std::chrono::steady_clock::now();
+                const size_t k = static_cast<size_t>(run->next_denoise_step);
+                const float sigma = run->sigmas[k];
+                const float sigma_next = run->sigmas[k + 1];
+                Array vel(0.0f);
+                if (run->use_cfg) {
+                    auto [v_cond, v_uncond] = dit_forward_pair(
+                        *run->dit_weights, *run->latents, *run->pos_txt, *run->neg_txt,
+                        *run->rope, sigma, run->dcfg, &run->bypasses);
+                    vel = v_cond + Array(run->krea_guidance_scale, mx::float32) * (v_cond - v_uncond);
+                } else {
+                    vel = dit_forward_step(
+                        *run->dit_weights, *run->latents, *run->pos_txt,
+                        *run->rope, sigma, run->dcfg, &run->bypasses);
+                }
+
+                if (run->sampler_kind == 1) {
+                    const auto& coeffs = run->er_sde3_coeffs[k];
+                    const Array d0 = *run->latents - Array(sigma, mx::float32) * vel;
+                    std::optional<Array> step_noise;
+                    if (coeffs.noise_scale > 0.0f) {
+                        uint64_t z_seed = run->seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(k + 1));
+                        z_seed = (z_seed ^ (z_seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                        z_seed = (z_seed ^ (z_seed >> 27)) * 0x94d049bb133111ebULL;
+                        z_seed ^= (z_seed >> 31);
+                        step_noise.emplace(
+                            mx::random::normal(run->latents->shape(), mx::float32, mx::random::key(z_seed)));
+                    }
+                    *run->latents = er_sde3_step(*run->latents, d0, run->prev_d1, run->prev_d2, coeffs, step_noise);
+                    mx::eval(vel, d0, *run->latents);
+                    run->prev_d2 = std::move(run->prev_d1);
+                    run->prev_d1 = d0;
+                } else {
+                    *run->latents = euler_step(*run->latents, vel, sigma, sigma_next);
+                    mx::eval(vel, *run->latents);
+                }
+                if (run->dump && k == 0) {
+                    run->stage_dump.emplace("step_0_velocity", vel);
+                }
+
+                run->next_denoise_step = static_cast<uint32_t>(k + 1);
+                if (run->next_denoise_step == run->steps) {
+                    const auto lat_finite = mx::all(mx::isfinite(*run->latents));
+                    mx::eval(lat_finite);
+                    if (!lat_finite.item<bool>()) {
+                        throw std::runtime_error("Krea 2 DiT produced non-finite latent values");
+                    }
+                    run->dit_weights.reset();
+                    run->bypasses.clear();
+                    run->pos_txt.reset();
+                    run->neg_txt.reset();
+                    run->rope.reset();
+                    run->prev_d1.reset();
+                    run->prev_d2.reset();
+                    vf::sync_current_thread_streams();
+                    mx::clear_cache();
+                    if (run->dump) {
+                        run->stage_dump.emplace("final_latent", *run->latents);
+                    }
+                    run->next_stage = VF_KREA2_STAGE_DECODE_VAE;
+                }
+                run->receipt.denoise_seconds += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_step_start).count();
+
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_DENOISE_STEP,
+                    .step_index = static_cast<uint32_t>(k),
+                    .total_steps = run->steps,
+                    .done = false,
+                };
+                break;
+            }
+
+            case VF_KREA2_STAGE_DECODE_VAE: {
+                // Stage 3: z16 QwenImage VAE -> host RGB8 (and optional PNG) -> unload + stream sync + clear_cache
+                const auto t_dec_start = std::chrono::steady_clock::now();
+                {
+                    const auto vcfg = build_krea2_vae_config(run->vae, run->width, run->height);
+                    auto vae = vf::image_vae16::load_qwen16_vae(run->vae, vcfg);
+                    const auto decoded_nchw = vf::image_vae16::decode_qwen16_latent(vae, *run->latents);
+                    const auto x32 = decoded_nchw.dtype() == mx::float32
+                                         ? decoded_nchw
+                                         : mx::astype(decoded_nchw, mx::float32);
+                    const auto rgb_hwc_raw = (mx::transpose(mx::squeeze(x32, 0), {1, 2, 0}) + 1.0f) * 0.5f;
+                    const auto finite_ok = mx::all(mx::isfinite(rgb_hwc_raw));
+                    const auto rgb_hwc = mx::clip(rgb_hwc_raw, Array(0.0f), Array(1.0f));
+                    const auto rgb8 = mx::contiguous(mx::astype(rgb_hwc * 255.0f + 0.5f, mx::uint8));
+                    if (run->dump) {
+                        mx::eval(finite_ok, rgb_hwc, rgb8);
+                    } else {
+                        mx::eval(finite_ok, rgb8);
+                    }
+                    if (!finite_ok.item<bool>()) {
+                        throw std::runtime_error("Krea 2 VAE decoded non-finite RGB values");
+                    }
+                    const size_t expected_bytes =
+                        static_cast<size_t>(run->height) * static_cast<size_t>(run->width) * 3;
+                    if (rgb8.ndim() != 3 ||
+                        rgb8.shape(0) != static_cast<int>(run->height) ||
+                        rgb8.shape(1) != static_cast<int>(run->width) ||
+                        rgb8.shape(2) != 3 ||
+                        rgb8.size() != expected_bytes) {
+                        throw std::runtime_error("Krea 2 VAE decoded unexpected RGB8 shape");
+                    }
+                    run->rgb8_host.resize(expected_bytes);
+                    std::memcpy(run->rgb8_host.data(), rgb8.data<uint8_t>(), expected_bytes);
+                    run->rgb8_ready = true;
+                    if (run->dump) {
+                        run->stage_dump.emplace("vae_rgb", rgb_hwc);
+                    }
+                }
+                run->latents.reset();
+                if (run->dump) {
+                    const std::filesystem::path dump_dir(run->dump_stages_dir);
+                    std::filesystem::create_directories(dump_dir);
+                    mx::save_safetensors((dump_dir / "krea2_stages.safetensors").string(), run->stage_dump);
+                    run->stage_dump.clear();
+                }
+                vf::sync_current_thread_streams();
+                mx::clear_cache();
+
+                if (!run->output.empty()) {
+                    write_png_rgb8_bytes(
+                        run->output,
+                        run->rgb8_host.data(),
+                        static_cast<int>(run->width),
+                        static_cast<int>(run->height));
+                }
+                run->receipt.decode_seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t_dec_start).count();
+                run->receipt.total_seconds = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - run->t_total_start).count();
+                run->next_stage = VF_KREA2_STAGE_DONE;
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_DECODE_VAE,
+                    .step_index = run->steps,
+                    .total_steps = run->steps,
+                    .done = true,
+                };
+                break;
+            }
+
+            case VF_KREA2_STAGE_DONE: {
+                step_out = VfKrea2RunStep{
+                    .stage = VF_KREA2_STAGE_DONE,
+                    .step_index = run->steps,
+                    .total_steps = run->steps,
+                    .done = true,
+                };
+                break;
+            }
+        }
+
+        if (out_step) {
+            *out_step = step_out;
+        }
+        if (out_receipt) {
+            *out_receipt = run->receipt;
+        }
+        return 0;
+    } catch (const std::exception& ex) {
+        if (run) {
+            run->failed = true;
+            run->release_gpu_state();
+        }
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        if (run) {
+            run->failed = true;
+            run->release_gpu_state();
+        }
+        write_error(error, error_cap, "Unknown Krea 2 C++ exception");
+        return -1;
+    }
+}
+
+extern "C" int vf_krea2_run_take_rgb8(VfKrea2Run* run,
+                                      uint8_t* dst,
+                                      size_t dst_cap,
+                                      size_t* out_len,
+                                      uint32_t* out_width,
+                                      uint32_t* out_height,
+                                      VfKrea2RunStep* out_step,
+                                      char* error,
+                                      size_t error_cap) noexcept {
+    using namespace vf::krea2;
+    try {
+        if (!run) {
+            write_error(error, error_cap, "Null Krea 2 run handle");
+            return -1;
+        }
+        if (run->failed) {
+            write_error(error, error_cap, "Cannot read RGB8 from a failed Krea 2 run");
+            return -1;
+        }
+        if (run->next_stage != VF_KREA2_STAGE_DONE || !run->rgb8_ready) {
+            write_error(error, error_cap, "Krea 2 run has not finished decoding RGB8");
+            return -1;
+        }
+        if (run->rgb8_taken) {
+            write_error(error, error_cap, "Krea 2 RGB8 buffer was already taken");
+            return -1;
+        }
+        const size_t n = run->rgb8_host.size();
+        if (out_len) *out_len = n;
+        if (out_width) *out_width = run->width;
+        if (out_height) *out_height = run->height;
+        if (out_step) {
+            *out_step = VfKrea2RunStep{
+                .stage = VF_KREA2_STAGE_DONE,
+                .step_index = run->steps,
+                .total_steps = run->steps,
+                .done = true,
+            };
+        }
+        if (!dst) {
+            return 0;
+        }
+        if (dst_cap < n) {
+            write_error(error, error_cap, "Krea 2 RGB8 destination buffer is too small");
+            return -1;
+        }
+        if (n > 0) {
+            std::memcpy(dst, run->rgb8_host.data(), n);
+        }
+        run->rgb8_host.clear();
+        run->rgb8_host.shrink_to_fit();
+        run->rgb8_taken = true;
+        return 0;
+    } catch (const std::exception& ex) {
+        write_error(error, error_cap, ex.what());
+        return -1;
+    } catch (...) {
+        write_error(error, error_cap, "Unknown Krea 2 C++ exception");
+        return -1;
+    }
+}
+
+extern "C" void vf_krea2_run_free(VfKrea2Run* run) noexcept {
+    delete run;
+}
+
+extern "C" int vf_krea2_generate(const VfKrea2Request* req,
+                                 VfKrea2Receipt* receipt,
+                                 char* error,
+                                 size_t error_cap) noexcept {
+    using namespace vf::krea2;
+    if (!req || !receipt) {
+        write_error(error, error_cap, "Null Krea 2 request or receipt pointer");
+        return -1;
+    }
+    *receipt = VfKrea2Receipt{};
+    if (!req->output || !req->output[0]) {
+        write_error(error, error_cap, "Krea 2 requires text_encoder, transformer, vae, and output paths");
+        return -1;
+    }
+    VfKrea2Run* raw_run = nullptr;
+    if (vf_krea2_run_new(req, &raw_run, error, error_cap) != 0) {
+        return -1;
+    }
+    std::unique_ptr<VfKrea2Run, decltype(&vf_krea2_run_free)> run(raw_run, &vf_krea2_run_free);
+    VfKrea2RunStep step{};
+    while (!step.done) {
+        if (vf_krea2_run_step(run.get(), &step, receipt, error, error_cap) != 0) {
+            return -1;
+        }
+    }
+    return 0;
 }

@@ -211,5 +211,35 @@ struct VfKrea2Receipt {
     int32_t quantized_dit_layers;
     int32_t quantized_text_layers;
 };
+struct VfKrea2Run;
+enum VfKrea2RunStage : uint32_t {
+    VF_KREA2_STAGE_ENCODE_TEXT = 0,
+    VF_KREA2_STAGE_PREPARE_DIT = 1,
+    VF_KREA2_STAGE_DENOISE_STEP = 2,
+    VF_KREA2_STAGE_DECODE_VAE = 3,
+    VF_KREA2_STAGE_DONE = 4,
+};
+struct VfKrea2RunStep {
+    uint32_t stage;
+    uint32_t step_index;
+    uint32_t total_steps;
+    bool done;
+};
+int vf_krea2_run_new(const VfKrea2Request* req, VfKrea2Run** out_run, char* error, size_t error_cap) noexcept;
+int vf_krea2_run_step(VfKrea2Run* run,
+                      VfKrea2RunStep* out_step,
+                      VfKrea2Receipt* out_receipt,
+                      char* error,
+                      size_t error_cap) noexcept;
+int vf_krea2_run_take_rgb8(VfKrea2Run* run,
+                           uint8_t* dst,
+                           size_t dst_cap,
+                           size_t* out_len,
+                           uint32_t* out_width,
+                           uint32_t* out_height,
+                           VfKrea2RunStep* out_step,
+                           char* error,
+                           size_t error_cap) noexcept;
+void vf_krea2_run_free(VfKrea2Run* run) noexcept;
 int vf_krea2_generate(const VfKrea2Request* req, VfKrea2Receipt* receipt, char* error, size_t error_cap) noexcept;
 }
