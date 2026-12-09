@@ -4,12 +4,12 @@
 //
 //   c++ -std=c++20 -O2 -Wall -Wextra -Werror -Inative -isystem "$MLX_ROOT/include" \
 //     -isystem "$MLX_ROOT/include/metal_cpp" tests/native_anima.cpp \
-//     native/anima.cpp native/image_projection.cpp native/image_text_encoder.cpp \
+//     native/image_projection.cpp native/image_text_encoder.cpp \
 //     native/image_vae_qwen16.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" \
 //     -lmlx -lobjc -o target/native_anima
 //   target/native_anima
 
-#include "anima.hpp"
+#include "anima.cpp"
 
 #include <cmath>
 #include <cstdint>
@@ -34,6 +34,21 @@ void check(bool ok, const char* what) {
     } else {
         std::printf("PASS %s\n", what);
     }
+}
+
+void test_scoped_cache_limit() {
+    constexpr size_t limit = size_t{512} << 20;
+    const size_t saved = mx::set_cache_limit(0);
+    for (const size_t caller_limit : {limit * 2, limit, limit / 2, size_t{0}}) {
+        mx::set_cache_limit(caller_limit);
+        const size_t expected = std::min(caller_limit, limit);
+        {
+            const vf::moss::MossCacheLimit cap(limit);
+            check(mx::set_cache_limit(expected) == expected, "anima_vae_cache_limit_respects_caller");
+        }
+        check(mx::set_cache_limit(caller_limit) == caller_limit, "anima_vae_cache_limit_restores_caller");
+    }
+    mx::set_cache_limit(saved);
 }
 
 bool bit_equal_f32(const Array& a, const Array& b) {
@@ -899,6 +914,7 @@ void test_mixed_bf16_and_int8_convrot_dit_adaln_and_lora_bypass() {
 
 int main() {
     mx::set_default_device(mx::Device::gpu);
+    test_scoped_cache_limit();
     test_conditioner_dual_rope_exact_gelu_and_empty_prompt();
     test_standalone_diffusers_text_conditioner_without_prefix();
     test_patchify_68_to_64_and_asymmetric_unpatchify();

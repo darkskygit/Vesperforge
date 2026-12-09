@@ -323,6 +323,22 @@ void test_t1_collapse_and_dual_schema(mx::Dtype dtype, const char* tag) {
     check(file_mem_0ulp, "wan_file_vs_memory_0_ulp");
 }
 
+void test_large_resblocks_match_lazy_decode() {
+    Qwen16VaeConfig cfg;
+    cfg.base_dim = 8;
+    cfg.tile_size = 0;
+    Weights raw;
+    raw.tensors = build_synthetic_vae_maps(cfg, 908, mx::float32).diffusers;
+    const auto vae = load_qwen16_vae_from_weights(raw, cfg);
+    uint32_t seed = 909;
+    const auto latent = rand_tensor({1, 16, 65, 67}, seed, mx::float32);
+    const auto staged = decode_qwen16_latent(vae, latent);
+    const auto lazy = ref_decode_3d_causal(raw.tensors, latent, cfg);
+    check(mx::array_equal(mx::view(mx::contiguous(staged), mx::uint32),
+                          mx::view(mx::contiguous(lazy), mx::uint32)).item<bool>(),
+          "large_resblock_evaluation_matches_lazy_decode_0_ulp");
+}
+
 void test_fail_closed_and_conv_norm_out_alias() {
     Qwen16VaeConfig cfg;
     cfg.base_dim = 4;
@@ -529,6 +545,7 @@ void test_tiled_256_consistency_and_rgb8() {
 int main() {
     test_t1_collapse_and_dual_schema(mx::bfloat16, "bf16");
     test_t1_collapse_and_dual_schema(mx::float32, "f32");
+    test_large_resblocks_match_lazy_decode();
     test_fail_closed_and_conv_norm_out_alias();
     test_tiled_256_consistency_and_rgb8();
     return failures == 0 ? 0 : 1;

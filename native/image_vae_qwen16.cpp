@@ -407,8 +407,13 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool ev
     const int num_stages = static_cast<int>(cfg.dim_mult.size());
     for (int b = 0; b < num_stages; ++b) {
         const std::string up = "decoder.up_blocks." + std::to_string(b);
+        const bool eval_blocks = eval_stages &&
+            int64_t{x.shape(0)} * x.shape(1) * x.shape(2) > 256 * 256;
         for (int r = 0; r <= cfg.num_res_blocks; ++r) {
             x = resblock_2d(x, w, up + ".resnets." + std::to_string(r));
+            if (eval_blocks && (r < cfg.num_res_blocks || b + 1 < num_stages)) {
+                mx::eval(x);
+            }
         }
         if (b + 1 < num_stages) {
             x = mx::repeat(mx::repeat(x, 2, 1), 2, 2);

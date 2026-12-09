@@ -551,7 +551,12 @@ pub fn deepseek41_dspark_admitted(trunk_bytes: u64, mtp_bytes: u64, working_set:
     working_set.saturating_sub(total) >= reserve
 }
 
-/// Admit DeepSeek DSpark weights only when static headroom and live wired headroom both fit.
+/// Whether a fixed-width batch run can use the DSpark draft head.
+pub fn deepseek41_dspark_supports_streams(streams: usize) -> bool {
+    streams <= 1 || deepseek41_dspark_batch_k() > 0
+}
+
+/// Admit DeepSeek DSpark weights only when host headroom is available.
 pub fn deepseek41_dspark_can_admit(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
     limits: [u64; 4],
@@ -605,7 +610,7 @@ fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
 
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
 pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
-    let want_dspark = deepseek41_dspark_enabled_env();
+    let want_dspark = deepseek41_dspark_enabled_env() && deepseek41_dspark_supports_streams(streams);
     let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
         .map_err(TextError::other)?;
     configure_deepseek41_wired_manifest(&manifest, streams, true)

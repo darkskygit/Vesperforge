@@ -1136,7 +1136,8 @@ impl TextModel {
     /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
     /// and Engram sidecar binding.
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
-        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
+        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env()
+            && crate::load_policy::deepseek41_dspark_supports_streams(streams);
         Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), || Ok(()))
     }
 
@@ -1167,7 +1168,8 @@ impl TextModel {
         cache: Option<&Path>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
+        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env()
+            && crate::load_policy::deepseek41_dspark_supports_streams(streams);
         Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), after_fingerprint)
     }
 

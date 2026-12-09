@@ -3156,6 +3156,77 @@ void test_compact_candidate_cone() {
     std::puts("[candidate cone] masked full vs compact, four rows and global ties, exact");
 }
 
+void test_shared_indexer_scores() {
+    constexpr int heads = 32;
+    constexpr int dim = 128;
+    constexpr int gs = 32;
+    constexpr int topk = 512;
+    constexpr int ratio = 2;
+    for (const int width : {517, 16385, 16513, 100013}) {
+        const Array mask = mx::zeros({1, 1}, mx::uint32);
+        auto k = synth_array({width, dim}, mx::bfloat16, 991u, 0.7f);
+        if (width == 517) {
+            auto ids = mx::arange(width);
+            auto major = mx::ones({width, 96}, mx::bfloat16);
+            auto minor = mx::where(ids < 256, Array(0.03125f), Array(0.015625f));
+            minor = mx::where(ids < 516, minor, Array(0.0f));
+            minor = mx::broadcast_to(mx::reshape(mx::astype(minor, mx::bfloat16), {width, 1}),
+                                     {width, 32});
+            k = mx::concatenate({major, minor}, 1);
+            // This last key exposes the difference between split and serial accumulation.
+            std::array<float, dim> cancellation{};
+            cancellation[0] = 1.0f;
+            cancellation[64] = -1.0f;
+            cancellation[96] = 0x1p-27f;
+            auto tail = mx::astype(Array(cancellation.data(), {1, dim}), mx::bfloat16);
+            k = mx::slice_update(k, tail, {width - 1, 0}, {width, dim});
+        }
+        auto packed = quant::pack_fp4_ue8m0_gpu(k, gs);
+        auto pre_k = dequant_index_k_bf16_gpu(packed, dim, gs);
+        mx::eval(packed, pre_k);
+        for (int rows = 1; rows <= 6; ++rows) {
+            const int start = width * ratio - rows;
+            auto q = quant::fp4_ue8m0_bf16_gpu(
+                synth_array({rows, heads, dim}, mx::bfloat16, 993u, 0.7f), gs);
+            auto iw = synth_array({rows, heads}, mx::bfloat16, 994u, 0.7f);
+            if (width == 517) {
+                q = mx::ones({rows, heads, dim}, mx::bfloat16);
+                iw = mx::broadcast_to(mx::astype(mx::arange(heads) == 0, mx::bfloat16), {rows, heads});
+            }
+            auto [scores, keys] = indexer_shared_scores_gpu(q, iw, pre_k, start, ratio);
+            for (int r = 0; r < rows; ++r) {
+                const int vis = (start + r + 1) / ratio;
+                auto qr = mx::slice(q, {r, 0, 0}, {r + 1, heads, dim});
+                auto wr = mx::slice(iw, {r, 0}, {r + 1, heads});
+                auto packed_r = mx::slice(packed, {0, 0}, {vis, packed.shape(1)});
+                auto pre_r = mx::slice(pre_k, {0, 0}, {vis, dim});
+                auto [want_s, want_k] = indexer_score_and_keys_gpu(
+                    qr, wr, packed_r, mask, start + r, ratio, 1, 1, false, gs, &pre_r);
+                auto got_s = mx::slice(scores, {r, 0}, {r + 1, vis});
+                auto got_k = mx::slice(keys, {r, 0}, {r + 1, vis});
+                require_true(mx::array_equal(mx::view(mx::contiguous(got_s), mx::uint32),
+                                             mx::view(want_s, mx::uint32)).item<bool>(),
+                             "shared indexer scores must match one-row MLX scores at 0-ULP");
+                require_true(mx::array_equal(got_k, want_k).item<bool>(),
+                             "shared indexer sort keys must match one-row MLX keys");
+                auto picks = select_topk_gpu(got_s, got_k, topk);
+                require_true(mx::array_equal(picks, select_topk_gpu(want_s, want_k, topk)).item<bool>(),
+                             "shared indexer top-k must match one-row MLX picks");
+                if (width == 517) {
+                    require_true(mx::array_equal(picks, mx::reshape(mx::arange(topk), {1, topk})).item<bool>(),
+                                 "shared indexer must prefer lower IDs at a tied top-k boundary");
+                    if (vis == width) {
+                        const float tail = mx::slice(got_s, {0, vis - 1}, {1, vis}).item<float>();
+                        const float expected = mx::metal::is_nax_available() ? 0.0f : 0x1p-27f;
+                        require_true(tail == expected, "indexer must preserve the reference split order");
+                    }
+                }
+            }
+        }
+    }
+    std::puts("[shared indexer] scores, keys and top-512 exact for 1 to 6 rows");
+}
+
 void test_verify_readout() {
     const float inf = std::numeric_limits<float>::infinity();
     const float nan = std::numeric_limits<float>::quiet_NaN();
@@ -3185,7 +3256,12 @@ int main(int argc, char** argv) {
             test_single_row_mqa8(true);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-indexer") {
+            test_shared_indexer_scores();
+            return 0;
+        }
         const auto t0 = std::chrono::steady_clock::now();
+        test_shared_indexer_scores();
         test_compact_candidate_cone();
         test_verify_readout();
         test_single_row_mqa8(false);

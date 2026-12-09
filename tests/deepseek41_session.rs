@@ -625,6 +625,18 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
 
 #[test]
 fn dspark_multishard_fingerprint_and_live_admission_degradation() {
+    if let Some(root) = std::env::var_os("VF_TEST_DSPARK_ADMISSION_ROOT") {
+        let manifest = DeepSeek41Manifest::inspect(Path::new(&root), true).unwrap();
+        let ample = [240 << 30, 240 << 30, 1, 0];
+        assert!(load_policy::deepseek41_dspark_can_admit(&manifest, ample, 1));
+        assert!(load_policy::deepseek41_dspark_can_admit(&manifest, ample, 4));
+        assert!(load_policy::deepseek41_dspark_supports_streams(1));
+        assert_eq!(
+            load_policy::deepseek41_dspark_supports_streams(4),
+            std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K").unwrap() == "3"
+        );
+        return;
+    }
     let (fixture, _) = Fixture::new();
     let root = &fixture.0;
 
@@ -689,20 +701,25 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
     fs::write(&cfg_path, cfg.to_string()).unwrap();
 
     let mut with_cfg = DeepSeek41Manifest::inspect(root, true).unwrap();
-    assert!(load_policy::deepseek41_dspark_can_admit(
-        &with_cfg,
-        [240 << 30, 240 << 30, 1, 0],
-        4
-    ));
+    for batch_k in ["0", "3"] {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dspark_multishard_fingerprint_and_live_admission_degradation"])
+            .env("VF_TEST_DSPARK_ADMISSION_ROOT", root)
+            .env("VESPERFORGE_DSV41_DSPARK_BATCH_K", batch_k)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "batch_k={batch_k}: {}{}",
+            String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
     assert!(!load_policy::deepseek41_dspark_can_admit(
         &with_cfg,
         [240 << 30, 16 << 30, 1, 0],
-        4
+        1
     ));
     assert!(!load_policy::deepseek41_dspark_can_admit(
         &with_cfg,
         [240 << 30, 240 << 30, 1, 1],
-        4
+        1
     ));
     with_cfg.drop_mtp();
     assert!(!with_cfg.has_dspark_weights());
@@ -739,6 +756,13 @@ fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
         assert_eq!(session.deepseek_dspark_stats().dspark_loaded, include_mtp);
         assert_eq!(model.resident_weight_bytes() - plain.resident_weight_bytes(), estimate - trunk_bytes);
     }
+
+    // Fixed-width batch loading drops unused DSpark weights at W > 1 when batch_k == 0.
+    let cli_w1 = TextModel::load_batch_streams_with(&fixture.0, 1, |_| Ok(())).unwrap();
+    assert!(cli_w1.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
+    let cli_w4 = TextModel::load_batch_streams_with(&fixture.0, 4, |_| Ok(())).unwrap();
+    assert!(!cli_w4.session(1024).unwrap().deepseek_dspark_stats().dspark_loaded);
+    assert_eq!(cli_w4.resident_weight_bytes(), plain.resident_weight_bytes());
 }
 
 #[test]

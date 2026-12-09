@@ -10,6 +10,7 @@
 #define VF_ANIMA_HAS_SHARED_STAGES 1
 #include "image_text_encoder.hpp"
 #include "image_vae_qwen16.hpp"
+#include "moss_cache_limit.hpp"
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -1792,9 +1793,10 @@ extern "C" int vf_anima_generate(const void* req_ptr, void* receipt_ptr,
         const auto t_dec_start = std::chrono::steady_clock::now();
         Array rgb8(0.0f);
         {
+            const vf::moss::MossCacheLimit cache_limit(size_t{512} << 20);
             vf::image_vae16::Qwen16VaeConfig vcfg{};
-            // Decode up to 1024x1024 pixels untiled for global mid-block attention parity
-            // (~624 MiB peak), and enable 256px tiled decoding above 1M pixels (e.g. 2048x2048).
+            // Decode up to 1M pixels untiled for global mid-block attention parity.
+            // Enable 256px tiled decoding for larger images.
             const int64_t pixel_count = static_cast<int64_t>(req.width) * static_cast<int64_t>(req.height);
             vcfg.tile_size = (pixel_count <= 1024LL * 1024LL) ? 0 : 256;
             vcfg.tile_overlap = 64;

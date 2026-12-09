@@ -948,6 +948,8 @@ inline std::pair<Array, Array> indexer_reduce_dots_and_keys_gpu(
     return {res[0], res[1]};
 }
 
+inline constexpr int indexer_k_chunk = 16384;
+
 // GPU Metal kernel: CSA2 Indexer scorer + sortable uint64 key generator.
 // Uses tensor-core BF16 matmul + fused reduction for production lengths (max_vis >= 256)
 // and the exact scalar kernel for tiny unit-test shapes.
@@ -971,7 +973,7 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
 
     if (max_vis >= 256 && iq.dtype() == mx::bfloat16) {
         auto iq_flat = mx::reshape(mx::contiguous(iq), {q_len * n_heads, hdim});
-        const int k_chunk = (q_len > 32) ? 8192 : 16384;
+        const int k_chunk = (q_len > 32) ? indexer_k_chunk / 2 : indexer_k_chunk;
         if (max_vis <= k_chunk) {
             Array k_bf16 = pre_dequant_k ? *pre_dequant_k
                                          : dequant_index_k_bf16_gpu(index_k_packed, hdim, gs);
@@ -1071,6 +1073,204 @@ inline std::pair<Array, Array> indexer_score_and_keys_gpu(
                       {{"N_HEADS", n_heads}, {"HDIM", hdim}, {"GS", gs}, {"IDX_STRIDE", idx_stride}},
                       std::nullopt, false, {});
     return {res[0], res[1]};
+}
+
+// Match the SIMD matmul's FP32 8-wide accumulation and BF16 dot rounding.
+inline Array indexer_shared_simd_dots_gpu(const Array& iq, const Array& k) {
+    constexpr int tile = 16;
+    const int rows = iq.shape(0);
+    const int keys = k.shape(0);
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_indexer_shared_simd_dots", {"iq", "k", "width"}, {"dots"},
+        R"metal(
+        constexpr int dim = 128;
+        constexpr int heads = 32;
+        constexpr int tile = 16;
+        const int row = simdgroup_index_in_threadgroup;
+        const int first = threadgroup_position_in_grid.x * tile;
+        const int keys = width[0];
+        const int lane = thread_index_in_simdgroup;
+        const int fr = ((lane / 4) & 4) + ((lane / 2) & 3);
+        const int fc = ((lane / 4) & 2) * 2 + (lane & 1) * 2;
+
+        threadgroup bfloat bank[dim][tile + 8];
+        for (int i = thread_index_in_threadgroup; i < tile * dim / 4; i += ROWS * 32) {
+            const int col = i / (dim / 4);
+            const int d = (i % (dim / 4)) * 4;
+            const auto v = first + col < keys
+                ? *reinterpret_cast<const device bfloat4*>(k + size_t(first + col) * dim + d)
+                : bfloat4(0);
+            for (int j = 0; j < 4; ++j) bank[d + j][col] = v[j];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> accum[4][2];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            accum[h][0] = simdgroup_matrix<float, 8, 8>(0.0f);
+            accum[h][1] = simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        for (int d = 0; d < dim; d += 8) {
+            simdgroup_matrix<float, 8, 8> bk[2];
+            #pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                const auto* b = &bank[d + fr][col * 8 + fc];
+                reinterpret_cast<thread float2&>(bk[col].thread_elements()) = float2(b[0], b[1]);
+            }
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const auto* q = iq + (row * heads + h * 8 + fr) * dim + d + fc;
+                simdgroup_matrix<float, 8, 8> aq;
+                reinterpret_cast<thread float2&>(aq.thread_elements()) = float2(q[0], q[1]);
+                simdgroup_multiply_accumulate(accum[h][0], aq, bk[0], accum[h][0]);
+                simdgroup_multiply_accumulate(accum[h][1], aq, bk[1], accum[h][1]);
+            }
+        }
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const size_t base = size_t(row * heads + h * 8 + fr) * keys;
+            #pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                const int g = first + col * 8 + fc;
+                const auto val = reinterpret_cast<thread float2&>(accum[h][col].thread_elements());
+                if (g < keys) dots[base + g] = bfloat(val[0]);
+                if (g + 1 < keys) dots[base + g + 1] = bfloat(val[1]);
+            }
+        }
+        )metal", "#include <metal_simdgroup_matrix>\n");
+    return kernel({iq, k, Array({keys})}, {{rows * 32, keys}}, {mx::bfloat16},
+                  {((keys + tile - 1) / tile) * rows * 32, 1, 1}, {rows * 32, 1, 1},
+                  {{"ROWS", rows}}, std::nullopt, false, {})[0];
+}
+
+inline std::pair<Array, Array> indexer_shared_simd_scores_gpu(
+    const Array& iq, const Array& iw, const Array& pre_k, int start_pos, int ratio) {
+    const int rows = iq.shape(0);
+    const int vis = pre_k.shape(0);
+    const int first_vis = (start_pos + 1) / ratio;
+    const Array mask = mx::zeros({1, 1}, mx::uint32);
+    const auto queries = mx::contiguous(iq);
+    std::vector<Array> scores, keys;
+    for (int k0 = 0; k0 < vis; k0 += indexer_k_chunk) {
+        const int n = std::min(indexer_k_chunk, vis - k0);
+        auto k = mx::slice(pre_k, {k0, 0}, {k0 + n, 128});
+        Array dots(0);
+        if (first_vis - k0 > 128) {
+            dots = indexer_shared_simd_dots_gpu(queries, k);
+        } else {
+            // MLX can split the FP32 reduction for short tail chunks.
+            std::vector<Array> parts;
+            for (int r = 0; r < rows; ++r) {
+                const int count = std::clamp((start_pos + r + 1) / ratio - k0, 0, n);
+                auto q = mx::reshape(mx::slice(iq, {r, 0, 0}, {r + 1, 32, 128}), {32, 128});
+                auto dot = count ? mx::matmul(q, mx::transpose(mx::slice(k, {0, 0}, {count, 128})))
+                                 : mx::zeros({32, 0}, mx::bfloat16);
+                parts.push_back(count == n ? dot : mx::pad(dot, {1}, {0}, {n - count}));
+            }
+            dots = mx::concatenate(parts, 0);
+        }
+        auto [sc, sk] = indexer_reduce_dots_and_keys_gpu(
+            dots, iw, mask, rows, 32, n, k0, start_pos, ratio, 1, 1, false);
+        scores.push_back(std::move(sc));
+        keys.push_back(std::move(sk));
+    }
+    return {mx::concatenate(scores, 1), mx::concatenate(keys, 1)};
+}
+
+// Keep the two FP32 partial dots of MLX's one-row thin NAX matmul.
+inline std::pair<Array, Array> indexer_shared_nax_scores_gpu(
+    const Array& iq, const Array& iw, const Array& pre_k, int start_pos, int ratio) {
+    const int rows = iq.shape(0);
+    const int vis = pre_k.shape(0);
+    static const auto kernel = vf::metal_kernel(
+        "vf_dsv41_indexer_shared_nax", {"iq", "iw", "k", "params"}, {"scores", "keys"},
+        R"metal(
+        constexpr int tile = 32;
+        constexpr int dim = 128;
+        constexpr int half_dim = 64;
+        constexpr int dot_stride = 36;
+        const int vis = params[0];
+        const int first = int(threadgroup_position_in_grid.x) * tile;
+        const int row = simdgroup_index_in_threadgroup;
+        const int lane = thread_index_in_simdgroup;
+
+        threadgroup bfloat4 bank[tile][dim / 4];
+        for (int i = thread_index_in_threadgroup; i < tile * dim / 4; i += ROWS * 32) {
+            const int col = i / (dim / 4);
+            const int d = (i % (dim / 4)) * 4;
+            const auto v = first + col < vis
+                ? *reinterpret_cast<const device bfloat4*>(k + size_t(first + col) * dim + d)
+                : bfloat4(0);
+            bank[col][d / 4] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        using Extents = metal::dextents<int32_t, 2>;
+        using Strides = metal::array<int32_t, 2>;
+        using DeviceTile = metal::tensor<device bfloat, Extents, metal::tensor_inline>;
+        using SharedTile = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+        DeviceTile query((device bfloat*)iq + row * tile * dim, Extents(dim, tile), Strides{1, dim});
+        SharedTile key_tile(reinterpret_cast<threadgroup bfloat*>(&bank[0][0]),
+                            Extents(dim, tile), Strides{1, dim});
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            tile, tile, half_dim, false, true, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+        auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        using Left = decltype(query.template slice<half_dim, tile>(0, 0));
+        using Right = decltype(key_tile.template slice<half_dim, tile>(0, 0));
+        auto lo = op.template get_destination_cooperative_tensor<Left, Right, float>();
+        auto hi = op.template get_destination_cooperative_tensor<Left, Right, float>();
+        for (uint16_t i = 0; i < lo.get_capacity(); ++i) {
+            lo[i] = 0.0f;
+            hi[i] = 0.0f;
+        }
+        a.load(query.template slice<half_dim, tile>(0, 0));
+        auto key_lo = key_tile.template slice<half_dim, tile>(0, 0);
+        op.run(a, key_lo, lo);
+        a.load(query.template slice<half_dim, tile>(half_dim, 0));
+        auto key_hi = key_tile.template slice<half_dim, tile>(half_dim, 0);
+        op.run(a, key_hi, hi);
+
+        auto dots = op.template get_destination_cooperative_tensor<Left, Right, bfloat>();
+        for (uint16_t i = 0; i < lo.get_capacity(); ++i) dots[i] = bfloat(lo[i] + hi[i]);
+        threadgroup bfloat reduced[ROWS][tile][dot_stride];
+        SharedTile target(&reduced[row][0][0], Extents(tile, tile), Strides{1, dot_stride});
+        dots.store(target);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+
+        const int g = first + lane;
+        if (g >= vis) return;
+        float score = -INFINITY;
+        if (g < (params[1] + row + 1) / params[2]) {
+            float sum = 0.0f;
+            for (int h = 0; h < tile; ++h) {
+                const float dot = float(reduced[row][h][lane]);
+                const float relu = dot > 0.0f ? dot : 0.0f;
+                sum += float(bfloat(relu * float(iw[row * tile + h])));
+            }
+            score = float(bfloat(sum));
+        }
+        const size_t idx = size_t(row) * vis + g;
+        scores[idx] = score;
+        keys[idx] = dsv41_score_to_sort_key(score, uint(g));
+        )metal",
+        std::string("#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n") +
+            quant::kQuantMetalHeader);
+
+    const int threads = rows * 32;
+    auto res = kernel({iq, iw, pre_k, Array({vis, start_pos, ratio})},
+                      {{rows, vis}, {rows, vis}}, {mx::float32, mx::uint64},
+                      {((vis + 31) / 32) * threads, 1, 1}, {threads, 1, 1},
+                      {{"ROWS", rows}}, std::nullopt, false, {});
+    return {res[0], res[1]};
+}
+
+inline std::pair<Array, Array> indexer_shared_scores_gpu(
+    const Array& iq, const Array& iw, const Array& pre_k, int start_pos, int ratio) {
+    return mx::metal::is_nax_available()
+        ? indexer_shared_nax_scores_gpu(iq, iw, pre_k, start_pos, ratio)
+        : indexer_shared_simd_scores_gpu(iq, iw, pre_k, start_pos, ratio);
 }
 
 // GPU Metal kernel: Layer-20 block max + newest-partial-block +inf pin -> uint64 sortable block keys.
@@ -2663,6 +2863,13 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                     pre_dequant_k = dequant_index_k_bf16_gpu(idx_k_full, cfg.index_head_dim, cfg.index_k_group_size);
                 }
 
+                std::optional<std::pair<Array, Array>> shared_scores;
+                if (!uses_cands && seqlen > 1 && seqlen <= 6 && pre_dequant_k &&
+                    iq.shape(1) == 32 && iq.shape(2) == 128 && iq.dtype() == mx::bfloat16 &&
+                    (start_pos + 1) / ratio >= 256) {
+                    shared_scores = indexer_shared_scores_gpu(iq, iw, *pre_dequant_k, start_pos, ratio);
+                }
+
                 for (int r = 0; r < seqlen; ++r) {
                     const int vis_r = (start_pos + r + 1) / ratio;
                     if (vis_r == 0) {
@@ -2694,10 +2901,13 @@ inline Array attention_forward_exact_rows(const Array& x_norm,
                                               : mx::zeros({1, 1}, mx::uint32);
                     const int cand_words_r = has_cm ? cm_r.shape(1) : 1;
 
-                    auto [sc_r, keys_r] = indexer_score_and_keys_gpu(
-                        iq_r, iw_r, idx_k_r, cm_r, start_pos + r, ratio,
-                        cfg.candidate_block_size, cand_words_r, uses_cands, cfg.index_k_group_size,
-                        pre_k_r ? &(*pre_k_r) : nullptr);
+                    auto [sc_r, keys_r] = shared_scores
+                        ? std::pair{mx::slice(shared_scores->first, {r, 0}, {r + 1, vis_r}),
+                                    mx::slice(shared_scores->second, {r, 0}, {r + 1, vis_r})}
+                        : indexer_score_and_keys_gpu(
+                              iq_r, iw_r, idx_k_r, cm_r, start_pos + r, ratio,
+                              cfg.candidate_block_size, cand_words_r, uses_cands, cfg.index_k_group_size,
+                              pre_k_r ? &(*pre_k_r) : nullptr);
 
                     if (is_cand_src) {
                         const int num_blocks_r = (vis_r + cfg.candidate_block_size - 1) / cfg.candidate_block_size;
