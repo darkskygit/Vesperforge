@@ -100,32 +100,7 @@ pub struct DiskFingerprint {
 
 impl DiskFingerprint {
     pub fn capture(root: &Path) -> std::io::Result<Self> {
-        let mut files = Vec::new();
-        let meta = fs::metadata(root)?;
-        if meta.is_file() {
-            files.push(root.to_path_buf());
-        } else if meta.is_dir() {
-            for entry in fs::read_dir(root)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if name == "config.json"
-                    || name == "tokenizer.json"
-                    || name == "tokenizer_config.json"
-                    || name == "model.safetensors.index.json"
-                    || name.ends_with(".safetensors")
-                    || name.ends_with(".gguf")
-                {
-                    files.push(path);
-                }
-            }
-            files.sort();
-        }
+        let files = Self::collect_tracked_paths(root)?;
         let mut entries = Vec::with_capacity(files.len());
         let mut hasher = Sha256::new();
         for path in files {
@@ -162,33 +137,52 @@ impl DiskFingerprint {
         current != self.entries
     }
 
-    fn collect_keys(root: &Path) -> std::io::Result<Vec<(PathBuf, FileRegionKey)>> {
+    fn collect_tracked_paths(root: &Path) -> std::io::Result<Vec<PathBuf>> {
         let mut files = Vec::new();
         let meta = fs::metadata(root)?;
         if meta.is_file() {
             files.push(root.to_path_buf());
-        } else if meta.is_dir() {
-            for entry in fs::read_dir(root)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if name == "config.json"
-                    || name == "tokenizer.json"
-                    || name == "tokenizer_config.json"
-                    || name == "model.safetensors.index.json"
-                    || name.ends_with(".safetensors")
-                    || name.ends_with(".gguf")
-                {
-                    files.push(path);
+            return Ok(files);
+        }
+        if meta.is_dir() {
+            Self::collect_dir_paths(root, &mut files)?;
+            for sub in ["transformer", "text_encoder", "vae", "tokenizer"] {
+                let subdir = root.join(sub);
+                if subdir.is_dir() {
+                    Self::collect_dir_paths(&subdir, &mut files)?;
                 }
             }
             files.sort();
         }
+        Ok(files)
+    }
+
+    fn collect_dir_paths(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "config.json"
+                || name == "tokenizer.json"
+                || name == "tokenizer_config.json"
+                || name == "model.safetensors.index.json"
+                || name.ends_with(".safetensors")
+                || name.ends_with(".gguf")
+                || name.ends_with(".pth")
+            {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_keys(root: &Path) -> std::io::Result<Vec<(PathBuf, FileRegionKey)>> {
+        let files = Self::collect_tracked_paths(root)?;
         let mut entries = Vec::with_capacity(files.len());
         for path in files {
             let key = FileRegionKey::from_path(&path)?;
@@ -293,6 +287,58 @@ impl ModelSpec {
         }
     }
 
+    /// Resolve `ResidencyMode::Auto` for image models against the configured budget.
+    pub fn effective_residency_mode(&self, budget: &DualGateBudget) -> ResidencyMode {
+        if self.kind != ModelKind::Image {
+            return ResidencyMode::ResidentDit;
+        }
+        match self.residency_mode {
+            ResidencyMode::ResidentDit => ResidencyMode::ResidentDit,
+            ResidencyMode::StagedStreaming => ResidencyMode::StagedStreaming,
+            ResidencyMode::Auto => {
+                if self.pinned {
+                    return ResidencyMode::ResidentDit;
+                }
+                let abundant_policy =
+                    budget.policy_cap_bytes >= self.full_peak_bytes.saturating_mul(2);
+                let abundant_metal =
+                    budget.metal_cap_bytes >= self.full_wired_bytes.saturating_mul(2);
+                if abundant_policy && abundant_metal {
+                    ResidencyMode::ResidentDit
+                } else {
+                    ResidencyMode::StagedStreaming
+                }
+            }
+        }
+    }
+
+    /// Per-request GPU working memory beyond persistent model weights.
+    pub fn image_lane_memory(&self, effective: ResidencyMode) -> Memory {
+        match self.kind {
+            ModelKind::Image if effective == ResidencyMode::StagedStreaming => Memory {
+                wired: self.full_wired_bytes,
+                peak: self
+                    .full_peak_bytes
+                    .max(self.full_wired_bytes)
+                    .max(self.lane_base_bytes),
+            },
+            ModelKind::Image => Memory {
+                wired: self.lane_base_bytes,
+                peak: self
+                    .lane_base_bytes
+                    .max(self.full_peak_bytes.saturating_sub(self.full_wired_bytes)),
+            },
+            ModelKind::Upscale => Memory {
+                wired: self.lane_base_bytes,
+                peak: self.lane_base_bytes.saturating_mul(2),
+            },
+            ModelKind::Text => Memory {
+                wired: self.lane_base_bytes,
+                peak: self.lane_base_bytes,
+            },
+        }
+    }
+
     pub fn from_config_entry(
         id: &str,
         entry: &ModelEntryConfig,
@@ -303,20 +349,23 @@ impl ModelSpec {
             .clone()
             .or_else(|| entry.transformer.clone())
             .ok_or_else(|| Fault::new("invalid_config", format!("Model `{id}` requires a path")))?;
-        let (kind, family) = infer_kind_and_family(entry.kind, &path);
+        let (kind, family) = infer_kind_and_family(entry.kind, &path, entry);
         let disk_fingerprint = DiskFingerprint::capture(&path).ok();
         let weights_digest = disk_fingerprint
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
             .unwrap_or_else(|| format!("synthetic-{id}"));
-        let (max_pos, est_wired, est_peak, est_lane_base, est_lane_per_tok) =
+        let (max_pos, est_wired, est_peak, est_lane_base, est_lane_per_tok, l1_reclaimable) =
             inspect_header_estimates(&path, kind, entry);
         let full_wired = est_wired;
         let full_peak = est_peak.max(full_wired);
-        let l1_reclaimable = 0;
         let min_wired = full_wired.saturating_sub(l1_reclaimable);
         let min_peak = full_peak.saturating_sub(l1_reclaimable);
-        let load_staging = (full_wired / 16).min(2 << 30);
+        let load_staging = if kind == ModelKind::Text {
+            (full_wired / 16).min(2 << 30)
+        } else {
+            0
+        };
         Ok(Self {
             id: id.to_owned(),
             kind,
@@ -363,7 +412,11 @@ impl ModelSpec {
     }
 }
 
-fn infer_kind_and_family(kind: ModelKindConfig, path: &Path) -> (ModelKind, String) {
+fn infer_kind_and_family(
+    kind: ModelKindConfig,
+    path: &Path,
+    entry: &ModelEntryConfig,
+) -> (ModelKind, String) {
     match kind {
         ModelKindConfig::Text => (ModelKind::Text, "text".into()),
         ModelKindConfig::Image => (ModelKind::Image, "image".into()),
@@ -377,10 +430,16 @@ fn infer_kind_and_family(kind: ModelKindConfig, path: &Path) -> (ModelKind, Stri
                 && path
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("safetensors") || e.eq_ignore_ascii_case("pth")
+                    })
             {
                 (ModelKind::Upscale, "upscale".into())
-            } else if path.join("transformer").is_dir() && path.join("vae").is_dir() {
+            } else if entry.transformer.is_some()
+                || entry.vae.is_some()
+                || entry.text_encoder.is_some()
+                || (path.join("transformer").is_dir() && path.join("vae").is_dir())
+            {
                 (ModelKind::Image, "moss-image".into())
             } else {
                 let family = fs::read(path.join("config.json"))
@@ -403,17 +462,52 @@ fn inspect_header_estimates(
     path: &Path,
     kind: ModelKind,
     entry: &ModelEntryConfig,
-) -> (u64, u64, u64, u64, u64) {
+) -> (u64, u64, u64, u64, u64, u64) {
     match kind {
         ModelKind::Image => {
-            let wired = entry.lane_wired_bytes.unwrap_or(24 << 30);
-            let peak = entry.lane_peak_bytes.unwrap_or(33 << 30);
-            (0, wired, peak, 0, 0)
+            let dit_path = entry
+                .transformer
+                .clone()
+                .unwrap_or_else(|| path.join("transformer"));
+            let vae_path = entry.vae.clone().unwrap_or_else(|| path.join("vae"));
+            let text_enc_path = entry
+                .text_encoder
+                .clone()
+                .unwrap_or_else(|| path.join("text_encoder"));
+            let disk_bytes = directory_weight_bytes(&dit_path)
+                .saturating_add(directory_weight_bytes(&vae_path));
+            let text_enc_bytes = directory_weight_bytes(&text_enc_path);
+            let wired = entry.lane_wired_bytes.unwrap_or_else(|| {
+                if disk_bytes > 0 {
+                    disk_bytes.max(64 << 20)
+                } else {
+                    24 << 30
+                }
+            });
+            let margin = (wired / 3).max(64 << 20);
+            let peak = entry.lane_peak_bytes.unwrap_or_else(|| {
+                if disk_bytes > 0 {
+                    wired
+                        .saturating_add(text_enc_bytes)
+                        .saturating_add(margin)
+                } else {
+                    (33 << 30).max(wired.saturating_add(text_enc_bytes).saturating_add(margin))
+                }
+            });
+            let lane_base = peak
+                .saturating_sub(wired)
+                .max(text_enc_bytes)
+                .max((64 << 20).min(wired));
+            (0, wired, peak, lane_base, 0, 0)
         }
         ModelKind::Upscale => {
             let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(64 << 20);
-            let wired = bytes.max(64 << 20);
-            (0, wired, wired.saturating_mul(2), 0, 0)
+            let wired = entry.lane_wired_bytes.unwrap_or_else(|| bytes.max(64 << 20));
+            let peak = entry
+                .lane_peak_bytes
+                .unwrap_or_else(|| wired.saturating_mul(2));
+            let lane_base = (256 << 20).min(wired);
+            (0, wired, peak, lane_base, 0, 0)
         }
         ModelKind::Text => {
             let mut max_pos = 131_072_u64;
@@ -451,7 +545,7 @@ fn inspect_header_estimates(
                 lane_base = (layers.saturating_mul(1 << 20)).max(16 << 20);
             }
             let total_bytes = directory_weight_bytes(path).max(64 << 20);
-            (max_pos, total_bytes, total_bytes, lane_base, lane_per_token)
+            (max_pos, total_bytes, total_bytes, lane_base, lane_per_token, 0)
         }
     }
 }
@@ -566,7 +660,30 @@ impl ModelRegistry {
             }
         };
         if let Some(id) = requested {
-            let Some(spec) = self.specs.get(id) else {
+            let found = self.specs.get(id).cloned().or_else(|| {
+                if expected_kind != ModelKind::Upscale {
+                    return None;
+                }
+                let want: String = id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                self.specs
+                    .values()
+                    .find(|spec| {
+                        spec.kind == ModelKind::Upscale
+                            && spec
+                                .id
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric())
+                                .collect::<String>()
+                                .to_ascii_lowercase()
+                                == want
+                    })
+                    .cloned()
+            });
+            let Some(spec) = found else {
                 return Err(Fault::new(
                     "model_not_found",
                     format!("Model `{id}` is not configured"),
@@ -581,7 +698,7 @@ impl ModelRegistry {
                     ),
                 ));
             }
-            return Ok(spec.clone());
+            return Ok(spec);
         }
         if let Some(spec) = self
             .specs
@@ -620,12 +737,13 @@ impl ModelRegistry {
         let mut preload_ids = Vec::new();
 
         for spec in self.specs.values() {
-            if spec.pinned {
+            let staged = spec.effective_residency_mode(budget) == ResidencyMode::StagedStreaming;
+            if spec.pinned && !staged {
                 pinned_wired = pinned_wired.saturating_add(spec.min_wired_bytes);
                 pinned_peak = pinned_peak.saturating_add(spec.min_peak_bytes);
                 pinned_ids.push(spec.id.clone());
             }
-            if spec.preload {
+            if spec.preload && !staged {
                 preload_wired = preload_wired.saturating_add(spec.load_peak_wired_bytes.max(spec.full_wired_bytes));
                 preload_peak = preload_peak.saturating_add(spec.load_peak_bytes.max(spec.full_peak_bytes));
                 preload_ids.push(spec.id.clone());

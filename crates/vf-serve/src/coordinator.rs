@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use vesperforge::text_engine::Device;
 
 use crate::admission::{Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, QueueRequest};
-use crate::backend::{Fault, Memory, Result};
+use crate::backend::{Fault, ImageDevice, Memory, Result};
 use crate::governor::{DualGateBudget, WorkClass};
 use crate::registry::{ModelRegistry, ModelSnapshot, ModelSpec};
 use crate::text_api::{BatchEvent, TextBatch, TextLane};
@@ -21,15 +21,28 @@ pub(crate) trait Work {
     fn cancelled(&self) -> bool;
     /// Returns true when the lease can be released.
     fn advance(&mut self) -> bool;
+    fn advance_with(&mut self, _images: &mut BTreeMap<String, Box<dyn ImageDevice>>) -> bool {
+        self.advance()
+    }
+    fn l1_sync_model(&self) -> Option<&str> {
+        None
+    }
+    fn abort_with(&mut self, _fault: Fault) {}
 }
 
 /// Incremental step emitted by a model shard loader on `vf-device`.
 pub enum LoadStep {
     /// Progress percentage in `0..=100`. Yields back to higher-priority decode ticks.
     Progress(u8),
-    /// Load completed with the initialized device and measured resident memory.
+    /// Load completed with the initialized text device and measured resident memory.
     Ready {
         device: Box<dyn Device>,
+        resident_wired: u64,
+        resident_peak: u64,
+    },
+    /// Load completed with the initialized image or upscale device and measured resident memory.
+    ReadyImage {
+        device: Box<dyn ImageDevice>,
         resident_wired: u64,
         resident_peak: u64,
     },
@@ -44,6 +57,14 @@ pub trait ShardLoader {
 /// Factory invoked on `vf-device` to begin loading a model's weights.
 pub trait ModelLoader: Send + Sync + 'static {
     fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>>;
+    fn start_load_with_budget(
+        &self,
+        spec: &ModelSpec,
+        _budget: &DualGateBudget,
+    ) -> Result<Box<dyn ShardLoader>> {
+        self.start_load(spec)
+    }
+    fn sync_spec(&self, _spec: &ModelSpec) {}
 }
 
 type Factory = Box<dyn FnOnce() -> Box<dyn Work> + Send>;
@@ -58,7 +79,14 @@ enum Submission {
     DrainRetired(oneshot::Sender<()>),
     Enqueue {
         request: QueueRequest,
-        reply: oneshot::Sender<Result<(u64, oneshot::Receiver<Result<AdmittedGrant>>)>>,
+        aging_at_ms: Option<u64>,
+        grant_tx: oneshot::Sender<Result<AdmittedGrant>>,
+        reply: oneshot::Sender<Result<u64>>,
+    },
+    ValidateEnvelope {
+        model_id: String,
+        lane_memory: Memory,
+        reply: oneshot::Sender<Result<()>>,
     },
     CancelTicket {
         ticket_id: u64,
@@ -80,15 +108,17 @@ enum Submission {
     },
 }
 
+// Declare `lease` before `work` so `Entry::drop` releases reservations before `work::drop` notifies callers.
 struct Entry {
+    lease: Lease,
     work: Box<dyn Work>,
     admitted: Instant,
-    lease: Lease,
 }
 
 #[derive(Default)]
 struct Reserved {
     resident: Memory,
+    image_residents: BTreeMap<String, Memory>,
     host_cache_allocated: u64,
     wired: u64,
     peak: u64,
@@ -220,6 +250,136 @@ impl Shared {
         if let Some(baseline) = reserved.baseline_process_memory.as_mut() {
             *baseline = baseline.map(|amount| amount.saturating_sub(bytes));
         }
+    }
+
+    fn available_image_l1_headroom(&self, existing_l1: u64) -> u64 {
+        let reserved = self.reserved.lock().unwrap();
+        let total_wired = reserved
+            .resident
+            .wired
+            .saturating_add(reserved.multi_wired)
+            .saturating_add(reserved.wired);
+        let total_peak = reserved
+            .resident
+            .peak
+            .saturating_add(reserved.multi_peak)
+            .saturating_add(reserved.peak);
+        let metal_head = self.budget.metal_cap_bytes.saturating_sub(total_wired);
+        let policy_head = self.budget.policy_cap_bytes.saturating_sub(total_peak);
+        let os_head = (self.available)().saturating_sub(self.budget.os_reserve_bytes);
+        metal_head.min(policy_head).min(os_head).saturating_add(existing_l1)
+    }
+
+    fn try_sync_image_resident(&self, model_id: &str, new_mem: Memory) -> Result<()> {
+        let mut reserved = self.reserved.lock().unwrap();
+        let prev = reserved
+            .image_residents
+            .get(model_id)
+            .copied()
+            .unwrap_or_default();
+        if new_mem == prev {
+            return Ok(());
+        }
+        let next_res_wired = reserved
+            .resident
+            .wired
+            .saturating_sub(prev.wired)
+            .checked_add(new_mem.wired)
+            .ok_or_else(memory_fault)?;
+        let next_res_peak = reserved
+            .resident
+            .peak
+            .saturating_sub(prev.peak)
+            .checked_add(new_mem.peak)
+            .ok_or_else(memory_fault)?;
+        if new_mem.wired > prev.wired || new_mem.peak > prev.peak {
+            let add_os = new_mem.peak.saturating_sub(prev.peak);
+            let total_wired = next_res_wired
+                .checked_add(reserved.multi_wired)
+                .and_then(|n| n.checked_add(reserved.wired))
+                .ok_or_else(memory_fault)?;
+            let total_peak = next_res_peak
+                .checked_add(reserved.multi_peak)
+                .and_then(|n| n.checked_add(reserved.peak))
+                .ok_or_else(memory_fault)?;
+            self.budget
+                .check_admission(total_wired, total_peak, add_os, (self.available)())
+                .map_err(|_| memory_fault())?;
+        }
+        reserved.resident.wired = next_res_wired;
+        reserved.resident.peak = next_res_peak;
+        if new_mem == Memory::default() {
+            reserved.image_residents.remove(model_id);
+        } else {
+            reserved.image_residents.insert(model_id.to_owned(), new_mem);
+        }
+        Ok(())
+    }
+
+    fn clear_image_residents(&self) {
+        let mut reserved = self.reserved.lock().unwrap();
+        let mut freed_w = 0u64;
+        let mut freed_p = 0u64;
+        for (_, mem) in std::mem::take(&mut reserved.image_residents) {
+            freed_w = freed_w.saturating_add(mem.wired);
+            freed_p = freed_p.saturating_add(mem.peak);
+        }
+        reserved.resident.wired = reserved.resident.wired.saturating_sub(freed_w);
+        reserved.resident.peak = reserved.resident.peak.saturating_sub(freed_p);
+    }
+}
+
+pub(crate) struct PendingAdmission {
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<Submission>,
+    ticket_id: u64,
+    grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
+    disarmed: bool,
+}
+
+impl PendingAdmission {
+    pub(crate) async fn wait(mut self, cancel: &CancellationToken) -> Result<Lease> {
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(self);
+                return Err(Fault::new("request_cancelled", "The request was cancelled"));
+            }
+            res = self.grant_rx.as_mut().unwrap() => {
+                self.disarmed = true;
+                res.map_err(|_| device_unavailable())??
+            }
+        };
+        let shared = self.shared.clone();
+        let tx = self.tx.clone();
+        drop(self);
+        Ok(Lease {
+            shared,
+            memory: outcome.lane_memory,
+            active: false,
+            retired: false,
+            is_multi: true,
+            multi_grant: Some((outcome.grant_id, tx)),
+        })
+    }
+}
+
+impl Drop for PendingAdmission {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(mut rx) = self.grant_rx.take() {
+            rx.close();
+            if let Ok(Ok(grant)) = rx.try_recv() {
+                let _ = self.tx.send(Submission::ReleaseGrant {
+                    grant_id: grant.grant_id,
+                });
+                return;
+            }
+        }
+        let _ = self.tx.send(Submission::CancelTicket {
+            ticket_id: self.ticket_id,
+        });
     }
 }
 
@@ -421,6 +581,13 @@ impl Coordinator {
         let handle = std::thread::Builder::new()
             .name("vf-device".into())
             .spawn(move || {
+                struct ClearStreamsOnExit;
+                impl Drop for ClearStreamsOnExit {
+                    fn drop(&mut self) {
+                        vesperforge::governor::clear_thread_streams();
+                    }
+                }
+                let _clear_streams = ClearStreamsOnExit;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     run_multi(rx, &health, max_wait, options, started_at, engine, loader);
                 }));
@@ -471,6 +638,13 @@ impl Coordinator {
         let handle = std::thread::Builder::new()
             .name("vf-device".into())
             .spawn(move || {
+                struct ClearStreamsOnExit;
+                impl Drop for ClearStreamsOnExit {
+                    fn drop(&mut self) {
+                        vesperforge::governor::clear_thread_streams();
+                    }
+                }
+                let _clear_streams = ClearStreamsOnExit;
                 let outcome =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match startup() {
                         Ok(text) => {
@@ -549,6 +723,10 @@ impl Coordinator {
         self.shared.snapshots.read().unwrap().clone()
     }
 
+    pub fn resident_memory(&self) -> Memory {
+        self.shared.reserved.lock().unwrap().resident
+    }
+
     pub fn weights_digest(&self, model_id: &str) -> Option<String> {
         self.shared
             .snapshots
@@ -587,13 +765,29 @@ impl Coordinator {
         })
     }
 
-    pub(crate) fn submit(
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub(crate) fn submit_with_lease(
         &self,
-        memory: Memory,
+        lease: Lease,
         factory: impl FnOnce() -> Box<dyn Work> + Send + 'static,
     ) -> Result<()> {
-        let lease = self.lease(memory)?;
         self.send(Submission::Work(Box::new(factory), lease))
+    }
+
+    pub(crate) async fn validate_model_request(&self, model_id: String, memory: Memory) -> Result<()> {
+        if !self.shared.multi_model {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Submission::ValidateEnvelope {
+            model_id,
+            lane_memory: memory,
+            reply: tx,
+        })?;
+        rx.await.map_err(|_| device_unavailable())?
     }
 
     /// Reserve a text lane slot and initial memory budget in single-model mode.
@@ -610,11 +804,56 @@ impl Coordinator {
         payload_bytes: usize,
         cancel: CancellationToken,
     ) -> Result<Lease> {
-        if !self.shared.multi_model {
-            return self.reserve_text(memory);
-        }
+        self.admit_model(model_id, memory, payload_bytes, None, cancel).await
+    }
+
+    pub(crate) async fn enqueue_model(
+        &self,
+        model_id: String,
+        memory: Memory,
+        payload_bytes: usize,
+        aging_at_ms: Option<u64>,
+    ) -> Result<PendingAdmission> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        let enqueued_at_ms = self.started_at.elapsed().as_millis() as u64;
+        let (grant_tx, grant_rx) = oneshot::channel();
+        let tx = self.tx.clone().ok_or_else(device_unavailable)?;
+        struct EnqueueReplyGuard {
+            tx: Option<mpsc::Sender<Submission>>,
+            reply_rx: Option<oneshot::Receiver<Result<u64>>>,
+            grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
+        }
+        impl Drop for EnqueueReplyGuard {
+            fn drop(&mut self) {
+                let Some(tx) = self.tx.take() else {
+                    return;
+                };
+                let mut ticket_id = None;
+                if let Some(mut reply_rx) = self.reply_rx.take() {
+                    reply_rx.close();
+                    if let Ok(Ok(id)) = reply_rx.try_recv() {
+                        ticket_id = Some(id);
+                    }
+                }
+                if let Some(mut grant_rx) = self.grant_rx.take() {
+                    grant_rx.close();
+                    if let Ok(Ok(grant)) = grant_rx.try_recv() {
+                        let _ = tx.send(Submission::ReleaseGrant {
+                            grant_id: grant.grant_id,
+                        });
+                        return;
+                    }
+                }
+                if let Some(ticket_id) = ticket_id {
+                    let _ = tx.send(Submission::CancelTicket { ticket_id });
+                }
+            }
+        }
+        let mut guard = EnqueueReplyGuard {
+            tx: Some(tx),
+            reply_rx: Some(reply_rx),
+            grant_rx: Some(grant_rx),
+        };
+        let enqueued_at_ms = self.elapsed_ms();
         self.send(Submission::Enqueue {
             request: QueueRequest {
                 model_id,
@@ -622,60 +861,44 @@ impl Coordinator {
                 payload_bytes,
                 enqueued_at_ms,
             },
+            aging_at_ms,
+            grant_tx,
             reply: reply_tx,
         })?;
-        let (ticket_id, grant_rx) = reply_rx.await.map_err(|_| device_unavailable())??;
-        let tx = self.tx.clone().ok_or_else(device_unavailable)?;
-        struct TicketGuard<'a> {
-            tx: &'a mpsc::Sender<Submission>,
-            ticket_id: u64,
-            grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
-            disarmed: bool,
-        }
-        impl Drop for TicketGuard<'_> {
-            fn drop(&mut self) {
-                if self.disarmed {
-                    return;
-                }
-                if let Some(mut rx) = self.grant_rx.take() {
-                    rx.close();
-                    if let Ok(Ok(grant)) = rx.try_recv() {
-                        let _ = self.tx.send(Submission::ReleaseGrant {
-                            grant_id: grant.grant_id,
-                        });
-                        return;
-                    }
-                }
-                let _ = self.tx.send(Submission::CancelTicket {
-                    ticket_id: self.ticket_id,
-                });
-            }
-        }
-        let mut guard = TicketGuard {
-            tx: &tx,
+        let ticket_id = guard
+            .reply_rx
+            .as_mut()
+            .unwrap()
+            .await
+            .map_err(|_| device_unavailable())??;
+        let _ = guard.reply_rx.take();
+        let grant_rx = guard.grant_rx.take().unwrap();
+        let tx = guard.tx.take().unwrap();
+        Ok(PendingAdmission {
+            shared: self.shared.clone(),
+            tx,
             ticket_id,
             grant_rx: Some(grant_rx),
             disarmed: false,
-        };
-        let outcome = tokio::select! {
-            _ = cancel.cancelled() => {
-                drop(guard);
-                return Err(Fault::new("request_cancelled", "The request was cancelled"));
-            }
-            res = guard.grant_rx.as_mut().unwrap() => {
-                guard.disarmed = true;
-                res.map_err(|_| device_unavailable())??
-            }
-        };
-        drop(guard);
-        Ok(Lease {
-            shared: self.shared.clone(),
-            memory: outcome.lane_memory,
-            active: false,
-            retired: false,
-            is_multi: true,
-            multi_grant: Some((outcome.grant_id, tx)),
         })
+    }
+
+    /// Phase B atomic multi-model admission with optional inherited aging origin for multi-stage jobs.
+    pub(crate) async fn admit_model(
+        &self,
+        model_id: String,
+        memory: Memory,
+        payload_bytes: usize,
+        aging_at_ms: Option<u64>,
+        cancel: CancellationToken,
+    ) -> Result<Lease> {
+        if !self.shared.multi_model {
+            return self.reserve_text(memory);
+        }
+        self.enqueue_model(model_id, memory, payload_bytes, aging_at_ms)
+            .await?
+            .wait(&cancel)
+            .await
     }
 
     pub(crate) fn enqueue_text(&self, model_id: String, lease: Lease, lane: TextLane) -> Result<()> {
@@ -806,14 +1029,15 @@ fn run_single(
     mut batches: BTreeMap<String, TextBatch>,
 ) {
     let mut entries: Vec<Entry> = Vec::new();
+    let mut image_devices: BTreeMap<String, Box<dyn ImageDevice>> = BTreeMap::new();
     let mut text_since = Instant::now();
     let mut closed = false;
     let accept = |submission, entries: &mut Vec<Entry>, batches: &mut BTreeMap<String, TextBatch>| {
         match submission {
             Submission::Work(factory, lease) => entries.push(Entry {
+                lease,
                 work: factory(),
                 admitted: Instant::now(),
-                lease,
             }),
             Submission::Text {
                 model_id,
@@ -848,6 +1072,9 @@ fn run_single(
         }
         let text_idle = batches.values().all(TextBatch::idle);
         if closed && entries.is_empty() && text_idle {
+            image_devices.clear();
+            shared.clear_image_residents();
+            batches.clear();
             return;
         }
         let now = Instant::now();
@@ -904,11 +1131,46 @@ fn run_single(
             if !entry.lease.active {
                 entry.lease.activate();
             }
-            if !entry.work.advance() {
+            let sync_model = entry.work.l1_sync_model().map(str::to_owned);
+            let had_device = sync_model
+                .as_ref()
+                .is_some_and(|id| image_devices.contains_key(id));
+            if let Some(model_id) = sync_model.as_deref()
+                && let Some(dev) = image_devices.get_mut(model_id)
+            {
+                let allowed = shared.available_image_l1_headroom(dev.l1_resident_bytes());
+                dev.set_l1_budget_bytes(allowed);
+            }
+            let mut done = entry.work.advance_with(&mut image_devices);
+            if let Some(model_id) = sync_model.as_deref()
+                && let Some(dev) = image_devices.get_mut(model_id)
+            {
+                let mem = dev.resident_memory();
+                if let Err(fault) = shared.try_sync_image_resident(model_id, mem) {
+                    if !had_device {
+                        drop(image_devices.remove(model_id));
+                        entry.work.abort_with(fault);
+                        done = true;
+                    } else {
+                        dev.set_l1_budget_bytes(0);
+                        let trimmed = dev.resident_memory();
+                        if shared.try_sync_image_resident(model_id, trimmed).is_err() {
+                            drop(image_devices.remove(model_id));
+                            let _ = shared.try_sync_image_resident(model_id, Memory::default());
+                            entry.work.abort_with(fault);
+                            done = true;
+                        }
+                    }
+                }
+            }
+            if !done {
                 entry.admitted = Instant::now();
                 entries.push(entry);
             }
         } else if closed {
+            image_devices.clear();
+            shared.clear_image_residents();
+            batches.clear();
             return;
         } else {
             let message = if entries.is_empty() && text_idle {
@@ -942,10 +1204,20 @@ fn run_multi(
     mut engine: AdmissionEngine,
     model_loader: Arc<dyn ModelLoader>,
 ) {
+    struct DeviceState {
+        batches: BTreeMap<String, TextBatch>,
+        image_devices: BTreeMap<String, Box<dyn ImageDevice>>,
+        loads: BTreeMap<String, ActiveLoadFlight>,
+        waiters: HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>>,
+    }
+
     let mut entries: Vec<Entry> = Vec::new();
-    let mut batches: BTreeMap<String, TextBatch> = BTreeMap::new();
-    let mut loads: BTreeMap<String, ActiveLoadFlight> = BTreeMap::new();
-    let mut waiters: HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>> = HashMap::new();
+    let mut state = DeviceState {
+        batches: BTreeMap::new(),
+        image_devices: BTreeMap::new(),
+        loads: BTreeMap::new(),
+        waiters: HashMap::new(),
+    };
     let mut rr_cursor: Option<String> = None;
     let mut text_since = Instant::now();
     let mut last_pressure_poll = Instant::now();
@@ -958,14 +1230,12 @@ fn run_multi(
 
     let process_actions = |actions: Vec<Action>,
                            engine: &mut AdmissionEngine,
-                           batches: &mut BTreeMap<String, TextBatch>,
-                           loads: &mut BTreeMap<String, ActiveLoadFlight>,
-                           waiters: &mut HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>>| {
+                           state: &mut DeviceState| {
         let mut queue = std::collections::VecDeque::from(actions);
         while let Some(action) = queue.pop_front() {
             match action {
                 Action::Admit(grant) => {
-                    if let Some(tx) = waiters.remove(&grant.ticket_id) {
+                    if let Some(tx) = state.waiters.remove(&grant.ticket_id) {
                         if tx.send(Ok(grant.clone())).is_err() {
                             let now_ms = started_at.elapsed().as_millis() as u64;
                             let follow = engine.release_grant(
@@ -983,7 +1253,7 @@ fn run_multi(
                     code,
                     message,
                 } => {
-                    if let Some(tx) = waiters.remove(&ticket_id) {
+                    if let Some(tx) = state.waiters.remove(&ticket_id) {
                         let _ = tx.send(Err(Fault::new(code, message)));
                     }
                 }
@@ -999,6 +1269,7 @@ fn run_multi(
                             if changed {
                                 engine.update_spec(spec.clone());
                             }
+                            model_loader.sync_spec(&spec);
                             spec
                         }
                         Err(fault) => {
@@ -1016,9 +1287,9 @@ fn run_multi(
                             continue;
                         }
                     };
-                    match model_loader.start_load(&spec) {
+                    match model_loader.start_load_with_budget(&spec, &engine.budget()) {
                         Ok(loader) => {
-                            loads.insert(
+                            state.loads.insert(
                                 model_id.clone(),
                                 ActiveLoadFlight {
                                     model_id,
@@ -1050,7 +1321,7 @@ fn run_multi(
                     generation,
                     op_id,
                 } => {
-                    if let Some(mut flight) = loads.remove(&model_id)
+                    if let Some(mut flight) = state.loads.remove(&model_id)
                         && flight.generation == generation
                         && flight.op_id == op_id
                     {
@@ -1062,9 +1333,13 @@ fn run_multi(
                     generation,
                     op_id,
                 } => {
-                    let reclaimed = batches
-                        .get_mut(&model_id)
-                        .map_or(0, TextBatch::evict_streamable);
+                    let reclaimed = if let Some(batch) = state.batches.get_mut(&model_id) {
+                        batch.evict_streamable()
+                    } else if let Some(img_dev) = state.image_devices.get_mut(&model_id) {
+                        img_dev.evict_l1()
+                    } else {
+                        0
+                    };
                     let now_ms = started_at.elapsed().as_millis() as u64;
                     let (_, follow) = engine.on_l1_complete(
                         &model_id,
@@ -1082,10 +1357,13 @@ fn run_multi(
                     op_id,
                     ..
                 } => {
-                    if let Some(mut batch) = batches.remove(&model_id) {
+                    if let Some(mut batch) = state.batches.remove(&model_id) {
                         batch.release_retired("evict");
                         debug_assert!(batch.idle());
                         drop(batch);
+                    }
+                    if let Some(img_dev) = state.image_devices.remove(&model_id) {
+                        drop(img_dev);
                     }
                     let now_ms = started_at.elapsed().as_millis() as u64;
                     let (_, follow) = engine.on_evict_complete(
@@ -1105,7 +1383,7 @@ fn run_multi(
                     model_id,
                     stall_limit_ms,
                 } => {
-                    if let Some(batch) = batches.get_mut(&model_id) {
+                    if let Some(batch) = state.batches.get_mut(&model_id) {
                         batch.set_stall_limit(Duration::from_millis(stall_limit_ms));
                     }
                 }
@@ -1124,30 +1402,28 @@ fn run_multi(
     for id in preload_ids {
         let now_ms = started_at.elapsed().as_millis() as u64;
         if let Ok(actions) = engine.request_manual_load(&id, now_ms, (shared.available)()) {
-            process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+            process_actions(actions, &mut engine, &mut state);
         }
     }
 
     let handle_submission = |submission: Submission,
                              entries: &mut Vec<Entry>,
-                             batches: &mut BTreeMap<String, TextBatch>,
-                             loads: &mut BTreeMap<String, ActiveLoadFlight>,
-                             waiters: &mut HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>>,
+                             state: &mut DeviceState,
                              engine: &mut AdmissionEngine| {
         let (el, ew, ep) = shared.external_usage();
         engine.set_external_usage(el, ew, ep);
         let now_ms = started_at.elapsed().as_millis() as u64;
         match submission {
             Submission::Work(factory, lease) => entries.push(Entry {
+                lease,
                 work: factory(),
                 admitted: Instant::now(),
-                lease,
             }),
             Submission::Text {
                 model_id,
                 lane,
                 lease,
-            } => match batches.get_mut(&model_id) {
+            } => match state.batches.get_mut(&model_id) {
                 Some(batch) => {
                     let evicted = batch.join(*lane, lease);
                     if evicted > 0 {
@@ -1158,37 +1434,51 @@ fn run_multi(
                 None => lane.reject(Fault::new("device_unavailable", "Text model is not resident")),
             },
             Submission::DrainRetired(done) => {
-                for batch in batches.values_mut() {
+                for batch in state.batches.values_mut() {
                     batch.release_retired("admission");
                 }
                 let _ = done.send(());
             }
-            Submission::Enqueue { request, reply } => {
+            Submission::Enqueue {
+                request,
+                aging_at_ms,
+                grant_tx,
+                reply,
+            } => {
                 if reply.is_closed() {
                     return;
                 }
-                match engine.enqueue(request, now_ms, (shared.available)()) {
+                let aging = aging_at_ms.unwrap_or(request.enqueued_at_ms);
+                match engine.enqueue_with_aging(request, aging, now_ms, (shared.available)()) {
                     Ok((ticket_id, actions)) => {
-                        let (grant_tx, grant_rx) = oneshot::channel();
-                        waiters.insert(ticket_id, grant_tx);
-                        let sent = reply.send(Ok((ticket_id, grant_rx))).is_ok();
-                        process_actions(actions, engine, batches, loads, waiters);
+                        state.waiters.insert(ticket_id, grant_tx);
+                        let sent = reply.send(Ok(ticket_id)).is_ok();
+                        process_actions(actions, engine, state);
                         if !sent {
-                            waiters.remove(&ticket_id);
+                            state.waiters.remove(&ticket_id);
                             let rollback =
                                 engine.cancel_ticket(ticket_id, now_ms, (shared.available)());
-                            process_actions(rollback, engine, batches, loads, waiters);
+                            process_actions(rollback, engine, state);
                         }
                     }
                     Err(fault) => {
+                        refresh_shared(engine);
                         let _ = reply.send(Err(fault));
                     }
                 }
             }
+            Submission::ValidateEnvelope {
+                model_id,
+                lane_memory,
+                reply,
+            } => {
+                let res = engine.validate_envelope(&model_id, lane_memory);
+                let _ = reply.send(res);
+            }
             Submission::CancelTicket { ticket_id } => {
-                waiters.remove(&ticket_id);
+                state.waiters.remove(&ticket_id);
                 let actions = engine.cancel_ticket(ticket_id, now_ms, (shared.available)());
-                process_actions(actions, engine, batches, loads, waiters);
+                process_actions(actions, engine, state);
             }
             Submission::ActivateGrant { grant_id } => {
                 engine.activate_grant(grant_id, now_ms, unix_ms_now());
@@ -1197,12 +1487,12 @@ fn run_multi(
             Submission::ReleaseGrant { grant_id } => {
                 let actions =
                     engine.release_grant(grant_id, now_ms, unix_ms_now(), (shared.available)());
-                process_actions(actions, engine, batches, loads, waiters);
+                process_actions(actions, engine, state);
             }
             Submission::ControlLoad { model_id, reply } => {
                 match engine.request_manual_load(&model_id, now_ms, (shared.available)()) {
                     Ok(actions) => {
-                        process_actions(actions, engine, batches, loads, waiters);
+                        process_actions(actions, engine, state);
                         let snap = engine
                             .snapshots()
                             .into_iter()
@@ -1211,6 +1501,7 @@ fn run_multi(
                         let _ = reply.send(snap);
                     }
                     Err(fault) => {
+                        refresh_shared(engine);
                         let _ = reply.send(Err(fault));
                     }
                 }
@@ -1222,7 +1513,7 @@ fn run_multi(
             } => match engine.request_manual_unload(&model_id, drain, now_ms, (shared.available)())
             {
                 Ok(actions) => {
-                    process_actions(actions, engine, batches, loads, waiters);
+                    process_actions(actions, engine, state);
                     let snap = engine
                         .snapshots()
                         .into_iter()
@@ -1231,6 +1522,7 @@ fn run_multi(
                     let _ = reply.send(snap);
                 }
                 Err(fault) => {
+                    refresh_shared(engine);
                     let _ = reply.send(Err(fault));
                 }
             },
@@ -1243,9 +1535,7 @@ fn run_multi(
                 Ok(submission) => handle_submission(
                     submission,
                     &mut entries,
-                    &mut batches,
-                    &mut loads,
-                    &mut waiters,
+                    &mut state,
                     &mut engine,
                 ),
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1262,19 +1552,21 @@ fn run_multi(
             let now_ms = started_at.elapsed().as_millis() as u64;
             let actions = engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
             if !actions.is_empty() {
-                process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+                process_actions(actions, &mut engine, &mut state);
             }
         }
         if closed {
-            for (_, mut flight) in std::mem::take(&mut loads) {
+            for (_, mut flight) in std::mem::take(&mut state.loads) {
                 flight.loader.abort();
             }
-            for batch in batches.values_mut() {
+            for batch in state.batches.values_mut() {
                 batch.release_retired("shutdown");
             }
         }
-        let text_idle = batches.values().all(TextBatch::idle);
-        if closed && entries.is_empty() && text_idle && loads.is_empty() {
+        let text_idle = state.batches.values().all(TextBatch::idle);
+        if closed && entries.is_empty() && text_idle && state.loads.is_empty() {
+            state.image_devices.clear();
+            state.batches.clear();
             return;
         }
         let now = Instant::now();
@@ -1292,8 +1584,8 @@ fn run_multi(
             )
         };
 
-        let rr_batch = pick_round_robin_batch(&batches, &rr_cursor).map(|id| {
-            let batch = &batches[&id];
+        let rr_batch = pick_round_robin_batch(&state.batches, &rr_cursor).map(|id| {
+            let batch = &state.batches[&id];
             (id, rank(batch.cancelled(), batch.class(), text_since))
         });
         let next_work = entries
@@ -1302,7 +1594,8 @@ fn run_multi(
             .filter(|(_, entry)| entry.work.runnable())
             .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), i))
             .min_by_key(|(rank, _)| *rank);
-        let next_load = loads
+        let next_load = state
+            .loads
             .iter()
             .map(|(id, flight)| {
                 (
@@ -1338,7 +1631,7 @@ fn run_multi(
 
         match pick {
             Pick::Text(id) => {
-                let mut batch = batches.remove(&id).unwrap();
+                let mut batch = state.batches.remove(&id).unwrap();
                 shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
                 let (el, ew, ep) = shared.external_usage();
                 engine.set_external_usage(el, ew, ep);
@@ -1358,13 +1651,7 @@ fn run_multi(
                         let (res, actions) =
                             engine.try_grow_lane(grant_id, more, now_ms, os_avail);
                         if !actions.is_empty() {
-                            process_actions(
-                                actions,
-                                &mut engine,
-                                &mut batches,
-                                &mut loads,
-                                &mut waiters,
-                            );
+                            process_actions(actions, &mut engine, &mut state);
                             if res.is_err() {
                                 let (retry, more_actions) = engine.try_grow_lane(
                                     grant_id,
@@ -1373,13 +1660,7 @@ fn run_multi(
                                     (shared.available)(),
                                 );
                                 if !more_actions.is_empty() {
-                                    process_actions(
-                                        more_actions,
-                                        &mut engine,
-                                        &mut batches,
-                                        &mut loads,
-                                        &mut waiters,
-                                    );
+                                    process_actions(more_actions, &mut engine, &mut state);
                                 }
                                 refresh_shared(&engine);
                                 return retry;
@@ -1389,23 +1670,55 @@ fn run_multi(
                         res
                     }
                 });
-                batches.insert(id.clone(), batch);
+                state.batches.insert(id.clone(), batch);
                 rr_cursor = Some(id);
                 text_since = Instant::now();
             }
             Pick::Work(i) => {
                 let mut entry = entries.remove(i);
                 shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
-                for batch in batches.values_mut() {
+                for batch in state.batches.values_mut() {
                     batch.release_retired("work");
                 }
                 if !entry.lease.active {
-                    entry.lease.activate();
+                    if let Some((grant_id, _)) = entry.lease.multi_grant {
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        engine.activate_grant(grant_id, now_ms, unix_ms_now());
+                        refresh_shared(&engine);
+                        entry.lease.active = true;
+                    } else {
+                        entry.lease.activate();
+                    }
                 }
-                if !entry.work.advance() {
+                let sync_model = entry.work.l1_sync_model().map(str::to_owned);
+                if let Some(model_id) = sync_model.as_deref()
+                    && let Some(dev) = state.image_devices.get_mut(model_id)
+                {
+                    let headroom = engine.available_l1_headroom((shared.available)());
+                    let allowed = dev.l1_resident_bytes().saturating_add(headroom);
+                    dev.set_l1_budget_bytes(allowed);
+                }
+                let done = entry.work.advance_with(&mut state.image_devices);
+                if let Some(model_id) = sync_model.as_deref()
+                    && let Some(dev) = state.image_devices.get(model_id)
+                {
+                    engine.sync_l1_cache_bytes(model_id, dev.l1_resident_bytes());
+                    refresh_shared(&engine);
+                }
+                if !done {
                     entry.admitted = Instant::now();
                     entries.push(entry);
                 } else {
+                    if let Some((grant_id, _)) = entry.lease.multi_grant.take() {
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        let actions = engine.release_grant(
+                            grant_id,
+                            now_ms,
+                            unix_ms_now(),
+                            (shared.available)(),
+                        );
+                        process_actions(actions, &mut engine, &mut state);
+                    }
                     drop(entry);
                     let (el, ew, ep) = shared.external_usage();
                     engine.set_external_usage(el, ew, ep);
@@ -1413,21 +1726,15 @@ fn run_multi(
                     let actions =
                         engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
                     if !actions.is_empty() {
-                        process_actions(
-                            actions,
-                            &mut engine,
-                            &mut batches,
-                            &mut loads,
-                            &mut waiters,
-                        );
+                        process_actions(actions, &mut engine, &mut state);
                     }
                 }
             }
             Pick::Load(id) => {
-                for batch in batches.values_mut() {
+                for batch in state.batches.values_mut() {
                     batch.release_retired("load");
                 }
-                let mut flight = loads.remove(&id).unwrap();
+                let mut flight = state.loads.remove(&id).unwrap();
                 shared.ticks[WorkClass::ModelLoadShard as usize].fetch_add(1, Ordering::Relaxed);
                 let step = flight.loader.advance();
                 let now_ms = started_at.elapsed().as_millis() as u64;
@@ -1435,7 +1742,7 @@ fn run_multi(
                     Ok(LoadStep::Progress(pct)) => {
                         engine.on_load_progress(&flight.model_id, flight.generation, flight.op_id, pct);
                         flight.admitted = Instant::now();
-                        loads.insert(id, flight);
+                        state.loads.insert(id, flight);
                         refresh_shared(&engine);
                     }
                     Ok(LoadStep::Ready {
@@ -1443,7 +1750,7 @@ fn run_multi(
                         resident_wired,
                         resident_peak,
                     }) => {
-                        batches.insert(
+                        state.batches.insert(
                             flight.model_id.clone(),
                             TextBatch::new(device, options.stall_limit),
                         );
@@ -1457,7 +1764,25 @@ fn run_multi(
                             unix_ms_now(),
                             (shared.available)(),
                         );
-                        process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+                        process_actions(actions, &mut engine, &mut state);
+                    }
+                    Ok(LoadStep::ReadyImage {
+                        device,
+                        resident_wired,
+                        resident_peak,
+                    }) => {
+                        state.image_devices.insert(flight.model_id.clone(), device);
+                        let (_, actions) = engine.on_load_complete(
+                            &flight.model_id,
+                            flight.generation,
+                            flight.op_id,
+                            resident_wired,
+                            resident_peak,
+                            now_ms,
+                            unix_ms_now(),
+                            (shared.available)(),
+                        );
+                        process_actions(actions, &mut engine, &mut state);
                     }
                     Err(fault) => {
                         let permanent = fault.code == "model_too_large";
@@ -1470,13 +1795,17 @@ fn run_multi(
                             now_ms,
                             (shared.available)(),
                         );
-                        process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+                        process_actions(actions, &mut engine, &mut state);
                     }
                 }
             }
-            Pick::Idle if closed => return,
+            Pick::Idle if closed => {
+                state.image_devices.clear();
+                state.batches.clear();
+                return;
+            }
             Pick::Idle => {
-                let timeout = if entries.is_empty() && text_idle && loads.is_empty() {
+                let timeout = if entries.is_empty() && text_idle && state.loads.is_empty() {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_millis(2)
@@ -1485,9 +1814,7 @@ fn run_multi(
                     Ok(submission) => handle_submission(
                         submission,
                         &mut entries,
-                        &mut batches,
-                        &mut loads,
-                        &mut waiters,
+                        &mut state,
                         &mut engine,
                     ),
                     Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,

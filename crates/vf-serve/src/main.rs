@@ -8,8 +8,8 @@ use vf_serve::{
     coordinator::Coordinator,
     governor::DualGateBudget,
     native::{
-        NativeImages, NativeMultiText, NativeText, NoImages, NoText, host_available_bytes,
-        host_total_bytes, open_context_store,
+        CatalogImageEntry, NativeImages, NativeModelLoader, NativeMultiText, NativeText, NoImages,
+        NoText, host_available_bytes, host_total_bytes, open_context_store,
     },
     registry::{ModelKind, ModelRegistry},
 };
@@ -53,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(fault)?;
 
-    let mut image_model = None;
+    let mut image_models = BTreeMap::new();
     let mut upscale_models = BTreeMap::new();
     let mut text_models = BTreeMap::new();
     let initial_specs: Vec<_> = registry.specs().cloned().collect();
@@ -89,23 +89,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 text_models.insert(spec.id.clone(), Arc::new(loaded));
             }
             ModelKind::Image => {
-                if image_model.is_none() {
-                    image_model = Some(entry.to_image_model_config(&spec.id).map_err(fault)?);
+                let mut img_cfg = entry.to_image_model_config(&spec.id).map_err(fault)?;
+                if entry.lane_wired_bytes.is_none() {
+                    img_cfg.lane_wired_bytes = spec.full_wired_bytes;
                 }
+                if entry.lane_peak_bytes.is_none() {
+                    img_cfg.lane_peak_bytes = spec.full_peak_bytes;
+                }
+                let residency = spec.effective_residency_mode(&budget);
+                let lane_memory = spec.image_lane_memory(residency);
+                image_models.insert(
+                    spec.id.clone(),
+                    CatalogImageEntry {
+                        config: img_cfg,
+                        precision: spec.precision,
+                        residency,
+                        lane_memory,
+                    },
+                );
             }
             ModelKind::Upscale => {
-                upscale_models.insert(spec.id.clone(), spec.path.clone());
+                let lane_memory = spec.image_lane_memory(vf_serve::registry::ResidencyMode::ResidentDit);
+                upscale_models.insert(spec.id.clone(), (spec.path.clone(), lane_memory));
             }
         }
     }
     registry.validate_static_budgets(&budget).map_err(fault)?;
 
-    let images: Arc<dyn ImageEngineBackend> =
-        if image_model.is_some() || !upscale_models.is_empty() {
-            Arc::new(NativeImages::load(image_model, upscale_models).map_err(fault)?)
-        } else {
-            Arc::new(NoImages)
-        };
+    let native_images = if !image_models.is_empty() || !upscale_models.is_empty() {
+        let images = Arc::new(
+            NativeImages::from_catalog(
+                image_models,
+                upscale_models,
+                config.metal_cap_bytes,
+                config.mlx_cache_limit_bytes,
+            )
+            .map_err(fault)?,
+        );
+        images.configure_budget(budget, registry.specs().map(|spec| spec.as_ref()));
+        Some(images)
+    } else {
+        None
+    };
+    let images: Arc<dyn ImageEngineBackend> = match &native_images {
+        Some(native) => native.clone(),
+        None => Arc::new(NoImages),
+    };
     let wait = Duration::from_millis(config.device_max_wait_ms);
     let arbiter = vesperforge::governor::WiredLimitArbiter::global();
     arbiter
@@ -113,28 +142,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(std::io::Error::other)?;
 
     let shared_registry = Arc::new(registry.clone());
-    let (text, device): (Arc<dyn TextEngineBackend>, _) = if !text_models.is_empty() {
-        let multi = Arc::new(NativeMultiText::new(
+    let multi_text = (!text_models.is_empty()).then(|| {
+        Arc::new(NativeMultiText::new(
             text_models,
             config.metal_cap_bytes,
             config.mlx_cache_limit_bytes,
             config.max_active_lanes,
-        ));
+        ))
+    });
+    let (text, device): (Arc<dyn TextEngineBackend>, _) = if !registry.is_empty() {
         let admission_cfg = AdmissionConfig {
             budget,
             max_queued: config.max_queued,
             max_queue_bytes: config.max_queue_bytes,
             max_stall_ms: config.max_stall_seconds.saturating_mul(1000),
         };
+        let loader = Arc::new(NativeModelLoader::new(multi_text.clone(), native_images));
         let device = Coordinator::with_multi_model(
             admission_cfg,
             wait,
             host_available_bytes,
             config.text_options(),
             registry,
-            multi.clone(),
+            loader,
         )?;
-        (multi, device)
+        let text: Arc<dyn TextEngineBackend> = match multi_text {
+            Some(multi) => multi,
+            None => Arc::new(NoText),
+        };
+        (text, device)
     } else {
         (
             Arc::new(NoText),

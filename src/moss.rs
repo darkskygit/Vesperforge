@@ -1063,9 +1063,26 @@ impl MossModel {
         request: &MossRunRequest<'_>,
         conditioning: &MossConditioning,
     ) -> Result<OwnedMossRun> {
+        Self::start_owned_run_inner(model, request, conditioning, false)
+    }
+
+    pub fn start_owned_single_run(
+        model: Rc<RefCell<Self>>,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+    ) -> Result<OwnedMossRun> {
+        Self::start_owned_run_inner(model, request, conditioning, true)
+    }
+
+    fn start_owned_run_inner(
+        model: Rc<RefCell<Self>>,
+        request: &MossRunRequest<'_>,
+        conditioning: &MossConditioning,
+        release_dit_on_finish: bool,
+    ) -> Result<OwnedMossRun> {
         let (ptr, lease, last_progress) = {
             let mut guard = model.borrow_mut();
-            let run = guard.start_run_inner(request, conditioning, false)?;
+            let run = guard.start_run_inner(request, conditioning, release_dit_on_finish)?;
             let ptr = run.ptr;
             let progress = run.last_progress;
             // Transfer ownership of `ptr` and `_lease` out without running `MossRun::drop`.

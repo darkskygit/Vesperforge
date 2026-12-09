@@ -14,8 +14,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     App,
-    backend::{Asset, Fault, ImageJob, ImageRun, Result},
-    coordinator::{CancelOnDrop, Work},
+    backend::{
+        Asset, Fault, ImageDevice, ImageJob, ImageRun, ImageStageOutput, PreparedImage,
+        PreparedPipeline, PreparedStage, Result,
+    },
+    coordinator::{CancelOnDrop, Lease, PendingAdmission, Work},
     governor::WorkClass,
     protocol::ImageSizeSpec,
     store::now,
@@ -81,6 +84,123 @@ impl Work for ImageWork {
     }
 }
 
+struct DeviceImageWork {
+    model_id: String,
+    load_if_single: Option<Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send>>,
+    start: Option<Box<dyn FnOnce(&mut dyn ImageDevice) -> Result<Box<dyn ImageRun>> + Send>>,
+    run: Option<Box<dyn ImageRun>>,
+    token: CancellationToken,
+    started: Option<oneshot::Sender<()>>,
+    output: Option<oneshot::Sender<Result<ImageStageOutput>>>,
+    pending: Option<(
+        oneshot::Sender<Result<ImageStageOutput>>,
+        Result<ImageStageOutput>,
+    )>,
+}
+
+impl Work for DeviceImageWork {
+    fn class(&self) -> WorkClass {
+        WorkClass::ImageBlockGroup
+    }
+
+    fn runnable(&self) -> bool {
+        true
+    }
+
+    fn cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    fn l1_sync_model(&self) -> Option<&str> {
+        Some(&self.model_id)
+    }
+
+    fn abort_with(&mut self, fault: Fault) {
+        self.run.take();
+        if let Some(sender) = self.output.take() {
+            self.pending = Some((sender, Err(fault)));
+        } else if let Some((_, ref mut res)) = self.pending {
+            *res = Err(fault);
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if let Some(sender) = self.output.take() {
+            self.pending = Some((
+                sender,
+                Err(Fault::new(
+                    "device_unavailable",
+                    "Image device context is unavailable",
+                )),
+            ));
+        }
+        true
+    }
+
+    fn advance_with(&mut self, images: &mut std::collections::BTreeMap<String, Box<dyn ImageDevice>>) -> bool {
+        let result = if self.token.is_cancelled() {
+            if let Some(run) = self.run.as_mut() {
+                run.cancel();
+            }
+            self.run.take();
+            Err(Fault::new(
+                "request_cancelled",
+                "The image job was cancelled",
+            ))
+        } else {
+            if let Some(sender) = self.started.take() {
+                let _ = sender.send(());
+            }
+            let result = (|| {
+                if let Some(start) = self.start.take() {
+                    if !images.contains_key(&self.model_id)
+                        && let Some(load) = self.load_if_single.take()
+                    {
+                        let dev = load()?;
+                        images.insert(self.model_id.clone(), dev);
+                    }
+                    let Some(dev) = images.get_mut(&self.model_id) else {
+                        return Err(Fault::new(
+                            "device_unavailable",
+                            format!("Image model `{}` is not resident", self.model_id),
+                        ));
+                    };
+                    self.run = Some(start(dev.as_mut())?);
+                }
+                self.run.as_mut().unwrap().advance_stage()
+            })();
+            match result {
+                Ok(None) => return false,
+                Ok(Some(out)) => {
+                    self.run.take();
+                    Ok(out)
+                }
+                Err(fault) => {
+                    self.run.take();
+                    Err(fault)
+                }
+            }
+        };
+        if let Some(sender) = self.output.take() {
+            self.pending = Some((sender, result));
+        }
+        true
+    }
+}
+
+impl Drop for DeviceImageWork {
+    fn drop(&mut self) {
+        if let Some((sender, result)) = self.pending.take() {
+            let _ = sender.send(result);
+        } else if let Some(sender) = self.output.take() {
+            let _ = sender.send(Err(Fault::new(
+                "request_cancelled",
+                "The image job was cancelled",
+            )));
+        }
+    }
+}
+
 struct Registered {
     app: Arc<App>,
     id: String,
@@ -89,6 +209,155 @@ impl Drop for Registered {
     fn drop(&mut self) {
         self.app.jobs.lock().unwrap().remove(&self.id);
     }
+}
+
+enum Stage1Reservation {
+    Multi(PendingAdmission),
+    Single(Lease),
+}
+
+async fn reserve_stage1(
+    app: &App,
+    model_id: String,
+    memory: crate::backend::Memory,
+    aging_at_ms: Option<u64>,
+) -> Result<Stage1Reservation> {
+    let use_multi = app.device.is_multi_model()
+        && app
+            .registry
+            .as_ref()
+            .is_some_and(|reg| reg.get(&model_id).is_some());
+    if use_multi {
+        Ok(Stage1Reservation::Multi(
+            app.device
+                .enqueue_model(model_id, memory, 0, aging_at_ms)
+                .await?,
+        ))
+    } else {
+        Ok(Stage1Reservation::Single(app.device.reserve_text(memory)?))
+    }
+}
+
+async fn run_device_stage(
+    app: &App,
+    stage: PreparedStage,
+    pre_reserved: Option<Stage1Reservation>,
+    aging_at_ms: Option<u64>,
+    cancel: &CancellationToken,
+    started: Option<oneshot::Sender<()>>,
+) -> Result<ImageStageOutput> {
+    if cancel.is_cancelled() {
+        return Err(Fault::new(
+            "request_cancelled",
+            "The image job was cancelled",
+        ));
+    }
+    let (gpu_tx, gpu_rx) = oneshot::channel();
+    let token = cancel.clone();
+    let model_id = stage.model_id;
+    let memory = stage.memory;
+    let load_if_single = stage.load_if_single;
+    let start = stage.start;
+    let lease = match pre_reserved {
+        Some(Stage1Reservation::Multi(pending)) => pending.wait(cancel).await?,
+        Some(Stage1Reservation::Single(lease)) => lease,
+        None => {
+            let use_multi = app.device.is_multi_model()
+                && app
+                    .registry
+                    .as_ref()
+                    .is_some_and(|reg| reg.get(&model_id).is_some());
+            if use_multi {
+                app.device
+                    .admit_model(model_id.clone(), memory, 0, aging_at_ms, cancel.clone())
+                    .await?
+            } else {
+                app.device.reserve_text(memory)?
+            }
+        }
+    };
+    app.device.submit_with_lease(lease, move || {
+        Box::new(DeviceImageWork {
+            model_id,
+            load_if_single,
+            start: Some(start),
+            run: None,
+            token,
+            started,
+            output: Some(gpu_tx),
+            pending: None,
+        })
+    })?;
+    gpu_rx.await.unwrap_or_else(|_| Err(Fault::internal()))
+}
+
+async fn run_pipeline(
+    app: &App,
+    pipeline: PreparedPipeline,
+    pre_reserved: Stage1Reservation,
+    submitted_at_ms: u64,
+    cancel: &CancellationToken,
+    started: oneshot::Sender<()>,
+) -> Result<Asset> {
+    let (handoff_guard, stage1_reserved) = match app.try_acquire_handoff(pipeline.handoff_bytes) {
+        Ok(guard) => (guard, Some(pre_reserved)),
+        Err(fault) if fault.code == "queue_full" => {
+            // Release any queued/granted stage-1 slot before blocking on `HandoffPool`
+            // so in-flight stage-2 upscale jobs can never deadlock waiting for a lane.
+            drop(pre_reserved);
+            (app.acquire_handoff(pipeline.handoff_bytes, cancel).await?, None)
+        }
+        Err(fault) => return Err(fault),
+    };
+    let after_gen_keep = pipeline
+        .upscale_stages
+        .iter()
+        .map(|s| s.max_following_handoff_bytes)
+        .max()
+        .unwrap_or(0);
+    let stage1 = run_device_stage(
+        app,
+        pipeline.gen_stage,
+        stage1_reserved,
+        Some(submitted_at_ms),
+        cancel,
+        Some(started),
+    )
+    .await?;
+    let mut frame = match stage1 {
+        ImageStageOutput::Handoff(frame) => frame,
+        ImageStageOutput::Asset(asset) => return Ok(asset),
+    };
+    handoff_guard.advance_stage(frame.byte_len(), after_gen_keep)?;
+    let total = pipeline.upscale_stages.len();
+    let max_after_stage: Vec<usize> = (0..total)
+        .map(|idx| {
+            pipeline.upscale_stages[idx + 1..]
+                .iter()
+                .map(|s| s.max_following_handoff_bytes)
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    for (idx, up) in pipeline.upscale_stages.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let current_frame = frame;
+        let stage = PreparedStage {
+            model_id: up.model_id,
+            memory: up.memory,
+            load_if_single: up.load_if_single,
+            start: Box::new(move |dev| (up.start)(dev, current_frame, is_last)),
+        };
+        let out = run_device_stage(app, stage, None, Some(submitted_at_ms), cancel, None).await?;
+        match out {
+            ImageStageOutput::Asset(asset) => return Ok(asset),
+            ImageStageOutput::Handoff(next) => {
+                frame = next;
+                handoff_guard.advance_stage(frame.byte_len(), max_after_stage[idx])?;
+            }
+        }
+    }
+    Err(Fault::internal())
 }
 
 async fn submit(
@@ -100,6 +369,7 @@ async fn submit(
         return Err(Fault::new("device_unavailable", "The server is draining"));
     }
     let id = crate::id("img");
+    let submitted_at_ms = app.device.elapsed_ms();
     let backend = app.images.clone();
     let admission = app
         .preparations
@@ -109,7 +379,7 @@ async fn submit(
     let input = job.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        backend.prepare(input)
+        backend.prepare_on_device(input)
     })
     .await
     .map_err(|_| Fault::internal())??;
@@ -119,6 +389,71 @@ async fn submit(
             "The image job was cancelled",
         ));
     }
+    if let PreparedImage::GenThenUpscale(pipeline) = &prepared {
+        let max_bytes = app.handoff.lock().unwrap().max_bytes();
+        if pipeline.handoff_bytes > max_bytes {
+            return Err(Fault::new(
+                "request_too_large",
+                "The handoff frame exceeds handoff_max_bytes",
+            ));
+        }
+    }
+    let model_checks: Vec<_> = if app.device.is_multi_model() {
+        match &prepared {
+            PreparedImage::Device(stage) => app
+                .registry
+                .as_ref()
+                .is_some_and(|reg| reg.get(&stage.model_id).is_some())
+                .then(|| vec![(stage.model_id.clone(), stage.memory)])
+                .unwrap_or_default(),
+            PreparedImage::GenThenUpscale(pipeline) => std::iter::once((
+                pipeline.gen_stage.model_id.clone(),
+                pipeline.gen_stage.memory,
+            ))
+            .chain(
+                pipeline
+                    .upscale_stages
+                    .iter()
+                    .map(|up| (up.model_id.clone(), up.memory)),
+            )
+            .filter(|(id, _)| {
+                app.registry
+                    .as_ref()
+                    .is_some_and(|reg| reg.get(id).is_some())
+            })
+            .collect(),
+            PreparedImage::Standalone(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    for (id, mem) in model_checks {
+        app.device.validate_model_request(id, mem).await?;
+    }
+    enum QueuedPrepared {
+        Standalone(crate::backend::Prepared<dyn ImageRun>, Lease),
+        Device(PreparedStage, Stage1Reservation),
+        GenThenUpscale(PreparedPipeline, Stage1Reservation),
+    }
+    let queued = match prepared {
+        PreparedImage::Standalone(prepared) => {
+            let lease = app.device.reserve_text(prepared.memory)?;
+            QueuedPrepared::Standalone(prepared, lease)
+        }
+        PreparedImage::Device(stage) => {
+            let stage_id = stage.model_id.clone();
+            let stage_mem = stage.memory;
+            let reserved = reserve_stage1(&app, stage_id, stage_mem, None).await?;
+            QueuedPrepared::Device(stage, reserved)
+        }
+        PreparedImage::GenThenUpscale(pipeline) => {
+            let stage_id = pipeline.gen_stage.model_id.clone();
+            let stage_mem = pipeline.gen_stage.memory;
+            let reserved =
+                reserve_stage1(&app, stage_id, stage_mem, Some(submitted_at_ms)).await?;
+            QueuedPrepared::GenThenUpscale(pipeline, reserved)
+        }
+    };
     let (admit_tx, admit_rx) = oneshot::channel();
     let (out_tx, out_rx) = oneshot::channel();
     let id_worker = id.clone();
@@ -136,35 +471,80 @@ async fn submit(
             id: id.clone(),
         };
         let (start_tx, start_rx) = oneshot::channel();
-        let (gpu_tx, gpu_rx) = oneshot::channel();
         let token = cancel.clone();
-        let outcome = app.device.submit(prepared.memory, move || {
-            Box::new(ImageWork {
-                start: Some(prepared.start),
-                run: None,
-                token,
-                started: Some(start_tx),
-                output: Some(gpu_tx),
-            })
-        });
-        if let Err(fault) = outcome {
-            let _ = app
-                .store
-                .job_transition(id, "failed", Some(fault.code.into()), ttl)
-                .await;
-            let _ = admit_tx.send(Err(fault));
-            return;
-        }
-        if admit_tx.send(Ok(())).is_err() {
-            cancel.cancel();
-        }
-        if start_rx.await.is_ok() {
-            let _ = app
-                .store
-                .job_transition(id.clone(), "running", None, ttl)
-                .await;
-        }
-        let result = gpu_rx.await.unwrap_or_else(|_| Err(Fault::internal()));
+        let result = match queued {
+            QueuedPrepared::Standalone(prepared, lease) => {
+                let (gpu_tx, gpu_rx) = oneshot::channel();
+                let outcome = app.device.submit_with_lease(lease, move || {
+                    Box::new(ImageWork {
+                        start: Some(prepared.start),
+                        run: None,
+                        token,
+                        started: Some(start_tx),
+                        output: Some(gpu_tx),
+                    })
+                });
+                if let Err(fault) = outcome {
+                    let _ = app
+                        .store
+                        .job_transition(id, "failed", Some(fault.code.into()), ttl)
+                        .await;
+                    let _ = admit_tx.send(Err(fault));
+                    return;
+                }
+                if admit_tx.send(Ok(())).is_err() {
+                    cancel.cancel();
+                }
+                if start_rx.await.is_ok() {
+                    let _ = app
+                        .store
+                        .job_transition(id.clone(), "running", None, ttl)
+                        .await;
+                }
+                gpu_rx.await.unwrap_or_else(|_| Err(Fault::internal()))
+            }
+            QueuedPrepared::Device(stage, reserved) => {
+                if admit_tx.send(Ok(())).is_err() {
+                    cancel.cancel();
+                }
+                let id_for_status = id.clone();
+                let store_for_status = app.store.clone();
+                let status_task = tokio::spawn(async move {
+                    if start_rx.await.is_ok() {
+                        let _ = store_for_status
+                            .job_transition(id_for_status, "running", None, ttl)
+                            .await;
+                    }
+                });
+                let stage_res =
+                    run_device_stage(&app, stage, Some(reserved), None, &cancel, Some(start_tx))
+                        .await;
+                let _ = status_task.await;
+                stage_res.and_then(|out| match out {
+                    ImageStageOutput::Asset(asset) => Ok(asset),
+                    ImageStageOutput::Handoff(_) => Err(Fault::internal()),
+                })
+            }
+            QueuedPrepared::GenThenUpscale(pipeline, reserved) => {
+                if admit_tx.send(Ok(())).is_err() {
+                    cancel.cancel();
+                }
+                let id_for_status = id.clone();
+                let store_for_status = app.store.clone();
+                let status_task = tokio::spawn(async move {
+                    if start_rx.await.is_ok() {
+                        let _ = store_for_status
+                            .job_transition(id_for_status, "running", None, ttl)
+                            .await;
+                    }
+                });
+                let pipe_res =
+                    run_pipeline(&app, pipeline, reserved, submitted_at_ms, &cancel, start_tx)
+                        .await;
+                let _ = status_task.await;
+                pipe_res
+            }
+        };
         let result = if cancel.is_cancelled() {
             let _ = app.store.job_transition(id, "cancelled", None, ttl).await;
             Err(Fault::new(

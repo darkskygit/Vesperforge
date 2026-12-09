@@ -220,6 +220,12 @@ pub fn device_unload_barrier() -> Result<UnloadBarrierSnapshot, String> {
     Ok(backend.memory_counters().unwrap_or_default())
 }
 
+/// Destroy any MLX streams created on the current thread before the thread exits so
+/// subsequent `get_streams()` barrier sweeps never encounter a dead worker stream.
+pub fn clear_thread_streams() {
+    unsafe { vf_device_clear_thread_streams() };
+}
+
 #[derive(Default)]
 struct ArbiterState {
     next_id: u64,
@@ -498,6 +504,7 @@ unsafe extern "C" {
     fn vf_device_purge_tls_caches();
     fn vf_device_sync_all_streams() -> bool;
     fn vf_device_clear_cache() -> bool;
+    fn vf_device_clear_thread_streams();
     fn vf_mlx_memory(active: *mut u64, peak: *mut u64, cache: *mut u64);
 }
 

@@ -25,10 +25,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use admission::HandoffPool;
@@ -48,7 +51,9 @@ pub struct App {
     store: Store,
     pub device: Coordinator,
     pub registry: Option<Arc<registry::ModelRegistry>>,
-    pub handoff: Mutex<HandoffPool>,
+    pub handoff: Arc<Mutex<HandoffPool>>,
+    handoff_notify: Arc<Notify>,
+    next_handoff_id: AtomicU64,
     auth: Option<[u8; 32]>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -110,7 +115,7 @@ impl App {
     ) -> Result<Arc<Self>> {
         config.validate(token)?;
         let store = Store::open(&config.database).await?;
-        let handoff = Mutex::new(HandoffPool::new(config.handoff_max_bytes));
+        let handoff = Arc::new(Mutex::new(HandoffPool::new(config.handoff_max_bytes)));
         Ok(Arc::new(Self {
             sockets: Arc::new(Semaphore::new(config.max_connections)),
             preparations: Arc::new(Semaphore::new(config.max_preparations)),
@@ -121,6 +126,8 @@ impl App {
             device,
             registry,
             handoff,
+            handoff_notify: Arc::new(Notify::new()),
+            next_handoff_id: AtomicU64::new(0),
             store,
             auth: token.map(hash),
             shutdown: CancellationToken::new(),
@@ -180,6 +187,92 @@ impl App {
                     if let Err(err) = self.store.purge().await { eprintln!("{}", err.code); }
                 }
             }
+        }
+    }
+
+    pub(crate) fn try_acquire_handoff(&self, bytes: usize) -> Result<HandoffGuard> {
+        let job_id = self.next_handoff_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.handoff.lock().unwrap().try_acquire(job_id, bytes)?;
+        Ok(HandoffGuard {
+            job_id,
+            pool: Arc::clone(&self.handoff),
+            notify: Arc::clone(&self.handoff_notify),
+        })
+    }
+
+    pub(crate) async fn acquire_handoff(
+        &self,
+        bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<HandoffGuard> {
+        let job_id = self.next_handoff_id.fetch_add(1, Ordering::Relaxed) + 1;
+        loop {
+            let notified = self.handoff_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let outcome = self.handoff.lock().unwrap().try_acquire(job_id, bytes);
+            match outcome {
+                Ok(()) => {
+                    return Ok(HandoffGuard {
+                        job_id,
+                        pool: Arc::clone(&self.handoff),
+                        notify: Arc::clone(&self.handoff_notify),
+                    });
+                }
+                Err(fault) if fault.code == "queue_full" => {
+                    if cancel.is_cancelled() {
+                        return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+                    }
+                    if self.shutdown.is_cancelled() {
+                        return Err(Fault::new("device_unavailable", "The server is draining"));
+                    }
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(Fault::new("request_cancelled", "The image job was cancelled"));
+                        }
+                        _ = self.shutdown.cancelled() => {
+                            return Err(Fault::new("device_unavailable", "The server is draining"));
+                        }
+                        _ = notified => {}
+                    }
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
+    }
+}
+
+pub(crate) struct HandoffGuard {
+    job_id: u64,
+    pool: Arc<Mutex<HandoffPool>>,
+    notify: Arc<Notify>,
+}
+
+impl HandoffGuard {
+    pub(crate) fn advance_stage(&self, actual_bytes: usize, keep_at_least: usize) -> Result<()> {
+        let mut pool = self.pool.lock().unwrap();
+        let max = pool.max_bytes();
+        let reserved = pool.reserved_bytes(self.job_id);
+        if actual_bytes > max || actual_bytes > reserved {
+            return Err(Fault::new(
+                "request_too_large",
+                "The handoff frame exceeds reserved handoff_max_bytes",
+            ));
+        }
+        let target = actual_bytes.max(keep_at_least).min(reserved);
+        let freed = pool.shrink(self.job_id, target);
+        if freed > 0 {
+            self.notify.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HandoffGuard {
+    fn drop(&mut self) {
+        let freed = self.pool.lock().unwrap().release(self.job_id);
+        if freed > 0 {
+            self.notify.notify_waiters();
         }
     }
 }
@@ -352,14 +445,22 @@ async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
     );
     let arbiter = vesperforge::governor::WiredLimitArbiter::global();
     let (wired_limit, cache_limit) = arbiter.current_limits();
+    let (handoff_used, handoff_max) = {
+        let pool = app.handoff.lock().unwrap();
+        (pool.used_bytes(), pool.max_bytes())
+    };
     let _ = writeln!(
         out,
         "# TYPE vf_arbiter_wired_limit_bytes gauge\nvf_arbiter_wired_limit_bytes {}\n\
          # TYPE vf_arbiter_cache_limit_bytes gauge\nvf_arbiter_cache_limit_bytes {}\n\
-         # TYPE vf_arbiter_active_slots gauge\nvf_arbiter_active_slots {}",
+         # TYPE vf_arbiter_active_slots gauge\nvf_arbiter_active_slots {}\n\
+         # TYPE vf_handoff_used_bytes gauge\nvf_handoff_used_bytes {}\n\
+         # TYPE vf_handoff_max_bytes gauge\nvf_handoff_max_bytes {}",
         wired_limit.unwrap_or(0),
         cache_limit.unwrap_or(0),
         arbiter.active_slot_count(),
+        handoff_used,
+        handoff_max,
     );
     let snapshots = app.device.model_snapshots();
     if !snapshots.is_empty() {

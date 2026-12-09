@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <string_view>
 
 extern "C" bool vf_mlx_is_nax_available() noexcept {
     try {
@@ -61,12 +63,25 @@ extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous
 extern "C" bool vf_device_sync_all_streams() noexcept {
     try {
         for (const auto& stream : mlx::core::get_streams()) {
-            mlx::core::synchronize(stream);
+            try {
+                mlx::core::synchronize(stream);
+            } catch (const std::exception& e) {
+                if (std::string_view(e.what()).find("in current thread") == std::string_view::npos) {
+                    return false;
+                }
+            }
         }
         mlx::core::synchronize();
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+extern "C" void vf_device_clear_thread_streams() noexcept {
+    try {
+        mlx::core::clear_streams();
+    } catch (...) {
     }
 }
 

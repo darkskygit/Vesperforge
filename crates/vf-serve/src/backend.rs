@@ -131,6 +131,84 @@ pub struct Asset {
     pub bytes: Vec<u8>,
 }
 
+/// Host-resident intermediate image frame transferred between `gen` and `upscale`
+/// stages via the bounded `HandoffPool` without holding two models on the GPU.
+pub enum HandoffPixels {
+    RgbF32(Vec<f32>),
+    U8(Vec<u8>),
+}
+
+pub struct HandoffFrame {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u32,
+    pub data: HandoffPixels,
+}
+
+impl HandoffFrame {
+    pub fn byte_len(&self) -> usize {
+        match &self.data {
+            HandoffPixels::RgbF32(values) => values.len().saturating_mul(std::mem::size_of::<f32>()),
+            HandoffPixels::U8(bytes) => bytes.len(),
+        }
+    }
+}
+
+pub enum ImageStageOutput {
+    Asset(Asset),
+    Handoff(HandoffFrame),
+}
+
+/// Explicit device-thread-owned resident image or upscale model handle.
+pub trait ImageDevice: 'static {
+    /// Release L1 caches (for example prompt conditioning) and return reclaimed bytes.
+    fn evict_l1(&mut self) -> u64 {
+        0
+    }
+    /// Current L1 cache bytes held by this device.
+    fn l1_resident_bytes(&self) -> u64 {
+        0
+    }
+    /// Enforce a dynamic L1 byte ceiling derived from remaining server headroom.
+    fn set_l1_budget_bytes(&mut self, _max_bytes: u64) {}
+    /// Total persistent resident footprint charged while cached on `vf-device`.
+    fn resident_memory(&self) -> Memory {
+        Memory::default()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// Device-backed image or upscale stage ready for execution on `vf-device`.
+pub struct PreparedStage {
+    pub model_id: String,
+    pub memory: Memory,
+    pub load_if_single: Option<Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send>>,
+    pub start: Box<dyn FnOnce(&mut dyn ImageDevice) -> Result<Box<dyn ImageRun>> + Send>,
+}
+
+/// Downstream upscale stage consuming a host `HandoffFrame` produced by stage 1.
+pub struct PreparedUpscaleStage {
+    pub model_id: String,
+    pub memory: Memory,
+    pub max_following_handoff_bytes: usize,
+    pub load_if_single: Option<Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send>>,
+    pub start:
+        Box<dyn FnOnce(&mut dyn ImageDevice, HandoffFrame, bool) -> Result<Box<dyn ImageRun>> + Send>,
+}
+
+/// Multi-stage `gen -> upscale` pipeline exchanging only bounded host frames between stages.
+pub struct PreparedPipeline {
+    pub gen_stage: PreparedStage,
+    pub handoff_bytes: usize,
+    pub upscale_stages: Vec<PreparedUpscaleStage>,
+}
+
+pub enum PreparedImage {
+    Standalone(Prepared<dyn ImageRun>),
+    Device(PreparedStage),
+    GenThenUpscale(PreparedPipeline),
+}
+
 /// Build device-thread-local work. Preparation must not allocate GPU state.
 pub struct Prepared<T: ?Sized> {
     pub memory: Memory,
@@ -202,6 +280,9 @@ pub trait ImageEngineBackend: Send + Sync + 'static {
         true
     }
     fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>>;
+    fn prepare_on_device(&self, request: ImageJob) -> Result<PreparedImage> {
+        self.prepare(request).map(PreparedImage::Standalone)
+    }
 }
 
 pub enum TextStep {
@@ -233,5 +314,8 @@ pub trait TextRun: Send {
 
 pub trait ImageRun {
     fn advance(&mut self) -> Result<Option<Asset>>;
+    fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
+        Ok(self.advance()?.map(ImageStageOutput::Asset))
+    }
     fn cancel(&mut self) {}
 }

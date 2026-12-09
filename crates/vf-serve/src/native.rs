@@ -27,7 +27,7 @@ use vesperforge::{
     image_job::{
         CapabilityError, ControlInput, ControlKind, EncodeFormat, ImageFrame, ImageInput,
         ImageJobSpec, ImagePipeline, MaskInput, ModelCapabilities, ProcessorSpec, ReferenceImage,
-        ReferenceRole, UpscaleSpec, UpscalerRegistry,
+        ReferenceRole, UpscaleSpec,
     },
     load_policy::{self, Checkpoint, EnvKnobs, LoadPolicyInput},
     precision::PrecisionMode,
@@ -48,12 +48,15 @@ use vesperforge::{
 
 use crate::{
     backend::{
-        Asset, ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, ImageJob, ImageRun,
-        LaneBudget, Memory, Model, NoContextStore, Prepared, PreparedText, Result,
-        TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
+        Asset, ContextScope, ContextStoreBackend, Fault, HandoffFrame, HandoffPixels, ImageDevice,
+        ImageEngineBackend, ImageJob, ImageRun, ImageStageOutput, LaneBudget, Memory, Model,
+        NoContextStore, Prepared, PreparedImage, PreparedPipeline, PreparedStage, PreparedText,
+        PreparedUpscaleStage, Result, TextEngineBackend, TextRequest, TextRun, TextStep, Turn,
     },
     config::{ImageModelConfig, TextModelConfig},
-    moss_cond_cache::{MossCondCache, MossCondKey},
+    governor::DualGateBudget,
+    moss_cond_cache::{DEFAULT_MAX_BYTES as MOSS_COND_DEFAULT_MAX_BYTES, MossCondCache, MossCondKey},
+    registry::{ModelKind, ModelSpec, ResidencyMode},
 };
 
 #[allow(dead_code)]
@@ -1915,17 +1918,94 @@ impl TextRun for NativeRun {
 }
 
 // ---------------------------------------------------------------------------
-// Image & Super-Resolution engine adapter (MOSS block-yield + ImagePipeline).
+// Image & Super-Resolution engine adapter (device-owned MOSS + Upscaler).
 
 struct ConfiguredMoss {
     config: ImageModelConfig,
     tokenizer: Arc<Tokenizer>,
+    precision: PrecisionMode,
+    residency: ResidencyMode,
+    lane_memory: Memory,
+}
+
+pub struct CatalogImageEntry {
+    pub config: ImageModelConfig,
+    pub precision: PrecisionMode,
+    pub residency: ResidencyMode,
+    pub lane_memory: Memory,
 }
 
 pub struct NativeImages {
-    moss: Option<Arc<ConfiguredMoss>>,
-    upscale_models: BTreeMap<String, PathBuf>,
-    registry: Arc<UpscalerRegistry>,
+    moss_models: BTreeMap<String, Arc<ConfiguredMoss>>,
+    upscale_paths: BTreeMap<String, PathBuf>,
+    upscale_aliases: BTreeMap<String, String>,
+    upscale_lane_memory: BTreeMap<String, Memory>,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+    budget: RwLock<Option<DualGateBudget>>,
+    live_specs: RwLock<BTreeMap<String, (ResidencyMode, Memory)>>,
+}
+
+/// Unified multi-model loader dispatching text, image, and upscale loads on `vf-device`.
+pub struct NativeModelLoader {
+    text: Option<Arc<NativeMultiText>>,
+    images: Option<Arc<NativeImages>>,
+}
+
+impl NativeModelLoader {
+    pub fn new(text: Option<Arc<NativeMultiText>>, images: Option<Arc<NativeImages>>) -> Self {
+        Self { text, images }
+    }
+}
+
+impl crate::coordinator::ModelLoader for NativeModelLoader {
+    fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        match spec.kind {
+            ModelKind::Text => {
+                let Some(text) = &self.text else {
+                    return Err(Fault::new(
+                        "model_not_found",
+                        format!("Text model `{}` is unavailable", spec.id),
+                    ));
+                };
+                text.start_load(spec)
+            }
+            ModelKind::Image | ModelKind::Upscale => {
+                let Some(images) = &self.images else {
+                    return Err(Fault::new(
+                        "model_not_found",
+                        format!("Image model `{}` is unavailable", spec.id),
+                    ));
+                };
+                images.start_load(spec)
+            }
+        }
+    }
+
+    fn start_load_with_budget(
+        &self,
+        spec: &ModelSpec,
+        budget: &DualGateBudget,
+    ) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        match spec.kind {
+            ModelKind::Text => self.start_load(spec),
+            ModelKind::Image | ModelKind::Upscale => {
+                let Some(images) = &self.images else {
+                    return Err(Fault::new(
+                        "model_not_found",
+                        format!("Image model `{}` is unavailable", spec.id),
+                    ));
+                };
+                images.start_load_with_budget(spec, budget)
+            }
+        }
+    }
+
+    fn sync_spec(&self, spec: &ModelSpec) {
+        if let Some(images) = &self.images {
+            images.sync_spec(spec);
+        }
+    }
 }
 
 impl NativeImages {
@@ -1933,58 +2013,215 @@ impl NativeImages {
         image_model: Option<ImageModelConfig>,
         upscale_models: BTreeMap<String, PathBuf>,
     ) -> Result<Self> {
-        let moss = match image_model {
-            Some(mut config) => {
-                if config.id.is_empty() || config.lane_wired_bytes == 0 || config.lane_peak_bytes == 0
-                {
-                    return Err(Fault::new(
-                        "invalid_config",
-                        "An image model ID and nonzero memory estimates are required",
-                    ));
-                }
-                config.transformer = config.transformer.canonicalize().map_err(|_| unavailable())?;
-                config.text_encoder =
-                    config.text_encoder.canonicalize().map_err(|_| unavailable())?;
-                config.vae = config.vae.canonicalize().map_err(|_| unavailable())?;
-                config.tokenizer = config.tokenizer.canonicalize().map_err(|_| unavailable())?;
-                if let Some(dir) = &config.lora_dir {
-                    config.lora_dir = Some(dir.canonicalize().map_err(|_| unavailable())?);
-                }
-                let tokenizer =
-                    Tokenizer::from_file(&config.tokenizer).map_err(|_| unavailable())?;
-                Some(Arc::new(ConfiguredMoss {
-                    config,
-                    tokenizer: Arc::new(tokenizer),
-                }))
-            }
-            None => None,
-        };
-        let mut normalized_upscale = BTreeMap::new();
+        let mut image_catalog = BTreeMap::new();
+        if let Some(cfg) = image_model {
+            let act_wired = (64 << 20).min(cfg.lane_wired_bytes);
+            let lane_memory = Memory {
+                wired: act_wired,
+                peak: cfg
+                    .lane_peak_bytes
+                    .saturating_sub(cfg.lane_wired_bytes)
+                    .max(act_wired),
+            };
+            image_catalog.insert(
+                cfg.id.clone(),
+                CatalogImageEntry {
+                    config: cfg,
+                    precision: PrecisionMode::Auto,
+                    residency: ResidencyMode::ResidentDit,
+                    lane_memory,
+                },
+            );
+        }
+        let mut upscale_catalog = BTreeMap::new();
         for (name, path) in upscale_models {
+            upscale_catalog.insert(
+                name,
+                (
+                    path,
+                    Memory {
+                        wired: 256 << 20,
+                        peak: 512 << 20,
+                    },
+                ),
+            );
+        }
+        Self::from_catalog(image_catalog, upscale_catalog, None, None)
+    }
+
+    pub fn from_catalog(
+        image_models: BTreeMap<String, CatalogImageEntry>,
+        upscale_models: BTreeMap<String, (PathBuf, Memory)>,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+    ) -> Result<Self> {
+        let mut moss_models = BTreeMap::new();
+        let mut live_specs = BTreeMap::new();
+        for (id, mut entry) in image_models {
+            if entry.config.id.is_empty()
+                || entry.config.lane_wired_bytes == 0
+                || entry.config.lane_peak_bytes == 0
+            {
+                return Err(Fault::new(
+                    "invalid_config",
+                    "An image model ID and nonzero memory estimates are required",
+                ));
+            }
+            entry.config.transformer = entry
+                .config
+                .transformer
+                .canonicalize()
+                .map_err(|_| unavailable())?;
+            entry.config.text_encoder = entry
+                .config
+                .text_encoder
+                .canonicalize()
+                .map_err(|_| unavailable())?;
+            entry.config.vae = entry.config.vae.canonicalize().map_err(|_| unavailable())?;
+            entry.config.tokenizer = entry
+                .config
+                .tokenizer
+                .canonicalize()
+                .map_err(|_| unavailable())?;
+            if let Some(dir) = &entry.config.lora_dir {
+                entry.config.lora_dir = Some(dir.canonicalize().map_err(|_| unavailable())?);
+            }
+            let tokenizer =
+                Tokenizer::from_file(&entry.config.tokenizer).map_err(|_| unavailable())?;
+            live_specs.insert(id.clone(), (entry.residency, entry.lane_memory));
+            moss_models.insert(
+                id,
+                Arc::new(ConfiguredMoss {
+                    config: entry.config,
+                    tokenizer: Arc::new(tokenizer),
+                    precision: entry.precision,
+                    residency: entry.residency,
+                    lane_memory: entry.lane_memory,
+                }),
+            );
+        }
+        let mut upscale_paths = BTreeMap::new();
+        let mut upscale_aliases = BTreeMap::new();
+        let mut upscale_lane_memory = BTreeMap::new();
+        for (id, (path, lane_mem)) in upscale_models {
             let canonical = path.canonicalize().map_err(|_| unavailable())?;
-            normalized_upscale.insert(upscale_key(&name), canonical);
+            upscale_aliases.insert(upscale_key(&id), id.clone());
+            upscale_paths.insert(id.clone(), canonical);
+            live_specs.insert(id.clone(), (ResidencyMode::ResidentDit, lane_mem));
+            upscale_lane_memory.insert(id, lane_mem);
         }
         Ok(Self {
-            moss,
-            upscale_models: normalized_upscale,
-            registry: Arc::new(UpscalerRegistry::default()),
+            moss_models,
+            upscale_paths,
+            upscale_aliases,
+            upscale_lane_memory,
+            wired_limit,
+            cache_limit,
+            budget: RwLock::new(None),
+            live_specs: RwLock::new(live_specs),
         })
     }
 
-    fn resolve_upscale(&self, model: &str) -> Result<(Option<crate::protocol::UpscaleModelKind>, PathBuf)> {
-        let key = upscale_key(model);
+    pub fn configure_budget<'a>(
+        &self,
+        budget: DualGateBudget,
+        specs: impl IntoIterator<Item = &'a ModelSpec>,
+    ) {
+        *self.budget.write().unwrap() = Some(budget);
+        for spec in specs {
+            if matches!(spec.kind, ModelKind::Image | ModelKind::Upscale) {
+                self.sync_spec(spec);
+            }
+        }
+    }
+
+    pub fn sync_spec(&self, spec: &ModelSpec) {
+        if !matches!(spec.kind, ModelKind::Image | ModelKind::Upscale) {
+            return;
+        }
+        let effective = match *self.budget.read().unwrap() {
+            Some(budget) => spec.effective_residency_mode(&budget),
+            None => spec.residency_mode,
+        };
+        let lane_memory = spec.image_lane_memory(effective);
+        self.live_specs
+            .write()
+            .unwrap()
+            .insert(spec.id.clone(), (effective, lane_memory));
+    }
+
+    fn current_residency_and_lane(
+        &self,
+        model_id: &str,
+        fallback_residency: ResidencyMode,
+        fallback_lane: Memory,
+    ) -> (ResidencyMode, Memory) {
+        self.live_specs
+            .read()
+            .unwrap()
+            .get(model_id)
+            .copied()
+            .unwrap_or((fallback_residency, fallback_lane))
+    }
+
+    fn resolve_moss(&self, model: &str) -> Result<(String, Arc<ConfiguredMoss>)> {
+        if self.moss_models.is_empty() {
+            return Err(Fault::new(
+                "unsupported_backend",
+                "MOSS image synthesis is not configured on this server",
+            ));
+        }
+        if let Some(cfg) = self.moss_models.get(model) {
+            return Ok((model.to_owned(), cfg.clone()));
+        }
+        if model == "moss-image" && self.moss_models.len() == 1 {
+            let (id, cfg) = self.moss_models.iter().next().unwrap();
+            return Ok((id.clone(), cfg.clone()));
+        }
+        Err(Fault::new(
+            "model_not_found",
+            format!("Image model `{model}` is unavailable"),
+        ))
+    }
+
+    fn resolve_upscale_entry(
+        &self,
+        model: &str,
+    ) -> Result<(String, Option<crate::protocol::UpscaleModelKind>, PathBuf, Memory)> {
         let kind = upscale::parse_kind(model);
-        if let Some(path) = self.upscale_models.get(&key) {
-            return Ok((kind, path.clone()));
+        if let Some(path) = self.upscale_paths.get(model) {
+            let (_, mem) = self.current_residency_and_lane(
+                model,
+                ResidencyMode::ResidentDit,
+                self.upscale_lane_memory[model],
+            );
+            return Ok((model.to_owned(), kind, path.clone(), mem));
+        }
+        let key = upscale_key(model);
+        if let Some(id) = self.upscale_aliases.get(&key)
+            && let Some(path) = self.upscale_paths.get(id)
+        {
+            let (_, mem) = self.current_residency_and_lane(
+                id,
+                ResidencyMode::ResidentDit,
+                self.upscale_lane_memory[id],
+            );
+            return Ok((id.clone(), kind, path.clone(), mem));
         }
         if let Some(parsed) = kind {
             let canonical = serde_json::to_value(parsed)
                 .ok()
                 .and_then(|v| v.as_str().map(upscale_key));
             if let Some(canon_key) = canonical
-                && let Some(path) = self.upscale_models.get(&canon_key)
+                && let Some(id) = self.upscale_aliases.get(&canon_key)
+                && let Some(path) = self.upscale_paths.get(id)
             {
-                return Ok((Some(parsed), path.clone()));
+                let (_, mem) = self.current_residency_and_lane(
+                    id,
+                    ResidencyMode::ResidentDit,
+                    self.upscale_lane_memory[id],
+                );
+                return Ok((id.clone(), Some(parsed), path.clone(), mem));
             }
         }
         Err(Fault::new(
@@ -1993,12 +2230,15 @@ impl NativeImages {
         ))
     }
 
-    fn resolve_processors(&self, specs: &[ProcessorSpec]) -> Result<Vec<ProcessorSpec>> {
+    fn resolve_processors(
+        &self,
+        specs: &[ProcessorSpec],
+    ) -> Result<Vec<(ProcessorSpec, Option<(String, Memory)>)>> {
         let mut out = Vec::with_capacity(specs.len());
         for spec in specs {
             match spec {
                 ProcessorSpec::Upscale(u) => {
-                    let weights = if u.weights.as_os_str().is_empty() {
+                    let (model_id, kind, weights, mem) = if u.weights.as_os_str().is_empty() {
                         let Some(kind) = u.model else {
                             return Err(crate::text_api::invalid(
                                 "upscale post-processor requires a configured model",
@@ -2008,27 +2248,415 @@ impl NativeImages {
                             .ok()
                             .and_then(|v| v.as_str().map(str::to_owned))
                             .unwrap_or_default();
-                        self.resolve_upscale(&name)?.1
+                        self.resolve_upscale_entry(&name)?
                     } else if let Some(name) = u.weights.to_str()
-                        && let Ok((_, path)) = self.resolve_upscale(name)
+                        && let Ok(found) = self.resolve_upscale_entry(name)
                     {
-                        path
-                    } else if !self.upscale_models.values().any(|p| p == &u.weights) {
-                        return Err(crate::text_api::invalid(
-                            "upscale post-processor weights must match a configured upscale_models entry",
-                        ));
+                        found
+                    } else if let Some((id, _)) =
+                        self.upscale_paths.iter().find(|(_, p)| *p == &u.weights)
+                    {
+                        let (_, mem) = self.current_residency_and_lane(
+                            id,
+                            ResidencyMode::ResidentDit,
+                            self.upscale_lane_memory[id],
+                        );
+                        (id.clone(), u.model, u.weights.clone(), mem)
                     } else {
-                        u.weights.clone()
+                        return Err(crate::text_api::invalid(
+                            "upscale post-processor weights must match a configured upscale model",
+                        ));
                     };
-                    out.push(ProcessorSpec::Upscale(UpscaleSpec {
-                        weights,
-                        ..u.clone()
-                    }));
+                    out.push((
+                        ProcessorSpec::Upscale(UpscaleSpec {
+                            model: kind.or(u.model),
+                            weights,
+                            ..u.clone()
+                        }),
+                        Some((model_id, mem)),
+                    ));
                 }
-                other => out.push(other.clone()),
+                other => out.push((other.clone(), None)),
             }
         }
         Ok(out)
+    }
+}
+
+impl NativeImages {
+    fn start_load_with_budget(
+        &self,
+        spec: &ModelSpec,
+        budget: &DualGateBudget,
+    ) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        self.sync_spec(spec);
+        match spec.kind {
+            ModelKind::Image => {
+                let (_, moss) = self.resolve_moss(&spec.id)?;
+                Ok(Box::new(MossLoader {
+                    moss,
+                    spec: spec.clone(),
+                    budget: *budget,
+                    wired_limit: self.wired_limit,
+                    cache_limit: self.cache_limit,
+                }))
+            }
+            ModelKind::Upscale => {
+                let (_, kind, weights, _) = self.resolve_upscale_entry(&spec.id)?;
+                Ok(Box::new(UpscaleLoader {
+                    weights,
+                    kind,
+                    spec: spec.clone(),
+                    wired_limit: self.wired_limit,
+                    cache_limit: self.cache_limit,
+                }))
+            }
+            ModelKind::Text => Err(Fault::new(
+                "model_kind_mismatch",
+                format!("Model `{}` is not an image or upscale model", spec.id),
+            )),
+        }
+    }
+}
+
+impl crate::coordinator::ModelLoader for NativeImages {
+    fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        let budget = self
+            .budget
+            .read()
+            .unwrap()
+            .unwrap_or_else(|| DualGateBudget::for_host_memory(u64::MAX / 2));
+        self.start_load_with_budget(spec, &budget)
+    }
+
+    fn start_load_with_budget(
+        &self,
+        spec: &ModelSpec,
+        budget: &DualGateBudget,
+    ) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        NativeImages::start_load_with_budget(self, spec, budget)
+    }
+
+    fn sync_spec(&self, spec: &ModelSpec) {
+        NativeImages::sync_spec(self, spec);
+    }
+}
+
+fn to_denoise_precision(mode: PrecisionMode) -> DenoisePrecision {
+    match mode {
+        PrecisionMode::Exact => DenoisePrecision::Exact,
+        PrecisionMode::Auto => DenoisePrecision::Auto,
+        PrecisionMode::Fast => DenoisePrecision::Fast,
+    }
+}
+
+fn precision_tag(mode: PrecisionMode) -> u8 {
+    match mode {
+        PrecisionMode::Exact => 0,
+        PrecisionMode::Auto => 1,
+        PrecisionMode::Fast => 2,
+    }
+}
+
+fn sample_mlx_active_bytes() -> u64 {
+    use vesperforge::governor::LimitBackend as _;
+    vesperforge::governor::MlxLimitBackend
+        .memory_counters()
+        .map_or(0, |snap| snap.active_bytes)
+}
+
+struct MossLoader {
+    moss: Arc<ConfiguredMoss>,
+    spec: ModelSpec,
+    budget: DualGateBudget,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+}
+
+impl crate::coordinator::ShardLoader for MossLoader {
+    fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
+        let effective = self.spec.effective_residency_mode(&self.budget);
+        if effective == ResidencyMode::StagedStreaming {
+            return Ok(crate::coordinator::LoadStep::ReadyImage {
+                device: Box::new(MossStagedDevice {
+                    precision: to_denoise_precision(self.moss.precision),
+                    wired_limit: self.wired_limit,
+                    cache_limit: self.cache_limit,
+                }),
+                resident_wired: 0,
+                resident_peak: 0,
+            });
+        }
+        let dev = open_moss_resident_device(
+            &self.moss,
+            &self.spec,
+            self.wired_limit,
+            self.cache_limit,
+        )?;
+        Ok(crate::coordinator::LoadStep::ReadyImage {
+            resident_wired: dev.measured_wired,
+            resident_peak: dev.measured_peak,
+            device: Box::new(dev),
+        })
+    }
+}
+
+struct UpscaleLoader {
+    weights: PathBuf,
+    kind: Option<crate::protocol::UpscaleModelKind>,
+    spec: ModelSpec,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+}
+
+impl crate::coordinator::ShardLoader for UpscaleLoader {
+    fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
+        let dev = open_upscale_resident_device(
+            &self.weights,
+            self.kind,
+            &self.spec,
+            self.wired_limit,
+            self.cache_limit,
+        )?;
+        Ok(crate::coordinator::LoadStep::ReadyImage {
+            resident_wired: dev.measured_wired,
+            resident_peak: dev.measured_peak,
+            device: Box::new(dev),
+        })
+    }
+}
+
+fn open_moss_resident_device(
+    moss: &ConfiguredMoss,
+    spec: &ModelSpec,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+) -> Result<MossResidentDevice> {
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    let demand_cache = cache_limit.or(Some(4 << 30));
+    let slot = arbiter
+        .acquire_slot(vesperforge::governor::WiredDemand {
+            resident_wired_bytes: spec.full_wired_bytes,
+            target_wired_bytes: wired_limit,
+            cache_limit_bytes: demand_cache,
+        })
+        .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+    let before_active = sample_mlx_active_bytes();
+    let loaded = MossModel::open(
+        &moss.config.transformer,
+        Some(&moss.config.vae),
+        DenoiseOptions {
+            route: DenoiseRoute::Environment,
+            precision: to_denoise_precision(moss.precision),
+            ..DenoiseOptions::default()
+        },
+    )
+    .map_err(|e| {
+        let _ = arbiter.complete_unload_barrier(slot);
+        eprintln!("MOSS model initialization failed: {e}");
+        unavailable()
+    })?;
+    let after_active = sample_mlx_active_bytes();
+    let measured_wired = after_active
+        .saturating_sub(before_active)
+        .max(spec.full_wired_bytes);
+    let measured_peak = measured_wired;
+    if arbiter
+        .update_slot(
+            slot,
+            vesperforge::governor::WiredDemand {
+                resident_wired_bytes: measured_wired,
+                target_wired_bytes: wired_limit,
+                cache_limit_bytes: demand_cache,
+            },
+        )
+        .is_err()
+    {
+        drop(loaded);
+        let _ = arbiter.complete_unload_barrier(slot);
+        return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+    }
+    Ok(MossResidentDevice {
+        model: Some(Rc::new(RefCell::new(loaded))),
+        cond_cache: MossCondCache::default(),
+        cond_disabled: false,
+        precision_tag: precision_tag(moss.precision),
+        slot: Some(slot),
+        wired_limit,
+        demand_cache,
+        base_cache_max_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+        l1_budget_cap_bytes: MOSS_COND_DEFAULT_MAX_BYTES,
+        measured_wired,
+        measured_peak,
+    })
+}
+
+fn open_upscale_resident_device(
+    weights: &Path,
+    kind: Option<crate::protocol::UpscaleModelKind>,
+    spec: &ModelSpec,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+) -> Result<UpscaleResidentDevice> {
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    let slot = arbiter
+        .acquire_slot(vesperforge::governor::WiredDemand {
+            resident_wired_bytes: spec.full_wired_bytes,
+            target_wired_bytes: wired_limit,
+            cache_limit_bytes: cache_limit,
+        })
+        .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+    let before_active = sample_mlx_active_bytes();
+    let upscaler = upscale::Upscaler::load(weights, kind, upscale::Precision::Fp16).map_err(|e| {
+        let _ = arbiter.complete_unload_barrier(slot);
+        Fault::new("device_unavailable", format!("Upscaler load failed: {e}"))
+    })?;
+    let after_active = sample_mlx_active_bytes();
+    let measured_wired = after_active
+        .saturating_sub(before_active)
+        .max(spec.full_wired_bytes);
+    let measured_peak = measured_wired;
+    if arbiter
+        .update_slot(
+            slot,
+            vesperforge::governor::WiredDemand {
+                resident_wired_bytes: measured_wired,
+                target_wired_bytes: wired_limit,
+                cache_limit_bytes: cache_limit,
+            },
+        )
+        .is_err()
+    {
+        drop(upscaler);
+        let _ = arbiter.complete_unload_barrier(slot);
+        return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+    }
+    Ok(UpscaleResidentDevice {
+        upscaler: Some(Arc::new(upscaler)),
+        slot: Some(slot),
+        measured_wired,
+        measured_peak,
+    })
+}
+
+struct MossResidentDevice {
+    model: Option<Rc<RefCell<MossModel>>>,
+    cond_cache: MossCondCache<Rc<MossConditioning>>,
+    cond_disabled: bool,
+    precision_tag: u8,
+    slot: Option<vesperforge::governor::WiredSlotId>,
+    wired_limit: Option<u64>,
+    demand_cache: Option<u64>,
+    base_cache_max_bytes: usize,
+    l1_budget_cap_bytes: usize,
+    measured_wired: u64,
+    measured_peak: u64,
+}
+
+impl MossResidentDevice {
+    fn sync_arbiter_slot(&self) -> Result<()> {
+        let Some(slot) = self.slot else {
+            return Ok(());
+        };
+        let total_wired = self
+            .measured_wired
+            .saturating_add(self.cond_cache.bytes_resident() as u64);
+        vesperforge::governor::WiredLimitArbiter::global()
+            .update_slot(
+                slot,
+                vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: total_wired,
+                    target_wired_bytes: self.wired_limit,
+                    cache_limit_bytes: self.demand_cache,
+                },
+            )
+            .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))
+    }
+}
+
+impl ImageDevice for MossResidentDevice {
+    fn evict_l1(&mut self) -> u64 {
+        let reclaimed = self.cond_cache.bytes_resident() as u64;
+        self.cond_cache.clear();
+        self.cond_disabled = true;
+        let _ = self.sync_arbiter_slot();
+        let _ = vesperforge::governor::WiredLimitArbiter::global().purge_and_sync();
+        reclaimed
+    }
+
+    fn l1_resident_bytes(&self) -> u64 {
+        self.cond_cache.bytes_resident() as u64
+    }
+
+    fn set_l1_budget_bytes(&mut self, max_bytes: u64) {
+        self.l1_budget_cap_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        let eff = self.base_cache_max_bytes.min(self.l1_budget_cap_bytes);
+        if self.cond_cache.set_max_bytes_and_trim(eff) > 0 {
+            let _ = self.sync_arbiter_slot();
+        }
+    }
+
+    fn resident_memory(&self) -> Memory {
+        let l1 = self.cond_cache.bytes_resident() as u64;
+        Memory {
+            wired: self.measured_wired.saturating_add(l1),
+            peak: self.measured_peak.saturating_add(l1),
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for MossResidentDevice {
+    fn drop(&mut self) {
+        self.cond_cache.clear();
+        self.model.take();
+        if let Some(slot) = self.slot.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
+    }
+}
+
+struct MossStagedDevice {
+    precision: DenoisePrecision,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+}
+
+impl ImageDevice for MossStagedDevice {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+struct UpscaleResidentDevice {
+    upscaler: Option<Arc<upscale::Upscaler>>,
+    slot: Option<vesperforge::governor::WiredSlotId>,
+    measured_wired: u64,
+    measured_peak: u64,
+}
+
+impl ImageDevice for UpscaleResidentDevice {
+    fn resident_memory(&self) -> Memory {
+        Memory {
+            wired: self.measured_wired,
+            peak: self.measured_peak,
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl Drop for UpscaleResidentDevice {
+    fn drop(&mut self) {
+        self.upscaler.take();
+        if let Some(slot) = self.slot.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
     }
 }
 
@@ -2116,12 +2744,359 @@ fn capability_fault(error: CapabilityError) -> Fault {
     }
 }
 
+fn build_non_upscale_pipeline(specs: &[ProcessorSpec]) -> Result<ImagePipeline> {
+    ImagePipeline::from_specs_with(specs, |_| {
+        Err(vesperforge::image_job::ImageError::Invalid(
+            "unexpected upscale processor inside non-upscale pipeline".into(),
+        ))
+    })
+    .map_err(|e| crate::text_api::invalid(e.to_string()))
+}
+
+fn handoff_to_image_frame(frame: HandoffFrame) -> Result<ImageFrame> {
+    match frame.data {
+        HandoffPixels::RgbF32(values) => {
+            ImageFrame::from_f32(frame.width, frame.height, frame.channels, &values)
+                .map_err(|e| Fault::new("invalid_asset", format!("Frame upload failed: {e}")))
+        }
+        HandoffPixels::U8(bytes) => match frame.channels {
+            3 => ImageFrame::from_rgb8(frame.width, frame.height, bytes)
+                .map_err(|e| Fault::new("invalid_asset", format!("Invalid RGB frame: {e}"))),
+            4 => ImageFrame::from_rgba8(frame.width, frame.height, bytes)
+                .map_err(|e| Fault::new("invalid_asset", format!("Invalid RGBA frame: {e}"))),
+            _ => Err(Fault::new("invalid_asset", "Unsupported channel count")),
+        },
+    }
+}
+
+fn image_frame_to_handoff(frame: ImageFrame) -> Result<HandoffFrame> {
+    let w = frame.width();
+    let h = frame.height();
+    let c = frame.channels();
+    let pixels = frame
+        .to_f32()
+        .map_err(|e| Fault::new("invalid_asset", format!("Frame download failed: {e}")))?;
+    Ok(HandoffFrame {
+        width: w,
+        height: h,
+        channels: c,
+        data: HandoffPixels::RgbF32(pixels),
+    })
+}
+
+fn start_upscale_run_on_device(
+    device: &mut dyn ImageDevice,
+    frame: ImageFrame,
+    scale: Option<u32>,
+    options: RunOptions,
+    post_processors: Vec<ProcessorSpec>,
+    model_name: &str,
+    handoff_only: bool,
+) -> Result<Box<dyn ImageRun>> {
+    let Some(up_dev) = device.as_any_mut().downcast_mut::<UpscaleResidentDevice>() else {
+        return Err(Fault::new(
+            "device_unavailable",
+            format!("Model `{model_name}` is not an upscale device"),
+        ));
+    };
+    let upscaler = up_dev
+        .upscaler
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| Fault::new("device_unavailable", "Upscaler is unloaded"))?;
+    if let Some(want) = scale
+        && want != upscaler.scale()
+    {
+        return Err(crate::text_api::invalid(format!(
+            "Model `{model_name}` has native scale {}x, not {want}x",
+            upscaler.scale()
+        )));
+    }
+    let pipeline = build_non_upscale_pipeline(&post_processors)?;
+    Ok(Box::new(UpscaleRun {
+        upscaler,
+        frame: Some(frame),
+        options,
+        pipeline,
+        handoff_only,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_moss_run_on_device(
+    device: &mut dyn ImageDevice,
+    moss: &ConfiguredMoss,
+    positive: &[u32],
+    negative: &[u32],
+    width: u32,
+    height: u32,
+    loras: &[MossLoraLayer],
+    seed: Option<u64>,
+    pre_upscale_processors: &[ProcessorSpec],
+    handoff_only: bool,
+) -> Result<Box<dyn ImageRun>> {
+    let pipeline = build_non_upscale_pipeline(pre_upscale_processors)?;
+    if let Some(resident) = device.as_any_mut().downcast_mut::<MossResidentDevice>() {
+        let model = resident
+            .model
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Fault::new("device_unavailable", "MOSS model is unloaded"))?;
+        let eff_cap = resident
+            .base_cache_max_bytes
+            .min(resident.l1_budget_cap_bytes);
+        resident.cond_cache.set_max_bytes_and_trim(eff_cap);
+        let prev_l1 = resident.cond_cache.bytes_resident();
+        let cond = encode_moss_conditioning_with_cache(
+            &model,
+            (!resident.cond_disabled).then_some(&mut resident.cond_cache),
+            resident.precision_tag,
+            &moss.config.text_encoder,
+            &moss.config.tokenizer,
+            positive,
+            negative,
+            3.0,
+        )?;
+        if resident.cond_cache.bytes_resident() != prev_l1 && resident.sync_arbiter_slot().is_err() {
+            resident.cond_cache.clear();
+            let _ = resident.sync_arbiter_slot();
+        }
+        let run_req = MossRunRequest {
+            sigmas: None,
+            seed: seed.unwrap_or(42),
+            width: width as i32,
+            height: height as i32,
+            guidance: 3.0,
+            skip_unconditional: None,
+            noise: None,
+            dump: None,
+            loras,
+        };
+        let run = MossModel::start_owned_run(model, &run_req, &cond).map_err(|e| {
+            Fault::new("device_unavailable", format!("MOSS run start failed: {e}"))
+        })?;
+        return Ok(Box::new(MossImageRun {
+            run: Some(run),
+            pipeline,
+            handoff_only,
+            _staged_model: None,
+            staged_slot: None,
+        }));
+    }
+    if let Some(staged) = device.as_any_mut().downcast_mut::<MossStagedDevice>() {
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let demand_cache = staged.cache_limit.or(Some(4 << 30));
+        let slot = arbiter
+            .acquire_slot(vesperforge::governor::WiredDemand {
+                resident_wired_bytes: moss.config.lane_wired_bytes.max(moss.lane_memory.wired),
+                target_wired_bytes: staged.wired_limit,
+                cache_limit_bytes: demand_cache,
+            })
+            .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+        let cond = MossConditioning::encode_text(
+            &moss.config.text_encoder,
+            positive,
+            negative,
+            3.0,
+        )
+        .map_err(|e| {
+            let _ = arbiter.complete_unload_barrier(slot);
+            Fault::new("device_unavailable", format!("MOSS conditioning failed: {e}"))
+        })?;
+        let _ = arbiter.purge_and_sync();
+        let loaded = match MossModel::open(
+            &moss.config.transformer,
+            Some(&moss.config.vae),
+            DenoiseOptions {
+                route: DenoiseRoute::Environment,
+                precision: staged.precision,
+                ..DenoiseOptions::default()
+            },
+        ) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                drop(cond);
+                let _ = arbiter.complete_unload_barrier(slot);
+                eprintln!("MOSS staged initialization failed: {e}");
+                return Err(unavailable());
+            }
+        };
+        let model = Rc::new(RefCell::new(loaded));
+        let run_req = MossRunRequest {
+            sigmas: None,
+            seed: seed.unwrap_or(42),
+            width: width as i32,
+            height: height as i32,
+            guidance: 3.0,
+            skip_unconditional: None,
+            noise: None,
+            dump: None,
+            loras,
+        };
+        let run = match MossModel::start_owned_single_run(model.clone(), &run_req, &cond) {
+            Ok(run) => run,
+            Err(e) => {
+                drop(cond);
+                drop(model);
+                let _ = arbiter.complete_unload_barrier(slot);
+                return Err(Fault::new(
+                    "device_unavailable",
+                    format!("MOSS run start failed: {e}"),
+                ));
+            }
+        };
+        return Ok(Box::new(MossImageRun {
+            run: Some(run),
+            pipeline,
+            handoff_only,
+            _staged_model: Some(model),
+            staged_slot: Some(slot),
+        }));
+    }
+    Err(Fault::new(
+        "device_unavailable",
+        "Device is not a MOSS image model",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_model_spec(
+    id: String,
+    kind: ModelKind,
+    path: PathBuf,
+    residency_mode: ResidencyMode,
+    precision: PrecisionMode,
+    wired_bytes: u64,
+    peak_bytes: u64,
+    lane_base_bytes: u64,
+) -> ModelSpec {
+    let family = match kind {
+        ModelKind::Text => "text",
+        ModelKind::Image => "moss-image",
+        ModelKind::Upscale => "upscale",
+    };
+    ModelSpec {
+        id,
+        kind,
+        family: family.into(),
+        path,
+        max_position_embeddings: 0,
+        weights_digest: String::new(),
+        disk_fingerprint: None,
+        precision,
+        convert_target: "auto".into(),
+        quant_cache_dir: None,
+        residency_mode,
+        preload: false,
+        pinned: false,
+        idle_ttl_ms: 0,
+        switch_aging_ms: 15_000,
+        queue_wait_timeout_ms: 60_000,
+        load_timeout_ms: 180_000,
+        min_residency_override_ms: None,
+        estimate_available: true,
+        full_wired_bytes: wired_bytes,
+        full_peak_bytes: peak_bytes,
+        min_wired_bytes: wired_bytes,
+        min_peak_bytes: peak_bytes,
+        load_peak_wired_bytes: wired_bytes,
+        load_peak_bytes: peak_bytes,
+        l1_reclaimable_bytes: 0,
+        lane_base_bytes,
+        lane_bytes_per_token: 0,
+        lane_reserve_tokens: 0,
+        default_for: Vec::new(),
+    }
+}
+
+fn upscale_factor(kind: Option<crate::protocol::UpscaleModelKind>) -> u64 {
+    use crate::protocol::UpscaleModelKind as K;
+    match kind {
+        Some(K::RealEsrganX2Plus | K::RealCugan2x | K::RealCuganPro2x) => 2,
+        Some(K::RealCugan3x | K::RealCuganPro3x) => 3,
+        Some(
+            K::RealEsrganX4Plus
+            | K::RealEsrganAnime6B
+            | K::RealEsrganGeneralX4V3
+            | K::RealCugan4x,
+        )
+        | None => 4,
+    }
+}
+
+fn advance_proc_dims(w: &mut u64, h: &mut u64, procs: &[ProcessorSpec]) {
+    for proc_spec in procs {
+        match proc_spec {
+            ProcessorSpec::ResizeFit(r) => {
+                let cw = (*w).min(u32::MAX as u64).max(1) as u32;
+                let ch = (*h).min(u32::MAX as u64).max(1) as u32;
+                let (nw, nh) = r.target(cw, ch);
+                *w = u64::from(nw);
+                *h = u64::from(nh);
+            }
+            ProcessorSpec::PadMultiple(p) if p.multiple > 0 => {
+                let m = u64::from(p.multiple);
+                *w = w.div_ceil(m).saturating_mul(m);
+                *h = h.div_ceil(m).saturating_mul(m);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handoff_upper_bytes(w: u64, h: u64) -> usize {
+    usize::try_from(w)
+        .ok()
+        .and_then(|wv| usize::try_from(h).ok().map(|hv| (wv, hv)))
+        .and_then(|(wv, hv)| wv.checked_mul(hv))
+        .and_then(|px| px.checked_mul(4))
+        .and_then(|ch| ch.checked_mul(std::mem::size_of::<f32>()))
+        .unwrap_or(usize::MAX)
+}
+
+fn estimate_pipeline_handoff_bounds(
+    width: u32,
+    height: u32,
+    pre_upscale: &[ProcessorSpec],
+    upscale_groups: &[(UpscaleSpec, String, Memory, Vec<ProcessorSpec>)],
+) -> (usize, Vec<usize>) {
+    let mut w = u64::from(width);
+    let mut h = u64::from(height);
+    advance_proc_dims(&mut w, &mut h, pre_upscale);
+    let mut peak_bytes = handoff_upper_bytes(w, h);
+    let total = upscale_groups.len();
+    let mut stage_caps = Vec::with_capacity(total);
+    for (idx, (u, _, _, trailing)) in upscale_groups.iter().enumerate() {
+        if idx + 1 == total {
+            stage_caps.push(0);
+            continue;
+        }
+        let factor = upscale_factor(u.model);
+        w = w.saturating_mul(factor);
+        h = h.saturating_mul(factor);
+        advance_proc_dims(&mut w, &mut h, trailing);
+        let stage_upper = handoff_upper_bytes(w, h);
+        peak_bytes = peak_bytes.max(stage_upper);
+        stage_caps.push(stage_upper);
+    }
+    (peak_bytes, stage_caps)
+}
+
 impl ImageEngineBackend for NativeImages {
     fn available(&self) -> bool {
-        self.moss.is_some() || !self.upscale_models.is_empty()
+        !self.moss_models.is_empty() || !self.upscale_paths.is_empty()
     }
 
     fn prepare(&self, request: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+        match self.prepare_on_device(request)? {
+            PreparedImage::Standalone(prepared) => Ok(prepared),
+            PreparedImage::Device(_) | PreparedImage::GenThenUpscale(_) => Err(unsupported(
+                "Device-owned image jobs require prepare_on_device",
+            )),
+        }
+    }
+
+    fn prepare_on_device(&self, request: ImageJob) -> Result<PreparedImage> {
         match request {
             ImageJob::Upscale {
                 model,
@@ -2129,49 +3104,61 @@ impl ImageEngineBackend for NativeImages {
                 scale,
                 tile_size,
             } => {
-                let (kind, weights) = self.resolve_upscale(&model)?;
+                let (model_id, kind, weights, memory) = self.resolve_upscale_entry(&model)?;
                 let bytes = decode_image_data(&input)?;
                 let frame = ImageFrame::decode(&bytes)
                     .map_err(|e| crate::text_api::invalid(format!("Invalid input image: {e}")))?;
-                let spec = UpscaleSpec {
-                    model: kind,
-                    weights,
-                    tile_size: tile_size.unwrap_or(512).max(16),
-                    halo: None,
-                    whole: false,
-                    fp32: false,
+                let tile = tile_size.unwrap_or(512).max(16);
+                let options = RunOptions {
+                    tiling: Tiling::Exact,
+                    tile,
+                    clamp: true,
                 };
-                let registry = self.registry.clone();
-                // Estimate memory conservatively at 1 GiB wired / 2.5 GiB peak for FP16 tiled SR.
-                Ok(Prepared {
-                    memory: Memory {
-                        wired: 1 << 30,
-                        peak: 5 << 29,
-                    },
-                    start: Box::new(move || {
-                        let upscaler = registry.get(&spec).map_err(|e| {
-                            Fault::new("device_unavailable", format!("Upscaler load failed: {e}"))
-                        })?;
-                        if let Some(want) = scale
-                            && want != upscaler.scale()
-                        {
-                            return Err(crate::text_api::invalid(format!(
-                                "Model `{model}` has native scale {}x, not {want}x",
-                                upscaler.scale()
-                            )));
-                        }
-                        let options = RunOptions {
-                            tiling: Tiling::Exact,
-                            tile: spec.tile_size,
-                            clamp: true,
-                        };
-                        Ok(Box::new(UpscaleRun {
-                            upscaler,
-                            frame: Some(frame),
+                let wired_limit = self.wired_limit;
+                let cache_limit = self.cache_limit;
+                let load_weights = weights.clone();
+                let single_id = model_id.clone();
+                let load_if_single: Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send> =
+                    Box::new(move || {
+                        let est_wired = std::fs::metadata(&load_weights)
+                            .map(|m| m.len().max(64 << 20))
+                            .unwrap_or(64 << 20);
+                        let dummy_spec = single_model_spec(
+                            single_id,
+                            ModelKind::Upscale,
+                            load_weights.clone(),
+                            ResidencyMode::ResidentDit,
+                            PrecisionMode::Auto,
+                            est_wired,
+                            est_wired,
+                            memory.wired,
+                        );
+                        let dev = open_upscale_resident_device(
+                            &load_weights,
+                            kind,
+                            &dummy_spec,
+                            wired_limit,
+                            cache_limit,
+                        )?;
+                        Ok(Box::new(dev))
+                    });
+                let model_for_err = model.clone();
+                Ok(PreparedImage::Device(PreparedStage {
+                    model_id,
+                    memory,
+                    load_if_single: Some(load_if_single),
+                    start: Box::new(move |device| {
+                        start_upscale_run_on_device(
+                            device,
+                            frame,
+                            scale,
                             options,
-                        }))
+                            Vec::new(),
+                            &model_for_err,
+                            false,
+                        )
                     }),
-                })
+                }))
             }
             ImageJob::Generate {
                 model,
@@ -2187,17 +3174,11 @@ impl ImageEngineBackend for NativeImages {
                 post_processors,
                 seed,
             } => {
-                let Some(moss) = self.moss.clone() else {
-                    return Err(unsupported("No synthesis model is configured"));
-                };
-                if model != moss.config.id && model != "moss-image" {
-                    return Err(Fault::new(
-                        "model_not_found",
-                        format!("Image model `{model}` is unavailable"),
-                    ));
-                }
-                let post_processors = self.resolve_processors(&post_processors)?;
+                let (model_id, moss) = self.resolve_moss(&model)?;
+                let resolved_processors = self.resolve_processors(&post_processors)?;
                 let loras = resolve_lora_layers(&loras, moss.config.lora_dir.as_deref())?;
+                let plain_processors: Vec<ProcessorSpec> =
+                    resolved_processors.iter().map(|(p, _)| p.clone()).collect();
                 let spec = ImageJobSpec {
                     model: "moss-image".into(),
                     prompt: prompt.clone(),
@@ -2235,7 +3216,7 @@ impl ImageEngineBackend for NativeImages {
                     seed,
                     count: 1,
                     pre_processors: Vec::new(),
-                    post_processors: post_processors.clone(),
+                    post_processors: plain_processors.clone(),
                 };
                 let caps = ModelCapabilities::moss_image();
                 caps.validate(&spec).map_err(capability_fault)?;
@@ -2252,76 +3233,169 @@ impl ImageEngineBackend for NativeImages {
                 let positive = moss_prompt_ids(&moss.tokenizer, &prompt)?;
                 let negative =
                     moss_prompt_ids(&moss.tokenizer, negative_prompt.as_deref().unwrap_or(""))?;
-                let registry = self.registry.clone();
-                let memory = Memory {
-                    wired: moss.config.lane_wired_bytes,
-                    peak: moss.config.lane_peak_bytes,
-                };
-                Ok(Prepared {
-                    memory,
-                    start: Box::new(move || {
-                        let pipeline = ImagePipeline::from_specs(&post_processors, &registry)
-                            .map_err(|e| crate::text_api::invalid(e.to_string()))?;
-                        let model = MOSS_MODELS.with(|slot| -> Result<Rc<RefCell<MossModel>>> {
-                            let mut borrow = slot.borrow_mut();
-                            if let Some((path, handle)) = borrow.as_ref()
-                                && *path == moss.config.transformer
-                            {
-                                return Ok(handle.clone());
-                            }
-                            MOSS_COND_CACHE.with(|cache| cache.borrow_mut().clear());
-                            let loaded = MossModel::open(
-                                &moss.config.transformer,
-                                Some(&moss.config.vae),
-                                DenoiseOptions {
-                                    route: DenoiseRoute::Environment,
-                                    precision: DenoisePrecision::Auto,
-                                    ..DenoiseOptions::default()
-                                },
+                let (effective_residency, memory) = self.current_residency_and_lane(
+                    &model_id,
+                    moss.residency,
+                    moss.lane_memory,
+                );
+                let has_upscale = resolved_processors
+                    .iter()
+                    .any(|(p, _)| matches!(p, ProcessorSpec::Upscale(_)));
+
+                let wired_limit = self.wired_limit;
+                let cache_limit = self.cache_limit;
+                let single_moss = moss.clone();
+                let single_id = model_id.clone();
+                let load_if_single: Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send> =
+                    Box::new(move || {
+                        if effective_residency == ResidencyMode::StagedStreaming {
+                            return Ok(Box::new(MossStagedDevice {
+                                precision: to_denoise_precision(single_moss.precision),
+                                wired_limit,
+                                cache_limit,
+                            }));
+                        }
+                        let dummy_spec = single_model_spec(
+                            single_id,
+                            ModelKind::Image,
+                            single_moss.config.transformer.clone(),
+                            effective_residency,
+                            single_moss.precision,
+                            single_moss.config.lane_wired_bytes,
+                            single_moss.config.lane_peak_bytes,
+                            memory.wired,
+                        );
+                        let dev = open_moss_resident_device(
+                            &single_moss,
+                            &dummy_spec,
+                            wired_limit,
+                            cache_limit,
+                        )?;
+                        Ok(Box::new(dev))
+                    });
+
+                if !has_upscale {
+                    let moss_for_run = moss.clone();
+                    return Ok(PreparedImage::Device(PreparedStage {
+                        model_id,
+                        memory,
+                        load_if_single: Some(load_if_single),
+                        start: Box::new(move |device| {
+                            start_moss_run_on_device(
+                                device,
+                                &moss_for_run,
+                                &positive,
+                                &negative,
+                                width,
+                                height,
+                                &loras,
+                                seed,
+                                &plain_processors,
+                                false,
                             )
-                            .map_err(|e| {
-                                eprintln!("MOSS model initialization failed: {e}");
-                                unavailable()
-                            })?;
-                            let rc = Rc::new(RefCell::new(loaded));
-                            *borrow = Some((moss.config.transformer.clone(), rc.clone()));
-                            Ok(rc)
-                        })?;
-                        let cond = encode_moss_conditioning_cached(
-                            &model,
-                            &moss.config.text_encoder,
-                            &moss.config.tokenizer,
+                        }),
+                    }));
+                }
+
+                // Split post_processors into Stage 1 (pre-upscale CPU/frame ops) + Stage 2+ Upscale stages.
+                let mut pre_upscale = Vec::new();
+                let mut upscale_groups: Vec<(UpscaleSpec, String, Memory, Vec<ProcessorSpec>)> =
+                    Vec::new();
+                for (proc_spec, resolved_up) in resolved_processors {
+                    match (proc_spec, resolved_up) {
+                        (ProcessorSpec::Upscale(u), Some((up_id, up_mem))) => {
+                            upscale_groups.push((u, up_id, up_mem, Vec::new()));
+                        }
+                        (other, _) => {
+                            if let Some(last) = upscale_groups.last_mut() {
+                                last.3.push(other);
+                            } else {
+                                pre_upscale.push(other);
+                            }
+                        }
+                    }
+                }
+                let (handoff_bytes, stage_caps) =
+                    estimate_pipeline_handoff_bounds(width, height, &pre_upscale, &upscale_groups);
+                let moss_for_run = moss.clone();
+                let gen_stage = PreparedStage {
+                    model_id,
+                    memory,
+                    load_if_single: Some(load_if_single),
+                    start: Box::new(move |device| {
+                        start_moss_run_on_device(
+                            device,
+                            &moss_for_run,
                             &positive,
                             &negative,
-                            3.0,
-                        )?;
-                        let run_req = MossRunRequest {
-                            sigmas: None,
-                            seed: seed.unwrap_or(42),
-                            width: width as i32,
-                            height: height as i32,
-                            guidance: 3.0,
-                            skip_unconditional: None,
-                            noise: None,
-                            dump: None,
-                            loras: &loras,
-                        };
-                        let run =
-                            MossModel::start_owned_run(model, &run_req, &cond).map_err(|e| {
-                                Fault::new("device_unavailable", format!("MOSS run start failed: {e}"))
-                            })?;
-                        Ok(Box::new(MossImageRun {
-                            run: Some(run),
-                            pipeline,
-                        }))
+                            width,
+                            height,
+                            &loras,
+                            seed,
+                            &pre_upscale,
+                            true,
+                        )
                     }),
-                })
+                };
+                let mut upscale_stages = Vec::with_capacity(upscale_groups.len());
+                for ((u, up_id, up_mem, trailing), max_following_handoff_bytes) in
+                    upscale_groups.into_iter().zip(stage_caps)
+                {
+                    let options = u.run_options();
+                    let up_weights = u.weights.clone();
+                    let up_kind = u.model;
+                    let up_id_for_load = up_id.clone();
+                    let up_id_for_err = up_id.clone();
+                    let up_load_if_single: Box<dyn FnOnce() -> Result<Box<dyn ImageDevice>> + Send> =
+                        Box::new(move || {
+                            let dummy_spec = single_model_spec(
+                                up_id_for_load,
+                                ModelKind::Upscale,
+                                up_weights.clone(),
+                                ResidencyMode::ResidentDit,
+                                PrecisionMode::Auto,
+                                up_mem.wired,
+                                up_mem.peak,
+                                up_mem.wired,
+                            );
+                            let dev = open_upscale_resident_device(
+                                &up_weights,
+                                up_kind,
+                                &dummy_spec,
+                                wired_limit,
+                                cache_limit,
+                            )?;
+                            Ok(Box::new(dev))
+                        });
+                    upscale_stages.push(PreparedUpscaleStage {
+                        model_id: up_id,
+                        memory: up_mem,
+                        max_following_handoff_bytes,
+                        load_if_single: Some(up_load_if_single),
+                        start: Box::new(move |device, handoff, is_last| {
+                            let frame = handoff_to_image_frame(handoff)?;
+                            start_upscale_run_on_device(
+                                device,
+                                frame,
+                                None,
+                                options,
+                                trailing,
+                                &up_id_for_err,
+                                !is_last,
+                            )
+                        }),
+                    });
+                }
+                Ok(PreparedImage::GenThenUpscale(PreparedPipeline {
+                    gen_stage,
+                    handoff_bytes,
+                    upscale_stages,
+                }))
             }
         }
     }
 }
 
-const MOSS_SERVE_PRECISION_TAG: u8 = 0;
 const MOSS_COND_BYTES_PER_TOKEN: usize = 4096 * 4;
 const MOSS_COND_MIN_APPROX_BYTES: usize = 64 * 1024;
 
@@ -2338,8 +3412,10 @@ fn estimate_moss_cond_bytes(positive: &[u32], negative: &[u32], guidance: f32) -
         .max(MOSS_COND_MIN_APPROX_BYTES)
 }
 
-fn encode_moss_conditioning_cached(
+fn encode_moss_conditioning_with_cache(
     model: &Rc<RefCell<MossModel>>,
+    cond_cache: Option<&mut MossCondCache<Rc<MossConditioning>>>,
+    precision_tag: u8,
     text_encoder: &Path,
     tokenizer: &Path,
     positive: &[u32],
@@ -2359,60 +3435,94 @@ fn encode_moss_conditioning_cached(
         vesperforge::moss::clear_cache();
         Ok(encoded)
     };
+    let Some(cache) = cond_cache else {
+        return encode_uncached().map(Rc::new);
+    };
     let Ok(key) = MossCondKey::from_paths(
         text_encoder,
         tokenizer,
         positive.to_vec(),
         negative.to_vec(),
         guidance,
-        MOSS_SERVE_PRECISION_TAG,
+        precision_tag,
     ) else {
         return encode_uncached().map(Rc::new);
     };
     let approx_bytes = estimate_moss_cond_bytes(positive, negative, guidance);
-    MOSS_COND_CACHE.with(|cache| {
-        cache.borrow_mut().get_or_try_insert_with(key, || {
-            let cond = encode_uncached()?;
-            Ok((Rc::new(cond), approx_bytes))
-        })
+    cache.get_or_try_insert_with(key, || {
+        let cond = encode_uncached()?;
+        Ok((Rc::new(cond), approx_bytes))
     })
-}
-
-thread_local! {
-    static MOSS_MODELS: RefCell<Option<(PathBuf, Rc<RefCell<MossModel>>)>> = const { RefCell::new(None) };
-    static MOSS_COND_CACHE: RefCell<MossCondCache<Rc<MossConditioning>>> = RefCell::new(MossCondCache::default());
 }
 
 struct UpscaleRun {
     upscaler: Arc<upscale::Upscaler>,
     frame: Option<ImageFrame>,
     options: RunOptions,
+    pipeline: ImagePipeline,
+    handoff_only: bool,
 }
 
 impl ImageRun for UpscaleRun {
     fn advance(&mut self) -> Result<Option<Asset>> {
+        match self.advance_stage()? {
+            Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
+            Some(ImageStageOutput::Handoff(_)) => Err(Fault::internal()),
+            None => Ok(None),
+        }
+    }
+
+    fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
         let frame = self.frame.take().ok_or_else(Fault::internal)?;
         let (out, _) = self
             .upscaler
             .run(frame, &self.options, &mut || {})
             .map_err(|e| Fault::new("device_unavailable", format!("Upscale failed: {e}")))?;
+        let out = self
+            .pipeline
+            .run(out, &mut || {})
+            .map_err(|e| Fault::new("device_unavailable", format!("Post-processor failed: {e}")))?;
+        if self.handoff_only {
+            return Ok(Some(ImageStageOutput::Handoff(image_frame_to_handoff(out)?)));
+        }
         let bytes = out
             .encode(EncodeFormat::Png, 1.0)
             .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
-        Ok(Some(Asset {
+        Ok(Some(ImageStageOutput::Asset(Asset {
             media_type: "image/png",
             bytes,
-        }))
+        })))
     }
 }
 
 struct MossImageRun {
     run: Option<OwnedMossRun>,
     pipeline: ImagePipeline,
+    handoff_only: bool,
+    _staged_model: Option<Rc<RefCell<MossModel>>>,
+    staged_slot: Option<vesperforge::governor::WiredSlotId>,
+}
+
+impl Drop for MossImageRun {
+    fn drop(&mut self) {
+        self.run.take();
+        self._staged_model.take();
+        if let Some(slot) = self.staged_slot.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
+    }
 }
 
 impl ImageRun for MossImageRun {
     fn advance(&mut self) -> Result<Option<Asset>> {
+        match self.advance_stage()? {
+            Some(ImageStageOutput::Asset(asset)) => Ok(Some(asset)),
+            Some(ImageStageOutput::Handoff(_)) => Err(Fault::internal()),
+            None => Ok(None),
+        }
+    }
+
+    fn advance_stage(&mut self) -> Result<Option<ImageStageOutput>> {
         let run = self.run.as_mut().ok_or_else(Fault::internal)?;
         let progress = run
             .advance(DEFAULT_MOSS_MAX_BLOCKS)
@@ -2424,23 +3534,46 @@ impl ImageRun for MossImageRun {
         let (w, h, rgb_f32) = finished
             .take_rgb_f32()
             .map_err(|e| Fault::new("device_unavailable", format!("MOSS frame readout failed: {e}")))?;
-        let frame = ImageFrame::from_f32_rgb(w, h, &rgb_f32)
-            .map_err(|e| Fault::new("invalid_asset", format!("Frame upload failed: {e}")))?;
-        let frame = self
-            .pipeline
-            .run(frame, &mut || {})
-            .map_err(|e| Fault::new("device_unavailable", format!("Post-processor failed: {e}")))?;
-        let bytes = frame
-            .encode(EncodeFormat::Png, 1.0)
-            .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
-        Ok(Some(Asset {
-            media_type: "image/png",
-            bytes,
-        }))
+        drop(finished);
+        let stage_out = if self.handoff_only && self.pipeline.is_empty() {
+            ImageStageOutput::Handoff(HandoffFrame {
+                width: w,
+                height: h,
+                channels: 3,
+                data: HandoffPixels::RgbF32(rgb_f32),
+            })
+        } else {
+            let frame = ImageFrame::from_f32_rgb(w, h, &rgb_f32)
+                .map_err(|e| Fault::new("invalid_asset", format!("Frame upload failed: {e}")))?;
+            let frame = self
+                .pipeline
+                .run(frame, &mut || {})
+                .map_err(|e| Fault::new("device_unavailable", format!("Post-processor failed: {e}")))?;
+            if self.handoff_only {
+                ImageStageOutput::Handoff(image_frame_to_handoff(frame)?)
+            } else {
+                let bytes = frame
+                    .encode(EncodeFormat::Png, 1.0)
+                    .map_err(|e| Fault::new("invalid_asset", format!("PNG encode failed: {e}")))?;
+                ImageStageOutput::Asset(Asset {
+                    media_type: "image/png",
+                    bytes,
+                })
+            }
+        };
+        if let Some(slot) = self.staged_slot.take() {
+            self._staged_model.take();
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
+        Ok(Some(stage_out))
     }
 
     fn cancel(&mut self) {
         self.run.take();
+        self._staged_model.take();
+        if let Some(slot) = self.staged_slot.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
     }
 }
 

@@ -195,6 +195,24 @@ impl<V> MossCondCache<V> {
         self.bytes_resident = 0;
     }
 
+    /// Evict oldest LRU entries until `bytes_resident <= target_bytes`.
+    pub fn trim_to_bytes(&mut self, target_bytes: usize) -> usize {
+        let mut freed = 0usize;
+        while self.bytes_resident > target_bytes && !self.entries.is_empty() {
+            let removed = self.entries.remove(0);
+            self.bytes_resident = self.bytes_resident.saturating_sub(removed.approx_bytes);
+            freed = freed.saturating_add(removed.approx_bytes);
+            self.evictions += 1;
+        }
+        freed
+    }
+
+    /// Update the maximum byte cap and evict LRU entries exceeding it.
+    pub fn set_max_bytes_and_trim(&mut self, max_bytes: usize) -> usize {
+        self.max_bytes = max_bytes;
+        self.trim_to_bytes(max_bytes)
+    }
+
     pub fn insert(&mut self, key: MossCondKey, value: V, approx_bytes: usize) -> bool {
         if let Some(pos) = self.entries.iter().position(|entry| entry.key == key) {
             let old = self.entries.remove(pos);

@@ -332,13 +332,21 @@ impl ImageFrame {
     /// Uploads full-precision RGB `[0, 1]` pixels directly to a GPU [`DeviceFrame`]
     /// without 8-bit quantisation or PNG round trips.
     pub fn from_f32_rgb(width: u32, height: u32, data: &[f32]) -> Result<Self, ImageError> {
-        Self::check(width, height, 3, data.len())?;
+        Self::from_f32(width, height, 3, data)
+    }
+
+    /// Uploads full-precision RGB or RGBA `[0, 1]` pixels directly to a GPU [`DeviceFrame`].
+    pub fn from_f32(width: u32, height: u32, channels: u32, data: &[f32]) -> Result<Self, ImageError> {
+        if channels != 3 && channels != 4 {
+            return invalid("F32 frames are RGB or RGBA");
+        }
+        Self::check(width, height, channels, data.len())?;
         Ok(Self::from_device(DeviceFrame::upload(
             data.as_ptr().cast(),
             ffi::HOST_F32,
             width,
             height,
-            3,
+            channels,
         )?))
     }
 
@@ -662,20 +670,36 @@ impl UpscalerRegistry {
     }
 }
 
+impl UpscaleSpec {
+    pub fn run_options(&self) -> RunOptions {
+        let tiling = match (self.whole, self.halo) {
+            (true, _) => Tiling::Whole,
+            (false, Some(h)) => Tiling::Halo(h),
+            (false, None) => Tiling::Exact,
+        };
+        RunOptions {
+            tiling,
+            tile: self.tile_size.max(1),
+            clamp: true,
+        }
+    }
+}
+
 impl ProcessorSpec {
     pub fn build(&self, registry: &UpscalerRegistry) -> Result<Box<dyn ImageProcessor>, ImageError> {
+        self.build_with(|spec| registry.get(spec))
+    }
+
+    pub fn build_with(
+        &self,
+        mut resolve_upscaler: impl FnMut(&UpscaleSpec) -> Result<Arc<Upscaler>, ImageError>,
+    ) -> Result<Box<dyn ImageProcessor>, ImageError> {
         Ok(match self {
             Self::ResizeFit(p) => Box::new(p.clone()),
             Self::PadMultiple(p) => Box::new(p.clone()),
             Self::AlphaComposite(p) => Box::new(p.clone()),
             Self::Upscale(spec) => {
-                let tiling = match (spec.whole, spec.halo) {
-                    (true, _) => Tiling::Whole,
-                    (false, Some(h)) => Tiling::Halo(h),
-                    (false, None) => Tiling::Exact,
-                };
-                let options = RunOptions { tiling, tile: spec.tile_size.max(1), clamp: true };
-                Box::new(UpscaleProcessor::new(registry.get(spec)?, options))
+                Box::new(UpscaleProcessor::new(resolve_upscaler(spec)?, spec.run_options()))
             }
         })
     }
@@ -693,7 +717,19 @@ impl ImagePipeline {
     }
 
     pub fn from_specs(specs: &[ProcessorSpec], registry: &UpscalerRegistry) -> Result<Self, ImageError> {
-        Ok(Self { processors: specs.iter().map(|s| s.build(registry)).collect::<Result<_, _>>()? })
+        Self::from_specs_with(specs, |spec| registry.get(spec))
+    }
+
+    pub fn from_specs_with(
+        specs: &[ProcessorSpec],
+        mut resolve_upscaler: impl FnMut(&UpscaleSpec) -> Result<Arc<Upscaler>, ImageError>,
+    ) -> Result<Self, ImageError> {
+        Ok(Self {
+            processors: specs
+                .iter()
+                .map(|s| s.build_with(&mut resolve_upscaler))
+                .collect::<Result<_, _>>()?,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
