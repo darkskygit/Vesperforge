@@ -133,7 +133,8 @@ std::pair<Array, Array> qk_norm_rope_fused(
     const Array& cosine,
     const Array& sine,
     const DitConfig& cfg,
-    mx::StreamOrDevice stream = {});
+    mx::StreamOrDevice stream = {},
+    bool round_norm = true);
 
 DitStepOutput finish_dit_step(
     const Weights& w,
@@ -354,8 +355,9 @@ private:
     bool use_nax_f32_out_;
     bool use_fp16_proj_;
     bool use_fp16_sdpa_;
+    bool use_bf16_fused_;
     bool step_disable_fp16_sdpa_ = false;
-    bool fp16_ever_used_ = false;
+    bool mixed_ever_used_ = false;
     bool stock_replayed_ = false;
     bool holding_exact_replay_ = false;
     bool awaiting_exact_weights_ = false;

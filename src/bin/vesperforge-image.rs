@@ -929,9 +929,20 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     let text_encoder = options
         .text_encoder
         .unwrap_or_else(|| root.join("TextEncoders/qwen3.5_9b_bf16.safetensors"));
-    let vae = options
-        .vae
-        .unwrap_or_else(|| root.join("VAE/flux2-vae.safetensors"));
+    let vae = options.vae.unwrap_or_else(|| {
+        let default = root.join("VAE/flux2-vae.safetensors");
+        if default.is_file() {
+            return default;
+        }
+        [
+            "VAE/flux2-vae_small.safetensors",
+            "vae/diffusion_pytorch_model.safetensors",
+        ]
+        .into_iter()
+        .map(|path| root.join(path))
+        .find(|path| path.is_file())
+        .unwrap_or(default)
+    });
     for path in [&transformer, &text_encoder, &vae]
         .into_iter()
         .chain(options.noise.iter())

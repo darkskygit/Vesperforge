@@ -208,11 +208,16 @@ fn build_synthetic_checkpoint(
 
     let specs = dit_tensors
         .iter()
-        .map(|(n, s, b)| TensorSpec {
-            name: n.as_str(),
-            dtype: "BF16",
-            shape: s.clone(),
-            bytes: b.clone(),
+        .map(|(n, s, b)| {
+            let (dtype, bytes) = if n == "layers.0.q_norm.weight" {
+                let f32_bytes = b.chunks_exact(2)
+                    .flat_map(|bits| (u32::from(u16::from_le_bytes([bits[0], bits[1]])) << 16).to_le_bytes())
+                    .collect();
+                ("F32", f32_bytes)
+            } else {
+                ("BF16", b.clone())
+            };
+            TensorSpec { name: n.as_str(), dtype, shape: s.clone(), bytes }
         })
         .collect();
     write_safetensors(dit_path, specs);
@@ -356,7 +361,8 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         scale: 1.0,
     }];
 
-    let run_case = |route: DenoiseRoute,
+    let run_with_conditioning = |condition: &MossConditioning,
+                    route: DenoiseRoute,
                     precision: DenoisePrecision,
                     loras: &[MossLoraLayer],
                     max_blocks: usize,
@@ -373,13 +379,13 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
             width: 128,
             height: 128,
             guidance: 3.0,
-            skip_unconditional: None,
+            skip_unconditional: (precision == DenoisePrecision::Fast).then_some(1),
             noise: None,
             dump: None,
             loras,
         };
         let (frame, receipt) = {
-            let mut run = model.start_run(&req, &cond).unwrap();
+            let mut run = model.start_run(&req, condition).unwrap();
             loop {
                 let p = run.advance(max_blocks).unwrap();
                 if p.done {
@@ -392,6 +398,10 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
             (frame, receipt)
         };
         (frame, receipt, model)
+    };
+
+    let run_case = |route, precision, loras: &[MossLoraLayer], max_blocks, out_png: &Path| {
+        run_with_conditioning(&cond, route, precision, loras, max_blocks, out_png)
     };
 
     // 1. Clean baseline (exact, no env vars).
@@ -408,10 +418,10 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
     assert_eq!(base_rcpt.fp16_proj_steps, 0);
     assert_eq!(base_rcpt.fp16_sdpa_steps, 0);
 
-    // 2. Default auto with NO FP16 env vars activates single-copy FP16_PROJ (on NAX GPUs) + FP16_SDPA,
-    // matching explicit 1/1 bitwise, while explicit 0/0 falls back 0-ULP identically to exact.
-    let (auto_default, auto_rcpt, _) = {
+    // 2. Auto uses native BF16 by default. Disabling it matches Exact bitwise.
+    let (auto_default, auto_rcpt, auto_model) = {
         let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_BF16_FUSED", None),
             ("VESPERFORGE_MOSS_FP16_PROJ", None),
             ("VESPERFORGE_MOSS_FP16_SDPA", None),
             ("VESPERFORGE_MOSS_FP16_TILE", None),
@@ -420,20 +430,28 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_def.png"))
     };
     assert_eq!(auto_rcpt.precision_used, DenoisePrecision::Auto);
-    assert_eq!(auto_rcpt.fp16_sdpa_steps, 3);
-    assert!(auto_rcpt.fp16_sdpa_calls > 0);
+    assert_eq!(auto_rcpt.bf16_steps, 3);
+    assert_eq!(auto_rcpt.fp16_proj_steps, 0);
+    assert_eq!(auto_rcpt.fp16_sdpa_steps, 0);
+    assert_eq!(
+        auto_model.weight_dtype("layers.0.proj.qkv.weight").unwrap(),
+        SafetensorsDType::BF16
+    );
+    drop(auto_model);
     assert_eq!(auto_rcpt.nonfinite_fallbacks, 0);
     assert!(rel_l2(&auto_default.rgb_f32, &base_exact.rgb_f32) < 5e-3);
 
     let (auto_off, auto_off_rcpt, _) = {
         let _env = EnvGuard::set(&[
-            ("VESPERFORGE_MOSS_FP16_PROJ", Some("0")),
-            ("VESPERFORGE_MOSS_FP16_SDPA", Some("0")),
+            ("VESPERFORGE_MOSS_BF16_FUSED", Some("0")),
+            ("VESPERFORGE_MOSS_FP16_PROJ", None),
+            ("VESPERFORGE_MOSS_FP16_SDPA", None),
             ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
         ]);
         run_case(DenoiseRoute::Paired, DenoisePrecision::Auto, &[], usize::MAX, &tmp.path("auto_off.png"))
     };
     assert_eq!(auto_off_rcpt.precision_used, DenoisePrecision::Exact);
+    assert_eq!(auto_off_rcpt.bf16_steps, 0);
     assert_eq!(auto_off_rcpt.fp16_proj_steps, 0);
     assert_eq!(auto_off_rcpt.fp16_sdpa_steps, 0);
     assert_eq!(
@@ -441,9 +459,37 @@ fn fp16_nax_ablations_exact_invariance_and_lora_stress() {
         base_exact.rgb_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
     );
 
+    {
+        let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_BF16_FUSED", None),
+            ("VESPERFORGE_MOSS_BF16_TRUNK", Some("1")),
+            ("VESPERFORGE_MOSS_FP16_PROJ", None),
+            ("VESPERFORGE_MOSS_FP16_SDPA", None),
+            ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
+        ]);
+        let bf16_cond = MossConditioning::from_synthetic_bf16(
+            &pos_cond, 4, text_in as i32, Some((&neg_cond, 4, text_in as i32)),
+        ).unwrap();
+        let (_, fast_rcpt, fast_model) = run_with_conditioning(
+            &bf16_cond,
+            DenoiseRoute::PairedPrecast,
+            DenoisePrecision::Fast,
+            &lora_normal,
+            DEFAULT_MOSS_MAX_BLOCKS,
+            &tmp.path("fast_bf16.png"),
+        );
+        assert_eq!(fast_rcpt.precision_used, DenoisePrecision::Fast);
+        assert_eq!(fast_rcpt.bf16_steps, 3);
+        assert_eq!(
+            fast_model.weight_dtype("layers.0.proj.o.weight").unwrap(),
+            SafetensorsDType::BF16
+        );
+    }
+
     // 3. Exact mode ignores FP16/NAX env vars (paired, chunked, and with LoRA hot-swap).
     let (exact_env_chunked, exact_env_rcpt, _) = {
         let _env = EnvGuard::set(&[
+            ("VESPERFORGE_MOSS_BF16_FUSED", Some("1")),
             ("VESPERFORGE_MOSS_FP16_PROJ", Some("1")),
             ("VESPERFORGE_MOSS_FP16_SDPA", Some("1")),
             ("VESPERFORGE_MOSS_FP16_TILE", Some("64x128_8sg")),
@@ -805,10 +851,10 @@ fn fp16_replay_and_edge_steps_match_exact_lora_fusion() {
     }
 }
 
-// A single image run releases the DiT before its VAE decode. When the decoded image is nonfinite, its stock
-// replay restores every DiT tensor and the fused LoRA from disk and matches a resident exact run bitwise.
+// A resident BF16 run replays after its checkpoint is truncated. A single image run reloads
+// Exact weights after releasing the DiT for VAE decode.
 #[test]
-fn single_image_replay_restores_exact_weights_from_disk() {
+fn resident_and_single_image_replay_match_exact() {
     let _serial = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDirGuard::new("moss_fp16_single");
     let hidden = 256usize;
@@ -865,10 +911,12 @@ fn single_image_replay_restores_exact_weights_from_disk() {
             [(MossSampler::Euler, "euler"), (MossSampler::UniPc, "unipc")]
         {
             let what = format!("{sampler_name} lora={}", !loras.is_empty());
-            let render = |precision: DenoisePrecision, single: bool, label: &str| {
+            let render = |precision: DenoisePrecision, single: bool, bf16: bool, label: &str| {
+                let fp16 = (!bf16).then_some("1");
                 let _env = EnvGuard::set(&[
-                    ("VESPERFORGE_MOSS_FP16_PROJ", Some("1")),
-                    ("VESPERFORGE_MOSS_FP16_SDPA", Some("1")),
+                    ("VESPERFORGE_MOSS_BF16_FUSED", None),
+                    ("VESPERFORGE_MOSS_FP16_PROJ", fp16),
+                    ("VESPERFORGE_MOSS_FP16_SDPA", fp16),
                     ("VESPERFORGE_MOSS_NAX_F32_OUT", None),
                 ]);
                 let opts = DenoiseOptions {
@@ -877,7 +925,15 @@ fn single_image_replay_restores_exact_weights_from_disk() {
                     sampler,
                     ..Default::default()
                 };
-                let mut model = MossModel::open(&dit, Some(&vae), opts).unwrap();
+                let truncate_checkpoint = bf16 && !single;
+                let run_dit = if truncate_checkpoint {
+                    let resident = tmp.path("resident_dit.safetensors");
+                    fs::copy(&dit, &resident).unwrap();
+                    resident
+                } else {
+                    dit.clone()
+                };
+                let mut model = MossModel::open(&run_dit, Some(&vae), opts).unwrap();
                 let dump = tmp.path(&format!("{label}.safetensors"));
                 let req = MossRunRequest {
                     sigmas: Some(&sigmas),
@@ -895,6 +951,9 @@ fn single_image_replay_restores_exact_weights_from_disk() {
                 } else {
                     model.start_run(&req, &cond).unwrap()
                 };
+                if truncate_checkpoint {
+                    OpenOptions::new().write(true).open(&run_dit).unwrap().set_len(0).unwrap();
+                }
                 while !job.advance(DEFAULT_MOSS_MAX_BLOCKS).unwrap().done {}
                 let frame = job.take_image_frame().unwrap();
                 let receipt = job
@@ -905,25 +964,31 @@ fn single_image_replay_restores_exact_weights_from_disk() {
             let (exact_frame, exact_rcpt, exact_latent) = render(
                 DenoisePrecision::Exact,
                 false,
+                false,
                 &format!("exact_{sampler_name}"),
             );
             assert_eq!(exact_rcpt.nonfinite_fallbacks, 0, "{what}");
-            let (frame, rcpt, latent) = render(
-                DenoisePrecision::Auto,
-                true,
-                &format!("single_{sampler_name}"),
-            );
-            assert_eq!(
-                rcpt.nonfinite_fallbacks, 1,
-                "{what}: nonfinite pixels must trigger the stock replay"
-            );
-            assert_eq!(rcpt.precision_used, DenoisePrecision::Exact, "{what}");
-            assert_eq!(latent, exact_latent, "{what}: final latent");
-            assert_eq!(
-                bits(&frame.rgb_f32),
-                bits(&exact_frame.rgb_f32),
-                "{what}: pixels"
-            );
+            for (single, bf16, replay) in [
+                (false, true, "resident_bf16"),
+                (true, true, "single_bf16"),
+                (true, false, "single_fp16"),
+            ] {
+                let what = format!("{what} {replay}");
+                let (frame, rcpt, latent) = render(
+                    DenoisePrecision::Auto,
+                    single,
+                    bf16,
+                    &format!("{replay}_{sampler_name}"),
+                );
+                assert_eq!(
+                    rcpt.nonfinite_fallbacks, 1,
+                    "{what}: nonfinite pixels must trigger the stock replay"
+                );
+                assert_eq!(rcpt.precision_used, DenoisePrecision::Exact, "{what}");
+                assert_eq!(rcpt.bf16_steps, 0, "{what}: replay receipt must be Exact");
+                assert_eq!(latent, exact_latent, "{what}: final latent");
+                assert_eq!(bits(&frame.rgb_f32), bits(&exact_frame.rgb_f32), "{what}: pixels");
+            }
         }
     }
 }

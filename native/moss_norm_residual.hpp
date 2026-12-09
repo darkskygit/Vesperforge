@@ -73,7 +73,7 @@ const uint col = lid * 4;
 const size_t row_off = size_t(row) * D + col;
 
 const float4 xv = *(const device float4*)(x + row_off);
-const float4 pv = *(const device float4*)(proj + row_off);
+const float4 pv = float4(*(const device vec<P, 4>*)(proj + row_off));
 const float4 gv = *(const device float4*)(gate + col);
 const float4 shv = *(const device float4*)(shift + col);
 const float4 scv = *(const device float4*)(scale + col);
@@ -116,7 +116,7 @@ bv = metal::fma(yv * inv, gain, shv);
 #else
 bv = (yv * inv) * gain + shv;
 #endif
-*(device float4*)(b + row_off) = bv;
+*(device vec<B, 4>*)(b + row_off) = vec<B, 4>(bv);
 #ifdef VF_MOSS_PRESCALE_STATS
 float amax = 0.0f;
 uint nf = 0u;
@@ -164,11 +164,12 @@ inline Array ensure_row_contiguous(const Array& arr, mx::StreamOrDevice stream) 
 inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& proj,
                              const Array& norm_weight, const Array& shift, const Array& scale,
                              int use_fma, mx::StreamOrDevice stream = {},
-                             std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr) {
+                             std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
+                             mx::Dtype b_dtype = mx::float32) {
     if (x.ndim() != 2 || x.shape(1) != hidden || proj.shape() != x.shape()) {
         throw std::invalid_argument("moss_norm_residual expects [rows, 3072] x and proj");
     }
-    if (x.dtype() != mx::float32 || proj.dtype() != mx::float32
+    if (x.dtype() != mx::float32 || (proj.dtype() != mx::float32 && proj.dtype() != mx::bfloat16)
         || gate.dtype() != mx::float32 || shift.dtype() != mx::float32 || scale.dtype() != mx::float32) {
         throw std::invalid_argument("moss_norm_residual expects float32 activations and modulation");
     }
@@ -179,9 +180,12 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
     if (gate.size() != hidden || shift.size() != hidden || scale.size() != hidden) {
         throw std::invalid_argument("moss_norm_residual expects 3072-element gate, shift, scale");
     }
+    if ((b_dtype != mx::float32 && b_dtype != mx::bfloat16) || (prescaled && b_dtype != mx::float32)) {
+        throw std::invalid_argument("moss_norm_residual requires FP32 output for prescaling");
+    }
     const int rows = x.shape(0);
     if (rows == 0) {
-        return {x, x};
+        return {x, mx::astype(x, b_dtype, stream)};
     }
 
     const auto x_rc = ensure_row_contiguous(x, stream);
@@ -212,7 +216,7 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
             {mx::float32, mx::float32, mx::uint32, mx::int64},
             {threads, rows, 1},
             {threads, 1, 1},
-            {{"W", nw_rc.dtype()}},
+            {{"W", nw_rc.dtype()}, {"P", p_rc.dtype()}, {"B", b_dtype}},
             std::nullopt,
             false,
             stream);
@@ -247,10 +251,10 @@ inline Pair dispatch_variant(const Array& x, const Array& gate, const Array& pro
     auto out = kernel(
         {x_rc, g_rc, p_rc, nw_rc, sh_rc, sc_rc},
         {{rows, hidden}, {rows, hidden}},
-        {mx::float32, mx::float32},
+        {mx::float32, b_dtype},
         {threads, rows, 1},
         {threads, 1, 1},
-        {{"W", nw_rc.dtype()}},
+        {{"W", nw_rc.dtype()}, {"P", p_rc.dtype()}, {"B", b_dtype}},
         std::nullopt,
         false,
         stream);
@@ -272,6 +276,9 @@ inline Pair reference_pair(const Array& x, const Array& gate, const Array& proj,
 }
 
 inline std::pair<float, uint32_t> diff_metrics(const Array& cand, const Array& ref) {
+    if (cand.shape() != ref.shape() || cand.dtype() != mx::float32 || ref.dtype() != mx::float32) {
+        throw std::invalid_argument("moss_norm_residual diff expects matching FP32 arrays");
+    }
     const auto cand_c = mx::contiguous(cand);
     const auto ref_c = mx::contiguous(ref);
     mx::eval(cand_c, ref_c);
@@ -404,7 +411,7 @@ inline bool enabled(bool compiled_residual, bool bf16_trunk,
     if (x.ndim() != 2 || x.shape(1) != hidden || x.shape(0) == 0 || proj.shape() != x.shape()) {
         return false;
     }
-    if (x.dtype() != mx::float32 || proj.dtype() != mx::float32
+    if (x.dtype() != mx::float32 || (proj.dtype() != mx::float32 && proj.dtype() != mx::bfloat16)
         || gate.dtype() != mx::float32 || shift.dtype() != mx::float32 || scale.dtype() != mx::float32) {
         return false;
     }
@@ -428,8 +435,10 @@ inline bool enabled(bool compiled_residual, bool bf16_trunk,
 
 inline Pair apply(const Array& x, const Array& gate, const Array& proj,
                   const Array& norm_weight, const Array& shift, const Array& scale,
-                  std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr) {
-    return dispatch_variant(x, gate, proj, norm_weight, shift, scale, probe_result().selected_fma, {}, prescaled);
+                  std::optional<fp16_nax::PrescaledTensor>* prescaled = nullptr,
+                  mx::Dtype b_dtype = mx::float32) {
+    return dispatch_variant(
+        x, gate, proj, norm_weight, shift, scale, probe_result().selected_fma, {}, prescaled, b_dtype);
 }
 
 } // namespace vf::moss::norm_residual

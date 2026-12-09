@@ -117,6 +117,26 @@ int main() {
         }
     }
 
+    for (const auto norm_dtype : {mx::float32, mx::bfloat16}) {
+        const auto x = mx::random::normal({17, hidden}, mx::float32, mx::random::key(8801));
+        const auto proj = mx::random::normal({17, hidden}, mx::bfloat16, mx::random::key(8802));
+        const auto gate = mx::random::normal({1, hidden}, mx::float32, mx::random::key(8803));
+        const auto shift = mx::random::normal({1, hidden}, mx::float32, mx::random::key(8804));
+        const auto scale = mx::random::normal({1, hidden}, mx::float32, mx::random::key(8805)) * 0.25f;
+        const auto weight = mx::astype(mx::random::normal({hidden}, mx::float32, mx::random::key(8806)),
+                                      norm_dtype);
+        const auto expected = reference_pair(x, gate, mx::astype(proj, mx::float32), weight, shift, scale);
+        const auto actual = apply(x, gate, proj, weight, shift, scale, nullptr, mx::bfloat16);
+        const auto expected_b = mx::astype(expected.b, mx::bfloat16);
+        if (!enabled(true, false, x, gate, proj, weight, shift, scale)
+            || actual.y.dtype() != mx::float32 || actual.b.dtype() != mx::bfloat16
+            || !mx::array_equal(mx::view(actual.y, mx::uint32), mx::view(expected.y, mx::uint32)).item<bool>()
+            || !mx::array_equal(mx::view(actual.b, mx::uint16), mx::view(expected_b, mx::uint16)).item<bool>()) {
+            std::fprintf(stderr, "BF16 projection and norm output differ from the stock graph\n");
+            return 1;
+        }
+    }
+
     // Microbenchmark on [8450, 3072] (MOSS 1024x1024 paired DiT shape).
     constexpr int bench_rows = 8450;
     const auto x = mx::random::normal({bench_rows, hidden}, mx::float32, mx::random::key(84500));

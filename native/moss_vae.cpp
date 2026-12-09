@@ -6,38 +6,46 @@ namespace vf::moss {
 namespace {
 
 Array conv(const Weights& w, const Array& x, const std::string& key) {
-    const auto& weights = w.get(key + ".weight");
-    const int padding = weights.shape(-1) / 2;
-    return mx::conv2d(x, mx::transpose(weights, {0, 2, 3, 1}), {1, 1}, {padding, padding})
-        + w.get(key + ".bias");
+    const auto weights = mx::astype(w.get(key + ".weight"), mx::float32);
+    const auto kernel = weights.ndim() == 2
+        ? mx::reshape(weights, {weights.shape(0), 1, 1, weights.shape(1)})
+        : mx::transpose(weights, {0, 2, 3, 1});
+    const int padding = kernel.shape(2) / 2;
+    return mx::conv2d(x, kernel, {1, 1}, {padding, padding})
+        + mx::astype(w.get(key + ".bias"), mx::float32);
 }
 
 Array group_norm(const Weights& w, const Array& x, const std::string& key) {
     constexpr int groups = 32;
     const int channels = x.shape(-1);
+    if (channels % groups != 0) {
+        throw std::invalid_argument("MOSS VAE group norm channels must be divisible by 32");
+    }
     const auto grouped = mx::reshape(x, {1, x.shape(1) * x.shape(2), groups, channels / groups});
     const auto mean = mx::mean(grouped, {1, 3}, true);
     const auto centered = grouped - mean;
     const auto var = mx::mean(mx::square(centered), {1, 3}, true);
     auto normed = mx::reshape(centered * mx::rsqrt(var + 1e-6f), x.shape());
-    return normed * w.get(key + ".weight") + w.get(key + ".bias");
+    return normed * mx::astype(w.get(key + ".weight"), mx::float32)
+        + mx::astype(w.get(key + ".bias"), mx::float32);
 }
 
-Array residual(const Weights& w, const Array& x, const std::string& key) {
+Array residual(const Weights& w, const Array& x, const std::string& key, bool diffusers) {
     auto y = conv(w, silu(group_norm(w, x, key + ".norm1")), key + ".conv1");
     y = conv(w, silu(group_norm(w, y, key + ".norm2")), key + ".conv2");
-    return y + (w.has(key + ".nin_shortcut.weight") ? conv(w, x, key + ".nin_shortcut") : x);
+    const auto shortcut = key + (diffusers ? ".conv_shortcut" : ".nin_shortcut");
+    return y + (w.has(shortcut + ".weight") ? conv(w, x, shortcut) : x);
 }
 
-Array middle_attention(const Weights& w, const Array& x) {
-    const std::string key = "decoder.mid.attn_1";
-    const auto y = group_norm(w, x, key + ".norm");
+Array middle_attention(const Weights& w, const Array& x, const std::string& key, bool diffusers) {
+    const auto y = group_norm(w, x, key + (diffusers ? ".group_norm" : ".norm"));
     const int d = x.shape(-1);
     const auto pack = [&](const std::string& name) {
         return mx::reshape(conv(w, y, key + "." + name), {x.shape(1) * x.shape(2), 1, d});
     };
-    const auto attended = attention_heads(pack("q"), pack("k"), pack("v"), 1.0f / std::sqrt(static_cast<float>(d)));
-    return x + conv(w, mx::reshape(attended, x.shape()), key + ".proj_out");
+    const auto attended = attention_heads(pack(diffusers ? "to_q" : "q"), pack(diffusers ? "to_k" : "k"),
+                                          pack(diffusers ? "to_v" : "v"), 1.0f / std::sqrt(static_cast<float>(d)));
+    return x + conv(w, mx::reshape(attended, x.shape()), key + (diffusers ? ".to_out.0" : ".proj_out"));
 }
 
 } // namespace
@@ -49,28 +57,33 @@ DecodedImage clip_decoded_image(const Array& unclipped) {
 DecodedImage decode_image(const Weights& w, const Array& latent) {
     const int h = latent.shape(1);
     const int width = latent.shape(2);
+    const bool diffusers = !w.has("decoder.post_quant_conv.weight") && w.has("post_quant_conv.weight");
+    const std::string dec = !diffusers || w.has("decoder.mid_block.resnets.0.conv1.weight") ? "decoder." : "";
     const auto unnormalized = mx::astype(latent, mx::float32)
-        * mx::sqrt(w.get("bn.running_var") + 1e-4f) + w.get("bn.running_mean");
+        * mx::sqrt(mx::astype(w.get("bn.running_var"), mx::float32) + 1e-4f)
+        + mx::astype(w.get("bn.running_mean"), mx::float32);
     const auto packed = mx::reshape(unnormalized, {1, h, width, 32, 2, 2});
     auto x = mx::reshape(mx::transpose(packed, {0, 1, 4, 2, 5, 3}), {1, h * 2, width * 2, 32});
-    x = conv(w, x, "decoder.post_quant_conv");
-    x = conv(w, x, "decoder.conv_in");
-    x = residual(w, x, "decoder.mid.block_1");
-    x = middle_attention(w, x);
-    x = residual(w, x, "decoder.mid.block_2");
+    x = conv(w, x, diffusers ? "post_quant_conv" : "decoder.post_quant_conv");
+    x = conv(w, x, dec + "conv_in");
+    x = residual(w, x, dec + (diffusers ? "mid_block.resnets.0" : "mid.block_1"), diffusers);
+    x = middle_attention(w, x, dec + (diffusers ? "mid_block.attentions.0" : "mid.attn_1"), diffusers);
+    x = residual(w, x, dec + (diffusers ? "mid_block.resnets.1" : "mid.block_2"), diffusers);
     mx::eval(x);
 
-    for (int level = 3; level >= 0; --level) {
-        const auto key = "decoder.up." + std::to_string(level);
+    for (int stage = 0; stage < 4; ++stage) {
+        const auto key = dec + (diffusers ? "up_blocks." + std::to_string(stage) : "up." + std::to_string(3 - stage));
         for (int block = 0; block < 3; ++block) {
-            x = residual(w, x, key + ".block." + std::to_string(block));
+            x = residual(w, x, key + (diffusers ? ".resnets." : ".block.") + std::to_string(block), diffusers);
             mx::eval(x);
         }
-        if (level != 0) {
-            x = conv(w, mx::repeat(mx::repeat(x, 2, 1), 2, 2), key + ".upsample.conv");
+        if (stage != 3) {
+            x = conv(w, mx::repeat(mx::repeat(x, 2, 1), 2, 2),
+                     key + (diffusers ? ".upsamplers.0.conv" : ".upsample.conv"));
         }
     }
-    return clip_decoded_image((conv(w, silu(group_norm(w, x, "decoder.norm_out")), "decoder.conv_out") + 1.0f) / 2.0f);
+    const auto y = silu(group_norm(w, x, dec + (diffusers ? "conv_norm_out" : "norm_out")));
+    return clip_decoded_image((conv(w, y, dec + "conv_out") + 1.0f) / 2.0f);
 }
 
 } // namespace vf::moss

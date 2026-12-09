@@ -67,6 +67,7 @@ struct DenoiseOptions {
     bool fp16_sdpa = false;
     bool fp16_keep_o_fp32 = false;
     bool limited_memory = false;
+    bool bf16_fused = false;
 
     bool bound_high_resolution(int pixels) const {
         return limited_memory && pixels > 4096;
@@ -78,6 +79,7 @@ enum class ProjectionMode {
     bf16_d1c,
     nax_f32,
     fp16_nax,
+    bf16_fused,
 };
 
 // A retained sample contains only stack output minus stack input on image

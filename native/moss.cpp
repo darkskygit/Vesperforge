@@ -300,7 +300,7 @@ ResolvedRouteConfig resolve_route_config(
     res.timing = enabled("VESPERFORGE_MOSS_TIMING");
     const bool env_sequential = enabled("VESPERFORGE_MOSS_SEQUENTIAL", false);
     const bool env_bf16_trunk = route == DenoiseRoute::environment
-        && enabled("VESPERFORGE_MOSS_BF16_TRUNK", false);
+        && enabled("VESPERFORGE_MOSS_BF16_TRUNK");
     res.options = DenoiseOptions{
         enabled("VESPERFORGE_MOSS_COMPILED_SITU", true),
         enabled("VESPERFORGE_MOSS_COMPILED_RESIDUAL", true),
@@ -338,16 +338,17 @@ ResolvedRouteConfig resolve_route_config(
     res.use_d1c = experimental_d1c && precision != Precision::exact && !explicit_precast
         && !res.options.bf16_trunk && edge_ok;
     const bool explicit_nax_f32 = enabled("VESPERFORGE_MOSS_NAX_F32_OUT", false);
-    // Auto and fast default to single-copy prescaled FP16 projections + FP16 SDPA when no FP32 edge
-    // steps are requested (falling back gracefully to exact projections on non-NAX GPUs, and restoring
-    // exact weights from disk on any rare nonfinite replay). Set VESPERFORGE_MOSS_FP16_PROJ=0 or
-    // VESPERFORGE_MOSS_FP16_SDPA=0 to disable individually, or use --precision exact.
-    const bool default_fp16 = allow_fp16 && fp32_edge_steps == 0 && !res.use_d1c && !explicit_nax_f32;
-    res.options.fp16_proj = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_PROJ", default_fp16) && !res.use_d1c;
-    res.options.fp16_sdpa = allow_fp16 && enabled("VESPERFORGE_MOSS_FP16_SDPA", default_fp16);
-    res.use_nax_f32_out = precision != Precision::exact
-        && enabled("VESPERFORGE_MOSS_NAX_F32_OUT", precision == Precision::fast && !res.options.fp16_proj)
-        && !res.use_d1c && !res.options.bf16_trunk && !res.options.fp16_proj && edge_ok;
+    // The prescaled FP16 paths remain independent A/B controls for the stock BF16 block path.
+    const bool explicit_fp16_proj = enabled("VESPERFORGE_MOSS_FP16_PROJ");
+    const bool explicit_fp16_sdpa = enabled("VESPERFORGE_MOSS_FP16_SDPA");
+    res.options.fp16_proj = allow_fp16 && explicit_fp16_proj && !res.use_d1c;
+    res.options.fp16_sdpa = allow_fp16 && explicit_fp16_sdpa;
+    res.use_nax_f32_out = allow_fp16 && explicit_nax_f32 && !res.use_d1c && !res.options.fp16_proj;
+    // Force the stock FP32 block path for A/B with VESPERFORGE_MOSS_BF16_FUSED=0.
+    const auto* bf16_fused = std::getenv("VESPERFORGE_MOSS_BF16_FUSED");
+    res.options.bf16_fused = allow_fp16 && !res.use_d1c && fp32_edge_steps == 0
+        && !explicit_nax_f32 && !explicit_fp16_proj && !explicit_fp16_sdpa
+        && (!bf16_fused || std::string_view(bf16_fused) != "0");
     return res;
 }
 
@@ -373,7 +374,7 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
     const bool fp16_active = receipt.fp16_proj_steps > 0 || receipt.fp16_sdpa_steps > 0;
     const bool used_fast = receipt.cached_steps > 0
         || (use_nax_f32_out && receipt.bf16_steps > 0)
-        || (requested_precision == Precision::fast && fp16_active);
+        || (requested_precision == Precision::fast && (fp16_active || receipt.bf16_steps > 0));
     const bool used_auto = receipt.bf16_steps > 0 || fp16_active;
     receipt.precision_used = used_fast ? Precision::fast
         : used_auto ? Precision::auto_ : Precision::exact;
@@ -444,17 +445,19 @@ void generate(const Request& r) {
             auto dit_weights = load(r.transformer);
             const auto dit_cfg = DitConfig::from_weights(dit_weights);
             const bool supports_bf16 = supports_bf16_projections_for_config(dit_weights, dit_cfg);
+            cfg.options.bf16_fused = cfg.options.bf16_fused && supports_bf16;
             cfg.use_d1c = cfg.use_d1c && supports_bf16;
             cfg.use_nax_f32_out = cfg.use_nax_f32_out && supports_bf16
                 && nax_proj::available(mx::default_device());
             cfg.options.fp16_proj = cfg.options.fp16_proj && fp16_nax::available(mx::default_device());
             cfg.options.fp16_sdpa = cfg.options.fp16_sdpa && fp16_nax::sdpa_available(mx::default_device());
             if (cfg.timing) {
-                std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d fp16_proj=%d fp16_sdpa=%d\n",
+                std::fprintf(stderr, "moss_nax_f32_out active=%d keep_o_fp32=%d fp16_proj=%d fp16_sdpa=%d bf16_fused=%d\n",
                              cfg.use_nax_f32_out, cfg.options.nax_keep_o_fp32,
-                             cfg.options.fp16_proj, cfg.options.fp16_sdpa);
+                             cfg.options.fp16_proj, cfg.options.fp16_sdpa, cfg.options.bf16_fused);
             }
-            if (cfg.precast_f32 && !cfg.use_d1c && !cfg.use_nax_f32_out && !cfg.options.fp16_proj && supports_bf16) {
+            if (cfg.precast_f32 && !cfg.options.bf16_fused && !cfg.use_d1c && !cfg.use_nax_f32_out
+                && !cfg.options.fp16_proj && supports_bf16) {
                 const auto started = Clock::now();
                 materialize_dit_weights_for_config(dit_weights, dit_cfg, cfg.timing);
                 report_seconds("dit_weight_materialization", started);
