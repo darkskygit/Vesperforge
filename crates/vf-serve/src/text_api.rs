@@ -618,6 +618,12 @@ pub(crate) async fn start(
             .try_acquire_owned()
             .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?
     };
+    let revision = app.text.checkpoint_revision(&request.model);
+    if revision.is_some() {
+        app.device
+            .validate_model_request(request.model.clone(), Memory::default())
+            .await?;
+    }
     let model = match app
         .text
         .models()
@@ -746,9 +752,16 @@ pub(crate) async fn start(
         generate: request.generate,
     };
     let backend = app.text.clone();
-    let mut prepared = tokio::task::spawn_blocking(move || {
+    let (mut prepared, reprepare) = tokio::task::spawn_blocking(move || {
         let _admission = admission;
-        backend.prepare(core_request)
+        if revision.is_some() {
+            let prepared = backend.prepare_retained(&core_request)?;
+            Ok((prepared, Some(core_request)))
+        } else {
+            backend
+                .prepare(core_request)
+                .map(|prepared| (prepared, None))
+        }
     })
     .await
     .map_err(|_| Fault::internal())??;
@@ -760,14 +773,14 @@ pub(crate) async fn start(
     let (event_tx, events) = mpsc::channel(budget.max_events);
     let (term_tx, terminal) = oneshot::channel();
     let lane_budget = prepared.budget;
-    let reserved = lane_budget.reserve(prepared.lane.open.prompt.len() as u64);
+    let mut reserved = lane_budget.reserve(prepared.lane.open.prompt.len() as u64);
     let memory = lane_budget
         .memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
     prepared.lane.open.context = Some(reserved as usize);
     let payload_bytes = history_bytes.saturating_add(input_bytes);
     // Phase B: atomic residency + lane memory grant before reading any snapshot payload.
-    let lease = app
+    let mut lease = app
         .device
         .admit_text(model_id.clone(), memory, payload_bytes, token.clone())
         .await?;
@@ -785,6 +798,31 @@ pub(crate) async fn start(
         return Err(invalid(
             "The parent response belongs to a different checkpoint digest",
         ));
+    }
+    if let Some(core_request) = reprepare
+        && prepared.run.checkpoint_revision() != app.text.checkpoint_revision(&model_id)
+    {
+        let backend = app.text.clone();
+        prepared = tokio::task::spawn_blocking(move || backend.prepare(core_request))
+            .await
+            .map_err(|_| Fault::internal())??;
+        reserved = prepared
+            .budget
+            .reserve(prepared.lane.open.prompt.len() as u64);
+        prepared.lane.open.context = Some(reserved as usize);
+        let updated = prepared
+            .budget
+            .memory(reserved)
+            .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
+        app.device
+            .grow_text_grant(
+                &mut lease,
+                Memory {
+                    wired: updated.wired.saturating_sub(memory.wired),
+                    peak: updated.peak.saturating_sub(memory.peak),
+                },
+            )
+            .await?;
     }
     // Phase C: bind resident-generation layout, plan, MTP, and snapshot probe before reading .seg.
     if let Err(fault) = app.text.finalize_loaded(

@@ -1280,6 +1280,13 @@ impl BailingManifest {
     /// immediately, and close each shard before opening the next one.
     pub fn stream_expert_banks(
         &self,
+        on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
+    ) -> Result<AssemblerStats, String> {
+        crate::text::finish_steps(self.stream_expert_bank_steps(on_bank))
+    }
+
+    pub(crate) async fn stream_expert_bank_steps(
+        &self,
         mut on_bank: impl FnMut(AssembledExpertBank) -> Result<(), String>,
     ) -> Result<AssemblerStats, String> {
         let mut by_shard: Vec<Vec<(usize, usize, ExpertProjection, bool, &BailingTensor)>> =
@@ -1339,7 +1346,13 @@ impl BailingManifest {
             stats.max_shard_mmap_bytes = stats.max_shard_mmap_bytes.max(shard_bytes);
 
             let mut bytes = Vec::new();
-            for &(layer, expert_idx, proj, is_scale, tensor) in items {
+            for (index, &(layer, expert_idx, proj, is_scale, tensor)) in items.iter().enumerate() {
+                if by_shard.len() == 1
+                    && index > 0
+                    && index % crate::text::LOAD_TENSORS_PER_STEP == 0
+                {
+                    crate::text::yield_load_step().await;
+                }
                 let bank_key = (layer, proj);
                 if !staging.contains_key(&bank_key) {
                     let &(out_dim, in_dim) = bank_expected_dims.get(&bank_key).ok_or_else(|| {
@@ -1430,6 +1443,7 @@ impl BailingManifest {
                 }
             }
             shard.verify_unchanged()?;
+            crate::text::yield_load_step().await;
         }
 
         if let Some(((layer, proj), leftover)) = staging.into_iter().next() {

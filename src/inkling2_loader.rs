@@ -854,6 +854,13 @@ impl Inkling2Manifest {
         with_mtp: bool,
         load: impl FnOnce(&Inkling2Mapped<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let mapped = self.map_tensors(with_mtp)?;
+        let result = load(&mapped)?;
+        mapped.verify()?;
+        Ok(result)
+    }
+
+    pub(crate) fn map_tensors(&self, with_mtp: bool) -> Result<Inkling2Mapped<'_>, String> {
         if with_mtp && !self.has_mtp() {
             return Err("Inkling 2 MTP weights are missing".into());
         }
@@ -870,12 +877,7 @@ impl Inkling2Manifest {
             .filter(|(shard, _)| !shard.tensors.is_empty())
             .map(|(shard, mtp)| MappedShard::open(shard, mtp))
             .collect::<Result<_, _>>()?;
-        let mapped = Inkling2Mapped { shards };
-        let result = load(&mapped)?;
-        for shard in &mapped.shards {
-            shard.verify()?;
-        }
-        Ok(result)
+        Ok(Inkling2Mapped { shards })
     }
 
     /// Borrow each tensor in shard order without copying its payload.
@@ -1046,15 +1048,41 @@ impl Inkling2Mapped<'_> {
         Err(format!("Inkling 2 tensor not mapped: {name}"))
     }
 
+    pub(crate) fn verify(&self) -> Result<(), String> {
+        self.shards.iter().try_for_each(MappedShard::verify)
+    }
+
     pub fn stream(
         &self,
         mut push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
     ) -> Result<(), String> {
+        crate::text::finish_steps(self.stream_steps(&mut push))
+    }
+
+    pub(crate) async fn stream_steps(
+        &self,
+        mut push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
+    ) -> Result<(), String> {
         for shard in &self.shards {
-            for tensor in &shard.info.tensors {
+            let width = if self
+                .shards
+                .iter()
+                .filter(|other| other.mtp == shard.mtp)
+                .count()
+                == 1
+            {
+                crate::text::LOAD_TENSORS_PER_STEP
+            } else {
+                shard.info.tensors.len().max(1)
+            };
+            for (index, tensor) in shard.info.tensors.iter().enumerate() {
+                if index > 0 && index % width == 0 {
+                    crate::text::yield_load_step().await;
+                }
                 shard.verify()?;
                 push(tensor, shard.mapping.bytes(&tensor.range), shard.mtp)?;
             }
+            crate::text::yield_load_step().await;
         }
         Ok(())
     }

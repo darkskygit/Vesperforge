@@ -298,7 +298,8 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn shard_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
+/// Return the complete ordered shard set for a GGUF checkpoint path.
+pub fn shard_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
     let Some((numbered, count)) = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1566,21 +1567,34 @@ impl Checkpoint {
         Ok(builder.finish().map(|engine| (engine, bytes)))
     }
 
+    #[cfg(test)]
     pub(crate) fn load_weights(
         &self,
         model: *mut c_void,
         mtp: bool,
         stream_ple: bool,
     ) -> Result<(), TextError> {
-        use crate::text::native_call;
-        let previous = crate::load_policy::exchange_cache_limit(512 << 20)?;
+        crate::text::finish_steps(self.load_weight_steps(model, mtp, stream_ple))
+    }
+
+    pub(crate) async fn load_weight_steps(
+        &self,
+        model: *mut c_void,
+        mtp: bool,
+        stream_ple: bool,
+    ) -> Result<(), TextError> {
+        use crate::text::{LOAD_TENSORS_PER_STEP, native_call, yield_load_step};
         struct CacheLimit(u64);
+        impl CacheLimit {
+            fn for_import() -> Result<Self, TextError> {
+                crate::load_policy::exchange_cache_limit(512 << 20).map(Self)
+            }
+        }
         impl Drop for CacheLimit {
             fn drop(&mut self) {
                 let _ = crate::load_policy::exchange_cache_limit(self.0);
             }
         }
-        let _cache = CacheLimit(previous);
         let layers = self.trunk_layers()?;
         let glm = self.is_glm();
         let flash = !glm && !matches!(self.architecture(), "qwen35" | "qwen3_5");
@@ -1607,34 +1621,45 @@ impl Checkpoint {
                     io::Error::last_os_error()
                 )));
             }
-            for tensor in &shard.tensors {
-                if stream_ple && tensor.name == PLE_TENSOR {
-                    continue;
+            let width = if self.shards.len() == 1 {
+                LOAD_TENSORS_PER_STEP
+            } else {
+                shard.tensors.len().max(1)
+            };
+            for batch in shard.tensors.chunks(width) {
+                let cache = CacheLimit::for_import()?;
+                for tensor in batch {
+                    if stream_ple && tensor.name == PLE_TENSOR {
+                        continue;
+                    }
+                    for spec in self.import_specs(tensor, layers, mtp)? {
+                        let name = CString::new(spec.name)
+                            .map_err(|_| TextError::other("invalid GGUF tensor name".into()))?;
+                        native_call(|error, cap| unsafe {
+                            vf_gguf_load_tensor(
+                                model,
+                                fd,
+                                tensor.offset,
+                                tensor.encoding as u32,
+                                tensor.dims.as_ptr(),
+                                tensor.dims.len(),
+                                spec.dims.as_ptr(),
+                                spec.dims.len(),
+                                &spec.transform,
+                                name.as_ptr(),
+                                error,
+                                cap,
+                            )
+                        })
+                        .map_err(|err| TextError::other(format!("GGUF tensor {}: {err}", tensor.name)))?;
+                    }
                 }
-                for spec in self.import_specs(tensor, layers, mtp)? {
-                    let name = CString::new(spec.name)
-                        .map_err(|_| TextError::other("invalid GGUF tensor name".into()))?;
-                    native_call(|error, cap| unsafe {
-                        vf_gguf_load_tensor(
-                            model,
-                            fd,
-                            tensor.offset,
-                            tensor.encoding as u32,
-                            tensor.dims.as_ptr(),
-                            tensor.dims.len(),
-                            spec.dims.as_ptr(),
-                            spec.dims.len(),
-                            &spec.transform,
-                            name.as_ptr(),
-                            error,
-                            cap,
-                        )
-                    })
-                    .map_err(|err| TextError::other(format!("GGUF tensor {}: {err}", tensor.name)))?;
-                }
+                drop(cache);
+                yield_load_step().await;
             }
         }
 
+        let _cache = CacheLimit::for_import()?;
         let join = |prefix: &str, output, first, second| {
             let names = [output, first, second]
                 .map(|name| CString::new(format!("{prefix}{name}")).unwrap());

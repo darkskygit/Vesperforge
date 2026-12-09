@@ -221,6 +221,7 @@ async fn reserve_stage1(
     model_id: String,
     memory: crate::backend::Memory,
     aging_at_ms: Option<u64>,
+    cancel: &CancellationToken,
 ) -> Result<Stage1Reservation> {
     let use_multi = app.device.is_multi_model()
         && app
@@ -230,7 +231,7 @@ async fn reserve_stage1(
     if use_multi {
         Ok(Stage1Reservation::Multi(
             app.device
-                .enqueue_model(model_id, memory, 0, aging_at_ms)
+                .enqueue_model(model_id, memory, 0, aging_at_ms, cancel.clone())
                 .await?,
         ))
     } else {
@@ -259,7 +260,7 @@ async fn run_device_stage(
     let load_if_single = stage.load_if_single;
     let start = stage.start;
     let lease = match pre_reserved {
-        Some(Stage1Reservation::Multi(pending)) => pending.wait(cancel).await?,
+        Some(Stage1Reservation::Multi(pending)) => pending.wait().await?,
         Some(Stage1Reservation::Single(lease)) => lease,
         None => {
             let use_multi = app.device.is_multi_model()
@@ -443,14 +444,14 @@ async fn submit(
         PreparedImage::Device(stage) => {
             let stage_id = stage.model_id.clone();
             let stage_mem = stage.memory;
-            let reserved = reserve_stage1(&app, stage_id, stage_mem, None).await?;
+            let reserved = reserve_stage1(&app, stage_id, stage_mem, None, &cancel).await?;
             QueuedPrepared::Device(stage, reserved)
         }
         PreparedImage::GenThenUpscale(pipeline) => {
             let stage_id = pipeline.gen_stage.model_id.clone();
             let stage_mem = pipeline.gen_stage.memory;
             let reserved =
-                reserve_stage1(&app, stage_id, stage_mem, Some(submitted_at_ms)).await?;
+                reserve_stage1(&app, stage_id, stage_mem, Some(submitted_at_ms), &cancel).await?;
             QueuedPrepared::GenThenUpscale(pipeline, reserved)
         }
     };

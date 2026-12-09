@@ -295,7 +295,7 @@ brew install vesperforge</code></pre></div>
                 <div class="code-bar"><span class="code-label">Terminal</span><button type="button" class="copy" data-copy="cmd-serve" aria-label="Copy the server command"><svg viewBox="0 0 24 24" class="icon copy-icon" aria-hidden="true"><rect width="13" height="13" x="9" y="9" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg><svg viewBox="0 0 24 24" class="icon done-icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg><span class="copy-label">Copy</span><span class="done-label">Copied</span></button></div>
                 <div class="code-scroll"><pre class="code-gutter" aria-hidden="true">$
 
-$</pre><pre class="code-pre"><code id="cmd-serve">printf '%s\n' '[text_model]' 'id = "qwen4"' "checkpoint = \"$HOME/models/Qwen4-35B-A3B\"" \
+$</pre><pre class="code-pre"><code id="cmd-serve">printf '%s\n' '[models.qwen4]' 'kind = "text"' "path = \"$HOME/models/Qwen4-35B-A3B\"" \
   'lane_base_bytes = 21474836480' 'lane_bytes_per_token = 139264' > serve.toml
 vesperforge-serve --config serve.toml</code></pre></div>
               </div>

@@ -825,7 +825,7 @@ fn open_file(path: &Path) -> Result<File, String> {
 pub struct Tensor {
     pub spec: TensorSpec,
     pub range: Range<u64>,
-    shard: usize,
+    pub(crate) shard: usize,
 }
 
 /// A manifest holds only validated headers and file identities.
@@ -941,17 +941,34 @@ impl Ernie55Manifest {
     }
 
     /// Fill the runtime's final storage directly, one complete projection at a time.
-    pub(crate) fn stream_expert_banks_into(
+    pub(crate) async fn stream_expert_banks_into(
         &self,
         include_dspark: bool,
-        mut on_bank: impl FnMut(Owner, Projection, usize, usize, &mut BankReader<'_>) -> Result<(), String>,
+        mut on_bank: impl AsyncFnMut(
+            Owner,
+            Projection,
+            usize,
+            usize,
+            ExpertBankSource<'_>,
+        ) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.walk_expert_banks(include_dspark, |owner, projection, parts| {
-            validate_bank(owner, projection, parts)?;
-            on_bank(owner, projection, WEIGHT_WORDS, SCALE_BYTES, &mut |weights, scales| {
-                fill_bank(&self.shards, parts, weights, scales)
-            })
-        })
+        for ((owner, projection), mut parts) in self.expert_banks(include_dspark) {
+            parts.sort_unstable_by_key(|(_, tensor, _)| (tensor.shard, tensor.range.start));
+            validate_bank(owner, projection, &parts)?;
+            on_bank(
+                owner,
+                projection,
+                WEIGHT_WORDS,
+                SCALE_BYTES,
+                ExpertBankSource {
+                    shards: &self.shards,
+                    parts: &parts,
+                },
+            )
+            .await?;
+            crate::text::yield_load_step().await;
+        }
+        Ok(())
     }
 
     fn walk_expert_banks(
@@ -959,6 +976,17 @@ impl Ernie55Manifest {
         include_dspark: bool,
         mut visit: impl FnMut(Owner, Projection, &[BankPart<'_>]) -> Result<(), String>,
     ) -> Result<(), String> {
+        for ((owner, projection), mut parts) in self.expert_banks(include_dspark) {
+            parts.sort_unstable_by_key(|(_, tensor, _)| (tensor.shard, tensor.range.start));
+            visit(owner, projection, &parts)?;
+        }
+        Ok(())
+    }
+
+    fn expert_banks(
+        &self,
+        include_dspark: bool,
+    ) -> BTreeMap<(Owner, Projection), Vec<BankPart<'_>>> {
         let mut banks = BTreeMap::<_, Vec<_>>::new();
         for (name, tensor) in &self.tensors {
             if let Some(part) = tensor.spec.expert {
@@ -971,11 +999,7 @@ impl Ernie55Manifest {
                     .push((name.as_str(), tensor, part));
             }
         }
-        for ((owner, projection), mut parts) in banks {
-            parts.sort_unstable_by_key(|(_, tensor, _)| (tensor.shard, tensor.range.start));
-            visit(owner, projection, &parts)?;
-        }
-        Ok(())
+        banks
     }
 }
 
@@ -1075,8 +1099,20 @@ pub struct ExpertBank {
 const WEIGHT_WORDS: usize = EXPERTS * EXPERT_ROWS * PACKED_COLS;
 const SCALE_BYTES: usize = EXPERTS * EXPERT_ROWS * SCALE_COLS;
 type BankPart<'a> = (&'a str, &'a Tensor, ExpertPart);
-type BankReader<'a> =
-    dyn FnMut(&mut [MaybeUninit<u32>], &mut [MaybeUninit<u8>]) -> Result<(), String> + 'a;
+pub(crate) struct ExpertBankSource<'a> {
+    shards: &'a [Shard],
+    parts: &'a [BankPart<'a>],
+}
+
+impl ExpertBankSource<'_> {
+    pub(crate) async fn fill(
+        self,
+        weights: &mut [MaybeUninit<u32>],
+        scales: &mut [MaybeUninit<u8>],
+    ) -> Result<(), String> {
+        fill_bank_steps(self.shards, self.parts, weights, scales).await
+    }
+}
 
 fn validate_bank(
     owner: Owner,
@@ -1191,6 +1227,15 @@ fn fill_bank(
     weights: &mut [MaybeUninit<u32>],
     scales: &mut [MaybeUninit<u8>],
 ) -> Result<(), String> {
+    crate::text::finish_steps(fill_bank_steps(shards, parts, weights, scales))
+}
+
+async fn fill_bank_steps(
+    shards: &[Shard],
+    parts: &[BankPart<'_>],
+    weights: &mut [MaybeUninit<u32>],
+    scales: &mut [MaybeUninit<u8>],
+) -> Result<(), String> {
     if weights.len() != WEIGHT_WORDS || scales.len() != SCALE_BYTES {
         return Err("invalid ERNIE 5.5 bank storage length".into());
     }
@@ -1219,6 +1264,7 @@ fn fill_bank(
                 .map_err(|err| format!("{name}: {err}"))?;
         }
         shard.verify(&file)?;
+        crate::text::yield_load_step().await;
     }
     #[cfg(target_endian = "big")]
     for word in weights {

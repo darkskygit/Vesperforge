@@ -11,13 +11,16 @@ struct TensorView<'a> {
     borrowed: std::marker::PhantomData<(&'a [u8], &'a [i32])>,
 }
 
-fn load_weights(
+async fn load_weights(
     native: *mut c_void,
     manifest: &Ernie55Manifest,
     with_dspark: bool,
 ) -> Result<(), String> {
     let mut data = Vec::new();
-    for (name, tensor) in manifest.tensors() {
+    let mut tensors: Vec<_> = manifest.tensors().iter().collect();
+    tensors.sort_by_key(|(_, tensor)| tensor.shard);
+    let mut last_shard = None;
+    for (name, tensor) in tensors {
         let spec = &tensor.spec;
         if spec.expert.is_some() {
             continue;
@@ -29,6 +32,12 @@ fn load_weights(
         };
         if !wanted {
             continue;
+        }
+        if last_shard
+            .replace(tensor.shard)
+            .is_some_and(|last| last != tensor.shard)
+        {
+            yield_load_step().await;
         }
         let dtype = match spec.dtype {
             DType::Bf16 => 0,
@@ -54,45 +63,58 @@ fn load_weights(
         .map_err(|err| format!("{name}: {err}"))?;
     }
     drop(data);
-    manifest.stream_expert_banks_into(with_dspark, |owner, projection, words, bytes, fill| {
-        let (layer, draft) = match owner {
-            Owner::Trunk(layer) => (layer, false),
-            Owner::Draft(stage) if with_dspark => (stage, true),
-            _ => return Err("unexpected ERNIE 5.5 draft bank".into()),
-        };
-        let projection = match projection {
-            Projection::Gate => 0,
-            Projection::Down => 1,
-            Projection::Up => 2,
-        };
-        let mut weight = std::ptr::null_mut();
-        let mut scale = std::ptr::null_mut();
-        native_call(|err, cap| unsafe {
-            vf_ernie55_load_expert_bank(
-                native,
-                layer as i32,
-                projection,
-                draft,
-                &mut weight,
-                &mut scale,
-                err,
-                cap,
-            )
-        })
-        .map_err(|err| {
-            let scope = if draft { "draft stage" } else { "layer" };
-            format!("{scope} {layer} projection {projection}: {err}")
-        })?;
-        // The native loader lends two disjoint, model-owned MLX allocations until
-        // this callback returns. Pass them as MaybeUninit slices so pread fills
-        // every byte directly without zeroing the full bank first.
-        unsafe {
-            fill(
-                std::slice::from_raw_parts_mut(weight.cast::<std::mem::MaybeUninit<u32>>(), words),
-                std::slice::from_raw_parts_mut(scale.cast::<std::mem::MaybeUninit<u8>>(), bytes),
-            )
-        }
-    })?;
+    yield_load_step().await;
+    manifest
+        .stream_expert_banks_into(
+            with_dspark,
+            async |owner, projection, words, bytes, bank| {
+                let (layer, draft) = match owner {
+                    Owner::Trunk(layer) => (layer, false),
+                    Owner::Draft(stage) if with_dspark => (stage, true),
+                    _ => return Err("unexpected ERNIE 5.5 draft bank".into()),
+                };
+                let projection = match projection {
+                    Projection::Gate => 0,
+                    Projection::Down => 1,
+                    Projection::Up => 2,
+                };
+                let mut weight = std::ptr::null_mut();
+                let mut scale = std::ptr::null_mut();
+                native_call(|err, cap| unsafe {
+                    vf_ernie55_load_expert_bank(
+                        native,
+                        layer as i32,
+                        projection,
+                        draft,
+                        &mut weight,
+                        &mut scale,
+                        err,
+                        cap,
+                    )
+                })
+                .map_err(|err| {
+                    let scope = if draft { "draft stage" } else { "layer" };
+                    format!("{scope} {layer} projection {projection}: {err}")
+                })?;
+                // The native loader lends two disjoint, model-owned MLX allocations until
+                // this callback returns. Pass them as MaybeUninit slices so pread fills
+                // every byte directly without zeroing the full bank first.
+                unsafe {
+                    bank.fill(
+                        std::slice::from_raw_parts_mut(
+                            weight.cast::<std::mem::MaybeUninit<u32>>(),
+                            words,
+                        ),
+                        std::slice::from_raw_parts_mut(
+                            scale.cast::<std::mem::MaybeUninit<u8>>(),
+                            bytes,
+                        ),
+                    )
+                    .await
+                }
+            },
+        )
+        .await?;
     native_call(|err, cap| unsafe { vf_ernie55_finish(native, err, cap) })
         .map_err(|err| err.to_string())
 }
@@ -111,6 +133,41 @@ impl TextModel {
 
     /// Load the ERNIE 5.5 trunk after the caller or `WiredLimitArbiter` has admitted the wired pool.
     pub fn load_ernie55_for_context_admitted(
+        path: &Path,
+        streams: usize,
+        with_dspark: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::ernie55_weight_steps(
+            path,
+            streams,
+            with_dspark,
+            requested,
+            wired_limit,
+            apply_wired,
+        ))
+    }
+
+    /// Begin loading an ERNIE 5.5 checkpoint after server admission.
+    pub fn load_ernie55_admitted_steps(
+        path: &Path,
+        streams: usize,
+        with_dspark: bool,
+        wired_limit: Option<u64>,
+    ) -> TextModelLoader<'_> {
+        TextModelLoader::new(Self::ernie55_weight_steps(
+            path,
+            streams,
+            with_dspark,
+            0,
+            wired_limit,
+            false,
+        ))
+    }
+
+    pub(super) async fn ernie55_weight_steps(
         path: &Path,
         streams: usize,
         with_dspark: bool,
@@ -169,7 +226,9 @@ impl TextModel {
             effective_weight_fingerprint: [0; 32],
             policy_cap_bytes: None,
         };
-        load_weights(native, &manifest, with_dspark).map_err(|err| file_error(path, err))?;
+        load_weights(native, &manifest, with_dspark)
+            .await
+            .map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };
         if let Some(wired) = wired.as_mut() {
             wired.keep();

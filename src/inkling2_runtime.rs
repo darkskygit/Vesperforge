@@ -159,10 +159,15 @@ impl<'a> Weight<'a> {
     }
 }
 
-fn load_weights(native: *mut c_void, manifest: &Inkling2Manifest, mtp: bool) -> Result<(), String> {
+async fn load_weights(
+    native: *mut c_void,
+    manifest: &Inkling2Manifest,
+    mtp: bool,
+) -> Result<(), String> {
     let cfg = &manifest.config.text_config;
-    manifest.with_mapped_tensors(mtp, |mapped| {
-        mapped.stream(|tensor, data, draft| {
+    let mapped = manifest.map_tensors(mtp)?;
+    mapped
+        .stream_steps(|tensor, data, draft| {
             if tensor.name.contains(".mlp.experts.") {
                 return Ok(());
             }
@@ -180,60 +185,60 @@ fn load_weights(native: *mut c_void, manifest: &Inkling2Manifest, mtp: bool) -> 
             };
             native_call(|err, cap| unsafe { load(native, name.as_ptr(), &weight.view(), err, cap) })
                 .map_err(|err| format!("{}: {err}", tensor.name))
-        })?;
-        for layer in 0..cfg.num_hidden_layers {
-            for (projection, suffix) in ["w13", "w2"].into_iter().enumerate() {
-                let prefix = format!("model.llm.layers.{layer}.mlp.experts.{suffix}_weight");
-                let get = |name: &str| {
-                    let (tensor, data) = mapped.get(name, false)?;
-                    Weight::new(tensor, data)
-                };
-                let weight = get(&prefix)?;
-                let scale = get(&format!("{prefix}_scale"))?;
-                let (layer_i, projection) = (layer as i32, projection as i32);
-                if layer < NVFP4_LAYERS {
-                    let amax = get(&format!("{prefix}_amax"))?;
-                    let (_, bytes) =
-                        mapped.get(&format!("{prefix}_outer_scale_denominator"), false)?;
-                    let denominator = f32::from_le_bytes(
-                        bytes
-                            .try_into()
-                            .map_err(|_| "invalid NVFP4 denominator size")?,
-                    );
-                    if !denominator.is_finite() || denominator <= 0.0 {
-                        return Err(format!("invalid NVFP4 denominator for {prefix}"));
-                    }
-                    native_call(|err, cap| unsafe {
-                        vf_inkling2_text_load_expert_nvfp4(
-                            native,
-                            layer_i,
-                            projection,
-                            &weight.view(),
-                            &scale.view(),
-                            &amax.view(),
-                            denominator,
-                            err,
-                            cap,
-                        )
-                    })
-                } else {
-                    native_call(|err, cap| unsafe {
-                        vf_inkling2_text_load_expert_mxfp8(
-                            native,
-                            layer_i,
-                            projection,
-                            &weight.view(),
-                            &scale.view(),
-                            err,
-                            cap,
-                        )
-                    })
+        })
+        .await?;
+    for layer in 0..cfg.num_hidden_layers {
+        for (projection, suffix) in ["w13", "w2"].into_iter().enumerate() {
+            let prefix = format!("model.llm.layers.{layer}.mlp.experts.{suffix}_weight");
+            let get = |name: &str| {
+                let (tensor, data) = mapped.get(name, false)?;
+                Weight::new(tensor, data)
+            };
+            let weight = get(&prefix)?;
+            let scale = get(&format!("{prefix}_scale"))?;
+            let (layer_i, projection) = (layer as i32, projection as i32);
+            if layer < NVFP4_LAYERS {
+                let amax = get(&format!("{prefix}_amax"))?;
+                let (_, bytes) = mapped.get(&format!("{prefix}_outer_scale_denominator"), false)?;
+                let denominator = f32::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .map_err(|_| "invalid NVFP4 denominator size")?,
+                );
+                if !denominator.is_finite() || denominator <= 0.0 {
+                    return Err(format!("invalid NVFP4 denominator for {prefix}"));
                 }
-                .map_err(|err| format!("{prefix}: {err}"))?;
+                native_call(|err, cap| unsafe {
+                    vf_inkling2_text_load_expert_nvfp4(
+                        native,
+                        layer_i,
+                        projection,
+                        &weight.view(),
+                        &scale.view(),
+                        &amax.view(),
+                        denominator,
+                        err,
+                        cap,
+                    )
+                })
+            } else {
+                native_call(|err, cap| unsafe {
+                    vf_inkling2_text_load_expert_mxfp8(
+                        native,
+                        layer_i,
+                        projection,
+                        &weight.view(),
+                        &scale.view(),
+                        err,
+                        cap,
+                    )
+                })
             }
+            .map_err(|err| format!("{prefix}: {err}"))?;
+            yield_load_step().await;
         }
-        Ok(())
-    })?;
+    }
+    mapped.verify()?;
     native_call(|err, cap| unsafe { vf_inkling2_finish(native, err, cap) })
         .map_err(|err| err.to_string())
 }
@@ -253,6 +258,41 @@ impl TextModel {
     /// Load Inkling 2, optionally skipping direct wired-limit writes when an arbiter manages
     /// the Metal wired limit.
     pub fn load_inkling2_for_context_admitted(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::inkling2_weight_steps(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            apply_wired,
+        ))
+    }
+
+    /// Begin loading an Inkling 2 checkpoint after server admission.
+    pub fn load_inkling2_admitted_steps(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        wired_limit: Option<u64>,
+    ) -> TextModelLoader<'_> {
+        TextModelLoader::new(Self::inkling2_weight_steps(
+            path,
+            streams,
+            mtp,
+            0,
+            wired_limit,
+            false,
+        ))
+    }
+
+    pub(super) async fn inkling2_weight_steps(
         path: &Path,
         streams: usize,
         mtp: bool,
@@ -317,7 +357,9 @@ impl TextModel {
             source: None,
             effective_weight_fingerprint: [0; 32],
         };
-        load_weights(native, &manifest, budget.with_mtp).map_err(|err| file_error(path, err))?;
+        load_weights(native, &manifest, budget.with_mtp)
+            .await
+            .map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) };
         Ok(model)
     }

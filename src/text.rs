@@ -40,6 +40,50 @@ use crate::{
 };
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
 
+/// An incremental weight load driven from the thread that owns the device.
+pub struct TextModelLoader<'a> {
+    load: std::pin::Pin<Box<dyn std::future::Future<Output = Result<TextModel, TextError>> + 'a>>,
+}
+
+impl<'a> TextModelLoader<'a> {
+    fn new(load: impl std::future::Future<Output = Result<TextModel, TextError>> + 'a) -> Self {
+        Self {
+            load: Box::pin(load),
+        }
+    }
+
+    /// Poll one unit of work. Pending means the caller can run other device work now.
+    pub fn step(&mut self) -> std::task::Poll<Result<TextModel, TextError>> {
+        self.load
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    }
+}
+
+pub(crate) fn finish_steps<T>(load: impl std::future::Future<Output = T>) -> T {
+    let mut load = std::pin::pin!(load);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = load.as_mut().poll(&mut context) {
+            return result;
+        }
+    }
+}
+
+pub(crate) async fn yield_load_step() {
+    let mut yielded = false;
+    std::future::poll_fn(|_| {
+        if std::mem::replace(&mut yielded, true) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+pub(crate) const LOAD_TENSORS_PER_STEP: usize = 64;
+
 const PREFILL_CHUNK: usize = 256;
 const DEEPSEEK_PREFILL_CHUNK: usize = 1024;
 /// Version of the DeepSeek prefill that shapes snapshot state. Version 1 could store state of
@@ -1135,10 +1179,45 @@ impl TextModel {
         convert: &quant_convert::Options,
         options: TextLoadOptions,
     ) -> Result<Self, TextError> {
+        finish_steps(Self::served_policy_steps(
+            path, streams, sparse_nax, mtp, auto_dense, auto_flash, convert, options,
+        ))
+    }
+
+    /// Begin a served text load using the selected engine policy.
+    pub fn load_served_steps<'a>(
+        path: &'a Path,
+        streams: usize,
+        load: crate::load_policy::ModelLoad,
+        convert: &'a quant_convert::Options,
+        options: TextLoadOptions,
+    ) -> TextModelLoader<'a> {
+        use crate::load_policy::ModelLoad;
+        let (sparse_nax, mtp, auto_dense, auto_flash) = match load {
+            ModelLoad::GlmSparseNax { mtp } => (true, mtp, false, false),
+            ModelLoad::Mtp => (false, true, false, false),
+            ModelLoad::AutoMtp { dense, flash } => (false, false, dense, flash),
+            ModelLoad::Plain => (false, false, false, false),
+        };
+        TextModelLoader::new(Self::served_policy_steps(
+            path, streams, sparse_nax, mtp, auto_dense, auto_flash, convert, options,
+        ))
+    }
+
+    async fn served_policy_steps(
+        path: &Path,
+        streams: usize,
+        sparse_nax: bool,
+        mtp: bool,
+        auto_dense: bool,
+        auto_flash: bool,
+        convert: &quant_convert::Options,
+        options: TextLoadOptions,
+    ) -> Result<Self, TextError> {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(streams) };
         let auto_mtp = AutoMtp { dense: auto_dense, flash: auto_flash };
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
-        Self::load_checkpoint_source_with_options(
+        Self::load_checkpoint_steps(
             path,
             mode,
             mtp,
@@ -1149,6 +1228,7 @@ impl TextModel {
             convert,
             false,
         )
+        .await
     }
 
     /// Load a parsed GGUF checkpoint with an optional persistent affine cache.
@@ -1182,26 +1262,80 @@ impl TextModel {
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
         gguf: Option<&gguf::Checkpoint>, convert: &quant_convert::Options, clamp_glm_cache: bool,
     ) -> Result<Self, TextError> {
+        finish_steps(Self::load_checkpoint_steps(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            options,
+            before_weights,
+            gguf,
+            convert,
+            clamp_glm_cache,
+        ))
+    }
+
+    async fn load_checkpoint_steps(
+        path: &Path,
+        mode: LoadMode,
+        mtp: bool,
+        auto_mtp: AutoMtp,
+        options: TextLoadOptions,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+        gguf: Option<&gguf::Checkpoint>,
+        convert: &quant_convert::Options,
+        clamp_glm_cache: bool,
+    ) -> Result<Self, TextError> {
         let raw: serde_json::Value = match gguf {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
         if crate::ernie55_loader::Ernie55Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_ernie55_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+            return Self::ernie55_weight_steps(
+                path,
+                mode.streams(),
+                mtp || auto_mtp.dense,
+                0,
+                None,
+                true,
+            )
+            .await;
         }
         if crate::inkling2_loader::Inkling2Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_inkling2_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+            return Self::inkling2_weight_steps(
+                path,
+                mode.streams(),
+                mtp || auto_mtp.dense,
+                0,
+                None,
+                true,
+            )
+            .await;
         }
         if crate::bailing_loader::BailingConfig::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_bailing_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+            let streams = mode.streams();
+            return Self::bailing_weight_steps(
+                path,
+                streams,
+                mtp || auto_mtp.dense,
+                0,
+                None,
+                true,
+                crate::load_policy::BailingLoadOptions {
+                    allow_draft_head: streams == 1,
+                    policy_cap_bytes: None,
+                },
+            )
+            .await;
         }
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_deepseek41(path, mode.streams(), convert.cache.as_deref());
+            return Self::load_deepseek41_steps(path, mode.streams(), convert.cache.as_deref())
+                .await;
         }
         let source = match gguf {
             Some(checkpoint) => PinnedSource::gguf(path, Some(checkpoint)),
@@ -1229,7 +1363,8 @@ impl TextModel {
                 gguf,
                 convert,
                 clamp_glm_cache,
-            );
+            )
+            .await;
         }
         if matches!(mode, LoadMode::GlmSparseNax) {
             return Err(TextError::other("--glm-sparse-nax requires a GLM checkpoint".into()));
@@ -1346,21 +1481,44 @@ impl TextModel {
             }
         }
         if let Some(checkpoint) = gguf {
-            return model.finish_gguf(source, checkpoint, convert.cache.as_deref());
+            return model
+                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true)
+                .await;
         }
         let accepts = non_glm_accepts(mtp);
-        let ple_spec = (!matches!(family, ModelFamily::Dense27B) && !flash.ple_layer_ids.is_empty())
-            .then_some((plan.as_slice(), flash.ple_head_width()));
-        model.finish_load(source, quant, accepts, false, ple_spec, convert)
+        let ple_spec = (!matches!(family, ModelFamily::Dense27B)
+            && !flash.ple_layer_ids.is_empty())
+        .then_some((plan.as_slice(), flash.ple_head_width()));
+        model
+            .finish_load(source, quant, accepts, false, ple_spec, convert)
+            .await
     }
 
     /// Load a DeepSeek V4.1 checkpoint using pinned file descriptors across
     /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
     /// and Engram sidecar binding.
+    #[cfg(test)]
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
+        finish_steps(Self::load_deepseek41_steps(path, streams, cache))
+    }
+
+    async fn load_deepseek41_steps(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+    ) -> Result<Self, TextError> {
         let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env()
             && crate::load_policy::deepseek41_dspark_supports_streams(streams);
-        Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), || Ok(()))
+        Self::deepseek41_steps_with_hooks(
+            path,
+            streams,
+            cache,
+            want_dspark,
+            None,
+            || Ok(()),
+            || Ok(()),
+        )
+        .await
     }
 
     /// Load the DeepSeek weights selected during server admission.
@@ -1372,7 +1530,7 @@ impl TextModel {
         checkpoint_bytes: u64,
         configure_wired: bool,
     ) -> Result<Self, TextError> {
-        Self::load_deepseek41_with_hooks(
+        finish_steps(Self::deepseek41_steps_with_hooks(
             path,
             streams,
             None,
@@ -1380,7 +1538,25 @@ impl TextModel {
             Some((checkpoint_bytes, configure_wired)),
             || Ok(()),
             || Ok(()),
-        )
+        ))
+    }
+
+    /// Begin loading the weights selected during DeepSeek admission.
+    pub fn load_deepseek41_admitted_steps(
+        path: &Path,
+        streams: usize,
+        include_mtp: bool,
+        checkpoint_bytes: u64,
+    ) -> TextModelLoader<'_> {
+        TextModelLoader::new(Self::deepseek41_steps_with_hooks(
+            path,
+            streams,
+            None,
+            include_mtp,
+            Some((checkpoint_bytes, false)),
+            || Ok(()),
+            || Ok(()),
+        ))
     }
 
     #[cfg(test)]
@@ -1395,7 +1571,28 @@ impl TextModel {
         Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), after_fingerprint)
     }
 
+    #[cfg(test)]
     fn load_deepseek41_with_hooks(
+        path: &Path,
+        streams: usize,
+        cache: Option<&Path>,
+        want_dspark: bool,
+        admitted: Option<(u64, bool)>,
+        after_inspect: impl FnOnce() -> std::io::Result<()>,
+        after_fingerprint: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::deepseek41_steps_with_hooks(
+            path,
+            streams,
+            cache,
+            want_dspark,
+            admitted,
+            after_inspect,
+            after_fingerprint,
+        ))
+    }
+
+    async fn deepseek41_steps_with_hooks(
         path: &Path,
         streams: usize,
         cache: Option<&Path>,
@@ -1603,6 +1800,7 @@ impl TextModel {
                     }
                 }
             }
+            yield_load_step().await;
         }
         adopted.sort_unstable();
         // Verify no pinned shard descriptor was mutated in place while loading.
@@ -1695,7 +1893,7 @@ impl TextModel {
         )
     }
 
-    fn load_glm(
+    async fn load_glm(
         path: &Path,
         source: PinnedSource,
         raw: serde_json::Value,
@@ -1804,25 +2002,47 @@ impl TextModel {
             })?;
         }
         if let Some(checkpoint) = gguf {
-            return model.finish_gguf(source, checkpoint, convert.cache.as_deref());
+            return model
+                .finish_gguf_steps(source, checkpoint, convert.cache.as_deref(), true)
+                .await;
         }
         if mtp {
-            model.finish_load(source, quant, |name| crate::glm53::text_tensor_with_mtp(name, true), true, None, convert)
+            model
+                .finish_load(
+                    source,
+                    quant,
+                    |name| crate::glm53::text_tensor_with_mtp(name, true),
+                    true,
+                    None,
+                    convert,
+                )
+                .await
         } else {
-            model.finish_load(source, quant, crate::glm53::text_tensor, true, None, convert)
+            model
+                .finish_load(
+                    source,
+                    quant,
+                    crate::glm53::text_tensor,
+                    true,
+                    None,
+                    convert,
+                )
+                .await
         }
     }
 
-    fn finish_gguf(
+    #[cfg(test)]
+    fn finish_gguf_with_check(
         self,
         source: PinnedSource,
         checkpoint: &gguf::Checkpoint,
         dir: Option<&Path>,
+        check_model: bool,
     ) -> Result<Self, TextError> {
-        self.finish_gguf_with_check(source, checkpoint, dir, true)
+        finish_steps(self.finish_gguf_steps(source, checkpoint, dir, check_model))
     }
 
-    fn finish_gguf_with_check(
+    async fn finish_gguf_steps(
         mut self,
         source: PinnedSource,
         checkpoint: &gguf::Checkpoint,
@@ -1858,9 +2078,18 @@ impl TextModel {
             }
         });
         let try_cache = |path: &Path| path.is_file() && gguf::load_cache(model, path).is_ok();
-        let loaded = cache.as_deref().is_some_and(try_cache);
+        let loaded = if let Some(path) = cache.as_deref().filter(|path| path.is_file()) {
+            yield_load_step().await;
+            let loaded = try_cache(path);
+            yield_load_step().await;
+            loaded
+        } else {
+            false
+        };
         if !loaded {
-            checkpoint.load_weights(model, self.mtp, stream_at_load)?;
+            checkpoint
+                .load_weight_steps(model, self.mtp, stream_at_load)
+                .await?;
         }
         self.loaded_weight_bytes = total_weight_bytes;
         if let Some((engine, ple_bytes)) = standby {
@@ -1893,7 +2122,7 @@ impl TextModel {
 
     /// Load the tensors of `source`, the pinned checkpoint, or of its conversion. Every read
     /// goes through a pinned descriptor, so the source fingerprint names what loaded.
-    fn finish_load(
+    async fn finish_load(
         self,
         source: PinnedSource,
         quant: &Quantization,
@@ -1927,7 +2156,7 @@ impl TextModel {
         let (loading, quant) = if hf_convert {
             let host = host_memory_bytes().unwrap_or(0);
             let Some(cache) = convert.cache.as_deref() else {
-                let (layouts, picked, loaded_bytes) = quant_convert::stream(
+                let (layouts, picked, loaded_bytes) = quant_convert::stream_steps(
                     &source,
                     quant,
                     &accepts,
@@ -1935,6 +2164,7 @@ impl TextModel {
                     host,
                     &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
+                .await
                 .map_err(|err| file_error(&root, err))?;
                 model.loaded_weight_bytes = loaded_bytes;
                 model.effective_weight_fingerprint = crate::session_cache::effective_weights_fingerprint(
@@ -1952,8 +2182,16 @@ impl TextModel {
                 model.source = Some(source);
                 return Ok(model);
             };
-            let dir = quant_convert::cached_pinned(&source, quant, &accepts, convert.target, host, cache)
-                .map_err(|err| file_error(&root, err))?;
+            let dir = quant_convert::cached_pinned_steps(
+                &source,
+                quant,
+                &accepts,
+                convert.target,
+                host,
+                cache,
+            )
+            .await
+            .map_err(|err| file_error(&root, err))?;
             converted = PinnedSource::open(&dir).map_err(|err| file_error(&dir, err))?;
             let raw: serde_json::Value = serde_json::from_slice(converted.config())
                 .map_err(|err| file_error(&dir.join("config.json"), err))?;
@@ -2038,10 +2276,20 @@ impl TextModel {
             model
                 .resident_tables_evicted
                 .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
+            let single_shard = shards.len() == 1;
             for (shard, names) in shards {
-                if !names.is_empty() {
-                    let file = pinned(&shard).map_err(|err| file_error(&shard, err))?;
-                    model.load_shard(&file, &shard, &names)?;
+                if names.is_empty() {
+                    continue;
+                }
+                let file = pinned(&shard).map_err(|err| file_error(&shard, err))?;
+                let width = if single_shard {
+                    LOAD_TENSORS_PER_STEP
+                } else {
+                    names.len()
+                };
+                for batch in names.chunks(width) {
+                    model.load_shard(&file, &shard, batch)?;
+                    yield_load_step().await;
                 }
             }
         } else {
@@ -2066,7 +2314,11 @@ impl TextModel {
             model.send_oqh(quant, &masks)?;
             let single_total_bytes = shard_accepted_bytes(&file.file, &shard, &[], Some(&accepts))?;
             model.loaded_weight_bytes = single_total_bytes;
-            let mut names = if quant.oqh.is_some() { rotated.remove(0).1 } else { Vec::new() };
+            let mut names = if quant.oqh.is_some() {
+                std::mem::take(&mut rotated[0].1)
+            } else {
+                Vec::new()
+            };
             if let Some((engine, engram_prefixes, file_keys, ple_bytes)) =
                 ple::load_single(&ple_layers, &file, ple::default_cache_bytes())
                     .map_err(|err| file_error(&shard, err))?
@@ -2103,7 +2355,16 @@ impl TextModel {
                     .resident_tables_evicted
                     .store(stream_at_load || !model.has_standby_tables, Ordering::Release);
             }
-            model.load_shard(&file, &shard, &names)?;
+            if names.is_empty() {
+                names = rotated.remove(0).1;
+            }
+            if names.is_empty() {
+                return Err(file_error(&shard, "missing text tensors"));
+            }
+            for batch in names.chunks(LOAD_TENSORS_PER_STEP) {
+                model.load_shard(&file, &shard, batch)?;
+                yield_load_step().await;
+            }
         }
         model.apply_flash_draft_head_policy();
         native_call(|err, cap| unsafe { vf_text_model_check(model.native.as_ptr(), err, cap) })?;

@@ -20,7 +20,7 @@ use vesperforge::h3_image::{
 use vesperforge::image_flow::{FlowSampler, FlowSchedule, static_shift_sigmas};
 use vesperforge::image_manifest::{
     ImageModelKind, Krea2Variant, detect_image_checkpoint_with_components, resolve_anima_paths,
-    resolve_krea2_paths,
+    resolve_krea2_paths, resolve_moss_tokenizer_path, resolve_moss_weight_paths,
 };
 use vesperforge::krea2::{
     Krea2LoraSpec, Krea2Options, Krea2Request, compute_krea2_schedule, encode_krea2_prompt,
@@ -923,26 +923,11 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
         .map(|image| &image.output)
         .or(options.output.as_ref())
         .ok_or("Pass a PNG path with --output or use --queue")?;
-    let transformer = options
-        .transformer
-        .unwrap_or_else(|| root.join("DiffusionModels/moss_image_sft_bf16.safetensors"));
-    let text_encoder = options
-        .text_encoder
-        .unwrap_or_else(|| root.join("TextEncoders/qwen3.5_9b_bf16.safetensors"));
-    let vae = options.vae.unwrap_or_else(|| {
-        let default = root.join("VAE/flux2-vae.safetensors");
-        if default.is_file() {
-            return default;
-        }
-        [
-            "VAE/flux2-vae_small.safetensors",
-            "vae/diffusion_pytorch_model.safetensors",
-        ]
-        .into_iter()
-        .map(|path| root.join(path))
-        .find(|path| path.is_file())
-        .unwrap_or(default)
-    });
+    let vesperforge::image_manifest::MossWeightPaths {
+        transformer,
+        text_encoder,
+        vae,
+    } = resolve_moss_weight_paths(root, options.transformer, options.text_encoder, options.vae);
     for path in [&transformer, &text_encoder, &vae]
         .into_iter()
         .chain(options.noise.iter())
@@ -1037,14 +1022,6 @@ fn run_moss_image(options: Options, root: &Path, prompt: &str) -> Result<()> {
     }
     println!("{result}");
     Ok(())
-}
-
-fn resolve_moss_tokenizer_path(explicit: Option<PathBuf>, root: &Path) -> PathBuf {
-    match explicit {
-        Some(path) if path.is_dir() => path.join("tokenizer.json"),
-        Some(path) => path,
-        None => root.join("DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json"),
-    }
 }
 
 fn resolve_model_root(explicit: Option<&Path>) -> Result<PathBuf> {

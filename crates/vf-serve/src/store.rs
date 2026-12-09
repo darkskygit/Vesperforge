@@ -406,3 +406,95 @@ pub(crate) fn history_limit() -> Fault {
 fn job_missing() -> Fault {
     Fault::new("job_not_found", "The image job is unavailable or expired")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::DiskFingerprint;
+
+    fn write_gguf_shard(path: &Path, index: u32, weight: f32) {
+        fn string(bytes: &mut Vec<u8>, value: &str) {
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.as_bytes());
+        }
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3_u32.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(3_u64.to_le_bytes());
+        string(&mut bytes, "general.architecture");
+        bytes.extend(8_u32.to_le_bytes());
+        string(&mut bytes, "qwen4");
+        for (key, value) in [("split.no", index), ("split.count", 2)] {
+            string(&mut bytes, key);
+            bytes.extend(4_u32.to_le_bytes());
+            bytes.extend(value.to_le_bytes());
+        }
+        string(&mut bytes, &format!("weight.{index}"));
+        bytes.extend(1_u32.to_le_bytes());
+        bytes.extend(1_u64.to_le_bytes());
+        bytes.extend(0_u32.to_le_bytes());
+        bytes.extend(0_u64.to_le_bytes());
+        bytes.resize(bytes.len().next_multiple_of(32), 0);
+        bytes.extend(weight.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_second_gguf_shard_invalidates_response_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("weights-00001-of-00002.gguf");
+        let second = dir.path().join("weights-00002-of-00002.gguf");
+        write_gguf_shard(&first, 0, 1.0);
+        write_gguf_shard(&second, 1, 2.0);
+        vesperforge::gguf::Checkpoint::open(&first).unwrap();
+        let before = DiskFingerprint::capture(&first).unwrap();
+        assert_eq!(before.entries.len(), 2);
+
+        let store = Store::open(dir.path().join("serve.sqlite")).await.unwrap();
+        store
+            .put_turn(
+                "first".into(),
+                StoredTurn {
+                    model: "qwen".into(),
+                    parent: None,
+                    weights_digest: Some(before.weights_digest.clone()),
+                    turn: Turn {
+                        input: serde_json::json!("prompt"),
+                        output: Vec::new(),
+                        replay: Vec::new(),
+                        tip: None,
+                    },
+                },
+                Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+        let previous = store
+            .chain(
+                "first".into(),
+                "qwen".into(),
+                Some(before.weights_digest.clone()),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(previous.len(), 1);
+
+        write_gguf_shard(&second, 1, 3.0);
+        vesperforge::gguf::Checkpoint::open(&first).unwrap();
+        assert!(before.has_changed());
+        let after = DiskFingerprint::capture(&first).unwrap();
+        assert_ne!(before.weights_digest, after.weights_digest);
+        let error = store
+            .chain(
+                "first".into(),
+                "qwen".into(),
+                Some(after.weights_digest),
+                1024,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_request");
+        assert!(error.message.contains("different checkpoint digest"));
+    }
+}

@@ -69,22 +69,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.max_active_lanes,
                 )
                 .map_err(fault)?;
-                // Backfill family-accurate preflight estimates and streamable table bytes
-                // into the registry before static pinned/preload budget validation.
-                let full = loaded.resident_memory();
-                let min = loaded.minimum_resident_memory();
-                let load_peak = loaded.startup_preflight_memory();
                 let mut updated = (*spec).clone();
-                updated.max_position_embeddings = loaded.max_position_embeddings();
-                updated.full_wired_bytes = full.wired;
-                updated.full_peak_bytes = full.peak;
-                updated.min_wired_bytes = min.wired;
-                updated.min_peak_bytes = min.peak;
-                updated.load_peak_wired_bytes = load_peak.wired.max(full.wired);
-                updated.load_peak_bytes = load_peak.peak.max(full.peak);
-                updated.l1_reclaimable_bytes = loaded.streamable_table_bytes();
-                updated.lane_base_bytes = loaded.lane_base_bytes();
-                updated.lane_bytes_per_token = loaded.lane_bytes_per_token();
+                loaded.apply_preflight(&mut updated);
                 registry.insert_or_replace(updated);
                 text_models.insert(spec.id.clone(), Arc::new(loaded));
             }

@@ -1682,6 +1682,57 @@ async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
     server.abort();
 }
 
+struct SwappingTokenizer {
+    native: Arc<vf_serve::native::NativeMultiText>,
+    path: PathBuf,
+    old_prompt: Mutex<Option<Vec<u32>>>,
+    finalized: Mutex<Vec<Vec<u32>>>,
+    swap: std::sync::atomic::AtomicBool,
+}
+
+impl TextEngineBackend for SwappingTokenizer {
+    fn models(&self) -> Vec<Model> {
+        self.native.models()
+    }
+
+    fn checkpoint_revision(&self, model: &str) -> Option<u64> {
+        self.native.checkpoint_revision(model)
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let prepared = self.native.prepare(request)?;
+        if self.swap.swap(false, Ordering::Relaxed) {
+            *self.old_prompt.lock().unwrap() = Some(prepared.lane.open.prompt.clone());
+            let mut tokenizer: Value =
+                serde_json::from_slice(&fs::read(&self.path).unwrap()).unwrap();
+            let vocab = tokenizer["model"]["vocab"].as_object_mut().unwrap();
+            let original = vocab["prompt"].clone();
+            let replacement = vocab["token3"].clone();
+            vocab.insert("prompt".into(), replacement);
+            vocab.insert("token3".into(), original);
+            let update = self.path.with_extension("replacement");
+            fs::write(&update, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+            fs::rename(update, &self.path).unwrap();
+        }
+        Ok(prepared)
+    }
+
+    fn finalize_loaded(
+        &self,
+        model: &str,
+        scope: &vf_serve::backend::ContextScope,
+        store: &dyn vf_serve::backend::ContextStoreBackend,
+        prepared: &mut PreparedText,
+    ) -> Result<()> {
+        self.native.finalize_loaded(model, scope, store, prepared)?;
+        self.finalized
+            .lock()
+            .unwrap()
+            .push(prepared.lane.open.prompt.clone());
+        Ok(())
+    }
+}
+
 /// Regression for P0-1: real NativeText / NativeMultiText starting Cold (preload = false)
 /// serves POST /v1/responses directly without /load, unloads cleanly, survives on-disk
 /// checkpoint metadata refresh, and reloads on the next POST /v1/responses.
@@ -1692,6 +1743,11 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
 
     let fixture = bailing_fixture::session_fixture("multi-cold", false, true);
     let root = fixture.root().to_path_buf();
+    let tokenizer_path = root.join("tokenizer.json");
+    let mut tokenizer: Value = serde_json::from_slice(&fs::read(&tokenizer_path).unwrap()).unwrap();
+    tokenizer["pre_tokenizer"] = json!({"type": "Whitespace"});
+    fs::write(&tokenizer_path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
+
     let native = Arc::new(
         NativeText::load(TextModelConfig {
             id: "bailing-cold".into(),
@@ -1724,6 +1780,19 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
     let mut map = BTreeMap::new();
     map.insert("bailing-cold".to_owned(), native);
     let multi = Arc::new(NativeMultiText::new(map, None, None, 2));
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    let limits_before_load = arbiter.current_limits();
+    let slots_before_load = arbiter.active_slot_count();
+    let mut cancelled_load = multi.start_load(&s).unwrap();
+    assert!(matches!(
+        cancelled_load.advance().unwrap(),
+        LoadStep::Progress(_)
+    ));
+    assert_eq!(arbiter.active_slot_count(), slots_before_load + 1);
+    drop(cancelled_load);
+    assert_eq!(arbiter.active_slot_count(), slots_before_load);
+    assert_eq!(arbiter.current_limits(), limits_before_load);
+
     let reg = ModelRegistry::new(vec![s]).unwrap();
     let device = Coordinator::with_multi_model(
         admission_cfg(budget_64g(2)),
@@ -1741,7 +1810,14 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
         database: dir.path().join("native-cold.sqlite"),
         ..Config::default()
     };
-    let app = App::new(config, None, multi, Arc::new(NoImages), device)
+    let backend = Arc::new(SwappingTokenizer {
+        native: multi,
+        path: tokenizer_path,
+        old_prompt: Mutex::new(None),
+        finalized: Mutex::new(Vec::new()),
+        swap: std::sync::atomic::AtomicBool::new(false),
+    });
+    let app = App::new(config, None, backend.clone(), Arc::new(NoImages), device)
         .await
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1786,31 +1862,42 @@ async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
         .unwrap();
     assert_eq!(snap.state, "cold");
 
-    // Touch config.json on disk to advance ctime and force FileRegionKey refresh.
-    let cfg_path = root.join("config.json");
-    let raw_cfg = fs::read(&cfg_path).unwrap();
-    fs::write(&cfg_path, &raw_cfg).unwrap();
-
-    // Second direct request reloads cleanly without hitting stale OnceLock state.
-    let r2: Value = client
-        .post(format!("{base}/v1/responses"))
-        .json(&json!({
-            "model": "bailing-cold",
-            "input": "hello again",
-            "max_output_tokens": 2
-        }))
-        .send()
-        .await
-        .unwrap()
-        .error_for_status()
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(matches!(
-        r2["status"].as_str(),
-        Some("completed" | "incomplete")
-    ));
+    // Swap token IDs after Phase A has produced an old prompt and before admission loads
+    // the replacement. Both this request and a subsequent request use the new mapping.
+    backend.swap.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        let response: Value = client
+            .post(format!("{base}/v1/responses"))
+            .json(&json!({
+                "model": "bailing-cold",
+                "input": "prompt",
+                "max_output_tokens": 2
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(matches!(
+            response["status"].as_str(),
+            Some("completed" | "incomplete")
+        ));
+    }
+    let old_prompt = backend.old_prompt.lock().unwrap().take().unwrap();
+    assert!(old_prompt.contains(&1));
+    assert!(!old_prompt.contains(&3));
+    let new_prompt: Vec<_> = old_prompt
+        .into_iter()
+        .map(|id| if id == 1 { 3 } else { id })
+        .collect();
+    assert_eq!(
+        &backend.finalized.lock().unwrap()[1..],
+        &[new_prompt.clone(), new_prompt]
+    );
+    assert_eq!(backend.checkpoint_revision("bailing-cold"), Some(1));
 
     app.begin_shutdown();
     server.abort();
@@ -2044,6 +2131,287 @@ async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
     assert!(app.device.ready());
     assert_eq!(app.device.active_lanes(), 0);
 
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn resident_decode_runs_between_cold_load_steps() {
+    struct PairedLoader {
+        warm_probe: Mutex<Option<support::Probe>>,
+        probe_tx: std::sync::mpsc::Sender<support::Probe>,
+        cold_ticks: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct PairFlight {
+        warm: bool,
+        step: usize,
+        probe: Option<support::Probe>,
+        probe_tx: std::sync::mpsc::Sender<support::Probe>,
+        cold_ticks: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl ModelLoader for PairedLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(PairFlight {
+                warm: spec.id == "model-a",
+                step: 0,
+                probe: self.warm_probe.lock().unwrap().clone(),
+                probe_tx: self.probe_tx.clone(),
+                cold_ticks: self.cold_ticks.clone(),
+            }))
+        }
+    }
+
+    impl ShardLoader for PairFlight {
+        fn advance(&mut self) -> Result<LoadStep> {
+            let device = if self.warm {
+                let (mock, probe) = Mock::with(Some(Hold::Tokens { tag: 1, tokens: 1 }), None);
+                self.probe_tx.send(probe).unwrap();
+                mock
+            } else {
+                let ticks = self
+                    .probe
+                    .as_ref()
+                    .unwrap()
+                    .calls()
+                    .iter()
+                    .filter(|call| matches!(call, support::Call::Decode(_)))
+                    .count();
+                self.cold_ticks.lock().unwrap().push(ticks);
+                self.step += 1;
+                if self.step < 3 {
+                    return Ok(LoadStep::Progress(0));
+                }
+                Mock::new().0
+            };
+            Ok(LoadStep::Ready {
+                device: Box::new(device),
+                resident_wired: GIB,
+                resident_peak: GIB,
+            })
+        }
+    }
+
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let cold_ticks = Arc::new(Mutex::new(Vec::new()));
+    let loader = Arc::new(PairedLoader {
+        warm_probe: Mutex::new(None),
+        probe_tx,
+        cold_ticks: cold_ticks.clone(),
+    });
+    let registry = ModelRegistry::new(vec![spec("model-a", 1), spec("model-b", 1)]).unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::ZERO,
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        registry,
+        loader.clone(),
+    )
+    .unwrap();
+    device.control_load("model-a".into()).await.unwrap();
+    let probe = probe_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    *loader.warm_probe.lock().unwrap() = Some(probe.clone());
+
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: temp.path().join("serve.sqlite"),
+        ..Default::default()
+    };
+    let text = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "model-a".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let app = App::new(config, None, text, Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let request = tokio::spawn(async move {
+        Client::new()
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model":"model-a", "input":"hold"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !probe.gate.reached() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut cold = std::pin::pin!(app.device.control_load("model-b".into()));
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(cold.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    probe.gate.open();
+    cold.await.unwrap();
+    assert_eq!(request.await.unwrap()["status"], "completed");
+    let ticks = cold_ticks.lock().unwrap().clone();
+    assert_eq!(ticks.len(), 3);
+    assert!(
+        ticks.windows(2).all(|window| window[0] < window[1]),
+        "{ticks:?}"
+    );
+    app.begin_shutdown();
+    server.abort();
+}
+
+#[test]
+fn ready_after_load_or_last_waiter_deadline_is_rejected() {
+    for (load_timeout_ms, queue_wait_timeout_ms, fault) in
+        [(20, 100, "load_timeout"), (100, 20, "queue_timeout")]
+    {
+        let mut model = spec("checkpoint", 1);
+        model.load_timeout_ms = load_timeout_ms;
+        model.queue_wait_timeout_ms = queue_wait_timeout_ms;
+        let registry = ModelRegistry::new(vec![model]).unwrap();
+        let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(2)), registry).unwrap();
+        let (ticket_id, actions) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "checkpoint".into(),
+                    lane_memory: Memory::default(),
+                    payload_bytes: 3,
+                    enqueued_at_ms: 1,
+                },
+                1,
+                128 * GIB,
+            )
+            .unwrap();
+        let [
+            Action::StartLoad {
+                generation, op_id, ..
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected a load, got {actions:?}");
+        };
+        // A late acknowledgment has no periodic timer tick to reject it first.
+        let (accepted, actions) = engine.on_load_complete(
+            "checkpoint",
+            *generation,
+            *op_id,
+            GIB,
+            GIB,
+            21,
+            21,
+            128 * GIB,
+        );
+        assert!(!accepted);
+        assert!(actions.iter().any(|action| matches!(
+            action, Action::Reject { ticket_id: id, code, .. } if *id == ticket_id && *code == fault
+        )));
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::AbortLoad { .. }))
+        );
+        assert_eq!(engine.stats().queued_bytes, 0);
+        assert_eq!(engine.stats().reserved_model_wired, 0);
+        assert!(matches!(
+            engine.slot("checkpoint").unwrap().state,
+            SlotState::Cold
+        ));
+    }
+}
+
+#[tokio::test]
+async fn replacing_oversized_weights_clears_the_permanent_load_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("model");
+    fs::create_dir(&checkpoint).unwrap();
+    let weights = checkpoint.join("model.safetensors");
+    fs::File::create(&weights)
+        .unwrap()
+        .set_len(80 * GIB)
+        .unwrap();
+    let mut config = Config::parse_toml(&format!(
+        r#"[models.model-a]
+path = {:?}
+kind = "text""#,
+        checkpoint
+    ))
+    .unwrap();
+    config.database = dir.path().join("serve.sqlite");
+    let registry = ModelRegistry::from_config(&config).unwrap();
+    let before = registry.get("model-a").unwrap();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_secs(1),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        registry,
+        Arc::new(MockMultiLoader {
+            loads: loads.clone(),
+            hold_next_model_a: Arc::new(Mutex::new(None)),
+        }),
+    )
+    .unwrap();
+    let text = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "model-a".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let app = App::new(config, None, text, Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+    let request = || {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .json(&json!({"model":"model-a", "input":"prompt"}))
+    };
+
+    for _ in 0..2 {
+        let response = request().send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "model_too_large");
+    }
+    assert_eq!(loads.load(Ordering::Relaxed), 0);
+
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, b"smaller checkpoint").unwrap();
+    fs::rename(&replacement, &weights).unwrap();
+    let response: Value = request()
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(response["status"], "completed");
+    let after = app.device.weights_digest("model-a").unwrap();
+    assert_ne!(after, before.weights_digest);
+    assert_eq!(loads.load(Ordering::Relaxed), 1);
     app.begin_shutdown();
     server.abort();
 }

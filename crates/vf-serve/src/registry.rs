@@ -108,7 +108,7 @@ impl DiskFingerprint {
             entries.push((path.clone(), key));
             hasher.update(path.to_string_lossy().as_bytes());
             hasher.update(key.size.to_le_bytes());
-            // Hash a bounded prefix and suffix plus metadata so large checkpoints stay fast
+            // Hash a bounded prefix plus metadata so large checkpoints stay fast
             // while still catching in-place content or header replacements.
             let mut file = File::open(&path)?;
             let mut buf = vec![0u8; (key.size as usize).min(64 * 1024)];
@@ -141,12 +141,32 @@ impl DiskFingerprint {
         let mut files = Vec::new();
         let meta = fs::metadata(root)?;
         if meta.is_file() {
+            let path = root.canonicalize()?;
+            if vesperforge::gguf::is_gguf(&path) {
+                let shards = vesperforge::gguf::shard_paths(&path)?;
+                if shards.len() > 1 {
+                    return Ok(shards);
+                }
+            }
             files.push(root.to_path_buf());
             return Ok(files);
         }
         if meta.is_dir() {
             Self::collect_dir_paths(root, &mut files)?;
-            for sub in ["transformer", "text_encoder", "vae", "tokenizer"] {
+            for sub in [
+                "transformer",
+                "text_encoder",
+                "vae",
+                "tokenizer",
+                "tokenizer-compat",
+                "diffusion_models",
+                "text_encoders",
+                "DiffusionModels",
+                "TextEncoders",
+                "VAE",
+                "DiffusionModels/MOSS-Image-SFT/tokenizer",
+                "diffusion_models/MOSS-Image-SFT/tokenizer",
+            ] {
                 let subdir = root.join(sub);
                 if subdir.is_dir() {
                     Self::collect_dir_paths(&subdir, &mut files)?;
@@ -170,6 +190,9 @@ impl DiskFingerprint {
             if name == "config.json"
                 || name == "tokenizer.json"
                 || name == "tokenizer_config.json"
+                || name == "generation_config.json"
+                || name == "chat_template.jinja"
+                || name == "tiktoken.model"
                 || name == "model.safetensors.index.json"
                 || name.ends_with(".safetensors")
                 || name.ends_with(".gguf")
@@ -349,8 +372,18 @@ impl ModelSpec {
             .clone()
             .or_else(|| entry.transformer.clone())
             .ok_or_else(|| Fault::new("invalid_config", format!("Model `{id}` requires a path")))?;
-        let (kind, family) = infer_kind_and_family(entry.kind, &path, entry);
         let disk_fingerprint = DiskFingerprint::capture(&path).ok();
+        Self::inspect_config_entry(id, entry, config, path, disk_fingerprint)
+    }
+
+    fn inspect_config_entry(
+        id: &str,
+        entry: &ModelEntryConfig,
+        config: &Config,
+        path: PathBuf,
+        disk_fingerprint: Option<DiskFingerprint>,
+    ) -> Result<Self> {
+        let (kind, family) = infer_kind_and_family(id, &path, entry)?;
         let weights_digest = disk_fingerprint
             .as_ref()
             .map(|fp| fp.weights_digest.clone())
@@ -413,18 +446,35 @@ impl ModelSpec {
 }
 
 fn infer_kind_and_family(
-    kind: ModelKindConfig,
+    id: &str,
     path: &Path,
     entry: &ModelEntryConfig,
-) -> (ModelKind, String) {
-    match kind {
+) -> Result<(ModelKind, String)> {
+    use vesperforge::image_manifest::{ImageModelKind, detect_image_checkpoint_with_components};
+
+    entry.kind.validate_supported(id)?;
+    if matches!(
+        entry.kind,
+        ModelKindConfig::Auto | ModelKindConfig::Image | ModelKindConfig::MossImage
+    ) && let Ok(image) = detect_image_checkpoint_with_components(
+        path,
+        entry.transformer.as_deref(),
+        entry.text_encoder.as_deref(),
+        entry.vae.as_deref(),
+    ) {
+        return match image {
+            ImageModelKind::MossImage => Ok((ModelKind::Image, "moss-image".into())),
+            _ => Err(crate::config::unsupported_image_family(id, image.as_str())),
+        };
+    }
+    Ok(match entry.kind {
         ModelKindConfig::Text => (ModelKind::Text, "text".into()),
         ModelKindConfig::Image => (ModelKind::Image, "image".into()),
         ModelKindConfig::Upscale => (ModelKind::Upscale, "upscale".into()),
         ModelKindConfig::MossImage => (ModelKind::Image, "moss-image".into()),
-        ModelKindConfig::Anima => (ModelKind::Image, "anima".into()),
-        ModelKindConfig::Krea2 => (ModelKind::Image, "krea2".into()),
-        ModelKindConfig::H3Image => (ModelKind::Image, "h3-image".into()),
+        ModelKindConfig::Anima | ModelKindConfig::Krea2 | ModelKindConfig::H3Image => {
+            unreachable!()
+        }
         ModelKindConfig::Auto => {
             if path.is_file()
                 && path
@@ -455,7 +505,7 @@ fn infer_kind_and_family(
                 (ModelKind::Text, family)
             }
         }
-    }
+    })
 }
 
 fn inspect_header_estimates(
@@ -465,18 +515,15 @@ fn inspect_header_estimates(
 ) -> (u64, u64, u64, u64, u64, u64) {
     match kind {
         ModelKind::Image => {
-            let dit_path = entry
-                .transformer
-                .clone()
-                .unwrap_or_else(|| path.join("transformer"));
-            let vae_path = entry.vae.clone().unwrap_or_else(|| path.join("vae"));
-            let text_enc_path = entry
-                .text_encoder
-                .clone()
-                .unwrap_or_else(|| path.join("text_encoder"));
-            let disk_bytes = directory_weight_bytes(&dit_path)
-                .saturating_add(directory_weight_bytes(&vae_path));
-            let text_enc_bytes = directory_weight_bytes(&text_enc_path);
+            let paths = vesperforge::image_manifest::resolve_moss_weight_paths(
+                path,
+                entry.transformer.clone(),
+                entry.text_encoder.clone(),
+                entry.vae.clone(),
+            );
+            let disk_bytes = directory_weight_bytes(&paths.transformer)
+                .saturating_add(directory_weight_bytes(&paths.vae));
+            let text_enc_bytes = directory_weight_bytes(&paths.text_encoder);
             let wired = entry.lane_wired_bytes.unwrap_or_else(|| {
                 if disk_bytes > 0 {
                     disk_bytes.max(64 << 20)
@@ -600,6 +647,7 @@ pub struct ModelSnapshot {
 pub struct ModelRegistry {
     specs: BTreeMap<String, Arc<ModelSpec>>,
     calibrations: BTreeMap<CalibrationKey, CalibrationEntry>,
+    config: Option<Config>,
 }
 
 impl ModelRegistry {
@@ -613,6 +661,7 @@ impl ModelRegistry {
         Ok(Self {
             specs: map,
             calibrations: BTreeMap::new(),
+            config: None,
         })
     }
 
@@ -621,7 +670,9 @@ impl ModelRegistry {
         for (id, entry) in &config.models {
             specs.push(ModelSpec::from_config_entry(id, entry, config)?);
         }
-        Self::new(specs)
+        let mut registry = Self::new(specs)?;
+        registry.config = Some(config.clone());
+        Ok(registry)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -806,8 +857,8 @@ impl ModelRegistry {
     }
 
     /// Re-inspect on-disk `FileRegionKey` entries before `Cold -> Loading`.
-    /// Returns `(current_spec, changed)`.
-    pub fn refresh_if_disk_changed(&mut self, id: &str) -> Result<(Arc<ModelSpec>, bool)> {
+    /// Return a replacement spec for the caller to publish after backend preflight.
+    pub fn inspect_disk_change(&self, id: &str) -> Result<Option<ModelSpec>> {
         let Some(current) = self.specs.get(id).cloned() else {
             return Err(Fault::new(
                 "model_not_found",
@@ -815,10 +866,10 @@ impl ModelRegistry {
             ));
         };
         let Some(fp) = &current.disk_fingerprint else {
-            return Ok((current, false));
+            return Ok(None);
         };
         if !fp.has_changed() {
-            return Ok((current, false));
+            return Ok(None);
         }
         let refreshed = DiskFingerprint::capture(&fp.root).map_err(|err| {
             Fault::new(
@@ -826,11 +877,31 @@ impl ModelRegistry {
                 format!("Failed to inspect checkpoint `{id}` on disk: {err}"),
             )
         })?;
-        let mut updated = (*current).clone();
-        updated.weights_digest = refreshed.weights_digest.clone();
-        updated.disk_fingerprint = Some(refreshed);
-        let arc = Arc::new(updated);
-        self.specs.insert(id.to_owned(), arc.clone());
-        Ok((arc, true))
+        let updated = match self
+            .config
+            .as_ref()
+            .and_then(|cfg| cfg.models.get(id).map(|entry| (cfg, entry)))
+        {
+            Some((config, entry)) => ModelSpec::inspect_config_entry(
+                id,
+                entry,
+                config,
+                current.path.clone(),
+                Some(refreshed),
+            )?,
+            None => {
+                let mut updated = (*current).clone();
+                updated.weights_digest = refreshed.weights_digest.clone();
+                updated.disk_fingerprint = Some(refreshed);
+                updated
+            }
+        };
+        if updated.kind != current.kind {
+            return Err(Fault::new(
+                "invalid_config",
+                format!("Checkpoint `{id}` changed model kind"),
+            ));
+        }
+        Ok(Some(updated))
     }
 }

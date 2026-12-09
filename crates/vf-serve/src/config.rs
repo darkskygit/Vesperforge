@@ -85,6 +85,27 @@ pub enum ModelKindConfig {
     H3Image,
 }
 
+impl ModelKindConfig {
+    pub(crate) fn validate_supported(self, id: &str) -> Result<()> {
+        let family = match self {
+            Self::Anima => "anima",
+            Self::Krea2 => "krea2",
+            Self::H3Image => "h3-image",
+            _ => return Ok(()),
+        };
+        Err(unsupported_image_family(id, family))
+    }
+}
+
+pub(crate) fn unsupported_image_family(id: &str, family: &str) -> Fault {
+    Fault::new(
+        "invalid_config",
+        format!(
+            "Model `{id}` uses unsupported image family `{family}`. The server supports moss-image and upscale."
+        ),
+    )
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResidencyModeConfig {
@@ -173,36 +194,37 @@ impl ModelEntryConfig {
     }
 
     pub fn to_image_model_config(&self, id: &str) -> Result<ImageModelConfig> {
-        let root = self.path.as_deref();
-        let resolve = |explicit: &Option<PathBuf>, sub: &str| -> Option<PathBuf> {
-            explicit
-                .clone()
-                .or_else(|| root.map(|dir| dir.join(sub)))
+        use vesperforge::image_manifest::{
+            MossWeightPaths, resolve_moss_tokenizer_path, resolve_moss_weight_paths,
         };
-        let Some(transformer) = resolve(&self.transformer, "transformer") else {
+
+        if self.path.is_none()
+            && [
+                &self.transformer,
+                &self.text_encoder,
+                &self.vae,
+                &self.tokenizer,
+            ]
+            .iter()
+            .any(|path| path.is_none())
+        {
             return Err(Fault::new(
                 "invalid_config",
-                format!("Image model `{id}` requires a path or component paths"),
+                format!("MOSS model `{id}` requires a root or all four component paths"),
             ));
-        };
-        let Some(text_encoder) = resolve(&self.text_encoder, "text_encoder") else {
-            return Err(Fault::new(
-                "invalid_config",
-                format!("Image model `{id}` requires a text_encoder path"),
-            ));
-        };
-        let Some(vae) = resolve(&self.vae, "vae") else {
-            return Err(Fault::new(
-                "invalid_config",
-                format!("Image model `{id}` requires a vae path"),
-            ));
-        };
-        let Some(tokenizer) = resolve(&self.tokenizer, "tokenizer") else {
-            return Err(Fault::new(
-                "invalid_config",
-                format!("Image model `{id}` requires a tokenizer path"),
-            ));
-        };
+        }
+        let root = self.path.as_deref().unwrap_or_else(|| Path::new(""));
+        let MossWeightPaths {
+            transformer,
+            text_encoder,
+            vae,
+        } = resolve_moss_weight_paths(
+            root,
+            self.transformer.clone(),
+            self.text_encoder.clone(),
+            self.vae.clone(),
+        );
+        let tokenizer = resolve_moss_tokenizer_path(self.tokenizer.clone(), root);
         Ok(ImageModelConfig {
             id: id.to_owned(),
             transformer,
@@ -336,8 +358,12 @@ impl Config {
                 ));
             }
         }
-        toml::from_str(raw)
-            .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))
+        let config: Self = toml::from_str(raw)
+            .map_err(|err| Fault::new("invalid_config", format!("Invalid configuration: {err}")))?;
+        for (id, entry) in &config.models {
+            entry.kind.validate_supported(id)?;
+        }
+        Ok(config)
     }
 
     pub fn load(path: &Path) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -443,6 +469,110 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_server_examples_parse_with_the_real_config() {
+        let docs = include_str!("../../../docs/operations.md");
+        let docs_toml = docs
+            .split_once("```toml\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        let site = include_str!("../../../site/index.html");
+        let snippet = site
+            .split_once("<code id=\"cmd-serve\">")
+            .unwrap()
+            .1
+            .split_once("</code>")
+            .unwrap()
+            .0;
+        let (write_config, launch) = snippet.split_once("\nvesperforge-serve ").unwrap();
+        assert_eq!(launch, "--config serve.toml");
+        let temp = tempfile::tempdir().unwrap();
+        let command = std::process::Command::new("sh")
+            .args(["-ec", write_config])
+            .current_dir(temp.path())
+            .env("HOME", "/example")
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "{:?}", command.stderr);
+        let site_toml = std::fs::read_to_string(temp.path().join("serve.toml")).unwrap();
+        for raw in [docs_toml, site_toml.as_str()] {
+            let config = Config::parse_toml(raw).unwrap();
+            config.validate(None).unwrap();
+            let model = config.models["qwen4"]
+                .to_text_model_config("qwen4")
+                .unwrap();
+            assert!(model.checkpoint.ends_with("models/Qwen4-35B-A3B"));
+            assert_eq!(model.lane_base_bytes, 21474836480);
+            assert_eq!(model.lane_bytes_per_token, 139264);
+        }
+    }
+
+    #[test]
+    fn unsupported_image_families_fail_during_config_parsing() {
+        for family in ["anima", "krea2", "h3-image"] {
+            let error = Config::parse_toml(&format!(
+                r#"[models.image]
+kind = "{family}"
+path = "/checkpoint""#
+            ))
+            .unwrap_err();
+            assert_eq!(error.code, "invalid_config");
+            assert!(error.message.contains(family));
+            assert!(error.message.contains("supports moss-image and upscale"));
+        }
+    }
+
+    #[test]
+    fn moss_root_resolves_loadable_components_and_tokenizer_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let transformer = root
+            .path()
+            .join("DiffusionModels/moss_image_sft_bf16.safetensors");
+        let encoder = root.path().join("TextEncoders/qwen3.5_9b_bf16.safetensors");
+        let vae = root.path().join("VAE/flux2-vae_small.safetensors");
+        let tokenizer = root
+            .path()
+            .join("DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json");
+        for file in [&transformer, &encoder, &vae, &tokenizer] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let model = tokenizers::models::wordlevel::WordLevel::default();
+        tokenizers::Tokenizer::new(model)
+            .save(&tokenizer, false)
+            .unwrap();
+
+        let config = Config::parse_toml(&format!(
+            r#"[models.moss]
+path = {:?}
+kind = "moss-image""#,
+            root.path()
+        ))
+        .unwrap();
+        let entry = &config.models["moss"];
+        let paths = entry.to_image_model_config("moss").unwrap();
+        assert_eq!(paths.transformer, transformer);
+        assert_eq!(paths.text_encoder, encoder);
+        assert_eq!(paths.vae, vae);
+        assert_eq!(paths.tokenizer, tokenizer);
+        let registry = crate::registry::ModelRegistry::from_config(&config).unwrap();
+        assert_eq!(registry.get("moss").unwrap().family, "moss-image");
+        crate::native::NativeImages::load(Some(paths), Default::default()).unwrap();
+
+        let mut explicit = entry.clone();
+        explicit.path = None;
+        explicit.transformer = Some(transformer);
+        explicit.text_encoder = Some(encoder);
+        explicit.vae = Some(vae);
+        explicit.tokenizer = Some(tokenizer.parent().unwrap().to_path_buf());
+        let paths = explicit.to_image_model_config("moss").unwrap();
+        assert_eq!(paths.tokenizer, tokenizer);
+        crate::native::NativeImages::load(Some(paths), Default::default()).unwrap();
+    }
 
     #[test]
     fn legacy_keys_produce_migration_error() {

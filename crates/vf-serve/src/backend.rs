@@ -81,6 +81,7 @@ impl ContextStoreBackend for NoContextStore {
     fn release_scope(&self, _: &ContextScope) {}
 }
 
+#[derive(Clone)]
 pub struct TextRequest {
     pub scope: ContextScope,
     pub context_store: Arc<dyn ContextStoreBackend>,
@@ -259,6 +260,10 @@ pub struct PreparedText {
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
     fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
+    /// Prepare a request whose input may need to be rendered again after admission.
+    fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
+        self.prepare(request.clone())
+    }
     /// Bind resident-generation device layout, precision plan, MTP eligibility, and
     /// snapshot metadata during Phase C after the model is guaranteed to be loaded.
     fn finalize_loaded(
@@ -269,6 +274,9 @@ pub trait TextEngineBackend: Send + Sync + 'static {
         _prepared: &mut PreparedText,
     ) -> Result<()> {
         Ok(())
+    }
+    fn checkpoint_revision(&self, _model_id: &str) -> Option<u64> {
+        None
     }
     fn weights_digest(&self, _model_id: &str) -> Option<String> {
         None
@@ -297,6 +305,9 @@ pub enum TextStep {
 /// tokens its lane commits, in order, and it decides the events and the end of the response.
 /// Interrupting closes the lane, which leaves nothing to roll back.
 pub trait TextRun: Send {
+    fn checkpoint_revision(&self) -> Option<u64> {
+        None
+    }
     /// The prompt is in the lane and `token` is its first output token.
     fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep>;
     /// The next committed output token.

@@ -999,6 +999,65 @@ impl AdmissionEngine {
         actions
     }
 
+    pub(crate) fn is_current_load(&self, model_id: &str, generation: u64, op_id: u64) -> bool {
+        self.slots.get(model_id).is_some_and(|slot| matches!(
+            slot.state,
+            SlotState::Loading { generation: current_generation, op_id: current_op, .. }
+                if current_generation == generation && current_op == op_id
+        ))
+    }
+
+    pub(crate) fn poll_load_deadlines(&mut self, now_ms: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.expire_timeouts(now_ms, &mut actions);
+        self.expire_orphan_loads(now_ms, &mut actions);
+        actions
+    }
+
+    /// Preserve the reservation when a checkpoint changes after scheduling.
+    pub(crate) fn refresh_load_reservation(&mut self, model_id: &str, os_available: u64) -> Result<()> {
+        let env = self.load_envelope(&self.slots[model_id].spec);
+        if env.wired > self.config.budget.metal_cap_bytes
+            || env.peak > self.config.budget.policy_cap_bytes
+        {
+            return Err(Fault::new(
+                "model_too_large",
+                "Replacement checkpoint exceeds the configured memory budget",
+            ));
+        }
+        let SlotState::Loading {
+            reserved_wired,
+            reserved_peak,
+            ..
+        } = self.slots[model_id].state
+        else {
+            return Err(Fault::new(
+                "device_unavailable",
+                "The model is no longer loading",
+            ));
+        };
+        let more_wired = env.wired.saturating_sub(reserved_wired);
+        let more_peak = env.peak.saturating_sub(reserved_peak);
+        if (more_wired > 0 || more_peak > 0)
+            && !self.can_allocate(more_wired, more_peak, more_peak, os_available)
+        {
+            return Err(Fault::new(
+                "memory_pressure",
+                "Insufficient headroom to load the replacement checkpoint",
+            ));
+        }
+        if let SlotState::Loading {
+            reserved_wired,
+            reserved_peak,
+            ..
+        } = &mut self.slots.get_mut(model_id).unwrap().state
+        {
+            *reserved_wired = env.wired;
+            *reserved_peak = env.peak;
+        }
+        Ok(())
+    }
+
     /// Progress report for an in-flight load. Drops stale `(generation, op_id)` updates.
     pub fn on_load_progress(
         &mut self,
@@ -1040,7 +1099,7 @@ impl AdmissionEngine {
         unix_ms: u64,
         os_available_bytes: u64,
     ) -> (bool, Vec<Action>) {
-        let mut actions = Vec::new();
+        let mut actions = self.poll_load_deadlines(now_ms);
         let Some(slot) = self.slots.get_mut(model_id) else {
             self.stale_acks_dropped += 1;
             return (false, actions);
@@ -1375,9 +1434,7 @@ impl AdmissionEngine {
         os_available_bytes: u64,
         memory_pressure_level: u64,
     ) -> Vec<Action> {
-        let mut actions = Vec::new();
-        self.expire_timeouts(now_ms, &mut actions);
-        self.expire_orphan_loads(now_ms, &mut actions);
+        let mut actions = self.poll_load_deadlines(now_ms);
         self.handle_passive_os_pressure(
             now_ms,
             os_available_bytes,
@@ -1426,13 +1483,15 @@ impl AdmissionEngine {
                         "Model load exceeded load_timeout_ms",
                         actions,
                     );
+                    continue;
                 }
-                continue;
             }
+            let mut expired_waiter = false;
             if let Some(queue) = self.queues.get_mut(&model_id) {
                 let mut i = 0;
                 while i < queue.len() {
                     if now_ms.saturating_sub(queue[i].enqueued_at_ms) >= queue[i].queue_wait_timeout_ms {
+                        expired_waiter = true;
                         let entry = queue.remove(i).unwrap();
                         self.queued_count -= 1;
                         self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
@@ -1445,6 +1504,28 @@ impl AdmissionEngine {
                         i += 1;
                     }
                 }
+            }
+            if expired_waiter
+                && self.queues[&model_id].is_empty()
+                && let SlotState::Loading {
+                    generation,
+                    op_id,
+                    from_manual_load: false,
+                    ..
+                } = self.slots[&model_id].state
+            {
+                self.slots.get_mut(&model_id).unwrap().state = SlotState::Cold;
+                actions.push(Action::AbortLoad {
+                    model_id: model_id.clone(),
+                    generation,
+                    op_id,
+                });
+            }
+            if expired_waiter
+                && self.queues[&model_id].is_empty()
+                && self.directed_target.as_deref() == Some(model_id.as_str())
+            {
+                self.directed_target = None;
             }
         }
     }

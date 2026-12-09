@@ -16,6 +16,12 @@ max_stall_seconds = 60
 response_ttl_seconds = 86400
 image_ttl_seconds = 3600
 drain_seconds = 30
+
+[models.qwen4]
+kind = "text"
+path = "/models/Qwen4-35B-A3B"
+lane_base_bytes = 21474836480
+lane_bytes_per_token = 139264
 ```
 
 Set `bearer_token_env` to the name of an environment variable containing the
@@ -23,7 +29,7 @@ API token. A listener exposed beyond loopback requires a token. For remote
 access, terminate TLS before forwarding to the listener. A deployment shares
 one API namespace and should use one database per trust boundary.
 
-To serve native greedy text, configure `[text_model]` with `id`, `checkpoint`,
+To serve native greedy text, configure a model table such as `[models.qwen4]` with `path`,
 `lane_base_bytes` and `lane_bytes_per_token`. Size the lane estimates for the
 selected model and plan, including transient buffers. The adapter loads the
 checkpoint on the device thread and reserves checkpoint bytes for the resident

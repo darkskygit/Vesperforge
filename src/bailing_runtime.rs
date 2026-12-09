@@ -200,7 +200,7 @@ fn projection_id(projection: ExpertProjection) -> i32 {
     }
 }
 
-fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), String> {
+async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), String> {
     let paired_scales: std::collections::BTreeSet<_> = manifest
         .tensors
         .iter()
@@ -221,7 +221,10 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
             continue;
         }
         let mut file = ShardReader::open(&manifest.shards[index])?;
-        for (key, tensor, layer, name) in tensors {
+        for (offset, (key, tensor, layer, name)) in tensors.into_iter().enumerate() {
+            if manifest.shards.len() == 1 && offset > 0 && offset % LOAD_TENSORS_PER_STEP == 0 {
+                yield_load_step().await;
+            }
             if let Some(packed) = name.strip_prefix("mlp.experts.") {
                 let Some(projection) = packed
                     .strip_suffix(".weight")
@@ -302,36 +305,39 @@ fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result<(), S
             .map_err(|e| format!("{key}: {e}"))?;
         }
         file.verify_unchanged()?;
+        yield_load_step().await;
     }
-    manifest.stream_expert_banks(|bank| {
-        // The native call copies directly into the resident Metal arrays.
-        let dims = |shape: [usize; 3]| {
-            shape
-                .map(i32::try_from)
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "Bailing bank dimension overflows i32")
-        };
-        let shape = dims([bank.num_experts, bank.out_dim, bank.in_dim])?;
-        let scale_shape = dims(bank.scale_shape())?;
-        let weight = TensorView::new(&bank.weight_fp8, &shape, 2);
-        let scales = TensorView::new(&bank.scale_inv_f32, &scale_shape, 1);
-        let layer = i32::try_from(bank.layer).map_err(|_| "Bailing layer index exceeds i32")?;
-        native_call(|err, cap| unsafe {
-            vf_bailing_load_expert_bank(
-                handle,
-                layer,
-                projection_id(bank.projection),
-                0,
-                &weight,
-                &scales,
-                std::ptr::null(),
-                err,
-                cap,
-            )
+    manifest
+        .stream_expert_bank_steps(|bank| {
+            // The native call copies directly into the resident Metal arrays.
+            let dims = |shape: [usize; 3]| {
+                shape
+                    .map(i32::try_from)
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "Bailing bank dimension overflows i32")
+            };
+            let shape = dims([bank.num_experts, bank.out_dim, bank.in_dim])?;
+            let scale_shape = dims(bank.scale_shape())?;
+            let weight = TensorView::new(&bank.weight_fp8, &shape, 2);
+            let scales = TensorView::new(&bank.scale_inv_f32, &scale_shape, 1);
+            let layer = i32::try_from(bank.layer).map_err(|_| "Bailing layer index exceeds i32")?;
+            native_call(|err, cap| unsafe {
+                vf_bailing_load_expert_bank(
+                    handle,
+                    layer,
+                    projection_id(bank.projection),
+                    0,
+                    &weight,
+                    &scales,
+                    std::ptr::null(),
+                    err,
+                    cap,
+                )
+            })
+            .map_err(|e| format!("layer {layer} {}: {e}", bank.projection.as_str()))
         })
-        .map_err(|e| format!("layer {layer} {}: {e}", bank.projection.as_str()))
-    })?;
+        .await?;
     native_call(|err, cap| unsafe { vf_bailing_finish(handle, err, cap) })
         .map_err(|e| e.to_string())
 }
@@ -366,23 +372,82 @@ impl TextModel {
         wired_limit: Option<u64>,
         apply_wired: bool,
     ) -> Result<Self, TextError> {
-        // The caller owns the wired limit when it has admitted the checkpoint.
-        // It must also opt in to budgeting the derived head through the options API.
-        let allow_draft_head = apply_wired
-            && std::env::var_os("VESPERFORGE_BAILING_Q3_DRAFT_HEAD").is_some_and(|mode| mode == "1");
-        Self::load_bailing_for_context_with_options(
+        finish_steps(Self::bailing_admitted_steps(
             path,
             streams,
             mtp,
             requested,
             wired_limit,
             apply_wired,
-            BailingLoadOptions { allow_draft_head, policy_cap_bytes: wired_limit },
+        ))
+    }
+
+    /// Begin loading a Bailing checkpoint after server admission.
+    pub fn load_bailing_admitted_steps(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        wired_limit: Option<u64>,
+    ) -> TextModelLoader<'_> {
+        TextModelLoader::new(Self::bailing_admitted_steps(
+            path,
+            streams,
+            mtp,
+            0,
+            wired_limit,
+            false,
+        ))
+    }
+
+    pub(super) async fn bailing_admitted_steps(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+    ) -> Result<Self, TextError> {
+        // The caller owns the wired limit when it has admitted the checkpoint.
+        // It must also opt in to budgeting the derived head through the options API.
+        let allow_draft_head = apply_wired
+            && std::env::var_os("VESPERFORGE_BAILING_Q3_DRAFT_HEAD").is_some_and(|mode| mode == "1");
+        Self::bailing_weight_steps(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            apply_wired,
+            BailingLoadOptions {
+                allow_draft_head,
+                policy_cap_bytes: wired_limit,
+            },
         )
+        .await
     }
 
     /// Load with caller-provided admission for the optional NextN draft projection.
     pub fn load_bailing_for_context_with_options(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+        options: BailingLoadOptions,
+    ) -> Result<Self, TextError> {
+        finish_steps(Self::bailing_weight_steps(
+            path,
+            streams,
+            mtp,
+            requested,
+            wired_limit,
+            apply_wired,
+            options,
+        ))
+    }
+
+    pub(super) async fn bailing_weight_steps(
         path: &Path,
         streams: usize,
         mtp: bool,
@@ -450,7 +515,9 @@ impl TextModel {
             source: None,
             effective_weight_fingerprint: [0; 32],
         };
-        load_weights(native, &manifest).map_err(|err| file_error(path, err))?;
+        load_weights(native, &manifest)
+            .await
+            .map_err(|err| file_error(path, err))?;
         model.loaded_weight_bytes = unsafe { vf_text_model_weight_bytes(native) }
             .saturating_add(manifest.mla_expansion_bytes());
         Ok(model)

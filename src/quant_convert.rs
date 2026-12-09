@@ -681,7 +681,7 @@ impl Drop for CacheLimit {
 /// Layouts of the converted packed tensors, stacked expert banks included.
 pub(crate) type Layouts = BTreeMap<String, QuantSpec>;
 
-fn run(
+async fn run(
     reader: &Reader,
     quant: &Quantization,
     plan: Plan,
@@ -689,11 +689,14 @@ fn run(
     sink: &mut dyn FnMut(&Batch, bool) -> Result<(), String>,
 ) -> Result<Layouts, String> {
     let tensors = reader.tensors();
-    let _limit = CacheLimit::set(CACHE_LIMIT)?;
+    let mut limit = Some(CacheLimit::set(CACHE_LIMIT)?);
     let batch = Batch::new()?;
     let mut layouts = Layouts::new();
     let total = plan.jobs.len();
-    for (done, (_, job)) in plan.jobs.into_iter().enumerate() {
+    let mut jobs = plan.jobs.into_iter().enumerate().peekable();
+    let mut in_step = 0;
+    let width = crate::text::LOAD_TENSORS_PER_STEP / 4;
+    while let Some((done, (shard, job))) = jobs.next() {
         match job {
             Job::Keep { source, output } => {
                 reader.stage(&batch, &tensors, &source, &source)?;
@@ -786,7 +789,18 @@ fn run(
             }
         }
         sink(&batch, done + 1 == total)?;
+        in_step += 1;
+        if jobs
+            .peek()
+            .is_some_and(|(_, (next, _))| *next != shard || in_step == width)
+        {
+            drop(limit.take());
+            crate::text::yield_load_step().await;
+            limit = Some(CacheLimit::set(CACHE_LIMIT)?);
+            in_step = 0;
+        }
     }
+    drop(limit);
     with_expert_banks(layouts)
 }
 
@@ -824,7 +838,21 @@ pub fn estimated_resident_bytes(
 
 /// Convert `path` while loading, hand each converted projection to `adopt`, and return the
 /// converted layouts, the resolved conversion target and the total adopted tensor bytes.
+#[cfg(test)]
 pub(crate) fn stream(
+    source: &PinnedSource,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    adopt: &mut dyn FnMut(*mut c_void) -> Result<(), String>,
+) -> Result<(Layouts, Target, u64), String> {
+    crate::text::finish_steps(stream_steps(
+        source, quant, accepts, target, host_bytes, adopt,
+    ))
+}
+
+pub(crate) async fn stream_steps(
     source: &PinnedSource,
     quant: &Quantization,
     accepts: &dyn Fn(&str) -> bool,
@@ -842,7 +870,7 @@ pub(crate) fn stream(
     let reader = Reader::pinned(source)?;
     let plan = plan(quant, &reader, accepts)?;
     let picked = target.pick(&plan.sizes, host_bytes);
-    let layouts = run(&reader, quant, plan, picked, &mut sink)?;
+    let layouts = run(&reader, quant, plan, picked, &mut sink).await?;
     Ok((layouts, picked, loaded_bytes))
 }
 
@@ -1190,11 +1218,29 @@ pub(crate) fn cached_pinned(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let input = CacheInput::open(source, quant, accepts, target, host_bytes, cache)?;
-    cache_input(input, cache)
+    crate::text::finish_steps(cached_pinned_steps(
+        source, quant, accepts, target, host_bytes, cache,
+    ))
 }
 
+pub(crate) async fn cached_pinned_steps(
+    source: &PinnedSource,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    target: Target,
+    host_bytes: u64,
+    cache: &Path,
+) -> Result<PathBuf, String> {
+    let input = CacheInput::open(source, quant, accepts, target, host_bytes, cache)?;
+    cache_input_steps(input, cache).await
+}
+
+#[cfg(test)]
 fn cache_input(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
+    crate::text::finish_steps(cache_input_steps(input, cache))
+}
+
+async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
     let CacheInput { reader, config, quant, plan, picked, digests, key } = input;
     let done = cache.join(&key);
     if done.join("READY").is_file() {
@@ -1235,7 +1281,7 @@ fn cache_input(input: CacheInput<'_>, cache: &Path) -> Result<PathBuf, String> {
         batch.clear();
         Ok(())
     };
-    let layouts = run(&reader, quant, plan, picked, &mut flush)?;
+    let layouts = run(&reader, quant, plan, picked, &mut flush).await?;
     // The digest checks the payload. The file version also catches a write that was
     // undone after conversion read the changed bytes.
     let verified = weight_digest::verify_files(&reader.regions()).map_err(|err| err.to_string())?;

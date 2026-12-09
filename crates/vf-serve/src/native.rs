@@ -238,6 +238,8 @@ struct LoadedMeta {
 }
 
 pub struct NativeText {
+    config: TextModelConfig,
+    revision: u64,
     checkpoint: PathBuf,
     /// Where the weight fingerprint keeps its digest cache.
     digest_cache: Option<PathBuf>,
@@ -278,7 +280,7 @@ impl TextEngineBackend for NoText {
 
 /// Multi-model native text catalog and device loader backed by `[models.<id>]`.
 pub struct NativeMultiText {
-    models: BTreeMap<String, Arc<NativeText>>,
+    models: RwLock<BTreeMap<String, Arc<NativeText>>>,
     wired_limit: Option<u64>,
     cache_limit: Option<u64>,
     max_active_lanes: usize,
@@ -292,34 +294,44 @@ impl NativeMultiText {
         max_active_lanes: usize,
     ) -> Self {
         Self {
-            models,
+            models: RwLock::new(models),
             wired_limit,
             cache_limit,
             max_active_lanes,
         }
     }
 
-    pub fn get(&self, id: &str) -> Option<&Arc<NativeText>> {
-        self.models.get(id)
+    pub fn get(&self, id: &str) -> Option<Arc<NativeText>> {
+        self.models.read().unwrap().get(id).cloned()
     }
 }
 
 impl TextEngineBackend for NativeMultiText {
     fn models(&self) -> Vec<Model> {
         self.models
+            .read()
+            .unwrap()
             .values()
             .flat_map(|model| model.models())
             .collect()
     }
 
+    fn checkpoint_revision(&self, model_id: &str) -> Option<u64> {
+        self.get(model_id).map(|model| model.revision)
+    }
+
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
-        let Some(model) = self.models.get(&request.model.id) else {
+        self.prepare_retained(&request)
+    }
+
+    fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
+        let Some(model) = self.get(&request.model.id) else {
             return Err(Fault::new(
                 "model_not_found",
                 format!("Text model `{}` is unavailable", request.model.id),
             ));
         };
-        model.prepare(request)
+        model.prepare_retained(request)
     }
 
     fn finalize_loaded(
@@ -329,7 +341,7 @@ impl TextEngineBackend for NativeMultiText {
         context_store: &dyn ContextStoreBackend,
         prepared: &mut PreparedText,
     ) -> Result<()> {
-        let Some(model) = self.models.get(model_id) else {
+        let Some(model) = self.get(model_id) else {
             return Err(Fault::new(
                 "model_not_found",
                 format!("Text model `{model_id}` is unavailable"),
@@ -339,44 +351,69 @@ impl TextEngineBackend for NativeMultiText {
     }
 }
 
-struct NativeSingleShotLoader {
+struct NativeTextLoader {
     model: Arc<NativeText>,
-    wired_limit: Option<u64>,
-    cache_limit: Option<u64>,
-    max_active_lanes: usize,
+    device: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Device>>>>>,
 }
 
-impl crate::coordinator::ShardLoader for NativeSingleShotLoader {
+impl crate::coordinator::ShardLoader for NativeTextLoader {
     fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
-        let device =
-            self.model
-                .start_device(self.wired_limit, self.cache_limit, self.max_active_lanes)?;
-        let resident = self.model.resident_memory();
-        Ok(crate::coordinator::LoadStep::Ready {
-            device,
-            resident_wired: resident.wired,
-            resident_peak: resident.peak,
-        })
+        use crate::coordinator::LoadStep;
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match self.device.as_mut().poll(&mut context) {
+            std::task::Poll::Pending => Ok(LoadStep::Progress(0)),
+            std::task::Poll::Ready(device) => {
+                let device = device?;
+                let resident = self.model.resident_memory();
+                Ok(LoadStep::Ready {
+                    device,
+                    resident_wired: resident.wired,
+                    resident_peak: resident.peak,
+                })
+            }
+        }
     }
 }
 
 impl crate::coordinator::ModelLoader for NativeMultiText {
+    fn refresh_spec(&self, spec: &mut ModelSpec, budget: &DualGateBudget) -> Result<()> {
+        let current = self.get(&spec.id).ok_or_else(unavailable)?;
+        let mut next = NativeText::load_with_limits(
+            current.config.clone(),
+            Some(budget.policy_cap_bytes),
+            Some(budget.metal_cap_bytes),
+            self.max_active_lanes,
+        )?;
+        if spec
+            .disk_fingerprint
+            .as_ref()
+            .is_some_and(|fp| fp.has_changed())
+        {
+            return Err(unavailable());
+        }
+        next.revision = current.revision + 1;
+        next.apply_preflight(spec);
+        self.models
+            .write()
+            .unwrap()
+            .insert(spec.id.clone(), Arc::new(next));
+        Ok(())
+    }
+
     fn start_load(
         &self,
         spec: &crate::registry::ModelSpec,
     ) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
-        let Some(model) = self.models.get(&spec.id).cloned() else {
+        let Some(model) = self.get(&spec.id) else {
             return Err(Fault::new(
                 "model_not_found",
                 format!("Text model `{}` is unavailable", spec.id),
             ));
         };
-        Ok(Box::new(NativeSingleShotLoader {
-            model,
-            wired_limit: self.wired_limit,
-            cache_limit: self.cache_limit,
-            max_active_lanes: self.max_active_lanes,
-        }))
+        let (wired, cache, lanes) = (self.wired_limit, self.cache_limit, self.max_active_lanes);
+        let loading = model.clone();
+        let device = Box::pin(async move { loading.start_device_steps(wired, cache, lanes).await });
+        Ok(Box::new(NativeTextLoader { model, device }))
     }
 }
 
@@ -671,6 +708,8 @@ impl NativeText {
             Memory { wired, peak: wired.saturating_add(host_cache_bytes) }
         };
         Ok(Self {
+            config: config.clone(),
+            revision: 0,
             checkpoint,
             digest_cache: config.quant_cache_dir.clone(),
             convert_options,
@@ -697,6 +736,22 @@ impl NativeText {
             streamable_table_bytes,
             loaded: Arc::new(RwLock::new((0, None))),
         })
+    }
+
+    pub fn apply_preflight(&self, spec: &mut ModelSpec) {
+        let full = self.resident_memory();
+        let min = self.minimum_resident_memory();
+        let load_peak = self.startup_preflight_memory();
+        spec.max_position_embeddings = self.max_position_embeddings();
+        spec.full_wired_bytes = full.wired;
+        spec.full_peak_bytes = full.peak;
+        spec.min_wired_bytes = min.wired;
+        spec.min_peak_bytes = min.peak;
+        spec.load_peak_wired_bytes = load_peak.wired.max(full.wired);
+        spec.load_peak_bytes = load_peak.peak.max(full.peak);
+        spec.l1_reclaimable_bytes = self.streamable_table_bytes();
+        spec.lane_base_bytes = self.lane_base_bytes();
+        spec.lane_bytes_per_token = self.lane_bytes_per_token();
     }
 
     pub fn resident_memory(&self) -> Memory {
@@ -766,6 +821,23 @@ impl NativeText {
     /// Called on the device owner before any session is created. Limits left open by the
     /// configuration take the checkpoint's defaults without blocking or direct MLX writes.
     pub fn start_device(
+        &self,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+        lanes: usize,
+    ) -> Result<Box<dyn Device>> {
+        let mut load = std::pin::pin!(self.start_device_steps(wired_limit, cache_limit, lanes));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(result) =
+                std::future::Future::poll(load.as_mut(), &mut context)
+            {
+                return result;
+            }
+        }
+    }
+
+    async fn start_device_steps(
         &self,
         wired_limit: Option<u64>,
         cache_limit: Option<u64>,
@@ -856,81 +928,72 @@ impl NativeText {
             })
             .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
 
-        let (loaded_tier, model) = (|| -> Result<(load_policy::ModelLoad, TextModel)> {
-            let mut load = policy.load;
-            loop {
-                let result = if checkpoint.ernie55 {
-                    vesperforge::text::TextModel::load_ernie55_for_context_admitted(
-                        &self.checkpoint,
-                        streams,
-                        matches!(load, load_policy::ModelLoad::Mtp),
-                        0,
-                        wired_limit,
-                        false,
-                    )
-                } else if checkpoint.inkling2 {
-                    vesperforge::text::TextModel::load_inkling2_for_context_admitted(
-                        &self.checkpoint,
-                        streams,
-                        self.inkling2_mtp == Some(true),
-                        0,
-                        wired_limit,
-                        false,
-                    )
-                } else if checkpoint.bailing {
-                    vesperforge::text::TextModel::load_bailing_for_context_admitted(
-                        &self.checkpoint,
-                        streams,
-                        matches!(load, load_policy::ModelLoad::Mtp),
-                        0,
-                        wired_limit,
-                        false,
-                    )
-                } else if deepseek41 {
-                    vesperforge::text::TextModel::load_deepseek41_admitted(
-                        &self.checkpoint,
-                        streams,
-                        self.deepseek41_dspark,
-                        self.checkpoint_bytes,
-                        false,
-                    )
-                } else {
-                    load.load_served_with_options(
-                        &self.checkpoint,
-                        streams,
-                        &self.convert_options,
-                        vesperforge::text::TextLoadOptions {
-                            policy_cap_bytes: self.draft_head_cap_bytes(planned_wired.or(wired_limit)),
-                        },
-                    )
-                };
-                match result {
-                    Ok(model) => return Ok((load, model)),
-                    Err(error) => match if deepseek41
-                        || checkpoint.bailing
-                        || checkpoint.inkling2
-                        || checkpoint.ernie55
-                    {
-                        None
-                    } else {
-                        load.degrade()
-                    } {
-                        Some(next) => {
-                            eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
-                            load = next;
-                        }
-                        None => {
-                            eprintln!("Checkpoint initialization failed: {error}");
-                            return Err(unavailable());
-                        }
+        let mut slot = TextLoadSlot(Some(slot));
+        let mut load = policy.load;
+        let model = loop {
+            let with_mtp = matches!(load, load_policy::ModelLoad::Mtp);
+            let mut loading = if checkpoint.ernie55 {
+                TextModel::load_ernie55_admitted_steps(
+                    &self.checkpoint,
+                    streams,
+                    with_mtp,
+                    wired_limit,
+                )
+            } else if checkpoint.inkling2 {
+                TextModel::load_inkling2_admitted_steps(
+                    &self.checkpoint,
+                    streams,
+                    self.inkling2_mtp == Some(true),
+                    wired_limit,
+                )
+            } else if checkpoint.bailing {
+                TextModel::load_bailing_admitted_steps(
+                    &self.checkpoint,
+                    streams,
+                    with_mtp,
+                    wired_limit,
+                )
+            } else if deepseek41 {
+                TextModel::load_deepseek41_admitted_steps(
+                    &self.checkpoint,
+                    streams,
+                    self.deepseek41_dspark,
+                    self.checkpoint_bytes,
+                )
+            } else {
+                TextModel::load_served_steps(
+                    &self.checkpoint,
+                    streams,
+                    load,
+                    &self.convert_options,
+                    vesperforge::text::TextLoadOptions {
+                        policy_cap_bytes: self.draft_head_cap_bytes(planned_wired.or(wired_limit)),
                     },
-                }
+                )
+            };
+            match std::future::poll_fn(|_| loading.step()).await {
+                Ok(model) => break model,
+                Err(error) => match if deepseek41
+                    || checkpoint.bailing
+                    || checkpoint.inkling2
+                    || checkpoint.ernie55
+                {
+                    None
+                } else {
+                    load.degrade()
+                } {
+                    Some(next) => {
+                        eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
+                        load = next;
+                    }
+                    None => {
+                        eprintln!("Checkpoint initialization failed: {error}");
+                        return Err(unavailable());
+                    }
+                },
             }
-        })()
-        .map_err(|err| {
-            let _ = arbiter.complete_unload_barrier(slot);
-            err
-        })?;
+        };
+        let loaded_tier = load;
         match model.flash_moe_routes() {
             Ok(Some(routes)) => eprintln!("Flash MoE {routes}"),
             Ok(None) => {}
@@ -963,7 +1026,6 @@ impl NativeText {
             || model.max_context() as u64 != self.model.max_position_embeddings)
         {
             drop(model);
-            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
         }
         if checkpoint.ernie55 && (resident > self.checkpoint_bytes
@@ -971,7 +1033,6 @@ impl NativeText {
             || model.vocab_size() != self.vocab_size)
         {
             drop(model);
-            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "ERNIE 5.5 checkpoint changed during startup"));
         }
         if checkpoint.inkling2 && (resident > self.checkpoint_bytes
@@ -979,12 +1040,11 @@ impl NativeText {
             || model.vocab_size() != self.vocab_size)
         {
             drop(model);
-            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Inkling 2 checkpoint changed during startup"));
         }
         if arbiter
             .update_slot(
-                slot,
+                slot.0.unwrap(),
                 vesperforge::governor::WiredDemand {
                     resident_wired_bytes: wired_resident,
                     target_wired_bytes: actual_wired,
@@ -994,7 +1054,6 @@ impl NativeText {
             .is_err()
         {
             drop(model);
-            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
         }
         // Snapshots name the weights by the files this model loaded, never by the paths.
@@ -1002,7 +1061,6 @@ impl NativeText {
             if let Err(error) = model.fingerprint_source_weights(self.digest_cache.as_deref()) {
                 eprintln!("Checkpoint weights changed during startup: {error}");
                 drop(model);
-                let _ = arbiter.complete_unload_barrier(slot);
                 return Err(unavailable());
             }
         }
@@ -1023,7 +1081,7 @@ impl NativeText {
         };
         Ok(Box::new(ArbiterDevice {
             inner: Some(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))),
-            slot: Some(slot),
+            slot: slot.0.take(),
             loaded: Arc::clone(&self.loaded),
             generation,
         }))
@@ -1298,6 +1356,10 @@ impl TextEngineBackend for NativeText {
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        self.prepare_retained(&request)
+    }
+
+    fn prepare_retained(&self, request: &TextRequest) -> Result<PreparedText> {
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
@@ -1338,7 +1400,7 @@ impl TextEngineBackend for NativeText {
             };
 
         let count = ids.len() as u64;
-        let context = request.model.max_position_embeddings;
+        let context = self.model.max_position_embeddings;
         let limit = if request.generate {
             request
                 .sampling
@@ -1476,7 +1538,7 @@ impl TextEngineBackend for NativeText {
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
             mask: constraint.as_ref().map(Constraint::mask),
-            spec: request.sampling,
+            spec: request.sampling.clone(),
         };
         let chat = self.chat.clone();
         let decoder = Decoder::new(chat.clone(), |chat| {
@@ -1499,12 +1561,13 @@ impl TextEngineBackend for NativeText {
             },
             budget,
             run: Box::new(NativeRun {
+                revision: self.revision,
                 chat,
                 decoder,
                 parser,
                 constraint,
                 stop_rules,
-                id: request.id,
+                id: request.id.clone(),
                 input_tokens: count,
                 cached_tokens: 0,
                 tip: None,
@@ -1660,6 +1723,18 @@ impl Device for OwnedDevice {
     }
 }
 
+// Drop after the partially loaded model so the unload barrier returns its memory.
+struct TextLoadSlot(Option<vesperforge::governor::WiredSlotId>);
+
+impl Drop for TextLoadSlot {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            let _ =
+                vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
+    }
+}
+
 struct ArbiterDevice {
     inner: Option<OwnedDevice>,
     slot: Option<vesperforge::governor::WiredSlotId>,
@@ -1774,6 +1849,7 @@ self_cell::self_cell! {
 /// The protocol state of one text response: stop rules, the output grammar, the dialect
 /// parser and the detokenizer.
 struct NativeRun {
+    revision: u64,
     chat: Arc<tokenizer::Chat>,
     decoder: Decoder,
     parser: Option<StreamParser>,
@@ -1832,6 +1908,10 @@ impl NativeRun {
 }
 
 impl TextRun for NativeRun {
+    fn checkpoint_revision(&self) -> Option<u64> {
+        Some(self.revision)
+    }
+
     fn start(&mut self, opened: Opened, token: u32) -> Result<TextStep> {
         self.cached_tokens = opened.cached_tokens as u64;
         self.tip = self.tip.or(opened.tip);
@@ -2010,6 +2090,15 @@ impl crate::coordinator::ModelLoader for NativeModelLoader {
         }
     }
 
+    fn refresh_spec(&self, spec: &mut ModelSpec, budget: &DualGateBudget) -> Result<()> {
+        if spec.kind == ModelKind::Text
+            && let Some(text) = &self.text
+        {
+            text.refresh_spec(spec, budget)?;
+        }
+        Ok(())
+    }
+
     fn sync_spec(&self, spec: &ModelSpec) {
         if let Some(images) = &self.images {
             images.sync_spec(spec);
@@ -2094,6 +2183,12 @@ impl NativeImages {
                 .map_err(|_| unavailable())?;
             if let Some(dir) = &entry.config.lora_dir {
                 entry.config.lora_dir = Some(dir.canonicalize().map_err(|_| unavailable())?);
+            }
+            if !entry.config.tokenizer.is_file() {
+                return Err(Fault::new(
+                    "invalid_config",
+                    format!("MOSS model `{id}` requires a tokenizer.json file"),
+                ));
             }
             let tokenizer =
                 Tokenizer::from_file(&entry.config.tokenizer).map_err(|_| unavailable())?;
@@ -3762,6 +3857,7 @@ async fn responses_reject_streamed_tool_arguments_cut_off_by_eos() {
             Box::new(move |id| stream.step(id))
         });
         let mut run = NativeRun {
+            revision: 0,
             chat: chat.clone(),
             decoder,
             parser: Some(parser()),
@@ -4003,6 +4099,7 @@ mod gguf_tests {
             Box::new(move |id| stream.step(id))
         });
         let mut run = NativeRun {
+            revision: 0,
             chat: model.chat.clone(),
             decoder,
             parser: None,

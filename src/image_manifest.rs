@@ -173,13 +173,100 @@ fn sorted_dir_entries(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
+pub struct MossWeightPaths {
+    pub transformer: PathBuf,
+    pub text_encoder: PathBuf,
+    pub vae: PathBuf,
+}
+
+/// Resolve the CLI and server MOSS weight paths using the same layout.
+pub fn resolve_moss_weight_paths(
+    root: &Path,
+    transformer: Option<PathBuf>,
+    text_encoder: Option<PathBuf>,
+    vae: Option<PathBuf>,
+) -> MossWeightPaths {
+    MossWeightPaths {
+        transformer: transformer
+            .map(|path| moss_override(root, path))
+            .unwrap_or_else(|| {
+                moss_component(
+                    root,
+                    &[
+                        "DiffusionModels/moss_image_sft_bf16.safetensors",
+                        "diffusion_models/moss_image_sft_bf16.safetensors",
+                        "transformer/model.safetensors",
+                    ],
+                )
+            }),
+        text_encoder: text_encoder
+            .map(|path| moss_override(root, path))
+            .unwrap_or_else(|| {
+                moss_component(
+                    root,
+                    &[
+                        "TextEncoders/qwen3.5_9b_bf16.safetensors",
+                        "text_encoders/qwen3.5_9b_bf16.safetensors",
+                        "text_encoder/model.safetensors",
+                    ],
+                )
+            }),
+        vae: vae
+            .map(|path| moss_override(root, path))
+            .unwrap_or_else(|| {
+                moss_component(
+                    root,
+                    &[
+                        "VAE/flux2-vae.safetensors",
+                        "VAE/flux2-vae_small.safetensors",
+                        "vae/diffusion_pytorch_model.safetensors",
+                        "vae/flux2-vae.safetensors",
+                        "vae/model.safetensors",
+                    ],
+                )
+            }),
+    }
+}
+
+/// Resolve a MOSS tokenizer to its JSON file, including explicit directory overrides.
+pub fn resolve_moss_tokenizer_path(explicit: Option<PathBuf>, root: &Path) -> PathBuf {
+    match explicit.map(|path| moss_override(root, path)) {
+        Some(path) if path.is_dir() => path.join("tokenizer.json"),
+        Some(path) => path,
+        None => moss_component(
+            root,
+            &[
+                "DiffusionModels/MOSS-Image-SFT/tokenizer/tokenizer.json",
+                "diffusion_models/MOSS-Image-SFT/tokenizer/tokenizer.json",
+                "tokenizer.json",
+                "tokenizer/tokenizer.json",
+            ],
+        ),
+    }
+}
+
+fn moss_override(root: &Path, path: PathBuf) -> PathBuf {
+    if path.is_relative() && !path.exists() {
+        root.join(path)
+    } else {
+        path
+    }
+}
+
+fn moss_component(root: &Path, candidates: &[&str]) -> PathBuf {
+    candidates
+        .iter()
+        .map(|path| root.join(path))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| root.join(candidates[0]))
+}
+
 fn has_moss_layout(root: &Path) -> bool {
-    let diffusion_dir = root.join("DiffusionModels");
-    if diffusion_dir.is_dir()
-        && sorted_dir_entries(&diffusion_dir)
+    if ["DiffusionModels", "diffusion_models"].iter().any(|dir| {
+        sorted_dir_entries(&root.join(dir))
             .iter()
             .any(|path| is_moss_weight_path(path))
-    {
+    }) {
         return true;
     }
     sorted_dir_entries(root).iter().any(|path| {
