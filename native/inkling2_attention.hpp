@@ -7,6 +7,8 @@
 // - No-RoPE hidden-state-conditioned rel_logits + per-token sink attention
 //   for 1040-slot SWA rings and 4096-row paged global KV pools (remote pages skip rel_logits)
 
+#include "inkling2_attn_decode.hpp"
+#include "inkling2_attn_prefill.hpp"
 #include "inkling2_load.hpp"
 #include "metal_kernel.hpp"
 
@@ -137,7 +139,7 @@ inline Array next_sconv_state(const Array& state, const Array& x) {
     const int c = x.shape(1);
     Array x_bf16 = x.dtype() == mx::bfloat16 ? x : mx::astype(x, mx::bfloat16);
     if (t >= hist) {
-        return mx::slice(x_bf16, {t - hist, 0}, {t, c});
+        return mx::contiguous(mx::slice(x_bf16, {t - hist, 0}, {t, c}));
     }
     Array keep = mx::slice(state, {t, 0}, {hist, c});
     return mx::concatenate({keep, x_bf16}, 0);
@@ -266,344 +268,59 @@ inline Array apply_l2_clip(const Array& x, const std::optional<Array>& scale,
     return mx::astype(out, mx::bfloat16);
 }
 
-// SWA-1040 ring attention kernel with GQA shared KV loads, inline rel_logits dot product,
-// and per-token sink logit initialized directly into online softmax state.
+// SWA-1040 ring attention dispatch:
+// - q_len > (exact_lanes ? 16 : 8) and HEAD_DIM = 128: tiled FlashAttention prefill
+// - otherwise: 1-SG zero-barrier 3-GQA-head Split-K decode/verify kernel
 inline Array inkling2_swa_attention_metal(const Array& q, const Array& r, const Array& sink,
                                           const Array& rel_proj_t, const SwaRingKvCache& ring,
                                           int start_pos, int window_size, int rel_extent,
-                                          int head_dim, int d_rel) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_inkling2_swa_attn",
-        {"q", "r", "sink", "rel_proj_t", "k_ring", "v_ring", "params"},
-        {"out"},
-        R"metal(
-        constexpr int ELEMS = HEAD_DIM / 32;
-        const int t_len = params[0];
-        const int num_q_heads = params[1];
-        const int num_kv_heads = params[2];
-        const int start_pos = params[3];
-        const int window_size = params[4];
-        const int ring_cap = params[5];
-        const int rel_extent = params[6];
-
-        const int lid = int(thread_index_in_simdgroup);
-        const int sg_id = int(simdgroup_index_in_threadgroup);
-        const int kv_h = int(threadgroup_position_in_grid.y);
-        const int qi = int(threadgroup_position_in_grid.z);
-        if (qi >= t_len || kv_h >= num_kv_heads) return;
-
-        const int h_q = kv_h * GQA_RATIO + sg_id;
-        const int p_q = start_pos + qi;
-        const int k_begin = max(0, p_q - window_size + 1);
-        const int k_end = p_q;
-
-        float q_reg[ELEMS];
-        const device bfloat16_t* q_ptr = q + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
-        #pragma unroll
-        for (int e = 0; e < ELEMS; ++e) {
-            q_reg[e] = float(q_ptr[lid + e * 32]);
-        }
-
-        float r_reg[D_REL];
-        const device bfloat16_t* r_ptr = r + (size_t(qi) * num_q_heads + h_q) * D_REL;
-        #pragma unroll
-        for (int m = 0; m < D_REL; ++m) {
-            r_reg[m] = float(r_ptr[m]);
-        }
-
-        const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
-        float m_run = float(sink[size_t(qi) * num_q_heads + h_q]);
-        float l_run = 1.0f;
-        float acc[ELEMS];
-        #pragma unroll
-        for (int e = 0; e < ELEMS; ++e) {
-            acc[e] = 0.0f;
-        }
-
-        threadgroup float tg_k[HEAD_DIM];
-        threadgroup float tg_v[HEAD_DIM];
-
-        for (int p_k = k_begin; p_k <= k_end; ++p_k) {
-            const int slot = p_k % ring_cap;
-            if (sg_id == 0) {
-                const size_t kv_off = (size_t(slot) * num_kv_heads + kv_h) * HEAD_DIM;
-                #pragma unroll
-                for (int e = 0; e < ELEMS; ++e) {
-                    const int d_idx = lid + e * 32;
-                    tg_k[d_idx] = float(k_ring[kv_off + d_idx]);
-                    tg_v[d_idx] = float(v_ring[kv_off + d_idx]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float qk = 0.0f;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                qk += q_reg[e] * tg_k[lid + e * 32];
-            }
-            qk = simd_sum(qk) * inv_sqrt_d;
-
-            const int dist = p_q - p_k;
-            if (dist >= 0 && dist < rel_extent) {
-                const device bfloat16_t* rp = rel_proj_t + size_t(dist) * D_REL;
-                float bias = 0.0f;
-                #pragma unroll
-                for (int m = 0; m < D_REL; ++m) {
-                    bias += r_reg[m] * float(rp[m]);
-                }
-                qk += bias;
-            }
-
-            const float m_new = max(m_run, qk);
-            const float alpha = exp(m_run - m_new);
-            const float p_w = exp(qk - m_new);
-            l_run = l_run * alpha + p_w;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                acc[e] = acc[e] * alpha + p_w * tg_v[lid + e * 32];
-            }
-            m_run = m_new;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        const float inv_l = 1.0f / l_run;
-        device bfloat16_t* out_ptr = out + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
-        #pragma unroll
-        for (int e = 0; e < ELEMS; ++e) {
-            out_ptr[lid + e * 32] = bfloat16_t(acc[e] * inv_l);
-        }
-        )metal",
-        "", true);
-
+                                          int head_dim, int d_rel, bool exact_lanes = false) {
     const int t_len = q.shape(0);
-    const int num_q_heads = q.shape(1);
-    const int num_kv_heads = ring.num_kv_heads();
-    const int gqa_ratio = num_q_heads / num_kv_heads;
-    const int32_t params_buf[] = {
-        t_len, num_q_heads, num_kv_heads, start_pos, window_size, ring.ring_capacity(), rel_extent
-    };
-    Array params(params_buf, {7}, mx::int32);
-    return kernel(
-        {q, r, sink, rel_proj_t, ring.raw_k(), ring.raw_v(), params},
-        {{t_len, num_q_heads, head_dim}}, {mx::bfloat16},
-        {32, gqa_ratio * num_kv_heads, t_len}, {32, gqa_ratio, 1},
-        {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}},
-        std::nullopt, false, {})[0];
+    const int flash_threshold = exact_lanes ? 16 : 8;
+    if (t_len > flash_threshold && inkling2_prefill_flash_supported(head_dim, d_rel)) {
+        return inkling2_swa_attention_prefill(
+            q, r, sink, rel_proj_t, ring, start_pos, window_size, rel_extent, d_rel);
+    }
+    return inkling2_swa_attention_decode(
+        q, r, sink, rel_proj_t, ring, start_pos, window_size, rel_extent, head_dim, d_rel);
 }
 
-// Single-page step of global paged attention.
-// Remote pages (page_end - 1 <= start_pos - rel_extent) pass HAS_REL_BIAS=false
-// and skip reading r / rel_proj_t completely.
-// Carrying FP32 (m, l, acc) across pages preserves exact chronological reduction order.
-inline std::vector<Array> inkling2_global_page_step_metal(
-    const Array& q, const Array& r, const Array& sink, const Array& rel_proj_t,
-    const Array& k_page, const Array& v_page,
-    const Array& m_in, const Array& l_in, const Array& acc_in,
-    int start_pos, int page_start, int valid_rows, int rel_extent,
-    int head_dim, int d_rel, bool first_page, bool has_rel_bias, bool finalize) {
-    static const auto kernel = vf::metal_kernel(
-        "vf_inkling2_global_page_step",
-        {"q", "r", "sink", "rel_proj_t", "k_page", "v_page", "m_in", "l_in", "acc_in", "params"},
-        {"m_out", "l_out", "acc_out", "out_bf16"},
-        R"metal(
-        constexpr int ELEMS = HEAD_DIM / 32;
-        const int t_len = params[0];
-        const int num_q_heads = params[1];
-        const int num_kv_heads = params[2];
-        const int start_pos = params[3];
-        const int page_start = params[4];
-        const int valid_rows = params[5];
-        const int rel_extent = params[6];
-
-        const int lid = int(thread_index_in_simdgroup);
-        const int sg_id = int(simdgroup_index_in_threadgroup);
-        const int kv_h = int(threadgroup_position_in_grid.y);
-        const int qi = int(threadgroup_position_in_grid.z);
-        if (qi >= t_len || kv_h >= num_kv_heads) return;
-
-        const int h_q = kv_h * GQA_RATIO + sg_id;
-        const int p_q = start_pos + qi;
-        const int max_local = min(valid_rows - 1, p_q - page_start);
-
-        float q_reg[ELEMS];
-        const device bfloat16_t* q_ptr = q + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
-        #pragma unroll
-        for (int e = 0; e < ELEMS; ++e) {
-            q_reg[e] = float(q_ptr[lid + e * 32]);
-        }
-
-        float r_reg[D_REL];
-        if constexpr (HAS_REL_BIAS) {
-            const device bfloat16_t* r_ptr = r + (size_t(qi) * num_q_heads + h_q) * D_REL;
-            #pragma unroll
-            for (int m = 0; m < D_REL; ++m) {
-                r_reg[m] = float(r_ptr[m]);
-            }
-        }
-
-        const size_t qh_idx = size_t(qi) * num_q_heads + h_q;
-        float m_run;
-        float l_run;
-        float acc[ELEMS];
-        if constexpr (FIRST_PAGE) {
-            m_run = float(sink[qh_idx]);
-            l_run = 1.0f;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                acc[e] = 0.0f;
-            }
-        } else {
-            m_run = m_in[qh_idx];
-            l_run = l_in[qh_idx];
-            const size_t acc_base = qh_idx * HEAD_DIM;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                acc[e] = acc_in[acc_base + lid + e * 32];
-            }
-        }
-
-        const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
-        threadgroup float tg_k[HEAD_DIM];
-        threadgroup float tg_v[HEAD_DIM];
-
-        for (int local_k = 0; local_k <= max_local; ++local_k) {
-            if (sg_id == 0) {
-                const size_t kv_off = (size_t(local_k) * num_kv_heads + kv_h) * HEAD_DIM;
-                #pragma unroll
-                for (int e = 0; e < ELEMS; ++e) {
-                    const int d_idx = lid + e * 32;
-                    tg_k[d_idx] = float(k_page[kv_off + d_idx]);
-                    tg_v[d_idx] = float(v_page[kv_off + d_idx]);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            float qk = 0.0f;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                qk += q_reg[e] * tg_k[lid + e * 32];
-            }
-            qk = simd_sum(qk) * inv_sqrt_d;
-
-            if constexpr (HAS_REL_BIAS) {
-                const int p_k = page_start + local_k;
-                const int dist = p_q - p_k;
-                if (dist >= 0 && dist < rel_extent) {
-                    const device bfloat16_t* rp = rel_proj_t + size_t(dist) * D_REL;
-                    float bias = 0.0f;
-                    #pragma unroll
-                    for (int m = 0; m < D_REL; ++m) {
-                        bias += r_reg[m] * float(rp[m]);
-                    }
-                    qk += bias;
-                }
-            }
-
-            const float m_new = max(m_run, qk);
-            const float alpha = exp(m_run - m_new);
-            const float p_w = exp(qk - m_new);
-            l_run = l_run * alpha + p_w;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                acc[e] = acc[e] * alpha + p_w * tg_v[lid + e * 32];
-            }
-            m_run = m_new;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        if constexpr (FINALIZE) {
-            const float inv_l = 1.0f / l_run;
-            device bfloat16_t* out_ptr = out_bf16 + qh_idx * HEAD_DIM;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                out_ptr[lid + e * 32] = bfloat16_t(acc[e] * inv_l);
-            }
-        } else {
-            if (lid == 0) {
-                m_out[qh_idx] = m_run;
-                l_out[qh_idx] = l_run;
-            }
-            device float* acc_ptr = acc_out + qh_idx * HEAD_DIM;
-            #pragma unroll
-            for (int e = 0; e < ELEMS; ++e) {
-                acc_ptr[lid + e * 32] = acc[e];
-            }
-        }
-        )metal",
-        "", true);
-
+// Linear SWA attention dispatch over contiguous [hist + chunk, num_kv, head_dim] buffers
+// starting at lin_base_pos (avoids overwriting ring history when chunk_len > ring_slack).
+inline Array inkling2_swa_attention_linear(const Array& q, const Array& r, const Array& sink,
+                                           const Array& rel_proj_t,
+                                           const Array& k_lin, const Array& v_lin,
+                                           int start_pos, int lin_base_pos,
+                                           int window_size, int rel_extent,
+                                           int head_dim, int d_rel, bool exact_lanes = false) {
     const int t_len = q.shape(0);
-    const int num_q_heads = q.shape(1);
-    const int num_kv_heads = k_page.shape(1);
-    const int gqa_ratio = num_q_heads / num_kv_heads;
-    const int32_t params_buf[] = {
-        t_len, num_q_heads, num_kv_heads, start_pos, page_start, valid_rows, rel_extent
-    };
-    Array params(params_buf, {7}, mx::int32);
-    const mx::Shape state_ml = finalize ? mx::Shape{1} : mx::Shape{t_len, num_q_heads};
-    const mx::Shape state_acc = finalize ? mx::Shape{1} : mx::Shape{t_len, num_q_heads, head_dim};
-    const mx::Shape out_shape = finalize ? mx::Shape{t_len, num_q_heads, head_dim} : mx::Shape{1};
-    return kernel(
-        {q, r, sink, rel_proj_t, k_page, v_page, m_in, l_in, acc_in, params},
-        {state_ml, state_ml, state_acc, out_shape},
-        {mx::float32, mx::float32, mx::float32, mx::bfloat16},
-        {32, gqa_ratio * num_kv_heads, t_len}, {32, gqa_ratio, 1},
-        {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
-         {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", has_rel_bias}, {"FINALIZE", finalize}},
-        std::nullopt, false, {});
+    const int flash_threshold = exact_lanes ? 16 : 8;
+    if (t_len > flash_threshold && inkling2_prefill_flash_supported(head_dim, d_rel)) {
+        return inkling2_swa_attention_linear_prefill(
+            q, r, sink, rel_proj_t, k_lin, v_lin,
+            start_pos, lin_base_pos, window_size, rel_extent, d_rel);
+    }
+    return inkling2_swa_attention_linear_decode(
+        q, r, sink, rel_proj_t, k_lin, v_lin,
+        start_pos, lin_base_pos, window_size, rel_extent, head_dim, d_rel);
 }
 
-// Global-1M paged attention driver with remote/near page split and pipelined async_eval/eval.
+// Global-4096 paged attention dispatch:
+// - q_len > (exact_lanes ? 16 : 8) and HEAD_DIM = 128: tiled FlashAttention prefill
+//   (remote pages skip rel_logits, pipelined async_eval/eval when t_len >= 256)
+// - otherwise: 1-SG zero-barrier 2-pass Split-K decode/verify kernel
 inline Array inkling2_global_attention_paged(const Array& q, const Array& r, const Array& sink,
                                              const Array& rel_proj_t, const PagedKvPool& pool,
                                              int start_pos, int total_len, int rel_extent,
-                                             int head_dim, int d_rel) {
+                                             int head_dim, int d_rel, bool exact_lanes = false) {
     const int t_len = q.shape(0);
-    const int max_q_pos = start_pos + t_len - 1;
-    const int page_rows = pool.page_rows();
-    const int active_pages = (std::min(total_len, max_q_pos + 1) + page_rows - 1) / page_rows;
-
-    Array dummy_f32 = mx::zeros({1}, mx::float32);
-    Array m_cur = dummy_f32;
-    Array l_cur = dummy_f32;
-    Array acc_cur = dummy_f32;
-    std::vector<Array> prev_eval;
-
-    for (int p = 0; p < active_pages; ++p) {
-        const int page_start = p * page_rows;
-        const int valid_rows = pool.page_valid_rows(static_cast<size_t>(p), total_len);
-        const int page_end = page_start + valid_rows - 1;
-        const bool first_page = (p == 0);
-        const bool last_page = (p + 1 == active_pages);
-        // Remote page: every key in this page is at distance >= rel_extent from every query.
-        const bool is_remote = (page_end <= start_pos - rel_extent);
-        const auto& raw = pool.raw_page(static_cast<size_t>(p));
-
-        auto outs = inkling2_global_page_step_metal(
-            q, r, sink, rel_proj_t, raw.k, raw.v,
-            m_cur, l_cur, acc_cur,
-            start_pos, page_start, valid_rows, rel_extent,
-            head_dim, d_rel, first_page, !is_remote, last_page);
-
-        if (last_page) {
-            if (!prev_eval.empty()) {
-                mx::eval(prev_eval);
-            }
-            return outs[3];
-        }
-        m_cur = outs[0];
-        l_cur = outs[1];
-        acc_cur = outs[2];
-        if (t_len > 1 && active_pages > 1) {
-            std::vector<Array> cur_eval = {m_cur, l_cur, acc_cur};
-            mx::async_eval(cur_eval);
-            if (!prev_eval.empty()) {
-                mx::eval(prev_eval);
-            }
-            prev_eval = std::move(cur_eval);
-        }
+    const int flash_threshold = exact_lanes ? 16 : 8;
+    if (t_len > flash_threshold && inkling2_prefill_flash_supported(head_dim, d_rel)) {
+        return inkling2_global_attention_prefill(
+            q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, d_rel);
     }
-    return mx::zeros({t_len, q.shape(1), head_dim}, mx::bfloat16);
+    return inkling2_global_attention_decode(
+        q, r, sink, rel_proj_t, pool, start_pos, total_len, rel_extent, head_dim, d_rel);
 }
 
 // Complete Inkling-2 attention layer forward (shared across single-lane prefill and verify).
@@ -659,14 +376,33 @@ inline Array inkling2_attention_forward(const Array& h_q, const Array& h_k, cons
     Array r = apply_l2_clip(mx::reshape(r_flat, {t_len, num_q, cfg.d_rel}),
                             w.rel_l2_clip_scale, cfg.rel_l2_clip_threshold, tau, cfg.rms_norm_eps);
 
-    kv_slot.append(k, v);
-    const int total_len = start_pos + t_len;
-
-    Array attn_out = is_global
-        ? inkling2_global_attention_paged(q, r, sink, w.rel_logits_proj_t, kv_slot.global_pool,
-                                          start_pos, total_len, cfg.rel_extent, hd, cfg.d_rel)
-        : inkling2_swa_attention_metal(q, r, sink, w.rel_logits_proj_t, kv_slot.swa_ring,
-                                       start_pos, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
+    Array attn_out(0.0f);
+    if (!is_global && t_len > kv_slot.swa_ring.slack()) {
+        Array k_lin = k;
+        Array v_lin = v;
+        int lin_base_pos = start_pos;
+        if (start_pos > 0) {
+            auto [hk, hv] = kv_slot.swa_ring.read_window(start_pos);
+            lin_base_pos = start_pos - hk.shape(0);
+            k_lin = mx::concatenate({hk, k}, 0);
+            v_lin = mx::concatenate({hv, v}, 0);
+        }
+        attn_out = inkling2_swa_attention_linear(
+            q, r, sink, w.rel_logits_proj_t, k_lin, v_lin,
+            start_pos, lin_base_pos, cfg.sliding_window_size, cfg.rel_extent,
+            hd, cfg.d_rel, exact_lanes);
+        kv_slot.append(k, v);
+    } else {
+        kv_slot.append(k, v);
+        const int total_len = start_pos + t_len;
+        attn_out = is_global
+            ? inkling2_global_attention_paged(q, r, sink, w.rel_logits_proj_t, kv_slot.global_pool,
+                                              start_pos, total_len, cfg.rel_extent, hd, cfg.d_rel,
+                                              exact_lanes)
+            : inkling2_swa_attention_metal(q, r, sink, w.rel_logits_proj_t, kv_slot.swa_ring,
+                                           start_pos, cfg.sliding_window_size, cfg.rel_extent,
+                                           hd, cfg.d_rel, exact_lanes);
+    }
 
     Array o_flat = mx::reshape(attn_out, {t_len, num_q * hd});
     Array gated = mx::astype(

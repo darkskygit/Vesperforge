@@ -1073,6 +1073,45 @@ void test_turn_savepoint_restores_swa_after_wrap() {
     std::cout << "PASS: turn_savepoint_restores_swa_after_wrap\n";
 }
 
+// 12. Chunked prefill exceeding SWA ring slack (16 + 16 > slack=8, ring_cap=24)
+//     must match token-by-token decode at 0 ULP (no future-token overwrite).
+void test_chunked_prefill_exceeding_swa_slack_matches_decode() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.swa_ring_slack = 8;  // ring_cap = 24; 16-token chunks exceed slack and wrap ring_cap.
+    const Inkling2Model model = build_synthetic_model(cfg, 1212);
+    std::vector<int32_t> tokens(32);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<int32_t>((i * 17 + 5) % cfg.unpadded_vocab_size);
+    }
+
+    Inkling2Session sess_chunked(cfg);
+    Array c1 = forward_prefill(
+        model, sess_chunked, std::span<const int32_t>(tokens.data(), 16), vf::precision::exact, true);
+    Array c2 = forward_prefill(
+        model, sess_chunked, std::span<const int32_t>(tokens.data() + 16, 16), vf::precision::exact, true);
+    Array logits_chunked = mx::concatenate({c1, c2}, 0);
+
+    Inkling2Session sess_decode(cfg);
+    std::vector<Array> dec_rows;
+    dec_rows.reserve(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        std::vector<Inkling2Session*> sv = {&sess_decode};
+        dec_rows.push_back(forward_decode_batch(
+            model, sv, std::span<const int32_t>(&tokens[i], 1), vf::precision::exact));
+    }
+    Array logits_decode = mx::concatenate(dec_rows, 0);
+
+    check(bits_equal(logits_chunked, logits_decode),
+          "Chunked prefill exceeding SWA ring slack must match token-by-token decode at 0 ULP");
+    const int32_t next_tok = 41;
+    std::vector<Inkling2Session*> sc = {&sess_chunked};
+    std::vector<Inkling2Session*> sd = {&sess_decode};
+    check(bits_equal(forward_decode_batch(model, sc, {&next_tok, 1}, vf::precision::exact),
+                     forward_decode_batch(model, sd, {&next_tok, 1}, vf::precision::exact)),
+          "Next-token logits after chunked SWA wraparound prefill must match decode at 0 ULP");
+    std::cout << "PASS: chunked_prefill_exceeding_swa_slack_matches_decode\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1088,6 +1127,7 @@ int main() {
     test_verify_retains_exact_prefix_across_ring_and_page_boundaries();
     test_rejects_tokens_outside_unpadded_vocab();
     test_turn_savepoint_restores_swa_after_wrap();
+    test_chunked_prefill_exceeding_swa_slack_matches_decode();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

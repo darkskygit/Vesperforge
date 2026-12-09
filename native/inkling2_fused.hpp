@@ -1,0 +1,252 @@
+#pragma once
+
+#include "inkling2_attention.hpp"
+
+#include <array>
+#include <span>
+
+namespace vf::inkling2 {
+
+// Describe columns of a contiguous projection without making a strided MLX input.
+struct ProjectionSlice {
+    Array source;
+    int offset;
+    int width;
+
+    ProjectionSlice(const Array& array) : ProjectionSlice(array, 0, array.shape(1)) {}
+    ProjectionSlice(const Array& array, int offset, int width) : source(array), offset(offset), width(width) {}
+
+    int stride() const { return source.shape(1); }
+
+    Array view() const {
+        if (offset == 0 && width == stride()) return source;
+        return mx::slice(source, {0, offset}, {source.shape(0), offset + width});
+    }
+};
+
+inline Array rms_norm_v2(const Array& x, const Array& weight, float eps) {
+    return mx::astype(mx::fast::rms_norm(x, weight, eps), mx::bfloat16);
+}
+
+inline Array block_attn_res_metal(std::span<const Array> blocks, const Array& query, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_block_attn_res", {"b0", "b1", "b2", "b3", "b4", "b5", "q", "params", "eps"},
+        {"out"}, R"metal(
+        const int d = params[0];
+        const int nq = params[1];
+        const int row = int(threadgroup_position_in_grid.x);
+        const int qi = int(threadgroup_position_in_grid.y);
+        const int lid = int(thread_index_in_simdgroup);
+        const device float* states[6] = {b0, b1, b2, b3, b4, b5};
+        const device float* query = q + qi * d;
+        float inv[M];
+        float score[M];
+        float peak = -INFINITY;
+        #pragma unroll
+        for (int i = 0; i < M; ++i) {
+            const device float* src = states[i] + size_t(row) * d;
+            float sq = 0.0f;
+            float dotp = 0.0f;
+            for (int k = lid; k < d; k += 32) {
+                const float a = src[k];
+                sq += a * a;
+                if constexpr (M > 1) dotp += a * query[k];
+            }
+            inv[i] = rsqrt(simd_sum(sq) / float(d) + eps[0]);
+            if constexpr (M > 1) {
+                score[i] = simd_sum(dotp) * inv[i] * rsqrt(float(d));
+                peak = max(peak, score[i]);
+            }
+        }
+        if constexpr (M > 1) {
+            float norm = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < M; ++i) {
+                score[i] = exp(score[i] - peak);
+                norm += score[i];
+            }
+            #pragma unroll
+            for (int i = 0; i < M; ++i) score[i] /= norm;
+        } else {
+            score[0] = 1.0f;
+        }
+        for (int k = lid; k < d; k += 32) {
+            float val = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < M; ++i) val += score[i] * (states[i][size_t(row) * d + k] * inv[i]);
+            out[(size_t(row) * nq + qi) * d + k] = val;
+        }
+        )metal", "", true);
+    if (blocks.empty() || blocks.size() > 6) throw std::invalid_argument("invalid Inkling 2 residual block count");
+    const int m = static_cast<int>(blocks.size());
+    const int rows = blocks.front().shape(0);
+    const int d = blocks.front().shape(1);
+    const bool single = query.ndim() == 1;
+    const int nq = single ? 1 : query.shape(0);
+    std::vector<Array> args;
+    args.reserve(9);
+    for (int i = 0; i < 6; ++i) {
+        const auto& block = blocks[i < m ? i : 0];
+        args.push_back(block.dtype() == mx::float32 ? block : mx::astype(block, mx::float32));
+    }
+    args.push_back(query.dtype() == mx::float32 ? query : mx::astype(query, mx::float32));
+    const int32_t dims_data[] = {d, nq};
+    args.emplace_back(dims_data, mx::Shape{2}, mx::int32);
+    args.emplace_back(&eps, mx::Shape{1}, mx::float32);
+    const mx::Shape shape = single ? mx::Shape{rows, d} : mx::Shape{rows, nq, d};
+    return kernel(args, {shape}, {mx::float32}, {rows * 32, nq, 1}, {32, 1, 1},
+                  {{"M", m}}, std::nullopt, false, {})[0];
+}
+
+inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionSlice& k,
+                                     const ProjectionSlice& v, const ProjectionSlice& r,
+                                     const ProjectionSlice& sink, const Array& q_scale, const Array& r_scale,
+                                     const std::optional<Array>& tau, const Inkling2Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_qkv_r_prep", {"q", "k", "v", "r", "sink", "qs", "rs", "tau", "dims", "params"},
+        {"qo", "ko", "vo", "ro", "sink_out"}, R"metal(
+        const uint nq = dims[0], nkv = dims[1], hd = dims[2], dr = dims[3];
+        uint h = threadgroup_position_in_grid.x;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const device bfloat16_t* src;
+        const device bfloat16_t* scale = nullptr;
+        device bfloat16_t* dst;
+        uint heads, width, part;
+        bool is_value = false;
+        float limit = params[0];
+        if (h < nq) {
+            src = q; dst = qo; scale = qs; heads = nq; width = hd; part = 0;
+            if (lid == 0) sink_out[size_t(t) * nq + h] = sink[size_t(t) * dims[12] + dims[13] + h];
+        } else if ((h -= nq) < nkv) {
+            src = k; dst = ko; heads = nkv; width = hd; part = 1;
+        } else if ((h -= nkv) < nkv) {
+            src = v; dst = vo; heads = nkv; width = hd; part = 2; is_value = true;
+        } else {
+            h -= nkv; src = r; dst = ro; scale = rs; heads = nq; width = dr; part = 3; limit = params[1];
+        }
+        const size_t off = size_t(t) * dims[4 + 2 * part] + dims[5 + 2 * part] + h * width;
+        const size_t out_off = (size_t(t) * heads + h) * width;
+        float sq = 0.0f;
+        for (uint i = lid; i < width; i += 32) {
+            float x = float(src[off + i]);
+            if (scale != nullptr) x *= float(scale[h * width + i]);
+            sq += x * x;
+        }
+        const float total = simd_sum(sq);
+        const float factor = is_value ? rsqrt(total / float(width) + params[2])
+                                      : min(1.0f, limit / (sqrt(total) + params[2]));
+        for (uint i = lid; i < width; i += 32) {
+            float x = float(src[off + i]);
+            if (scale != nullptr) x *= float(scale[h * width + i]);
+            x *= factor;
+            if constexpr (TAU) if (scale != nullptr) x *= tau[t];
+            dst[out_off + i] = bfloat16_t(x);
+        }
+        )metal", "", true);
+    const int rows = q.source.shape(0), nq = cfg.num_attention_heads, nkv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim, dr = cfg.d_rel;
+    const int32_t dims_data[] = {nq, nkv, hd, dr, q.stride(), q.offset, k.stride(), k.offset,
+                                 v.stride(), v.offset, r.stride(), r.offset, sink.stride(), sink.offset};
+    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
+    Array dims(dims_data, {14}, mx::int32);
+    Array params(p, {3}, mx::float32);
+    return kernel({q.source, k.source, v.source, r.source, sink.source,
+                   q_scale, r_scale, tau ? *tau : params, dims, params},
+                  {{rows, nq, hd}, {rows, nkv, hd}, {rows, nkv, hd}, {rows, nq, dr}, {rows, nq}},
+                  {mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                  {(2 * nq + 2 * nkv) * 32, rows, 1}, {32, 1, 1}, {{"TAU", tau.has_value()}},
+                  std::nullopt, false, {});
+}
+
+struct SconvBatch {
+    Array output;
+    Array history;
+
+    Array state(int lane) const {
+        return mx::slice(history, {lane * 3, 0}, {(lane + 1) * 3, history.shape(1)});
+    }
+};
+
+inline SconvBatch sconv_batch(const ProjectionSlice& x, std::span<const Array> states,
+                              const Array& ends, const Array& weight,
+                              const std::optional<Array>& dynamic, int head_dim, int heads) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_sconv_batch", {"x", "s0", "s1", "s2", "s3", "ends", "weight", "dyn", "dims"},
+        {"out", "history"}, R"metal(
+        const int rows = dims[0], cols = dims[1], lanes = dims[2], hd = dims[3], nh = dims[4];
+        const int stride = dims[5], offset = dims[6];
+        const int c = int(thread_position_in_grid.x);
+        const int y = int(thread_position_in_grid.y);
+        if (c >= cols || y >= rows + lanes * 3) return;
+        const device bfloat16_t* states[4] = {s0, s1, s2, s3};
+        if (y >= rows) {
+            const int lane = (y - rows) / 3;
+            const int index = ends[lane + 1] - 3 + (y - rows) % 3;
+            const int t = index - ends[lane];
+            history[size_t(y - rows) * cols + c] = t < 0
+                ? states[lane][size_t(t + 3) * cols + c] : x[size_t(index) * stride + offset + c];
+            return;
+        }
+        int lane = 0;
+        while (y >= ends[lane + 1]) ++lane;
+        const int t = y - ends[lane];
+        float acc = 0.0f;
+        #pragma unroll
+        for (int tap = 0; tap < 4; ++tap) {
+            const int lag = DYNAMIC ? tap : 3 - tap;
+            const float a = float(lag > t ? states[lane][size_t(3 + t - lag) * cols + c]
+                                         : x[size_t(y - lag) * stride + offset + c]);
+            float w;
+            if constexpr (DYNAMIC) w = float(weight[size_t(tap) * cols + c]) +
+                                        float(dyn[(size_t(y) * nh + c / hd) * 4 + tap]);
+            else w = float(weight[size_t(c) * 4 + tap]);
+            acc += w * a;
+        }
+        const float inv = DYNAMIC ? 1.0f / 3.0f : 0.44721359549995793928f;
+        out[size_t(y) * cols + c] = bfloat16_t((float(x[size_t(y) * stride + offset + c]) + acc) * inv);
+        )metal", "", true);
+    const int rows = x.source.shape(0), cols = x.width, lanes = static_cast<int>(states.size());
+    if (lanes < 1 || lanes > 4) throw std::invalid_argument("Inkling 2 batch convolution needs one to four lanes");
+    std::vector<Array> args{x.source};
+    for (int i = 0; i < 4; ++i) args.push_back(states[i < lanes ? i : 0]);
+    args.insert(args.end(), {ends, weight, dynamic ? *dynamic : weight});
+    const int32_t dims_data[] = {rows, cols, lanes, head_dim, heads, x.stride(), x.offset};
+    args.emplace_back(dims_data, mx::Shape{7}, mx::int32);
+    auto out = kernel(args, {{rows, cols}, {lanes * 3, cols}}, {mx::bfloat16, mx::bfloat16},
+                      {cols, rows + lanes * 3, 1}, {std::min(cols, 128), 1, 1},
+                      {{"DYNAMIC", dynamic.has_value()}}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
+inline SconvBatch static_sconv_batch(const ProjectionSlice& x, std::span<const Array> states, const Array& ends,
+                                     const StaticSconvWeights& weight) {
+    return sconv_batch(x, states, ends, weight.weight, std::nullopt, 1, 1);
+}
+
+inline SconvBatch dynamic_sconv_batch(const ProjectionSlice& x, const Array& h, std::span<const Array> states,
+                                      const Array& ends, const DynamicSconvWeights& weight,
+                                      int heads, int head_dim, bool exact_lanes) {
+    const auto dynamic = linear_project(h, weight.weight_proj, exact_lanes);
+    return sconv_batch(x, states, ends, weight.static_w, dynamic, head_dim, heads);
+}
+
+inline Array gate_attn_metal(const Array& attention, const ProjectionSlice& gate) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_gate_attention", {"attention", "gate", "dims"}, {"out"}, R"metal(
+        const uint col = thread_position_in_grid.x, row = thread_position_in_grid.y;
+        const uint d = dims[0], rows = dims[1], stride = dims[2], offset = dims[3];
+        if (col < d && row < rows) {
+            const size_t i = size_t(row) * d + col;
+            const float gate_value = float(gate[size_t(row) * stride + offset + col]);
+            const float scaling = 1.0f / (1.0f + exp(-gate_value));
+            out[i] = bfloat16_t(float(attention[i]) * scaling);
+        }
+        )metal", "", true);
+    const int rows = attention.shape(0), cols = attention.shape(1);
+    const int32_t dims_data[] = {cols, rows, gate.stride(), gate.offset};
+    return kernel({attention, gate.source, Array(dims_data, {4}, mx::int32)}, {attention.shape()}, {mx::bfloat16},
+                  {cols, rows, 1}, {std::min(cols, 256), 1, 1}, {}, std::nullopt, false, {})[0];
+}
+
+}  // namespace vf::inkling2

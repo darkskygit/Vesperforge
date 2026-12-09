@@ -7,7 +7,7 @@
 // - Fused bfloat2 interleaved (gate, up) + w13_alpha + uncapped-g Softcapped SwiGLU kernel
 // - w2_alpha fused into routing weights with zero extra memory traffic
 
-#include "inkling2_attention.hpp"
+#include "inkling2_fused.hpp"
 #include "inkling2_load.hpp"
 #include "metal_kernel.hpp"
 
@@ -181,6 +181,43 @@ inline Array inkling2_gather_qmm_bank(const Array& x, const ExpertBank& bank,
     return inkling2_gather_qmm_bank(x, bank, std::nullopt, rhs_indices, sorted_indices);
 }
 
+// Invert the expert permutation in linear time, then gather and reduce in route order.
+inline Array inkling2_reduce_sorted_routes(const Array& sorted, const Array& order,
+                                           const Array& weights, const Array& experts,
+                                           const std::optional<Array>& alpha) {
+    static const auto invert = vf::metal_kernel(
+        "vf_inkling2_invert_expert_order", {"order", "count"}, {"inverse"},
+        R"metal(
+        const uint i = thread_position_in_grid.x;
+        if (i < count[0]) inverse[order[i]] = i;
+        )metal", "", true);
+    static const auto reduce = vf::metal_kernel(
+        "vf_inkling2_reduce_expert_routes", {"sorted", "inverse", "weights", "experts", "alpha", "dims"},
+        {"out"}, R"metal(
+        const uint col = thread_position_in_grid.x, row = thread_position_in_grid.y;
+        const uint d = dims[0], top_k = dims[1], rows = dims[2];
+        if (col >= d || row >= rows) return;
+        float sum = 0.0f;
+        for (uint k = 0; k < top_k; ++k) {
+            const uint i = row * top_k + k;
+            const float w = USE_ALPHA ? weights[i] * alpha[experts[i]] : weights[i];
+            const float value = float(sorted[size_t(inverse[i]) * d + col]);
+            sum += value * w;
+        }
+        out[size_t(row) * d + col] = bfloat16_t(sum);
+        )metal", "", true);
+    const int rows = weights.shape(0), top_k = weights.shape(1), d = sorted.shape(2);
+    const int count = rows * top_k;
+    Array n(&count, {1}, mx::int32);
+    auto inverse = invert({order, n}, {{count}}, {mx::uint32}, {count, 1, 1}, {std::min(count, 256), 1, 1},
+                          {}, std::nullopt, false, {})[0];
+    const int32_t dims_data[] = {d, top_k, rows};
+    Array dims(dims_data, {3}, mx::int32);
+    return reduce({sorted, inverse, weights, experts, alpha ? *alpha : weights, dims},
+                  {{rows, d}}, {mx::bfloat16}, {d, rows, 1}, {std::min(d, 128), 1, 1},
+                  {{"USE_ALPHA", alpha.has_value()}}, std::nullopt, false, {})[0];
+}
+
 // Complete Inkling-2 MoE layer forward (without mlp_sconv, applied by caller per lane).
 inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeights& moe,
                                   const Inkling2Config& cfg, bool exact_lanes) {
@@ -205,25 +242,26 @@ inline Array inkling2_moe_forward(const Array& h_mlp_norm, const Inkling2MoeWeig
         const int n_routes = t_len * top_k;
         Array ids_flat = mx::reshape(route.expert_ids, {n_routes});
         Array order = mx::argsort(ids_flat);
-        Array inv_order = mx::argsort(order);
         Array sorted_rhs = mx::take(ids_flat, order, 0);
         Array lhs_w13 = mx::floor_divide(order, Array(static_cast<uint32_t>(top_k), mx::uint32));
 
-        // w13: [T, 1, D] gathered by lhs_w13 [N] against sorted_rhs [N] -> [N, 1, 2I].
-        Array x_in = mx::reshape(h_mlp_norm, {t_len, 1, d_model});
+        // Pre-gather activations into expert-sorted order so MLX dispatches the segmented
+        // NAX gather_qmm_rhs kernel (passing lhs_indices falls back to single-row qmv).
+        Array x_sorted = mx::reshape(mx::take(h_mlp_norm, lhs_w13, 0), {n_routes, 1, d_model});
         Array gate_up_sorted = inkling2_gather_qmm_bank(
-            x_in, moe.w13, lhs_w13, sorted_rhs, true);
+            x_sorted, moe.w13, std::nullopt, sorted_rhs, true);
 
         Array sorted_rhs_2d = mx::reshape(sorted_rhs, {n_routes, 1});
         Array act_sorted = inkling2_interleaved_swiglu_metal(
             gate_up_sorted, sorted_rhs_2d, moe.w13.alpha, w13_has_alpha,
             cfg.mlp_gate_softcap, cfg.mlp_up_softcap);
 
-        // w2 stays in expert-sorted order: [N, 1, I] x [E, D, I] -> [N, 1, D], then unsort once.
+        // Keep w2 in expert order until the fused weighted reduction.
         Array y2_sorted = inkling2_gather_qmm_bank(
             act_sorted, moe.w2, std::nullopt, sorted_rhs, true);
-        Array y2_unsorted = mx::take(mx::squeeze(y2_sorted, 1), inv_order, 0);
-        y2 = mx::reshape(y2_unsorted, {t_len, top_k, d_model});
+        const std::optional<Array> alpha = moe.w2.format == ExpertQuantFormat::nvfp4
+            ? std::optional<Array>(moe.w2.alpha) : std::nullopt;
+        return inkling2_reduce_sorted_routes(y2_sorted, order, route.weights, route.expert_ids, alpha);
     } else {
         // w13: [T, 1, 1, D] x [E, 2I, D] -> [T, K, 1, 2I] -> [T, K, 2I].
         Array x_in = mx::reshape(h_mlp_norm, {t_len, 1, 1, d_model});

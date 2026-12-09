@@ -91,16 +91,22 @@ tokens (default confidence cutoff `0.4`, overrideable up to `5` drafts) per
 verification, controlled by `VESPERFORGE_DSV41_DSPARK=0`,
 `VESPERFORGE_DSV41_DSPARK_K`, and `VESPERFORGE_DSV41_DSPARK_CONF`).
 
-Inkling-2-Mini runs 48 visits across 24 physical layers using `BlockAttnRes`
-and rank 64 `MessageController` projections. The loader maps NVFP4 experts in
-layers 0 through 19 and MXFP8 experts in layers 20 through 23 directly, and crops
-the readout to 200,058 tokens. Relative attention runs without RoPE, with 40
-sliding windows in 1,040 row rings and eight global caches in 4,096 row pages.
-Distant global pages skip relative logits. The exact path uses per-row
-projections through 16 rows and wider prefill uses `matmul` and sorted expert
-gathers. The optional three layer DSpark head uses a rank 256 Markov RNN and a
-folded readout. Memory savepoints retain ring handles. Speculative rejection
-truncates KV and rebuilds convolution state from the accepted prefix.
+Inkling-2-Mini runs 48 visits across 24 physical layers using fused
+`BlockAttnRes` and rank 64 `MessageController` projections. The loader maps
+NVFP4 experts in layers 0 through 19 and MXFP8 experts in layers 20 through 23
+directly, packs contiguous attention and controller projection banks in place
+with strided SConv/QKVR/gate consumers, and crops the readout to 200,058 tokens.
+Relative attention runs without RoPE across 40 sliding windows in 1,040 row
+rings and eight global caches in 4,096 row pages using tiled FlashAttention
+prefill (Metal 4 NAX and Metal 3 SIMD fallback) and 1-simdgroup Split-K GQA
+decode/verify (including batched multi-lane SWA decode), with distant global
+pages skipping relative logits. The exact path uses per-row projections through
+16 rows and wider prefill uses `matmul`, sorted expert gathers, and linear-time
+fused route reduction. The optional three layer DSpark head uses Split-K
+non-causal BF16 attention, a zero-sync rank 256 Markov RNN, and a 2-pass
+monotonic fused argmax readout. Memory savepoints retain ring handles, and
+speculative rejection truncates KV and rebuilds convolution state from the
+accepted prefix.
 
 ## 5. Image Generation Subsystems
 

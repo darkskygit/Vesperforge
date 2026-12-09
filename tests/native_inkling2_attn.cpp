@@ -1,0 +1,991 @@
+// Inkling-2 attention (1-SG Split-K decode/verify, tiled FlashAttention prefill)
+// and DSpark MTP (Split-K noncausal + monotonic fused Markov argmax) parity and
+// ABBA microbenchmark suite on real Inkling-2-Mini geometry (H=24, H_kv=8, D=128,
+// D_rel=16, V=200058, rank=256).
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     tests/native_inkling2_attn.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2_attn
+//   /tmp/native_inkling2_attn [--bench] [--200k]
+
+#include "inkling2_attention.hpp"
+#include "inkling2_mtp.hpp"
+
+#include <mlx/config.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::inkling2;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Array rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    size_t count = 1;
+    for (int d : shape) count *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (size_t i = 0; i < count; ++i) buf[i] = dist(rng);
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    return mx::astype(rand_f32(shape, rng, scale), mx::bfloat16);
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+    if (ac.dtype() == mx::float32) {
+        return mx::array_equal(mx::view(ac, mx::uint32), mx::view(bc, mx::uint32)).item<bool>();
+    }
+    if (ac.dtype() == mx::bfloat16) {
+        return mx::array_equal(mx::view(ac, mx::uint16), mx::view(bc, mx::uint16)).item<bool>();
+    }
+    return mx::array_equal(ac, bc).item<bool>();
+}
+
+float max_abs_diff(const Array& a, const Array& b) {
+    Array diff = mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32)));
+    mx::eval(diff);
+    return diff.item<float>();
+}
+
+// ---------------------------------------------------------------------------
+// Reference scalar kernels for exact numerical parity and ABBA benchmarks
+// ---------------------------------------------------------------------------
+
+Array ref_swa_attention(const Array& q, const Array& r, const Array& sink,
+                           const Array& rel_proj_t, const SwaRingKvCache& ring,
+                           int start_pos, int window_size, int rel_extent,
+                           int head_dim, int d_rel) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ref_swa_attn",
+        {"q", "r", "sink", "rel_proj_t", "k_ring", "v_ring", "params"},
+        {"out"},
+        R"metal(
+        constexpr int ELEMS = HEAD_DIM / 32;
+        const int t_len = params[0];
+        const int num_q_heads = params[1];
+        const int num_kv_heads = params[2];
+        const int start_pos = params[3];
+        const int window_size = params[4];
+        const int ring_cap = params[5];
+        const int rel_extent = params[6];
+
+        const int lid = int(thread_index_in_simdgroup);
+        const int sg_id = int(simdgroup_index_in_threadgroup);
+        const int kv_h = int(threadgroup_position_in_grid.y);
+        const int qi = int(threadgroup_position_in_grid.z);
+        if (qi >= t_len || kv_h >= num_kv_heads) return;
+
+        const int h_q = kv_h * GQA_RATIO + sg_id;
+        const int p_q = start_pos + qi;
+        const int k_begin = max(0, p_q - window_size + 1);
+        const int k_end = p_q;
+
+        float q_reg[ELEMS];
+        const device bfloat16_t* q_ptr = q + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
+        for (int e = 0; e < ELEMS; ++e) q_reg[e] = float(q_ptr[lid + e * 32]);
+
+        float r_reg[D_REL];
+        const device bfloat16_t* r_ptr = r + (size_t(qi) * num_q_heads + h_q) * D_REL;
+        for (int m = 0; m < D_REL; ++m) r_reg[m] = float(r_ptr[m]);
+
+        const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
+        float m_run = float(sink[size_t(qi) * num_q_heads + h_q]);
+        float l_run = 1.0f;
+        float acc[ELEMS];
+        for (int e = 0; e < ELEMS; ++e) acc[e] = 0.0f;
+
+        threadgroup float tg_k[HEAD_DIM];
+        threadgroup float tg_v[HEAD_DIM];
+
+        for (int p_k = k_begin; p_k <= k_end; ++p_k) {
+            const int slot = p_k % ring_cap;
+            if (sg_id == 0) {
+                const size_t kv_off = (size_t(slot) * num_kv_heads + kv_h) * HEAD_DIM;
+                for (int e = 0; e < ELEMS; ++e) {
+                    const int d_idx = lid + e * 32;
+                    tg_k[d_idx] = float(k_ring[kv_off + d_idx]);
+                    tg_v[d_idx] = float(v_ring[kv_off + d_idx]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float qk = 0.0f;
+            for (int e = 0; e < ELEMS; ++e) qk += q_reg[e] * tg_k[lid + e * 32];
+            qk = simd_sum(qk) * inv_sqrt_d;
+
+            const int dist = p_q - p_k;
+            if (dist >= 0 && dist < rel_extent) {
+                const device bfloat16_t* rp = rel_proj_t + size_t(dist) * D_REL;
+                float bias = 0.0f;
+                for (int m = 0; m < D_REL; ++m) bias += r_reg[m] * float(rp[m]);
+                qk += bias;
+            }
+
+            const float m_new = max(m_run, qk);
+            const float alpha = exp(m_run - m_new);
+            const float p_w = exp(qk - m_new);
+            l_run = l_run * alpha + p_w;
+            for (int e = 0; e < ELEMS; ++e) acc[e] = acc[e] * alpha + p_w * tg_v[lid + e * 32];
+            m_run = m_new;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        const float inv_l = 1.0f / l_run;
+        device bfloat16_t* out_ptr = out + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
+        for (int e = 0; e < ELEMS; ++e) out_ptr[lid + e * 32] = bfloat16_t(acc[e] * inv_l);
+        )metal",
+        "", true);
+
+    const int t_len = q.shape(0);
+    const int num_q_heads = q.shape(1);
+    const int num_kv_heads = ring.num_kv_heads();
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int32_t params_buf[] = {
+        t_len, num_q_heads, num_kv_heads, start_pos, window_size, ring.ring_capacity(), rel_extent
+    };
+    Array params(params_buf, {7}, mx::int32);
+    return kernel(
+        {q, r, sink, rel_proj_t, ring.raw_k(), ring.raw_v(), params},
+        {{t_len, num_q_heads, head_dim}}, {mx::bfloat16},
+        {32, gqa_ratio * num_kv_heads, t_len}, {32, gqa_ratio, 1},
+        {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio}},
+        std::nullopt, false, {})[0];
+}
+
+Array ref_global_attention(const Array& q, const Array& r, const Array& sink,
+                              const Array& rel_proj_t, const PagedKvPool& pool,
+                              int start_pos, int total_len, int rel_extent,
+                              int head_dim, int d_rel) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_ref_global_step",
+        {"q", "r", "sink", "rel_proj_t", "k_page", "v_page", "m_in", "l_in", "acc_in", "params"},
+        {"m_out", "l_out", "acc_out", "out_bf16"},
+        R"metal(
+        constexpr int ELEMS = HEAD_DIM / 32;
+        const int t_len = params[0];
+        const int num_q_heads = params[1];
+        const int num_kv_heads = params[2];
+        const int start_pos = params[3];
+        const int page_start = params[4];
+        const int valid_rows = params[5];
+        const int rel_extent = params[6];
+
+        const int lid = int(thread_index_in_simdgroup);
+        const int sg_id = int(simdgroup_index_in_threadgroup);
+        const int kv_h = int(threadgroup_position_in_grid.y);
+        const int qi = int(threadgroup_position_in_grid.z);
+        if (qi >= t_len || kv_h >= num_kv_heads) return;
+
+        const int h_q = kv_h * GQA_RATIO + sg_id;
+        const int p_q = start_pos + qi;
+        const int max_local = min(valid_rows - 1, p_q - page_start);
+
+        float q_reg[ELEMS];
+        const device bfloat16_t* q_ptr = q + (size_t(qi) * num_q_heads + h_q) * HEAD_DIM;
+        for (int e = 0; e < ELEMS; ++e) q_reg[e] = float(q_ptr[lid + e * 32]);
+
+        float r_reg[D_REL];
+        if constexpr (HAS_REL_BIAS) {
+            const device bfloat16_t* r_ptr = r + (size_t(qi) * num_q_heads + h_q) * D_REL;
+            for (int m = 0; m < D_REL; ++m) r_reg[m] = float(r_ptr[m]);
+        }
+
+        const size_t qh_idx = size_t(qi) * num_q_heads + h_q;
+        float m_run;
+        float l_run;
+        float acc[ELEMS];
+        if constexpr (FIRST_PAGE) {
+            m_run = float(sink[qh_idx]);
+            l_run = 1.0f;
+            for (int e = 0; e < ELEMS; ++e) acc[e] = 0.0f;
+        } else {
+            m_run = m_in[qh_idx];
+            l_run = l_in[qh_idx];
+            const size_t acc_base = qh_idx * HEAD_DIM;
+            for (int e = 0; e < ELEMS; ++e) acc[e] = acc_in[acc_base + lid + e * 32];
+        }
+
+        const float inv_sqrt_d = rsqrt(float(HEAD_DIM));
+        threadgroup float tg_k[HEAD_DIM];
+        threadgroup float tg_v[HEAD_DIM];
+
+        for (int local_k = 0; local_k <= max_local; ++local_k) {
+            if (sg_id == 0) {
+                const size_t kv_off = (size_t(local_k) * num_kv_heads + kv_h) * HEAD_DIM;
+                for (int e = 0; e < ELEMS; ++e) {
+                    const int d_idx = lid + e * 32;
+                    tg_k[d_idx] = float(k_page[kv_off + d_idx]);
+                    tg_v[d_idx] = float(v_page[kv_off + d_idx]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float qk = 0.0f;
+            for (int e = 0; e < ELEMS; ++e) qk += q_reg[e] * tg_k[lid + e * 32];
+            qk = simd_sum(qk) * inv_sqrt_d;
+
+            if constexpr (HAS_REL_BIAS) {
+                const int dist = p_q - (page_start + local_k);
+                if (dist >= 0 && dist < rel_extent) {
+                    const device bfloat16_t* rp = rel_proj_t + size_t(dist) * D_REL;
+                    float bias = 0.0f;
+                    for (int m = 0; m < D_REL; ++m) bias += r_reg[m] * float(rp[m]);
+                    qk += bias;
+                }
+            }
+
+            const float m_new = max(m_run, qk);
+            const float alpha = exp(m_run - m_new);
+            const float p_w = exp(qk - m_new);
+            l_run = l_run * alpha + p_w;
+            for (int e = 0; e < ELEMS; ++e) acc[e] = acc[e] * alpha + p_w * tg_v[lid + e * 32];
+            m_run = m_new;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if constexpr (FINALIZE) {
+            const float inv_l = 1.0f / l_run;
+            device bfloat16_t* out_ptr = out_bf16 + qh_idx * HEAD_DIM;
+            for (int e = 0; e < ELEMS; ++e) out_ptr[lid + e * 32] = bfloat16_t(acc[e] * inv_l);
+        } else {
+            if (lid == 0) {
+                m_out[qh_idx] = m_run;
+                l_out[qh_idx] = l_run;
+            }
+            device float* acc_ptr = acc_out + qh_idx * HEAD_DIM;
+            for (int e = 0; e < ELEMS; ++e) acc_ptr[lid + e * 32] = acc[e];
+        }
+        )metal",
+        "", true);
+
+    const int t_len = q.shape(0);
+    const int num_q_heads = q.shape(1);
+    const int num_kv_heads = pool.num_kv_heads();
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int max_q_pos = start_pos + t_len - 1;
+    const int page_rows = pool.page_rows();
+    const int active_pages = (std::min(total_len, max_q_pos + 1) + page_rows - 1) / page_rows;
+
+    Array dummy_f32 = mx::zeros({1}, mx::float32);
+    Array m_cur = dummy_f32;
+    Array l_cur = dummy_f32;
+    Array acc_cur = dummy_f32;
+    for (int p = 0; p < active_pages; ++p) {
+        const int page_start = p * page_rows;
+        const int valid_rows = pool.page_valid_rows(static_cast<size_t>(p), total_len);
+        const int page_end = page_start + valid_rows - 1;
+        const bool first_page = (p == 0);
+        const bool last_page = (p + 1 == active_pages);
+        const bool is_remote = (page_end <= start_pos - rel_extent);
+        const auto& raw = pool.raw_page(static_cast<size_t>(p));
+        const int32_t params_buf[] = {
+            t_len, num_q_heads, num_kv_heads, start_pos, page_start, valid_rows, rel_extent
+        };
+        Array params(params_buf, {7}, mx::int32);
+        const mx::Shape state_ml = last_page ? mx::Shape{1} : mx::Shape{t_len, num_q_heads};
+        const mx::Shape state_acc = last_page ? mx::Shape{1} : mx::Shape{t_len, num_q_heads, head_dim};
+        const mx::Shape out_shape = last_page ? mx::Shape{t_len, num_q_heads, head_dim} : mx::Shape{1};
+        auto outs = kernel(
+            {q, r, sink, rel_proj_t, raw.k, raw.v, m_cur, l_cur, acc_cur, params},
+            {state_ml, state_ml, state_acc, out_shape},
+            {mx::float32, mx::float32, mx::float32, mx::bfloat16},
+            {32, gqa_ratio * num_kv_heads, t_len}, {32, gqa_ratio, 1},
+            {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", gqa_ratio},
+             {"FIRST_PAGE", first_page}, {"HAS_REL_BIAS", !is_remote}, {"FINALIZE", last_page}},
+            std::nullopt, false, {});
+        if (last_page) return outs[3];
+        m_cur = outs[0];
+        l_cur = outs[1];
+        acc_cur = outs[2];
+    }
+    return mx::zeros({t_len, num_q_heads, head_dim}, mx::bfloat16);
+}
+
+Array ref_mtp_noncausal(const Array& q,
+                           const std::vector<std::pair<Array, Array>>& kv_chunks,
+                           int num_q_heads, int num_kv_heads, int head_dim) {
+    const int b_len = q.shape(0);
+    const int gqa_ratio = num_q_heads / num_kv_heads;
+    const int q_rows = gqa_ratio * b_len;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    Array q_f = mx::reshape(
+        mx::transpose(mx::reshape(mx::astype(q, mx::float32), {b_len, num_kv_heads, gqa_ratio, head_dim}),
+                      {1, 2, 0, 3}),
+        {num_kv_heads, q_rows, head_dim});
+    Array m_run = mx::full({num_kv_heads, q_rows, 1}, -1e30f, mx::float32);
+    Array l_run = mx::zeros({num_kv_heads, q_rows, 1}, mx::float32);
+    Array acc = mx::zeros({num_kv_heads, q_rows, head_dim}, mx::float32);
+    for (const auto& [k_chunk, v_chunk] : kv_chunks) {
+        if (k_chunk.shape(0) <= 0) continue;
+        Array k_h = mx::transpose(mx::astype(k_chunk, mx::float32), {1, 0, 2});
+        Array v_h = mx::transpose(mx::astype(v_chunk, mx::float32), {1, 0, 2});
+        Array scores = mx::matmul(q_f, mx::transpose(k_h, {0, 2, 1})) * Array(scale, mx::float32);
+        Array m_blk = mx::max(scores, -1, true);
+        Array m_new = mx::maximum(m_run, m_blk);
+        Array alpha = mx::exp(m_run - m_new);
+        Array probs = mx::exp(scores - m_new);
+        l_run = l_run * alpha + mx::sum(probs, -1, true);
+        acc = acc * alpha + mx::matmul(probs, v_h);
+        m_run = m_new;
+    }
+    Array out = acc / mx::maximum(l_run, Array(1e-20f, mx::float32));
+    Array out_4d = mx::transpose(mx::reshape(out, {num_kv_heads, gqa_ratio, b_len, head_dim}), {2, 0, 1, 3});
+    return mx::astype(mx::reshape(out_4d, {b_len, num_q_heads, head_dim}), mx::bfloat16);
+}
+
+// ---------------------------------------------------------------------------
+// Correctness & 0-ULP Tests (real Inkling-2-Mini geometry)
+// ---------------------------------------------------------------------------
+
+void test_swa_1040_real_geometry() {
+    std::mt19937 rng(1001);
+    const int num_q = 24;
+    const int num_kv = 8;
+    const int hd = 128;
+    const int d_rel = 16;
+    const int window = 1024;
+    const int rel_extent = 1024;
+    const int total = 2048;
+
+    Array q_all = rand_bf16({total, num_q, hd}, rng, 0.25f);
+    Array k_all = rand_bf16({total, num_kv, hd}, rng, 0.25f);
+    Array v_all = rand_bf16({total, num_kv, hd}, rng, 0.25f);
+    Array r_all = rand_bf16({total, num_q, d_rel}, rng, 0.25f);
+    Array s_all = rand_bf16({total, num_q}, rng, 0.3f);
+    Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+
+    // Uncorrupted full-capacity ring for true causal SWA reference across all 2048 tokens.
+    SwaRingKvCache ref_ring(num_kv, hd, window, total);
+    ref_ring.append(k_all, v_all);
+
+    // Production 1040-slot ring populated through pos = 1043 (1044 tokens: 1024 window + 20 wrapped).
+    const int verify_end = 1044;
+    SwaRingKvCache ring(num_kv, hd, window, 16);
+    ring.append(mx::slice(k_all, {0, 0, 0}, {verify_end, num_kv, hd}),
+                mx::slice(v_all, {0, 0, 0}, {verify_end, num_kv, hd}));
+
+    // 1. Verify (q_len = 8) across ring wraparound (pos = 1036..1043) vs W=1 and uncorrupted ref.
+    const int v_pos = 1036;
+    Array q_ver = mx::slice(q_all, {v_pos, 0, 0}, {v_pos + 8, num_q, hd});
+    Array r_ver = mx::slice(r_all, {v_pos, 0, 0}, {v_pos + 8, num_q, d_rel});
+    Array s_ver = mx::slice(s_all, {v_pos, 0}, {v_pos + 8, num_q});
+
+    Array out_ver = inkling2_swa_attention_metal(
+        q_ver, r_ver, s_ver, rel_proj_t, ring, v_pos, window, rel_extent, hd, d_rel);
+    Array ref_ver = ref_swa_attention(
+        q_ver, r_ver, s_ver, rel_proj_t, ref_ring, v_pos, window, rel_extent, hd, d_rel);
+    const float diff_ver = max_abs_diff(out_ver, ref_ver);
+    check(diff_ver < 1e-4f, "SWA-1040 verify max_abs_diff >= 1e-4: " + std::to_string(diff_ver));
+
+    std::vector<Array> w1_rows;
+    for (int i = 0; i < 8; ++i) {
+        w1_rows.push_back(inkling2_swa_attention_metal(
+            mx::slice(q_ver, {i, 0, 0}, {i + 1, num_q, hd}),
+            mx::slice(r_ver, {i, 0, 0}, {i + 1, num_q, d_rel}),
+            mx::slice(s_ver, {i, 0}, {i + 1, num_q}),
+            rel_proj_t, ring, v_pos + i, window, rel_extent, hd, d_rel));
+    }
+    check(bits_equal(out_ver, mx::concatenate(w1_rows, 0)),
+          "SWA-1040 Verify (q=8) vs W=1 must match at 0 ULP");
+
+    // 1b. Verify (q_len = 8) straddling the 256-row Split-K boundary (pos = 252..259) vs W=1 (0 ULP).
+    {
+        SwaRingKvCache ring_256(num_kv, hd, window, 16);
+        ring_256.append(mx::slice(k_all, {0, 0, 0}, {260, num_kv, hd}),
+                        mx::slice(v_all, {0, 0, 0}, {260, num_kv, hd}));
+        Array q_252 = mx::slice(q_all, {252, 0, 0}, {260, num_q, hd});
+        Array r_252 = mx::slice(r_all, {252, 0, 0}, {260, num_q, d_rel});
+        Array s_252 = mx::slice(s_all, {252, 0}, {260, num_q});
+        Array out_252 = inkling2_swa_attention_metal(
+            q_252, r_252, s_252, rel_proj_t, ring_256, 252, window, rel_extent, hd, d_rel);
+        std::vector<Array> w1_252;
+        for (int i = 0; i < 8; ++i) {
+            w1_252.push_back(inkling2_swa_attention_metal(
+                mx::slice(q_252, {i, 0, 0}, {i + 1, num_q, hd}),
+                mx::slice(r_252, {i, 0, 0}, {i + 1, num_q, d_rel}),
+                mx::slice(s_252, {i, 0}, {i + 1, num_q}),
+                rel_proj_t, ring_256, 252 + i, window, rel_extent, hd, d_rel));
+        }
+        check(bits_equal(out_252, mx::concatenate(w1_252, 0)),
+              "SWA-1040 Verify crossing pos=256 (splits=1 vs splits=2) must match W=1 at 0 ULP");
+    }
+
+    // 2. Multi-lane W=4 batched SWA decode mixing splits=1 (pos=100,255) and splits>=2 (256,1039) vs W=1 (0 ULP).
+    std::vector<SwaRingKvCache> rings;
+    std::vector<int> pos_vec = {100, 255, 256, 1039};
+    std::vector<Array> qb, rb, sb, w1b;
+    for (int i = 0; i < 4; ++i) {
+        rings.emplace_back(num_kv, hd, window, 16);
+        const int len = pos_vec[static_cast<size_t>(i)] + 1;
+        rings.back().append(mx::slice(k_all, {0, 0, 0}, {len, num_kv, hd}),
+                            mx::slice(v_all, {0, 0, 0}, {len, num_kv, hd}));
+        Array qi = mx::slice(q_all, {pos_vec[static_cast<size_t>(i)], 0, 0},
+                             {pos_vec[static_cast<size_t>(i)] + 1, num_q, hd});
+        Array ri = mx::slice(r_all, {pos_vec[static_cast<size_t>(i)], 0, 0},
+                             {pos_vec[static_cast<size_t>(i)] + 1, num_q, d_rel});
+        Array si = mx::slice(s_all, {pos_vec[static_cast<size_t>(i)], 0},
+                             {pos_vec[static_cast<size_t>(i)] + 1, num_q});
+        qb.push_back(qi);
+        rb.push_back(ri);
+        sb.push_back(si);
+        w1b.push_back(inkling2_swa_attention_decode(
+            qi, ri, si, rel_proj_t, rings.back(),
+            pos_vec[static_cast<size_t>(i)], window, rel_extent, hd, d_rel));
+    }
+    std::vector<const SwaRingKvCache*> ring_ptrs = {&rings[0], &rings[1], &rings[2], &rings[3]};
+    Array out_w4 = inkling2_swa_attention_batch(
+        mx::concatenate(qb, 0), mx::concatenate(rb, 0), mx::concatenate(sb, 0),
+        rel_proj_t, ring_ptrs, pos_vec, window, rel_extent, hd, d_rel);
+    check(bits_equal(out_w4, mx::concatenate(w1b, 0)),
+          "SWA-1040 W=4 batched decode (mixed splits=1/5) vs W=1 must match at 0 ULP");
+
+    // 3. Linear SWA FlashAttention Prefill exceeding ring slack (chunk 1: 0..1023, chunk 2: 1024..2047)
+    //    plus crossing ring_cap (start_pos = 996, len = 64) vs uncorrupted causal reference.
+    SwaRingKvCache chunk_ring(num_kv, hd, window, 16);
+    chunk_ring.append(mx::slice(k_all, {0, 0, 0}, {1024, num_kv, hd}),
+                      mx::slice(v_all, {0, 0, 0}, {1024, num_kv, hd}));
+    auto [hk2, hv2] = chunk_ring.read_window(1024);
+    Array k_c2 = mx::slice(k_all, {1024, 0, 0}, {2048, num_kv, hd});
+    Array v_c2 = mx::slice(v_all, {1024, 0, 0}, {2048, num_kv, hd});
+    Array k_lin2 = mx::concatenate({hk2, k_c2}, 0);
+    Array v_lin2 = mx::concatenate({hv2, v_c2}, 0);
+    Array q_c2 = mx::slice(q_all, {1024, 0, 0}, {2048, num_q, hd});
+    Array r_c2 = mx::slice(r_all, {1024, 0, 0}, {2048, num_q, d_rel});
+    Array s_c2 = mx::slice(s_all, {1024, 0}, {2048, num_q});
+    Array out_c2 = inkling2_swa_attention_linear(
+        q_c2, r_c2, s_c2, rel_proj_t, k_lin2, v_lin2,
+        1024, 1024 - hk2.shape(0), window, rel_extent, hd, d_rel);
+    Array ref_c2 = ref_swa_attention(
+        q_c2, r_c2, s_c2, rel_proj_t, ref_ring, 1024, window, rel_extent, hd, d_rel);
+    Array finite_c2 = mx::all(mx::isfinite(out_c2));
+    mx::eval(finite_c2);
+    check(finite_c2.item<bool>(), "SWA-1040 chunk-2 linear prefill output must be finite");
+    const float diff_c2 = max_abs_diff(out_c2, ref_c2);
+    check(diff_c2 < 2e-3f, "SWA-1040 chunk-2 (1024..2047) prefill max_abs_diff >= 2e-3: " + std::to_string(diff_c2));
+
+    SwaRingKvCache wrap_ring(num_kv, hd, window, 16);
+    wrap_ring.append(mx::slice(k_all, {0, 0, 0}, {996, num_kv, hd}),
+                     mx::slice(v_all, {0, 0, 0}, {996, num_kv, hd}));
+    auto [hkw, hvw] = wrap_ring.read_window(996);
+    const int p_pos = 996;
+    const int p_len = 64;
+    Array q_pf = mx::slice(q_all, {p_pos, 0, 0}, {p_pos + p_len, num_q, hd});
+    Array r_pf = mx::slice(r_all, {p_pos, 0, 0}, {p_pos + p_len, num_q, d_rel});
+    Array s_pf = mx::slice(s_all, {p_pos, 0}, {p_pos + p_len, num_q});
+    Array k_linw = mx::concatenate({hkw, mx::slice(k_all, {p_pos, 0, 0}, {p_pos + p_len, num_kv, hd})}, 0);
+    Array v_linw = mx::concatenate({hvw, mx::slice(v_all, {p_pos, 0, 0}, {p_pos + p_len, num_kv, hd})}, 0);
+    Array out_pf = inkling2_swa_attention_linear(
+        q_pf, r_pf, s_pf, rel_proj_t, k_linw, v_linw,
+        p_pos, p_pos - hkw.shape(0), window, rel_extent, hd, d_rel);
+    Array ref_pf = ref_swa_attention(
+        q_pf, r_pf, s_pf, rel_proj_t, ref_ring, p_pos, window, rel_extent, hd, d_rel);
+    Array finite = mx::all(mx::isfinite(out_pf));
+    mx::eval(finite);
+    check(finite.item<bool>(), "SWA-1040 prefill output must be finite");
+    const float diff_pf = max_abs_diff(out_pf, ref_pf);
+    check(diff_pf < 2e-3f, "SWA-1040 prefill max_abs_diff >= 2e-3: " + std::to_string(diff_pf));
+
+    std::cout << "PASS: swa_1040_real_geometry (verify_diff=" << diff_ver
+              << " prefill_diff=" << diff_pf << " chunk2_diff=" << diff_c2
+              << " w4_0ulp=1 cross256_0ulp=1)\n";
+}
+
+void test_prefill_v_tail_nan_regression() {
+    std::mt19937 rng(4004);
+    const int num_q = 24;
+    const int num_kv = 8;
+    const int hd = 128;
+    const int d_rel = 16;
+    const int rel_extent = 1024;
+    const int window = 1024;
+
+    Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+    Array dummy = mx::zeros({1}, mx::float32);
+
+    // 1. Direct V-tail NaN sweep across partial and exact-32/64 tile extents.
+    float worst_step_diff = 0.0f;
+    for (int step : {1, 15, 16, 17, 31, 32, 33, 48, 63, 64}) {
+        const int sp = std::max(0, step - 16);
+        const int q_len = std::min(16, step);
+        Array q = rand_bf16({q_len, num_q, hd}, rng, 0.2f);
+        Array r = rand_bf16({q_len, num_q, d_rel}, rng, 0.2f);
+        Array sink = rand_bf16({q_len, num_q}, rng, 0.3f);
+        Array k_ok = rand_bf16({step, num_kv, hd}, rng, 0.2f);
+        Array v_ok = rand_bf16({step, num_kv, hd}, rng, 0.2f);
+        Array nan_tail = mx::full({64 - step, num_kv, hd},
+                                  std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        Array k_buf = (step < 64) ? mx::concatenate({k_ok, nan_tail}, 0) : k_ok;
+        Array v_buf = (step < 64) ? mx::concatenate({v_ok, nan_tail}, 0) : v_ok;
+        mx::eval({q, r, sink, k_buf, v_buf});
+
+        Array out = attn_prefill_detail::prefill_flash_step_metal(
+            q, r, sink, rel_proj_t, k_buf, v_buf, dummy, dummy, dummy,
+            sp, 0, step, 0, window, rel_extent, d_rel, num_q / num_kv,
+            false, true, true, true)[3];
+        Array fin = mx::all(mx::isfinite(out));
+        mx::eval({out, fin});
+        check(fin.item<bool>(), "prefill V-tail NaN leaked at step=" + std::to_string(step));
+
+        SwaRingKvCache ref_ring(num_kv, hd, window, 16);
+        ref_ring.append(k_ok, v_ok);
+        Array ref = ref_swa_attention(q, r, sink, rel_proj_t, ref_ring, sp, window, rel_extent, hd, d_rel);
+        const float d = max_abs_diff(out, ref);
+        worst_step_diff = std::max(worst_step_diff, d);
+        check(d < 2e-3f, "prefill V-tail accuracy diff >= 2e-3 at step=" +
+                             std::to_string(step) + ": " + std::to_string(d));
+    }
+
+    // 2. Recycled Metal buffer pool NaN-poison sweep across short/medium lengths (including 32, 33, 39).
+    {
+        std::vector<Array> poison;
+        for (int n : {16, 24, 32, 33, 39, 40, 48, 64, 128}) {
+            Array a = mx::full({n, num_kv, hd}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            Array b = mx::full({n, num_q, hd}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+            mx::eval({a, b});
+            poison.push_back(std::move(a));
+            poison.push_back(std::move(b));
+        }
+        poison.clear();
+        mx::synchronize();
+
+        float worst_seq_diff = 0.0f;
+        for (int seq_q : {17, 24, 31, 32, 33, 39, 43, 64, 65}) {
+            Array q = rand_bf16({seq_q, num_q, hd}, rng, 0.2f);
+            Array k = rand_bf16({seq_q, num_kv, hd}, rng, 0.2f);
+            Array v = rand_bf16({seq_q, num_kv, hd}, rng, 0.2f);
+            Array r = rand_bf16({seq_q, num_q, d_rel}, rng, 0.2f);
+            Array sink = rand_bf16({seq_q, num_q}, rng, 0.3f);
+            mx::eval({q, k, v, r, sink});
+
+            Array out = inkling2_swa_attention_linear(
+                q, r, sink, rel_proj_t, k, v, 0, 0, window, rel_extent, hd, d_rel);
+            Array fin = mx::all(mx::isfinite(out));
+            mx::eval({out, fin});
+            check(fin.item<bool>(), "recycled-pool NaN leaked at seq_q=" + std::to_string(seq_q));
+
+            SwaRingKvCache ref_ring(num_kv, hd, window, 16);
+            ref_ring.append(k, v);
+            Array ref = ref_swa_attention(q, r, sink, rel_proj_t, ref_ring, 0, window, rel_extent, hd, d_rel);
+            const float d = max_abs_diff(out, ref);
+            worst_seq_diff = std::max(worst_seq_diff, d);
+            check(d < 2e-3f, "recycled-pool prefill accuracy diff >= 2e-3 at seq_q=" +
+                                 std::to_string(seq_q) + ": " + std::to_string(d));
+        }
+        std::cout << "PASS: prefill_v_tail_nan_regression (worst_step_diff=" << worst_step_diff
+                  << " worst_seq_diff=" << worst_seq_diff << ")\n";
+    }
+}
+
+void test_global_4096_real_geometry() {
+    std::mt19937 rng(2002);
+    const int num_q = 24;
+    const int num_kv = 8;
+    const int hd = 128;
+    const int d_rel = 16;
+    const int rel_extent = 1024;
+    const int total = 9000;  // 3 pages: [0..4095] remote, [4096..8191] mixed, [8192..8999] near
+
+    Array k_all = rand_bf16({total, num_kv, hd}, rng, 0.2f);
+    Array v_all = rand_bf16({total, num_kv, hd}, rng, 0.2f);
+    Array q_sub = rand_bf16({64, num_q, hd}, rng, 0.2f);
+    Array r_sub = rand_bf16({64, num_q, d_rel}, rng, 0.2f);
+    Array s_sub = rand_bf16({64, num_q}, rng, 0.3f);
+    Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+
+    PagedKvPool pool(num_kv, hd, 4096, 1048576);
+    pool.append(k_all, v_all);
+    check(pool.page_count() == 3, "expected 3 global KV pages for 9000 tokens");
+
+    // 1. Verify (q_len = 8) at start_pos = 8992 vs W=1 (0 ULP) and baseline ref (< 1e-4).
+    const int v_pos = 8992;
+    Array q_ver = mx::slice(q_sub, {0, 0, 0}, {8, num_q, hd});
+    Array r_ver = mx::slice(r_sub, {0, 0, 0}, {8, num_q, d_rel});
+    Array s_ver = mx::slice(s_sub, {0, 0}, {8, num_q});
+
+    Array out_ver = inkling2_global_attention_paged(
+        q_ver, r_ver, s_ver, rel_proj_t, pool, v_pos, total, rel_extent, hd, d_rel);
+    Array ref_ver = ref_global_attention(
+        q_ver, r_ver, s_ver, rel_proj_t, pool, v_pos, total, rel_extent, hd, d_rel);
+    const float diff_ver = max_abs_diff(out_ver, ref_ver);
+    check(diff_ver < 1e-4f, "Global-9K verify max_abs_diff >= 1e-4: " + std::to_string(diff_ver));
+
+    std::vector<Array> w1_rows;
+    for (int i = 0; i < 8; ++i) {
+        w1_rows.push_back(inkling2_global_attention_paged(
+            mx::slice(q_ver, {i, 0, 0}, {i + 1, num_q, hd}),
+            mx::slice(r_ver, {i, 0, 0}, {i + 1, num_q, d_rel}),
+            mx::slice(s_ver, {i, 0}, {i + 1, num_q}),
+            rel_proj_t, pool, v_pos + i, total, rel_extent, hd, d_rel));
+    }
+    check(bits_equal(out_ver, mx::concatenate(w1_rows, 0)),
+          "Global-9K Verify (q=8) vs W=1 must match at 0 ULP");
+
+    // 1b. Global Verify (q_len = 8) straddling pos = 252..259 (splits=1 vs splits=2) vs W=1 (0 ULP).
+    {
+        PagedKvPool pool_256(num_kv, hd, 4096, 1048576);
+        pool_256.append(mx::slice(k_all, {0, 0, 0}, {260, num_kv, hd}),
+                        mx::slice(v_all, {0, 0, 0}, {260, num_kv, hd}));
+        Array out_g252 = inkling2_global_attention_paged(
+            q_ver, r_ver, s_ver, rel_proj_t, pool_256, 252, 260, rel_extent, hd, d_rel);
+        std::vector<Array> w1_g252;
+        for (int i = 0; i < 8; ++i) {
+            w1_g252.push_back(inkling2_global_attention_paged(
+                mx::slice(q_ver, {i, 0, 0}, {i + 1, num_q, hd}),
+                mx::slice(r_ver, {i, 0, 0}, {i + 1, num_q, d_rel}),
+                mx::slice(s_ver, {i, 0}, {i + 1, num_q}),
+                rel_proj_t, pool_256, 252 + i, 260, rel_extent, hd, d_rel));
+        }
+        check(bits_equal(out_g252, mx::concatenate(w1_g252, 0)),
+              "Global Verify crossing pos=256 (splits=1 vs splits=2) must match W=1 at 0 ULP");
+    }
+
+    // 2. W=4 batched Global decode vs W=1 (0 ULP).
+    std::vector<const PagedKvPool*> pool_ptrs = {&pool, &pool, &pool, &pool};
+    std::vector<int> pos_vec = {8992, 8993, 8994, 8995};
+    std::vector<int> len_vec = {total, total, total, total};
+    Array out_w4 = inkling2_global_attention_batch(
+        mx::slice(q_ver, {0, 0, 0}, {4, num_q, hd}),
+        mx::slice(r_ver, {0, 0, 0}, {4, num_q, d_rel}),
+        mx::slice(s_ver, {0, 0}, {4, num_q}),
+        rel_proj_t, pool_ptrs, pos_vec, len_vec, rel_extent, hd, d_rel);
+    check(bits_equal(out_w4, mx::slice(out_ver, {0, 0, 0}, {4, num_q, hd})),
+          "Global-9K W=4 batched decode vs W=1 must match at 0 ULP");
+
+    // 3. Tiled FlashAttention Prefill (q_len = 64 at start_pos = 8936) vs baseline ref (< 2e-3).
+    const int p_pos = 8936;
+    Array out_pf = inkling2_global_attention_paged(
+        q_sub, r_sub, s_sub, rel_proj_t, pool, p_pos, total, rel_extent, hd, d_rel);
+    Array ref_pf = ref_global_attention(
+        q_sub, r_sub, s_sub, rel_proj_t, pool, p_pos, total, rel_extent, hd, d_rel);
+    Array finite = mx::all(mx::isfinite(out_pf));
+    mx::eval(finite);
+    check(finite.item<bool>(), "Global-9K prefill output must be finite");
+    const float diff_pf = max_abs_diff(out_pf, ref_pf);
+    check(diff_pf < 2e-3f, "Global-9K prefill max_abs_diff >= 2e-3: " + std::to_string(diff_pf));
+
+    std::cout << "PASS: global_4096_real_geometry (verify_diff=" << diff_ver
+              << " prefill_diff=" << diff_pf << " w4_0ulp=1)\n";
+}
+
+void test_mtp_noncausal_and_fused_markov_argmax() {
+    std::mt19937 rng(3003);
+    const int num_q = 24;
+    const int num_kv = 8;
+    const int hd = 128;
+
+    // 1. MTP non-causal Split-K over 9K paged global + 8-token draft block.
+    Array q_blk = rand_bf16({8, num_q, hd}, rng, 0.2f);
+    Array k_p0 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+    Array v_p0 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+    Array k_p1 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+    Array v_p1 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+    Array k_p2 = rand_bf16({808, num_kv, hd}, rng, 0.2f);
+    Array v_p2 = rand_bf16({808, num_kv, hd}, rng, 0.2f);
+    Array k_blk = rand_bf16({8, num_kv, hd}, rng, 0.2f);
+    Array v_blk = rand_bf16({8, num_kv, hd}, rng, 0.2f);
+    std::vector<std::pair<Array, Array>> chunks = {
+        {k_p0, v_p0}, {k_p1, v_p1}, {k_p2, v_p2}, {k_blk, v_blk}
+    };
+
+    Array out_m2 = mtp_noncausal_attention(q_blk, chunks, num_q, num_kv, hd);
+    Array ref_mtp = ref_mtp_noncausal(q_blk, chunks, num_q, num_kv, hd);
+    const float mtp_diff = max_abs_diff(out_m2, ref_mtp);
+    check(mtp_diff < 1e-4f, "MTP Split-K noncausal max_abs_diff >= 1e-4: " + std::to_string(mtp_diff));
+
+    // 2. Monotonic fused fold_w argmax on real V=200058, rank=256 (7 steps) vs baseline softcap+argmax.
+    const int vocab = 200058;
+    const int rank = 256;
+    const float softcap = 30.0f;
+    Array fold_w = rand_bf16({vocab, rank}, rng, 0.2f);
+    Array fold_b = rand_f32({vocab}, rng, 0.5f);
+    mx::eval({fold_w, fold_b});
+
+    for (int step = 0; step < 7; ++step) {
+        Array base_k = rand_f32({1, vocab}, rng, 2.0f);
+        Array latent = rand_bf16({1, rank}, rng, 0.5f);
+
+        Array tok_m2 = inkling2_markov_fused_argmax_metal(base_k, fold_b, latent, fold_w);
+        Array delta_ref = linear_project(latent, fold_w, true, mx::float32);
+        Array raw_ref = base_k + mx::reshape(fold_b, {1, vocab}) + delta_ref;
+        Array capped_ref = Array(softcap, mx::float32) * mx::tanh(raw_ref / Array(softcap, mx::float32));
+        Array tok_m1 = mx::argmax(capped_ref, -1);
+        mx::eval({tok_m2, tok_m1});
+
+        const int32_t id_m2 = tok_m2.item<int32_t>();
+        const int32_t id_m1 = static_cast<int32_t>(tok_m1.item<uint32_t>());
+        check(id_m2 == id_m1,
+              "Markov fused argmax mismatch at step " + std::to_string(step) +
+                  ": got " + std::to_string(id_m2) + " expected " + std::to_string(id_m1));
+    }
+
+    // 3. Deterministic lowest-ID tie-breaking check.
+    {
+        Array zeros_base = mx::zeros({1, 64}, mx::float32);
+        Array zeros_fb = mx::zeros({64}, mx::float32);
+        Array zeros_lat = mx::zeros({1, 32}, mx::bfloat16);
+        Array zeros_fw = mx::zeros({64, 32}, mx::bfloat16);
+        Array tie_tok = inkling2_markov_fused_argmax_metal(zeros_base, zeros_fb, zeros_lat, zeros_fw);
+        mx::eval(tie_tok);
+        check(tie_tok.item<int32_t>() == 0, "tie-breaking must select lowest vocab ID 0");
+    }
+
+    std::cout << "PASS: mtp_noncausal_and_fused_markov_argmax (mtp_diff=" << mtp_diff
+              << " markov_7step_0ulp=1)\n";
+}
+
+// ---------------------------------------------------------------------------
+// Same-process ABBA Microbenchmark (--bench [--200k])
+// ---------------------------------------------------------------------------
+
+template <typename FnA, typename FnB>
+void run_abba(const std::string& label, int warmup, int iters, FnA&& fn_a, FnB&& fn_b) {
+    auto measure = [&](auto&& fn) -> double {
+        for (int i = 0; i < warmup; ++i) {
+            Array out = fn();
+            mx::eval(out);
+        }
+        mx::synchronize();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < iters; ++i) {
+            Array out = fn();
+            mx::eval(out);
+        }
+        mx::synchronize();
+        const auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    };
+    const double a1 = measure(fn_a);
+    const double b1 = measure(fn_b);
+    const double b2 = measure(fn_b);
+    const double a2 = measure(fn_a);
+    const double avg_a = 0.5 * (a1 + a2);
+    const double avg_b = 0.5 * (b1 + b2);
+    const double speedup = avg_a / std::max(avg_b, 1e-9);
+    std::printf("BENCH %-34s | ref=%8.3f ms | opt=%8.3f ms | speedup=%6.2fx  (A1=%.3f B1=%.3f B2=%.3f A2=%.3f)\n",
+                label.c_str(), avg_a, avg_b, speedup, a1, b1, b2, a2);
+}
+
+void run_benchmarks(bool include_200k) {
+    std::cout << "\n=== Inkling-2 Attention & MTP ABBA Microbenchmarks (NAX="
+              << (mx::metal::is_nax_available() ? "1" : "0") << ") ===\n";
+    std::mt19937 rng(4242);
+    const int num_q = 24;
+    const int num_kv = 8;
+    const int hd = 128;
+    const int d_rel = 16;
+    const int window = 1024;
+    const int rel_extent = 1024;
+
+    Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.15f);
+    mx::eval(rel_proj_t);
+
+    // 1. SWA-1040 benchmarks.
+    {
+        Array k_swa = rand_bf16({1040, num_kv, hd}, rng, 0.2f);
+        Array v_swa = rand_bf16({1040, num_kv, hd}, rng, 0.2f);
+        SwaRingKvCache ring(num_kv, hd, window, 16);
+        ring.append(k_swa, v_swa);
+        std::vector<SwaRingKvCache> rings4;
+        for (int i = 0; i < 4; ++i) {
+            rings4.emplace_back(num_kv, hd, window, 16);
+            rings4.back().append(k_swa, v_swa);
+        }
+        std::vector<const SwaRingKvCache*> rptrs = {&rings4[0], &rings4[1], &rings4[2], &rings4[3]};
+        std::vector<int> pos4 = {1039, 1039, 1039, 1039};
+
+        Array q1024 = rand_bf16({1024, num_q, hd}, rng, 0.2f);
+        Array r1024 = rand_bf16({1024, num_q, d_rel}, rng, 0.2f);
+        Array s1024 = rand_bf16({1024, num_q}, rng, 0.2f);
+        Array q8 = mx::slice(q1024, {0, 0, 0}, {8, num_q, hd});
+        Array r8 = mx::slice(r1024, {0, 0, 0}, {8, num_q, d_rel});
+        Array s8 = mx::slice(s1024, {0, 0}, {8, num_q});
+        Array q4 = mx::slice(q1024, {0, 0, 0}, {4, num_q, hd});
+        Array r4 = mx::slice(r1024, {0, 0, 0}, {4, num_q, d_rel});
+        Array s4 = mx::slice(s1024, {0, 0}, {4, num_q});
+        Array q1 = mx::slice(q1024, {0, 0, 0}, {1, num_q, hd});
+        Array r1 = mx::slice(r1024, {0, 0, 0}, {1, num_q, d_rel});
+        Array s1 = mx::slice(s1024, {0, 0}, {1, num_q});
+        mx::eval({q1024, r1024, s1024, ring.raw_k(), ring.raw_v()});
+
+        run_abba("SWA-1040 Prefill T=1024", 2, 5,
+                 [&] { return ref_swa_attention(q1024, r1024, s1024, rel_proj_t, ring, 0, window, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_swa_attention_metal(q1024, r1024, s1024, rel_proj_t, ring, 0, window, rel_extent, hd, d_rel); });
+        run_abba("SWA-1040 Decode W=1", 4, 20,
+                 [&] { return ref_swa_attention(q1, r1, s1, rel_proj_t, ring, 1039, window, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_swa_attention_metal(q1, r1, s1, rel_proj_t, ring, 1039, window, rel_extent, hd, d_rel); });
+        run_abba("SWA-1040 Decode W=4 batch", 4, 20,
+                 [&] {
+                     std::vector<Array> out;
+                     for (int i = 0; i < 4; ++i) {
+                         out.push_back(ref_swa_attention(
+                             mx::slice(q4, {i, 0, 0}, {i + 1, num_q, hd}),
+                             mx::slice(r4, {i, 0, 0}, {i + 1, num_q, d_rel}),
+                             mx::slice(s4, {i, 0}, {i + 1, num_q}),
+                             rel_proj_t, rings4[static_cast<size_t>(i)], 1039, window, rel_extent, hd, d_rel));
+                     }
+                     return mx::concatenate(out, 0);
+                 },
+                 [&] { return inkling2_swa_attention_batch(q4, r4, s4, rel_proj_t, rptrs, pos4, window, rel_extent, hd, d_rel); });
+        run_abba("SWA-1040 Verify q=8", 4, 20,
+                 [&] { return ref_swa_attention(q8, r8, s8, rel_proj_t, ring, 1032, window, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_swa_attention_metal(q8, r8, s8, rel_proj_t, ring, 1032, window, rel_extent, hd, d_rel); });
+    }
+
+    // 2. Global 9K benchmarks (and optional 200K).
+    std::vector<int> ctx_list = {9216};
+    if (include_200k) ctx_list.push_back(200704);
+    for (int ctx : ctx_list) {
+        const std::string tag = (ctx < 20000) ? "Global-9K" : "Global-200K";
+        PagedKvPool pool(num_kv, hd, 4096, 1048576);
+        Array k_page = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        Array v_page = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        mx::eval({k_page, v_page});
+        for (int rem = ctx; rem > 0; rem -= 4096) {
+            const int take = std::min(4096, rem);
+            pool.append(mx::slice(k_page, {0, 0, 0}, {take, num_kv, hd}),
+                        mx::slice(v_page, {0, 0, 0}, {take, num_kv, hd}));
+        }
+        std::vector<Array> roots;
+        pool.retain_append_roots(0, roots);
+        mx::eval(roots);
+
+        Array q1024 = rand_bf16({1024, num_q, hd}, rng, 0.2f);
+        Array r1024 = rand_bf16({1024, num_q, d_rel}, rng, 0.2f);
+        Array s1024 = rand_bf16({1024, num_q}, rng, 0.2f);
+        Array q8 = mx::slice(q1024, {0, 0, 0}, {8, num_q, hd});
+        Array r8 = mx::slice(r1024, {0, 0, 0}, {8, num_q, d_rel});
+        Array s8 = mx::slice(s1024, {0, 0}, {8, num_q});
+        Array q4 = mx::slice(q1024, {0, 0, 0}, {4, num_q, hd});
+        Array r4 = mx::slice(r1024, {0, 0, 0}, {4, num_q, d_rel});
+        Array s4 = mx::slice(s1024, {0, 0}, {4, num_q});
+        Array q1 = mx::slice(q1024, {0, 0, 0}, {1, num_q, hd});
+        Array r1 = mx::slice(r1024, {0, 0, 0}, {1, num_q, d_rel});
+        Array s1 = mx::slice(s1024, {0, 0}, {1, num_q});
+        mx::eval({q1024, r1024, s1024});
+
+        const int pf_iters = (ctx < 20000) ? 4 : 2;
+        const int dec_iters = (ctx < 20000) ? 16 : 6;
+        run_abba(tag + " Prefill T=1024", 1, pf_iters,
+                 [&] { return ref_global_attention(q1024, r1024, s1024, rel_proj_t, pool, ctx - 1024, ctx, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_global_attention_paged(q1024, r1024, s1024, rel_proj_t, pool, ctx - 1024, ctx, rel_extent, hd, d_rel); });
+        run_abba(tag + " Decode W=1", 2, dec_iters,
+                 [&] { return ref_global_attention(q1, r1, s1, rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_global_attention_paged(q1, r1, s1, rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel); });
+        std::vector<const PagedKvPool*> pptrs = {&pool, &pool, &pool, &pool};
+        std::vector<int> pos4 = {ctx - 1, ctx - 1, ctx - 1, ctx - 1};
+        std::vector<int> len4 = {ctx, ctx, ctx, ctx};
+        run_abba(tag + " Decode W=4", 2, dec_iters,
+                 [&] {
+                     std::vector<Array> out;
+                     for (int i = 0; i < 4; ++i) {
+                         out.push_back(ref_global_attention(
+                             mx::slice(q4, {i, 0, 0}, {i + 1, num_q, hd}),
+                             mx::slice(r4, {i, 0, 0}, {i + 1, num_q, d_rel}),
+                             mx::slice(s4, {i, 0}, {i + 1, num_q}),
+                             rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel));
+                     }
+                     return mx::concatenate(out, 0);
+                 },
+                 [&] { return inkling2_global_attention_batch(q4, r4, s4, rel_proj_t, pptrs, pos4, len4, rel_extent, hd, d_rel); });
+        run_abba(tag + " Verify q=8", 2, dec_iters,
+                 [&] { return ref_global_attention(q8, r8, s8, rel_proj_t, pool, ctx - 8, ctx, rel_extent, hd, d_rel); },
+                 [&] { return inkling2_global_attention_paged(q8, r8, s8, rel_proj_t, pool, ctx - 8, ctx, rel_extent, hd, d_rel); });
+    }
+
+    // 3. MTP 9K noncausal + 7-step Markov RNN benchmarks.
+    {
+        Array q_blk = rand_bf16({8, num_q, hd}, rng, 0.2f);
+        Array kp0 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        Array vp0 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        Array kp1 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        Array vp1 = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
+        Array kp2 = rand_bf16({1024, num_kv, hd}, rng, 0.2f);
+        Array vp2 = rand_bf16({1024, num_kv, hd}, rng, 0.2f);
+        Array kb = rand_bf16({8, num_kv, hd}, rng, 0.2f);
+        Array vb = rand_bf16({8, num_kv, hd}, rng, 0.2f);
+        mx::eval({q_blk, kp0, vp0, kp1, vp1, kp2, vp2, kb, vb});
+        std::vector<std::pair<Array, Array>> chunks = {{kp0, vp0}, {kp1, vp1}, {kp2, vp2}, {kb, vb}};
+        run_abba("MTP-9K NonCausal Attn q=8", 4, 20,
+                 [&] { return ref_mtp_noncausal(q_blk, chunks, num_q, num_kv, hd); },
+                 [&] { return mtp_noncausal_attention(q_blk, chunks, num_q, num_kv, hd); });
+
+        const int vocab = 200058;
+        const int rank = 256;
+        Array fold_w = rand_bf16({vocab, rank}, rng, 0.2f);
+        Array fold_b = rand_f32({vocab}, rng, 0.5f);
+        Array base7 = rand_f32({7, vocab}, rng, 2.0f);
+        Array lat7 = rand_bf16({7, rank}, rng, 0.5f);
+        mx::eval({fold_w, fold_b, base7, lat7});
+        run_abba("MTP Markov 7-step Head V=200058", 2, 10,
+                 [&] {
+                     std::vector<Array> outs;
+                     for (int k = 0; k < 7; ++k) {
+                         Array bk = mx::slice(base7, {k, 0}, {k + 1, vocab});
+                         Array lk = mx::slice(lat7, {k, 0}, {k + 1, rank});
+                         Array delta = linear_project(lk, fold_w, true, mx::float32);
+                         Array raw = bk + mx::reshape(fold_b, {1, vocab}) + delta;
+                         Array capped = Array(30.0f, mx::float32) * mx::tanh(raw / Array(30.0f, mx::float32));
+                         Array arg = mx::argmax(capped, -1);
+                         mx::eval(arg);
+                         outs.push_back(arg);
+                     }
+                     return mx::concatenate(outs, 0);
+                 },
+                 [&] {
+                     std::vector<Array> outs;
+                     for (int k = 0; k < 7; ++k) {
+                         Array bk = mx::slice(base7, {k, 0}, {k + 1, vocab});
+                         Array lk = mx::slice(lat7, {k, 0}, {k + 1, rank});
+                         outs.push_back(inkling2_markov_fused_argmax_metal(bk, fold_b, lk, fold_w));
+                     }
+                     return mx::concatenate(outs, 0);
+                 });
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    bool bench = false;
+    bool include_200k = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        if (std::strcmp(argv[i], "--200k") == 0) include_200k = true;
+    }
+    test_swa_1040_real_geometry();
+    test_prefill_v_tail_nan_regression();
+    test_global_4096_real_geometry();
+    test_mtp_noncausal_and_fused_markov_argmax();
+    std::cout << "ALL INKLING2 ATTENTION & MTP TESTS PASSED\n";
+    if (bench) {
+        run_benchmarks(include_200k);
+    }
+    return 0;
+}

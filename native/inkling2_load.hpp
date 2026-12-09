@@ -11,6 +11,7 @@
 #include <array>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -124,16 +125,41 @@ struct DynamicSconvWeights {
     }
 };
 
+// Replace each component with a contiguous view of the packed allocation.
+inline Array pack_projection_rows(std::span<Array* const> components) {
+    std::vector<Array> weights;
+    weights.reserve(components.size());
+    for (const auto* weight : components) weights.push_back(*weight);
+    Array packed = mx::concatenate(weights, 0);
+    mx::eval(packed);
+    int start = 0;
+    for (auto* weight : components) {
+        const int end = start + weight->shape(0);
+        *weight = mx::slice(packed, {start, 0}, {end, packed.shape(1)});
+        start = end;
+    }
+    return packed;
+}
+
 struct MessageControllerWeights {
     Array down_weight;    // [gate_rank, 2 * hidden_size] BF16
     Array gain_weight;    // [hidden_size, gate_rank] BF16
     Array forget_weight;  // [hidden_size, gate_rank] BF16
+    std::optional<Array> forget_gain;
 
     MessageControllerWeights()
         : down_weight(Array(0.0f)), gain_weight(Array(0.0f)), forget_weight(Array(0.0f)) {}
 
+    void pack() {
+        if (!forget_gain && forget_weight.ndim() == 2 && gain_weight.ndim() == 2) {
+            const std::array<Array*, 2> parts{&forget_weight, &gain_weight};
+            forget_gain = pack_projection_rows(parts);
+        }
+    }
+
     size_t nbytes() const {
-        return down_weight.nbytes() + gain_weight.nbytes() + forget_weight.nbytes();
+        const size_t gates = forget_gain ? forget_gain->nbytes() : gain_weight.nbytes() + forget_weight.nbytes();
+        return down_weight.nbytes() + gates;
     }
 };
 
@@ -160,6 +186,8 @@ struct Inkling2AttentionWeights {
     Array rel_l2_clip_scale; // [H, d_rel] BF16
     Array rel_logits_proj;   // [d_rel, rel_extent] BF16
     Array rel_logits_proj_t; // [rel_extent, d_rel] BF16 (contiguous transpose for Metal)
+    std::optional<Array> packed_q_projection;
+    bool packed_kv = false;
 
     std::optional<StaticSconvWeights> k_sconv_static;
     std::optional<StaticSconvWeights> v_sconv_static;
@@ -179,9 +207,25 @@ struct Inkling2AttentionWeights {
           rel_logits_proj(Array(0.0f)),
           rel_logits_proj_t(Array(0.0f)) {}
 
+    void clear_pack() {
+        packed_q_projection.reset();
+        packed_kv = false;
+    }
+
+    void pack(bool shared_input) {
+        if (packed_q_projection || wq_du.ndim() != 2 || wr_du.ndim() != 2 ||
+            gate_attn.ndim() != 2 || attn_sink_proj.ndim() != 2) return;
+        const std::array<Array*, 6> parts{&wq_du, &wr_du, &gate_attn, &attn_sink_proj, &wk_dv, &wv_dv};
+        const bool combine_kv = shared_input && wk_dv.ndim() == 2 && wv_dv.ndim() == 2;
+        packed_q_projection = pack_projection_rows(std::span(parts).first(combine_kv ? 6 : 4));
+        packed_kv = combine_kv;
+    }
+
     size_t nbytes() const {
-        size_t total = wq_du.nbytes() + wk_dv.nbytes() + wv_dv.nbytes() + wr_du.nbytes() +
-                       gate_attn.nbytes() + attn_sink_proj.nbytes() + wo_ud.nbytes() +
+        size_t q = packed_q_projection ? packed_q_projection->nbytes()
+            : wq_du.nbytes() + wr_du.nbytes() + gate_attn.nbytes() + attn_sink_proj.nbytes();
+        if (!packed_kv) q += wk_dv.nbytes() + wv_dv.nbytes();
+        size_t total = q + wo_ud.nbytes() +
                        q_l2_clip_scale.nbytes() + rel_l2_clip_scale.nbytes() +
                        rel_logits_proj.nbytes() + (rel_logits_proj_t.ndim() ? rel_logits_proj_t.nbytes() : 0);
         if (k_sconv_static) total += k_sconv_static->nbytes();
@@ -393,7 +437,13 @@ struct Inkling2Model {
     }
 
     void prepare_derived_weights() {
-        for (auto& lw : layers) {
+        for (int layer = 0; layer < config.num_hidden_layers; ++layer) {
+            auto& lw = layers[layer];
+            lw.attn.pack(!config.is_global_physical_layer(layer));
+            if (lw.controllers) {
+                auto& mc = *lw.controllers;
+                for (auto* branch : {&mc.attn, &mc.k, &mc.v, &mc.mlp}) branch->pack();
+            }
             if (lw.attn.rel_logits_proj.ndim() == 2) {
                 lw.attn.rel_logits_proj_t = mx::contiguous(mx::transpose(lw.attn.rel_logits_proj));
                 mx::eval(lw.attn.rel_logits_proj_t);
@@ -477,14 +527,18 @@ struct Inkling2Model {
                 lw.attn.q_l2_clip_scale.shape() != mx::Shape{config.num_attention_heads, config.head_dim} ||
                 lw.attn.rel_l2_clip_scale.shape() != mx::Shape{config.num_attention_heads, config.d_rel} ||
                 lw.attn.rel_logits_proj.shape() != mx::Shape{config.d_rel, config.rel_extent} ||
-                lw.attn.rel_logits_proj_t.shape() != mx::Shape{config.rel_extent, config.d_rel}) {
+                lw.attn.rel_logits_proj_t.shape() != mx::Shape{config.rel_extent, config.d_rel} ||
+                (lw.attn.packed_q_projection && lw.attn.packed_q_projection->shape() != mx::Shape{
+                    2 * config.q_dim() + config.rel_proj_in_dim() + config.num_attention_heads +
+                        (lw.attn.packed_kv ? 2 * config.kv_dim() : 0), d})) {
                 throw std::invalid_argument("missing or mismatched Inkling2 attention weights");
             }
             if (config.is_core_physical_layer(l)) {
                 auto valid_mc = [&](const MessageControllerWeights& mc) {
                     return mc.down_weight.shape() == mx::Shape{config.gate_rank, 2 * d} &&
                            mc.gain_weight.shape() == mx::Shape{d, config.gate_rank} &&
-                           mc.forget_weight.shape() == mx::Shape{d, config.gate_rank};
+                           mc.forget_weight.shape() == mx::Shape{d, config.gate_rank} &&
+                           (!mc.forget_gain || mc.forget_gain->shape() == mx::Shape{2 * d, config.gate_rank});
                 };
                 if (!lw.controllers || !valid_mc(lw.controllers->attn) ||
                     !valid_mc(lw.controllers->k) || !valid_mc(lw.controllers->v) ||
@@ -781,26 +835,32 @@ inline bool load_tensor(Inkling2Model& model, std::string_view full_name, const 
         }
         if (sub == "attn.wq_du.weight") {
             expect(lw.attn.wq_du, {c.q_dim(), c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.wk_dv.weight") {
             expect(lw.attn.wk_dv, {c.kv_dim(), c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.wv_dv.weight") {
             expect(lw.attn.wv_dv, {c.kv_dim(), c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.wr_du.weight") {
             expect(lw.attn.wr_du, {c.rel_proj_in_dim(), c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.gate_attn.weight") {
             expect(lw.attn.gate_attn, {c.q_dim(), c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.attn_sink_proj.weight") {
             expect(lw.attn.attn_sink_proj, {c.num_attention_heads, c.hidden_size}, mx::bfloat16);
+            lw.attn.clear_pack();
             return true;
         }
         if (sub == "attn.wo_ud.weight") {
@@ -873,10 +933,12 @@ inline bool load_tensor(Inkling2Model& model, std::string_view full_name, const 
                 }
                 if (field == "gain_weight") {
                     expect(mc->gain_weight, {c.hidden_size, c.gate_rank}, mx::bfloat16);
+                    mc->forget_gain.reset();
                     return true;
                 }
                 if (field == "forget_weight") {
                     expect(mc->forget_weight, {c.hidden_size, c.gate_rank}, mx::bfloat16);
+                    mc->forget_gain.reset();
                     return true;
                 }
             }

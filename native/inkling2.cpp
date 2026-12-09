@@ -27,6 +27,10 @@ Array block_attn_res(const std::vector<Array>& blocks,
         throw std::invalid_argument("BlockAttnRes requires at least one block state");
     }
 
+    if (stack_items.size() <= 6 && mx::default_device() == mx::Device::gpu) {
+        return block_attn_res_metal(stack_items, query, eps);
+    }
+
     // S: [T, M, D] FP32. Normalize both keys and values (attn_res_normalize_values = true).
     Array s = mx::stack(stack_items, 1);
     Array s_hat = unweighted_rms_norm_f32(s, eps);
@@ -59,8 +63,13 @@ Array message_controller_mix(const Array& x,
     Array u = mx::concatenate(
         {unweighted_rms_norm_f32(x_f, eps), unweighted_rms_norm_f32(m_f, eps)}, -1);
     Array z = linear_project(mx::astype(u, mx::bfloat16), w.down_weight, exact_lanes, mx::bfloat16);
-    Array forget = mx::tanh(linear_project(z, w.forget_weight, exact_lanes, mx::float32));
-    Array gain = mx::tanh(linear_project(z, w.gain_weight, exact_lanes, mx::float32));
+    Array gates = mx::tanh(w.forget_gain
+        ? linear_project(z, *w.forget_gain, exact_lanes, mx::float32)
+        : mx::concatenate({linear_project(z, w.forget_weight, exact_lanes, mx::float32),
+                           linear_project(z, w.gain_weight, exact_lanes, mx::float32)}, 1));
+    const int d = x.shape(1);
+    Array forget = mx::slice(gates, {0, 0}, {x.shape(0), d});
+    Array gain = mx::slice(gates, {0, d}, {x.shape(0), 2 * d});
     return (Array(1.0f, mx::float32) - forget) * x_f + gain * m_f;
 }
 
@@ -94,7 +103,7 @@ inline Array embed_tokens_norm(const Inkling2Model& model, std::span<const int32
     }
     Array ids(tokens.data(), {static_cast<int>(tokens.size())}, mx::int32);
     Array emb = mx::take(model.embed, ids, 0);
-    return rms_norm(emb, model.embed_norm, model.config.rms_norm_eps);
+    return rms_norm_v2(emb, model.embed_norm, model.config.rms_norm_eps);
 }
 
 inline Array compute_softcapped_logits(const Array& h_out, const Inkling2Model& model,
@@ -109,6 +118,8 @@ inline Array compute_softcapped_logits(const Array& h_out, const Inkling2Model& 
 inline void run_logical_visit(const Inkling2Model& model,
                               std::span<const PrefillLane> lanes,
                               const std::vector<int>& ends,
+                              const Array& lane_ends,
+                              const std::optional<Array>& global_tau,
                               int visit_idx,
                               int phys_layer,
                               int pass_idx,
@@ -155,9 +166,9 @@ inline void run_logical_visit(const Inkling2Model& model,
             v_in = message_controller_mix(v_in, messages->m_v, lw.controllers->v,
                                           cfg.rms_norm_eps, exact_lanes);
         }
-        h_q = rms_norm(q_in, *lw.q_input_norm, cfg.rms_norm_eps);
-        h_k = rms_norm(k_in, *lw.k_input_norm, cfg.rms_norm_eps);
-        h_v = rms_norm(v_in, *lw.v_input_norm, cfg.rms_norm_eps);
+        h_q = rms_norm_v2(q_in, *lw.q_input_norm, cfg.rms_norm_eps);
+        h_k = rms_norm_v2(k_in, *lw.k_input_norm, cfg.rms_norm_eps);
+        h_v = rms_norm_v2(v_in, *lw.v_input_norm, cfg.rms_norm_eps);
     } else {
         Array a_in = blocks.empty()
             ? partial
@@ -171,11 +182,11 @@ inline void run_logical_visit(const Inkling2Model& model,
                                                 cfg.rms_norm_eps, exact_lanes);
             Array v_in = message_controller_mix(a_in, messages->m_v, lw.controllers->v,
                                                 cfg.rms_norm_eps, exact_lanes);
-            h_q = rms_norm(q_in, *lw.attn_norm, cfg.rms_norm_eps);
-            h_k = rms_norm(k_in, *lw.attn_norm, cfg.rms_norm_eps);
-            h_v = rms_norm(v_in, *lw.attn_norm, cfg.rms_norm_eps);
+            h_q = rms_norm_v2(q_in, *lw.attn_norm, cfg.rms_norm_eps);
+            h_k = rms_norm_v2(k_in, *lw.attn_norm, cfg.rms_norm_eps);
+            h_v = rms_norm_v2(v_in, *lw.attn_norm, cfg.rms_norm_eps);
         } else {
-            Array h_shared = rms_norm(a_in, *lw.attn_norm, cfg.rms_norm_eps);
+            Array h_shared = rms_norm_v2(a_in, *lw.attn_norm, cfg.rms_norm_eps);
             h_q = h_shared;
             h_k = h_shared;
             h_v = h_shared;
@@ -188,103 +199,147 @@ inline void run_logical_visit(const Inkling2Model& model,
     const int num_kv = cfg.num_key_value_heads;
     const int hd = cfg.head_dim;
 
-    Array q_all = linear_project(h_q, aw.wq_du, exact_lanes, mx::bfloat16);
-    Array k_all = linear_project(h_k, aw.wk_dv, exact_lanes, mx::bfloat16);
-    Array v_all = linear_project(h_v, aw.wv_dv, exact_lanes, mx::bfloat16);
-    Array r_all = linear_project(h_q, aw.wr_du, exact_lanes, mx::bfloat16);
-    Array g_all = linear_project(h_q, aw.gate_attn, exact_lanes, mx::bfloat16);
-    Array sink_all = linear_project(h_q, aw.attn_sink_proj, exact_lanes, mx::bfloat16);
+    const auto project = [&](const Array& h, const Array& weight) {
+        return linear_project(h, weight, exact_lanes, mx::bfloat16);
+    };
+    const bool shared_kv = aw.packed_kv && !messages;
+    const int q_width = aw.wq_du.shape(0) + aw.wr_du.shape(0) + aw.gate_attn.shape(0) + aw.attn_sink_proj.shape(0);
+    const auto q_weights = aw.packed_q_projection && aw.packed_kv && !shared_kv
+        ? std::optional<Array>(mx::slice(*aw.packed_q_projection, {0, 0}, {q_width, d}))
+        : aw.packed_q_projection;
+    Array packed = q_weights ? project(h_q, *q_weights) : Array(0.f);
+    int projection_offset = 0;
+    const auto from_q_projection = [&](const Array& weight) -> ProjectionSlice {
+        if (!q_weights) return project(h_q, weight);
+        ProjectionSlice part(packed, projection_offset, weight.shape(0));
+        projection_offset += part.width;
+        return part;
+    };
+    auto q_all = from_q_projection(aw.wq_du);
+    auto r_all = from_q_projection(aw.wr_du);
+    auto g_all = from_q_projection(aw.gate_attn);
+    auto sink_all = from_q_projection(aw.attn_sink_proj);
+    auto k_all = shared_kv ? from_q_projection(aw.wk_dv) : ProjectionSlice(project(h_k, aw.wk_dv));
+    auto v_all = shared_kv ? from_q_projection(aw.wv_dv) : ProjectionSlice(project(h_v, aw.wv_dv));
 
-    // 3. Per-lane SConv, L2-clip, KV append, and attention.
-    std::vector<Array> gated_lanes;
-    gated_lanes.reserve(lanes.size());
-    for (size_t i = 0; i < lanes.size(); ++i) {
-        auto& sess = *lanes[i].session;
-        auto& kv_slot = sess.kv_slot(cid);
-        auto& sconv_st = sess.sconv_state(cid);
-        const int start_pos = sess.position();
-        const int s0 = ends[i];
-        const int s1 = ends[i + 1];
-        const int lane_len = s1 - s0;
-
-        Array q_l = single_lane ? q_all : mx::slice(q_all, {s0, 0}, {s1, cfg.q_dim()});
-        Array k_l = single_lane ? k_all : mx::slice(k_all, {s0, 0}, {s1, cfg.kv_dim()});
-        Array v_l = single_lane ? v_all : mx::slice(v_all, {s0, 0}, {s1, cfg.kv_dim()});
-        Array r_l = single_lane ? r_all : mx::slice(r_all, {s0, 0}, {s1, cfg.rel_proj_in_dim()});
-        Array g_l = single_lane ? g_all : mx::slice(g_all, {s0, 0}, {s1, cfg.q_dim()});
-        Array sink_l = single_lane ? sink_all : mx::slice(sink_all, {s0, 0}, {s1, num_q});
-
-        if (is_global) {
-            Array hk_l = single_lane ? h_k : mx::slice(h_k, {s0, 0}, {s1, d});
-            Array hv_l = single_lane ? h_v : mx::slice(h_v, {s0, 0}, {s1, d});
-            auto [kc, next_k] = dynamic_sconv_forward(
-                k_l, hk_l, sconv_st.k_conv, *aw.k_sconv_dynamic, num_kv, hd, exact_lanes);
-            auto [vc, next_v] = dynamic_sconv_forward(
-                v_l, hv_l, sconv_st.v_conv, *aw.v_sconv_dynamic, num_kv, hd, exact_lanes);
-            k_l = kc;
-            v_l = vc;
-            sconv_st.k_conv = next_k;
-            sconv_st.v_conv = next_v;
-        } else {
-            auto [kc, next_k] = static_sconv_forward(k_l, sconv_st.k_conv, *aw.k_sconv_static);
-            auto [vc, next_v] = static_sconv_forward(v_l, sconv_st.v_conv, *aw.v_sconv_static);
-            k_l = kc;
-            v_l = vc;
-            sconv_st.k_conv = next_k;
-            sconv_st.v_conv = next_v;
+    const auto convolution = [&](Array SconvLayerState::*field, const auto& run) {
+        std::vector<Array> states;
+        states.reserve(lanes.size());
+        for (const auto& lane : lanes) states.push_back(lane.session->sconv_state(cid).*field);
+        SconvBatch result = run(states);
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            lanes[lane].session->sconv_state(cid).*field = result.state(static_cast<int>(lane));
         }
+        return result.output;
+    };
+    const auto static_conv = [&](const ProjectionSlice& x, Array SconvLayerState::*field,
+                                 const StaticSconvWeights& weights) {
+        return convolution(field, [&](const auto& states) {
+            return static_sconv_batch(x, states, lane_ends, weights);
+        });
+    };
+    const auto kv_conv = [&](const ProjectionSlice& x, const Array& h, Array SconvLayerState::*field,
+                             const auto& static_weights, const auto& dynamic_weights) {
+        if (!is_global) return static_conv(x, field, *static_weights);
+        return convolution(field, [&](const auto& states) {
+            return dynamic_sconv_batch(x, h, states, lane_ends, *dynamic_weights, num_kv, hd, exact_lanes);
+        });
+    };
+    Array k_conv = kv_conv(k_all, h_k, &SconvLayerState::k_conv, aw.k_sconv_static, aw.k_sconv_dynamic);
+    Array v_conv = kv_conv(v_all, h_v, &SconvLayerState::v_conv, aw.v_sconv_static, aw.v_sconv_dynamic);
+    const std::optional<Array> no_tau;
+    auto prepared = qkv_r_prep(q_all, k_conv, v_conv, r_all, sink_all, aw.q_l2_clip_scale,
+                               aw.rel_l2_clip_scale, is_global ? global_tau : no_tau, cfg);
 
-        std::optional<Array> tau;
-        if (is_global) {
-            tau = compute_log_scaling_tau(start_pos, lane_len,
-                                          cfg.log_scaling_n_floor, cfg.log_scaling_alpha);
+    bool all_single_token = !single_lane && lanes.size() <= 4;
+    if (all_single_token) {
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            if (ends[i + 1] - ends[i] != 1) {
+                all_single_token = false;
+                break;
+            }
         }
-
-        Array q_h = apply_l2_clip(mx::reshape(q_l, {lane_len, num_q, hd}),
-                                  aw.q_l2_clip_scale, cfg.qk_l2_clip_threshold,
-                                  tau, cfg.rms_norm_eps);
-        Array k_h = apply_l2_clip(mx::reshape(k_l, {lane_len, num_kv, hd}),
-                                  std::nullopt, cfg.qk_l2_clip_threshold,
-                                  std::nullopt, cfg.rms_norm_eps);
-        Array v_h = mx::astype(
-            unweighted_rms_norm_f32(mx::reshape(v_l, {lane_len, num_kv, hd}), cfg.rms_norm_eps),
-            mx::bfloat16);
-        Array r_h = apply_l2_clip(mx::reshape(r_l, {lane_len, num_q, cfg.d_rel}),
-                                  aw.rel_l2_clip_scale, cfg.rel_l2_clip_threshold,
-                                  tau, cfg.rms_norm_eps);
-
-        kv_slot.append(k_h, v_h);
-        kv_slot.retain_roots(start_pos, pending_roots);
-        const int total_len = start_pos + lane_len;
-
-        Array attn_h = is_global
-            ? inkling2_global_attention_paged(q_h, r_h, sink_l, aw.rel_logits_proj_t,
-                                              kv_slot.global_pool, start_pos, total_len,
-                                              cfg.rel_extent, hd, cfg.d_rel)
-            : inkling2_swa_attention_metal(q_h, r_h, sink_l, aw.rel_logits_proj_t,
-                                           kv_slot.swa_ring, start_pos, cfg.sliding_window_size,
-                                           cfg.rel_extent, hd, cfg.d_rel);
-
-        Array o_flat = mx::reshape(attn_h, {lane_len, num_q * hd});
-        gated_lanes.push_back(mx::astype(
-            mx::astype(o_flat, mx::float32) * mx::sigmoid(mx::astype(g_l, mx::float32)),
-            mx::bfloat16));
     }
 
-    Array gated_all = single_lane ? gated_lanes[0] : mx::concatenate(gated_lanes, 0);
-    Array attn_proj = linear_project(gated_all, aw.wo_ud, exact_lanes, mx::bfloat16);
+    Array attention_all(0.0f);
+    if (!is_global && all_single_token) {
+        std::vector<const SwaRingKvCache*> rings;
+        std::vector<int> start_positions;
+        rings.reserve(lanes.size());
+        start_positions.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_slot = sess.kv_slot(cid);
+            const int start_pos = sess.position();
+            const int s0 = ends[i];
+            const int s1 = ends[i + 1];
+            Array k_h = mx::slice(prepared[1], {s0, 0, 0}, {s1, num_kv, hd});
+            Array v_h = mx::slice(prepared[2], {s0, 0, 0}, {s1, num_kv, hd});
+            kv_slot.append(k_h, v_h);
+            kv_slot.retain_roots(start_pos, pending_roots);
+            rings.push_back(&kv_slot.swa_ring);
+            start_positions.push_back(start_pos);
+        }
+        Array attn_batch = inkling2_swa_attention_batch(
+            prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
+            rings, start_positions, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
+        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+    } else {
+        std::vector<Array> attention;
+        attention.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_slot = sess.kv_slot(cid);
+            const int start_pos = sess.position();
+            const int s0 = ends[i];
+            const int s1 = ends[i + 1];
+            const int lane_len = s1 - s0;
+            const auto slice = [&](const Array& x) {
+                return single_lane ? x : mx::slice(x, {s0, 0, 0}, {s1, x.shape(1), x.shape(2)});
+            };
+            Array q_h = slice(prepared[0]);
+            Array k_h = slice(prepared[1]);
+            Array v_h = slice(prepared[2]);
+            Array r_h = slice(prepared[3]);
+            Array sink_l = single_lane ? prepared[4] : mx::slice(prepared[4], {s0, 0}, {s1, num_q});
 
-    // Post-attention static SConv per lane.
-    std::vector<Array> attn_out_lanes;
-    attn_out_lanes.reserve(lanes.size());
-    for (size_t i = 0; i < lanes.size(); ++i) {
-        auto& sconv_st = lanes[i].session->sconv_state(cid);
-        Array seg = single_lane ? attn_proj : mx::slice(attn_proj, {ends[i], 0}, {ends[i + 1], d});
-        auto [y, next_st] = static_sconv_forward(seg, sconv_st.attn_conv, lw.attn_sconv);
-        sconv_st.attn_conv = next_st;
-        attn_out_lanes.push_back(std::move(y));
+            Array attn_h(0.0f);
+            if (!is_global && lane_len > cfg.swa_ring_slack) {
+                Array k_lin = k_h;
+                Array v_lin = v_h;
+                int lin_base_pos = start_pos;
+                if (start_pos > 0) {
+                    auto [hk, hv] = kv_slot.swa_ring.read_window(start_pos);
+                    lin_base_pos = start_pos - hk.shape(0);
+                    k_lin = mx::concatenate({hk, k_h}, 0);
+                    v_lin = mx::concatenate({hv, v_h}, 0);
+                }
+                attn_h = inkling2_swa_attention_linear(
+                    q_h, r_h, sink_l, aw.rel_logits_proj_t, k_lin, v_lin,
+                    start_pos, lin_base_pos, cfg.sliding_window_size, cfg.rel_extent,
+                    hd, cfg.d_rel, exact_lanes);
+                kv_slot.append(k_h, v_h);
+                kv_slot.retain_roots(start_pos, pending_roots);
+            } else {
+                kv_slot.append(k_h, v_h);
+                kv_slot.retain_roots(start_pos, pending_roots);
+                const int total_len = start_pos + lane_len;
+
+                attn_h = is_global
+                    ? inkling2_global_attention_paged(q_h, r_h, sink_l, aw.rel_logits_proj_t,
+                                                      kv_slot.global_pool, start_pos, total_len,
+                                                      cfg.rel_extent, hd, cfg.d_rel, exact_lanes)
+                    : inkling2_swa_attention_metal(q_h, r_h, sink_l, aw.rel_logits_proj_t,
+                                                   kv_slot.swa_ring, start_pos, cfg.sliding_window_size,
+                                                   cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
+            }
+
+            attention.push_back(mx::reshape(attn_h, {lane_len, num_q * hd}));
+        }
+        attention_all = single_lane ? attention[0] : mx::concatenate(attention, 0);
     }
-    Array attn_out = single_lane ? attn_out_lanes[0] : mx::concatenate(attn_out_lanes, 0);
+    Array attn_proj = project(gate_attn_metal(attention_all, g_all), aw.wo_ud);
+    Array attn_out = static_conv(attn_proj, &SconvLayerState::attn_conv, lw.attn_sconv);
 
     // 4. MLP input via BlockAttnRes + optional MessageController + mlp_norm.
     const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
@@ -306,25 +361,18 @@ inline void run_logical_visit(const Inkling2Model& model,
         m_in = message_controller_mix(m_in, messages->m_mlp, lw.controllers->mlp,
                                       cfg.rms_norm_eps, exact_lanes);
     }
-    Array h_mlp = rms_norm(m_in, lw.mlp_norm, cfg.rms_norm_eps);
+    Array h_mlp = rms_norm_v2(m_in, lw.mlp_norm, cfg.rms_norm_eps);
 
     // 5. Shared MoE forward across all lanes, then per-lane post-MLP static SConv.
     Array moe_raw = inkling2_moe_forward(h_mlp, lw.moe, cfg, exact_lanes);
     if (!verify_sconv_inputs.empty()) {
-        verify_sconv_inputs[cid].emplace(VerifySconvInputs{k_all, v_all, attn_proj, moe_raw});
-        pending_roots.insert(pending_roots.end(), {k_all, v_all, attn_proj, moe_raw});
+        auto k_in = k_all.view();
+        auto v_in = v_all.view();
+        verify_sconv_inputs[cid].emplace(VerifySconvInputs{k_in, v_in, attn_proj, moe_raw});
+        pending_roots.insert(pending_roots.end(), {k_in, v_in, attn_proj, moe_raw});
     }
-    std::vector<Array> mlp_out_lanes;
-    mlp_out_lanes.reserve(lanes.size());
-    for (size_t i = 0; i < lanes.size(); ++i) {
-        auto& sconv_st = lanes[i].session->sconv_state(cid);
-        Array seg = single_lane ? moe_raw : mx::slice(moe_raw, {ends[i], 0}, {ends[i + 1], d});
-        auto [y, next_st] = static_sconv_forward(seg, sconv_st.mlp_conv, lw.mlp_sconv);
-        sconv_st.mlp_conv = next_st;
-        sconv_st.collect_roots(pending_roots);
-        mlp_out_lanes.push_back(std::move(y));
-    }
-    Array mlp_out = single_lane ? mlp_out_lanes[0] : mx::concatenate(mlp_out_lanes, 0);
+    Array mlp_out = static_conv(moe_raw, &SconvLayerState::mlp_conv, lw.mlp_sconv);
+    for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
 
     // 6. Finalize layer residual state in FP32.
     if (block_boundary) {
@@ -332,6 +380,13 @@ inline void run_logical_visit(const Inkling2Model& model,
         partial = mx::astype(attn_out, mx::float32) + mx::astype(mlp_out, mx::float32);
     } else {
         partial = partial + mx::astype(attn_out, mx::float32) + mx::astype(mlp_out, mx::float32);
+    }
+    // Pipeline every 6-visit block during large prefills so CPU graph building overlaps
+    // GPU execution and transient MoE buffers recycle cleanly across the 48 visits.
+    if (total_rows >= 256 && is_global && visit_idx + 1 < cfg.num_visits()) {
+        std::vector<Array> stage = pending_roots;
+        stage.push_back(partial);
+        mx::async_eval(stage);
     }
 }
 
@@ -356,6 +411,23 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
         throw std::invalid_argument("Inkling2 forward requires at least one token");
     }
 
+    const Array lane_ends(ends.data(), {static_cast<int>(ends.size())}, mx::int32);
+    std::optional<Array> global_tau;
+    bool has_global_layer = false;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_global_physical_layer(l)) {
+            has_global_layer = true;
+            break;
+        }
+    }
+    if (has_global_layer) {
+        std::vector<Array> scales;
+        for (const auto& lane : lanes) {
+            scales.push_back(compute_log_scaling_tau(lane.session->position(), static_cast<int>(lane.tokens.size()),
+                                                    cfg.log_scaling_n_floor, cfg.log_scaling_alpha));
+        }
+        global_tau = scales.size() == 1 ? scales.front() : mx::concatenate(scales, 0);
+    }
     Array partial = mx::astype(embed_tokens_norm(model, flat_tokens), mx::float32);
     std::vector<Array> blocks;
     std::vector<Array> captured_targets(4, Array(0.0f));
@@ -367,7 +439,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
 
     // 1. Prelude: physical L0 .. core_start - 1 (pass_idx = 0).
     for (int l = 0; l < cfg.core_start; ++l) {
-        run_logical_visit(model, lanes, ends, visit_idx++, l, 0, std::nullopt,
+        run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
     }
 
@@ -377,7 +449,7 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
 
     // 2. Core Pass 0: physical core_start .. core_end - 1 (pass_idx = 0, no messages).
     for (int l = cfg.core_start; l < cfg.core_end; ++l) {
-        run_logical_visit(model, lanes, ends, visit_idx++, l, 0, std::nullopt,
+        run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
     }
 
@@ -414,20 +486,20 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                 mx::squeeze(mx::slice(msgs, {0, 2, 0}, {total_rows, 3, d}), 1),
                 mx::squeeze(mx::slice(msgs, {0, 3, 0}, {total_rows, 4, d}), 1),
             };
-            run_logical_visit(model, lanes, ends, visit_idx++, l, p, cpm,
+            run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, p, cpm,
                               blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
         }
     }
 
     // 4. Coda: physical core_end .. num_hidden_layers - 1 (pass_idx = 0).
     for (int l = cfg.core_end; l < cfg.num_hidden_layers; ++l) {
-        run_logical_visit(model, lanes, ends, visit_idx++, l, 0, std::nullopt,
+        run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
                           blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
     }
 
     // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
     Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
-    Array h_out = rms_norm(h_final, model.norm, cfg.rms_norm_eps);
+    Array h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
     captured_targets[3] = h_out;
 
     // 6. Readout logits (last token per lane unless full_logits is requested).
@@ -485,6 +557,20 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     return {h_out, logits, std::move(captured_targets), std::move(verify_sconv_inputs)};
 }
 
+Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> lanes,
+                         bool exact_lanes, bool full_logits) {
+    constexpr size_t width = 4;
+    if (lanes.size() <= width) {
+        return run_trunk_cohort(model, lanes, exact_lanes, full_logits, true).logits;
+    }
+    std::vector<Array> outputs;
+    for (size_t first = 0; first < lanes.size(); first += width) {
+        const auto group = lanes.subspan(first, std::min(width, lanes.size() - first));
+        outputs.push_back(run_trunk_cohort(model, group, exact_lanes, full_logits, true).logits);
+    }
+    return mx::concatenate(outputs, 0);
+}
+
 }  // namespace
 
 Array forward_prefill(const Inkling2Model& model,
@@ -502,8 +588,7 @@ Array forward_prefill_cohort(const Inkling2Model& model,
                              bool full_logits) {
     vf::precision::check(plan);
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
-    const bool exact_lanes = (plan == vf::precision::exact);
-    return run_trunk_cohort(model, lanes, exact_lanes, full_logits, true).logits;
+    return run_trunk_lanes(model, lanes, plan == vf::precision::exact, full_logits);
 }
 
 Array forward_decode_batch(const Inkling2Model& model,
@@ -520,8 +605,8 @@ Array forward_decode_batch(const Inkling2Model& model,
     for (size_t i = 0; i < sessions.size(); ++i) {
         lanes.push_back({sessions[i], tokens.subspan(i, 1)});
     }
-    // Decode always uses row-exact kernels (rows <= 8) for 0-ULP W=1 vs W=4 parity.
-    return run_trunk_cohort(model, lanes, true, false, true).logits;
+    // Decode always uses row-exact kernels for 0-ULP W=1 vs W=4 parity.
+    return run_trunk_lanes(model, lanes, true, false);
 }
 
 MtpVerifyResult forward_mtp_verify(const Inkling2Model& model,
