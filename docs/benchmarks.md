@@ -1432,7 +1432,7 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta 
   - `W=4`: `8K` `429.7/24.0 (24.3 GiB)`, `64K` `325.0/18.3 (40.1 GiB)` (`3.29x` faster `8K W=4` decode than `llama.cpp` `7.3 tok/s`, completing `64K W=4` where `llama.cpp` returned HTTP 400).
 - **Additional `0-ULP` foundations included in `0.0.21`:** Paginated KV capacity allocation (`native/kv_capacity.hpp`) avoiding over-doubling jumps, GDN rollback replay (`native/gdn_multi_step.hpp`) replacing full recurrent-state rollback snapshots (`64x` less rollback write traffic), fail-closed rejection of mixed nonfinite states in `tools/lossy_gate.py`, fused `Anima` rotary/residual/modulate and `Krea 2` `rms_modulate_rotate_quantize_h256` kernels, and staged `image_vae_qwen16` memory bounds.
 
-### `0.0.22` Verification (`Ling-3.2-air`, `Inkling-2-Mini`, and M5 Ultra / M5 Max / M5 Pro 5-stop image scaling)
+## `0.0.22` Verification (`Ling-3.2-air`, `Inkling-2-Mini`, and M5 Ultra / M5 Max / M5 Pro 5-stop image scaling)
 
 All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and Apple M5 Pro (`64 GiB`) with `0.0 MiB` host swap delta across every published Vesperforge cell.
 
@@ -1449,8 +1449,8 @@ All rows verified on Apple M5 Ultra (`256 GiB`), Apple M5 Max (`64 GiB`) and App
 | `1M` (`4x` YaRN) | 4 | `652.0` | `28.4 (28.1)` | n/a (`W=4`) | `152.2` |
 
 - **`Inkling-2-Mini` (`thinkingmachines/Inkling-2-Mini`, `18.28 GiB` native `NVFP4`/`MXFP8` SafeTensors + `606 MiB` 3-layer DSpark, M5 Ultra & M5 Pro, `0.0 MiB` swap):**
-  - `7/7` `0-bit-diff` (`W=1` DSpark vs `--no-mtp`, `W=4` vs `W=1`), Metal 4 NAX FlashAttention prefill with `step <= 32` `K=32` V-tail NaN guard, 8-page batched global Split-K decode (`kGlobalSplitBlockK = 1024`) and zero-copy DSpark global attention.
-  - On `64 GiB` Apple M5 Pro (`tha-1`, `0.00 MiB` swap), `18.3K` needle retrieval (`22.99 ms`) completed at `989 tok/s` PP / `33.5 tok/s` TG (`W=1`, `23.5 GiB`) and `1,275 tok/s` PP / `51.7 tok/s` TG (`W=4`, `24.6 GiB`), and `318K W=1` completed at `585 tok/s` PP / `12.7 tok/s` TG in `34.2 GiB`.
+  - `7/7` `0-bit-diff` (`W=1` DSpark vs `--no-mtp`, `W=4` vs `W=1`), Metal 4 NAX FlashAttention prefill with `step <= 32` `K=32` V-tail NaN guard, 2-pass Split-K decode (`kDecodeSplitBlockK = 256`) and fused projection and DSpark kernels.
+  - On `64 GiB` Apple M5 Pro (`0.00 MiB` swap), `18.3K` needle retrieval (`22.99 ms`) completed at `989 tok/s` PP / `33.5 tok/s` TG (`W=1`, `23.5 GiB`) and `1,275 tok/s` PP / `51.7 tok/s` TG (`W=4`, `24.6 GiB`), and `318K W=1` completed at `585 tok/s` PP / `12.7 tok/s` TG in `34.2 GiB`.
 
 | Context | W | Prefill tok/s | TG union (active) tok/s | Peak GiB |
 | --- | --: | --: | --: | --: |

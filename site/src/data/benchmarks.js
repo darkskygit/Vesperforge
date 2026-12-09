@@ -464,7 +464,7 @@ const KREA2_ULTRA_SCALING = {
 const ANIMA_TURBO_ULTRA_SCALING = {
   stops: STOPS_IMG_5,
   defaultStop: "1024×1024",
-  note: "Measured on 256 GB Apple M5 Ultra at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps Vesperforge between 5.0 and 6.0 GiB across all five resolutions (up to 23.8× less memory than mflux at 2048×2048, while leading mflux in speed at every stop). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (its first 512×512 stop recorded a cold CPU VAE spike of 36.2 s before settling to 21.9 s at 768×768).",
+  note: "Measured on 256 GB Apple M5 Ultra at 10 steps (Turbo, CFG 1, Euler) with 0.0 MiB host swap growth. Tiled VAE decoding keeps Vesperforge between 5.0 and 6.0 GiB across all five resolutions (up to 23.8× less memory than mflux at 2048×2048, while leading mflux in speed at every stop). stable-diffusion.cpp is plotted with flash attention and CPU VAE offloading (its first 512×512 stop recorded a cold CPU VAE spike of 36.2 s before settling to 21.9 s CPU VAE at 768×768).",
   1: {
     vf: [
       { res: "512×512", seconds: 0.8, memory: 5.0 },
