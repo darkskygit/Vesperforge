@@ -713,6 +713,15 @@ impl TextModel {
         &self,
         sessions: &mut [&mut TextSession<'_>],
     ) -> Result<Vec<CohortPrefill>, TextError> {
+        self.prefill_cohort_with_order(sessions, CohortOrder::LongestRemaining)
+    }
+
+    /// Run one cohort step with the requested lane order.
+    pub fn prefill_cohort_with_order(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+    ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         if sessions.len() > 4 || sessions.iter().any(|s| {
             !std::ptr::eq(s.model, self) || s.plan.for_prefill() != plan.for_prefill() || s.pending_prefill.is_none()
@@ -721,7 +730,7 @@ impl TextModel {
         }
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
-            return self.prefill_cohort_lanes(sessions);
+            return self.prefill_cohort_lanes(sessions, order);
         }
         let run: Vec<usize> = if exact(sessions[0]) {
             vec![0]
@@ -734,7 +743,7 @@ impl TextModel {
             .filter(|(lane, _)| run.contains(lane))
             .map(|(_, session)| &mut **session)
             .collect();
-        let ran = self.prefill_cohort_lanes(&mut group)?;
+        let ran = self.prefill_cohort_lanes(&mut group, order)?;
         let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
         for (lane, outcome) in run.into_iter().zip(ran) {
             outcomes[lane] = outcome;
@@ -745,6 +754,7 @@ impl TextModel {
     fn prefill_cohort_lanes(
         &self,
         sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
     ) -> Result<Vec<CohortPrefill>, TextError> {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
@@ -786,13 +796,10 @@ impl TextModel {
             .max()
             .unwrap_or(0);
         self.maybe_evict_resident_tables(false, projected_tokens)?;
-        let layout = if self.kind == ModelKind::DeepSeek41 {
-            let mut layout = deepseek_cohort_layout(&pending);
-            // Keep DeepSeek multi-lane calls in a stable session order across round-robin
-            // scheduler rotations so dual-table Engram lookahead (`pending.rows == rows`)
-            // and ConeCohort lane identity stay aligned on every steady-state chunk.
-            layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
-            layout
+        let mut layout = if order == CohortOrder::Fair {
+            fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
+        } else if self.kind == ModelKind::DeepSeek41 {
+            deepseek_cohort_layout(&pending)
         } else if matches!(
             self.kind(),
             ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55
@@ -808,6 +815,12 @@ impl TextModel {
         } else {
             cohort_layout_with_max(&pending, rounds, rows, max_segment, self.is_flash_next())
         };
+        if self.kind == ModelKind::DeepSeek41 {
+            // Keep DeepSeek multi-lane calls in a stable session order across round-robin
+            // scheduler rotations so dual-table Engram lookahead (`pending.rows == rows`)
+            // and ConeCohort lane identity stay aligned on every steady-state chunk.
+            layout.sort_by_key(|&(lane, _)| sessions[lane].native.as_ptr() as usize);
+        }
         let segments: Vec<_> = layout.iter().map(|(lane, range)| {
             let p = pending[*lane];
             NativeCohortSegment {
@@ -2983,6 +2996,10 @@ struct TextPrefill {
 }
 
 impl TextPrefill {
+    fn remaining(&self) -> usize {
+        self.tokens.len().saturating_sub(self.cursor)
+    }
+
     fn deepseek_chunk(&self, cursor: usize) -> std::ops::Range<usize> {
         cursor..self.segment_end(cursor).min(self.schedule.end(cursor, self.tokens.len()))
     }
@@ -2994,6 +3011,16 @@ impl TextPrefill {
             _ => self.tokens.len(),
         }
     }
+}
+
+/// How a prefill cohort shares its row budget across lanes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CohortOrder {
+    /// Longest-remaining-first right-alignment for offline batches.
+    #[default]
+    LongestRemaining,
+    /// Lane-order processor sharing for online serving.
+    Fair,
 }
 
 #[derive(Clone, Default)]
@@ -3045,6 +3072,52 @@ fn flash_cohort_tail_layout(
     None
 }
 
+fn fair_cohort_layout(
+    kind: ModelKind,
+    pending: &[&TextPrefill],
+    rounds: usize,
+    rows: usize,
+    max_segment: usize,
+    full_segments: bool,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    if kind == ModelKind::DeepSeek41 {
+        return pending.iter().enumerate().map(|(lane, p)| (lane, p.deepseek_chunk(p.cursor))).collect();
+    }
+    fair_cohort_tail_layout(pending, rows, max_segment, full_segments).unwrap_or_else(|| {
+        rotation_layout_with_order(pending, rounds, rows, max_segment, full_segments, CohortOrder::Fair)
+    })
+}
+
+fn fair_cohort_tail_layout(
+    pending: &[&TextPrefill],
+    rows: usize,
+    max_segment: usize,
+    full_segments: bool,
+) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+    if max_segment < 1024 {
+        return None;
+    }
+    let mut used_rows = 0;
+    let mut tails = Vec::new();
+    for (lane, p) in pending.iter().enumerate() {
+        if (1..=1024).contains(&p.remaining())
+            && matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024)
+        {
+            let step = cohort_step_rows(p, p.cursor, max_segment, full_segments);
+            if p.cursor + step == p.segment_end(p.cursor) && used_rows + step <= rows {
+                used_rows += step;
+                tails.push((lane, p.cursor..p.cursor + step));
+                continue;
+            }
+        }
+        // Tail packing must serve the scheduler's lead before any other lane.
+        if lane == 0 {
+            return None;
+        }
+    }
+    (tails.len() >= 2).then_some(tails)
+}
+
 fn cohort_layout_with_max(
     pending: &[&TextPrefill],
     rounds: usize,
@@ -3078,20 +3151,43 @@ fn cohort_step_rows(p: &TextPrefill, cursor: usize, max_segment: usize, full_seg
 fn rotation_layout(
     pending: &[&TextPrefill],
     rounds: usize,
-    mut budget: usize,
+    budget: usize,
     max_segment: usize,
     full_segments: bool,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
-    let step_rows = |p: &TextPrefill, cursor| cohort_step_rows(p, cursor, max_segment, full_segments);
+    rotation_layout_with_order(
+        pending, rounds, budget, max_segment, full_segments, CohortOrder::LongestRemaining,
+    )
+}
+
+fn rotation_layout_with_order(
+    pending: &[&TextPrefill],
+    rounds: usize,
+    mut budget: usize,
+    max_segment: usize,
+    full_segments: bool,
+    order: CohortOrder,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let fair = order == CohortOrder::Fair;
+    let step_rows = |p: &TextPrefill, cursor| {
+        let full_segments = full_segments
+            && (!fair || matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024));
+        cohort_step_rows(p, cursor, max_segment, full_segments)
+    };
     let mut cursors: Vec<_> = pending.iter().map(|p| p.cursor).collect();
     let mut layout = Vec::new();
     for _ in 0..rounds {
         let before = layout.len();
         for (lane, (p, cursor)) in pending.iter().zip(&mut cursors).enumerate() {
-            if *cursor == p.tokens.len() {
+            // Leave a boundary reached during this step available for snapshot export.
+            if *cursor == p.tokens.len()
+                || (fair && *cursor != p.cursor && p.stop == Some(*cursor))
+            {
                 continue;
             }
             let step = step_rows(p, *cursor);
+            // A reduced row budget must still advance the lead before any other lane.
+            let step = if fair && lane == 0 && layout.is_empty() { step.min(budget) } else { step };
             let unaligned_tail = *cursor + step == p.tokens.len() && step % 64 != 0;
             if unaligned_tail {
                 if layout.is_empty() && step <= budget {
@@ -3655,9 +3751,12 @@ impl TextSession<'_> {
 
     /// Remaining prompt tokens before this session completes prefill (`0` once ready).
     pub fn remaining_prefill_tokens(&self) -> usize {
-        self.pending_prefill
-            .as_ref()
-            .map_or(0, |p| p.tokens.len().saturating_sub(p.cursor))
+        self.prefill_remaining()
+    }
+
+    /// Remaining prompt tokens across snapshot boundaries.
+    pub fn prefill_remaining(&self) -> usize {
+        self.pending_prefill.as_ref().map_or(0, TextPrefill::remaining)
     }
 
     pub fn next_prefill_chunk(&self) -> Option<(usize, bool)> {
@@ -3696,7 +3795,7 @@ impl TextSession<'_> {
             if self.pending_prefill.is_none() {
                 return Err(TextError::other("no text prefill is in progress".into()));
             }
-            return self.model.prefill_cohort_lanes(&mut [self]).map(|outcomes| outcomes[0].seed);
+            return self.model.prefill_cohort_lanes(&mut [self], CohortOrder::LongestRemaining).map(|outcomes| outcomes[0].seed);
         }
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
@@ -3777,7 +3876,7 @@ impl TextSession<'_> {
                 if !more_than_one {
                     break;
                 }
-                self.model.prefill_cohort_lanes(&mut [self])?;
+                self.model.prefill_cohort_lanes(&mut [self], CohortOrder::LongestRemaining)?;
                 let done = self.pending_prefill.as_ref().map_or(token_ids.len(), |p| p.cursor);
                 progress(done);
             }
@@ -5991,6 +6090,151 @@ mod tests {
         assert_eq!(
             flash_cohort_tail_layout(&[&tail_a, &tail_b], 1024),
             Some(vec![(0, 997_376..998_000), (1, 997_376..998_000)]),
+        );
+    }
+
+    fn pending_prompt(len: usize, chunk: usize) -> TextPrefill {
+        TextPrefill {
+            tokens: vec![0; len],
+            positions: Vec::new(),
+            next_position: len as i32,
+            schedule: PrefillChunks::Full(chunk),
+            cursor: 0,
+            stop: None,
+        }
+    }
+
+    #[test]
+    fn fair_cohort_layout_does_not_starve_bimodal_or_unaligned_short_tail() {
+        let long = 64 * 1024;
+        for (kind, rounds, rows, segment, full_segments) in [
+            (ModelKind::Qwen4Moe35B, 1, 4096, 4096, true),
+            (ModelKind::FlashNext, 2, 2048, 1024, true),
+            (ModelKind::Qwen27, 1, 1024, 1024, false),
+            (ModelKind::Ernie55, 1, 1024, 1024, false),
+            (ModelKind::Glm53, 4, 4096, 1024, false),
+            (ModelKind::Bailing, 1, 4096, 1024, false),
+            (ModelKind::Inkling2, 1, 4096, 1024, false),
+            (ModelKind::DeepSeek41, 1, 4096, 1024, false),
+        ] {
+            for (lengths, short_count) in [
+                ([1000, long, long, long], 1),
+                ([1024, long, long, long], 1),
+                ([300, 512, long, long], 2),
+            ] {
+                let prompts = lengths.map(|len| pending_prompt(len, segment));
+                let pending = prompts.each_ref();
+                let fair = fair_cohort_layout(kind, &pending, rounds, rows, segment, full_segments);
+                for (lane, &len) in lengths.iter().take(short_count).enumerate() {
+                    assert!(fair.contains(&(lane, 0..len)), "{kind:?}: {fair:?}");
+                }
+                if short_count == 2 && kind != ModelKind::DeepSeek41 {
+                    assert_eq!(fair, [(0, 0..300), (1, 0..512)], "{kind:?}");
+                }
+
+                let offline = if kind == ModelKind::DeepSeek41 {
+                    deepseek_cohort_layout(&pending)
+                } else {
+                    assert!(flash_cohort_tail_layout(&pending, segment).is_none());
+                    longest_remaining_layout(&pending, rounds, rows, segment, full_segments)
+                };
+                if kind == ModelKind::DeepSeek41 {
+                    assert_eq!(offline, lengths.into_iter().enumerate()
+                        .map(|(lane, len)| (lane, 0..len.min(segment))).collect::<Vec<_>>());
+                } else if lengths[0] == 1024 && matches!(kind, ModelKind::Bailing | ModelKind::Inkling2) {
+                    assert_eq!(offline, [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)]);
+                } else {
+                    assert!(offline.iter().all(|(lane, _)| *lane >= short_count), "{kind:?}: {offline:?}");
+                }
+            }
+        }
+
+        // A long lead must still advance when enough short tails are present to pack.
+        let prompts = [long, long, 300, 512].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Qwen27, &prompts.each_ref(), 1, 1024, 1024, false),
+            [(0, 0..1024)],
+        );
+
+        // Nearby unequal DeepSeek prompts can align offline but all advance in serving.
+        let prompts = [16 * 1024, 17 * 1024].map(|len| pending_prompt(len, 1024));
+        let pending = prompts.each_ref();
+        assert_eq!(deepseek_cohort_layout(&pending), [(1, 0..1024)]);
+        assert_eq!(
+            fair_cohort_layout(ModelKind::DeepSeek41, &pending, 1, 4096, 1024, false),
+            [(0, 0..1024), (1, 0..1024)],
+        );
+    }
+
+    #[test]
+    fn fair_cohort_layout_respects_row_budget_and_chunk_schedule() {
+        let prompts = [1024, 1024].map(|len| pending_prompt(len, 1024));
+        for kind in [ModelKind::Qwen27, ModelKind::Ernie55] {
+            assert_eq!(
+                fair_cohort_layout(kind, &prompts.each_ref(), 1, 1024, 1024, false),
+                [(0, 0..1024)],
+            );
+        }
+        let prompts = [600, 200, 200].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Qwen27, &prompts.each_ref(), 1, 512, 1024, false),
+            [(0, 0..512)],
+        );
+
+        let prompts = [300, 512].map(|len| pending_prompt(len, 1024));
+        assert_eq!(
+            fair_cohort_layout(ModelKind::FlashNext, &prompts.each_ref(), 1, 2048, 512, true),
+            [(0, 0..300)],
+        );
+
+        for (schedule, step) in [(PrefillChunks::Full(256), 256), (PrefillChunks::Bounded(512), 512)] {
+            let prompts = [800, 832].map(|len| TextPrefill { schedule, ..pending_prompt(len, 1024) });
+            assert_eq!(
+                fair_cohort_layout(ModelKind::FlashNext, &prompts.each_ref(), 1, 2048, 1024, true),
+                [(0, 0..step), (1, 0..step)],
+            );
+        }
+    }
+
+    #[test]
+    fn fair_cohort_layout_equal_16k_keeps_full_row_utilization() {
+        let mut prompts = [16 * 1024; 4].map(|len| pending_prompt(len, 1024));
+        for step in 0..16 {
+            let layout = fair_cohort_layout(ModelKind::Glm53, &prompts.each_ref(), 4, 4096, 1024, false);
+            assert_eq!(layout, std::array::from_fn::<_, 4, _>(|lane| (lane, step * 1024..(step + 1) * 1024)));
+            for (lane, range) in layout {
+                prompts[lane].cursor = range.end;
+            }
+        }
+        assert!(prompts.iter().all(|prompt| prompt.remaining() == 0));
+    }
+
+    #[test]
+    fn prefill_remaining_ignores_snapshot_stop() {
+        let mut long = pending_prompt(64 * 1024, 2048);
+        long.stop = Some(1024);
+        let short = pending_prompt(300, 1024);
+        let mut stopped_short = pending_prompt(512, 1024);
+        stopped_short.stop = Some(256);
+        assert_eq!(long.remaining(), 65_536);
+        assert_eq!(stopped_short.remaining(), 512);
+
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Qwen4Moe35B, &[&short, &long], 2, 4096, 2048, true),
+            [(0, 0..300)],
+        );
+
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Qwen4Moe35B, &[&long, &short], 2, 4096, 2048, true),
+            [(0, 0..1024)],
+        );
+        assert_eq!(
+            fair_cohort_layout(ModelKind::Qwen4Moe35B, &[&short, &stopped_short, &long], 2, 4096, 2048, true),
+            [(0, 0..300), (1, 0..256)],
+        );
+        assert_eq!(
+            fair_cohort_layout(ModelKind::DeepSeek41, &[&long], 1, 4096, 1024, false),
+            [(0, 0..1024)],
         );
     }
 

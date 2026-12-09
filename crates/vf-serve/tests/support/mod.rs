@@ -391,6 +391,7 @@ impl Device for Mock {
             plan: lane.plan,
             mode: lane.mode,
             context_left: lane.context - lane.prompt - lane.produced as usize,
+            prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
             mtp_ready: lane.mtp && lane.cursor == lane.prompt,
             copy_ready: false,
             capture_due: lane.capture

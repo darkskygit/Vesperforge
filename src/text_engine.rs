@@ -5,7 +5,7 @@
 //! Wall-clock deficit round robin picks the step: decode and prefill get equal device time
 //! while both have work, and all of it goes to the side that has work when the other has
 //! none. A ready lane therefore waits at most one prefill step between two decode steps, and
-//! a pending cohort prompt joins the next prefill step once earlier solo prompts have drained.
+//! a mixed prefill queue gives short prompts priority for a bounded number of steps.
 //!
 //! - Decode takes the ready lanes of one precision plan, at most [`MAX_BATCH`] of them from a
 //!   rotating cursor. Greedy lanes on their MTP timeline verify `2W` rows in one trunk pass,
@@ -33,11 +33,17 @@ use crate::{
     protocol::SamplingSpec,
     scheduler::Rotation,
     session_cache::{CacheScope, Domain, Restored, SnapshotPlan},
-    text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
+    text::{CohortOrder, CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextModel, TextSession},
 };
 
 /// Lanes that one batched device call takes.
 pub const MAX_BATCH: usize = 4;
+
+/// At most this many remaining prompt tokens qualify for short prefill priority.
+pub const PREFILL_SHORT_TOKENS: usize = 2048;
+
+/// Consecutive mixed prefill steps without progress at the head of the long-lane rotation.
+pub const PREFILL_SHORT_BURST_LIMIT: u32 = 3;
 
 /// The plan a lane runs with. Qwen3.8-27B `auto` lanes with the MTP head use the exact plan
 /// instead of the certified wide plan, so all lanes share lossless `2W`-row verification.
@@ -221,6 +227,8 @@ pub struct Facts {
     pub mode: PrecisionMode,
     /// Context slots left for decoded tokens.
     pub context_left: usize,
+    /// Prompt tokens remaining across snapshot boundaries.
+    pub prefill_remaining: usize,
     /// The next decode step can verify an MTP pair.
     pub mtp_ready: bool,
     /// The next lone greedy decode step can use lossless n-gram copy drafting.
@@ -356,6 +364,8 @@ pub struct TextEngine {
     rotation: Rotation,
     decode_cursor: usize,
     prefill_cursor: usize,
+    long_prefill_cursor: usize,
+    short_prefill_streak: u32,
     capture_cursor: usize,
     /// Decode minus prefill device time while both have work, in nanoseconds.
     balance: i128,
@@ -376,6 +386,8 @@ impl TextEngine {
             rotation: Rotation::default(),
             decode_cursor: 0,
             prefill_cursor: 0,
+            long_prefill_cursor: 0,
+            short_prefill_streak: 0,
             capture_cursor: 0,
             balance: 0,
             failed_cohorts: Vec::new(),
@@ -665,12 +677,41 @@ impl TextEngine {
     }
 
     fn prefill_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
-        let lead = rotated(ready, self.prefill_cursor).next().expect("a prefilling lane");
-        self.prefill_cursor = lead + 1;
+        let mut short = Vec::new();
+        let mut long = Vec::new();
+        for &slot in ready {
+            let remaining = self.device.facts(slot).prefill_remaining;
+            if (1..=PREFILL_SHORT_TOKENS).contains(&remaining) {
+                short.push((remaining, slot < self.prefill_cursor, slot));
+            } else {
+                long.push(slot);
+            }
+        }
+        let mixed = !short.is_empty() && !long.is_empty();
+        let forced_long = mixed && self.short_prefill_streak >= PREFILL_SHORT_BURST_LIMIT;
+        let candidates: Vec<_> = if !mixed {
+            self.short_prefill_streak = 0;
+            rotated(ready, self.prefill_cursor).collect()
+        } else if forced_long {
+            self.short_prefill_streak = 0;
+            rotated(&long, self.long_prefill_cursor)
+                .chain(rotated(ready, self.prefill_cursor).filter(|slot| long.binary_search(slot).is_err()))
+                .collect()
+        } else {
+            // Sort by remaining work. For equal prompts, put slots before the cursor last.
+            short.sort_unstable();
+            short.into_iter().map(|(_, _, slot)| slot)
+                .chain(rotated(&long, self.long_prefill_cursor))
+                .collect()
+        };
+        let lead = candidates[0];
+        if !forced_long {
+            self.prefill_cursor = lead + 1;
+        }
         let facts = self.device.facts(lead);
         let cohort = self.slot(lead).readout.greedy() && facts.mode == PrecisionMode::Auto;
         let group: Vec<usize> = if cohort {
-            rotated(ready, lead)
+            candidates.into_iter()
                 .filter(|&slot| {
                     let other = self.device.facts(slot);
                     self.lanes[slot].as_ref().expect("open lane").readout.greedy()
@@ -682,26 +723,49 @@ impl TextEngine {
         } else {
             vec![lead]
         };
+        let mut advanced_long = Vec::new();
         if let [slot] = group[..] {
+            if long.binary_search(&slot).is_ok() {
+                advanced_long.push(slot);
+            }
             let readout = self.slot(slot).readout.clone();
             match self.device.prefill(slot, &readout) {
                 Ok(Some(token)) => self.start(slot, token, events),
                 Ok(None) => {}
                 Err(error) => self.fail(slot, error, events),
             }
-            return;
-        }
-        let outcomes = self.device.prefill_cohort(&group);
-        for (slot, outcome) in lanes_with(&group, outcomes) {
-            match outcome {
-                Ok(CohortPrefill { chunks, seed }) => {
-                    self.slot(slot).ragged |= !chunks.is_empty();
-                    if let Some(token) = seed {
-                        self.start(slot, token, events);
-                    }
+        } else {
+            let outcomes = self.device.prefill_cohort(&group);
+            for (slot, outcome) in lanes_with(&group, outcomes) {
+                // Failed lanes leave the queue, so they count as served for rotation.
+                if !matches!(&outcome, Ok(prefill) if prefill.chunks.is_empty())
+                    && long.binary_search(&slot).is_ok()
+                {
+                    advanced_long.push(slot);
                 }
-                Err(error) => self.fail(slot, error, events),
+                match outcome {
+                    Ok(CohortPrefill { chunks, seed }) => {
+                        self.slot(slot).ragged |= !chunks.is_empty();
+                        if let Some(token) = seed {
+                            self.start(slot, token, events);
+                        }
+                    }
+                    Err(error) => self.fail(slot, error, events),
+                }
             }
+        }
+        let mut head_long_advanced = false;
+        for slot in rotated(&long, self.long_prefill_cursor) {
+            if !advanced_long.contains(&slot) {
+                break;
+            }
+            self.long_prefill_cursor = slot + 1;
+            head_long_advanced = true;
+        }
+        if head_long_advanced {
+            self.short_prefill_streak = 0;
+        } else if mixed && !forced_long {
+            self.short_prefill_streak += 1;
         }
     }
 
@@ -974,6 +1038,7 @@ impl Device for ModelDevice<'_> {
             plan: session.plan(),
             mode: session.precision_mode(),
             context_left: session.context_left(),
+            prefill_remaining: session.prefill_remaining(),
             mtp_ready: session.mtp_ready(),
             copy_ready: session.copy_ready(),
             capture_due,
@@ -989,7 +1054,7 @@ impl Device for ModelDevice<'_> {
         let model = self.model;
         let mut lanes = self.group(slots);
         let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
-        match model.prefill_cohort(&mut sessions) {
+        match model.prefill_cohort_with_order(&mut sessions, CohortOrder::Fair) {
             Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
             Err(error) => slots.iter().map(|_| Err(error.clone())).collect(),
         }
@@ -1161,11 +1226,14 @@ mod tests {
         capture_replays: bool,
     }
 
-    /// Prompts prefill in 100-token chunks (a cohort gives each lane one chunk). Each lane
-    /// emits `slot * 1000 + n` for its n-th token. Prefill costs 50 ms, decode 10 ms.
+    /// Prompts default to 100-token chunks. Each lane emits `slot * 1000 + n` for its
+    /// n-th token. Prefill costs 50 ms and decode costs 10 ms.
     #[derive(Default)]
     struct Fake {
         lanes: Vec<Option<FakeLane>>,
+        chunk_rows: Option<usize>,
+        /// Limit how many lanes advance in a cohort step.
+        cohort_width: Option<usize>,
         calls: Rc<RefCell<Vec<Call>>>,
         clock: Duration,
         fail_decode: Option<usize>,
@@ -1193,8 +1261,9 @@ mod tests {
         }
 
         fn chunk(&mut self, slot: usize) -> Option<u32> {
+            let rows = self.chunk_rows.unwrap_or(100);
             let lane = self.lane(slot);
-            lane.cursor = (lane.cursor + 100).min(lane.prompt);
+            lane.cursor = (lane.cursor + rows).min(lane.prompt);
             (lane.cursor == lane.prompt).then(|| {
                 lane.next += 1;
                 slot as u32 * 1000 + lane.next
@@ -1307,6 +1376,7 @@ mod tests {
                 plan: Plan::EXACT,
                 mode: lane.mode,
                 context_left: self.context_left.unwrap_or(1 << 20),
+                prefill_remaining: lane.prompt.saturating_sub(lane.cursor),
                 mtp_ready: lane.mtp && lane.cursor == lane.prompt,
                 copy_ready: self.copy_ready && lane.cursor == lane.prompt,
                 capture_due: lane.boundary.is_some_and(|at| lane.cursor == at && lane.exported != Some(at)),
@@ -1322,17 +1392,23 @@ mod tests {
         fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<Result<CohortPrefill, TextError>> {
             self.calls.borrow_mut().push(Call::Cohort(slots.to_vec()));
             self.clock += Duration::from_millis(50);
-            let seeds = self.cohort_chunk(slots);
-            slots
-                .iter()
-                .zip(seeds)
-                .map(|(&slot, seed)| {
+            let width = self.cohort_width.unwrap_or(slots.len()).min(slots.len());
+            let (active, skipped) = slots.split_at(width);
+            let rows: Vec<_> = active.iter().map(|&slot| {
+                let lane = self.lane(slot);
+                lane.prompt.saturating_sub(lane.cursor)
+            }).collect();
+            let rows_per_chunk = self.chunk_rows.unwrap_or(100);
+            let seeds = self.cohort_chunk(active);
+            active.iter().zip(seeds).zip(rows)
+                .map(|((&slot, seed), remaining)| {
                     if self.fail_cohort == Some((slot, self.lanes[slot].as_ref().unwrap().cursor)) {
                         Err(TextError::other("non-finite".into()))
                     } else {
-                        Ok(CohortPrefill { chunks: vec![100], seed })
+                        Ok(CohortPrefill { chunks: vec![remaining.min(rows_per_chunk)], seed })
                     }
                 })
+                .chain(skipped.iter().map(|_| Ok(CohortPrefill::default())))
                 .collect()
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
@@ -1466,6 +1542,239 @@ mod tests {
             Event::Tokens { lane: id, tokens } if *id == lane => tokens.clone(),
             _ => Vec::new(),
         }).collect()
+    }
+
+    #[test]
+    fn bimodal_1k_and_three_64k_finishes_short_lane_first() {
+        for lane_count in [4, 7] {
+            for short_slot in 0..lane_count {
+                for (mode, greedy) in [
+                    (PrecisionMode::Auto, true),
+                    (PrecisionMode::Exact, true),
+                    (PrecisionMode::Auto, false),
+                ] {
+                    let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+                    let lanes: Vec<_> = (0..lane_count).map(|slot| {
+                        let request = if slot == short_slot {
+                            spec(1024, 1, mode, greedy, false)
+                        } else {
+                            spec(64 * 1024, 1, PrecisionMode::Auto, true, false)
+                        };
+                        engine.admit(request).unwrap().0
+                    }).collect();
+                    let events = engine.tick();
+                    let started: Vec<_> = events.iter().filter_map(|event| match event {
+                        Event::Started { lane, .. } => Some(*lane),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(started, [lanes[short_slot]]);
+                    let calls = calls.borrow();
+                    if mode == PrecisionMode::Auto && greedy {
+                        let mut group = vec![short_slot];
+                        group.extend((0..lane_count).filter(|&slot| slot != short_slot).take(MAX_BATCH - 1));
+                        assert_eq!(calls[0], Call::Cohort(group));
+                    } else {
+                        assert_eq!(calls[0], Call::Prefill(short_slot));
+                    }
+                }
+            }
+        }
+
+        // Prefer the shortest remaining prompt, then the next tied slot in rotation.
+        let (mut engine, calls) = engine_with(Fake {
+            chunk_rows: Some(1024),
+            cohort_width: Some(1),
+            ..Fake::default()
+        });
+        for len in [64 * 1024, 2048, 512, 512] {
+            engine.admit(spec(len, 1, PrecisionMode::Auto, true, false)).unwrap();
+        }
+        let first = engine.id(2);
+        assert_eq!(tokens_of(&engine.tick(), first).len(), 1);
+        engine.release(first);
+        engine.admit(spec(512, 1, PrecisionMode::Auto, true, false)).unwrap();
+        assert_eq!(tokens_of(&engine.tick(), engine.id(3)).len(), 1);
+        let calls = calls.borrow();
+        assert_eq!(calls[0], Call::Cohort(vec![2, 3, 1, 0]));
+        assert_eq!(calls[2], Call::Cohort(vec![3, 2, 1, 0]));
+    }
+
+    #[test]
+    fn equal_4x16k_rotates_fairly_without_throughput_regression() {
+        let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let lanes: Vec<_> = (0..4).map(|_| {
+            engine.admit(spec(16 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0
+        }).collect();
+        for lead in 0..16 {
+            calls.borrow_mut().clear();
+            let events = engine.tick();
+            let group = (lead..lead + 4).map(|slot| slot % 4).collect();
+            assert_eq!(calls.borrow()[0], Call::Cohort(group));
+            if lead < 15 {
+                for &lane in &lanes {
+                    assert_eq!(engine.device.facts(lane.slot as usize).prefill_remaining, (15 - lead) * 1024);
+                    assert!(tokens_of(&events, lane).is_empty());
+                }
+            } else {
+                assert!(lanes.iter().all(|&lane| tokens_of(&events, lane).len() == 1));
+            }
+        }
+        assert!(!engine.has_work());
+    }
+
+    #[test]
+    fn continuous_short_arrivals_do_not_starve_long_lane() {
+        for width in [1, 2] {
+            let (mut engine, calls) = engine_with(Fake {
+                chunk_rows: Some(1024),
+                cohort_width: Some(width),
+                ..Fake::default()
+            });
+            let long = engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+            let mut short = engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+            let mut remaining = 64 * 1024;
+            let mut skipped = 0;
+            for _ in 0..12 {
+                calls.borrow_mut().clear();
+                let events = engine.tick();
+                let forced = skipped == PREFILL_SHORT_BURST_LIMIT;
+                let group = if forced { vec![0, 1] } else { vec![1, 0] };
+                assert_eq!(calls.borrow()[0], Call::Cohort(group));
+                if width == 2 || forced {
+                    remaining -= 1024;
+                    skipped = 0;
+                } else {
+                    skipped += 1;
+                }
+                assert_eq!(engine.device.facts(0).prefill_remaining, remaining);
+                assert_eq!(engine.lane(long).unwrap().ragged, remaining < 64 * 1024);
+                if !tokens_of(&events, short).is_empty() {
+                    engine.release(short);
+                    short = engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+                }
+            }
+            assert!(remaining < 64 * 1024);
+        }
+    }
+
+    #[test]
+    fn two_long_lanes_rotate_fairly_under_continuous_short_bursts() {
+        let (mut engine, calls) = engine_with(Fake {
+            chunk_rows: Some(1024),
+            cohort_width: Some(1),
+            ..Fake::default()
+        });
+        for _ in 0..2 {
+            engine.admit(spec(8 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap();
+        }
+        let mut short = engine.admit(spec(1024, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+        let mut remaining = [8 * 1024; 2];
+        for lead in [0, 1, 0, 1, 0, 1] {
+            for _ in 0..PREFILL_SHORT_BURST_LIMIT {
+                calls.borrow_mut().clear();
+                let events = engine.tick();
+                assert_eq!(calls.borrow()[0], Call::Prefill(2));
+                assert_eq!(tokens_of(&events, short).len(), 1);
+                engine.release(short);
+                short = engine.admit(spec(1024, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+                assert_eq!(short.slot, 2);
+            }
+            calls.borrow_mut().clear();
+            let events = engine.tick();
+            assert_eq!(calls.borrow()[0], Call::Cohort(vec![lead, 1 - lead]));
+            assert!(events.is_empty());
+            remaining[lead] -= 1024;
+            for (slot, &rows) in remaining.iter().enumerate() {
+                assert_eq!(engine.device.facts(slot).prefill_remaining, rows);
+            }
+        }
+    }
+
+    #[test]
+    fn compatible_long_lane_cannot_skip_the_incompatible_long_head() {
+        for (mode, greedy) in [(PrecisionMode::Exact, true), (PrecisionMode::Auto, false)] {
+            let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+            engine.admit(spec(64 * 1024, 1, mode, greedy, false)).unwrap();
+            engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap();
+            let admit_short = |engine: &mut TextEngine| {
+                engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0
+            };
+            let mut short = admit_short(&mut engine);
+            let mut remaining = [64 * 1024; 2];
+            // After the first forced step, slot 1 leads the long rotation. It advances
+            // on the next short step, then slot 0 is at the head again for a full burst.
+            for short_steps in [PREFILL_SHORT_BURST_LIMIT, PREFILL_SHORT_BURST_LIMIT + 1,
+                PREFILL_SHORT_BURST_LIMIT + 1]
+            {
+                for _ in 0..short_steps {
+                    calls.borrow_mut().clear();
+                    let events = engine.tick();
+                    assert_eq!(calls.borrow()[0], Call::Cohort(vec![2, 1]));
+                    assert_eq!(tokens_of(&events, short).len(), 1);
+                    remaining[1] -= 1024;
+                    assert_eq!(engine.device.facts(0).prefill_remaining, remaining[0]);
+                    assert_eq!(engine.device.facts(1).prefill_remaining, remaining[1]);
+                    engine.release(short);
+                    short = admit_short(&mut engine);
+                }
+                calls.borrow_mut().clear();
+                assert!(engine.tick().is_empty());
+                assert_eq!(calls.borrow()[0], Call::Prefill(0));
+                remaining[0] -= 1024;
+                assert_eq!(engine.device.facts(0).prefill_remaining, remaining[0]);
+                assert_eq!(engine.device.facts(1).prefill_remaining, remaining[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn live_decode_itl_stays_bounded_when_64k_and_1k_injected() {
+        let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let live = engine.admit(spec(1024, 1000, PrecisionMode::Exact, true, false)).unwrap().0;
+        assert_eq!(tokens_of(&engine.tick(), live).len(), 1);
+        assert_eq!(tokens_of(&engine.tick(), live).len(), 1);
+        let long = engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+        let short = engine.admit(spec(1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+        calls.borrow_mut().clear();
+
+        assert_eq!(tokens_of(&engine.tick(), live).len(), 1);
+        let events = engine.tick();
+        assert_eq!(tokens_of(&events, short).len(), 1);
+        assert!(tokens_of(&events, long).is_empty());
+        for _ in 0..20 {
+            engine.tick();
+        }
+        let prefill: Vec<bool> = calls.borrow().iter().filter_map(|call| match call {
+            Call::Prefill(_) | Call::Cohort(_) => Some(true),
+            Call::Decode(_) => Some(false),
+            _ => None,
+        }).collect();
+        assert!(prefill.iter().filter(|&&is_prefill| is_prefill).count() > 2);
+        assert!(prefill.windows(2).all(|steps| steps != [true, true]));
+    }
+
+    #[test]
+    fn staggered_64k_arrivals_never_freeze_earlier_lane() {
+        let (mut engine, _) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+        let admit = |engine: &mut TextEngine| {
+            engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0
+        };
+        let first = admit(&mut engine);
+        let mut later = Vec::new();
+        for step in 1..=64 {
+            if [9, 17, 25].contains(&step) {
+                later.push(admit(&mut engine));
+            }
+            let events = engine.tick();
+            assert!(later.iter().all(|&lane| tokens_of(&events, lane).is_empty()));
+            if step < 64 {
+                assert_eq!(engine.device.facts(0).prefill_remaining, (64 - step) * 1024);
+            } else {
+                assert_eq!(tokens_of(&events, first).len(), 1);
+            }
+        }
+        let events = run(&mut engine);
+        assert!(later.iter().all(|&lane| tokens_of(&events, lane).len() == 1));
     }
 
     #[test]

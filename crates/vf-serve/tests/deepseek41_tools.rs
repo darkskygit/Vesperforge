@@ -484,6 +484,7 @@ impl TextRun for DsRun {
 }
 
 struct ScriptedLane {
+    prompt_len: usize,
     tokens: Vec<u32>,
     pos: usize,
     prefilled: bool,
@@ -551,6 +552,7 @@ impl Device for DsDevice {
             self.lanes.resize_with(slot + 1, || None);
         }
         self.lanes[slot] = Some(ScriptedLane {
+            prompt_len: open.prompt.len(),
             tokens,
             pos: 0,
             prefilled: false,
@@ -566,11 +568,13 @@ impl Device for DsDevice {
         Ok(())
     }
 
-    fn facts(&self, _: usize) -> Facts {
+    fn facts(&self, slot: usize) -> Facts {
+        let lane = self.lanes[slot].as_ref().unwrap();
         Facts {
             plan: Plan::EXACT,
             mode: PrecisionMode::Auto,
             context_left: 1_000_000,
+            prefill_remaining: if lane.prefilled { 0 } else { lane.prompt_len },
             mtp_ready: false,
             copy_ready: false,
             capture_due: false,
