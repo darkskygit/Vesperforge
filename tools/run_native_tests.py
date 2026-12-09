@@ -79,6 +79,7 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_bailing_mla_decode": [([], {})],
     "native_bailing_mla_prefill": [([], {})],
     "native_bailing_quant": [([], {})],
+    "native_inkling2": [([], {})],
 }
 
 # Suites whose default mode reads an external checkpoint or fixture, with what it needs.

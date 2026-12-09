@@ -1,0 +1,1093 @@
+// Inkling-2 native kernel and synthetic end-to-end 0-ULP parity suite.
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/inkling2.cpp tests/native_inkling2.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2
+//   /tmp/native_inkling2
+
+#include "inkling2.hpp"
+
+#include <mlx/config.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::inkling2;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "FAIL: " << msg << "\n";
+        std::exit(1);
+    }
+}
+
+Array rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    size_t count = 1;
+    for (int d : shape) {
+        count *= static_cast<size_t>(d);
+    }
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (size_t i = 0; i < count; ++i) {
+        buf[i] = dist(rng);
+    }
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    return mx::astype(rand_f32(shape, rng, scale), mx::bfloat16);
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) {
+        return false;
+    }
+    if (ac.dtype() == mx::float32) {
+        return mx::array_equal(mx::view(ac, mx::uint32), mx::view(bc, mx::uint32)).item<bool>();
+    }
+    if (ac.dtype() == mx::bfloat16) {
+        return mx::array_equal(mx::view(ac, mx::uint16), mx::view(bc, mx::uint16)).item<bool>();
+    }
+    return mx::array_equal(ac, bc).item<bool>();
+}
+
+uint32_t max_bf16_ulp(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(mx::astype(a, mx::bfloat16));
+    Array bc = mx::contiguous(mx::astype(b, mx::bfloat16));
+    mx::eval({ac, bc});
+    check(ac.shape() == bc.shape(), "max_bf16_ulp shape mismatch");
+    const uint16_t* pa = reinterpret_cast<const uint16_t*>(ac.data<uint16_t>());
+    const uint16_t* pb = reinterpret_cast<const uint16_t*>(bc.data<uint16_t>());
+    auto ordered = [](uint16_t bits) -> int32_t {
+        return (bits & 0x8000u) ? -static_cast<int32_t>(bits & 0x7FFFu)
+                                : static_cast<int32_t>(bits);
+    };
+    uint32_t worst = 0;
+    for (size_t i = 0; i < ac.size(); ++i) {
+        const uint32_t d = static_cast<uint32_t>(std::abs(ordered(pa[i]) - ordered(pb[i])));
+        worst = std::max(worst, d);
+    }
+    return worst;
+}
+
+// Build a synthetic NVFP4 ExpertBank using MLX mx::quantize(..., "nvfp4") + explicit amax.
+ExpertBank make_nvfp4_bank(int e, int out_dim, int in_dim, std::mt19937& rng,
+                           bool power_of_two_alpha = true, float scale = 0.2f) {
+    std::vector<Array> w_list;
+    std::vector<Array> s_list;
+    std::vector<float> amax_vec(static_cast<size_t>(e));
+    std::uniform_real_distribution<float> amax_dist(100.0f, 900.0f);
+    for (int i = 0; i < e; ++i) {
+        Array wf = rand_bf16({out_dim, in_dim}, rng, scale);
+        auto q = mx::quantize(wf, 16, 4, "nvfp4");
+        w_list.push_back(mx::view(mx::contiguous(q[0]), mx::uint8));
+        s_list.push_back(mx::view(mx::contiguous(q[1]), mx::uint8));
+        // 2688.0 * 0.25 = 672.0 (power-of-two alpha = 0.25f) or 2688.0 * 0.5 = 1344.0.
+        amax_vec[static_cast<size_t>(i)] = power_of_two_alpha
+            ? (2688.0f * ((i % 2 == 0) ? 0.25f : 0.5f))
+            : amax_dist(rng);
+    }
+    Array w_u8 = mx::stack(w_list, 0);
+    Array s_u8 = mx::stack(s_list, 0);
+    Array amax(amax_vec.data(), {e}, mx::float32);
+    mx::eval({w_u8, s_u8, amax});
+    return ExpertBank::make_nvfp4(w_u8, s_u8, amax, 2688.0f);
+}
+
+ExpertBank make_mxfp8_bank(int e, int out_dim, int in_dim, std::mt19937& rng, float scale = 0.2f) {
+    std::vector<Array> w_list;
+    std::vector<Array> s_list;
+    for (int i = 0; i < e; ++i) {
+        Array wf = rand_bf16({out_dim, in_dim}, rng, scale);
+        auto q = mx::quantize(wf, 32, 8, "mxfp8");
+        w_list.push_back(mx::view(mx::contiguous(q[0]), mx::uint8));
+        s_list.push_back(mx::view(mx::contiguous(q[1]), mx::uint8));
+    }
+    Array w_u8 = mx::stack(w_list, 0);
+    Array s_u8 = mx::stack(s_list, 0);
+    mx::eval({w_u8, s_u8});
+    return ExpertBank::make_mxfp8(w_u8, s_u8);
+}
+
+Inkling2Model build_synthetic_model(const Inkling2Config& cfg, uint32_t seed) {
+    std::mt19937 rng(seed);
+    Inkling2Model m(cfg);
+    const int d = cfg.hidden_size;
+
+    m.embed = rand_bf16({cfg.vocab_size, d}, rng, 0.25f);
+    m.embed_norm = rand_bf16({d}, rng, 0.5f) + Array(1.0f, mx::bfloat16);
+    m.norm = rand_bf16({d}, rng, 0.5f) + Array(1.0f, mx::bfloat16);
+    m.unembed = rand_bf16({cfg.unpadded_vocab_size, d}, rng, 0.15f);
+
+    for (int l = 1; l < cfg.num_hidden_layers; ++l) {
+        const mx::Shape sh = cfg.is_global_physical_layer(l) ? mx::Shape{3, d} : mx::Shape{d};
+        m.attn_res_attn_queries[static_cast<size_t>(l - 1)] = rand_f32(sh, rng, 0.2f);
+    }
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        m.attn_res_mlp_queries[static_cast<size_t>(l)] = rand_f32({d}, rng, 0.2f);
+    }
+    m.attn_res_output_query = rand_f32({d}, rng, 0.2f);
+    m.middle_cycle_cross_pass_queries = rand_f32({2 * cfg.core_len(), d}, rng, 0.2f);
+    m.middle_cycle_cross_pass_kv_queries = rand_f32({2 * cfg.core_len(), d}, rng, 0.2f);
+
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        auto& lw = m.layers[static_cast<size_t>(l)];
+        const bool is_global = cfg.is_global_physical_layer(l);
+        if (is_global) {
+            lw.q_input_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            lw.k_input_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            lw.v_input_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        } else {
+            lw.attn_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        }
+        lw.mlp_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        lw.attn_sconv.weight = rand_bf16({d, 1, cfg.sconv_kernel_size}, rng, 0.2f);
+        lw.mlp_sconv.weight = rand_bf16({d, 1, cfg.sconv_kernel_size}, rng, 0.2f);
+
+        lw.attn.wq_du = rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+        lw.attn.wk_dv = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+        lw.attn.wv_dv = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+        lw.attn.wr_du = rand_bf16({cfg.rel_proj_in_dim(), d}, rng, 0.15f);
+        lw.attn.gate_attn = rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+        lw.attn.attn_sink_proj = rand_bf16({cfg.num_attention_heads, d}, rng, 0.2f);
+        lw.attn.wo_ud = rand_bf16({d, cfg.q_dim()}, rng, 0.15f);
+        lw.attn.q_l2_clip_scale = rand_bf16({cfg.num_attention_heads, cfg.head_dim}, rng, 0.3f) +
+                                  Array(1.0f, mx::bfloat16);
+        lw.attn.rel_l2_clip_scale = rand_bf16({cfg.num_attention_heads, cfg.d_rel}, rng, 0.3f) +
+                                    Array(1.0f, mx::bfloat16);
+        lw.attn.rel_logits_proj = rand_bf16({cfg.d_rel, cfg.rel_extent}, rng, 0.15f);
+
+        if (is_global) {
+            lw.attn.k_sconv_dynamic->static_w = rand_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, rng, 0.2f);
+            lw.attn.k_sconv_dynamic->weight_proj = rand_bf16(
+                {cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, rng, 0.15f);
+            lw.attn.v_sconv_dynamic->static_w = rand_bf16({cfg.sconv_kernel_size, cfg.kv_dim()}, rng, 0.2f);
+            lw.attn.v_sconv_dynamic->weight_proj = rand_bf16(
+                {cfg.num_key_value_heads * cfg.sconv_kernel_size, d}, rng, 0.15f);
+        } else {
+            lw.attn.k_sconv_static->weight = rand_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, rng, 0.2f);
+            lw.attn.v_sconv_static->weight = rand_bf16({cfg.kv_dim(), 1, cfg.sconv_kernel_size}, rng, 0.2f);
+        }
+
+        if (lw.controllers) {
+            auto fill_mc = [&](MessageControllerWeights& mc) {
+                mc.down_weight = rand_bf16({cfg.gate_rank, 2 * d}, rng, 0.15f);
+                mc.gain_weight = rand_bf16({d, cfg.gate_rank}, rng, 0.15f);
+                mc.forget_weight = rand_bf16({d, cfg.gate_rank}, rng, 0.15f);
+            };
+            fill_mc(lw.controllers->attn);
+            fill_mc(lw.controllers->k);
+            fill_mc(lw.controllers->v);
+            fill_mc(lw.controllers->mlp);
+        }
+
+        lw.moe.gate_weight = rand_bf16({cfg.n_routed_experts, d}, rng, 0.2f);
+        lw.moe.gate_bias = rand_f32({cfg.n_routed_experts}, rng, 0.1f);
+        if (cfg.is_nvfp4_layer(l)) {
+            lw.moe.w13 = make_nvfp4_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, rng);
+            lw.moe.w2 = make_nvfp4_bank(cfg.n_routed_experts, d, cfg.intermediate_size, rng);
+        } else {
+            lw.moe.w13 = make_mxfp8_bank(cfg.n_routed_experts, 2 * cfg.intermediate_size, d, rng);
+            lw.moe.w2 = make_mxfp8_bank(cfg.n_routed_experts, d, cfg.intermediate_size, rng);
+        }
+    }
+
+    if (m.mtp) {
+        auto& mtp = *m.mtp;
+        mtp.fuse_weight = rand_bf16({4, 4}, rng, 0.3f);
+        mtp.mask_embed = rand_bf16({d}, rng, 0.2f);
+        mtp.norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        for (int i = 0; i < cfg.mtp_num_layers; ++i) {
+            auto& ml = mtp.layers[static_cast<size_t>(i)];
+            ml.dflare_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.input_layernorm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.post_attention_layernorm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.q_proj = rand_bf16({cfg.q_dim(), d}, rng, 0.15f);
+            ml.k_proj = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.v_proj = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.k_proj_ctx = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.v_proj_ctx = rand_bf16({cfg.kv_dim(), d}, rng, 0.15f);
+            ml.o_proj = rand_bf16({d, cfg.q_dim()}, rng, 0.15f);
+            ml.q_norm = rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.k_norm = rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.k_norm_ctx = rand_bf16({cfg.head_dim}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+            ml.gate_proj = rand_bf16({cfg.mtp_intermediate_size, d}, rng, 0.15f);
+            ml.up_proj = rand_bf16({cfg.mtp_intermediate_size, d}, rng, 0.15f);
+            ml.down_proj = rand_bf16({d, cfg.mtp_intermediate_size}, rng, 0.15f);
+        }
+        mtp.markov_dflare_norm = rand_bf16({d}, rng, 0.2f) + Array(1.0f, mx::bfloat16);
+        mtp.markov_w1 = rand_bf16({cfg.vocab_size, cfg.mtp_markov_rank}, rng, 0.2f);
+        mtp.markov_rnn_proj_weight = rand_bf16(
+            {3 * cfg.mtp_markov_rank, 2 * cfg.mtp_markov_rank + 2 * d}, rng, 0.1f);
+        mtp.markov_rnn_proj_bias = rand_bf16({3 * cfg.mtp_markov_rank}, rng, 0.1f);
+        mtp.markov_hidden_out_weight = rand_bf16({d, cfg.mtp_markov_rank}, rng, 0.15f);
+        mtp.markov_hidden_out_bias = rand_bf16({d}, rng, 0.1f);
+    }
+
+    m.prepare_derived_weights();
+    m.validate();
+    return m;
+}
+
+// 1. NVFP4 gather_qmm(nullopt) * alpha vs gather_qmm(alpha) & MXFP8 vs dequantize.
+void test_nvfp4_mxfp8_gather_qmm_parity() {
+    std::mt19937 rng(101);
+    const int e = 8;
+    const int out_dim = 64;
+    const int in_dim = 128;
+    const int t = 4;
+    const int k = 2;
+
+    Array x = rand_bf16({t, 1, 1, in_dim}, rng, 0.5f);
+    const uint32_t ids_buf[] = {0, 3, 1, 4, 2, 5, 6, 7};
+    Array ids(ids_buf, {t, k}, mx::uint32);
+
+    // 1a. Power-of-two alpha: strict 0-ULP vs gather_qmm(..., global_scale=amax) & dequantize.
+    // Note: MLX NVFP4 global_scale is the tensor amplitude (alpha * 2688.0 = amax).
+    {
+        ExpertBank bank = make_nvfp4_bank(e, out_dim, in_dim, rng, true);
+        Array fast_raw = inkling2_gather_qmm_bank(x, bank, ids, false);
+        Array alpha_sel = mx::reshape(mx::take(bank.alpha, ids, 0), {t, k, 1, 1});
+        Array fast_scaled = mx::astype(mx::astype(fast_raw, mx::float32) * alpha_sel, mx::bfloat16);
+
+        Array amax_gs = bank.alpha * Array(2688.0f, mx::float32);
+        Array ref = mx::gather_qmm(x, bank.weight_u32, bank.scales_u8, std::nullopt,
+                                   std::nullopt, ids, true, 16, 4, "nvfp4", amax_gs, false);
+        Array w0 = mx::squeeze(mx::slice(bank.weight_u32, {0, 0, 0}, {1, out_dim, in_dim / 8}), 0);
+        Array s0 = mx::squeeze(mx::slice(bank.scales_u8, {0, 0, 0}, {1, out_dim, in_dim / 16}), 0);
+        Array a0 = mx::slice(bank.alpha, {0}, {1});
+        Array gs0 = mx::slice(amax_gs, {0}, {1});
+        Array deq_s = mx::dequantize(w0, s0, std::nullopt, 16, 4, "nvfp4", gs0, mx::bfloat16);
+        Array deq_u = mx::dequantize(w0, s0, std::nullopt, 16, 4, "nvfp4", std::nullopt, mx::bfloat16);
+        Array deq_u_scaled = mx::astype(mx::astype(deq_u, mx::float32) * a0, mx::bfloat16);
+        check(bits_equal(deq_s, deq_u_scaled),
+              "NVFP4 power-of-two alpha dequantize must match at 0 ULP");
+        check(bits_equal(fast_scaled, ref),
+              "NVFP4 power-of-two alpha epilogue must match gather_qmm(global_scale=amax) at 0 ULP");
+    }
+
+    // 1b. General (non-power-of-two) alpha: <= 1 BF16 ULP.
+    {
+        ExpertBank bank = make_nvfp4_bank(e, out_dim, in_dim, rng, false);
+        Array fast_raw = inkling2_gather_qmm_bank(x, bank, ids, false);
+        Array alpha_sel = mx::reshape(mx::take(bank.alpha, ids, 0), {t, k, 1, 1});
+        Array fast_scaled = mx::astype(mx::astype(fast_raw, mx::float32) * alpha_sel, mx::bfloat16);
+
+        Array amax_gs = bank.alpha * Array(2688.0f, mx::float32);
+        Array ref = mx::gather_qmm(x, bank.weight_u32, bank.scales_u8, std::nullopt,
+                                   std::nullopt, ids, true, 16, 4, "nvfp4", amax_gs, false);
+        const uint32_t ulp = max_bf16_ulp(fast_scaled, ref);
+        check(ulp <= 1, "NVFP4 general alpha ULP exceeded 1: " + std::to_string(ulp));
+    }
+
+    // 1c. MXFP8 gather_qmm vs dequantize matmul reference.
+    {
+        ExpertBank bank = make_mxfp8_bank(e, out_dim, in_dim, rng);
+        Array out = mx::squeeze(inkling2_gather_qmm_bank(x, bank, ids, false), 2);
+        Array deq = mx::dequantize(bank.weight_u32, bank.scales_u8, std::nullopt,
+                                   32, 8, "mxfp8", std::nullopt, mx::bfloat16);
+        Array w_sel = mx::take(deq, ids, 0);  // [T, K, out, in]
+        Array ref = mx::squeeze(
+            mx::matmul(mx::broadcast_to(x, {t, k, 1, in_dim}),
+                       mx::transpose(w_sel, {0, 1, 3, 2})),
+            2);
+        const uint32_t ulp = max_bf16_ulp(out, ref);
+        check(ulp <= 1, "MXFP8 gather_qmm ULP vs dequantize exceeded 1: " + std::to_string(ulp));
+    }
+
+    // 1d. BF16-only activation guard must reject float16.
+    {
+        ExpertBank bank = make_nvfp4_bank(e, out_dim, in_dim, rng, true);
+        Array x_fp16 = mx::astype(x, mx::float16);
+        bool threw = false;
+        try {
+            (void)inkling2_gather_qmm_bank(x_fp16, bank, ids, false);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        check(threw, "NVFP4 gather_qmm must reject float16 activations");
+    }
+
+    std::cout << "PASS: nvfp4_mxfp8_gather_qmm_parity\n";
+}
+
+// 2. Interleaved w13 + uncapped-g Softcapped SwiGLU fused Metal kernel vs FP32 reference.
+void test_interleaved_swiglu_parity() {
+    std::mt19937 rng(202);
+    const int t = 5;
+    const int k = 4;
+    const int inter = 64;
+    const int e = 16;
+
+    // Large range [-12, 12] specifically stresses gate_softcap=4.0 and uncapped sigmoid(g).
+    Array gate_up = rand_bf16({t, k, 2 * inter}, rng, 12.0f);
+    std::vector<uint32_t> ids_vec(static_cast<size_t>(t * k));
+    for (size_t i = 0; i < ids_vec.size(); ++i) {
+        ids_vec[i] = static_cast<uint32_t>(i % e);
+    }
+    Array ids(ids_vec.data(), {t, k}, mx::uint32);
+    Array alpha = rand_f32({e}, rng, 0.5f) + Array(1.0f, mx::float32);
+
+    for (bool has_alpha : {true, false}) {
+        Array fused = inkling2_interleaved_swiglu_metal(
+            gate_up, ids, alpha, has_alpha, 4.0f, 25.0f);
+
+        Array gu_f = mx::reshape(mx::astype(gate_up, mx::float32), {t, k, inter, 2});
+        Array g = mx::squeeze(mx::slice(gu_f, {0, 0, 0, 0}, {t, k, inter, 1}), -1);
+        Array u = mx::squeeze(mx::slice(gu_f, {0, 0, 0, 1}, {t, k, inter, 2}), -1);
+        if (has_alpha) {
+            Array a_sel = mx::expand_dims(mx::take(alpha, ids, 0), -1);
+            g = g * a_sel;
+            u = u * a_sel;
+        }
+        Array g_cap = Array(4.0f, mx::float32) * mx::tanh(mx::clip(g / Array(4.0f), Array(-20.0f), Array(20.0f)));
+        Array u_cap = Array(25.0f, mx::float32) * mx::tanh(mx::clip(u / Array(25.0f), Array(-20.0f), Array(20.0f)));
+        Array ref = mx::astype(g_cap * mx::sigmoid(g) * u_cap, mx::bfloat16);
+        check(bits_equal(fused, ref), "interleaved Softcapped SwiGLU must match FP32 ref at 0 ULP");
+    }
+
+    std::cout << "PASS: interleaved_swiglu_parity\n";
+}
+
+// 3. Static (lag=3-tap, /sqrt(5)) & Dynamic (lag=tap, /3) SConv chunk vs token-by-token 0-ULP.
+void test_sconv_static_and_dynamic_parity() {
+    std::mt19937 rng(303);
+    const int t = 12;
+    const int c = 64;
+    const int num_kv = 2;
+    const int hd = 32;
+    const int d = 128;
+
+    // 3a. Static SConv chunk vs step-by-step + explicit tap-order check.
+    {
+        StaticSconvWeights sw;
+        sw.weight = rand_bf16({c, 1, 4}, rng, 0.3f);
+        Array x = rand_bf16({t, c}, rng, 0.5f);
+        Array st0 = rand_bf16({3, c}, rng, 0.5f);
+
+        auto [y_chunk, st_chunk] = static_sconv_forward(x, st0, sw);
+
+        Array st_step = st0;
+        std::vector<Array> y_steps;
+        for (int i = 0; i < t; ++i) {
+            auto [yi, nst] = static_sconv_forward(mx::slice(x, {i, 0}, {i + 1, c}), st_step, sw);
+            y_steps.push_back(yi);
+            st_step = nst;
+        }
+        Array y_cat = mx::concatenate(y_steps, 0);
+        check(bits_equal(y_chunk, y_cat), "static SConv chunk vs step-by-step output 0 ULP");
+        check(bits_equal(st_chunk, st_step), "static SConv chunk vs step-by-step state 0 ULP");
+
+        // Verify tap=3 multiplies current token (lag=0) and divisor is sqrt(5).
+        Array full = mx::astype(mx::concatenate({st0, x}, 0), mx::float32);
+        Array wf = mx::astype(mx::reshape(sw.weight, {c, 4}), mx::float32);
+        Array acc = mx::zeros({t, c}, mx::float32);
+        for (int tap = 0; tap < 4; ++tap) {
+            const int lag = 3 - tap;
+            Array slice_lag = mx::slice(full, {3 - lag, 0}, {3 - lag + t, c});
+            Array w_tap = mx::reshape(mx::slice(wf, {0, tap}, {c, tap + 1}), {1, c});
+            acc = acc + slice_lag * w_tap;
+        }
+        Array ref = mx::astype((mx::astype(x, mx::float32) + acc) / Array(std::sqrt(5.0f), mx::float32),
+                               mx::bfloat16);
+        check(bits_equal(y_chunk, ref), "static SConv lag=3-tap / sqrt(5) exact ref 0 ULP");
+    }
+
+    // 3b. Dynamic SConv chunk vs step-by-step + explicit lag=tap / 3.0 check.
+    {
+        DynamicSconvWeights dw;
+        dw.static_w = rand_bf16({4, c}, rng, 0.3f);
+        dw.weight_proj = rand_bf16({num_kv * 4, d}, rng, 0.2f);
+        Array x = rand_bf16({t, c}, rng, 0.5f);
+        Array h_in = rand_bf16({t, d}, rng, 0.5f);
+        Array st0 = rand_bf16({3, c}, rng, 0.5f);
+
+        auto [y_chunk, st_chunk] = dynamic_sconv_forward(x, h_in, st0, dw, num_kv, hd, true);
+
+        Array st_step = st0;
+        std::vector<Array> y_steps;
+        for (int i = 0; i < t; ++i) {
+            auto [yi, nst] = dynamic_sconv_forward(
+                mx::slice(x, {i, 0}, {i + 1, c}),
+                mx::slice(h_in, {i, 0}, {i + 1, d}),
+                st_step, dw, num_kv, hd, true);
+            y_steps.push_back(yi);
+            st_step = nst;
+        }
+        Array y_cat = mx::concatenate(y_steps, 0);
+        check(bits_equal(y_chunk, y_cat), "dynamic SConv chunk vs step-by-step output 0 ULP");
+        check(bits_equal(st_chunk, st_step), "dynamic SConv chunk vs step-by-step state 0 ULP");
+
+        // Verify tap=0 multiplies current token (lag=0) and divisor is 3.0.
+        Array full = mx::astype(mx::concatenate({st0, x}, 0), mx::float32);
+        Array dyn = mx::reshape(
+            mx::astype(linear_project(h_in, dw.weight_proj, true, mx::bfloat16), mx::float32),
+            {t, num_kv, 1, 4});
+        Array dyn_b = mx::reshape(mx::broadcast_to(dyn, {t, num_kv, hd, 4}), {t, c, 4});
+        Array sw_f = mx::astype(dw.static_w, mx::float32);
+        Array acc = mx::zeros({t, c}, mx::float32);
+        for (int tap = 0; tap < 4; ++tap) {
+            Array slice_lag = mx::slice(full, {3 - tap, 0}, {3 - tap + t, c});
+            Array w_stat = mx::slice(sw_f, {tap, 0}, {tap + 1, c});
+            Array w_dyn = mx::squeeze(mx::slice(dyn_b, {0, 0, tap}, {t, c, tap + 1}), -1);
+            acc = acc + (w_stat + w_dyn) * slice_lag;
+        }
+        Array ref = mx::astype((mx::astype(x, mx::float32) + acc) * Array(1.0f / 3.0f, mx::float32),
+                               mx::bfloat16);
+        check(bits_equal(y_chunk, ref), "dynamic SConv lag=tap / 3.0 exact ref 0 ULP");
+    }
+
+    std::cout << "PASS: sconv_static_and_dynamic_parity\n";
+}
+
+// 4. BlockAttnRes + MessageController + full looped trunk Prefill vs Decode 0-ULP
+//    plus 48-visit Inkling-2-Mini topology invariant checks.
+void test_looped_trunk_prefill_vs_decode() {
+    // 4a. Verify 48-visit production topology mapping.
+    {
+        const Inkling2Config prod = Inkling2Config::inkling2_mini();
+        prod.validate();
+        check(prod.num_visits() == 48, "Inkling-2-Mini must have 48 logical visits");
+        check(prod.swa_ring_capacity() == 1040, "SWA ring capacity must be 1040 (1024 + 16)");
+        std::vector<int> global_slots;
+        for (int cid = 0; cid < prod.num_visits(); ++cid) {
+            if (prod.is_global_cache_slot(cid)) {
+                global_slots.push_back(cid);
+            }
+        }
+        const std::vector<int> expected = {5, 11, 17, 23, 29, 35, 41, 47};
+        check(global_slots == expected, "global cache_id slots must match {5,11,17,23,29,35,41,47}");
+        check(prod.mtp_target_layer_ids == std::array<int, 4>{5, 23, 41, 48},
+              "MTP target_layer_ids must be {5, 23, 41, 48}");
+    }
+
+    // 4b. Prefill vs step-by-step Decode 0-ULP on full looped synthetic model.
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    Inkling2Model model = build_synthetic_model(cfg, 404);
+    const std::vector<int32_t> prompt = {3, 17, 42, 9, 88, 12, 55, 7, 101, 24};
+
+    Inkling2Session sess_prefill(cfg);
+    Array logits_prefill = forward_prefill(model, sess_prefill, prompt, vf::precision::exact, true);
+
+    Inkling2Session sess_decode(cfg);
+    std::vector<Array> decode_rows;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        std::vector<Inkling2Session*> svec = {&sess_decode};
+        decode_rows.push_back(forward_decode_batch(
+            model, svec, std::span<const int32_t>(&prompt[i], 1), vf::precision::exact));
+    }
+    Array logits_decode = mx::concatenate(decode_rows, 0);
+
+    check(bits_equal(logits_prefill, logits_decode),
+          "Looped trunk Prefill vs token-by-token Decode must match at 0 ULP");
+    check(sess_prefill.position() == static_cast<int>(prompt.size()) &&
+          sess_decode.position() == static_cast<int>(prompt.size()),
+          "Session positions must match after prefill and decode");
+
+    // Verify next decode token after prefill matches next decode token after step-by-step.
+    const int32_t next_tok = 63;
+    std::vector<Inkling2Session*> sp = {&sess_prefill};
+    std::vector<Inkling2Session*> sd = {&sess_decode};
+    Array lp_next = forward_decode_batch(model, sp, std::span<const int32_t>(&next_tok, 1));
+    Array ld_next = forward_decode_batch(model, sd, std::span<const int32_t>(&next_tok, 1));
+    check(bits_equal(lp_next, ld_next),
+          "Post-prefill vs post-decode next-token logits must match at 0 ULP");
+
+    std::cout << "PASS: looped_trunk_prefill_vs_decode\n";
+}
+
+// 5. No-RoPE rel_logits + per-token sink + SWA-1024 boundary + Global remote/near d=1023/1024.
+void test_attention_rel_bias_sink_and_boundaries() {
+    std::mt19937 rng(505);
+    const int num_q = 6;
+    const int num_kv = 2;
+    const int hd = 32;
+    const int d_rel = 8;
+    const int rel_extent = 1024;
+    const int window = 1024;
+    const int seq = 1030;
+
+    Array q = rand_bf16({seq, num_q, hd}, rng, 0.3f);
+    Array k = rand_bf16({seq, num_kv, hd}, rng, 0.3f);
+    Array v = rand_bf16({seq, num_kv, hd}, rng, 0.3f);
+    Array r = rand_bf16({seq, num_q, d_rel}, rng, 0.3f);
+    Array sink = rand_bf16({seq, num_q}, rng, 0.4f);
+    Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+
+    // 5a. SWA-1024 ring attention across pos = 1025 (distance 1024 excluded, 0..1023 included).
+    {
+        SwaRingKvCache ring(num_kv, hd, window, 16);
+        ring.append(k, v);
+        // Query last 6 positions (1024..1029) in one prefill call vs 6 single-token decode calls.
+        const int q_start = 1024;
+        const int q_len = 6;
+        Array q_sub = mx::slice(q, {q_start, 0, 0}, {q_start + q_len, num_q, hd});
+        Array r_sub = mx::slice(r, {q_start, 0, 0}, {q_start + q_len, num_q, d_rel});
+        Array s_sub = mx::slice(sink, {q_start, 0}, {q_start + q_len, num_q});
+
+        Array out_chunk = inkling2_swa_attention_metal(
+            q_sub, r_sub, s_sub, rel_proj_t, ring, q_start, window, rel_extent, hd, d_rel);
+
+        std::vector<Array> out_steps;
+        for (int i = 0; i < q_len; ++i) {
+            out_steps.push_back(inkling2_swa_attention_metal(
+                mx::slice(q_sub, {i, 0, 0}, {i + 1, num_q, hd}),
+                mx::slice(r_sub, {i, 0, 0}, {i + 1, num_q, d_rel}),
+                mx::slice(s_sub, {i, 0}, {i + 1, num_q}),
+                rel_proj_t, ring, q_start + i, window, rel_extent, hd, d_rel));
+        }
+        check(bits_equal(out_chunk, mx::concatenate(out_steps, 0)),
+              "SWA-1024 attention chunk vs single-token decode 0 ULP");
+
+        // Reference check at pos = 1025 against explicit FP32 softmax([scores, sink]).
+        const int p_q = 1025;
+        const int k_begin = p_q - window + 1;  // 2
+        Array q_row = mx::astype(mx::slice(q, {p_q, 0, 0}, {p_q + 1, num_q, hd}), mx::float32);
+        Array r_row = mx::astype(mx::slice(r, {p_q, 0, 0}, {p_q + 1, num_q, d_rel}), mx::float32);
+        Array s_row = mx::astype(mx::slice(sink, {p_q, 0}, {p_q + 1, num_q}), mx::float32);
+        Array k_win = mx::astype(mx::slice(k, {k_begin, 0, 0}, {p_q + 1, num_kv, hd}), mx::float32);
+        Array v_win = mx::astype(mx::slice(v, {k_begin, 0, 0}, {p_q + 1, num_kv, hd}), mx::float32);
+        // Repeat KV heads for GQA 3:1.
+        Array k_rep = mx::reshape(
+            mx::broadcast_to(mx::expand_dims(mx::transpose(k_win, {1, 0, 2}), 1),
+                             {num_kv, num_q / num_kv, window, hd}),
+            {num_q, window, hd});
+        Array v_rep = mx::reshape(
+            mx::broadcast_to(mx::expand_dims(mx::transpose(v_win, {1, 0, 2}), 1),
+                             {num_kv, num_q / num_kv, window, hd}),
+            {num_q, window, hd});
+        Array q_h = mx::transpose(q_row, {1, 0, 2});  // [H, 1, D]
+        Array scores = mx::matmul(q_h, mx::transpose(k_rep, {0, 2, 1})) *
+                       Array(1.0f / std::sqrt(static_cast<float>(hd)), mx::float32);  // [H, 1, W]
+        // Distance d = p_q - p_k goes from window-1 down to 0.
+        std::vector<int32_t> dists(static_cast<size_t>(window));
+        for (int j = 0; j < window; ++j) dists[static_cast<size_t>(j)] = (window - 1) - j;
+        Array dist_idx(dists.data(), {window}, mx::int32);
+        Array rp_ordered = mx::take(mx::astype(rel_proj_t, mx::float32), dist_idx, 0);  // [W, d_rel]
+        Array bias = mx::matmul(mx::transpose(r_row, {1, 0, 2}), mx::transpose(rp_ordered));  // [H, 1, W]
+        Array logits_full = mx::concatenate({scores + bias, mx::reshape(s_row, {num_q, 1, 1})}, -1);
+        Array probs = mx::slice(mx::softmax(logits_full, -1), {0, 0, 0}, {num_q, 1, window});
+        Array ref_out = mx::astype(mx::transpose(mx::matmul(probs, v_rep), {1, 0, 2}), mx::bfloat16);
+        Array got = mx::slice(out_chunk, {1, 0, 0}, {2, num_q, hd});
+        const uint32_t ulp = max_bf16_ulp(got, ref_out);
+        check(ulp <= 1, "SWA-1024 attention vs FP32 sink softmax ref ULP > 1: " + std::to_string(ulp));
+    }
+
+    // 5b. Global paged attention with page_rows = 512: page 0 (0..511) is fully remote for q=1540,
+    //     page 1 (512..1023) crosses the d=1023/1024 boundary, page 2+ is near.
+    {
+        const int g_seq = 1550;
+        Array gq = rand_bf16({g_seq, num_q, hd}, rng, 0.25f);
+        Array gk = rand_bf16({g_seq, num_kv, hd}, rng, 0.25f);
+        Array gv = rand_bf16({g_seq, num_kv, hd}, rng, 0.25f);
+        Array gr = rand_bf16({g_seq, num_q, d_rel}, rng, 0.25f);
+        Array gs = rand_bf16({g_seq, num_q}, rng, 0.3f);
+
+        PagedKvPool paged_small(num_kv, hd, 512, 8192);
+        paged_small.append(gk, gv);
+        check(paged_small.page_count() == 4, "expected 4 pages of 512 rows");
+
+        PagedKvPool single_page(num_kv, hd, 4096, 8192);
+        single_page.append(gk, gv);
+        check(single_page.page_count() == 1, "expected 1 page of 4096 rows");
+
+        const int q_start = 1540;
+        const int q_len = 10;
+        Array out_multi = inkling2_global_attention_paged(
+            mx::slice(gq, {q_start, 0, 0}, {q_start + q_len, num_q, hd}),
+            mx::slice(gr, {q_start, 0, 0}, {q_start + q_len, num_q, d_rel}),
+            mx::slice(gs, {q_start, 0}, {q_start + q_len, num_q}),
+            rel_proj_t, paged_small, q_start, g_seq, rel_extent, hd, d_rel);
+        Array out_single = inkling2_global_attention_paged(
+            mx::slice(gq, {q_start, 0, 0}, {q_start + q_len, num_q, hd}),
+            mx::slice(gr, {q_start, 0, 0}, {q_start + q_len, num_q, d_rel}),
+            mx::slice(gs, {q_start, 0}, {q_start + q_len, num_q}),
+            rel_proj_t, single_page, q_start, g_seq, rel_extent, hd, d_rel);
+        check(bits_equal(out_multi, out_single),
+              "Global multi-page remote/near split must match single-page at 0 ULP");
+    }
+
+    std::cout << "PASS: attention_rel_bias_sink_and_boundaries\n";
+}
+
+// 6. SWA-1040 wraparound (pos = 1022..1030) verify-reject-rollback 0-ULP
+//    and 4096-row paged global KV cross-page boundary 0-ULP.
+void test_swa_1040_wraparound_and_4096_paging_rollback() {
+    // 6a. Real 4096-row paged global KV cross-page boundary + rollback 0-ULP.
+    {
+        std::mt19937 rng(606);
+        const int num_q = 6;
+        const int num_kv = 2;
+        const int hd = 32;
+        const int d_rel = 8;
+        const int rel_extent = 1024;
+        const int total = 4100;
+
+        Array k = rand_bf16({total, num_kv, hd}, rng, 0.2f);
+        Array v = rand_bf16({total, num_kv, hd}, rng, 0.2f);
+        Array q = rand_bf16({4, num_q, hd}, rng, 0.2f);
+        Array r = rand_bf16({4, num_q, d_rel}, rng, 0.2f);
+        Array sink = rand_bf16({4, num_q}, rng, 0.2f);
+        Array rel_proj_t = rand_bf16({rel_extent, d_rel}, rng, 0.2f);
+
+        PagedKvPool pool(num_kv, hd, 4096, 1048576);
+        pool.append(mx::slice(k, {0, 0, 0}, {4094, num_kv, hd}),
+                    mx::slice(v, {0, 0, 0}, {4094, num_kv, hd}));
+        check(pool.page_count() == 1, "4094 rows must allocate exactly 1 page");
+
+        // Tentative verify append crossing 4096 -> allocates page 2, then rollback to 4094.
+        pool.append(mx::slice(k, {4094, 0, 0}, {4100, num_kv, hd}),
+                    mx::slice(v, {4094, 0, 0}, {4100, num_kv, hd}));
+        check(pool.page_count() == 2 && pool.length() == 4100, "crossing 4096 must allocate page 2");
+        pool.truncate(4094);
+        check(pool.length() == 4094, "truncate must restore length to 4094");
+
+        // Re-append the real 6 rows and compare with a clean pool that never rolled back.
+        pool.append(mx::slice(k, {4094, 0, 0}, {4100, num_kv, hd}),
+                    mx::slice(v, {4094, 0, 0}, {4100, num_kv, hd}));
+
+        PagedKvPool clean(num_kv, hd, 4096, 1048576);
+        clean.append(k, v);
+
+        Array out_rb = inkling2_global_attention_paged(
+            q, r, sink, rel_proj_t, pool, 4096, 4100, rel_extent, hd, d_rel);
+        Array out_clean = inkling2_global_attention_paged(
+            q, r, sink, rel_proj_t, clean, 4096, 4100, rel_extent, hd, d_rel);
+        check(bits_equal(out_rb, out_clean),
+              "4096-row paged global KV rollback across page boundary must be 0 ULP");
+    }
+
+    // 6b. SWA-1040 ring wraparound (pos = 1022..1030) verify-reject-rollback 0-ULP.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.sliding_window_size = 1024;
+        cfg.swa_ring_slack = 16;
+        cfg.rel_extent = 1024;
+        cfg.kv_page_rows = 4096;
+        cfg.num_hidden_layers = 4;
+        cfg.n_layers_per_attn_res_block = 2;
+        cfg.core_start = 2;
+        cfg.core_end = 4;
+        cfg.num_passes = 2;  // 6 logical visits (4 SWA-1040 + 2 Global-4096)
+        cfg.nvfp4_layer_count = 2;
+        cfg.has_mtp = false;
+
+        Inkling2Model model = build_synthetic_model(cfg, 607);
+        std::mt19937 tok_rng(608);
+        std::uniform_int_distribution<int32_t> tok_dist(0, cfg.unpadded_vocab_size - 1);
+        std::vector<int32_t> prefix(1022);
+        for (int i = 0; i < 1022; ++i) {
+            prefix[static_cast<size_t>(i)] = tok_dist(tok_rng);
+        }
+
+        // Prefill both sessions identically to pos = 1022.
+        Inkling2Session sess_verify(cfg);
+        Inkling2Session sess_golden(cfg);
+        (void)forward_prefill(model, sess_verify, prefix, vf::precision::exact, false);
+        (void)forward_prefill(model, sess_golden, prefix, vf::precision::exact, false);
+        check(sess_verify.position() == 1022, "expected position 1022 before wraparound verify");
+
+        // Build 8-token verify block spanning pos = 1022..1029 (crosses 1024 ring boundary).
+        // Inject wrong draft tokens so verify rejects after kept_inputs < 8 and rolls back.
+        std::vector<int32_t> draft_block = {11, 22, 33, 44, 55, 66, 77, 88};
+        MtpVerifyResult vr = forward_mtp_verify(model, sess_verify, draft_block, vf::precision::exact);
+        check(vr.kept_inputs >= 1 && vr.kept_inputs < 8,
+              "expected partial rejection in wraparound verify test");
+
+        // Replay only the kept prefix on golden session (never saw rejected drafts).
+        for (int i = 0; i < vr.kept_inputs; ++i) {
+            std::vector<Inkling2Session*> gvec = {&sess_golden};
+            (void)forward_decode_batch(
+                model, gvec, std::span<const int32_t>(&draft_block[static_cast<size_t>(i)], 1));
+        }
+
+        // Advance both sessions past pos = 1024..1030 and assert 0-ULP logits at every step.
+        for (int step = 0; step < 8; ++step) {
+            const int32_t tok = (step + 5) % cfg.unpadded_vocab_size;
+            std::vector<Inkling2Session*> sv = {&sess_verify};
+            std::vector<Inkling2Session*> sg = {&sess_golden};
+            Array lv = forward_decode_batch(model, sv, std::span<const int32_t>(&tok, 1));
+            Array lg = forward_decode_batch(model, sg, std::span<const int32_t>(&tok, 1));
+            check(bits_equal(lv, lg),
+                  "SWA-1040 wraparound verify-reject-rollback must match golden at 0 ULP");
+        }
+    }
+
+    std::cout << "PASS: swa_1040_wraparound_and_4096_paging_rollback\n";
+}
+
+// 7. W=1 vs W=4 batched decode 0-ULP + DSpark MTP propose/verify + C ABI smoke test.
+void test_batch_w4_mtp_and_c_abi() {
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    Inkling2Model model = build_synthetic_model(cfg, 707);
+
+    // 7a. W=4 batched decode vs 4 independent W=1 decodes (heterogeneous prefix lengths).
+    const std::vector<std::vector<int32_t>> prefixes = {
+        {1, 2, 3},
+        {4, 5, 6, 7, 8},
+        {9, 10, 11, 12, 13, 14, 15},
+        {16, 17, 18, 19, 20, 21, 22, 23, 24},
+    };
+    const std::vector<int32_t> step_tokens = {30, 31, 32, 33};
+
+    std::vector<Inkling2Session> batch_sessions;
+    std::vector<Inkling2Session> single_sessions;
+    batch_sessions.reserve(4);
+    single_sessions.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        batch_sessions.emplace_back(cfg);
+        single_sessions.emplace_back(cfg);
+        (void)forward_prefill(model, batch_sessions.back(), prefixes[static_cast<size_t>(i)]);
+        (void)forward_prefill(model, single_sessions.back(), prefixes[static_cast<size_t>(i)]);
+    }
+
+    std::vector<Inkling2Session*> ptrs = {
+        &batch_sessions[0], &batch_sessions[1], &batch_sessions[2], &batch_sessions[3]
+    };
+    Array batch_logits = forward_decode_batch(model, ptrs, step_tokens, vf::precision::exact);
+
+    std::vector<Array> single_rows;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<Inkling2Session*> one = {&single_sessions[static_cast<size_t>(i)]};
+        single_rows.push_back(forward_decode_batch(
+            model, one, std::span<const int32_t>(&step_tokens[static_cast<size_t>(i)], 1),
+            vf::precision::exact));
+    }
+    Array single_logits = mx::concatenate(single_rows, 0);
+    check(bits_equal(batch_logits, single_logits),
+          "W=4 batched decode must match W=1 at 0 ULP across all 4 lanes");
+
+    // 7b. DSpark 3-layer + Markov RNN propose and verify parity.
+    {
+        Inkling2Session sess_mtp(cfg);
+        Inkling2Session sess_ref(cfg);
+        const std::vector<int32_t> prompt = {5, 19, 44, 71, 88};
+        Array l0 = forward_prefill(model, sess_mtp, prompt, vf::precision::exact, false);
+        (void)forward_prefill(model, sess_ref, prompt, vf::precision::exact, false);
+        Array arg0 = mx::argmax(l0, -1);
+        mx::eval(arg0);
+        const int32_t anchor = static_cast<int32_t>(arg0.item<uint32_t>());
+
+        MtpDraftResult draft = forward_mtp_propose(model, sess_mtp, anchor, vf::precision::exact);
+        check(static_cast<int>(draft.draft_tokens.size()) == cfg.mtp_block_size - 1,
+              "MTP propose must return block_size - 1 draft tokens");
+        for (int32_t dt : draft.draft_tokens) {
+            check(dt >= 0 && dt < cfg.unpadded_vocab_size,
+                  "MTP draft token must lie within [0, unpadded_vocab_size)");
+        }
+
+        std::vector<int32_t> verify_seq;
+        verify_seq.push_back(anchor);
+        verify_seq.insert(verify_seq.end(), draft.draft_tokens.begin(), draft.draft_tokens.end());
+
+        MtpVerifyResult vr = forward_mtp_verify(model, sess_mtp, verify_seq, vf::precision::exact);
+        check(vr.kept_inputs >= 1 && vr.kept_inputs <= cfg.mtp_block_size,
+              "MTP verify kept_inputs out of range");
+
+        // Replay kept_inputs on reference session and verify next decode step is 0 ULP.
+        for (int i = 0; i < vr.kept_inputs; ++i) {
+            std::vector<Inkling2Session*> rv = {&sess_ref};
+            (void)forward_decode_batch(
+                model, rv, std::span<const int32_t>(&verify_seq[static_cast<size_t>(i)], 1));
+        }
+        const int32_t follow = vr.emitted.back();
+        std::vector<Inkling2Session*> sm = {&sess_mtp};
+        std::vector<Inkling2Session*> sr = {&sess_ref};
+        Array lm = forward_decode_batch(model, sm, std::span<const int32_t>(&follow, 1));
+        Array lr = forward_decode_batch(model, sr, std::span<const int32_t>(&follow, 1));
+        check(bits_equal(lm, lr), "Post-MTP-verify next decode logits must match reference at 0 ULP");
+    }
+
+    // 7c. C ABI smoke test: visual skip, unembed crop, savepoint/rollback/commit.
+    {
+        NativeConfig nc{};
+        nc.vocab_size = cfg.vocab_size;
+        nc.unpadded_vocab_size = cfg.unpadded_vocab_size;
+        nc.hidden_size = cfg.hidden_size;
+        nc.num_hidden_layers = cfg.num_hidden_layers;
+        nc.max_position_embeddings = cfg.max_position_embeddings;
+        nc.num_attention_heads = cfg.num_attention_heads;
+        nc.num_key_value_heads = cfg.num_key_value_heads;
+        nc.head_dim = cfg.head_dim;
+        nc.sliding_window_size = cfg.sliding_window_size;
+        nc.swa_ring_slack = cfg.swa_ring_slack;
+        nc.sconv_kernel_size = cfg.sconv_kernel_size;
+        nc.d_rel = cfg.d_rel;
+        nc.rel_extent = cfg.rel_extent;
+        nc.log_scaling_n_floor = cfg.log_scaling_n_floor;
+        nc.n_layers_per_attn_res_block = cfg.n_layers_per_attn_res_block;
+        nc.core_start = cfg.core_start;
+        nc.core_end = cfg.core_end;
+        nc.num_passes = cfg.num_passes;
+        nc.gate_rank = cfg.gate_rank;
+        nc.n_routed_experts = cfg.n_routed_experts;
+        nc.num_experts_per_tok = cfg.num_experts_per_tok;
+        nc.intermediate_size = cfg.intermediate_size;
+        nc.nvfp4_layer_count = cfg.nvfp4_layer_count;
+        nc.kv_page_rows = cfg.kv_page_rows;
+        nc.has_mtp = 0;
+        nc.rms_norm_eps = cfg.rms_norm_eps;
+        nc.final_logit_softcapping = cfg.final_logit_softcapping;
+        nc.qk_l2_clip_threshold = cfg.qk_l2_clip_threshold;
+        nc.rel_l2_clip_threshold = cfg.rel_l2_clip_threshold;
+        nc.log_scaling_alpha = cfg.log_scaling_alpha;
+        nc.route_scale = cfg.route_scale;
+        nc.mlp_gate_softcap = cfg.mlp_gate_softcap;
+        nc.mlp_up_softcap = cfg.mlp_up_softcap;
+
+        VfInkling2Model* cm = vf_inkling2_model_create(&nc);
+        check(cm != nullptr, "vf_inkling2_model_create failed");
+
+        // Visual tensor must be skipped cleanly with rc = 0.
+        std::vector<uint16_t> vis_buf(16, 0);
+        const int32_t vis_dims[] = {4, 4};
+        TensorView vis_tv{vis_buf.data(), vis_buf.size() * 2, vis_dims, 2, 0};
+        check(vf_inkling2_load_tensor(cm, "model.visual.patch_embed.weight", &vis_tv) == 0,
+              "model.visual.* must be skipped cleanly");
+
+        // Padded unembed [vocab_size, D] must crop to [unpadded_vocab_size, D].
+        std::vector<uint16_t> unemb_buf(static_cast<size_t>(cfg.vocab_size * cfg.hidden_size), 0);
+        const int32_t unemb_dims[] = {cfg.vocab_size, cfg.hidden_size};
+        TensorView unemb_tv{unemb_buf.data(), unemb_buf.size() * 2, unemb_dims, 2, 0};
+        check(vf_inkling2_load_tensor(cm, "model.llm.unembed.weight", &unemb_tv) == 0,
+              "unembed.weight load failed");
+
+        VfInkling2Session* cs = vf_inkling2_session_create(cm);
+        check(cs != nullptr, "vf_inkling2_session_create failed");
+        const uint64_t sp = vf_inkling2_session_savepoint(cs);
+        check(sp != 0, "vf_inkling2_session_savepoint failed");
+        check(vf_inkling2_session_rollback(cs, sp) == 0, "vf_inkling2_session_rollback failed");
+        check(vf_inkling2_session_commit(cs, sp) == 0, "vf_inkling2_session_commit failed");
+
+        vf_inkling2_session_destroy(cs);
+        vf_inkling2_model_destroy(cm);
+    }
+
+    std::cout << "PASS: batch_w4_mtp_and_c_abi\n";
+}
+
+// 8. Non-exact prefill (t_len = 16 -> sorted_indices = true) parity against exact path
+//    at both MoE layer level (NVFP4 + MXFP8) and full looped trunk level.
+void test_sorted_indices_prefill_parity() {
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    Inkling2Model model = build_synthetic_model(cfg, 808);
+    std::mt19937 rng(809);
+
+    // 8a. MoE layer level: t_len = 16 triggers sorted_indices=true on exact_lanes=false.
+    Array h_mlp = rand_bf16({16, cfg.hidden_size}, rng, 0.35f);
+    for (int layer : {0, cfg.nvfp4_layer_count}) {
+        const auto& moe = model.layers[static_cast<size_t>(layer)].moe;
+        Array out_exact = inkling2_moe_forward(h_mlp, moe, cfg, true);
+        Array out_sorted = inkling2_moe_forward(h_mlp, moe, cfg, false);
+        Array finite = mx::all(mx::isfinite(out_sorted));
+        Array nonzero = mx::any(mx::not_equal(out_sorted, Array(0.0f, mx::bfloat16)));
+        mx::eval({finite, nonzero});
+        check(finite.item<bool>() && nonzero.item<bool>(),
+              "sorted_indices MoE output must be finite and non-zero");
+        const uint32_t ulp = max_bf16_ulp(out_exact, out_sorted);
+        check(ulp <= 1, "sorted_indices MoE ULP vs exact exceeded 1: " + std::to_string(ulp));
+    }
+
+    // 8b. Full trunk prefill: t_len = 16 with non-exact plan vs exact plan.
+    // Note: non-exact uses BF16 matmul (vs FP32 exact_metal) across 16 visits, so verify
+    // finite, non-zero, tight mean_abs_diff, and high argmax agreement.
+    std::vector<int32_t> prompt(16);
+    for (int i = 0; i < 16; ++i) {
+        prompt[static_cast<size_t>(i)] = (i * 7 + 3) % cfg.unpadded_vocab_size;
+    }
+    Inkling2Session sess_exact(cfg);
+    Inkling2Session sess_fast(cfg);
+    Array logits_exact = forward_prefill(model, sess_exact, prompt, vf::precision::exact, true);
+    Array logits_fast = forward_prefill(
+        model, sess_fast, prompt, vf::precision::c_tf32_prefill, true);
+    Array finite = mx::all(mx::isfinite(logits_fast));
+    Array nonzero = mx::any(mx::not_equal(logits_fast, Array(0.0f, mx::float32)));
+    Array abs_diff = mx::abs(logits_exact - logits_fast);
+    Array mean_diff = mx::mean(abs_diff);
+    Array max_diff = mx::max(abs_diff);
+    mx::eval({finite, nonzero, mean_diff, max_diff});
+    check(finite.item<bool>() && nonzero.item<bool>(),
+          "non-exact sorted_indices prefill logits must be finite and non-zero");
+    check(mean_diff.item<float>() < 5e-2f,
+          "non-exact sorted_indices prefill mean_abs_diff too large: " +
+              std::to_string(mean_diff.item<float>()));
+    check(max_diff.item<float>() < 1.5f,
+          "non-exact sorted_indices prefill max_abs_diff too large: " +
+              std::to_string(max_diff.item<float>()));
+
+    std::vector<int32_t> wide_tokens(32, prompt.front());
+    Inkling2Session sess_wide(cfg);
+    Array logits_wide = forward_prefill(model, sess_wide, wide_tokens, vf::precision::exact);
+    Array wide_finite = mx::all(mx::isfinite(logits_wide));
+    mx::eval(wide_finite);
+    check(sess_wide.position() == 32 && wide_finite.item<bool>(),
+          "exact prefill above the row-exact cutoff must produce finite logits");
+
+    std::cout << "PASS: sorted_indices_prefill_parity\n";
+}
+
+void test_verify_retains_exact_prefix_across_ring_and_page_boundaries() {
+    Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    cfg.sliding_window_size = 1024;
+    cfg.kv_page_rows = 4096;
+    cfg.num_hidden_layers = 4;
+    cfg.core_start = 2;
+    cfg.core_end = 4;
+    cfg.num_passes = 2;
+    cfg.nvfp4_layer_count = 2;
+    cfg.mtp_target_layer_ids = {1, 3, 5, 6};
+    const auto model = build_synthetic_model(cfg, 910);
+    const auto decode = [&](Inkling2Session& session, int32_t token) {
+        std::vector<Inkling2Session*> lanes{&session};
+        return forward_decode_batch(model, lanes, {&token, 1});
+    };
+    const auto compare_kv = [](const HybridKvSlot& actual, const HybridKvSlot& golden, int length) {
+        check(actual.length() == length && golden.length() == length, "incorrect kept KV length");
+        const auto view = [length](const HybridKvSlot& kv) {
+            return kv.is_global ? kv.global_pool.read_all(length) : kv.swa_ring.read_window(length);
+        };
+        const auto [actual_k, actual_v] = view(actual);
+        const auto [golden_k, golden_v] = view(golden);
+        check(bits_equal(actual_k, golden_k) && bits_equal(actual_v, golden_v),
+              "kept KV differs from single-row decode");
+    };
+
+    Inkling2Session base(cfg);
+    for (int boundary : {cfg.swa_ring_capacity(), cfg.kv_page_rows}) {
+        const int start = boundary - 2;
+        while (base.position() < start) {
+            std::vector<int32_t> chunk(std::min(512, start - base.position()));
+            for (size_t i = 0; i < chunk.size(); ++i) {
+                chunk[i] = (base.position() + static_cast<int>(i)) % cfg.unpadded_vocab_size;
+            }
+            (void)forward_prefill(model, base, chunk);
+        }
+        auto golden = base;
+        std::array<int32_t, 9> greedy{11};
+        for (size_t i = 0; i < 8; ++i) {
+            auto logits = decode(golden, greedy[i]);
+            auto next = mx::argmax(logits, -1);
+            mx::eval(next);
+            greedy[i + 1] = static_cast<int32_t>(next.item<uint32_t>());
+        }
+        for (int kept : {1, 3, 8}) {
+            auto reference = base;
+            auto speculative = base;
+            auto inputs = greedy;
+            if (kept < 8) inputs[kept] = (inputs[kept] + 1) % cfg.unpadded_vocab_size;
+            const auto result = forward_mtp_verify(model, speculative, {inputs.data(), 8});
+            check(result.kept_inputs == kept && result.accepted_drafts == kept - 1 &&
+                  result.emitted.size() == static_cast<size_t>(kept) &&
+                  std::equal(result.emitted.begin(), result.emitted.end(), greedy.begin() + 1),
+                  "verification did not keep the requested greedy prefix");
+            for (int i = 0; i < kept; ++i) (void)decode(reference, greedy[i]);
+            check(speculative.position() == start + kept, "incorrect verification position");
+            for (int cid = 0; cid < cfg.num_visits(); ++cid) {
+                compare_kv(speculative.kv_slot(cid), reference.kv_slot(cid), start + kept);
+                const auto& actual = speculative.sconv_state(cid);
+                const auto& expected = reference.sconv_state(cid);
+                check(bits_equal(actual.k_conv, expected.k_conv) && bits_equal(actual.v_conv, expected.v_conv) &&
+                      bits_equal(actual.attn_conv, expected.attn_conv) && bits_equal(actual.mlp_conv, expected.mlp_conv),
+                      "kept convolution history differs from single-row decode");
+            }
+            for (int layer = 0; layer < cfg.mtp_num_layers; ++layer) {
+                compare_kv(speculative.mtp_kv(layer), reference.mtp_kv(layer), start + kept);
+            }
+            for (size_t tap = 0; tap < 4; ++tap) {
+                check(bits_equal(speculative.last_target_hiddens()[tap], reference.last_target_hiddens()[tap]),
+                      "kept MTP target differs from single-row decode");
+            }
+            check(bits_equal(decode(speculative, greedy[kept]), decode(reference, greedy[kept])),
+                  "logits after partial or full acceptance differ from single-row decode");
+        }
+    }
+    std::cout << "PASS: verify_retains_exact_prefix_across_ring_and_page_boundaries\n";
+}
+
+void test_rejects_tokens_outside_unpadded_vocab() {
+    const auto cfg = Inkling2Config::mini_synthetic();
+    const auto model = build_synthetic_model(cfg, 911);
+    Inkling2Session session(cfg);
+    for (int32_t bad : {-1, cfg.unpadded_vocab_size}) {
+        bool rejected = false;
+        try {
+            (void)forward_prefill(model, session, {&bad, 1});
+        } catch (const std::out_of_range&) {
+            rejected = true;
+        }
+        check(rejected && session.position() == 0, "out-of-range text token must not advance the session");
+    }
+    const int32_t token = 5;
+    (void)forward_prefill(model, session, {&token, 1});
+    for (int32_t bad : {-1, cfg.unpadded_vocab_size}) {
+        bool rejected = false;
+        try {
+            (void)forward_mtp_propose(model, session, bad);
+        } catch (const std::out_of_range&) {
+            rejected = true;
+        }
+        check(rejected && session.position() == 1, "out-of-range MTP anchor must not advance the session");
+    }
+    std::cout << "PASS: rejects_tokens_outside_unpadded_vocab\n";
+}
+
+void test_turn_savepoint_restores_swa_after_wrap() {
+    const Inkling2Config cfg = Inkling2Config::mini_synthetic();
+    Inkling2Session session(cfg);
+    auto& kv = session.kv_slot(0);
+    check(!kv.is_global, "first visit must use the sliding window");
+    const int rows = cfg.swa_ring_capacity();
+    const int width = cfg.num_key_value_heads;
+    const int head = cfg.head_dim;
+    Array original = mx::ones({rows, width, head}, mx::bfloat16);
+    kv.append(original, original);
+    session.set_position(rows);
+    const uint64_t mark = session.savepoint();
+    const int extension = 2 * cfg.swa_ring_slack;
+    Array zeros = mx::zeros({extension, width, head}, mx::bfloat16);
+    kv.append(zeros, zeros);
+    mx::eval({kv.swa_ring.raw_k(), kv.swa_ring.raw_v()});
+    session.set_position(rows + extension);
+    session.rollback(mark);
+    check(session.position() == rows && kv.length() == rows, "turn rollback must restore length");
+    check(bits_equal(kv.swa_ring.raw_k(), original) && bits_equal(kv.swa_ring.raw_v(), original),
+          "turn rollback must restore overwritten sliding-window rows");
+    session.commit(mark);
+    std::cout << "PASS: turn_savepoint_restores_swa_after_wrap\n";
+}
+
+}  // namespace
+
+int main() {
+    const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    test_nvfp4_mxfp8_gather_qmm_parity();
+    test_interleaved_swiglu_parity();
+    test_sconv_static_and_dynamic_parity();
+    test_looped_trunk_prefill_vs_decode();
+    test_attention_rel_bias_sink_and_boundaries();
+    test_swa_1040_wraparound_and_4096_paging_rollback();
+    test_batch_w4_mtp_and_c_abi();
+    test_sorted_indices_prefill_parity();
+    test_verify_retains_exact_prefix_across_ring_and_page_boundaries();
+    test_rejects_tokens_outside_unpadded_vocab();
+    test_turn_savepoint_restores_swa_after_wrap();
+    std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
+    return 0;
+}

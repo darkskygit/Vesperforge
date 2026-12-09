@@ -1,0 +1,1172 @@
+//! Validate and stream the text and optional draft tensors of an Inkling 2 checkpoint.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File},
+    ops::Range,
+    os::{fd::AsRawFd, unix::fs::FileExt},
+    path::{Component, Path, PathBuf},
+    ptr::NonNull,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    deepseek41_loader::FileIdentity,
+    mapped_safetensors::{Entry, Header},
+};
+
+pub const EOS_TOKEN_ID: u32 = 200006;
+const MAIN_SHARD: &str = "model-00001-of-00001.safetensors";
+const MTP_SHARD: &str = "mtp.safetensors";
+const NVFP4_LAYERS: usize = 20;
+const KV_PAGE_ROWS: u64 = 4096;
+const SWA_ROLLBACK_ROWS: u64 = 16;
+const LOCAL_LAYERS: [usize; 20] = [
+    0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22,
+];
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Inkling2Config {
+    pub eos_token_id: u32,
+    pub text_config: Inkling2TextConfig,
+    pub mtp_config: Option<Inkling2MtpConfig>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Inkling2LoopConfig {
+    pub core_start: usize,
+    pub core_end: usize,
+    pub num_passes: usize,
+    pub gate_rank: usize,
+    pub is_varloop: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Inkling2TextConfig {
+    pub model_type: String,
+    pub torch_dtype: String,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub model_max_length: usize,
+    pub vocab_size: usize,
+    pub unpadded_vocab_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub q_bias: bool,
+    pub o_bias: bool,
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    pub rms_norm_eps: f64,
+    pub qk_l2_clip_threshold: f64,
+    pub rel_l2_clip_threshold: f64,
+    pub use_value_norm_no_gamma: bool,
+    pub log_scaling_n_floor: usize,
+    pub log_scaling_alpha: f64,
+    pub local_layer_ids: Vec<usize>,
+    pub sconv_kernel_size: usize,
+    pub final_logit_softcapping: f64,
+    pub swa_head_dim: usize,
+    pub swa_num_attention_heads: usize,
+    pub swa_num_key_value_heads: usize,
+    pub sliding_window_size: usize,
+    pub n_layers_per_attn_res_block: usize,
+    pub attn_res_normalize_values: bool,
+    pub n_routed_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub n_shared_experts: usize,
+    pub intermediate_size: usize,
+    pub mlp_gate_softcap: f64,
+    pub mlp_up_softcap: f64,
+    pub route_scale: f64,
+    pub use_gate_bias: bool,
+    #[serde(default)]
+    pub tie_word_embeddings: bool,
+    #[serde(default = "sigmoid")]
+    pub gate_activation: String,
+    #[serde(default = "enabled")]
+    pub norm_after_topk: bool,
+    #[serde(default = "enabled")]
+    pub inference_moe_w13_interleaved: bool,
+    pub loop_config: Inkling2LoopConfig,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Inkling2MtpConfig {
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub intermediate_size: usize,
+    pub max_position_embeddings: usize,
+    pub torch_dtype: String,
+    pub q_bias: bool,
+    pub o_bias: bool,
+    pub rms_norm_eps: f64,
+    pub rope_theta: f64,
+    pub local_layer_ids: Vec<usize>,
+    pub sliding_window_size: usize,
+    pub block_size: usize,
+    pub markov_rank: usize,
+    pub markov_head_type: String,
+    pub target_layer_ids: Vec<usize>,
+}
+
+fn sigmoid() -> String {
+    "sigmoid".into()
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Inkling2Config {
+    /// Check the model identity before interpreting the Hub's generic quantization stub.
+    pub fn recognizes(raw: &Value) -> bool {
+        raw["model_type"].as_str() == Some("inkling2_loop")
+            || raw["architectures"]
+                .as_array()
+                .is_some_and(|architectures| {
+                    architectures
+                        .iter()
+                        .any(|name| name.as_str() == Some("Inkling2LoopForConditionalGeneration"))
+                })
+    }
+
+    pub fn from_config(raw: &Value) -> Result<Self, String> {
+        if !Self::recognizes(raw) {
+            return Err("config does not identify Inkling 2".into());
+        }
+        let config: Self = serde_json::from_value(raw.clone())
+            .map_err(|err| format!("Inkling 2 config: {err}"))?;
+        let text = &config.text_config;
+        let topology = &text.loop_config;
+        let expected = [
+            (config.eos_token_id as usize, EOS_TOKEN_ID as usize),
+            (text.hidden_size, 2304),
+            (text.num_hidden_layers, 24),
+            (text.vocab_size, 201024),
+            (text.unpadded_vocab_size, 200058),
+            (text.num_attention_heads, 24),
+            (text.num_key_value_heads, 8),
+            (text.head_dim, 128),
+            (text.swa_num_attention_heads, 24),
+            (text.swa_num_key_value_heads, 8),
+            (text.swa_head_dim, 128),
+            (text.d_rel, 16),
+            (text.rel_extent, 1024),
+            (text.sconv_kernel_size, 4),
+            (text.sliding_window_size, 1024),
+            (text.n_layers_per_attn_res_block, 6),
+            (text.n_routed_experts, 128),
+            (text.num_experts_per_tok, 8),
+            (text.n_shared_experts, 0),
+            (text.intermediate_size, 1152),
+            (topology.core_start, 6),
+            (topology.core_end, 18),
+            (topology.num_passes, 3),
+            (topology.gate_rank, 64),
+        ];
+        if expected.iter().any(|(value, supported)| value != supported)
+            || text.model_type != "inkling2_loop_text"
+            || text.torch_dtype != "bfloat16"
+            || text.local_layer_ids != LOCAL_LAYERS
+            || text.model_max_length == 0
+            || text.model_max_length > i32::MAX as usize
+            || text.log_scaling_n_floor == 0
+            || text.q_bias
+            || text.o_bias
+            || topology.is_varloop
+            || text.tie_word_embeddings
+            || text.gate_activation != "sigmoid"
+            || !text.norm_after_topk
+            || !text.inference_moe_w13_interleaved
+            || !text.use_value_norm_no_gamma
+            || !text.attn_res_normalize_values
+            || !text.use_gate_bias
+            || [
+                text.rms_norm_eps,
+                text.qk_l2_clip_threshold,
+                text.rel_l2_clip_threshold,
+                text.log_scaling_alpha,
+                text.final_logit_softcapping,
+                text.mlp_gate_softcap,
+                text.mlp_up_softcap,
+                text.route_scale,
+            ]
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 0.0)
+        {
+            return Err("unsupported Inkling 2 text configuration".into());
+        }
+        if let Some(mtp) = &config.mtp_config
+            && (mtp.hidden_size != text.hidden_size
+                || mtp.num_hidden_layers != 3
+                || mtp.num_attention_heads != text.num_attention_heads
+                || mtp.num_key_value_heads != text.num_key_value_heads
+                || mtp.head_dim != text.head_dim
+                || mtp.intermediate_size != 9216
+                || mtp.max_position_embeddings == 0
+                || mtp.torch_dtype != "bfloat16"
+                || mtp.q_bias
+                || mtp.o_bias
+                || !mtp.rms_norm_eps.is_finite()
+                || mtp.rms_norm_eps <= 0.0
+                || !mtp.rope_theta.is_finite()
+                || mtp.rope_theta <= 0.0
+                || mtp.local_layer_ids != [0, 2]
+                || mtp.sliding_window_size != text.sliding_window_size
+                || mtp.block_size != 8
+                || mtp.markov_rank != 256
+                || mtp.markov_head_type != "rnn_hidden"
+                || mtp.target_layer_ids != [5, 23, 41, 48])
+        {
+            return Err("unsupported Inkling 2 MTP configuration".into());
+        }
+        Ok(config)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Format {
+    F32,
+    Bf16,
+    Readout,
+    Nvfp4,
+    Mxfp8,
+}
+
+impl Format {
+    fn from_group(group: &Value) -> Option<Self> {
+        if ["fwd_output_dtype", "weight_scale_format"]
+            .iter()
+            .any(|field| !group[*field].is_null() && !group[*field].is_string())
+        {
+            return None;
+        }
+        let format = match (
+            group["compute_dtype"].as_str()?,
+            group["output_dtype"].as_str()?,
+            group["weight_transform"].as_str()?,
+            group["fwd_output_dtype"].as_str(),
+            group["weight_scale_format"].as_str(),
+        ) {
+            ("float32", "float32", "cast", None, None) => Self::F32,
+            ("bfloat16", "bfloat16", "cast", None, None) => Self::Bf16,
+            ("bfloat16", "bfloat16", "cast", Some("float32"), None) => Self::Readout,
+            ("nvfp4", "uint8", "nvfp4_nearest", None, Some("amax_denominator")) => Self::Nvfp4,
+            ("mxfp8", "float8_e4m3fn", "mxfp8_nearest", None, None) => Self::Mxfp8,
+            _ => return None,
+        };
+        let (block, activation) = match format {
+            Self::Nvfp4 => (
+                json!([1, 16]),
+                json!({
+                    "amax_type": "per_token", "block_size": 16, "format": "nvfp4_e2m1",
+                    "rounding": "nearest", "scale_dtype": "float8_e4m3fn",
+                    "scale_selection_rule": "fouroversix_mae"
+                }),
+            ),
+            Self::Mxfp8 => (
+                json!([32, 32]),
+                json!({
+                    "block_size": 32, "format": "mxfp8_e4m3", "rounding": "nearest", "scale_dtype": "ue8m0"
+                }),
+            ),
+            _ => (json!([]), Value::Null),
+        };
+        (group["weight_block_shape"] == block
+            && group["required_activation_quantization"] == activation)
+            .then_some(format)
+    }
+}
+
+struct TensorSpec {
+    dtype: &'static str,
+    shape: Vec<usize>,
+    format: Option<Format>,
+}
+
+type Layout = BTreeMap<String, TensorSpec>;
+
+fn add(
+    layout: &mut Layout,
+    name: String,
+    dtype: &'static str,
+    shape: &[usize],
+    format: Option<Format>,
+) {
+    let previous = layout.insert(
+        name,
+        TensorSpec {
+            dtype,
+            shape: shape.to_vec(),
+            format,
+        },
+    );
+    debug_assert!(previous.is_none());
+}
+
+fn text_layout(cfg: &Inkling2TextConfig) -> Layout {
+    let mut layout = Layout::new();
+    let h = cfg.hidden_size;
+    let q = cfg.num_attention_heads * cfg.head_dim;
+    let kv = cfg.num_key_value_heads * cfg.head_dim;
+    let k = cfg.sconv_kernel_size;
+    let topo = &cfg.loop_config;
+    for (name, shape, format) in [
+        ("embed.weight", &[cfg.vocab_size, h][..], Format::Bf16),
+        ("unembed.weight", &[cfg.vocab_size, h], Format::Readout),
+        ("embed_norm.weight", &[h], Format::Bf16),
+        ("norm.weight", &[h], Format::Bf16),
+        ("attn_res.output_query", &[h], Format::F32),
+        (
+            "middle_cycle_cross_pass_queries",
+            &[2 * (topo.core_end - topo.core_start), h],
+            Format::F32,
+        ),
+        (
+            "middle_cycle_cross_pass_kv_queries",
+            &[2 * (topo.core_end - topo.core_start), h],
+            Format::F32,
+        ),
+    ] {
+        let dtype = if format == Format::F32 { "F32" } else { "BF16" };
+        add(
+            &mut layout,
+            format!("model.llm.{name}"),
+            dtype,
+            shape,
+            Some(format),
+        );
+    }
+    for layer in 0..cfg.num_hidden_layers {
+        let local = cfg.local_layer_ids.contains(&layer);
+        if layer != 0 {
+            let expanded = [3, h];
+            let shape = if local { &expanded[1..] } else { &expanded[..] };
+            add(
+                &mut layout,
+                format!("model.llm.attn_res.attn_queries.{}", layer - 1),
+                "F32",
+                shape,
+                Some(Format::F32),
+            );
+        }
+        add(
+            &mut layout,
+            format!("model.llm.attn_res.mlp_queries.{layer}"),
+            "F32",
+            &[h],
+            Some(Format::F32),
+        );
+        let mut bf16 = |name: &str, shape: &[usize]| {
+            add(
+                &mut layout,
+                format!("model.llm.layers.{layer}.{name}"),
+                "BF16",
+                shape,
+                Some(Format::Bf16),
+            );
+        };
+        for (name, shape) in [
+            ("mlp_norm.weight", &[h][..]),
+            ("attn.wq_du.weight", &[q, h]),
+            ("attn.wk_dv.weight", &[kv, h]),
+            ("attn.wv_dv.weight", &[kv, h]),
+            (
+                "attn.wr_du.weight",
+                &[cfg.num_attention_heads * cfg.d_rel, h],
+            ),
+            ("attn.gate_attn.weight", &[q, h]),
+            ("attn.attn_sink_proj.weight", &[cfg.num_attention_heads, h]),
+            ("attn.wo_ud.weight", &[h, q]),
+            (
+                "attn.q_l2_clip.scale",
+                &[cfg.num_attention_heads, cfg.head_dim],
+            ),
+            (
+                "attn.rel_l2_clip.scale",
+                &[cfg.num_attention_heads, cfg.d_rel],
+            ),
+            ("attn.rel_logits_proj.proj", &[cfg.d_rel, cfg.rel_extent]),
+            ("attn_sconv.weight", &[h, 1, k]),
+            ("mlp_sconv.weight", &[h, 1, k]),
+            ("mlp.gate.weight", &[cfg.n_routed_experts, h]),
+        ] {
+            bf16(name, shape);
+        }
+        if local {
+            bf16("attn_norm.weight", &[h]);
+        } else {
+            for proj in ["q", "k", "v"] {
+                bf16(&format!("{proj}_input_norm.weight"), &[h]);
+            }
+        }
+        for proj in ["k", "v"] {
+            let prefix = format!("attn.{proj}_sconv");
+            if local {
+                bf16(&format!("{prefix}.weight"), &[kv, 1, k]);
+            } else {
+                bf16(&format!("{prefix}.static_w"), &[k, kv]);
+                bf16(
+                    &format!("{prefix}.weight_proj"),
+                    &[k * cfg.num_key_value_heads, h],
+                );
+            }
+        }
+        if (topo.core_start..topo.core_end).contains(&layer) {
+            for branch in ["attn", "k", "v", "mlp"] {
+                let prefix = format!("controllers.{branch}");
+                bf16(&format!("{prefix}.down_weight"), &[topo.gate_rank, 2 * h]);
+                for op in ["gain", "forget"] {
+                    bf16(&format!("{prefix}.{op}_weight"), &[h, topo.gate_rank]);
+                }
+            }
+        }
+        add(
+            &mut layout,
+            format!("model.llm.layers.{layer}.mlp.gate.bias"),
+            "F32",
+            &[cfg.n_routed_experts],
+            Some(Format::F32),
+        );
+        let experts = cfg.n_routed_experts;
+        let intermediate = cfg.intermediate_size;
+        for (projection, rows, cols) in [("w13", 2 * intermediate, h), ("w2", h, intermediate)] {
+            let name = format!("model.llm.layers.{layer}.mlp.experts.{projection}_weight");
+            if layer < NVFP4_LAYERS {
+                add(
+                    &mut layout,
+                    name.clone(),
+                    "U8",
+                    &[experts, rows, cols / 2],
+                    Some(Format::Nvfp4),
+                );
+                add(
+                    &mut layout,
+                    format!("{name}_scale"),
+                    "F8_E4M3",
+                    &[experts, rows, cols / 16],
+                    None,
+                );
+                add(&mut layout, format!("{name}_amax"), "F32", &[experts], None);
+                add(
+                    &mut layout,
+                    format!("{name}_outer_scale_denominator"),
+                    "F32",
+                    &[1],
+                    None,
+                );
+            } else {
+                add(
+                    &mut layout,
+                    name.clone(),
+                    "F8_E4M3",
+                    &[experts, rows, cols],
+                    Some(Format::Mxfp8),
+                );
+                add(
+                    &mut layout,
+                    format!("{name}_scale"),
+                    "U8",
+                    &[experts, rows, cols / 32],
+                    None,
+                );
+            }
+        }
+    }
+    layout
+}
+
+fn mtp_layout(cfg: &Inkling2MtpConfig, vocab: usize) -> Layout {
+    let mut layout = Layout::new();
+    let mut bf16 =
+        |name: String, shape: &[usize]| add(&mut layout, name, "BF16", shape, Some(Format::Bf16));
+    let h = cfg.hidden_size;
+    let q = cfg.num_attention_heads * cfg.head_dim;
+    let kv = cfg.num_key_value_heads * cfg.head_dim;
+    let i = cfg.intermediate_size;
+    let rank = cfg.markov_rank;
+    for (name, shape) in [
+        ("fuse_weight", &[4, 4][..]),
+        ("mask_embed", &[h]),
+        ("norm.weight", &[h]),
+        ("markov_head.dflare_norm.weight", &[h]),
+        ("markov_head.markov_w1.weight", &[vocab, rank]),
+        ("markov_head.rnn_proj.weight", &[3 * rank, 2 * (h + rank)]),
+        ("markov_head.rnn_proj.bias", &[3 * rank]),
+        ("markov_head.hidden_out.weight", &[h, rank]),
+        ("markov_head.hidden_out.bias", &[h]),
+    ] {
+        bf16(name.into(), shape);
+    }
+    for layer in 0..cfg.num_hidden_layers {
+        for (name, shape) in [
+            ("dflare_norm.weight", &[h][..]),
+            ("input_layernorm.weight", &[h]),
+            ("post_attention_layernorm.weight", &[h]),
+            ("self_attn.q_proj.weight", &[q, h]),
+            ("self_attn.o_proj.weight", &[h, q]),
+            ("self_attn.k_proj.weight", &[kv, h]),
+            ("self_attn.v_proj.weight", &[kv, h]),
+            ("self_attn.k_proj_ctx.weight", &[kv, h]),
+            ("self_attn.v_proj_ctx.weight", &[kv, h]),
+            ("self_attn.q_norm.weight", &[cfg.head_dim]),
+            ("self_attn.k_norm.weight", &[cfg.head_dim]),
+            ("self_attn.k_norm_ctx.weight", &[cfg.head_dim]),
+            ("mlp.gate_proj.weight", &[i, h]),
+            ("mlp.up_proj.weight", &[i, h]),
+            ("mlp.down_proj.weight", &[h, i]),
+        ] {
+            bf16(format!("layers.{layer}.{name}"), shape);
+        }
+    }
+    layout
+}
+
+fn check_quant_groups(
+    section: &Value,
+    layout: &Layout,
+    vision: bool,
+) -> Result<BTreeSet<String>, String> {
+    let groups = section["parameter_groups"]
+        .as_array()
+        .ok_or("missing Inkling 2 parameter_groups")?;
+    let mut formats = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut vision_names = BTreeSet::new();
+    for group in groups {
+        let format = Format::from_group(group).ok_or_else(|| {
+            format!(
+                "unsupported Inkling 2 quantization group {}",
+                group["compute_dtype"]
+            )
+        })?;
+        if !formats.insert(format) {
+            return Err(format!("duplicate Inkling 2 quantization group {format:?}"));
+        }
+        let names = group["tensors"]
+            .as_array()
+            .filter(|names| !names.is_empty())
+            .ok_or("missing Inkling 2 quantization tensors")?;
+        for name in names {
+            let name = name
+                .as_str()
+                .ok_or("invalid Inkling 2 quantization tensor name")?;
+            if !seen.insert(name) {
+                return Err(format!("duplicate Inkling 2 quantization tensor {name}"));
+            }
+            if vision && name.starts_with("model.visual.") && format == Format::Bf16 {
+                vision_names.insert(name.to_owned());
+            } else if layout.get(name).and_then(|spec| spec.format) != Some(format) {
+                return Err(format!(
+                    "unsupported Inkling 2 quantization for {name}: {format:?}"
+                ));
+            }
+        }
+    }
+    for (name, spec) in layout {
+        if spec.format.is_some() && !seen.contains(name.as_str()) {
+            return Err(format!("Inkling 2 quantization is missing {name}"));
+        }
+    }
+    Ok(vision_names)
+}
+
+#[derive(Debug)]
+pub struct Inkling2Tensor {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<usize>,
+    pub range: Range<usize>,
+}
+
+#[derive(Debug)]
+struct Shard {
+    path: PathBuf,
+    identity: FileIdentity,
+    tensors: Vec<Inkling2Tensor>,
+}
+
+#[derive(Debug)]
+pub struct Inkling2Manifest {
+    pub config: Inkling2Config,
+    pub skipped_vision_tensors: usize,
+    pub skipped_vision_bytes: u64,
+    pub text_bytes: u64,
+    pub mtp_bytes: u64,
+    text_shards: Vec<Shard>,
+    mtp_shard: Option<Shard>,
+}
+
+fn read_json(path: &Path) -> Result<Value, String> {
+    let read = || -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    };
+    read().map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn open_shard(root: &Path, relative: &Path) -> Result<(PathBuf, File), String> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(format!(
+            "invalid checkpoint shard path {}",
+            relative.display()
+        ));
+    }
+    let path = root.join(relative);
+    let file = File::open(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    Ok((path, file))
+}
+
+#[derive(Default)]
+struct Inventory {
+    skipped_vision_tensors: usize,
+    skipped_vision_bytes: u64,
+    bytes: u64,
+}
+
+fn inspect_shard(
+    root: &Path,
+    name: &Path,
+    layout: &mut Layout,
+    vision: &mut BTreeSet<String>,
+    index: Option<&BTreeMap<String, PathBuf>>,
+    inventory: &mut Inventory,
+) -> Result<Shard, String> {
+    let (path, file) = open_shard(root, name)?;
+    let identity = FileIdentity::of(&file).map_err(|err| err.to_string())?;
+    let header = Header::read(&file).map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut ranges = Vec::new();
+    let mut tensors = Vec::new();
+
+    for (key, value) in &header.entries {
+        if index.is_some_and(|index| index.get(key).map(PathBuf::as_path) != Some(name)) {
+            return Err(format!(
+                "Inkling 2 index does not place {key} in {}",
+                name.display()
+            ));
+        }
+        let entry: Entry =
+            serde_json::from_value(value.clone()).map_err(|err| format!("{key}: {err}"))?;
+        let skip = vision.remove(key);
+        let width = match entry.dtype.as_str() {
+            "F32" => 4,
+            "BF16" => 2,
+            "U8" | "F8_E4M3" => 1,
+            _ => {
+                return Err(format!(
+                    "unsupported Inkling 2 tensor dtype for {key}: {}",
+                    entry.dtype
+                ));
+            }
+        };
+        if skip {
+            if entry.dtype != "BF16" {
+                return Err(format!("unexpected vision tensor dtype for {key}"));
+            }
+        } else {
+            let spec = layout
+                .remove(key)
+                .ok_or_else(|| format!("unexpected Inkling 2 tensor {key}"))?;
+            if spec.dtype != entry.dtype || spec.shape != entry.shape {
+                return Err(format!(
+                    "{key}: expected {} {:?}, got {} {:?}",
+                    spec.dtype, spec.shape, entry.dtype, entry.shape
+                ));
+            }
+        }
+        let size = entry
+            .shape
+            .iter()
+            .try_fold(width, |n: usize, d| n.checked_mul(*d))
+            .filter(|size| *size > 0)
+            .ok_or_else(|| format!("invalid size of {key}"))?;
+        let range = header
+            .range(&entry, size)
+            .map_err(|err| format!("{key}: {err}"))?;
+        ranges.push(range.clone());
+        if skip {
+            inventory.skipped_vision_tensors += 1;
+            inventory.skipped_vision_bytes += size as u64;
+        } else {
+            inventory.bytes += size as u64;
+            tensors.push(Inkling2Tensor {
+                name: key.clone(),
+                dtype: entry.dtype,
+                shape: entry.shape,
+                range,
+            });
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut header_length = [0; 8];
+    file.read_exact_at(&mut header_length, 0)
+        .map_err(|err| err.to_string())?;
+    let mut end = usize::try_from(u64::from_le_bytes(header_length))
+        .ok()
+        .and_then(|len| len.checked_add(8))
+        .ok_or("invalid checkpoint header size")?;
+    for range in ranges {
+        if range.start != end {
+            return Err(format!(
+                "overlapping or incomplete tensor data in {}",
+                path.display()
+            ));
+        }
+        end = range.end;
+    }
+    if end != header.file_len || FileIdentity::of(&file).map_err(|err| err.to_string())? != identity
+    {
+        return Err(format!(
+            "invalid or changed Inkling 2 shard {}",
+            path.display()
+        ));
+    }
+    tensors.sort_unstable_by_key(|tensor| tensor.range.start);
+    Ok(Shard {
+        path,
+        identity,
+        tensors,
+    })
+}
+
+impl Inkling2Manifest {
+    pub fn inspect(model_dir: &Path) -> Result<Self, String> {
+        let config = Inkling2Config::from_config(&read_json(&model_dir.join("config.json"))?)?;
+        let quant = read_json(&model_dir.join("hf_quant_config.json"))?;
+        if quant["quant_method"].as_str() != Some("inkling2") {
+            return Err("hf_quant_config.json must specify quant_method inkling2".into());
+        }
+        let mut text = text_layout(&config.text_config);
+        let mut vision = check_quant_groups(&quant["model"], &text, true)?;
+        let mut mtp = config
+            .mtp_config
+            .as_ref()
+            .map(|cfg| mtp_layout(cfg, config.text_config.vocab_size));
+        match &mtp {
+            Some(layout) => {
+                check_quant_groups(&quant["mtp"], layout, false)?;
+            }
+            None if !quant["mtp"].is_null() => {
+                return Err("Inkling 2 has MTP quantization without an MTP config".into());
+            }
+            None => {}
+        }
+        #[derive(Deserialize)]
+        struct Index {
+            weight_map: BTreeMap<String, PathBuf>,
+        }
+        let index = match fs::read(model_dir.join("model.safetensors.index.json")) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<Index>(&bytes)
+                    .map_err(|err| format!("Inkling 2 index: {err}"))?
+                    .weight_map,
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("Inkling 2 index: {err}")),
+        };
+        let shards: BTreeSet<_> = match &index {
+            Some(index) => index.values().cloned().collect(),
+            None => [PathBuf::from(MAIN_SHARD)].into(),
+        };
+        let mut inventory = Inventory::default();
+        let mut text_shards = Vec::new();
+        for shard in shards {
+            text_shards.push(inspect_shard(
+                model_dir,
+                &shard,
+                &mut text,
+                &mut vision,
+                index.as_ref(),
+                &mut inventory,
+            )?);
+        }
+        if let Some(key) = text.keys().next().or_else(|| vision.first()) {
+            return Err(format!("Inkling 2 checkpoint is missing {key}"));
+        }
+        let count = text_shards
+            .iter()
+            .map(|shard| shard.tensors.len())
+            .sum::<usize>()
+            + inventory.skipped_vision_tensors;
+        if index.as_ref().is_some_and(|index| index.len() != count) {
+            return Err("Inkling 2 index names a tensor missing from its shard".into());
+        }
+
+        let mut draft_inventory = Inventory::default();
+        let mtp_shard = match model_dir.join(MTP_SHARD).symlink_metadata() {
+            Ok(_) => {
+                let layout = mtp
+                    .as_mut()
+                    .ok_or("Inkling 2 has MTP weights without an MTP config")?;
+                let shard = inspect_shard(
+                    model_dir,
+                    Path::new(MTP_SHARD),
+                    layout,
+                    &mut BTreeSet::new(),
+                    None,
+                    &mut draft_inventory,
+                )?;
+                if let Some(key) = layout.keys().next() {
+                    return Err(format!("Inkling 2 MTP is missing {key}"));
+                }
+                Some(shard)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("{MTP_SHARD}: {err}")),
+        };
+        Ok(Self {
+            config,
+            text_shards,
+            mtp_shard,
+            text_bytes: inventory.bytes,
+            mtp_bytes: draft_inventory.bytes,
+            skipped_vision_tensors: inventory.skipped_vision_tensors,
+            skipped_vision_bytes: inventory.skipped_vision_bytes,
+        })
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.mtp_shard.is_some()
+    }
+
+    pub fn text_tensors(&self) -> impl Iterator<Item = &Inkling2Tensor> {
+        self.text_shards.iter().flat_map(|shard| &shard.tensors)
+    }
+
+    pub fn mtp_tensors(&self) -> impl Iterator<Item = &Inkling2Tensor> {
+        self.mtp_shard.iter().flat_map(|shard| &shard.tensors)
+    }
+
+    /// Map the selected shards for a load operation. Expert weights and their scale
+    /// tensors may be borrowed together, including when they live in different shards.
+    /// The caller must keep the checkpoint files immutable until the load completes.
+    pub fn with_mapped_tensors<T>(
+        &self,
+        with_mtp: bool,
+        load: impl FnOnce(&Inkling2Mapped<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if with_mtp && !self.has_mtp() {
+            return Err("Inkling 2 MTP weights are missing".into());
+        }
+        let shards = self
+            .text_shards
+            .iter()
+            .map(|shard| (shard, false))
+            .chain(
+                self.mtp_shard
+                    .iter()
+                    .filter(|_| with_mtp)
+                    .map(|shard| (shard, true)),
+            )
+            .filter(|(shard, _)| !shard.tensors.is_empty())
+            .map(|(shard, mtp)| MappedShard::open(shard, mtp))
+            .collect::<Result<_, _>>()?;
+        let mapped = Inkling2Mapped { shards };
+        let result = load(&mapped)?;
+        for shard in &mapped.shards {
+            shard.verify()?;
+        }
+        Ok(result)
+    }
+
+    /// Borrow each tensor in shard order without copying its payload.
+    pub fn stream_tensors(
+        &self,
+        with_mtp: bool,
+        push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.with_mapped_tensors(with_mtp, |mapped| mapped.stream(push))
+    }
+
+    /// Budget the maximum of load and inference peaks. The caller provides bounds for
+    /// native load staging and inference workspace for its chosen batch and prefill plan.
+    pub fn memory_budget(
+        &self,
+        context_len: usize,
+        streams: usize,
+        with_mtp: bool,
+        scratch: Inkling2Scratch,
+    ) -> Result<Inkling2MemoryBudget, String> {
+        let text = &self.config.text_config;
+        if context_len > text.model_max_length || streams == 0 {
+            return Err("invalid Inkling 2 context or stream count".into());
+        }
+        let trim = ((text.vocab_size - text.unpadded_vocab_size) * text.hidden_size * 2) as u64;
+        let relative_transposes =
+            (text.num_hidden_layers * text.d_rel * text.rel_extent * 2) as u64;
+        // Native retains each expert's derived FP32 alpha in place of its FP32 amax.
+        let discarded_denominators = (2 * NVFP4_LAYERS * size_of::<f32>()) as u64;
+        let mut resident = self
+            .text_bytes
+            .checked_sub(trim + discarded_denominators)
+            .and_then(|bytes| bytes.checked_add(relative_transposes))
+            .ok_or("invalid Inkling 2 weight size")?;
+        let mut derived_load = 0;
+        let topology = &text.loop_config;
+        let mut local = text.local_layer_ids.len() as u64;
+        let mut global = text.num_hidden_layers as u64 - local;
+        for layer in topology.core_start..topology.core_end {
+            if text.local_layer_ids.contains(&layer) {
+                local += topology.num_passes as u64 - 1;
+            } else {
+                global += topology.num_passes as u64 - 1;
+            }
+        }
+        let kv_width = text.num_key_value_heads * text.head_dim;
+        let ring_rows = text.sliding_window_size as u64 + SWA_ROLLBACK_ROWS;
+        let global_rows = (context_len as u64)
+            .div_ceil(KV_PAGE_ROWS)
+            .saturating_mul(KV_PAGE_ROWS)
+            .min(text.model_max_length as u64);
+        let conv_per_stream = (local + global)
+            * ((text.hidden_size + kv_width) * 2 * (text.sconv_kernel_size - 1) * 2) as u64;
+        if with_mtp {
+            let mtp = self
+                .config
+                .mtp_config
+                .as_ref()
+                .filter(|_| self.has_mtp())
+                .ok_or("Inkling 2 MTP weights are missing")?;
+            if context_len > mtp.max_position_embeddings {
+                return Err("context exceeds the Inkling 2 MTP limit".into());
+            }
+            let vocab = text.unpadded_vocab_size;
+            let hidden = text.hidden_size;
+            let rank = mtp.markov_rank;
+            // The folded readout retains BF16 weights and a FP32 bias over valid tokens.
+            resident += self.mtp_bytes + (vocab * (rank * 2 + 4)) as u64;
+            // Bound the FP32 input casts and matrix product while evaluating the folded readout.
+            derived_load = ((vocab * hidden + hidden * (rank + 1) + vocab * rank) * 4) as u64;
+            local += mtp.local_layer_ids.len() as u64;
+            global += (mtp.num_hidden_layers - mtp.local_layer_ids.len()) as u64;
+        }
+        let kv = local
+            .checked_mul(ring_rows)
+            .and_then(|swa| global.checked_mul(global_rows)?.checked_add(swa))
+            .and_then(|rows| rows.checked_mul((kv_width * 4) as u64))
+            .and_then(|bytes| bytes.checked_mul(streams as u64))
+            .ok_or("Inkling 2 KV size overflow")?;
+        let sconv = conv_per_stream
+            .checked_mul(streams as u64)
+            .ok_or("Inkling 2 sconv size overflow")?;
+        let peak = resident
+            .checked_add(derived_load)
+            .and_then(|n| n.checked_add(scratch.load_bytes))
+            .zip(
+                resident
+                    .checked_add(kv)
+                    .and_then(|n| n.checked_add(sconv))
+                    .and_then(|n| n.checked_add(scratch.inference_bytes)),
+            )
+            .map(|(load, infer)| load.max(infer))
+            .ok_or("Inkling 2 peak size overflow")?;
+        Ok(Inkling2MemoryBudget {
+            with_mtp,
+            resident_bytes: resident,
+            kv_bytes: kv,
+            sconv_bytes: sconv,
+            peak_bytes: peak,
+        })
+    }
+
+    /// Prefer MTP when it fits the actual wired budget for the requested lanes and context.
+    pub fn admit(
+        &self,
+        context_len: usize,
+        streams: usize,
+        wired_limit: u64,
+        text_scratch: Inkling2Scratch,
+        mtp_scratch: Inkling2Scratch,
+    ) -> Result<Inkling2MemoryBudget, String> {
+        if self.has_mtp()
+            && self
+                .config
+                .mtp_config
+                .as_ref()
+                .is_some_and(|mtp| context_len <= mtp.max_position_embeddings)
+        {
+            let draft = self.memory_budget(context_len, streams, true, mtp_scratch)?;
+            if draft.peak_bytes <= wired_limit {
+                return Ok(draft);
+            }
+        }
+        let text = self.memory_budget(context_len, streams, false, text_scratch)?;
+        if text.peak_bytes > wired_limit {
+            return Err(format!(
+                "Inkling 2 needs {} bytes for {streams} streams at {context_len} tokens, wired limit is {wired_limit}",
+                text.peak_bytes
+            ));
+        }
+        Ok(text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Inkling2Scratch {
+    /// Additional load staging beyond the FP32 folded readout workspace.
+    pub load_bytes: u64,
+    /// Upper bound on native inference workspace beyond the weights and caches.
+    pub inference_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inkling2MemoryBudget {
+    pub with_mtp: bool,
+    pub resident_bytes: u64,
+    pub kv_bytes: u64,
+    pub sconv_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+pub struct Inkling2Mapped<'a> {
+    shards: Vec<MappedShard<'a>>,
+}
+
+impl Inkling2Mapped<'_> {
+    /// Look up a tensor and its borrowed bytes. Select the draft namespace with `mtp`.
+    pub fn get(&self, name: &str, mtp: bool) -> Result<(&Inkling2Tensor, &[u8]), String> {
+        for shard in self.shards.iter().filter(|shard| shard.mtp == mtp) {
+            if let Some(tensor) = shard.info.tensors.iter().find(|tensor| tensor.name == name) {
+                shard.verify()?;
+                return Ok((tensor, shard.mapping.bytes(&tensor.range)));
+            }
+        }
+        Err(format!("Inkling 2 tensor not mapped: {name}"))
+    }
+
+    pub fn stream(
+        &self,
+        mut push: impl FnMut(&Inkling2Tensor, &[u8], bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for shard in &self.shards {
+            for tensor in &shard.info.tensors {
+                shard.verify()?;
+                push(tensor, shard.mapping.bytes(&tensor.range), shard.mtp)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct MappedShard<'a> {
+    info: &'a Shard,
+    file: File,
+    mapping: Mapping,
+    mtp: bool,
+}
+
+impl<'a> MappedShard<'a> {
+    fn open(info: &'a Shard, mtp: bool) -> Result<Self, String> {
+        let file =
+            File::open(&info.path).map_err(|err| format!("{}: {err}", info.path.display()))?;
+        Self::verify_file(info, &file)?;
+        let mapping = Mapping::new(&file, info.identity.size)?;
+        Ok(Self {
+            info,
+            file,
+            mapping,
+            mtp,
+        })
+    }
+
+    fn verify_file(info: &Shard, file: &File) -> Result<(), String> {
+        if FileIdentity::of(file).map_err(|err| err.to_string())? != info.identity {
+            return Err(format!("Inkling 2 shard changed: {}", info.path.display()));
+        }
+        Ok(())
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        Self::verify_file(self.info, &self.file)
+    }
+}
+
+struct Mapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl Mapping {
+    fn new(file: &File, file_size: u64) -> Result<Self, String> {
+        let len = usize::try_from(file_size).map_err(|_| "checkpoint exceeds address space")?;
+        if len == 0 || len > isize::MAX as usize {
+            return Err("checkpoint exceeds mmap bounds".into());
+        }
+        let fd = file.as_raw_fd();
+        // SAFETY: the descriptor is open for reading and the range was checked during inspection.
+        let addr = unsafe {
+            #[cfg(target_os = "macos")]
+            if libc::fcntl(fd, libc::F_NOCACHE, 1) == -1 {
+                return Err(format!("F_NOCACHE: {}", std::io::Error::last_os_error()));
+            }
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+        if addr == libc::MAP_FAILED {
+            return Err(format!("mmap: {}", std::io::Error::last_os_error()));
+        }
+        Ok(Self {
+            ptr: NonNull::new(addr.cast()).expect("non-null mapping"),
+            len,
+        })
+    }
+
+    fn bytes(&self, range: &Range<usize>) -> &[u8] {
+        assert!(range.start <= range.end && range.end <= self.len);
+        // SAFETY: the inspected range is inside this read-only mapping.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(range.start), range.len()) }
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: this mapping owns the address and length returned by mmap.
+        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inkling2_rejects_unsupported_quant_group_metadata() {
+        let base = json!({
+            "compute_dtype": "bfloat16",
+            "output_dtype": "bfloat16",
+            "weight_transform": "cast",
+            "weight_block_shape": [],
+            "required_activation_quantization": null,
+        });
+        assert_eq!(Format::from_group(&base), Some(Format::Bf16));
+        for (key, value) in [
+            ("fwd_output_dtype", json!(32)),
+            ("weight_scale_format", json!("unknown")),
+            ("weight_transform", json!("quantize")),
+            ("weight_block_shape", json!([1, 32])),
+            (
+                "required_activation_quantization",
+                json!({"format": "unknown"}),
+            ),
+        ] {
+            let mut raw = base.clone();
+            raw[key] = value;
+            assert_eq!(Format::from_group(&raw), None, "{key}");
+        }
+    }
+}

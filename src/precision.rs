@@ -182,6 +182,7 @@ pub enum ModelKind {
     Glm53,
     DeepSeek41,
     Bailing,
+    Inkling2,
     Moss,
 }
 

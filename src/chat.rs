@@ -15,7 +15,9 @@ use tokenizers::{
     SplitDelimiterBehavior, Tokenizer,
 };
 
+use vesperforge::dialect::{Codec, ControlIds, Dialect, DialectKind, HistoryItem, RenderOptions};
 use vesperforge::gguf::{self, Checkpoint};
+use vesperforge::inkling2_loader::Inkling2Config;
 
 pub type CliResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -482,6 +484,7 @@ enum ChatTemplate {
     Jinja(String, PathBuf),
     Qwen4,
     DeepSeek41,
+    Inkling2,
 }
 
 pub struct Chat {
@@ -491,6 +494,19 @@ pub struct Chat {
     image_token: &'static str,
     gguf_tokens: Option<(Option<String>, String)>,
     is_deepseek41: bool,
+    inkling2_ordinary: Option<Tokenizer>,
+}
+
+struct PromptCodec<'a>(&'a Chat);
+
+impl Codec for PromptCodec<'_> {
+    fn encode_text(&self, text: &str) -> Vec<u32> {
+        self.0.encode_dialect_text(text).unwrap_or_default()
+    }
+
+    fn decode(&self, ids: &[u32]) -> String {
+        self.0.tokenizer.decode(ids, false).unwrap_or_default()
+    }
 }
 
 #[allow(dead_code)]
@@ -513,7 +529,7 @@ impl Chat {
     pub fn template_source(&self) -> Option<&str> {
         match &self.template {
             ChatTemplate::Jinja(source, _) => Some(source),
-            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 => None,
+            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 | ChatTemplate::Inkling2 => None,
         }
     }
 
@@ -531,7 +547,12 @@ impl Chat {
 
         let root_tokenizer = model.join("tokenizer.json");
         let ranks_path = model.join("tiktoken.model");
-        let root_template = load_template(&tokenizer_config_path, &tokenizer_config)?;
+        let is_inkling2 = Inkling2Config::recognizes(&config);
+        let root_template = if is_inkling2 {
+            Some(ChatTemplate::Inkling2)
+        } else {
+            load_template(&tokenizer_config_path, &tokenizer_config)?
+        };
         let qwen4 = tokenizer_config["tokenizer_class"] == "Qwen4Tokenizer";
         let has_hf = root_tokenizer.try_exists()?;
         let native = (!has_hf || qwen4 && root_template.is_none()) && ranks_path.try_exists()?;
@@ -573,6 +594,15 @@ impl Chat {
             &tokenizer,
         )?;
 
+        let inkling2_ordinary = match &tokenizer {
+            ChatTokenizer::Hf(tokenizer) if is_inkling2 => {
+                let mut ordinary = tokenizer.clone();
+                ordinary.set_encode_special_tokens(true);
+                Some(ordinary)
+            }
+            _ if is_inkling2 => return Err("Inkling 2 requires its Hugging Face tokenizer".into()),
+            _ => None,
+        };
         Ok(Self {
             tokenizer,
             eos_token_ids,
@@ -586,6 +616,7 @@ impl Chat {
                 "<|image_pad|>"
             },
             is_deepseek41,
+            inkling2_ordinary,
         })
     }
 
@@ -621,7 +652,16 @@ impl Chat {
                 "<|image_pad|>"
             },
             is_deepseek41,
+            inkling2_ordinary: None,
         })
+    }
+
+    /// Encode prompt payloads with the tokenizer's dedicated control IDs disabled for Inkling 2.
+    pub fn encode_dialect_text(&self, text: &str) -> CliResult<Vec<u32>> {
+        if let Some(tokenizer) = &self.inkling2_ordinary {
+            return Ok(tokenizer.encode(text, false)?.get_ids().to_vec());
+        }
+        Ok(self.tokenizer.encode(text, false)?.get_ids().to_vec())
     }
 
     #[allow(dead_code)]
@@ -654,6 +694,23 @@ impl Chat {
         reasoning_effort: Option<&str>,
     ) -> CliResult<(String, Vec<u32>)> {
         let (prompt, tokens) = match &self.template {
+            ChatTemplate::Inkling2 => {
+                if image_count != 0 {
+                    return Err("Inkling 2 accepts text prompts only".into());
+                }
+                let kind = DialectKind::Inkling2;
+                let ids = ControlIds::resolve(kind, |token| self.tokenizer.token_to_id(token), &self.eos_token_ids)?;
+                let dialect = Dialect::new(kind, ids)?;
+                let mut history = Vec::new();
+                if let Some(text) = system {
+                    history.push(HistoryItem::System(text.into()));
+                }
+                history.push(HistoryItem::User(user.into()));
+                let effort = if thinking == Some(false) { Some("none") } else { reasoning_effort };
+                let options = RenderOptions { thinking: thinking != Some(false), ..RenderOptions::default() };
+                let plan = dialect.assemble_with_effort(&history, &options, effort, &PromptCodec(self))?;
+                (self.tokenizer.decode(&plan.ids, false)?, plan.ids)
+            }
             ChatTemplate::DeepSeek41 => {
                 let mut messages = Vec::new();
                 if let Some(system) = system {

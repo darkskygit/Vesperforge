@@ -91,6 +91,17 @@ tokens (default confidence cutoff `0.4`, overrideable up to `5` drafts) per
 verification, controlled by `VESPERFORGE_DSV41_DSPARK=0`,
 `VESPERFORGE_DSV41_DSPARK_K`, and `VESPERFORGE_DSV41_DSPARK_CONF`).
 
+Inkling-2-Mini runs 48 visits across 24 physical layers using `BlockAttnRes`
+and rank 64 `MessageController` projections. The loader maps NVFP4 experts in
+layers 0 through 19 and MXFP8 experts in layers 20 through 23 directly, and crops
+the readout to 200,058 tokens. Relative attention runs without RoPE, with 40
+sliding windows in 1,040 row rings and eight global caches in 4,096 row pages.
+Distant global pages skip relative logits. The exact path uses per-row
+projections through 16 rows and wider prefill uses `matmul` and sorted expert
+gathers. The optional three layer DSpark head uses a rank 256 Markov RNN and a
+folded readout. Memory savepoints retain ring handles. Speculative rejection
+truncates KV and rebuilds convolution state from the accepted prefix.
+
 ## 5. Image Generation Subsystems
 
 - **MOSS-Image (`native/moss*.cpp`, `native/moss_fp16.hpp`, `native/moss_sampler.hpp`, `src/moss*.rs`)**: Dual-stream paired CFG flow-matching denoiser defaulting (`--precision auto`) to single-copy prescaled `FP16` NAX block projections (`execution_simdgroups<4>` `128x64` on `< 64`-core NAX GPUs, `64x64` on `64`-core NAX GPUs, overrideable with `VESPERFORGE_MOSS_FP16_TILE=64`) + fused `norm_residual` / `SiTU` prescaling + strided-V prescaled `FP16` SDPA (`--precision exact` keeps full `TF32`/`FP32` weights, and rare nonfinite replay restores pristine weights from disk), host-adaptive MLX cache limits (`4 GiB` up to `4,096` latent tokens and `4 / 8 / 12 GiB` above `4,096` latent tokens) with sequential CFG above `4,096` image tokens on `<= 64 GiB` hosts, fused stride-aware `QK-RMSNorm + 3-axis RoPE` (`head_dim = 128`), standalone DiT release before `FP32` FLUX.2 VAE decoding, `Qwen3.5-9B` text conditioning encoded and cleared before DiT loading, `FP32` static LoRA fusion with `0-ULP` pristine restoration, `--sampler euler` (default) and `--sampler unipc` (UniPC-style second-order predictor-corrector), and cooperative block-group yielding with bounded prompt conditioning reuse (`crates/vf-serve/src/moss_cond_cache.rs`, 4 entries / 64 MiB cap) for `vesperforge-serve`.

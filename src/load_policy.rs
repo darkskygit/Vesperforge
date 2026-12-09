@@ -5,6 +5,8 @@
 //! default MLX buffer-cache limit. Every entry point keeps its explicit flags; the policy only
 //! fills what the caller left open.
 
+use crate::inkling2_loader::{Inkling2Config, Inkling2Manifest, Inkling2MemoryBudget, Inkling2Scratch};
+
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -50,6 +52,7 @@ pub struct Checkpoint {
     pub glm_nextn: bool,
     pub deepseek41: bool,
     pub bailing: bool,
+    pub inkling2: bool,
 }
 
 impl Checkpoint {
@@ -63,6 +66,9 @@ impl Checkpoint {
             serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
         };
         let config = read("config.json").unwrap_or_default();
+        if Inkling2Config::recognizes(&config) {
+            return Self { inkling2: true, ..Self::default() };
+        }
         let deepseek41 = crate::deepseek41_loader::DeepSeek41Config::recognizes(&config);
         let bailing = crate::bailing_loader::BailingConfig::recognizes(&config);
         let model_type = config["model_type"].as_str();
@@ -77,7 +83,7 @@ impl Checkpoint {
                 .iter()
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
-        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing }
+        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing, inkling2: false }
     }
 
     pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
@@ -88,6 +94,7 @@ impl Checkpoint {
             glm_nextn: glm && checkpoint.has_mtp(),
             deepseek41: false,
             bailing: false,
+            inkling2: false,
         }
     }
 }
@@ -267,6 +274,18 @@ pub struct ResolvedLoadPolicy {
 }
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
+    if checkpoint.inkling2 {
+        let mtp = !env.mtp_disabled() && !input.comparison;
+        return ResolvedLoadPolicy {
+            auto_mtp: mtp && !input.mtp,
+            flash_mtp: false,
+            glm_mtp: false,
+            glm_sparse_nax: false,
+            load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
+            wired_candidates_gib: &[],
+            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+        };
+    }
     if checkpoint.bailing {
         let mtp = !env.mtp_disabled() && match input.entry {
             Entry::Prompt => input.mtp,
@@ -681,6 +700,78 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     }
 }
 
+/// Disable loading the Inkling 2 DSpark head with `VESPERFORGE_MTP=0`.
+pub fn inkling2_mtp_enabled() -> bool {
+    std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
+}
+
+/// Conservative per-lane estimate for the serving governor, including page rounding,
+/// two retained turn-boundary rings and one retained convolution state per savepoint.
+pub fn inkling2_lane_memory(manifest: &Inkling2Manifest, mtp: bool) -> Result<(u64, u64), TextError> {
+    let scratch = Inkling2Scratch::default();
+    let empty = manifest.memory_budget(0, 1, mtp, scratch).map_err(TextError::other)?;
+    let first_page = manifest.memory_budget(1, 1, mtp, scratch).map_err(TextError::other)?;
+    let per_token = (first_page.kv_bytes - empty.kv_bytes) / 4096;
+    let base = 3 * (empty.kv_bytes + empty.sconv_bytes) + 4095 * per_token;
+    Ok((base, per_token))
+}
+
+/// Bound scratch for up to four 1024-row prefill chunks. The routed activations,
+/// expanded readout weights and retained sliding windows can overlap during evaluation.
+fn inkling2_scratch(manifest: &Inkling2Manifest, streams: usize, mtp: bool) -> Result<Inkling2Scratch, TextError> {
+    let cfg = &manifest.config.text_config;
+    let rows = 1024 * streams.min(4) as u64;
+    let expanded_experts = rows * cfg.num_experts_per_tok as u64 * cfg.hidden_size as u64 * 4;
+    let readout_cast = (cfg.unpadded_vocab_size * cfg.hidden_size * 4) as u64;
+    let empty = manifest.memory_budget(0, 1, mtp, Inkling2Scratch::default()).map_err(TextError::other)?;
+    let savepoints = (empty.kv_bytes + empty.sconv_bytes).saturating_mul(streams as u64).saturating_mul(2);
+    Ok(Inkling2Scratch {
+        load_bytes: 0,
+        inference_bytes: expanded_experts.saturating_add(readout_cast).saturating_add(savepoints)
+            .saturating_add(TEXT_CACHE_LIMIT_BYTES),
+    })
+}
+
+fn inkling2_budget(
+    manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, wired: u64,
+) -> Result<Inkling2MemoryBudget, TextError> {
+    let plain = inkling2_scratch(manifest, streams, false)?;
+    let budget = if mtp && manifest.has_mtp() {
+        let draft = inkling2_scratch(manifest, streams, true)?;
+        manifest.admit(requested, streams, wired, plain, draft).map_err(TextError::other)?
+    } else {
+        manifest.memory_budget(requested, streams, false, plain).map_err(TextError::other)?
+    };
+    if budget.peak_bytes > wired {
+        return Err(TextError::other("Inkling 2 checkpoint exceeds available unified memory".into()));
+    }
+    Ok(budget)
+}
+
+/// Estimate the startup footprint against the device cap before using live host headroom.
+pub fn inkling2_preflight(
+    manifest: &Inkling2Manifest, streams: usize, mtp: bool, limits: [u64; 4], cap: Option<u64>,
+) -> Result<Inkling2MemoryBudget, TextError> {
+    let wired = static_wired_cap(limits).saturating_sub(1);
+    inkling2_budget(manifest, streams, mtp, 0, cap.map_or(wired, |cap| cap.min(wired)))
+}
+
+/// Adopt a live wired budget and select the draft head before allocating any weights.
+pub fn configure_inkling2_wired(
+    manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, cap: Option<u64>,
+) -> Result<Inkling2MemoryBudget, TextError> {
+    let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
+    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
+    let wired = cap.map_or(wired, |cap| cap.min(wired));
+    let budget = inkling2_budget(manifest, streams, mtp, requested, wired)?;
+    let mut previous = 0;
+    if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
+        return Err(TextError::other("MLX rejected the Inkling 2 wired limit".into()));
+    }
+    Ok(budget)
+}
+
 /// Disable mapping the Bailing NextN weights with `VESPERFORGE_MTP=0`.
 pub fn bailing_mtp_enabled() -> bool {
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
@@ -829,10 +920,10 @@ mod tests {
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
     }
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput { entry, precision: PrecisionMode::Auto, mtp: false, glm_sparse_nax: false, comparison: false }

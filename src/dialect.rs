@@ -21,6 +21,7 @@
 //! | `glm5_next` | GLM-5.3-Flash | [`DialectKind::Glm53`] |
 //! | `deepseek_v41` | DeepSeek-V4.1-Flash | [`DialectKind::DeepSeek41`] |
 //! | `bailing_hybrid` | Ling-3.2-air / Ling-3.2-flash | [`DialectKind::Bailing`] |
+//! | `inkling2_loop` | Inkling 2 Mini | [`DialectKind::Inkling2`] |
 //!
 //! Nothing here limits context length: every position and length is a `usize`.
 
@@ -67,6 +68,8 @@ pub enum DialectKind {
     /// framing, `<|role_end|>` turn end, `<tool_call>name\n<arg_key>...</arg_key>\n<arg_value>...</arg_value>\n</tool_call>`
     /// tool calls, and optional unclosed `<think>` before `<tool_call>`.
     Bailing,
+    /// Inkling 2 message records with individual reasoning, text and tool content tags.
+    Inkling2,
 }
 
 impl DialectKind {
@@ -80,6 +83,7 @@ impl DialectKind {
                 Some(Self::DeepSeek41)
             }
             "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => Some(Self::Bailing),
+            "inkling2_loop" | "inkling2_loop_text" => Some(Self::Inkling2),
             _ => None,
         }
     }
@@ -95,6 +99,8 @@ impl DialectKind {
             && (template.contains("<role>ASSISTANT</role>") || template.contains("<role>HUMAN</role>"))
         {
             Some(Self::Bailing)
+        } else if template.contains("<|message_model|>") && template.contains("<|content_model_end_sampling|>") {
+            Some(Self::Inkling2)
         } else {
             None
         }
@@ -142,6 +148,17 @@ pub struct ControlIds {
     pub prompt_prefix: Vec<u32>,
     /// IDs that end generation (EOS and generation-config stops).
     pub stop: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inkling2: Option<Inkling2ControlIds>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inkling2ControlIds {
+    pub text: u32,
+    pub tool_text: u32,
+    pub tool_error: u32,
+    pub xml: u32,
+    pub eos: u32,
 }
 
 impl ControlIds {
@@ -154,6 +171,10 @@ impl ControlIds {
         let need = |token: &str| lookup(token).ok_or_else(|| error(format!("tokenizer lacks control token {token}")));
         let (think_open, think_close, tool_open, tool_close) = match kind {
             DialectKind::DeepSeek41 => (need("<think>")?, need("</think>")?, u32::MAX, u32::MAX),
+            DialectKind::Inkling2 => {
+                let end = need("<|end_message|>")?;
+                (need("<|content_thinking|>")?, end, need("<|content_invoke_tool_json|>")?, end)
+            }
             DialectKind::Bailing => (
                 lookup("<think>").unwrap_or(u32::MAX),
                 lookup("</think>").unwrap_or(u32::MAX),
@@ -190,6 +211,7 @@ impl ControlIds {
             role_observation: None,
             prompt_prefix: Vec::new(),
             stop: stop_vec,
+            inkling2: None,
         };
         match kind {
             DialectKind::Qwen4 | DialectKind::Qwen38 => {
@@ -225,6 +247,28 @@ impl ControlIds {
                 ids.arg_value_close = lookup("</arg_value>");
                 ids.turn_end = lookup("<|role_end|>").or_else(|| ids.stop.first().copied());
             }
+            DialectKind::Inkling2 => {
+                let eos = need("<|content_model_end_sampling|>")?;
+                if eos != crate::inkling2_loader::EOS_TOKEN_ID {
+                    return Err(error("unexpected Inkling 2 EOS token ID"));
+                }
+                ids.inkling2 = Some(Inkling2ControlIds {
+                    text: need("<|content_text|>")?,
+                    tool_text: need("<|content_invoke_tool_text|>")?,
+                    tool_error: need("<|content_tool_error|>")?,
+                    xml: need("<|content_xml|>")?,
+                    eos,
+                });
+                ids.role_system = Some(need("<|message_system|>")?);
+                ids.role_user = Some(need("<|message_user|>")?);
+                ids.role_assistant = Some(need("<|message_model|>")?);
+                ids.role_observation = Some(need("<|message_tool|>")?);
+                ids.turn_end = Some(ids.think_close);
+                ids.prompt_prefix = vec![need("<|begin_of_text|>")?];
+                if !ids.stop.contains(&eos) {
+                    ids.stop.push(eos);
+                }
+            }
         }
         if ids.stop.is_empty() {
             return Err(error("a dialect needs at least one stop token"));
@@ -245,6 +289,10 @@ impl ControlIds {
             ]
             .contains(&Some(id))
             || self.stop.contains(&id)
+            || self.inkling2.as_ref().is_some_and(|extra| {
+                [extra.text, extra.tool_text, extra.tool_error, extra.xml, extra.eos].contains(&id)
+                    || self.prompt_prefix.contains(&id)
+            })
     }
 }
 
@@ -493,6 +541,7 @@ pub enum HistoryItem {
     User(String),
     Assistant(AssistantTurn),
     ToolResult { call_id: String, output: String },
+    ToolError { call_id: String, output: String },
 }
 
 /// What happens to reasoning of turns before the last real user query.
@@ -609,6 +658,13 @@ impl Dialect {
                     return Err(error("Bailing dialect needs at least one stop token"));
                 }
             }
+            DialectKind::Inkling2 => {
+                if ids.inkling2.is_none() || ids.role_system.is_none() || ids.role_user.is_none()
+                    || ids.role_assistant.is_none() || ids.role_observation.is_none()
+                    || ids.turn_end.is_none() || ids.prompt_prefix.is_empty() {
+                    return Err(error("Inkling 2 dialect needs BOS, role, and content control tokens"));
+                }
+            }
         }
         Ok(Self { kind, ids })
     }
@@ -655,7 +711,7 @@ impl Dialect {
             (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
             (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
                 DialectKind::Glm53 | DialectKind::Bailing => ThinkingRetention::EmptyPair,
-                DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 => ThinkingRetention::Drop,
+                DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 | DialectKind::Inkling2 => ThinkingRetention::Drop,
             },
         }
     }
@@ -735,7 +791,24 @@ impl Dialect {
                 Self::ctrl_or_text(out, Some(self.ids.tool_close), "</tool_call>");
                 out.text("\n");
             }
+            DialectKind::Inkling2 => {
+                self.role(out, "system");
+                out.text("tool_declare");
+                out.ctrl(self.inkling2_ids().xml);
+                let specs = tools.iter().map(|tool| serde_json::json!({
+                    "description": tool.canonical["description"].as_str().unwrap_or(""),
+                    "name": tool.name,
+                    "parameters": tool.canonical["parameters"].as_object().cloned().unwrap_or_default(),
+                    "type": "function",
+                })).collect();
+                out.text(&canonical_json(&Value::Array(specs)));
+                self.end_turn(out);
+            }
         }
+    }
+
+    pub(crate) fn inkling2_ids(&self) -> &Inkling2ControlIds {
+        self.ids.inkling2.as_ref().expect("Inkling 2 control tokens")
     }
 
     fn ctrl_or_text(out: &mut Pieces<'_>, id: Option<u32>, fallback: &str) {
@@ -780,6 +853,16 @@ impl Dialect {
         let value: Value = serde_json::from_str(&call.arguments_json)
             .map_err(|e| error(format!("tool call {} arguments: {e}", call.call_id)))?;
         let args = value.as_object().ok_or_else(|| error("tool arguments must be a JSON object"))?;
+        if self.kind == DialectKind::Inkling2 {
+            self.role(out, "assistant");
+            out.text(&call.name);
+            out.ctrl(self.ids.tool_open);
+            out.text(&inkling2_call_head(&call.name));
+            out.text(&canonical_json(&value));
+            out.text("}");
+            self.end_turn(out);
+            return Ok(());
+        }
         let mut keys: Vec<&String> = args.keys().collect();
         keys.sort();
         let render = |value: &Value| match value {
@@ -823,7 +906,7 @@ impl Dialect {
                     out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
                 }
             }
-            DialectKind::DeepSeek41 | DialectKind::Bailing => unreachable!(),
+            DialectKind::DeepSeek41 | DialectKind::Bailing | DialectKind::Inkling2 => unreachable!(),
         }
         out.ctrl(self.ids.tool_close);
         Ok(())
@@ -864,6 +947,15 @@ impl Dialect {
                 };
                 out.ctrl(id.expect("DeepSeek41 ids"));
             }
+            DialectKind::Inkling2 => {
+                let id = match role {
+                    "system" => self.ids.role_system,
+                    "user" => self.ids.role_user,
+                    "assistant" => self.ids.role_assistant,
+                    _ => self.ids.role_observation,
+                };
+                out.ctrl(id.expect("Inkling 2 role token"));
+            }
             DialectKind::Bailing => {
                 let tag = match role {
                     "system" => "<role>SYSTEM</role>",
@@ -883,7 +975,7 @@ impl Dialect {
         }
         if let Some(end) = self.ids.turn_end {
             out.ctrl(end);
-            if self.kind != DialectKind::DeepSeek41 {
+            if !matches!(self.kind, DialectKind::DeepSeek41 | DialectKind::Inkling2) {
                 out.text("\n");
             }
         }
@@ -899,7 +991,7 @@ impl Dialect {
         self.assemble_with_effort(history, options, None, codec)
     }
 
-    /// Render the prompt with an explicit DeepSeek-V4.1 `1017` `reasoning_effort` value.
+    /// Render the prompt with a dialect-specific `reasoning_effort` value.
     pub fn assemble_with_effort(
         &self,
         history: &[HistoryItem],
@@ -907,6 +999,9 @@ impl Dialect {
         reasoning_effort: Option<&str>,
         codec: &dyn Codec,
     ) -> Result<PromptPlan, DialectError> {
+        if self.kind == DialectKind::Inkling2 {
+            return self.assemble_inkling2(history, options, reasoning_effort, codec);
+        }
         let mut out = Pieces::new(codec);
         let mut plan = PromptPlan::default();
         out.ids.extend_from_slice(&self.ids.prompt_prefix);
@@ -1020,13 +1115,15 @@ impl Dialect {
                     }
                     pending_calls = turn.tool_calls.iter().map(|call| call.call_id.clone()).collect();
                 }
-                HistoryItem::ToolResult { .. } => {
+                HistoryItem::ToolResult { .. } | HistoryItem::ToolError { .. } => {
                     let start = i;
-                    while i + 1 < history.len() && matches!(history[i + 1], HistoryItem::ToolResult { .. }) {
+                    while i + 1 < history.len() && matches!(history[i + 1], HistoryItem::ToolResult { .. } | HistoryItem::ToolError { .. }) {
                         i += 1;
                     }
                     let mut results: Vec<(&str, &str)> = history[start..=i].iter().map(|item| match item {
-                        HistoryItem::ToolResult { call_id, output } => (call_id.as_str(), output.as_str()),
+                        HistoryItem::ToolResult { call_id, output } | HistoryItem::ToolError { call_id, output } => {
+                            (call_id.as_str(), output.as_str())
+                        }
                         _ => unreachable!(),
                     }).collect();
                     for (call_id, _) in &results {
@@ -1082,6 +1179,122 @@ impl Dialect {
         Ok(plan)
     }
 
+    fn assemble_inkling2(
+        &self,
+        history: &[HistoryItem],
+        options: &RenderOptions,
+        effort: Option<&str>,
+        codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
+        let effort = match effort.map(str::trim) {
+            None => if options.thinking { "0.9" } else { "0" },
+            Some("high") => "0.9",
+            Some("none" | "off") => "0",
+            Some("minimal") => "0.1",
+            Some("low") => "0.2",
+            Some("medium") => "0.7",
+            Some("xhigh" | "max") => "0.99",
+            Some(other) => return Err(error(format!("invalid reasoning_effort: {other}"))),
+        };
+        let mut out = Pieces::new(codec);
+        out.ids.extend_from_slice(&self.ids.prompt_prefix);
+        if !options.tools.is_empty() {
+            self.tools_block(&mut out, &options.tools);
+        }
+        let mut plan = PromptPlan::default();
+        let text = self.inkling2_ids().text;
+        let last_user = history.iter().rposition(|item| matches!(item, HistoryItem::User(_)));
+        let effort_index = history.iter().position(|item| !matches!(item, HistoryItem::System(_)))
+            .unwrap_or(history.len());
+        let effort_message = format!("Thinking effort level: {effort}");
+        let mut names = std::collections::HashMap::new();
+        for (i, item) in history.iter().enumerate() {
+            if i == effort_index {
+                self.inkling2_message(&mut out, "system", "", text, &effort_message);
+            }
+            match item {
+                HistoryItem::System(body) => self.inkling2_message(&mut out, "system", "", text, body),
+                HistoryItem::User(body) => self.inkling2_message(&mut out, "user", "", text, body),
+                HistoryItem::Assistant(turn) => {
+                    let retention = self.retention(options.history_reasoning, last_user.is_none_or(|user| i > user));
+                    plan.retention.push(retention);
+                    if self.inkling2_assistant(&mut out, turn, retention)? {
+                        plan.replayed_turns += 1;
+                    } else {
+                        plan.rendered_turns += 1;
+                    }
+                    names.extend(turn.tool_calls.iter().map(|call| (call.call_id.as_str(), call.name.as_str())));
+                }
+                HistoryItem::ToolResult { call_id, output } | HistoryItem::ToolError { call_id, output } => {
+                    let name = names.get(call_id.as_str())
+                        .ok_or_else(|| error(format!("tool result {call_id} answers no preceding call")))?;
+                    let tag = if matches!(item, HistoryItem::ToolError { .. }) {
+                        self.inkling2_ids().tool_error
+                    } else {
+                        text
+                    };
+                    self.inkling2_message(&mut out, "tool", name, tag, output);
+                }
+            }
+        }
+        if effort_index == history.len() {
+            self.inkling2_message(&mut out, "system", "", text, &effort_message);
+        }
+        plan.turn_start = out.len();
+        plan.replayed_tokens = out.replayed;
+        plan.ids = out.ids;
+        Ok(plan)
+    }
+
+    fn inkling2_message(&self, out: &mut Pieces<'_>, role: &str, name: &str, kind: u32, body: &str) {
+        self.role(out, role);
+        out.text(name);
+        out.ctrl(kind);
+        out.text(body);
+        self.end_turn(out);
+    }
+
+    fn inkling2_assistant(
+        &self, out: &mut Pieces<'_>, turn: &AssistantTurn, retention: ThinkingRetention,
+    ) -> Result<bool, DialectError> {
+        let reasoning = turn.reasoning.as_deref().unwrap_or("");
+        let keep = retention == ThinkingRetention::Keep;
+        let replay = self.replayable(turn);
+        let hash = reasoning_item_hash(reasoning);
+        let mut recorded = turn.replay.iter().filter(|seg| seg.kind == ReplaySegKind::Reasoning).peekable();
+        let reuse_reasoning = recorded.peek().is_some() && recorded.all(|seg| seg.item_hash == hash);
+        if keep && !reasoning.is_empty() && !(replay && reuse_reasoning) {
+            self.inkling2_message(out, "assistant", "", self.ids.think_open, reasoning);
+        }
+        let eos = self.inkling2_ids().eos;
+        if replay {
+            let mut ended = false;
+            for seg in &turn.replay {
+                match seg.kind {
+                    ReplaySegKind::Reasoning if keep && reuse_reasoning => out.replay(&seg.token_ids),
+                    ReplaySegKind::Content | ReplaySegKind::ToolCall { .. } => out.replay(&seg.token_ids),
+                    ReplaySegKind::End if seg.token_ids == [eos] => {
+                        out.replay(&seg.token_ids);
+                        ended = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !ended {
+                out.ctrl(eos);
+            }
+        } else {
+            if !turn.content.is_empty() || (turn.tool_calls.is_empty() && (!keep || reasoning.is_empty())) {
+                self.inkling2_message(out, "assistant", "", self.inkling2_ids().text, &turn.content);
+            }
+            for call in &turn.tool_calls {
+                self.tool_call(out, call)?;
+            }
+            out.ctrl(eos);
+        }
+        Ok(replay)
+    }
+
     fn tool_results(&self, out: &mut Pieces<'_>, results: &[(&str, &str)]) {
         match self.kind {
             DialectKind::Qwen4 => {
@@ -1132,6 +1345,7 @@ impl Dialect {
                 }
                 self.end_turn(out);
             }
+            DialectKind::Inkling2 => unreachable!("Inkling 2 renders tool results in message order"),
         }
     }
 
@@ -1292,8 +1506,16 @@ impl Dialect {
         }
         !turn.replay.is_empty()
             && calls.next().is_none()
-            && (saw_content || turn.content.trim().is_empty())
+            && (saw_content || if self.kind == DialectKind::Inkling2 {
+                turn.content.is_empty()
+            } else {
+                turn.content.trim().is_empty()
+            })
     }
+}
+
+pub(crate) fn inkling2_call_head(name: &str) -> String {
+    format!("{{\"name\":{},\"args\":", Value::String(name.into()))
 }
 
 #[cfg(test)]

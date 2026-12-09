@@ -1,0 +1,833 @@
+#pragma once
+
+// Inkling-2 looped transformer configuration, 4096-row paged global KV pool,
+// 1040-slot sliding-window ring KV cache (1024 window + 16 rollback slack),
+// 48x4 short-convolution states, and zero-copy StepMark rollback support.
+
+#include <mlx/mlx.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace vf::inkling2 {
+
+namespace mx = mlx::core;
+using Array = mx::array;
+
+inline constexpr int kDefaultKvPageRows = 4096;
+inline constexpr int kDefaultSwaWindow = 1024;
+inline constexpr int kDefaultSwaRingSlack = 16;
+inline constexpr int kDefaultSwaRingCapacity = kDefaultSwaWindow + kDefaultSwaRingSlack;
+inline constexpr int kDefaultSconvKernelSize = 4;
+inline constexpr int kDefaultMtpBlockSize = 8;
+inline constexpr size_t kMaxSavepointDepth = 2;
+
+struct Inkling2Config {
+    int vocab_size = 201024;
+    int unpadded_vocab_size = 200058;
+    int hidden_size = 2304;
+    int num_hidden_layers = 24;
+    int max_position_embeddings = 1048576;
+    float rms_norm_eps = 1e-6f;
+    float final_logit_softcapping = 30.0f;
+
+    int num_attention_heads = 24;
+    int num_key_value_heads = 8;
+    int head_dim = 128;
+    int sliding_window_size = kDefaultSwaWindow;
+    int swa_ring_slack = kDefaultSwaRingSlack;
+    int sconv_kernel_size = kDefaultSconvKernelSize;
+    int d_rel = 16;
+    int rel_extent = 1024;
+    float qk_l2_clip_threshold = 22.627416997969522f;
+    float rel_l2_clip_threshold = 8.0f;
+    int log_scaling_n_floor = 8192;
+    float log_scaling_alpha = 0.1f;
+
+    int n_layers_per_attn_res_block = 6;
+    int core_start = 6;
+    int core_end = 18;
+    int num_passes = 3;
+    int gate_rank = 64;
+
+    int n_routed_experts = 128;
+    int num_experts_per_tok = 8;
+    int intermediate_size = 1152;
+    float route_scale = 8.0f;
+    float mlp_gate_softcap = 4.0f;
+    float mlp_up_softcap = 25.0f;
+    int nvfp4_layer_count = 20;
+
+    int kv_page_rows = kDefaultKvPageRows;
+
+    // DSpark 3-layer draft model parameters.
+    bool has_mtp = true;
+    int mtp_num_layers = 3;
+    int mtp_intermediate_size = 9216;
+    float mtp_rope_theta = 1000000.0f;
+    int mtp_block_size = kDefaultMtpBlockSize;
+    int mtp_markov_rank = 256;
+    std::array<int, 4> mtp_target_layer_ids = {5, 23, 41, 48};
+
+    int core_len() const { return core_end - core_start; }
+    int num_visits() const { return num_hidden_layers + (num_passes - 1) * core_len(); }
+    int q_dim() const { return num_attention_heads * head_dim; }
+    int kv_dim() const { return num_key_value_heads * head_dim; }
+    int gqa_ratio() const { return num_attention_heads / num_key_value_heads; }
+    int rel_proj_in_dim() const { return num_attention_heads * d_rel; }
+    int swa_ring_capacity() const { return sliding_window_size + swa_ring_slack; }
+    int conv_history_len() const { return sconv_kernel_size - 1; }
+
+    bool is_global_physical_layer(int physical_layer) const {
+        return physical_layer >= 0 && physical_layer < num_hidden_layers &&
+               ((physical_layer + 1) % n_layers_per_attn_res_block) == 0;
+    }
+
+    bool is_core_physical_layer(int physical_layer) const {
+        return physical_layer >= core_start && physical_layer < core_end;
+    }
+
+    bool is_nvfp4_layer(int physical_layer) const {
+        return physical_layer >= 0 && physical_layer < nvfp4_layer_count;
+    }
+
+    // Logical cache slot [0..num_visits-1] for (physical_layer, pass_idx).
+    int cache_id(int physical_layer, int pass_idx) const {
+        if (pass_idx == 0) {
+            return physical_layer;
+        }
+        return num_hidden_layers + (pass_idx - 1) * core_len() + (physical_layer - core_start);
+    }
+
+    int physical_layer_for_cache_id(int cid) const {
+        if (cid < num_hidden_layers) {
+            return cid;
+        }
+        const int rem = cid - num_hidden_layers;
+        return core_start + (rem % core_len());
+    }
+
+    bool is_global_cache_slot(int cid) const {
+        return is_global_physical_layer(physical_layer_for_cache_id(cid));
+    }
+
+    bool is_mtp_global_layer(int mtp_layer) const {
+        return mtp_layer == 1;
+    }
+
+    static Inkling2Config inkling2_mini() {
+        return Inkling2Config{};
+    }
+
+    // Compact synthetic topology that exercises all 48-style loop mechanics:
+    // prelude (L0..L1), core (L2..L5) x 3 passes, coda (L6..L7) => 16 visits.
+    // Global layers are L1, L3, L5, L7. L0..L5 use NVFP4, L6..L7 use MXFP8.
+    static Inkling2Config mini_synthetic() {
+        Inkling2Config c;
+        c.vocab_size = 128;
+        c.unpadded_vocab_size = 120;
+        c.hidden_size = 128;
+        c.num_hidden_layers = 8;
+        c.max_position_embeddings = 16384;
+        c.num_attention_heads = 6;
+        c.num_key_value_heads = 2;
+        c.head_dim = 32;
+        c.sliding_window_size = 16;
+        c.swa_ring_slack = 16;
+        c.sconv_kernel_size = 4;
+        c.d_rel = 8;
+        c.rel_extent = 16;
+        c.log_scaling_n_floor = 8;
+        c.n_layers_per_attn_res_block = 2;
+        c.core_start = 2;
+        c.core_end = 6;
+        c.num_passes = 3;
+        c.gate_rank = 16;
+        c.n_routed_experts = 16;
+        c.num_experts_per_tok = 4;
+        c.intermediate_size = 64;
+        c.nvfp4_layer_count = 6;
+        c.kv_page_rows = 16;
+        c.has_mtp = true;
+        c.mtp_num_layers = 3;
+        c.mtp_intermediate_size = 128;
+        c.mtp_block_size = 8;
+        c.mtp_markov_rank = 32;
+        c.mtp_target_layer_ids = {1, 7, 13, 16};
+        return c;
+    }
+
+    void validate() const {
+        if (vocab_size <= 0 || unpadded_vocab_size <= 0 || unpadded_vocab_size > vocab_size ||
+            hidden_size <= 0 || num_hidden_layers <= 0 || max_position_embeddings <= 0) {
+            throw std::invalid_argument("invalid Inkling2 base dimensions");
+        }
+        if (num_attention_heads <= 0 || num_key_value_heads <= 0 ||
+            (num_attention_heads % num_key_value_heads) != 0 || head_dim <= 0 ||
+            sliding_window_size <= 0 || swa_ring_slack < 8 ||
+            sconv_kernel_size != 4 || d_rel <= 0 || rel_extent <= 0) {
+            throw std::invalid_argument("invalid Inkling2 attention geometry");
+        }
+        if (n_layers_per_attn_res_block <= 0 ||
+            (num_hidden_layers % n_layers_per_attn_res_block) != 0 ||
+            core_start < 0 || core_end > num_hidden_layers || core_start >= core_end ||
+            (core_start % n_layers_per_attn_res_block) != 0 ||
+            (core_end % n_layers_per_attn_res_block) != 0 ||
+            num_passes < 1 || gate_rank <= 0) {
+            throw std::invalid_argument("invalid Inkling2 loop topology");
+        }
+        if (n_routed_experts <= 0 || num_experts_per_tok <= 0 ||
+            num_experts_per_tok > n_routed_experts || intermediate_size <= 0 ||
+            (hidden_size % 32) != 0 || (intermediate_size % 32) != 0 ||
+            nvfp4_layer_count < 0 || nvfp4_layer_count > num_hidden_layers) {
+            throw std::invalid_argument("invalid Inkling2 MoE geometry");
+        }
+        if (kv_page_rows <= 0) {
+            throw std::invalid_argument("invalid Inkling2 KV page rows");
+        }
+        if (has_mtp) {
+            if (mtp_num_layers != 3 || mtp_intermediate_size <= 0 ||
+                mtp_block_size < 2 || mtp_block_size > swa_ring_slack ||
+                mtp_markov_rank <= 0) {
+                throw std::invalid_argument("invalid Inkling2 MTP configuration");
+            }
+        }
+    }
+};
+
+// One fixed-size page of BF16 [page_rows, num_kv_heads, head_dim] K and V.
+struct KvPage {
+    Array k;
+    Array v;
+    int capacity_rows = 0;
+
+    KvPage(int rows, int num_kv_heads, int head_dim)
+        : k(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
+          v(mx::zeros({rows, num_kv_heads, head_dim}, mx::bfloat16)),
+          capacity_rows(rows) {}
+};
+
+// Demand-paged global KV pool using fixed page_rows (default 4096).
+// Starts with 0 pages and never reallocates or doubles existing buffers.
+class PagedKvPool {
+public:
+    PagedKvPool() = default;
+    PagedKvPool(int num_kv_heads, int head_dim, int page_rows, int max_rows)
+        : num_kv_heads_(num_kv_heads),
+          head_dim_(head_dim),
+          page_rows_(page_rows),
+          max_rows_(max_rows) {}
+
+    int num_kv_heads() const { return num_kv_heads_; }
+    int head_dim() const { return head_dim_; }
+    int page_rows() const { return page_rows_; }
+    int max_rows() const { return max_rows_; }
+    int length() const { return length_; }
+    size_t page_count() const { return pages_.size(); }
+
+    int capacity_rows() const {
+        int cap = 0;
+        for (const auto& p : pages_) {
+            cap += p->capacity_rows;
+        }
+        return cap;
+    }
+
+    size_t allocated_bytes() const {
+        return static_cast<size_t>(capacity_rows()) *
+               static_cast<size_t>(num_kv_heads_) *
+               static_cast<size_t>(head_dim_) * 4u;
+    }
+
+    void ensure_capacity(int needed) {
+        if (max_rows_ > 0 && needed > max_rows_) {
+            throw std::length_error("global KV append exceeds max_position_embeddings");
+        }
+        while (capacity_rows() < needed) {
+            const int remaining = max_rows_ > 0 ? (max_rows_ - capacity_rows()) : page_rows_;
+            const int alloc_rows = std::min(page_rows_, remaining);
+            pages_.push_back(std::make_shared<KvPage>(alloc_rows, num_kv_heads_, head_dim_));
+        }
+    }
+
+    // Append k, v of shape [count, num_kv_heads, head_dim] BF16.
+    void append(const Array& k, const Array& v) {
+        const int count = k.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        const int end = length_ + count;
+        ensure_capacity(end);
+
+        Array k_bf16 = k.dtype() == mx::bfloat16 ? k : mx::astype(k, mx::bfloat16);
+        Array v_bf16 = v.dtype() == mx::bfloat16 ? v : mx::astype(v, mx::bfloat16);
+
+        int src_off = 0;
+        int dst_pos = length_;
+        while (src_off < count) {
+            const int page_idx = dst_pos / page_rows_;
+            const int page_off = dst_pos % page_rows_;
+            auto& owner = pages_[static_cast<size_t>(page_idx)];
+            if (owner.use_count() > 1) {
+                owner = std::make_shared<KvPage>(*owner);
+            }
+            auto& page = *owner;
+            const int take = std::min(count - src_off, page.capacity_rows - page_off);
+
+            Array k_part = mx::slice(k_bf16, {src_off, 0, 0},
+                                     {src_off + take, num_kv_heads_, head_dim_});
+            Array v_part = mx::slice(v_bf16, {src_off, 0, 0},
+                                     {src_off + take, num_kv_heads_, head_dim_});
+
+            page.k = mx::slice_update(page.k, k_part, {page_off, 0, 0},
+                                      {page_off + take, num_kv_heads_, head_dim_});
+            page.v = mx::slice_update(page.v, v_part, {page_off, 0, 0},
+                                      {page_off + take, num_kv_heads_, head_dim_});
+            src_off += take;
+            dst_pos += take;
+        }
+        length_ = end;
+    }
+
+    void retain_append_roots(int start, std::vector<Array>& out) const {
+        for (int row = start; row < length_; row = (row / page_rows_ + 1) * page_rows_) {
+            const auto& page = *pages_[static_cast<size_t>(row / page_rows_)];
+            out.push_back(page.k);
+            out.push_back(page.v);
+        }
+    }
+
+    int page_valid_rows(size_t page_idx, int total_count) const {
+        if (page_idx >= pages_.size() || total_count <= 0) {
+            return 0;
+        }
+        const int page_start = static_cast<int>(page_idx) * page_rows_;
+        if (page_start >= total_count) {
+            return 0;
+        }
+        return std::min(total_count - page_start, pages_[page_idx]->capacity_rows);
+    }
+
+    std::pair<Array, Array> read_page(size_t page_idx, int rows) const {
+        if (page_idx >= pages_.size()) {
+            throw std::out_of_range("global KV page index out of range");
+        }
+        const auto& page = *pages_[page_idx];
+        if (rows < 0 || rows > page.capacity_rows) {
+            throw std::out_of_range("global KV page row count out of range");
+        }
+        if (rows == 0) {
+            return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
+                    mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+        }
+        return {mx::slice(page.k, {0, 0, 0}, {rows, num_kv_heads_, head_dim_}),
+                mx::slice(page.v, {0, 0, 0}, {rows, num_kv_heads_, head_dim_})};
+    }
+
+    const KvPage& raw_page(size_t page_idx) const {
+        return *pages_.at(page_idx);
+    }
+
+    std::pair<Array, Array> read_all(int count) const {
+        if (count <= 0) {
+            return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
+                    mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+        }
+        if (count > length_) {
+            throw std::out_of_range("global KV read exceeds length");
+        }
+        std::vector<Array> ks;
+        std::vector<Array> vs;
+        for (size_t i = 0; i < pages_.size(); ++i) {
+            const int take = page_valid_rows(i, count);
+            if (take <= 0) {
+                break;
+            }
+            auto [kp, vp] = read_page(i, take);
+            ks.push_back(std::move(kp));
+            vs.push_back(std::move(vp));
+        }
+        if (ks.size() == 1) {
+            return {ks[0], vs[0]};
+        }
+        return {mx::concatenate(ks, 0), mx::concatenate(vs, 0)};
+    }
+
+    void truncate(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("global KV rollback past current length");
+        }
+        length_ = new_length;
+    }
+
+    void reset() {
+        pages_.clear();
+        length_ = 0;
+    }
+
+private:
+    int num_kv_heads_ = 8;
+    int head_dim_ = 128;
+    int page_rows_ = kDefaultKvPageRows;
+    int max_rows_ = 1048576;
+    int length_ = 0;
+    std::vector<std::shared_ptr<KvPage>> pages_;
+};
+
+// Sliding-window KV ring buffer with physical capacity = window_size + slack
+// (default 1024 + 16 = 1040). The extra slack guarantees that speculative
+// verify writes up to slack rows never overwrite historical window slots, so
+// rollback is O(1) integer truncation without copying or corrupting history.
+class SwaRingKvCache {
+public:
+    SwaRingKvCache() = default;
+    SwaRingKvCache(int num_kv_heads, int head_dim, int window_size, int slack)
+        : num_kv_heads_(num_kv_heads),
+          head_dim_(head_dim),
+          window_size_(window_size),
+          slack_(slack),
+          ring_capacity_(window_size + slack) {}
+
+    int num_kv_heads() const { return num_kv_heads_; }
+    int head_dim() const { return head_dim_; }
+    int window_size() const { return window_size_; }
+    int slack() const { return slack_; }
+    int ring_capacity() const { return ring_capacity_; }
+    int length() const { return length_; }
+    bool allocated() const { return k_.has_value(); }
+
+    size_t allocated_bytes() const {
+        if (!k_.has_value()) {
+            return 0;
+        }
+        return k_->nbytes() + v_->nbytes();
+    }
+
+    void ensure_allocated() {
+        if (!k_.has_value()) {
+            k_.emplace(mx::zeros({ring_capacity_, num_kv_heads_, head_dim_}, mx::bfloat16));
+            v_.emplace(mx::zeros({ring_capacity_, num_kv_heads_, head_dim_}, mx::bfloat16));
+        }
+    }
+
+    // Append k, v of shape [count, num_kv_heads, head_dim] BF16 into ring slots
+    // [length % ring_capacity .. (length + count - 1) % ring_capacity].
+    void append(const Array& k, const Array& v) {
+        const int count = k.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        ensure_allocated();
+        Array k_bf16 = k.dtype() == mx::bfloat16 ? k : mx::astype(k, mx::bfloat16);
+        Array v_bf16 = v.dtype() == mx::bfloat16 ? v : mx::astype(v, mx::bfloat16);
+
+        // If count exceeds ring_capacity, only the trailing ring_capacity rows survive.
+        const int keep = std::min(count, ring_capacity_);
+        const int skip = count - keep;
+        int src_off = skip;
+        int dst_pos = length_ + skip;
+        int rem = keep;
+
+        while (rem > 0) {
+            const int slot = dst_pos % ring_capacity_;
+            const int take = std::min(rem, ring_capacity_ - slot);
+            Array k_part = mx::slice(k_bf16, {src_off, 0, 0},
+                                     {src_off + take, num_kv_heads_, head_dim_});
+            Array v_part = mx::slice(v_bf16, {src_off, 0, 0},
+                                     {src_off + take, num_kv_heads_, head_dim_});
+            *k_ = mx::slice_update(*k_, k_part, {slot, 0, 0},
+                                   {slot + take, num_kv_heads_, head_dim_});
+            *v_ = mx::slice_update(*v_, v_part, {slot, 0, 0},
+                                   {slot + take, num_kv_heads_, head_dim_});
+            src_off += take;
+            dst_pos += take;
+            rem -= take;
+        }
+        length_ += count;
+    }
+
+    const Array& raw_k() const { return k_.value(); }
+    const Array& raw_v() const { return v_.value(); }
+
+    void retain_roots(std::vector<Array>& out) const {
+        if (k_.has_value()) {
+            out.push_back(*k_);
+            out.push_back(*v_);
+        }
+    }
+
+    // Read the chronological window [max(0, total_len - window_size), total_len).
+    std::pair<Array, Array> read_window(int total_len) const {
+        if (total_len <= 0 || !k_.has_value()) {
+            return {mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16),
+                    mx::zeros({0, num_kv_heads_, head_dim_}, mx::bfloat16)};
+        }
+        if (total_len > length_) {
+            throw std::out_of_range("SWA ring read exceeds length");
+        }
+        const int start_pos = std::max(0, total_len - window_size_);
+        const int count = total_len - start_pos;
+        const int first_slot = start_pos % ring_capacity_;
+        if (first_slot + count <= ring_capacity_) {
+            return {mx::slice(*k_, {first_slot, 0, 0},
+                              {first_slot + count, num_kv_heads_, head_dim_}),
+                    mx::slice(*v_, {first_slot, 0, 0},
+                              {first_slot + count, num_kv_heads_, head_dim_})};
+        }
+        const int part1 = ring_capacity_ - first_slot;
+        const int part2 = count - part1;
+        Array k1 = mx::slice(*k_, {first_slot, 0, 0}, {ring_capacity_, num_kv_heads_, head_dim_});
+        Array k2 = mx::slice(*k_, {0, 0, 0}, {part2, num_kv_heads_, head_dim_});
+        Array v1 = mx::slice(*v_, {first_slot, 0, 0}, {ring_capacity_, num_kv_heads_, head_dim_});
+        Array v2 = mx::slice(*v_, {0, 0, 0}, {part2, num_kv_heads_, head_dim_});
+        return {mx::concatenate({k1, k2}, 0), mx::concatenate({v1, v2}, 0)};
+    }
+
+    void truncate(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("SWA ring rollback past current length");
+        }
+        const int rewound = length_ - new_length;
+        if (length_ > ring_capacity_ && rewound > slack_) {
+            throw std::logic_error("SWA ring rollback exceeds slack capacity");
+        }
+        length_ = new_length;
+    }
+
+    void reset() {
+        k_.reset();
+        v_.reset();
+        length_ = 0;
+    }
+
+private:
+    int num_kv_heads_ = 8;
+    int head_dim_ = 128;
+    int window_size_ = kDefaultSwaWindow;
+    int slack_ = kDefaultSwaRingSlack;
+    int ring_capacity_ = kDefaultSwaRingCapacity;
+    int length_ = 0;
+    std::optional<Array> k_;
+    std::optional<Array> v_;
+};
+
+// Causal short-convolution state for one logical visit (4 streams x 3 tokens).
+struct SconvLayerState {
+    Array k_conv;     // [3, kv_dim] BF16
+    Array v_conv;     // [3, kv_dim] BF16
+    Array attn_conv;  // [3, hidden_size] BF16
+    Array mlp_conv;   // [3, hidden_size] BF16
+
+    SconvLayerState()
+        : k_conv(Array(0.0f)),
+          v_conv(Array(0.0f)),
+          attn_conv(Array(0.0f)),
+          mlp_conv(Array(0.0f)) {}
+
+    SconvLayerState(int kv_dim, int hidden_size, int history_len)
+        : k_conv(mx::zeros({history_len, kv_dim}, mx::bfloat16)),
+          v_conv(mx::zeros({history_len, kv_dim}, mx::bfloat16)),
+          attn_conv(mx::zeros({history_len, hidden_size}, mx::bfloat16)),
+          mlp_conv(mx::zeros({history_len, hidden_size}, mx::bfloat16)) {}
+
+    void collect_roots(std::vector<Array>& out) const {
+        out.push_back(k_conv);
+        out.push_back(v_conv);
+        out.push_back(attn_conv);
+        out.push_back(mlp_conv);
+    }
+
+    size_t allocated_bytes() const {
+        return k_conv.nbytes() + v_conv.nbytes() + attn_conv.nbytes() + mlp_conv.nbytes();
+    }
+};
+
+// Hybrid KV slot wrapping either a paged global pool or a 1040-slot SWA ring.
+struct HybridKvSlot {
+    bool is_global = false;
+    PagedKvPool global_pool;
+    SwaRingKvCache swa_ring;
+
+    int length() const {
+        return is_global ? global_pool.length() : swa_ring.length();
+    }
+
+    void append(const Array& k, const Array& v) {
+        if (is_global) {
+            global_pool.append(k, v);
+        } else {
+            swa_ring.append(k, v);
+        }
+    }
+
+    void truncate(int new_length) {
+        if (is_global) {
+            global_pool.truncate(new_length);
+        } else {
+            swa_ring.truncate(new_length);
+        }
+    }
+
+    void retain_roots(int start, std::vector<Array>& out) const {
+        if (is_global) {
+            global_pool.retain_append_roots(start, out);
+        } else {
+            swa_ring.retain_roots(out);
+        }
+    }
+
+    size_t allocated_bytes() const {
+        return is_global ? global_pool.allocated_bytes() : swa_ring.allocated_bytes();
+    }
+
+    void reset() {
+        if (is_global) {
+            global_pool.reset();
+        } else {
+            swa_ring.reset();
+        }
+    }
+};
+
+// Zero-copy rollback snapshot for Inkling2Session.
+// Speculation records lengths. Turn savepoints also retain the sliding-window arrays.
+// SConv states store functional Array handles (0 bytes copied).
+struct StepMark {
+    int position = 0;
+    std::vector<int> kv_lengths;
+    std::vector<SconvLayerState> sconv_states;
+    std::vector<int> mtp_kv_lengths;
+    std::vector<SwaRingKvCache> swa_rings;
+    std::vector<SwaRingKvCache> mtp_swa_rings;
+    std::vector<Array> last_target_hiddens;
+    bool has_last_target_hiddens = false;
+};
+
+// Mutable inference session for one Inkling-2 sequence.
+class Inkling2Session {
+public:
+    explicit Inkling2Session(const Inkling2Config& config) : config_(config) {
+        config_.validate();
+        reset();
+    }
+
+    const Inkling2Config& config() const { return config_; }
+    int position() const { return position_; }
+    void set_position(int pos) { position_ = pos; }
+
+    HybridKvSlot& kv_slot(int cache_id) {
+        return kv_slots_.at(static_cast<size_t>(cache_id));
+    }
+
+    const HybridKvSlot& kv_slot(int cache_id) const {
+        return kv_slots_.at(static_cast<size_t>(cache_id));
+    }
+
+    SconvLayerState& sconv_state(int cache_id) {
+        return sconv_states_.at(static_cast<size_t>(cache_id));
+    }
+
+    const SconvLayerState& sconv_state(int cache_id) const {
+        return sconv_states_.at(static_cast<size_t>(cache_id));
+    }
+
+    HybridKvSlot& mtp_kv(int mtp_layer) {
+        return mtp_kv_slots_.at(static_cast<size_t>(mtp_layer));
+    }
+
+    const HybridKvSlot& mtp_kv(int mtp_layer) const {
+        return mtp_kv_slots_.at(static_cast<size_t>(mtp_layer));
+    }
+
+    bool has_last_target_hiddens() const { return has_last_target_hiddens_; }
+    const std::vector<Array>& last_target_hiddens() const { return last_target_hiddens_; }
+
+    void set_last_target_hiddens(std::vector<Array> hiddens) {
+        last_target_hiddens_ = std::move(hiddens);
+        has_last_target_hiddens_ = !last_target_hiddens_.empty();
+    }
+
+    size_t state_bytes() const {
+        size_t total = 0;
+        for (const auto& kv : kv_slots_) {
+            total += kv.allocated_bytes();
+        }
+        for (const auto& sc : sconv_states_) {
+            total += sc.allocated_bytes();
+        }
+        for (const auto& mkv : mtp_kv_slots_) {
+            total += mkv.allocated_bytes();
+        }
+        return total;
+    }
+
+    void collect_state_roots(std::vector<Array>& out) const {
+        for (const auto& sc : sconv_states_) {
+            sc.collect_roots(out);
+        }
+        for (const auto& kv : kv_slots_) {
+            if (!kv.is_global) {
+                kv.swa_ring.retain_roots(out);
+            }
+        }
+        for (const auto& mkv : mtp_kv_slots_) {
+            if (!mkv.is_global) {
+                mkv.swa_ring.retain_roots(out);
+            }
+        }
+        for (const auto& h : last_target_hiddens_) {
+            out.push_back(h);
+        }
+    }
+
+    StepMark capture_step_mark(bool retain_rings = false) const {
+        StepMark mark;
+        mark.position = position_;
+        mark.kv_lengths.reserve(kv_slots_.size());
+        for (const auto& kv : kv_slots_) {
+            mark.kv_lengths.push_back(kv.length());
+            if (retain_rings && !kv.is_global) mark.swa_rings.push_back(kv.swa_ring);
+        }
+        mark.sconv_states = sconv_states_;
+        mark.mtp_kv_lengths.reserve(mtp_kv_slots_.size());
+        for (const auto& mkv : mtp_kv_slots_) {
+            mark.mtp_kv_lengths.push_back(mkv.length());
+            if (retain_rings && !mkv.is_global) mark.mtp_swa_rings.push_back(mkv.swa_ring);
+        }
+        mark.last_target_hiddens = last_target_hiddens_;
+        mark.has_last_target_hiddens = has_last_target_hiddens_;
+        return mark;
+    }
+
+    void restore_step_mark(const StepMark& mark) {
+        if (mark.kv_lengths.size() != kv_slots_.size() ||
+            mark.sconv_states.size() != sconv_states_.size() ||
+            mark.mtp_kv_lengths.size() != mtp_kv_slots_.size()) {
+            throw std::logic_error("StepMark shape mismatch with Inkling2Session");
+        }
+        position_ = mark.position;
+        const auto restore = [](auto& slots, const auto& lengths, const auto& rings) {
+            size_t ring = 0;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                if (!slots[i].is_global && !rings.empty()) {
+                    slots[i].swa_ring = rings.at(ring++);
+                } else {
+                    slots[i].truncate(lengths[i]);
+                }
+            }
+        };
+        restore(kv_slots_, mark.kv_lengths, mark.swa_rings);
+        sconv_states_ = mark.sconv_states;
+        restore(mtp_kv_slots_, mark.mtp_kv_lengths, mark.mtp_swa_rings);
+        last_target_hiddens_ = mark.last_target_hiddens;
+        has_last_target_hiddens_ = mark.has_last_target_hiddens;
+    }
+
+    // Nested SQL-style savepoint stack (depth <= 2) matching SessionTransaction.
+    uint64_t savepoint() {
+        if (savepoints_.size() >= kMaxSavepointDepth) {
+            throw std::logic_error("Inkling2Session transactions nest at most two levels");
+        }
+        const uint64_t id = ++next_savepoint_id_;
+        savepoints_.push_back({id, capture_step_mark(true)});
+        return id;
+    }
+
+    void rollback(uint64_t id) {
+        const size_t idx = find_savepoint(id);
+        savepoints_.resize(idx + 1);
+        restore_step_mark(savepoints_[idx].mark);
+    }
+
+    void commit(uint64_t id) {
+        const size_t idx = find_savepoint(id);
+        savepoints_.resize(idx);
+    }
+
+    size_t savepoint_depth() const { return savepoints_.size(); }
+
+    void reset() {
+        position_ = 0;
+        has_last_target_hiddens_ = false;
+        last_target_hiddens_.clear();
+        savepoints_.clear();
+
+        const int visits = config_.num_visits();
+        kv_slots_.clear();
+        kv_slots_.resize(static_cast<size_t>(visits));
+        for (int cid = 0; cid < visits; ++cid) {
+            auto& slot = kv_slots_[static_cast<size_t>(cid)];
+            slot.is_global = config_.is_global_cache_slot(cid);
+            if (slot.is_global) {
+                slot.global_pool = PagedKvPool(
+                    config_.num_key_value_heads, config_.head_dim,
+                    config_.kv_page_rows, config_.max_position_embeddings);
+            } else {
+                slot.swa_ring = SwaRingKvCache(
+                    config_.num_key_value_heads, config_.head_dim,
+                    config_.sliding_window_size, config_.swa_ring_slack);
+            }
+        }
+
+        sconv_states_.clear();
+        sconv_states_.reserve(static_cast<size_t>(visits));
+        for (int cid = 0; cid < visits; ++cid) {
+            sconv_states_.emplace_back(
+                config_.kv_dim(), config_.hidden_size, config_.conv_history_len());
+        }
+
+        mtp_kv_slots_.clear();
+        if (config_.has_mtp) {
+            mtp_kv_slots_.resize(static_cast<size_t>(config_.mtp_num_layers));
+            for (int l = 0; l < config_.mtp_num_layers; ++l) {
+                auto& slot = mtp_kv_slots_[static_cast<size_t>(l)];
+                slot.is_global = config_.is_mtp_global_layer(l);
+                if (slot.is_global) {
+                    slot.global_pool = PagedKvPool(
+                        config_.num_key_value_heads, config_.head_dim,
+                        config_.kv_page_rows, config_.max_position_embeddings);
+                } else {
+                    slot.swa_ring = SwaRingKvCache(
+                        config_.num_key_value_heads, config_.head_dim,
+                        config_.sliding_window_size, config_.swa_ring_slack);
+                }
+            }
+        }
+    }
+
+private:
+    struct SavepointFrame {
+        uint64_t id = 0;
+        StepMark mark;
+    };
+
+    size_t find_savepoint(uint64_t id) const {
+        for (size_t i = 0; i < savepoints_.size(); ++i) {
+            if (savepoints_[i].id == id) {
+                return i;
+            }
+        }
+        throw std::invalid_argument("unknown or released Inkling2Session savepoint");
+    }
+
+    Inkling2Config config_;
+    int position_ = 0;
+    bool has_last_target_hiddens_ = false;
+    std::vector<Array> last_target_hiddens_;
+    std::vector<HybridKvSlot> kv_slots_;
+    std::vector<SconvLayerState> sconv_states_;
+    std::vector<HybridKvSlot> mtp_kv_slots_;
+    std::vector<SavepointFrame> savepoints_;
+    uint64_t next_savepoint_id_ = 0;
+};
+
+}  // namespace vf::inkling2

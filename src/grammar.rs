@@ -34,7 +34,7 @@ use std::{
 use rayon::prelude::*;
 use serde_json::Value;
 
-use crate::dialect::{Dialect, DialectKind, ToolDef};
+use crate::dialect::{Dialect, DialectKind, ToolDef, inkling2_call_head};
 
 const MAX_WS: u8 = 16;
 const MAX_DEPTH: usize = 32;
@@ -821,6 +821,7 @@ struct WireTool {
     name: Vec<u8>,
     params: Vec<(Vec<u8>, u32, bool)>,
     required: u64,
+    inkling2: Option<(Vec<u8>, u32)>,
 }
 
 const QWEN_HEAD: &[u8] = b"\n<function=";
@@ -900,6 +901,13 @@ pub enum GrammarState {
     BAfterLt,
     BAfterEnd { pos: u8 },
     After { ws: u8 },
+    Inkling2Start,
+    Inkling2Header { name: Vec<u8>, allow_reasoning: bool },
+    Inkling2Reasoning,
+    Inkling2CallHead { tool: u16, pos: usize },
+    Inkling2Json { stack: Vec<Frame>, call: bool, trailing: u8 },
+    Inkling2CallEnd,
+    Inkling2After,
     Dead,
 }
 
@@ -909,6 +917,7 @@ pub struct Grammar {
     root: u32,
     tool_mode: Option<(Dialect, Vec<WireTool>, bool)>,
     starts_in_reasoning: bool,
+    inkling2: Option<Dialect>,
     vocab: Arc<Vocabulary>,
     stop: Vec<u32>,
     cache: Mutex<HashMap<GrammarState, Arc<TokenMask>>>,
@@ -935,6 +944,7 @@ impl Grammar {
             root: ANY_OBJECT,
             tool_mode: None,
             starts_in_reasoning: false,
+            inkling2: dialect.filter(|dialect| dialect.kind == DialectKind::Inkling2).cloned(),
             vocab,
             stop: stop.to_vec(),
             cache: Mutex::new(HashMap::new()),
@@ -953,6 +963,9 @@ impl Grammar {
                 let dialect = dialect.ok_or_else(|| error("tool grammars need a dialect"))?.clone();
                 if tools.is_empty() {
                     return Err(error("strict tool calling needs at least one tool"));
+                }
+                if dialect.kind == DialectKind::Inkling2 && tools.len() > u16::MAX as usize {
+                    return Err(error("too many Inkling 2 tools"));
                 }
                 let mut wire = Vec::new();
                 for tool in tools {
@@ -994,7 +1007,13 @@ impl Grammar {
                         }
                         params.push((name.as_bytes().to_vec(), node, schemas.is_string(node)));
                     }
-                    wire.push(WireTool { name: tool.name.as_bytes().to_vec(), params, required: mask });
+                    let inkling2 = (dialect.kind == DialectKind::Inkling2).then(|| {
+                        let props = names.iter().zip(&params)
+                            .map(|(name, (_, node, _))| (json_body(name), *node)).collect();
+                        let node = schemas.push(Node::Object { props, required: mask, additional: None });
+                        (inkling2_call_head(&tool.name).into_bytes(), node)
+                    });
+                    wire.push(WireTool { name: tool.name.as_bytes().to_vec(), params, required: mask, inkling2 });
                 }
                 grammar.tool_mode = Some((dialect, wire, *parallel));
                 grammar.starts_in_reasoning = *starts_in_reasoning;
@@ -1009,6 +1028,9 @@ impl Grammar {
     }
 
     pub fn start(&self) -> GrammarState {
+        if self.inkling2.is_some() {
+            return GrammarState::Inkling2Start;
+        }
         match &self.tool_mode {
             None => GrammarState::Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], trailing: 0 },
             Some((dialect, _, _)) if self.starts_in_reasoning => {
@@ -1027,7 +1049,7 @@ impl Grammar {
     pub fn accepting(&self, state: &GrammarState) -> bool {
         match state {
             GrammarState::Json { stack, .. } => stack.is_empty(),
-            GrammarState::After { .. } => true,
+            GrammarState::After { .. } | GrammarState::Inkling2After => true,
             _ => false,
         }
     }
@@ -1045,6 +1067,7 @@ impl Grammar {
             DialectKind::Glm53 => GrammarState::GName { buf: Vec::new() },
             DialectKind::Bailing => GrammarState::BName { buf: Vec::new() },
             DialectKind::DeepSeek41 => GrammarState::DCallsHead { pos: 0 },
+            DialectKind::Inkling2 => unreachable!("Inkling 2 tool name precedes its content token"),
             DialectKind::Qwen4 | DialectKind::Qwen38 => GrammarState::QHead { pos: 0 },
         }
     }
@@ -1084,6 +1107,9 @@ impl Grammar {
 
     /// Transition on a control-token or stop ID.
     pub fn step_special(&self, state: &GrammarState, id: u32) -> Option<GrammarState> {
+        if let Some(dialect) = &self.inkling2 {
+            return self.inkling2_special(state, id, dialect);
+        }
         let is_stop = self.stop.contains(&id);
         let Some((dialect, tools, parallel)) = &self.tool_mode else {
             return match state {
@@ -1163,11 +1189,41 @@ impl Grammar {
         }
     }
 
+    fn inkling2_special(&self, state: &GrammarState, id: u32, dialect: &Dialect) -> Option<GrammarState> {
+        use GrammarState as S;
+
+        let ids = &dialect.ids;
+        let extra = dialect.inkling2_ids();
+        let header = |allow_reasoning| S::Inkling2Header { name: Vec::new(), allow_reasoning };
+        match state {
+            S::Inkling2Start if Some(id) == ids.role_assistant => Some(header(true)),
+            S::Inkling2Header { name, allow_reasoning: true } if name.is_empty() && id == ids.think_open => {
+                Some(S::Inkling2Reasoning)
+            }
+            S::Inkling2Reasoning if id == ids.think_close => Some(S::Inkling2Start),
+            S::Inkling2Header { name, .. } if name.is_empty() && id == extra.text && self.tool_mode.is_none() => {
+                Some(S::Inkling2Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], call: false, trailing: 0 })
+            }
+            S::Inkling2Header { name, .. } if id == ids.tool_open => {
+                let (_, tools, _) = self.tool_mode.as_ref()?;
+                let tool = tools.iter().position(|tool| tool.name == *name)? as u16;
+                Some(S::Inkling2CallHead { tool, pos: 0 })
+            }
+            S::Inkling2Json { stack, call: false, .. }
+                if id == ids.think_close && self.schemas.can_end(stack) => Some(S::Inkling2After),
+            S::Inkling2CallEnd if id == ids.tool_close => Some(S::Inkling2After),
+            S::Inkling2After if self.stop.contains(&id) || id == extra.eos => Some(S::Dead),
+            S::Inkling2After if Some(id) == ids.role_assistant
+                && self.tool_mode.as_ref().is_some_and(|(_, _, parallel)| *parallel) => Some(header(false)),
+            _ => None,
+        }
+    }
+
     /// Transition on one byte of an ordinary token.
     pub fn step_byte(&self, state: &GrammarState, b: u8) -> Option<GrammarState> {
         use GrammarState as S;
         match state {
-            S::Dead => None,
+            S::Dead | S::Inkling2Start | S::Inkling2CallEnd | S::Inkling2After => None,
             S::Json { stack, trailing } => {
                 let mut stack = stack.clone();
                 if stack.is_empty() {
@@ -1177,6 +1233,36 @@ impl Grammar {
                     Fed::Ok => Some(S::Json { stack, trailing: 0 }),
                     Fed::Replay => (ws(b) && *trailing < MAX_WS).then(|| S::Json { stack, trailing: 1 }),
                     Fed::Reject => None,
+                }
+            }
+            S::Inkling2Header { name, allow_reasoning } => {
+                let (_, tools, _) = self.tool_mode.as_ref()?;
+                let mut name = name.clone();
+                name.push(b);
+                tools.iter().any(|tool| tool.name.starts_with(&name))
+                    .then_some(S::Inkling2Header { name, allow_reasoning: *allow_reasoning })
+            }
+            S::Inkling2Reasoning => Some(S::Inkling2Reasoning),
+            S::Inkling2CallHead { tool, pos } => {
+                let (head, node) = self.tools()[*tool as usize].inkling2.as_ref().expect("Inkling 2 tool");
+                if head[*pos] != b {
+                    return None;
+                }
+                if *pos + 1 == head.len() {
+                    Some(S::Inkling2Json { stack: vec![Frame::Value { node: *node, ws: 0 }], call: true, trailing: 0 })
+                } else {
+                    Some(S::Inkling2CallHead { tool: *tool, pos: pos + 1 })
+                }
+            }
+            S::Inkling2Json { stack, call, trailing } => {
+                let mut stack = stack.clone();
+                match self.schemas.feed(&mut stack, b) {
+                    Fed::Ok => Some(S::Inkling2Json { stack, call: *call, trailing: 0 }),
+                    Fed::Replay if *call && b == b'}' => Some(S::Inkling2CallEnd),
+                    Fed::Replay if ws(b) && *trailing < MAX_WS => {
+                        Some(S::Inkling2Json { stack, call: *call, trailing: trailing + 1 })
+                    }
+                    _ => None,
                 }
             }
             S::Reasoning => Some(S::Reasoning),
@@ -1671,7 +1757,7 @@ impl Grammar {
     /// Free-text class of a state: tokens of this class are allowed without simulation.
     fn fast_class(&self, state: &GrammarState) -> Option<u8> {
         match state {
-            GrammarState::Reasoning => Some(0),
+            GrammarState::Reasoning | GrammarState::Inkling2Reasoning => Some(0),
             GrammarState::DReason { pos: 0 } => Some(FLAG_NO_LT),
             GrammarState::BReason { buf } if buf.is_empty() => Some(FLAG_NO_LT),
             GrammarState::GStr { utf8: 0, .. } => Some(FLAG_UTF8),
@@ -1679,6 +1765,7 @@ impl Grammar {
             GrammarState::DStr { k: 0, utf8: 0, .. }
             | GrammarState::BStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
             GrammarState::Json { stack, .. }
+            | GrammarState::Inkling2Json { stack, .. }
             | GrammarState::QJson { stack, .. }
             | GrammarState::GJson { stack, .. }
             | GrammarState::DJson { stack, .. }

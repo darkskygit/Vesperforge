@@ -117,11 +117,7 @@ struct ChatCodec<'a>(&'a tokenizer::Chat);
 
 impl Codec for ChatCodec<'_> {
     fn encode_text(&self, text: &str) -> Vec<u32> {
-        self.0
-            .tokenizer
-            .encode(text, false)
-            .map(|ids| ids.get_ids().to_vec())
-            .unwrap_or_default()
+        self.0.encode_dialect_text(text).unwrap_or_default()
     }
 
     fn decode(&self, ids: &[u32]) -> String {
@@ -241,6 +237,8 @@ pub struct NativeText {
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
     deepseek41_dspark: bool,
     bailing: bool,
+    inkling2_mtp: Option<bool>,
+    inkling2_plain_lane_memory: Option<(u64, u64)>,
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
@@ -303,6 +301,16 @@ impl NativeText {
         metal_cap_bytes: Option<u64>,
         lanes: usize,
     ) -> Result<Self> {
+        Self::load_with_host(config, policy_cap_bytes, metal_cap_bytes, lanes, vesperforge::bench_memory::wired_limits)
+    }
+
+    fn load_with_host(
+        config: TextModelConfig,
+        policy_cap_bytes: Option<u64>,
+        metal_cap_bytes: Option<u64>,
+        lanes: usize,
+        hardware_limits: impl Fn() -> Option<[u64; 4]>,
+    ) -> Result<Self> {
         if config.id.is_empty()
             || config.lane_base_bytes == 0
             || config.lane_bytes_per_token == 0
@@ -344,16 +352,23 @@ impl NativeText {
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .ok_or_else(unavailable)?,
         };
-        let max_position_embeddings = raw["text_config"]["max_position_embeddings"]
-            .as_u64()
-            .or_else(|| raw["max_position_embeddings"].as_u64())
-            .filter(|&n| n > 0)
-            .ok_or_else(unavailable)?;
-        let vocab_size = raw["text_config"]["vocab_size"]
-            .as_u64()
-            .or_else(|| raw["vocab_size"].as_u64())
-            .filter(|&n| n > 0)
-            .unwrap_or(262_144) as usize;
+        let inkling2 = if vesperforge::inkling2_loader::Inkling2Config::recognizes(&raw) {
+            Some(vesperforge::inkling2_loader::Inkling2Manifest::inspect(&checkpoint)
+                .map_err(|err| Fault::new("invalid_config", &err))?)
+        } else {
+            None
+        };
+        let (max_position_embeddings, vocab_size) = if let Some(manifest) = &inkling2 {
+            (manifest.config.text_config.model_max_length as u64, manifest.config.text_config.unpadded_vocab_size)
+        } else {
+            let context = raw["text_config"]["max_position_embeddings"]
+                .as_u64().or_else(|| raw["max_position_embeddings"].as_u64())
+                .filter(|&n| n > 0).ok_or_else(unavailable)?;
+            let vocab = raw["text_config"]["vocab_size"]
+                .as_u64().or_else(|| raw["vocab_size"].as_u64())
+                .filter(|&n| n > 0).unwrap_or(262_144) as usize;
+            (context, vocab)
+        };
         let chat = match &gguf {
             Some(gguf) => tokenizer::Chat::from_gguf(&checkpoint, gguf),
             None => tokenizer::Chat::load(&checkpoint),
@@ -384,6 +399,16 @@ impl NativeText {
             },
             &EnvKnobs::from_env(),
         );
+        if inkling2.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Inkling2) {
+            return Err(Fault::new("invalid_config", "Inkling 2 tokenizer lacks its chat control tokens"));
+        }
+        let inkling2_budget = inkling2.as_ref().map(|manifest| {
+            let limits = hardware_limits().ok_or_else(unavailable)?;
+            let cap = policy_cap_bytes.into_iter().chain(metal_cap_bytes).min();
+            load_policy::inkling2_preflight(manifest, lanes.clamp(1, text_engine::MAX_BATCH),
+                matches!(policy.load, load_policy::ModelLoad::Mtp), limits, cap)
+                .map_err(|err| Fault::new("invalid_config", &err.to_string()))
+        }).transpose()?;
         let bailing = if vesperforge::bailing_loader::BailingConfig::recognizes(&raw) {
             let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
                 &checkpoint, matches!(policy.load, load_policy::ModelLoad::Mtp),
@@ -398,7 +423,7 @@ impl NativeText {
             let floor = manifest.resident_bytes().saturating_add(base.saturating_mul(streams as u64));
             if policy_cap_bytes.is_some_and(|cap| floor > cap)
                 || metal_cap_bytes.is_some_and(|cap| floor > cap)
-                || vesperforge::bench_memory::wired_limits().is_none_or(|limits|
+                || hardware_limits().is_none_or(|limits|
                     !load_policy::bailing_wired_fits_host(floor, limits))
             {
                 return Err(Fault::new("invalid_config", "Bailing checkpoint exceeds available unified memory"));
@@ -418,7 +443,7 @@ impl NativeText {
             })?;
             load_policy::select_deepseek41_dspark(
                 &mut manifest,
-                vesperforge::bench_memory::wired_limits(),
+                hardware_limits(),
                 lanes.clamp(1, text_engine::MAX_BATCH),
                 policy_cap_bytes,
                 metal_cap_bytes,
@@ -427,7 +452,9 @@ impl NativeText {
         } else {
             None
         };
-        let checkpoint_bytes = if let Some(manifest) = &bailing {
+        let checkpoint_bytes = if let Some(budget) = inkling2_budget {
+            budget.resident_bytes
+        } else if let Some(manifest) = &bailing {
             manifest.resident_bytes()
         } else if let Some(manifest) = &deepseek {
             manifest.device_projection_bytes(false, false, 0)
@@ -472,7 +499,7 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() {
+        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() || inkling2.is_some() {
             0
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
@@ -490,6 +517,16 @@ impl NativeText {
                 &manifest.config, manifest.has_mtp_weights(), load_policy::bailing_kv_q8(),
             ),
         );
+        let (lane_base_bytes, lane_bytes_per_token) = if let Some((manifest, budget)) = inkling2.as_ref().zip(inkling2_budget) {
+            load_policy::inkling2_lane_memory(manifest, budget.with_mtp)
+                .map_err(|err| Fault::new("invalid_config", &err.to_string()))?
+        } else {
+            (lane_base_bytes, lane_bytes_per_token)
+        };
+        let inkling2_plain_lane_memory = inkling2.as_ref().map(|manifest| {
+            load_policy::inkling2_lane_memory(manifest, false)
+                .map_err(|err| Fault::new("invalid_config", &err.to_string()))
+        }).transpose()?;
         let host_cache_bytes = deepseek.as_ref().map_or(0, load_policy::deepseek41_engram_cache_bytes);
         Ok(Self {
             checkpoint,
@@ -507,6 +544,8 @@ impl NativeText {
             deepseek41_lane_memory,
             deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             bailing: bailing.is_some(),
+            inkling2_mtp: inkling2_budget.map(|budget| budget.with_mtp),
+            inkling2_plain_lane_memory,
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
@@ -536,8 +575,8 @@ impl NativeText {
     }
 
     pub fn startup_preflight_memory(&self) -> Memory {
-        if self.bailing {
-            // The Bailing loader checks live headroom and gives IOGPU time to unpin.
+        if self.bailing || self.inkling2_mtp.is_some() {
+            // The family-specific loader checks live host and device headroom.
             // The coordinator still reconciles the loaded footprint before serving.
             return Memory::default();
         }
@@ -585,7 +624,7 @@ impl NativeText {
         });
         let cache_limit = cache_limit.or(policy.cache_limit_bytes);
         let mut previous = 0;
-        if (!checkpoint.bailing && wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) }))
+        if (!checkpoint.bailing && !checkpoint.inkling2 && wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) }))
             || cache_limit.is_some_and(|limit| load_policy::exchange_cache_limit(limit).is_err())
         {
             return Err(Fault::new(
@@ -595,7 +634,11 @@ impl NativeText {
         }
         let mut load = policy.load;
         let model = loop {
-            let result = if checkpoint.bailing {
+            let result = if checkpoint.inkling2 {
+                vesperforge::text::TextModel::load_inkling2_for_context(
+                    &self.checkpoint, streams, self.inkling2_mtp == Some(true), 0, wired_limit,
+                )
+            } else if checkpoint.bailing {
                 vesperforge::text::TextModel::load_bailing_for_context(
                     &self.checkpoint, streams, matches!(load, load_policy::ModelLoad::Mtp), 0, wired_limit,
                 )
@@ -609,7 +652,7 @@ impl NativeText {
             };
             match result {
                 Ok(model) => break model,
-                Err(error) => match if deepseek41 || checkpoint.bailing { None } else { load.degrade() } {
+                Err(error) => match if deepseek41 || checkpoint.bailing || checkpoint.inkling2 { None } else { load.degrade() } {
                     Some(next) => {
                         eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
                         load = next;
@@ -632,12 +675,18 @@ impl NativeText {
         {
             return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
         }
+        if checkpoint.inkling2 && (resident > self.checkpoint_bytes
+            || model.max_context() as u64 != self.model.max_position_embeddings
+            || model.vocab_size() != self.vocab_size)
+        {
+            return Err(Fault::new("invalid_config", "Inkling 2 checkpoint changed during startup"));
+        }
         let _ = self.loaded_resident.set(Memory {
             wired: resident,
             peak: resident.saturating_add(self.host_cache_bytes),
         });
         // Snapshots name the weights by the files this model loaded, never by the paths.
-        if !checkpoint.bailing {
+        if !checkpoint.bailing && !checkpoint.inkling2 {
             model.fingerprint_source_weights(self.digest_cache.as_deref()).map_err(|error| {
                 eprintln!("Checkpoint weights changed during startup: {error}");
                 unavailable()
@@ -896,6 +945,20 @@ fn reasoning_enabled(reasoning: &Value) -> bool {
     reasoning["summary"].is_string()
 }
 
+fn render_dialect_prompt(
+    dialect: &Dialect,
+    history: &[HistoryItem],
+    tools: Vec<dialect::ToolDef>,
+    reasoning: &Value,
+    codec: &dyn Codec,
+) -> Result<dialect::PromptPlan> {
+    let options = RenderOptions { tools, thinking: reasoning_enabled(reasoning), ..RenderOptions::default() };
+    let effort = reasoning["effort"].as_str()
+        .filter(|&effort| dialect.kind == DialectKind::Inkling2 || effort != "off");
+    dialect.assemble_with_effort(history, &options, effort, codec)
+        .map_err(|err| crate::text_api::invalid(&err.to_string()))
+}
+
 impl TextEngineBackend for NativeText {
     fn models(&self) -> Vec<Model> {
         vec![self.model.clone()]
@@ -908,7 +971,6 @@ impl TextEngineBackend for NativeText {
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
             resolve_tool_choice(parsed_tools, &request.tool_choice)?;
-        let thinking = reasoning_enabled(&request.reasoning);
 
         let (ids, starts_in_reasoning, reasoning_prefix) =
             if let Some(dialect) = &self.dialect {
@@ -921,17 +983,7 @@ impl TextEngineBackend for NativeText {
                     items.push(HistoryItem::Assistant(stored_turn_assistant(turn)?));
                 }
                 append_history_items(&request.input, &mut items)?;
-                let options = RenderOptions {
-                    tools: tools.clone(),
-                    thinking,
-                    ..RenderOptions::default()
-                };
-                let plan = dialect
-                    .assemble_with_effort(
-                        &items, &options, request.reasoning["effort"].as_str().filter(|&effort| effort != "off"),
-                        &ChatCodec(&self.chat),
-                    )
-                    .map_err(|e| crate::text_api::invalid(e.to_string()))?;
+                let plan = render_dialect_prompt(dialect, &items, tools.clone(), &request.reasoning, &ChatCodec(&self.chat))?;
                 (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix)
             } else {
                 if tools_enabled {
@@ -1021,9 +1073,12 @@ impl TextEngineBackend for NativeText {
             })
         });
 
+        let (lane_base_bytes, lane_bytes_per_token) = self.inkling2_plain_lane_memory
+            .filter(|_| !layout.mtp_loaded())
+            .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token));
         let budget = LaneBudget {
-            base: self.lane_base_bytes,
-            per_token: self.lane_bytes_per_token,
+            base: lane_base_bytes,
+            per_token: lane_bytes_per_token,
             step_tokens: self.lane_reserve_tokens,
             max_tokens: size,
             deepseek41: self.deepseek41_lane_memory,
@@ -1035,7 +1090,8 @@ impl TextEngineBackend for NativeText {
             size as usize,
             width,
         );
-        let mtp = text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
+            && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
         // A changed checkpoint is an error here, never a snapshot miss.
         streaming.verify().map_err(|error| weights_changed(&error))?;
         let snapshots = layout
@@ -1920,6 +1976,62 @@ pub fn host_available_bytes() -> u64 {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/inkling2.rs"]
+mod inkling2_fixture;
+
+#[cfg(test)]
+#[test]
+fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
+    let fixture = inkling2_fixture::session_fixture();
+    let config = || TextModelConfig {
+        id: "inkling2-test".into(),
+        checkpoint: fixture.0.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    };
+    let gib = 1u64 << 30;
+    let limits = || Some([64 * gib, 56 * gib, 1, 0]);
+    let native = NativeText::load_with_host(config(), None, None, 4, limits).unwrap();
+    assert_eq!(native.models()[0].max_position_embeddings, 1048576);
+    assert_eq!(native.vocab_size, 200058);
+    assert_eq!(native.dialect.as_ref().unwrap().kind, DialectKind::Inkling2);
+    assert_eq!(native.startup_preflight_memory().wired, 0);
+    assert!(native.minimum_resident_memory().wired > 17 * gib);
+    assert!(native.lane_base_bytes > (162 << 20));
+    let draft = load_policy::inkling2_mtp_enabled();
+    assert_eq!(native.inkling2_mtp, Some(draft));
+    assert_eq!(native.lane_bytes_per_token, if draft { 9 * 4096 } else { 8 * 4096 });
+    assert!(NativeText::load_with_host(config(), Some(16 * gib), None, 1, limits).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn native_inkling2_reasoning_controls_prompt_effort() {
+    let fixture = inkling2_fixture::session_fixture();
+    let chat = tokenizer::Chat::load(&fixture.0).unwrap();
+    let kind = DialectKind::Inkling2;
+    let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids()).unwrap();
+    let dialect = Dialect::new(kind, ids).unwrap();
+    let codec = ChatCodec(&chat);
+    let items = [HistoryItem::User("test".into())];
+    for (reasoning, expected) in [
+        (Value::Null, "0"),
+        (json!(false), "0"),
+        (json!({"effort": "off"}), "0"),
+        (json!(true), "0.9"),
+        (json!({"effort": "high"}), "0.9"),
+    ] {
+        let prompt = render_dialect_prompt(&dialect, &items, vec![], &reasoning, &codec).unwrap();
+        let text = codec.decode(&prompt.ids);
+        assert!(text.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{reasoning}: {text}");
     }
 }
 

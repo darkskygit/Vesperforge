@@ -276,7 +276,7 @@ struct ChatCodec<'a>(&'a Chat);
 
 impl Codec for ChatCodec<'_> {
     fn encode_text(&self, text: &str) -> Vec<u32> {
-        self.0.tokenizer.encode(text, false).map(|ids| ids.get_ids().to_vec()).unwrap_or_default()
+        self.0.encode_dialect_text(text).unwrap_or_default()
     }
 
     fn decode(&self, ids: &[u32]) -> String {
@@ -368,7 +368,7 @@ impl LaneCore {
             constraint.advance(id).map_err(|_| "grammar")?;
         }
         let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
-        if self.parser_cfg.as_ref().is_some_and(|cfg| cfg.dialect.kind == DialectKind::Bailing) {
+        if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2)) {
             return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
         }
         let text = self.detok.step(chat, id).map_err(|_| "detokenize")?;
@@ -428,7 +428,8 @@ fn render_request_prompt(
     chat: &Chat, core: &TextCore, request: &Request, tools: &[dialect::ToolDef],
 ) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
     let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
-    if tools.is_empty() {
+    let inkling2 = core.dialect.as_ref().is_some_and(|dialect| dialect.kind == DialectKind::Inkling2);
+    if tools.is_empty() && !inkling2 {
         let (_, ids) = chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
             .map_err(|_| "prompt_render")?;
         return Ok((ids, Vec::new()));
@@ -507,7 +508,7 @@ fn admit<'model>(
         .map_err(|_| "output_grammar")?;
     let special = !spec.is_greedy_unconstrained() || grammar.is_some();
     let stream = request.stream || core.stream_all;
-    let parser_cfg = (stream || !tools.is_empty() || model.kind() == precision::ModelKind::Bailing)
+    let parser_cfg = (stream || !tools.is_empty() || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2))
         .then(|| -> Result<ParserConfig, &'static str> {
             Ok(ParserConfig {
                 dialect: core.dialect.clone().ok_or("stream_unsupported")?,
@@ -543,7 +544,7 @@ fn admit<'model>(
     session.set_plan(plan).map_err(|_| "precision_plan")?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
-    if text_engine::lane_mtp(model.mtp_loaded(), plan, !special) {
+    if model.kind() != precision::ModelKind::Inkling2 && text_engine::lane_mtp(model.mtp_loaded(), plan, !special) {
         session.enable_mtp().map_err(|_| "mtp")?;
     }
     session
@@ -824,7 +825,7 @@ impl<'a, 'model> Run<'a, 'model> {
             self.stats.deepseek_copy_draft_tokens += dsv_copy.draft_tokens;
             self.stats.deepseek_copy_accepted += dsv_copy.accepted;
             self.stats.deepseek_copy_committed += dsv_copy.committed;
-            let dsv_dspark = session.deepseek_dspark_stats();
+            let dsv_dspark = session.dspark_stats();
             self.stats.deepseek_dspark_loaded |= dsv_dspark.dspark_loaded;
             self.stats.deepseek_dspark_steps += dsv_dspark.steps;
             self.stats.deepseek_dspark_draft_tokens += dsv_dspark.draft_tokens;
@@ -1245,10 +1246,10 @@ fn decode_tick<'model>(
         let slot = ready[0];
         let can_copy = slots[slot].as_ref().is_some_and(|lane| {
             lane.generation.limit - lane.generation.ids.len() >= 2
-                && lane.session.deepseek_copy_ready()
+                && lane.session.copy_ready()
         });
         if can_copy {
-            decode_deepseek_copy(slots, slot, run)?;
+            decode_copy(slots, slot, run)?;
             return Ok(true);
         }
     }
@@ -1361,7 +1362,7 @@ fn decode_mtp_greedy<'model>(
     Ok(())
 }
 
-fn decode_deepseek_copy<'model>(
+fn decode_copy<'model>(
     slots: &mut [Option<Lane<'model>>],
     slot: usize,
     run: &mut Run<'_, 'model>,
@@ -1370,7 +1371,7 @@ fn decode_deepseek_copy<'model>(
     let token = *lane.generation.ids.last().expect("decode input token");
     let remaining = lane.generation.limit - lane.generation.ids.len();
     let start = Instant::now();
-    let result = lane.session.deepseek_copy_step(token, remaining);
+    let result = lane.session.copy_step(token, remaining);
     let finished = Instant::now();
     let elapsed = (finished - start).as_secs_f64();
     match result {
@@ -1633,7 +1634,7 @@ fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) 
             prefill_tokens: GLM53_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
-        DeepSeek41 | Bailing => Some(SiblingConverge {
+        DeepSeek41 | Bailing | Inkling2 => Some(SiblingConverge {
             prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
@@ -1972,7 +1973,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
         Ok(())
     };
-    let wired_budget = match options.glm_wired_gib {
+    let wired_budget = match options.glm_wired_gib.filter(|_| !checkpoint.inkling2) {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
         None if !policy.wired_candidates_gib.is_empty() => {
             glm_wired::Budget::default_for_indexed_checkpoint(&path, policy.wired_candidates_gib)?
@@ -1989,8 +1990,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if checkpoint.deepseek41 {
         load_policy::configure_deepseek41_wired(&path, options.streams)?;
     }
-    let load = if checkpoint.bailing && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
-    let mut model = if checkpoint.bailing {
+    let load = if (checkpoint.bailing || checkpoint.inkling2) && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
+    let mut model = if checkpoint.bailing || checkpoint.inkling2 {
         // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
         let mut max_requested = 0;
         if matches!(input, Input::File(_)) {
@@ -2014,9 +2015,13 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             }
         }
         configure_cache(false)?;
-        TextModel::load_bailing_for_context(
-            &path, options.streams, matches!(load, load_policy::ModelLoad::Mtp), max_requested, None,
-        )?
+        let mtp = matches!(load, load_policy::ModelLoad::Mtp);
+        if checkpoint.inkling2 {
+            TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
+                options.glm_wired_gib.map(|gib| gib << 30))?
+        } else {
+            TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested, None)?
+        }
     } else {
         load.load_batch(&path, options.streams, configure_cache)?
     };

@@ -16,12 +16,12 @@
 //! replay them verbatim ([`crate::dialect`]), and [`EventEmitter`] bounds the queue toward
 //! the transport with event and byte credits plus one reserved terminal slot.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, ops::Range};
 
 use serde_json::Value;
 
 use crate::dialect::{
-    canonical_args_sha256, content_item_hash, end_item_hash, reasoning_item_hash, tool_call_item_hash,
+    canonical_args_sha256, canonical_json, content_item_hash, end_item_hash, inkling2_call_head, reasoning_item_hash, tool_call_item_hash,
     Dialect, DialectKind, ToolCallItem, ToolDef,
 };
 use crate::protocol::{EventCreditBudget, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason};
@@ -530,6 +530,72 @@ fn dsml_check_orphan(text: &str) -> OrphanMatch {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+enum Inkling2Frame {
+    #[default]
+    Between,
+    Header(String),
+    Reasoning,
+    Text,
+    Tool(Inkling2Invocation),
+}
+
+#[derive(Clone, Debug)]
+struct Inkling2Invocation {
+    name: String,
+    body: String,
+    prefix: Option<String>,
+    streamed: Option<Inkling2Arguments>,
+    plain_text: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Inkling2Arguments {
+    item_index: u32,
+    call_id: String,
+    start: usize,
+    scanned: usize,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    complete: bool,
+}
+
+impl Inkling2Arguments {
+    /// Return only the argument object, ending before the closing brace of the envelope.
+    fn scan(&mut self, body: &str) -> Range<usize> {
+        let start = self.scanned;
+        if !self.complete {
+            for &byte in &body.as_bytes()[start..] {
+                self.scanned += 1;
+                if self.quoted {
+                    if self.escaped {
+                        self.escaped = false;
+                    } else if byte == b'\\' {
+                        self.escaped = true;
+                    } else if byte == b'"' {
+                        self.quoted = false;
+                    }
+                } else {
+                    match byte {
+                        b'"' => self.quoted = true,
+                        b'{' => self.depth += 1,
+                        b'}' => {
+                            self.depth -= 1;
+                            if self.depth == 0 {
+                                self.complete = true;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        start..self.scanned
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StreamParser {
     cfg: ParserConfig,
@@ -559,6 +625,9 @@ pub struct StreamParser {
     bailing_buf: String,
     bailing_pending_ids: Vec<u32>,
     bailing_stopped: bool,
+    inkling2: Inkling2Frame,
+    inkling2_stop: Option<u32>,
+    inkling2_call_index: usize,
 }
 
 fn json_string(text: &str) -> String {
@@ -598,6 +667,9 @@ impl StreamParser {
             bailing_buf: String::new(),
             bailing_pending_ids: Vec::new(),
             bailing_stopped: false,
+            inkling2: Inkling2Frame::Between,
+            inkling2_stop: None,
+            inkling2_call_index: 0,
             cfg,
         };
         if mode == Mode::Reasoning {
@@ -630,6 +702,9 @@ impl StreamParser {
         }
         if self.cfg.dialect.kind == DialectKind::Bailing {
             return self.bailing_push(id, bytes);
+        }
+        if self.cfg.dialect.kind == DialectKind::Inkling2 {
+            return self.inkling2_push(id, bytes);
         }
         let ids = self.cfg.dialect.ids.clone();
         if id == ids.think_open && matches!(self.mode, Mode::Content | Mode::AfterCall)
@@ -727,6 +802,8 @@ impl StreamParser {
             self.dsml_finish();
         } else if self.cfg.dialect.kind == DialectKind::Bailing {
             self.bailing_finish();
+        } else if self.cfg.dialect.kind == DialectKind::Inkling2 {
+            self.inkling2_finish_frame();
         } else {
             self.flush_text();
         }
@@ -787,7 +864,7 @@ impl StreamParser {
             };
             replay.push(seg);
         }
-        if let Some(stop) = stop_token {
+        if let Some(stop) = stop_token.or(self.inkling2_stop) {
             replay.push(ReplaySeg { kind: ReplaySegKind::End, token_ids: vec![stop], item_hash: end_item_hash() });
         }
         let stop_reason = match reason {
@@ -803,6 +880,196 @@ impl StreamParser {
             replay,
             stop_reason,
             errors: self.errors.clone(),
+        }
+    }
+
+    fn inkling2_push(&mut self, id: u32, bytes: &[u8]) -> Step {
+        let dialect = &self.cfg.dialect;
+        let ids = &dialect.ids;
+        let extra = dialect.inkling2_ids();
+        if ids.stop.contains(&id) {
+            self.inkling2_finish_frame();
+            self.inkling2_stop = Some(id);
+            self.mode = Mode::Done;
+        } else if Some(id) == ids.role_assistant {
+            self.inkling2_finish_frame();
+            self.inkling2 = Inkling2Frame::Header(String::new());
+            self.loose.push(id);
+        } else if id == ids.tool_close {
+            let tail = self.text_utf8.finish();
+            self.inkling2_text(&tail);
+            match std::mem::take(&mut self.inkling2) {
+                Inkling2Frame::Tool(call) => {
+                    self.record(id);
+                    return self.inkling2_complete_call(call);
+                }
+                Inkling2Frame::Reasoning | Inkling2Frame::Text => self.record(id),
+                _ => self.loose.clear(),
+            }
+        } else if matches!(self.inkling2, Inkling2Frame::Header(_))
+            && (id == ids.think_open || id == extra.text || id == ids.tool_open || id == extra.tool_text)
+        {
+            let Inkling2Frame::Header(mut name) = std::mem::take(&mut self.inkling2) else {
+                unreachable!()
+            };
+            name.push_str(&self.text_utf8.finish());
+            let (frame, kind) = if id == ids.think_open {
+                (Inkling2Frame::Reasoning, SegBuilder::Reasoning)
+            } else if id == extra.text {
+                (Inkling2Frame::Text, SegBuilder::Content)
+            } else {
+                let plain_text = id == extra.tool_text;
+                let prefix = (!plain_text && self.inkling2_tool_enabled(&name)).then(|| inkling2_call_head(&name));
+                (Inkling2Frame::Tool(Inkling2Invocation {
+                    name, body: String::new(), prefix, streamed: None, plain_text,
+                }), SegBuilder::ToolCall)
+            };
+            self.inkling2 = frame;
+            self.open_seg(kind);
+            self.record(id);
+        } else if !ids.is_control(id) && !matches!(self.inkling2, Inkling2Frame::Between) {
+            if matches!(self.inkling2, Inkling2Frame::Header(_)) {
+                self.loose.push(id);
+            } else {
+                self.record(id);
+            }
+            let text = self.text_utf8.push(bytes);
+            self.inkling2_text(&text);
+        } else if !matches!(self.inkling2, Inkling2Frame::Between) {
+            self.inkling2_finish_frame();
+        }
+        Step::Continue
+    }
+
+    fn inkling2_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let (body, item, reasoning) = match &mut self.inkling2 {
+            Inkling2Frame::Between => return,
+            Inkling2Frame::Header(name) => {
+                name.push_str(text);
+                return;
+            }
+            Inkling2Frame::Tool(call) => {
+                call.body.push_str(text);
+                if let Some(prefix) = &call.prefix {
+                    if call.body.as_bytes().get(prefix.len()) == Some(&b'{') && call.body.starts_with(prefix) {
+                        let item_index = self.next_item;
+                        self.next_item += 1;
+                        let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.inkling2_call_index);
+                        self.inkling2_call_index += 1;
+                        self.events.push(SemanticEvent::ToolCallAdded {
+                            item_index, call_id: call_id.clone(), name: call.name.clone(),
+                        });
+                        call.streamed = Some(Inkling2Arguments {
+                            item_index, call_id, start: prefix.len(), scanned: prefix.len(),
+                            depth: 0, quoted: false, escaped: false, complete: false,
+                        });
+                        call.prefix = None;
+                    } else if call.body.len() > prefix.len() || !prefix.starts_with(&call.body) {
+                        call.prefix = None;
+                    }
+                }
+                if let Some(arguments) = &mut call.streamed {
+                    let range = arguments.scan(&call.body);
+                    if !range.is_empty() {
+                        self.events.push(SemanticEvent::ToolCallArgsDelta {
+                            item_index: arguments.item_index,
+                            call_id: arguments.call_id.clone(),
+                            delta: call.body[range].into(),
+                        });
+                    }
+                }
+                return;
+            }
+            Inkling2Frame::Reasoning => (&mut self.reasoning, &mut self.reasoning_item, true),
+            Inkling2Frame::Text => (&mut self.content, &mut self.message_item, false),
+        };
+        let item_index = *item.get_or_insert_with(|| {
+            let index = self.next_item;
+            self.next_item += 1;
+            index
+        });
+        body.push_str(text);
+        let text = text.to_owned();
+        self.events.push(if reasoning {
+            SemanticEvent::ReasoningDelta { item_index, text }
+        } else {
+            SemanticEvent::OutputTextDelta { item_index, text }
+        });
+    }
+
+    fn inkling2_finish_frame(&mut self) {
+        let tail = self.text_utf8.finish();
+        self.inkling2_text(&tail);
+        match std::mem::take(&mut self.inkling2) {
+            Inkling2Frame::Tool(call) => {
+                self.errors.push(format!("Inkling 2 tool call {} ended before <|end_message|>", call.name));
+                self.segs.pop();
+            }
+            Inkling2Frame::Reasoning => self.segs.retain(|(kind, _, _)| !matches!(kind, SegBuilder::Reasoning)),
+            Inkling2Frame::Text => self.segs.retain(|(kind, _, _)| !matches!(kind, SegBuilder::Content)),
+            _ => {}
+        }
+        self.loose.clear();
+    }
+
+    fn inkling2_tool_enabled(&self, name: &str) -> bool {
+        self.cfg.tools_enabled && !name.is_empty()
+            && (self.cfg.tools.is_empty() || self.cfg.tools.iter().any(|tool| tool.name == name))
+    }
+
+    fn inkling2_complete_call(&mut self, call: Inkling2Invocation) -> Step {
+        if !self.cfg.tools_enabled {
+            return Step::Continue;
+        }
+        let Inkling2Invocation { name, body, plain_text, streamed, .. } = call;
+        let arguments = if plain_text {
+            Some(serde_json::json!({ "text": body }))
+        } else {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Invocation {
+                name: String,
+                args: serde_json::Map<String, Value>,
+            }
+            serde_json::from_str::<Invocation>(&body).ok()
+                .filter(|call| call.name == name)
+                .map(|call| Value::Object(call.args))
+        };
+        let Some(arguments) = arguments.filter(|_| self.inkling2_tool_enabled(&name)) else {
+            self.errors.push(format!("invalid Inkling 2 invocation for {name:?}"));
+            return Step::Continue;
+        };
+        let (item_index, call_id, arguments_json) = match streamed {
+            Some(args) => (args.item_index, args.call_id, body[args.start..args.scanned].to_owned()),
+            None => {
+                let item_index = self.next_item;
+                self.next_item += 1;
+                let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.inkling2_call_index);
+                self.inkling2_call_index += 1;
+                let arguments = canonical_json(&arguments);
+                self.events.push(SemanticEvent::ToolCallAdded {
+                    item_index, call_id: call_id.clone(), name: name.clone(),
+                });
+                self.events.push(SemanticEvent::ToolCallArgsDelta {
+                    item_index, call_id: call_id.clone(), delta: arguments.clone(),
+                });
+                (item_index, call_id, arguments)
+            }
+        };
+        self.events.push(SemanticEvent::ToolCallDone {
+            item_index, call_id: call_id.clone(), name: name.clone(), arguments_json: arguments_json.clone(),
+        });
+        let item = ToolCallItem { call_id, name, arguments_json };
+        self.segs.last_mut().expect("Inkling 2 tool segment").2 = Some(item.clone());
+        self.calls.push(item);
+        if self.cfg.parallel_tool_calls {
+            Step::Continue
+        } else {
+            self.mode = Mode::Done;
+            Step::StopAfterFirstCall
         }
     }
 

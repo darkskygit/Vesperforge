@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "bailing_runtime.rs"]
 mod bailing_runtime;
+#[path = "inkling2_runtime.rs"]
+mod inkling2_runtime;
 
 use crate::{
     deepseek41_engram::DeepSeek41EngramHasher,
@@ -318,7 +320,7 @@ pub struct MtpStats {
 /// Output of one lossless speculative verification step (copy or DSpark).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyStep {
-    pub tokens: [u32; 6],
+    pub tokens: [u32; 8],
     pub count: usize,
 }
 
@@ -397,6 +399,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
         }
         ModelKind::DeepSeek41 => return Err(TextError::other("DeepSeek has no draft head".into())),
         ModelKind::Bailing => return Err(TextError::other("Bailing MTP needs a single lane".into())),
+        ModelKind::Inkling2 => return Err(TextError::other("Inkling 2 uses DSpark copy steps".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
@@ -735,6 +738,7 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
+            ModelKind::Inkling2 => (1, 4096, 1024),
             ModelKind::Bailing => {
                 let seg = if sessions.len() == 1 {
                     bailing_prefill_chunk(host_memory_bytes())
@@ -779,7 +783,7 @@ impl TextModel {
             layout
         } else if matches!(
             self.kind(),
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2
         )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
@@ -1006,6 +1010,10 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
+        if crate::inkling2_loader::Inkling2Config::recognizes(&raw) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::load_inkling2_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+        }
         if crate::bailing_loader::BailingConfig::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
             return Self::load_bailing_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
@@ -2272,7 +2280,7 @@ impl TextModel {
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
     ) -> Result<Vec<u32>, TextError> {
-        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing) || self.is_glm())
+        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2) || self.is_glm())
             || !(1..=4).contains(&lanes.len()) {
             return Err(TextError::other(
                 "batch decode needs one to four sessions of a supported model".into(),
@@ -2327,7 +2335,7 @@ impl TextModel {
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
                 )
             } else {
-                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
@@ -2462,6 +2470,8 @@ impl TextModel {
             PrefillChunks::Full(engram.prefill_rows)
         } else if let Some(width) = self.glm_prefill_width {
             PrefillChunks::Full(width)
+        } else if self.kind == ModelKind::Inkling2 {
+            PrefillChunks::Full(1024)
         } else if self.kind == ModelKind::Bailing {
             PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes()))
         } else {
@@ -3717,7 +3727,7 @@ impl TextSession<'_> {
 
     /// Whether the session has at least two context slots left for a two-row MTP verify.
     pub fn can_verify_mtp_pair(&self) -> bool {
-        self.context_len - self.consumed >= 2
+        self.model.kind != ModelKind::Inkling2 && self.context_len - self.consumed >= 2
     }
 
     /// Propose the token that follows `token`, the next trunk input.
@@ -3849,32 +3859,52 @@ impl TextSession<'_> {
         unsafe { vf_text_mtp_ready(self.native.as_ptr()) }
     }
 
-    /// Whether this DeepSeek session can run a lossless n-gram copy-draft step.
+    /// Whether this lane can run a lossless copy or DSpark step.
+    pub fn copy_ready(&self) -> bool {
+        self.ready && self.context_left() >= 2 && unsafe {
+            match self.model.kind {
+                ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr()),
+                ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_ready(self.native.as_ptr()),
+                _ => false,
+            }
+        }
+    }
+
     pub fn deepseek_copy_ready(&self) -> bool {
-        self.ready
-            && self.model.kind == ModelKind::DeepSeek41
-            && self.context_left() >= 2
-            && unsafe { vf_dsv41_copy_ready(self.native.as_ptr()) }
+        self.model.kind == ModelKind::DeepSeek41 && self.copy_ready()
     }
 
     /// Run one lossless single-lane DeepSeek greedy step with unanchored n-gram copy drafting.
     /// `max_emit` bounds the number of tokens committed in this call. On an n-gram miss this
     /// falls straight through to a plain single-row decode with zero rollback overhead.
     pub fn deepseek_copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+        if self.model.kind != ModelKind::DeepSeek41 {
+            return Err(TextError::other("this model does not support DeepSeek copy drafting".into()));
+        }
+        self.copy_step(token, max_emit)
+    }
+
+    pub fn copy_step(&mut self, token: u32, max_emit: usize) -> Result<CopyStep, TextError> {
+        let step = match self.model.kind {
+            ModelKind::DeepSeek41 => vf_dsv41_copy_step,
+            ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_step,
+            _ => return Err(TextError::other("this model does not support copy or DSpark drafting".into())),
+        };
         if !self.ready {
             return Err(TextError::other("prefill is required before decoding".into()));
         }
         if max_emit == 0 {
-            return Err(TextError::other("deepseek_copy_step requires max_emit >= 1".into()));
+            return Err(TextError::other("copy step requires max_emit >= 1".into()));
         }
         self.check_ids(&[token], self.consumed)?;
-        let cap = max_emit.min(self.context_left()).min(6);
+        let native_cap = if self.model.kind == ModelKind::Inkling2 { 8 } else { 6 };
+        let cap = max_emit.min(self.context_left()).min(native_cap);
         self.model.maybe_evict_resident_tables(false, self.consumed + cap)?;
-        let mut tokens = [0u32; 6];
+        let mut tokens = [0u32; 8];
         let mut count = 0usize;
         self.ready = false;
         native_call(|err, capacity| unsafe {
-            vf_dsv41_copy_step(
+            step(
                 self.native.as_ptr(),
                 token,
                 cap as i32,
@@ -3904,10 +3934,16 @@ impl TextSession<'_> {
         }
     }
 
-    /// DeepSeek DSpark draft counters of this session.
-    pub fn deepseek_dspark_stats(&self) -> DeepSeekDsparkStats {
+    /// Draft counters for the active DSpark head.
+    pub fn dspark_stats(&self) -> DeepSeekDsparkStats {
         let mut out = [0u64; 6];
-        unsafe { vf_dsv41_dspark_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        unsafe {
+            if self.model.kind == ModelKind::Inkling2 {
+                inkling2_runtime::vf_inkling2_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+            } else {
+                vf_dsv41_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+            }
+        };
         DeepSeekDsparkStats {
             steps: out[0],
             draft_tokens: out[1],
@@ -3916,6 +3952,16 @@ impl TextSession<'_> {
             copy_short_circuits: out[4],
             dspark_loaded: out[5] != 0,
         }
+    }
+
+    pub fn deepseek_dspark_stats(&self) -> DeepSeekDsparkStats {
+        if self.model.kind == ModelKind::DeepSeek41 { self.dspark_stats() } else { DeepSeekDsparkStats::default() }
+    }
+
+    /// Allocated KV and convolution buffers in the active Inkling 2 session.
+    pub fn inkling2_cache_bytes(&self) -> Option<u64> {
+        (self.model.kind == ModelKind::Inkling2)
+            .then(|| unsafe { inkling2_runtime::vf_text_session_cache_bytes(self.native.as_ptr()) })
     }
 
     /// Head counters of this session.
@@ -4026,7 +4072,7 @@ impl TextSession<'_> {
                     plan, health, err, cap,
                 ),
                 ForwardMode::Decode
-                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing)
+                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2)
                         || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
                 {
                     vf_text_decode_p(
@@ -4544,6 +4590,12 @@ pub fn safetensors_checkpoint_bytes(
     raw: &serde_json::Value,
     accepts: &dyn Fn(&str) -> bool,
 ) -> Result<u64, TextError> {
+    if crate::inkling2_loader::Inkling2Config::recognizes(raw) {
+        let manifest = crate::inkling2_loader::Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
+        return manifest.memory_budget(0, 1, manifest.has_mtp() && crate::load_policy::inkling2_mtp_enabled(),
+            crate::inkling2_loader::Inkling2Scratch::default())
+            .map(|budget| budget.resident_bytes).map_err(|err| file_error(path, err));
+    }
     if crate::bailing_loader::BailingConfig::recognizes(raw) {
         return crate::bailing_loader::BailingManifest::inspect(path, crate::load_policy::bailing_mtp_enabled())
             .map(|manifest| manifest.resident_bytes())

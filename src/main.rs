@@ -46,7 +46,7 @@ Options:
                      VESPERFORGE_MTP=1). Flash batch runs enable it for --streams 1 unless
                      VESPERFORGE_FLASH_MTP=0 (VESPERFORGE_FLASH_MTP=1 also enables it for
                      more streams; VESPERFORGE_GLM_MTP=1 enables GLM NextN in batch runs)
-  --no-mtp           Disable Bailing NextN for a prompt or batch run
+  --no-mtp           Disable Bailing NextN or Inkling 2 DSpark
   --mtp-probe        Qwen3.8-27B, Flash-Next or GLM-5.3-Flash: plain greedy decode that
                      reports the MTP head's top-1 hit rate (or VESPERFORGE_MTP=probe)
   --convert-target T Layout for Hugging Face FP8 and activation-order GPTQ weights that
@@ -83,6 +83,7 @@ struct Options {
     dry_run: bool,
     precision: PrecisionMode,
     mtp: MtpMode,
+    no_mtp: bool,
     context_cache: Option<PathBuf>,
 }
 
@@ -160,8 +161,8 @@ impl Decoder {
                 }
                 Ok(next)
             }
-            MtpMode::Off if remaining >= 2 && session.deepseek_copy_ready() => {
-                let step = session.deepseek_copy_step(last, remaining)?;
+            MtpMode::Off if remaining >= 2 && session.copy_ready() => {
+                let step = session.copy_step(last, remaining)?;
                 self.queue.extend(&step.committed()[1..]);
                 Ok(step.tokens[0])
             }
@@ -318,6 +319,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
     if sentinel.is_some() {
         return Err("--sentinel requires --requests".into());
     }
+    let no_mtp = mtp == Some(MtpMode::Off);
     let mtp = match mtp {
         Some(mode) => mode,
         None => MtpMode::from_env(env::var_os("VESPERFORGE_MTP"))?,
@@ -347,6 +349,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         dry_run,
         precision,
         mtp,
+        no_mtp,
         context_cache,
     }))
 }
@@ -399,7 +402,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         return Err("GGUF text checkpoints do not accept --image".into());
     }
 
-    let wired = options.glm_wired_gib
+    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
+    let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2)
         .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
         .transpose()?;
     let chat = match &gguf {
@@ -432,9 +436,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
-    let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
-    if checkpoint.bailing && options.context_cache.is_some() {
-        return Err("Bailing sessions do not support disk snapshots".into());
+    if (checkpoint.bailing || checkpoint.inkling2) && options.context_cache.is_some() {
+        return Err("This checkpoint does not support disk snapshots".into());
+    }
+    if checkpoint.inkling2 && options.mtp == MtpMode::Probe {
+        return Err("Inkling 2 DSpark does not support --mtp-probe".into());
     }
     let policy = load_policy::resolve(
         &LoadPolicyInput {
@@ -482,6 +488,15 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         vesperforge::text::TextModel::load_gguf_prompt(
             &model_path, checkpoint, None, sparse_nax, options.mtp != MtpMode::Off,
         )?
+    } else if checkpoint.inkling2 {
+        let requested = options.max_tokens.map_or(
+            Ok(prompt_tokens.saturating_add(1)),
+            |limit| context_len(prompt_tokens, limit),
+        )?;
+        vesperforge::text::TextModel::load_inkling2_for_context(
+            &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
+            requested, options.glm_wired_gib.map(|gib| gib << 30),
+        )?
     } else if checkpoint.bailing {
         let requested = options.max_tokens.map_or(Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit))?;
         vesperforge::text::TextModel::load_bailing_for_context(
@@ -494,7 +509,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
     }
-    let mtp = if checkpoint.bailing && !load_policy::bailing_mtp_enabled() {
+    let mtp = if checkpoint.inkling2 || (checkpoint.bailing && !load_policy::bailing_mtp_enabled()) {
         MtpMode::Off
     } else {
         options.mtp
@@ -549,6 +564,19 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let mut generated = Vec::new();
     let mut stop_reason = "length";
     let mut stream = chat.tokenizer.decode_stream(true);
+    let mut parser = if checkpoint.inkling2 {
+        use vesperforge::dialect::{ControlIds, Dialect, DialectKind};
+        use vesperforge::stream_parser::{ParserConfig, StreamParser};
+        let kind = DialectKind::Inkling2;
+        let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids())?;
+        Some(StreamParser::new(ParserConfig {
+            dialect: Dialect::new(kind, ids)?, tools: vec![], starts_in_reasoning: false,
+            reasoning_prefix: vec![], parallel_tool_calls: false, tools_enabled: false,
+            call_id_prefix: "call".into(),
+        }))
+    } else {
+        None
+    };
     let mut streamed = String::new();
     let mut pending_stop = String::new();
     let literal_stops = if checkpoint.bailing {
@@ -565,7 +593,16 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             break;
         }
         generated.push(next_token);
-        if (!options.json || !literal_stops.is_empty()) && let Some(text) = stream.step(next_token)? {
+        if let Some(parser) = &mut parser {
+            parser.push(next_token, &chat.tokenizer.raw_token_bytes(next_token).unwrap_or_default());
+            for event in parser.take_events() {
+                if !options.json && let vesperforge::protocol::SemanticEvent::OutputTextDelta { text, .. } = event {
+                    output.write_all(text.as_bytes())?;
+                    output.flush()?;
+                    streamed.push_str(&text);
+                }
+            }
+        } else if (!options.json || !literal_stops.is_empty()) && let Some(text) = stream.step(next_token)? {
             pending_stop.push_str(&text);
             let (safe, stopped) = literal_stop_boundary(&pending_stop, literal_stops);
             if !options.json && safe > 0 {
@@ -585,7 +622,19 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         }
     }
 
-    let mut text = chat.tokenizer.decode(&generated, true)?;
+    let parsed = parser.as_mut().map(|parser| {
+        let (stop, reason) = if stop_reason == "eos" {
+            (Some(next_token), vesperforge::protocol::StopReason::EndTurn)
+        } else {
+            (None, vesperforge::protocol::StopReason::MaxOutputTokens)
+        };
+        parser.finish(stop, reason)
+    });
+    let mut text = match &parsed {
+        Some(parsed) => parsed.content.clone(),
+        None => chat.tokenizer.decode(&generated, true)?,
+    };
+    let dspark = session.dspark_stats();
     let (end, stopped) = literal_stop_boundary(&text, literal_stops);
     if stopped {
         stop_reason = "eos";
@@ -610,8 +659,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         if let Some(receipt) = wired_receipt {
             result["glm_wired"] = json!(receipt);
         }
+        if let Some(parsed) = &parsed && !parsed.reasoning.is_empty() {
+            result["reasoning"] = json!(parsed.reasoning);
+        }
         if mtp != MtpMode::Off {
             result["mtp"] = decoder.report(&session);
+        }
+        if dspark.dspark_loaded {
+            result["dspark"] = json!(dspark);
         }
         writeln!(output, "{result}")?;
     } else {
@@ -627,6 +682,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         );
         if mtp != MtpMode::Off {
             eprintln!("mtp {}", decoder.report(&session));
+        }
+        if dspark.dspark_loaded {
+            eprintln!("dspark {}", json!(dspark));
         }
     }
 

@@ -975,7 +975,7 @@ impl Device for ModelDevice<'_> {
             mode: session.precision_mode(),
             context_left: session.context_left(),
             mtp_ready: session.mtp_ready(),
-            copy_ready: session.deepseek_copy_ready(),
+            copy_ready: session.copy_ready(),
             capture_due,
             prefill_cohort: session.prefill_cohort_id(),
         }
@@ -1045,7 +1045,7 @@ impl Device for ModelDevice<'_> {
     }
 
     fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> Result<CopyStep, TextError> {
-        self.lane_mut(slot).session.deepseek_copy_step(token, max_rows)
+        self.lane_mut(slot).session.copy_step(token, max_rows)
     }
 
     fn capture(&mut self, slot: usize, ragged: bool) -> Result<Option<[u8; 32]>, TextError> {
@@ -1378,7 +1378,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Copy(slot));
             self.clock += Duration::from_millis(10);
             let count = 2usize.min(max_rows);
-            let mut tokens = [0; 6];
+            let mut tokens = [0; 8];
             for item in &mut tokens[..count] {
                 *item = self.token(slot);
             }

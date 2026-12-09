@@ -53,6 +53,7 @@ canonical reference arithmetic everywhere.
 | Qwen3.8-Flash-Next | Mixture of experts | 1M tokens | Text, images | SafeTensors, GGUF |
 | GLM-5.3-Flash | Mixture of experts | 200K to 1M tokens | Text, images | SafeTensors, GGUF |
 | DeepSeek-V4.1-Flash | Mixture of experts | 200K to 1M tokens | Text | SafeTensors |
+| Inkling-2-Mini | Looped mixture of experts | 1M tokens | Text | SafeTensors |
 | Qwen3.8-27B | Dense | 262K to 1M tokens | Text, images | SafeTensors, GGUF |
 | MOSS-Image | Image generation | 1024 × 1024 | Text to image | SafeTensors, LoRA |
 | MiniMax-H3-Image | Image generation | 1024 × 1024 | Text to image | SafeTensors |
@@ -92,6 +93,11 @@ Each format loads every variant except these:
   `engram.wkv.scales` (`U8`), and the sidecar shards under `engram/` hold the
   table `engram.embed.weight` (`F8_E4M3`) with `engram.embed.scale`
   (`F8_E8M0`). Official upstream `FP8`/`FP4` snapshots do not load directly.
+- Inkling-2-Mini uses the checkpoint's packed NVFP4 and MXFP8 expert weights
+  directly. The loader validates `hf_quant_config.json` and skips the vision
+  tower. The optional `mtp.safetensors` draft head uses DSpark when the wired
+  memory budget has room. Inkling-2-Mini supports text input and in-memory
+  session rollback.
 
 Fused Metal and M5 NAX kernels accelerate `4-bit`, `5-bit`, `6-bit` and `8-bit`
 profiles across `g32`, `g64` and `g128` group sizes (including block Hadamard
