@@ -1617,10 +1617,10 @@ struct SiblingConverge {
     drain_far_short_tails: bool,
 }
 
-/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and GLM-5.3 with NextN MTP
-/// or DeepSeek-V4.1 waits up to 4096 prefill tokens so nearby natural-length lanes converge into
-/// shared-weight batched decode instead of draining serially at width one. Slower dense/MLA
-/// models keep disjoint ready-lane decode windows.
+/// Flash/Qwen4 MoE with batched MTP wait up to 8192 prefill tokens, and GLM-5.3 with NextN MTP,
+/// DeepSeek-V4.1, or Ling-3.2 waits up to 4096 prefill tokens so nearby natural-length lanes
+/// converge into shared-weight batched decode instead of draining serially at width one. Slower
+/// dense/MLA models keep disjoint ready-lane decode windows.
 fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) -> Option<SiblingConverge> {
     use precision::ModelKind::*;
     match kind {
@@ -1632,7 +1632,7 @@ fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) 
             prefill_tokens: GLM53_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
-        DeepSeek41 => Some(SiblingConverge {
+        DeepSeek41 | Bailing => Some(SiblingConverge {
             prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
@@ -1772,10 +1772,12 @@ fn decode_budget_drains_short_tails_and_respects_slice_max() {
     // Flash without batched MTP keeps the time-sliced budget.
     assert_eq!(sibling_converge(precision::ModelKind::FlashNext, false, false), None);
     assert_eq!(sibling_converge(precision::ModelKind::Qwen4Moe35B, false, false), None);
-    // DeepSeek-V4.1 converges nearby siblings within two prefill chunks (4096 tokens) and
-    // still drains short tails when remaining prefill lanes are farther away.
+    // DeepSeek-V4.1 and Ling-3.2 converge nearby siblings within 4096 prefill tokens and
+    // still drain short tails when remaining prefill lanes are farther away.
     let dsv41 = sibling_converge(precision::ModelKind::DeepSeek41, false, false).unwrap();
     assert_eq!(sibling_converge(precision::ModelKind::DeepSeek41, true, false), Some(dsv41));
+    assert_eq!(sibling_converge(precision::ModelKind::Bailing, false, false), Some(dsv41));
+    assert_eq!(sibling_converge(precision::ModelKind::Bailing, true, true), Some(dsv41));
     assert_eq!(sibling_converge_decode_budget(Some(2_158), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(4_096), [127], 256, dsv41), Some(0));
     assert_eq!(sibling_converge_decode_budget(Some(12_000), [127], 256, dsv41), Some(127));

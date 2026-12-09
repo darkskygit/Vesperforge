@@ -202,6 +202,14 @@ fn qwen27_prefill_chunk(setting: Option<&OsStr>) -> PrefillChunks {
     }
 }
 
+fn bailing_prefill_chunk(host_memory: Option<u64>) -> usize {
+    if host_memory.unwrap_or(0) >= LARGE_FLASH_HOST_MEMORY {
+        4096
+    } else {
+        1024
+    }
+}
+
 /// Larger hosts use wider prefill chunks.
 const LARGE_FLASH_HOST_MEMORY: u64 = 128 << 30;
 const WIDE_FLASH_NEXT_PREFILL_HOST_MEMORY: u64 = 192 << 30;
@@ -727,7 +735,14 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
-            ModelKind::Bailing => (1, PREFILL_CHUNK, PREFILL_CHUNK),
+            ModelKind::Bailing => {
+                let seg = if sessions.len() == 1 {
+                    bailing_prefill_chunk(host_memory_bytes())
+                } else {
+                    1024
+                };
+                (1, 4096, seg)
+            }
             ModelKind::Glm53 => {
                 let seg = self.glm_prefill_width.unwrap_or(1024).clamp(1024, 2048);
                 ((4096 / seg).max(1), 4096, seg)
@@ -764,7 +779,7 @@ impl TextModel {
             layout
         } else if matches!(
             self.kind(),
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing
         )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
@@ -2427,6 +2442,8 @@ impl TextModel {
             PrefillChunks::Full(engram.prefill_rows)
         } else if let Some(width) = self.glm_prefill_width {
             PrefillChunks::Full(width)
+        } else if self.kind == ModelKind::Bailing {
+            PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes()))
         } else {
             PrefillChunks::Full(PREFILL_CHUNK)
         }
@@ -5998,6 +6015,10 @@ mod tests {
         assert!(Full(4096).qwen4_grouped() && Full(2048).qwen4_grouped() && !Full(1024).qwen4_grouped());
         assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("4096")), Some(256 << 30), 1), Full(4096));
         assert_eq!(flash_prefill_chunk(ModelKind::Qwen4Moe35B, Some(OsStr::new("1024")), Some(256 << 30), 1), Bounded(1024));
+        assert_eq!(bailing_prefill_chunk(None), 1024);
+        assert_eq!(bailing_prefill_chunk(Some(64 << 30)), 1024);
+        assert_eq!(bailing_prefill_chunk(Some(128 << 30)), 4096);
+        assert_eq!(bailing_prefill_chunk(Some(256 << 30)), 4096);
         assert_eq!(Full(2048).end(1_046_528, 1_048_576), 1_048_576);
         assert_eq!(Full(1024).end(262_144, 1_000_000), 263_168);
 

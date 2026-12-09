@@ -24,6 +24,20 @@ using Array = mx::array;
 
 inline constexpr int kFp8BlockSize = 128;
 
+inline constexpr char fp8_decode_source[] = R"metal(
+        inline float decode_e4m3_f(uint8_t b) {
+            const uint sign = uint(b & 0x80u);
+            const uint magnitude = uint(b & 0x7fu);
+            if (magnitude == 0x7fu) {
+                return as_type<float>(0x7fc00000u | (sign << 24));
+            }
+            // FP16 has the same spacing after an exact power-of-two adjustment.
+            // Its subnormals map to the FP8 subnormals as well.
+            const ushort bits = ushort((sign << 8) | (magnitude << 7));
+            return float(as_type<half>(bits)) * 256.0f;
+        }
+)metal";
+
 // Host-side OCP FP8 E4M3FN encoder and decoder (bias = 7, max normal = 448.0).
 inline float decode_fp8_e4m3_host(uint8_t bits) {
     const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
@@ -159,22 +173,7 @@ inline Array dequantize_fp8_block_128_metal(const Array& w_u8, const Array& scal
         const float s = scale_inv[size_t(row / 128) * kb + (col / 128)];
         out[size_t(row) * k_in + col] = decode_e4m3_f(b) * s;
         )metal",
-        R"metal(
-        inline float decode_e4m3_f(uint8_t b) {
-            const uint32_t sign = uint32_t(b & 0x80u) << 24;
-            const uint32_t exp = uint32_t((b >> 3) & 0x0Fu);
-            const uint32_t mant = uint32_t(b & 0x07u);
-            if (exp == 0u) {
-                if (mant == 0u) return as_type<float>(sign);
-                const float v = float(mant) * (1.0f / 512.0f);
-                return (sign != 0u) ? -v : v;
-            }
-            if (exp == 15u && mant == 7u) {
-                return as_type<float>(0x7FC00000u | sign);
-            }
-            return as_type<float>(sign | ((exp + 120u) << 23) | (mant << 20));
-        }
-        )metal",
+        fp8_decode_source,
         true);
 
     const Array wc = w_u8.flags().row_contiguous ? w_u8 : mx::contiguous(w_u8);
@@ -193,190 +192,624 @@ inline Array dequantize_fp8_block_128_metal(const Array& w_u8, const Array& scal
                   std::nullopt, false, {})[0];
 }
 
-// Register-level FP8 E4M3 [128, 128] x F32_scale -> F32 MAC linear projection.
-// Never expands the FP8 weight tensor into BF16 DRAM.
-// Uses runtime int32 dims buffer to avoid per-shape Metal JIT recompilation and
-// places m_idx on grid.x to support arbitrary prefill lengths (> 65535).
+inline const std::string fp8_projection_header = std::string(fp8_decode_source) + R"metal(
+        inline float4 decode_e4m3_quad(uchar4 bytes) {
+            const ushort4 magnitude = ushort4(bytes & uchar4(0x7f));
+            const ushort4 sign = ushort4(bytes & uchar4(0x80));
+            const ushort4 h = (sign << 8) | (magnitude << 7);
+            return select(float4(as_type<half4>(h)),
+                          as_type<float4>(uint4(0x7fc00000u) | (uint4(sign) << 24)),
+                          magnitude == ushort4(0x7f));
+        }
+
+        inline float4 fp8_quad(device const uint8_t* p) {
+            return decode_e4m3_quad(uchar4(*reinterpret_cast<device const packed_uchar4*>(p)));
+        }
+
+        template <typename T>
+        inline float4 read_quad(device const T* p) {
+            if constexpr (metal::is_same_v<T, bfloat16_t>) {
+                const ushort4 words = ushort4(*reinterpret_cast<device const packed_ushort4*>(p));
+                return as_type<float4>(uint4(words) << 16);
+            } else if constexpr (metal::is_same_v<T, float>) {
+                return float4(*reinterpret_cast<device const packed_float4*>(p));
+            } else {
+                return float4(p[0], p[1], p[2], p[3]);
+            }
+        }
+
+        inline float accumulate_quad(float acc, float4 x, float4 w) {
+            acc += x.x * w.x;
+            acc += x.y * w.y;
+            acc += x.z * w.z;
+            acc += x.w * w.w;
+            return acc;
+        }
+)metal";
+
+// Each SIMD lane owns four adjacent K elements and reuses their weights
+// across input rows without changing any one row's reduction.
 inline Array fp8_block_linear_metal(const Array& x, const Array& w_u8,
                                     const Array& scale_inv,
                                     mx::Dtype out_dtype = mx::bfloat16) {
     static const auto kernel = vf::metal_kernel(
-        "vf_bailing_fp8_block_linear",
-        {"x", "w_u8", "scale_inv", "dims"},
-        {"y"},
+        "vf_bailing_fp8_block_linear", {"x", "w", "scales", "dims"}, {"y"},
         R"metal(
         const int m_rows = dims[0];
         const int n_out = dims[1];
         const int k_in = dims[2];
         const int kb = dims[3];
         const int lid = int(thread_index_in_simdgroup);
-        const int sg = int(simdgroup_index_in_threadgroup);
-        const int m_idx = int(threadgroup_position_in_grid.x);
-        const int row = int(threadgroup_position_in_grid.y) * SG + sg;
-        if (m_idx >= m_rows || row >= n_out) return;
-
-        const size_t w_base = size_t(row) * k_in;
+        const int first = int(threadgroup_position_in_grid.x) * W_LANES;
+        const int row = int(threadgroup_position_in_grid.y) * SG +
+                        int(simdgroup_index_in_threadgroup);
+        if (row >= n_out) return;
+        const int count = FULL_ROWS ? W_LANES : min(W_LANES, m_rows - first);
+        device const uint8_t* w_row = w + size_t(row) * k_in;
         const size_t s_base = size_t(row / 128) * kb;
-        const size_t x_base = size_t(m_idx) * k_in;
 
-        float acc = 0.0f;
-        for (int kb_idx = 0; kb_idx < kb; ++kb_idx) {
-            const int k_base = kb_idx * 128;
-            const int k_end = min(k_base + 128, k_in);
-            const float s = scale_inv[s_base + kb_idx];
-            float blk = 0.0f;
-            for (int k = k_base + lid; k < k_end; k += 32) {
-                blk += float(x[x_base + k]) * decode_e4m3_f(w_u8[w_base + k]);
+        float acc[W_LANES] = {};
+        for (int b = 0; b < kb; ++b) {
+            const int block = b * 128;
+            const int end = min(block + 128, k_in);
+            const float scale = scales[s_base + b];
+            if constexpr (VECTOR) {
+                const int k = block + lid * 4;
+                if (FULL_BLOCKS || k < end) {
+                    const float4 weight = fp8_quad(w_row + k);
+                    #pragma unroll
+                    for (int m = 0; m < W_LANES; ++m) {
+                        if (m >= count) break;
+                        const float4 input = read_quad(x + size_t(first + m) * k_in + k);
+                        acc[m] += accumulate_quad(0.0f, input, weight) * (scale * 256.0f);
+                    }
+                }
+            } else {
+                float blk[W_LANES] = {};
+                for (int k = block + lid; k < end; k += 32) {
+                    const float weight = decode_e4m3_f(w_row[k]);
+                    #pragma unroll
+                    for (int m = 0; m < W_LANES; ++m) {
+                        if (m < count) blk[m] += float(x[size_t(first + m) * k_in + k]) * weight;
+                    }
+                }
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    if (m < count) acc[m] += blk[m] * scale;
+                }
             }
-            acc += blk * s;
         }
-
-        const float total = simd_sum(acc);
-        if (lid == 0) {
-            y[size_t(m_idx) * n_out + row] = static_cast<OUT_T>(total);
+        #pragma unroll
+        for (int m = 0; m < W_LANES; ++m) {
+            if (m >= count) break;
+            const float total = simd_sum(acc[m]);
+            if (lid == 0) y[size_t(first + m) * n_out + row] = static_cast<OUT_T>(total);
         }
-        )metal",
-        R"metal(
-        inline float decode_e4m3_f(uint8_t b) {
-            const uint32_t sign = uint32_t(b & 0x80u) << 24;
-            const uint32_t exp = uint32_t((b >> 3) & 0x0Fu);
-            const uint32_t mant = uint32_t(b & 0x07u);
-            if (exp == 0u) {
-                if (mant == 0u) return as_type<float>(sign);
-                const float v = float(mant) * (1.0f / 512.0f);
-                return (sign != 0u) ? -v : v;
-            }
-            if (exp == 15u && mant == 7u) {
-                return as_type<float>(0x7FC00000u | sign);
-            }
-            return as_type<float>(sign | ((exp + 120u) << 23) | (mant << 20));
-        }
-        )metal",
-        true);
+        )metal", fp8_projection_header, true);
 
-    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
-    const Array wc = w_u8.flags().row_contiguous ? w_u8 : mx::contiguous(w_u8);
-    const Array sc = scale_inv.flags().row_contiguous ? scale_inv : mx::contiguous(scale_inv);
-
-    const int m_rows = xc.shape(0);
-    const int k_in = xc.shape(1);
-    const int n_out = wc.shape(0);
-    const int kb = sc.shape(1);
-    if (wc.shape(1) != k_in) {
+    const int m_rows = x.shape(0);
+    const int k_in = x.shape(1);
+    const int n_out = w_u8.shape(0);
+    const int kb = scale_inv.shape(1);
+    if (w_u8.shape(1) != k_in) {
         throw std::invalid_argument("FP8 linear K dimension mismatch");
     }
-    const int expected_mb = (n_out + kFp8BlockSize - 1) / kFp8BlockSize;
-    const int expected_kb = (k_in + kFp8BlockSize - 1) / kFp8BlockSize;
-    if (sc.shape(0) != expected_mb || sc.shape(1) != expected_kb) {
+    if (scale_inv.shape(0) != (n_out + 127) / 128 || kb != (k_in + 127) / 128) {
         throw std::invalid_argument("FP8 scale_inv shape does not match [ceil(M/128), ceil(K/128)]");
     }
 
     constexpr int sg = 4;
-    const int tg_y = (n_out + sg - 1) / sg;
-    const int32_t dims_buf[4] = {m_rows, n_out, k_in, kb};
-    Array dims(dims_buf, {4}, mx::int32);
-    return kernel({xc, wc, sc, dims}, {{m_rows, n_out}}, {out_dtype},
-                  {32 * m_rows, tg_y * sg, 1}, {32, sg, 1},
-                  {{"T", xc.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}},
-                  std::nullopt, false, {})[0];
+    const int lanes = std::clamp(m_rows, 1, 8);
+    const int32_t dims[] = {m_rows, n_out, k_in, kb};
+    return kernel({x, w_u8, scale_inv, Array(dims, {4}, mx::int32)}, {{m_rows, n_out}}, {out_dtype},
+                  {32 * ((m_rows + lanes - 1) / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                  {{"T", x.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"W_LANES", lanes},
+                   {"VECTOR", k_in % 4 == 0}, {"FULL_BLOCKS", k_in % 128 == 0},
+                   {"FULL_ROWS", m_rows % lanes == 0}}, std::nullopt, false, {})[0];
 }
 
-// Register-level 3D FP8 Expert Bank projection:
-// x:          [M, K] or [M, top_k, K]
-// w_u8:       [E, N_OUT, K] uint8
-// scale_inv:  [E, ceil(N_OUT/128), ceil(K/128)] float32
-// expert_ids: [M, top_k] uint32
-// output:     [M, top_k, N_OUT]
-// Uses runtime int32 dims buffer and places flat_tk on grid.x (no 65535 grid.z cap).
-inline Array fp8_expert_bank_project_metal(const Array& x, const Array& w_u8,
-                                           const Array& scale_inv,
-                                           const Array& expert_ids,
-                                           mx::Dtype out_dtype = mx::bfloat16) {
+inline constexpr int fp8_max_bucket_experts = 2048;
+
+struct Fp8ExpertTiles {
+    Array sorted_slots;
+    Array table;  // Tile count followed by triples of expert, offset and row count.
+    int rows;
+};
+
+inline std::optional<Fp8ExpertTiles> pack_fp8_expert_tiles(const Array& expert_ids, int experts,
+                                                        int tile_rows_override = 0) {
+    if (expert_ids.shape(0) <= 1 || experts <= 0 || experts > fp8_max_bucket_experts ||
+        expert_ids.size() < 2 * size_t(experts)) {
+        return std::nullopt;
+    }
     static const auto kernel = vf::metal_kernel(
-        "vf_bailing_fp8_expert_bank",
-        {"x", "w_u8", "scale_inv", "expert_ids", "dims"},
-        {"y"},
+        "vf_bailing_moe_pack_tiles", {"ids", "n_routes", "n_experts"}, {"sorted", "table"},
         R"metal(
-        const int m_rows = dims[0];
-        const int top_k = dims[1];
-        const int n_out = dims[2];
-        const int k_in = dims[3];
-        const int mb = dims[4];
-        const int kb = dims[5];
-        const int lid = int(thread_index_in_simdgroup);
-        const int sg = int(simdgroup_index_in_threadgroup);
-        const int flat_tk = int(threadgroup_position_in_grid.x);
-        const int row = int(threadgroup_position_in_grid.y) * SG + sg;
-        const int m_idx = flat_tk / top_k;
-        const int k_slot = flat_tk % top_k;
-        if (m_idx >= m_rows || row >= n_out) return;
+        const uint lane = thread_position_in_threadgroup.x;
+        threadgroup atomic_uint buckets[BUCKETS];
+        for (uint expert = lane; expert < uint(n_experts); expert += THREADS) {
+            atomic_store_explicit(&buckets[expert], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint slot = lane; slot < uint(n_routes); slot += THREADS) {
+            atomic_fetch_add_explicit(&buckets[ids[slot]], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const uint32_t eid = expert_ids[size_t(m_idx) * top_k + k_slot];
-        const size_t w_base = size_t(eid) * size_t(n_out) * k_in + size_t(row) * k_in;
-        const size_t s_base = size_t(eid) * size_t(mb) * kb + size_t(row / 128) * kb;
-        const size_t x_base = (X_RANK == 3)
-            ? (size_t(flat_tk) * k_in)
-            : (size_t(m_idx) * k_in);
-
-        float acc = 0.0f;
-        for (int kb_idx = 0; kb_idx < kb; ++kb_idx) {
-            const int k_base = kb_idx * 128;
-            const int k_end = min(k_base + 128, k_in);
-            const float s = scale_inv[s_base + kb_idx];
-            float blk = 0.0f;
-            for (int k = k_base + lid; k < k_end; k += 32) {
-                blk += float(x[x_base + k]) * decode_e4m3_f(w_u8[w_base + k]);
+        if (lane == 0) {
+            uint start = 0;
+            uint tile = 0;
+            for (uint expert = 0; expert < uint(n_experts); ++expert) {
+                const uint count = atomic_load_explicit(&buckets[expert], memory_order_relaxed);
+                atomic_store_explicit(&buckets[expert], start, memory_order_relaxed);
+                for (uint row = 0; row < count; row += TILE_ROWS) {
+                    const uint write = 1 + 3 * tile++;
+                    table[write] = expert;
+                    table[write + 1] = start + row;
+                    table[write + 2] = min(uint(TILE_ROWS), count - row);
+                }
+                start += count;
             }
-            acc += blk * s;
+            table[0] = tile;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint slot = lane; slot < uint(n_routes); slot += THREADS) {
+            const uint pos = atomic_fetch_add_explicit(&buckets[ids[slot]], 1u, memory_order_relaxed);
+            sorted[pos] = slot;
+        }
+        )metal");
+    const int routes = static_cast<int>(expert_ids.size());
+    // Four rows keep register use low. Long, dense groups amortize an eight-row tile.
+    const int rows = tile_rows_override > 0 ? tile_rows_override : (routes / experts >= 16 ? 8 : 4);
+    const int max_tiles = std::min(routes, (routes + (rows - 1) * std::min(routes, experts)) / rows);
+    const int threads = 256;
+    const int buckets = static_cast<int>(std::bit_ceil(static_cast<uint32_t>(experts)));
+    auto arrays = kernel({mx::astype(expert_ids, mx::uint32), Array(routes), Array(experts)},
+                         {{routes}, {1 + 3 * max_tiles}}, {mx::uint32, mx::uint32},
+                         {threads, 1, 1}, {threads, 1, 1},
+                         {{"BUCKETS", buckets}, {"THREADS", threads},
+                          {"TILE_ROWS", rows}},
+                         std::nullopt, false, {});
+    return Fp8ExpertTiles{std::move(arrays[0]), std::move(arrays[1]), rows};
+}
+
+// Stage one activation tile and one FP8 weight tile at a time. Gate and up
+// share both the activation tile and the weight scratch.
+inline Array fp8_expert_project_matrix(const Array& x, const Array& w, const Array& scales,
+                                       const Array& expert_ids, const Fp8ExpertTiles& tiles,
+                                       const Array* up, const Array* up_scales, float limit,
+                                       bool nax = false) {
+    const auto make_kernel = [](bool use_nax) {
+        const char* header = use_nax
+            ? "#define VF_FP8_MOE_NAX\n#include <metal_tensor>\n"
+              "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+            : "#include <metal_simdgroup_matrix>\n";
+        return vf::metal_kernel(
+            use_nax ? "vf_bailing_fp8_expert_nax" : "vf_bailing_fp8_expert_matrix",
+            {"x", "gate", "gs", "sorted", "table", "up", "us", "dims", "limit"}, {"y"},
+            R"metal(
+        constexpr int BN = 64;
+        constexpr int BK = 64;
+        constexpr int THREADS = 128;
+        // Split the full tile across rows and columns. Short tiles keep
+        // all four simdgroups on a single row strip and reuse each weight fragment.
+        #ifdef VF_FP8_MOE_NAX
+        constexpr bool DENSE = false;
+        constexpr int STRIP = 16;
+        constexpr int STRIDE = BK;
+        #else
+        constexpr bool DENSE = BM == 32;
+        constexpr int STRIP = DENSE ? 16 : 8;
+        constexpr int STRIDE = BK + 8;
+        #endif
+        constexpr int STRIPS = BM / STRIP;
+        constexpr int ACC_M = DENSE ? 2 : STRIPS;
+        constexpr int ACC_N = DENSE ? 4 : 2;
+        const uint block_n = threadgroup_position_in_grid.y;
+        const uint job = threadgroup_position_in_grid.x;
+        if (job >= table[0]) return;
+        const uint eid = table[1 + 3 * job];
+        const uint start = table[2 + 3 * job];
+        const uint count = table[3 + 3 * job];
+        const uint tid = thread_position_in_threadgroup.x;
+        const uint sg = simdgroup_index_in_threadgroup;
+        const uint sg_m = DENSE ? (sg / 2) * STRIP : 0;
+        const uint sg_n = DENSE ? (sg % 2) * 32 : sg * 16;
+        const uint strips = (count + STRIP - 1) / STRIP;
+        const uint input_rows = DENSE ? BM : strips * STRIP;
+        const uint n_out = dims[0];
+        const uint k_in = dims[1];
+        const uint n_base = block_n * BN;
+        const uint mb = dims[2];
+        const uint kb = dims[3];
+
+        union alignas(8) Scratch {
+            bfloat inputs[BM + BN][STRIDE];
+            float totals[FUSED ? 2 : 1][STRIP * BN];
+        };
+        threadgroup Scratch scratch;
+        threadgroup uint tg_slots[BM];
+        threadgroup size_t tg_x_base[BM];
+        if (tid < input_rows) {
+            const uint slot = sorted[start + min(tid, count - 1)];
+            tg_slots[tid] = slot;
+            tg_x_base[tid] = size_t(X_RANK == 3 ? slot : slot / TOP_K) * k_in;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #ifdef VF_FP8_MOE_NAX
+        using Extents = metal::dextents<int32_t, 2>;
+        using Strides = metal::array<int32_t, 2>;
+        using SharedTile = metal::tensor<threadgroup bfloat, Extents, metal::tensor_inline>;
+        using SharedOutput = metal::tensor<threadgroup float, Extents, metal::tensor_inline>;
+        SharedTile inputs(&scratch.inputs[0][0], Extents(BK, BM + BN), Strides{1, STRIDE});
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            STRIP, 16, BK, false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+        using Tile = decltype(inputs.template slice<BK, 16>(0, 0));
+        auto g0 = op.template get_destination_cooperative_tensor<Tile, Tile, float>();
+        auto g1 = op.template get_destination_cooperative_tensor<Tile, Tile, float>();
+        auto u0 = op.template get_destination_cooperative_tensor<Tile, Tile, float>();
+        auto u1 = op.template get_destination_cooperative_tensor<Tile, Tile, float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < g0.get_capacity(); ++i) {
+            g0[i] = 0.0f;
+            g1[i] = 0.0f;
+            if constexpr (FUSED) {
+                u0[i] = 0.0f;
+                u1[i] = 0.0f;
+            }
+        }
+        #else
+        simdgroup_float8x8 acc[FUSED ? 2 : 1][ACC_M][ACC_N];
+        #pragma unroll
+        for (uint p = 0; p < (FUSED ? 2u : 1u); ++p) {
+            #pragma unroll
+            for (uint i = 0; i < ACC_M; ++i) {
+                #pragma unroll
+                for (uint j = 0; j < ACC_N; ++j) {
+                    acc[p][i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+                }
+            }
         }
 
-        const float total = simd_sum(acc);
-        if (lid == 0) {
-            y[size_t(flat_tk) * n_out + row] = static_cast<OUT_T>(total);
-        }
-        )metal",
-        R"metal(
-        inline float decode_e4m3_f(uint8_t b) {
-            const uint32_t sign = uint32_t(b & 0x80u) << 24;
-            const uint32_t exp = uint32_t((b >> 3) & 0x0Fu);
-            const uint32_t mant = uint32_t(b & 0x07u);
-            if (exp == 0u) {
-                if (mant == 0u) return as_type<float>(sign);
-                const float v = float(mant) * (1.0f / 512.0f);
-                return (sign != 0u) ? -v : v;
+        #endif
+
+        const size_t weight_base = size_t(eid) * n_out * k_in;
+        const size_t scale_base = (size_t(eid) * mb + n_base / 128) * kb;
+        for (uint k_base = 0; k_base < k_in; k_base += BK) {
+            // Each thread loads four adjacent activation elements at once.
+            for (uint q = tid; q < input_rows * BK / 4; q += THREADS) {
+                const uint row = q / (BK / 4);
+                const uint col = (q % (BK / 4)) * 4;
+                const auto* src = x + tg_x_base[row] + k_base + col;
+                *reinterpret_cast<threadgroup bfloat4*>(&scratch.inputs[row][col]) =
+                    *reinterpret_cast<device const bfloat4*>(src);
             }
-            if (exp == 15u && mant == 7u) {
-                return as_type<float>(0x7FC00000u | sign);
+            #pragma unroll
+            for (uint p = 0; p < (FUSED ? 2u : 1u); ++p) {
+                device const uint8_t* weight = p == 0 ? gate : up;
+                // A 64 by 64 tile sits inside one 128 by 128 FP8 scale block.
+                const size_t scale_index = scale_base + k_base / 128;
+                const float scale = (p == 0 ? gs[scale_index] : us[scale_index]) * 256.0f;
+                for (uint q = tid; q < BN * BK / 4; q += THREADS) {
+                    const uint row = q / (BK / 4);
+                    const uint col = (q % (BK / 4)) * 4;
+                    const uint n = n_base + row;
+                    const float4 decoded = n < n_out
+                        ? fp8_quad(weight + weight_base + size_t(n) * k_in + k_base + col) * scale
+                        : float4(0.0f);
+                    *reinterpret_cast<threadgroup bfloat4*>(&scratch.inputs[BM + row][col]) = bfloat4(decoded);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                #ifdef VF_FP8_MOE_NAX
+                auto b = inputs.template slice<BK, 16>(0, BM + sg_n);
+                auto a0 = inputs.template slice<BK, 16>(0, 0);
+                auto a1 = inputs.template slice<BK, 16>(0, STRIP);
+                if (p == 0) {
+                    op.run(a0, b, g0);
+                    if (strips > 1) op.run(a1, b, g1);
+                } else if constexpr (FUSED) {
+                    op.run(a0, b, u0);
+                    if (strips > 1) op.run(a1, b, u1);
+                }
+                #else
+                #pragma unroll
+                for (uint k = 0; k < BK; k += 8) {
+                    if constexpr (DENSE) {
+                        simdgroup_matrix<bfloat, 8, 8> lhs[2];
+                        simdgroup_load(lhs[0], &scratch.inputs[sg_m][k], STRIDE);
+                        simdgroup_load(lhs[1], &scratch.inputs[sg_m + 8][k], STRIDE);
+                        #pragma unroll
+                        for (uint j = 0; j < ACC_N; ++j) {
+                            simdgroup_matrix<bfloat, 8, 8> rhs;
+                            simdgroup_load(rhs, &scratch.inputs[BM + sg_n + j * 8][k],
+                                           STRIDE, ulong2(0), true);
+                            simdgroup_multiply_accumulate(acc[p][0][j], lhs[0], rhs, acc[p][0][j]);
+                            simdgroup_multiply_accumulate(acc[p][1][j], lhs[1], rhs, acc[p][1][j]);
+                        }
+                    } else {
+                        simdgroup_matrix<bfloat, 8, 8> rhs[2];
+                        simdgroup_load(rhs[0], &scratch.inputs[BM + sg_n][k], STRIDE, ulong2(0), true);
+                        simdgroup_load(rhs[1], &scratch.inputs[BM + sg_n + 8][k], STRIDE, ulong2(0), true);
+                        #pragma unroll
+                        for (uint i = 0; i < ACC_M; ++i) {
+                            if (i < strips) {
+                                simdgroup_matrix<bfloat, 8, 8> lhs;
+                                simdgroup_load(lhs, &scratch.inputs[i * STRIP][k], STRIDE);
+                                simdgroup_multiply_accumulate(acc[p][i][0], lhs, rhs[0], acc[p][i][0]);
+                                simdgroup_multiply_accumulate(acc[p][i][1], lhs, rhs[1], acc[p][i][1]);
+                            }
+                        }
+                    }
+                }
+                #endif
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            return as_type<float>(sign | ((exp + 120u) << 23) | (mant << 20));
         }
-        )metal",
-        true);
 
-    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
-    const Array wc = w_u8.flags().row_contiguous ? w_u8 : mx::contiguous(w_u8);
-    const Array sc = scale_inv.flags().row_contiguous ? scale_inv : mx::contiguous(scale_inv);
-    const Array ec = expert_ids.dtype() == mx::uint32
-        ? (expert_ids.flags().row_contiguous ? expert_ids : mx::contiguous(expert_ids))
-        : mx::contiguous(mx::astype(expert_ids, mx::uint32));
-
-    const int m_rows = ec.shape(0);
-    const int top_k = ec.shape(1);
-    const int n_out = wc.shape(1);
-    const int k_in = wc.shape(2);
-    const int mb = sc.shape(1);
-    const int kb = sc.shape(2);
-    const int x_rank = static_cast<int>(xc.ndim());
-
-    constexpr int sg = 4;
-    const int tg_y = (n_out + sg - 1) / sg;
-    const int32_t dims_buf[6] = {m_rows, top_k, n_out, k_in, mb, kb};
-    Array dims(dims_buf, {6}, mx::int32);
-    return kernel({xc, wc, sc, ec, dims}, {{m_rows, top_k, n_out}}, {out_dtype},
-                  {32 * m_rows * top_k, tg_y * sg, 1}, {32, sg, 1},
-                  {{"T", xc.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}, {"X_RANK", x_rank}},
+        #pragma unroll
+        for (uint strip = 0; strip < STRIPS; ++strip) {
+            if (strip >= strips) break;
+            #ifdef VF_FP8_MOE_NAX
+            SharedOutput g(scratch.totals[0] + sg_n, Extents(16, STRIP), Strides{1, BN});
+            if (strip == 0) g0.store(g);
+            else g1.store(g);
+            if constexpr (FUSED) {
+                SharedOutput u(scratch.totals[1] + sg_n, Extents(16, STRIP), Strides{1, BN});
+                if (strip == 0) u0.store(u);
+                else u1.store(u);
+            }
+            #else
+            if (!DENSE || sg_m / STRIP == strip) {
+                #pragma unroll
+                for (uint p = 0; p < (FUSED ? 2u : 1u); ++p) {
+                    #pragma unroll
+                    for (uint i = 0; i < (DENSE ? 2u : 1u); ++i) {
+                        #pragma unroll
+                        for (uint j = 0; j < ACC_N; ++j) {
+                            simdgroup_store(acc[p][DENSE ? i : strip][j],
+                                            scratch.totals[p] + i * 8 * BN + sg_n + j * 8, BN);
+                        }
+                    }
+                }
+            }
+            #endif
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const uint first = strip * STRIP;
+            for (uint i = tid; i < min(uint(STRIP), count - first) * BN; i += THREADS) {
+                const uint n = n_base + i % BN;
+                if (n >= n_out) continue;
+                float result = scratch.totals[0][i];
+                if constexpr (FUSED) {
+                    const float g = float(bfloat(result));
+                    float u = float(bfloat(scratch.totals[1][i]));
+                    const float z = 1.0f / (1.0f + metal::precise::exp(abs(g)));
+                    float act = g * (g < 0.0f ? z : 1.0f - z);
+                    if (limit > 0.0f) {
+                        if (!metal::isnan(act)) act = min(act, limit);
+                        if (!metal::isnan(u)) u = clamp(u, -limit, limit);
+                    }
+                    result = act * u;
+                }
+                y[size_t(tg_slots[first + i / BN]) * n_out + n] = bfloat(result);
+            }
+            if (strip + 1 < strips) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+            )metal", header + fp8_projection_header);
+    };
+    static const auto simd_kernel = make_kernel(false);
+    static const auto nax_kernel = make_kernel(true);
+    const auto& kernel = nax ? nax_kernel : simd_kernel;
+    constexpr int threads = 128;
+    const int m = expert_ids.shape(0);
+    const int top_k = expert_ids.shape(1);
+    const int n = w.shape(1);
+    const int32_t dims[] = {n, w.shape(2), scales.shape(1), scales.shape(2)};
+    const int jobs = (tiles.table.shape(0) - 1) / 3;
+    // Visit adjacent route tiles of each expert together to reuse the weight block.
+    return kernel({x, w, scales, tiles.sorted_slots, tiles.table, up ? *up : w,
+                   up_scales ? *up_scales : scales, Array(dims, {4}, mx::int32), Array(limit)},
+                  {{m, top_k, n}}, {mx::bfloat16}, {threads * jobs, (n + 63) / 64, 1}, {threads, 1, 1},
+                  {{"BM", tiles.rows}, {"X_RANK", static_cast<int>(x.ndim())},
+                   {"TOP_K", top_k}, {"FUSED", up != nullptr}},
                   std::nullopt, false, {})[0];
 }
+
+inline Array fp8_expert_project_tiled(const Array& x, const Array& w, const Array& scales,
+                                      const Array& expert_ids, const std::optional<Fp8ExpertTiles>& tiles,
+                                      mx::Dtype out_dtype, const Array* up = nullptr,
+                                      const Array* up_scales = nullptr, float limit = 0.0f) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_fp8_expert_project",
+        {"x", "gate", "gs", "expert_ids", "sorted", "table", "up", "us", "dims", "limit"}, {"y"},
+        R"metal(
+        const int n_out = dims[0];
+        const int k_in = dims[1];
+        const int mb = dims[2];
+        const int kb = dims[3];
+        const int lid = int(thread_index_in_simdgroup);
+        const uint job = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+        const uint row_group = TILED ? threadgroup_position_in_grid.x : threadgroup_position_in_grid.y;
+        const int row = int(row_group) * SG + int(simdgroup_index_in_threadgroup);
+        uint eid;
+        uint start = job;
+        uint count = 1;
+        if constexpr (TILED) {
+            if (job >= table[0]) return;
+            eid = table[1 + job * 3];
+            start = table[2 + job * 3];
+            count = table[3 + job * 3];
+        } else {
+            eid = expert_ids[job];
+        }
+
+        threadgroup uint tg_slots[LANES];
+        threadgroup size_t tg_x_base[LANES];
+        if constexpr (TILED) {
+            if (simdgroup_index_in_threadgroup == 0 && lid < LANES) {
+                // Pad the last tile so the dot product can unroll without row branches.
+                const uint slot = sorted[start + min(uint(lid), count - 1)];
+                tg_slots[lid] = slot;
+                tg_x_base[lid] = size_t(X_RANK == 3 ? slot : slot / TOP_K) * k_in;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (row >= n_out) return;
+        const size_t direct_base = TILED ? 0 : size_t(X_RANK == 3 ? job : job / TOP_K) * k_in;
+        const size_t w_base = (size_t(eid) * n_out + row) * k_in;
+        const size_t s_base = (size_t(eid) * mb + row / 128) * kb;
+        float g_acc[LANES] = {};
+        float u_acc[FUSED ? LANES : 1] = {};
+        for (int b = 0; b < kb; ++b) {
+            const int block = b * 128;
+            const int end = min(block + 128, k_in);
+            const float g_scale = gs[s_base + b];
+            const float u_scale = FUSED ? us[s_base + b] : 0.0f;
+            if constexpr (VECTOR) {
+                const int k = block + lid * 4;
+                if (FULL_BLOCKS || k < end) {
+                    const float g_s256 = g_scale * 256.0f;
+                    const float u_s256 = u_scale * 256.0f;
+                    const float4 g_w = fp8_quad(gate + w_base + k);
+                    const float4 u_w = FUSED ? fp8_quad(up + w_base + k) : float4(0.0f);
+                    #pragma unroll
+                    for (uint m = 0; m < LANES; ++m) {
+                        const size_t base = TILED ? tg_x_base[m] : direct_base;
+                        const float4 value = read_quad(x + base + k);
+                        g_acc[m] += accumulate_quad(0.0f, value, g_w) * g_s256;
+                        if constexpr (FUSED) {
+                            u_acc[m] += accumulate_quad(0.0f, value, u_w) * u_s256;
+                        }
+                    }
+                }
+            } else {
+                float g_blk[LANES] = {};
+                float u_blk[FUSED ? LANES : 1] = {};
+                for (int k = block + lid; k < end; k += 32) {
+                    const float g_w = decode_e4m3_f(gate[w_base + k]);
+                    const float u_w = FUSED ? decode_e4m3_f(up[w_base + k]) : 0.0f;
+                    #pragma unroll
+                    for (uint m = 0; m < LANES; ++m) {
+                        if (m >= count) break;
+                        const size_t base = TILED ? tg_x_base[m] : direct_base;
+                        const float value = float(x[base + k]);
+                        g_blk[m] += value * g_w;
+                        if constexpr (FUSED) u_blk[m] += value * u_w;
+                    }
+                }
+                #pragma unroll
+                for (uint m = 0; m < LANES; ++m) {
+                    if (m >= count) break;
+                    g_acc[m] += g_blk[m] * g_scale;
+                    if constexpr (FUSED) u_acc[m] += u_blk[m] * u_scale;
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint m = 0; m < LANES; ++m) {
+            if (m >= count) break;
+            const float g_total = simd_sum(g_acc[m]);
+            float u_total = 0.0f;
+            if constexpr (FUSED) {
+                u_total = simd_sum(u_acc[m]);
+            }
+            if (lid == 0) {
+                float result = g_total;
+                if constexpr (FUSED) {
+                    // Match the separate BF16 projections before the activation.
+                    const float g = float(bfloat16_t(g_total));
+                    float u = float(bfloat16_t(u_total));
+                    const float z = 1.0f / (1.0f + metal::precise::exp(abs(g)));
+                    float act = g * (g < 0.0f ? z : 1.0f - z);
+                    if (limit > 0.0f) {
+                        if (!metal::isnan(act)) act = min(act, limit);
+                        if (!metal::isnan(u)) u = clamp(u, -limit, limit);
+                    }
+                    result = act * u;
+                }
+                const uint slot = TILED ? tg_slots[m] : job;
+                y[size_t(slot) * n_out + row] = static_cast<OUT_T>(result);
+            }
+        }
+        )metal", fp8_projection_header, true);
+    const int m = expert_ids.shape(0);
+    const int top_k = expert_ids.shape(1);
+    const int n = w.shape(1);
+    const int k = w.shape(2);
+    const int32_t dims[] = {n, k, scales.shape(1), scales.shape(2)};
+    const Array ids = mx::astype(expert_ids, mx::uint32);
+    const int jobs = tiles ? (tiles->table.shape(0) - 1) / 3 : m * top_k;
+    constexpr int sg = 4;
+    const int groups = (n + sg - 1) / sg;
+    // Visit the output rows of each tile together to reuse its input rows in cache.
+    const auto grid = tiles ? std::tuple{32 * groups, jobs * sg, 1}
+                            : std::tuple{32 * jobs, groups * sg, 1};
+    return kernel({x, w, scales, ids, tiles ? tiles->sorted_slots : ids, tiles ? tiles->table : ids,
+                   up ? *up : w, up_scales ? *up_scales : scales, Array(dims, {4}, mx::int32), Array(limit)},
+                  {{m, top_k, n}}, {out_dtype}, grid, {32, sg, 1},
+                  {{"OUT_T", out_dtype}, {"SG", sg}, {"X_RANK", static_cast<int>(x.ndim())}, {"TOP_K", top_k},
+                   {"VECTOR", k % 4 == 0}, {"FULL_BLOCKS", k % 128 == 0}, {"FUSED", up != nullptr},
+                   {"TILED", tiles.has_value()}, {"LANES", tiles ? tiles->rows : 1}},
+                  std::nullopt, false, {})[0];
+}
+
+inline Array fp8_expert_bank_project_metal(const Array& x, const Array& w, const Array& scales,
+                                           const Array& expert_ids, mx::Dtype out_dtype = mx::bfloat16) {
+    return fp8_expert_project_tiled(x, w, scales, expert_ids,
+                                    pack_fp8_expert_tiles(expert_ids, w.shape(0)), out_dtype);
+}
+
+inline Array fp8_expert_bank_gate_up_swiglu_metal(const Array& x, const Array& gate,
+                                                 const Array& gate_scales, const Array& up,
+                                                 const Array& up_scales, const Array& expert_ids,
+                                                 float limit,
+                                                 const std::optional<Fp8ExpertTiles>& tiles) {
+    if (gate.shape() != up.shape() || gate_scales.shape() != up_scales.shape()) {
+        throw std::invalid_argument("FP8 expert gate and up shapes do not match");
+    }
+    return fp8_expert_project_tiled(x, gate, gate_scales, expert_ids, tiles, mx::bfloat16,
+                                    &up, &up_scales, limit);
+}
+
+inline Array dequantize_fp8_block_128_bf16_metal(const Array& w, const Array& scales) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_fp8_dequant_bf16", {"w", "scales", "dims"}, {"out"},
+        R"metal(
+        const uint col = thread_position_in_grid.x * 4;
+        const uint row = thread_position_in_grid.y;
+        const uint n = uint(dims[0]);
+        const uint k = uint(dims[1]);
+        const uint kb = uint(dims[2]);
+        if (row >= n || col >= k) return;
+        const size_t base = size_t(row) * k + col;
+        const float scale = scales[size_t(row / 128) * kb + col / 128];
+        if (k % 4 == 0) {
+            const float4 values = fp8_quad(w + base) * (scale * 256.0f);
+            const ushort4 words = ushort4(as_type<ushort>(bfloat16_t(values.x)),
+                                          as_type<ushort>(bfloat16_t(values.y)),
+                                          as_type<ushort>(bfloat16_t(values.z)),
+                                          as_type<ushort>(bfloat16_t(values.w)));
+            reinterpret_cast<device ushort4*>(out + base)[0] = words;
+        } else {
+            for (uint i = 0; i < min(4u, k - col); ++i) {
+                out[base + i] = bfloat16_t(decode_e4m3_f(w[base + i]) * scale);
+            }
+        }
+        )metal", fp8_projection_header, true);
+    const int n = w.shape(0);
+    const int k = w.shape(1);
+    const int quads = (k + 3) / 4;
+    const int tg_x = std::min(32, quads);
+    const int tg_y = std::min(4, n);
+    const int32_t dims[] = {n, k, scales.shape(1)};
+    return kernel({w, scales, Array(dims, {3}, mx::int32)}, {{n, k}}, {mx::bfloat16},
+                  {quads, n, 1}, {tg_x, tg_y, 1}, {}, std::nullopt, false, {})[0];
+}
+
+inline constexpr size_t fp8_prefill_budget = 256u * 1024 * 1024;
 
 enum class WeightFormat : uint8_t {
     dense = 0,
@@ -460,53 +893,72 @@ struct LinearWeight {
 inline Array dense_linear_exact_metal(const Array& x, const Array& w,
                                       mx::Dtype out_dtype = mx::bfloat16) {
     static const auto kernel = vf::metal_kernel(
-        "vf_bailing_dense_linear_exact",
-        {"x", "w", "dims"},
-        {"y"},
+        "vf_bailing_dense_linear_exact", {"x", "w", "dims"}, {"y"},
         R"metal(
-        const int m_rows = dims[0];
-        const int n_out = dims[1];
-        const int k_in = dims[2];
+        const int n_out = dims[0];
+        const int k_in = dims[1];
         const int lid = int(thread_index_in_simdgroup);
-        const int sg = int(simdgroup_index_in_threadgroup);
-        const int m_idx = int(threadgroup_position_in_grid.x);
-        const int row = int(threadgroup_position_in_grid.y) * SG + sg;
-        if (m_idx >= m_rows || row >= n_out) return;
+        const int m_idx = int(threadgroup_position_in_grid.x) * W_LANES;
+        const int row = int(threadgroup_position_in_grid.y) * SG +
+                        int(simdgroup_index_in_threadgroup);
+        if (row >= n_out) return;
 
-        const size_t w_base = size_t(row) * k_in;
-        const size_t x_base = size_t(m_idx) * k_in;
-        float acc = 0.0f;
-        for (int k = lid; k < k_in; k += 32) {
-            acc += float(x[x_base + k]) * float(w[w_base + k]);
+        device const WT* w_row = w + size_t(row) * k_in;
+        float acc[W_LANES] = {};
+        if constexpr (VECTOR) {
+            for (int k = lid * 4; k < k_in; k += 128) {
+                const float4 weight = read_quad(w_row + k);
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    acc[m] = accumulate_quad(acc[m], read_quad(x + size_t(m_idx + m) * k_in + k), weight);
+                }
+            }
+        } else {
+            for (int k = lid; k < k_in; k += 32) {
+                const float weight = float(w_row[k]);
+                #pragma unroll
+                for (int m = 0; m < W_LANES; ++m) {
+                    acc[m] += float(x[size_t(m_idx + m) * k_in + k]) * weight;
+                }
+            }
         }
-        const float total = simd_sum(acc);
-        if (lid == 0) {
-            y[size_t(m_idx) * n_out + row] = static_cast<OUT_T>(total);
+        #pragma unroll
+        for (int m = 0; m < W_LANES; ++m) {
+            const float total = simd_sum(acc[m]);
+            if (lid == 0) y[size_t(m_idx + m) * n_out + row] = static_cast<OUT_T>(total);
         }
-        )metal",
-        "", true);
+        )metal", fp8_projection_header, true);
 
-    const Array xc = x.flags().row_contiguous ? x : mx::contiguous(x);
     const Array wc = w.flags().row_contiguous ? w : mx::contiguous(w);
-    const int m_rows = xc.shape(0);
-    const int k_in = xc.shape(1);
+    const int m_rows = x.shape(0);
+    const int k_in = x.shape(1);
     const int n_out = wc.shape(0);
+    if (wc.shape(1) != k_in) {
+        throw std::invalid_argument("dense linear K dimension mismatch");
+    }
     constexpr int sg = 4;
-    const int tg_y = (n_out + sg - 1) / sg;
-    const int32_t dims_buf[3] = {m_rows, n_out, k_in};
-    Array dims(dims_buf, {3}, mx::int32);
-    return kernel({xc, wc, dims}, {{m_rows, n_out}}, {out_dtype},
-                  {32 * m_rows, tg_y * sg, 1}, {32, sg, 1},
-                  {{"T", xc.dtype()}, {"WT", wc.dtype()}, {"OUT_T", out_dtype}, {"SG", sg}},
+    const int lanes = m_rows >= 1 && m_rows <= 8 ? m_rows : 1;
+    const bool vector = wc.dtype() == mx::bfloat16 && k_in % 4 == 0;
+    const int32_t dims_buf[] = {n_out, k_in};
+    Array dims(dims_buf, {2}, mx::int32);
+    return kernel({x, wc, dims}, {{m_rows, n_out}}, {out_dtype},
+                  {32 * (m_rows / lanes), ((n_out + sg - 1) / sg) * sg, 1}, {32, sg, 1},
+                  {{"T", x.dtype()}, {"WT", wc.dtype()}, {"OUT_T", out_dtype},
+                   {"SG", sg}, {"W_LANES", lanes}, {"VECTOR", vector}},
                   std::nullopt, false, {})[0];
 }
 
 // Row-exact linear projection: x [M, K] -> [M, out_dim].
-// When exact_lanes is true, every row in M = 2..4 matches M = 1 at 0 ULP.
+// Exact decode and verify preserve the single-row reduction order.
 inline Array linear_project(const Array& x, const LinearWeight& w,
                             bool exact_lanes = true,
                             mx::Dtype out_dtype = mx::bfloat16) {
     if (w.format == WeightFormat::fp8_block_128) {
+        if (!exact_lanes && x.shape(0) >= 16 && mx::default_device() == mx::Device::gpu &&
+            size_t(w.out_dim) * w.in_dim * sizeof(uint16_t) <= fp8_prefill_budget) {
+            Array weight = dequantize_fp8_block_128_bf16_metal(w.weight, w.scales);
+            return mx::astype(mx::matmul(mx::astype(x, mx::bfloat16), mx::transpose(weight)), out_dtype);
+        }
         return fp8_block_linear_metal(x, w.weight, w.scales, out_dtype);
     }
     if (w.format == WeightFormat::affine) {
@@ -520,8 +972,12 @@ inline Array linear_project(const Array& x, const LinearWeight& w,
                                    true, w.group_size, w.bits, "affine");
         return y.dtype() == out_dtype ? y : mx::astype(y, out_dtype);
     }
-    if (exact_lanes && x.shape(0) <= 8) {
+    if (x.shape(0) <= 8) {
         return dense_linear_exact_metal(x, w.weight, out_dtype);
+    }
+    if (!exact_lanes && x.shape(0) >= 16 && out_dtype == mx::bfloat16 &&
+        w.weight.dtype() == mx::bfloat16) {
+        return mx::matmul(mx::astype(x, mx::bfloat16), mx::transpose(w.weight));
     }
     Array xf = mx::astype(x, mx::float32);
     Array wf_t = mx::transpose(mx::astype(w.weight, mx::float32));

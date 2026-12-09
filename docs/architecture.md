@@ -8,7 +8,7 @@ The runtime crosses the FFI boundary once per prefill cohort step, decode tick, 
 
 - Stateless point-wise projections, RMSNorm, hyper-connections (HC), and sorted MoE projections run once across all active rows in a ragged cohort (`[sum(rows_i), D]`) without padding.
 - Stateful sequence operators (GDN, KDA, QSA, sparse MLA, full SDPA, and per-layer embeddings) step per request segment while preserving independent KV caches, unfinished sparse-index blocks, convolution tails, and FP32 recurrent state.
-- Every fused Metal operator is gated by a synthetic `0-ULP` parity suite against the stock MLX reference graph before entering the default `exact` / `auto` path, with two verified exceptions: QSA sparse prefill attention on NAX and non-NAX GPUs (which keeps bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying output against the stock reference within tolerance), and `MOSS-Image` `--precision auto` single-copy prescaled `FP16` denoising (block projections on NAX GPUs and prescaled `FP16` SDPA, with `--precision exact` retaining the full `TF32`/`FP32` path).
+- Every fused Metal operator is gated by a synthetic `0-ULP` parity suite against the stock MLX reference graph before entering the default `exact` / `auto` path, with three verified exceptions: QSA sparse prefill attention on NAX and non-NAX GPUs (which keeps bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying output against the stock reference within tolerance), `MOSS-Image` `--precision auto` single-copy prescaled `FP16` denoising (block projections on NAX GPUs and prescaled `FP16` SDPA, with `--precision exact` retaining the full `TF32`/`FP32` path), and Ling-3.2 fused Metal kernels (paged Flash-MLA prefill, block-FP8 matrix MoE prefill, and 2-pass paged MLA decode, which keep bit-exact single-row, batched-decode, and NextN verify self-consistency while verifying output against the FP32 reference within tolerance).
 - Every custom Metal kernel in `native/` is built through `vf::metal_kernel` (`native/metal_kernel.hpp`). On a GPU without NAX a launch of more than 256 threads uses a build that carries `max_total_threads_per_threadgroup(512)` or `(1024)`, the smallest bound that covers it, so the compiler keeps the pipeline launchable even where an older GPU would trade threads for registers. The attribute changes register allocation only, not results. Launches of up to 256 threads and every launch on a NAX GPU use the unchanged source. The three routes that launch 1,024-thread kernels without another check (indexed QSA decode, its batched form and GLM sparse MLA decode) also run a one-time launch check and take their stock MLX path if it fails.
 
 ## 2. Full `max_position_embeddings` Context Support (1M+ Tokens)
@@ -49,10 +49,16 @@ No artificial context ceilings (such as 200K or 256K cliffs) are hardcoded in ei
 
 Ling-3.2 text checkpoints stream native block-FP8 experts into one 3D bank
 per projection and layer. Packed affine G64 expert banks can load directly.
-KDA uses recurrent state and MLA grows a paged latent cache on demand.
-The exact plan shares projections across up to four decode lanes. NextN
-verifies two rows at width one and maintains its prefix across wider decode.
-Disk prompt snapshots are unavailable for this family.
+Single-launch Metal KDA kernels fuse prework, register-resident `1R+1W` FP32
+recurrence, and output gating, while block-FP8 projections and 512-expert MoE
+use GPU-bucketed SIMD/NAX tiles (`0-ULP` for `M = 1..8`). MLA grows a paged
+latent cache on demand and pairs double-buffered paged Flash-MLA prefill
+(`<= 256 MiB` transient) with 2-pass fused paged decode (`0-ULP` across widths
+`1..8` and `W = 1..4`). Prefill uses `4,096`-token chunks on `>= 128 GiB`
+hosts (`1,024` below `128 GiB`) and converges `W <= 4` cohorts at `1,024`
+tokens per lane. The exact plan shares projections across up to four decode
+lanes. NextN verifies two rows at width one and maintains its prefix across
+wider decode. Disk prompt snapshots are unavailable for this family.
 
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer

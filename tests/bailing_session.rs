@@ -5,7 +5,7 @@ mod support;
 use serde_json::{Value, json};
 use std::process::Command;
 use vesperforge::{
-    precision::{ModelKind, Plan},
+    precision::{ModelKind, Plan, PrecisionMode},
     text::{TextModel, TextSession},
 };
 
@@ -20,6 +20,8 @@ fn air_and_flash_prefill_and_batch_decode_are_exact() {
             .map(|i| {
                 let mut plain = model.session(64).unwrap();
                 let mut batch = model.session(64).unwrap();
+                plain.set_precision_mode(PrecisionMode::Exact);
+                batch.set_precision_mode(PrecisionMode::Exact);
                 plain.set_plan(Plan::EXACT).unwrap();
                 batch.set_plan(Plan::EXACT).unwrap();
                 let tokens = [1, 4 + i, 7, 16 - i, 26, 9];

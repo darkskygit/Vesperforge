@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -485,6 +486,40 @@ public:
             page.c_kv_scales, {0, 0}, {rows, kv_lora_rank_ / kQ8BlockSize});
         return {dequantize_latent_c_kv_q8(q_slice, s_slice),
                 mx::slice(page.k_pe_bf16, {0, 0}, {rows, qk_rope_dim_})};
+    }
+
+    // Read the three Q8_0 planes as row slices for direct use by Metal.
+    std::tuple<Array, Array, Array> read_page_q8_raw(size_t page_idx, int rows) const {
+        if (mode_ != LatentKvMode::q8_0) {
+            throw std::invalid_argument("raw latent KV planes require Q8_0 mode");
+        }
+        const auto& page = *pages_.at(page_idx);
+        if (rows < 0 || rows > page.capacity_rows) {
+            throw std::out_of_range("latent KV page row count out of range");
+        }
+        return {mx::slice(page.c_kv_q8, {0, 0}, {rows, kv_lora_rank_}),
+                mx::slice(page.c_kv_scales, {0, 0}, {rows, kv_lora_rank_ / kQ8BlockSize}),
+                mx::slice(page.k_pe_bf16, {0, 0}, {rows, qk_rope_dim_})};
+    }
+
+    // Read up to `rows` (<= page_rows) from a single page as packed [rows, latent_dim] BF16.
+    // Zero-copy slice in BF16 mode, or dequantizes c_kv once and concatenates in Q8_0 mode.
+    Array read_page_packed_bf16(size_t page_idx, int rows) const {
+        if (page_idx >= pages_.size()) {
+            throw std::out_of_range("latent KV page index out of range");
+        }
+        const auto& page = *pages_[page_idx];
+        if (rows < 0 || rows > page.capacity_rows) {
+            throw std::out_of_range("latent KV page row count out of range");
+        }
+        if (rows == 0) {
+            return mx::zeros({0, latent_dim()}, mx::bfloat16);
+        }
+        if (mode_ == LatentKvMode::bf16) {
+            return mx::slice(page.bf16_latent, {0, 0}, {rows, latent_dim()});
+        }
+        auto [c_bf16, k_bf16] = read_page(page_idx, rows);
+        return mx::concatenate({c_bf16, k_bf16}, -1);
     }
 
     // Read [0, count) as (c_kv_bf16 [count, kv_lora_rank], k_pe_bf16 [count, qk_rope_dim]).

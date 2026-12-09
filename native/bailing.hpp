@@ -100,7 +100,8 @@ void forward_mtp_cache_prefix_kv_only(const BailingModel& model,
                                       const Array& trunk_hiddens,
                                       std::span<const int32_t> token_ids,
                                       int start_pos,
-                                      vf::precision::Plan plan = vf::precision::exact);
+                                      vf::precision::Plan plan = vf::precision::exact,
+                                      bool exact_lanes = true);
 
 // Speculative multi-step verification over tokens = [t0, d1, ..., dK] (2 <= T <= 8).
 // Uses zero-snapshot rs_replay for KDA layers and O(1) truncate for MLA KV pools,

@@ -82,7 +82,8 @@ inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
                                   std::span<const int32_t> token_ids,
                                   const Array& trunk_hiddens,
                                   const MtpLayerWeights& mtp,
-                                  const BailingV3Config& config) {
+                                  const BailingV3Config& config,
+                                  bool exact_lanes = true) {
     const int seq_len = static_cast<int>(token_ids.size());
     if (seq_len <= 0 || trunk_hiddens.shape(0) != seq_len) {
         throw std::invalid_argument("mtp_embed_fuse_batch token and hidden count mismatch");
@@ -93,7 +94,7 @@ inline Array mtp_embed_fuse_batch(const Array& word_embeddings,
     Array e_n = rms_norm(emb, mtp.enorm, config.rms_norm_eps);
     Array h_n = rms_norm(trunk_hiddens, mtp.hnorm, config.rms_norm_eps);
     Array cat = mx::concatenate({e_n, h_n}, -1);  // [S, 2 * D]
-    return linear_project(cat, mtp.eh_proj, true);
+    return linear_project(cat, mtp.eh_proj, exact_lanes);
 }
 
 // KV-only prefix catch-up for the NextN MTP layer:
@@ -105,7 +106,8 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
                                      const Array& trunk_hiddens,
                                      std::span<const int32_t> token_ids,
                                      int start_pos,
-                                     const BailingV3Config& config) {
+                                     const BailingV3Config& config,
+                                     bool exact_lanes = true) {
     const int seq_len = static_cast<int>(token_ids.size());
     if (seq_len <= 0) {
         return;
@@ -116,9 +118,9 @@ inline void mtp_cache_prefix_kv_only(const Array& word_embeddings,
 
     const int r_kv = config.kv_lora_rank;
     const int rope_dim = config.qk_rope_dim;
-    Array x = mtp_embed_fuse_batch(word_embeddings, token_ids, trunk_hiddens, mtp, config);
+    Array x = mtp_embed_fuse_batch(word_embeddings, token_ids, trunk_hiddens, mtp, config, exact_lanes);
     Array u = rms_norm(x, mtp.input_layernorm, config.rms_norm_eps);
-    Array kv_a = linear_project(u, mtp.mla.kv_a_proj_with_mqa, true);
+    Array kv_a = linear_project(u, mtp.mla.kv_a_proj_with_mqa, exact_lanes);
     Array c_kv_raw = mx::slice(kv_a, {0, 0}, {seq_len, r_kv});
     Array k_pe_raw = mx::slice(kv_a, {0, r_kv}, {seq_len, r_kv + rope_dim});
     Array c_kv = rms_norm(c_kv_raw, mtp.mla.kv_a_layernorm, config.rms_norm_eps);

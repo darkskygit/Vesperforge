@@ -1,0 +1,274 @@
+// Standalone Apple silicon build (set MLX_ROOT to the pinned MLX SDK).
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_bailing_mla_decode.cpp \
+//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_bailing_mla_decode
+// /tmp/native_bailing_mla_decode
+// /tmp/native_bailing_mla_decode --bench bf16 204800 2
+
+#include "bailing_mla.hpp"
+#include "bailing_mla_decode.hpp"
+
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <string_view>
+
+namespace {
+
+using namespace vf::bailing;
+
+constexpr int latent = 512;
+constexpr int rope = 64;
+constexpr int page_rows = 4096;
+constexpr float mib = 1024.0f * 1024.0f;
+const float scale = 1.0f / std::sqrt(192.0f);
+
+void check(bool ok, const std::string& message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+Array random_array(const mx::Shape& shape, std::mt19937& rng, float amplitude = 0.25f) {
+    size_t count = 1;
+    for (int d : shape) {
+        count *= static_cast<size_t>(d);
+    }
+    std::vector<float> values(count);
+    std::uniform_real_distribution<float> dist(-amplitude, amplitude);
+    for (float& value : values) {
+        value = dist(rng);
+    }
+    return Array(values.data(), shape, mx::float32);
+}
+
+PagedLatentKvPool make_pool(int rows, int capacity, LatentKvMode mode, std::mt19937& rng) {
+    PagedLatentKvPool pool(latent, rope, capacity, rows, mode);
+    for (int start = 0; start < rows; start += capacity) {
+        const int count = std::min(capacity, rows - start);
+        pool.append(random_array({count, latent}, rng), random_array({count, rope}, rng));
+        std::vector<Array> roots;
+        pool.retain_append_roots(start, roots);
+        mx::eval(roots);
+    }
+    return pool;
+}
+
+Array query_slice(const Array& x, int start, int count) {
+    return mx::slice(x, {0, start, 0}, {x.shape(0), start + count, x.shape(2)});
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    return mx::array_equal(mx::view(mx::contiguous(a), mx::uint32),
+                           mx::view(mx::contiguous(b), mx::uint32)).item<bool>();
+}
+
+const char* mode_name(LatentKvMode mode) {
+    return mode == LatentKvMode::bf16 ? "bf16" : "q8_0";
+}
+
+void test_causal_rows(LatentKvMode mode, int capacity, int heads, const std::vector<int>& positions,
+                      std::mt19937& rng) {
+    constexpr int max_queries = 8;
+    const int length = positions.back() + max_queries;
+    auto pool = make_pool(length, capacity, mode, rng);
+    // Keep queries strided to exercise the same transpose as the caller.
+    auto qa = mx::transpose(random_array({max_queries, heads, latent}, rng, 1.0f), {1, 0, 2});
+    auto qp = mx::transpose(random_array({max_queries, heads, rope}, rng, 1.0f), {1, 0, 2});
+    for (int pos : positions) {
+        std::vector<Array> single;
+        for (int q = 0; q < max_queries; ++q) {
+            auto prefix = pool;
+            prefix.truncate(pos + q + 1);
+            single.push_back(mla_decode_paged_2pass(query_slice(qa, q, 1),
+                                                  query_slice(qp, q, 1), prefix, pos + q, scale));
+        }
+        auto expected = mx::concatenate(single, 1);
+        mx::eval(expected);
+        for (int width : {2, 3, 4, 5, 6, 7, 8}) {
+            auto actual = mla_decode_paged_2pass(query_slice(qa, 0, width),
+                                               query_slice(qp, 0, width), pool, pos, scale);
+            check(bits_equal(actual, query_slice(expected, 0, width)),
+                  std::string(mode_name(mode)) + " row mismatch at " + std::to_string(pos) +
+                  " width " + std::to_string(width) + " page rows " + std::to_string(capacity));
+        }
+    }
+    std::printf("PASS %s causal bit equality heads=%d page_rows=%d positions=%zu widths=2..8\n",
+                mode_name(mode), heads, capacity, positions.size());
+}
+
+void test_independent_lanes(LatentKvMode mode, std::mt19937& rng) {
+    constexpr int heads = 32;
+    constexpr int lanes = 4;
+    constexpr int capacity = 256;
+    auto shared = make_pool(4095 + lanes, capacity, mode, rng);
+    shared.truncate(4095);
+    std::vector<Array> together, single;
+    for (int lane = 0; lane < lanes; ++lane) {
+        auto pool = shared;
+        const int width = lane + 1;
+        pool.append(random_array({width, latent}, rng), random_array({width, rope}, rng));
+        auto qa = random_array({heads, width, latent}, rng, 1.0f);
+        auto qp = random_array({heads, width, rope}, rng, 1.0f);
+        together.push_back(mla_decode_paged_2pass(qa, qp, pool, shared.length(), scale));
+        std::vector<Array> rows;
+        for (int q = 0; q < width; ++q) {
+            auto prefix = pool;
+            prefix.truncate(shared.length() + q + 1);
+            rows.push_back(mla_decode_paged_2pass(query_slice(qa, q, 1), query_slice(qp, q, 1),
+                                                prefix, shared.length() + q, scale));
+        }
+        auto expected = mx::concatenate(rows, 1);
+        mx::eval(expected);
+        single.push_back(std::move(expected));
+    }
+    mx::eval(together);
+    for (int lane = 0; lane < lanes; ++lane) {
+        check(bits_equal(together[lane], single[lane]), "independent paged MLA lane mismatch");
+    }
+    std::printf("PASS %s four independent lanes match singleton evaluation\n", mode_name(mode));
+}
+
+void test_reference(LatentKvMode mode, int heads, std::mt19937& rng) {
+    constexpr int rows = 10007;
+    constexpr int width = 8;
+    const auto pool = make_pool(rows, page_rows, mode, rng);
+    auto qa = random_array({heads, width, latent}, rng, 1.0f);
+    auto qp = random_array({heads, width, rope}, rng, 1.0f);
+    const auto identity = mx::broadcast_to(mx::expand_dims(mx::eye(latent, mx::float32), 0),
+                                          {heads, latent, latent});
+    auto reference = mla_attention_absorbed(
+        mx::transpose(qa, {1, 0, 2}), mx::transpose(qp, {1, 0, 2}), pool,
+        mx::ones({width, heads}, mx::float32), identity, identity, rows - width, scale, true);
+    reference = mx::transpose(mx::reshape(mx::astype(reference, mx::float32),
+                                         {width, heads, latent}), {1, 0, 2});
+    const auto actual = mla_decode_paged_2pass(qa, qp, pool, rows - width, scale);
+    check(mx::all(mx::isfinite(actual)).item<bool>(), "nonfinite paged MLA result");
+    const float diff = mx::max(mx::abs(reference - actual)).item<float>();
+    check(diff < 1e-4f, "absorbed MLA reference difference " + std::to_string(diff));
+    std::printf("PASS %s reference heads=%d rows=%d max_abs_diff=%.8g\n",
+                mode_name(mode), heads, rows, diff);
+}
+
+uint64_t swap_bytes() {
+    struct xsw_usage usage {};
+    size_t size = sizeof(usage);
+    check(sysctlbyname("vm.swapusage", &usage, &size, nullptr, 0) == 0, "cannot read vm.swapusage");
+    return usage.xsu_used;
+}
+
+template <class Fn>
+double time_ms(Fn&& fn, int repeats) {
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < repeats; ++i) {
+        mx::eval(fn());
+        mx::synchronize();
+    }
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() /
+        repeats;
+}
+
+void benchmark(LatentKvMode mode, int rows, int width, std::mt19937& rng) {
+    constexpr int heads = 32;
+    constexpr int projected = 128;
+    const auto swap_start = swap_bytes();
+    const auto pool = make_pool(rows, page_rows, mode, rng);
+    auto qn = random_array({width, heads, projected}, rng, 1.0f);
+    auto qp = random_array({width, heads, rope}, rng, 1.0f);
+    auto uk = random_array({heads, projected, latent}, rng, 0.08f);
+    auto uv = random_array({heads, projected, latent}, rng, 0.08f);
+    auto gate = mx::ones({width, heads}, mx::float32);
+    mx::eval({qn, qp, uk, uv, gate});
+    mx::synchronize();
+    mx::clear_cache();
+
+    const auto stock = [&] {
+        return mla_attention_absorbed(qn, qp, pool, gate, uk, uv, rows - width, scale, true);
+    };
+    const auto fused = [&] {
+        auto qa = row_exact_matmul(mx::transpose(qn, {1, 0, 2}), uk, width > 1);
+        auto o = mla_decode_paged_2pass(qa, mx::transpose(qp, {1, 0, 2}), pool, rows - width, scale);
+        o = o * mx::expand_dims(mx::transpose(gate), -1);
+        auto y = row_exact_matmul(o, mx::transpose(uv, {0, 2, 1}), width > 1);
+        return mx::astype(mx::reshape(mx::transpose(y, {1, 0, 2}), {width, heads * projected}),
+                          mx::bfloat16);
+    };
+
+    const double warm_a = time_ms(stock, 8);
+    const double warm_b = time_ms(fused, 8);
+    const auto sample = [](auto&& fn, double warm, size_t& peak) {
+        mx::clear_cache();
+        time_ms(fn, 5);
+        mx::reset_peak_memory();
+        const int repeats = std::clamp(static_cast<int>(250.0 / std::max(0.1, warm)), 4, 800);
+        const double ms = time_ms(fn, repeats);
+        peak = std::max(peak, mx::get_peak_memory());
+        return ms;
+    };
+    size_t peak_old = 0;
+    size_t peak_new = 0;
+    std::array<double, 4> old_ms;
+    std::array<double, 4> new_ms;
+    for (size_t i = 0; i < old_ms.size(); i += 2) {
+        old_ms[i] = sample(stock, warm_a, peak_old);
+        new_ms[i] = sample(fused, warm_b, peak_new);
+        new_ms[i + 1] = sample(fused, warm_b, peak_new);
+        old_ms[i + 1] = sample(stock, warm_a, peak_old);
+    }
+    const double aa = old_ms[3] / old_ms[0];
+    std::sort(old_ms.begin(), old_ms.end());
+    std::sort(new_ms.begin(), new_ms.end());
+    const double a = (old_ms[1] + old_ms[2]) / 2;
+    const double b = (new_ms[1] + new_ms[2]) / 2;
+    const double kv_bytes = double(rows) * (mode == LatentKvMode::bf16 ? 1152 : 672);
+    struct rusage usage {};
+    check(getrusage(RUSAGE_SELF, &usage) == 0, "cannot read peak RSS");
+    const double swap_delta = (double(swap_bytes()) - double(swap_start)) / mib;
+    std::printf("%s rows=%d seq_q=%d old_ms=%.3f new_ms=%.3f speedup=%.3fx "
+                "old_GB/s=%.2f new_GB/s=%.2f old_mlx_MiB=%.2f new_mlx_MiB=%.2f "
+                "peak_rss_MiB=%.2f swap_delta_MiB=%.3f stock_A/A=%.3fx\n",
+                mode_name(mode), rows, width, a, b, a / b, kv_bytes / (1e6 * a), kv_bytes / (1e6 * b),
+                peak_old / mib, peak_new / mib, usage.ru_maxrss / mib, swap_delta, aa);
+    check(swap_delta == 0.0, "swap changed during benchmark");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        std::mt19937 rng(782188);
+        check(mla_decode_paged_supported(latent, rope, page_rows), "paged MLA GPU unavailable");
+        if (argc == 5 && std::string_view(argv[1]) == "--bench") {
+            const std::string_view mode = argv[2];
+            const int rows = std::stoi(argv[3]);
+            const int width = std::stoi(argv[4]);
+            check((mode == "bf16" || mode == "q8_0") && width >= 1 && width <= 8 && rows >= width,
+                  "invalid benchmark dimensions");
+            benchmark(mode == "bf16" ? LatentKvMode::bf16 : LatentKvMode::q8_0, rows, width, rng);
+            return 0;
+        }
+        check(argc == 1, "usage: native_bailing_mla_decode [--bench bf16|q8_0 rows seq_q]");
+        const auto swap_start = swap_bytes();
+        for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            test_causal_rows(mode, page_rows, 32,
+                             {0, 1, 31, 63, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
+            test_causal_rows(mode, 256, 64, {1790, 1791, 3583, 4094, 4095, 5119, 5375}, rng);
+            test_causal_rows(mode, 1030, 4, {513, 514, 1029}, rng);
+            test_reference(mode, 32, rng);
+            test_reference(mode, 64, rng);
+        }
+        for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+            test_independent_lanes(mode, rng);
+        }
+        check(swap_bytes() == swap_start, "swap changed during correctness tests");
+        std::puts("PASS paged MLA decode (swap_delta_MiB=0.000)");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+}

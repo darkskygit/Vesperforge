@@ -724,6 +724,98 @@ void test_full_graph_w1_vs_w4_parity(const std::string& label, const BailingV3Co
     std::cout << "PASS test_full_graph_w1_vs_w4_parity(" << label << ")\n";
 }
 
+void test_mla_bf16_nax_prefill_and_cohort_parity() {
+    auto cfg = BailingV3Config::mini_flash();
+    cfg.num_heads = 4;
+    cfg.kv_lora_rank = 64;
+    cfg.qk_nope_dim = 16;
+    cfg.qk_rope_dim = 8;
+    cfg.v_head_dim = 16;
+    cfg.hidden_size = 64;
+    cfg.q_lora_rank = 32;
+    cfg.kv_page_rows = 32;
+
+    std::mt19937 rng(909);
+    auto mla = build_synth_mla(cfg, rng, false);
+    auto [w_uk, w_uv] = mla_decompose_kv_b(mla, cfg);
+    const float scale = mla_softmax_scale(cfg);
+
+    // 1. Multi-page absorbed BF16 NAX prefill (outer page loop, single packed GEMM) vs FP32 exact.
+    const int total_k = 112;
+    const int seq_q = 48;
+    const int start_pos = total_k - seq_q;
+    Array c_all = rand_bf16({total_k, cfg.kv_lora_rank}, rng, 0.35f);
+    Array k_all = rand_bf16({total_k, cfg.qk_rope_dim}, rng, 0.35f);
+    Array q_nope = rand_bf16({seq_q, cfg.num_heads, cfg.qk_nope_dim}, rng, 0.35f);
+    Array q_pe = rand_bf16({seq_q, cfg.num_heads, cfg.qk_rope_dim}, rng, 0.35f);
+    Array g_gate = mx::sigmoid(rand_f32({seq_q, cfg.num_heads}, rng, 0.5f));
+
+    for (LatentKvMode mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
+        PagedLatentKvPool pool(cfg.kv_lora_rank, cfg.qk_rope_dim, 32, 1024, mode);
+        pool.append(c_all, k_all);
+        Array fast_abs = mla_attention_absorbed(
+            q_nope, q_pe, pool, g_gate, w_uk, w_uv, start_pos, scale, false);
+        Array exact_abs = mla_attention_absorbed(
+            q_nope, q_pe, pool, g_gate, w_uk, w_uv, start_pos, scale, true);
+        check(max_abs_diff(fast_abs, exact_abs) < 0.03f,
+              "BF16 NAX absorbed MLA prefill must closely match FP32 exact across pages");
+
+        auto [c_full, k_full] = pool.read_latent(total_k);
+        Array fast_exp = mla_attention_expanded(
+            q_nope, q_pe, c_full, k_full, g_gate, w_uk, w_uv, start_pos, scale, false);
+        Array exact_exp = mla_attention_expanded(
+            q_nope, q_pe, c_full, k_full, g_gate, w_uk, w_uv, start_pos, scale, true);
+        check(max_abs_diff(fast_exp, exact_exp) < 0.03f,
+              "BF16 NAX expanded MLA prefill must closely match FP32 exact");
+    }
+
+    // 2. Multi-lane ragged hoisted prefill cohort (air FP8 + flash Q-LoRA) vs single-lane prefill.
+    for (bool is_flash : {false, true}) {
+        auto mcfg = is_flash ? BailingV3Config::mini_flash() : BailingV3Config::mini_air();
+        auto model = build_synth_model(mcfg, is_flash ? 912 : 911, is_flash, 4);
+        std::vector<std::vector<int32_t>> ragged = {
+            std::vector<int32_t>(20),
+            std::vector<int32_t>(32),
+            std::vector<int32_t>(16),
+        };
+        for (size_t i = 0; i < ragged.size(); ++i) {
+            for (size_t j = 0; j < ragged[i].size(); ++j) {
+                ragged[i][j] = static_cast<int32_t>((i * 37 + j * 13 + 5) % mcfg.vocab_size);
+            }
+        }
+        std::vector<BailingSession> s_single;
+        std::vector<BailingSession> s_cohort;
+        std::vector<Array> single_logits;
+        for (size_t i = 0; i < ragged.size(); ++i) {
+            s_single.emplace_back(mcfg, LatentKvMode::bf16);
+            s_cohort.emplace_back(mcfg, LatentKvMode::bf16);
+            if (i == 0) {
+                s_single[i].mtp_enabled = true;
+                s_cohort[i].mtp_enabled = true;
+            }
+            single_logits.push_back(
+                forward_prefill(model, s_single[i], ragged[i], vf::precision::exact));
+        }
+        std::vector<PrefillLane> lanes;
+        for (size_t i = 0; i < ragged.size(); ++i) {
+            lanes.push_back(PrefillLane{&s_cohort[i], ragged[i]});
+        }
+        Array cohort_logits = forward_prefill_cohort(model, lanes, vf::precision::exact);
+        for (size_t i = 0; i < ragged.size(); ++i) {
+            check(s_cohort[i].position() == static_cast<int>(ragged[i].size()),
+                  "hoisted cohort lane position mismatch");
+            Array row = mx::slice(cohort_logits, {static_cast<int>(i), 0},
+                                  {static_cast<int>(i) + 1, mcfg.vocab_size});
+            check(max_abs_diff(row, single_logits[i]) < 0.08f,
+                  "hoisted prefill cohort logits must closely match single-lane prefill");
+        }
+        check(s_cohort[0].mla_kv(mcfg.num_hidden_layers).length() ==
+                  static_cast<int>(ragged[0].size()) - 1,
+              "hoisted prefill cohort MTP KV length mismatch");
+    }
+    std::cout << "PASS test_mla_bf16_nax_prefill_and_cohort_parity\n";
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +830,7 @@ int main() {
     test_mtp_shifted_embeddings_and_verify_rollback();
     test_full_graph_w1_vs_w4_parity("air-fp8", BailingV3Config::mini_air(), 801, false);
     test_full_graph_w1_vs_w4_parity("flash-qlora-affine4", BailingV3Config::mini_flash(), 802, true);
+    test_mla_bf16_nax_prefill_and_cohort_parity();
     std::cout << "ALL native_bailing TESTS PASSED\n";
     return 0;
 }

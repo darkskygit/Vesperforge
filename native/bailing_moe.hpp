@@ -137,6 +137,44 @@ inline Array dense_mlp_forward(const Array& x, const DenseMlpWeights& w,
     return linear_project(act, w.down_proj, exact_lanes);
 }
 
+inline Array moe_expert_project(const Array& x, const MoeLayerWeights& w,
+                                const Array& ids, float limit, bool exact_lanes = true) {
+    const auto& gate = w.gate_bank;
+    const auto& up = w.up_bank;
+    const auto& down = w.down_bank;
+    if (gate.format == WeightFormat::fp8_block_128 && up.format == WeightFormat::fp8_block_128 &&
+        gate.weight.shape() == up.weight.shape() && gate.scales.shape() == up.scales.shape()) {
+        const bool fp8_down = down.format == WeightFormat::fp8_block_128 &&
+                              down.num_experts == gate.num_experts;
+        const size_t routes = ids.size();
+        const size_t experts = gate.num_experts;
+        const bool matrix = !exact_lanes && mx::default_device() == mx::Device::gpu &&
+                            x.dtype() == mx::bfloat16 && gate.in_dim % 64 == 0 &&
+                            (!fp8_down || down.in_dim % 64 == 0) && routes >= 8 * experts;
+        const bool nax = matrix && routes >= 16 * experts && mx::metal::is_nax_available();
+        // Grow the tile only when there are enough rows to fill it.
+        const int matrix_rows = nax || routes >= 32 * experts ? 32 : routes >= 16 * experts ? 16 : 8;
+        const auto tiles = pack_fp8_expert_tiles(ids, gate.num_experts, matrix ? matrix_rows : 0);
+        if (matrix && tiles) {
+            auto act = fp8_expert_project_matrix(x, gate.weight, gate.scales, ids, *tiles,
+                                                 &up.weight, &up.scales, limit, nax);
+            if (fp8_down) {
+                return fp8_expert_project_matrix(act, down.weight, down.scales, ids, *tiles, nullptr, nullptr, 0.0f, nax);
+            }
+            return expert_bank_project(act, down, ids);
+        }
+        Array act = fp8_expert_bank_gate_up_swiglu_metal(x, gate.weight, gate.scales,
+                                                       up.weight, up.scales, ids, limit, tiles);
+        if (fp8_down) {
+            return fp8_expert_project_tiled(act, down.weight, down.scales, ids, tiles, mx::bfloat16);
+        }
+        return expert_bank_project(act, down, ids);
+    }
+    Array gate_value = expert_bank_project(x, gate, ids);
+    Array up_value = expert_bank_project(x, up, ids);
+    return expert_bank_project(clip_swiglu(gate_value, up_value, limit), down, ids);
+}
+
 inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
                                const BailingV3Config& config, int layer_idx,
                                bool exact_lanes = true) {
@@ -145,10 +183,7 @@ inline Array moe_layer_forward(const Array& x, const MoeLayerWeights& w,
 
     // 1. Routed experts via ALF-LB router + 3D expert bank.
     RouterOutput route = alf_lb_route(x, w.gate, w.expert_bias, config, exact_lanes);
-    Array r_gate = expert_bank_project(x, w.gate_bank, route.expert_ids);
-    Array r_up = expert_bank_project(x, w.up_bank, route.expert_ids);
-    Array r_act = clip_swiglu(r_gate, r_up, routed_limit);
-    Array r_down = expert_bank_project(r_act, w.down_bank, route.expert_ids);  // [M, top_k, D]
+    Array r_down = moe_expert_project(x, w, route.expert_ids, routed_limit, exact_lanes);
 
     Array routed_out = mx::sum(
         mx::astype(r_down, mx::float32) * mx::expand_dims(route.weights, -1), 1);

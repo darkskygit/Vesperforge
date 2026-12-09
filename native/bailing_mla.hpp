@@ -10,6 +10,8 @@
 // - Output projection named .dense (distinct from KDA .o_proj)
 
 #include "bailing_kda.hpp"
+#include "bailing_mla_decode.hpp"
+#include "bailing_mla_prefill.hpp"
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
 
@@ -45,16 +47,20 @@ struct MlaLayerWeights {
     LinearWeight g_proj;              // [H, D] (BF16 in trunk, FP8 tail block in MTP)
     LinearWeight dense;               // [D, H * v_head_dim] (MLA output projection)
 
-    // Lazily cached FP32 split of kv_b_proj into W_uk and W_uv to avoid
-    // repeated dequantization on every decode step.
+    // Lazily cached projections of kv_b_proj to avoid repeated dequantization
+    // and strided transposes across prefill and decode steps.
     mutable std::optional<Array> cached_w_uk;
     mutable std::optional<Array> cached_w_uv;
+    mutable std::optional<Array> cached_w_uv_t;
+    mutable std::optional<Array> cached_kv_b_bf16;
 
     MlaLayerWeights() : kv_a_layernorm(Array(0.0f)) {}
 
     void invalidate_kv_b_cache() const {
         cached_w_uk.reset();
         cached_w_uv.reset();
+        cached_w_uv_t.reset();
+        cached_kv_b_bf16.reset();
     }
 
     size_t nbytes() const {
@@ -201,10 +207,29 @@ inline std::pair<Array, Array> mla_decompose_kv_b(const MlaLayerWeights& weights
     Array r = mx::reshape(kv_b, {num_heads, nope + vdim, r_kv});
     Array w_uk = mx::contiguous(mx::slice(r, {0, 0, 0}, {num_heads, nope, r_kv}));
     Array w_uv = mx::contiguous(mx::slice(r, {0, nope, 0}, {num_heads, nope + vdim, r_kv}));
-    mx::eval({w_uk, w_uv});
+    Array w_uv_t = mx::contiguous(mx::transpose(w_uv, {0, 2, 1}));
+    mx::eval({w_uk, w_uv, w_uv_t});
     weights.cached_w_uk = w_uk;
     weights.cached_w_uv = w_uv;
+    weights.cached_w_uv_t = w_uv_t;
     return {w_uk, w_uv};
+}
+
+inline Array mla_cached_w_uv_t(const MlaLayerWeights& weights, const BailingV3Config& config) {
+    if (!weights.cached_w_uv_t) {
+        (void)mla_decompose_kv_b(weights, config);
+    }
+    return *weights.cached_w_uv_t;
+}
+
+inline Array mla_cached_kv_b_bf16(const MlaLayerWeights& weights) {
+    if (weights.cached_kv_b_bf16) {
+        return *weights.cached_kv_b_bf16;
+    }
+    Array kv_b_bf16 = mx::contiguous(mx::astype(weights.kv_b_proj.dequantize_f32(), mx::bfloat16));
+    mx::eval(kv_b_bf16);
+    weights.cached_kv_b_bf16 = kv_b_bf16;
+    return kv_b_bf16;
 }
 
 // Row-exact batched matmul for decode/verify widths (2 <= M <= 8): keeps M=1 GEMV
@@ -233,6 +258,94 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
     const int r_kv = kv_pool.kv_lora_rank();
     const int page_rows = kv_pool.page_rows();
     const bool exact_rows = exact_lanes && seq_q > 1 && seq_q <= 8;
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    // Fast BF16 NAX prefill path: outer KV-page sweep reads and dequantizes each page
+    // exactly once across all query blocks, single [H, qlen, 576] @ [576, rows] GEMM,
+    // and strict FP32 online softmax accumulation. Decode/verify stays 100% FP32 0-ULP.
+    if (!exact_lanes && seq_q >= 16) {
+        Array w_uk_bf16 = mx::astype(w_uk, mx::bfloat16);
+        Array w_uv_t_bf16 = mx::transpose(mx::astype(w_uv, mx::bfloat16), {0, 2, 1});
+        Array qn_h = mx::transpose(mx::astype(q_nope, mx::bfloat16), {1, 0, 2});
+        Array qp_h = mx::transpose(mx::astype(q_pe, mx::bfloat16), {1, 0, 2});
+        Array q_abs = mx::matmul(qn_h, w_uk_bf16);               // [H, seq_q, r_kv] BF16
+        Array q_full = mx::concatenate({q_abs, qp_h}, -1);       // [H, seq_q, r_kv + rope] BF16
+
+        const int q_block = (num_heads <= 32) ? 256 : 128;
+        const int n_qblocks = (seq_q + q_block - 1) / q_block;
+        std::vector<Array> q_full_b;
+        std::vector<Array> q_pos_b;
+        std::vector<Array> m_run;
+        std::vector<Array> l_run;
+        std::vector<Array> acc_lat;
+        q_full_b.reserve(static_cast<size_t>(n_qblocks));
+        q_pos_b.reserve(static_cast<size_t>(n_qblocks));
+        m_run.reserve(static_cast<size_t>(n_qblocks));
+        l_run.reserve(static_cast<size_t>(n_qblocks));
+        acc_lat.reserve(static_cast<size_t>(n_qblocks));
+
+        for (int b = 0; b < n_qblocks; ++b) {
+            const int qb = b * q_block;
+            const int qlen = std::min(q_block, seq_q - qb);
+            q_full_b.push_back(mx::slice(q_full, {0, qb, 0}, {num_heads, qb + qlen, q_full.shape(2)}));
+            q_pos_b.push_back(mx::arange(start_pos + qb, start_pos + qb + qlen, mx::int32));
+            m_run.push_back(mx::full({num_heads, qlen, 1}, neg_inf, mx::float32));
+            l_run.push_back(mx::zeros({num_heads, qlen, 1}, mx::float32));
+            acc_lat.push_back(mx::zeros({num_heads, qlen, r_kv}, mx::float32));
+        }
+
+        const int seq_max_pos = start_pos + seq_q - 1;
+        for (size_t p = 0; p < kv_pool.page_count(); ++p) {
+            const int rows = kv_pool.page_valid_rows(p, total_k);
+            if (rows <= 0) break;
+            const int page_start = static_cast<int>(p) * page_rows;
+            if (page_start > seq_max_pos) break;
+
+            Array packed_bf16 = kv_pool.read_page_packed_bf16(p, rows);  // [rows, r_kv + rope] BF16
+            Array packed_t = mx::transpose(packed_bf16);                  // [r_kv + rope, rows] BF16
+            Array c_bf16 = mx::slice(packed_bf16, {0, 0}, {rows, r_kv});  // [rows, r_kv] BF16
+
+            for (int b = 0; b < n_qblocks; ++b) {
+                const int qb = b * q_block;
+                const int qlen = std::min(q_block, seq_q - qb);
+                const int q_min_pos = start_pos + qb;
+                const int q_max_pos = q_min_pos + qlen - 1;
+                if (page_start > q_max_pos) continue;
+
+                Array scores = mx::astype(mx::matmul(q_full_b[b], packed_t), mx::float32) * Array(scale);
+                if (page_start + rows > q_min_pos) {
+                    Array k_pos = mx::arange(page_start, page_start + rows, mx::int32);
+                    Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos_b[b], 1));
+                    scores = mx::where(mx::expand_dims(mask, 0), Array(neg_inf), scores);
+                }
+
+                Array m_page = mx::max(scores, -1, true);
+                Array m_new = mx::maximum(m_run[b], m_page);
+                Array safe_m = mx::where(mx::isfinite(m_new), m_new, Array(0.0f));
+                Array alpha = mx::where(mx::isfinite(m_run[b]), mx::exp(m_run[b] - safe_m), Array(0.0f));
+                Array p_exp = mx::where(mx::isfinite(scores), mx::exp(scores - safe_m), Array(0.0f));
+
+                l_run[b] = l_run[b] * alpha + mx::sum(p_exp, -1, true);
+                Array p_bf16 = mx::astype(p_exp, mx::bfloat16);
+                acc_lat[b] = acc_lat[b] * alpha + mx::astype(mx::matmul(p_bf16, c_bf16), mx::float32);
+                m_run[b] = m_new;
+            }
+        }
+
+        std::vector<Array> out_blocks;
+        out_blocks.reserve(static_cast<size_t>(n_qblocks));
+        for (int b = 0; b < n_qblocks; ++b) {
+            const int qb = b * q_block;
+            const int qlen = std::min(q_block, seq_q - qb);
+            Array o_lat = acc_lat[b] / l_run[b];
+            Array g_b = mx::transpose(mx::slice(g_gate, {qb, 0}, {qb + qlen, num_heads}), {1, 0});
+            Array o_gated = mx::astype(o_lat * mx::expand_dims(g_b, -1), mx::bfloat16);
+            Array y_b = mx::matmul(o_gated, w_uv_t_bf16);
+            out_blocks.push_back(mx::transpose(y_b, {1, 0, 2}));
+        }
+        Array y = out_blocks.size() == 1 ? out_blocks[0] : mx::concatenate(out_blocks, 0);
+        return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
+    }
 
     // Absorb W_uk into q_nope: [H, T, nope] @ [H, nope, r_kv] -> [H, T, r_kv].
     Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
@@ -242,7 +355,6 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
     // Process in query blocks of 128 rows to cap peak score memory for long S.
     constexpr int kQueryBlock = 128;
     std::vector<Array> out_blocks;
-    const float neg_inf = -std::numeric_limits<float>::infinity();
 
     for (int qb = 0; qb < seq_q; qb += kQueryBlock) {
         const int qlen = std::min(kQueryBlock, seq_q - qb);
@@ -349,14 +461,70 @@ inline Array mla_attention_absorbed(const Array& q_nope, const Array& q_pe,
     return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
 }
 
+// Fused 2-pass paged MLA decode and verify attention with 0-ULP parity across
+// seq_q in 1..8 and both BF16 and Q8_0 paged latent KV pools.
+inline Array mla_attention_decode_fused(const Array& q_nope, const Array& q_pe,
+                                        const PagedLatentKvPool& kv_pool,
+                                        const Array& g_gate, const Array& w_uk,
+                                        const Array& w_uv_t, int start_pos, float scale,
+                                        bool exact_lanes = true) {
+    const int seq_q = q_nope.shape(0);
+    const int num_heads = q_nope.shape(1);
+    const bool exact_rows = exact_lanes && seq_q > 1 && seq_q <= 8;
+
+    Array qn_h = mx::transpose(mx::astype(q_nope, mx::float32), {1, 0, 2});
+    Array qp_h = mx::transpose(mx::astype(q_pe, mx::float32), {1, 0, 2});
+    Array q_abs = row_exact_matmul(qn_h, w_uk, exact_rows);
+    Array o_lat = mla_decode_paged_2pass(q_abs, qp_h, kv_pool, start_pos, scale);
+
+    Array g_h = mx::transpose(
+        g_gate.dtype() == mx::float32 ? g_gate : mx::astype(g_gate, mx::float32), {1, 0});
+    o_lat = o_lat * mx::expand_dims(g_h, -1);
+
+    Array y_h = row_exact_matmul(o_lat, w_uv_t, exact_rows);
+    Array y = mx::transpose(y_h, {1, 0, 2});
+    return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
+}
+
 // Expanded MLA attention (used for short prefill S <= 2048 and parity checks).
 inline Array mla_attention_expanded(const Array& q_nope, const Array& q_pe,
                                     const Array& c_kv_all, const Array& k_pe_all,
                                     const Array& g_gate, const Array& w_uk,
-                                    const Array& w_uv, int start_pos, float scale) {
+                                    const Array& w_uv, int start_pos, float scale,
+                                    bool exact_lanes = true) {
     const int seq_q = q_nope.shape(0);
     const int num_heads = q_nope.shape(1);
     const int seq_k = c_kv_all.shape(0);
+
+    if (!exact_lanes && seq_q >= 16) {
+        Array c_bf16 = mx::expand_dims(mx::astype(c_kv_all, mx::bfloat16), 0);  // [1, S, r_kv]
+        Array k_pe_bf16 = mx::astype(k_pe_all, mx::bfloat16);                   // [S, r_pe]
+        Array w_uk_t = mx::transpose(mx::astype(w_uk, mx::bfloat16), {0, 2, 1});
+        Array w_uv_t = mx::transpose(mx::astype(w_uv, mx::bfloat16), {0, 2, 1});
+
+        Array k_nope = mx::matmul(c_bf16, w_uk_t);  // [H, S, nope] BF16
+        Array v_exp = mx::matmul(c_bf16, w_uv_t);   // [H, S, vdim] BF16
+
+        Array qn_h = mx::transpose(mx::astype(q_nope, mx::bfloat16), {1, 0, 2});
+        Array qp_h = mx::transpose(mx::astype(q_pe, mx::bfloat16), {1, 0, 2});
+
+        Array scores = (mx::astype(mx::matmul(qn_h, mx::transpose(k_nope, {0, 2, 1})), mx::float32) +
+                        mx::astype(mx::matmul(qp_h, mx::transpose(k_pe_bf16)), mx::float32)) * Array(scale);
+
+        Array q_pos = mx::arange(start_pos, start_pos + seq_q, mx::int32);
+        Array k_pos = mx::arange(seq_k, mx::int32);
+        Array mask = mx::greater(mx::expand_dims(k_pos, 0), mx::expand_dims(q_pos, 1));
+        scores = mx::where(mx::expand_dims(mask, 0),
+                           Array(-std::numeric_limits<float>::infinity()), scores);
+
+        Array probs = mx::softmax(scores, -1, true);
+        Array y_h = mx::astype(mx::matmul(mx::astype(probs, mx::bfloat16), v_exp), mx::float32);
+        Array g_h = mx::transpose(g_gate, {1, 0});
+        y_h = y_h * mx::expand_dims(g_h, -1);
+
+        Array y = mx::transpose(y_h, {1, 0, 2});
+        return mx::astype(mx::reshape(y, {seq_q, num_heads * y.shape(2)}), mx::bfloat16);
+    }
 
     Array c_f = mx::astype(c_kv_all, mx::float32);  // [S, r_kv]
     Array k_pe_f = mx::astype(k_pe_all, mx::float32);  // [S, r_pe]
@@ -443,8 +611,8 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     Array g_raw = linear_project(x, weights.g_proj, exact_lanes, mx::float32);
     Array g_gate = mx::sigmoid(g_raw);
 
-    // 6. Attention dispatch: force absorbed when S > 2048 or decode (T <= 8).
-    auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+    // 6. Attention dispatch: fused paged Flash-MLA for non-exact prefill (T > 8),
+    // fused 2-pass 0-ULP paged decode for T in 1..8, and streaming fallback otherwise.
     const float scale = mla_softmax_scale(config);
     const bool use_absorbed = (path == MlaExecPath::force_absorbed) ||
                               (path == MlaExecPath::auto_select &&
@@ -454,13 +622,27 @@ inline Array mla_layer_forward(const Array& x, const MlaLayerWeights& weights,
     }
 
     Array attn_out = Array(0.0f);
-    if (use_absorbed) {
+    if (path == MlaExecPath::auto_select && !exact_lanes && seq_len > 8 &&
+        mla_prefill_flash_supported(nope_dim, rope_dim, config.v_head_dim)) {
+        Array kv_b_bf16 = mla_cached_kv_b_bf16(weights);
+        attn_out = mla_prefill_flash_paged(q_nope, q_pe_rot, kv_pool, g_gate, kv_b_bf16,
+                                           start_pos, scale, nope_dim, config.v_head_dim);
+    } else if (path == MlaExecPath::auto_select && seq_len >= 1 && seq_len <= 8 &&
+               mla_decode_paged_supported(r_kv, rope_dim, kv_pool.page_rows())) {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
+        (void)w_uv;
+        Array w_uv_t = mla_cached_w_uv_t(weights, config);
+        attn_out = mla_attention_decode_fused(q_nope, q_pe_rot, kv_pool, g_gate,
+                                              w_uk, w_uv_t, start_pos, scale, exact_lanes);
+    } else if (use_absorbed) {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
         attn_out = mla_attention_absorbed(q_nope, q_pe_rot, kv_pool,
                                           g_gate, w_uk, w_uv, start_pos, scale, exact_lanes);
     } else {
+        auto [w_uk, w_uv] = mla_decompose_kv_b(weights, config);
         auto [c_kv_all, k_pe_all] = kv_pool.read_latent(total_k);
         attn_out = mla_attention_expanded(q_nope, q_pe_rot, c_kv_all, k_pe_all,
-                                          g_gate, w_uk, w_uv, start_pos, scale);
+                                          g_gate, w_uk, w_uv, start_pos, scale, exact_lanes);
     }
 
     // 7. MLA output projection (.dense).

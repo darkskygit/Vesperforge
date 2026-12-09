@@ -9,12 +9,16 @@
 
 #include "bailing_quant.hpp"
 #include "bailing_state.hpp"
+#include "metal_kernel.hpp"
 
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -97,11 +101,71 @@ inline std::pair<Array, Array> kda_causal_conv1d_silu(const Array& raw,
     return {silu, next_state};
 }
 
-// Per-head L2 norm: q scaled by 1 / sqrt(head_dim), k unit norm.
-inline Array kda_l2_norm(const Array& x, float scale, float eps) {
+inline bool kda_metal_dim_supported(int head_dim) {
+    return mx::default_device() == mx::Device::gpu &&
+           head_dim > 0 && (head_dim % 32) == 0 && head_dim <= 256;
+}
+
+inline constexpr auto kBailingKdaMetalHeader = R"metal(
+inline float vf_bailing_sigmoid_f32(float x) {
+    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : (1.0f - y);
+}
+)metal";
+
+// Reference per-head L2 norm: q scaled by 1 / sqrt(head_dim), k unit norm.
+inline Array kda_l2_norm_ref(const Array& x, float scale, float eps) {
     Array xf = mx::astype(x, mx::float32);
     Array inv = mx::rsqrt(mx::sum(mx::square(xf), -1, true) + Array(eps));
     return xf * inv * Array(scale);
+}
+
+// Per-head L2 norm matching vf_bailing_kda_prework_metal at 0 ULP on GPU.
+inline Array kda_l2_norm(const Array& x, float scale, float eps) {
+    const int head_dim = x.shape(-1);
+    if (!kda_metal_dim_supported(head_dim)) {
+        return kda_l2_norm_ref(x, scale, eps);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_l2_norm_metal",
+        {"x", "dims", "params"},
+        {"out"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint row = thread_position_in_grid.y;
+        const uint rows = uint(dims[0]);
+        const uint D = uint(dims[1]);
+        if (row >= rows) return;
+        const size_t base = size_t(row) * D;
+        float vals[E];
+        float sumsq = 0.0f;
+        for (uint i = 0; i < E; ++i) {
+            const uint col = lane + i * 32u;
+            const float v = x[base + col];
+            vals[i] = v;
+            sumsq += v * v;
+        }
+        const float inv = metal::precise::rsqrt(simd_sum(sumsq) + params[1]);
+        const float sc = params[0];
+        for (uint i = 0; i < E; ++i) {
+            const uint col = lane + i * 32u;
+            out[base + col] = (vals[i] * inv) * sc;
+        }
+        )metal",
+        "", true);
+
+    const int rows = static_cast<int>(x.size() / static_cast<size_t>(head_dim));
+    const int elems = head_dim / 32;
+    const int tg_y = std::min(rows, 4);
+    const int grid_y = ((rows + tg_y - 1) / tg_y) * tg_y;
+    Array xf = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+    const std::array<int32_t, 2> dims_arr = {rows, head_dim};
+    const std::array<float, 2> params_arr = {scale, eps};
+    Array dims(dims_arr.data(), {2}, mx::int32);
+    Array params(params_arr.data(), {2}, mx::float32);
+    return kernel({xf, dims, params}, {x.shape()}, {mx::float32},
+                  {32, grid_y, 1}, {32, tg_y, 1},
+                  {{"E", elems}}, std::nullopt, false, {})[0];
 }
 
 // KDA Safe-Gate channel-wise log-decay:
@@ -117,13 +181,13 @@ inline Array kda_safe_gate_log_decay(const Array& f_raw, const Array& a_log,
     return Array(lower_bound) * mx::sigmoid(slope * (f + dt));
 }
 
-// Exact scalar step-by-step KDA recurrence in FP32.
+// Exact scalar step-by-step KDA recurrence reference in FP32.
 // q, k, v, g_log: [T, H, d] FP32, beta: [T, H] FP32, state_in: [H, d, d] FP32.
 // Returns {outputs [T, H, d] FP32, state_out [H, d, d] FP32}.
-inline std::pair<Array, Array> kda_recurrence_scalar(const Array& q, const Array& k,
-                                                     const Array& v, const Array& g_log,
-                                                     const Array& beta,
-                                                     const Array& state_in) {
+inline std::pair<Array, Array> kda_recurrence_scalar_ref(const Array& q, const Array& k,
+                                                         const Array& v, const Array& g_log,
+                                                         const Array& beta,
+                                                         const Array& state_in) {
     const int seq_len = q.shape(0);
     const int num_heads = q.shape(1);
     const int head_dim = q.shape(2);
@@ -151,14 +215,14 @@ inline std::pair<Array, Array> kda_recurrence_scalar(const Array& q, const Array
     return {mx::stack(outs, 0), s};
 }
 
-// C=16 WY chunked KDA recurrence in FP32.
+// C=16 WY chunked KDA recurrence reference in FP32.
 // With kda_lower_bound = -5.0 and chunk_size <= 16, worst cumulative log decay is
 // -80.0 > ln(FLT_MIN) = -87.34, so exp(G_t - G_s) never underflows in FP32.
-inline std::pair<Array, Array> kda_recurrence_chunk_wy(const Array& q, const Array& k,
-                                                       const Array& v, const Array& g_log,
-                                                       const Array& beta,
-                                                       const Array& state_in,
-                                                       int chunk_size = kKdaChunkSize) {
+inline std::pair<Array, Array> kda_recurrence_chunk_wy_ref(const Array& q, const Array& k,
+                                                           const Array& v, const Array& g_log,
+                                                           const Array& beta,
+                                                           const Array& state_in,
+                                                           int chunk_size = kKdaChunkSize) {
     if (chunk_size <= 0 || chunk_size > 16) {
         throw std::invalid_argument("KDA WY chunk size must be in 1..16 to prevent FP32 underflow");
     }
@@ -241,10 +305,10 @@ inline std::pair<Array, Array> kda_recurrence_chunk_wy(const Array& q, const Arr
     return {out, s};
 }
 
-// Shared [head_dim] RMSNorm(eps=1e-6) * Sigmoid(g_proj) output gate.
-inline Array kda_output_gate(const Array& o_f32, const Array& g_raw,
-                             const Array& o_norm, int num_heads, int head_dim,
-                             float eps) {
+// Reference shared [head_dim] RMSNorm(eps=1e-6) * Sigmoid(g_proj) output gate.
+inline Array kda_output_gate_ref(const Array& o_f32, const Array& g_raw,
+                                 const Array& o_norm, int num_heads, int head_dim,
+                                 float eps) {
     const int seq_len = o_f32.shape(0);
     Array normed = rms_norm_f32(o_f32, o_norm, eps);
     Array g = mx::reshape(mx::astype(g_raw, mx::float32), {seq_len, num_heads, head_dim});
@@ -252,8 +316,390 @@ inline Array kda_output_gate(const Array& o_f32, const Array& g_raw,
     return mx::astype(mx::reshape(gated, {seq_len, num_heads * head_dim}), mx::bfloat16);
 }
 
+struct KdaPreworkResult {
+    Array q_h;
+    Array k_h;
+    Array v_h;
+    Array g_log;
+    Array beta;
+    Array next_cq;
+    Array next_ck;
+    Array next_cv;
+};
+
+// Single-launch fused prework kernel:
+// 3x causal depthwise conv1d (K=4) + SiLU + independent next conv state buffers,
+// per-head L2 norm on q (scaled by 1/sqrt(d)) and k (unit norm),
+// Safe-Gate log decay, and beta = sigmoid(b).
+// Runtime dims buffer holds (T, H, d, write_conv_state) to avoid T-specialized JIT compiles.
+inline KdaPreworkResult vf_bailing_kda_prework_metal(
+    const Array& q_raw, const Array& k_raw, const Array& v_raw,
+    const Array& f_raw, const Array& b_raw,
+    const Array& conv_q, const Array& conv_k, const Array& conv_v,
+    const Array& w_q, const Array& w_k, const Array& w_v,
+    const Array& a_log, const Array& dt_bias,
+    int num_heads, int head_dim, float q_scale, float eps, float lower_bound,
+    bool write_conv_state = true) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_prework_metal",
+        {"q_raw", "k_raw", "v_raw", "f_raw", "b_raw",
+         "conv_q", "conv_k", "conv_v", "w_q", "w_k", "w_v",
+         "a_log", "dt_bias", "dims", "params"},
+        {"q_out", "k_out", "v_out", "g_log", "beta", "next_cq", "next_ck", "next_cv"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint yh = thread_position_in_grid.y;
+        const uint t = thread_position_in_grid.z;
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint D = uint(dims[2]);
+        const uint write_conv = uint(dims[3]);
+        if (t >= T_len || yh >= 4u * H) return;
+
+        const uint stream = yh / H;
+        const uint h = yh - stream * H;
+        const uint P = H * D;
+        const size_t th_base = (size_t(t) * H + h) * D;
+
+        if (stream < 3u) {
+            const device T* raw = (stream == 0u) ? q_raw : ((stream == 1u) ? k_raw : v_raw);
+            const device T* cstate = (stream == 0u) ? conv_q : ((stream == 1u) ? conv_k : conv_v);
+            const device T* cw = (stream == 0u) ? w_q : ((stream == 1u) ? w_k : w_v);
+            device T* nstate = (stream == 0u) ? next_cq : ((stream == 1u) ? next_ck : next_cv);
+            device float* dst = (stream == 0u) ? q_out : ((stream == 1u) ? k_out : v_out);
+
+            float act[E];
+            float sumsq = 0.0f;
+            const bool emit_tail = (write_conv != 0u) && (t + 1u == T_len);
+            for (uint i = 0; i < E; ++i) {
+                const uint col = lane + i * 32u;
+                const uint ch = h * D + col;
+                float acc = 0.0f;
+                for (uint tap = 0; tap < 4u; ++tap) {
+                    const int idx = int(t) + int(tap) - 3;
+                    const T xv = (idx < 0)
+                        ? cstate[size_t(idx + 3) * P + ch]
+                        : raw[size_t(idx) * P + ch];
+                    if (emit_tail && tap > 0u) {
+                        nstate[size_t(tap - 1u) * P + ch] = xv;
+                    }
+                    acc += float(xv) * float(cw[size_t(ch) * 4u + tap]);
+                }
+                const float silu = acc * vf_bailing_sigmoid_f32(acc);
+                act[i] = silu;
+                if (stream < 2u) {
+                    sumsq += silu * silu;
+                }
+            }
+            if (stream < 2u) {
+                const float inv = metal::precise::rsqrt(simd_sum(sumsq) + params[1]);
+                const float sc = (stream == 0u) ? params[0] : 1.0f;
+                for (uint i = 0; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    dst[th_base + col] = (act[i] * inv) * sc;
+                }
+            } else {
+                for (uint i = 0; i < E; ++i) {
+                    const uint col = lane + i * 32u;
+                    dst[th_base + col] = act[i];
+                }
+            }
+        } else {
+            const float slope = metal::precise::exp(a_log[h]);
+            const float lb = params[2];
+            for (uint i = 0; i < E; ++i) {
+                const uint col = lane + i * 32u;
+                const uint ch = h * D + col;
+                const float shifted = float(f_raw[size_t(t) * P + ch]) + dt_bias[ch];
+                g_log[th_base + col] = lb * vf_bailing_sigmoid_f32(slope * shifted);
+            }
+            if (lane == 0u) {
+                beta[size_t(t) * H + h] = vf_bailing_sigmoid_f32(float(b_raw[size_t(t) * H + h]));
+            }
+        }
+        )metal",
+        kBailingKdaMetalHeader, true);
+
+    const int seq_len = q_raw.shape(0);
+    const int proj_dim = num_heads * head_dim;
+    const int elems = head_dim / 32;
+
+    auto to_bf16 = [](const Array& a) {
+        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    };
+    auto to_f32 = [](const Array& a) {
+        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    };
+
+    const std::array<int32_t, 4> dims_arr = {
+        seq_len, num_heads, head_dim, write_conv_state ? 1 : 0};
+    const std::array<float, 3> params_arr = {q_scale, eps, lower_bound};
+    Array dims(dims_arr.data(), {4}, mx::int32);
+    Array params(params_arr.data(), {3}, mx::float32);
+
+    const mx::Shape qkv_shape{seq_len, num_heads, head_dim};
+    const mx::Shape beta_shape{seq_len, num_heads};
+    const mx::Shape conv_shape = write_conv_state ? mx::Shape{3, proj_dim} : mx::Shape{1};
+
+    auto outs = kernel(
+        {to_bf16(q_raw), to_bf16(k_raw), to_bf16(v_raw), to_bf16(f_raw), to_bf16(b_raw),
+         to_bf16(conv_q), to_bf16(conv_k), to_bf16(conv_v),
+         to_bf16(w_q), to_bf16(w_k), to_bf16(w_v),
+         to_f32(a_log), to_f32(dt_bias), dims, params},
+        {qkv_shape, qkv_shape, qkv_shape, qkv_shape, beta_shape,
+         conv_shape, conv_shape, conv_shape},
+        {mx::float32, mx::float32, mx::float32, mx::float32, mx::float32,
+         mx::bfloat16, mx::bfloat16, mx::bfloat16},
+        {32, 4 * num_heads, seq_len}, {32, 4, 1},
+        {{"T", mx::bfloat16}, {"E", elems}}, std::nullopt, false, {});
+    return {outs[0], outs[1], outs[2], outs[3], outs[4], outs[5], outs[6], outs[7]};
+}
+
+// Single-launch 1R+1W register-resident KDA recurrence kernel in strict IEEE FP32.
+// Covers decode (T=1), verify (T=2..8, write_state=0), replay (write_y=0), and prefill (T=16..256+).
+// Runtime dims buffer holds (T, H, d, write_state, write_y) for zero T-specialized JIT compiles.
+inline std::pair<Array, Array> vf_bailing_kda_recurrence_metal(
+    const Array& q, const Array& k, const Array& v,
+    const Array& g_log, const Array& beta, const Array& state_in,
+    bool write_state = true, bool write_y = true) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_recurrence_metal",
+        {"q", "k", "v", "g_log", "beta", "state_in", "dims"},
+        {"y", "state_out"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint r0 = thread_position_in_grid.y * R;
+        const uint h = thread_position_in_grid.z;
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint D = uint(dims[2]);
+        const uint write_s = uint(dims[3]);
+        const uint emit_y = uint(dims[4]);
+        if (h >= H || r0 >= D) return;
+
+        const uint col0 = lane * E;
+        const size_t s_base = (size_t(h) * D + r0) * D;
+        float s[R][E];
+        for (uint r = 0; r < R; ++r) {
+            const size_t row_off = s_base + size_t(r) * D + col0;
+            if (E == 4) {
+                const float4 sv = *(const device float4*)(state_in + row_off);
+                s[r][0] = sv.x; s[r][1] = sv.y; s[r][2] = sv.z; s[r][3] = sv.w;
+            } else {
+                for (uint i = 0; i < E; ++i) {
+                    s[r][i] = state_in[row_off + i];
+                }
+            }
+        }
+
+        for (uint t = 0; t < T_len; ++t) {
+            const size_t th_off = (size_t(t) * H + h) * D;
+            const size_t c_off = th_off + col0;
+            const float b = beta[size_t(t) * H + h];
+            float kv[E];
+            float av[E];
+            if (E == 4) {
+                const float4 k4 = *(const device float4*)(k + c_off);
+                const float4 g4 = *(const device float4*)(g_log + c_off);
+                kv[0] = k4.x; kv[1] = k4.y; kv[2] = k4.z; kv[3] = k4.w;
+                av[0] = metal::precise::exp(g4.x);
+                av[1] = metal::precise::exp(g4.y);
+                av[2] = metal::precise::exp(g4.z);
+                av[3] = metal::precise::exp(g4.w);
+            } else {
+                for (uint i = 0; i < E; ++i) {
+                    kv[i] = k[c_off + i];
+                    av[i] = metal::precise::exp(g_log[c_off + i]);
+                }
+            }
+            float pred[R];
+            for (uint r = 0; r < R; ++r) {
+                float acc = 0.0f;
+                for (uint i = 0; i < E; ++i) {
+                    s[r][i] = s[r][i] * av[i];
+                    acc += s[r][i] * kv[i];
+                }
+                pred[r] = acc;
+            }
+            if (emit_y != 0u) {
+                float qv[E];
+                if (E == 4) {
+                    const float4 q4 = *(const device float4*)(q + c_off);
+                    qv[0] = q4.x; qv[1] = q4.y; qv[2] = q4.z; qv[3] = q4.w;
+                } else {
+                    for (uint i = 0; i < E; ++i) {
+                        qv[i] = q[c_off + i];
+                    }
+                }
+                float out_acc[R];
+                for (uint r = 0; r < R; ++r) {
+                    const float sk = simd_sum(pred[r]);
+                    const float v_err = b * (v[th_off + r0 + r] - sk);
+                    float acc = 0.0f;
+                    for (uint i = 0; i < E; ++i) {
+                        s[r][i] = s[r][i] + v_err * kv[i];
+                        acc += s[r][i] * qv[i];
+                    }
+                    out_acc[r] = acc;
+                }
+                for (uint r = 0; r < R; ++r) {
+                    const float o = simd_sum(out_acc[r]);
+                    if (lane == 0u) {
+                        y[th_off + r0 + r] = o;
+                    }
+                }
+            } else {
+                for (uint r = 0; r < R; ++r) {
+                    const float sk = simd_sum(pred[r]);
+                    const float v_err = b * (v[th_off + r0 + r] - sk);
+                    for (uint i = 0; i < E; ++i) {
+                        s[r][i] = s[r][i] + v_err * kv[i];
+                    }
+                }
+            }
+        }
+
+        if (write_s != 0u) {
+            for (uint r = 0; r < R; ++r) {
+                const size_t row_off = s_base + size_t(r) * D + col0;
+                if (E == 4) {
+                    *(device float4*)(state_out + row_off) = float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+                } else {
+                    for (uint i = 0; i < E; ++i) {
+                        state_out[row_off + i] = s[r][i];
+                    }
+                }
+            }
+        }
+        )metal",
+        "", true);
+
+    const int seq_len = q.shape(0);
+    const int num_heads = q.shape(1);
+    const int head_dim = q.shape(2);
+    const int elems = head_dim / 32;
+    const int rows_per_sg = (elems <= 4) ? 4 : 2;
+    const int groups_v = head_dim / rows_per_sg;
+    const int tg_y = std::min(groups_v, 4);
+
+    auto to_f32 = [](const Array& a) {
+        return a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32);
+    };
+
+    const std::array<int32_t, 5> dims_arr = {
+        seq_len, num_heads, head_dim, write_state ? 1 : 0, write_y ? 1 : 0};
+    Array dims(dims_arr.data(), {5}, mx::int32);
+
+    const mx::Shape y_shape = write_y ? mx::Shape{seq_len, num_heads, head_dim} : mx::Shape{1};
+    const mx::Shape s_shape = write_state ? mx::Shape{num_heads, head_dim, head_dim} : mx::Shape{1};
+
+    auto outs = kernel(
+        {to_f32(q), to_f32(k), to_f32(v), to_f32(g_log), to_f32(beta), to_f32(state_in), dims},
+        {y_shape, s_shape}, {mx::float32, mx::float32},
+        {32, groups_v, num_heads}, {32, tg_y, 1},
+        {{"E", elems}, {"R", rows_per_sg}}, std::nullopt, false, {});
+    return {outs[0], outs[1]};
+}
+
+// Single-launch fused output gate: RMSNorm(o_f32, o_norm, eps) * sigmoid(g_raw) -> BF16 [T, H*d].
+inline Array vf_bailing_kda_output_gate_metal(const Array& o_f32, const Array& g_raw,
+                                              const Array& o_norm, int num_heads,
+                                              int head_dim, float eps) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_bailing_kda_output_gate_metal",
+        {"o_f32", "g_raw", "o_norm", "dims", "eps_buf"},
+        {"gated"},
+        R"metal(
+        const uint lane = thread_index_in_simdgroup;
+        const uint h = thread_position_in_grid.y;
+        const uint t = thread_position_in_grid.z;
+        const uint T_len = uint(dims[0]);
+        const uint H = uint(dims[1]);
+        const uint D = uint(dims[2]);
+        if (t >= T_len || h >= H) return;
+
+        const size_t base = (size_t(t) * H + h) * D;
+        float vals[E];
+        float sumsq = 0.0f;
+        for (uint i = 0; i < E; ++i) {
+            const uint col = lane + i * 32u;
+            const float v = o_f32[base + col];
+            vals[i] = v;
+            sumsq += v * v;
+        }
+        const float inv_rms = metal::precise::rsqrt(simd_sum(sumsq) / float(D) + eps_buf[0]);
+        for (uint i = 0; i < E; ++i) {
+            const uint col = lane + i * 32u;
+            const float normed = (vals[i] * inv_rms) * float(o_norm[col]);
+            const float g = vf_bailing_sigmoid_f32(float(g_raw[base + col]));
+            gated[base + col] = T(normed * g);
+        }
+        )metal",
+        kBailingKdaMetalHeader, true);
+
+    const int seq_len = o_f32.shape(0);
+    const int elems = head_dim / 32;
+    const int tg_y = std::min(num_heads, 4);
+    const int grid_y = ((num_heads + tg_y - 1) / tg_y) * tg_y;
+
+    auto to_bf16 = [](const Array& a) {
+        return a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16);
+    };
+    Array o_in = o_f32.dtype() == mx::float32 ? o_f32 : mx::astype(o_f32, mx::float32);
+
+    const std::array<int32_t, 3> dims_arr = {seq_len, num_heads, head_dim};
+    Array dims(dims_arr.data(), {3}, mx::int32);
+    Array eps_buf(&eps, {1}, mx::float32);
+
+    return kernel(
+        {o_in, to_bf16(g_raw), to_bf16(o_norm), dims, eps_buf},
+        {{seq_len, num_heads * head_dim}}, {mx::bfloat16},
+        {32, grid_y, seq_len}, {32, tg_y, 1},
+        {{"T", mx::bfloat16}, {"E", elems}}, std::nullopt, false, {})[0];
+}
+
+// Exact step-by-step KDA recurrence in FP32.
+// Routes to the fused 1R+1W Metal kernel on GPU for supported head dimensions.
+inline std::pair<Array, Array> kda_recurrence_scalar(const Array& q, const Array& k,
+                                                     const Array& v, const Array& g_log,
+                                                     const Array& beta,
+                                                     const Array& state_in) {
+    const int head_dim = q.shape(2);
+    if (kda_metal_dim_supported(head_dim)) {
+        return vf_bailing_kda_recurrence_metal(q, k, v, g_log, beta, state_in, true, true);
+    }
+    return kda_recurrence_scalar_ref(q, k, v, g_log, beta, state_in);
+}
+
+// Chunked KDA recurrence entrypoint.
+// Routes to the fused 1R+1W Metal kernel on GPU while preserving chunk_size validation.
+inline std::pair<Array, Array> kda_recurrence_chunk_wy(const Array& q, const Array& k,
+                                                       const Array& v, const Array& g_log,
+                                                       const Array& beta,
+                                                       const Array& state_in,
+                                                       int chunk_size = kKdaChunkSize) {
+    if (chunk_size <= 0 || chunk_size > 16) {
+        throw std::invalid_argument("KDA WY chunk size must be in 1..16 to prevent FP32 underflow");
+    }
+    const int head_dim = q.shape(2);
+    if (kda_metal_dim_supported(head_dim)) {
+        return vf_bailing_kda_recurrence_metal(q, k, v, g_log, beta, state_in, true, true);
+    }
+    return kda_recurrence_chunk_wy_ref(q, k, v, g_log, beta, state_in, chunk_size);
+}
+
+// Shared [head_dim] RMSNorm(eps=1e-6) * Sigmoid(g_proj) output gate.
+inline Array kda_output_gate(const Array& o_f32, const Array& g_raw,
+                             const Array& o_norm, int num_heads, int head_dim,
+                             float eps) {
+    if (kda_metal_dim_supported(head_dim)) {
+        return vf_bailing_kda_output_gate_metal(o_f32, g_raw, o_norm, num_heads, head_dim, eps);
+    }
+    return kda_output_gate_ref(o_f32, g_raw, o_norm, num_heads, head_dim, eps);
+}
+
 // Forward pass for one KDA layer (updates state in place).
-// Uses C=16 WY chunk recurrence when seq_len > 1 and scalar step when seq_len == 1.
+// Uses the 3-launch fused Metal pipeline on GPU for supported head dimensions.
 inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
                                KdaLayerState& state, const BailingV3Config& config,
                                bool exact_lanes = true,
@@ -269,6 +715,24 @@ inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
     Array f_raw = linear_project(x, weights.f_proj, exact_lanes);
     Array g_raw = linear_project(x, weights.g_proj, exact_lanes);
     Array b_raw = linear_project(x, weights.b_proj, exact_lanes);
+
+    if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
+        KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            q_raw, k_raw, v_raw, f_raw, b_raw,
+            state.conv_q, state.conv_k, state.conv_v,
+            weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+            weights.a_log, weights.dt_bias,
+            num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, true);
+        auto [o_f32, next_rec] = vf_bailing_kda_recurrence_metal(
+            pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, state.recurrent, true, true);
+        state.conv_q = pre.next_cq;
+        state.conv_k = pre.next_ck;
+        state.conv_v = pre.next_cv;
+        state.recurrent = next_rec;
+        Array gated = vf_bailing_kda_output_gate_metal(
+            o_f32, g_raw, weights.o_norm, num_heads, head_dim, config.rms_norm_eps);
+        return linear_project(gated, weights.o_proj, exact_lanes);
+    }
 
     auto [q_conv, next_cq] = kda_causal_conv1d_silu(q_raw, state.conv_q, weights.q_conv1d, k_conv);
     auto [k_conv_out, next_ck] = kda_causal_conv1d_silu(k_raw, state.conv_k, weights.k_conv1d, k_conv);
@@ -301,8 +765,8 @@ inline Array kda_layer_forward(const Array& x, const KdaLayerWeights& weights,
 }
 
 // Non-mutating KDA multi-step verify forward for speculative decoding (T = 2..8).
-// Keeps the committed state untouched (zero T-way state snapshots) and returns
-// the compact KdaReplayRecord needed for 0-ULP rs_replay commit/rollback.
+// Keeps the committed state untouched (zero T-way state snapshots, zero state writes)
+// and returns the compact KdaReplayRecord needed for 0-ULP rs_replay commit/rollback.
 inline std::pair<Array, KdaReplayRecord> kda_layer_verify_forward(
     const Array& x, const KdaLayerWeights& weights,
     const KdaLayerState& committed_state, const BailingV3Config& config) {
@@ -318,6 +782,23 @@ inline std::pair<Array, KdaReplayRecord> kda_layer_verify_forward(
     rec.f_raw = linear_project(x, weights.f_proj, true);
     rec.b_raw = linear_project(x, weights.b_proj, true);
     Array g_raw = linear_project(x, weights.g_proj, true);
+
+    if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
+        KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            rec.q_raw, rec.k_raw, rec.v_raw, rec.f_raw, rec.b_raw,
+            committed_state.conv_q, committed_state.conv_k, committed_state.conv_v,
+            weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+            weights.a_log, weights.dt_bias,
+            num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, false);
+        auto [o_f32, unused_rec] = vf_bailing_kda_recurrence_metal(
+            pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta,
+            committed_state.recurrent, false, true);
+        (void)unused_rec;
+        Array gated = vf_bailing_kda_output_gate_metal(
+            o_f32, g_raw, weights.o_norm, num_heads, head_dim, config.rms_norm_eps);
+        Array out = linear_project(gated, weights.o_proj, true);
+        return {out, rec};
+    }
 
     auto [q_conv, unused_cq] = kda_causal_conv1d_silu(
         rec.q_raw, committed_state.conv_q, weights.q_conv1d, k_conv);
@@ -369,6 +850,23 @@ inline void kda_commit_replay(KdaLayerState& state, const KdaLayerWeights& weigh
     Array v_sub = mx::slice(rec.v_raw, {0, 0}, {kept_steps, proj_dim});
     Array f_sub = mx::slice(rec.f_raw, {0, 0}, {kept_steps, proj_dim});
     Array b_sub = mx::slice(rec.b_raw, {0, 0}, {kept_steps, num_heads});
+
+    if (k_conv == 4 && kda_metal_dim_supported(head_dim)) {
+        KdaPreworkResult pre = vf_bailing_kda_prework_metal(
+            q_sub, k_sub, v_sub, f_sub, b_sub,
+            state.conv_q, state.conv_k, state.conv_v,
+            weights.q_conv1d, weights.k_conv1d, weights.v_conv1d,
+            weights.a_log, weights.dt_bias,
+            num_heads, head_dim, q_scale, config.rms_norm_eps, config.kda_lower_bound, true);
+        auto [unused_o, next_rec] = vf_bailing_kda_recurrence_metal(
+            pre.q_h, pre.k_h, pre.v_h, pre.g_log, pre.beta, state.recurrent, true, false);
+        (void)unused_o;
+        state.conv_q = pre.next_cq;
+        state.conv_k = pre.next_ck;
+        state.conv_v = pre.next_cv;
+        state.recurrent = next_rec;
+        return;
+    }
 
     auto [q_conv, next_cq] = kda_causal_conv1d_silu(q_sub, state.conv_q, weights.q_conv1d, k_conv);
     auto [k_conv_out, next_ck] = kda_causal_conv1d_silu(k_sub, state.conv_k, weights.k_conv1d, k_conv);
