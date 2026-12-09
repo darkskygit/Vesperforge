@@ -5188,25 +5188,48 @@ int vf_text_oqh_mask(void* model, const char* prefix, int block, int cols, const
     });
 }
 
-// Load `names` of one shard into the model under `keys` (the names that the model reads).
-int vf_text_load_shard_keys(void* model, int fd, const char* path, const char* const* names,
-                            const char* const* keys, size_t count, char* error, size_t capacity) noexcept {
+struct TextShardLoad {
+    std::string path;
+    std::unordered_map<std::string, vf::Array> source;
+};
+
+int vf_text_shard_load_open(int fd, const char* path, void** output,
+                            char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        auto& weights = static_cast<vf::Model*>(model)->weights;
         auto [source, metadata] = vf::mx::load_safetensors(
             std::make_shared<vf::PinnedFdReader>(fd, path), vf::mx::Device::cpu);
+        *output = new TextShardLoad{path, std::move(source)};
+    });
+}
+
+int vf_text_shard_load_step(void* model, void* handle, const char* const* names,
+                            const char* const* keys, size_t count, uint64_t* bytes,
+                            char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& weights = static_cast<vf::Model*>(model)->weights;
+        auto& shard = *static_cast<TextShardLoad*>(handle);
         std::vector<vf::Array> loaded;
         loaded.reserve(count);
+        *bytes = 0;
         for (size_t i = 0; i < count; ++i) {
-            auto node = source.extract(names[i]);
+            auto node = shard.source.extract(names[i]);
             if (node.empty()) {
-                throw std::runtime_error(std::string("missing indexed tensor ") + names[i] + " in " + path);
+                throw std::runtime_error(std::string("missing indexed tensor ") + names[i] + " in " + shard.path);
             }
             vf::insert_tensor(weights, keys[i], std::move(node.mapped()));
             loaded.push_back(weights.tensors.at(keys[i]));
+            *bytes += loaded.back().nbytes();
         }
         materialize_tensors(loaded);
     });
+}
+
+void vf_text_shard_load_free(void* handle) noexcept {
+    try {
+        vf::sync_current_thread_streams();
+    } catch (...) {
+    }
+    delete static_cast<TextShardLoad*>(handle);
 }
 
 int vf_text_load_shard(void* model, int fd, const char* path, const char* const* names,
@@ -5278,9 +5301,35 @@ int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
     });
 }
 
-int vf_gguf_cache(void* handle, const char* path, bool load, char* error, size_t capacity) noexcept {
+int vf_gguf_cache_load_open(const char* path, void** output, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] { *output = new vf::gguf::CacheLoad(path); });
+}
+
+int vf_gguf_cache_load_step(void* model, void* handle, bool* done, uint64_t* bytes,
+                            char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        vf::gguf::cache_weights(static_cast<vf::Model*>(handle)->weights, path, load);
+        *done = static_cast<vf::gguf::CacheLoad*>(handle)->step(
+            static_cast<vf::Model*>(model)->weights, *bytes);
+    });
+}
+
+void vf_gguf_cache_load_free(void* handle, bool done) noexcept {
+    try {
+        vf::sync_current_thread_streams();
+    } catch (...) {
+    }
+    delete static_cast<vf::gguf::CacheLoad*>(handle);
+    if (!done) {
+        try {
+            vf::mx::clear_cache();
+        } catch (...) {
+        }
+    }
+}
+
+int vf_gguf_cache_save(void* handle, const char* path, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        vf::gguf::save_cache_weights(static_cast<vf::Model*>(handle)->weights, path);
     });
 }
 

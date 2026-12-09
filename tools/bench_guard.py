@@ -365,8 +365,19 @@ def _is_failed_request(req: Mapping[str, Any]) -> bool:
     if req.get("failed") is True or req.get("ok") is False or req.get("success") is False:
         return True
     status = req.get("status")
-    if isinstance(status, str) and status.lower() in {"failed", "error"}:
-        return True
+    if isinstance(status, str):
+        status = status.lower()
+        if status in {"failed", "error"}:
+            return True
+        if status == "incomplete":
+            details = req.get("incomplete_details")
+            nested_reason = details.get("reason") if isinstance(details, Mapping) else None
+            token_limits = {"max_output_tokens", "max_tokens", "length"}
+            if not any(
+                isinstance(reason, str) and reason.lower() in token_limits
+                for reason in (req.get("reason"), nested_reason)
+            ):
+                return True
     return req.get("error") is not None
 
 

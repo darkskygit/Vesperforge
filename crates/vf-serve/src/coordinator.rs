@@ -36,6 +36,8 @@ pub(crate) trait Work {
 pub enum LoadStep {
     /// Progress percentage in `0..=100`. Yields back to higher-priority decode ticks.
     Progress(u8),
+    /// Progress while the load waits for a CPU worker.
+    WaitingIo(u8),
     /// Load completed with the initialized text device and measured resident memory.
     Ready {
         device: Box<dyn Device>,
@@ -1236,12 +1238,15 @@ fn run_single(
     }
 }
 
+const LOAD_IO_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
 struct ActiveLoadFlight {
     spec: Arc<ModelSpec>,
     generation: u64,
     op_id: u64,
     loader: Box<dyn ShardLoader>,
     admitted: Instant,
+    ready_at: Instant,
 }
 
 fn run_multi(
@@ -1367,6 +1372,7 @@ fn run_multi(
                     });
                     match load {
                         Ok((spec, loader)) => {
+                            let now = Instant::now();
                             state.loads.insert(
                                 model_id.clone(),
                                 ActiveLoadFlight {
@@ -1374,7 +1380,8 @@ fn run_multi(
                                     generation,
                                     op_id,
                                     loader,
-                                    admitted: Instant::now(),
+                                    admitted: now,
+                                    ready_at: now,
                                 },
                             );
                         }
@@ -1732,6 +1739,7 @@ fn run_multi(
         let next_load = state
             .loads
             .iter()
+            .filter(|(_, flight)| now >= flight.ready_at)
             .map(|(id, flight)| {
                 (
                     rank(false, WorkClass::ModelLoadShard, flight.admitted),
@@ -1877,8 +1885,11 @@ fn run_multi(
                 let Some(mut flight) = state.loads.remove(&id) else {
                     continue;
                 };
-                shared.ticks[WorkClass::ModelLoadShard as usize].fetch_add(1, Ordering::Relaxed);
                 let mut step = flight.loader.advance();
+                let waiting_io = matches!(step, Ok(LoadStep::WaitingIo(_)));
+                if !waiting_io {
+                    shared.ticks[WorkClass::ModelLoadShard as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 if matches!(
                     step,
                     Ok(LoadStep::Ready { .. } | LoadStep::ReadyImage { .. })
@@ -1893,9 +1904,13 @@ fn run_multi(
                         "Checkpoint changed during the load",
                     ));
                 }
+                let model_id = &flight.spec.id;
+                // An orphan can cross the grace threshold while this step is running.
+                if let Ok(LoadStep::Progress(pct) | LoadStep::WaitingIo(pct)) = &step {
+                    engine.on_load_progress(model_id, flight.generation, flight.op_id, *pct);
+                }
                 let now_ms = started_at.elapsed().as_millis() as u64;
                 let mut actions = load_deadline_actions(&mut engine, &mut state, now_ms);
-                let model_id = &flight.spec.id;
                 if !engine.is_current_load(model_id, flight.generation, flight.op_id) {
                     drop(step);
                     flight.loader.abort();
@@ -1905,9 +1920,10 @@ fn run_multi(
                 }
                 let now_ms = started_at.elapsed().as_millis() as u64;
                 match step {
-                    Ok(LoadStep::Progress(pct)) => {
-                        engine.on_load_progress(model_id, flight.generation, flight.op_id, pct);
-                        flight.admitted = Instant::now();
+                    Ok(LoadStep::Progress(_) | LoadStep::WaitingIo(_)) => {
+                        let now = Instant::now();
+                        flight.admitted = now;
+                        flight.ready_at = if waiting_io { now + LOAD_IO_POLL_INTERVAL } else { now };
                         state.loads.insert(id, flight);
                     }
                     Ok(LoadStep::Ready {
@@ -1979,6 +1995,10 @@ fn run_multi(
                 } else {
                     Duration::from_millis(2)
                 };
+                let now = Instant::now();
+                let timeout = state.loads.values()
+                    .map(|flight| flight.ready_at.saturating_duration_since(now))
+                    .fold(timeout, Duration::min);
                 match rx.recv_timeout(timeout) {
                     Ok(submission) => handle_submission(
                         submission,
@@ -2007,14 +2027,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancellation_during_a_load_step_aborts_before_the_next_step() {
+    async fn cancellation_during_a_load_step_uses_the_progress_from_that_step() {
         struct Loader {
             flight: Mutex<Option<Flight>>,
         }
         struct Flight {
             entered: Option<oneshot::Sender<()>>,
             released: mpsc::Receiver<()>,
-            aborted: Option<oneshot::Sender<()>>,
+            outcome: Option<oneshot::Sender<bool>>,
+            progress: u8,
         }
         impl ModelLoader for Loader {
             fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
@@ -2023,13 +2044,107 @@ mod tests {
         }
         impl ShardLoader for Flight {
             fn advance(&mut self) -> Result<LoadStep> {
-                let entered = self
-                    .entered
-                    .take()
-                    .expect("a cancelled load cannot advance again");
-                entered.send(()).unwrap();
-                self.released.recv().unwrap();
-                Ok(LoadStep::Progress(10))
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                    self.released.recv().unwrap();
+                    return Ok(LoadStep::Progress(self.progress));
+                }
+                self.outcome.take().unwrap().send(true).unwrap();
+                Err(Fault::new("device_unavailable", "end synthetic load"))
+            }
+
+            fn abort(&mut self) {
+                if let Some(outcome) = self.outcome.take() {
+                    outcome.send(false).unwrap();
+                }
+            }
+        }
+
+        let config = crate::config::Config::parse_toml(
+            r#"
+            [models.text]
+            kind = "text"
+            path = "/synthetic/text"
+        "#,
+        )
+        .unwrap();
+        for (progress, continues) in [(10, false), (51, true)] {
+            let registry = ModelRegistry::from_config(&config).unwrap();
+            let (entered, in_step) = oneshot::channel();
+            let (release, released) = mpsc::channel();
+            let (outcome, observe) = oneshot::channel();
+            let device = Coordinator::with_multi_model(
+                AdmissionConfig {
+                    budget: DualGateBudget {
+                        metal_cap_bytes: 1 << 30,
+                        policy_cap_bytes: 1 << 30,
+                        os_reserve_bytes: 0,
+                        max_active_lanes: 1,
+                    },
+                    max_queued: 1,
+                    max_queue_bytes: 1024,
+                    max_stall_ms: 1000,
+                },
+                Duration::from_secs(1),
+                || 1 << 30,
+                TextOptions {
+                    stall_limit: Duration::from_secs(1),
+                },
+                registry,
+                Arc::new(Loader {
+                    flight: Mutex::new(Some(Flight {
+                        entered: Some(entered),
+                        released,
+                        outcome: Some(outcome),
+                        progress,
+                    })),
+                }),
+            )
+            .unwrap();
+
+            let cancel = CancellationToken::new();
+            // Keep the admission waiter unpolled until the device observes cancellation itself.
+            let pending = device
+                .enqueue_model("text".into(), Memory::default(), 20, None, cancel.clone())
+                .await
+                .unwrap();
+            in_step.await.unwrap();
+            cancel.cancel();
+            release.send(()).unwrap();
+            let advanced = tokio::time::timeout(Duration::from_secs(5), observe)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(advanced, continues);
+            let Err(error) = pending.wait().await else {
+                panic!("cancelled load admitted")
+            };
+            assert_eq!(error.code, "request_cancelled");
+            if !continues {
+                let snap = device.control_unload("text".into(), false).await.unwrap();
+                assert_eq!(snap.state, "cold");
+                assert_eq!(snap.resident_wired_bytes, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_load_io_backs_off_without_shard_ticks_and_accepts_requests() {
+        struct WaitingLoad {
+            polls: tokio::sync::mpsc::UnboundedSender<Instant>,
+            aborted: Option<oneshot::Sender<()>>,
+        }
+
+        impl ModelLoader for Mutex<Option<WaitingLoad>> {
+            fn start_load(&self, _: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+                Ok(Box::new(self.lock().unwrap().take().unwrap()))
+            }
+        }
+
+        impl ShardLoader for WaitingLoad {
+            fn advance(&mut self) -> Result<LoadStep> {
+                let _ = self.polls.send(Instant::now());
+                Ok(LoadStep::WaitingIo(0))
             }
 
             fn abort(&mut self) {
@@ -2045,9 +2160,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let registry = ModelRegistry::from_config(&config).unwrap();
-        let (entered, in_step) = oneshot::channel();
-        let (release, released) = mpsc::channel();
+        let (polls, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let (aborted, abort) = oneshot::channel();
         let device = Coordinator::with_multi_model(
             AdmissionConfig {
@@ -2057,47 +2170,36 @@ mod tests {
                     os_reserve_bytes: 0,
                     max_active_lanes: 1,
                 },
-                max_queued: 1,
+                max_queued: 2,
                 max_queue_bytes: 1024,
                 max_stall_ms: 1000,
             },
             Duration::from_secs(1),
             || 1 << 30,
-            TextOptions {
-                stall_limit: Duration::from_secs(1),
-            },
-            registry,
-            Arc::new(Loader {
-                flight: Mutex::new(Some(Flight {
-                    entered: Some(entered),
-                    released,
-                    aborted: Some(aborted),
-                })),
-            }),
+            TextOptions { stall_limit: Duration::from_secs(1) },
+            ModelRegistry::from_config(&config).unwrap(),
+            Arc::new(Mutex::new(Some(WaitingLoad { polls, aborted: Some(aborted) }))),
         )
         .unwrap();
+        let enqueue = |cancel| device.enqueue_model("text".into(), Memory::default(), 20, None, cancel);
+        let wait = Duration::from_secs(5);
+        let first = tokio::time::timeout(wait, enqueue(CancellationToken::new())).await.unwrap().unwrap();
+        let first_poll = tokio::time::timeout(wait, observed.recv()).await.unwrap().unwrap();
 
         let cancel = CancellationToken::new();
-        // Keep the admission waiter unpolled until the device observes cancellation itself.
-        let pending = device
-            .enqueue_model("text".into(), Memory::default(), 20, None, cancel.clone())
-            .await
-            .unwrap();
-        in_step.await.unwrap();
+        let second = tokio::time::timeout(wait, enqueue(cancel.clone())).await.unwrap().unwrap();
+        let second_poll = tokio::time::timeout(wait, observed.recv()).await.unwrap().unwrap();
+        assert!(second_poll.duration_since(first_poll) >= LOAD_IO_POLL_INTERVAL);
+        assert_eq!(device.ticks()[WorkClass::ModelLoadShard as usize], 0);
+
+        drop(first);
         cancel.cancel();
-        release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), abort)
-            .await
-            .unwrap()
-            .unwrap();
-        let Err(error) = pending.wait().await else {
+        let Err(error) = second.wait().await else {
             panic!("cancelled load admitted")
         };
         assert_eq!(error.code, "request_cancelled");
-        // The synchronous control reply follows publication of the aborted flight.
-        let snap = device.control_unload("text".into(), false).await.unwrap();
-        assert_eq!(snap.state, "cold");
-        assert_eq!(snap.resident_wired_bytes, 0);
+        tokio::time::timeout(wait, abort).await.unwrap().unwrap();
+        assert_eq!(device.ticks()[WorkClass::ModelLoadShard as usize], 0);
     }
 
     #[tokio::test]

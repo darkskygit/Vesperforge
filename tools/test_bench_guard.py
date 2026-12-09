@@ -384,6 +384,24 @@ class ReceiptGuardrailTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("INVALID_REQUEST_OUTPUT_TOKENS" in v for v in violations), violations)
 
+    def test_incomplete_receipt_requests_distinguish_failure_from_token_limits(self) -> None:
+        for details, valid in (
+            ({"reason": "cancelled"}, False),
+            ({"incomplete_details": {"reason": "cancelled"}}, False),
+            ({"incomplete_details": {"reason": "memory_pressure"}}, False),
+            ({}, False),
+            ({"reason": "max_tokens"}, True),
+            ({"reason": "length"}, True),
+            ({"incomplete_details": {"reason": "max_output_tokens"}}, True),
+        ):
+            with self.subTest(details=details):
+                receipt = _valid_online_receipt()
+                receipt["requests"][0].update(status="incomplete", **details)
+                ok, violations = bench_guard.validate_benchmark_receipt(receipt)
+                self.assertEqual(ok, valid, violations)
+                if not valid:
+                    self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in violations), violations)
+
     def test_guardrail_1_offline_enforces_n_minus_1_and_metric_bounds(self) -> None:
         # 2 streams * 128 tokens over union [2.0, 4.5] (2.5s):
         # N-1 gives (127 + 127) / 2.5 = 101.6 tok/s, while N gives 256 / 2.5 = 102.4 (+0.79%).

@@ -184,7 +184,9 @@ async fn load_weights(
                 vf_inkling2_text_load_tensor
             };
             native_call(|err, cap| unsafe { load(native, name.as_ptr(), &weight.view(), err, cap) })
-                .map_err(|err| format!("{}: {err}", tensor.name))
+                .map_err(|err| format!("{}: {err}", tensor.name))?;
+            record_loaded_bytes(weight.data.len() as u64);
+            Ok(())
         })
         .await?;
     for layer in 0..cfg.num_hidden_layers {
@@ -235,6 +237,7 @@ async fn load_weights(
                 })
             }
             .map_err(|err| format!("{prefix}: {err}"))?;
+            record_loaded_bytes((weight.data.len() + scale.data.len()) as u64);
             yield_load_step().await;
         }
     }

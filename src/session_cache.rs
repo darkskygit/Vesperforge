@@ -761,6 +761,14 @@ impl PinnedSource {
     /// [`weights_fingerprint_in_cache`] computes from the paths. The first call reads every
     /// file and records each file digest for the unlink check of the streamed tables.
     pub(crate) fn fingerprint(&self, cache_dir: Option<&Path>) -> io::Result<[u8; 32]> {
+        self.fingerprint_cancellable(cache_dir, None)
+    }
+
+    pub(crate) fn fingerprint_cancellable(
+        &self,
+        cache_dir: Option<&Path>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<[u8; 32]> {
         if let Some(&digest) = self.fingerprint.get() {
             return Ok(digest);
         }
@@ -770,7 +778,7 @@ impl PinnedSource {
         let regions = if self.gguf {
             let spans: Vec<_> =
                 self.files.iter().map(|(_, shard)| (shard.file.as_ref(), 0, shard.identity.size)).collect();
-            let digests = crate::weight_digest::digest_files(&spans, cache_dir)?;
+            let digests = crate::weight_digest::digest_files_cancellable(&spans, cache_dir, cancel)?;
             let mut regions = Vec::with_capacity(digests.len());
             for ((name, shard), sha256) in self.files.iter().zip(digests) {
                 let size = shard.identity.size;
@@ -791,7 +799,7 @@ impl PinnedSource {
                 .map(PathBuf::as_path)
                 .zip(self.files.iter().map(|(_, shard)| shard.file.as_ref()))
                 .collect();
-            hash_safetensors_files(&mut hasher, &self.root, false, &refs, cache_dir)?
+            hash_safetensors_files(&mut hasher, &self.root, false, &refs, cache_dir, cancel)?
         };
         // No digest is set yet, so this check accepts no metadata change at all.
         self.verify()?;
@@ -891,6 +899,7 @@ pub fn weights_fingerprint_in_cache(
         pinned.index_bytes.as_deref(),
         engram.table_digest(),
         &shards,
+        None,
     )?;
     Ok(digest)
 }
@@ -905,12 +914,13 @@ pub(crate) fn deepseek_weights_fingerprint_from_files(
     index_bytes: Option<&[u8]>,
     engram_digest: [u8; 32],
     shards: &[(&Path, &File)],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<([u8; 32], Vec<RegionDigest>)> {
     let mut hasher = Sha256::new();
     hasher.update(b"vesperforge/weights/v3\0");
     hash_metadata(&mut hasher, config_bytes, index_bytes);
     hasher.update(&engram_digest);
-    let regions = hash_safetensors_files(&mut hasher, canonical_root, true, shards, cache_dir)?;
+    let regions = hash_safetensors_files(&mut hasher, canonical_root, true, shards, cache_dir, cancel)?;
     Ok((hasher.finalize(), regions))
 }
 
@@ -920,10 +930,12 @@ fn hash_safetensors_files(
     deepseek: bool,
     shards: &[(&Path, &File)],
     cache_dir: Option<&Path>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<Vec<RegionDigest>> {
     let mut spans = Vec::with_capacity(shards.len());
     let mut header_digests = Vec::with_capacity(shards.len());
     for &(path, file) in shards {
+        crate::weight_digest::check_cancelled(cancel)?;
         let size = file.metadata()?.len();
         let name = if deepseek {
             path.strip_prefix(root).unwrap_or(path).as_os_str()
@@ -940,7 +952,12 @@ fn hash_safetensors_files(
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid safetensors header"));
         }
         let mut json = vec![0u8; header_len as usize];
-        file.read_exact_at(&mut json, 8)?;
+        let mut offset = 8;
+        for chunk in json.chunks_mut(crate::weight_digest::CHUNK_BYTES) {
+            crate::weight_digest::check_cancelled(cancel)?;
+            file.read_exact_at(chunk, offset)?;
+            offset += chunk.len() as u64;
+        }
         let parsed: serde_json::Value = serde_json::from_slice(&json)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
         if !parsed.is_object() {
@@ -955,7 +972,7 @@ fn hash_safetensors_files(
         let data_start = 8u64.saturating_add(header_len);
         spans.push((file, data_start, size));
     }
-    let digests = crate::weight_digest::digest_files(&spans, cache_dir)?;
+    let digests = crate::weight_digest::digest_files_cancellable(&spans, cache_dir, cancel)?;
     let mut regions = Vec::with_capacity(digests.len());
     for (((_, start, end), header_sha256), sha256) in
         spans.iter().zip(header_digests).zip(digests)
@@ -1108,6 +1125,7 @@ mod tests {
             None,
             engram_digest,
             &[(shard.as_path(), &pinned)],
+            None,
         )
         .unwrap();
 
@@ -1122,6 +1140,7 @@ mod tests {
             None,
             engram_digest,
             &[(shard.as_path(), &pinned)],
+            None,
         )
         .unwrap();
         assert_eq!(from_pinned, before);
@@ -1134,6 +1153,7 @@ mod tests {
             None,
             engram_digest,
             &[(shard.as_path(), &reopened)],
+            None,
         )
         .unwrap();
         assert_ne!(from_reopened, before);

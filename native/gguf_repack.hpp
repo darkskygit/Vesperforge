@@ -516,104 +516,129 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
     }
     insert(weights, head + ".weight", std::move(packed));
 }
+inline void save_cache_weights(const Weights& weights, const char* path) {
+    std::ostringstream specs, mxfp4;
+    for (const auto& [key, q] : weights.overrides) {
+        if (weights.mode(key) == QuantMode::mxfp4) {
+            mxfp4 << key << '\n';
+        } else {
+            specs << q.group_size << ' ' << q.bits << ' ' << key << '\n';
+        }
+    }
+    std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", specs.str()}};
+    if (!weights.modes.empty()) meta.emplace("vesperforge_mxfp4", mxfp4.str());
+    if (!weights.iq4_nl.empty()) {
+        std::ostringstream iq4;
+        for (const auto& key : weights.iq4_nl) {
+            iq4 << key << '\n';
+        }
+        meta.emplace("vesperforge_iq4_nl", iq4.str());
+    }
+    mx::save_safetensors(path, weights.tensors, meta);
+}
+
+// Keep the cache separate from the destination until every tensor has loaded.
+class CacheLoad {
+    std::unordered_map<std::string, Array> tensors;
+    std::unordered_map<std::string, Quant> overrides;
+    std::unordered_map<std::string, QuantMode> modes;
+    std::unordered_set<std::string> iq4_nl;
+    decltype(tensors)::const_iterator next;
+
+public:
+    explicit CacheLoad(const char* path) {
+        const int cache_fd = ::open(path, O_RDONLY);
+        if (cache_fd < 0) {
+            throw std::runtime_error(std::string("failed to open GGUF weight cache: ") + path);
+        }
+        std::shared_ptr<vf::PinnedFdReader> reader;
+        try {
+            reader = std::make_shared<vf::PinnedFdReader>(cache_fd, path);
+        } catch (...) {
+            ::close(cache_fd);
+            throw;
+        }
+        ::close(cache_fd);
+        auto [source, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
+        tensors = std::move(source);
+        const auto specs = metadata.find("vesperforge_affine");
+        if (specs == metadata.end()) throw std::runtime_error("invalid GGUF weight cache");
+        std::istringstream entries(specs->second);
+        std::string key;
+        Quant q{};
+        while (entries >> q.group_size >> q.bits >> key) {
+            if ((q.group_size != 32 && q.group_size != 64) ||
+                (q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
+                !tensors.contains(key + ".weight") || !tensors.contains(key + ".scales") ||
+                !tensors.contains(key + ".biases") || !overrides.emplace(key, q).second) {
+                throw std::runtime_error("invalid GGUF cache affine tensor");
+            }
+        }
+        if (!entries.eof()) throw std::runtime_error("invalid GGUF cache quantization table");
+        if (const auto meta = metadata.find("vesperforge_mxfp4"); meta != metadata.end()) {
+            std::istringstream entries(meta->second);
+            while (entries >> key) {
+                const auto w = tensors.find(key + ".weight");
+                const auto s = tensors.find(key + ".scales");
+                if (w == tensors.end() || s == tensors.end() || tensors.contains(key + ".biases") ||
+                    w->second.dtype() != mx::uint32 || s->second.dtype() != mx::uint8 ||
+                    w->second.ndim() < 2 || w->second.ndim() != s->second.ndim() ||
+                    w->second.shape(-1) != 4 * int64_t(s->second.shape(-1)) ||
+                    !std::equal(w->second.shape().begin(), w->second.shape().end() - 1,
+                                s->second.shape().begin()) ||
+                    !overrides.emplace(key, Quant{32, 4}).second) {
+                    throw std::runtime_error("invalid GGUF cache MXFP4 tensor");
+                }
+                modes.emplace(key, QuantMode::mxfp4);
+            }
+        }
+        if (const auto iq4_meta = metadata.find("vesperforge_iq4_nl"); iq4_meta != metadata.end()) {
+            std::istringstream iq4_entries(iq4_meta->second);
+            std::string iq4_key;
+            while (iq4_entries >> iq4_key) {
+                auto it = tensors.find(iq4_key + ".weight");
+                if (it == tensors.end() || overrides.contains(iq4_key) ||
+                    it->second.ndim() != 2 || it->second.dtype() != mx::uint8 ||
+                    it->second.shape(1) <= 0 || it->second.shape(1) % iq4_nl::block_bytes != 0 ||
+                    !iq4_nl.insert(iq4_key).second) {
+                    throw std::runtime_error("invalid GGUF cache IQ4_NL tensor");
+                }
+            }
+            if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
+        }
+        next = tensors.cbegin();
+    }
+
+    bool step(Weights& weights, uint64_t& bytes) {
+        constexpr size_t batch_size = 64;
+        std::vector<Array> batch;
+        batch.reserve(batch_size);
+        bytes = 0;
+        for (size_t i = 0; i < batch_size && next != tensors.cend(); ++i, ++next) {
+            const auto& tensor = next->second;
+            bytes += tensor.nbytes();
+            if (!tensor.is_available() || tensor.has_primitive()) {
+                batch.push_back(tensor);
+            }
+        }
+        if (!batch.empty()) mx::eval(batch);
+        if (next != tensors.cend()) return false;
+
+        weights.tensors.swap(tensors);
+        weights.overrides.swap(overrides);
+        weights.modes.swap(modes);
+        weights.iq4_nl.swap(iq4_nl);
+        return true;
+    }
+};
+
 inline void cache_weights(Weights& weights, const char* path, bool load) {
     if (!load) {
-        std::ostringstream specs, mxfp4;
-        for (const auto& [key, q] : weights.overrides) {
-            if (weights.mode(key) == QuantMode::mxfp4) {
-                mxfp4 << key << '\n';
-            } else {
-                specs << q.group_size << ' ' << q.bits << ' ' << key << '\n';
-            }
-        }
-        std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", specs.str()}};
-        if (!weights.modes.empty()) meta.emplace("vesperforge_mxfp4", mxfp4.str());
-        if (!weights.iq4_nl.empty()) {
-            std::ostringstream iq4;
-            for (const auto& key : weights.iq4_nl) {
-                iq4 << key << '\n';
-            }
-            meta.emplace("vesperforge_iq4_nl", iq4.str());
-        }
-        mx::save_safetensors(path, weights.tensors, meta);
+        save_cache_weights(weights, path);
         return;
     }
-    const int cache_fd = ::open(path, O_RDONLY);
-    if (cache_fd < 0) {
-        throw std::runtime_error(std::string("failed to open GGUF weight cache: ") + path);
-    }
-    std::shared_ptr<vf::PinnedFdReader> reader;
-    try {
-        reader = std::make_shared<vf::PinnedFdReader>(cache_fd, path);
-    } catch (...) {
-        ::close(cache_fd);
-        throw;
-    }
-    ::close(cache_fd);
-    auto [tensors, metadata] = mx::load_safetensors(std::move(reader), mx::Device::cpu);
-    const auto specs = metadata.find("vesperforge_affine");
-    if (specs == metadata.end()) throw std::runtime_error("invalid GGUF weight cache");
-    std::istringstream entries(specs->second);
-    std::unordered_map<std::string, Quant> overrides;
-    std::string key;
-    Quant q{};
-    while (entries >> q.group_size >> q.bits >> key) {
-        if ((q.group_size != 32 && q.group_size != 64) ||
-            (q.bits != 4 && q.bits != 5 && q.bits != 6 && q.bits != 8) ||
-            !tensors.contains(key + ".weight") || !tensors.contains(key + ".scales") ||
-            !tensors.contains(key + ".biases") || !overrides.emplace(key, q).second) {
-            throw std::runtime_error("invalid GGUF cache affine tensor");
-        }
-    }
-    if (!entries.eof()) throw std::runtime_error("invalid GGUF cache quantization table");
-    std::unordered_map<std::string, QuantMode> modes;
-    if (const auto meta = metadata.find("vesperforge_mxfp4"); meta != metadata.end()) {
-        std::istringstream entries(meta->second);
-        while (entries >> key) {
-            const auto w = tensors.find(key + ".weight");
-            const auto s = tensors.find(key + ".scales");
-            if (w == tensors.end() || s == tensors.end() || tensors.contains(key + ".biases") ||
-                w->second.dtype() != mx::uint32 || s->second.dtype() != mx::uint8 ||
-                w->second.ndim() < 2 || w->second.ndim() != s->second.ndim() ||
-                w->second.shape(-1) != 4 * int64_t(s->second.shape(-1)) ||
-                !std::equal(w->second.shape().begin(), w->second.shape().end() - 1,
-                            s->second.shape().begin()) ||
-                !overrides.emplace(key, Quant{32, 4}).second) {
-                throw std::runtime_error("invalid GGUF cache MXFP4 tensor");
-            }
-            modes.emplace(key, QuantMode::mxfp4);
-        }
-    }
-    std::unordered_set<std::string> iq4_nl;
-    if (const auto iq4_meta = metadata.find("vesperforge_iq4_nl"); iq4_meta != metadata.end()) {
-        std::istringstream iq4_entries(iq4_meta->second);
-        std::string iq4_key;
-        while (iq4_entries >> iq4_key) {
-            auto it = tensors.find(iq4_key + ".weight");
-            if (it == tensors.end() || overrides.contains(iq4_key) ||
-                it->second.ndim() != 2 || it->second.dtype() != mx::uint8 ||
-                it->second.shape(1) <= 0 || it->second.shape(1) % iq4_nl::block_bytes != 0 ||
-                !iq4_nl.insert(iq4_key).second) {
-                throw std::runtime_error("invalid GGUF cache IQ4_NL tensor");
-            }
-        }
-        if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
-    }
-    std::vector<Array> loaded;
-    loaded.reserve(tensors.size());
-    for (auto& [_, tensor] : tensors) {
-        if (!tensor.is_available() || tensor.has_primitive()) {
-            loaded.push_back(tensor);
-        }
-    }
-    for (size_t start = 0; start < loaded.size(); start += 64) {
-        const size_t end = std::min(start + 64, loaded.size());
-        mx::eval(std::vector<Array>(loaded.begin() + static_cast<ptrdiff_t>(start),
-                                    loaded.begin() + static_cast<ptrdiff_t>(end)));
-    }
-    weights.tensors = std::move(tensors);
-    weights.overrides = std::move(overrides);
-    weights.modes = std::move(modes);
-    weights.iq4_nl = std::move(iq4_nl);
+    CacheLoad cache(path);
+    uint64_t bytes;
+    while (!cache.step(weights, bytes)) {}
 }
 }  // namespace vf::gguf

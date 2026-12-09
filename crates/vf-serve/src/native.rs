@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicU64, Ordering}},
     time::Duration,
 };
 
@@ -360,6 +360,7 @@ impl TextEngineBackend for NativeMultiText {
 
 struct NativeTextLoader {
     model: Arc<NativeText>,
+    loaded_bytes: Arc<AtomicU64>,
     device: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn Device>>>>>,
 }
 
@@ -367,8 +368,15 @@ impl crate::coordinator::ShardLoader for NativeTextLoader {
     fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
         use crate::coordinator::LoadStep;
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        match self.device.as_mut().poll(&mut context) {
-            std::task::Poll::Pending => Ok(LoadStep::Progress(0)),
+        let (step, waiting_io) =
+            vesperforge::text::poll_load_io(|| self.device.as_mut().poll(&mut context));
+        match step {
+            std::task::Poll::Pending => {
+                let budget = self.model.checkpoint_bytes;
+                let bytes = self.loaded_bytes.load(Ordering::Relaxed).min(budget);
+                let pct = (u128::from(bytes) * 100).div_ceil(u128::from(budget)).min(99) as u8;
+                Ok(if waiting_io { LoadStep::WaitingIo(pct) } else { LoadStep::Progress(pct) })
+            }
             std::task::Poll::Ready(device) => {
                 let device = device?;
                 let resident = self.model.resident_memory();
@@ -419,8 +427,12 @@ impl crate::coordinator::ModelLoader for NativeMultiText {
         };
         let (wired, cache, lanes) = (self.wired_limit, self.cache_limit, self.max_active_lanes);
         let loading = model.clone();
-        let device = Box::pin(async move { loading.start_device_steps(wired, cache, lanes).await });
-        Ok(Box::new(NativeTextLoader { model, device }))
+        let loaded_bytes = Arc::new(AtomicU64::new(0));
+        let progress = loaded_bytes.clone();
+        let device = Box::pin(async move {
+            loading.start_device_steps(wired, cache, lanes, &progress, true).await
+        });
+        Ok(Box::new(NativeTextLoader { model, device, loaded_bytes }))
     }
 }
 
@@ -833,7 +845,8 @@ impl NativeText {
         cache_limit: Option<u64>,
         lanes: usize,
     ) -> Result<Box<dyn Device>> {
-        let mut load = std::pin::pin!(self.start_device_steps(wired_limit, cache_limit, lanes));
+        let progress = AtomicU64::new(0);
+        let mut load = std::pin::pin!(self.start_device_steps(wired_limit, cache_limit, lanes, &progress, false));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         loop {
             if let std::task::Poll::Ready(result) =
@@ -849,6 +862,8 @@ impl NativeText {
         wired_limit: Option<u64>,
         cache_limit: Option<u64>,
         lanes: usize,
+        progress: &AtomicU64,
+        cooperative: bool,
     ) -> Result<Box<dyn Device>> {
         let checkpoint = Checkpoint::probe(&self.checkpoint);
         let policy = load_policy::resolve(
@@ -978,8 +993,25 @@ impl NativeText {
                     },
                 )
             };
-            match std::future::poll_fn(|_| loading.step()).await {
-                Ok(model) => break model,
+            let loaded = if cooperative {
+                let mut attempt_bytes = 0u64;
+                std::future::poll_fn(|_| {
+                    let (step, bytes) = loading.step_with_progress();
+                    if step.is_pending() {
+                        attempt_bytes = attempt_bytes.saturating_add(bytes).min(self.checkpoint_bytes);
+                        progress.fetch_max(attempt_bytes, Ordering::Relaxed);
+                    }
+                    step
+                })
+                .await
+            } else {
+                loading.finish()
+            };
+            match loaded {
+                Ok(model) => {
+                    progress.fetch_max(self.checkpoint_bytes, Ordering::Relaxed);
+                    break model;
+                }
                 Err(error) => match if deepseek41
                     || checkpoint.bailing
                     || checkpoint.inkling2
@@ -1065,7 +1097,7 @@ impl NativeText {
         }
         // Snapshots name the weights by the files this model loaded, never by the paths.
         if !checkpoint.bailing && !checkpoint.inkling2 && !checkpoint.ernie55 {
-            if let Err(error) = model.fingerprint_source_weights(self.digest_cache.as_deref()) {
+            if let Err(error) = model.fingerprint_source_weights_steps(self.digest_cache.as_deref(), cooperative).await {
                 eprintln!("Checkpoint weights changed during startup: {error}");
                 drop(model);
                 return Err(unavailable());
@@ -4065,6 +4097,92 @@ fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
             || panic!("startup must reject before loading weights"),
         ).err().expect("the checkpoint must leave the configured OS reserve");
         assert_eq!(error.to_string(), "The model load exceeds current memory headroom");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_text_load_progress_keeps_an_orphan_through_grace() {
+    use crate::admission::{Action, AdmissionConfig, AdmissionEngine, ORPHAN_GRACE_MS, QueueRequest};
+    use crate::coordinator::{LoadStep, ModelLoader};
+    use crate::registry::ModelRegistry;
+
+    let fixture = bailing_fixture::session_fixture("serve-progress", false, true);
+    let id = "progress-test";
+    let path = fixture.root().to_path_buf();
+    let model = Arc::new(NativeText::load(TextModelConfig {
+        id: id.into(),
+        checkpoint: path.clone(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    }).unwrap());
+    let mem = model.startup_preflight_memory();
+    let mut spec = single_model_spec(
+        id.into(), ModelKind::Text, path, ResidencyMode::Auto,
+        PrecisionMode::Exact, mem.wired, mem.peak, 1,
+    );
+    model.apply_preflight(&mut spec);
+    let backend = NativeMultiText::new(BTreeMap::from([(id.into(), model)]), None, None, 1);
+    let registry = ModelRegistry::new(vec![spec.clone()]).unwrap();
+    let available = 8 << 30;
+    let mut engine = AdmissionEngine::new(AdmissionConfig {
+        budget: DualGateBudget {
+            metal_cap_bytes: available,
+            policy_cap_bytes: available,
+            os_reserve_bytes: 0,
+            max_active_lanes: 1,
+        },
+        max_queued: 8,
+        max_queue_bytes: 1024,
+        max_stall_ms: 60_000,
+    }, registry).unwrap();
+    let (ticket, actions) = engine.enqueue(QueueRequest {
+        model_id: id.into(),
+        lane_memory: Memory { wired: 1, peak: 1 },
+        payload_bytes: 1,
+        enqueued_at_ms: 0,
+    }, 0, available).unwrap();
+    let (generation, op_id) = actions.iter().find_map(|action| match action {
+        Action::StartLoad { generation, op_id, .. } => Some((*generation, *op_id)),
+        _ => None,
+    }).unwrap();
+
+    let mut loader = backend.start_load(&spec).unwrap();
+    let mut previous = 0;
+    loop {
+        let LoadStep::Progress(pct) = loader.advance().unwrap() else {
+            panic!("native load completed without reporting more than half of its weight budget");
+        };
+        assert!((previous..100).contains(&pct));
+        assert!(engine.on_load_progress(id, generation, op_id, pct));
+        if pct > 50 {
+            break;
+        }
+        previous = pct;
+    }
+    assert!(engine.cancel_ticket(ticket, 1, available).is_empty());
+    assert!(engine.tick(ORPHAN_GRACE_MS, available, 0).is_empty());
+    assert!(engine.tick(1 + ORPHAN_GRACE_MS, available, 0).iter().any(
+        |action| matches!(action, Action::AbortLoad { model_id, .. } if model_id == id),
+    ));
+    drop(loader);
+    assert!(backend.get(id).unwrap().loaded.read().unwrap().1.is_none());
+    let model = backend.get(id).unwrap();
+    let progress = AtomicU64::new(0);
+    let mut load = std::pin::pin!(model.start_device_steps(None, None, 1, &progress, true));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        // Clear earlier steps so completing the final step must publish the full budget.
+        progress.store(0, Ordering::Relaxed);
+        if let std::task::Poll::Ready(device) = load.as_mut().poll(&mut context) {
+            let _device = device.unwrap();
+            assert_eq!(progress.load(Ordering::Relaxed), model.checkpoint_bytes);
+            break;
+        }
     }
 }
 

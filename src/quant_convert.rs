@@ -862,8 +862,10 @@ pub(crate) async fn stream_steps(
 ) -> Result<(Layouts, Target, u64), String> {
     let mut loaded_bytes = 0u64;
     let mut sink = |batch: &Batch, _last: bool| {
-        loaded_bytes = loaded_bytes.saturating_add(batch.bytes());
+        let bytes = batch.bytes();
         adopt(batch.as_ptr())?;
+        loaded_bytes = loaded_bytes.saturating_add(bytes);
+        crate::text::record_loaded_bytes(bytes);
         batch.clear();
         Ok(())
     };
@@ -942,7 +944,7 @@ struct CacheInput<'a> {
 }
 
 impl<'a> CacheInput<'a> {
-    fn open(
+    async fn open(
         source: &PinnedSource,
         quant: &'a Quantization,
         accepts: &dyn Fn(&str) -> bool,
@@ -958,7 +960,8 @@ impl<'a> CacheInput<'a> {
         let index = source.index();
         let reader = Reader::pinned(source)?;
         let plan = plan(quant, &reader, accepts)?;
-        let digests = weight_digest::digest_files(&reader.regions(), Some(cache))
+        let digests = weight_digest::digest_files_steps(&reader.regions(), Some(cache), false)
+            .await
             .map_err(|err| err.to_string())?;
         reader.verify_versions()?;
         let picked = target.pick(&plan.sizes, host_bytes);
@@ -1231,7 +1234,7 @@ pub(crate) async fn cached_pinned_steps(
     host_bytes: u64,
     cache: &Path,
 ) -> Result<PathBuf, String> {
-    let input = CacheInput::open(source, quant, accepts, target, host_bytes, cache)?;
+    let input = CacheInput::open(source, quant, accepts, target, host_bytes, cache).await?;
     cache_input_steps(input, cache).await
 }
 
@@ -1284,7 +1287,9 @@ async fn cache_input_steps(input: CacheInput<'_>, cache: &Path) -> Result<PathBu
     let layouts = run(&reader, quant, plan, picked, &mut flush).await?;
     // The digest checks the payload. The file version also catches a write that was
     // undone after conversion read the changed bytes.
-    let verified = weight_digest::verify_files(&reader.regions()).map_err(|err| err.to_string())?;
+    let verified = weight_digest::digest_files_steps(&reader.regions(), None, true)
+        .await
+        .map_err(|err| err.to_string())?;
     if verified != digests {
         return Err("checkpoint shard payload changed during conversion".into());
     }
@@ -2059,7 +2064,7 @@ mod tests {
             let cfg = json!({"model_type": "synthetic", "max_position_embeddings": 4096});
             write_checkpoint(&dir, cfg, vec![vec![tensor(name, "BF16", &[1, 2], original.clone())]]);
             let quant = Quantization::default();
-            let input = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let input = crate::text::finish_steps(CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache)).unwrap();
             let done = cache.join(&input.key);
 
             let next = dir.join("replacement.safetensors");
@@ -2095,7 +2100,7 @@ mod tests {
                 tensor(name, "BF16", &[1, 2], halves(&[0x3f80, 0x4000])),
             ]]);
             let quant = Quantization::default();
-            let input = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap();
+            let input = crate::text::finish_steps(CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache)).unwrap();
             let done = cache.join(&input.key);
 
             let source = &input.reader.shards[0];
@@ -2137,7 +2142,7 @@ mod tests {
                 &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
             )
             .unwrap();
-            let baseline = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
+            let baseline = crate::text::finish_steps(CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache)).unwrap().key;
 
             let shard_path = dir.join("model-00001-of-00001.safetensors");
             let header = crate::moss_lora::SafetensorsHeader::read(&shard_path).unwrap();
@@ -2158,7 +2163,7 @@ mod tests {
             assert_eq!((after.mtime(), after.mtime_nsec()), (before.mtime(), before.mtime_nsec()));
             assert_ne!((after.ctime(), after.ctime_nsec()), old_ctime);
 
-            let edited = CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache).unwrap().key;
+            let edited = crate::text::finish_steps(CacheInput::open(&PinnedSource::open(&dir).unwrap(), &quant, &accepts, Target::Bf16, 64 * GIB, &cache)).unwrap().key;
             assert_ne!(edited, baseline);
 
             let _ = fs::remove_dir_all(&dir);

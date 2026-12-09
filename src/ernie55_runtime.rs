@@ -61,6 +61,7 @@ async fn load_weights(
             vf_ernie55_load_tensor(native, key.as_ptr(), &view, err, cap)
         })
         .map_err(|err| format!("{name}: {err}"))?;
+        record_loaded_bytes(data.len() as u64);
     }
     drop(data);
     yield_load_step().await;
@@ -110,8 +111,10 @@ async fn load_weights(
                             bytes,
                         ),
                     )
-                    .await
+                    .await?;
                 }
+                record_loaded_bytes((words as u64) * 4 + bytes as u64);
+                Ok(())
             },
         )
         .await?;

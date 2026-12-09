@@ -45,18 +45,65 @@ pub struct TextModelLoader<'a> {
     load: std::pin::Pin<Box<dyn std::future::Future<Output = Result<TextModel, TextError>> + 'a>>,
 }
 
+thread_local! {
+    // Collect bytes only while this thread polls a cooperative text load.
+    static LOAD_STEP_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static LOAD_WAITING_IO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn record_loaded_bytes(bytes: u64) {
+    LOAD_STEP_BYTES.with(|step| {
+        if let Some(previous) = step.get() {
+            step.set(Some(previous.saturating_add(bytes)));
+        }
+    });
+}
+
+/// Poll a text load and report whether it is waiting on a background digest.
+pub fn poll_load_io<T>(poll: impl FnOnce() -> std::task::Poll<T>) -> (std::task::Poll<T>, bool) {
+    struct Restore(Option<bool>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LOAD_WAITING_IO.set(self.0);
+        }
+    }
+
+    let _restore = Restore(LOAD_WAITING_IO.replace(Some(false)));
+    let result = poll();
+    (result, LOAD_WAITING_IO.get() == Some(true))
+}
+
 impl<'a> TextModelLoader<'a> {
     fn new(load: impl std::future::Future<Output = Result<TextModel, TextError>> + 'a) -> Self {
-        Self {
-            load: Box::pin(load),
-        }
+        Self { load: Box::pin(load) }
+    }
+
+    /// Complete a synchronous load on the device owner.
+    pub fn finish(self) -> Result<TextModel, TextError> {
+        finish_steps(self.load)
     }
 
     /// Poll one unit of work. Pending means the caller can run other device work now.
     pub fn step(&mut self) -> std::task::Poll<Result<TextModel, TextError>> {
-        self.load
+        self.step_with_progress().0
+    }
+
+    /// Poll once and return the bytes materialized in that step.
+    pub fn step_with_progress(&mut self) -> (std::task::Poll<Result<TextModel, TextError>>, u64) {
+        struct Restore(Option<u64>);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOAD_STEP_BYTES.set(self.0);
+            }
+        }
+
+        let _restore = Restore(LOAD_STEP_BYTES.replace(Some(0)));
+        let result = self.load
             .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        (result, LOAD_STEP_BYTES.get().unwrap_or_default())
     }
 }
 
@@ -80,6 +127,47 @@ pub(crate) async fn yield_load_step() {
         }
     })
     .await;
+}
+
+// An abandoned load leaves only a CPU worker with owned descriptors. It stops at the next
+// chunk boundary and closes the descriptors without making the device thread wait.
+pub(crate) async fn load_io<T: Send + 'static>(
+    cooperative: bool,
+    work: impl FnOnce(Option<&AtomicBool>) -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    if !cooperative {
+        return work(None);
+    }
+
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let flag = cancel.0.clone();
+    let worker = std::thread::Builder::new()
+        .name("vf-weight-digest".into())
+        .spawn(move || work(Some(&flag)))?;
+    let mut first_poll = true;
+    std::future::poll_fn(|_| {
+        if std::mem::take(&mut first_poll) || !worker.is_finished() {
+            if LOAD_WAITING_IO.get().is_some() {
+                LOAD_WAITING_IO.set(Some(true));
+            }
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    worker.join().map_err(|_| std::io::Error::other("weight digest worker panicked"))?
+}
+
+pub(crate) fn cooperative_load() -> bool {
+    LOAD_STEP_BYTES.get().is_some()
 }
 
 pub(crate) const LOAD_TENSORS_PER_STEP: usize = 64;
@@ -664,7 +752,7 @@ pub struct TextModel {
     /// The DeepSeek fingerprint, which the loader computes from its pinned shards.
     source_weight_fingerprint: Option<[u8; 32]>,
     /// The checkpoint files every other loader read, which name the source weights.
-    source: Option<PinnedSource>,
+    source: Option<Arc<PinnedSource>>,
     effective_weight_fingerprint: [u8; 32],
 }
 
@@ -1648,19 +1736,22 @@ impl TextModel {
         let cone = crate::load_policy::deepseek41_cone_enabled();
         let engram = Box::new(DeepSeekEngram::open_pinned(path, &manifest, &pinned_files)?);
         let engram_digest = engram.hasher.table_digest();
-        // Hash each shard under its name in the checkpoint and read it through its pinned fd.
-        let pinned_refs: Vec<(&Path, &fs::File)> = shard_names
+        // Hash each shard under its name in the checkpoint through its pinned descriptor.
+        let digest_files: Vec<_> = shard_names
             .iter()
-            .map(|(name, resolved)| (name.as_path(), pinned_files[resolved].file.as_ref()))
+            .map(|(name, resolved)| (name.clone(), pinned_files[resolved].file.clone()))
             .collect();
-        let (source, regions) = crate::session_cache::deepseek_weights_fingerprint_from_files(
-            &root,
-            cache,
-            &config_bytes,
-            index_bytes.as_deref(),
-            engram_digest,
-            &pinned_refs,
-        )
+        let cache = cache.map(Path::to_path_buf);
+        let (source, regions) = load_io(cooperative_load(), move |cancel| {
+            let refs: Vec<_> = digest_files.iter()
+                .map(|(name, file)| (name.as_path(), file.as_ref()))
+                .collect();
+            crate::session_cache::deepseek_weights_fingerprint_from_files(
+                &root, cache.as_deref(), &config_bytes, index_bytes.as_deref(),
+                engram_digest, &refs, cancel,
+            )
+        })
+        .await
         .map_err(|err| file_error(path, err))?;
         // With no digest set yet, this check accepts no metadata change, so each digest
         // covers the bytes that the shard held when it was pinned.
@@ -1799,6 +1890,9 @@ impl TextModel {
                         adopted.push(layer as u8);
                     }
                 }
+            }
+            for (key, _) in &tensors {
+                record_loaded_bytes(manifest.tensors()[key].bytes());
             }
             yield_load_step().await;
         }
@@ -2069,7 +2163,10 @@ impl TextModel {
             )
         });
 
-        let full_cache = dir.map(|dir| checkpoint.cache_path(dir, self.mtp)).transpose()?;
+        let full_cache = match dir {
+            Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
+            None => None,
+        };
         let cache = full_cache.as_ref().map(|path| {
             if stream_at_load {
                 path.with_extension("stream.safetensors")
@@ -2077,10 +2174,9 @@ impl TextModel {
                 path.clone()
             }
         });
-        let try_cache = |path: &Path| path.is_file() && gguf::load_cache(model, path).is_ok();
         let loaded = if let Some(path) = cache.as_deref().filter(|path| path.is_file()) {
             yield_load_step().await;
-            let loaded = try_cache(path);
+            let loaded = gguf::load_cache_steps(model, path).await.is_ok();
             yield_load_step().await;
             loaded
         } else {
@@ -2110,13 +2206,13 @@ impl TextModel {
         self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         if !loaded
             && let (Some(dir), Some(full_cache), Some(path)) = (dir, full_cache, cache)
-            && checkpoint.cache_path(dir, self.mtp)? == full_cache
+            && checkpoint.cache_path_steps(dir, self.mtp).await? == full_cache
         {
             // A shard written after its header was read must not reach the persistent cache.
             gguf::save_cache(model, &path, || verify_unchanged(&source))?;
         }
         verify_unchanged(&source)?;
-        self.source = Some(source);
+        self.source = Some(Arc::new(source));
         Ok(self)
     }
 
@@ -2179,7 +2275,7 @@ impl TextModel {
                 let actual_resident = unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) };
                 model.loaded_weight_bytes = if actual_resident > 0 { actual_resident } else { loaded_bytes };
                 source.verify().map_err(changed)?;
-                model.source = Some(source);
+                model.source = Some(Arc::new(source));
                 return Ok(model);
             };
             let dir = quant_convert::cached_pinned_steps(
@@ -2287,8 +2383,9 @@ impl TextModel {
                 } else {
                     names.len()
                 };
+                let mut loading = TextShardLoad::open(&file, &shard)?;
                 for batch in names.chunks(width) {
-                    model.load_shard(&file, &shard, batch)?;
+                    loading.step(&model, batch)?;
                     yield_load_step().await;
                 }
             }
@@ -2361,8 +2458,9 @@ impl TextModel {
             if names.is_empty() {
                 return Err(file_error(&shard, "missing text tensors"));
             }
+            let mut loading = TextShardLoad::open(&file, &shard)?;
             for batch in names.chunks(LOAD_TENSORS_PER_STEP) {
-                model.load_shard(&file, &shard, batch)?;
+                loading.step(&model, batch)?;
                 yield_load_step().await;
             }
         }
@@ -2374,7 +2472,7 @@ impl TextModel {
         }
         loading.verify().map_err(changed)?;
         source.verify().map_err(changed)?;
-        model.source = Some(source);
+        model.source = Some(Arc::new(source));
         Ok(model)
     }
 
@@ -2639,6 +2737,23 @@ impl TextModel {
             .map_err(|err| TextError::other(format!("weights changed after load: {err}")))
     }
 
+    /// Fingerprint the pinned source on a CPU worker during a served model load.
+    pub async fn fingerprint_source_weights_steps(
+        &self,
+        cache_dir: Option<&Path>,
+        cooperative: bool,
+    ) -> Result<[u8; 32], TextError> {
+        if let Some(digest) = self.source_weight_fingerprint() {
+            return Ok(digest);
+        }
+        let source = self.source.clone()
+            .ok_or_else(|| TextError::other("the model was not loaded from a checkpoint".into()))?;
+        let cache = cache_dir.map(Path::to_path_buf);
+        load_io(cooperative, move |cancel| source.fingerprint_cancellable(cache.as_deref(), cancel))
+            .await
+            .map_err(|err| TextError::other(format!("weights changed after load: {err}")))
+    }
+
     pub fn host_cache_memory(&self) -> Option<(u64, u64)> {
         self.deepseek_engram.as_ref().map(|engram| engram.rows.cache_memory())
     }
@@ -2671,44 +2786,9 @@ impl TextModel {
         unsafe { vf_text_resident_table_bytes(self.native.as_ptr()) }
     }
 
-    /// Load `names` from the pinned `file` of `shard`. MLX reads lazily through a duplicate
-    /// of the descriptor, never through the path.
+    #[cfg(test)]
     fn load_shard(&self, file: &PinnedShard, shard: &Path, names: &[String]) -> Result<(), TextError> {
-        let filename = cstring(shard.as_os_str().as_bytes())?;
-        let keys = loaded_names(names.iter());
-        let renamed = keys.iter().zip(names).any(|(key, name)| key != name);
-        let names: Vec<_> = names
-            .iter()
-            .map(|name| cstring(name.as_bytes()))
-            .collect::<Result<_, _>>()?;
-        let ptrs: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
-        if renamed {
-            let keys: Vec<_> = keys.iter().map(|key| cstring(key.as_bytes())).collect::<Result<_, _>>()?;
-            let key_ptrs: Vec<_> = keys.iter().map(|key| key.as_ptr()).collect();
-            return native_call(|err, cap| unsafe {
-                vf_text_load_shard_keys(
-                    self.native.as_ptr(),
-                    file.file.as_raw_fd(),
-                    filename.as_ptr(),
-                    ptrs.as_ptr(),
-                    key_ptrs.as_ptr(),
-                    ptrs.len(),
-                    err,
-                    cap,
-                )
-            });
-        }
-        native_call(|err, cap| unsafe {
-            vf_text_load_shard(
-                self.native.as_ptr(),
-                file.file.as_raw_fd(),
-                filename.as_ptr(),
-                ptrs.as_ptr(),
-                ptrs.len(),
-                err,
-                cap,
-            )
-        })
+        TextShardLoad::open(file, shard)?.step(self, names)
     }
 
     /// Return whether this checkpoint uses the GLM execution path.
@@ -2966,7 +3046,7 @@ impl TextModel {
     /// The digest of [`Self::fingerprint_source_weights`] once it ran.
     pub fn source_weight_fingerprint(&self) -> Option<[u8; 32]> {
         self.source_weight_fingerprint
-            .or_else(|| self.source.as_ref().and_then(PinnedSource::fingerprinted))
+            .or_else(|| self.source.as_deref().and_then(PinnedSource::fingerprinted))
     }
 
     /// Digest of the loaded weights' effective quantization layout and conversion target.
@@ -3077,6 +3157,43 @@ impl TextModel {
 
     fn default_session_plan(&self) -> Plan {
         if self.kind == ModelKind::Bailing { Plan::C_BAILING_PREFILL } else { Plan::EXACT }
+    }
+}
+
+// The native reader owns a duplicate of the pinned descriptor and parses its header once.
+struct TextShardLoad(NonNull<c_void>);
+
+impl TextShardLoad {
+    fn open(file: &PinnedShard, shard: &Path) -> Result<Self, TextError> {
+        let path = cstring(shard.as_os_str().as_bytes())?;
+        let mut output = std::ptr::null_mut();
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_open(file.file.as_raw_fd(), path.as_ptr(), &mut output, err, cap)
+        })?;
+        Ok(Self(NonNull::new(output).expect("native shard reader")))
+    }
+
+    fn step(&mut self, model: &TextModel, names: &[String]) -> Result<(), TextError> {
+        let keys = loaded_names(names.iter());
+        let keys = keys.iter().map(|key| cstring(key.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+        let names = names.iter().map(|name| cstring(name.as_bytes())).collect::<Result<Vec<_>, _>>()?;
+        let key_ptrs: Vec<_> = keys.iter().map(|key| key.as_ptr()).collect();
+        let name_ptrs: Vec<_> = names.iter().map(|name| name.as_ptr()).collect();
+        let mut bytes = 0;
+        native_call(|err, cap| unsafe {
+            vf_text_shard_load_step(
+                model.native.as_ptr(), self.0.as_ptr(), name_ptrs.as_ptr(), key_ptrs.as_ptr(),
+                names.len(), &mut bytes, err, cap,
+            )
+        })?;
+        record_loaded_bytes(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for TextShardLoad {
+    fn drop(&mut self) {
+        unsafe { vf_text_shard_load_free(self.0.as_ptr()) }
     }
 }
 
@@ -5921,25 +6038,16 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_text_load_shard_keys(
-        model: *mut c_void,
-        fd: c_int,
-        path: *const c_char,
-        names: *const *const c_char,
-        keys: *const *const c_char,
-        count: usize,
-        error: *mut c_char,
-        capacity: usize,
+    fn vf_text_shard_load_open(
+        fd: c_int, path: *const c_char, output: *mut *mut c_void,
+        error: *mut c_char, capacity: usize,
     ) -> i32;
-    fn vf_text_load_shard(
-        model: *mut c_void,
-        fd: c_int,
-        filename: *const c_char,
-        names: *const *const c_char,
-        count: usize,
-        error: *mut c_char,
-        capacity: usize,
+    fn vf_text_shard_load_step(
+        model: *mut c_void, handle: *mut c_void, names: *const *const c_char,
+        keys: *const *const c_char, count: usize, bytes: *mut u64,
+        error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_text_shard_load_free(handle: *mut c_void);
     fn vf_text_model_check(model: *mut c_void, error: *mut c_char, capacity: usize) -> i32;
     fn vf_text_model_weight_bytes(model: *const c_void) -> u64;
     fn vf_text_session_new(
@@ -7053,6 +7161,64 @@ mod tests {
         (names, data.len() as u64)
     }
 
+    #[test]
+    fn deepseek_digest_worker_yields_and_observes_drop() {
+        use std::sync::mpsc::sync_channel;
+
+        let (release_tx, release_rx) = sync_channel(0);
+        let (result_tx, result_rx) = sync_channel(0);
+        let mut loader = TextModelLoader::new(async move {
+            load_io(cooperative_load(), move |cancel| {
+                release_rx.recv().unwrap();
+                let result = crate::weight_digest::check_cancelled(cancel);
+                result_tx.send(result.unwrap_err().kind()).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+            unreachable!("dropped load cannot complete")
+        });
+        let (step, waiting_io) = poll_load_io(|| loader.step());
+        assert!(step.is_pending() && waiting_io);
+        let (step, waiting_io) = poll_load_io(|| loader.step());
+        assert!(step.is_pending() && waiting_io);
+        assert!(!poll_load_io(|| std::task::Poll::Pending::<()>).1);
+        drop(loader);
+        release_tx.send(()).unwrap();
+        assert_eq!(result_rx.recv().unwrap(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn safetensors_cursor_reuses_its_header_and_drops_between_batches() {
+        use std::os::unix::fs::FileExt;
+
+        let checkpoint = TableCheckpoint::new("stepped");
+        let source = checkpoint.pin();
+        let model = ple_stream_model(&checkpoint, checkpoint.pin(), true);
+        let file = source.shard(&checkpoint.table).unwrap();
+        let mut reader = TextShardLoad::open(file, &checkpoint.table).unwrap();
+        let names = &checkpoint.names;
+        let mut loading = TextModelLoader::new(async {
+            reader.step(&model, &names[..1])?;
+            yield_load_step().await;
+            reader.step(&model, &names[1..2])?;
+            yield_load_step().await;
+            unreachable!("only two batches should be loaded")
+        });
+        let (step, bytes) = loading.step_with_progress();
+        assert!(step.is_pending());
+        assert!(bytes > 0);
+        // A fresh parse now fails, but the open cursor still knows the payload offsets.
+        fs::OpenOptions::new().write(true).open(&checkpoint.table).unwrap()
+            .write_all_at(&0u64.to_le_bytes(), 0).unwrap();
+        assert!(TextShardLoad::open(file, &checkpoint.table).is_err());
+        let (step, bytes) = loading.step_with_progress();
+        assert!(step.is_pending());
+        assert!(bytes > 0);
+        drop(loading);
+        drop(reader);
+    }
+
     /// A checkpoint directory with a config, one PLE table shard and one backbone shard.
     struct TableCheckpoint {
         root: PathBuf,
@@ -7197,7 +7363,7 @@ mod tests {
             .load_shard(source.shard(backbone).unwrap(), backbone, &[BACKBONE_TENSOR.into()])
             .unwrap();
         model.set_engram_stream(engine, at_load);
-        model.source = Some(source);
+        model.source = Some(Arc::new(source));
         model
     }
 
@@ -7881,6 +8047,32 @@ mod tests {
             assert_eq!(lane_b.consumed, 12);
             assert_eq!(lane_b.next_position, 12);
         }
+    }
+
+    #[test]
+    fn deepseek41_admitted_load_yields_before_materializing_a_shard() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        let path = &fixture.0;
+        let pinned = DeepSeek41Manifest::inspect_pinned(path, false).unwrap();
+        let budget = pinned.manifest.device_projection_bytes(false, false, 0);
+        let mut loader = TextModel::load_deepseek41_admitted_steps(path, 1, false, budget);
+        let (first, bytes) = loader.step_with_progress();
+        assert!(first.is_pending());
+        assert_eq!(bytes, 0);
+        let mut loaded_bytes = 0;
+        let loaded = loop {
+            let (step, bytes) = loader.step_with_progress();
+            match step {
+                std::task::Poll::Ready(model) => break model.unwrap(),
+                std::task::Poll::Pending => loaded_bytes += bytes,
+            }
+            std::thread::yield_now();
+        };
+        assert!(loaded_bytes > 0);
+        assert_eq!(
+            loaded.source_weight_fingerprint(),
+            Some(crate::session_cache::weights_fingerprint(path).unwrap()),
+        );
     }
 
     #[test]

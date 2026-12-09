@@ -816,15 +816,7 @@ impl Checkpoint {
         for shard in &self.shards {
             for tensor in &shard.tensors {
                 for spec in self.import_specs(tensor, layers, mtp)? {
-                    let elements = spec
-                        .dims
-                        .iter()
-                        .try_fold(1u64, |acc, &dim| acc.checked_mul(u64::try_from(dim).ok()?))
-                        .unwrap_or(0);
-                    let output_head = spec.name == "lm_head.weight"
-                        || spec.name == "language_model.lm_head.weight";
-                    let as_f32 = (spec.transform.flags & FLOAT32) != 0;
-                    let kind = repacked_kind(tensor.encoding, output_head, as_f32);
+                    let (elements, kind) = spec.repacked_layout(tensor.encoding);
                     entries.insert(spec.name, (elements, kind));
                 }
             }
@@ -1017,6 +1009,15 @@ impl Import {
             dims: tensor.dims.clone(),
             transform: Transform::default(),
         }
+    }
+
+    fn repacked_layout(&self, encoding: Encoding) -> (u64, RepackedKind) {
+        let elements = self.dims.iter()
+            .try_fold(1u64, |acc, &dim| acc.checked_mul(u64::try_from(dim).ok()?))
+            .unwrap_or_default();
+        let output_head = matches!(self.name.as_str(), "lm_head.weight" | "language_model.lm_head.weight");
+        let as_f32 = self.transform.flags & FLOAT32 != 0;
+        (elements, repacked_kind(encoding, output_head, as_f32))
     }
 
     fn rows(&mut self, first: i32, count: i32) {
@@ -1526,12 +1527,16 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_gguf_cache(
-        model: *mut c_void,
-        path: *const c_char,
-        load: bool,
-        error: *mut c_char,
-        capacity: usize,
+    fn vf_gguf_cache_load_open(
+        path: *const c_char, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_gguf_cache_load_step(
+        model: *mut c_void, handle: *mut c_void, done: *mut bool, bytes: *mut u64,
+        error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_gguf_cache_load_free(handle: *mut c_void, done: bool);
+    fn vf_gguf_cache_save(
+        model: *mut c_void, path: *const c_char, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_gguf_load_i64(
         model: *mut c_void,
@@ -1633,7 +1638,7 @@ impl Checkpoint {
                         continue;
                     }
                     for spec in self.import_specs(tensor, layers, mtp)? {
-                        let name = CString::new(spec.name)
+                        let name = CString::new(spec.name.as_bytes())
                             .map_err(|_| TextError::other("invalid GGUF tensor name".into()))?;
                         native_call(|error, cap| unsafe {
                             vf_gguf_load_tensor(
@@ -1652,6 +1657,8 @@ impl Checkpoint {
                             )
                         })
                         .map_err(|err| TextError::other(format!("GGUF tensor {}: {err}", tensor.name)))?;
+                        let (elements, kind) = spec.repacked_layout(tensor.encoding);
+                        crate::text::record_loaded_bytes(repacked_bytes(kind, elements));
                     }
                 }
                 drop(cache);
@@ -1743,20 +1750,27 @@ impl Checkpoint {
 impl Checkpoint {
     /// Content-addressed path for the converted SafeTensors cache of this GGUF checkpoint.
     pub fn cache_path(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
-        let mut regions = Vec::with_capacity(self.shards.len());
-        let mut sizes = Vec::with_capacity(self.shards.len());
-        for shard in &self.shards {
-            let len = shard
-                .pin
-                .file
-                .metadata()
-                .map_err(|err| TextError::other(err.to_string()))?
-                .len();
-            regions.push((shard.pin.file.as_ref(), 0, len));
-            sizes.push((len, shard.data_offset));
-        }
-        let digests = crate::weight_digest::digest_files(&regions, Some(dir))
-            .map_err(|err| TextError::other(err.to_string()))?;
+        crate::text::finish_steps(self.cache_path_steps(dir, mtp))
+    }
+
+    pub(crate) async fn cache_path_steps(&self, dir: &Path, mtp: bool) -> Result<PathBuf, TextError> {
+        let shards: Vec<_> = self.shards.iter()
+            .map(|shard| (shard.pin.file.clone(), shard.data_offset))
+            .collect();
+        let cache = dir.to_path_buf();
+        let (sizes, digests) = crate::text::load_io(crate::text::cooperative_load(), move |cancel| {
+            let mut regions = Vec::with_capacity(shards.len());
+            let mut sizes = Vec::with_capacity(shards.len());
+            for (file, data_offset) in &shards {
+                let len = file.metadata()?.len();
+                regions.push((file.as_ref(), 0, len));
+                sizes.push((len, *data_offset));
+            }
+            let digests = crate::weight_digest::digest_files_cancellable(&regions, Some(&cache), cancel)?;
+            Ok((sizes, digests))
+        })
+        .await
+        .map_err(|err| TextError::other(err.to_string()))?;
         let mut hash = crate::moss_lora::Sha256::new();
         hash.update(b"vesperforge-gguf-affine-v3");
         hash.update(&[u8::from(mtp)]);
@@ -1777,8 +1791,37 @@ impl Checkpoint {
     }
 }
 
-pub(crate) fn load_cache(model: *mut c_void, path: &Path) -> Result<(), TextError> {
-    cache_io(model, path, true)
+pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path) -> Result<(), TextError> {
+    use crate::text::{native_call, record_loaded_bytes, yield_load_step};
+
+    struct CacheLoad {
+        handle: *mut c_void,
+        done: bool,
+    }
+
+    impl Drop for CacheLoad {
+        fn drop(&mut self) {
+            unsafe { vf_gguf_cache_load_free(self.handle, self.done) }
+        }
+    }
+
+    let path = cache_filename(path)?;
+    let mut handle = std::ptr::null_mut();
+    native_call(|error, cap| unsafe {
+        vf_gguf_cache_load_open(path.as_ptr(), &mut handle, error, cap)
+    })?;
+    let mut load = CacheLoad { handle, done: false };
+    loop {
+        let mut bytes = 0;
+        native_call(|error, cap| unsafe {
+            vf_gguf_cache_load_step(model, load.handle, &mut load.done, &mut bytes, error, cap)
+        })?;
+        record_loaded_bytes(bytes);
+        if load.done {
+            return Ok(());
+        }
+        yield_load_step().await;
+    }
 }
 
 /// Write the converted tensors of `model` to `path` through a temporary file. `commit` runs
@@ -1806,7 +1849,10 @@ pub(crate) fn save_cache(
             Err(err) => return Err(TextError::other(err.to_string())),
         }
     };
-    let result = cache_io(model, &temporary, false)
+    let result = cache_filename(&temporary)
+        .and_then(|path| crate::text::native_call(|error, cap| unsafe {
+            vf_gguf_cache_save(model, path.as_ptr(), error, cap)
+        }))
         .and_then(|()| {
             File::open(&temporary)
                 .and_then(|file| file.sync_all())
@@ -1820,12 +1866,9 @@ pub(crate) fn save_cache(
     result
 }
 
-fn cache_io(model: *mut c_void, path: &Path, read: bool) -> Result<(), TextError> {
-    let path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| TextError::other("GGUF cache path contains a NUL byte".into()))?;
-    crate::text::native_call(|error, cap| unsafe {
-        vf_gguf_cache(model, path.as_ptr(), read, error, cap)
-    })
+fn cache_filename(path: &Path) -> Result<CString, TextError> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| TextError::other("GGUF cache path contains a NUL byte".into()))
 }
 
 #[cfg(test)]
@@ -2206,9 +2249,35 @@ mod tests {
                     err.len(),
                 )
             };
+
             assert_eq!(rc, 0);
             handle
         };
+
+        // A cache with 65 tensors needs two polls. Abandoning it after the first poll
+        // must leave the destination empty and permit a fresh load on the same thread.
+        let staged_path = dir.join("staged.safetensors");
+        let header = (0..65).map(|i| {
+            (format!("tensor.{i}"), json!({
+                "dtype": "BF16", "shape": [1], "data_offsets": [i * 2, i * 2 + 2],
+            }))
+        }).chain([("__metadata__".into(), json!({"vesperforge_affine": ""}))])
+            .collect::<serde_json::Map<_, _>>();
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header);
+        file.extend([0; 130]);
+        fs::write(&staged_path, file).unwrap();
+        let staged_model = new_model();
+        let mut load = Box::pin(load_cache_steps(staged_model, &staged_path));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(load.as_mut(), &mut context).is_pending());
+        assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
+        drop(load);
+        assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
+        crate::text::finish_steps(load_cache_steps(staged_model, &staged_path)).unwrap();
+        assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 130);
+        unsafe { vf_text_model_free(staged_model) };
 
         let write_gguf = |path: &Path, include_output: bool| {
             let mut bytes = b"GGUF".to_vec();
@@ -2287,7 +2356,7 @@ mod tests {
             unsafe { vf_text_model_free(m) };
 
             let cached_m = new_model();
-            load_cache(cached_m, &cache_file).unwrap();
+            crate::text::finish_steps(load_cache_steps(cached_m, &cache_file)).unwrap();
             let cached_nbytes = unsafe { vf_text_model_weight_bytes(cached_m) };
             assert_eq!(cached_nbytes, want, "cached native nbytes mismatch for mtp={mtp}");
             unsafe { vf_text_model_free(cached_m) };

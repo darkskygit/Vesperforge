@@ -562,7 +562,10 @@ void vf_text_model_free(void*) noexcept;
 int vf_gguf_load_tensor(void*, int, uint64_t, uint32_t, const int32_t*, size_t,
                         const int32_t*, size_t, const gguf::Transform*, const char*,
                         char*, size_t) noexcept;
-int vf_gguf_cache(void*, const char*, bool, char*, size_t) noexcept;
+int vf_gguf_cache_save(void*, const char*, char*, size_t) noexcept;
+int vf_gguf_cache_load_open(const char*, void**, char*, size_t) noexcept;
+int vf_gguf_cache_load_step(void*, void*, bool*, uint64_t*, char*, size_t) noexcept;
+void vf_gguf_cache_load_free(void*, bool) noexcept;
 }
 
 void abi_cache() {
@@ -636,10 +639,19 @@ void abi_cache() {
         ~Scratch() { std::filesystem::remove(path); }
     } cache{cache_path}, restored{cache_path.string() + ".restored.safetensors"},
       reference{cache_path.string() + ".reference.safetensors"};
-    check(vf_gguf_cache(model.get(), cache.path.c_str(), false, error.data(), error.size()));
+    check(vf_gguf_cache_save(model.get(), cache.path.c_str(), error.data(), error.size()));
     auto second = make_model();
-    check(vf_gguf_cache(second.get(), cache.path.c_str(), true, error.data(), error.size()));
-    check(vf_gguf_cache(second.get(), restored.path.c_str(), false, error.data(), error.size()));
+    void* raw_load = nullptr;
+    check(vf_gguf_cache_load_open(cache.path.c_str(), &raw_load, error.data(), error.size()));
+    bool done = false;
+    const auto release = [&done](void* load) { vf_gguf_cache_load_free(load, done); };
+    std::unique_ptr<void, decltype(release)> load(raw_load, release);
+    while (!done) {
+        uint64_t bytes = 0;
+        check(vf_gguf_cache_load_step(second.get(), load.get(), &done, &bytes, error.data(), error.size()));
+    }
+    load.reset();
+    check(vf_gguf_cache_save(second.get(), restored.path.c_str(), error.data(), error.size()));
     auto [arrays, meta] = mx::load_safetensors(restored.path);
     require(same(arrays.at("language_model.model.norm.weight"), Array({0.25f, 0.5f}, {2}, mx::bfloat16)),
             "C ABI imports centered weight and reloads the affine cache");

@@ -277,6 +277,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
                     )
                 })
                 .map_err(|e| format!("{key}: {e}"))?;
+                record_loaded_bytes((value.data.len() + scales.data.len() + biases.data.len()) as u64);
                 continue;
             }
             let value = HostTensor::read(tensor, Some(&mut file))?;
@@ -303,6 +304,7 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
                 )
             })
             .map_err(|e| format!("{key}: {e}"))?;
+            record_loaded_bytes((value.data.len() + scale.as_ref().map_or(0, |s| s.data.len())) as u64);
         }
         file.verify_unchanged()?;
         yield_load_step().await;
@@ -335,7 +337,9 @@ async fn load_weights(handle: *mut c_void, manifest: &BailingManifest) -> Result
                     cap,
                 )
             })
-            .map_err(|e| format!("layer {layer} {}: {e}", bank.projection.as_str()))
+            .map_err(|e| format!("layer {layer} {}: {e}", bank.projection.as_str()))?;
+            record_loaded_bytes((weight.bytes + scales.bytes) as u64);
+            Ok(())
         })
         .await?;
     native_call(|err, cap| unsafe { vf_bailing_finish(handle, err, cap) })

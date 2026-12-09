@@ -115,6 +115,13 @@ transport disconnect or an interrupt closes the lane at the next tick. Closing
 discards the turn, so an interrupted response always reports a rollback to the
 turn start.
 
+Cold text loads yield the device thread between weight batches. SafeTensors
+and GGUF cache readers keep their parsed tensor tables across batches, and a
+CPU worker hashes the pinned source when a served load needs its fingerprint.
+Admission tracks materialized weight bytes against the checkpoint budget.
+When the last waiter leaves after progress passes 50%, the load can continue
+for up to 10 seconds.
+
 ## Backend boundary
 
 `TextEngineBackend` prepares a lane: its session parameters, its memory budget
