@@ -144,6 +144,8 @@ void test_parity_matrix() {
         {"flash_q8_q64_s4436_subpage", 64, 64, 4500, 4096, 4436, LatentKvMode::q8_0},
         {"flash_bf16_q256_s2100_subpage", 64, 256, 2500, 4096, 2100, LatentKvMode::bf16},
         {"air_bf16_q7_s120_odd", 32, 7, 137, 64, 120, LatentKvMode::bf16},
+        {"air_bf16_q4096_s0_exact", 32, 4096, 4096, 4096, 0, LatentKvMode::bf16},
+        {"air_bf16_q4096_s4096_tail", 32, 4096, 8192, 4096, 4096, LatentKvMode::bf16},
     };
 
     std::mt19937 rng(32026);
@@ -173,9 +175,29 @@ void test_parity_matrix() {
 
         Array actual = mla_prefill_flash_paged(
             q_nope, q_pe, pool, g_gate, kv_b, tc.start_pos, scale, nope_dim, v_dim);
-        Array expected = mla_attention_absorbed(
-            q_nope, q_pe, pool, g_gate, w_uk, w_uv, tc.start_pos, scale, true);
-        mx::eval({actual, expected});
+        mx::eval(actual);
+        Array expected = actual;
+        if (tc.seq_q <= 1024) {
+            expected = mla_attention_absorbed(
+                q_nope, q_pe, pool, g_gate, w_uk, w_uv, tc.start_pos, scale, true);
+            mx::eval(expected);
+        } else {
+            // Chunk the FP32 absorbed reference along seq_q to stay under 512 MiB on 16 GiB hosts.
+            std::vector<Array> ref_chunks;
+            constexpr int kRefChunk = 512;
+            for (int qb = 0; qb < tc.seq_q; qb += kRefChunk) {
+                const int qlen = std::min(kRefChunk, tc.seq_q - qb);
+                Array qn_c = mx::slice(q_nope, {qb, 0, 0}, {qb + qlen, tc.num_heads, nope_dim});
+                Array qp_c = mx::slice(q_pe, {qb, 0, 0}, {qb + qlen, tc.num_heads, rope_dim});
+                Array g_c = mx::slice(g_gate, {qb, 0}, {qb + qlen, tc.num_heads});
+                Array exp_c = mla_attention_absorbed(
+                    qn_c, qp_c, pool, g_c, w_uk, w_uv, tc.start_pos + qb, scale, true);
+                mx::eval(exp_c);
+                ref_chunks.push_back(std::move(exp_c));
+            }
+            expected = mx::concatenate(ref_chunks, 0);
+            mx::eval(expected);
+        }
 
         check(actual.shape() == expected.shape(), std::string(tc.name) + ": shape mismatch");
         check(actual.dtype() == mx::bfloat16, std::string(tc.name) + ": dtype mismatch");
@@ -263,9 +285,8 @@ void test_memory_watermark_200k() {
     std::cout << "[PASS] test_memory_watermark_200k\n";
 }
 
-void run_ab_benchmark(int max_old_pages) {
+void run_ab_benchmark(int max_old_pages, int seq_q, const std::vector<int>& page_counts) {
     constexpr int num_heads = 32;
-    constexpr int seq_q = 1024;
     constexpr int nope_dim = 128;
     constexpr int rope_dim = 64;
     constexpr int v_dim = 128;
@@ -286,7 +307,6 @@ void run_ab_benchmark(int max_old_pages) {
     auto [w_uk, w_uv] = split_kv_b_f32(kv_b, num_heads, nope_dim, v_dim, r_kv);
     mx::eval({q_nope, q_pe, g_gate, kv_b, w_uk, w_uv});
 
-    const std::vector<int> page_counts = {2, 16, 50};
     for (int pages : page_counts) {
         const int total_k = pages * page_rows;
         const int start_pos = total_k - seq_q;
@@ -391,12 +411,15 @@ void run_ab_benchmark(int max_old_pages) {
 int main(int argc, char** argv) {
     bool do_bench = false;
     int max_old_pages = (system_ram_gib() >= 48.0) ? 100 : 4;
+    int bench_seq_q = 0;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
             do_bench = true;
         } else if (std::strcmp(argv[i], "--max-old-pages") == 0 && i + 1 < argc) {
             max_old_pages = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--seq-q") == 0 && i + 1 < argc) {
+            bench_seq_q = std::atoi(argv[++i]);
         }
     }
 
@@ -409,8 +432,11 @@ int main(int argc, char** argv) {
         test_supported_predicate();
         test_parity_matrix();
         test_memory_watermark_200k();
+    } else if (bench_seq_q > 0) {
+        run_ab_benchmark(max_old_pages, bench_seq_q, {2, 16, 50});
     } else {
-        run_ab_benchmark(max_old_pages);
+        run_ab_benchmark(max_old_pages, 1024, {2, 16, 50});
+        run_ab_benchmark(0, 4096, {50});
     }
     return 0;
 }

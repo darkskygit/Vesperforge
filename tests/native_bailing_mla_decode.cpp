@@ -189,50 +189,56 @@ void benchmark(LatentKvMode mode, int rows, int width, std::mt19937& rng) {
     const auto stock = [&] {
         return mla_attention_absorbed(qn, qp, pool, gate, uk, uv, rows - width, scale, true);
     };
-    const auto fused = [&] {
+    const auto fused = [&](bool nax) {
         auto qa = row_exact_matmul(mx::transpose(qn, {1, 0, 2}), uk, width > 1);
-        auto o = mla_decode_paged_2pass(qa, mx::transpose(qp, {1, 0, 2}), pool, rows - width, scale);
+        auto o = mla_decode_detail::run(qa, mx::transpose(qp, {1, 0, 2}), pool, rows - width, scale, nax);
         o = o * mx::expand_dims(mx::transpose(gate), -1);
         auto y = row_exact_matmul(o, mx::transpose(uv, {0, 2, 1}), width > 1);
         return mx::astype(mx::reshape(mx::transpose(y, {1, 0, 2}), {width, heads * projected}),
                           mx::bfloat16);
     };
 
-    const double warm_a = time_ms(stock, 8);
-    const double warm_b = time_ms(fused, 8);
-    const auto sample = [](auto&& fn, double warm, size_t& peak) {
+    const auto baseline = [&] { return fused(false); };
+    const auto candidate = [&] { return fused(mx::metal::is_nax_available()); };
+    // Compile each graph and bring the GPU to a steady state before sampling.
+    const auto warm = [](const auto& fn) {
+        const double initial = time_ms(fn, 8);
+        const int repeats = std::clamp(static_cast<int>(100.0 / std::max(0.1, initial)), 8, 800);
+        return time_ms(fn, repeats);
+    };
+    const std::array controls{warm(stock), warm(baseline), warm(candidate)};
+    const auto sample = [](auto&& fn, double estimate) {
         mx::clear_cache();
         time_ms(fn, 5);
-        mx::reset_peak_memory();
-        const int repeats = std::clamp(static_cast<int>(250.0 / std::max(0.1, warm)), 4, 800);
-        const double ms = time_ms(fn, repeats);
-        peak = std::max(peak, mx::get_peak_memory());
-        return ms;
+        const int repeats = std::clamp(static_cast<int>(250.0 / std::max(0.1, estimate)), 4, 800);
+        return time_ms(fn, repeats);
     };
-    size_t peak_old = 0;
-    size_t peak_new = 0;
-    std::array<double, 4> old_ms;
-    std::array<double, 4> new_ms;
-    for (size_t i = 0; i < old_ms.size(); i += 2) {
-        old_ms[i] = sample(stock, warm_a, peak_old);
-        new_ms[i] = sample(fused, warm_b, peak_new);
-        new_ms[i + 1] = sample(fused, warm_b, peak_new);
-        old_ms[i + 1] = sample(stock, warm_a, peak_old);
+    std::array<double, 4> stock_ms, baseline_ms, candidate_ms;
+    for (size_t i = 0; i < stock_ms.size(); i += 2) {
+        stock_ms[i] = sample(stock, controls[0]);
+        baseline_ms[i] = sample(baseline, controls[1]);
+        candidate_ms[i] = sample(candidate, controls[2]);
+        candidate_ms[i + 1] = sample(candidate, controls[2]);
+        baseline_ms[i + 1] = sample(baseline, controls[1]);
+        stock_ms[i + 1] = sample(stock, controls[0]);
     }
-    const double aa = old_ms[3] / old_ms[0];
-    std::sort(old_ms.begin(), old_ms.end());
-    std::sort(new_ms.begin(), new_ms.end());
-    const double a = (old_ms[1] + old_ms[2]) / 2;
-    const double b = (new_ms[1] + new_ms[2]) / 2;
+    const double aa = stock_ms.back() / stock_ms.front();
+    const auto median = [](auto& samples) {
+        std::sort(samples.begin(), samples.end());
+        return (samples[1] + samples[2]) / 2;
+    };
+    const double a = median(stock_ms);
+    const double b = median(baseline_ms);
+    const double c = median(candidate_ms);
     const double kv_bytes = double(rows) * (mode == LatentKvMode::bf16 ? 1152 : 672);
     struct rusage usage {};
     check(getrusage(RUSAGE_SELF, &usage) == 0, "cannot read peak RSS");
     const double swap_delta = (double(swap_bytes()) - double(swap_start)) / mib;
-    std::printf("%s rows=%d seq_q=%d old_ms=%.3f new_ms=%.3f speedup=%.3fx "
-                "old_GB/s=%.2f new_GB/s=%.2f old_mlx_MiB=%.2f new_mlx_MiB=%.2f "
+    std::printf("%s rows=%d seq_q=%d stock_ms=%.3f baseline_ms=%.3f candidate_ms=%.3f "
+                "vs_stock=%.3fx vs_baseline=%.3fx stock_GB/s=%.2f baseline_GB/s=%.2f candidate_GB/s=%.2f "
                 "peak_rss_MiB=%.2f swap_delta_MiB=%.3f stock_A/A=%.3fx\n",
-                mode_name(mode), rows, width, a, b, a / b, kv_bytes / (1e6 * a), kv_bytes / (1e6 * b),
-                peak_old / mib, peak_new / mib, usage.ru_maxrss / mib, swap_delta, aa);
+                mode_name(mode), rows, width, a, b, c, a / c, b / c, kv_bytes / (1e6 * a),
+                kv_bytes / (1e6 * b), kv_bytes / (1e6 * c), usage.ru_maxrss / mib, swap_delta, aa);
     check(swap_delta == 0.0, "swap changed during benchmark");
 }
 
@@ -255,9 +261,10 @@ int main(int argc, char** argv) {
         const auto swap_start = swap_bytes();
         for (auto mode : {LatentKvMode::bf16, LatentKvMode::q8_0}) {
             test_causal_rows(mode, page_rows, 32,
-                             {0, 1, 31, 63, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
+                             {0, 1, 31, 63, 254, 255, 256, 1022, 1023, 1024, 4094, 4095, 4096, 8191, 16383}, rng);
             test_causal_rows(mode, 256, 64, {1790, 1791, 3583, 4094, 4095, 5119, 5375}, rng);
             test_causal_rows(mode, 1030, 4, {513, 514, 1029}, rng);
+            test_causal_rows(mode, 1030, 32, {204, 205, 513, 514, 1029}, rng);
             test_reference(mode, 32, rng);
             test_reference(mode, 64, rng);
         }
