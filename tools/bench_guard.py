@@ -370,7 +370,7 @@ def _is_failed_request(req: Mapping[str, Any]) -> bool:
     return req.get("error") is not None
 
 
-def _successful_requests(receipt: Mapping[str, Any], *, include_warmup: bool = False) -> list[Mapping[str, Any]] | None:
+def _validated_requests(receipt: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
     raw = receipt.get("requests")
     if raw is None:
         return None
@@ -380,6 +380,16 @@ def _successful_requests(receipt: Mapping[str, Any], *, include_warmup: bool = F
     for idx, item in enumerate(raw):
         if not isinstance(item, Mapping):
             raise ValueError(f"requests[{idx}] must be a mapping")
+        out.append(item)
+    return out
+
+
+def _successful_requests(receipt: Mapping[str, Any], *, include_warmup: bool = False) -> list[Mapping[str, Any]] | None:
+    validated = _validated_requests(receipt)
+    if validated is None:
+        return None
+    out: list[Mapping[str, Any]] = []
+    for item in validated:
         if _is_failed_request(item):
             continue
         if not include_warmup and item.get("warmup") is True:
@@ -651,9 +661,9 @@ def check_wave_depth(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
         violations.append(f"INVALID_CONCURRENCY: concurrency={concurrency!r} must be an integer >= 1")
         return (False, violations)
     conc = int(concurrency)
+    num_prompts = receipt.get("num_prompts")
+    required = max(MIN_ONLINE_WAVE_MULTIPLIER * conc, MIN_ONLINE_WAVE_PROMPTS) if conc > 1 else 1
     if conc > 1:
-        num_prompts = receipt.get("num_prompts")
-        required = max(MIN_ONLINE_WAVE_MULTIPLIER * conc, MIN_ONLINE_WAVE_PROMPTS)
         if not _is_non_negative_int(num_prompts):
             violations.append(
                 f"SHALLOW_WAVE_DEPTH: concurrency={conc} requires integer num_prompts >= {required}, "
@@ -663,6 +673,30 @@ def check_wave_depth(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
             violations.append(
                 f"SHALLOW_WAVE_DEPTH: concurrency={conc} requires num_prompts >= {required}, "
                 f"got {num_prompts}"
+            )
+    elif num_prompts is not None and not _is_non_negative_int(num_prompts):
+        violations.append(
+            f"INVALID_NUM_PROMPTS: num_prompts={num_prompts!r} must be a non-negative integer"
+        )
+
+    try:
+        raw_reqs = _validated_requests(receipt)
+    except ValueError as exc:
+        violations.append(f"INVALID_REQUESTS: {exc}")
+        return (False, violations)
+
+    if raw_reqs is not None:
+        non_warmup = [req for req in raw_reqs if req.get("warmup") is not True]
+        successful = [req for req in non_warmup if not _is_failed_request(req)]
+        if _is_non_negative_int(num_prompts) and len(non_warmup) != int(num_prompts):
+            violations.append(
+                f"NUM_PROMPTS_MISMATCH: declared num_prompts={num_prompts} != "
+                f"recorded non-warmup requests={len(non_warmup)}"
+            )
+        if len(successful) < required:
+            violations.append(
+                f"SHALLOW_WAVE_DEPTH: concurrency={conc} requires >= {required} successful "
+                f"non-warmup requests, got {len(successful)}"
             )
     return (not violations, violations)
 

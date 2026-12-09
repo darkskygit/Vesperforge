@@ -467,6 +467,40 @@ class ReceiptGuardrailTest(unittest.TestCase):
             self.assertFalse(ok, bad_conc)
             self.assertTrue(any("INVALID_CONCURRENCY" in v for v in violations), violations)
 
+        # Declared num_prompts cannot mask missing or failed per-request records.
+        spoofed = {
+            "track": "online_serving",
+            "concurrency": 4,
+            "num_prompts": 16,
+            "requests": [{"output_tokens": 128}],
+        }
+        ok, violations = bench_guard.check_wave_depth(spoofed)
+        self.assertFalse(ok)
+        self.assertTrue(any("NUM_PROMPTS_MISMATCH" in v for v in violations), violations)
+        self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in violations), violations)
+
+        insufficient_ok = {
+            "track": "online_serving",
+            "concurrency": 4,
+            "num_prompts": 16,
+            "requests": [{"output_tokens": 128} for _ in range(15)]
+            + [{"output_tokens": 0, "status": "failed"}]
+            + [{"output_tokens": 64, "warmup": True}],
+        }
+        ok, violations = bench_guard.check_wave_depth(insufficient_ok)
+        self.assertFalse(ok)
+        self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in violations), violations)
+
+        with_warmup_ok = {
+            "track": "online_serving",
+            "concurrency": 4,
+            "num_prompts": 16,
+            "requests": [{"output_tokens": 128} for _ in range(16)]
+            + [{"output_tokens": 64, "warmup": True}],
+        }
+        ok, violations = bench_guard.check_wave_depth(with_warmup_ok)
+        self.assertTrue(ok, violations)
+
     def test_guardrail_3_chunked_prefill_itl_starvation_gate(self) -> None:
         healthy = _valid_online_receipt(
             itl_max_s=0.35,

@@ -364,6 +364,8 @@ pub struct TextEngine {
     rotation: Rotation,
     decode_cursor: usize,
     prefill_cursor: usize,
+    short_prefill_cursor: usize,
+    short_skip_streak: u32,
     long_prefill_cursor: usize,
     short_prefill_streak: u32,
     capture_cursor: usize,
@@ -386,6 +388,8 @@ impl TextEngine {
             rotation: Rotation::default(),
             decode_cursor: 0,
             prefill_cursor: 0,
+            short_prefill_cursor: 0,
+            short_skip_streak: 0,
             long_prefill_cursor: 0,
             short_prefill_streak: 0,
             capture_cursor: 0,
@@ -678,24 +682,33 @@ impl TextEngine {
 
     fn prefill_step(&mut self, ready: &[usize], events: &mut Vec<Event>) {
         let mut short = Vec::new();
+        let mut short_slots = Vec::new();
         let mut long = Vec::new();
         for &slot in ready {
             let remaining = self.device.facts(slot).prefill_remaining;
             if (1..=PREFILL_SHORT_TOKENS).contains(&remaining) {
                 short.push((remaining, slot < self.prefill_cursor, slot));
+                short_slots.push(slot);
             } else {
                 long.push(slot);
             }
         }
         let mixed = !short.is_empty() && !long.is_empty();
         let forced_long = mixed && self.short_prefill_streak >= PREFILL_SHORT_BURST_LIMIT;
+        let forced_short = mixed && !forced_long && self.short_skip_streak >= PREFILL_SHORT_BURST_LIMIT;
         let candidates: Vec<_> = if !mixed {
             self.short_prefill_streak = 0;
+            self.short_skip_streak = 0;
             rotated(ready, self.prefill_cursor).collect()
         } else if forced_long {
             self.short_prefill_streak = 0;
             rotated(&long, self.long_prefill_cursor)
-                .chain(rotated(ready, self.prefill_cursor).filter(|slot| long.binary_search(slot).is_err()))
+                .chain(rotated(&short_slots, self.short_prefill_cursor))
+                .collect()
+        } else if forced_short {
+            self.short_skip_streak = 0;
+            rotated(&short_slots, self.short_prefill_cursor)
+                .chain(rotated(&long, self.long_prefill_cursor))
                 .collect()
         } else {
             // Sort by remaining work. For equal prompts, put slots before the cursor last.
@@ -723,9 +736,12 @@ impl TextEngine {
         } else {
             vec![lead]
         };
+        let mut advanced_short = Vec::new();
         let mut advanced_long = Vec::new();
         if let [slot] = group[..] {
-            if long.binary_search(&slot).is_ok() {
+            if short_slots.binary_search(&slot).is_ok() {
+                advanced_short.push(slot);
+            } else if long.binary_search(&slot).is_ok() {
                 advanced_long.push(slot);
             }
             let readout = self.slot(slot).readout.clone();
@@ -738,10 +754,12 @@ impl TextEngine {
             let outcomes = self.device.prefill_cohort(&group);
             for (slot, outcome) in lanes_with(&group, outcomes) {
                 // Failed lanes leave the queue, so they count as served for rotation.
-                if !matches!(&outcome, Ok(prefill) if prefill.chunks.is_empty())
-                    && long.binary_search(&slot).is_ok()
-                {
-                    advanced_long.push(slot);
+                if !matches!(&outcome, Ok(prefill) if prefill.chunks.is_empty()) {
+                    if short_slots.binary_search(&slot).is_ok() {
+                        advanced_short.push(slot);
+                    } else if long.binary_search(&slot).is_ok() {
+                        advanced_long.push(slot);
+                    }
                 }
                 match outcome {
                     Ok(CohortPrefill { chunks, seed }) => {
@@ -754,15 +772,12 @@ impl TextEngine {
                 }
             }
         }
-        let mut head_long_advanced = false;
-        for slot in rotated(&long, self.long_prefill_cursor) {
-            if !advanced_long.contains(&slot) {
-                break;
-            }
-            self.long_prefill_cursor = slot + 1;
-            head_long_advanced = true;
+        if advance_rotation(&short_slots, &mut self.short_prefill_cursor, &advanced_short) {
+            self.short_skip_streak = 0;
+        } else if mixed && !forced_long && !forced_short {
+            self.short_skip_streak += 1;
         }
-        if head_long_advanced {
+        if advance_rotation(&long, &mut self.long_prefill_cursor, &advanced_long) {
             self.short_prefill_streak = 0;
         } else if mixed && !forced_long {
             self.short_prefill_streak += 1;
@@ -867,6 +882,19 @@ impl TextEngine {
 fn rotated(slots: &[usize], cursor: usize) -> impl Iterator<Item = usize> + '_ {
     let start = slots.partition_point(|&slot| slot < cursor);
     slots[start..].iter().chain(&slots[..start]).copied()
+}
+
+/// Advance `cursor` past every contiguous slot from its rotation head that ran in this step.
+fn advance_rotation(slots: &[usize], cursor: &mut usize, advanced: &[usize]) -> bool {
+    let mut head_advanced = false;
+    for slot in rotated(slots, *cursor) {
+        if !advanced.contains(&slot) {
+            break;
+        }
+        *cursor = slot + 1;
+        head_advanced = true;
+    }
+    head_advanced
 }
 
 /// Pair each lane with its outcome. A device that returns too few outcomes fails the rest.
@@ -1724,6 +1752,48 @@ mod tests {
                 assert_eq!(engine.device.facts(0).prefill_remaining, remaining[0]);
                 assert_eq!(engine.device.facts(1).prefill_remaining, remaining[1]);
             }
+        }
+    }
+
+    #[test]
+    fn continuous_128_tok_arrivals_do_not_starve_1800_tok_short_lane() {
+        for (longer_mode, batch_saturated) in [
+            (PrecisionMode::Auto, true),
+            (PrecisionMode::Exact, false),
+        ] {
+            let (mut engine, calls) = engine_with(Fake { chunk_rows: Some(1024), ..Fake::default() });
+            let long = engine.admit(spec(64 * 1024, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+            let longer_short = engine.admit(spec(1800, 1, longer_mode, true, false)).unwrap().0;
+            let burst_count = if batch_saturated { MAX_BATCH } else { 2 };
+            let mut flood: Vec<LaneId> = (0..burst_count)
+                .map(|_| engine.admit(spec(128, 1, PrecisionMode::Auto, true, false)).unwrap().0)
+                .collect();
+
+            // The initial burst still favors the shorter 128-tok prompts for low TTFT.
+            let first = engine.tick();
+            assert!(tokens_of(&first, longer_short).is_empty());
+            assert_eq!(tokens_of(&first, flood[0]).len(), 1);
+
+            let mut finished_at = None;
+            for step in 1..=24 {
+                for lane in &mut flood {
+                    if engine.tokens(*lane).is_none_or(|n| n > 128) {
+                        engine.release(*lane);
+                        *lane = engine.admit(spec(128, 1, PrecisionMode::Auto, true, false)).unwrap().0;
+                    }
+                }
+                let events = engine.tick();
+                if !tokens_of(&events, longer_short).is_empty() {
+                    finished_at = Some(step);
+                    break;
+                }
+            }
+            assert!(
+                finished_at.is_some(),
+                "1800-tok short lane ({longer_mode:?}) starved under continuous 128-tok arrivals: {:?}",
+                calls.borrow()
+            );
+            assert!(engine.tokens(long).is_some());
         }
     }
 

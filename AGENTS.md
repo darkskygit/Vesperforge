@@ -49,9 +49,9 @@ files in `docs/` are the subsystem specifications. Read the section you touch be
   enters the `exact` or `auto` path only after its `tests/native_*.cpp` suite shows `0 ULP` against the stock MLX graph,
   with three approved exceptions: QSA sparse prefill attention on NAX (`Route::nax`) and non-NAX (`Route::metal`) GPUs keeps
   bit-exact block selection and bit-exact chunk and cohort self-consistency while verifying attention output against the
-  stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to single-copy prescaled `FP16` denoising
-  (`64x64x64` NAX block projections on NAX GPUs plus prescaled `FP16` SDPA, while `--precision exact` keeps `TF32`/`FP32`),
-  and Ling-3.2 fused Metal kernels. Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
+  stock reference within tolerance, `MOSS-Image` `--precision auto` defaults to native `BF16` block projections with an
+  `FP32` residual trunk (while `--precision exact` keeps `TF32`/`FP32` and `VESPERFORGE_MOSS_FP16_PROJ=1` or
+  `VESPERFORGE_MOSS_FP16_SDPA=1` enables the opt-in prescaled `FP16` paths), and Ling-3.2 fused Metal kernels. Ling-3.2 uses paged Flash-MLA and block-FP8 matrix MoE prefill in
   `auto` and `fast`, and reference prefill for long chunks in `exact`. The 2-pass paged MLA decode
   path keeps bit-exact single-row, batched-decode, and NextN verify self-consistency in every mode,
   with outputs verified against the FP32 reference within tolerance.
