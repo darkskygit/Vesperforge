@@ -929,6 +929,7 @@ impl Inkling2Manifest {
             .min(text.model_max_length as u64);
         let conv_per_stream = (local + global)
             * ((text.hidden_size + kv_width) * 2 * (text.sconv_kernel_size - 1) * 2) as u64;
+        let mut mtp_long = 0u64;
         if with_mtp {
             let mtp = self
                 .config
@@ -947,11 +948,13 @@ impl Inkling2Manifest {
             // Bound the FP32 input casts and matrix product while evaluating the folded readout.
             derived_load = ((vocab * hidden + hidden * (rank + 1) + vocab * rank) * 4) as u64;
             local += mtp.local_layer_ids.len() as u64;
-            global += (mtp.num_hidden_layers - mtp.local_layer_ids.len()) as u64;
+            mtp_long += (mtp.num_hidden_layers - mtp.local_layer_ids.len()) as u64;
         }
+        const MTP_LONG_RING_ROWS: u64 = 16_384 + SWA_ROLLBACK_ROWS;
         let kv = local
             .checked_mul(ring_rows)
-            .and_then(|swa| global.checked_mul(global_rows)?.checked_add(swa))
+            .and_then(|swa| mtp_long.checked_mul(MTP_LONG_RING_ROWS)?.checked_add(swa))
+            .and_then(|rings| global.checked_mul(global_rows)?.checked_add(rings))
             .and_then(|rows| rows.checked_mul((kv_width * 4) as u64))
             .and_then(|bytes| bytes.checked_mul(streams as u64))
             .ok_or("Inkling 2 KV size overflow")?;
@@ -1136,7 +1139,10 @@ impl Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         // SAFETY: this mapping owns the address and length returned by mmap.
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+        unsafe {
+            let _ = libc::madvise(self.ptr.as_ptr().cast(), self.len, libc::MADV_DONTNEED);
+            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+        }
     }
 }
 

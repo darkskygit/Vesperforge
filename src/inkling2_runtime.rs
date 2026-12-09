@@ -323,7 +323,29 @@ impl TextModel {
     }
 }
 
+pub(super) struct PrefillRemainingGuard;
+
+impl PrefillRemainingGuard {
+    pub(super) fn new(remaining: &[i32]) -> Self {
+        // SAFETY: `remaining` is valid for the duration of the FFI copy into thread-local storage.
+        unsafe { vf_inkling2_set_prefill_remaining(remaining.as_ptr(), remaining.len()) };
+        Self
+    }
+
+    pub(super) fn single(remaining: i32) -> Self {
+        Self::new(&[remaining])
+    }
+}
+
+impl Drop for PrefillRemainingGuard {
+    fn drop(&mut self) {
+        // SAFETY: clearing the thread-local hint with null and zero length is always safe.
+        unsafe { vf_inkling2_set_prefill_remaining(std::ptr::null(), 0) };
+    }
+}
+
 unsafe extern "C" {
+    fn vf_inkling2_set_prefill_remaining(remaining: *const i32, count: usize);
     fn vf_inkling2_model_new(
         config: *const NativeConfig,
         out: *mut *mut c_void,

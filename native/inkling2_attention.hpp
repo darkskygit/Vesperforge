@@ -308,7 +308,7 @@ inline Array inkling2_swa_attention_linear(const Array& q, const Array& r, const
 // Global-4096 paged attention dispatch:
 // - q_len > (exact_lanes ? 16 : 8) and HEAD_DIM = 128: tiled FlashAttention prefill
 //   (remote pages skip rel_logits, pipelined async_eval/eval when t_len >= 256)
-// - otherwise: 1-SG zero-barrier 2-pass Split-K decode/verify kernel
+// - otherwise: exact 256-row Split-K decode and verification
 inline Array inkling2_global_attention_paged(const Array& q, const Array& r, const Array& sink,
                                              const Array& rel_proj_t, const PagedKvPool& pool,
                                              int start_pos, int total_len, int rel_extent,

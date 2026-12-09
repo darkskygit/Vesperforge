@@ -3666,7 +3666,7 @@ fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
     assert!(native.lane_base_bytes > (162 << 20));
     let draft = load_policy::inkling2_mtp_enabled();
     assert_eq!(native.inkling2_mtp, Some(draft));
-    assert_eq!(native.lane_bytes_per_token, if draft { 9 * 4096 } else { 8 * 4096 });
+    assert_eq!(native.lane_bytes_per_token, 8 * 4096);
     assert_eq!(native.policy_cap_bytes, None);
     assert_eq!(native.draft_head_cap_bytes(None), None);
     assert_eq!(native.draft_head_cap_bytes(Some(32 * gib)), Some(32 * gib));

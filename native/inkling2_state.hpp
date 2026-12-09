@@ -29,6 +29,7 @@ inline constexpr int kDefaultSwaRingSlack = 16;
 inline constexpr int kDefaultSwaRingCapacity = kDefaultSwaWindow + kDefaultSwaRingSlack;
 inline constexpr int kDefaultSconvKernelSize = 4;
 inline constexpr int kDefaultMtpBlockSize = 8;
+inline constexpr int kMtpLongWindow = 16384;
 inline constexpr size_t kMaxSavepointDepth = 2;
 
 struct Inkling2Config {
@@ -120,8 +121,8 @@ struct Inkling2Config {
         return is_global_physical_layer(physical_layer_for_cache_id(cid));
     }
 
-    bool is_mtp_global_layer(int mtp_layer) const {
-        return mtp_layer == 1;
+    int mtp_window_size(int layer) const {
+        return layer == 1 ? kMtpLongWindow : sliding_window_size;
     }
 
     static Inkling2Config inkling2_mini() {
@@ -790,16 +791,9 @@ public:
             mtp_kv_slots_.resize(static_cast<size_t>(config_.mtp_num_layers));
             for (int l = 0; l < config_.mtp_num_layers; ++l) {
                 auto& slot = mtp_kv_slots_[static_cast<size_t>(l)];
-                slot.is_global = config_.is_mtp_global_layer(l);
-                if (slot.is_global) {
-                    slot.global_pool = PagedKvPool(
-                        config_.num_key_value_heads, config_.head_dim,
-                        config_.kv_page_rows, config_.max_position_embeddings);
-                } else {
-                    slot.swa_ring = SwaRingKvCache(
-                        config_.num_key_value_heads, config_.head_dim,
-                        config_.sliding_window_size, config_.swa_ring_slack);
-                }
+                slot.swa_ring = SwaRingKvCache(
+                    config_.num_key_value_heads, config_.head_dim,
+                    config_.mtp_window_size(l), config_.swa_ring_slack);
             }
         }
     }

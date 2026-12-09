@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -74,6 +75,14 @@ Array message_controller_mix(const Array& x,
 }
 
 namespace {
+
+// Set VESPERFORGE_INKLING2_PRUNE_LAST_VISIT=0 to disable Visit 47 light-cone pruning in A/B runs.
+inline bool prune_last_visit_enabled() {
+    const char* env = std::getenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+thread_local std::vector<int> g_prefill_remaining_hint;
 
 struct CrossPassMessages {
     Array m_q;
@@ -284,6 +293,31 @@ inline void run_logical_visit(const Inkling2Model& model,
             prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
             rings, start_positions, cfg.sliding_window_size, cfg.rel_extent, hd, cfg.d_rel);
         attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
+    } else if (is_global && all_single_token) {
+        std::vector<const PagedKvPool*> pools;
+        std::vector<int> start_positions;
+        std::vector<int> total_lens;
+        pools.reserve(lanes.size());
+        start_positions.reserve(lanes.size());
+        total_lens.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            auto& sess = *lanes[i].session;
+            auto& kv_slot = sess.kv_slot(cid);
+            const int start_pos = sess.position();
+            const int s0 = ends[i];
+            const int s1 = ends[i + 1];
+            Array k_h = mx::slice(prepared[1], {s0, 0, 0}, {s1, num_kv, hd});
+            Array v_h = mx::slice(prepared[2], {s0, 0, 0}, {s1, num_kv, hd});
+            kv_slot.append(k_h, v_h);
+            kv_slot.retain_roots(start_pos, pending_roots);
+            pools.push_back(&kv_slot.global_pool);
+            start_positions.push_back(start_pos);
+            total_lens.push_back(start_pos + (s1 - s0));
+        }
+        Array attn_batch = inkling2_global_attention_batch(
+            prepared[0], prepared[3], prepared[4], aw.rel_logits_proj_t,
+            pools, start_positions, total_lens, cfg.rel_extent, hd, cfg.d_rel);
+        attention_all = mx::reshape(attn_batch, {ends.back(), num_q * hd});
     } else {
         std::vector<Array> attention;
         attention.reserve(lanes.size());
@@ -390,6 +424,259 @@ inline void run_logical_visit(const Inkling2Model& model,
     }
 }
 
+struct PrunedFinalResult {
+    Array h_out_tail;         // [out_ends.back(), D] BF16 (or empty if out_ends.back() == 0)
+    std::vector<int> out_ends;
+    std::vector<int> out_starts;
+};
+
+// Pruned final global visit (Visit 47 in Inkling-2-Mini):
+// - K, V and k_conv, v_conv always run over all [0, S) rows for exact future attention.
+// - Q, Global Attention, gate_attn, wo_ud, attn_sconv run only over the last R_out + 6 rows
+//   (accounting for remaining_after tokens in subsequent chunks).
+// - MoE and mlp_sconv run only over the last R_out + 3 rows.
+// - Final BlockAttnRes + norm runs only over the last R_out rows.
+inline PrunedFinalResult run_pruned_last_visit(
+    const Inkling2Model& model,
+    std::span<const PrefillLane> lanes,
+    const std::vector<int>& ends,
+    const Array& lane_ends,
+    const std::optional<Array>& global_tau,
+    int phys_layer,
+    const std::vector<int>& attn_starts,
+    const std::vector<int>& mlp_starts,
+    const std::vector<int>& out_starts,
+    std::vector<Array>& blocks,
+    const Array& partial,
+    bool exact_lanes,
+    std::vector<Array>& pending_roots) {
+    const auto& cfg = model.config;
+    const auto& lw = model.layers[static_cast<size_t>(phys_layer)];
+    const auto& aw = lw.attn;
+    const int cid = cfg.cache_id(phys_layer, 0);
+    const int total_rows = ends.back();
+    const bool single_lane = (lanes.size() == 1);
+    const int d = cfg.hidden_size;
+    const int num_q = cfg.num_attention_heads;
+    const int num_kv = cfg.num_key_value_heads;
+    const int hd = cfg.head_dim;
+
+    // 1. Attention input norms for K, V (full length) and Q (sliced to active tail below).
+    Array a_in = block_attn_res(blocks, partial,
+                                model.attn_res_attn_queries[static_cast<size_t>(phys_layer - 1)],
+                                cfg.rms_norm_eps);
+    Array h_q_full = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 0, 0}, {total_rows, 1, d}), 1),
+                                 *lw.q_input_norm, cfg.rms_norm_eps);
+    Array h_k = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 1, 0}, {total_rows, 2, d}), 1),
+                            *lw.k_input_norm, cfg.rms_norm_eps);
+    Array h_v = rms_norm_v2(mx::squeeze(mx::slice(a_in, {0, 2, 0}, {total_rows, 3, d}), 1),
+                            *lw.v_input_norm, cfg.rms_norm_eps);
+
+    const auto project = [&](const Array& h, const Array& weight) {
+        return linear_project(h, weight, exact_lanes, mx::bfloat16);
+    };
+    const auto convolution = [&](Array SconvLayerState::*field, const auto& run) {
+        std::vector<Array> states;
+        states.reserve(lanes.size());
+        for (const auto& lane : lanes) states.push_back(lane.session->sconv_state(cid).*field);
+        SconvBatch result = run(states);
+        for (size_t lane = 0; lane < lanes.size(); ++lane) {
+            lanes[lane].session->sconv_state(cid).*field = result.state(static_cast<int>(lane));
+        }
+        return result.output;
+    };
+
+    // 2. Always compute full-length K, V projections, dynamic SConv, and KV cache append.
+    Array k_all = project(h_k, aw.wk_dv);
+    Array v_all = project(h_v, aw.wv_dv);
+    Array k_conv = convolution(&SconvLayerState::k_conv, [&](const auto& states) {
+        return dynamic_sconv_batch(k_all, h_k, states, lane_ends, *aw.k_sconv_dynamic, num_kv, hd, exact_lanes);
+    });
+    Array v_conv = convolution(&SconvLayerState::v_conv, [&](const auto& states) {
+        return dynamic_sconv_batch(v_all, h_v, states, lane_ends, *aw.v_sconv_dynamic, num_kv, hd, exact_lanes);
+    });
+    auto [k_prep, v_prep] = kv_prep_metal(k_conv, v_conv, cfg);
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        auto& sess = *lanes[i].session;
+        auto& kv_slot = sess.kv_slot(cid);
+        const int start_pos = sess.position();
+        const int s0 = ends[i];
+        const int s1 = ends[i + 1];
+        Array k_h = single_lane ? k_prep : mx::slice(k_prep, {s0, 0, 0}, {s1, num_kv, hd});
+        Array v_h = single_lane ? v_prep : mx::slice(v_prep, {s0, 0, 0}, {s1, num_kv, hd});
+        kv_slot.append(k_h, v_h);
+        kv_slot.retain_roots(start_pos, pending_roots);
+    }
+
+    auto build_ends = [&](const std::vector<int>& starts) {
+        std::vector<int> sub_ends;
+        sub_ends.reserve(lanes.size() + 1);
+        sub_ends.push_back(0);
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int s_len = ends[i + 1] - ends[i];
+            sub_ends.push_back(sub_ends.back() + (s_len - starts[i]));
+        }
+        return sub_ends;
+    };
+    const std::vector<int> attn_ends = build_ends(attn_starts);
+    const std::vector<int> mlp_ends = build_ends(mlp_starts);
+    const std::vector<int> out_ends = build_ends(out_starts);
+
+    if (attn_ends.back() == 0) {
+        for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
+        return {mx::zeros({0, d}, mx::bfloat16), out_ends, out_starts};
+    }
+
+    const auto gather_rows = [&](const Array& arr, const std::vector<int>& starts) -> Array {
+        if (single_lane) {
+            const int s = starts[0];
+            if (s == 0) return arr;
+            if (arr.ndim() == 2) return mx::slice(arr, {s, 0}, {total_rows, arr.shape(1)});
+            return mx::slice(arr, {s, 0, 0}, {total_rows, arr.shape(1), arr.shape(2)});
+        }
+        std::vector<Array> parts;
+        parts.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int a = ends[i] + starts[i];
+            const int b = ends[i + 1];
+            if (a < b) {
+                if (arr.ndim() == 2) parts.push_back(mx::slice(arr, {a, 0}, {b, arr.shape(1)}));
+                else parts.push_back(mx::slice(arr, {a, 0, 0}, {b, arr.shape(1), arr.shape(2)}));
+            }
+        }
+        return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+    };
+
+    // 3. Tail Q/R/gate/sink projection + Global Attention + wo_ud + attn_sconv.
+    Array h_q_tail = gather_rows(h_q_full, attn_starts);
+    const int q_width = aw.wq_du.shape(0) + aw.wr_du.shape(0) + aw.gate_attn.shape(0) + aw.attn_sink_proj.shape(0);
+    const auto q_weights = aw.packed_q_projection
+        ? std::optional<Array>(aw.packed_kv
+              ? mx::slice(*aw.packed_q_projection, {0, 0}, {q_width, d})
+              : *aw.packed_q_projection)
+        : std::nullopt;
+    Array packed_q = q_weights ? project(h_q_tail, *q_weights) : Array(0.0f);
+    int proj_off = 0;
+    const auto from_q = [&](const Array& weight) -> ProjectionSlice {
+        if (!q_weights) return project(h_q_tail, weight);
+        ProjectionSlice part(packed_q, proj_off, weight.shape(0));
+        proj_off += part.width;
+        return part;
+    };
+    auto q_tail = from_q(aw.wq_du);
+    auto r_tail = from_q(aw.wr_du);
+    auto g_tail = from_q(aw.gate_attn);
+    auto sink_tail = from_q(aw.attn_sink_proj);
+
+    std::optional<Array> tau_tail;
+    if (global_tau.has_value()) {
+        tau_tail = gather_rows(*global_tau, attn_starts);
+    }
+    auto qr_prep = qr_sink_prep_metal(
+        q_tail, r_tail, sink_tail, aw.q_l2_clip_scale, aw.rel_l2_clip_scale, tau_tail, cfg);
+
+    std::vector<Array> attn_parts;
+    attn_parts.reserve(lanes.size());
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const int a0 = attn_ends[i];
+        const int a1 = attn_ends[i + 1];
+        const int n_attn = a1 - a0;
+        if (n_attn <= 0) continue;
+        auto& sess = *lanes[i].session;
+        auto& kv_slot = sess.kv_slot(cid);
+        const int start_pos = sess.position();
+        const int s_len = ends[i + 1] - ends[i];
+        const int total_len = start_pos + s_len;
+        const int q_start_pos = start_pos + attn_starts[i];
+        const bool all_this_lane = (a0 == 0 && a1 == attn_ends.back());
+        Array q_h = all_this_lane ? qr_prep[0] : mx::slice(qr_prep[0], {a0, 0, 0}, {a1, num_q, hd});
+        Array r_h = all_this_lane ? qr_prep[1] : mx::slice(qr_prep[1], {a0, 0, 0}, {a1, num_q, cfg.d_rel});
+        Array sink_l = all_this_lane ? qr_prep[2] : mx::slice(qr_prep[2], {a0, 0}, {a1, num_q});
+        Array attn_h = inkling2_global_attention_paged(
+            q_h, r_h, sink_l, aw.rel_logits_proj_t,
+            kv_slot.global_pool, q_start_pos, total_len,
+            cfg.rel_extent, hd, cfg.d_rel, exact_lanes);
+        attn_parts.push_back(mx::reshape(attn_h, {n_attn, num_q * hd}));
+    }
+    Array attention_tail = attn_parts.size() == 1 ? attn_parts[0] : mx::concatenate(attn_parts, 0);
+    Array attn_proj_tail = project(gate_attn_metal(attention_tail, g_tail), aw.wo_ud);
+
+    const bool block_boundary = (phys_layer % cfg.n_layers_per_attn_res_block) == 0;
+    const Array attn_ends_arr(attn_ends.data(), {static_cast<int>(attn_ends.size())}, mx::int32);
+    Array attn_out_tail = convolution(&SconvLayerState::attn_conv, [&](const auto& states) {
+        return static_sconv_batch(attn_proj_tail, states, attn_ends_arr, lw.attn_sconv);
+    });
+    Array tmp_partial_attn = block_boundary
+        ? mx::astype(attn_out_tail, mx::float32)
+        : (gather_rows(partial, attn_starts) + mx::astype(attn_out_tail, mx::float32));
+
+    if (mlp_ends.back() == 0) {
+        for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
+        return {mx::zeros({0, d}, mx::bfloat16), out_ends, out_starts};
+    }
+
+    // 4. Tail MoE + mlp_sconv over [mlp_starts[i], S_i) (suffix of attn rows).
+    auto gather_from_sub = [&](const Array& arr, const std::vector<int>& base_ends,
+                               const std::vector<int>& base_starts,
+                               const std::vector<int>& target_starts) -> Array {
+        std::vector<Array> parts;
+        parts.reserve(lanes.size());
+        for (size_t i = 0; i < lanes.size(); ++i) {
+            const int s_len = ends[i + 1] - ends[i];
+            const int n_target = s_len - target_starts[i];
+            if (n_target <= 0) continue;
+            const int rel = target_starts[i] - base_starts[i];
+            const int a = base_ends[i] + rel;
+            const int b = base_ends[i + 1];
+            parts.push_back(mx::slice(arr, {a, 0}, {b, arr.shape(1)}));
+        }
+        return parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
+    };
+
+    Array tmp_partial_mlp = gather_from_sub(tmp_partial_attn, attn_ends, attn_starts, mlp_starts);
+    std::vector<Array> mlp_blocks_tail;
+    mlp_blocks_tail.reserve(blocks.size() + (block_boundary ? 1u : 0u));
+    for (const auto& b : blocks) {
+        mlp_blocks_tail.push_back(gather_rows(b, mlp_starts));
+    }
+    if (block_boundary) {
+        mlp_blocks_tail.push_back(gather_rows(partial, mlp_starts));
+    }
+    Array m_in_tail = block_attn_res(
+        mlp_blocks_tail, tmp_partial_mlp,
+        model.attn_res_mlp_queries[static_cast<size_t>(phys_layer)],
+        cfg.rms_norm_eps);
+    Array h_mlp_tail = rms_norm_v2(m_in_tail, lw.mlp_norm, cfg.rms_norm_eps);
+    Array moe_raw_tail = inkling2_moe_forward(h_mlp_tail, lw.moe, cfg, exact_lanes);
+
+    const Array mlp_ends_arr(mlp_ends.data(), {static_cast<int>(mlp_ends.size())}, mx::int32);
+    Array mlp_out_tail = convolution(&SconvLayerState::mlp_conv, [&](const auto& states) {
+        return static_sconv_batch(moe_raw_tail, states, mlp_ends_arr, lw.mlp_sconv);
+    });
+    Array next_partial_mlp = tmp_partial_mlp + mx::astype(mlp_out_tail, mx::float32);
+    for (const auto& lane : lanes) lane.session->sconv_state(cid).collect_roots(pending_roots);
+
+    if (out_ends.back() == 0) {
+        return {mx::zeros({0, d}, mx::bfloat16), out_ends, out_starts};
+    }
+
+    // 5. Final BlockAttnRes + norm over [out_starts[i], S_i) (suffix of mlp rows).
+    Array next_partial_out = gather_from_sub(next_partial_mlp, mlp_ends, mlp_starts, out_starts);
+    std::vector<Array> out_blocks_tail;
+    out_blocks_tail.reserve(blocks.size() + (block_boundary ? 1u : 0u));
+    for (const auto& b : blocks) {
+        out_blocks_tail.push_back(gather_rows(b, out_starts));
+    }
+    if (block_boundary) {
+        out_blocks_tail.push_back(gather_rows(partial, out_starts));
+    }
+    Array h_final_tail = block_attn_res(
+        out_blocks_tail, next_partial_out,
+        model.attn_res_output_query, cfg.rms_norm_eps);
+    Array h_out_tail = rms_norm_v2(h_final_tail, model.norm, cfg.rms_norm_eps);
+    return {h_out_tail, out_ends, out_starts};
+}
+
 // Execute the full 48-visit looped transformer trunk for one or more ragged lanes.
 inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
                                     std::span<const PrefillLane> lanes,
@@ -492,31 +779,130 @@ inline TrunkResult run_trunk_cohort(const Inkling2Model& model,
     }
 
     // 4. Coda: physical core_end .. num_hidden_layers - 1 (pass_idx = 0).
-    for (int l = cfg.core_end; l < cfg.num_hidden_layers; ++l) {
-        run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
-                          blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
-    }
+    Array h_out(0.0f);
+    std::optional<PrunedFinalResult> pruned_final;
+    if (cfg.core_end < cfg.num_hidden_layers) {
+        const int last_layer = cfg.num_hidden_layers - 1;
+        for (int l = cfg.core_end; l < last_layer; ++l) {
+            run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, l, 0, std::nullopt,
+                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+        }
 
-    // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
-    Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
-    Array h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
-    captured_targets[3] = h_out;
+        // Check Visit 47 (final global visit) double-FIR-4 light-cone pruning.
+        const bool visit_captured_by_mtp =
+            visit_idx == cfg.mtp_target_layer_ids[0] ||
+            visit_idx == cfg.mtp_target_layer_ids[1] ||
+            visit_idx == cfg.mtp_target_layer_ids[2];
+        const bool can_prune = cfg.is_global_physical_layer(last_layer) && !blocks.empty() &&
+                               !full_logits && !capture_sconv_inputs && update_positions_and_mtp &&
+                               !visit_captured_by_mtp && prune_last_visit_enabled();
+        const int r_out = model.mtp
+            ? (std::max(cfg.mtp_window_size(1), cfg.sliding_window_size) + cfg.swa_ring_slack)
+            : 1;
+        const int r_mlp_need = r_out + 3;
+        const int r_attn_need = r_out + 6;
+        std::vector<int> attn_starts(lanes.size(), 0);
+        std::vector<int> mlp_starts(lanes.size(), 0);
+        std::vector<int> out_starts(lanes.size(), 0);
+        bool any_pruned = false;
+        if (can_prune) {
+            for (size_t i = 0; i < lanes.size(); ++i) {
+                const int s_len = ends[i + 1] - ends[i];
+                const int rem = std::max(0, lanes[i].remaining_after);
+                attn_starts[i] = std::clamp(s_len + rem - r_attn_need, 0, s_len);
+                mlp_starts[i] = std::clamp(s_len + rem - r_mlp_need, 0, s_len);
+                out_starts[i] = std::clamp(s_len + rem - r_out, 0, s_len);
+                if (attn_starts[i] > 0) any_pruned = true;
+            }
+        }
+
+        if (any_pruned) {
+            pruned_final = run_pruned_last_visit(
+                model, lanes, ends, lane_ends, global_tau, last_layer,
+                attn_starts, mlp_starts, out_starts, blocks, partial, exact_lanes, pending_roots);
+            h_out = pruned_final->h_out_tail;
+            if (model.mtp) {
+                std::vector<Array> full_parts;
+                full_parts.reserve(lanes.size() * 2);
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    const int o0 = pruned_final->out_ends[i];
+                    const int o1 = pruned_final->out_ends[i + 1];
+                    if (pruned_final->out_starts[i] > 0) {
+                        full_parts.push_back(mx::zeros({pruned_final->out_starts[i], d}, mx::bfloat16));
+                    }
+                    if (o1 > o0) {
+                        full_parts.push_back(mx::slice(pruned_final->h_out_tail, {o0, 0}, {o1, d}));
+                    }
+                }
+                captured_targets[3] = full_parts.size() == 1 ? full_parts[0] : mx::concatenate(full_parts, 0);
+            }
+        } else {
+            run_logical_visit(model, lanes, ends, lane_ends, global_tau, visit_idx++, last_layer, 0, std::nullopt,
+                              blocks, partial, captured_targets, exact_lanes, pending_roots, verify_sconv_inputs);
+            // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
+            Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
+            h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
+            captured_targets[3] = h_out;
+        }
+    } else {
+        // 5. Final BlockAttnRes + norm + target slot 3 capture (visit == num_visits).
+        Array h_final = block_attn_res(blocks, partial, model.attn_res_output_query, cfg.rms_norm_eps);
+        h_out = rms_norm_v2(h_final, model.norm, cfg.rms_norm_eps);
+        captured_targets[3] = h_out;
+    }
 
     // 6. Readout logits (last token per lane unless full_logits is requested).
-    Array h_readout(0.0f);
+    // Skip the 922 MB BF16 unembed projection on intermediate prefill chunks (remaining_after > 0).
+    Array logits(0.0f);
     if (full_logits) {
-        h_readout = h_out;
-    } else if (lanes.size() == 1) {
-        h_readout = mx::slice(h_out, {total_rows - 1, 0}, {total_rows, d});
+        logits = compute_softcapped_logits(h_out, model, exact_lanes);
     } else {
-        std::vector<Array> last_rows;
-        last_rows.reserve(lanes.size());
+        std::vector<size_t> emit_lanes;
+        emit_lanes.reserve(lanes.size());
         for (size_t i = 0; i < lanes.size(); ++i) {
-            last_rows.push_back(mx::slice(h_out, {ends[i + 1] - 1, 0}, {ends[i + 1], d}));
+            if (lanes[i].remaining_after <= 0) emit_lanes.push_back(i);
         }
-        h_readout = mx::concatenate(last_rows, 0);
+        if (emit_lanes.empty()) {
+            logits = mx::zeros({0, cfg.unpadded_vocab_size}, mx::float32);
+        } else {
+            const auto last_row_for = [&](size_t i) {
+                if (pruned_final.has_value()) {
+                    const int o1 = pruned_final->out_ends[i + 1];
+                    return mx::slice(pruned_final->h_out_tail, {o1 - 1, 0}, {o1, d});
+                }
+                return mx::slice(h_out, {ends[i + 1] - 1, 0}, {ends[i + 1], d});
+            };
+            Array h_readout(0.0f);
+            if (emit_lanes.size() == 1) {
+                h_readout = last_row_for(emit_lanes[0]);
+            } else {
+                std::vector<Array> last_rows;
+                last_rows.reserve(emit_lanes.size());
+                for (size_t i : emit_lanes) last_rows.push_back(last_row_for(i));
+                h_readout = mx::concatenate(last_rows, 0);
+            }
+            Array emitted_logits = compute_softcapped_logits(h_readout, model, exact_lanes);
+            if (emit_lanes.size() == lanes.size()) {
+                logits = emitted_logits;
+            } else {
+                std::vector<Array> rows;
+                rows.reserve(lanes.size());
+                size_t emit_pos = 0;
+                Array zero_row = mx::zeros({1, cfg.unpadded_vocab_size}, mx::float32);
+                for (size_t i = 0; i < lanes.size(); ++i) {
+                    if (emit_pos < emit_lanes.size() && emit_lanes[emit_pos] == i) {
+                        rows.push_back(mx::slice(emitted_logits,
+                                                 {static_cast<int>(emit_pos), 0},
+                                                 {static_cast<int>(emit_pos + 1), cfg.unpadded_vocab_size}));
+                        ++emit_pos;
+                    } else {
+                        rows.push_back(zero_row);
+                    }
+                }
+                logits = mx::concatenate(rows, 0);
+            }
+        }
     }
-    Array logits = compute_softcapped_logits(h_readout, model, exact_lanes);
 
     // 7. Update session positions, last target hidden states, and optional MTP context KV.
     if (update_positions_and_mtp) {
@@ -564,9 +950,23 @@ Array run_trunk_lanes(const Inkling2Model& model, std::span<const PrefillLane> l
         return run_trunk_cohort(model, lanes, exact_lanes, full_logits, true).logits;
     }
     std::vector<Array> outputs;
+    std::vector<size_t> group_sizes;
+    bool any_non_empty = false;
     for (size_t first = 0; first < lanes.size(); first += width) {
         const auto group = lanes.subspan(first, std::min(width, lanes.size() - first));
-        outputs.push_back(run_trunk_cohort(model, group, exact_lanes, full_logits, true).logits);
+        Array out = run_trunk_cohort(model, group, exact_lanes, full_logits, true).logits;
+        if (out.shape(0) > 0) any_non_empty = true;
+        outputs.push_back(std::move(out));
+        group_sizes.push_back(group.size());
+    }
+    if (!any_non_empty) {
+        return mx::zeros({0, model.config.unpadded_vocab_size}, mx::float32);
+    }
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        if (outputs[i].shape(0) == 0) {
+            outputs[i] = mx::zeros(
+                {static_cast<int>(group_sizes[i]), model.config.unpadded_vocab_size}, mx::float32);
+        }
     }
     return mx::concatenate(outputs, 0);
 }
@@ -577,8 +977,9 @@ Array forward_prefill(const Inkling2Model& model,
                       Inkling2Session& session,
                       std::span<const int32_t> tokens,
                       vf::precision::Plan plan,
-                      bool full_logits) {
-    PrefillLane lane{&session, tokens};
+                      bool full_logits,
+                      int remaining_after) {
+    PrefillLane lane{&session, tokens, remaining_after};
     return forward_prefill_cohort(model, std::span<const PrefillLane>(&lane, 1), plan, full_logits);
 }
 
@@ -588,7 +989,21 @@ Array forward_prefill_cohort(const Inkling2Model& model,
                              bool full_logits) {
     vf::precision::check(plan);
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
-    return run_trunk_lanes(model, lanes, plan == vf::precision::exact, full_logits);
+    std::vector<PrefillLane> patched;
+    std::span<const PrefillLane> active_lanes = lanes;
+    if (!g_prefill_remaining_hint.empty()) {
+        if (g_prefill_remaining_hint.size() == lanes.size()) {
+            patched.assign(lanes.begin(), lanes.end());
+            for (size_t i = 0; i < patched.size(); ++i) {
+                if (patched[i].remaining_after == 0) {
+                    patched[i].remaining_after = std::max(0, g_prefill_remaining_hint[i]);
+                }
+            }
+            active_lanes = patched;
+        }
+        g_prefill_remaining_hint.clear();
+    }
+    return run_trunk_lanes(model, active_lanes, plan == vf::precision::exact, full_logits);
 }
 
 Array forward_decode_batch(const Inkling2Model& model,
@@ -878,6 +1293,14 @@ int vf_inkling2_prefill_cohort(const VfInkling2Model* model,
     } catch (...) {
         return -1;
     }
+}
+
+void vf_inkling2_set_prefill_remaining(const int32_t* remaining, size_t count) {
+    if (!remaining || count == 0) {
+        vf::inkling2::g_prefill_remaining_hint.clear();
+        return;
+    }
+    vf::inkling2::g_prefill_remaining_hint.assign(remaining, remaining + count);
 }
 
 int vf_inkling2_decode_batch(const VfInkling2Model* model,

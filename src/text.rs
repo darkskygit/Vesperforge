@@ -832,6 +832,17 @@ impl TextModel {
             }
         }).collect();
         let mut seeds = vec![0; segments.len()];
+        let _inkling2_remaining = (self.kind == ModelKind::Inkling2).then(|| {
+            let remaining: Vec<i32> = layout
+                .iter()
+                .map(|(lane, range)| {
+                    let p = pending[*lane];
+                    let limit = p.stop.filter(|&at| range.end <= at).unwrap_or(p.tokens.len());
+                    limit.saturating_sub(range.end).min(i32::MAX as usize) as i32
+                })
+                .collect();
+            inkling2_runtime::PrefillRemainingGuard::new(&remaining)
+        });
         let result = native_call(|error, capacity| unsafe {
             if self.kind == ModelKind::DeepSeek41 {
                 let lookahead: Vec<_> = layout.iter().map(|(lane, range)| {
@@ -3506,6 +3517,9 @@ impl TextSession<'_> {
             self.model
                 .maybe_evict_resident_tables(false, self.consumed + end)?;
             let readout = if end == tokens.len() { Readout::Token(&mut token) } else { Readout::None };
+            let remaining = tokens.len().saturating_sub(end).min(i32::MAX as usize) as i32;
+            let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
+                .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
             self.forward(&tokens[start..end], &positions[start..end], &[], ForwardMode::Prefill, readout)?;
             start = end;
         }
@@ -3814,6 +3828,10 @@ impl TextSession<'_> {
             p.schedule.forward_mode(p.tokens.len(), self.model.is_flash_next())
         };
         let mut token = 0;
+        let limit = p.stop.filter(|&at| end <= at).unwrap_or(p.tokens.len());
+        let remaining = limit.saturating_sub(end).min(i32::MAX as usize) as i32;
+        let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
+            .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
         match (complete, margin) {
             (true, Some(margin)) => {
                 let mut out = self.output();
@@ -3921,6 +3939,9 @@ impl TextSession<'_> {
                 .iter()
                 .filter_map(|span| span.intersect(start, end))
                 .collect();
+            let remaining = token_ids.len().saturating_sub(end).min(i32::MAX as usize) as i32;
+            let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
+                .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
             self.forward(
                 chunk,
                 &positions[start..end],

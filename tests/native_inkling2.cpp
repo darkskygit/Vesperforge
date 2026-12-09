@@ -1112,6 +1112,207 @@ void test_chunked_prefill_exceeding_swa_slack_matches_decode() {
     std::cout << "PASS: chunked_prefill_exceeding_swa_slack_matches_decode\n";
 }
 
+// 13. Visit 47 double-FIR-4 (R_out+6 / R_out+3) light-cone pruning + intermediate unembed skip:
+//     single-chunk, boundary-straddling multi-chunk, 1024-chunked, MTP, full_logits bypass,
+//     multi-lane cohort, and 16 subsequent decode steps must all match unpruned baseline at 0 ULP.
+void test_visit47_light_cone_pruning_and_unembed_skip() {
+    struct ScopedPruneEnv {
+        explicit ScopedPruneEnv(const char* val) { ::setenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT", val, 1); }
+        ~ScopedPruneEnv() { ::unsetenv("VESPERFORGE_INKLING2_PRUNE_LAST_VISIT"); }
+    };
+
+    auto check_sconv_equal = [](const Inkling2Session& a, const Inkling2Session& b, int cid, const char* tag) {
+        const auto& sa = a.sconv_state(cid);
+        const auto& sb = b.sconv_state(cid);
+        check(bits_equal(sa.k_conv, sb.k_conv), std::string(tag) + ": k_conv mismatch");
+        check(bits_equal(sa.v_conv, sb.v_conv), std::string(tag) + ": v_conv mismatch");
+        check(bits_equal(sa.attn_conv, sb.attn_conv), std::string(tag) + ": attn_conv mismatch");
+        check(bits_equal(sa.mlp_conv, sb.mlp_conv), std::string(tag) + ": mlp_conv mismatch");
+    };
+
+    auto check_decode16 = [](const Inkling2Model& model, Inkling2Session& sa, Inkling2Session& sb,
+                             int vocab, const char* tag) {
+        for (int step = 0; step < 16; ++step) {
+            const int32_t tok = (step * 13 + 7) % vocab;
+            std::vector<Inkling2Session*> va = {&sa};
+            std::vector<Inkling2Session*> vb = {&sb};
+            Array la = forward_decode_batch(model, va, {&tok, 1}, vf::precision::exact);
+            Array lb = forward_decode_batch(model, vb, {&tok, 1}, vf::precision::exact);
+            check(bits_equal(la, lb), std::string(tag) + ": decode step " + std::to_string(step) + " mismatch");
+        }
+    };
+
+    // 13a. No-MTP single-chunk (16 tokens -> 7/4 tail) + boundary sweep (tail = 1..7) + 1024-chunked.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = false;
+        const Inkling2Model model = build_synthetic_model(cfg, 1301);
+        const int last_cid = cfg.cache_id(cfg.num_hidden_layers - 1, 0);
+
+        // Single-chunk S=16 pruned vs unpruned vs token-by-token decode.
+        std::vector<int32_t> p16(16);
+        for (size_t i = 0; i < p16.size(); ++i) p16[i] = static_cast<int32_t>((i * 19 + 3) % cfg.unpadded_vocab_size);
+        Inkling2Session sp(cfg), su(cfg);
+        Array lp(0.0f), lu(0.0f);
+        {
+            ScopedPruneEnv on("1");
+            lp = forward_prefill(model, sp, p16, vf::precision::exact, false, 0);
+        }
+        {
+            ScopedPruneEnv off("0");
+            lu = forward_prefill(model, su, p16, vf::precision::exact, false, 0);
+        }
+        check(bits_equal(lp, lu), "Visit 47 single-chunk S=16 logits must match unpruned at 0 ULP");
+        check_sconv_equal(sp, su, last_cid, "Visit 47 single-chunk S=16");
+        check_decode16(model, sp, su, cfg.unpadded_vocab_size, "Visit 47 single-chunk S=16");
+
+        // Boundary sweep: 12 + 12 + tail for tail in {1, 2, 3, 4, 5, 6, 7}.
+        for (int tail : {1, 2, 3, 4, 5, 6, 7}) {
+            std::vector<int32_t> tok(static_cast<size_t>(24 + tail));
+            for (size_t i = 0; i < tok.size(); ++i) {
+                tok[i] = static_cast<int32_t>((i * 23 + tail * 5 + 1) % cfg.unpadded_vocab_size);
+            }
+            Inkling2Session s_pruned(cfg), s_ref(cfg);
+            Array l_pruned(0.0f), l_ref(0.0f);
+            {
+                ScopedPruneEnv on("1");
+                Array i1 = forward_prefill(model, s_pruned, {tok.data(), 12}, vf::precision::exact, false, 12 + tail);
+                Array i2 = forward_prefill(model, s_pruned, {tok.data() + 12, 12}, vf::precision::exact, false, tail);
+                check(i1.shape(0) == 0 && i2.shape(0) == 0, "Intermediate chunks must skip unembed");
+                l_pruned = forward_prefill(model, s_pruned, {tok.data() + 24, static_cast<size_t>(tail)},
+                                           vf::precision::exact, false, 0);
+            }
+            {
+                ScopedPruneEnv off("0");
+                (void)forward_prefill(model, s_ref, {tok.data(), 12}, vf::precision::exact, false, 0);
+                (void)forward_prefill(model, s_ref, {tok.data() + 12, 12}, vf::precision::exact, false, 0);
+                l_ref = forward_prefill(model, s_ref, {tok.data() + 24, static_cast<size_t>(tail)},
+                                        vf::precision::exact, false, 0);
+            }
+            check(bits_equal(l_pruned, l_ref), "Boundary-straddling multi-chunk logits must match at 0 ULP");
+            check_sconv_equal(s_pruned, s_ref, last_cid, "Boundary-straddling multi-chunk");
+            if (tail == 2 || tail == 4 || tail == 7) {
+                check_decode16(model, s_pruned, s_ref, cfg.unpadded_vocab_size, "Boundary-straddling multi-chunk");
+            }
+        }
+
+        // 1024-chunked multi-chunk prefill: 1024 + 1024 + 7 = 2055 tokens.
+        std::vector<int32_t> p2055(2055);
+        for (size_t i = 0; i < p2055.size(); ++i) {
+            p2055[i] = static_cast<int32_t>((i * 29 + 11) % cfg.unpadded_vocab_size);
+        }
+        Inkling2Session s1024_p(cfg), s1024_u(cfg);
+        Array l1024_p(0.0f), l1024_u(0.0f);
+        {
+            ScopedPruneEnv on("1");
+            Array c1 = forward_prefill(model, s1024_p, {p2055.data(), 1024}, vf::precision::exact, false, 1031);
+            Array c2 = forward_prefill(model, s1024_p, {p2055.data() + 1024, 1024}, vf::precision::exact, false, 7);
+            check(c1.shape(0) == 0 && c2.shape(0) == 0, "1024-chunk intermediate chunks must skip unembed");
+            l1024_p = forward_prefill(model, s1024_p, {p2055.data() + 2048, 7}, vf::precision::exact, false, 0);
+        }
+        {
+            ScopedPruneEnv off("0");
+            (void)forward_prefill(model, s1024_u, {p2055.data(), 1024}, vf::precision::exact, false, 0);
+            (void)forward_prefill(model, s1024_u, {p2055.data() + 1024, 1024}, vf::precision::exact, false, 0);
+            l1024_u = forward_prefill(model, s1024_u, {p2055.data() + 2048, 7}, vf::precision::exact, false, 0);
+        }
+        check(bits_equal(l1024_p, l1024_u), "1024-chunked pruned prefill logits must match unpruned at 0 ULP");
+        check_sconv_equal(s1024_p, s1024_u, last_cid, "1024-chunked pruned prefill");
+        check_decode16(model, s1024_p, s1024_u, cfg.unpadded_vocab_size, "1024-chunked pruned prefill");
+
+        // full_logits=true bypasses pruning and unembed skip even when remaining_after > 0.
+        Inkling2Session sf_p(cfg), sf_u(cfg);
+        Array lf_p(0.0f), lf_u(0.0f);
+        {
+            ScopedPruneEnv on("1");
+            lf_p = forward_prefill(model, sf_p, p16, vf::precision::exact, true, 100);
+        }
+        {
+            ScopedPruneEnv off("0");
+            lf_u = forward_prefill(model, sf_u, p16, vf::precision::exact, true, 0);
+        }
+        check(lf_p.shape(0) == 16 && bits_equal(lf_p, lf_u),
+              "full_logits=true must bypass Visit 47 pruning and match unpruned at 0 ULP");
+
+        // Multi-lane ragged cohort: lane 0 finishes (S=10, rem=0 -> 7/4 tail),
+        // lane 1 continues (S=6, rem=10 -> 100% skipped), total_rows = 16 <= 16 for exact parity.
+        Inkling2Session sc0(cfg), sc1(cfg), sr0(cfg), sr1(cfg);
+        std::vector<int32_t> lane0_tok(p16.begin(), p16.begin() + 10);
+        std::vector<int32_t> lane1_full(16);
+        for (size_t i = 0; i < lane1_full.size(); ++i) {
+            lane1_full[i] = static_cast<int32_t>((i * 31 + 2) % cfg.unpadded_vocab_size);
+        }
+        Array lc_batch(0.0f), lc1_end(0.0f), lr0(0.0f), lr1(0.0f);
+        {
+            ScopedPruneEnv on("1");
+            std::vector<PrefillLane> lanes = {
+                {&sc0, lane0_tok, 0},
+                {&sc1, std::span<const int32_t>(lane1_full.data(), 6), 10},
+            };
+            lc_batch = forward_prefill_cohort(model, lanes, vf::precision::exact, false);
+            lc1_end = forward_prefill(model, sc1, {lane1_full.data() + 6, 10}, vf::precision::exact, false, 0);
+        }
+        {
+            ScopedPruneEnv off("0");
+            lr0 = forward_prefill(model, sr0, lane0_tok, vf::precision::exact, false, 0);
+            (void)forward_prefill(model, sr1, {lane1_full.data(), 6}, vf::precision::exact, false, 0);
+            lr1 = forward_prefill(model, sr1, {lane1_full.data() + 6, 10}, vf::precision::exact, false, 0);
+        }
+        check(bits_equal(mx::slice(lc_batch, {0, 0}, {1, cfg.unpadded_vocab_size}), lr0),
+              "Ragged cohort finished lane logits must match at 0 ULP");
+        check(bits_equal(lc1_end, lr1), "Ragged cohort continued lane logits must match at 0 ULP");
+        check_sconv_equal(sc0, sr0, last_cid, "Ragged cohort lane 0");
+        check_sconv_equal(sc1, sr1, last_cid, "Ragged cohort lane 1");
+    }
+
+    // 13b. With MTP enabled: 1024 + 7 chunked prefill preserves 0-ULP logits, sconv, mtp_kv, and 16-step decode.
+    {
+        Inkling2Config cfg = Inkling2Config::mini_synthetic();
+        cfg.has_mtp = true;
+        const Inkling2Model model = build_synthetic_model(cfg, 1302);
+        const int last_cid = cfg.cache_id(cfg.num_hidden_layers - 1, 0);
+        std::vector<int32_t> p1031(1031);
+        for (size_t i = 0; i < p1031.size(); ++i) {
+            p1031[i] = static_cast<int32_t>((i * 37 + 9) % cfg.unpadded_vocab_size);
+        }
+        Inkling2Session sm_p(cfg), sm_u(cfg);
+        Array lm_p(0.0f), lm_u(0.0f);
+        {
+            ScopedPruneEnv on("1");
+            Array c1 = forward_prefill(model, sm_p, {p1031.data(), 1024}, vf::precision::exact, false, 7);
+            check(c1.shape(0) == 0, "MTP intermediate chunk must skip unembed");
+            lm_p = forward_prefill(model, sm_p, {p1031.data() + 1024, 7}, vf::precision::exact, false, 0);
+        }
+        {
+            ScopedPruneEnv off("0");
+            (void)forward_prefill(model, sm_u, {p1031.data(), 1024}, vf::precision::exact, false, 0);
+            lm_u = forward_prefill(model, sm_u, {p1031.data() + 1024, 7}, vf::precision::exact, false, 0);
+        }
+        check(bits_equal(lm_p, lm_u), "MTP 1024-chunked logits must match unpruned at 0 ULP");
+        check_sconv_equal(sm_p, sm_u, last_cid, "MTP 1024-chunked");
+        for (int ml = 0; ml < cfg.mtp_num_layers; ++ml) {
+            const auto& ka = sm_p.mtp_kv(ml);
+            const auto& kb = sm_u.mtp_kv(ml);
+            check(ka.length() == kb.length(), "MTP KV length mismatch");
+            if (ka.is_global) {
+                auto [k_a, v_a] = ka.global_pool.read_all(ka.length());
+                auto [k_b, v_b] = kb.global_pool.read_all(kb.length());
+                check(bits_equal(k_a, k_b) && bits_equal(v_a, v_b), "MTP global KV mismatch");
+            } else {
+                check(bits_equal(ka.swa_ring.raw_k(), kb.swa_ring.raw_k()) &&
+                      bits_equal(ka.swa_ring.raw_v(), kb.swa_ring.raw_v()),
+                      "MTP SWA KV ring mismatch");
+            }
+        }
+        auto dp = forward_mtp_propose(model, sm_p, 17, vf::precision::exact);
+        auto du = forward_mtp_propose(model, sm_u, 17, vf::precision::exact);
+        check(dp.draft_tokens == du.draft_tokens, "MTP draft tokens must match at 0 ULP");
+        check_decode16(model, sm_p, sm_u, cfg.unpadded_vocab_size, "MTP 1024-chunked");
+    }
+
+    std::cout << "PASS: visit47_light_cone_pruning_and_unembed_skip\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1128,6 +1329,7 @@ int main() {
     test_rejects_tokens_outside_unpadded_vocab();
     test_turn_savepoint_restores_swa_after_wrap();
     test_chunked_prefill_exceeding_swa_slack_matches_decode();
+    test_visit47_light_cone_pruning_and_unembed_skip();
     std::cout << "ALL INKLING2 NATIVE PARITY TESTS PASSED\n";
     return 0;
 }

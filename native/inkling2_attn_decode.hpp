@@ -18,8 +18,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -631,6 +635,374 @@ inline Array inkling2_swa_attention_linear_decode(const Array& q, const Array& r
 }
 
 // Global-4096 paged decode / verify attention (2-Pass Split-K across all active pages).
+namespace attn_decode_detail {
+
+inline constexpr int kGlobalBatchPages = 8;
+
+inline int global_block_rows(int active_rows, int kv_heads, int cores) {
+    // Single-SIMD groups need enough waves in flight to hide memory latency.
+    constexpr int groups_per_core = 64;
+    int rows = kDecodeSplitBlockK;
+    while (rows < 512 && active_rows / (rows * 2) * kv_heads >= groups_per_core * cores) {
+        rows *= 2;
+    }
+    return rows;
+}
+
+inline int global_gpu_cores() {
+    static const int count = [] {
+        const auto& info = mx::device_info();
+        const auto it = info.find("gpu_core_count");
+        if (it != info.end()) {
+            if (const auto* cores = std::get_if<size_t>(&it->second); cores && *cores > 0) {
+                return static_cast<int>(*cores);
+            }
+        }
+        // MLX versions that omit the core count expose it through the Metal driver's registry.
+        int cores = 0;
+        if (auto* pipe = popen("/usr/sbin/ioreg -r -c AGXAccelerator -d 1", "r")) {
+            char line[4096];
+            constexpr std::string_view key = "\"gpu-core-count\" = ";
+            while (std::fgets(line, sizeof(line), pipe)) {
+                const auto pos = std::string_view(line).find(key);
+                if (pos != std::string_view::npos) {
+                    cores = std::atoi(line + pos + key.size());
+                    break;
+                }
+            }
+            pclose(pipe);
+        }
+        return cores > 0 ? cores : 64;
+    }();
+    return count;
+}
+
+// Select buffers once per threadgroup. Each launch binds at most eight independent K/V pairs.
+// Global decode uses one query per stream. MTP shares rotated ring tiles across draft queries.
+inline mx::fast::CustomKernelFunction make_bound_split_pass1(int pages) {
+    std::vector<std::string> inputs{"q", "r", "rel_proj_t", "params", "rope"};
+    std::string select = "const device bfloat16_t* kp = k0;\n"
+                         "const device bfloat16_t* vp = v0;\nswitch (page) {\n";
+    for (int i = 0; i < pages; ++i) {
+        const auto suffix = std::to_string(i);
+        inputs.push_back("k" + suffix);
+        inputs.push_back("v" + suffix);
+        select += "case " + suffix + ": kp = k" + suffix + "; vp = v" + suffix + "; break;\n";
+    }
+    select += "}\n";
+    return vf::metal_kernel(
+        "vf_inkling2_global_partial_" + std::to_string(pages), inputs, {"partials"},
+        R"metal(
+        constexpr int ELEMS = HEAD_DIM / 32;
+        constexpr int TILE = 32;
+        const int lid = int(thread_index_in_simdgroup);
+        const int qi = int(simdgroup_index_in_threadgroup);
+        const int block = int(threadgroup_position_in_grid.x);
+        const int kv_h = int(threadgroup_position_in_grid.y);
+        const int stream = int(threadgroup_position_in_grid.z);
+        const int heads = params[0] * GQA_RATIO;
+        const int kv_heads = params[0];
+        const int t_len = params[1];
+        const int total_q = params[2];
+        const int page_rows = params[3];
+        const int pages_per_stream = params[4];
+        const int base_pos = params[5];
+        const int block_rows = params[6];
+        const int batch_rows = params[7];
+        const int rel_extent = params[8];
+        const int query_pos = params[9 + stream * 2];
+        const int end_pos = params[10 + stream * 2];
+        const int ring_cap = RING ? params[11] : 1;
+        const int blocks_per_page = (page_rows + block_rows - 1) / block_rows;
+        const int page = stream * pages_per_stream + block / blocks_per_page;
+        const int page_off = (block % blocks_per_page) * block_rows;
+        const int local_start = (block / blocks_per_page) * page_rows + page_off;
+        )metal" + select + R"metal(
+        const int p_q = query_pos + qi;
+        const size_t head0 = size_t(stream * t_len + qi) * heads + kv_h * GQA_RATIO;
+        const size_t stride = size_t(kv_heads) * HEAD_DIM;
+        const size_t kv_head = size_t(kv_h) * HEAD_DIM;
+        const int splits_per_page = (page_rows + 255) / 256;
+        const int first_split = (block / blocks_per_page) * splits_per_page + page_off / 256;
+        const int splits = (min(block_rows, page_rows - page_off) + 255) / 256;
+        const int block_end = min(end_pos, base_pos + batch_rows);
+        const float scale = rsqrt(float(HEAD_DIM));
+        float4 q4[GQA_RATIO];
+        float q1[GQA_RATIO];
+        float rq[GQA_RATIO];
+        if (qi < t_len) {
+            #pragma unroll
+            for (int g = 0; g < GQA_RATIO; ++g) {
+                const size_t h = head0 + g;
+                if constexpr (ELEMS == 4) q4[g] = load_bf16_quad(q + h * HEAD_DIM + lid * 4);
+                else q1[g] = float(q[h * HEAD_DIM + lid]);
+                if constexpr (RELATIVE) rq[g] = lid < D_REL ? float(r[h * D_REL + lid]) : 0.0f;
+            }
+        }
+
+        threadgroup ushort tile_k[MTP ? TILE * HEAD_DIM : 1];
+        threadgroup ushort tile_v[MTP ? TILE * HEAD_DIM : 1];
+
+        for (int split = 0; split < splits; ++split) {
+            const int lo = local_start + 256 * split;
+            if (lo >= batch_rows) break;
+            const int hi = min(256, min(page_rows - page_off - 256 * split,
+                                       block_end - base_pos - lo));
+            const int query_hi = MTP ? hi : min(hi, p_q - base_pos - lo + 1);
+            float m[GQA_RATIO];
+            float l[GQA_RATIO];
+            float4 acc4[GQA_RATIO];
+            float acc1[GQA_RATIO];
+            #pragma unroll
+            for (int g = 0; g < GQA_RATIO; ++g) {
+                m[g] = -INFINITY;
+                l[g] = 0.0f;
+                if constexpr (ELEMS == 4) acc4[g] = float4(0.0f);
+                else acc1[g] = 0.0f;
+            }
+
+            constexpr int STEP = MTP ? TILE : 1;
+            for (int tile = 0; tile < hi; tile += STEP) {
+                const int n = min(STEP, (MTP ? hi : query_hi) - tile);
+                if constexpr (MTP) {
+                    // Use vector loads for the physical head within each strided row.
+                    const int tid = int(thread_index_in_threadgroup);
+                    for (int i = tid; i < n * HEAD_DIM / 4; i += 32 * t_len) {
+                        const int row = i / (HEAD_DIM / 4);
+                        const int d = (i % (HEAD_DIM / 4)) * 4;
+                        const int local = page_off + 256 * split + tile + row;
+                        const int phys = RING ? (base_pos + local) % ring_cap : local;
+                        const size_t offset = size_t(phys) * stride + kv_head + d;
+                        ushort4 key = *reinterpret_cast<const device ushort4*>(kp + offset);
+                        if constexpr (RING) {
+                            const int half_dim = HEAD_DIM / 2;
+                            const size_t k_other = d < half_dim ? offset + half_dim : offset - half_dim;
+                            const float4 other = load_bf16_quad(kp + k_other);
+                            const float4 own = float4(as_type<bfloat4>(key));
+                            const device float* coeff = rope + size_t(local) * HEAD_DIM + d % half_dim;
+                            const float4 c = *reinterpret_cast<const device float4*>(coeff);
+                            const float4 sn = *reinterpret_cast<const device float4*>(coeff + half_dim);
+                            const float4 rotated = d < half_dim ? own * c - other * sn : other * sn + own * c;
+                            key = as_type<ushort4>(bfloat4(rotated));
+                        }
+                        reinterpret_cast<threadgroup ushort4*>(tile_k)[i] = key;
+                        reinterpret_cast<threadgroup ushort4*>(tile_v)[i] =
+                            *reinterpret_cast<const device ushort4*>(vp + offset);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                for (int row = 0; qi < t_len && row < min(n, query_hi - tile); ++row) {
+                    float4 k4, v4;
+                    float k1, v1;
+                    if constexpr (MTP) {
+                        const int d = row * HEAD_DIM + lid * ELEMS;
+                        if constexpr (ELEMS == 4) {
+                            k4 = float4(as_type<bfloat4>(*reinterpret_cast<threadgroup ushort4*>(tile_k + d)));
+                            v4 = float4(as_type<bfloat4>(*reinterpret_cast<threadgroup ushort4*>(tile_v + d)));
+                        } else {
+                            k1 = float(as_type<bfloat>(tile_k[d]));
+                            v1 = float(as_type<bfloat>(tile_v[d]));
+                        }
+                    } else {
+                        const size_t offset = size_t(page_off + 256 * split + tile + row) * stride + kv_head;
+                        if constexpr (ELEMS == 4) {
+                            k4 = load_bf16_quad(kp + offset + lid * 4);
+                            v4 = load_bf16_quad(vp + offset + lid * 4);
+                        } else {
+                            k1 = float(kp[offset + lid]);
+                            v1 = float(vp[offset + lid]);
+                        }
+                    }
+
+                    const int dist = p_q - (base_pos + lo + tile + row);
+                    const bool with_rel = RELATIVE && dist >= 0 && dist < rel_extent;
+                    const float rp = with_rel && lid < D_REL ? float(rel_proj_t[size_t(dist) * D_REL + lid]) : 0.0f;
+                    #pragma unroll
+                    for (int g = 0; g < GQA_RATIO; ++g) {
+                        float score;
+                        if constexpr (ELEMS == 4) score = simd_sum(dot(q4[g], k4)) * scale;
+                        else score = simd_sum(q1[g] * k1) * scale;
+                        if (with_rel) score += simd_sum(rq[g] * rp);
+                        const float next = max(m[g], score);
+                        const float alpha = l[g] > 0.0f ? exp(m[g] - next) : 0.0f;
+                        const float weight = exp(score - next);
+                        l[g] = l[g] * alpha + weight;
+                        if constexpr (ELEMS == 4) acc4[g] = acc4[g] * alpha + weight * v4;
+                        else acc1[g] = acc1[g] * alpha + weight * v1;
+                        m[g] = next;
+                    }
+                }
+                if constexpr (MTP) threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (qi < t_len) {
+                #pragma unroll
+                for (int g = 0; g < GQA_RATIO; ++g) {
+                    device float* dst = partials + ((size_t(first_split + split) * total_q * heads
+                                                  + head0 + g) * (HEAD_DIM + 4));
+                    if (lid == 0) {
+                        dst[HEAD_DIM] = m[g];
+                        dst[HEAD_DIM + 1] = l[g];
+                    }
+                    if constexpr (ELEMS == 4)
+                        reinterpret_cast<device float4*>(dst)[lid] = acc4[g];
+                    else dst[lid] = acc1[g];
+                }
+            }
+        }
+        )metal", kDecodeVecHeader, true);
+}
+
+inline std::vector<Array> global_batch_partials(
+    const Array& q, const Array& r, const Array& rel_proj_t,
+    std::span<const PagedKvPool* const> pools, std::span<const int> start_positions,
+    std::span<const int> total_lens, int rel_extent, int head_dim, int d_rel) {
+    static const auto kernels = [] {
+        std::vector<mx::fast::CustomKernelFunction> out;
+        for (int n = 1; n <= kGlobalBatchPages; ++n) out.push_back(make_bound_split_pass1(n));
+        return out;
+    }();
+    const int width = static_cast<int>(pools.size());
+    const int page_rows = pools[0]->page_rows();
+    const int kv_heads = pools[0]->num_kv_heads();
+    const int heads = q.shape(1);
+    constexpr int split_rows = kDecodeSplitBlockK;
+    const int total = *std::max_element(total_lens.begin(), total_lens.end());
+    const int pages_per_launch = kGlobalBatchPages / width;
+    const int launch_rows = page_rows * pages_per_launch;
+    const int cores = global_gpu_cores();
+    const auto dummy = mx::zeros({1, kv_heads, head_dim}, mx::bfloat16);
+    const auto no_rope = mx::zeros({1, 8}, mx::float32);
+
+    std::vector<Array> out;
+    for (int base = 0; base < total; base += launch_rows) {
+        const int rows = std::min(launch_rows, total - base);
+        int active_rows = 0;
+        for (int len : total_lens) active_rows += std::clamp(len - base, 0, rows);
+        const int block_rows = std::min(page_rows, global_block_rows(active_rows, kv_heads, cores));
+        const int pages = (rows + page_rows - 1) / page_rows;
+        const int splits = (pages - 1) * ((page_rows + split_rows - 1) / split_rows)
+                         + (rows - (pages - 1) * page_rows + split_rows - 1) / split_rows;
+        const int blocks = (pages - 1) * ((page_rows + block_rows - 1) / block_rows)
+                         + (rows - (pages - 1) * page_rows + block_rows - 1) / block_rows;
+        std::vector<int32_t> params{kv_heads, 1, q.shape(0), page_rows, pages, base, block_rows,
+                                   rows, rel_extent};
+        bool relative = false;
+        for (int lane = 0; lane < width; ++lane) {
+            params.push_back(start_positions[lane]);
+            params.push_back(total_lens[lane]);
+            relative |= total_lens[lane] > base && base + rows > start_positions[lane] - rel_extent + 1;
+        }
+        std::vector<Array> args{q, r, rel_proj_t,
+                                Array(params.data(), {static_cast<int>(params.size())}, mx::int32), no_rope};
+        for (int lane = 0; lane < width; ++lane) {
+            for (int p = 0; p < pages; ++p) {
+                if (base + p * page_rows < total_lens[lane]) {
+                    const auto& page = pools[lane]->raw_page(base / page_rows + p);
+                    args.push_back(page.k);
+                    args.push_back(page.v);
+                } else {
+                    args.push_back(dummy);
+                    args.push_back(dummy);
+                }
+            }
+        }
+        out.push_back(kernels[width * pages - 1](
+            args, {{splits, q.shape(0), heads, head_dim + 4}}, {mx::float32},
+            {32 * blocks, kv_heads, width}, {32, 1, 1},
+            {{"HEAD_DIM", head_dim}, {"D_REL", d_rel}, {"GQA_RATIO", heads / kv_heads},
+             {"MTP", false}, {"RELATIVE", relative}, {"RING", false}},
+            std::nullopt, false, {})[0]);
+    }
+    return out;
+}
+
+// Bind partial buffers directly. Carry the exact running state between launches
+// so grouping the dispatch never inserts a new level of softmax reduction.
+inline Array merge_bound_partials(const std::vector<Array>& parts, const Array& sink,
+                                   int t_len, int heads, int head_dim, bool has_sink = true) {
+    constexpr int buffers_per_merge = 26;
+    static const auto kernels = [] {
+        std::vector<mx::fast::CustomKernelFunction> out;
+        for (int n = 1; n <= buffers_per_merge; ++n) {
+            std::vector<std::string> inputs{"sink", "carry", "sizes"};
+            std::string select = "const device float* part = part0;\nswitch (i) {\n";
+            for (int i = 0; i < n; ++i) {
+                const auto name = "part" + std::to_string(i);
+                inputs.push_back(name);
+                select += "case " + std::to_string(i) + ": part = " + name + "; break;\n";
+            }
+            select += "}\n";
+            out.push_back(vf::metal_kernel(
+                "vf_inkling2_global_merge_" + std::to_string(n), inputs, {"state", "out"},
+                R"metal(
+                const int lid = int(thread_index_in_simdgroup);
+                const int heads = int(threadgroups_per_grid.y);
+                const int hq = int(threadgroup_position_in_grid.z) * heads + int(threadgroup_position_in_grid.y);
+                const int stride = heads * int(threadgroups_per_grid.z) * (HEAD_DIM + 4);
+                const size_t offset = size_t(hq) * (HEAD_DIM + 4);
+                float m = FIRST ? (HAS_SINK ? float(sink[hq]) : -INFINITY) : carry[offset + HEAD_DIM];
+                float l = FIRST ? (HAS_SINK ? 1.0f : 0.0f) : carry[offset + HEAD_DIM + 1];
+                float4 acc4 = float4(0.0f);
+                float acc1 = 0.0f;
+                if constexpr (!FIRST) {
+                    if constexpr (HEAD_DIM == 128) {
+                        const size_t at = offset + lid * 4;
+                        acc4 = float4(carry[at], carry[at + 1], carry[at + 2], carry[at + 3]);
+                    } else acc1 = carry[offset + lid];
+                }
+                for (int i = 0; i < COUNT; ++i) {
+                )metal" + select + R"metal(
+                    for (int s = 0; s < sizes[i]; ++s) {
+                        const device float* p = part + size_t(s) * stride + offset;
+                        const float ls = p[HEAD_DIM + 1];
+                        if (ls <= 0.0f) continue;
+                        const float ms = p[HEAD_DIM];
+                        const float next = max(m, ms);
+                        const float a0 = l > 0.0f ? exp(m - next) : 0.0f;
+                        const float a1 = exp(ms - next);
+                        l = l * a0 + ls * a1;
+                        if constexpr (HEAD_DIM == 128) acc4 = acc4 * a0 + reinterpret_cast<const device float4*>(p)[lid] * a1;
+                        else acc1 = acc1 * a0 + p[lid] * a1;
+                        m = next;
+                    }
+                }
+                if constexpr (LAST) {
+                    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+                    if constexpr (HEAD_DIM == 128) store_bf16_quad(out + size_t(hq) * HEAD_DIM + lid * 4, acc4 * inv);
+                    else out[size_t(hq) * HEAD_DIM + lid] = bfloat16_t(acc1 * inv);
+                } else {
+                    if (lid == 0) {
+                        state[offset + HEAD_DIM] = m;
+                        state[offset + HEAD_DIM + 1] = l;
+                    }
+                    if constexpr (HEAD_DIM == 128) reinterpret_cast<device float4*>(state + offset)[lid] = acc4;
+                    else state[offset + lid] = acc1;
+                }
+                )metal", kDecodeVecHeader, true));
+        }
+        return out;
+    }();
+    Array carry = mx::zeros({t_len, heads, head_dim + 4}, mx::float32);
+    for (size_t i = 0; i < parts.size(); i += buffers_per_merge) {
+        const int n = static_cast<int>(std::min<size_t>(buffers_per_merge, parts.size() - i));
+        const bool last = i + n == parts.size();
+        std::vector<int32_t> sizes;
+        for (int j = 0; j < n; ++j) sizes.push_back(parts[i + j].shape(0));
+        std::vector<Array> args{sink, carry, Array(sizes.data(), {n}, mx::int32)};
+        args.insert(args.end(), parts.begin() + i, parts.begin() + i + n);
+        carry = kernels[n - 1](
+            args, {last ? mx::Shape{1} : mx::Shape{t_len, heads, head_dim + 4},
+                   last ? mx::Shape{t_len, heads, head_dim} : mx::Shape{1}},
+            {mx::float32, mx::bfloat16}, {32, heads, t_len}, {32, 1, 1},
+            {{"HEAD_DIM", head_dim}, {"FIRST", i == 0}, {"LAST", last}, {"COUNT", n}, {"HAS_SINK", has_sink}},
+            std::nullopt, false, {})[last ? 1 : 0];
+    }
+    return carry;
+}
+
+}  // namespace attn_decode_detail
+
 inline Array inkling2_global_attention_decode(const Array& q, const Array& r, const Array& sink,
                                               const Array& rel_proj_t, const PagedKvPool& pool,
                                               int start_pos, int total_len, int rel_extent,
@@ -789,7 +1161,7 @@ inline Array inkling2_swa_attention_batch(const Array& q_all, const Array& r_all
         p1[0], p1[1], p1[2], sink_all, max_splits, b, num_q_heads, head_dim, true);
 }
 
-// Multi-lane batched Global decode (B = 1..4, 1 token per lane, 0-ULP vs B = 1).
+// Direct-bind Global batch for one token per stream and up to four streams.
 inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_all,
                                              const Array& sink_all, const Array& rel_proj_t,
                                              std::span<const PagedKvPool* const> pools,
@@ -806,19 +1178,81 @@ inline Array inkling2_global_attention_batch(const Array& q_all, const Array& r_
             q_all, r_all, sink_all, rel_proj_t, *pools[0],
             start_positions[0], total_lens[0], rel_extent, head_dim, d_rel);
     }
+    const int t_len = q_all.shape(0) / b;
+    if (t_len < 1 || t_len * b != q_all.shape(0)) {
+        throw std::invalid_argument("invalid Inkling2 Global batch query shape");
+    }
+    const int page_rows = pools[0]->page_rows();
+    const int kv_heads = pools[0]->num_kv_heads();
+    const bool matching_pages = std::all_of(pools.begin(), pools.end(), [&](const auto* pool) {
+        return pool->page_rows() == page_rows && pool->num_kv_heads() == kv_heads;
+    });
+    if (b <= 4 && t_len == 1 && matching_pages && page_rows % kDecodeSplitBlockK == 0 &&
+        (head_dim == 32 || head_dim == 128)) {
+        std::vector<int> end;
+        for (int lane = 0; lane < b; ++lane) {
+            end.push_back(std::min({total_lens[lane], start_positions[lane] + t_len,
+                                    pools[lane]->length()}));
+        }
+        if (std::any_of(end.begin(), end.end(), [](int len) { return len > 0; })) {
+            auto parts = attn_decode_detail::global_batch_partials(
+                q_all, r_all, rel_proj_t, pools, start_positions, end, rel_extent, head_dim, d_rel);
+            return attn_decode_detail::merge_bound_partials(
+                parts, sink_all, q_all.shape(0), q_all.shape(1), head_dim);
+        }
+        return mx::zeros(q_all.shape(), mx::bfloat16);
+    }
     const int num_q = q_all.shape(1);
     std::vector<Array> out_lanes;
     out_lanes.reserve(static_cast<size_t>(b));
     for (int i = 0; i < b; ++i) {
         const size_t idx = static_cast<size_t>(i);
         out_lanes.push_back(inkling2_global_attention_decode(
-            mx::slice(q_all, {i, 0, 0}, {i + 1, num_q, head_dim}),
-            mx::slice(r_all, {i, 0, 0}, {i + 1, num_q, d_rel}),
-            mx::slice(sink_all, {i, 0}, {i + 1, num_q}),
+            mx::slice(q_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, head_dim}),
+            mx::slice(r_all, {i * t_len, 0, 0}, {(i + 1) * t_len, num_q, d_rel}),
+            mx::slice(sink_all, {i * t_len, 0}, {(i + 1) * t_len, num_q}),
             rel_proj_t, *pools[idx], start_positions[idx], total_lens[idx],
             rel_extent, head_dim, d_rel));
     }
     return mx::concatenate(out_lanes, 0);
+}
+
+// Bind both ring buffers directly. The gather rotates each K tile as it loads
+// into shared SRAM and reads V from the same physical slots.
+inline Array inkling2_mtp_attention_ring(const Array& q, const Array& k_blk, const Array& v_blk,
+                                         const SwaRingKvCache& ring, const Array& coefficients,
+                                         int context_begin) {
+    static const auto kernel = attn_decode_detail::make_bound_split_pass1(1);
+    const int t_len = q.shape(0);
+    const int heads = q.shape(1);
+    const int kv_heads = ring.num_kv_heads();
+    const int head_dim = ring.head_dim();
+    if (head_dim != 32 && head_dim != 128) {
+        throw std::invalid_argument("Inkling2 MTP attention requires head_dim 32 or 128");
+    }
+    const int rows = coefficients.shape(0);
+    const auto dummy = mx::zeros({1, 2}, mx::bfloat16);
+    if (rows == 0) {
+        return attn_decode_detail::decode_split_pass1_metal(
+            q, dummy, dummy, dummy, k_blk, v_blk, 0, 0, 0, t_len, 0,
+            0, 0, 1, head_dim, 1, heads / kv_heads, false, false, false, false, true)[3];
+    }
+    const auto partials = [&](const Array& k, const Array& v, int begin, int count, bool rotate) {
+        constexpr int split_rows = kDecodeSplitBlockK;
+        const int splits = (count + split_rows - 1) / split_rows;
+        const int32_t params[] = {kv_heads, t_len, t_len, count, 1, begin, split_rows,
+                                  count, 0, 0, begin + count, ring.ring_capacity()};
+        return kernel(
+            {q, dummy, dummy, Array(params, {12}, mx::int32), coefficients, k, v},
+            {{splits, t_len, heads, head_dim + 4}}, {mx::float32},
+            {splits * 32, t_len * kv_heads, 1}, {32, t_len, 1},
+            {{"HEAD_DIM", head_dim}, {"D_REL", 1}, {"GQA_RATIO", heads / kv_heads},
+             {"MTP", true}, {"RELATIVE", false}, {"RING", rotate}},
+            std::nullopt, false, {})[0];
+    };
+    return attn_decode_detail::merge_bound_partials(
+        {partials(ring.raw_k(), ring.raw_v(), context_begin, rows, true),
+         partials(k_blk, v_blk, 0, t_len, false)}, dummy, t_len, heads, head_dim, false);
 }
 
 // Unified Split-K BF16 non-causal attention for DSpark MTP (CAUSAL=false, HAS_REL_BIAS=false,

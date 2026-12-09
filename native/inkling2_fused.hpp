@@ -159,6 +159,94 @@ inline std::vector<Array> qkv_r_prep(const ProjectionSlice& q, const ProjectionS
                   std::nullopt, false, {});
 }
 
+// K/V-only subset of qkv_r_prep (0-ULP identical) for pruned final-visit prefill chunks.
+inline std::pair<Array, Array> kv_prep_metal(const Array& k, const Array& v,
+                                             const Inkling2Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_kv_prep", {"k", "v", "dims", "params"}, {"ko", "vo"}, R"metal(
+        const uint nkv = dims[0], hd = dims[1];
+        uint h = threadgroup_position_in_grid.x;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const bool is_value = (h >= nkv);
+        if (is_value) h -= nkv;
+        const device bfloat16_t* src = is_value ? v : k;
+        device bfloat16_t* dst = is_value ? vo : ko;
+        const size_t off = (size_t(t) * nkv + h) * hd;
+        float sq = 0.0f;
+        for (uint i = lid; i < hd; i += 32) {
+            const float x = float(src[off + i]);
+            sq += x * x;
+        }
+        const float total = simd_sum(sq);
+        const float factor = is_value ? rsqrt(total / float(hd) + params[1])
+                                      : min(1.0f, params[0] / (sqrt(total) + params[1]));
+        for (uint i = lid; i < hd; i += 32) {
+            dst[off + i] = bfloat16_t(float(src[off + i]) * factor);
+        }
+        )metal", "", true);
+    const Array kc = k.flags().row_contiguous ? k : mx::contiguous(k);
+    const Array vc = v.flags().row_contiguous ? v : mx::contiguous(v);
+    const int rows = kc.shape(0), nkv = cfg.num_key_value_heads, hd = cfg.head_dim;
+    const int32_t dims_data[] = {nkv, hd};
+    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rms_norm_eps};
+    auto out = kernel({kc, vc, Array(dims_data, {2}, mx::int32), Array(p, {2}, mx::float32)},
+                      {{rows, nkv, hd}, {rows, nkv, hd}}, {mx::bfloat16, mx::bfloat16},
+                      {2 * nkv * 32, rows, 1}, {32, 1, 1}, {}, std::nullopt, false, {});
+    return {out[0], out[1]};
+}
+
+// Q/R/sink-only subset of qkv_r_prep (0-ULP identical) for pruned final-visit tail rows.
+inline std::vector<Array> qr_sink_prep_metal(const ProjectionSlice& q, const ProjectionSlice& r,
+                                             const ProjectionSlice& sink, const Array& q_scale,
+                                             const Array& r_scale, const std::optional<Array>& tau,
+                                             const Inkling2Config& cfg) {
+    static const auto kernel = vf::metal_kernel(
+        "vf_inkling2_qr_sink_prep", {"q", "r", "sink", "qs", "rs", "tau", "dims", "params"},
+        {"qo", "ro", "sink_out"}, R"metal(
+        const uint nq = dims[0], hd = dims[1], dr = dims[2];
+        uint h = threadgroup_position_in_grid.x;
+        const uint t = threadgroup_position_in_grid.y;
+        const uint lid = thread_index_in_simdgroup;
+        const bool is_r = (h >= nq);
+        if (is_r) h -= nq;
+        const device bfloat16_t* src = is_r ? r : q;
+        const device bfloat16_t* scale = is_r ? rs : qs;
+        device bfloat16_t* dst = is_r ? ro : qo;
+        const uint width = is_r ? dr : hd;
+        const float limit = is_r ? params[1] : params[0];
+        if (!is_r && lid == 0) {
+            sink_out[size_t(t) * nq + h] = sink[size_t(t) * dims[7] + dims[8] + h];
+        }
+        const size_t off = size_t(t) * (is_r ? dims[5] : dims[3]) + (is_r ? dims[6] : dims[4]) + h * width;
+        const size_t out_off = (size_t(t) * nq + h) * width;
+        float sq = 0.0f;
+        for (uint i = lid; i < width; i += 32) {
+            const float x = float(src[off + i]) * float(scale[h * width + i]);
+            sq += x * x;
+        }
+        const float total = simd_sum(sq);
+        const float factor = min(1.0f, limit / (sqrt(total) + params[2]));
+        for (uint i = lid; i < width; i += 32) {
+            float x = float(src[off + i]) * float(scale[h * width + i]) * factor;
+            if constexpr (TAU) x *= tau[t];
+            dst[out_off + i] = bfloat16_t(x);
+        }
+        )metal", "", true);
+    const int rows = q.source.shape(0), nq = cfg.num_attention_heads;
+    const int hd = cfg.head_dim, dr = cfg.d_rel;
+    const int32_t dims_data[] = {nq, hd, dr, q.stride(), q.offset, r.stride(), r.offset,
+                                 sink.stride(), sink.offset};
+    const float p[] = {cfg.qk_l2_clip_threshold, cfg.rel_l2_clip_threshold, cfg.rms_norm_eps};
+    Array params(p, {3}, mx::float32);
+    return kernel({q.source, r.source, sink.source, q_scale, r_scale,
+                   tau ? *tau : params, Array(dims_data, {9}, mx::int32), params},
+                  {{rows, nq, hd}, {rows, nq, dr}, {rows, nq}},
+                  {mx::bfloat16, mx::bfloat16, mx::bfloat16},
+                  {2 * nq * 32, rows, 1}, {32, 1, 1}, {{"TAU", tau.has_value()}},
+                  std::nullopt, false, {});
+}
+
 struct SconvBatch {
     Array output;
     Array history;

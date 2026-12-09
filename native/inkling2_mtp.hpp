@@ -1,7 +1,7 @@
 #pragma once
 
 // Inkling-2 DSpark 3-layer draft model and rank-256 Markov RNN head.
-// Uses RoPE (theta = 1e6), hybrid SWA-1024 (L0, L2) + 4096-row paged Global (L1),
+// Uses RoPE (theta = 1e6), Pre-RoPE SWA-1024 (L0, L2) and SWA-16384 (L1),
 // Split-K BF16 non-causal attention (zero FP32 KV copy or GQA broadcast),
 // zero-sync GPU Markov RNN loop, and 2-pass monotonic fused fold_w argmax kernel.
 
@@ -45,12 +45,34 @@ inline Array mtp_apply_rope(const Array& x, int start_pos, float rope_theta) {
     return mx::transpose(mx::squeeze(rot, 0), {1, 0, 2});
 }
 
+// Rotate a unit vector in each half-split plane to get the stock FP32 coefficients.
+inline Array mtp_rope_coefficients(int rows, int head_dim, int offset, float theta) {
+    const mx::Shape half{1, 1, head_dim / 2};
+    const auto basis = mx::concatenate(
+        {mx::ones(half, mx::float32), mx::zeros(half, mx::float32)}, 2);
+    return mtp_apply_rope(mx::broadcast_to(basis, {rows, 1, head_dim}), offset, theta);
+}
+
+inline Array mtp_context_attention(const Array& q, const Array& k, const Array& v,
+                                   const SwaRingKvCache& ring, int block_pos, float theta) {
+    const int end = ring.length();
+    const int begin = std::max(0, end - ring.window_size());
+    // Keep the original RoPE coordinates through the draft's long window.
+    const int origin = block_pos <= kMtpLongWindow ? 0 : begin;
+    const int offset = block_pos - origin;
+    const int head_dim = ring.head_dim();
+    const Array coeff = end == begin ? mx::zeros({0, 1, head_dim}, mx::float32)
+                                    : mtp_rope_coefficients(end - begin, head_dim, begin - origin, theta);
+    return inkling2_mtp_attention_ring(
+        mtp_apply_rope(q, offset, theta), mtp_apply_rope(k, offset, theta), v, ring, coeff, begin);
+}
+
 // Inject captured target hidden states [target_layer_ids = 5, 23, 41, 48] into
-// the 3 MTP layers' context KV caches (L0/L2 SWA-1040 ring, L1 4096-row paged pool).
+// the three MTP context rings. Keys stay unrotated until the draft reads them.
 inline void inject_mtp_context_kv(const Inkling2Model& model,
                                   Inkling2Session& session,
                                   const std::vector<Array>& target_hiddens,
-                                  int start_pos,
+                                  int /*start_pos*/,
                                   bool exact_lanes) {
     if (!model.mtp || target_hiddens.size() != 4) {
         return;
@@ -79,7 +101,6 @@ inline void inject_mtp_context_kv(const Inkling2Model& model,
         Array k_h = rms_norm_v2(
             mx::reshape(k_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim}),
             ml.k_norm_ctx, cfg.rms_norm_eps);
-        k_h = mtp_apply_rope(k_h, start_pos, cfg.mtp_rope_theta);
         Array v_h = mx::reshape(v_flat, {t_len, cfg.num_key_value_heads, cfg.head_dim});
         session.mtp_kv(l).append(k_h, v_h);
     }
@@ -276,28 +297,8 @@ inline MtpDraftResult forward_mtp_propose(const Inkling2Model& model,
         Array v_blk = mx::reshape(linear_project(h_norm, ml.v_proj, true, mx::bfloat16),
                                   {b_len, cfg.num_key_value_heads, cfg.head_dim});
 
-        q = mtp_apply_rope(q, block_pos, cfg.mtp_rope_theta);
-        k_blk = mtp_apply_rope(k_blk, block_pos, cfg.mtp_rope_theta);
-
-        std::vector<std::pair<Array, Array>> kv_chunks;
-        const auto& mkv = session.mtp_kv(l);
-        if (mkv.is_global) {
-            const int total = mkv.global_pool.length();
-            for (size_t p = 0; p < mkv.global_pool.page_count(); ++p) {
-                const int rows = mkv.global_pool.page_valid_rows(p, total);
-                if (rows <= 0) break;
-                kv_chunks.push_back(mkv.global_pool.read_page(p, rows));
-            }
-        } else {
-            const int total = mkv.swa_ring.length();
-            if (total > 0) {
-                kv_chunks.push_back(mkv.swa_ring.read_window(total));
-            }
-        }
-        kv_chunks.emplace_back(k_blk, v_blk);
-
-        Array attn_h = mtp_noncausal_attention(
-            q, kv_chunks, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
+        Array attn_h = mtp_context_attention(q, k_blk, v_blk, session.mtp_kv(l).swa_ring,
+                                              block_pos, cfg.mtp_rope_theta);
         Array attn_out = linear_project(
             mx::reshape(attn_h, {b_len, cfg.q_dim()}), ml.o_proj, true, mx::bfloat16);
         h = mx::astype(mx::astype(h, mx::float32) + mx::astype(attn_out, mx::float32), mx::bfloat16);

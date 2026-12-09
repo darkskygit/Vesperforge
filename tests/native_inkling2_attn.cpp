@@ -9,6 +9,8 @@
 //     tests/native_inkling2_attn.cpp \
 //     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_inkling2_attn
 //   /tmp/native_inkling2_attn [--bench] [--200k]
+//   /tmp/native_inkling2_attn --global-probe [--1m]
+//   /tmp/native_inkling2_attn --mtp-probe
 
 #include "inkling2_attention.hpp"
 #include "inkling2_mtp.hpp"
@@ -693,6 +695,163 @@ void test_global_4096_real_geometry() {
               << " prefill_diff=" << diff_pf << " w4_0ulp=1)\n";
 }
 
+void test_global_decode_boundaries() {
+    constexpr int hd = 128, heads = 24, kv_heads = 8, d_rel = 16, extent = 1024;
+    std::mt19937 rng(2003);
+    const std::array starts{4093, 5118, 8191, 252};
+    const std::array lengths{4101, 5126, 8195, 260};
+    const auto rel = rand_bf16({extent, d_rel}, rng, 0.8f);
+    std::vector<PagedKvPool> pools;
+    std::vector<const PagedKvPool*> sources;
+    for (int len : lengths) {
+        pools.emplace_back(kv_heads, hd, 4096, 32768);
+        pools.back().append(rand_bf16({len, kv_heads, hd}, rng, 0.9f),
+                            rand_bf16({len, kv_heads, hd}, rng, 0.9f));
+        const auto poison = mx::full({16, kv_heads, hd},
+                                    std::numeric_limits<float>::quiet_NaN(), mx::bfloat16);
+        pools.back().append(poison, poison);
+        std::vector<Array> roots;
+        pools.back().retain_append_roots(0, roots);
+        mx::eval(roots);
+        pools.back().truncate(len);
+    }
+    for (const auto& pool : pools) sources.push_back(&pool);
+    for (int width : {1, 4}) {
+        for (int t : {1, 2, 4, 8}) {
+            const auto q = rand_bf16({width * t, heads, hd}, rng, 0.8f);
+            const auto r = rand_bf16({width * t, heads, d_rel}, rng, 0.8f);
+            const auto sink = rand_f32({width * t, heads}, rng, 2.0f);
+            const auto out = inkling2_global_attention_batch(
+                q, r, sink, rel, std::span(sources).first(width), std::span(starts).first(width),
+                std::span(lengths).first(width), extent, hd, d_rel);
+            std::vector<Array> one;
+            for (int i = 0; i < width * t; ++i) {
+                const int lane = i / t;
+                one.push_back(inkling2_global_attention_decode(
+                    mx::slice(q, {i, 0, 0}, {i + 1, heads, hd}),
+                    mx::slice(r, {i, 0, 0}, {i + 1, heads, d_rel}),
+                    mx::slice(sink, {i, 0}, {i + 1, heads}), rel, pools[lane],
+                    starts[lane] + i % t, lengths[lane], extent, hd, d_rel));
+            }
+            check(mx::all(mx::isfinite(out)).item<bool>(), "poisoned KV tail reached the global output");
+            check(bits_equal(out, mx::concatenate(one, 0)),
+                  "batched KV differs from single-row decode, W=" + std::to_string(width)
+                  + " t=" + std::to_string(t));
+        }
+    }
+    check(attn_decode_detail::global_block_rows(8192 * 4, 8, 64) == 256,
+          "8K on 64 cores must have at least sixteen threadgroups per core");
+    check(attn_decode_detail::global_block_rows(32768 * 4, 8, 16) == 512,
+          "long dispatch must grow blocks while keeping enough threadgroups per core");
+    check(attn_decode_detail::global_block_rows(1048576 * 4, 8, 64) == 512,
+          "global block scheduling must remain capped on a 64-core GPU");
+    std::cout << "PASS: global_decode_boundaries (max_ulp=0)\n";
+}
+
+void test_global_merge_carry() {
+    constexpr int hd = 32, heads = 6, kv_heads = 2, d_rel = 8, extent = 1024;
+    constexpr int page_rows = 256, width = 4;
+    // Two pages per stream in each dispatch. More than 26 dispatches needs a carry.
+    constexpr int rows = 52 * page_rows + 1;
+    std::mt19937 rng(2004);
+    std::vector<PagedKvPool> pools;
+    for (int lane = 0; lane < width; ++lane) {
+        pools.emplace_back(kv_heads, hd, page_rows, rows);
+        pools.back().append(rand_bf16({rows - lane, kv_heads, hd}, rng),
+                            rand_bf16({rows - lane, kv_heads, hd}, rng));
+    }
+    const auto q = rand_bf16({width, heads, hd}, rng);
+    const auto r = rand_bf16({width, heads, d_rel}, rng);
+    const auto sink = rand_f32({width, heads}, rng);
+    const auto rel = rand_bf16({extent, d_rel}, rng);
+    std::vector<const PagedKvPool*> sources;
+    std::vector<int> starts, lengths;
+    std::vector<Array> expected;
+    for (int i = 0; i < width; ++i) {
+        sources.push_back(&pools[i]);
+        starts.push_back(rows - i - 1);
+        lengths.push_back(rows - i);
+        expected.push_back(inkling2_global_attention_decode(
+            mx::slice(q, {i, 0, 0}, {i + 1, heads, hd}),
+            mx::slice(r, {i, 0, 0}, {i + 1, heads, d_rel}),
+            mx::slice(sink, {i, 0}, {i + 1, heads}), rel, pools[i], starts[i],
+            lengths[i], extent, hd, d_rel));
+    }
+    const auto actual = inkling2_global_attention_batch(
+        q, r, sink, rel, sources, starts, lengths, extent, hd, d_rel);
+    check(bits_equal(actual, mx::concatenate(expected, 0)), "cross-dispatch carry changed merge order");
+    std::cout << "PASS: global_merge_carry (max_ulp=0)\n";
+}
+
+void test_mtp_ring_wrap_and_rope() {
+    constexpr int hd = 32, kv_heads = 2, heads = 6, t_len = 8;
+    constexpr int long_pos = 20000, window = 16384;
+    auto cfg = Inkling2Config::mini_synthetic();
+    cfg.max_position_embeddings = 1048576;
+    Inkling2Session session(cfg);
+    std::mt19937 rng(3005);
+    constexpr int tail = 24;
+    const auto k = rand_bf16({long_pos + tail, kv_heads, hd}, rng, 0.9f);
+    const auto v = rand_bf16({long_pos + tail, kv_heads, hd}, rng, 0.9f);
+    const auto q = rand_bf16({t_len, heads, hd}, rng, 1.0f);
+    const auto kb = rand_bf16({t_len, kv_heads, hd}, rng);
+    const auto vb = rand_bf16({t_len, kv_heads, hd}, rng);
+    const auto slice = [&](const Array& x, int begin, int end) {
+        return mx::slice(x, {begin, 0, 0}, {end, kv_heads, hd});
+    };
+    for (int layer = 0; layer < 3; ++layer) {
+        auto& ring = session.mtp_kv(layer).swa_ring;
+        const int layer_window = cfg.mtp_window_size(layer);
+        check(ring.ring_capacity() == layer_window + 16, "MTP has the wrong capacity");
+        const int short_pos = 8192;
+        int previous = 0;
+        for (int pos : {short_pos, long_pos}) {
+            ring.append(slice(k, previous, pos), slice(v, previous, pos));
+            previous = pos;
+            const int begin = std::max(0, pos - layer_window);
+            const int origin = pos <= window ? 0 : begin;
+            const auto rq = mtp_apply_rope(q, pos - origin, cfg.mtp_rope_theta);
+            const auto rkb = mtp_apply_rope(kb, pos - origin, cfg.mtp_rope_theta);
+            auto actual = mtp_context_attention(q, kb, vb, ring, pos, cfg.mtp_rope_theta);
+            auto ref = mtp_noncausal_attention(rq, {
+                {mtp_apply_rope(slice(k, begin, pos), begin - origin, cfg.mtp_rope_theta), slice(v, begin, pos)},
+                {rkb, vb}}, heads, kv_heads, hd);
+            check(bits_equal(actual, ref), "raw MTP ring RoPE output differs at layer "
+                  + std::to_string(layer) + " position " + std::to_string(pos));
+        }
+    }
+
+    const auto match = [&] {
+        for (int layer = 0; layer < 3; ++layer) {
+            const auto& ring = session.mtp_kv(layer).swa_ring;
+            check(ring.length() == long_pos, "MTP rollback restored the wrong position");
+            const int begin = long_pos - ring.window_size();
+            auto [actual_k, actual_v] = ring.read_window(long_pos);
+            check(bits_equal(actual_k, slice(k, begin, long_pos))
+                  && bits_equal(actual_v, slice(v, begin, long_pos)), "MTP rollback changed live KV");
+        }
+    };
+    const auto append = [&](int count) {
+        for (int layer = 0; layer < 3; ++layer) {
+            session.mtp_kv(layer).append(slice(k, long_pos, long_pos + count),
+                                         slice(v, long_pos, long_pos + count));
+        }
+    };
+    session.set_position(long_pos);
+    match();
+    auto mark = session.capture_step_mark();
+    append(8);
+    session.restore_step_mark(mark);
+    match();
+    auto savepoint = session.savepoint();
+    append(tail);
+    session.rollback(savepoint);
+    match();
+    session.commit(savepoint);
+    check(session.mtp_kv(1).swa_ring.ring_capacity() == 16400, "MTP L1 does not have 16K + slack");
+    std::cout << "PASS: mtp_ring_wrap_and_rope (max_ulp=0)\n";
+}
+
 void test_mtp_noncausal_and_fused_markov_argmax() {
     std::mt19937 rng(3003);
     const int num_q = 24;
@@ -858,22 +1017,26 @@ void run_benchmarks(bool include_200k) {
     }
 
     // 2. Global 9K benchmarks (and optional 200K).
+    mx::random::seed(8081);
     std::vector<int> ctx_list = {9216};
     if (include_200k) ctx_list.push_back(200704);
     for (int ctx : ctx_list) {
         const std::string tag = (ctx < 20000) ? "Global-9K" : "Global-200K";
-        PagedKvPool pool(num_kv, hd, 4096, 1048576);
-        Array k_page = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
-        Array v_page = rand_bf16({4096, num_kv, hd}, rng, 0.2f);
-        mx::eval({k_page, v_page});
-        for (int rem = ctx; rem > 0; rem -= 4096) {
-            const int take = std::min(4096, rem);
-            pool.append(mx::slice(k_page, {0, 0, 0}, {take, num_kv, hd}),
-                        mx::slice(v_page, {0, 0, 0}, {take, num_kv, hd}));
+        std::vector<PagedKvPool> pools;
+        std::vector<const PagedKvPool*> pptrs;
+        for (int lane = 0; lane < 4; ++lane) {
+            pools.emplace_back(num_kv, hd, 4096, 1048576);
+            for (int pos = 0; pos < ctx; pos += 4096) {
+                const mx::Shape shape{std::min(4096, ctx - pos), num_kv, hd};
+                pools.back().append(
+                    mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16),
+                    mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16));
+                const auto& page = pools.back().raw_page(pos / 4096);
+                mx::eval({page.k, page.v});
+            }
         }
-        std::vector<Array> roots;
-        pool.retain_append_roots(0, roots);
-        mx::eval(roots);
+        for (const auto& pool : pools) pptrs.push_back(&pool);
+        const auto& pool = pools[0];
 
         Array q1024 = rand_bf16({1024, num_q, hd}, rng, 0.2f);
         Array r1024 = rand_bf16({1024, num_q, d_rel}, rng, 0.2f);
@@ -897,7 +1060,6 @@ void run_benchmarks(bool include_200k) {
         run_abba(tag + " Decode W=1", 2, dec_iters,
                  [&] { return ref_global_attention(q1, r1, s1, rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel); },
                  [&] { return inkling2_global_attention_paged(q1, r1, s1, rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel); });
-        std::vector<const PagedKvPool*> pptrs = {&pool, &pool, &pool, &pool};
         std::vector<int> pos4 = {ctx - 1, ctx - 1, ctx - 1, ctx - 1};
         std::vector<int> len4 = {ctx, ctx, ctx, ctx};
         run_abba(tag + " Decode W=4", 2, dec_iters,
@@ -908,7 +1070,7 @@ void run_benchmarks(bool include_200k) {
                              mx::slice(q4, {i, 0, 0}, {i + 1, num_q, hd}),
                              mx::slice(r4, {i, 0, 0}, {i + 1, num_q, d_rel}),
                              mx::slice(s4, {i, 0}, {i + 1, num_q}),
-                             rel_proj_t, pool, ctx - 1, ctx, rel_extent, hd, d_rel));
+                             rel_proj_t, *pptrs[static_cast<size_t>(i)], ctx - 1, ctx, rel_extent, hd, d_rel));
                      }
                      return mx::concatenate(out, 0);
                  },
@@ -969,19 +1131,166 @@ void run_benchmarks(bool include_200k) {
     }
 }
 
+void run_global_decode_probe(bool long_context) {
+    constexpr int heads = 24, kv_heads = 8, dim = 128, d_rel = 16, extent = 1024;
+    constexpr int page_rows = 4096;
+    mx::random::seed(3550);
+    const auto random = [](const mx::Shape& shape) {
+        return mx::random::uniform(-0.2f, 0.2f, shape, mx::bfloat16);
+    };
+    const auto rel = random({extent, d_rel});
+    const int cores = attn_decode_detail::global_gpu_cores();
+    std::cout << "Scheduling core bound " << cores << "\n";
+    for (const auto& [context, width] : {std::pair{8192, 1}, {8192, 4}, {200704, 1},
+                                        {200704, 4}, {1003520, 1}}) {
+        if (context > 200704 && !long_context) continue;
+        // Rotate independently allocated layers on each iteration to avoid SLC reuse.
+        const int layers = context > 200704 ? 2 : 8;
+        std::vector<PagedKvPool> pools;
+        for (int i = 0; i < layers * width; ++i) {
+            pools.emplace_back(kv_heads, dim, page_rows, context);
+            for (int pos = 0; pos < context; pos += page_rows) {
+                const int rows = std::min(page_rows, context - pos);
+                pools.back().append(random({rows, kv_heads, dim}), random({rows, kv_heads, dim}));
+                const auto& page = pools.back().raw_page(pos / page_rows);
+                mx::eval({page.k, page.v});
+            }
+        }
+        for (int t : {1, 2, 4, 8}) {
+            const auto q = random({width * t, heads, dim});
+            const auto r = random({width * t, heads, d_rel});
+            const auto sink = mx::astype(random({width * t, heads}), mx::float32);
+            mx::eval({q, r, sink, rel});
+            std::vector<int> starts(width, context - t);
+            std::vector<int> lengths(width, context);
+            const auto run = [&](bool candidate, int layer) {
+                std::vector<const PagedKvPool*> sources;
+                for (int lane = 0; lane < width; ++lane) sources.push_back(&pools[layer * width + lane]);
+                if (candidate) {
+                    return inkling2_global_attention_batch(q, r, sink, rel, sources, starts, lengths,
+                                                           extent, dim, d_rel);
+                }
+                std::vector<Array> rows;
+                for (int lane = 0; lane < width; ++lane) {
+                    rows.push_back(inkling2_global_attention_decode(
+                        mx::slice(q, {lane * t, 0, 0}, {(lane + 1) * t, heads, dim}),
+                        mx::slice(r, {lane * t, 0, 0}, {(lane + 1) * t, heads, d_rel}),
+                        mx::slice(sink, {lane * t, 0}, {(lane + 1) * t, heads}),
+                        rel, *sources[lane], starts[lane], context, extent, dim, d_rel));
+                }
+                return width == 1 ? rows[0] : mx::concatenate(rows, 0);
+            };
+            check(bits_equal(run(false, 0), run(true, 0)), "probe failed 0 ULP");
+            const int iters = context < 20000 ? 32 : context > 200704 ? 4 : 16;
+            const auto measure = [&](bool candidate) {
+                const auto start = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) mx::eval(run(candidate, i % layers));
+                mx::synchronize();
+                return std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count() / iters;
+            };
+            for (int i = 0; i < layers; ++i) {
+                mx::eval(run(false, i));
+                mx::eval(run(true, i));
+            }
+            const double a1 = measure(false);
+            const double b1 = measure(true);
+            const double b2 = measure(true);
+            const double a2 = measure(false);
+            const double a = (a1 + a2) / 2.0;
+            const double b = (b1 + b2) / 2.0;
+            const double gb = double(context) * width * kv_heads * dim * 4 / 1e9;
+            std::printf("Global rows=%d W=%d t=%d | %.3f -> %.3f ms/layer | %.1f -> %.1f GB/s | "
+                        "ABBA %.3f %.3f %.3f %.3f ms | max_ulp=0\n",
+                        context, width, t, a, b, gb * 1000.0 / a, gb * 1000.0 / b, a1, b1, b2, a2);
+            std::fflush(stdout);
+        }
+        pools.clear();
+        mx::synchronize();
+        mx::clear_cache();
+    }
+}
+
+void run_mtp_window_probe() {
+    constexpr int heads = 24, kv_heads = 8, dim = 128, page_rows = 4096, t = 8;
+    constexpr float theta = 1000000.0f;
+    mx::random::seed(3560);
+    const auto random = [](const mx::Shape& shape) {
+        return mx::random::uniform(-0.3f, 0.3f, shape, mx::bfloat16);
+    };
+    const auto q = random({t, heads, dim});
+    const auto kb = random({t, kv_heads, dim});
+    const auto vb = random({t, kv_heads, dim});
+    mx::eval({q, kb, vb});
+    for (int context : {8192, 200000, 1000000}) {
+        PagedKvPool pool(kv_heads, dim, page_rows, 1048576);
+        SwaRingKvCache ring(kv_heads, dim, kMtpLongWindow, 16);
+        for (int pos = 0; pos < context; pos += page_rows) {
+            const int rows = std::min(page_rows, context - pos);
+            const auto k = random({rows, kv_heads, dim});
+            const auto v = random({rows, kv_heads, dim});
+            pool.append(mtp_apply_rope(k, pos, theta), v);
+            ring.append(k, v);
+            const auto& page = pool.raw_page(pos / page_rows);
+            mx::eval({page.k, page.v, ring.raw_k(), ring.raw_v()});
+        }
+        size_t aliased_bytes = 0;
+        size_t bytes_to_read = 0;
+        for (size_t i = 0; i < pool.page_count(); ++i) {
+            const auto& raw = pool.raw_page(i);
+            auto [k, v] = pool.read_page(i, pool.page_valid_rows(i, context));
+            mx::eval({k, v});
+            if (k.data<uint16_t>() == raw.k.data<uint16_t>()) aliased_bytes += k.nbytes();
+            if (v.data<uint16_t>() == raw.v.data<uint16_t>()) aliased_bytes += v.nbytes();
+            bytes_to_read += k.nbytes() + v.nbytes();
+        }
+        const auto legacy = [&] {
+            std::vector<std::pair<Array, Array>> chunks;
+            for (size_t i = 0; i < pool.page_count(); ++i) {
+                chunks.push_back(pool.read_page(i, pool.page_valid_rows(i, context)));
+            }
+            chunks.emplace_back(mtp_apply_rope(kb, context, theta), vb);
+            return mtp_noncausal_attention(mtp_apply_rope(q, context, theta), chunks, heads, kv_heads, dim);
+        };
+        const auto bounded = [&] { return mtp_context_attention(q, kb, vb, ring, context, theta); };
+        if (context <= kMtpLongWindow) check(bits_equal(legacy(), bounded()), "full-shape MTP parity failed");
+        std::printf("MTP rows=%d old_alloc=%zu ring_alloc=%zu read_page_alias=%zu/%zu bytes\n",
+                    context, pool.allocated_bytes(), ring.allocated_bytes(), aliased_bytes, bytes_to_read);
+        run_abba("MTP L1 " + std::to_string(context), 2, context > 20000 ? 4 : 20, legacy, bounded);
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const mx::config::ScopedUpdate tf32(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+    bool global_probe = false;
+    bool mtp_probe = false;
+    bool long_context = false;
     bool bench = false;
     bool include_200k = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mtp-probe") == 0) mtp_probe = true;
+        if (std::strcmp(argv[i], "--global-probe") == 0) global_probe = true;
+        if (std::strcmp(argv[i], "--1m") == 0) long_context = true;
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
         if (std::strcmp(argv[i], "--200k") == 0) include_200k = true;
+    }
+    if (mtp_probe) {
+        run_mtp_window_probe();
+        return 0;
+    }
+    if (global_probe) {
+        run_global_decode_probe(long_context);
+        return 0;
     }
     test_swa_1040_real_geometry();
     test_prefill_v_tail_nan_regression();
     test_global_4096_real_geometry();
+    test_global_decode_boundaries();
+    test_global_merge_carry();
+    test_mtp_ring_wrap_and_rope();
     test_mtp_noncausal_and_fused_markov_argmax();
     std::cout << "ALL INKLING2 ATTENTION & MTP TESTS PASSED\n";
     if (bench) {

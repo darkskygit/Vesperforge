@@ -113,7 +113,7 @@ fn inkling2_inspects_and_streams_mixed_checkpoint_with_optional_mtp() {
         draft_load.resident_bytes + (200058 * 2304 + 2304 * 257 + 200058 * 256) * 4
     );
     let paged = manifest.memory_budget(4097, 2, true, no_scratch).unwrap();
-    assert_eq!(paged.kv_bytes, 2 * (42 * 1040 + 9 * 8192) * 4096);
+    assert_eq!(paged.kv_bytes, 2 * (42 * 1040 + 8 * 8192 + 16_400) * 4096);
     let scratch = Inkling2Scratch {
         load_bytes: GIB,
         inference_bytes: 2 * GIB,

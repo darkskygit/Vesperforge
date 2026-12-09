@@ -34,6 +34,7 @@ Array message_controller_mix(const Array& x,
 struct PrefillLane {
     Inkling2Session* session;
     std::span<const int32_t> tokens;
+    int remaining_after = 0;
 };
 
 // Prefill a single session over tokens[0..S-1].
@@ -42,7 +43,8 @@ Array forward_prefill(const Inkling2Model& model,
                       Inkling2Session& session,
                       std::span<const int32_t> tokens,
                       vf::precision::Plan plan = vf::precision::exact,
-                      bool full_logits = false);
+                      bool full_logits = false,
+                      int remaining_after = 0);
 
 // Share embedding, norms, BlockAttnRes, MessageController, MoE and readout across ragged lanes.
 Array forward_prefill_cohort(const Inkling2Model& model,
@@ -118,6 +120,8 @@ int vf_inkling2_prefill_cohort(const VfInkling2Model* model,
                                uint32_t plan,
                                float* logits_out,
                                size_t logits_cap);
+
+void vf_inkling2_set_prefill_remaining(const int32_t* remaining, size_t count);
 
 int vf_inkling2_decode_batch(const VfInkling2Model* model,
                              VfInkling2Session* const* sessions,
