@@ -633,7 +633,7 @@ async fn websocket_is_idle_free_and_supports_private_prewarm_and_rollback() {
         idle.push(h.ws().await);
     }
     assert_eq!(h.app.device.active_lanes(), 0);
-    assert_eq!(h.app.device.ticks(), [0, 0, 0]);
+    assert_eq!(h.app.device.ticks(), [0, 0, 0, 0]);
     let mut ws = h.ws().await;
     ws_send(&mut ws, json!({"type":"response.create","model":"fixture","store":false,"generate":false,"input":"warm"})).await;
     let preheat = ws_terminal(&mut ws).await;

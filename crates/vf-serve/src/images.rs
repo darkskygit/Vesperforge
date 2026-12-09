@@ -297,7 +297,14 @@ fn optional_string(value: &Value) -> Result<Option<String>> {
     }
 }
 
-fn normalize(value: Value, route: Route) -> Result<ImageJob> {
+fn resolve_image_model(app: &App, role: &str, requested: Option<String>, fallback: &str) -> Result<String> {
+    if let Some(registry) = app.registry.as_deref() {
+        return Ok(registry.resolve_for_role(role, requested.as_deref())?.id.clone());
+    }
+    Ok(requested.unwrap_or_else(|| fallback.into()))
+}
+
+fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
     if !value.is_object() {
         return Err(invalid("Expected a JSON object"));
     }
@@ -309,9 +316,14 @@ fn normalize(value: Value, route: Route) -> Result<ImageJob> {
         return Err(invalid("Unsupported image job operation"));
     }
     if matches!(route, Route::Upscale) || (matches!(route, Route::Job) && operation == "upscale") {
+        let model = resolve_image_model(
+            app,
+            "upscale",
+            optional_string(&value["model"])?,
+            "real_esrgan_x4_plus",
+        )?;
         return Ok(ImageJob::Upscale {
-            model: optional_string(&value["model"])?
-                .unwrap_or_else(|| "real_esrgan_x4_plus".into()),
+            model,
             input: optional_string(&value["input"])?
                 .or(optional_string(&value["image"])?)
                 .ok_or_else(|| invalid("Upscale requires an input image"))?,
@@ -363,8 +375,14 @@ fn normalize(value: Value, route: Route) -> Result<ImageJob> {
     if strength.is_some_and(|n| !(0.0..=1.0).contains(&n)) {
         return Err(invalid("Strength must be between zero and one"));
     }
+    let model = resolve_image_model(
+        app,
+        "image",
+        optional_string(&value["model"])?,
+        "moss-image",
+    )?;
     Ok(ImageJob::Generate {
-        model: optional_string(&value["model"])?.unwrap_or_else(|| "moss-image".into()),
+        model,
         prompt: optional_string(&value["prompt"])?
             .ok_or_else(|| invalid("A prompt is required"))?,
         negative_prompt: optional_string(&value["negative_prompt"])?,
@@ -397,7 +415,7 @@ async fn synchronous(app: Arc<App>, req: Request, route: Route) -> Result<Respon
         Some("url") => true,
         _ => return Err(invalid("Unsupported response_format")),
     };
-    let job = normalize(value, route)?;
+    let job = normalize(&app, value, route)?;
     let guard = CancelOnDrop(app.shutdown.child_token());
     let (id, output) = submit(app, job, guard.0.clone()).await?;
     let asset = output.await.map_err(|_| Fault::internal())??;
@@ -422,7 +440,7 @@ pub(crate) async fn upscale(State(app): State<Arc<App>>, req: Request) -> Result
 }
 
 pub(crate) async fn create(State(app): State<Arc<App>>, req: Request) -> Result<Response> {
-    let job = normalize(read_payload(&app, req, Route::Job).await?, Route::Job)?;
+    let job = normalize(&app, read_payload(&app, req, Route::Job).await?, Route::Job)?;
     let (id, _) = submit(app.clone(), job, app.shutdown.child_token()).await?;
     Ok((
         StatusCode::ACCEPTED,

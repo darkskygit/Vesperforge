@@ -1,11 +1,13 @@
 //! Transport, metadata and device coordination for Vesperforge.
 
 pub use vesperforge::{governor, protocol};
+pub mod admission;
 pub mod backend;
 pub mod config;
 pub mod coordinator;
 pub mod moss_cond_cache;
 pub mod native;
+pub mod registry;
 pub mod store;
 
 mod images;
@@ -14,20 +16,22 @@ mod text_api;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+use admission::HandoffPool;
 use backend::{
     ContextScope, ContextStoreBackend, Fault, ImageEngineBackend, NoContextStore, Result,
     TextEngineBackend,
@@ -43,6 +47,8 @@ pub struct App {
     context_store: Arc<dyn ContextStoreBackend>,
     store: Store,
     pub device: Coordinator,
+    pub registry: Option<Arc<registry::ModelRegistry>>,
+    pub handoff: Mutex<HandoffPool>,
     auth: Option<[u8; 32]>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -78,8 +84,33 @@ impl App {
         device: Coordinator,
         context_store: Arc<dyn ContextStoreBackend>,
     ) -> Result<Arc<Self>> {
+        let registry = (!config.models.is_empty())
+            .then(|| registry::ModelRegistry::from_config(&config).map(Arc::new))
+            .transpose()?;
+        Self::with_context_and_registry(
+            config,
+            token,
+            text,
+            images,
+            device,
+            context_store,
+            registry,
+        )
+        .await
+    }
+
+    pub async fn with_context_and_registry(
+        config: Config,
+        token: Option<&str>,
+        text: Arc<dyn TextEngineBackend>,
+        images: Arc<dyn ImageEngineBackend>,
+        device: Coordinator,
+        context_store: Arc<dyn ContextStoreBackend>,
+        registry: Option<Arc<registry::ModelRegistry>>,
+    ) -> Result<Arc<Self>> {
         config.validate(token)?;
         let store = Store::open(&config.database).await?;
+        let handoff = Mutex::new(HandoffPool::new(config.handoff_max_bytes));
         Ok(Arc::new(Self {
             sockets: Arc::new(Semaphore::new(config.max_connections)),
             preparations: Arc::new(Semaphore::new(config.max_preparations)),
@@ -88,6 +119,8 @@ impl App {
             images,
             context_store,
             device,
+            registry,
+            handoff,
             store,
             auth: token.map(hash),
             shutdown: CancellationToken::new(),
@@ -104,6 +137,8 @@ impl App {
             )
             .route("/v1/chat/completions", post(text_api::chat))
             .route("/v1/models", get(models))
+            .route("/vf/v1/models/{id}/load", post(control_load))
+            .route("/vf/v1/models/{id}/unload", post(control_unload))
             .route("/v1/realtime", get(realtime))
             .route("/v1/images/generations", post(images::generation))
             .route("/v1/images/edits", post(images::edit))
@@ -195,16 +230,91 @@ async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    if app.device.is_multi_model() {
+        let list: Vec<_> = app
+            .device
+            .model_snapshots()
+            .into_iter()
+            .map(|snap| {
+                json!({
+                    "id": snap.id,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "local",
+                    "kind": snap.kind,
+                    "family": snap.family,
+                    "state": snap.state,
+                    "residency_tier": snap.residency_tier,
+                    "pinned": snap.pinned,
+                    "draining_for_evict": snap.draining_for_evict,
+                    "resident_wired_bytes": snap.resident_wired_bytes,
+                    "resident_peak_bytes": snap.resident_peak_bytes,
+                    "measurement": snap.measurement,
+                    "active_lanes": snap.active_lanes,
+                    "queued_requests": snap.queued_requests,
+                    "generation": snap.generation,
+                    "last_used_unix_ms": snap.last_used_unix_ms,
+                    "load_count": snap.load_count,
+                    "evict_count": snap.evict_count,
+                    "max_position_embeddings": snap.max_position_embeddings,
+                })
+            })
+            .collect();
+        return Json(json!({"object":"list","data":list}));
+    }
     let list: Vec<_> = app
         .text
         .models()
         .into_iter()
         .map(|model| {
-            json!({"id":model.id,"object":"model","created":0,"owned_by":"local",
-            "max_position_embeddings":model.max_position_embeddings})
+            json!({
+                "id": model.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "local",
+                "kind": "text",
+                "family": "text",
+                "state": "loaded",
+                "residency_tier": "l0_full",
+                "pinned": false,
+                "draining_for_evict": false,
+                "resident_wired_bytes": 0,
+                "resident_peak_bytes": 0,
+                "measurement": "estimated",
+                "active_lanes": app.device.active_lanes(),
+                "queued_requests": 0,
+                "generation": 1,
+                "last_used_unix_ms": 0,
+                "load_count": 1,
+                "evict_count": 0,
+                "max_position_embeddings": model.max_position_embeddings,
+            })
         })
         .collect();
     Json(json!({"object":"list","data":list}))
+}
+
+#[derive(Deserialize, Default)]
+struct UnloadQuery {
+    #[serde(default)]
+    drain: bool,
+}
+
+async fn control_load(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>> {
+    let snap = app.device.control_load(id).await?;
+    Ok(Json(serde_json::to_value(snap).map_err(|_| Fault::internal())?))
+}
+
+async fn control_unload(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(query): Query<UnloadQuery>,
+) -> Result<Json<serde_json::Value>> {
+    let snap = app.device.control_unload(id, query.drain).await?;
+    Ok(Json(serde_json::to_value(snap).map_err(|_| Fault::internal())?))
 }
 
 async fn realtime() -> Fault {
@@ -218,7 +328,9 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
     if !app.shutdown.is_cancelled()
         && app.device.ready()
         && app.store.ready()
-        && (!app.text.models().is_empty() || app.images.available())
+        && (!app.text.models().is_empty()
+            || app.images.available()
+            || !app.device.model_snapshots().is_empty())
     {
         StatusCode::OK
     } else {
@@ -227,19 +339,64 @@ async fn ready(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 async fn metrics(State(app): State<Arc<App>>) -> impl IntoResponse {
-    let [decode, prefill, image] = app.device.ticks();
+    use std::fmt::Write as _;
+    let [decode, prefill, image, load_shard] = app.device.ticks();
+    let mut out = format!(
+        "# TYPE vf_active_lanes gauge\nvf_active_lanes {}\n\
+         # TYPE vf_device_ticks_total counter\n\
+         vf_device_ticks_total{{class=\"text_decode\"}} {decode}\n\
+         vf_device_ticks_total{{class=\"text_prefill\"}} {prefill}\n\
+         vf_device_ticks_total{{class=\"image\"}} {image}\n\
+         vf_device_ticks_total{{class=\"model_load_shard\"}} {load_shard}\n",
+        app.device.active_lanes()
+    );
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    let (wired_limit, cache_limit) = arbiter.current_limits();
+    let _ = writeln!(
+        out,
+        "# TYPE vf_arbiter_wired_limit_bytes gauge\nvf_arbiter_wired_limit_bytes {}\n\
+         # TYPE vf_arbiter_cache_limit_bytes gauge\nvf_arbiter_cache_limit_bytes {}\n\
+         # TYPE vf_arbiter_active_slots gauge\nvf_arbiter_active_slots {}",
+        wired_limit.unwrap_or(0),
+        cache_limit.unwrap_or(0),
+        arbiter.active_slot_count(),
+    );
+    let snapshots = app.device.model_snapshots();
+    if !snapshots.is_empty() {
+        out.push_str(
+            "# TYPE vf_model_resident_wired_bytes gauge\n\
+             # TYPE vf_model_resident_peak_bytes gauge\n\
+             # TYPE vf_model_active_lanes gauge\n\
+             # TYPE vf_model_queued_requests gauge\n\
+             # TYPE vf_model_loads_total counter\n\
+             # TYPE vf_model_evictions_total counter\n",
+        );
+        for snap in snapshots {
+            let id = snap.id.replace('"', "\\\"");
+            let state = snap.state.replace('"', "\\\"");
+            let _ = writeln!(
+                out,
+                "vf_model_resident_wired_bytes{{model=\"{id}\",state=\"{state}\"}} {}\n\
+                 vf_model_resident_peak_bytes{{model=\"{id}\",state=\"{state}\"}} {}\n\
+                 vf_model_active_lanes{{model=\"{id}\"}} {}\n\
+                 vf_model_queued_requests{{model=\"{id}\"}} {}\n\
+                 vf_model_loads_total{{model=\"{id}\"}} {}\n\
+                 vf_model_evictions_total{{model=\"{id}\"}} {}",
+                snap.resident_wired_bytes,
+                snap.resident_peak_bytes,
+                snap.active_lanes,
+                snap.queued_requests,
+                snap.load_count,
+                snap.evict_count,
+            );
+        }
+    }
     (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        format!(
-            "# TYPE vf_active_lanes gauge\nvf_active_lanes {}\n# TYPE vf_device_ticks_total counter\n\
-         vf_device_ticks_total{{class=\"text_decode\"}} {decode}\n\
-         vf_device_ticks_total{{class=\"text_prefill\"}} {prefill}\n\
-         vf_device_ticks_total{{class=\"image\"}} {image}\n",
-            app.device.active_lanes()
-        ),
+        out,
     )
 }
 
@@ -252,18 +409,24 @@ impl Fault {
         match self.code {
             "invalid_api_key" => StatusCode::UNAUTHORIZED,
             "lane_limit" | "queue_full" => StatusCode::TOO_MANY_REQUESTS,
-            "memory_pressure" | "device_unavailable" | "storage_unavailable" => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            "memory_pressure"
+            | "device_unavailable"
+            | "storage_unavailable"
+            | "queue_timeout"
+            | "load_timeout"
+            | "estimate_unavailable"
+            | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
+            "model_too_large" | "request_too_large_for_model" => StatusCode::UNPROCESSABLE_ENTITY,
             "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
             "model_not_found"
             | "previous_response_not_found"
             | "asset_not_found"
             | "job_not_found" => StatusCode::NOT_FOUND,
             "websocket_disabled" | "upgrade_required" => StatusCode::UPGRADE_REQUIRED,
-            "request_cancelled" => StatusCode::CONFLICT,
+            "request_cancelled" | "model_busy" | "pinned_capacity" => StatusCode::CONFLICT,
             "internal_error" | "invalid_asset" => StatusCode::INTERNAL_SERVER_ERROR,
             "unsupported_realtime" | "unsupported_backend" => StatusCode::NOT_IMPLEMENTED,
+            "model_kind_mismatch" | "unsupported_capability" => StatusCode::BAD_REQUEST,
             _ => StatusCode::BAD_REQUEST,
         }
     }

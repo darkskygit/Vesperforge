@@ -1,0 +1,2095 @@
+//! Pure synchronous, zero-Tokio, zero-MLX multi-model admission and lifecycle
+//! state machine driven by a monotonic virtual millisecond clock.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+
+use vesperforge::governor::DualGateBudget;
+
+use crate::backend::{Fault, Memory, Result};
+use crate::registry::{CalibrationEntry, MeasurementKind, ModelRegistry, ModelSnapshot, ModelSpec};
+
+/// Grace period in milliseconds before aborting an orphan load that passed 50%.
+pub const ORPHAN_GRACE_MS: u64 = 10_000;
+/// Maximum stall timeout allowed while a model is draining for eviction.
+pub const DRAINING_STALL_CAP_MS: u64 = 5_000;
+/// Default retry backoff after a transient load failure.
+pub const TRANSIENT_BACKOFF_MS: u64 = 2_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadedTier {
+    Full,
+    DegradedL1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    Cold,
+    Loading {
+        generation: u64,
+        op_id: u64,
+        started_at_ms: u64,
+        progress_pct: u8,
+        orphan_grace_until_ms: Option<u64>,
+        reserved_wired: u64,
+        reserved_peak: u64,
+        from_manual_load: bool,
+    },
+    Loaded {
+        generation: u64,
+        tier: LoadedTier,
+        draining_for_evict: bool,
+        loaded_at_ms: u64,
+        measured_load_ms: u64,
+        resident_wired: u64,
+        resident_peak: u64,
+        measurement: MeasurementKind,
+    },
+    Evicting {
+        generation: u64,
+        op_id: u64,
+        target_model: Option<String>,
+        releasing_wired: u64,
+        releasing_peak: u64,
+    },
+    FailedTransient {
+        failed_at_ms: u64,
+        retry_after_ms: u64,
+        reason: String,
+    },
+    FailedPermanent {
+        weights_digest: String,
+        reason: String,
+    },
+}
+
+impl SlotState {
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Loading { .. } => "loading",
+            Self::Loaded {
+                draining_for_evict: true,
+                ..
+            } => "draining",
+            Self::Loaded { .. } => "loaded",
+            Self::Evicting { .. } => "evicting",
+            Self::FailedTransient { .. } => "failed_transient",
+            Self::FailedPermanent { .. } => "failed_permanent",
+        }
+    }
+
+    pub fn residency_tier_name(&self) -> &'static str {
+        match self {
+            Self::Loaded {
+                tier: LoadedTier::Full,
+                ..
+            } => "l0_full",
+            Self::Loaded {
+                tier: LoadedTier::DegradedL1,
+                ..
+            } => "l1_degraded",
+            Self::Loading { .. } => "loading",
+            Self::Evicting { .. } => "evicting",
+            Self::Cold | Self::FailedTransient { .. } | Self::FailedPermanent { .. } => "cold",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelSlot {
+    pub spec: Arc<ModelSpec>,
+    pub generation: u64,
+    pub state: SlotState,
+    pub active_lanes: usize,
+    pub admitted_inflight: usize,
+    pub last_used_ms: u64,
+    pub last_used_unix_ms: u64,
+    pub load_count: u64,
+    pub evict_count: u64,
+    pub served_since_load: u64,
+    pub manual_unload_drain: bool,
+    pub manual_load_pending: bool,
+    pub pending_l1_op: Option<u64>,
+}
+
+impl ModelSlot {
+    fn new(spec: Arc<ModelSpec>) -> Self {
+        Self {
+            spec,
+            generation: 0,
+            state: SlotState::Cold,
+            active_lanes: 0,
+            admitted_inflight: 0,
+            last_used_ms: 0,
+            last_used_unix_ms: 0,
+            load_count: 0,
+            evict_count: 0,
+            served_since_load: 0,
+            manual_unload_drain: false,
+            manual_load_pending: false,
+            pending_l1_op: None,
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.active_lanes == 0 && self.admitted_inflight == 0
+    }
+
+    pub fn reserved_memory(&self) -> Memory {
+        match self.state {
+            SlotState::Loading {
+                reserved_wired,
+                reserved_peak,
+                ..
+            } => Memory {
+                wired: reserved_wired,
+                peak: reserved_peak,
+            },
+            SlotState::Loaded {
+                resident_wired,
+                resident_peak,
+                ..
+            } => Memory {
+                wired: resident_wired,
+                peak: resident_peak,
+            },
+            SlotState::Evicting {
+                releasing_wired,
+                releasing_peak,
+                ..
+            } => Memory {
+                wired: releasing_wired,
+                peak: releasing_peak,
+            },
+            _ => Memory::default(),
+        }
+    }
+}
+
+/// Adaptive minimum residency floor: `clamp(max(5s, 2 * measured_load_ms), 5s, 30s)`.
+pub fn effective_min_residency_ms(spec: &ModelSpec, measured_load_ms: u64) -> u64 {
+    if let Some(override_ms) = spec.min_residency_override_ms {
+        return override_ms;
+    }
+    measured_load_ms.saturating_mul(2).clamp(5_000, 30_000)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueRequest {
+    pub model_id: String,
+    pub lane_memory: Memory,
+    pub payload_bytes: usize,
+    pub enqueued_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub ticket_id: u64,
+    pub model_id: String,
+    pub lane_memory: Memory,
+    pub payload_bytes: usize,
+    pub enqueued_at_ms: u64,
+    pub queue_wait_timeout_ms: u64,
+    pub load_timeout_ms: u64,
+}
+
+/// Atomic residency + lane memory grant issued by the single-writer state machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedGrant {
+    pub ticket_id: u64,
+    pub grant_id: u64,
+    pub model_id: String,
+    pub generation: u64,
+    pub lane_memory: Memory,
+}
+
+/// Side-effect commands emitted by the pure synchronous state machine for the
+/// device thread or mock harness to execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Admit(AdmittedGrant),
+    Reject {
+        ticket_id: u64,
+        code: &'static str,
+        message: String,
+    },
+    StartLoad {
+        model_id: String,
+        generation: u64,
+        op_id: u64,
+        target_wired: u64,
+        target_peak: u64,
+    },
+    AbortLoad {
+        model_id: String,
+        generation: u64,
+        op_id: u64,
+    },
+    EvictL1 {
+        model_id: String,
+        generation: u64,
+        op_id: u64,
+    },
+    EvictL2 {
+        model_id: String,
+        generation: u64,
+        op_id: u64,
+        target_model: Option<String>,
+    },
+    TightenStallLimit {
+        model_id: String,
+        stall_limit_ms: u64,
+    },
+    RestoreStallLimit {
+        model_id: String,
+        stall_limit_ms: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct AdmissionConfig {
+    pub budget: DualGateBudget,
+    pub max_queued: usize,
+    pub max_queue_bytes: usize,
+    pub max_stall_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionStats {
+    pub active_lanes: usize,
+    pub queued_requests: usize,
+    pub queued_bytes: usize,
+    pub reserved_model_wired: u64,
+    pub reserved_model_peak: u64,
+    pub reserved_lane_wired: u64,
+    pub reserved_lane_peak: u64,
+    pub stale_acks_dropped: u64,
+    pub passive_evictions: u64,
+}
+
+struct ActiveGrant {
+    model_id: String,
+    generation: u64,
+    memory: Memory,
+    active_on_device: bool,
+}
+
+/// Bounded intermediate frame pool for `gen -> upscale` handoff without holding
+/// two models simultaneously on the GPU.
+#[derive(Clone, Debug)]
+pub struct HandoffPool {
+    max_bytes: usize,
+    used_bytes: usize,
+    frames: BTreeMap<u64, usize>,
+}
+
+impl HandoffPool {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            frames: BTreeMap::new(),
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn try_acquire(&mut self, job_id: u64, bytes: usize) -> Result<()> {
+        if bytes > self.max_bytes {
+            return Err(Fault::new(
+                "request_too_large",
+                "The handoff frame exceeds handoff_max_bytes",
+            ));
+        }
+        if self.used_bytes.saturating_add(bytes) > self.max_bytes {
+            return Err(Fault::new(
+                "queue_full",
+                "The image handoff buffer pool is full",
+            ));
+        }
+        if let Some(prev) = self.frames.insert(job_id, bytes) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub fn release(&mut self, job_id: u64) -> usize {
+        if let Some(bytes) = self.frames.remove(&job_id) {
+            self.used_bytes = self.used_bytes.saturating_sub(bytes);
+            bytes
+        } else {
+            0
+        }
+    }
+}
+
+/// Single-writer synchronous admission and lifecycle engine.
+pub struct AdmissionEngine {
+    config: AdmissionConfig,
+    registry: ModelRegistry,
+    slots: BTreeMap<String, ModelSlot>,
+    queues: BTreeMap<String, VecDeque<QueueEntry>>,
+    grants: BTreeMap<u64, ActiveGrant>,
+    next_ticket_id: u64,
+    next_grant_id: u64,
+    next_op_id: u64,
+    queued_count: usize,
+    queued_bytes: usize,
+    reserved_lane_wired: u64,
+    reserved_lane_peak: u64,
+    external_lanes: usize,
+    external_wired: u64,
+    external_peak: u64,
+    directed_target: Option<String>,
+    stale_acks_dropped: u64,
+    passive_evictions: u64,
+}
+
+impl AdmissionEngine {
+    pub fn new(config: AdmissionConfig, registry: ModelRegistry) -> Result<Self> {
+        registry.validate_static_budgets(&config.budget)?;
+        let mut slots = BTreeMap::new();
+        for spec in registry.specs() {
+            slots.insert(spec.id.clone(), ModelSlot::new(spec.clone()));
+        }
+        Ok(Self {
+            config,
+            registry,
+            slots,
+            queues: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            next_ticket_id: 0,
+            next_grant_id: 0,
+            next_op_id: 0,
+            queued_count: 0,
+            queued_bytes: 0,
+            reserved_lane_wired: 0,
+            reserved_lane_peak: 0,
+            external_lanes: 0,
+            external_wired: 0,
+            external_peak: 0,
+            directed_target: None,
+            stale_acks_dropped: 0,
+            passive_evictions: 0,
+        })
+    }
+
+    pub fn registry(&self) -> &ModelRegistry {
+        &self.registry
+    }
+
+    pub fn registry_mut(&mut self) -> &mut ModelRegistry {
+        &mut self.registry
+    }
+
+    pub fn budget(&self) -> DualGateBudget {
+        self.config.budget
+    }
+
+    /// Synchronize concurrent non-multi-model work leases (image / upscale) so
+    /// admission enforces `max_active_lanes` and memory caps bidirectionally.
+    pub fn set_external_usage(&mut self, lanes: usize, wired: u64, peak: u64) {
+        self.external_lanes = lanes;
+        self.external_wired = wired;
+        self.external_peak = peak;
+    }
+
+    /// Account for streamable table bytes evicted inline by a resident `TextBatch`.
+    pub fn record_internal_l1_eviction(&mut self, model_id: &str, freed_bytes: u64) {
+        if freed_bytes == 0 {
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(model_id)
+            && let SlotState::Loaded {
+                tier,
+                resident_wired,
+                resident_peak,
+                ..
+            } = &mut slot.state
+        {
+            *tier = LoadedTier::DegradedL1;
+            *resident_wired = resident_wired.saturating_sub(freed_bytes);
+            *resident_peak = resident_peak.saturating_sub(freed_bytes);
+        }
+    }
+
+    pub fn slot(&self, model_id: &str) -> Option<&ModelSlot> {
+        self.slots.get(model_id)
+    }
+
+    pub fn stats(&self) -> AdmissionStats {
+        let (model_wired, model_peak) = self.total_model_memory();
+        AdmissionStats {
+            active_lanes: self.grants.len(),
+            queued_requests: self.queued_count,
+            queued_bytes: self.queued_bytes,
+            reserved_model_wired: model_wired,
+            reserved_model_peak: model_peak,
+            reserved_lane_wired: self.reserved_lane_wired,
+            reserved_lane_peak: self.reserved_lane_peak,
+            stale_acks_dropped: self.stale_acks_dropped,
+            passive_evictions: self.passive_evictions,
+        }
+    }
+
+    pub fn snapshots(&self) -> Vec<ModelSnapshot> {
+        self.slots
+            .values()
+            .map(|slot| {
+                let (resident_wired, resident_peak, draining, measurement) = match slot.state {
+                    SlotState::Loaded {
+                        resident_wired,
+                        resident_peak,
+                        draining_for_evict,
+                        measurement,
+                        ..
+                    } => (resident_wired, resident_peak, draining_for_evict, measurement),
+                    SlotState::Loading {
+                        reserved_wired,
+                        reserved_peak,
+                        ..
+                    } => (
+                        reserved_wired,
+                        reserved_peak,
+                        false,
+                        MeasurementKind::Estimated,
+                    ),
+                    SlotState::Evicting {
+                        releasing_wired,
+                        releasing_peak,
+                        ..
+                    } => (
+                        releasing_wired,
+                        releasing_peak,
+                        true,
+                        MeasurementKind::Measured,
+                    ),
+                    _ => (0, 0, false, MeasurementKind::Estimated),
+                };
+                ModelSnapshot {
+                    id: slot.spec.id.clone(),
+                    kind: slot.spec.kind,
+                    family: slot.spec.family.clone(),
+                    state: slot.state.state_name().to_owned(),
+                    residency_tier: slot.state.residency_tier_name().to_owned(),
+                    pinned: slot.spec.pinned,
+                    draining_for_evict: draining,
+                    resident_wired_bytes: resident_wired,
+                    resident_peak_bytes: resident_peak,
+                    measurement,
+                    active_lanes: slot.active_lanes + slot.admitted_inflight,
+                    queued_requests: self.queues.get(&slot.spec.id).map_or(0, VecDeque::len),
+                    generation: slot.generation,
+                    last_used_unix_ms: slot.last_used_unix_ms,
+                    load_count: slot.load_count,
+                    evict_count: slot.evict_count,
+                    weights_digest: slot.spec.weights_digest.clone(),
+                    max_position_embeddings: slot.spec.max_position_embeddings,
+                }
+            })
+            .collect()
+    }
+
+    /// Update a model's immutable spec (for example after detecting a disk `FileRegionKey` change).
+    pub fn update_spec(&mut self, spec: Arc<ModelSpec>) {
+        if let Some(slot) = self.slots.get_mut(&spec.id) {
+            if let SlotState::FailedPermanent { weights_digest, .. } = &slot.state
+                && weights_digest != &spec.weights_digest
+            {
+                slot.state = SlotState::Cold;
+            }
+            slot.spec = spec.clone();
+        }
+        self.registry.insert_or_replace((*spec).clone());
+    }
+
+    /// Seed an already-loaded model at startup (used by single-model or preloaded harnesses).
+    pub fn mark_preloaded(
+        &mut self,
+        model_id: &str,
+        resident_wired: u64,
+        resident_peak: u64,
+        measured_load_ms: u64,
+        now_ms: u64,
+        unix_ms: u64,
+    ) -> Result<u64> {
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Model `{model_id}` is not configured"),
+            ));
+        };
+        slot.generation += 1;
+        slot.load_count += 1;
+        slot.served_since_load = 0;
+        slot.last_used_ms = now_ms;
+        slot.last_used_unix_ms = unix_ms;
+        slot.state = SlotState::Loaded {
+            generation: slot.generation,
+            tier: LoadedTier::Full,
+            draining_for_evict: false,
+            loaded_at_ms: now_ms,
+            measured_load_ms,
+            resident_wired,
+            resident_peak,
+            measurement: MeasurementKind::Measured,
+        };
+        Ok(slot.generation)
+    }
+
+    /// Static fast-fail check before queuing or evicting any warm model.
+    fn validate_request_envelope(&mut self, model_id: &str, lane_memory: Memory) -> Result<()> {
+        let Some(slot) = self.slots.get(model_id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Model `{model_id}` is not configured"),
+            ));
+        };
+        let spec = slot.spec.clone();
+        if !spec.estimate_available {
+            return Err(Fault::new(
+                "estimate_unavailable",
+                format!("Memory estimate is unavailable for model `{model_id}`"),
+            ));
+        }
+        if let SlotState::FailedPermanent {
+            weights_digest,
+            reason,
+        } = &slot.state
+            && weights_digest == &spec.weights_digest
+        {
+            return Err(Fault::new("model_too_large", reason.clone()));
+        }
+        let cap_wired = self.config.budget.metal_cap_bytes;
+        let cap_peak = self.config.budget.policy_cap_bytes;
+        // 1. Model lower bound or cold load envelope alone exceeds hardware or policy cap:
+        //    negative-cache per digest so Cold models never hang until queue_timeout.
+        let env = self.load_envelope(&spec);
+        let model_floor_wired = spec.min_wired_bytes.max(env.wired);
+        let model_floor_peak = spec.min_peak_bytes.max(env.peak);
+        if model_floor_wired > cap_wired || model_floor_peak > cap_peak {
+            let msg = format!(
+                "Model `{model_id}` load footprint exceeds configured memory budget"
+            );
+            if let Some(slot) = self.slots.get_mut(model_id) {
+                slot.state = SlotState::FailedPermanent {
+                    weights_digest: spec.weights_digest.clone(),
+                    reason: msg.clone(),
+                };
+            }
+            return Err(Fault::new("model_too_large", msg));
+        }
+        // 2. Request lane increment makes `min_model + req_lane > cap`: reject only this request
+        //    without poisoning the model slot or evicting any resident model.
+        let combined_wired = spec.min_wired_bytes.saturating_add(lane_memory.wired);
+        let combined_peak = spec.min_peak_bytes.saturating_add(lane_memory.peak);
+        if combined_wired > cap_wired || combined_peak > cap_peak {
+            return Err(Fault::new(
+                "request_too_large_for_model",
+                format!(
+                    "Request context for `{model_id}` exceeds remaining budget above model minimum"
+                ),
+            ));
+        }
+        // 3. Pinned models reserve a non-evictable floor.
+        let mut pinned_wired = 0u64;
+        let mut pinned_peak = 0u64;
+        let mut pinned_ids = Vec::new();
+        for (id, other) in &self.slots {
+            if id != model_id && other.spec.pinned {
+                pinned_wired = pinned_wired.saturating_add(other.spec.min_wired_bytes);
+                pinned_peak = pinned_peak.saturating_add(other.spec.min_peak_bytes);
+                pinned_ids.push(id.clone());
+            }
+        }
+        if pinned_wired.saturating_add(combined_wired) > cap_wired
+            || pinned_peak.saturating_add(combined_peak) > cap_peak
+        {
+            return Err(Fault::new(
+                "pinned_budget_exceeded",
+                format!(
+                    "Request for `{model_id}` cannot fit alongside pinned models: {}",
+                    pinned_ids.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enqueue a request after Phase A preparation has completed and released its permit.
+    /// Returns `(ticket_id, immediate_actions)`.
+    pub fn enqueue(
+        &mut self,
+        request: QueueRequest,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> Result<(u64, Vec<Action>)> {
+        self.validate_request_envelope(&request.model_id, request.lane_memory)?;
+        if self.queued_count >= self.config.max_queued
+            || self.queued_bytes.saturating_add(request.payload_bytes) > self.config.max_queue_bytes
+        {
+            return Err(Fault::new(
+                "queue_full",
+                "The admission queue item or byte limit has been reached",
+            ));
+        }
+        let spec = self.slots[&request.model_id].spec.clone();
+        self.next_ticket_id += 1;
+        let ticket_id = self.next_ticket_id;
+        let entry = QueueEntry {
+            ticket_id,
+            model_id: request.model_id.clone(),
+            lane_memory: request.lane_memory,
+            payload_bytes: request.payload_bytes,
+            enqueued_at_ms: request.enqueued_at_ms,
+            queue_wait_timeout_ms: spec.queue_wait_timeout_ms,
+            load_timeout_ms: spec.load_timeout_ms,
+        };
+        self.queues
+            .entry(request.model_id.clone())
+            .or_default()
+            .push_back(entry);
+        self.queued_count += 1;
+        self.queued_bytes = self.queued_bytes.saturating_add(request.payload_bytes);
+
+        // If the model was in orphan grace (>50% progress), a new arrival cancels the abort.
+        if let Some(slot) = self.slots.get_mut(&request.model_id)
+            && let SlotState::Loading {
+                orphan_grace_until_ms,
+                ..
+            } = &mut slot.state
+        {
+            *orphan_grace_until_ms = None;
+        }
+
+        let mut actions = Vec::new();
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        Ok((ticket_id, actions))
+    }
+
+    /// Cancel a queued ticket before it is admitted. Releases queue bytes immediately and
+    /// triggers orphan abort or 10s grace when the last waiter for a loading model leaves.
+    pub fn cancel_ticket(
+        &mut self,
+        ticket_id: u64,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> Vec<Action> {
+        let mut removed_model = None;
+        for (model_id, queue) in &mut self.queues {
+            if let Some(pos) = queue.iter().position(|entry| entry.ticket_id == ticket_id) {
+                let entry = queue.remove(pos).unwrap();
+                self.queued_count -= 1;
+                self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                removed_model = Some(model_id.clone());
+                break;
+            }
+        }
+        let mut actions = Vec::new();
+        if let Some(model_id) = removed_model {
+            self.check_orphan_load(&model_id, now_ms, &mut actions);
+            self.schedule(now_ms, os_available_bytes, &mut actions);
+        }
+        actions
+    }
+
+    fn check_orphan_load(&mut self, model_id: &str, now_ms: u64, actions: &mut Vec<Action>) {
+        let has_waiters = self.queues.get(model_id).is_some_and(|q| !q.is_empty());
+        if has_waiters {
+            return;
+        }
+        if self.directed_target.as_deref() == Some(model_id) {
+            self.directed_target = None;
+        }
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            return;
+        };
+        if let SlotState::Loading {
+            generation,
+            op_id,
+            progress_pct,
+            orphan_grace_until_ms,
+            from_manual_load,
+            ..
+        } = &mut slot.state
+        {
+            if *from_manual_load {
+                return;
+            }
+            if *progress_pct <= 50 {
+                let generation = *generation;
+                let op_id = *op_id;
+                slot.state = SlotState::Cold;
+                actions.push(Action::AbortLoad {
+                    model_id: model_id.to_owned(),
+                    generation,
+                    op_id,
+                });
+            } else if orphan_grace_until_ms.is_none() {
+                *orphan_grace_until_ms = Some(now_ms.saturating_add(ORPHAN_GRACE_MS));
+            }
+        }
+    }
+
+    /// Transition a granted request from Phase B inflight to active execution on device.
+    pub fn activate_grant(&mut self, grant_id: u64, now_ms: u64, unix_ms: u64) -> bool {
+        let Some(grant) = self.grants.get_mut(&grant_id) else {
+            return false;
+        };
+        if grant.active_on_device {
+            return true;
+        }
+        grant.active_on_device = true;
+        if let Some(slot) = self.slots.get_mut(&grant.model_id)
+            && slot.generation == grant.generation
+        {
+            slot.admitted_inflight = slot.admitted_inflight.saturating_sub(1);
+            slot.active_lanes += 1;
+            slot.last_used_ms = now_ms;
+            slot.last_used_unix_ms = unix_ms;
+        }
+        true
+    }
+
+    /// Non-blocking `Lease::grow` for an active lane. Tries free headroom first, then
+    /// emits synchronous L1 or asynchronous idle L2 eviction when needed, and returns
+    /// `Err(memory_pressure)` instead of blocking on other active lanes.
+    pub fn try_grow_lane(
+        &mut self,
+        grant_id: u64,
+        more: Memory,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (Result<()>, Vec<Action>) {
+        let mut actions = Vec::new();
+        if !self.grants.contains_key(&grant_id) {
+            return (
+                Err(Fault::new("device_unavailable", "Unknown lane grant")),
+                actions,
+            );
+        }
+        if self.can_allocate(more.wired, more.peak, more.peak, os_available_bytes) {
+            self.commit_lane_growth(grant_id, more);
+            return (Ok(()), actions);
+        }
+        // Trigger non-blocking L1 or idle L2 eviction so future ticks recover headroom,
+        // without blocking this lane on other active lanes.
+        let (need_w, need_p, need_os) =
+            self.shortfall(more.wired, more.peak, more.peak, os_available_bytes);
+        let owner_model = self.grants[&grant_id].model_id.clone();
+        if let Some((l1_ids, l2_ids)) =
+            self.plan_evictions(Some(&owner_model), need_w, need_p, need_os, now_ms, false)
+        {
+            self.dispatch_evictions(l1_ids, l2_ids, None, &mut actions);
+        }
+        (
+            Err(Fault::new(
+                "memory_pressure",
+                "The lane growth request exceeds current memory headroom",
+            )),
+            actions,
+        )
+    }
+
+    fn commit_lane_growth(&mut self, grant_id: u64, more: Memory) {
+        if let Some(grant) = self.grants.get_mut(&grant_id) {
+            grant.memory.wired = grant.memory.wired.saturating_add(more.wired);
+            grant.memory.peak = grant.memory.peak.saturating_add(more.peak);
+            self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(more.wired);
+            self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(more.peak);
+        }
+    }
+
+    /// Release an admitted or active grant when a request finishes or is cancelled.
+    pub fn release_grant(
+        &mut self,
+        grant_id: u64,
+        now_ms: u64,
+        unix_ms: u64,
+        os_available_bytes: u64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let Some(grant) = self.grants.remove(&grant_id) else {
+            return actions;
+        };
+        self.reserved_lane_wired = self.reserved_lane_wired.saturating_sub(grant.memory.wired);
+        self.reserved_lane_peak = self.reserved_lane_peak.saturating_sub(grant.memory.peak);
+        if let Some(slot) = self.slots.get_mut(&grant.model_id)
+            && slot.generation == grant.generation
+        {
+            if grant.active_on_device {
+                slot.active_lanes = slot.active_lanes.saturating_sub(1);
+            } else {
+                slot.admitted_inflight = slot.admitted_inflight.saturating_sub(1);
+            }
+            slot.last_used_ms = now_ms;
+            slot.last_used_unix_ms = unix_ms;
+            if slot.is_idle()
+                && let SlotState::Loaded {
+                    draining_for_evict: true,
+                    generation,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+            {
+                let target = if slot.manual_unload_drain {
+                    slot.manual_unload_drain = false;
+                    None
+                } else {
+                    self.directed_target.clone()
+                };
+                self.next_op_id += 1;
+                let op_id = self.next_op_id;
+                slot.state = SlotState::Evicting {
+                    generation,
+                    op_id,
+                    target_model: target.clone(),
+                    releasing_wired: resident_wired,
+                    releasing_peak: resident_peak,
+                };
+                actions.push(Action::EvictL2 {
+                    model_id: grant.model_id.clone(),
+                    generation,
+                    op_id,
+                    target_model: target,
+                });
+            }
+        }
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        actions
+    }
+
+    /// Progress report for an in-flight load. Drops stale `(generation, op_id)` updates.
+    pub fn on_load_progress(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        progress_pct: u8,
+    ) -> bool {
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            self.stale_acks_dropped += 1;
+            return false;
+        };
+        match &mut slot.state {
+            SlotState::Loading {
+                generation: cur_gen,
+                op_id: cur_op,
+                progress_pct: cur_pct,
+                ..
+            } if *cur_gen == generation && *cur_op == op_id => {
+                *cur_pct = progress_pct.min(100);
+                true
+            }
+            _ => {
+                self.stale_acks_dropped += 1;
+                false
+            }
+        }
+    }
+
+    /// Completion callback for a finished `LoadFlight`. Drops stale `(generation, op_id)` ACKs.
+    pub fn on_load_complete(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        measured_resident_wired: u64,
+        measured_resident_peak: u64,
+        now_ms: u64,
+        unix_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            self.stale_acks_dropped += 1;
+            return (false, actions);
+        };
+        let started_at_ms = match slot.state {
+            SlotState::Loading {
+                generation: cur_gen,
+                op_id: cur_op,
+                started_at_ms,
+                ..
+            } if cur_gen == generation && cur_op == op_id => started_at_ms,
+            _ => {
+                self.stale_acks_dropped += 1;
+                return (false, actions);
+            }
+        };
+        let measured_load_ms = now_ms.saturating_sub(started_at_ms);
+        let spec = slot.spec.clone();
+        slot.load_count += 1;
+        slot.served_since_load = 0;
+        slot.last_used_ms = now_ms;
+        slot.last_used_unix_ms = unix_ms;
+        slot.state = SlotState::Loaded {
+            generation,
+            tier: LoadedTier::Full,
+            draining_for_evict: false,
+            loaded_at_ms: now_ms,
+            measured_load_ms,
+            resident_wired: measured_resident_wired,
+            resident_peak: measured_resident_peak.max(measured_resident_wired),
+            measurement: MeasurementKind::Measured,
+        };
+        if self.directed_target.as_deref() == Some(model_id) {
+            self.directed_target = None;
+        }
+        self.registry.record_calibration(
+            &spec,
+            CalibrationEntry {
+                resident_wired_bytes: measured_resident_wired,
+                resident_peak_bytes: measured_resident_peak.max(measured_resident_wired),
+                load_peak_wired_bytes: measured_resident_wired.max(spec.load_peak_wired_bytes),
+                load_peak_bytes: measured_resident_peak.max(spec.load_peak_bytes),
+                measured_load_ms,
+            },
+        );
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        (true, actions)
+    }
+
+    /// Failure callback for a `LoadFlight`. Drops stale `(generation, op_id)` ACKs.
+    pub fn on_load_failed(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        permanent: bool,
+        reason: String,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            self.stale_acks_dropped += 1;
+            return (false, actions);
+        };
+        match slot.state {
+            SlotState::Loading {
+                generation: cur_gen,
+                op_id: cur_op,
+                ..
+            } if cur_gen == generation && cur_op == op_id => {}
+            _ => {
+                self.stale_acks_dropped += 1;
+                return (false, actions);
+            }
+        }
+        let digest = slot.spec.weights_digest.clone();
+        slot.manual_load_pending = false;
+        slot.state = if permanent {
+            SlotState::FailedPermanent {
+                weights_digest: digest,
+                reason: reason.clone(),
+            }
+        } else {
+            SlotState::FailedTransient {
+                failed_at_ms: now_ms,
+                retry_after_ms: now_ms.saturating_add(TRANSIENT_BACKOFF_MS),
+                reason: reason.clone(),
+            }
+        };
+        if self.directed_target.as_deref() == Some(model_id) {
+            self.directed_target = None;
+        }
+        let code = if permanent {
+            "model_too_large"
+        } else {
+            "device_unavailable"
+        };
+        self.reject_model_queue(model_id, code, &reason, &mut actions);
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        (true, actions)
+    }
+
+    /// Completion callback for L1 light eviction (streaming tables / cond cache).
+    pub fn on_l1_complete(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        reclaimed_bytes: u64,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            self.stale_acks_dropped += 1;
+            return (false, actions);
+        };
+        if slot.pending_l1_op != Some(op_id) {
+            self.stale_acks_dropped += 1;
+            return (false, actions);
+        }
+        match &mut slot.state {
+            SlotState::Loaded {
+                generation: cur_gen,
+                tier,
+                resident_wired,
+                resident_peak,
+                ..
+            } if *cur_gen == generation => {
+                slot.pending_l1_op = None;
+                *tier = LoadedTier::DegradedL1;
+                *resident_wired = resident_wired.saturating_sub(reclaimed_bytes);
+                *resident_peak = resident_peak.saturating_sub(reclaimed_bytes);
+            }
+            _ => {
+                self.stale_acks_dropped += 1;
+                return (false, actions);
+            }
+        }
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        (true, actions)
+    }
+
+    /// Completion callback for L2 full physical unload barrier.
+    pub fn on_evict_complete(
+        &mut self,
+        model_id: &str,
+        generation: u64,
+        op_id: u64,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> (bool, Vec<Action>) {
+        let mut actions = Vec::new();
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            self.stale_acks_dropped += 1;
+            return (false, actions);
+        };
+        let target_model = match &slot.state {
+            SlotState::Evicting {
+                generation: cur_gen,
+                op_id: cur_op,
+                target_model,
+                ..
+            } if *cur_gen == generation && *cur_op == op_id => target_model.clone(),
+            _ => {
+                self.stale_acks_dropped += 1;
+                return (false, actions);
+            }
+        };
+        slot.evict_count += 1;
+        slot.served_since_load = 0;
+        slot.pending_l1_op = None;
+        slot.manual_unload_drain = false;
+        slot.state = SlotState::Cold;
+        if let Some(target) = target_model {
+            self.directed_target = Some(target);
+        }
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        (true, actions)
+    }
+
+    /// Control-plane `POST /vf/v1/models/{id}/load`.
+    pub fn request_manual_load(
+        &mut self,
+        model_id: &str,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> Result<Vec<Action>> {
+        self.validate_request_envelope(model_id, Memory::default())?;
+        let mut actions = Vec::new();
+        let slot = self.slots.get(model_id).unwrap();
+        match slot.state {
+            SlotState::Loaded {
+                draining_for_evict: true,
+                ..
+            } => {
+                return Err(Fault::new(
+                    "model_busy",
+                    format!("Model `{model_id}` is currently draining for eviction"),
+                ));
+            }
+            SlotState::Loaded { .. } | SlotState::Loading { .. } => return Ok(actions),
+            SlotState::Evicting { .. } => {
+                return Err(Fault::new(
+                    "model_busy",
+                    format!("Model `{model_id}` is currently evicting"),
+                ));
+            }
+            SlotState::Cold | SlotState::FailedTransient { .. } => {}
+            SlotState::FailedPermanent { ref reason, .. } => {
+                return Err(Fault::new("model_too_large", reason.clone()));
+            }
+        }
+        self.try_start_load(model_id, true, now_ms, os_available_bytes, &mut actions)?;
+        Ok(actions)
+    }
+
+    /// Control-plane `POST /vf/v1/models/{id}/unload`.
+    pub fn request_manual_unload(
+        &mut self,
+        model_id: &str,
+        drain: bool,
+        now_ms: u64,
+        os_available_bytes: u64,
+    ) -> Result<Vec<Action>> {
+        let Some(slot) = self.slots.get_mut(model_id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Model `{model_id}` is not configured"),
+            ));
+        };
+        if slot.spec.pinned {
+            return Err(Fault::new(
+                "pinned_capacity",
+                format!("Model `{model_id}` is pinned and cannot be unloaded"),
+            ));
+        }
+        slot.manual_load_pending = false;
+        let mut actions = Vec::new();
+        match &mut slot.state {
+            SlotState::Cold | SlotState::Evicting { .. } | SlotState::FailedTransient { .. } => {
+                return Ok(actions);
+            }
+            SlotState::FailedPermanent { .. } => {
+                slot.state = SlotState::Cold;
+                return Ok(actions);
+            }
+            SlotState::Loading {
+                generation, op_id, ..
+            } => {
+                if !drain {
+                    return Err(Fault::new(
+                        "model_busy",
+                        format!("Model `{model_id}` is currently loading"),
+                    ));
+                }
+                let generation = *generation;
+                let op_id = *op_id;
+                slot.state = SlotState::Cold;
+                actions.push(Action::AbortLoad {
+                    model_id: model_id.to_owned(),
+                    generation,
+                    op_id,
+                });
+            }
+            SlotState::Loaded {
+                generation,
+                draining_for_evict,
+                resident_wired,
+                resident_peak,
+                ..
+            } => {
+                if slot.active_lanes > 0 || slot.admitted_inflight > 0 {
+                    if !drain {
+                        return Err(Fault::new(
+                            "model_busy",
+                            format!("Model `{model_id}` has active lanes"),
+                        ));
+                    }
+                    *draining_for_evict = true;
+                    slot.manual_unload_drain = true;
+                    actions.push(Action::TightenStallLimit {
+                        model_id: model_id.to_owned(),
+                        stall_limit_ms: self.config.max_stall_ms.min(DRAINING_STALL_CAP_MS),
+                    });
+                } else {
+                    let generation = *generation;
+                    let releasing_wired = *resident_wired;
+                    let releasing_peak = *resident_peak;
+                    self.next_op_id += 1;
+                    let op_id = self.next_op_id;
+                    slot.state = SlotState::Evicting {
+                        generation,
+                        op_id,
+                        target_model: None,
+                        releasing_wired,
+                        releasing_peak,
+                    };
+                    actions.push(Action::EvictL2 {
+                        model_id: model_id.to_owned(),
+                        generation,
+                        op_id,
+                        target_model: None,
+                    });
+                }
+            }
+        }
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        Ok(actions)
+    }
+
+    /// Periodic virtual-clock tick: timeouts, orphan grace expiry, passive OS memory
+    /// pressure unloading, idle TTL expiry, anti-starvation draining, and queue scheduling.
+    pub fn tick(
+        &mut self,
+        now_ms: u64,
+        os_available_bytes: u64,
+        memory_pressure_level: u64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.expire_timeouts(now_ms, &mut actions);
+        self.expire_orphan_loads(now_ms, &mut actions);
+        self.handle_passive_os_pressure(
+            now_ms,
+            os_available_bytes,
+            memory_pressure_level,
+            &mut actions,
+        );
+        self.expire_idle_ttls(now_ms, &mut actions);
+        self.schedule(now_ms, os_available_bytes, &mut actions);
+        actions
+    }
+
+    fn expire_timeouts(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        // Check every Loading slot (including manual loads / preloads with empty request queues).
+        let slot_ids: Vec<String> = self.slots.keys().cloned().collect();
+        for model_id in slot_ids {
+            let loading_info = match &self.slots[&model_id].state {
+                SlotState::Loading {
+                    started_at_ms,
+                    generation,
+                    op_id,
+                    ..
+                } => Some((
+                    *started_at_ms,
+                    *generation,
+                    *op_id,
+                    self.slots[&model_id].spec.load_timeout_ms,
+                )),
+                _ => None,
+            };
+            if let Some((load_started, generation, op_id, load_timeout)) = loading_info {
+                if now_ms.saturating_sub(load_started) >= load_timeout {
+                    let slot = self.slots.get_mut(&model_id).unwrap();
+                    slot.state = SlotState::Cold;
+                    slot.manual_load_pending = false;
+                    if self.directed_target.as_deref() == Some(model_id.as_str()) {
+                        self.directed_target = None;
+                    }
+                    actions.push(Action::AbortLoad {
+                        model_id: model_id.clone(),
+                        generation,
+                        op_id,
+                    });
+                    self.reject_model_queue(
+                        &model_id,
+                        "load_timeout",
+                        "Model load exceeded load_timeout_ms",
+                        actions,
+                    );
+                }
+                continue;
+            }
+            if let Some(queue) = self.queues.get_mut(&model_id) {
+                let mut i = 0;
+                while i < queue.len() {
+                    if now_ms.saturating_sub(queue[i].enqueued_at_ms) >= queue[i].queue_wait_timeout_ms {
+                        let entry = queue.remove(i).unwrap();
+                        self.queued_count -= 1;
+                        self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                        actions.push(Action::Reject {
+                            ticket_id: entry.ticket_id,
+                            code: "queue_timeout",
+                            message: "Request timed out waiting in queue".into(),
+                        });
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn expire_orphan_loads(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        let mut to_abort = Vec::new();
+        for (model_id, slot) in &self.slots {
+            if let SlotState::Loading {
+                generation,
+                op_id,
+                orphan_grace_until_ms: Some(deadline),
+                ..
+            } = slot.state
+                && now_ms >= deadline
+            {
+                to_abort.push((model_id.clone(), generation, op_id));
+            }
+        }
+        for (model_id, generation, op_id) in to_abort {
+            if let Some(slot) = self.slots.get_mut(&model_id) {
+                slot.state = SlotState::Cold;
+                actions.push(Action::AbortLoad {
+                    model_id,
+                    generation,
+                    op_id,
+                });
+            }
+        }
+    }
+
+    fn handle_passive_os_pressure(
+        &mut self,
+        now_ms: u64,
+        os_available_bytes: u64,
+        memory_pressure_level: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let deficit = self
+            .config
+            .budget
+            .os_reserve_bytes
+            .saturating_sub(os_available_bytes);
+        if deficit == 0 && memory_pressure_level <= 1 {
+            return;
+        }
+        let target_reclaim = if deficit > 0 { deficit } else { 1 };
+        let (l1_ids, l2_ids) =
+            self.plan_passive_pressure_reclaim(target_reclaim, now_ms);
+        if !l1_ids.is_empty() || !l2_ids.is_empty() {
+            self.passive_evictions += (l1_ids.len() + l2_ids.len()) as u64;
+            self.dispatch_evictions(l1_ids, l2_ids, None, actions);
+        }
+    }
+
+    fn plan_passive_pressure_reclaim(&self, need_bytes: u64, _now_ms: u64) -> (Vec<String>, Vec<String>) {
+        let mut reclaimed = 0u64;
+        let mut l1 = Vec::new();
+        let mut l1_candidates: Vec<(&String, bool, u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if let SlotState::Loaded {
+                    tier: LoadedTier::Full,
+                    ..
+                } = slot.state
+                    && slot.pending_l1_op.is_none()
+                    && slot.spec.l1_reclaimable_bytes > 0
+                {
+                    Some((id, !slot.is_idle(), slot.last_used_ms, slot.spec.l1_reclaimable_bytes))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        l1_candidates.sort_by_key(|&(_, busy, last_used, _)| (busy, last_used));
+        for (id, _, _, bytes) in l1_candidates {
+            if reclaimed >= need_bytes {
+                break;
+            }
+            l1.push(id.clone());
+            reclaimed = reclaimed.saturating_add(bytes);
+        }
+        if reclaimed >= need_bytes {
+            return (l1, Vec::new());
+        }
+        let mut l2 = Vec::new();
+        let mut l2_candidates: Vec<(&String, u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if let SlotState::Loaded { resident_peak, .. } = slot.state
+                    && slot.is_idle()
+                    && !slot.spec.pinned
+                {
+                    Some((id, slot.last_used_ms, resident_peak))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        l2_candidates.sort_by_key(|&(_, last_used, _)| last_used);
+        for (id, _, bytes) in l2_candidates {
+            if reclaimed >= need_bytes {
+                break;
+            }
+            l2.push(id.clone());
+            reclaimed = reclaimed.saturating_add(bytes);
+        }
+        (l1, l2)
+    }
+
+    fn expire_idle_ttls(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        let expired: Vec<String> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if slot.spec.idle_ttl_ms > 0
+                    && !slot.spec.pinned
+                    && slot.is_idle()
+                    && self.queues.get(id).is_none_or(VecDeque::is_empty)
+                    && matches!(slot.state, SlotState::Loaded { .. })
+                    && now_ms.saturating_sub(slot.last_used_ms) >= slot.spec.idle_ttl_ms
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.dispatch_evictions(Vec::new(), expired, None, actions);
+    }
+
+    fn unlatch_obsolete_drains(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        if self.directed_target.is_some() {
+            return;
+        }
+        let any_aged_cold = self.queues.iter().any(|(model_id, queue)| {
+            let Some(head) = queue.front() else {
+                return false;
+            };
+            let Some(slot) = self.slots.get(model_id) else {
+                return false;
+            };
+            matches!(slot.state, SlotState::Cold | SlotState::FailedTransient { .. })
+                && now_ms.saturating_sub(head.enqueued_at_ms) >= slot.spec.switch_aging_ms
+        });
+        if any_aged_cold {
+            return;
+        }
+        let restore_ms = self.config.max_stall_ms;
+        for (model_id, slot) in &mut self.slots {
+            if !slot.manual_unload_drain
+                && let SlotState::Loaded {
+                    draining_for_evict, ..
+                } = &mut slot.state
+                && *draining_for_evict
+            {
+                *draining_for_evict = false;
+                actions.push(Action::RestoreStallLimit {
+                    model_id: model_id.clone(),
+                    stall_limit_ms: restore_ms,
+                });
+            }
+        }
+    }
+
+    fn schedule(&mut self, now_ms: u64, os_available_bytes: u64, actions: &mut Vec<Action>) {
+        // 0. If the starved cold model that triggered draining cancelled, unlatch warm drains.
+        self.unlatch_obsolete_drains(now_ms, actions);
+
+        // 1. Prioritize a directed reservation target BEFORE admitting unrelated warm queues
+        //    so bystander warm models cannot hijack headroom freed by L2 eviction.
+        if let Some(target) = self.directed_target.clone() {
+            let waiting = self.queues.get(&target).is_some_and(|q| !q.is_empty());
+            let manual = self
+                .slots
+                .get(&target)
+                .is_some_and(|slot| slot.manual_load_pending);
+            if !waiting && !manual {
+                self.directed_target = None;
+                self.unlatch_obsolete_drains(now_ms, actions);
+            } else if matches!(
+                self.slots.get(&target).map(|s| &s.state),
+                Some(SlotState::Cold | SlotState::FailedTransient { .. })
+            ) {
+                let _ = self.try_start_load(
+                    &target,
+                    manual && !waiting,
+                    now_ms,
+                    os_available_bytes,
+                    actions,
+                );
+            }
+        }
+
+        // 2. Admit queued requests for already-Loaded, non-draining models.
+        //    When a directed target is still waiting to load, do not let other models grab
+        //    fresh lane headroom until the directed handoff starts loading.
+        self.admit_ready_queues(now_ms, os_available_bytes, actions);
+
+        if self.directed_target.is_some() {
+            return;
+        }
+
+        // 3. Consider Cold models with waiting requests (or pending manual load) in oldest-head order.
+        let mut waiting_cold: Vec<(u64, String, bool)> = self
+            .queues
+            .iter()
+            .filter_map(|(model_id, queue)| {
+                let head = queue.front()?;
+                let slot = self.slots.get(model_id)?;
+                match slot.state {
+                    SlotState::Cold => Some((head.enqueued_at_ms, model_id.clone(), false)),
+                    SlotState::FailedTransient { retry_after_ms, .. } if now_ms >= retry_after_ms => {
+                        Some((head.enqueued_at_ms, model_id.clone(), false))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for (model_id, slot) in &self.slots {
+            if slot.manual_load_pending
+                && !waiting_cold.iter().any(|(_, id, _)| id == model_id)
+                && matches!(slot.state, SlotState::Cold | SlotState::FailedTransient { .. })
+            {
+                waiting_cold.push((now_ms, model_id.clone(), true));
+            }
+        }
+        waiting_cold.sort_by_key(|(ts, _, _)| *ts);
+
+        for (head_enqueued_ms, model_id, is_manual) in waiting_cold {
+            if self
+                .try_start_load(&model_id, is_manual, now_ms, os_available_bytes, actions)
+                .is_ok()
+            {
+                continue;
+            }
+            // If we cannot load immediately and no eviction is already in flight, check
+            // anti-starvation aging to put eligible warm models into draining_for_evict.
+            let aging = self.slots[&model_id].spec.switch_aging_ms;
+            if !is_manual && now_ms.saturating_sub(head_enqueued_ms) >= aging {
+                self.trigger_draining_for_starved_model(&model_id, now_ms, os_available_bytes, actions);
+            }
+        }
+    }
+
+    fn admit_ready_queues(
+        &mut self,
+        now_ms: u64,
+        os_available_bytes: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let ready_models: Vec<String> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if self
+                    .directed_target
+                    .as_deref()
+                    .is_some_and(|target| target != id.as_str())
+                {
+                    return None;
+                }
+                if matches!(
+                    slot.state,
+                    SlotState::Loaded {
+                        draining_for_evict: false,
+                        ..
+                    }
+                ) && self.queues.get(id).is_some_and(|q| !q.is_empty())
+                {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for model_id in ready_models {
+            loop {
+                if self.grants.len() + self.external_lanes >= self.config.budget.max_active_lanes {
+                    break;
+                }
+                let Some(front) = self.queues.get(&model_id).and_then(VecDeque::front) else {
+                    break;
+                };
+                let lane_mem = front.lane_memory;
+                if !self.can_allocate(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes) {
+                    // Try freeing idle models if the resident model is ready but lane memory is tight.
+                    let (nw, np, nos) =
+                        self.shortfall(lane_mem.wired, lane_mem.peak, lane_mem.peak, os_available_bytes);
+                    if let Some((l1, l2)) =
+                        self.plan_evictions(Some(&model_id), nw, np, nos, now_ms, false)
+                    {
+                        self.dispatch_evictions(l1, l2, None, actions);
+                    }
+                    break;
+                }
+                let entry = self.queues.get_mut(&model_id).unwrap().pop_front().unwrap();
+                self.queued_count -= 1;
+                self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                let slot = self.slots.get_mut(&model_id).unwrap();
+                let generation = slot.generation;
+                slot.admitted_inflight += 1;
+                slot.served_since_load += 1;
+                slot.last_used_ms = now_ms;
+
+                self.next_grant_id += 1;
+                let grant_id = self.next_grant_id;
+                self.reserved_lane_wired = self.reserved_lane_wired.saturating_add(entry.lane_memory.wired);
+                self.reserved_lane_peak = self.reserved_lane_peak.saturating_add(entry.lane_memory.peak);
+                self.grants.insert(
+                    grant_id,
+                    ActiveGrant {
+                        model_id: model_id.clone(),
+                        generation,
+                        memory: entry.lane_memory,
+                        active_on_device: false,
+                    },
+                );
+                actions.push(Action::Admit(AdmittedGrant {
+                    ticket_id: entry.ticket_id,
+                    grant_id,
+                    model_id: model_id.clone(),
+                    generation,
+                    lane_memory: entry.lane_memory,
+                }));
+            }
+        }
+    }
+
+    fn load_envelope(&self, spec: &ModelSpec) -> Memory {
+        if let Some(cal) = self.registry.calibration_for(spec) {
+            Memory {
+                wired: cal.load_peak_wired_bytes.max(spec.load_peak_wired_bytes),
+                peak: cal.load_peak_bytes.max(spec.load_peak_bytes),
+            }
+        } else {
+            spec.load_peak_memory()
+        }
+    }
+
+    fn try_start_load(
+        &mut self,
+        model_id: &str,
+        from_manual_load: bool,
+        now_ms: u64,
+        os_available_bytes: u64,
+        actions: &mut Vec<Action>,
+    ) -> Result<()> {
+        let spec = self.slots[model_id].spec.clone();
+        let env = self.load_envelope(&spec);
+        if self.can_allocate(env.wired, env.peak, env.peak, os_available_bytes) {
+            self.start_load_flight(model_id, env, from_manual_load, now_ms, actions);
+            return Ok(());
+        }
+        // Only one set of evictions at a time to avoid over-eviction.
+        if self.any_evicting() {
+            return Err(Fault::new("memory_pressure", "Eviction already in progress"));
+        }
+        let (nw, np, nos) = self.shortfall(env.wired, env.peak, env.peak, os_available_bytes);
+        if let Some((l1_ids, l2_ids)) =
+            self.plan_evictions(Some(model_id), nw, np, nos, now_ms, false)
+        {
+            if from_manual_load
+                && let Some(slot) = self.slots.get_mut(model_id)
+            {
+                slot.manual_load_pending = true;
+            }
+            self.directed_target = Some(model_id.to_owned());
+            self.dispatch_evictions(l1_ids, l2_ids, Some(model_id.to_owned()), actions);
+            return Ok(());
+        }
+        Err(Fault::new(
+            "memory_pressure",
+            "Insufficient idle headroom to load model now",
+        ))
+    }
+
+    fn start_load_flight(
+        &mut self,
+        model_id: &str,
+        env: Memory,
+        from_manual_load: bool,
+        now_ms: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let slot = self.slots.get_mut(model_id).unwrap();
+        slot.manual_load_pending = false;
+        slot.generation += 1;
+        let generation = slot.generation;
+        self.next_op_id += 1;
+        let op_id = self.next_op_id;
+        slot.state = SlotState::Loading {
+            generation,
+            op_id,
+            started_at_ms: now_ms,
+            progress_pct: 0,
+            orphan_grace_until_ms: None,
+            reserved_wired: env.wired,
+            reserved_peak: env.peak,
+            from_manual_load,
+        };
+        if self.directed_target.as_deref() == Some(model_id) {
+            self.directed_target = None;
+        }
+        actions.push(Action::StartLoad {
+            model_id: model_id.to_owned(),
+            generation,
+            op_id,
+            target_wired: env.wired,
+            target_peak: env.peak,
+        });
+    }
+
+    fn trigger_draining_for_starved_model(
+        &mut self,
+        target_model: &str,
+        now_ms: u64,
+        os_available_bytes: u64,
+        actions: &mut Vec<Action>,
+    ) {
+        let spec = self.slots[target_model].spec.clone();
+        let env = self.load_envelope(&spec);
+        let (need_w, need_p, need_os) =
+            self.shortfall(env.wired, env.peak, env.peak, os_available_bytes);
+        if need_w == 0 && need_p == 0 && need_os == 0 {
+            return;
+        }
+        // Check if already draining enough memory.
+        let mut already_draining_w = 0u64;
+        let mut already_draining_p = 0u64;
+        for slot in self.slots.values() {
+            if let SlotState::Loaded {
+                draining_for_evict: true,
+                resident_wired,
+                resident_peak,
+                ..
+            } = slot.state
+            {
+                already_draining_w = already_draining_w.saturating_add(resident_wired);
+                already_draining_p = already_draining_p.saturating_add(resident_peak);
+            }
+        }
+        if already_draining_w >= need_w && already_draining_p >= need_p.max(need_os) {
+            return;
+        }
+        // Pick active non-pinned warm models that satisfied their adaptive min_residency_ms
+        // and served at least one request since loading.
+        let mut candidates: Vec<(u64, String, u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if id == target_model || slot.spec.pinned {
+                    return None;
+                }
+                if let SlotState::Loaded {
+                    draining_for_evict: false,
+                    loaded_at_ms,
+                    measured_load_ms,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+                {
+                    let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
+                    let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
+                    if now_ms.saturating_sub(loaded_at_ms) >= min_res
+                        && (slot.served_since_load > 0 || !has_waiters)
+                    {
+                        return Some((slot.last_used_ms, id.clone(), resident_wired, resident_peak));
+                    }
+                }
+                None
+            })
+            .collect();
+        candidates.sort_by_key(|(last_used, _, _, _)| *last_used);
+
+        let mut gain_w = already_draining_w;
+        let mut gain_p = already_draining_p;
+        let mut to_drain = Vec::new();
+        for (_, id, w, p) in candidates {
+            if gain_w >= need_w && gain_p >= need_p.max(need_os) {
+                break;
+            }
+            gain_w = gain_w.saturating_add(w);
+            gain_p = gain_p.saturating_add(p);
+            to_drain.push(id);
+        }
+        if gain_w < need_w || gain_p < need_p.max(need_os) {
+            return;
+        }
+        self.directed_target = Some(target_model.to_owned());
+        let stall_cap = self.config.max_stall_ms.min(DRAINING_STALL_CAP_MS);
+        for id in to_drain {
+            let slot = self.slots.get_mut(&id).unwrap();
+            let idle = slot.is_idle();
+            if let SlotState::Loaded {
+                draining_for_evict,
+                generation,
+                resident_wired,
+                resident_peak,
+                ..
+            } = &mut slot.state
+            {
+                if idle {
+                    let generation = *generation;
+                    let releasing_wired = *resident_wired;
+                    let releasing_peak = *resident_peak;
+                    self.next_op_id += 1;
+                    let op_id = self.next_op_id;
+                    slot.state = SlotState::Evicting {
+                        generation,
+                        op_id,
+                        target_model: Some(target_model.to_owned()),
+                        releasing_wired,
+                        releasing_peak,
+                    };
+                    actions.push(Action::EvictL2 {
+                        model_id: id,
+                        generation,
+                        op_id,
+                        target_model: Some(target_model.to_owned()),
+                    });
+                } else {
+                    *draining_for_evict = true;
+                    actions.push(Action::TightenStallLimit {
+                        model_id: id,
+                        stall_limit_ms: stall_cap,
+                    });
+                }
+            }
+        }
+    }
+
+    /// All-or-Nothing L1 -> L2 eviction planner with reverse redundancy pruning.
+    pub fn plan_evictions(
+        &self,
+        exclude_model: Option<&str>,
+        need_wired: u64,
+        need_peak: u64,
+        need_os: u64,
+        now_ms: u64,
+        ignore_residency: bool,
+    ) -> Option<(Vec<String>, Vec<String>)> {
+        if need_wired == 0 && need_peak == 0 && need_os == 0 {
+            return Some((Vec::new(), Vec::new()));
+        }
+        // Step 1: L1 candidates (idle first, then last_used_ms ASC).
+        let mut l1_pool: Vec<(bool, u64, String, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if exclude_model == Some(id.as_str()) {
+                    return None;
+                }
+                if let SlotState::Loaded {
+                    tier: LoadedTier::Full,
+                    ..
+                } = slot.state
+                    && slot.pending_l1_op.is_none()
+                    && slot.spec.l1_reclaimable_bytes > 0
+                {
+                    Some((!slot.is_idle(), slot.last_used_ms, id.clone(), slot.spec.l1_reclaimable_bytes))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        l1_pool.sort_by_key(|&(busy, last_used, _, _)| (busy, last_used));
+
+        let mut selected_l1 = Vec::new();
+        let mut l1_gain = 0u64;
+        for (_, _, id, bytes) in l1_pool {
+            if l1_gain >= need_wired && l1_gain >= need_peak && l1_gain >= need_os {
+                break;
+            }
+            selected_l1.push(id);
+            l1_gain = l1_gain.saturating_add(bytes);
+        }
+        if l1_gain >= need_wired && l1_gain >= need_peak && l1_gain >= need_os {
+            return Some((selected_l1, Vec::new()));
+        }
+
+        // Step 2: Idle non-pinned L2 candidates (no waiters first, then last_used_ms ASC).
+        let rem_w = need_wired.saturating_sub(l1_gain);
+        let rem_p = need_peak.saturating_sub(l1_gain);
+        let rem_os = need_os.saturating_sub(l1_gain);
+
+        let mut l2_pool: Vec<(bool, u64, String, u64, u64)> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                if exclude_model == Some(id.as_str()) || slot.spec.pinned || !slot.is_idle() {
+                    return None;
+                }
+                if let SlotState::Loaded {
+                    loaded_at_ms,
+                    measured_load_ms,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+                {
+                    let has_waiters = self.queues.get(id).is_some_and(|q| !q.is_empty());
+                    if !ignore_residency {
+                        let min_res = effective_min_residency_ms(&slot.spec, measured_load_ms);
+                        if now_ms.saturating_sub(loaded_at_ms) < min_res
+                            || (slot.served_since_load == 0 && has_waiters)
+                        {
+                            return None;
+                        }
+                    }
+                    Some((has_waiters, slot.last_used_ms, id.clone(), resident_wired, resident_peak))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        l2_pool.sort_by_key(|&(has_waiters, last_used, _, _, _)| (has_waiters, last_used));
+
+        let mut chosen: Vec<(String, u64, u64)> = Vec::new();
+        let mut sum_w = 0u64;
+        let mut sum_p = 0u64;
+        for (_, _, id, w, p) in l2_pool {
+            chosen.push((id, w, p));
+            sum_w = sum_w.saturating_add(w);
+            sum_p = sum_p.saturating_add(p);
+            if sum_w >= rem_w && sum_p >= rem_p && sum_p >= rem_os {
+                break;
+            }
+        }
+        // All-or-Nothing: if even all idle candidates cannot cover the shortfall, evict zero.
+        if sum_w < rem_w || sum_p < rem_p || sum_p < rem_os {
+            return None;
+        }
+
+        // Linear redundancy pruning: walk accumulated candidates and drop any earlier item
+        // whose removal still satisfies all three gates (wired, physical peak, OS).
+        let mut pruned = Vec::with_capacity(chosen.len());
+        let mut kept_w = sum_w;
+        let mut kept_p = sum_p;
+        for (id, w, p) in chosen {
+            let next_w = kept_w.saturating_sub(w);
+            let next_p = kept_p.saturating_sub(p);
+            if next_w >= rem_w && next_p >= rem_p && next_p >= rem_os {
+                kept_w = next_w;
+                kept_p = next_p;
+            } else {
+                pruned.push(id);
+            }
+        }
+        Some((selected_l1, pruned))
+    }
+
+    fn dispatch_evictions(
+        &mut self,
+        l1_ids: Vec<String>,
+        l2_ids: Vec<String>,
+        target_model: Option<String>,
+        actions: &mut Vec<Action>,
+    ) {
+        for id in l1_ids {
+            if let Some(slot) = self.slots.get_mut(&id)
+                && let SlotState::Loaded { generation, .. } = slot.state
+                && slot.pending_l1_op.is_none()
+            {
+                self.next_op_id += 1;
+                let op_id = self.next_op_id;
+                slot.pending_l1_op = Some(op_id);
+                actions.push(Action::EvictL1 {
+                    model_id: id,
+                    generation,
+                    op_id,
+                });
+            }
+        }
+        for id in l2_ids {
+            if let Some(slot) = self.slots.get_mut(&id)
+                && let SlotState::Loaded {
+                    generation,
+                    resident_wired,
+                    resident_peak,
+                    ..
+                } = slot.state
+            {
+                self.next_op_id += 1;
+                let op_id = self.next_op_id;
+                slot.state = SlotState::Evicting {
+                    generation,
+                    op_id,
+                    target_model: target_model.clone(),
+                    releasing_wired: resident_wired,
+                    releasing_peak: resident_peak,
+                };
+                actions.push(Action::EvictL2 {
+                    model_id: id,
+                    generation,
+                    op_id,
+                    target_model: target_model.clone(),
+                });
+            }
+        }
+    }
+
+    fn reject_model_queue(
+        &mut self,
+        model_id: &str,
+        code: &'static str,
+        message: &str,
+        actions: &mut Vec<Action>,
+    ) {
+        if let Some(queue) = self.queues.get_mut(model_id) {
+            while let Some(entry) = queue.pop_front() {
+                self.queued_count -= 1;
+                self.queued_bytes = self.queued_bytes.saturating_sub(entry.payload_bytes);
+                actions.push(Action::Reject {
+                    ticket_id: entry.ticket_id,
+                    code,
+                    message: message.to_owned(),
+                });
+            }
+        }
+    }
+
+    fn any_evicting(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| matches!(slot.state, SlotState::Evicting { .. }) || slot.pending_l1_op.is_some())
+    }
+
+    fn total_model_memory(&self) -> (u64, u64) {
+        let mut wired = 0u64;
+        let mut peak = 0u64;
+        for slot in self.slots.values() {
+            let m = slot.reserved_memory();
+            wired = wired.saturating_add(m.wired);
+            peak = peak.saturating_add(m.peak);
+        }
+        (wired, peak)
+    }
+
+    fn can_allocate(
+        &self,
+        add_wired: u64,
+        add_peak: u64,
+        add_os: u64,
+        os_available_bytes: u64,
+    ) -> bool {
+        let (model_wired, model_peak) = self.total_model_memory();
+        let proj_wired = model_wired
+            .saturating_add(self.reserved_lane_wired)
+            .saturating_add(self.external_wired)
+            .saturating_add(add_wired);
+        let proj_peak = model_peak
+            .saturating_add(self.reserved_lane_peak)
+            .saturating_add(self.external_peak)
+            .saturating_add(add_peak);
+        self.config
+            .budget
+            .check_admission(proj_wired, proj_peak, add_os, os_available_bytes)
+            .is_ok()
+    }
+
+    fn shortfall(
+        &self,
+        add_wired: u64,
+        add_peak: u64,
+        add_os: u64,
+        os_available_bytes: u64,
+    ) -> (u64, u64, u64) {
+        let (model_wired, model_peak) = self.total_model_memory();
+        let proj_wired = model_wired
+            .saturating_add(self.reserved_lane_wired)
+            .saturating_add(self.external_wired)
+            .saturating_add(add_wired);
+        let proj_peak = model_peak
+            .saturating_add(self.reserved_lane_peak)
+            .saturating_add(self.external_peak)
+            .saturating_add(add_peak);
+        let os_shortfall = self
+            .config
+            .budget
+            .os_reserve_bytes
+            .saturating_add(add_os)
+            .saturating_sub(os_available_bytes);
+        (
+            proj_wired.saturating_sub(self.config.budget.metal_cap_bytes),
+            proj_peak.saturating_sub(self.config.budget.policy_cap_bytes),
+            os_shortfall,
+        )
+    }
+}

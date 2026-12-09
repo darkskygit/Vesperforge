@@ -37,13 +37,15 @@ pub enum AcquireRoute {
 }
 
 /// Priority classes scheduled by the single-device GPU coordinator across completion fences.
-/// Strict base order: `TextDecodeTick > TextPrefillSlice > ImageBlockGroup` (with aging).
+/// Strict base order: `TextDecodeTick > TextPrefillSlice > ImageBlockGroup > ModelLoadShard`
+/// (with aging).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkClass {
     TextDecodeTick = 0,
     TextPrefillSlice = 1,
     ImageBlockGroup = 2,
+    ModelLoadShard = 3,
 }
 
 /// Dual-gate memory budget on Apple Silicon unified memory.

@@ -1,12 +1,19 @@
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::backend::{Fault, Memory, Result};
-use crate::governor::{DualGateBudget, WorkClass};
-use crate::text_api::{TextBatch, TextLane};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use vesperforge::text_engine::Device;
+
+use crate::admission::{Action, AdmissionConfig, AdmissionEngine, AdmittedGrant, QueueRequest};
+use crate::backend::{Fault, Memory, Result};
+use crate::governor::{DualGateBudget, WorkClass};
+use crate::registry::{ModelRegistry, ModelSnapshot, ModelSpec};
+use crate::text_api::{BatchEvent, TextBatch, TextLane};
+
+const DEFAULT_MODEL_KEY: &str = "__default__";
 
 pub(crate) trait Work {
     fn class(&self) -> WorkClass;
@@ -16,12 +23,61 @@ pub(crate) trait Work {
     fn advance(&mut self) -> bool;
 }
 
+/// Incremental step emitted by a model shard loader on `vf-device`.
+pub enum LoadStep {
+    /// Progress percentage in `0..=100`. Yields back to higher-priority decode ticks.
+    Progress(u8),
+    /// Load completed with the initialized device and measured resident memory.
+    Ready {
+        device: Box<dyn Device>,
+        resident_wired: u64,
+        resident_peak: u64,
+    },
+}
+
+/// Single-threaded loader executed in `WorkClass::ModelLoadShard` slices on `vf-device`.
+pub trait ShardLoader {
+    fn advance(&mut self) -> Result<LoadStep>;
+    fn abort(&mut self) {}
+}
+
+/// Factory invoked on `vf-device` to begin loading a model's weights.
+pub trait ModelLoader: Send + Sync + 'static {
+    fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>>;
+}
+
 type Factory = Box<dyn FnOnce() -> Box<dyn Work> + Send>;
 
 enum Submission {
     Work(Factory, Lease),
-    Text(Box<TextLane>, Lease),
-    DrainRetired(tokio::sync::oneshot::Sender<()>),
+    Text {
+        model_id: String,
+        lane: Box<TextLane>,
+        lease: Lease,
+    },
+    DrainRetired(oneshot::Sender<()>),
+    Enqueue {
+        request: QueueRequest,
+        reply: oneshot::Sender<Result<(u64, oneshot::Receiver<Result<AdmittedGrant>>)>>,
+    },
+    CancelTicket {
+        ticket_id: u64,
+    },
+    ActivateGrant {
+        grant_id: u64,
+    },
+    ReleaseGrant {
+        grant_id: u64,
+    },
+    ControlLoad {
+        model_id: String,
+        reply: oneshot::Sender<Result<ModelSnapshot>>,
+    },
+    ControlUnload {
+        model_id: String,
+        drain: bool,
+        reply: oneshot::Sender<Result<ModelSnapshot>>,
+    },
 }
 
 struct Entry {
@@ -39,6 +95,9 @@ struct Reserved {
     active_peak: u64,
     baseline_process_memory: Option<[u64; 2]>,
     lanes: usize,
+    multi_wired: u64,
+    multi_peak: u64,
+    multi_lanes: usize,
 }
 
 struct Shared {
@@ -48,35 +107,63 @@ struct Shared {
     reserved: Mutex<Reserved>,
     retired_leases: AtomicUsize,
     device_failed: AtomicBool,
-    pub ticks: [AtomicUsize; 3],
+    multi_model: bool,
+    snapshots: RwLock<Vec<ModelSnapshot>>,
+    pub ticks: [AtomicUsize; 4],
 }
 
 impl Shared {
     /// Reserve `memory` on top of the current reservations and `lanes` more lanes.
     fn reserve(&self, memory: Memory, lanes: usize, active: bool) -> Result<()> {
         let mut reserved = self.reserved.lock().unwrap();
-        if reserved.lanes + lanes > self.budget.max_active_lanes {
+        if reserved.lanes + reserved.multi_lanes + lanes > self.budget.max_active_lanes {
             return Err(Fault::new("lane_limit", "All execution lanes are occupied"));
         }
-        let wired = reserved.wired.checked_add(memory.wired).ok_or_else(memory_fault)?;
-        let peak = reserved.peak.checked_add(memory.peak).ok_or_else(memory_fault)?;
+        let wired = reserved
+            .wired
+            .checked_add(memory.wired)
+            .ok_or_else(memory_fault)?;
+        let peak = reserved
+            .peak
+            .checked_add(memory.peak)
+            .ok_or_else(memory_fault)?;
         // Live OS headroom already reflects active device allocations charged to this
         // process. Keep queued leases and the unspent part of active leases pending.
-        let materialized = reserved.baseline_process_memory
+        let materialized = reserved
+            .baseline_process_memory
             .filter(|_| reserved.active_peak > 0)
             .and_then(|baseline| (self.process_memory)().map(|now| (baseline, now)))
             .map_or(0, |([footprint, active], [now_footprint, now_active])| {
-                now_footprint.saturating_sub(footprint).min(now_active.saturating_sub(active))
+                now_footprint
+                    .saturating_sub(footprint)
+                    .min(now_active.saturating_sub(active))
             })
             .min(reserved.active_peak);
-        let pending_cache = reserved.resident.peak.saturating_sub(reserved.resident.wired)
+        let pending_cache = reserved
+            .resident
+            .peak
+            .saturating_sub(reserved.resident.wired)
             .saturating_sub(reserved.host_cache_allocated);
+        let total_wired = reserved
+            .resident
+            .wired
+            .checked_add(reserved.multi_wired)
+            .and_then(|n| n.checked_add(wired))
+            .ok_or_else(memory_fault)?;
+        let total_peak = reserved
+            .resident
+            .peak
+            .checked_add(reserved.multi_peak)
+            .and_then(|n| n.checked_add(peak))
+            .ok_or_else(memory_fault)?;
         self.budget
             .check_admission(
-                reserved.resident.wired.checked_add(wired).ok_or_else(memory_fault)?,
-                reserved.resident.peak.checked_add(peak).ok_or_else(memory_fault)?,
+                total_wired,
+                total_peak,
                 // Retired leases count in `materialized` and no longer in `peak`.
-                peak.saturating_sub(materialized).checked_add(pending_cache).ok_or_else(memory_fault)?,
+                peak.saturating_sub(materialized)
+                    .checked_add(pending_cache)
+                    .ok_or_else(memory_fault)?,
                 (self.available)(),
             )
             .map_err(|_| memory_fault())?;
@@ -92,7 +179,26 @@ impl Shared {
     fn set_resident(&self, bytes: u64) {
         let mut reserved = self.reserved.lock().unwrap();
         let host_cache = reserved.resident.peak.saturating_sub(reserved.resident.wired);
-        reserved.resident = Memory { wired: bytes, peak: bytes.saturating_add(host_cache) };
+        reserved.resident = Memory {
+            wired: bytes,
+            peak: bytes.saturating_add(host_cache),
+        };
+    }
+
+    fn sync_multi_model_totals(&self, stats: &crate::admission::AdmissionStats) {
+        let mut reserved = self.reserved.lock().unwrap();
+        reserved.resident = Memory {
+            wired: stats.reserved_model_wired,
+            peak: stats.reserved_model_peak,
+        };
+        reserved.multi_wired = stats.reserved_lane_wired;
+        reserved.multi_peak = stats.reserved_lane_peak;
+        reserved.multi_lanes = stats.active_lanes;
+    }
+
+    fn external_usage(&self) -> (usize, u64, u64) {
+        let reserved = self.reserved.lock().unwrap();
+        (reserved.lanes, reserved.wired, reserved.peak)
     }
 
     fn set_host_cache_memory(&self, (limit, allocated): (u64, u64)) -> bool {
@@ -124,12 +230,23 @@ pub(crate) struct Lease {
     active: bool,
     /// The lane ended and gave back its reservation. The device still keeps its state.
     retired: bool,
+    /// True when this lease is governed by multi-model `AdmissionEngine` rather than `Shared`.
+    is_multi: bool,
+    /// Present while the multi-model grant has not yet been returned to `AdmissionEngine`.
+    multi_grant: Option<(u64, mpsc::Sender<Submission>)>,
 }
 
 impl Lease {
     /// Mark a lease as eligible to use process memory once work starts.
     pub(crate) fn activate(&mut self) {
         debug_assert!(!self.active);
+        if let Some((grant_id, tx)) = &self.multi_grant {
+            let _ = tx.send(Submission::ActivateGrant {
+                grant_id: *grant_id,
+            });
+            self.active = true;
+            return;
+        }
         let mut reserved = self.shared.reserved.lock().unwrap();
         if reserved.active_peak == 0 {
             reserved.baseline_process_memory = (self.shared.process_memory)();
@@ -143,8 +260,14 @@ impl Lease {
     /// The lease still counts as active, because live headroom lacks the memory until then.
     pub(crate) fn retire(&mut self) {
         if !std::mem::replace(&mut self.retired, true) {
-            let mut reserved = self.shared.reserved.lock().unwrap();
             self.shared.retired_leases.fetch_add(1, Ordering::Release);
+            if self.is_multi {
+                if let Some((grant_id, tx)) = self.multi_grant.take() {
+                    let _ = tx.send(Submission::ReleaseGrant { grant_id });
+                }
+                return;
+            }
+            let mut reserved = self.shared.reserved.lock().unwrap();
             self.release_reservation(&mut reserved);
         }
     }
@@ -155,9 +278,26 @@ impl Lease {
         reserved.lanes -= 1;
     }
 
-    /// Reserve `more` for a lane that grows.
+    /// Multi-model grant identifier when backed by `AdmissionEngine`.
+    pub(crate) fn multi_grant_id(&self) -> Option<u64> {
+        self.multi_grant.as_ref().map(|(grant_id, _)| *grant_id)
+    }
+
+    /// Reserve `more` for a lane that grows (single-model path).
     pub(crate) fn grow(&mut self, more: Memory) -> Result<()> {
         self.shared.reserve(more, 0, self.active)?;
+        self.memory.wired += more.wired;
+        self.memory.peak += more.peak;
+        Ok(())
+    }
+
+    /// Reserve `more` through an external synchronous callback (multi-model path).
+    pub(crate) fn grow_via(
+        &mut self,
+        more: Memory,
+        reserve: impl FnOnce(Memory) -> Result<()>,
+    ) -> Result<()> {
+        reserve(more)?;
         self.memory.wired += more.wired;
         self.memory.peak += more.peak;
         Ok(())
@@ -166,15 +306,19 @@ impl Lease {
     pub(crate) fn update_host_cache_memory(&self, memory: Option<(u64, u64)>) -> bool {
         memory.is_some_and(|memory| self.shared.set_host_cache_memory(memory))
     }
-
-    /// Deduct streamable resident bytes freed by an eviction from the shared baseline.
-    pub(crate) fn release_resident(&self, bytes: u64) {
-        self.shared.release_resident(bytes);
-    }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.is_multi {
+            if let Some((grant_id, tx)) = self.multi_grant.take() {
+                let _ = tx.send(Submission::ReleaseGrant { grant_id });
+            }
+            if self.retired {
+                self.shared.retired_leases.fetch_sub(1, Ordering::Release);
+            }
+            return;
+        }
         let mut reserved = self.shared.reserved.lock().unwrap();
         if !self.retired {
             self.release_reservation(&mut reserved);
@@ -188,6 +332,7 @@ impl Drop for Lease {
 }
 
 /// How the device thread runs text lanes.
+#[derive(Clone, Copy)]
 pub struct TextOptions {
     /// A lane whose client reads no event for this long is cancelled.
     pub stall_limit: Duration,
@@ -197,6 +342,7 @@ pub struct Coordinator {
     shared: Arc<Shared>,
     tx: Option<mpsc::Sender<Submission>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    started_at: Instant,
 }
 
 impl Drop for Coordinator {
@@ -217,12 +363,19 @@ impl Coordinator {
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(budget, max_wait, available, Memory::default(), Memory::default(), || Ok(None))
+        Self::start_single(
+            budget,
+            max_wait,
+            available,
+            Memory::default(),
+            Memory::default(),
+            || Ok(None),
+        )
     }
 
-    /// Load the text model on the thread that runs requests. `startup` returns the device
-    /// that every text lane shares. Startup checks the estimated load footprint against
-    /// current headroom before loading weights, then checks the measured resident footprint.
+    /// Load a single text model on the device thread. Startup checks the estimated load
+    /// footprint against current headroom before loading weights, then checks the measured
+    /// resident footprint.
     pub fn with_text(
         budget: DualGateBudget,
         max_wait: Duration,
@@ -232,12 +385,58 @@ impl Coordinator {
         options: TextOptions,
         startup: impl FnOnce() -> Result<Box<dyn Device>> + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(budget, max_wait, available, resident, preflight, move || {
+        Self::start_single(budget, max_wait, available, resident, preflight, move || {
             startup().map(|device| Some(TextBatch::new(device, options.stall_limit)))
         })
     }
 
-    fn start(
+    /// Start the single-writer multi-model coordinator backed by `AdmissionEngine` and
+    /// sharded `WorkClass::ModelLoadShard` loading.
+    pub fn with_multi_model(
+        admission_config: AdmissionConfig,
+        max_wait: Duration,
+        available: impl Fn() -> u64 + Send + Sync + 'static,
+        options: TextOptions,
+        registry: ModelRegistry,
+        loader: Arc<dyn ModelLoader>,
+    ) -> std::io::Result<Self> {
+        let budget = admission_config.budget;
+        let engine = AdmissionEngine::new(admission_config, registry)
+            .map_err(|fault| std::io::Error::other(format!("{}: {}", fault.code, fault.message)))?;
+        let initial_snapshots = engine.snapshots();
+        let shared = Arc::new(Shared {
+            budget,
+            available: Box::new(available),
+            process_memory: vesperforge::bench_memory::live_process_memory,
+            reserved: Mutex::new(Reserved::default()),
+            retired_leases: AtomicUsize::new(0),
+            device_failed: AtomicBool::new(false),
+            multi_model: true,
+            snapshots: RwLock::new(initial_snapshots),
+            ticks: Default::default(),
+        });
+        let (tx, rx) = mpsc::channel();
+        let health = shared.clone();
+        let started_at = Instant::now();
+        let handle = std::thread::Builder::new()
+            .name("vf-device".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_multi(rx, &health, max_wait, options, started_at, engine, loader);
+                }));
+                if outcome.is_err() {
+                    health.device_failed.store(true, Ordering::Release);
+                }
+            })?;
+        Ok(Self {
+            shared,
+            tx: Some(tx),
+            handle: Some(handle),
+            started_at,
+        })
+    }
+
+    fn start_single(
         budget: DualGateBudget,
         max_wait: Duration,
         available: impl Fn() -> u64 + Send + Sync + 'static,
@@ -256,9 +455,14 @@ impl Coordinator {
             budget,
             available: Box::new(available),
             process_memory: vesperforge::bench_memory::live_process_memory,
-            reserved: Mutex::new(Reserved { resident, ..Reserved::default() }),
+            reserved: Mutex::new(Reserved {
+                resident,
+                ..Reserved::default()
+            }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            multi_model: false,
+            snapshots: RwLock::new(Vec::new()),
             ticks: Default::default(),
         });
         let (tx, rx) = mpsc::channel();
@@ -279,7 +483,9 @@ impl Coordinator {
                                     text.as_ref().map_or(0, TextBatch::streamed_table_bytes);
                                 health.release_resident(streamed);
                             }
-                            if let Some(memory) = text.as_ref().and_then(TextBatch::host_cache_memory) {
+                            if let Some(memory) =
+                                text.as_ref().and_then(TextBatch::host_cache_memory)
+                            {
                                 health.set_host_cache_memory(memory);
                             }
                             let admission = {
@@ -289,13 +495,22 @@ impl Coordinator {
                                     .peak
                                     .saturating_sub(state.resident.wired)
                                     .saturating_sub(state.host_cache_allocated);
-                                budget.check_admission(
-                                    state.resident.wired, state.resident.peak, pending_cache, (health.available)(),
-                                ).map_err(|_| memory_fault())
+                                budget
+                                    .check_admission(
+                                        state.resident.wired,
+                                        state.resident.peak,
+                                        pending_cache,
+                                        (health.available)(),
+                                    )
+                                    .map_err(|_| memory_fault())
                             };
                             let ready = admission.is_ok();
                             if started.send(admission.map(|_| ())).is_ok() && ready {
-                                run(rx, &health, max_wait, text);
+                                let mut batches = BTreeMap::new();
+                                if let Some(batch) = text {
+                                    batches.insert(DEFAULT_MODEL_KEY.to_owned(), batch);
+                                }
+                                run_single(rx, &health, max_wait, batches);
                             }
                         }
                         Err(fault) => {
@@ -311,6 +526,7 @@ impl Coordinator {
                 shared,
                 tx: Some(tx),
                 handle: Some(handle),
+                started_at: Instant::now(),
             }),
             Ok(Err(fault)) => {
                 drop(tx);
@@ -325,15 +541,34 @@ impl Coordinator {
         }
     }
 
+    pub fn is_multi_model(&self) -> bool {
+        self.shared.multi_model
+    }
+
+    pub fn model_snapshots(&self) -> Vec<ModelSnapshot> {
+        self.shared.snapshots.read().unwrap().clone()
+    }
+
+    pub fn weights_digest(&self, model_id: &str) -> Option<String> {
+        self.shared
+            .snapshots
+            .read()
+            .unwrap()
+            .iter()
+            .find(|snap| snap.id == model_id)
+            .map(|snap| snap.weights_digest.clone())
+    }
+
     pub fn active_lanes(&self) -> usize {
-        self.shared.reserved.lock().unwrap().lanes
+        let reserved = self.shared.reserved.lock().unwrap();
+        reserved.lanes + reserved.multi_lanes
     }
 
     pub fn ready(&self) -> bool {
         !self.shared.device_failed.load(Ordering::Acquire)
     }
 
-    pub fn ticks(&self) -> [usize; 3] {
+    pub fn ticks(&self) -> [usize; 4] {
         self.shared
             .ticks
             .each_ref()
@@ -342,7 +577,14 @@ impl Coordinator {
 
     fn lease(&self, memory: Memory) -> Result<Lease> {
         self.shared.reserve(memory, 1, false)?;
-        Ok(Lease { shared: self.shared.clone(), memory, active: false, retired: false })
+        Ok(Lease {
+            shared: self.shared.clone(),
+            memory,
+            active: false,
+            retired: false,
+            is_multi: false,
+            multi_grant: None,
+        })
     }
 
     pub(crate) fn submit(
@@ -354,13 +596,132 @@ impl Coordinator {
         self.send(Submission::Work(Box::new(factory), lease))
     }
 
-    /// Reserve a text lane slot and initial memory budget before reading any snapshot bytes.
+    /// Reserve a text lane slot and initial memory budget in single-model mode.
     pub(crate) fn reserve_text(&self, memory: Memory) -> Result<Lease> {
         self.lease(memory)
     }
 
-    pub(crate) fn enqueue_text(&self, lease: Lease, lane: TextLane) -> Result<()> {
-        self.send(Submission::Text(Box::new(lane), lease))
+    /// Phase B atomic multi-model admission: waits in `AdmissionEngine` queue until the
+    /// model is resident and both residency and lane memory are granted together.
+    pub(crate) async fn admit_text(
+        &self,
+        model_id: String,
+        memory: Memory,
+        payload_bytes: usize,
+        cancel: CancellationToken,
+    ) -> Result<Lease> {
+        if !self.shared.multi_model {
+            return self.reserve_text(memory);
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let enqueued_at_ms = self.started_at.elapsed().as_millis() as u64;
+        self.send(Submission::Enqueue {
+            request: QueueRequest {
+                model_id,
+                lane_memory: memory,
+                payload_bytes,
+                enqueued_at_ms,
+            },
+            reply: reply_tx,
+        })?;
+        let (ticket_id, grant_rx) = reply_rx.await.map_err(|_| device_unavailable())??;
+        let tx = self.tx.clone().ok_or_else(device_unavailable)?;
+        struct TicketGuard<'a> {
+            tx: &'a mpsc::Sender<Submission>,
+            ticket_id: u64,
+            grant_rx: Option<oneshot::Receiver<Result<AdmittedGrant>>>,
+            disarmed: bool,
+        }
+        impl Drop for TicketGuard<'_> {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                if let Some(mut rx) = self.grant_rx.take() {
+                    rx.close();
+                    if let Ok(Ok(grant)) = rx.try_recv() {
+                        let _ = self.tx.send(Submission::ReleaseGrant {
+                            grant_id: grant.grant_id,
+                        });
+                        return;
+                    }
+                }
+                let _ = self.tx.send(Submission::CancelTicket {
+                    ticket_id: self.ticket_id,
+                });
+            }
+        }
+        let mut guard = TicketGuard {
+            tx: &tx,
+            ticket_id,
+            grant_rx: Some(grant_rx),
+            disarmed: false,
+        };
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => {
+                drop(guard);
+                return Err(Fault::new("request_cancelled", "The request was cancelled"));
+            }
+            res = guard.grant_rx.as_mut().unwrap() => {
+                guard.disarmed = true;
+                res.map_err(|_| device_unavailable())??
+            }
+        };
+        drop(guard);
+        Ok(Lease {
+            shared: self.shared.clone(),
+            memory: outcome.lane_memory,
+            active: false,
+            retired: false,
+            is_multi: true,
+            multi_grant: Some((outcome.grant_id, tx)),
+        })
+    }
+
+    pub(crate) fn enqueue_text(&self, model_id: String, lease: Lease, lane: TextLane) -> Result<()> {
+        let key = if self.shared.multi_model {
+            model_id
+        } else {
+            DEFAULT_MODEL_KEY.to_owned()
+        };
+        self.send(Submission::Text {
+            model_id: key,
+            lane: Box::new(lane),
+            lease,
+        })
+    }
+
+    /// Control-plane `POST /vf/v1/models/{id}/load`.
+    pub async fn control_load(&self, model_id: String) -> Result<ModelSnapshot> {
+        if !self.shared.multi_model {
+            return Err(Fault::new(
+                "unsupported_capability",
+                "Multi-model lifecycle control requires a [models.<id>] catalog",
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Submission::ControlLoad {
+            model_id,
+            reply: tx,
+        })?;
+        rx.await.map_err(|_| device_unavailable())?
+    }
+
+    /// Control-plane `POST /vf/v1/models/{id}/unload`.
+    pub async fn control_unload(&self, model_id: String, drain: bool) -> Result<ModelSnapshot> {
+        if !self.shared.multi_model {
+            return Err(Fault::new(
+                "unsupported_capability",
+                "Multi-model lifecycle control requires a [models.<id>] catalog",
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(Submission::ControlUnload {
+            model_id,
+            drain,
+            reply: tx,
+        })?;
+        rx.await.map_err(|_| device_unavailable())?
     }
 
     /// Release retired device state before loading a snapshot when retired lanes exist.
@@ -368,30 +729,24 @@ impl Coordinator {
         if self.shared.retired_leases.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         self.send(Submission::DrainRetired(tx))?;
-        rx.await.map_err(|_| {
-            Fault::new(
-                "device_unavailable",
-                "The device coordinator is unavailable",
-            )
-        })
+        rx.await.map_err(|_| device_unavailable())
     }
 
     fn send(&self, submission: Submission) -> Result<()> {
         let Some(tx) = &self.tx else {
-            return Err(Fault::new(
-                "device_unavailable",
-                "The device coordinator is unavailable",
-            ));
+            return Err(device_unavailable());
         };
-        tx.send(submission).map_err(|_| {
-            Fault::new(
-                "device_unavailable",
-                "The device coordinator is unavailable",
-            )
-        })
+        tx.send(submission).map_err(|_| device_unavailable())
     }
+}
+
+fn device_unavailable() -> Fault {
+    Fault::new(
+        "device_unavailable",
+        "The device coordinator is unavailable",
+    )
 }
 
 fn memory_fault() -> Fault {
@@ -401,39 +756,89 @@ fn memory_fault() -> Fault {
     )
 }
 
-/// Image work runs one entry per step. All text lanes share one entry, the text batch, whose
-/// step is one scheduler tick. Cancelled work goes first, then work that waited past
-/// `max_wait`, then the lower work class.
-fn run(
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Extract the XNU memory-pressure level (`limits[2]`) from `wired_limits()`
+/// tuple `[recommended_wired, available_bytes, pressure_level, override_bytes]`.
+pub fn pressure_level_from_wired_limits(limits: [u64; 4]) -> u64 {
+    limits[2]
+}
+
+fn sample_memory_pressure_level() -> u64 {
+    vesperforge::bench_memory::wired_limits().map_or(0, pressure_level_from_wired_limits)
+}
+
+/// Select the next runnable `TextBatch` in 1:1 round-robin order after `cursor`.
+fn pick_round_robin_batch(
+    batches: &BTreeMap<String, TextBatch>,
+    cursor: &Option<String>,
+) -> Option<String> {
+    if batches.is_empty() {
+        return None;
+    }
+    if let Some(after) = cursor {
+        for (id, batch) in batches.range::<String, _>((
+            std::ops::Bound::Excluded(after),
+            std::ops::Bound::Unbounded,
+        )) {
+            if batch.runnable() {
+                return Some(id.clone());
+            }
+        }
+    }
+    for (id, batch) in batches {
+        if batch.runnable() {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+fn run_single(
     rx: mpsc::Receiver<Submission>,
     shared: &Shared,
     max_wait: Duration,
-    mut text: Option<TextBatch>,
+    mut batches: BTreeMap<String, TextBatch>,
 ) {
     let mut entries: Vec<Entry> = Vec::new();
     let mut text_since = Instant::now();
     let mut closed = false;
-    let accept = |submission, entries: &mut Vec<Entry>, text: &mut Option<TextBatch>| match submission {
-        Submission::Work(factory, lease) => entries.push(Entry {
-            work: factory(),
-            admitted: Instant::now(),
-            lease,
-        }),
-        Submission::Text(lane, lease) => match text {
-            Some(batch) => batch.join(*lane, lease),
-            None => lane.reject(Fault::new("device_unavailable", "No text model is loaded")),
-        },
-        Submission::DrainRetired(done) => {
-            if let Some(batch) = text {
-                batch.release_retired("admission");
+    let accept = |submission, entries: &mut Vec<Entry>, batches: &mut BTreeMap<String, TextBatch>| {
+        match submission {
+            Submission::Work(factory, lease) => entries.push(Entry {
+                work: factory(),
+                admitted: Instant::now(),
+                lease,
+            }),
+            Submission::Text {
+                model_id,
+                lane,
+                lease,
+            } => match batches.get_mut(&model_id) {
+                Some(batch) => {
+                    let evicted = batch.join(*lane, lease);
+                    shared.release_resident(evicted);
+                }
+                None => lane.reject(Fault::new("device_unavailable", "No text model is loaded")),
+            },
+            Submission::DrainRetired(done) => {
+                for batch in batches.values_mut() {
+                    batch.release_retired("admission");
+                }
+                let _ = done.send(());
             }
-            let _ = done.send(());
+            _ => {}
         }
     };
     loop {
         loop {
             match rx.try_recv() {
-                Ok(submission) => accept(submission, &mut entries, &mut text),
+                Ok(submission) => accept(submission, &mut entries, &mut batches),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     closed = true;
                     break;
@@ -441,31 +846,557 @@ fn run(
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
-        let text_idle = text.as_ref().is_none_or(TextBatch::idle);
+        let text_idle = batches.values().all(TextBatch::idle);
         if closed && entries.is_empty() && text_idle {
             return;
         }
         let now = Instant::now();
         let rank = |cancelled: bool, class: WorkClass, admitted: Instant| {
             let overdue = now.duration_since(admitted) >= max_wait;
-            (if cancelled { 0 } else if overdue { 1 } else { 2 + class as u8 }, admitted)
+            (
+                if cancelled {
+                    0
+                } else if overdue {
+                    1
+                } else {
+                    2 + class as u8
+                },
+                admitted,
+            )
         };
-        let next = entries
+        let runnable_batch = batches
+            .iter()
+            .find(|(_, batch)| batch.runnable())
+            .map(|(id, batch)| (id.clone(), rank(batch.cancelled(), batch.class(), text_since)));
+        let next_work = entries
             .iter()
             .enumerate()
             .filter(|(_, entry)| entry.work.runnable())
-            .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), Some(i)))
-            .chain(
-                text.as_ref()
-                    .filter(|batch| batch.runnable())
-                    .map(|batch| (rank(batch.cancelled(), batch.class(), text_since), None)),
-            )
+            .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), i))
             .min_by_key(|(rank, _)| *rank);
-        match next {
-            Some((_, Some(i))) => {
+
+        let pick_text = match (&next_work, &runnable_batch) {
+            (Some((w_rank, _)), Some((_, t_rank))) => t_rank < w_rank,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if pick_text {
+            let (id, _) = runnable_batch.unwrap();
+            let batch = batches.get_mut(&id).unwrap();
+            shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
+            batch.tick(|event| match event {
+                BatchEvent::ReleaseResident(bytes) => {
+                    shared.release_resident(bytes);
+                    Ok(())
+                }
+                BatchEvent::TryGrow { .. } => Err(memory_fault()),
+            });
+            if let Some(memory) = batch.host_cache_memory() {
+                shared.set_host_cache_memory(memory);
+            }
+            text_since = Instant::now();
+        } else if let Some((_, i)) = next_work {
+            let mut entry = entries.remove(i);
+            shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
+            for batch in batches.values_mut() {
+                batch.release_retired("work");
+            }
+            if !entry.lease.active {
+                entry.lease.activate();
+            }
+            if !entry.work.advance() {
+                entry.admitted = Instant::now();
+                entries.push(entry);
+            }
+        } else if closed {
+            return;
+        } else {
+            let message = if entries.is_empty() && text_idle {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(Duration::from_millis(2))
+            };
+            match message {
+                Ok(submission) => accept(submission, &mut entries, &mut batches),
+                Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+}
+
+struct ActiveLoadFlight {
+    model_id: String,
+    generation: u64,
+    op_id: u64,
+    loader: Box<dyn ShardLoader>,
+    admitted: Instant,
+}
+
+fn run_multi(
+    rx: mpsc::Receiver<Submission>,
+    shared: &Shared,
+    max_wait: Duration,
+    options: TextOptions,
+    started_at: Instant,
+    mut engine: AdmissionEngine,
+    model_loader: Arc<dyn ModelLoader>,
+) {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut batches: BTreeMap<String, TextBatch> = BTreeMap::new();
+    let mut loads: BTreeMap<String, ActiveLoadFlight> = BTreeMap::new();
+    let mut waiters: HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>> = HashMap::new();
+    let mut rr_cursor: Option<String> = None;
+    let mut text_since = Instant::now();
+    let mut last_pressure_poll = Instant::now();
+    let mut closed = false;
+
+    let refresh_shared = |engine: &AdmissionEngine| {
+        shared.sync_multi_model_totals(&engine.stats());
+        *shared.snapshots.write().unwrap() = engine.snapshots();
+    };
+
+    let process_actions = |actions: Vec<Action>,
+                           engine: &mut AdmissionEngine,
+                           batches: &mut BTreeMap<String, TextBatch>,
+                           loads: &mut BTreeMap<String, ActiveLoadFlight>,
+                           waiters: &mut HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>>| {
+        let mut queue = std::collections::VecDeque::from(actions);
+        while let Some(action) = queue.pop_front() {
+            match action {
+                Action::Admit(grant) => {
+                    if let Some(tx) = waiters.remove(&grant.ticket_id) {
+                        if tx.send(Ok(grant.clone())).is_err() {
+                            let now_ms = started_at.elapsed().as_millis() as u64;
+                            let follow = engine.release_grant(
+                                grant.grant_id,
+                                now_ms,
+                                unix_ms_now(),
+                                (shared.available)(),
+                            );
+                            queue.extend(follow);
+                        }
+                    }
+                }
+                Action::Reject {
+                    ticket_id,
+                    code,
+                    message,
+                } => {
+                    if let Some(tx) = waiters.remove(&ticket_id) {
+                        let _ = tx.send(Err(Fault::new(code, message)));
+                    }
+                }
+                Action::StartLoad {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    let refreshed = engine.registry_mut().refresh_if_disk_changed(&model_id);
+                    let spec = match refreshed {
+                        Ok((spec, changed)) => {
+                            if changed {
+                                engine.update_spec(spec.clone());
+                            }
+                            spec
+                        }
+                        Err(fault) => {
+                            let now_ms = started_at.elapsed().as_millis() as u64;
+                            let (_, follow) = engine.on_load_failed(
+                                &model_id,
+                                generation,
+                                op_id,
+                                false,
+                                fault.message,
+                                now_ms,
+                                (shared.available)(),
+                            );
+                            queue.extend(follow);
+                            continue;
+                        }
+                    };
+                    match model_loader.start_load(&spec) {
+                        Ok(loader) => {
+                            loads.insert(
+                                model_id.clone(),
+                                ActiveLoadFlight {
+                                    model_id,
+                                    generation,
+                                    op_id,
+                                    loader,
+                                    admitted: Instant::now(),
+                                },
+                            );
+                        }
+                        Err(fault) => {
+                            let now_ms = started_at.elapsed().as_millis() as u64;
+                            let permanent = fault.code == "model_too_large";
+                            let (_, follow) = engine.on_load_failed(
+                                &model_id,
+                                generation,
+                                op_id,
+                                permanent,
+                                fault.message,
+                                now_ms,
+                                (shared.available)(),
+                            );
+                            queue.extend(follow);
+                        }
+                    }
+                }
+                Action::AbortLoad {
+                    model_id,
+                    generation,
+                    op_id,
+                } => {
+                    if let Some(mut flight) = loads.remove(&model_id)
+                        && flight.generation == generation
+                        && flight.op_id == op_id
+                    {
+                        flight.loader.abort();
+                    }
+                }
+                Action::EvictL1 {
+                    model_id,
+                    generation,
+                    op_id,
+                } => {
+                    let reclaimed = batches
+                        .get_mut(&model_id)
+                        .map_or(0, TextBatch::evict_streamable);
+                    let now_ms = started_at.elapsed().as_millis() as u64;
+                    let (_, follow) = engine.on_l1_complete(
+                        &model_id,
+                        generation,
+                        op_id,
+                        reclaimed,
+                        now_ms,
+                        (shared.available)(),
+                    );
+                    queue.extend(follow);
+                }
+                Action::EvictL2 {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    if let Some(mut batch) = batches.remove(&model_id) {
+                        batch.release_retired("evict");
+                        debug_assert!(batch.idle());
+                        drop(batch);
+                    }
+                    let now_ms = started_at.elapsed().as_millis() as u64;
+                    let (_, follow) = engine.on_evict_complete(
+                        &model_id,
+                        generation,
+                        op_id,
+                        now_ms,
+                        (shared.available)(),
+                    );
+                    queue.extend(follow);
+                }
+                Action::TightenStallLimit {
+                    model_id,
+                    stall_limit_ms,
+                }
+                | Action::RestoreStallLimit {
+                    model_id,
+                    stall_limit_ms,
+                } => {
+                    if let Some(batch) = batches.get_mut(&model_id) {
+                        batch.set_stall_limit(Duration::from_millis(stall_limit_ms));
+                    }
+                }
+            }
+        }
+        refresh_shared(engine);
+    };
+
+    // Kick off any models marked `preload = true`.
+    let preload_ids: Vec<String> = engine
+        .registry()
+        .specs()
+        .filter(|spec| spec.preload)
+        .map(|spec| spec.id.clone())
+        .collect();
+    for id in preload_ids {
+        let now_ms = started_at.elapsed().as_millis() as u64;
+        if let Ok(actions) = engine.request_manual_load(&id, now_ms, (shared.available)()) {
+            process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+        }
+    }
+
+    let handle_submission = |submission: Submission,
+                             entries: &mut Vec<Entry>,
+                             batches: &mut BTreeMap<String, TextBatch>,
+                             loads: &mut BTreeMap<String, ActiveLoadFlight>,
+                             waiters: &mut HashMap<u64, oneshot::Sender<Result<AdmittedGrant>>>,
+                             engine: &mut AdmissionEngine| {
+        let (el, ew, ep) = shared.external_usage();
+        engine.set_external_usage(el, ew, ep);
+        let now_ms = started_at.elapsed().as_millis() as u64;
+        match submission {
+            Submission::Work(factory, lease) => entries.push(Entry {
+                work: factory(),
+                admitted: Instant::now(),
+                lease,
+            }),
+            Submission::Text {
+                model_id,
+                lane,
+                lease,
+            } => match batches.get_mut(&model_id) {
+                Some(batch) => {
+                    let evicted = batch.join(*lane, lease);
+                    if evicted > 0 {
+                        engine.record_internal_l1_eviction(&model_id, evicted);
+                        refresh_shared(engine);
+                    }
+                }
+                None => lane.reject(Fault::new("device_unavailable", "Text model is not resident")),
+            },
+            Submission::DrainRetired(done) => {
+                for batch in batches.values_mut() {
+                    batch.release_retired("admission");
+                }
+                let _ = done.send(());
+            }
+            Submission::Enqueue { request, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                match engine.enqueue(request, now_ms, (shared.available)()) {
+                    Ok((ticket_id, actions)) => {
+                        let (grant_tx, grant_rx) = oneshot::channel();
+                        waiters.insert(ticket_id, grant_tx);
+                        let sent = reply.send(Ok((ticket_id, grant_rx))).is_ok();
+                        process_actions(actions, engine, batches, loads, waiters);
+                        if !sent {
+                            waiters.remove(&ticket_id);
+                            let rollback =
+                                engine.cancel_ticket(ticket_id, now_ms, (shared.available)());
+                            process_actions(rollback, engine, batches, loads, waiters);
+                        }
+                    }
+                    Err(fault) => {
+                        let _ = reply.send(Err(fault));
+                    }
+                }
+            }
+            Submission::CancelTicket { ticket_id } => {
+                waiters.remove(&ticket_id);
+                let actions = engine.cancel_ticket(ticket_id, now_ms, (shared.available)());
+                process_actions(actions, engine, batches, loads, waiters);
+            }
+            Submission::ActivateGrant { grant_id } => {
+                engine.activate_grant(grant_id, now_ms, unix_ms_now());
+                refresh_shared(engine);
+            }
+            Submission::ReleaseGrant { grant_id } => {
+                let actions =
+                    engine.release_grant(grant_id, now_ms, unix_ms_now(), (shared.available)());
+                process_actions(actions, engine, batches, loads, waiters);
+            }
+            Submission::ControlLoad { model_id, reply } => {
+                match engine.request_manual_load(&model_id, now_ms, (shared.available)()) {
+                    Ok(actions) => {
+                        process_actions(actions, engine, batches, loads, waiters);
+                        let snap = engine
+                            .snapshots()
+                            .into_iter()
+                            .find(|s| s.id == model_id)
+                            .ok_or_else(|| Fault::new("model_not_found", "Model not found"));
+                        let _ = reply.send(snap);
+                    }
+                    Err(fault) => {
+                        let _ = reply.send(Err(fault));
+                    }
+                }
+            }
+            Submission::ControlUnload {
+                model_id,
+                drain,
+                reply,
+            } => match engine.request_manual_unload(&model_id, drain, now_ms, (shared.available)())
+            {
+                Ok(actions) => {
+                    process_actions(actions, engine, batches, loads, waiters);
+                    let snap = engine
+                        .snapshots()
+                        .into_iter()
+                        .find(|s| s.id == model_id)
+                        .ok_or_else(|| Fault::new("model_not_found", "Model not found"));
+                    let _ = reply.send(snap);
+                }
+                Err(fault) => {
+                    let _ = reply.send(Err(fault));
+                }
+            },
+        }
+    };
+
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(submission) => handle_submission(
+                    submission,
+                    &mut entries,
+                    &mut batches,
+                    &mut loads,
+                    &mut waiters,
+                    &mut engine,
+                ),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        if last_pressure_poll.elapsed() >= Duration::from_secs(1) {
+            last_pressure_poll = Instant::now();
+            let (el, ew, ep) = shared.external_usage();
+            engine.set_external_usage(el, ew, ep);
+            let now_ms = started_at.elapsed().as_millis() as u64;
+            let actions = engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
+            if !actions.is_empty() {
+                process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+            }
+        }
+        if closed {
+            for (_, mut flight) in std::mem::take(&mut loads) {
+                flight.loader.abort();
+            }
+            for batch in batches.values_mut() {
+                batch.release_retired("shutdown");
+            }
+        }
+        let text_idle = batches.values().all(TextBatch::idle);
+        if closed && entries.is_empty() && text_idle && loads.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let rank = |cancelled: bool, class: WorkClass, admitted: Instant| {
+            let overdue = now.duration_since(admitted) >= max_wait;
+            (
+                if cancelled {
+                    0
+                } else if overdue {
+                    1
+                } else {
+                    2 + class as u8
+                },
+                admitted,
+            )
+        };
+
+        let rr_batch = pick_round_robin_batch(&batches, &rr_cursor).map(|id| {
+            let batch = &batches[&id];
+            (id, rank(batch.cancelled(), batch.class(), text_since))
+        });
+        let next_work = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.work.runnable())
+            .map(|(i, entry)| (rank(entry.work.cancelled(), entry.work.class(), entry.admitted), i))
+            .min_by_key(|(rank, _)| *rank);
+        let next_load = loads
+            .iter()
+            .map(|(id, flight)| {
+                (
+                    rank(false, WorkClass::ModelLoadShard, flight.admitted),
+                    id.clone(),
+                )
+            })
+            .min_by_key(|(rank, _)| *rank);
+
+        enum Pick {
+            Text(String),
+            Work(usize),
+            Load(String),
+            Idle,
+        }
+        let mut best_rank = None;
+        let mut pick = Pick::Idle;
+        if let Some((id, r)) = rr_batch {
+            best_rank = Some(r);
+            pick = Pick::Text(id);
+        }
+        if let Some((r, i)) = next_work
+            && best_rank.is_none_or(|cur| r < cur)
+        {
+            best_rank = Some(r);
+            pick = Pick::Work(i);
+        }
+        if let Some((r, id)) = next_load
+            && best_rank.is_none_or(|cur| r < cur)
+        {
+            pick = Pick::Load(id);
+        }
+
+        match pick {
+            Pick::Text(id) => {
+                let mut batch = batches.remove(&id).unwrap();
+                shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
+                let (el, ew, ep) = shared.external_usage();
+                engine.set_external_usage(el, ew, ep);
+                batch.tick(|event| match event {
+                    BatchEvent::ReleaseResident(bytes) => {
+                        if bytes > 0 {
+                            engine.record_internal_l1_eviction(&id, bytes);
+                            refresh_shared(&engine);
+                        }
+                        Ok(())
+                    }
+                    BatchEvent::TryGrow { grant_id, more } => {
+                        let (el, ew, ep) = shared.external_usage();
+                        engine.set_external_usage(el, ew, ep);
+                        let now_ms = started_at.elapsed().as_millis() as u64;
+                        let os_avail = (shared.available)();
+                        let (res, actions) =
+                            engine.try_grow_lane(grant_id, more, now_ms, os_avail);
+                        if !actions.is_empty() {
+                            process_actions(
+                                actions,
+                                &mut engine,
+                                &mut batches,
+                                &mut loads,
+                                &mut waiters,
+                            );
+                            if res.is_err() {
+                                let (retry, more_actions) = engine.try_grow_lane(
+                                    grant_id,
+                                    more,
+                                    now_ms,
+                                    (shared.available)(),
+                                );
+                                if !more_actions.is_empty() {
+                                    process_actions(
+                                        more_actions,
+                                        &mut engine,
+                                        &mut batches,
+                                        &mut loads,
+                                        &mut waiters,
+                                    );
+                                }
+                                refresh_shared(&engine);
+                                return retry;
+                            }
+                        }
+                        refresh_shared(&engine);
+                        res
+                    }
+                });
+                batches.insert(id.clone(), batch);
+                rr_cursor = Some(id);
+                text_since = Instant::now();
+            }
+            Pick::Work(i) => {
                 let mut entry = entries.remove(i);
                 shared.ticks[entry.work.class() as usize].fetch_add(1, Ordering::Relaxed);
-                if let Some(batch) = &mut text {
+                for batch in batches.values_mut() {
                     batch.release_retired("work");
                 }
                 if !entry.lease.active {
@@ -474,26 +1405,91 @@ fn run(
                 if !entry.work.advance() {
                     entry.admitted = Instant::now();
                     entries.push(entry);
-                }
-            }
-            Some((_, None)) => {
-                let batch = text.as_mut().expect("runnable text batch");
-                shared.ticks[batch.class() as usize].fetch_add(1, Ordering::Relaxed);
-                batch.tick(|bytes| shared.release_resident(bytes));
-                if let Some(memory) = batch.host_cache_memory() {
-                    shared.set_host_cache_memory(memory);
-                }
-                text_since = Instant::now();
-            }
-            None if closed => return,
-            None => {
-                let message = if entries.is_empty() && text_idle {
-                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                 } else {
-                    rx.recv_timeout(Duration::from_millis(2))
+                    drop(entry);
+                    let (el, ew, ep) = shared.external_usage();
+                    engine.set_external_usage(el, ew, ep);
+                    let now_ms = started_at.elapsed().as_millis() as u64;
+                    let actions =
+                        engine.tick(now_ms, (shared.available)(), sample_memory_pressure_level());
+                    if !actions.is_empty() {
+                        process_actions(
+                            actions,
+                            &mut engine,
+                            &mut batches,
+                            &mut loads,
+                            &mut waiters,
+                        );
+                    }
+                }
+            }
+            Pick::Load(id) => {
+                for batch in batches.values_mut() {
+                    batch.release_retired("load");
+                }
+                let mut flight = loads.remove(&id).unwrap();
+                shared.ticks[WorkClass::ModelLoadShard as usize].fetch_add(1, Ordering::Relaxed);
+                let step = flight.loader.advance();
+                let now_ms = started_at.elapsed().as_millis() as u64;
+                match step {
+                    Ok(LoadStep::Progress(pct)) => {
+                        engine.on_load_progress(&flight.model_id, flight.generation, flight.op_id, pct);
+                        flight.admitted = Instant::now();
+                        loads.insert(id, flight);
+                        refresh_shared(&engine);
+                    }
+                    Ok(LoadStep::Ready {
+                        device,
+                        resident_wired,
+                        resident_peak,
+                    }) => {
+                        batches.insert(
+                            flight.model_id.clone(),
+                            TextBatch::new(device, options.stall_limit),
+                        );
+                        let (_, actions) = engine.on_load_complete(
+                            &flight.model_id,
+                            flight.generation,
+                            flight.op_id,
+                            resident_wired,
+                            resident_peak,
+                            now_ms,
+                            unix_ms_now(),
+                            (shared.available)(),
+                        );
+                        process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+                    }
+                    Err(fault) => {
+                        let permanent = fault.code == "model_too_large";
+                        let (_, actions) = engine.on_load_failed(
+                            &flight.model_id,
+                            flight.generation,
+                            flight.op_id,
+                            permanent,
+                            fault.message,
+                            now_ms,
+                            (shared.available)(),
+                        );
+                        process_actions(actions, &mut engine, &mut batches, &mut loads, &mut waiters);
+                    }
+                }
+            }
+            Pick::Idle if closed => return,
+            Pick::Idle => {
+                let timeout = if entries.is_empty() && text_idle && loads.is_empty() {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(2)
                 };
-                match message {
-                    Ok(submission) => accept(submission, &mut entries, &mut text),
+                match rx.recv_timeout(timeout) {
+                    Ok(submission) => handle_submission(
+                        submission,
+                        &mut entries,
+                        &mut batches,
+                        &mut loads,
+                        &mut waiters,
+                        &mut engine,
+                    ),
                     Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
@@ -519,68 +1515,130 @@ mod tests {
         // Two active lanes of 100 bytes each allocated all of it, and 60 bytes remain free.
         let shared = Arc::new(Shared {
             budget: DualGateBudget {
-                metal_cap_bytes: 1000, policy_cap_bytes: 1000,
-                os_reserve_bytes: 10, max_active_lanes: 2,
+                metal_cap_bytes: 1000,
+                policy_cap_bytes: 1000,
+                os_reserve_bytes: 10,
+                max_active_lanes: 2,
             },
             available: Box::new(|| 60),
             process_memory: || Some([200, 200]),
             reserved: Mutex::new(Reserved {
-                wired: 200, peak: 200, active_peak: 200, lanes: 2,
+                wired: 200,
+                peak: 200,
+                active_peak: 200,
+                lanes: 2,
                 baseline_process_memory: Some([0, 0]),
                 ..Reserved::default()
             }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            multi_model: false,
+            snapshots: RwLock::new(Vec::new()),
             ticks: Default::default(),
         });
-        let memory = Memory { wired: 100, peak: 100 };
-        let mut lease = Lease { shared: shared.clone(), memory, active: true, retired: false };
-        assert_eq!(shared.reserve(memory, 1, false).unwrap_err().code, "lane_limit");
+        let memory = Memory {
+            wired: 100,
+            peak: 100,
+        };
+        let mut lease = Lease {
+            shared: shared.clone(),
+            memory,
+            active: true,
+            retired: false,
+            is_multi: false,
+            multi_grant: None,
+        };
+        assert_eq!(
+            shared.reserve(memory, 1, false).unwrap_err().code,
+            "lane_limit"
+        );
         lease.retire();
         lease.retire();
         {
             let reserved = shared.reserved.lock().unwrap();
-            assert_eq!((reserved.wired, reserved.peak, reserved.active_peak, reserved.lanes), (100, 100, 200, 1));
+            assert_eq!(
+                (
+                    reserved.wired,
+                    reserved.peak,
+                    reserved.active_peak,
+                    reserved.lanes
+                ),
+                (100, 100, 200, 1)
+            );
         }
         // The ended lane's 100 bytes come back before the new lane runs: 100 + 60 - 10 fit.
-        assert_eq!(shared.reserve(Memory { wired: 151, peak: 151 }, 1, false).unwrap_err().code, "memory_pressure");
-        assert!(shared.reserve(Memory { wired: 150, peak: 150 }, 1, false).is_ok());
+        assert_eq!(
+            shared
+                .reserve(Memory { wired: 151, peak: 151 }, 1, false)
+                .unwrap_err()
+                .code,
+            "memory_pressure"
+        );
+        assert!(
+            shared
+                .reserve(Memory { wired: 150, peak: 150 }, 1, false)
+                .is_ok()
+        );
         drop(lease);
         let reserved = shared.reserved.lock().unwrap();
-        assert_eq!((reserved.wired, reserved.peak, reserved.active_peak, reserved.lanes), (250, 250, 100, 2));
+        assert_eq!(
+            (
+                reserved.wired,
+                reserved.peak,
+                reserved.active_peak,
+                reserved.lanes
+            ),
+            (250, 250, 100, 2)
+        );
     }
 
     #[test]
     fn os_gate_counts_only_unspent_and_queued_memory() {
         let shared = Shared {
             budget: DualGateBudget {
-                metal_cap_bytes: 500, policy_cap_bytes: 500,
-                os_reserve_bytes: 10, max_active_lanes: 4,
+                metal_cap_bytes: 500,
+                policy_cap_bytes: 500,
+                os_reserve_bytes: 10,
+                max_active_lanes: 4,
             },
             available: Box::new(|| 100),
             process_memory: || Some([180, 160]),
             reserved: Mutex::new(Reserved {
-                wired: 140, peak: 140, active_peak: 100, lanes: 2,
+                wired: 140,
+                peak: 140,
+                active_peak: 100,
+                lanes: 2,
                 baseline_process_memory: Some([100, 100]),
                 ..Reserved::default()
             }),
             retired_leases: AtomicUsize::new(0),
             device_failed: AtomicBool::new(false),
+            multi_model: false,
+            snapshots: RwLock::new(Vec::new()),
             ticks: Default::default(),
         };
         assert!(shared.reserve(Memory { wired: 10, peak: 10 }, 0, true).is_ok());
-        assert_eq!(shared.reserve(Memory { wired: 1, peak: 1 }, 1, false).unwrap_err().code,
-            "memory_pressure");
+        assert_eq!(
+            shared
+                .reserve(Memory { wired: 1, peak: 1 }, 1, false)
+                .unwrap_err()
+                .code,
+            "memory_pressure"
+        );
 
         // A large process footprint cannot pay for memory reserved by queued leases.
         shared.reserved.lock().unwrap().active_peak = 50;
-        assert_eq!(shared.reserve(Memory::default(), 1, false).unwrap_err().code,
-            "memory_pressure");
+        assert_eq!(
+            shared.reserve(Memory::default(), 1, false).unwrap_err().code,
+            "memory_pressure"
+        );
     }
 
     #[test]
     fn coordinator_drop_runs_device_barrier_on_device_thread_before_join_returns() {
-        use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter, WiredSlotId};
+        use vesperforge::governor::{
+            LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter, WiredSlotId,
+        };
         use vesperforge::text::{CohortPrefill, CopyStep, MtpStep, TextError};
         use vesperforge::text_engine::{Facts, Opened, Readout, SessionOpen};
 
@@ -617,11 +1675,17 @@ mod tests {
             }
             fn purge_tls_caches(&self) {
                 let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
-                self.events.lock().unwrap().push(format!("purge_tls@{name}"));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("purge_tls@{name}"));
             }
             fn sync_all_streams(&self) -> std::result::Result<(), String> {
                 let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
-                self.events.lock().unwrap().push(format!("sync_all@{name}"));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("sync_all@{name}"));
                 Ok(())
             }
             fn clear_cache(&self) -> std::result::Result<(), String> {
@@ -654,38 +1718,76 @@ mod tests {
                 unreachable!()
             }
             fn close(&mut self, _: usize) {}
-            fn retire(&mut self, _: usize) -> bool { false }
-            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+            fn retire(&mut self, _: usize) -> bool {
+                false
+            }
+            fn set_context_limit(
+                &mut self,
+                _: usize,
+                _: usize,
+            ) -> std::result::Result<(), TextError> {
                 Ok(())
             }
-            fn facts(&self, _: usize) -> Facts { unreachable!() }
-            fn batch_mtp(&self) -> bool { false }
-            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+            fn facts(&self, _: usize) -> Facts {
                 unreachable!()
             }
-            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+            fn batch_mtp(&self) -> bool {
+                false
+            }
+            fn prefill(
+                &mut self,
+                _: usize,
+                _: &Readout,
+            ) -> std::result::Result<Option<u32>, TextError> {
+                unreachable!()
+            }
+            fn prefill_cohort(
+                &mut self,
+                _: &[usize],
+            ) -> Vec<std::result::Result<CohortPrefill, TextError>> {
                 unreachable!()
             }
             fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
                 unreachable!()
             }
-            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+            fn decode_one(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: &Readout,
+            ) -> std::result::Result<u32, TextError> {
                 unreachable!()
             }
             fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
                 unreachable!()
             }
-            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+            fn mtp_verify(
+                &mut self,
+                _: &[(usize, u32, u32, usize)],
+            ) -> Vec<std::result::Result<MtpStep, TextError>> {
                 unreachable!()
             }
-            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+            fn copy_step(
+                &mut self,
+                _: usize,
+                _: u32,
+                _: usize,
+            ) -> std::result::Result<CopyStep, TextError> {
                 unreachable!()
             }
-            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+            fn capture(
+                &mut self,
+                _: usize,
+                _: bool,
+            ) -> std::result::Result<Option<[u8; 32]>, TextError> {
                 Ok(None)
             }
-            fn evict(&mut self) -> u64 { 0 }
-            fn now(&self) -> Duration { Duration::ZERO }
+            fn evict(&mut self) -> u64 {
+                0
+            }
+            fn now(&self) -> Duration {
+                Duration::ZERO
+            }
         }
 
         const GIB: u64 = 1_u64 << 30;
@@ -715,7 +1817,9 @@ mod tests {
             || 64 * GIB,
             Memory::default(),
             Memory::default(),
-            TextOptions { stall_limit: Duration::from_secs(5) },
+            TextOptions {
+                stall_limit: Duration::from_secs(5),
+            },
             move || {
                 Ok(Box::new(DroppingDevice {
                     arbiter: dev_arbiter,

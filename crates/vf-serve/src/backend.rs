@@ -32,7 +32,7 @@ impl Fault {
 
 pub type Result<T> = std::result::Result<T, Fault>;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Memory {
     pub wired: u64,
     pub peak: u64,
@@ -181,6 +181,20 @@ pub struct PreparedText {
 pub trait TextEngineBackend: Send + Sync + 'static {
     fn models(&self) -> Vec<Model>;
     fn prepare(&self, request: TextRequest) -> Result<PreparedText>;
+    /// Bind resident-generation device layout, precision plan, MTP eligibility, and
+    /// snapshot metadata during Phase C after the model is guaranteed to be loaded.
+    fn finalize_loaded(
+        &self,
+        _model_id: &str,
+        _scope: &ContextScope,
+        _context_store: &dyn ContextStoreBackend,
+        _prepared: &mut PreparedText,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn weights_digest(&self, _model_id: &str) -> Option<String> {
+        None
+    }
 }
 
 pub trait ImageEngineBackend: Send + Sync + 'static {

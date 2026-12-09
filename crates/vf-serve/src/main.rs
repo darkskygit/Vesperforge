@@ -1,15 +1,17 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use vf_serve::{
     App,
+    admission::AdmissionConfig,
     backend::{Fault, ImageEngineBackend, TextEngineBackend},
     config::Config,
     coordinator::Coordinator,
     governor::DualGateBudget,
     native::{
-        NativeImages, NativeText, NoImages, NoText, host_available_bytes, host_total_bytes,
-        open_context_store,
+        NativeImages, NativeMultiText, NativeText, NoImages, NoText, host_available_bytes,
+        host_total_bytes, open_context_store,
     },
+    registry::{ModelKind, ModelRegistry},
 };
 
 #[tokio::main]
@@ -43,17 +45,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     config.validate(token.as_deref()).map_err(fault)?;
+    let mut registry = ModelRegistry::from_config(&config).map_err(fault)?;
+
     let context_store = open_context_store(
         config.context_store_dir.as_deref(),
         config.ephemeral_cold_encrypted,
     )
     .map_err(fault)?;
+
+    let mut image_model = None;
+    let mut upscale_models = BTreeMap::new();
+    let mut text_models = BTreeMap::new();
+    let initial_specs: Vec<_> = registry.specs().cloned().collect();
+    for spec in initial_specs {
+        let entry = &config.models[&spec.id];
+        match spec.kind {
+            ModelKind::Text => {
+                let text_cfg = entry.to_text_model_config(&spec.id).map_err(fault)?;
+                let loaded = NativeText::load_with_limits(
+                    text_cfg,
+                    Some(budget.policy_cap_bytes),
+                    Some(budget.metal_cap_bytes),
+                    config.max_active_lanes,
+                )
+                .map_err(fault)?;
+                // Backfill family-accurate preflight estimates and streamable table bytes
+                // into the registry before static pinned/preload budget validation.
+                let full = loaded.resident_memory();
+                let min = loaded.minimum_resident_memory();
+                let load_peak = loaded.startup_preflight_memory();
+                let mut updated = (*spec).clone();
+                updated.max_position_embeddings = loaded.max_position_embeddings();
+                updated.full_wired_bytes = full.wired;
+                updated.full_peak_bytes = full.peak;
+                updated.min_wired_bytes = min.wired;
+                updated.min_peak_bytes = min.peak;
+                updated.load_peak_wired_bytes = load_peak.wired.max(full.wired);
+                updated.load_peak_bytes = load_peak.peak.max(full.peak);
+                updated.l1_reclaimable_bytes = loaded.streamable_table_bytes();
+                updated.lane_base_bytes = loaded.lane_base_bytes();
+                updated.lane_bytes_per_token = loaded.lane_bytes_per_token();
+                registry.insert_or_replace(updated);
+                text_models.insert(spec.id.clone(), Arc::new(loaded));
+            }
+            ModelKind::Image => {
+                if image_model.is_none() {
+                    image_model = Some(entry.to_image_model_config(&spec.id).map_err(fault)?);
+                }
+            }
+            ModelKind::Upscale => {
+                upscale_models.insert(spec.id.clone(), spec.path.clone());
+            }
+        }
+    }
+    registry.validate_static_budgets(&budget).map_err(fault)?;
+
     let images: Arc<dyn ImageEngineBackend> =
-        if config.image_model.is_some() || !config.upscale_models.is_empty() {
-            Arc::new(
-                NativeImages::load(config.image_model.clone(), config.upscale_models.clone())
-                    .map_err(fault)?,
-            )
+        if image_model.is_some() || !upscale_models.is_empty() {
+            Arc::new(NativeImages::load(image_model, upscale_models).map_err(fault)?)
         } else {
             Arc::new(NoImages)
         };
@@ -62,39 +111,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     arbiter
         .configure(config.metal_cap_bytes, config.mlx_cache_limit_bytes)
         .map_err(std::io::Error::other)?;
-    let (text, device): (Arc<dyn TextEngineBackend>, _) = match config.text_model.clone() {
-        Some(model) => {
-            let wired = config.metal_cap_bytes;
-            let cache = config.mlx_cache_limit_bytes;
-            let lanes = config.max_active_lanes;
-            let text = Arc::new(
-                NativeText::load_with_limits(
-                    model,
-                    Some(budget.policy_cap_bytes),
-                    Some(budget.metal_cap_bytes),
-                    lanes,
-                )
-                .map_err(fault)?,
-            );
-            let init = text.clone();
-            let device = Coordinator::with_text(
-                budget,
-                wait,
-                host_available_bytes,
-                text.resident_memory(),
-                text.startup_preflight_memory(),
-                config.text_options(),
-                move || init.start_device(wired, cache, lanes),
-            )?;
-            (text, device)
-        }
-        None => (Arc::new(NoText), Coordinator::new(budget, wait, host_available_bytes)?),
+
+    let shared_registry = Arc::new(registry.clone());
+    let (text, device): (Arc<dyn TextEngineBackend>, _) = if !text_models.is_empty() {
+        let multi = Arc::new(NativeMultiText::new(
+            text_models,
+            config.metal_cap_bytes,
+            config.mlx_cache_limit_bytes,
+            config.max_active_lanes,
+        ));
+        let admission_cfg = AdmissionConfig {
+            budget,
+            max_queued: config.max_queued,
+            max_queue_bytes: config.max_queue_bytes,
+            max_stall_ms: config.max_stall_seconds.saturating_mul(1000),
+        };
+        let device = Coordinator::with_multi_model(
+            admission_cfg,
+            wait,
+            host_available_bytes,
+            config.text_options(),
+            registry,
+            multi.clone(),
+        )?;
+        (multi, device)
+    } else {
+        (
+            Arc::new(NoText),
+            Coordinator::new(budget, wait, host_available_bytes)?,
+        )
     };
+
     let listen = config.listen;
     let drain = Duration::from_secs(config.drain_seconds);
-    let app = App::with_context(config, token.as_deref(), text, images, device, context_store)
-        .await
-        .map_err(fault)?;
+    let app = App::with_context_and_registry(
+        config,
+        token.as_deref(),
+        text,
+        images,
+        device,
+        context_store,
+        Some(shared_registry),
+    )
+    .await
+    .map_err(fault)?;
     let outcome: std::result::Result<(), Box<dyn std::error::Error>> = async {
         let maintenance = {
             let app = app.clone();
@@ -103,7 +163,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         eprintln!("Listening on {}", listener.local_addr()?);
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut interrupt =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let server = axum::serve(listener, app.router()).with_graceful_shutdown(async {
             let _ = stop_rx.await;

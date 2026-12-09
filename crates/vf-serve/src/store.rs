@@ -20,6 +20,8 @@ pub struct Store(mpsc::Sender<Command>);
 pub(crate) struct StoredTurn {
     pub model: String,
     pub parent: Option<String>,
+    #[serde(default)]
+    pub weights_digest: Option<String>,
     pub turn: Turn,
 }
 
@@ -111,7 +113,8 @@ impl Store {
                     PRAGMA synchronous=NORMAL;
                     PRAGMA foreign_keys=ON;
                     CREATE TABLE IF NOT EXISTS responses(
-                        id TEXT PRIMARY KEY, replay BLOB NOT NULL, expires INTEGER NOT NULL
+                        id TEXT PRIMARY KEY, replay BLOB NOT NULL, expires INTEGER NOT NULL,
+                        weights_digest TEXT
                     );
                     CREATE INDEX IF NOT EXISTS responses_expiry ON responses(expires);
                     CREATE TABLE IF NOT EXISTS image_jobs(
@@ -128,6 +131,23 @@ impl Store {
                 ",
                     )
                     .map_err(storage)?;
+                    let has_digest = db
+                        .prepare("PRAGMA table_info(responses)")
+                        .and_then(|mut stmt| {
+                            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                            let mut found = false;
+                            for col in rows {
+                                if col? == "weights_digest" {
+                                    found = true;
+                                }
+                            }
+                            Ok(found)
+                        })
+                        .map_err(storage)?;
+                    if !has_digest {
+                        db.execute("ALTER TABLE responses ADD COLUMN weights_digest TEXT", [])
+                            .map_err(storage)?;
+                    }
                     Ok((db, owner))
                 };
                 match init() {
@@ -200,9 +220,10 @@ impl Store {
                 )
                 .map_err(storage)?;
             }
+            let digest = turn.weights_digest.clone();
             tx.execute(
-                "INSERT INTO responses VALUES (?1,?2,?3)",
-                params![id, data, deadline],
+                "INSERT INTO responses(id, replay, expires, weights_digest) VALUES (?1,?2,?3,?4)",
+                params![id, data, deadline, digest],
             )
             .map_err(storage)?;
             tx.commit().map_err(storage)
@@ -210,18 +231,26 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn chain(&self, id: String, model: String, bytes: usize) -> Result<Vec<Turn>> {
+    pub(crate) async fn chain(
+        &self,
+        id: String,
+        model: String,
+        expected_weights_digest: Option<String>,
+        bytes: usize,
+    ) -> Result<Vec<Turn>> {
         self.call(move |db| {
             let at = now();
             let mut next = Some(id);
             let mut turns = Vec::new();
             let mut remaining = bytes;
             let mut query = db
-                .prepare_cached("SELECT replay FROM responses WHERE id=?1 AND expires>?2")
+                .prepare_cached(
+                    "SELECT replay, weights_digest FROM responses WHERE id=?1 AND expires>?2",
+                )
                 .map_err(storage)?;
             while let Some(id) = next {
-                let data: Vec<u8> = query
-                    .query_row(params![id, at], |r| r.get(0))
+                let (data, col_digest): (Vec<u8>, Option<String>) = query
+                    .query_row(params![id, at], |r| Ok((r.get(0)?, r.get(1)?)))
                     .optional()
                     .map_err(storage)?
                     .ok_or_else(parent_missing)?;
@@ -233,6 +262,16 @@ impl Store {
                     return Err(Fault::new(
                         "invalid_request",
                         "The parent uses a different model",
+                    ));
+                }
+                let stored_digest = col_digest.or(row.weights_digest);
+                if let (Some(expected), Some(actual)) =
+                    (expected_weights_digest.as_deref(), stored_digest.as_deref())
+                    && expected != actual
+                {
+                    return Err(Fault::new(
+                        "invalid_request",
+                        "The parent response belongs to a different checkpoint digest",
                     ));
                 }
                 next = row.parent;

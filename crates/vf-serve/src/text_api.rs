@@ -220,6 +220,11 @@ pub(crate) struct TextBatch {
     stall_limit: Duration,
 }
 
+pub(crate) enum BatchEvent {
+    ReleaseResident(u64),
+    TryGrow { grant_id: u64, more: Memory },
+}
+
 impl TextBatch {
     pub(crate) fn new(device: Box<dyn Device>, stall_limit: Duration) -> Self {
         Self {
@@ -247,12 +252,20 @@ impl TextBatch {
         self.hosts.is_empty() && self.retained_leases.is_empty()
     }
 
-    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) {
+    pub(crate) fn set_stall_limit(&mut self, limit: Duration) {
+        self.stall_limit = limit;
+    }
+
+    pub(crate) fn evict_streamable(&mut self) -> u64 {
+        self.engine.evict()
+    }
+
+    pub(crate) fn join(&mut self, lane: TextLane, mut lease: Lease) -> u64 {
         let TextLane { prepared: PreparedText { lane, budget, run }, reserved, mut link } = lane;
         lease.activate();
         let outcome = self.engine.admit(lane);
         self.drop_retired_leases();
-        lease.release_resident(self.engine.take_evicted_table_bytes());
+        let evicted = self.engine.take_evicted_table_bytes();
         match outcome {
             Ok((id, opened)) => {
                 let host = Host {
@@ -271,6 +284,7 @@ impl TextBatch {
             }
             Err(error) => link.finish(failed(text_fault(error))),
         }
+        evicted
     }
 
     pub(crate) fn class(&self) -> WorkClass {
@@ -291,13 +305,15 @@ impl TextBatch {
             })
     }
 
-    pub(crate) fn tick(&mut self, release_resident: impl FnOnce(u64)) {
+    pub(crate) fn tick(&mut self, mut on_event: impl FnMut(BatchEvent) -> Result<()>) {
         let ids: Vec<LaneId> = self.hosts.keys().copied().collect();
         for id in ids {
-            self.boundary(id);
+            self.boundary(id, &mut on_event);
         }
         let events = self.engine.tick();
-        release_resident(self.engine.take_evicted_table_bytes());
+        let _ = on_event(BatchEvent::ReleaseResident(
+            self.engine.take_evicted_table_bytes(),
+        ));
         for event in events {
             match event {
                 text_engine::Event::Started { lane, token } => {
@@ -356,7 +372,7 @@ impl TextBatch {
     }
 
     /// Work on one lane between ticks.
-    fn boundary(&mut self, id: LaneId) {
+    fn boundary(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent) -> Result<()>) {
         let host = self.hosts.get_mut(&id).expect("lane host");
         if host.link.cancelled() {
             let terminal = host.run.interrupt();
@@ -377,7 +393,7 @@ impl TextBatch {
             return self.end(id, failed(Fault::new("client_stalled", "The client stopped reading events")));
         }
         self.engine.set_stalled(id, stalled);
-        if let Err(fault) = self.grow(id) {
+        if let Err(fault) = self.grow(id, on_event) {
             let host = self.hosts.get_mut(&id).expect("lane host");
             let step = if fault.code == "memory_pressure" {
                 host.run.finish_on_memory_pressure(fault)
@@ -391,7 +407,7 @@ impl TextBatch {
     /// Reserve the next step of memory before the lane outgrows its lease. A full budget
     /// first frees the state of lanes that ended, then streamable resident tables, and then
     /// ends the lane.
-    fn grow(&mut self, id: LaneId) -> Result<()> {
+    fn grow(&mut self, id: LaneId, on_event: &mut impl FnMut(BatchEvent) -> Result<()>) -> Result<()> {
         let Some(tokens) = self.engine.tokens(id) else { return Ok(()) };
         let host = self.hosts.get_mut(&id).expect("lane host");
         // A verified MTP pair commits two tokens in one tick. Copy rows past the pair take only
@@ -409,11 +425,21 @@ impl TextBatch {
             wired: projected.wired - current.wired,
             peak: projected.peak - current.peak,
         };
-        let mut grown = host.lease.grow(more);
+        let mut grown = if let Some(grant_id) = host.lease.multi_grant_id() {
+            host.lease
+                .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))
+        } else {
+            host.lease.grow(more)
+        };
         if grown.is_err() && self.engine.holds_retired() {
             self.engine.release_retired("memory");
             self.retired_leases.clear();
-            grown = host.lease.grow(more);
+            grown = if let Some(grant_id) = host.lease.multi_grant_id() {
+                host.lease
+                    .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))
+            } else {
+                host.lease.grow(more)
+            };
         }
         if let Err(err) = grown {
             let freed = self.engine.evict();
@@ -421,8 +447,15 @@ impl TextBatch {
             if freed == 0 && !released_host {
                 return Err(err);
             }
-            host.lease.release_resident(freed);
-            host.lease.grow(more)?;
+            if freed > 0 {
+                let _ = on_event(BatchEvent::ReleaseResident(freed));
+            }
+            if let Some(grant_id) = host.lease.multi_grant_id() {
+                host.lease
+                    .grow_via(more, |m| on_event(BatchEvent::TryGrow { grant_id, more: m }))?;
+            } else {
+                host.lease.grow(more)?;
+            }
         }
         self.engine.set_context_limit(id, reserve as usize).map_err(text_fault)?;
         self.hosts.get_mut(&id).expect("lane host").reserved = reserve;
@@ -540,6 +573,7 @@ fn failed(fault: Fault) -> SemanticEvent {
 pub(crate) struct Ephemeral {
     pub id: String,
     model: String,
+    weights_digest: Option<String>,
     stored_parent: Option<String>,
     turns: Vec<Turn>,
     bytes: usize,
@@ -549,6 +583,7 @@ pub(crate) struct Execution {
     app: Arc<App>,
     request: Create,
     pub id: String,
+    weights_digest: Option<String>,
     input: Value,
     events: mpsc::Receiver<Credited>,
     terminal: oneshot::Receiver<SemanticEvent>,
@@ -566,22 +601,56 @@ pub(crate) async fn start(
     socket_scope: Option<Arc<crate::EphemeralScope>>,
 ) -> Result<Execution> {
     let guard = CancelOnDrop(token.clone());
-    let admission = app
-        .preparations
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?;
-    let Some(model) = app
+    // Phase A: acquire a short-lived preparation permit asynchronously so requests wait
+    // instead of failing early, then release it before Phase B model loading/queueing.
+    let admission = if app.device.is_multi_model() {
+        tokio::select! {
+            _ = token.cancelled() => {
+                return Err(Fault::new("request_cancelled", "The request was cancelled"));
+            }
+            permit = app.preparations.clone().acquire_owned() => {
+                permit.map_err(|_| Fault::new("device_unavailable", "The server is draining"))?
+            }
+        }
+    } else {
+        app.preparations
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?
+    };
+    let model = match app
         .text
         .models()
         .into_iter()
         .find(|m| m.id == request.model)
-    else {
-        return Err(Fault::new(
-            "model_not_found",
-            "The text model is unavailable",
-        ));
+    {
+        Some(model) => model,
+        None => {
+            if let Some(snap) = app
+                .device
+                .model_snapshots()
+                .into_iter()
+                .find(|s| s.id == request.model)
+            {
+                return Err(Fault::new(
+                    "model_kind_mismatch",
+                    format!(
+                        "Model `{}` has kind `{}` and cannot serve text requests",
+                        snap.id,
+                        snap.kind.as_str()
+                    ),
+                ));
+            }
+            return Err(Fault::new(
+                "model_not_found",
+                "The text model is unavailable",
+            ));
+        }
     };
+    let weights_digest = app
+        .device
+        .weights_digest(&model.id)
+        .or_else(|| app.text.weights_digest(&model.id));
     if !request.input.is_string() && !request.input.is_array() {
         return Err(invalid("input must be text or a list of items"));
     }
@@ -613,6 +682,14 @@ pub(crate) async fn start(
             if e.model != model.id {
                 return Err(invalid("The parent uses a different model"));
             }
+            if let (Some(expected), Some(actual)) =
+                (weights_digest.as_deref(), e.weights_digest.as_deref())
+                && expected != actual
+            {
+                return Err(invalid(
+                    "The parent response belongs to a different checkpoint digest",
+                ));
+            }
             if request.store {
                 return Err(invalid("A temporary parent requires store:false"));
             }
@@ -631,7 +708,9 @@ pub(crate) async fn start(
         .and_then(|n| n.checked_sub(input_bytes))
         .ok_or_else(history_limit)?;
     let mut history = if let Some(parent) = durable_parent {
-        app.store.chain(parent, model.id.clone(), available).await?
+        app.store
+            .chain(parent, model.id.clone(), weights_digest.clone(), available)
+            .await?
     } else {
         Vec::new()
     };
@@ -647,10 +726,12 @@ pub(crate) async fn start(
     let id = crate::id("resp");
     let scope = (!request.store)
         .then(|| socket_scope.unwrap_or_else(|| Arc::new(crate::EphemeralScope::new(&app))));
+    let model_id = model.id.clone();
+    let ctx_scope = scope
+        .as_ref()
+        .map_or(ContextScope::Durable, |scope| scope.1.clone());
     let core_request = TextRequest {
-        scope: scope
-            .as_ref()
-            .map_or(ContextScope::Durable, |scope| scope.1.clone()),
+        scope: ctx_scope.clone(),
         context_store: app.context_store.clone(),
         id: id.clone(),
         model,
@@ -671,6 +752,7 @@ pub(crate) async fn start(
     })
     .await
     .map_err(|_| Fault::internal())??;
+    // Phase A preparation permit is now released before Phase B queueing or model loading.
     if token.is_cancelled() {
         return Err(Fault::new("request_cancelled", "The request was cancelled"));
     }
@@ -683,8 +765,38 @@ pub(crate) async fn start(
         .memory(reserved)
         .ok_or_else(|| Fault::new("memory_pressure", "The memory projection is too large"))?;
     prepared.lane.open.context = Some(reserved as usize);
-    // Acquire the lane and memory lease before reading any snapshot payload from disk.
-    let lease = app.device.reserve_text(memory)?;
+    let payload_bytes = history_bytes.saturating_add(input_bytes);
+    // Phase B: atomic residency + lane memory grant before reading any snapshot payload.
+    let lease = app
+        .device
+        .admit_text(model_id.clone(), memory, payload_bytes, token.clone())
+        .await?;
+    let active_digest = app
+        .device
+        .weights_digest(&model_id)
+        .or_else(|| weights_digest.clone());
+    // Re-check weights_digest after Phase B load to close the Cold -> Loaded TOCTOU window
+    // when on-disk weights were swapped before this request loaded the model.
+    if request.previous_response_id.is_some()
+        && let Some(active) = active_digest.as_deref()
+        && weights_digest.as_deref() != Some(active)
+    {
+        drop(lease);
+        return Err(invalid(
+            "The parent response belongs to a different checkpoint digest",
+        ));
+    }
+    // Phase C: bind resident-generation layout, plan, MTP, and snapshot probe before reading .seg.
+    if let Err(fault) = app.text.finalize_loaded(
+        &model_id,
+        &ctx_scope,
+        app.context_store.as_ref(),
+        &mut prepared,
+    ) {
+        drop(lease);
+        return Err(fault);
+    }
+    // Phase C: deferred snapshot read after holding both residency and lane grants.
     if prepared
         .lane
         .open
@@ -715,6 +827,7 @@ pub(crate) async fn start(
         return Err(Fault::new("request_cancelled", "The request was cancelled"));
     }
     app.device.enqueue_text(
+        model_id,
         lease,
         TextLane {
             prepared,
@@ -736,6 +849,7 @@ pub(crate) async fn start(
     Ok(Execution {
         app,
         id,
+        weights_digest: active_digest,
         request,
         input,
         events,
@@ -755,7 +869,7 @@ pub(crate) struct Frame {
 impl Execution {
     pub(crate) fn frames(self, keep_ephemeral: bool) -> impl Stream<Item = Frame> + Send {
         async_stream::stream! {
-            let Self {app, request, input, mut events, terminal, id, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
+            let Self {app, request, input, mut events, terminal, id, weights_digest, cancel, previous_ephemeral, history_bytes, scope: _scope} = self;
             let mut output = Projection::new(id.clone(), &request);
             for kind in ["response.created", "response.in_progress"] {
                 let response = output.response.clone();
@@ -783,7 +897,10 @@ impl Execution {
                     Err(history_limit())
                 } else if request.store {
                     app.store.put_turn(id.clone(), StoredTurn {
-                        model: request.model.clone(), parent: request.previous_response_id.clone(), turn,
+                        model: request.model.clone(),
+                        parent: request.previous_response_id.clone(),
+                        weights_digest: weights_digest.clone(),
+                        turn,
                     }, app.config.response_ttl()).await
                 } else {
                     if keep_ephemeral {
@@ -793,7 +910,12 @@ impl Execution {
                         );
                         turns.push(turn);
                         ephemeral = Some(Arc::new(Ephemeral {
-                            id: id.clone(), model: request.model.clone(), stored_parent, turns, bytes: bytes + turn_bytes,
+                            id: id.clone(),
+                            model: request.model.clone(),
+                            weights_digest: weights_digest.clone(),
+                            stored_parent,
+                            turns,
+                            bytes: bytes + turn_bytes,
                         }));
                     }
                     Ok(())
@@ -847,6 +969,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         app: app.clone(),
         request,
         id: "test".into(),
+        weights_digest: None,
         input: json!("prompt"),
         events: events_rx,
         terminal: terminal_rx,
@@ -860,7 +983,7 @@ pub(crate) async fn stream_test_response(events: Vec<SemanticEvent>, terminal: S
         .filter_map(|line| line.strip_prefix("data: "))
         .map(|data| serde_json::from_str(data).unwrap())
         .collect();
-    let error = app.store.chain("test".into(), "test".into(), 4096).await.unwrap_err();
+    let error = app.store.chain("test".into(), "test".into(), None, 4096).await.unwrap_err();
     assert_eq!(error.code, "previous_response_not_found");
     frames
 }

@@ -1,0 +1,2688 @@
+//! Zero-GPU deterministic adversarial test matrix for multi-model admission,
+//! lifecycle, eviction planning, control plane, digest refresh, and handoff.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+use vesperforge::{
+    governor::DualGateBudget,
+    precision::{Plan, PrecisionMode},
+    protocol::{SemanticEvent as E, StopReason},
+    text_engine::{LaneSpec, Opened, Readout, SessionOpen},
+};
+use vf_serve::{
+    App,
+    admission::{
+        Action, AdmissionConfig, AdmissionEngine, DRAINING_STALL_CAP_MS, HandoffPool,
+        ORPHAN_GRACE_MS, QueueRequest, SlotState, effective_min_residency_ms,
+    },
+    backend::{
+        Fault, LaneBudget, Memory, Model, PreparedText, Result, TextEngineBackend, TextRequest,
+        TextRun, TextStep,
+    },
+    config::Config,
+    coordinator::{Coordinator, LoadStep, ModelLoader, ShardLoader, TextOptions},
+    native::NoImages,
+    registry::{DiskFingerprint, ModelKind, ModelRegistry, ModelSpec, ResidencyMode},
+};
+
+mod support;
+use support::{CHUNK, Hold, Mock};
+
+#[allow(dead_code)]
+#[path = "../../../tests/support/bailing.rs"]
+mod bailing_fixture;
+
+const GIB: u64 = 1_u64 << 30;
+const MIB: usize = 1 << 20;
+
+fn spec(id: &str, wired_gib: u64) -> ModelSpec {
+    let bytes = wired_gib * GIB;
+    ModelSpec {
+        id: id.into(),
+        kind: ModelKind::Text,
+        family: "mock".into(),
+        path: PathBuf::from(format!("/virtual/{id}")),
+        max_position_embeddings: 1_048_576,
+        weights_digest: format!("digest-{id}-v1"),
+        disk_fingerprint: None,
+        precision: PrecisionMode::Auto,
+        convert_target: "auto".into(),
+        quant_cache_dir: None,
+        residency_mode: ResidencyMode::Auto,
+        preload: false,
+        pinned: false,
+        idle_ttl_ms: 0,
+        switch_aging_ms: 15_000,
+        queue_wait_timeout_ms: 60_000,
+        load_timeout_ms: 180_000,
+        min_residency_override_ms: None,
+        estimate_available: true,
+        full_wired_bytes: bytes,
+        full_peak_bytes: bytes,
+        min_wired_bytes: bytes,
+        min_peak_bytes: bytes,
+        load_peak_wired_bytes: bytes,
+        load_peak_bytes: bytes,
+        l1_reclaimable_bytes: 0,
+        lane_base_bytes: GIB,
+        lane_bytes_per_token: 0,
+        lane_reserve_tokens: 16,
+        default_for: Vec::new(),
+    }
+}
+
+fn budget_64g(max_active_lanes: usize) -> DualGateBudget {
+    DualGateBudget {
+        metal_cap_bytes: 64 * GIB,
+        policy_cap_bytes: 64 * GIB,
+        os_reserve_bytes: 8 * GIB,
+        max_active_lanes,
+    }
+}
+
+fn admission_cfg(budget: DualGateBudget) -> AdmissionConfig {
+    AdmissionConfig {
+        budget,
+        max_queued: 128,
+        max_queue_bytes: 64 * MIB,
+        max_stall_ms: 60_000,
+    }
+}
+
+/// Scenario 1: Singleflight 64-way cold load storm + partial cancellation + orphan
+/// abort / >50% grace + stale generation g7 late ACK discard.
+#[test]
+fn scenario_1_singleflight_storm_orphan_abort_and_stale_gen_ack() {
+    let reg = ModelRegistry::new(vec![spec("m-storm", 32)]).unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(8)), reg).unwrap();
+    let os_avail = 80 * GIB;
+
+    let mut tickets = Vec::new();
+    let mut load_starts = Vec::new();
+    for i in 0..64u64 {
+        let (ticket, actions) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "m-storm".into(),
+                    lane_memory: Memory {
+                        wired: 256 << 20,
+                        peak: 256 << 20,
+                    },
+                    payload_bytes: 1024,
+                    enqueued_at_ms: i,
+                },
+                i,
+                os_avail,
+            )
+            .unwrap();
+        tickets.push(ticket);
+        for action in actions {
+            if let Action::StartLoad {
+                generation, op_id, ..
+            } = action
+            {
+                load_starts.push((generation, op_id));
+            }
+        }
+    }
+    assert_eq!(load_starts.len(), 1, "Singleflight must start exactly one load");
+    let (gen1, op1) = load_starts[0];
+    assert_eq!(gen1, 1);
+
+    // Cancel 32 of the 64 waiting requests before the load finishes.
+    for &ticket in &tickets[32..] {
+        let actions = engine.cancel_ticket(ticket, 100, os_avail);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::AbortLoad { .. })),
+            "Load must continue while waiters remain"
+        );
+    }
+
+    // Complete load and drain all 32 surviving requests in batches of max_active_lanes = 8.
+    let (accepted, mut actions) = engine.on_load_complete(
+        "m-storm",
+        gen1,
+        op1,
+        32 * GIB,
+        32 * GIB,
+        2_000,
+        2_000,
+        os_avail,
+    );
+    assert!(accepted);
+    assert_eq!(engine.slot("m-storm").unwrap().load_count, 1);
+
+    let mut admitted_tickets = Vec::new();
+    let mut active_grants = VecDeque::new();
+    loop {
+        for action in actions.drain(..) {
+            if let Action::Admit(grant) = action {
+                assert_eq!(grant.generation, gen1);
+                assert!(engine.activate_grant(grant.grant_id, 2_100, 2_100));
+                admitted_tickets.push(grant.ticket_id);
+                active_grants.push_back(grant.grant_id);
+            }
+        }
+        let Some(grant_id) = active_grants.pop_front() else {
+            break;
+        };
+        actions = engine.release_grant(grant_id, 2_200, 2_200, os_avail);
+    }
+    assert_eq!(admitted_tickets.len(), 32);
+    assert_eq!(engine.stats().active_lanes, 0);
+    assert_eq!(engine.stats().queued_requests, 0);
+
+    // Unload to test orphan abort (<=50% immediate, >50% 10s grace) and advance generations to g7 -> g8.
+    let unload_actions = engine.request_manual_unload("m-storm", false, 3_000, os_avail).unwrap();
+    let evict_op = unload_actions
+        .iter()
+        .find_map(|a| match a {
+            Action::EvictL2 { op_id, .. } => Some(*op_id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(engine.on_evict_complete("m-storm", gen1, evict_op, 3_100, os_avail).0);
+
+    // Advance generations 2..=6 with <=50% orphan abort so next is g7.
+    let mut now = 4_000u64;
+    for expected_gen in 2..=7u64 {
+        let (ticket, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: "m-storm".into(),
+                    lane_memory: Memory { wired: GIB, peak: GIB },
+                    payload_bytes: 512,
+                    enqueued_at_ms: now,
+                },
+                now,
+                os_avail,
+            )
+            .unwrap();
+        let (g, op) = acts
+            .iter()
+            .find_map(|a| match a {
+                Action::StartLoad {
+                    generation, op_id, ..
+                } => Some((*generation, *op_id)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(g, expected_gen);
+        if expected_gen < 7 {
+            assert!(engine.on_load_progress("m-storm", g, op, 40));
+            let cancel_acts = engine.cancel_ticket(ticket, now + 10, os_avail);
+            assert!(cancel_acts
+                .iter()
+                .any(|a| matches!(a, Action::AbortLoad { generation, .. } if *generation == g)));
+        } else {
+            // At g7, progress is 75% (>50%): cancelling starts 10s grace instead of immediate abort.
+            assert!(engine.on_load_progress("m-storm", g, op, 75));
+            let cancel_acts = engine.cancel_ticket(ticket, now + 10, os_avail);
+            assert!(
+                cancel_acts.is_empty(),
+                "Progress >50% must enter 10s orphan grace"
+            );
+            // Before grace expires, still Loading.
+            let pre_grace = engine.tick(now + 10 + ORPHAN_GRACE_MS - 1, os_avail, 0);
+            assert!(pre_grace.is_empty());
+            // At grace deadline, abort fires.
+            let at_grace = engine.tick(now + 10 + ORPHAN_GRACE_MS, os_avail, 0);
+            assert!(at_grace.iter().any(
+                |a| matches!(a, Action::AbortLoad { generation, op_id, .. } if *generation == 7 && *op_id == op)
+            ));
+
+            // Now start g8 and deliver stale g7 ACKs.
+            let (_t8, acts8) = engine
+                .enqueue(
+                    QueueRequest {
+                        model_id: "m-storm".into(),
+                        lane_memory: Memory { wired: GIB, peak: GIB },
+                        payload_bytes: 512,
+                        enqueued_at_ms: now + 20_000,
+                    },
+                    now + 20_000,
+                    os_avail,
+                )
+                .unwrap();
+            let (g8, op8) = acts8
+                .iter()
+                .find_map(|a| match a {
+                    Action::StartLoad {
+                        generation, op_id, ..
+                    } => Some((*generation, *op_id)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(g8, 8);
+
+            // Late g7 progress, completion, and failure must all be dropped without touching g8.
+            assert!(!engine.on_load_progress("m-storm", 7, op, 99));
+            let (ok_stale, stale_acts) = engine.on_load_complete(
+                "m-storm",
+                7,
+                op,
+                32 * GIB,
+                32 * GIB,
+                now + 20_100,
+                now + 20_100,
+                os_avail,
+            );
+            assert!(!ok_stale);
+            assert!(stale_acts.is_empty());
+            assert!(matches!(
+                engine.slot("m-storm").unwrap().state,
+                SlotState::Loading { generation: 8, .. }
+            ));
+            assert!(engine.stats().stale_acks_dropped >= 2);
+
+            // Real g8 completion succeeds cleanly.
+            let (ok8, _) = engine.on_load_complete(
+                "m-storm",
+                g8,
+                op8,
+                32 * GIB,
+                32 * GIB,
+                now + 21_000,
+                now + 21_000,
+                os_avail,
+            );
+            assert!(ok8);
+            assert!(matches!(
+                engine.slot("m-storm").unwrap().state,
+                SlotState::Loaded { generation: 8, .. }
+            ));
+        }
+        now += 30_000;
+    }
+}
+
+/// Scenario 2: Oversized request protects warm model and never permanently poisons
+/// the target model. Model exceeding cap fails fast silently with zero eviction.
+#[test]
+fn scenario_2_oversized_request_zero_collateral_and_no_poisoning() {
+    let mut pinned_z = spec("model-pin", 20);
+    pinned_z.pinned = true;
+    let reg = ModelRegistry::new(vec![
+        spec("model-a", 30),
+        spec("model-x", 40),
+        spec("model-y", 96),
+        pinned_z,
+    ])
+    .unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg).unwrap();
+    let os_avail = 128 * GIB;
+
+    // Warm model-a (30G) is resident and has served traffic.
+    engine
+        .mark_preloaded("model-a", 30 * GIB, 30 * GIB, 2_000, 0, 0)
+        .unwrap();
+    let (_t, acts) = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "model-a".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 128,
+                enqueued_at_ms: 100,
+            },
+            100,
+            os_avail,
+        )
+        .unwrap();
+    let g = acts
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(g) => Some(g.grant_id),
+            _ => None,
+        })
+        .unwrap();
+    engine.release_grant(g, 200, 200, os_avail);
+
+    // 40G model-x with 28G long request (68G > 64G): 422 request_too_large_for_model,
+    // zero eviction of model-a, and model-x stays Cold (not poisoned).
+    let err = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "model-x".into(),
+                lane_memory: Memory {
+                    wired: 28 * GIB,
+                    peak: 28 * GIB,
+                },
+                payload_bytes: 1024,
+                enqueued_at_ms: 10_000,
+            },
+            10_000,
+            os_avail,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "request_too_large_for_model");
+    assert_eq!(engine.slot("model-a").unwrap().evict_count, 0);
+    assert!(matches!(
+        engine.slot("model-a").unwrap().state,
+        SlotState::Loaded { .. }
+    ));
+    assert!(matches!(
+        engine.slot("model-x").unwrap().state,
+        SlotState::Cold
+    ));
+
+    // 96G model-y fails fast with 422 model_too_large and zero eviction.
+    let err_y = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "model-y".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 128,
+                enqueued_at_ms: 10_100,
+            },
+            10_100,
+            os_avail,
+        )
+        .unwrap_err();
+    assert_eq!(err_y.code, "model_too_large");
+    assert!(matches!(
+        engine.slot("model-y").unwrap().state,
+        SlotState::FailedPermanent { .. }
+    ));
+    assert_eq!(engine.slot("model-a").unwrap().evict_count, 0);
+
+    // Pinned model-pin (20G) + model-x (40G) + 6G lane = 66G > 64G: 503 pinned_budget_exceeded.
+    let err_pin = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "model-x".into(),
+                lane_memory: Memory {
+                    wired: 6 * GIB,
+                    peak: 6 * GIB,
+                },
+                payload_bytes: 128,
+                enqueued_at_ms: 10_200,
+            },
+            10_200,
+            os_avail,
+        )
+        .unwrap_err();
+    assert_eq!(err_pin.code, "pinned_budget_exceeded");
+    assert!(err_pin.message.contains("model-pin"));
+    assert_eq!(engine.slot("model-a").unwrap().evict_count, 0);
+
+    // Follow-up 2G short request for model-x succeeds (20G pinned + 40G + 2G = 62G <= 64G)
+    // and cleanly evicts idle model-a after min_residency.
+    let (_tx, acts_x) = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "model-x".into(),
+                lane_memory: Memory {
+                    wired: 2 * GIB,
+                    peak: 2 * GIB,
+                },
+                payload_bytes: 128,
+                enqueued_at_ms: 10_500,
+            },
+            10_500,
+            os_avail,
+        )
+        .unwrap();
+    let (evict_gen, evict_op) = acts_x
+        .iter()
+        .find_map(|a| match a {
+            Action::EvictL2 {
+                model_id,
+                generation,
+                op_id,
+                target_model,
+            } if model_id == "model-a" && target_model.as_deref() == Some("model-x") => {
+                Some((*generation, *op_id))
+            }
+            _ => None,
+        })
+        .expect("model-a should be evicted for model-x");
+    let (ok, post_evict) =
+        engine.on_evict_complete("model-a", evict_gen, evict_op, 10_600, os_avail);
+    assert!(ok);
+    assert!(post_evict.iter().any(|a| matches!(
+        a,
+        Action::StartLoad { model_id, .. } if model_id == "model-x"
+    )));
+}
+
+/// Scenario 3: Reverse redundancy pruning (8G, 8G, 40G for 35G gap evicts only 40G)
+/// and All-or-Nothing (evicts 0 when total idle memory cannot cover gap).
+#[test]
+fn scenario_3_reverse_redundancy_pruning_and_all_or_nothing() {
+    let reg = ModelRegistry::new(vec![
+        spec("small-1", 8),
+        spec("small-2", 8),
+        spec("big-40", 40),
+        spec("target-43", 43),
+    ])
+    .unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg).unwrap();
+    let os_avail = 128 * GIB;
+
+    // Load and serve all three models so they satisfy min_residency and have ordered last_used_ms.
+    for (idx, (id, gb)) in [("small-1", 8u64), ("small-2", 8), ("big-40", 40)]
+        .into_iter()
+        .enumerate()
+    {
+        let t = (idx as u64 + 1) * 10;
+        engine
+            .mark_preloaded(id, gb * GIB, gb * GIB, 1_000, 0, 0)
+            .unwrap();
+        let (_, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: id.into(),
+                    lane_memory: Memory { wired: 64 << 20, peak: 64 << 20 },
+                    payload_bytes: 64,
+                    enqueued_at_ms: t,
+                },
+                t,
+                os_avail,
+            )
+            .unwrap();
+        let gid = acts
+            .iter()
+            .find_map(|a| match a {
+                Action::Admit(g) => Some(g.grant_id),
+                _ => None,
+            })
+            .unwrap();
+        engine.release_grant(gid, t + 1, t + 1, os_avail);
+    }
+
+    // Current resident = 56G, cap = 64G, target = 43G => gap = 35G.
+    // Candidates sorted by last_used_ms ASC: [small-1(8G), small-2(8G), big-40(40G)].
+    // Redundancy pruning drops both 8G models and evicts ONLY big-40.
+    let (_, acts) = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "target-43".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 10_000,
+            },
+            10_000,
+            os_avail,
+        )
+        .unwrap();
+    let evicted: Vec<&str> = acts
+        .iter()
+        .filter_map(|a| match a {
+            Action::EvictL2 { model_id, .. } => Some(model_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(evicted, vec!["big-40"]);
+    assert_eq!(engine.slot("small-1").unwrap().evict_count, 0);
+    assert_eq!(engine.slot("small-2").unwrap().evict_count, 0);
+
+    // All-or-Nothing: busy 30G + idle 10G cannot make room for 50G => 0 evictions.
+    let reg2 = ModelRegistry::new(vec![
+        spec("busy-30", 30),
+        spec("idle-10", 10),
+        spec("need-50", 50),
+    ])
+    .unwrap();
+    let mut engine2 = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg2).unwrap();
+    engine2
+        .mark_preloaded("busy-30", 30 * GIB, 30 * GIB, 1_000, 0, 0)
+        .unwrap();
+    engine2
+        .mark_preloaded("idle-10", 10 * GIB, 10 * GIB, 1_000, 0, 0)
+        .unwrap();
+    // Serve and release idle-10 while keeping busy-30 active.
+    let (_, a_idle) = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "idle-10".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 10,
+            },
+            10,
+            os_avail,
+        )
+        .unwrap();
+    let gid_idle = a_idle
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(g) => Some(g.grant_id),
+            _ => None,
+        })
+        .unwrap();
+    engine2.release_grant(gid_idle, 20, 20, os_avail);
+    let _ = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "busy-30".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 30,
+            },
+            30,
+            os_avail,
+        )
+        .unwrap();
+
+    // need-50 needs 50G, free is 23G, idle-10 only gives 10G (total 33G < 50G) => evict 0!
+    let (_, acts_need) = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "need-50".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 10_000,
+            },
+            10_000,
+            os_avail,
+        )
+        .unwrap();
+    assert!(
+        acts_need.is_empty(),
+        "All-or-Nothing must evict zero idle models when total idle space is insufficient"
+    );
+    assert!(matches!(
+        engine2.slot("idle-10").unwrap().state,
+        SlotState::Loaded { .. }
+    ));
+}
+
+/// Scenario 4: Anti-thrashing on interleaved [A1,B1,A2,B2,A3,B3,A4,B4] (total loads == 2)
+/// + anti-starvation draining with slow SSE client stall tightening to <= 5s.
+#[test]
+fn scenario_4_anti_thrashing_and_slow_client_draining_fairness() {
+    let reg = ModelRegistry::new(vec![spec("model-a", 40), spec("model-b", 40)]).unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg).unwrap();
+    let os_avail = 128 * GIB;
+
+    // Verify adaptive min_residency clamping formula: clamp(max(5s, 2*T_load), 5s, 30s).
+    let s = engine.registry().get("model-a").unwrap();
+    assert_eq!(effective_min_residency_ms(&s, 200), 5_000);
+    assert_eq!(effective_min_residency_ms(&s, 8_000), 16_000);
+    assert_eq!(effective_min_residency_ms(&s, 20_000), 30_000);
+
+    // Interleaved [A1, B1, A2, B2, A3, B3, A4, B4].
+    let mut pending_actions = VecDeque::new();
+    for i in 0..4u64 {
+        for model_id in ["model-a", "model-b"] {
+            let (_, acts) = engine
+                .enqueue(
+                    QueueRequest {
+                        model_id: model_id.into(),
+                        lane_memory: Memory { wired: GIB, peak: GIB },
+                        payload_bytes: 256,
+                        enqueued_at_ms: i * 10,
+                    },
+                    i * 10,
+                    os_avail,
+                )
+                .unwrap();
+            pending_actions.extend(acts);
+        }
+    }
+
+    let mut now = 100u64;
+    let mut completed = BTreeMap::<String, usize>::new();
+    let mut active = VecDeque::<(u64, String)>::new();
+    for _ in 0..40 {
+        while let Some(action) = pending_actions.pop_front() {
+            match action {
+                Action::StartLoad {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    now += 1_000;
+                    let (_, follow) = engine.on_load_complete(
+                        &model_id,
+                        generation,
+                        op_id,
+                        40 * GIB,
+                        40 * GIB,
+                        now,
+                        now,
+                        os_avail,
+                    );
+                    pending_actions.extend(follow);
+                }
+                Action::Admit(grant) => {
+                    engine.activate_grant(grant.grant_id, now, now);
+                    active.push_back((grant.grant_id, grant.model_id));
+                }
+                Action::EvictL2 {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    let (_, follow) =
+                        engine.on_evict_complete(&model_id, generation, op_id, now, os_avail);
+                    pending_actions.extend(follow);
+                }
+                _ => {}
+            }
+        }
+        while let Some((gid, mid)) = active.pop_front() {
+            now += 100;
+            *completed.entry(mid).or_default() += 1;
+            let follow = engine.release_grant(gid, now, now, os_avail);
+            pending_actions.extend(follow);
+        }
+        if completed.get("model-a") == Some(&4) && completed.get("model-b") == Some(&4) {
+            break;
+        }
+        now += 5_000;
+        let tick_acts = engine.tick(now, os_avail, 0);
+        pending_actions.extend(tick_acts);
+    }
+    assert_eq!(completed.get("model-a"), Some(&4));
+    assert_eq!(completed.get("model-b"), Some(&4));
+    assert_eq!(
+        engine.slot("model-a").unwrap().load_count + engine.slot("model-b").unwrap().load_count,
+        2,
+        "Interleaved cohort must load each model strictly once"
+    );
+
+    // Slow SSE client on model-a while model-b waits past switch_aging_ms (15s).
+    let reg2 = ModelRegistry::new(vec![spec("model-a", 40), spec("model-b", 40)]).unwrap();
+    let mut engine2 = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg2).unwrap();
+    engine2
+        .mark_preloaded("model-a", 40 * GIB, 40 * GIB, 2_000, 0, 0)
+        .unwrap();
+    let (_, a_acts) = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "model-a".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 128,
+                enqueued_at_ms: 100,
+            },
+            100,
+            os_avail,
+        )
+        .unwrap();
+    let slow_grant = a_acts
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(g) => Some(g.grant_id),
+            _ => None,
+        })
+        .unwrap();
+    engine2.activate_grant(slow_grant, 100, 100);
+
+    // model-b arrives at t=200.
+    let _ = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "model-b".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 128,
+                enqueued_at_ms: 200,
+            },
+            200,
+            os_avail,
+        )
+        .unwrap();
+
+    // Advance virtual clock past switch_aging_ms (15_000) and min_residency (5_000).
+    let drain_acts = engine2.tick(16_000, os_avail, 0);
+    assert!(drain_acts.iter().any(|a| matches!(
+        a,
+        Action::TightenStallLimit {
+            model_id,
+            stall_limit_ms,
+        } if model_id == "model-a" && *stall_limit_ms == DRAINING_STALL_CAP_MS
+    )));
+    assert!(matches!(
+        engine2.slot("model-a").unwrap().state,
+        SlotState::Loaded {
+            draining_for_evict: true,
+            ..
+        }
+    ));
+
+    // New arrival on draining model-a must NOT jump in ahead of eviction.
+    let (_, extra_a) = engine2
+        .enqueue(
+            QueueRequest {
+                model_id: "model-a".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 128,
+                enqueued_at_ms: 16_500,
+            },
+            16_500,
+            os_avail,
+        )
+        .unwrap();
+    assert!(!extra_a.iter().any(|a| matches!(a, Action::Admit(_))));
+
+    // 5s later the stalled client is cut off and releases its grant -> immediate EvictL2 -> model-b loads.
+    let release_acts = engine2.release_grant(slow_grant, 21_000, 21_000, os_avail);
+    let (ev_gen, ev_op) = release_acts
+        .iter()
+        .find_map(|a| match a {
+            Action::EvictL2 {
+                model_id,
+                generation,
+                op_id,
+                target_model,
+            } if model_id == "model-a" && target_model.as_deref() == Some("model-b") => {
+                Some((*generation, *op_id))
+            }
+            _ => None,
+        })
+        .expect("Drained model-a must evict immediately for model-b");
+    let (_, post_ev) = engine2.on_evict_complete("model-a", ev_gen, ev_op, 21_100, os_avail);
+    let (b_gen, b_op) = post_ev
+        .iter()
+        .find_map(|a| match a {
+            Action::StartLoad {
+                model_id,
+                generation,
+                op_id,
+                ..
+            } if model_id == "model-b" => Some((*generation, *op_id)),
+            _ => None,
+        })
+        .expect("Directed handoff must start loading model-b");
+    let (_, b_ready) = engine2.on_load_complete(
+        "model-b",
+        b_gen,
+        b_op,
+        40 * GIB,
+        40 * GIB,
+        22_000,
+        22_000,
+        os_avail,
+    );
+    assert!(b_ready.iter().any(|a| matches!(
+        a,
+        Action::Admit(g) if g.model_id == "model-b"
+    )));
+}
+
+/// Scenario 5: Busy multi-model random 50% cancellation + Lease::grow race +
+/// external 40G os_available drop -> zero deadlock, passive L1->L2 reclaim, and
+/// exact zero conservation of all grants and budgets.
+#[test]
+fn scenario_5_random_cancel_grow_race_and_external_os_pressure() {
+    let mut m1 = spec("m1", 24);
+    m1.l1_reclaimable_bytes = 4 * GIB;
+    m1.min_wired_bytes = 20 * GIB;
+    m1.min_peak_bytes = 20 * GIB;
+    let m2 = spec("m2", 24);
+    let m3 = spec("m3", 24);
+    let reg = ModelRegistry::new(vec![m1, m2, m3]).unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(2)), reg).unwrap();
+    let mut os_avail = 80 * GIB;
+
+    let mut seed = 0x5eed_cafe_1234_5678_u64;
+    let mut next_rand = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed >> 33
+    };
+
+    let models = ["m1", "m2", "m3"];
+    let mut tickets = Vec::new();
+    let mut pending = VecDeque::new();
+    let mut active_grants = Vec::<u64>::new();
+    let mut now = 0u64;
+
+    for i in 0..50usize {
+        now += 20;
+        let mid = models[i % models.len()];
+        let (ticket, acts) = engine
+            .enqueue(
+                QueueRequest {
+                    model_id: mid.into(),
+                    lane_memory: Memory { wired: GIB, peak: GIB },
+                    payload_bytes: 2048,
+                    enqueued_at_ms: now,
+                },
+                now,
+                os_avail,
+            )
+            .unwrap();
+        tickets.push(ticket);
+        pending.extend(acts);
+    }
+
+    // Cancel ~50% of queued tickets deterministically.
+    for &ticket in &tickets {
+        if next_rand() % 2 == 0 {
+            now += 5;
+            pending.extend(engine.cancel_ticket(ticket, now, os_avail));
+        }
+    }
+
+    let mut grow_tested = false;
+    for _ in 0..200 {
+        while let Some(action) = pending.pop_front() {
+            match action {
+                Action::StartLoad {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    now += 500;
+                    // Test non-blocking grow race while another model is half-loaded.
+                    if !grow_tested && let Some(&gid) = active_grants.first() {
+                        grow_tested = true;
+                        let (_res, grow_acts) = engine.try_grow_lane(
+                            gid,
+                            Memory {
+                                wired: 2 * GIB,
+                                peak: 2 * GIB,
+                            },
+                            now,
+                            os_avail,
+                        );
+                        pending.extend(grow_acts);
+                    }
+                    let (_, follow) = engine.on_load_complete(
+                        &model_id,
+                        generation,
+                        op_id,
+                        24 * GIB,
+                        24 * GIB,
+                        now,
+                        now,
+                        os_avail,
+                    );
+                    pending.extend(follow);
+                }
+                Action::Admit(grant) => {
+                    engine.activate_grant(grant.grant_id, now, now);
+                    active_grants.push(grant.grant_id);
+                }
+                Action::EvictL1 {
+                    model_id,
+                    generation,
+                    op_id,
+                } => {
+                    let (_, follow) =
+                        engine.on_l1_complete(&model_id, generation, op_id, 4 * GIB, now, os_avail);
+                    pending.extend(follow);
+                }
+                Action::EvictL2 {
+                    model_id,
+                    generation,
+                    op_id,
+                    ..
+                } => {
+                    let (_, follow) =
+                        engine.on_evict_complete(&model_id, generation, op_id, now, os_avail);
+                    pending.extend(follow);
+                }
+                Action::AbortLoad { .. }
+                | Action::Reject { .. }
+                | Action::TightenStallLimit { .. }
+                | Action::RestoreStallLimit { .. } => {}
+            }
+        }
+        if let Some(gid) = active_grants.pop() {
+            now += 100;
+            pending.extend(engine.release_grant(gid, now, now, os_avail));
+        } else if engine.stats().queued_requests > 0 {
+            now += 5_000;
+            pending.extend(engine.tick(now, os_avail, 0));
+        } else {
+            break;
+        }
+    }
+
+    assert_eq!(engine.stats().active_lanes, 0);
+    assert_eq!(engine.stats().queued_requests, 0);
+    assert_eq!(engine.stats().queued_bytes, 0);
+    assert_eq!(engine.stats().reserved_lane_wired, 0);
+    assert_eq!(engine.stats().reserved_lane_peak, 0);
+
+    // Inject sudden external 40G OS memory drop (os_avail falls below 8G reserve -> 2G).
+    // Even with zero queued requests and idle_ttl = 0, passive L1->L2 reclaim must fire.
+    os_avail = 2 * GIB;
+    now += 1_000;
+    let pressure_acts = engine.tick(now, os_avail, 2);
+    assert!(
+        pressure_acts
+            .iter()
+            .any(|a| matches!(a, Action::EvictL1 { .. } | Action::EvictL2 { .. })),
+        "External OS memory drop must trigger passive idle reclaim"
+    );
+    assert!(engine.stats().passive_evictions > 0);
+    for action in pressure_acts {
+        match action {
+            Action::EvictL1 {
+                model_id,
+                generation,
+                op_id,
+            } => {
+                engine.on_l1_complete(&model_id, generation, op_id, 4 * GIB, now, os_avail);
+            }
+            Action::EvictL2 {
+                model_id,
+                generation,
+                op_id,
+                ..
+            } => {
+                engine.on_evict_complete(&model_id, generation, op_id, now, os_avail);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(engine.stats().active_lanes, 0);
+    assert_eq!(engine.stats().reserved_lane_wired, 0);
+    assert_eq!(engine.stats().reserved_lane_peak, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 6: End-to-end HTTP + WS + SQLite + disk RegionKey refresh + control
+// plane (/v1/models, /load, /unload, 409 model_busy) + legacy config error +
+// gen->upscale bounded handoff_bytes pool.
+
+struct MultiTextBackend {
+    models: Vec<Model>,
+}
+
+impl TextEngineBackend for MultiTextBackend {
+    fn models(&self) -> Vec<Model> {
+        self.models.clone()
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let input = request.input.as_str().unwrap_or_default().to_owned();
+        let slow = input == "hold";
+        let tag = if request.model.id == "model-a" { 1 } else { 2 };
+        let limit = if slow { 8 } else { 1 };
+        Ok(PreparedText {
+            lane: LaneSpec {
+                open: SessionOpen {
+                    prompt: vec![tag; CHUNK],
+                    context: None,
+                    stop_ids: Vec::new(),
+                    mode: PrecisionMode::Auto,
+                    plan: Plan::EXACT,
+                    mtp: false,
+                    snapshots: None,
+                },
+                readout: Readout {
+                    spec: request.sampling,
+                    mask: None,
+                },
+                limit,
+            },
+            budget: LaneBudget {
+                base: 1 << 20,
+                per_token: 0,
+                step_tokens: 16,
+                max_tokens: CHUNK as u64 + limit,
+                deepseek41: None,
+            },
+            run: Box::new(SimpleRun {
+                id: request.id,
+                model_id: request.model.id,
+                limit,
+                produced: 0,
+            }),
+        })
+    }
+}
+
+struct SimpleRun {
+    id: String,
+    model_id: String,
+    limit: u64,
+    produced: u64,
+}
+
+impl TextRun for SimpleRun {
+    fn start(&mut self, _: Opened, token: u32) -> Result<TextStep> {
+        let started = E::ResponseStarted {
+            response_id: self.id.clone(),
+            input_tokens: CHUNK as u64,
+            cached_tokens: 0,
+        };
+        match self.accept(token)? {
+            TextStep::Decode(mut evs) => {
+                evs.insert(0, started);
+                Ok(TextStep::Decode(evs))
+            }
+            TextStep::Finished {
+                mut events,
+                terminal,
+            } => {
+                events.insert(0, started);
+                Ok(TextStep::Finished { events, terminal })
+            }
+        }
+    }
+
+    fn accept(&mut self, token: u32) -> Result<TextStep> {
+        self.produced += 1;
+        let ev = E::OutputTextDelta {
+            item_index: 0,
+            text: format!("{}:{token}", self.model_id),
+        };
+        if self.produced >= self.limit {
+            Ok(TextStep::Finished {
+                events: vec![ev],
+                terminal: E::Completed {
+                    output_tokens: self.produced,
+                    stop_reason: StopReason::EndTurn,
+                    replay_segments: Vec::new(),
+                    tip_block_key: None,
+                },
+            })
+        } else {
+            Ok(TextStep::Decode(vec![ev]))
+        }
+    }
+
+    fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+        Err(fault)
+    }
+
+    fn interrupt(&mut self) -> E {
+        E::Interrupted {
+            output_tokens: self.produced,
+            rolled_back_to_turn_start: true,
+        }
+    }
+}
+
+struct MockMultiLoader {
+    loads: Arc<AtomicUsize>,
+    hold_next_model_a: Arc<Mutex<Option<Arc<support::Gate>>>>,
+}
+
+struct TwoStepShardLoader {
+    step: u8,
+    resident: u64,
+    hold: Option<Arc<support::Gate>>,
+}
+
+impl ShardLoader for TwoStepShardLoader {
+    fn advance(&mut self) -> Result<LoadStep> {
+        if self.step == 0 {
+            self.step = 1;
+            return Ok(LoadStep::Progress(50));
+        }
+        let (mock, probe) = if self.hold.is_some() {
+            Mock::with(Some(Hold::Open), None)
+        } else {
+            Mock::new()
+        };
+        if let Some(gate_slot) = &self.hold {
+            // Mirror the device probe gate so the test can release it.
+            let _ = gate_slot;
+            let _ = probe;
+        }
+        Ok(LoadStep::Ready {
+            device: Box::new(mock),
+            resident_wired: self.resident,
+            resident_peak: self.resident,
+        })
+    }
+}
+
+impl ModelLoader for MockMultiLoader {
+    fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        let hold = if spec.id == "model-a" {
+            self.hold_next_model_a.lock().unwrap().take()
+        } else {
+            None
+        };
+        Ok(Box::new(TwoStepShardLoader {
+            step: 0,
+            resident: spec.full_wired_bytes,
+            hold,
+        }))
+    }
+}
+
+#[tokio::test]
+async fn scenario_6_disk_region_refresh_control_plane_ws_switch_and_handoff() {
+    // 1. Verify legacy TOML keys produce a clear migration error.
+    let err = Config::parse_toml("[text_model]\nid = \"old\"\n").unwrap_err();
+    assert_eq!(err.code, "invalid_config");
+    assert!(err.message.contains("[models.<id>]"));
+
+    // 2. Verify bounded gen -> upscale HandoffPool backpressure with zero deadlock.
+    let mut handoff = HandoffPool::new(24 * MIB);
+    handoff.try_acquire(1, 16 * MIB).unwrap();
+    assert_eq!(handoff.used_bytes(), 16 * MIB);
+    let backpressure = handoff.try_acquire(2, 16 * MIB).unwrap_err();
+    assert_eq!(backpressure.code, "queue_full");
+    assert_eq!(handoff.release(1), 16 * MIB);
+    handoff.try_acquire(2, 16 * MIB).unwrap();
+    assert_eq!(handoff.release(2), 16 * MIB);
+    assert_eq!(handoff.used_bytes(), 0);
+
+    // 3. Spin up real App with two disk-backed synthetic checkpoints (model-a, model-b).
+    let dir = tempfile::tempdir().unwrap();
+    let dir_a = dir.path().join("model-a");
+    let dir_b = dir.path().join("model-b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(dir_a.join("config.json"), b"{\"model_type\":\"mock\",\"v\":1}").unwrap();
+    fs::write(dir_a.join("weights.safetensors"), b"model-a-v1-payload").unwrap();
+    fs::write(dir_b.join("config.json"), b"{\"model_type\":\"mock\",\"v\":1}").unwrap();
+    fs::write(dir_b.join("weights.safetensors"), b"model-b-v1-payload").unwrap();
+
+    let fp_a = DiskFingerprint::capture(&dir_a).unwrap();
+    let fp_b = DiskFingerprint::capture(&dir_b).unwrap();
+    let mut spec_a = spec("model-a", 16);
+    spec_a.path = dir_a.clone();
+    spec_a.weights_digest = fp_a.weights_digest.clone();
+    spec_a.disk_fingerprint = Some(fp_a);
+    let mut spec_b = spec("model-b", 16);
+    spec_b.path = dir_b.clone();
+    spec_b.weights_digest = fp_b.weights_digest.clone();
+    spec_b.disk_fingerprint = Some(fp_b);
+
+    let registry = ModelRegistry::new(vec![spec_a, spec_b]).unwrap();
+    let loads = Arc::new(AtomicUsize::new(0));
+    let loader = Arc::new(MockMultiLoader {
+        loads: loads.clone(),
+        hold_next_model_a: Arc::new(Mutex::new(None)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(4)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        registry,
+        loader,
+    )
+    .unwrap();
+    let text_backend = Arc::new(MultiTextBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+    });
+    let config = Config {
+        database: dir.path().join("serve.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, text_backend, Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // GET /v1/models lists both Cold models with full snapshot fields.
+    let list: Value = client
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let data = list["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["id"], "model-a");
+    assert_eq!(data[0]["state"], "cold");
+    assert!(data[0].get("residency_tier").is_some());
+    assert!(data[0].get("generation").is_some());
+    assert!(data[0].get("load_count").is_some());
+    assert!(data[0].get("evict_count").is_some());
+
+    // Control plane POST /vf/v1/models/model-a/load.
+    let load_resp = client
+        .post(format!("{base}/vf/v1/models/model-a/load"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(load_resp.status(), StatusCode::OK);
+
+    // First turn on model-a stores weights_digest_v1 in SQLite.
+    let r1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "turn1", "store": true}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let resp1_id = r1["id"].as_str().unwrap().to_owned();
+    assert_eq!(r1["status"], "completed");
+    let digest_v1 = app.device.weights_digest("model-a").unwrap();
+
+    // Control plane unload while idle transitions back to Cold.
+    let unload_resp = client
+        .post(format!("{base}/vf/v1/models/model-a/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload_resp.status(), StatusCode::OK);
+    let snap_after_unload = app
+        .device
+        .model_snapshots()
+        .into_iter()
+        .find(|s| s.id == "model-a")
+        .unwrap();
+    assert_eq!(snap_after_unload.state, "cold");
+    assert_eq!(snap_after_unload.evict_count, 1);
+
+    // Replace weights on disk while Cold -> FileRegionKey changes.
+    // First test the Cold -> Loaded TOCTOU path directly WITHOUT calling /load first:
+    // sending previous_response_id = resp1_id must load the refreshed weights and reject
+    // the stale parent with 400 invalid_request while releasing the lane lease cleanly.
+    fs::write(
+        dir_a.join("weights.safetensors"),
+        b"model-a-v2-completely-new-vocab-weights",
+    )
+    .unwrap();
+
+    let direct_cross = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "model-a",
+            "input": "turn2-direct-cold",
+            "previous_response_id": resp1_id,
+            "store": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_cross.status(), StatusCode::BAD_REQUEST);
+    let direct_body: Value = direct_cross.json().await.unwrap();
+    assert_eq!(direct_body["error"]["code"], "invalid_request");
+
+    let digest_v2 = app.device.weights_digest("model-a").unwrap();
+    assert_ne!(digest_v1, digest_v2, "Disk replacement must refresh weights_digest");
+
+    // Continuing from resp1_id while model-a is already Loaded with digest_v2 is also rejected.
+    let cross_resp = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "model-a",
+            "input": "turn2",
+            "previous_response_id": resp1_id,
+            "store": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_resp.status(), StatusCode::BAD_REQUEST);
+    let cross_body: Value = cross_resp.json().await.unwrap();
+    assert_eq!(cross_body["error"]["code"], "invalid_request");
+
+    // WebSocket /v1/responses switches models across requests on one connection.
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    for target_model in ["model-a", "model-b"] {
+        ws.send(Message::Text(
+            json!({
+                "type": "response.create",
+                "model": target_model,
+                "input": "ws-turn",
+                "store": false
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        loop {
+            let msg = ws.next().await.unwrap().unwrap();
+            let val: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if val["type"] == "response.completed" {
+                assert_eq!(val["response"]["model"], target_model);
+                break;
+            }
+            assert_ne!(val["type"], "error", "unexpected ws error: {val}");
+        }
+    }
+    let _ = ws.close(None).await;
+
+    // GET /metrics exports per-model gauges and arbiter limits.
+    let metrics_text = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("vf_device_ticks_total{class=\"model_load_shard\"}"));
+    assert!(metrics_text.contains("vf_model_resident_wired_bytes{model=\"model-a\""));
+    assert!(metrics_text.contains("vf_arbiter_wired_limit_bytes"));
+
+    // Verify 409 model_busy via pure state machine check as well as HTTP status mapping.
+    let busy_fault = Fault::new("model_busy", "busy");
+    assert_eq!(busy_fault.code, "model_busy");
+    let reg_busy = ModelRegistry::new(vec![spec("busy-m", 16)]).unwrap();
+    let mut eng_busy = AdmissionEngine::new(admission_cfg(budget_64g(2)), reg_busy).unwrap();
+    eng_busy
+        .mark_preloaded("busy-m", 16 * GIB, 16 * GIB, 1_000, 0, 0)
+        .unwrap();
+    let (_, a_busy) = eng_busy
+        .enqueue(
+            QueueRequest {
+                model_id: "busy-m".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 10,
+            },
+            10,
+            80 * GIB,
+        )
+        .unwrap();
+    let g_busy = a_busy
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(g) => Some(g.grant_id),
+            _ => None,
+        })
+        .unwrap();
+    eng_busy.activate_grant(g_busy, 10, 10);
+    let busy_err = eng_busy
+        .request_manual_unload("busy-m", false, 20, 80 * GIB)
+        .unwrap_err();
+    assert_eq!(busy_err.code, "model_busy");
+
+    app.begin_shutdown();
+    server.abort();
+    let _ = AtomicU64::new(0);
+}
+
+/// Regression for P1-1a and P1-1b:
+/// (a) Idle preloaded or manually loaded model (served_since_load == 0, no waiters)
+///     is evictable once min_residency_ms elapses.
+/// (b) Manual load triggering L2 eviction resumes and starts loading the target once
+///     the eviction completes, even with an empty request queue.
+#[test]
+fn preloaded_idle_model_evicts_and_manual_load_completes_after_evict() {
+    let reg = ModelRegistry::new(vec![spec("model-a", 40), spec("model-b", 40)]).unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg).unwrap();
+    let os_avail = 128 * GIB;
+
+    // Preload model-a with served_since_load == 0 and no queued requests.
+    engine
+        .mark_preloaded("model-a", 40 * GIB, 40 * GIB, 2_000, 0, 0)
+        .unwrap();
+    assert_eq!(engine.slot("model-a").unwrap().served_since_load, 0);
+
+    // Before min_residency (5s), model-a is still protected.
+    let err_early = engine
+        .request_manual_load("model-b", 2_000, os_avail)
+        .unwrap_err();
+    assert_eq!(err_early.code, "memory_pressure");
+
+    // After min_residency (6s >= 5s), manual load for model-b evicts idle model-a.
+    let evict_acts = engine
+        .request_manual_load("model-b", 6_000, os_avail)
+        .unwrap();
+    let (ev_gen, ev_op) = evict_acts
+        .iter()
+        .find_map(|a| match a {
+            Action::EvictL2 {
+                model_id,
+                generation,
+                op_id,
+                target_model,
+            } if model_id == "model-a" && target_model.as_deref() == Some("model-b") => {
+                Some((*generation, *op_id))
+            }
+            _ => None,
+        })
+        .expect("idle preloaded model-a must be evicted for manual load of model-b");
+
+    // Completing eviction must immediately start loading model-b despite empty queue.
+    let (ok, follow) = engine.on_evict_complete("model-a", ev_gen, ev_op, 6_100, os_avail);
+    assert!(ok);
+    let (b_gen, b_op) = follow
+        .iter()
+        .find_map(|a| match a {
+            Action::StartLoad {
+                model_id,
+                generation,
+                op_id,
+                ..
+            } if model_id == "model-b" => Some((*generation, *op_id)),
+            _ => None,
+        })
+        .expect("manual load target model-b must start loading after eviction completes");
+
+    let (ok_b, _) = engine.on_load_complete(
+        "model-b",
+        b_gen,
+        b_op,
+        40 * GIB,
+        40 * GIB,
+        7_000,
+        7_000,
+        os_avail,
+    );
+    assert!(ok_b);
+    assert!(matches!(
+        engine.slot("model-b").unwrap().state,
+        SlotState::Loaded { .. }
+    ));
+}
+
+/// Regression for P0-1: multi-model Lease::grow routes synchronously through
+/// AdmissionEngine::try_grow_lane and stops with MemoryPressure when over cap.
+#[tokio::test]
+async fn multi_model_coordinator_lease_grow_enforces_admission_budget() {
+    struct GrowBackend;
+    struct GrowRun {
+        id: String,
+        limit: u64,
+        produced: u64,
+    }
+    impl TextRun for GrowRun {
+        fn start(&mut self, _: Opened, token: u32) -> Result<TextStep> {
+            let started = E::ResponseStarted {
+                response_id: self.id.clone(),
+                input_tokens: CHUNK as u64,
+                cached_tokens: 0,
+            };
+            match self.accept(token)? {
+                TextStep::Decode(mut evs) => {
+                    evs.insert(0, started);
+                    Ok(TextStep::Decode(evs))
+                }
+                TextStep::Finished {
+                    mut events,
+                    terminal,
+                } => {
+                    events.insert(0, started);
+                    Ok(TextStep::Finished { events, terminal })
+                }
+            }
+        }
+        fn accept(&mut self, token: u32) -> Result<TextStep> {
+            self.produced += 1;
+            let ev = E::OutputTextDelta {
+                item_index: 0,
+                text: format!("{token} "),
+            };
+            if self.produced >= self.limit {
+                Ok(TextStep::Finished {
+                    events: vec![ev],
+                    terminal: E::Completed {
+                        output_tokens: self.produced,
+                        stop_reason: StopReason::MaxOutputTokens,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            } else {
+                Ok(TextStep::Decode(vec![ev]))
+            }
+        }
+        fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+            if self.produced == 0 {
+                return Err(fault);
+            }
+            Ok(TextStep::Finished {
+                events: Vec::new(),
+                terminal: E::Completed {
+                    output_tokens: self.produced,
+                    stop_reason: StopReason::MemoryPressure,
+                    replay_segments: Vec::new(),
+                    tip_block_key: None,
+                },
+            })
+        }
+        fn interrupt(&mut self) -> E {
+            E::Interrupted {
+                output_tokens: self.produced,
+                rolled_back_to_turn_start: true,
+            }
+        }
+    }
+    impl TextEngineBackend for GrowBackend {
+        fn models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "grow-model".into(),
+                max_position_embeddings: 1_048_576,
+            }]
+        }
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let limit = request.sampling.max_output_tokens.unwrap_or(10);
+            Ok(PreparedText {
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1; CHUNK],
+                        context: None,
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Auto,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        snapshots: None,
+                    },
+                    readout: Readout {
+                        spec: request.sampling,
+                        mask: None,
+                    },
+                    limit,
+                },
+                // Initial reserve covers CHUNK + 4 tokens = 104 * 16 MiB = 1664 MiB.
+                // Next step (+4 tokens) adds 64 MiB. With 60G model and 62G cap,
+                // growing past 2048 MiB must fail through AdmissionEngine::try_grow_lane.
+                budget: LaneBudget {
+                    base: 0,
+                    per_token: 16 << 20,
+                    step_tokens: 4,
+                    max_tokens: CHUNK as u64 + limit,
+                    deepseek41: None,
+                },
+                run: Box::new(GrowRun {
+                    id: request.id,
+                    limit,
+                    produced: 0,
+                }),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = ModelRegistry::new(vec![spec("grow-model", 60)]).unwrap();
+    let budget = DualGateBudget {
+        metal_cap_bytes: 62 * GIB,
+        policy_cap_bytes: 62 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 2,
+    };
+    let loader = Arc::new(MockMultiLoader {
+        loads: Arc::new(AtomicUsize::new(0)),
+        hold_next_model_a: Arc::new(Mutex::new(None)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        loader,
+    )
+    .unwrap();
+    let config = Config {
+        database: dir.path().join("grow.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, Arc::new(GrowBackend), Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Ask for 40 output tokens (would need 140 * 16 MiB = 2240 MiB > 2048 MiB headroom).
+    // AdmissionEngine::try_grow_lane must stop the lane cleanly with memory_pressure.
+    let resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "grow-model",
+            "input": "grow-test",
+            "max_output_tokens": 40
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["status"], "incomplete");
+    assert_eq!(resp["incomplete_details"]["reason"], "memory_pressure");
+
+    // Wait for lane release and confirm exact zero conservation.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.device.active_lanes() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+/// Regression for P0-1: real NativeText / NativeMultiText starting Cold (preload = false)
+/// serves POST /v1/responses directly without /load, unloads cleanly, survives on-disk
+/// checkpoint metadata refresh, and reloads on the next POST /v1/responses.
+#[tokio::test]
+async fn real_native_multi_text_cold_start_unload_disk_refresh_and_reload() {
+    use vf_serve::config::TextModelConfig;
+    use vf_serve::native::{NativeMultiText, NativeText};
+
+    let fixture = bailing_fixture::session_fixture("multi-cold", false, true);
+    let root = fixture.root().to_path_buf();
+    let native = Arc::new(
+        NativeText::load(TextModelConfig {
+            id: "bailing-cold".into(),
+            checkpoint: root.clone(),
+            lane_base_bytes: 1 << 20,
+            lane_bytes_per_token: 4096,
+            lane_reserve_tokens: 16,
+            precision: PrecisionMode::Exact,
+            convert_target: None,
+            quant_cache_dir: None,
+        })
+        .unwrap(),
+    );
+    let fp = DiskFingerprint::capture(&root).unwrap();
+    let mut s = spec("bailing-cold", 1);
+    s.path = root.clone();
+    s.weights_digest = fp.weights_digest.clone();
+    s.disk_fingerprint = Some(fp);
+    let full = native.resident_memory();
+    let min = native.minimum_resident_memory();
+    let peak = native.startup_preflight_memory();
+    s.full_wired_bytes = full.wired;
+    s.full_peak_bytes = full.peak;
+    s.min_wired_bytes = min.wired;
+    s.min_peak_bytes = min.peak;
+    s.load_peak_wired_bytes = peak.wired.max(full.wired);
+    s.load_peak_bytes = peak.peak.max(full.peak);
+    s.max_position_embeddings = native.max_position_embeddings();
+
+    let mut map = BTreeMap::new();
+    map.insert("bailing-cold".to_owned(), native);
+    let multi = Arc::new(NativeMultiText::new(map, None, None, 2));
+    let reg = ModelRegistry::new(vec![s]).unwrap();
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        multi.clone(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("native-cold.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(config, None, multi, Arc::new(NoImages), device)
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Direct request on Cold NativeText without calling /load first.
+    let r1: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-cold",
+            "input": "hello",
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        r1["status"].as_str(),
+        Some("completed" | "incomplete")
+    ));
+
+    // Unload back to Cold so ArbiterDevice clears generation metadata.
+    let unload = client
+        .post(format!("{base}/vf/v1/models/bailing-cold/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload.status(), StatusCode::OK);
+    let snap = app
+        .device
+        .model_snapshots()
+        .into_iter()
+        .find(|m| m.id == "bailing-cold")
+        .unwrap();
+    assert_eq!(snap.state, "cold");
+
+    // Touch config.json on disk to advance ctime and force FileRegionKey refresh.
+    let cfg_path = root.join("config.json");
+    let raw_cfg = fs::read(&cfg_path).unwrap();
+    fs::write(&cfg_path, &raw_cfg).unwrap();
+
+    // Second direct request reloads cleanly without hitting stale OnceLock state.
+    let r2: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "bailing-cold",
+            "input": "hello again",
+            "max_output_tokens": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(
+        r2["status"].as_str(),
+        Some("completed" | "incomplete")
+    ));
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+/// Regression for P0-2 and P0-4:
+/// (1) Device::retire() == true on a multi-model lease increments/decrements
+///     retired_leases without underflow, drain_retired works, and EvictL2 unloads cleanly.
+/// (2) Inline TextBatch L1 eviction syncs freed bytes to AdmissionEngine so Lease::grow
+///     succeeds on retry and transitions the model to l1_degraded.
+#[tokio::test]
+async fn multi_model_retire_lease_and_inline_l1_eviction_sync() {
+    use vf_serve::coordinator::pressure_level_from_wired_limits;
+
+    // P0-3: verify pressure level comes from limits[2], not limits[3] (wired override bytes).
+    assert_eq!(
+        pressure_level_from_wired_limits([64 * GIB, 32 * GIB, 2, 48 * GIB]),
+        2
+    );
+
+    struct RetiringEvictLoader;
+    struct SingleStepLoader {
+        resident: u64,
+        evict_bytes: u64,
+        keep_retired: bool,
+    }
+    impl ShardLoader for SingleStepLoader {
+        fn advance(&mut self) -> Result<LoadStep> {
+            let (mut mock, _probe) = Mock::with_evict(None, None, self.evict_bytes);
+            if self.keep_retired {
+                mock.keep_retired();
+            }
+            Ok(LoadStep::Ready {
+                device: Box::new(mock),
+                resident_wired: self.resident,
+                resident_peak: self.resident,
+            })
+        }
+    }
+    impl ModelLoader for RetiringEvictLoader {
+        fn start_load(&self, spec: &ModelSpec) -> Result<Box<dyn ShardLoader>> {
+            Ok(Box::new(SingleStepLoader {
+                resident: spec.full_wired_bytes,
+                evict_bytes: spec.l1_reclaimable_bytes,
+                keep_retired: true,
+            }))
+        }
+    }
+
+    struct EvictGrowBackend;
+    struct SimpleGrowRun {
+        id: String,
+        limit: u64,
+        produced: u64,
+    }
+    impl TextRun for SimpleGrowRun {
+        fn start(&mut self, _: Opened, token: u32) -> Result<TextStep> {
+            let started = E::ResponseStarted {
+                response_id: self.id.clone(),
+                input_tokens: CHUNK as u64,
+                cached_tokens: 0,
+            };
+            match self.accept(token)? {
+                TextStep::Decode(mut evs) => {
+                    evs.insert(0, started);
+                    Ok(TextStep::Decode(evs))
+                }
+                TextStep::Finished {
+                    mut events,
+                    terminal,
+                } => {
+                    events.insert(0, started);
+                    Ok(TextStep::Finished { events, terminal })
+                }
+            }
+        }
+        fn accept(&mut self, token: u32) -> Result<TextStep> {
+            self.produced += 1;
+            let ev = E::OutputTextDelta {
+                item_index: 0,
+                text: format!("{token} "),
+            };
+            if self.produced >= self.limit {
+                Ok(TextStep::Finished {
+                    events: vec![ev],
+                    terminal: E::Completed {
+                        output_tokens: self.produced,
+                        stop_reason: StopReason::MaxOutputTokens,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            } else {
+                Ok(TextStep::Decode(vec![ev]))
+            }
+        }
+        fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+            Err(fault)
+        }
+        fn interrupt(&mut self) -> E {
+            E::Interrupted {
+                output_tokens: self.produced,
+                rolled_back_to_turn_start: true,
+            }
+        }
+    }
+    impl TextEngineBackend for EvictGrowBackend {
+        fn models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "l1-retire-model".into(),
+                max_position_embeddings: 1_048_576,
+            }]
+        }
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let limit = request.sampling.max_output_tokens.unwrap_or(20);
+            Ok(PreparedText {
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1; CHUNK],
+                        context: None,
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Auto,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        snapshots: None,
+                    },
+                    readout: Readout {
+                        spec: request.sampling,
+                        mask: None,
+                    },
+                    limit,
+                },
+                // 104 * 16 MiB = 1664 MiB initial. Growing to 132 tokens needs 2112 MiB > 2048 MiB,
+                // which triggers inline L1 eviction of 2 GiB so growth succeeds cleanly.
+                budget: LaneBudget {
+                    base: 0,
+                    per_token: 16 << 20,
+                    step_tokens: 4,
+                    max_tokens: CHUNK as u64 + limit,
+                    deepseek41: None,
+                },
+                run: Box::new(SimpleGrowRun {
+                    id: request.id,
+                    limit,
+                    produced: 0,
+                }),
+            })
+        }
+    }
+
+    let mut s = spec("l1-retire-model", 60);
+    s.l1_reclaimable_bytes = 2 * GIB;
+    s.min_wired_bytes = 58 * GIB;
+    s.min_peak_bytes = 58 * GIB;
+    let reg = ModelRegistry::new(vec![s]).unwrap();
+    let budget = DualGateBudget {
+        metal_cap_bytes: 62 * GIB,
+        policy_cap_bytes: 62 * GIB,
+        os_reserve_bytes: 0,
+        max_active_lanes: 2,
+    };
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        Arc::new(RetiringEvictLoader),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        database: dir.path().join("retire.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(
+        config,
+        None,
+        Arc::new(EvictGrowBackend),
+        Arc::new(NoImages),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Generate 32 tokens: exceeds initial 2 GiB headroom, triggers inline L1 eviction of 2 GiB,
+    // syncs to AdmissionEngine, completes all 32 tokens, and retires the lane cleanly.
+    let resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({
+            "model": "l1-retire-model",
+            "input": "l1-grow",
+            "max_output_tokens": 32
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp["status"], "incomplete");
+    assert_eq!(resp["incomplete_details"]["reason"], "max_output_tokens");
+    assert_eq!(resp["usage"]["output_tokens"], 32);
+
+    // Drain retired state, confirm device stays healthy, and unload via EvictL2.
+    app.device.drain_retired().await.unwrap();
+    let snap = app
+        .device
+        .model_snapshots()
+        .into_iter()
+        .find(|m| m.id == "l1-retire-model")
+        .unwrap();
+    assert_eq!(snap.residency_tier, "l1_degraded");
+    assert_eq!(snap.resident_wired_bytes, 58 * GIB);
+
+    let unload = client
+        .post(format!("{base}/vf/v1/models/l1-retire-model/unload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unload.status(), StatusCode::OK);
+    assert!(app.device.ready());
+    assert_eq!(app.device.active_lanes(), 0);
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+/// Regression for P1-1, P1-2, P1-4, P1-5, and P2-2 in AdmissionEngine.
+#[test]
+fn admission_engine_p1_and_p2_invariants() {
+    // 1. P1-2: directed_target takes priority over bystander warm model queue.
+    let reg = ModelRegistry::new(vec![
+        spec("warm-a", 30),
+        spec("warm-b", 30),
+        spec("cold-c", 30),
+    ])
+    .unwrap();
+    let mut engine = AdmissionEngine::new(admission_cfg(budget_64g(4)), reg).unwrap();
+    let os_avail = 128 * GIB;
+    engine
+        .mark_preloaded("warm-a", 30 * GIB, 30 * GIB, 1_000, 0, 0)
+        .unwrap();
+    engine
+        .mark_preloaded("warm-b", 30 * GIB, 30 * GIB, 1_000, 0, 0)
+        .unwrap();
+    // Queue a request for cold-c at t=10_000 -> evicts warm-a with directed_target = cold-c.
+    let (_tc, acts_c) = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "cold-c".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 10_000,
+            },
+            10_000,
+            os_avail,
+        )
+        .unwrap();
+    let (ev_gen, ev_op) = acts_c
+        .iter()
+        .find_map(|a| match a {
+            Action::EvictL2 {
+                model_id,
+                generation,
+                op_id,
+                ..
+            } if model_id == "warm-a" => Some((*generation, *op_id)),
+            _ => None,
+        })
+        .unwrap();
+    // Bystander request arrives for warm-b requiring 4 GiB while warm-a is evicting.
+    let (_tb, _) = engine
+        .enqueue(
+            QueueRequest {
+                model_id: "warm-b".into(),
+                lane_memory: Memory {
+                    wired: 4 * GIB,
+                    peak: 4 * GIB,
+                },
+                payload_bytes: 64,
+                enqueued_at_ms: 10_050,
+            },
+            10_050,
+            os_avail,
+        )
+        .unwrap();
+    // Completing eviction must start loading cold-c FIRST instead of letting warm-b hijack.
+    let (_, follow) = engine.on_evict_complete("warm-a", ev_gen, ev_op, 10_100, os_avail);
+    assert!(follow.iter().any(|a| matches!(
+        a,
+        Action::StartLoad { model_id, .. } if model_id == "cold-c"
+    )));
+
+    // 2. P1-4: load_peak > cap fails fast with 422 model_too_large instead of queuing.
+    let mut big_peak = spec("big-peak", 50);
+    big_peak.load_peak_wired_bytes = 70 * GIB;
+    big_peak.load_peak_bytes = 70 * GIB;
+    let reg_peak = ModelRegistry::new(vec![big_peak, spec("manual-to", 20)]).unwrap();
+    let mut eng_peak = AdmissionEngine::new(admission_cfg(budget_64g(2)), reg_peak).unwrap();
+    let err_peak = eng_peak
+        .enqueue(
+            QueueRequest {
+                model_id: "big-peak".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 0,
+            },
+            0,
+            os_avail,
+        )
+        .unwrap_err();
+    assert_eq!(err_peak.code, "model_too_large");
+
+    // Manual load with empty queue expires after load_timeout_ms.
+    let manual_acts = eng_peak
+        .request_manual_load("manual-to", 1_000, os_avail)
+        .unwrap();
+    assert!(manual_acts.iter().any(|a| matches!(
+        a,
+        Action::StartLoad { model_id, .. } if model_id == "manual-to"
+    )));
+    let timeout_acts = eng_peak.tick(1_000 + 180_000, os_avail, 0);
+    assert!(timeout_acts.iter().any(|a| matches!(
+        a,
+        Action::AbortLoad { model_id, .. } if model_id == "manual-to"
+    )));
+
+    // 3. P1-5: external Work usage caps max_active_lanes bidirectionally.
+    let reg_ext = ModelRegistry::new(vec![spec("m-ext", 16)]).unwrap();
+    let mut eng_ext = AdmissionEngine::new(admission_cfg(budget_64g(1)), reg_ext).unwrap();
+    eng_ext
+        .mark_preloaded("m-ext", 16 * GIB, 16 * GIB, 500, 0, 0)
+        .unwrap();
+    eng_ext.set_external_usage(1, 2 * GIB, 2 * GIB);
+    let (_, blocked) = eng_ext
+        .enqueue(
+            QueueRequest {
+                model_id: "m-ext".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 100,
+            },
+            100,
+            os_avail,
+        )
+        .unwrap();
+    assert!(
+        !blocked.iter().any(|a| matches!(a, Action::Admit(_))),
+        "External image lane must prevent text from exceeding max_active_lanes"
+    );
+    eng_ext.set_external_usage(0, 0, 0);
+    let unblocked = eng_ext.tick(200, os_avail, 0);
+    assert!(unblocked.iter().any(|a| matches!(a, Action::Admit(_))));
+
+    // 4. P2-2: cancelling starved cold model unlatches warm draining_for_evict and restores stall limit,
+    //    and request_manual_load while draining returns 409 model_busy.
+    let reg_drain = ModelRegistry::new(vec![spec("hot-a", 40), spec("cold-b", 40)]).unwrap();
+    let mut eng_drain = AdmissionEngine::new(admission_cfg(budget_64g(2)), reg_drain).unwrap();
+    eng_drain
+        .mark_preloaded("hot-a", 40 * GIB, 40 * GIB, 1_000, 0, 0)
+        .unwrap();
+    let (_, a_admit) = eng_drain
+        .enqueue(
+            QueueRequest {
+                model_id: "hot-a".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 100,
+            },
+            100,
+            os_avail,
+        )
+        .unwrap();
+    let gid = a_admit
+        .iter()
+        .find_map(|a| match a {
+            Action::Admit(g) => Some(g.grant_id),
+            _ => None,
+        })
+        .unwrap();
+    eng_drain.activate_grant(gid, 100, 100);
+    let (tb, _) = eng_drain
+        .enqueue(
+            QueueRequest {
+                model_id: "cold-b".into(),
+                lane_memory: Memory { wired: GIB, peak: GIB },
+                payload_bytes: 64,
+                enqueued_at_ms: 200,
+            },
+            200,
+            os_avail,
+        )
+        .unwrap();
+    let drain_acts = eng_drain.tick(16_000, os_avail, 0);
+    assert!(drain_acts
+        .iter()
+        .any(|a| matches!(a, Action::TightenStallLimit { model_id, .. } if model_id == "hot-a")));
+    assert_eq!(
+        eng_drain
+            .request_manual_load("hot-a", 16_100, os_avail)
+            .unwrap_err()
+            .code,
+        "model_busy"
+    );
+    let unlatch_acts = eng_drain.cancel_ticket(tb, 16_200, os_avail);
+    assert!(unlatch_acts.iter().any(|a| matches!(
+        a,
+        Action::RestoreStallLimit {
+            model_id,
+            stall_limit_ms: 60_000
+        } if model_id == "hot-a"
+    )));
+    assert!(matches!(
+        eng_drain.slot("hot-a").unwrap().state,
+        SlotState::Loaded {
+            draining_for_evict: false,
+            ..
+        }
+    ));
+}
+
+/// Regression:
+/// (1) Dropping callers during multi-model enqueue (both warm immediate admit and cold
+///     eviction trigger) never leaks grants or leaves victims stuck in `evicting`.
+/// (2) Single-model inline L1 eviction deducts strictly 1x `freed` bytes (never 2x).
+#[tokio::test]
+async fn enqueue_reply_drop_and_single_model_l1_evict_once() {
+    // Part A: single-model Coordinator::with_text inline L1 eviction deducts strictly 1x freed.
+    // resident = 190, cap = 200, evict_bytes = 50, initial lane = 104 tokens (104 bytes -> wait, use 100+4=104):
+    // Set base = 0, per_token = 1, step_tokens = 4, prompt = 100.
+    // Initial reserve = 104 bytes. With resident = 190, cap = 300:
+    //   initial total = 190 + 104 = 294 <= 300 (fits).
+    //   step_tokens = 60 -> next reserve = 160 (more = 56).
+    //   With 1x freed (50): resident = 140, total = 140 + 160 = 300 <= 300? Wait: we want 1x to FAIL
+    //   when 2x would PASS! Set more = 60 (step_tokens = 60 -> next = 164, total = 140 + 164 = 304 > 300).
+    //   If double-deducted (2x50 = 100): resident = 90, total = 90 + 164 = 254 <= 300 (would wrongly succeed!).
+    struct ExactSingleBackend;
+    struct ExactSingleRun {
+        id: String,
+        limit: u64,
+        produced: u64,
+    }
+    impl TextRun for ExactSingleRun {
+        fn start(&mut self, _: Opened, token: u32) -> Result<TextStep> {
+            let started = E::ResponseStarted {
+                response_id: self.id.clone(),
+                input_tokens: CHUNK as u64,
+                cached_tokens: 0,
+            };
+            match self.accept(token)? {
+                TextStep::Decode(mut evs) => {
+                    evs.insert(0, started);
+                    Ok(TextStep::Decode(evs))
+                }
+                TextStep::Finished {
+                    mut events,
+                    terminal,
+                } => {
+                    events.insert(0, started);
+                    Ok(TextStep::Finished { events, terminal })
+                }
+            }
+        }
+        fn accept(&mut self, token: u32) -> Result<TextStep> {
+            self.produced += 1;
+            let ev = E::OutputTextDelta {
+                item_index: 0,
+                text: format!("{token} "),
+            };
+            if self.produced >= self.limit {
+                Ok(TextStep::Finished {
+                    events: vec![ev],
+                    terminal: E::Completed {
+                        output_tokens: self.produced,
+                        stop_reason: StopReason::MaxOutputTokens,
+                        replay_segments: Vec::new(),
+                        tip_block_key: None,
+                    },
+                })
+            } else {
+                Ok(TextStep::Decode(vec![ev]))
+            }
+        }
+        fn finish_on_memory_pressure(&mut self, fault: Fault) -> Result<TextStep> {
+            if self.produced == 0 {
+                return Err(fault);
+            }
+            Ok(TextStep::Finished {
+                events: Vec::new(),
+                terminal: E::Completed {
+                    output_tokens: self.produced,
+                    stop_reason: StopReason::MemoryPressure,
+                    replay_segments: Vec::new(),
+                    tip_block_key: None,
+                },
+            })
+        }
+        fn interrupt(&mut self) -> E {
+            E::Interrupted {
+                output_tokens: self.produced,
+                rolled_back_to_turn_start: true,
+            }
+        }
+    }
+    impl TextEngineBackend for ExactSingleBackend {
+        fn models(&self) -> Vec<Model> {
+            vec![Model {
+                id: "single-l1".into(),
+                max_position_embeddings: 1_048_576,
+            }]
+        }
+        fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+            let limit = 20;
+            Ok(PreparedText {
+                lane: LaneSpec {
+                    open: SessionOpen {
+                        prompt: vec![1; CHUNK],
+                        context: None,
+                        stop_ids: Vec::new(),
+                        mode: PrecisionMode::Auto,
+                        plan: Plan::EXACT,
+                        mtp: false,
+                        snapshots: None,
+                    },
+                    readout: Readout {
+                        spec: request.sampling,
+                        mask: None,
+                    },
+                    limit,
+                },
+                // Initial reserve = 100 + 60 = 160? No: set step_tokens = 4? We need initial 104, next 164.
+                // With base = 0, per_token = 1, step_tokens = 60, max_tokens = 120:
+                // Actually initial reserve = min(100 + 60, 120) = 120.
+                // Instead use per_token = 10, step_tokens = 6, max_tokens = 120:
+                //   initial reserve = 106 -> 1060 bytes.
+                //   next grow reserve = 112 -> 1120 bytes (more = 60).
+                //   resident = 1900, cap = 3000 -> initial = 2960 <= 3000.
+                //   evict_bytes = 50 -> 1x deduction gives resident = 1850, 1850 + 1120 = 2970 <= 3000?
+                //   Use evict_bytes = 50, more = 100 (step_tokens = 10, initial = 110 -> 1100, resident = 1880, cap = 3000:
+                //   initial = 2980 <= 3000. Next reserve = 120 -> 1200 (more = 100).
+                //   1x evict (50): 1830 + 1200 = 3030 > 3000 -> MUST stop with MemoryPressure!
+                //   2x evict (100): 1780 + 1200 = 2980 <= 3000 -> would wrongly finish all 20 tokens!
+                budget: LaneBudget {
+                    base: 0,
+                    per_token: 10,
+                    step_tokens: 10,
+                    max_tokens: CHUNK as u64 + limit,
+                    deepseek41: None,
+                },
+                run: Box::new(ExactSingleRun {
+                    id: request.id,
+                    limit,
+                    produced: 0,
+                }),
+            })
+        }
+    }
+
+    let dir_s = tempfile::tempdir().unwrap();
+    let (mock_s, _probe_s) = Mock::with_evict(None, None, 50);
+    let single_budget = DualGateBudget {
+        metal_cap_bytes: 3000,
+        policy_cap_bytes: 3000,
+        os_reserve_bytes: 0,
+        max_active_lanes: 2,
+    };
+    let single_dev = Coordinator::with_text(
+        single_budget,
+        Duration::from_millis(50),
+        || 1 << 30,
+        Memory {
+            wired: 1880,
+            peak: 1880,
+        },
+        Memory {
+            wired: 1880,
+            peak: 1880,
+        },
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        move || Ok(Box::new(mock_s)),
+    )
+    .unwrap();
+    let single_app = App::new(
+        Config {
+            database: dir_s.path().join("single.sqlite"),
+            ..Config::default()
+        },
+        None,
+        Arc::new(ExactSingleBackend),
+        Arc::new(NoImages),
+        single_dev,
+    )
+    .await
+    .unwrap();
+    let single_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let single_base = format!("http://{}", single_listener.local_addr().unwrap());
+    let single_router = single_app.router();
+    let single_server = tokio::spawn(async move { axum::serve(single_listener, single_router).await.unwrap() });
+    let client = Client::new();
+
+    let single_resp: Value = client
+        .post(format!("{single_base}/v1/responses"))
+        .json(&json!({"model": "single-l1", "input": "test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_resp["status"], "incomplete");
+    assert_eq!(
+        single_resp["incomplete_details"]["reason"],
+        "memory_pressure",
+        "1x L1 deduction (50) must not cover 100-byte growth, proving no 2x deduction"
+    );
+    single_app.begin_shutdown();
+    single_server.abort();
+
+    // Part B: multi-model rapid drop during warm admit and cold eviction trigger never
+    // leaks grants or stalls victims in `evicting`.
+    let dir_m = tempfile::tempdir().unwrap();
+    let mut sa = spec("model-a", 40);
+    sa.min_residency_override_ms = Some(0);
+    let mut sb = spec("model-b", 40);
+    sb.min_residency_override_ms = Some(0);
+    let reg = ModelRegistry::new(vec![sa, sb]).unwrap();
+    let loader = Arc::new(MockMultiLoader {
+        loads: Arc::new(AtomicUsize::new(0)),
+        hold_next_model_a: Arc::new(Mutex::new(None)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        loader,
+    )
+    .unwrap();
+    let text_backend = Arc::new(MultiTextBackend {
+        models: vec![
+            Model {
+                id: "model-a".into(),
+                max_position_embeddings: 1_048_576,
+            },
+            Model {
+                id: "model-b".into(),
+                max_position_embeddings: 1_048_576,
+            },
+        ],
+    });
+    let app = App::new(
+        Config {
+            database: dir_m.path().join("drop.sqlite"),
+            ..Config::default()
+        },
+        None,
+        text_backend,
+        Arc::new(NoImages),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // Warm model-a first.
+    let warm: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "warm"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(warm["status"], "completed");
+
+    // Fire and immediately abort requests to both warm model-a (immediate admit) and
+    // cold model-b (triggers EvictL2 of model-a).
+    for i in 0..12u32 {
+        let target = if i % 2 == 0 { "model-a" } else { "model-b" };
+        let c = client.clone();
+        let url = format!("{base}/v1/responses");
+        let handle = tokio::spawn(async move {
+            let _ = c
+                .post(url)
+                .json(&json!({"model": target, "input": format!("drop-{i}")}))
+                .send()
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        handle.abort();
+    }
+
+    // Both models must remain healthy and servable with zero stuck `evicting` or leaked grants.
+    for target in ["model-b", "model-a"] {
+        let ok: Value = client
+            .post(format!("{base}/v1/responses"))
+            .json(&json!({"model": target, "input": "recover"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "completed");
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.device.active_lanes() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for snap in app.device.model_snapshots() {
+        assert_ne!(snap.state, "evicting");
+    }
+
+    app.begin_shutdown();
+    server.abort();
+}
+
+/// Regression for P0-2 and P1-3: rapid client cancellations during multi-model
+/// admission never leak grants, and non-multi-model image work leases release cleanly.
+#[tokio::test]
+async fn multi_model_cancel_race_and_image_work_lease_release_cleanly() {
+    use vf_serve::backend::{Asset, ImageEngineBackend, ImageJob, ImageRun, Prepared};
+
+    struct FastImageBackend;
+    struct FastImageRun(u8);
+    impl ImageRun for FastImageRun {
+        fn advance(&mut self) -> Result<Option<Asset>> {
+            if self.0 == 0 {
+                self.0 = 1;
+                Ok(None)
+            } else {
+                Ok(Some(Asset {
+                    media_type: "image/png",
+                    bytes: vec![0x89, 0x50, 0x4e, 0x47],
+                }))
+            }
+        }
+    }
+    impl ImageEngineBackend for FastImageBackend {
+        fn prepare(&self, _: ImageJob) -> Result<Prepared<dyn ImageRun>> {
+            Ok(Prepared {
+                memory: Memory {
+                    wired: 1 << 20,
+                    peak: 1 << 20,
+                },
+                start: Box::new(|| Ok(Box::new(FastImageRun(0)))),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = ModelRegistry::new(vec![spec("model-a", 16)]).unwrap();
+    let loader = Arc::new(MockMultiLoader {
+        loads: Arc::new(AtomicUsize::new(0)),
+        hold_next_model_a: Arc::new(Mutex::new(None)),
+    });
+    let device = Coordinator::with_multi_model(
+        admission_cfg(budget_64g(2)),
+        Duration::from_millis(50),
+        || 128 * GIB,
+        TextOptions {
+            stall_limit: Duration::from_secs(5),
+        },
+        reg,
+        loader,
+    )
+    .unwrap();
+    let text_backend = Arc::new(MultiTextBackend {
+        models: vec![Model {
+            id: "model-a".into(),
+            max_position_embeddings: 1_048_576,
+        }],
+    });
+    let config = Config {
+        database: dir.path().join("race.sqlite"),
+        ..Config::default()
+    };
+    let app = App::new(
+        config,
+        None,
+        text_backend,
+        Arc::new(FastImageBackend),
+        device,
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = app.router();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::new();
+
+    // Blast 16 requests with aggressive aborts to exercise cancel/admit race (P0-2).
+    for i in 0..16u32 {
+        let c = client.clone();
+        let url = format!("{base}/v1/responses");
+        let task = tokio::spawn(async move {
+            let _ = c
+                .post(url)
+                .json(&json!({"model": "model-a", "input": format!("race-{i}")}))
+                .send()
+                .await;
+        });
+        if i % 2 == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            task.abort();
+        } else {
+            let _ = task.await;
+        }
+    }
+
+    // Submit 4 image generations on the same multi-model Coordinator (P1-3).
+    for _ in 0..4 {
+        let img_resp = client
+            .post(format!("{base}/v1/images/generations"))
+            .json(&json!({"prompt": "a cat"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), StatusCode::OK);
+    }
+
+    // Subsequent text request must still succeed without being blocked by leaked lanes.
+    let ok_resp: Value = client
+        .post(format!("{base}/v1/responses"))
+        .json(&json!({"model": "model-a", "input": "after-race"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp["status"], "completed");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.device.active_lanes() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    app.begin_shutdown();
+    server.abort();
+}

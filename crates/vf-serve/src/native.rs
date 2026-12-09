@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -223,6 +223,13 @@ pub fn open_context_store(
 // ---------------------------------------------------------------------------
 // Text engine adapter (Dialect + ReplaySeg + StreamParser + Grammar + Gumbel).
 
+struct LoadedMeta {
+    resident: Memory,
+    layout: TextLayout,
+    width: usize,
+    streaming_weights: StreamingWeights,
+}
+
 pub struct NativeText {
     checkpoint: PathBuf,
     /// Where the weight fingerprint keeps its digest cache.
@@ -245,10 +252,8 @@ pub struct NativeText {
     checkpoint_bytes: u64,
     startup_memory: Memory,
     streamable_table_bytes: u64,
-    loaded_resident: OnceLock<Memory>,
-    /// Set once the device thread loads the model, with the lanes one batched call takes.
-    layout: OnceLock<(TextLayout, usize)>,
-    streaming_weights: OnceLock<StreamingWeights>,
+    /// Per-load generation metadata cleared on L2 unload so reloaded checkpoints replace it cleanly.
+    loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
 }
 
 pub struct NoText;
@@ -260,6 +265,110 @@ impl TextEngineBackend for NoText {
     }
     fn prepare(&self, _: TextRequest) -> Result<PreparedText> {
         Err(unavailable())
+    }
+}
+
+/// Multi-model native text catalog and device loader backed by `[models.<id>]`.
+pub struct NativeMultiText {
+    models: BTreeMap<String, Arc<NativeText>>,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+    max_active_lanes: usize,
+}
+
+impl NativeMultiText {
+    pub fn new(
+        models: BTreeMap<String, Arc<NativeText>>,
+        wired_limit: Option<u64>,
+        cache_limit: Option<u64>,
+        max_active_lanes: usize,
+    ) -> Self {
+        Self {
+            models,
+            wired_limit,
+            cache_limit,
+            max_active_lanes,
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Arc<NativeText>> {
+        self.models.get(id)
+    }
+}
+
+impl TextEngineBackend for NativeMultiText {
+    fn models(&self) -> Vec<Model> {
+        self.models
+            .values()
+            .flat_map(|model| model.models())
+            .collect()
+    }
+
+    fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
+        let Some(model) = self.models.get(&request.model.id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Text model `{}` is unavailable", request.model.id),
+            ));
+        };
+        model.prepare(request)
+    }
+
+    fn finalize_loaded(
+        &self,
+        model_id: &str,
+        scope: &ContextScope,
+        context_store: &dyn ContextStoreBackend,
+        prepared: &mut PreparedText,
+    ) -> Result<()> {
+        let Some(model) = self.models.get(model_id) else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Text model `{model_id}` is unavailable"),
+            ));
+        };
+        model.finalize_loaded(model_id, scope, context_store, prepared)
+    }
+}
+
+struct NativeSingleShotLoader {
+    model: Arc<NativeText>,
+    wired_limit: Option<u64>,
+    cache_limit: Option<u64>,
+    max_active_lanes: usize,
+}
+
+impl crate::coordinator::ShardLoader for NativeSingleShotLoader {
+    fn advance(&mut self) -> Result<crate::coordinator::LoadStep> {
+        let device =
+            self.model
+                .start_device(self.wired_limit, self.cache_limit, self.max_active_lanes)?;
+        let resident = self.model.resident_memory();
+        Ok(crate::coordinator::LoadStep::Ready {
+            device,
+            resident_wired: resident.wired,
+            resident_peak: resident.peak,
+        })
+    }
+}
+
+impl crate::coordinator::ModelLoader for NativeMultiText {
+    fn start_load(
+        &self,
+        spec: &crate::registry::ModelSpec,
+    ) -> Result<Box<dyn crate::coordinator::ShardLoader>> {
+        let Some(model) = self.models.get(&spec.id).cloned() else {
+            return Err(Fault::new(
+                "model_not_found",
+                format!("Text model `{}` is unavailable", spec.id),
+            ));
+        };
+        Ok(Box::new(NativeSingleShotLoader {
+            model,
+            wired_limit: self.wired_limit,
+            cache_limit: self.cache_limit,
+            max_active_lanes: self.max_active_lanes,
+        }))
     }
 }
 
@@ -561,31 +670,57 @@ impl NativeText {
             checkpoint_bytes,
             startup_memory,
             streamable_table_bytes,
-            loaded_resident: OnceLock::new(),
-            layout: OnceLock::new(),
-            streaming_weights: OnceLock::new(),
+            loaded: Arc::new(RwLock::new((0, None))),
         })
     }
 
     pub fn resident_memory(&self) -> Memory {
-        self.loaded_resident.get().copied().unwrap_or(Memory {
-            wired: self.checkpoint_bytes,
-            peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes),
-        })
+        self.loaded
+            .read()
+            .unwrap()
+            .1
+            .as_ref()
+            .map(|meta| meta.resident)
+            .unwrap_or(Memory {
+                wired: self.checkpoint_bytes,
+                peak: self.checkpoint_bytes.saturating_add(self.host_cache_bytes),
+            })
     }
 
     pub fn minimum_resident_memory(&self) -> Memory {
-        self.loaded_resident.get().copied().unwrap_or_else(|| {
-            let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes);
-            Memory {
-                wired: bytes,
-                peak: bytes.saturating_add(self.host_cache_bytes),
-            }
-        })
+        self.loaded
+            .read()
+            .unwrap()
+            .1
+            .as_ref()
+            .map(|meta| meta.resident)
+            .unwrap_or_else(|| {
+                let bytes = self.checkpoint_bytes.saturating_sub(self.streamable_table_bytes);
+                Memory {
+                    wired: bytes,
+                    peak: bytes.saturating_add(self.host_cache_bytes),
+                }
+            })
     }
 
     pub fn startup_preflight_memory(&self) -> Memory {
         self.startup_memory
+    }
+
+    pub fn streamable_table_bytes(&self) -> u64 {
+        self.streamable_table_bytes
+    }
+
+    pub fn lane_base_bytes(&self) -> u64 {
+        self.lane_base_bytes
+    }
+
+    pub fn lane_bytes_per_token(&self) -> u64 {
+        self.lane_bytes_per_token
+    }
+
+    pub fn max_position_embeddings(&self) -> u64 {
+        self.model.max_position_embeddings
     }
 
     fn vocabulary(&self) -> Arc<Vocabulary> {
@@ -780,10 +915,6 @@ impl NativeText {
             let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Inkling 2 checkpoint changed during startup"));
         }
-        let _ = self.loaded_resident.set(Memory {
-            wired: resident,
-            peak: resident.saturating_add(self.host_cache_bytes),
-        });
         if arbiter
             .update_slot(
                 slot,
@@ -808,11 +939,26 @@ impl NativeText {
                 return Err(unavailable());
             }
         }
-        let _ = self.layout.set((model.layout(), streams));
-        let _ = self.streaming_weights.set(model.streaming_weights());
+        let generation = {
+            let mut guard = self.loaded.write().unwrap();
+            guard.0 = guard.0.saturating_add(1);
+            let next_gen = guard.0;
+            guard.1 = Some(LoadedMeta {
+                resident: Memory {
+                    wired: resident,
+                    peak: resident.saturating_add(self.host_cache_bytes),
+                },
+                layout: model.layout(),
+                width: streams,
+                streaming_weights: model.streaming_weights(),
+            });
+            next_gen
+        };
         Ok(Box::new(ArbiterDevice {
             inner: Some(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))),
             slot: Some(slot),
+            loaded: Arc::clone(&self.loaded),
+            generation,
         }))
     }
 }
@@ -1084,8 +1230,6 @@ impl TextEngineBackend for NativeText {
     }
 
     fn prepare(&self, request: TextRequest) -> Result<PreparedText> {
-        let (layout, width) = *self.layout.get().ok_or_else(unavailable)?;
-        let streaming = self.streaming_weights.get().ok_or_else(unavailable)?;
         let parsed_tools = dialect::canonical_tools(&request.tools)
             .map_err(|e| crate::text_api::invalid(e.to_string()))?;
         let (tools, tools_enabled, strict_tools) =
@@ -1192,9 +1336,65 @@ impl TextEngineBackend for NativeText {
             })
         });
 
-        let (lane_base_bytes, lane_bytes_per_token) = self.inkling2_plain_lane_memory
-            .filter(|_| !layout.mtp_loaded())
-            .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token));
+        let loaded_snapshot = self
+            .loaded
+            .read()
+            .unwrap()
+            .1
+            .as_ref()
+            .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()));
+
+        let (lane_base_bytes, lane_bytes_per_token, plan, mtp, snapshots) =
+            if let Some((layout, width, streaming)) = loaded_snapshot {
+                let (base, per_tok) = self
+                    .inkling2_plain_lane_memory
+                    .filter(|_| !layout.mtp_loaded())
+                    .unwrap_or((self.lane_base_bytes, self.lane_bytes_per_token));
+                let plan = text_engine::lane_plan(
+                    layout.kind(),
+                    layout.mtp_loaded(),
+                    self.precision,
+                    size as usize,
+                    width,
+                );
+                let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
+                    && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+                // A changed checkpoint is an error here, never a snapshot miss.
+                streaming.verify().map_err(|error| weights_changed(&error))?;
+                let snapshots = layout
+                    .source_weight_fingerprint()
+                    .zip(request.context_store.session_scope(&request.scope))
+                    .map(|(weights, scope)| {
+                        let canonical = layout.session_cache_domain(weights, plan, mtp, false);
+                        let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+                        let boundaries = layout.prefill_boundaries(ids.len());
+                        let plan = text_engine::pick_snapshot(
+                            self.precision,
+                            scope.probe(&canonical, &ids, &boundaries),
+                            || scope.probe_ragged(&canonical, &ragged, &ids, &boundaries),
+                            |plan| plan.end,
+                        );
+                        Snapshots {
+                            scope,
+                            canonical,
+                            ragged,
+                            plan,
+                            restored: None,
+                            weights: streaming.clone(),
+                        }
+                    });
+                (base, per_tok, plan, mtp, snapshots)
+            } else {
+                // Model is currently Cold in Phase A. Defer layout/plan/MTP/snapshot
+                // binding to Phase C `finalize_loaded` after admission loads the model.
+                (
+                    self.lane_base_bytes,
+                    self.lane_bytes_per_token,
+                    vesperforge::precision::Plan::EXACT,
+                    false,
+                    None,
+                )
+            };
         let budget = LaneBudget {
             base: lane_base_bytes,
             per_token: lane_bytes_per_token,
@@ -1202,34 +1402,6 @@ impl TextEngineBackend for NativeText {
             max_tokens: size,
             deepseek41: self.deepseek41_lane_memory,
         };
-        let plan = text_engine::lane_plan(
-            layout.kind(),
-            layout.mtp_loaded(),
-            self.precision,
-            size as usize,
-            width,
-        );
-        let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
-            && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
-        // A changed checkpoint is an error here, never a snapshot miss.
-        streaming.verify().map_err(|error| weights_changed(&error))?;
-        let snapshots = layout
-            .source_weight_fingerprint()
-            .zip(request.context_store.session_scope(&request.scope))
-            .map(|(weights, scope)| {
-                let canonical = layout.session_cache_domain(weights, plan, mtp, false);
-                let ragged = layout.session_cache_domain(weights, plan, mtp, true);
-                // Probe snapshot metadata only (zero payload reads). The winning domain's
-                // payload is read on a worker thread only after admission reserves a lease.
-                let boundaries = layout.prefill_boundaries(ids.len());
-                let plan = text_engine::pick_snapshot(
-                    self.precision,
-                    scope.probe(&canonical, &ids, &boundaries),
-                    || scope.probe_ragged(&canonical, &ragged, &ids, &boundaries),
-                    |plan| plan.end,
-                );
-                Snapshots { scope, canonical, ragged, plan, restored: None, weights: streaming.clone() }
-            });
         let constraint = grammar.map(Constraint::new);
         let readout = Readout {
             mask: constraint.as_ref().map(Constraint::mask),
@@ -1270,6 +1442,61 @@ impl TextEngineBackend for NativeText {
                 text: String::new(),
             }),
         })
+    }
+
+    fn finalize_loaded(
+        &self,
+        _model_id: &str,
+        scope: &ContextScope,
+        context_store: &dyn ContextStoreBackend,
+        prepared: &mut PreparedText,
+    ) -> Result<()> {
+        let (layout, width, streaming) = self
+            .loaded
+            .read()
+            .unwrap()
+            .1
+            .as_ref()
+            .map(|meta| (meta.layout, meta.width, meta.streaming_weights.clone()))
+            .ok_or_else(unavailable)?;
+        streaming.verify().map_err(|error| weights_changed(&error))?;
+        let greedy = prepared.lane.readout.spec.is_greedy_unconstrained()
+            && prepared.lane.readout.mask.is_none();
+        let plan = text_engine::lane_plan(
+            layout.kind(),
+            layout.mtp_loaded(),
+            self.precision,
+            prepared.budget.max_tokens as usize,
+            width,
+        );
+        let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
+            && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        prepared.lane.open.plan = plan;
+        prepared.lane.open.mtp = mtp;
+        let ids = &prepared.lane.open.prompt;
+        prepared.lane.open.snapshots = layout
+            .source_weight_fingerprint()
+            .zip(context_store.session_scope(scope))
+            .map(|(weights, cache_scope)| {
+                let canonical = layout.session_cache_domain(weights, plan, mtp, false);
+                let ragged = layout.session_cache_domain(weights, plan, mtp, true);
+                let boundaries = layout.prefill_boundaries(ids.len());
+                let picked = text_engine::pick_snapshot(
+                    self.precision,
+                    cache_scope.probe(&canonical, ids, &boundaries),
+                    || cache_scope.probe_ragged(&canonical, &ragged, ids, &boundaries),
+                    |plan| plan.end,
+                );
+                Snapshots {
+                    scope: cache_scope,
+                    canonical,
+                    ragged,
+                    plan: picked,
+                    restored: None,
+                    weights: streaming.clone(),
+                }
+            });
+        Ok(())
     }
 }
 
@@ -1362,6 +1589,8 @@ impl Device for OwnedDevice {
 struct ArbiterDevice {
     inner: Option<OwnedDevice>,
     slot: Option<vesperforge::governor::WiredSlotId>,
+    loaded: Arc<RwLock<(u64, Option<LoadedMeta>)>>,
+    generation: u64,
 }
 
 impl ArbiterDevice {
@@ -1377,6 +1606,12 @@ impl ArbiterDevice {
 impl Drop for ArbiterDevice {
     fn drop(&mut self) {
         self.inner.take();
+        {
+            let mut guard = self.loaded.write().unwrap();
+            if guard.0 == self.generation {
+                guard.1 = None;
+            }
+        }
         if let Some(slot) = self.slot.take() {
             let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
         }
