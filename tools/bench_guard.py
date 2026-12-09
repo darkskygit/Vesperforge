@@ -6,13 +6,17 @@ timing definitions documented in docs/benchmarks.md.
 
 from __future__ import annotations
 
+import argparse
 import ctypes
+import json
 import math
 import os
 import re
 import signal
 import subprocess
+import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
@@ -300,3 +304,887 @@ def run_guarded(
         if process.poll() is None or group_alive(process.pid):
             _stop_group(process, term_grace_s)
     return GuardReport(process.returncode, peak, swap_delta, violations)
+
+
+VALID_TRACKS: frozenset[str] = frozenset({"offline_microbench", "online_serving"})
+VALID_SCHEDULER_MODES: frozenset[str] = frozenset(
+    {"lockstep", "interleaved_chunked", "unified_mixed"}
+)
+VALID_PREFIX_CACHE_MODES: frozenset[str] = frozenset({"uncached", "cached"})
+DISALLOWED_TOKEN_COUNT_SOURCES: frozenset[str] = frozenset(
+    {"sse_chunks", "chunks", "chunk_count"}
+)
+CHERRY_PICK_AGGREGATIONS: frozenset[str] = frozenset(
+    {"best_of_n", "min_only", "max_only", "fastest_only", "best_only", "cherry_pick"}
+)
+
+CONSERVATION_REL_TOL: float = 0.001
+ITL_STARVATION_PREFILL_RATIO: float = 0.8
+NATURAL_OUTPUT_MIN_RATIO: float = 0.90
+NATURAL_OUTPUT_MAX_RATIO: float = 1.10
+MIN_ONLINE_WAVE_MULTIPLIER: int = 4
+MIN_ONLINE_WAVE_PROMPTS: int = 16
+MIN_AB_ROUNDS: int = 3
+DEFAULT_RETOKENIZE_REL_TOL: float = 0.05
+
+
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _pick_first(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
+
+
+def _pick_seconds(mapping: Mapping[str, Any], s_keys: Sequence[str], ms_keys: Sequence[str]) -> float | None:
+    sec_val = _pick_first(mapping, *s_keys)
+    if sec_val is not None:
+        if not _is_finite_number(sec_val):
+            raise ValueError(f"non-finite seconds value {sec_val!r}")
+        return float(sec_val)
+    ms_val = _pick_first(mapping, *ms_keys)
+    if ms_val is not None:
+        if not _is_finite_number(ms_val):
+            raise ValueError(f"non-finite millisecond value {ms_val!r}")
+        return float(ms_val) / 1000.0
+    return None
+
+
+def _is_failed_request(req: Mapping[str, Any]) -> bool:
+    if req.get("failed") is True or req.get("ok") is False or req.get("success") is False:
+        return True
+    status = req.get("status")
+    if isinstance(status, str) and status.lower() in {"failed", "error"}:
+        return True
+    return req.get("error") is not None
+
+
+def _successful_requests(receipt: Mapping[str, Any], *, include_warmup: bool = False) -> list[Mapping[str, Any]] | None:
+    raw = receipt.get("requests")
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError("requests must be a sequence of mappings")
+    out: list[Mapping[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"requests[{idx}] must be a mapping")
+        if _is_failed_request(item):
+            continue
+        if not include_warmup and item.get("warmup") is True:
+            continue
+        out.append(item)
+    return out
+
+
+def check_track_isolation(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Verify explicit benchmark track and scheduler_mode tags."""
+    violations: list[str] = []
+    track = receipt.get("track")
+    if not isinstance(track, str) or track not in VALID_TRACKS:
+        violations.append(
+            f"INVALID_TRACK: track {track!r} must be one of {sorted(VALID_TRACKS)}"
+        )
+    scheduler_mode = receipt.get("scheduler_mode")
+    if not isinstance(scheduler_mode, str) or scheduler_mode not in VALID_SCHEDULER_MODES:
+        violations.append(
+            f"INVALID_SCHEDULER_MODE: scheduler_mode {scheduler_mode!r} "
+            f"must be one of {sorted(VALID_SCHEDULER_MODES)}"
+        )
+    return (not violations, violations)
+
+
+def assert_comparable_series(series: Sequence[Mapping[str, Any]]) -> None:
+    """Reject missing track tags or mixed-track series in comparative plots."""
+    if isinstance(series, (str, bytes)) or not isinstance(series, Sequence):
+        raise ValueError("series must be a sequence of mappings")
+    tracks: set[str] = set()
+    for idx, item in enumerate(series):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"series[{idx}] must be a mapping")
+        track = item.get("track")
+        if not isinstance(track, str) or track not in VALID_TRACKS:
+            raise ValueError(
+                f"series[{idx}] has missing or invalid track {track!r}, "
+                f"expected one of {sorted(VALID_TRACKS)}"
+            )
+        tracks.add(track)
+    if len(tracks) > 1:
+        raise ValueError(
+            f"CROSS_TRACK_COMPARISON_FORBIDDEN: cannot mix tracks {sorted(tracks)} in one series"
+        )
+
+
+def _check_tg_and_ttft_bounds(receipt: Mapping[str, Any], eps: float) -> list[str]:
+    violations: list[str] = []
+    tg_union = _pick_first(
+        receipt, "tg_union_tok_s", "tg_lockstep_tok_s", "tg_union", "decode_union_tok_s"
+    )
+    tg_active = _pick_first(
+        receipt, "tg_active_tok_s", "timed_native_tg_active", "native_tg_active", "tg_active"
+    )
+    if tg_union is not None:
+        if not _is_finite_number(tg_union) or float(tg_union) < 0.0:
+            violations.append(f"INVALID_TG_UNION: tg_union={tg_union!r} must be finite and non-negative")
+    if tg_active is not None:
+        if not _is_finite_number(tg_active) or float(tg_active) < 0.0:
+            violations.append(f"INVALID_TG_ACTIVE: tg_active={tg_active!r} must be finite and non-negative")
+    if (
+        _is_finite_number(tg_union)
+        and _is_finite_number(tg_active)
+        and float(tg_union) > float(tg_active) + eps
+    ):
+        violations.append(
+            f"TG_UNION_EXCEEDS_ACTIVE: tg_union ({float(tg_union):.6f}) > "
+            f"tg_active ({float(tg_active):.6f}) + {eps}"
+        )
+
+    try:
+        ttft_min = _pick_seconds(receipt, ("ttft_min_s", "ttft_min"), ("ttft_min_ms",))
+        ttft_max = _pick_seconds(receipt, ("ttft_max_s", "ttft_max"), ("ttft_max_ms",))
+        e2e_s = _pick_seconds(
+            receipt, ("e2e_seconds", "e2e_s", "wall_seconds", "bench_wall_seconds"), ("e2e_ms",)
+        )
+    except ValueError as exc:
+        violations.append(f"INVALID_TIMING_FIELD: {exc}")
+        return violations
+
+    if ttft_min is not None and ttft_min < 0.0:
+        violations.append(f"INVALID_TTFT_MIN: ttft_min={ttft_min} must be non-negative")
+    if ttft_max is not None and ttft_max < 0.0:
+        violations.append(f"INVALID_TTFT_MAX: ttft_max={ttft_max} must be non-negative")
+    if e2e_s is not None and e2e_s <= 0.0:
+        violations.append(f"INVALID_E2E_SECONDS: e2e_seconds={e2e_s} must be positive")
+    if ttft_min is not None and ttft_max is not None and ttft_min > ttft_max + eps:
+        violations.append(
+            f"TTFT_ORDER_VIOLATION: ttft_min ({ttft_min:.6f}) > ttft_max ({ttft_max:.6f}) + {eps}"
+        )
+    if ttft_max is not None and e2e_s is not None and ttft_max > e2e_s + eps:
+        violations.append(
+            f"TTFT_EXCEEDS_E2E: ttft_max ({ttft_max:.6f}) > e2e_seconds ({e2e_s:.6f}) + {eps}"
+        )
+    if ttft_min is not None and e2e_s is not None and ttft_min > e2e_s + eps:
+        violations.append(
+            f"TTFT_EXCEEDS_E2E: ttft_min ({ttft_min:.6f}) > e2e_seconds ({e2e_s:.6f}) + {eps}"
+        )
+    return violations
+
+
+def check_conservation(
+    receipt: Mapping[str, Any],
+    *,
+    rel_tol: float = CONSERVATION_REL_TOL,
+    eps: float = 1e-6,
+) -> tuple[bool, list[str]]:
+    """Verify throughput token conservation and N-1 decode-union / timing consistency."""
+    violations: list[str] = []
+    track = receipt.get("track")
+
+    if track == "online_serving":
+        throughput = receipt.get("output_throughput_tok_s")
+        wall_s = _pick_first(receipt, "bench_wall_seconds", "wall_seconds")
+        total_out = receipt.get("total_output_tokens")
+        if throughput is None or wall_s is None or total_out is None:
+            missing = [
+                name
+                for name, val in (
+                    ("output_throughput_tok_s", throughput),
+                    ("bench_wall_seconds", wall_s),
+                    ("total_output_tokens", total_out),
+                )
+                if val is None
+            ]
+            violations.append(f"MISSING_CONSERVATION_FIELDS: {', '.join(missing)}")
+        elif not (_is_finite_number(throughput) and _is_finite_number(wall_s) and _is_finite_number(total_out)):
+            violations.append("INVALID_CONSERVATION_FIELDS: conservation inputs must be finite numbers")
+        else:
+            tp = float(throughput)
+            wall = float(wall_s)
+            toks = float(total_out)
+            if tp < 0.0 or wall <= 0.0 or toks <= 0.0:
+                violations.append(
+                    f"INVALID_CONSERVATION_RANGE: output_throughput_tok_s={tp}, "
+                    f"bench_wall_seconds={wall}, total_output_tokens={toks}"
+                )
+            else:
+                rel_err = abs(tp * wall - toks) / toks
+                if not (rel_err < rel_tol):
+                    violations.append(
+                        f"CONSERVATION_MISMATCH: |{tp} * {wall} - {toks}| / {toks} = "
+                        f"{rel_err:.6f} >= {rel_tol}"
+                    )
+
+        try:
+            online_reqs = _successful_requests(receipt)
+        except ValueError as exc:
+            violations.append(f"INVALID_REQUESTS: {exc}")
+            online_reqs = None
+
+        if online_reqs:
+            req_sum = 0
+            reqs_valid = True
+            for idx, r in enumerate(online_reqs):
+                out_tok = _pick_first(r, "output_tokens", "completion_tokens")
+                if not _is_non_negative_int(out_tok):
+                    violations.append(
+                        f"INVALID_REQUEST_OUTPUT_TOKENS: request {idx} missing valid output_tokens"
+                    )
+                    reqs_valid = False
+                    break
+                req_sum += int(out_tok)
+            if reqs_valid and total_out is not None and _is_finite_number(total_out):
+                if float(req_sum) != float(total_out):
+                    violations.append(
+                        f"TOTAL_OUTPUT_TOKENS_MISMATCH: sum(requests.output_tokens)={req_sum} != "
+                        f"total_output_tokens={total_out}"
+                    )
+
+    if track == "offline_microbench":
+        try:
+            reqs = _successful_requests(receipt)
+        except ValueError as exc:
+            violations.append(f"INVALID_REQUESTS: {exc}")
+            reqs = None
+
+        if reqs:
+            has_timing = any(
+                "first_token_s" in r or "last_token_s" in r for r in reqs
+            )
+            if has_timing:
+                intervals: list[tuple[float, float]] = []
+                gen_n_minus_1 = 0
+                gen_n = 0
+                timing_valid = True
+                for idx, r in enumerate(reqs):
+                    ft = r.get("first_token_s")
+                    lt = r.get("last_token_s")
+                    out_tok = _pick_first(r, "output_tokens", "completion_tokens")
+                    if not (_is_finite_number(ft) and _is_finite_number(lt) and _is_non_negative_int(out_tok)):
+                        violations.append(
+                            f"INCOMPLETE_REQUEST_TIMINGS: request {idx} missing valid "
+                            "first_token_s, last_token_s or output_tokens"
+                        )
+                        timing_valid = False
+                        break
+                    ft_f, lt_f = float(ft), float(lt)
+                    if lt_f < ft_f:
+                        violations.append(
+                            f"INVERTED_REQUEST_INTERVAL: request {idx} last_token_s ({lt_f}) < first_token_s ({ft_f})"
+                        )
+                        timing_valid = False
+                        break
+                    intervals.append((ft_f, lt_f))
+                    gen_n_minus_1 += max(0, int(out_tok) - 1)
+                    gen_n += int(out_tok)
+
+                if timing_valid:
+                    union_s = decode_union_seconds(intervals)
+                    reported_tg = _pick_first(
+                        receipt,
+                        "tg_union_tok_s",
+                        "tg_lockstep_tok_s",
+                        "tg_union",
+                        "decode_union_tok_s",
+                    )
+                    if reported_tg is None:
+                        violations.append(
+                            "MISSING_TG_UNION: per-request decode timestamps require tg_union_tok_s"
+                        )
+                    elif not _is_finite_number(reported_tg) or float(reported_tg) < 0.0:
+                        violations.append(f"INVALID_TG_UNION: tg_union={reported_tg!r}")
+                    elif union_s <= 0.0:
+                        if float(reported_tg) > eps:
+                            violations.append(
+                                f"INVALID_TG_UNION: positive tg_union={float(reported_tg)} with zero decode union duration"
+                            )
+                    else:
+                        rep = float(reported_tg)
+                        expected = decode_union_tok_s(gen_n_minus_1, intervals)
+                        n_only = gen_n / union_s
+                        rel_err = (
+                            abs(rep - expected) / expected
+                            if expected > 0.0
+                            else abs(rep - expected)
+                        )
+                        if not (rel_err < rel_tol):
+                            violations.append(
+                                f"DECODE_UNION_N_MINUS_1_MISMATCH: reported tg_union={rep:.6f} "
+                                f"diverges from N-1 expected={expected:.6f} (rel_err={rel_err:.6f} >= {rel_tol})"
+                            )
+                        elif (
+                            gen_n > gen_n_minus_1
+                            and abs(rep - expected) > 1e-4
+                            and abs(rep - n_only) < abs(rep - expected)
+                        ):
+                            violations.append(
+                                f"DECODE_UNION_USES_N_INSTEAD_OF_N_MINUS_1: reported tg_union={rep:.6f} "
+                                f"matches N formula ({n_only:.6f}) instead of N-1 ({expected:.6f})"
+                            )
+
+    violations.extend(_check_tg_and_ttft_bounds(receipt, eps))
+    return (not violations, violations)
+
+
+def check_wave_depth(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Enforce multi-wave depth for concurrent online serving runs."""
+    violations: list[str] = []
+    if receipt.get("track") != "online_serving":
+        return (True, violations)
+    concurrency = _pick_first(receipt, "concurrency", "max_concurrency")
+    if concurrency is None:
+        violations.append(
+            "MISSING_CONCURRENCY: online_serving receipt requires concurrency >= 1"
+        )
+        return (False, violations)
+    if not (_is_non_negative_int(concurrency) and int(concurrency) >= 1):
+        violations.append(f"INVALID_CONCURRENCY: concurrency={concurrency!r} must be an integer >= 1")
+        return (False, violations)
+    conc = int(concurrency)
+    if conc > 1:
+        num_prompts = receipt.get("num_prompts")
+        required = max(MIN_ONLINE_WAVE_MULTIPLIER * conc, MIN_ONLINE_WAVE_PROMPTS)
+        if not _is_non_negative_int(num_prompts):
+            violations.append(
+                f"SHALLOW_WAVE_DEPTH: concurrency={conc} requires integer num_prompts >= {required}, "
+                f"got {num_prompts!r}"
+            )
+        elif int(num_prompts) < required:
+            violations.append(
+                f"SHALLOW_WAVE_DEPTH: concurrency={conc} requires num_prompts >= {required}, "
+                f"got {num_prompts}"
+            )
+    return (not violations, violations)
+
+
+def itl_p99_tpot_p50_ratio(receipt: Mapping[str, Any]) -> float | None:
+    """Return itl_p99 / tpot_p50 when both metrics are provided, else None."""
+    itl_p99 = _pick_seconds(receipt, ("itl_p99_s",), ("itl_p99_ms",))
+    tpot_p50 = _pick_seconds(receipt, ("tpot_p50_s",), ("tpot_p50_ms",))
+    if itl_p99 is None or tpot_p50 is None:
+        return None
+    if itl_p99 < 0.0 or tpot_p50 <= 0.0:
+        raise ValueError(
+            f"itl_p99_s ({itl_p99}) must be non-negative and tpot_p50_s ({tpot_p50}) must be positive"
+        )
+    return itl_p99 / tpot_p50
+
+
+def check_chunked_prefill_health(
+    receipt: Mapping[str, Any],
+    *,
+    max_itl_prefill_ratio: float = ITL_STARVATION_PREFILL_RATIO,
+    max_itl_p99_tpot_ratio: float | None = None,
+) -> tuple[bool, list[str]]:
+    """Detect decode starvation or prefill barriers via ITL spike thresholds."""
+    violations: list[str] = []
+    try:
+        itl_max = _pick_seconds(receipt, ("itl_max_s",), ("itl_max_ms",))
+        single_long_prefill = _pick_seconds(
+            receipt, ("single_long_prefill_s",), ("single_long_prefill_ms",)
+        )
+    except ValueError as exc:
+        return (False, [f"INVALID_ITL_METRIC: {exc}"])
+
+    if itl_max is not None and itl_max < 0.0:
+        violations.append(f"INVALID_ITL_MAX: itl_max_s={itl_max} must be non-negative")
+    if single_long_prefill is not None and single_long_prefill <= 0.0:
+        violations.append(
+            f"INVALID_SINGLE_LONG_PREFILL: single_long_prefill_s={single_long_prefill} must be positive"
+        )
+    if (
+        itl_max is not None
+        and single_long_prefill is not None
+        and itl_max >= 0.0
+        and single_long_prefill > 0.0
+        and itl_max > max_itl_prefill_ratio * single_long_prefill
+    ):
+        violations.append(
+            f"PREFILL_STARVES_DECODE / BARRIER_DETECTED: itl_max_s={itl_max:.6f} > "
+            f"{max_itl_prefill_ratio:.2f} * single_long_prefill_s={single_long_prefill:.6f}"
+        )
+
+    try:
+        ratio = itl_p99_tpot_p50_ratio(receipt)
+    except ValueError as exc:
+        violations.append(f"INVALID_ITL_TPOT_RATIO: {exc}")
+        return (not violations, violations)
+
+    if ratio is not None and max_itl_p99_tpot_ratio is not None and ratio > max_itl_p99_tpot_ratio:
+        violations.append(
+            f"ITL_TPOT_SPIKE_RATIO: itl_p99/tpot_p50={ratio:.3f} > {max_itl_p99_tpot_ratio:.3f}"
+        )
+    return (not violations, violations)
+
+
+def check_token_counting(
+    receipt: Mapping[str, Any],
+    *,
+    retokenize_rel_tol: float = DEFAULT_RETOKENIZE_REL_TOL,
+) -> tuple[bool, list[str]]:
+    """Reject SSE chunk token estimates and check retokenized completion token drift."""
+    violations: list[str] = []
+    top_source = receipt.get("token_count_source")
+    if isinstance(top_source, str) and top_source.lower() in DISALLOWED_TOKEN_COUNT_SOURCES:
+        violations.append(
+            f"SSE_CHUNK_TOKEN_ESTIMATE: token_count_source={top_source!r} is disallowed"
+        )
+
+    top_comp = _pick_first(receipt, "completion_tokens", "total_output_tokens")
+    top_retok = receipt.get("retokenized_tokens")
+    if top_retok is not None:
+        if not _is_non_negative_int(top_retok):
+            violations.append(f"INVALID_RETOKENIZED_TOKENS: retokenized_tokens={top_retok!r}")
+        elif top_comp is None:
+            violations.append(
+                "MISSING_COMPLETION_TOKENS: retokenized_tokens requires completion_tokens or total_output_tokens"
+            )
+        elif not _is_non_negative_int(top_comp):
+            violations.append(
+                f"INVALID_COMPLETION_TOKENS: completion_tokens={top_comp!r}"
+            )
+        else:
+            comp_i, retok_i = int(top_comp), int(top_retok)
+            if comp_i != retok_i:
+                rel_diff = abs(comp_i - retok_i) / max(retok_i, 1)
+                if retok_i == 0 or rel_diff > retokenize_rel_tol:
+                    violations.append(
+                        f"TOKEN_COUNT_DRIFT: completion_tokens={comp_i} vs "
+                        f"retokenized_tokens={retok_i} (rel_diff={rel_diff:.4f} > {retokenize_rel_tol:.4f})"
+                    )
+
+    try:
+        reqs = _successful_requests(receipt)
+    except ValueError as exc:
+        violations.append(f"INVALID_REQUESTS: {exc}")
+        return (not violations, violations)
+
+    if reqs is None:
+        return (not violations, violations)
+
+    for idx, req in enumerate(reqs):
+        src = req.get("token_count_source")
+        if isinstance(src, str) and src.lower() in DISALLOWED_TOKEN_COUNT_SOURCES:
+            violations.append(
+                f"SSE_CHUNK_TOKEN_ESTIMATE: request {idx} uses token_count_source={src!r}"
+            )
+        comp = _pick_first(req, "completion_tokens", "output_tokens")
+        if comp is not None and not _is_non_negative_int(comp):
+            violations.append(
+                f"INVALID_COMPLETION_TOKENS: request {idx} completion_tokens={comp!r}"
+            )
+            continue
+        if comp is not None and "sse_chunks" in req and req["sse_chunks"] is not None:
+            if not _is_non_negative_int(req["sse_chunks"]):
+                violations.append(
+                    f"INVALID_SSE_CHUNKS: request {idx} sse_chunks={req['sse_chunks']!r}"
+                )
+        retok = req.get("retokenized_tokens")
+        if retok is not None:
+            if not _is_non_negative_int(retok):
+                violations.append(
+                    f"INVALID_RETOKENIZED_TOKENS: request {idx} retokenized_tokens={retok!r}"
+                )
+            elif comp is None:
+                violations.append(
+                    f"MISSING_COMPLETION_TOKENS: request {idx} has retokenized_tokens without completion_tokens"
+                )
+            else:
+                comp_i, retok_i = int(comp), int(retok)
+                if comp_i != retok_i:
+                    rel_diff = abs(comp_i - retok_i) / max(retok_i, 1)
+                    if retok_i == 0 or rel_diff > retokenize_rel_tol:
+                        violations.append(
+                            f"TOKEN_COUNT_DRIFT: request {idx} completion_tokens={comp_i} vs "
+                            f"retokenized_tokens={retok_i} (rel_diff={rel_diff:.4f} > {retokenize_rel_tol:.4f})"
+                        )
+    return (not violations, violations)
+
+
+def check_output_lengths(
+    receipt: Mapping[str, Any],
+    *,
+    min_ratio: float = NATURAL_OUTPUT_MIN_RATIO,
+    max_ratio: float = NATURAL_OUTPUT_MAX_RATIO,
+) -> tuple[bool, list[str]]:
+    """Check output length completeness for ignore_eos=True and natural-generation runs."""
+    violations: list[str] = []
+    try:
+        reqs = _successful_requests(receipt)
+    except ValueError as exc:
+        return (False, [f"INVALID_REQUESTS: {exc}"])
+
+    top_ignore_eos = receipt.get("ignore_eos")
+    top_target = _pick_first(receipt, "target_max_tokens", "max_tokens")
+    top_ref = receipt.get("reference_output_tokens")
+
+    if reqs is not None:
+        if not reqs:
+            violations.append("NO_SUCCESSFUL_REQUESTS: requests has zero non-failed entries")
+            return (False, violations)
+        for idx, req in enumerate(reqs):
+            out_tok = _pick_first(req, "output_tokens", "completion_tokens")
+            req_ignore_eos = (
+                req["ignore_eos"] if req.get("ignore_eos") is not None else top_ignore_eos
+            ) is True
+            req_target = _pick_first(req, "target_max_tokens", "max_tokens")
+            if req_target is None:
+                req_target = top_target
+
+            if req_ignore_eos:
+                if not _is_non_negative_int(req_target) or int(req_target) <= 0:
+                    violations.append(
+                        f"MISSING_TARGET_MAX_TOKENS: request {idx} ignore_eos=True requires positive target_max_tokens"
+                    )
+                elif not _is_non_negative_int(out_tok):
+                    violations.append(
+                        f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens under ignore_eos=True"
+                    )
+                elif int(out_tok) != int(req_target):
+                    violations.append(
+                        f"OUTPUT_LENGTH_MISMATCH: request {idx} output_tokens={out_tok} != "
+                        f"target_max_tokens={req_target} under ignore_eos=True"
+                    )
+            else:
+                req_ref = req.get("reference_output_tokens")
+                if req_ref is not None:
+                    if not _is_finite_number(req_ref) or float(req_ref) <= 0.0:
+                        violations.append(
+                            f"INVALID_REFERENCE_OUTPUT_TOKENS: request {idx} reference_output_tokens={req_ref!r}"
+                        )
+                    elif not _is_non_negative_int(out_tok):
+                        violations.append(
+                            f"MISSING_OUTPUT_TOKENS: request {idx} missing integer output_tokens"
+                        )
+                    else:
+                        ratio = float(out_tok) / float(req_ref)
+                        if ratio < min_ratio - 1e-9 or ratio > max_ratio + 1e-9:
+                            violations.append(
+                                f"NATURAL_OUTPUT_LENGTH_OUT_OF_RANGE: request {idx} ratio={ratio:.4f} "
+                                f"outside [{min_ratio:.2f}, {max_ratio:.2f}]"
+                            )
+    elif top_ignore_eos is True:
+        if not _is_non_negative_int(top_target) or int(top_target) <= 0:
+            violations.append(
+                f"MISSING_TARGET_MAX_TOKENS: ignore_eos=True requires positive target_max_tokens, got {top_target!r}"
+            )
+        else:
+            completed = _pick_first(receipt, "completed", "num_prompts")
+            total_out = receipt.get("total_output_tokens")
+            if _is_non_negative_int(completed) and int(completed) > 0 and _is_non_negative_int(total_out):
+                expected_total = int(completed) * int(top_target)
+                if int(total_out) != expected_total:
+                    violations.append(
+                        f"OUTPUT_LENGTH_MISMATCH: total_output_tokens={total_out} != "
+                        f"{completed} * {top_target} ({expected_total}) under ignore_eos=True"
+                    )
+
+    if top_ignore_eos is not True and top_ref is not None:
+        total_out = receipt.get("total_output_tokens")
+        if total_out is None and reqs:
+            if all(_is_non_negative_int(_pick_first(r, "output_tokens", "completion_tokens")) for r in reqs):
+                total_out = sum(int(_pick_first(r, "output_tokens", "completion_tokens")) for r in reqs)
+        if not _is_finite_number(top_ref) or float(top_ref) <= 0.0:
+            violations.append(
+                f"INVALID_REFERENCE_OUTPUT_TOKENS: reference_output_tokens={top_ref!r}"
+            )
+        elif not _is_non_negative_int(total_out):
+            violations.append(
+                "MISSING_TOTAL_OUTPUT_TOKENS: reference_output_tokens requires total_output_tokens"
+            )
+        else:
+            ratio = float(total_out) / float(top_ref)
+            if ratio < min_ratio - 1e-9 or ratio > max_ratio + 1e-9:
+                violations.append(
+                    f"NATURAL_OUTPUT_LENGTH_OUT_OF_RANGE: total ratio={ratio:.4f} "
+                    f"outside [{min_ratio:.2f}, {max_ratio:.2f}]"
+                )
+
+    return (not violations, violations)
+
+
+def check_prefix_cache(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Enforce prefix-cache transparency for uncached and cached tracks."""
+    violations: list[str] = []
+    mode = receipt.get("prefix_cache_mode")
+    if mode is None:
+        return (True, violations)
+    if not isinstance(mode, str) or mode not in VALID_PREFIX_CACHE_MODES:
+        violations.append(
+            f"INVALID_PREFIX_CACHE_MODE: prefix_cache_mode {mode!r} "
+            f"must be one of {sorted(VALID_PREFIX_CACHE_MODES)}"
+        )
+        return (False, violations)
+
+    cached_tokens = receipt.get("cached_tokens")
+    if mode == "uncached":
+        if not _is_non_negative_int(cached_tokens) or int(cached_tokens) != 0:
+            violations.append(
+                f"UNCACHED_PREFIX_CACHE_HIT: prefix_cache_mode='uncached' requires cached_tokens == 0, "
+                f"got {cached_tokens!r}"
+            )
+        try:
+            reqs = _successful_requests(receipt, include_warmup=True)
+        except ValueError as exc:
+            violations.append(f"INVALID_REQUESTS: {exc}")
+            reqs = None
+        if reqs:
+            for idx, req in enumerate(reqs):
+                req_cached = req.get("cached_tokens")
+                if req_cached is not None and (
+                    not _is_non_negative_int(req_cached) or int(req_cached) != 0
+                ):
+                    violations.append(
+                        f"UNCACHED_PREFIX_CACHE_HIT: request {idx} has cached_tokens={req_cached!r}"
+                    )
+    elif mode == "cached":
+        if not _is_non_negative_int(cached_tokens):
+            violations.append(
+                f"MISSING_CACHED_TOKENS: prefix_cache_mode='cached' requires integer cached_tokens >= 0, "
+                f"got {cached_tokens!r}"
+            )
+        hit_rate = receipt.get("cache_hit_rate")
+        if not _is_finite_number(hit_rate):
+            violations.append(
+                f"MISSING_CACHE_HIT_RATE: prefix_cache_mode='cached' requires finite cache_hit_rate, "
+                f"got {hit_rate!r}"
+            )
+        else:
+            rate = float(hit_rate)
+            if rate < 0.0 or rate > 1.0:
+                violations.append(
+                    f"INVALID_CACHE_HIT_RATE: cache_hit_rate={rate} must be within [0.0, 1.0]"
+                )
+    return (not violations, violations)
+
+
+def check_environment_guard(
+    receipt: Mapping[str, Any],
+    *,
+    max_phys_footprint_gib: float = M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB,
+    max_swap_delta_mib: float = MAX_SWAP_DELTA_MIB,
+    min_rounds: int = MIN_AB_ROUNDS,
+) -> tuple[bool, list[str]]:
+    """Verify Apple Silicon clean environment, zero-swap memory limits and A/B round hygiene."""
+    violations: list[str] = []
+    peak = receipt.get("peak_phys_footprint_gib")
+    if peak is None and receipt.get("physical_peak_bytes") is not None:
+        raw_bytes = receipt["physical_peak_bytes"]
+        if _is_finite_number(raw_bytes):
+            peak = float(raw_bytes) / float(1 << 30)
+        else:
+            peak = raw_bytes
+
+    swap = receipt.get("swap_delta_mib")
+    if swap is None and receipt.get("swap_increase_bytes") is not None:
+        raw_swap = receipt["swap_increase_bytes"]
+        if _is_finite_number(raw_swap):
+            swap = float(raw_swap) / float(1 << 20)
+        else:
+            swap = raw_swap
+
+    if peak is None or swap is None:
+        missing = [
+            name
+            for name, val in (
+                ("peak_phys_footprint_gib", peak),
+                ("swap_delta_mib", swap),
+            )
+            if val is None
+        ]
+        violations.append(f"MISSING_MEMORY_GUARD_FIELDS: {', '.join(missing)}")
+    elif not (_is_finite_number(peak) and _is_finite_number(swap)):
+        violations.append(
+            f"INVALID_MEMORY_GUARD_FIELDS: peak={peak!r}, swap_delta_mib={swap!r} must be finite"
+        )
+    else:
+        _, mem_violations = check_memory_guard(
+            float(peak),
+            float(swap),
+            max_phys_footprint_gib=max_phys_footprint_gib,
+            max_swap_delta_mib=max_swap_delta_mib,
+        )
+        violations.extend(mem_violations)
+
+    other_metal = receipt.get("other_metal_processes")
+    if other_metal is not None:
+        is_clean_seq = (
+            isinstance(other_metal, Sequence)
+            and not isinstance(other_metal, (str, bytes, bytearray))
+        )
+        if other_metal is False or (_is_non_negative_int(other_metal) and int(other_metal) == 0):
+            pass
+        elif is_clean_seq and len(other_metal) == 0:
+            pass
+        elif other_metal is True or (_is_non_negative_int(other_metal) and int(other_metal) > 0):
+            violations.append(
+                f"DIRTY_METAL_ENVIRONMENT: other_metal_processes={other_metal!r} must be empty/zero"
+            )
+        elif is_clean_seq and len(other_metal) > 0:
+            violations.append(
+                f"DIRTY_METAL_ENVIRONMENT: other_metal_processes={list(other_metal)!r} must be empty"
+            )
+        else:
+            violations.append(
+                f"INVALID_OTHER_METAL_PROCESSES: other_metal_processes={other_metal!r} must be False, 0 or []"
+            )
+
+    aggregation = receipt.get("aggregation")
+    if aggregation is not None:
+        if not isinstance(aggregation, str) or aggregation.lower() in CHERRY_PICK_AGGREGATIONS:
+            violations.append(
+                f"CHERRY_PICK_AGGREGATION: aggregation={aggregation!r} is disallowed"
+            )
+
+    if "rounds" in receipt and receipt["rounds"] is not None:
+        rounds_val = receipt["rounds"]
+        if isinstance(rounds_val, Sequence) and not isinstance(rounds_val, (str, bytes)):
+            num_rounds = len(rounds_val)
+        elif _is_non_negative_int(rounds_val):
+            num_rounds = int(rounds_val)
+        else:
+            violations.append(f"INVALID_ROUNDS: rounds={rounds_val!r} must be an integer or list")
+            num_rounds = None
+        if num_rounds is not None and num_rounds < min_rounds:
+            violations.append(
+                f"CHERRY_PICK_SINGLE_RUN: rounds={num_rounds} < minimum {min_rounds} alternating A/B rounds"
+            )
+
+    return (not violations, violations)
+
+
+def validate_benchmark_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    max_phys_footprint_gib: float = M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB,
+    max_swap_delta_mib: float = MAX_SWAP_DELTA_MIB,
+    retokenize_rel_tol: float = DEFAULT_RETOKENIZE_REL_TOL,
+    max_itl_p99_tpot_ratio: float | None = None,
+    min_rounds: int = MIN_AB_ROUNDS,
+) -> tuple[bool, list[str]]:
+    """Run all eight benchmark receipt integrity and track-isolation guardrails."""
+    if not isinstance(receipt, Mapping):
+        return (False, ["INVALID_RECEIPT: receipt must be a JSON object"])
+
+    violations: list[str] = []
+    for _, check_violations in (
+        check_track_isolation(receipt),
+        check_conservation(receipt),
+        check_wave_depth(receipt),
+        check_chunked_prefill_health(
+            receipt, max_itl_p99_tpot_ratio=max_itl_p99_tpot_ratio
+        ),
+        check_token_counting(receipt, retokenize_rel_tol=retokenize_rel_tol),
+        check_output_lengths(receipt),
+        check_prefix_cache(receipt),
+        check_environment_guard(
+            receipt,
+            max_phys_footprint_gib=max_phys_footprint_gib,
+            max_swap_delta_mib=max_swap_delta_mib,
+            min_rounds=min_rounds,
+        ),
+    ):
+        violations.extend(check_violations)
+    return (not violations, violations)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for benchmark receipt validation."""
+    parser = argparse.ArgumentParser(description="Validate benchmark receipts.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    val_parser = subparsers.add_parser("validate", help="Validate a benchmark receipt JSON file.")
+    val_parser.add_argument("receipt", help="Path to receipt JSON file (or '-' for stdin)")
+    val_parser.add_argument("--json", action="store_true", help="Emit validation result as JSON")
+    val_parser.add_argument(
+        "--max-phys-footprint-gib",
+        type=float,
+        default=M5_ULTRA_MAX_PHYS_FOOTPRINT_GIB,
+        help="Peak physical footprint limit in GiB",
+    )
+    val_parser.add_argument(
+        "--max-swap-delta-mib",
+        type=float,
+        default=MAX_SWAP_DELTA_MIB,
+        help="Maximum allowed host swap delta in MiB",
+    )
+    val_parser.add_argument(
+        "--retokenize-rel-tol",
+        type=float,
+        default=DEFAULT_RETOKENIZE_REL_TOL,
+        help="Allowed relative drift between completion_tokens and retokenized_tokens",
+    )
+    val_parser.add_argument(
+        "--max-itl-p99-tpot-ratio",
+        type=float,
+        default=None,
+        help="Optional upper bound for itl_p99 / tpot_p50 ratio",
+    )
+    val_parser.add_argument(
+        "--min-rounds",
+        type=int,
+        default=MIN_AB_ROUNDS,
+        help="Minimum alternating A/B rounds when rounds is present",
+    )
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "validate":
+        try:
+            if args.receipt == "-":
+                raw = json.load(sys.stdin)
+            else:
+                with open(args.receipt, "r", encoding="utf-8") as handle:
+                    raw = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"ERROR: failed to load receipt {args.receipt!r}: {exc}", file=sys.stderr)
+            return 2
+
+        ok, violations = validate_benchmark_receipt(
+            raw,
+            max_phys_footprint_gib=args.max_phys_footprint_gib,
+            max_swap_delta_mib=args.max_swap_delta_mib,
+            retokenize_rel_tol=args.retokenize_rel_tol,
+            max_itl_p99_tpot_ratio=args.max_itl_p99_tpot_ratio,
+            min_rounds=args.min_rounds,
+        )
+        ratio: float | None = None
+        if isinstance(raw, Mapping):
+            try:
+                ratio = itl_p99_tpot_p50_ratio(raw)
+            except ValueError:
+                ratio = None
+
+        if args.json:
+            payload: dict[str, Any] = {"ok": ok, "violations": violations}
+            if ratio is not None:
+                payload["itl_p99_tpot_p50_ratio"] = ratio
+            print(json.dumps(payload, indent=2))
+        else:
+            if ok:
+                msg = f"OK: {args.receipt}"
+                if ratio is not None:
+                    msg += f" (itl_p99/tpot_p50={ratio:.3f})"
+                print(msg)
+            else:
+                print(f"INVALID: {args.receipt} ({len(violations)} violation(s))")
+                for item in violations:
+                    print(f"  - {item}")
+                if ratio is not None:
+                    print(f"  note: itl_p99/tpot_p50={ratio:.3f}")
+        return 0 if ok else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

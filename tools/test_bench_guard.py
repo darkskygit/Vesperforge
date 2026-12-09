@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tools import bench_guard
@@ -247,6 +250,511 @@ class BenchGuardTest(unittest.TestCase):
         self.assertEqual(report.returncode, -signal.SIGTERM)
         self.assertGreater(report.peak_phys_footprint_gib, 0.125)
         self.assertLess(report.peak_phys_footprint_gib, 2.0)
+
+
+def _valid_online_receipt(**overrides):
+    receipt = {
+        "track": "online_serving",
+        "scheduler_mode": "unified_mixed",
+        "concurrency": 4,
+        "num_prompts": 16,
+        "total_output_tokens": 2048,
+        "bench_wall_seconds": 16.0,
+        "output_throughput_tok_s": 128.0,
+        "ttft_min_s": 0.25,
+        "ttft_max_s": 1.20,
+        "e2e_seconds": 16.0,
+        "ignore_eos": True,
+        "target_max_tokens": 128,
+        "prefix_cache_mode": "uncached",
+        "cached_tokens": 0,
+        "peak_phys_footprint_gib": 120.0,
+        "swap_delta_mib": 0.0,
+        "rounds": 3,
+        "aggregation": "mean",
+        "requests": [
+            {
+                "output_tokens": 128,
+                "completion_tokens": 128,
+                "sse_chunks": 64,
+                "token_count_source": "usage",
+                "retokenized_tokens": 128,
+            }
+            for _ in range(16)
+        ],
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+def _valid_offline_receipt(**overrides):
+    receipt = {
+        "track": "offline_microbench",
+        "scheduler_mode": "lockstep",
+        "tg_union_tok_s": 101.6,
+        "tg_active_tok_s": 140.0,
+        "ttft_min_s": 2.0,
+        "ttft_max_s": 2.5,
+        "e2e_seconds": 4.5,
+        "ignore_eos": True,
+        "target_max_tokens": 128,
+        "prefix_cache_mode": "uncached",
+        "cached_tokens": 0,
+        "peak_phys_footprint_gib": 96.0,
+        "swap_delta_mib": 0.0,
+        "requests": [
+            {
+                "input_tokens": 8192,
+                "output_tokens": 128,
+                "first_token_s": 2.0,
+                "last_token_s": 4.0,
+            },
+            {
+                "input_tokens": 8192,
+                "output_tokens": 128,
+                "first_token_s": 2.5,
+                "last_token_s": 4.5,
+            },
+        ],
+    }
+    receipt.update(overrides)
+    return receipt
+
+
+class ReceiptGuardrailTest(unittest.TestCase):
+    def test_valid_online_and_offline_receipts_pass_all_guardrails(self) -> None:
+        for receipt in (_valid_online_receipt(), _valid_offline_receipt()):
+            ok, violations = bench_guard.validate_benchmark_receipt(receipt)
+            self.assertTrue(ok, violations)
+            self.assertEqual(violations, [])
+
+    def test_guardrail_1_online_conservation_rejects_wall_trimming(self) -> None:
+        ok, violations = bench_guard.check_conservation(
+            _valid_online_receipt(output_throughput_tok_s=128.05)
+        )
+        self.assertTrue(ok, violations)
+
+        # Excluding prefill time inflates throughput above the 0.1% tolerance.
+        bad = _valid_online_receipt(output_throughput_tok_s=128.2)
+        ok, violations = bench_guard.check_conservation(bad)
+        self.assertFalse(ok)
+        self.assertTrue(any("CONSERVATION_MISMATCH" in v for v in violations), violations)
+
+        missing = _valid_online_receipt()
+        del missing["bench_wall_seconds"]
+        ok, violations = bench_guard.check_conservation(missing)
+        self.assertFalse(ok)
+        self.assertTrue(any("MISSING_CONSERVATION_FIELDS" in v for v in violations), violations)
+
+        # Warmup and failed requests are excluded from online total_output_tokens cross-check.
+        with_warmup = _valid_online_receipt(
+            total_output_tokens=256,
+            bench_wall_seconds=2.0,
+            output_throughput_tok_s=128.0,
+            requests=[
+                {"output_tokens": 128},
+                {"output_tokens": 128},
+                {"output_tokens": 64, "warmup": True},
+                {"output_tokens": 32, "status": "failed"},
+            ],
+        )
+        ok, violations = bench_guard.check_conservation(with_warmup)
+        self.assertTrue(ok, violations)
+
+        inflated_total = _valid_online_receipt(
+            total_output_tokens=512,
+            bench_wall_seconds=4.0,
+            output_throughput_tok_s=128.0,
+            requests=[
+                {"output_tokens": 128},
+                {"output_tokens": 128},
+            ],
+        )
+        ok, violations = bench_guard.check_conservation(inflated_total)
+        self.assertFalse(ok)
+        self.assertTrue(any("TOTAL_OUTPUT_TOKENS_MISMATCH" in v for v in violations), violations)
+
+        bad_req = _valid_online_receipt(
+            total_output_tokens=256,
+            bench_wall_seconds=2.0,
+            output_throughput_tok_s=128.0,
+            requests=[{"output_tokens": 128}, {"output_tokens": -1}],
+        )
+        ok, violations = bench_guard.check_conservation(bad_req)
+        self.assertFalse(ok)
+        self.assertTrue(any("INVALID_REQUEST_OUTPUT_TOKENS" in v for v in violations), violations)
+
+    def test_guardrail_1_offline_enforces_n_minus_1_and_metric_bounds(self) -> None:
+        # 2 streams * 128 tokens over union [2.0, 4.5] (2.5s):
+        # N-1 gives (127 + 127) / 2.5 = 101.6 tok/s, while N gives 256 / 2.5 = 102.4 (+0.79%).
+        reqs = [
+            {"output_tokens": 128, "first_token_s": 2.0, "last_token_s": 4.0},
+            {"output_tokens": 128, "first_token_s": 2.5, "last_token_s": 4.5},
+            {"output_tokens": 64, "first_token_s": 0.1, "last_token_s": 1.0, "warmup": True},
+        ]
+        good = _valid_offline_receipt(requests=reqs, tg_union_tok_s=101.6, tg_active_tok_s=110.0)
+        ok, violations = bench_guard.check_conservation(good)
+        self.assertTrue(ok, violations)
+
+        using_n = _valid_offline_receipt(requests=reqs, tg_union_tok_s=102.4, tg_active_tok_s=110.0)
+        ok, violations = bench_guard.check_conservation(using_n)
+        self.assertFalse(ok)
+        self.assertTrue(any("DECODE_UNION" in v for v in violations), violations)
+
+        # Even at N=2048 where (N / (N - 1) - 1) < 0.001, exact N usage is caught.
+        large_reqs = [{"output_tokens": 2048, "first_token_s": 1.0, "last_token_s": 3.0}]
+        large_n = _valid_offline_receipt(
+            requests=large_reqs,
+            tg_union_tok_s=2048 / 2.0,
+            tg_active_tok_s=1100.0,
+            target_max_tokens=2048,
+        )
+        ok, violations = bench_guard.check_conservation(large_n)
+        self.assertFalse(ok)
+        self.assertTrue(any("N_INSTEAD_OF_N_MINUS_1" in v for v in violations), violations)
+
+        # Mathematical bounds: tg_union <= tg_active + 1e-6 and ttft_min <= ttft_max <= e2e_seconds + 1e-6.
+        inverted_tg = _valid_offline_receipt(
+            requests=reqs, tg_union_tok_s=101.6, tg_active_tok_s=100.0
+        )
+        ok, violations = bench_guard.check_conservation(inverted_tg)
+        self.assertFalse(ok)
+        self.assertTrue(any("TG_UNION_EXCEEDS_ACTIVE" in v for v in violations), violations)
+
+        bad_ttft = _valid_offline_receipt(
+            requests=reqs, tg_union_tok_s=101.6, ttft_min_s=3.0, ttft_max_s=2.5
+        )
+        ok, violations = bench_guard.check_conservation(bad_ttft)
+        self.assertFalse(ok)
+        self.assertTrue(any("TTFT_ORDER_VIOLATION" in v for v in violations), violations)
+
+        bad_e2e = _valid_offline_receipt(
+            requests=reqs, tg_union_tok_s=101.6, ttft_max_s=5.0, e2e_seconds=4.5
+        )
+        ok, violations = bench_guard.check_conservation(bad_e2e)
+        self.assertFalse(ok)
+        self.assertTrue(any("TTFT_EXCEEDS_E2E" in v for v in violations), violations)
+
+    def test_guardrail_2_online_wave_depth_enforcement(self) -> None:
+        for conc, prompts, expected in (
+            (1, 1, True),
+            (2, 16, True),
+            (2, 8, False),
+            (4, 16, True),
+            (4, 4, False),
+            (8, 32, True),
+            (8, 31, False),
+        ):
+            with self.subTest(concurrency=conc, num_prompts=prompts):
+                ok, violations = bench_guard.check_wave_depth(
+                    {"track": "online_serving", "concurrency": conc, "num_prompts": prompts}
+                )
+                self.assertEqual(ok, expected, violations)
+
+        ok, _ = bench_guard.check_wave_depth(
+            {"track": "offline_microbench", "concurrency": 4, "num_prompts": 4}
+        )
+        self.assertTrue(ok)
+
+        ok, violations = bench_guard.check_wave_depth({"track": "online_serving", "num_prompts": 16})
+        self.assertFalse(ok)
+        self.assertTrue(any("MISSING_CONCURRENCY" in v for v in violations), violations)
+
+        for bad_conc in (4.5, True, 0, -2):
+            ok, violations = bench_guard.check_wave_depth(
+                {"track": "online_serving", "concurrency": bad_conc, "num_prompts": 32}
+            )
+            self.assertFalse(ok, bad_conc)
+            self.assertTrue(any("INVALID_CONCURRENCY" in v for v in violations), violations)
+
+    def test_guardrail_3_chunked_prefill_itl_starvation_gate(self) -> None:
+        healthy = _valid_online_receipt(
+            itl_max_s=0.35,
+            single_long_prefill_s=1.0,
+            itl_p99_s=0.12,
+            tpot_p50_s=0.04,
+        )
+        ok, violations = bench_guard.check_chunked_prefill_health(healthy)
+        self.assertTrue(ok, violations)
+        self.assertAlmostEqual(bench_guard.itl_p99_tpot_p50_ratio(healthy), 3.0)
+
+        starved = _valid_online_receipt(itl_max_ms=850.0, single_long_prefill_s=1.0)
+        ok, violations = bench_guard.check_chunked_prefill_health(starved)
+        self.assertFalse(ok)
+        self.assertTrue(
+            any("PREFILL_STARVES_DECODE / BARRIER_DETECTED" in v for v in violations),
+            violations,
+        )
+
+        ok, violations = bench_guard.check_chunked_prefill_health(
+            healthy, max_itl_p99_tpot_ratio=2.5
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("ITL_TPOT_SPIKE_RATIO" in v for v in violations), violations)
+
+    def test_guardrail_4_real_token_counting_rejects_sse_chunks_and_drift(self) -> None:
+        good = _valid_online_receipt(
+            requests=[
+                {
+                    "completion_tokens": 128,
+                    "sse_chunks": 32,
+                    "token_count_source": "usage",
+                    "retokenized_tokens": 126,
+                }
+            ]
+        )
+        ok, violations = bench_guard.check_token_counting(good)
+        self.assertTrue(ok, violations)
+
+        sse_est = _valid_online_receipt(
+            requests=[
+                {
+                    "completion_tokens": 32,
+                    "sse_chunks": 32,
+                    "token_count_source": "sse_chunks",
+                }
+            ]
+        )
+        ok, violations = bench_guard.check_token_counting(sse_est)
+        self.assertFalse(ok)
+        self.assertTrue(any("SSE_CHUNK_TOKEN_ESTIMATE" in v for v in violations), violations)
+
+        drifted = _valid_online_receipt(
+            requests=[
+                {
+                    "completion_tokens": 128,
+                    "token_count_source": "usage",
+                    "retokenized_tokens": 160,
+                }
+            ]
+        )
+        ok, violations = bench_guard.check_token_counting(drifted)
+        self.assertFalse(ok)
+        self.assertTrue(any("TOKEN_COUNT_DRIFT" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_token_counting(
+            {"total_output_tokens": 128, "retokenized_tokens": 128}
+        )
+        self.assertTrue(ok, violations)
+
+        ok, violations = bench_guard.check_token_counting({"retokenized_tokens": 128})
+        self.assertFalse(ok)
+        self.assertTrue(any("MISSING_COMPLETION_TOKENS" in v for v in violations), violations)
+
+        for bad_comp in (-5, True, "128"):
+            ok, violations = bench_guard.check_token_counting(
+                {"completion_tokens": bad_comp, "retokenized_tokens": 128}
+            )
+            self.assertFalse(ok, bad_comp)
+            self.assertTrue(any("INVALID_COMPLETION_TOKENS" in v for v in violations), violations)
+
+    def test_guardrail_5_output_length_completeness(self) -> None:
+        early_stop = _valid_online_receipt(
+            ignore_eos=True,
+            target_max_tokens=128,
+            requests=[
+                {"output_tokens": 128},
+                {"output_tokens": 64},
+                {"output_tokens": 10, "status": "failed"},
+            ],
+        )
+        ok, violations = bench_guard.check_output_lengths(early_stop)
+        self.assertFalse(ok)
+        self.assertTrue(any("OUTPUT_LENGTH_MISMATCH" in v for v in violations), violations)
+
+        exact_eos = _valid_online_receipt(
+            ignore_eos=True,
+            target_max_tokens=128,
+            requests=[
+                {"output_tokens": 128},
+                {"output_tokens": 128},
+                {"output_tokens": 10, "status": "failed"},
+            ],
+        )
+        ok, violations = bench_guard.check_output_lengths(exact_eos)
+        self.assertTrue(ok, violations)
+
+        null_req_override_ok = _valid_online_receipt(
+            ignore_eos=True,
+            target_max_tokens=128,
+            requests=[{"output_tokens": 128, "ignore_eos": None}],
+        )
+        ok, violations = bench_guard.check_output_lengths(null_req_override_ok)
+        self.assertTrue(ok, violations)
+
+        null_req_override_bad = _valid_online_receipt(
+            ignore_eos=True,
+            target_max_tokens=128,
+            requests=[{"output_tokens": 64, "ignore_eos": None}],
+        )
+        ok, violations = bench_guard.check_output_lengths(null_req_override_bad)
+        self.assertFalse(ok)
+        self.assertTrue(any("OUTPUT_LENGTH_MISMATCH" in v for v in violations), violations)
+
+        natural_ok = _valid_online_receipt(
+            ignore_eos=False,
+            requests=[
+                {"output_tokens": 90, "reference_output_tokens": 100},
+                {"output_tokens": 110, "reference_output_tokens": 100},
+            ],
+        )
+        ok, violations = bench_guard.check_output_lengths(natural_ok)
+        self.assertTrue(ok, violations)
+
+        for bad_out in (89, 111):
+            natural_bad = _valid_online_receipt(
+                ignore_eos=False,
+                requests=[{"output_tokens": bad_out, "reference_output_tokens": 100}],
+            )
+            ok, violations = bench_guard.check_output_lengths(natural_bad)
+            self.assertFalse(ok)
+            self.assertTrue(
+                any("NATURAL_OUTPUT_LENGTH_OUT_OF_RANGE" in v for v in violations),
+                violations,
+            )
+
+    def test_guardrail_6_prefix_cache_transparency(self) -> None:
+        ok, violations = bench_guard.check_prefix_cache(
+            {"prefix_cache_mode": "uncached", "cached_tokens": 0}
+        )
+        self.assertTrue(ok, violations)
+
+        ok, violations = bench_guard.check_prefix_cache(
+            {"prefix_cache_mode": "uncached", "cached_tokens": 512}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("UNCACHED_PREFIX_CACHE_HIT" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_prefix_cache(
+            {"prefix_cache_mode": "cached", "cached_tokens": 4096, "cache_hit_rate": 0.75}
+        )
+        self.assertTrue(ok, violations)
+
+        for bad in (
+            {"prefix_cache_mode": "cached", "cached_tokens": 4096},
+            {"prefix_cache_mode": "cached", "cached_tokens": 4096, "cache_hit_rate": 1.2},
+            {"prefix_cache_mode": "cached", "cached_tokens": 4096, "cache_hit_rate": math.nan},
+        ):
+            ok, _ = bench_guard.check_prefix_cache(bad)
+            self.assertFalse(ok, bad)
+
+    def test_guardrail_7_environment_memory_swap_and_rounds(self) -> None:
+        ok, violations = bench_guard.check_environment_guard(
+            {"peak_phys_footprint_gib": 180.0, "swap_delta_mib": 0.0, "rounds": 3, "aggregation": "mean"}
+        )
+        self.assertTrue(ok, violations)
+
+        ok, violations = bench_guard.check_environment_guard(
+            {"physical_peak_bytes": 128 << 30, "swap_increase_bytes": 0}
+        )
+        self.assertTrue(ok, violations)
+
+        ok, violations = bench_guard.check_environment_guard(
+            {"peak_phys_footprint_gib": 219.0, "swap_delta_mib": 1.5}
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(violations), 2)
+
+        for bad_agg in ("best_of_n", "min_only"):
+            ok, violations = bench_guard.check_environment_guard(
+                {"peak_phys_footprint_gib": 100.0, "swap_delta_mib": 0.0, "rounds": 3, "aggregation": bad_agg}
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("CHERRY_PICK_AGGREGATION" in v for v in violations), violations)
+
+        ok, violations = bench_guard.check_environment_guard(
+            {"peak_phys_footprint_gib": 100.0, "swap_delta_mib": 0.0, "rounds": 1}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("CHERRY_PICK_SINGLE_RUN" in v for v in violations), violations)
+
+        for clean_metal in (False, 0, [], ()):
+            ok, violations = bench_guard.check_environment_guard(
+                {"peak_phys_footprint_gib": 100.0, "swap_delta_mib": 0.0, "other_metal_processes": clean_metal}
+            )
+            self.assertTrue(ok, (clean_metal, violations))
+
+        for bad_metal in (True, 1, ["srv"], math.nan, math.inf, -1, 0.0, "oMLX", "", {"pid": 1}):
+            ok, violations = bench_guard.check_environment_guard(
+                {"peak_phys_footprint_gib": 100.0, "swap_delta_mib": 0.0, "other_metal_processes": bad_metal}
+            )
+            self.assertFalse(ok, bad_metal)
+            self.assertTrue(
+                any(
+                    "DIRTY_METAL_ENVIRONMENT" in v or "INVALID_OTHER_METAL_PROCESSES" in v
+                    for v in violations
+                ),
+                violations,
+            )
+
+    def test_guardrail_8_track_isolation_and_comparable_series(self) -> None:
+        ok, violations = bench_guard.check_track_isolation(
+            {"track": "online_serving", "scheduler_mode": "interleaved_chunked"}
+        )
+        self.assertTrue(ok, violations)
+
+        ok, violations = bench_guard.check_track_isolation(
+            {"track": "unknown", "scheduler_mode": "bad"}
+        )
+        self.assertFalse(ok)
+        self.assertEqual(len(violations), 2)
+
+        bench_guard.assert_comparable_series(
+            [
+                {"engine": "a", "track": "online_serving"},
+                {"engine": "b", "track": "online_serving"},
+            ]
+        )
+        with self.assertRaises(ValueError):
+            bench_guard.assert_comparable_series(
+                [
+                    {"engine": "a", "track": "offline_microbench"},
+                    {"engine": "b", "track": "online_serving"},
+                ]
+            )
+        with self.assertRaises(ValueError):
+            bench_guard.assert_comparable_series([{"engine": "a"}])
+
+    def test_cli_validate_command_reports_pass_and_violations(self) -> None:
+        script = str(Path(bench_guard.__file__).resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            good_path = Path(tmp) / "good.json"
+            bad_path = Path(tmp) / "bad.json"
+            good_path.write_text(
+                json.dumps(_valid_online_receipt(itl_p99_s=0.09, tpot_p50_s=0.03)),
+                encoding="utf-8",
+            )
+            bad_path.write_text(
+                json.dumps(_valid_online_receipt(concurrency=4, num_prompts=4, swap_delta_mib=4.0)),
+                encoding="utf-8",
+            )
+
+            res_ok = subprocess.run(
+                [sys.executable, script, "validate", str(good_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("OK:", res_ok.stdout)
+            self.assertIn("itl_p99/tpot_p50=3.000", res_ok.stdout)
+
+            res_bad = subprocess.run(
+                [sys.executable, script, "validate", "--json", str(bad_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_bad.returncode, 1, res_bad.stdout + res_bad.stderr)
+            payload = json.loads(res_bad.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertTrue(any("SHALLOW_WAVE_DEPTH" in v for v in payload["violations"]))
+            self.assertTrue(any("swap delta" in v for v in payload["violations"]))
+
+            res_missing = subprocess.run(
+                [sys.executable, script, "validate", str(Path(tmp) / "missing.json")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_missing.returncode, 2)
 
 
 if __name__ == "__main__":
