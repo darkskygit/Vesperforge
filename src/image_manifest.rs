@@ -808,25 +808,36 @@ fn krea2_search_roots(model_root: &Path, transformer: Option<&Path>) -> Vec<Path
             roots.push(p);
         }
     };
-    if let Some(file) = transformer.or(Some(model_root)) {
+    let push_ancestors = |file: &Path, push: &mut dyn FnMut(PathBuf)| {
         if let Some(parent) = file.parent() {
             if !parent.as_os_str().is_empty() {
-                push_unique(parent.to_path_buf());
+                push(parent.to_path_buf());
                 if parent.file_name() == Some(OsStr::new("diffusion_models")) {
                     if let Some(grand) = parent.parent() {
-                        push_unique(grand.to_path_buf());
+                        push(grand.to_path_buf());
                         if grand.file_name() == Some(OsStr::new("split_files")) {
                             if let Some(great) = grand.parent() {
-                                push_unique(great.to_path_buf());
+                                push(great.to_path_buf());
                             }
                         }
                     }
                 }
             }
         }
-    }
-    if model_root.is_dir() {
-        push_unique(model_root.to_path_buf());
+    };
+    if let Some(tf) = transformer {
+        if tf.is_dir() {
+            push_unique(tf.to_path_buf());
+        }
+        push_ancestors(tf, &mut push_unique);
+        if model_root.is_dir() {
+            push_unique(model_root.to_path_buf());
+        }
+    } else {
+        if model_root.is_dir() {
+            push_unique(model_root.to_path_buf());
+        }
+        push_ancestors(model_root, &mut push_unique);
     }
     roots
 }

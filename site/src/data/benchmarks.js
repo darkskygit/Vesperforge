@@ -627,7 +627,7 @@ const QWEN4_M5PRO_SCALING = {
 
 const Q27_M5PRO_SCALING = {
   stops: STOPS_M5MAX_Q27,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. Vesperforge and oMLX run the 4-bit SafeTensors checkpoint. llama.cpp runs the Q4_0 GGUF checkpoint (which exceeded the 1200 s wall cap at 200K W=1 and returned HTTP 400 at four 64K sessions). 200K was measured on one session only.",
+  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth on public long-context source prompts (60.8K to 83.3K tokens across the four 64K sessions). Vesperforge 0.0.19 and oMLX 0.8.5 run the 4-bit SafeTensors checkpoint. llama.cpp b13077 runs the Q4_0 GGUF checkpoint (which exceeded the 1200 s wall cap at 200K W=1 and returned HTTP 400 at four 64K sessions). 200K was measured on one session only.",
   1: {
     vf: [
       { ctx: "8K", prefill: 453.3, decode: 17.3, memory: 17.1 },
@@ -891,7 +891,7 @@ export const machines = [
         inputs: "Text to image",
         weights: "SafeTensors, LoRA",
         context: "1024 × 1024",
-        contextNote: "1024 × 1024, 8 steps (Turbo)",
+        contextNote: "1024 × 1024, 8 steps (Turbo, 8-bit vs BF16)",
         image: true,
         seriesFormat: {
           vf: "8-bit",

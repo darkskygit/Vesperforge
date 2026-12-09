@@ -476,6 +476,44 @@ fn detects_and_resolves_krea2_single_file_and_split_dirs() {
         assert_eq!(from_tf.vae, split_vae);
         assert_eq!(from_tf.tokenizer, split_tok);
     }
+
+    // Directory-only --model-root must prefer its own checkpoint over a sibling checkpoint in
+    // its parent directory (for example, models/turbo/ inside models/ containing Raw weights).
+    let nested = TempDir::new("krea2-nested-parent-child");
+    let parent_raw = nested.path().join("krea2_raw_bf16.safetensors");
+    let child_dir = nested.path().join("turbo");
+    let child_turbo = child_dir.join("krea2_turbo_bf16.safetensors");
+    let shared_te = nested.path().join("text_encoders/qwen3vl_4b_bf16.safetensors");
+    let shared_vae = nested.path().join("vae/qwen_image_vae.safetensors");
+    let shared_tok = nested.path().join("tokenizer/tokenizer.json");
+    write_fake_safetensors(
+        &parent_raw,
+        &["txtfusion.layerwise_blocks.0.attn.wq.weight", "blocks.0.attn.wq.weight"],
+    );
+    write_fake_safetensors(
+        &child_turbo,
+        &["txtfusion.layerwise_blocks.0.attn.wq.weight", "blocks.0.attn.wq.weight"],
+    );
+    write_fake_safetensors(&shared_te, &["model.language_model.embed_tokens.weight"]);
+    write_fake_safetensors(&shared_vae, &["decoder.upsamples.0.weight"]);
+    fs::create_dir_all(shared_tok.parent().unwrap()).unwrap();
+    fs::write(&shared_tok, "{}").unwrap();
+    for explicit_variant in [None, Some(Krea2Variant::Turbo)] {
+        let resolved_child = resolve_krea2_paths(
+            &child_dir,
+            None,
+            None,
+            None,
+            None,
+            explicit_variant,
+        )
+        .unwrap();
+        assert_eq!(resolved_child.transformer, child_turbo);
+        assert_eq!(resolved_child.variant, Krea2Variant::Turbo);
+        assert_eq!(resolved_child.text_encoder, shared_te);
+        assert_eq!(resolved_child.vae, shared_vae);
+        assert_eq!(resolved_child.tokenizer, shared_tok);
+    }
 }
 
 #[test]

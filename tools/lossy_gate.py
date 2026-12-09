@@ -151,17 +151,27 @@ def summarize_fr256(record):
         ratio = 1.0  # identical readouts on both ends
     else:
         ratio = math.inf
+    has_recurrent_state = record.get("has_recurrent_state", True)
     states = record.get("states", [])
-    slope, stderr, t = linear_slope([s["step"] for s in states], [s["relative_frobenius"] for s in states])
+    valid_states = [s for s in states if finite(s.get("relative_frobenius"))]
+    slope, stderr, t = linear_slope(
+        [s["step"] for s in valid_states],
+        [s["relative_frobenius"] for s in valid_states],
+    )
+    final_error = valid_states[-1]["relative_frobenius"] if valid_states else math.nan
+    missing_state = bool(has_recurrent_state) and (len(valid_states) < 3 or not finite(final_error))
     return {
         "id": record.get("id"),
+        "has_recurrent_state": bool(has_recurrent_state),
+        "state_samples": len(valid_states),
+        "state_missing": missing_state,
         "kl_head": head,
         "kl_tail": tail,
         "kl_ratio": ratio,
         "state_slope": slope,
         "state_slope_t": t,
         "state_growth_significant": slope > 0 and t > SLOPE_T_SIGNIFICANT,
-        "final_state_error": states[-1]["relative_frobenius"] if states else math.nan,
+        "final_state_error": final_error,
     }
 
 
@@ -230,7 +240,12 @@ def verdict(lossy_class, summary, required=STAGES):
         worst = max((r["kl_ratio"] for r in runs), default=None)
         checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, runs and worst <= FR_RATIO_MAX))
         growing = [r["id"] for r in runs if r["state_growth_significant"]]
-        checks.append(check("fr256_state_growth", growing, [], runs and not growing))
+        missing = [r["id"] for r in runs if r.get("state_missing")]
+        if runs and all(not r.get("has_recurrent_state", True) for r in runs):
+            checks.append(check("fr256_state_growth", "N/A", "N/A", True))
+        else:
+            bad = growing + [f"{rid}(missing_state)" for rid in missing]
+            checks.append(check("fr256_state_growth", bad, [], bool(runs) and not bad))
     if "width" in required:
         width = summary.get("width")
         checks.append(check("width_invariance_divergent", width and width["divergent"], [],

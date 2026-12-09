@@ -256,14 +256,26 @@ impl Gate {
             let mut exact = self.session(ctx, Plan::EXACT)?;
             exact.prefill(prompt)?;
             let mut records = Vec::with_capacity(steps);
+            let mut distances = Vec::new();
             for step in 0..steps {
                 exact.decode_greedy_capture(trajectory[step], 0)?;
                 cand.decode_greedy_capture(trajectory[step], 1)?;
                 let stats = TextSession::compare_captured(&mut exact, &mut cand, Some(trajectory[step + 1]))?;
                 records.push(json!(stats));
+                if track_state && (step + 1) % every == 0 {
+                    let distance = TextSession::compare_state(&exact, &cand)?;
+                    distances.push(json!({"step": step + 1, "relative_frobenius": distance}));
+                }
             }
             cand.commit(frontier)?;
-            return Ok(json!({"id": id, "op": "fr256", "steps": records, "states": [], "trajectory": trajectory}));
+            return Ok(json!({
+                "id": id,
+                "op": "fr256",
+                "has_recurrent_state": track_state,
+                "steps": records,
+                "states": distances,
+                "trajectory": trajectory,
+            }));
         }
         let mut session = self.session(ctx, self.plan)?;
         let seed = session.prefill(prompt)?.token_id;
@@ -294,7 +306,14 @@ impl Gate {
             session.state_probe_clear()?;
         }
         session.commit(frontier)?;
-        Ok(json!({"id": id, "op": "fr256", "steps": records, "states": distances, "trajectory": trajectory}))
+        Ok(json!({
+            "id": id,
+            "op": "fr256",
+            "has_recurrent_state": track_state,
+            "steps": records,
+            "states": distances,
+            "trajectory": trajectory,
+        }))
     }
 
     fn width(&self, id: &str, prompt: &[u32], steps: usize) -> Result<Value> {

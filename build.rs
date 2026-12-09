@@ -81,6 +81,7 @@ fn main() {
         ("vesperforge-bench", "_vf_bench_memory"),
         ("vesperforge-check", "_vf_vision_encode"),
         ("vesperforge-lossy-gate", "_vf_text_sessions_compare"),
+        ("vesperforge-lossy-gate", "_vf_text_sessions_state_distance"),
     ] {
         println!("cargo:rustc-link-arg-bin={binary}=-Wl,-u,{symbol}");
     }

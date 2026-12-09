@@ -3904,6 +3904,27 @@ precision::Phase phase_of(uint32_t phase) {
     }
     return phase == 0 ? precision::Phase::prefill : precision::Phase::decode;
 }
+
+float relative_frobenius_distance(const std::vector<Array>& cand_states, Session& exact) {
+    size_t index = 0;
+    auto distance = Array(0.0f);
+    auto norm = Array(0.0f);
+    visit_recurrent(exact, [&](const Array& state) {
+        if (index >= cand_states.size() || cand_states[index].shape() != state.shape()) {
+            throw std::invalid_argument("state probe layout changed");
+        }
+        const auto current = mx::astype(state, mx::float32);
+        distance = distance + mx::sum(mx::square(mx::astype(cand_states[index], mx::float32) - current));
+        norm = norm + mx::sum(mx::square(current));
+        ++index;
+    });
+    if (index != cand_states.size()) {
+        throw std::invalid_argument("state probe layout changed");
+    }
+    auto relative = mx::sqrt(distance / mx::maximum(norm, Array(1e-30f)));
+    mx::eval(relative);
+    return relative.item<float>();
+}
 }
 }
 
@@ -4680,6 +4701,28 @@ int vf_text_sessions_compare(void* exact_handle, void* cand_handle, uint32_t tar
     });
 }
 
+// Compare the current recurrent states across two sessions of the same model:
+// ||S_cand - S_exact|| / ||S_exact||.
+int vf_text_sessions_state_distance(void* exact_handle, void* cand_handle, float* out,
+                                    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!exact_handle || !cand_handle || !out) {
+            throw std::invalid_argument("invalid two-session state distance arguments");
+        }
+        auto& exact = *static_cast<vf::Session*>(exact_handle);
+        auto& cand = *static_cast<vf::Session*>(cand_handle);
+        if (&exact.model != &cand.model) {
+            throw std::invalid_argument("compared sessions must belong to the same model");
+        }
+        std::vector<vf::Array> cand_states;
+        vf::visit_recurrent(cand, [&](const vf::Array& state) { cand_states.push_back(state); });
+        if (cand_states.empty()) {
+            throw std::invalid_argument("model has no recurrent state to compare");
+        }
+        *out = vf::relative_frobenius_distance(cand_states, exact);
+    });
+}
+
 // Recurrent-state probes: op 0 keeps the current states in `slot` (handles, no copy), op 1
 // writes the relative Frobenius distance ||S_slot - S|| / ||S|| of the current states, op 2
 // releases every slot.
@@ -4707,25 +4750,7 @@ int vf_text_session_state_probe(void* handle, uint32_t op, uint32_t slot, float*
         if (!out || session.probes.size() <= slot || session.probes[slot].empty()) {
             throw std::invalid_argument("state probe slot is empty");
         }
-        const auto& kept = session.probes[slot];
-        size_t index = 0;
-        auto distance = vf::Array(0.0f);
-        auto norm = vf::Array(0.0f);
-        vf::visit_recurrent(session, [&](const vf::Array& state) {
-            if (index >= kept.size() || kept[index].shape() != state.shape()) {
-                throw std::invalid_argument("state probe layout changed");
-            }
-            const auto current = vf::mx::astype(state, vf::mx::float32);
-            distance = distance + vf::mx::sum(vf::mx::square(vf::mx::astype(kept[index], vf::mx::float32) - current));
-            norm = norm + vf::mx::sum(vf::mx::square(current));
-            ++index;
-        });
-        if (index != kept.size()) {
-            throw std::invalid_argument("state probe layout changed");
-        }
-        auto relative = vf::mx::sqrt(distance / vf::mx::maximum(norm, vf::Array(1e-30f)));
-        vf::mx::eval(relative);
-        *out = relative.item<float>();
+        *out = vf::relative_frobenius_distance(session.probes[slot], session);
     });
 }
 

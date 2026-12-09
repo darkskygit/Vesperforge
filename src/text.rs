@@ -3086,6 +3086,17 @@ impl TextSession<'_> {
         Ok(stats)
     }
 
+    /// Relative Frobenius distance `||S_cand - S_exact|| / ||S_exact||` across two sessions.
+    pub fn compare_state(exact: &Self, cand: &Self) -> Result<f32, TextError> {
+        let mut distance = 0.0;
+        native_call(|err, cap| unsafe {
+            vf_text_sessions_state_distance(
+                exact.native.as_ptr(), cand.native.as_ptr(), &mut distance, err, cap,
+            )
+        })?;
+        Ok(distance)
+    }
+
     fn capture_scores(&mut self, slot: i32) -> Result<(), TextError> {
         native_call(|err, cap| unsafe { vf_text_session_capture(self.native.as_ptr(), slot, err, cap) })
     }
@@ -5050,6 +5061,9 @@ unsafe extern "C" {
     fn vf_text_sessions_compare(
         exact: *mut c_void, cand: *mut c_void, target: u32, out: *mut DualStats,
         error: *mut c_char, capacity: usize,
+    ) -> i32;
+    fn vf_text_sessions_state_distance(
+        exact: *mut c_void, cand: *mut c_void, out: *mut f32, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_text_session_state_probe(
         session: *mut c_void, op: u32, slot: u32, out: *mut f32, error: *mut c_char, capacity: usize,

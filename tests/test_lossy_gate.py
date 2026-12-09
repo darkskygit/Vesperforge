@@ -156,6 +156,24 @@ class VerdictTest(unittest.TestCase):
         records[-1]["hits"] = [True] * 63
         self.assertFalse(self.verdict(records, "W")[1])
 
+    def test_recurrent_missing_state_samples_fail(self):
+        records = suite_records(fr_errors=[])
+        checks, passed = self.verdict(records, "W")
+        self.assertFalse(passed)
+        failed = {c["name"] for c in checks if not c["pass"]}
+        self.assertEqual(failed, {"fr256_state_growth"})
+        # Fewer than 3 samples cannot fit a linear slope and must fail closed.
+        records_short = suite_records(fr_errors=[1e-4, 1e-4])
+        self.assertFalse(self.verdict(records_short, "W")[1])
+
+    def test_non_recurrent_model_marks_state_growth_na(self):
+        records = suite_records(fr_errors=[])
+        records[2]["has_recurrent_state"] = False
+        checks, passed = self.verdict(records, "W")
+        self.assertTrue(passed, [c for c in checks if not c["pass"]])
+        state_check = next(c for c in checks if c["name"] == "fr256_state_growth")
+        self.assertEqual(state_check["value"], "N/A")
+
 
 class SuiteAndCliTest(unittest.TestCase):
     def test_probes_from_suite_assign_ids_in_stage_order(self):

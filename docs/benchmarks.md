@@ -1370,7 +1370,7 @@ All runs below use public checkpoints and a single-image resolution sweep (`512x
 
 Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across every run, default `--precision auto` with zero `VESPERFORGE_*` environment overrides) after `cargo test --release --workspace` and all `7/7` touched native C++20 `-Werror` NAX suites (`native_dsv41_gemv`, `native_deepseek41`, `native_glm_decode`, `native_decode_jit_prewarm`, `native_glm_mla_dense`, `native_glm_batch_mtp`, `native_attention`) passed with `0.0 MiB` swap:
 
-- **`DeepSeek-V4.1-Flash` (`3`-bit MLX SafeTensors, `0 ULP` exact default with `1024`-row bounded LRCF cohort right-alignment, stable `W >= 2` dual-table Engram prefetch, `0-ULP` `WOA8` `mxfp8` prefill, compact candidate cone, `2`-bit/`3`-bit `w13` byte LUT, and `1 GiB` decode cache):**
+- **`DeepSeek-V4.1-Flash` (`3`-bit MLX SafeTensors, default `--precision auto` running `Plan::EXACT` with operator-level `0-ULP` parity verified in `native_dsv41_gemv` `M=32..8192` and `native_deepseek41`, `1024`-row bounded LRCF cohort right-alignment, stable `W >= 2` dual-table Engram prefetch, `0-ULP` `WOA8` `mxfp8` prefill, compact candidate cone, `2`-bit/`3`-bit `w13` byte LUT, and `1 GiB` decode cache. The end-to-end throughput table below records per-run combined output SHA-256 and `0.0 MiB` swap):**
 
 | Context | W | Prefill tok/s | TG union (active) tok/s | First-token spread | Peak GiB | Host swap delta |
 | --- | --: | --: | --: | --: | --: | --: |
@@ -1386,7 +1386,7 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across ever
 | `200K` (`198.8K` to `200.9K`) | 4 | `1,453.1` | `60.2 (60.3)` | `0.000 s` | `208.6` | `0.0 MiB` |
 
   Relative to `0.0.19` (`200K W=4`: `1,398.0` PP, `53.2 (58.0)` TG, `215.7 GiB`), four-stream `200K` improves union generation throughput by `+13.2%` (`53.2` to `60.2 tok/s`), prefill by `+3.9%`, and peak physical memory by `-7.1 GiB`, while `8K` to `128K` four-stream union throughput rises `+50.3%` to `+165.6%` (`spread = 0.000 s` across every depth).
-- **`GLM-5.3-Flash` (`4`-bit MLX SafeTensors, default `--precision auto` with auto-MTP, `W=2..4` `1R+1W` rank-1 KDA `step_pairs`, `max_pools=512`, `rows<=8` `glm_mla_proj`, and `sibling_converge(4096)`):**
+- **`GLM-5.3-Flash` (`4`-bit MLX SafeTensors, default `--precision auto` with auto-MTP, `W=2..4` `1R+1W` rank-1 KDA `step_pairs`, `max_pools=512`, `rows<=8` `glm_mla_proj`, and `sibling_converge(4096)`. The `8K` and `200K` spot-checks below verify no `200K` regression while the README and site keep the full five-stop `0.0.19` scaling curve from one consistent sweep):**
   - `8K W=1`: `1,852.5` PP, `71.1 (71.1)` TG (`82.7%` MTP acceptance), `177.3 GiB`, `0.0 MiB` swap.
   - `8K W=4`: `1,946.5` PP (`+17.8%` vs `0.0.19`), `112.2 (112.3)` TG (`+10.1%` vs `0.0.19`, `84.3%` MTP acceptance, `0.000 s` spread), `178.0 GiB`, `0.0 MiB` swap.
   - `200K W=1`: `1,910.8` PP, `63.6 (63.6)` TG (`71.6%` MTP acceptance), `178.4 GiB` (`-0.5 GiB`), `0.0 MiB` swap.
