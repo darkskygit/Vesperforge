@@ -2,7 +2,7 @@
 
 // Row-exact shared-weight BF16 GEMV for DeepSeek-V4.1 batched decode.
 //
-// Reads each BF16 weight row once across W active lanes (2 <= W <= 4) while
+// Reads each BF16 weight row once across W active lanes (2 <= W <= 6) while
 // preserving the exact M=1 stock reduction order for N >= 1024 and K % 128 == 0:
 // 32 lanes per row, 4 BF16 elements per lane per 128-element K step, sequential
 // FP32 multiply-add within each 4-element vector, halving simd_shuffle_down
@@ -42,7 +42,7 @@ inline bool supports_2d(const Array& x, const Array& w) {
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    return lanes >= 2 && lanes <= 4 &&
+    return lanes >= 2 && lanes <= 6 &&
            w.shape(1) == k &&
            n >= 1024 && k >= 1024 && (k % 128) == 0;
 }
@@ -59,7 +59,7 @@ inline bool supports_grouped_wgn(const Array& x_wgn, const Array& w) {
     const int lanes = x_wgn.shape(0);
     const int groups = x_wgn.shape(1);
     const int k = x_wgn.shape(2);
-    if (lanes < 2 || lanes > 4 || groups < 1 || k < 1024 || (k % 128) != 0) {
+    if (lanes < 2 || lanes > 6 || groups < 1 || k < 1024 || (k % 128) != 0) {
         return false;
     }
     if (w.ndim() == 2) {
@@ -423,7 +423,7 @@ inline bool supports_grouped_woa8_wgn(const Array& x_wgn, const Array& w_u32, co
     const int lanes = x_wgn.shape(0);
     const int groups = x_wgn.shape(1);
     const int k = x_wgn.shape(2);
-    if (lanes < 1 || lanes > 4 || groups < 1 || k < 1024 || (k % 128) != 0) {
+    if (lanes < 1 || lanes > 6 || groups < 1 || k < 1024 || (k % 128) != 0) {
         return false;
     }
     if (w_u32.ndim() == 2 && sc_u8.ndim() == 2) {
@@ -441,7 +441,7 @@ inline bool supports_grouped_woa8_wgn(const Array& x_wgn, const Array& w_u32, co
     return false;
 }
 
-// Grouped register-reconstructed WOA8 -> BF16 GEMV for W = 1..4.
+// Grouped register-reconstructed WOA8 -> BF16 GEMV for W = 1..6.
 // Reconstructs exact bfloat4 weights in registers from packed E4M3 codes and
 // 1x32 E8M0 scales and follows the exact BF16 mv reduction tree.
 inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
@@ -464,7 +464,7 @@ inline std::optional<Array> project_grouped_woa8_wgn(const Array& x_wgn,
     const int k = x_contig.shape(2);
     const int n = (w_u32.ndim() == 2) ? (w_u32.shape(0) / groups) : w_u32.shape(1);
     const int sg = (lanes == 1) ? 1 : 2;
-    constexpr int rps = 2;
+    const int rps = (lanes <= 4) ? 2 : 1;
     const int rows_per_tg = sg * rps;
     const int tg_x = (n + rows_per_tg - 1) / rows_per_tg;
     ++woa8_calls;

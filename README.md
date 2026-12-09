@@ -149,8 +149,8 @@ and full `8K` to `1M` scaling curves.
 | GLM-5.3-Flash | SafeTensors | 200K | 1 | oMLX | 1,936.5 | 55.2 | 180.1 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,936.1 | 96.5 (96.9) | 185.7 |
 | GLM-5.3-Flash | SafeTensors | 200K | 4 | oMLX | 1,949.7 | 23.7 (65.6) | 193.1 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.6 | 27.8 | 205.2 |
-| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,453.1 | 60.2 (60.3) | 208.6 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 1 | Vesperforge | 1,355.7 | 40.5 | 212.7 |
+| DeepSeek-V4.1-Flash | SafeTensors | 200K | 4 | Vesperforge | 1,406.7 | 60.4 (60.4) | 216.2 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 870.6 | 39.9 | 30.4 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX | 862.0 | 26.6 | 34.0 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | `vllm-metal 0.34.0` | 646.5 | 27.4 | 71.7 |
@@ -199,8 +199,10 @@ oMLX Lightning).
 | Qwen4-35B-A3B | GGUF (`Q4_K_M`) | 128K | 4 | `llama.cpp b13077` | 801.3 | 0.9 | 44.3 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | Vesperforge | 199.8 | 8.7 | 29.7 |
 | Qwen3.8-27B | SafeTensors | 200K | 1 | oMLX `0.8.5` | 207.5 | 8.5 | 32.2 |
+| Qwen3.8-27B | GGUF (`Q4_0`) | 200K | 1 | Vesperforge | 205.8 | 11.5 | 32.3 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | Vesperforge | 314.9 | 16.6 | 35.4 |
 | Qwen3.8-27B | SafeTensors | 64K | 4 | oMLX `0.8.5` | 302.5 | 6.0 (24.5) | 38.4 |
+| Qwen3.8-27B | GGUF (`Q4_0`) | 64K | 4 | Vesperforge | 325.0 | 18.3 | 40.1 |
 
 ### Image generation (M5 Ultra, M5 Max and M5 Pro)
 
@@ -213,34 +215,36 @@ oMLX Lightning).
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 10.5 | 15.0 |
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 12.8 | 25.9 |
 | M5 Ultra (256 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Diffusers MPS `0.43.0` | 29.5 | 28.5 |
-| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 132.0 | 15.9 |
+| M5 Max (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 122.9 | 17.0 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 14.3 | 14.9 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 22.6 | 25.8 |
 | M5 Max (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 99.8 | 14.2 |
-| M5 Max (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 5.1 | 10.2 |
+| M5 Max (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 4.1 | 9.9 |
 | M5 Max (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 57.6 | 8.0 |
-| M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 28.3 | 10.2 |
+| M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 22.1 | 9.9 |
 | M5 Max (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 92.1 | 4.7 |
-| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 33.8 | 14.8 |
-| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 47.5 | 25.7 |
+| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | Vesperforge | 33.4 | 14.6 |
+| M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | Vesperforge | 46.6 | 25.6 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`8-bit`) | 1024×1024 | 1 | `mflux 0.24.0` | 74.3 | 49.5 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | `mflux 0.24.0` | 83.6 | 50.0 |
 | M5 Pro (64 GiB) | Krea 2 Turbo, 8 steps | SafeTensors (`BF16`) | 1024×1024 | 1 | `stable-diffusion.cpp` | 218.3 | 27.0 |
-| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 11.3 | 10.1 |
+| M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 9.2 | 9.9 |
 | M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 13.6 | 49.1 |
 | M5 Pro (64 GiB) | Anima Turbo, 10 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 86.0 | 8.0 |
-| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 64.1 | 10.1 |
+| M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 51.9 | 9.8 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 60.4 | 49.1 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 189.3 | 8.0 |
-| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 317.1 | 15.8 |
+| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 312.8 | 15.8 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
 
 All rows run the release binaries with default flags (`--precision auto`) and
 no environment overrides. `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next` and
 `GLM-5.3-Flash` SafeTensors rows run 4-bit quantized MLX checkpoints with a
-speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX
-checkpoint (without a speculative head). `Qwen3.8-27B` runs a 4-bit MLX
-checkpoint. `Qwen4-35B-A3B` GGUF rows run the three-shard `Q4_K_M` checkpoint
+speculative head. `DeepSeek-V4.1-Flash` runs the 3-bit mixed-precision MLX checkpoint with its
+native 3-layer DSpark speculative drafter (`0 ULP` verification). `Qwen3.8-27B`
+SafeTensors rows run a 4-bit MLX checkpoint, and its GGUF rows run the Unsloth
+`Q4_0` checkpoint (where Vesperforge automatically activates the embedded
+speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows run the three-shard `Q4_K_M` checkpoint
 (without a speculative head). On a GGUF checkpoint with a native speculative
 head (`Unsloth UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
 `69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.0` pre-allocates a static `186.6` to

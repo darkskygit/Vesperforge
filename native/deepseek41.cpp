@@ -207,7 +207,8 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                                          int swa_valid_start = 0,
                                          bool single_row_mqa8 = false,
                                          std::span<const size_t> caller_by_lane = {},
-                                         bool split_attn = false) {
+                                         bool split_attn = false,
+                                         Array* tap_out = nullptr) {
     const Config& cfg = model.config;
     const std::string lp = model.layer_key(layer);
     Array h = h_in;
@@ -227,6 +228,10 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
                 engram_inputs->consumed(eng_idx);
             }
         }
+    }
+
+    if (tap_out != nullptr) {
+        *tap_out = fold_tap_mean_bf16(h);
     }
 
     auto attn_mix = hc_mixes(h, model.weights.get(lp + ".hc_attn_fn"),
@@ -340,6 +345,11 @@ std::pair<Array, Array> run_layer_cohort(const Model& model,
 void append_state_roots(const Session& session, std::vector<Array>& roots) {
     const int layers = session.cone.active ? session.config.candidate_source_layer : session.config.num_layers;
     for (int l = 0; l < layers; ++l) roots.push_back(session.swa_rings[l].ring_array());
+    if (!session.cone.active) {
+        for (const auto& ring : session.dspark_rings) {
+            roots.push_back(ring.ring_array());
+        }
+    }
     for (const auto& pool : session.global_pools) {
         if (const auto* slab = pool.page_ptr(0)) {
             roots.push_back(slab->main_bytes);
@@ -370,6 +380,7 @@ std::shared_ptr<ConeCohort> start_cone(const Config& cfg, const std::vector<Sess
         auto& session = *sessions[i];
         auto& decoder = cohort->lanes[i].decoder;
         std::move(session.swa_rings.begin() + mid, session.swa_rings.end(), decoder.swa_rings.begin() + mid);
+        decoder.dspark_rings = std::move(session.dspark_rings);
         session.cone.active = cohort;
         session.cone.lane = i;
     }
@@ -380,6 +391,7 @@ void adopt_cone(Session& session) {
     auto& decoder = session.cone.active->lanes[session.cone.lane].decoder;
     const int mid = session.config.candidate_source_layer;
     std::move(decoder.swa_rings.begin() + mid, decoder.swa_rings.end(), session.swa_rings.begin() + mid);
+    session.dspark_rings = std::move(decoder.dspark_rings);
     session.cone.active.reset();
 }
 
@@ -424,12 +436,18 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         if (decoder.swa_rings[mid].length() != start) swa_valid_starts[i] = start;
     }
 
+    std::vector<int> final_ends(width, 0);
+    for (size_t i = 0; i < width; ++i) {
+        final_ends[i] = cohort.chunks.back()[i].end;
+    }
+
     for (const auto& chunk : cohort.chunks) {
         std::vector<Array> h_parts, pre_parts;
         std::vector<int> starts, lengths;
         std::vector<std::vector<uint8_t>> image_masks(width);
         std::vector<const std::vector<uint8_t>*> masks(width, nullptr);
         std::vector<LaneSharedAttn> shared(width);
+        bool need_dspark_taps = false;
         for (size_t i = 0; i < width; ++i) {
             const auto& rows = chunk[i];
             const int len = rows.end - rows.start;
@@ -440,6 +458,9 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
             cohort.lanes[i].midpoint.read_range_gpu(rows.start, len, h_parts.back(), pre_parts.back(), image_masks[i]);
             if (rows.has_image_mask) masks[i] = &image_masks[i];
             shared[i].swa_valid_start = swa_valid_starts[i];
+            if (cfg.has_dspark() && rows.end > final_ends[i] - cfg.dspark_ring_size) {
+                need_dspark_taps = true;
+            }
         }
 
         auto h = width == 1 ? std::move(h_parts.front()) : mx::concatenate(h_parts, 0);
@@ -450,17 +471,54 @@ void replay_cone_decoder(const Model& model, ConeCohort& cohort,
         const auto append_rings = [&](std::vector<Array>& roots) {
             for (const auto* session : sessions) {
                 for (int l = mid; l < cfg.num_layers; ++l) roots.push_back(session->swa_rings[l].ring_array());
+                for (const auto& ring : session->dspark_rings) roots.push_back(ring.ring_array());
             }
         };
+        std::vector<Array> chunk_taps;
+        if (need_dspark_taps) {
+            chunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
+        }
         for (int l = mid; l < cfg.num_layers; ++l) {
+            Array* tap_ptr = nullptr;
+            if (need_dspark_taps) {
+                const int tap_idx = cfg.dspark_tap_index(l);
+                if (tap_idx >= 0) {
+                    tap_ptr = &chunk_taps[static_cast<size_t>(tap_idx)];
+                }
+            }
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions, starts, lengths,
-                                                       masks, shared, nullptr, false, l == mid);
+                                                       masks, shared, nullptr, false, l == mid,
+                                                       0, false, {}, false, tap_ptr);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1 - mid) % 8) == 0 && l + 1 < cfg.num_layers) {
                 std::vector<Array> roots{h, pre_mix};
                 append_rings(roots);
                 mx::async_eval(std::move(roots));
+            }
+        }
+        if (need_dspark_taps) {
+            int tap_off = 0;
+            for (size_t i = 0; i < width; ++i) {
+                const int len = lengths[i];
+                const int lane_end = starts[i] + len;
+                if (len > 0 && lane_end > final_ends[i] - cfg.dspark_ring_size) {
+                    const int keep_start = std::max(starts[i], final_ends[i] - cfg.dspark_ring_size);
+                    const int local_skip = keep_start - starts[i];
+                    const int keep = len - local_skip;
+                    std::vector<Array> lane_taps;
+                    lane_taps.reserve(chunk_taps.size());
+                    for (const auto& t : chunk_taps) {
+                        lane_taps.push_back(
+                            (tap_off + local_skip == 0 && keep == t.shape(0))
+                                ? t
+                                : mx::slice(t, {tap_off + local_skip, 0},
+                                            {tap_off + len, cfg.hidden_size}));
+                    }
+                    inject_dspark_context_kv(model.weights, model.prefix, cfg, *sessions[i],
+                                             lane_taps, keep_start, false);
+                }
+                tap_off += len;
             }
         }
 
@@ -541,7 +599,9 @@ void forward_prefill_cohort(const Model& model,
         mid > 0 && mid < cfg.num_layers && cfg.is_kv_source(mid) && cfg.compress_ratio(mid) == 1 &&
         cfg.cone_rows >= cfg.default_cone_rows() &&
         std::none_of(cfg.kv_sources.begin(), cfg.kv_sources.end(), [mid](int layer) { return layer > mid; }) &&
-        std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [mid](int layer) { return layer >= mid; });
+        std::none_of(cfg.engram_layers.begin(), cfg.engram_layers.end(), [mid](int layer) { return layer >= mid; }) &&
+        std::none_of(cfg.dspark_target_layer_ids.begin(), cfg.dspark_target_layer_ids.end(),
+                     [mid](int layer) { return layer < mid; });
 
     std::optional<size_t> expired = 0;
     std::vector<size_t> caller_by_lane;
@@ -594,7 +654,7 @@ void forward_prefill_cohort(const Model& model,
         flat_tokens.insert(flat_tokens.end(), segment.tokens.begin(), segment.tokens.end());
     }
 
-    const auto run_trunk = [&](int layers) {
+    const auto run_trunk = [&](int layers, std::vector<Array>* captured_taps) {
         auto tok_buf = mx::allocator::malloc(flat_tokens.size() * sizeof(int32_t));
         std::memcpy(tok_buf.buffer().raw_ptr(), flat_tokens.data(), flat_tokens.size() * sizeof(int32_t));
         Array tok_arr(std::move(tok_buf), {total_n}, mx::int32);
@@ -605,10 +665,18 @@ void forward_prefill_cohort(const Model& model,
         auto pre_mix = make_identity_pre_mix(total_n, cfg.hc_mult);
         std::vector<LaneSharedAttn> shared_attns(sessions.size());
         for (int l = 0; l < layers; ++l) {
+            Array* tap_ptr = nullptr;
+            if (captured_taps != nullptr) {
+                const int tap_idx = cfg.dspark_tap_index(l);
+                if (tap_idx >= 0) {
+                    tap_ptr = &(*captured_taps)[static_cast<size_t>(tap_idx)];
+                }
+            }
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
-                                                       engram_inputs, exact_lanes, false, 0, false, caller_by_lane);
+                                                       engram_inputs, exact_lanes, false, 0, false,
+                                                       caller_by_lane, false, tap_ptr);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < layers) {
@@ -621,12 +689,33 @@ void forward_prefill_cohort(const Model& model,
     };
 
     if (!cone_enabled) {
-        auto [h, pre_mix] = run_trunk(cfg.num_layers);
+        std::vector<Array> trunk_taps;
+        if (cfg.has_dspark()) {
+            trunk_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
+        }
+        auto [h, pre_mix] = run_trunk(cfg.num_layers, cfg.has_dspark() ? &trunk_taps : nullptr);
         std::vector<Array> roots;
         int offset = 0;
         for (size_t i = 0; i < sessions.size(); ++i) {
             const int len = lane_lengths[i];
             if (len <= 0) continue;
+            if (cfg.has_dspark()) {
+                const int keep = std::min(len, cfg.dspark_ring_size);
+                const int src_start = offset + (len - keep);
+                std::vector<Array> lane_taps;
+                lane_taps.reserve(trunk_taps.size());
+                for (const auto& t : trunk_taps) {
+                    lane_taps.push_back(
+                        (src_start == 0 && keep == total_n)
+                            ? t
+                            : mx::slice(t, {src_start, 0}, {offset + len, cfg.hidden_size}));
+                }
+                inject_dspark_context_kv(model.weights, model.prefix, cfg, *sessions[i],
+                                         lane_taps, start_positions[i] + (len - keep), exact_lanes);
+                for (const auto& ring : sessions[i]->dspark_rings) {
+                    roots.push_back(ring.ring_array());
+                }
+            }
             for (int t = 0; t < len; ++t) {
                 const bool img = lane_image_masks[i] != nullptr && (*lane_image_masks[i])[static_cast<size_t>(t)] != 0;
                 sessions[i]->push_engram_history(segments[i].tokens[static_cast<size_t>(t)], img);
@@ -648,7 +737,7 @@ void forward_prefill_cohort(const Model& model,
     }
 
     {
-        auto [h, pre_mix] = run_trunk(mid);
+        auto [h, pre_mix] = run_trunk(mid, nullptr);
         if (!cohort) cohort = start_cone(cfg, sessions);
         for (size_t dropped = 0; dropped < *expired; ++dropped) {
             const auto& chunk = cohort->chunks.front();
@@ -710,7 +799,8 @@ void forward_decode_batch(const Model& model,
                           const std::vector<uint8_t>* is_image,
                           const EngramBatchInput* engram_inputs,
                           vf::precision::Plan plan,
-                          Array& out_logits) {
+                          Array& out_logits,
+                          bool maintain_dspark) {
     vf::precision::check(plan);
     if (sessions.size() != tokens.size()) {
         throw std::invalid_argument("sessions and tokens sizes must match");
@@ -766,12 +856,24 @@ void forward_decode_batch(const Model& model,
     Array pre_mix = make_identity_pre_mix(w, cfg.hc_mult);
 
     std::vector<LaneSharedAttn> shared_attns(static_cast<size_t>(w));
+    const bool track_dspark = maintain_dspark && cfg.has_dspark();
+    std::vector<Array> decode_taps;
+    if (track_dspark) {
+        decode_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
+    }
     for (int l = 0; l < cfg.num_layers; ++l) {
+        Array* tap_ptr = nullptr;
+        if (track_dspark) {
+            const int tap_idx = cfg.dspark_tap_index(l);
+            if (tap_idx >= 0) {
+                tap_ptr = &decode_taps[static_cast<size_t>(tap_idx)];
+            }
+        }
         auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
                                                    start_positions, lane_lengths,
                                                    lane_image_masks, shared_attns,
                                                    engram_inputs, exact_lanes, false, 0, single_row_mqa8,
-                                                   {}, split_attn);
+                                                   {}, split_attn, tap_ptr);
         h = std::move(h_next);
         pre_mix = std::move(pre_next);
         if (profile) {
@@ -783,6 +885,18 @@ void forward_decode_batch(const Model& model,
             }
             mx::async_eval(step_roots);
         }
+    }
+
+    if (track_dspark) {
+        inject_dspark_context_kv_batch(model.weights, model.prefix, cfg, sessions,
+                                       decode_taps, start_positions, exact_lanes);
+        std::vector<Array> dspark_roots;
+        for (int i = 0; i < w; ++i) {
+            for (const auto& ring : sessions[static_cast<size_t>(i)]->dspark_rings) {
+                dspark_roots.push_back(ring.ring_array());
+            }
+        }
+        mx::async_eval(std::move(dspark_roots));
     }
 
     for (int i = 0; i < w; ++i) {
@@ -804,11 +918,12 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      vf::precision::Plan plan,
                                      int max_emit,
                                      std::span<const uint32_t> stop_tokens,
-                                     Array* out_logits) {
+                                     Array* out_logits,
+                                     bool maintain_dspark) {
     vf::precision::check(plan);
     const int rows = static_cast<int>(tokens.size());
-    if (rows < 1 || rows > 5) {
-        throw std::invalid_argument("verify step expects 1 to 5 tokens");
+    if (rows < 1 || rows > 6) {
+        throw std::invalid_argument("verify step expects 1 to 6 tokens");
     }
     if (is_image != nullptr && !is_image->empty() && static_cast<int>(is_image->size()) != rows) {
         throw std::invalid_argument("verify step is_image length mismatch");
@@ -850,12 +965,24 @@ VerifyStepResult forward_verify_step(const Model& model,
         Array pre_mix = make_identity_pre_mix(rows, cfg.hc_mult);
 
         std::vector<LaneSharedAttn> shared_attns(1);
+        const bool track_dspark = maintain_dspark && cfg.has_dspark();
+        std::vector<Array> verify_taps;
+        if (track_dspark) {
+            verify_taps.resize(cfg.dspark_target_layer_ids.size(), Array(0.0f));
+        }
         for (int l = 0; l < cfg.num_layers; ++l) {
+            Array* tap_ptr = nullptr;
+            if (track_dspark) {
+                const int tap_idx = cfg.dspark_tap_index(l);
+                if (tap_idx >= 0) {
+                    tap_ptr = &verify_taps[static_cast<size_t>(tap_idx)];
+                }
+            }
             auto [h_next, pre_next] = run_layer_cohort(model, l, h, pre_mix, sessions,
                                                        start_positions, lane_lengths,
                                                        lane_image_masks, shared_attns,
                                                        engram_inputs, exact_lanes, false, 0,
-                                                       single_row_mqa8, {}, split_attn);
+                                                       single_row_mqa8, {}, split_attn, tap_ptr);
             h = std::move(h_next);
             pre_mix = std::move(pre_next);
             if (((l + 1) % 8) == 0 && l + 1 < cfg.num_layers) {
@@ -877,6 +1004,11 @@ VerifyStepResult forward_verify_step(const Model& model,
         std::vector<Array> eval_roots{readout};
         if (out_logits != nullptr) {
             eval_roots.push_back(logits);
+        }
+        if (track_dspark) {
+            for (const auto& t : verify_taps) {
+                eval_roots.push_back(t);
+            }
         }
         append_state_roots(session, eval_roots);
         if (session.active_step.has_value()) {
@@ -929,6 +1061,25 @@ VerifyStepResult forward_verify_step(const Model& model,
         session.rollback_step(mark, result.kept_inputs, tokens.data(), img_ptr);
         session.commit_step(mark);
 
+        if (track_dspark && result.kept_inputs > 0) {
+            std::vector<Array> kept_taps;
+            kept_taps.reserve(verify_taps.size());
+            for (const auto& t : verify_taps) {
+                kept_taps.push_back(
+                    result.kept_inputs == rows
+                        ? t
+                        : mx::slice(t, {0, 0}, {result.kept_inputs, cfg.hidden_size}));
+            }
+            inject_dspark_context_kv(model.weights, model.prefix, cfg, session,
+                                     kept_taps, start_pos, exact_lanes);
+            std::vector<Array> dspark_roots;
+            dspark_roots.reserve(session.dspark_rings.size());
+            for (const auto& ring : session.dspark_rings) {
+                dspark_roots.push_back(ring.ring_array());
+            }
+            mx::async_eval(std::move(dspark_roots));
+        }
+
         if (out_logits != nullptr) {
             *out_logits = std::move(logits);
         }
@@ -940,6 +1091,19 @@ VerifyStepResult forward_verify_step(const Model& model,
         }
         throw;
     }
+}
+
+DsparkProposal forward_dspark_propose(const Model& model,
+                                      const Session& session,
+                                      uint32_t anchor_token,
+                                      int max_drafts,
+                                      float confidence_threshold,
+                                      bool exact_lanes,
+                                      bool causal_block_for_test,
+                                      bool always_eval_confidence) {
+    return propose_dspark_block(model.weights, model.prefix, model.config, session,
+                                anchor_token, max_drafts, confidence_threshold,
+                                exact_lanes, causal_block_for_test, always_eval_confidence);
 }
 
 }  // namespace vf::dsv41

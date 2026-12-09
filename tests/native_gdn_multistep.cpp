@@ -162,6 +162,10 @@ void run_parity_case(int hv, int lanes, int steps, mx::Dtype rate_dtype,
         mx::eval({qkv_in, z_in, b_in, a_in, conv_in});
     }
 
+    // Keep a snapshot of initial states to verify S_0 stays strictly read-only.
+    auto states_copy = mx::contiguous(data.states);
+    mx::eval(states_copy);
+
     auto actual = gdn_multistep::decode<DenseVariant>(
         qkv_in, z_in, b_in, a_in, conv_in, data.conv_weight,
         data.rate_log, data.step_bias, data.states, data.norm,
@@ -176,12 +180,22 @@ void run_parity_case(int hv, int lanes, int steps, mx::Dtype rate_dtype,
         " nc=" + std::to_string(non_contiguous);
 
     check(bytes_equal(actual.out, ref_out_all), "out 0-ULP mismatch for " + tag);
+    check(bytes_equal(data.states, states_copy), "state_in was mutated for " + tag);
     for (int w = 0; w < lanes; ++w) {
         check(bytes_equal(actual.lane_conv_out(w), ref_conv_final[w]),
               "conv_out 0-ULP mismatch at lane " + std::to_string(w) + " for " + tag);
         check(bytes_equal(actual.lane_state_out(w), ref_state_final[w]),
               "state_out 0-ULP mismatch at lane " + std::to_string(w) + " for " + tag);
         if (save_checkpoints && steps > 1) {
+            // accept == 0 and accept == T must reuse S_0 and state_final with zero rs_replay launches.
+            const uint64_t before_boundary = gdn_multistep::replay_calls;
+            auto s0_view = mx::slice(states_copy, {w, 0, 0, 0}, {w + 1, hv, gdn::dim, gdn::dim});
+            check(bytes_equal(actual.replay_state(w, 0), s0_view),
+                  "accept=0 0-ULP mismatch at lane=" + std::to_string(w) + " for " + tag);
+            check(bytes_equal(actual.replay_state(w, steps), ref_state_final[w]),
+                  "accept=T 0-ULP mismatch at lane=" + std::to_string(w) + " for " + tag);
+            check(gdn_multistep::replay_calls == before_boundary,
+                  "accept=0 or accept=T invoked rs_replay for " + tag);
             for (int s = 0; s < steps - 1; ++s) {
                 const int idx = w * (steps - 1) + s;
                 check(bytes_equal(actual.lane_conv_checkpoint(w, s), ref_conv_cps[idx]),
@@ -194,18 +208,15 @@ void run_parity_case(int hv, int lanes, int steps, mx::Dtype rate_dtype,
         }
     }
     if (!save_checkpoints || steps == 1) {
-        check(!actual.conv_checkpoints.has_value() && !actual.state_checkpoints.has_value(),
-              "unexpected checkpoint tensors for " + tag);
+        check(!actual.replay.has_value(), "unexpected replay tensors for " + tag);
     }
 }
 
 void eval_result(const gdn_multistep::Result& res) {
     std::vector<Array> roots{res.conv_out, res.state_out, res.out};
-    if (res.conv_checkpoints) {
-        roots.push_back(*res.conv_checkpoints);
-    }
-    if (res.state_checkpoints) {
-        roots.push_back(*res.state_checkpoints);
+    if (res.replay) {
+        roots.push_back(res.replay->k);
+        roots.push_back(res.replay->gd);
     }
     mx::eval(std::move(roots));
 }
@@ -220,6 +231,7 @@ void test_cold_zero_jit() {
             warm_in.conv_weight, warm_in.rate_log, warm_in.step_bias,
             warm_in.states, warm_in.norm, 1e-6f, 1, 2, dense_variant, true);
         eval_result(warm_res);
+        mx::eval(warm_res.lane_state_checkpoint(0, 0));
 
         // First-ever (W=1, R=3) must reuse compiled pipeline (< 2.0 ms).
         auto in_1x3 = make_bundle(hv, 1, 3, mx::float32, seed + 100);
@@ -230,6 +242,11 @@ void test_cold_zero_jit() {
             in_1x3.states, in_1x3.norm, 1e-6f, 1, 3, dense_variant, true);
         eval_result(r_1x3);
         const double ms_1x3 = elapsed_ms(t0);
+
+        const auto tr = Clock::now();
+        mx::eval(r_1x3.lane_state_checkpoint(0, 1));
+        const double ms_replay = elapsed_ms(tr);
+        check_timing(ms_replay < 2.0, "Cold JIT spike on rs_replay (W=1, accept=2): " + std::to_string(ms_replay) + " ms");
 
         // First-ever (W=4, R=4) must reuse compiled pipeline (zero JIT spike vs warm steady state).
         auto in_4x4 = make_bundle(hv, 4, 4, mx::float32, seed + 200);
@@ -314,6 +331,13 @@ void test_0ulp_parity_matrix() {
     run_parity_case<false>(gdn::a3b_value_heads, 4, 3, mx::bfloat16, false, true, 30400);
     run_parity_case<true>(gdn::a3b_value_heads, 2, 2, mx::float32, true, false, 30500);
     count += 5;
+    // CopyHistory depths T in {2, 4, 6, 8} across every rejection point accept in [0..T].
+    for (int t : {2, 4, 6, 8}) {
+        run_parity_case<false>(gdn::a3b_value_heads, 1, t, mx::float32, true, false, 31000 + t);
+        run_parity_case<false>(gdn::value_heads, 1, t, mx::bfloat16, true, false, 32000 + t);
+        run_parity_case<true>(gdn::value_heads, 1, t, mx::float32, true, false, 33000 + t);
+        count += 3;
+    }
     std::printf("  Passed %d/%d 0-ULP exact memcmp cases.\n", count, count);
 }
 
@@ -663,6 +687,7 @@ void bench_pipeline(int layers, int hv, int lanes, int steps, const char* label)
         }
         mx::eval(std::move(roots));
     });
+    mx::clear_cache();
 
     const double multistep_ms = median_32_ms([&] {
         std::vector<Array> roots;
@@ -676,11 +701,14 @@ void bench_pipeline(int layers, int hv, int lanes, int steps, const char* label)
             roots.push_back(std::move(res.conv_out));
             roots.push_back(std::move(res.state_out));
             roots.push_back(std::move(res.out));
-            if (res.conv_checkpoints) roots.push_back(std::move(*res.conv_checkpoints));
-            if (res.state_checkpoints) roots.push_back(std::move(*res.state_checkpoints));
+            if (res.replay) {
+                roots.push_back(std::move(res.replay->k));
+                roots.push_back(std::move(res.replay->gd));
+            }
         }
         mx::eval(std::move(roots));
     });
+    mx::clear_cache();
 
     const double unrolled_ms = steps > 1 ? median_32_ms([&] {
         std::vector<Array> roots;
@@ -691,6 +719,7 @@ void bench_pipeline(int layers, int hv, int lanes, int steps, const char* label)
         }
         mx::eval(std::move(roots));
     }) : 0.0;
+    mx::clear_cache();
 
     if (steps > 1) {
         std::printf("  %-26s (W=%d, R=%d): serial=%.3f ms/tick, multistep=%.3f ms/tick (%.2fx), unrolled=%.3f ms/tick\n",
@@ -701,9 +730,39 @@ void bench_pipeline(int layers, int hv, int lanes, int steps, const char* label)
     }
 }
 
+void bench_replay_footprint() {
+    constexpr int layers = 36;
+    constexpr int hv = gdn::a3b_value_heads;
+    constexpr int steps = 8;
+    const auto d = make_bundle(hv, 1, steps, mx::float32, 61000);
+    auto res = gdn_multistep::decode<false>(
+        d.qkv, d.z, d.b, d.a, d.conv_states, d.conv_weight,
+        d.rate_log, d.step_bias, d.states, d.norm, 1e-6f, 1, steps, true);
+    eval_result(res);
+    const size_t replay_bytes = (res.replay->k.nbytes() + res.replay->gd.nbytes()) * layers;
+    const size_t old_cp_bytes =
+        size_t(steps - 1) * hv * gdn::dim * gdn::dim * sizeof(float) * layers;
+    const double ratio = double(old_cp_bytes) / double(replay_bytes);
+    check(ratio >= 64.0, "replay write footprint reduction below 64x");
+    const double replay4_ms = median_32_ms([&] {
+        std::vector<Array> outs;
+        outs.reserve(layers);
+        for (int l = 0; l < layers; ++l) {
+            outs.push_back(res.replay_state(0, 4));
+        }
+        mx::eval(std::move(outs));
+    });
+    std::printf("  36L HV=32 T=8 checkpoint write: old=%.2f MiB vs replay=%.2f MiB (%.1fx smaller), rs_replay(accept=4)=%.3f ms\n",
+                double(old_cp_bytes) / (1024.0 * 1024.0),
+                double(replay_bytes) / (1024.0 * 1024.0),
+                ratio, replay4_ms);
+    mx::clear_cache();
+}
+
 void run_benchmarks() {
+    mx::set_cache_limit(size_t{256} << 20);
     std::printf("[3/4] 36-layer (Flash/Qwen4 HV=32) & 48-layer (Qwen27 HV=48) GPU benchmarks (32-tick median)...\n");
-    for (const auto& [w, r] : {std::pair{1, 2}, std::pair{1, 4}, std::pair{4, 1}, std::pair{4, 2}, std::pair{4, 4}}) {
+    for (const auto& [w, r] : {std::pair{1, 2}, std::pair{1, 4}, std::pair{1, 8}, std::pair{4, 1}, std::pair{4, 2}, std::pair{4, 4}}) {
         bench_pipeline<false>(36, gdn::a3b_value_heads, w, r, "36L HV=32 Dense=0");
         mx::clear_cache();
     }
@@ -711,6 +770,7 @@ void run_benchmarks() {
         bench_pipeline<true>(48, gdn::value_heads, w, r, "48L HV=48 Dense=1");
         mx::clear_cache();
     }
+    bench_replay_footprint();
 }
 
 struct LaneViews {
@@ -751,6 +811,14 @@ void run_split_case(int hv, int lanes, int steps, mx::Dtype rate_dtype, bool sav
         check(bytes_equal(split.state_out[w],
                           mx::reshape(packed.lane_state_out(w), gdn::recurrent_shape(hv))),
               "state mismatch" + tag);
+        if (save && steps > 1) {
+            const uint64_t before_boundary = gdn_multistep::replay_calls;
+            check(bytes_equal(split.replay_state(w, 0), v.state[w]), "split accept=0 mismatch" + tag);
+            check(bytes_equal(split.replay_state(w, steps), split.state_out[w]),
+                  "split accept=T mismatch" + tag);
+            check(gdn_multistep::replay_calls == before_boundary,
+                  "split accept=0 or accept=T invoked rs_replay" + tag);
+        }
         for (int s = 0; save && s + 1 < steps; ++s) {
             check(bytes_equal(split.lane_conv_checkpoint(w, s), packed.lane_conv_checkpoint(w, s)),
                   "conv checkpoint mismatch" + tag);
@@ -764,7 +832,7 @@ void test_split_lanes() {
     std::printf("[5/6] Split-lane (per-session buffers) 0-ULP parity vs packed launch...\n");
     int count = 0;
     for (int w = 1; w <= 4; ++w) {
-        for (int r = 1; r <= 4; ++r) {
+        for (int r : {1, 2, 3, 4, 6, 8}) {
             run_split_case<false>(gdn::a3b_value_heads, w, r, mx::float32, true, 40000 + w * 100 + r);
             run_split_case<true>(gdn::value_heads, w, r, mx::bfloat16, true, 41000 + w * 100 + r);
             run_split_case<false>(gdn::value_heads, w, r, mx::bfloat16, false, 42000 + w * 100 + r);
@@ -812,6 +880,7 @@ void bench_sessions(int layers, int hv, int lanes, int steps, const char* label)
         }
         mx::eval(std::move(roots));
     });
+    mx::clear_cache();
     const double packed = median_32_ms([&] {
         std::vector<Array> roots;
         for (int l = 0; l < layers; ++l) {
@@ -822,13 +891,14 @@ void bench_sessions(int layers, int hv, int lanes, int steps, const char* label)
             roots.push_back(r.out);
             roots.push_back(r.state_out);
             roots.push_back(r.conv_out);
-            if (r.state_checkpoints) {
-                roots.push_back(*r.state_checkpoints);
-                roots.push_back(*r.conv_checkpoints);
+            if (r.replay) {
+                roots.push_back(r.replay->k);
+                roots.push_back(r.replay->gd);
             }
         }
         mx::eval(std::move(roots));
     });
+    mx::clear_cache();
     const double split = median_32_ms([&] {
         std::vector<Array> roots;
         for (int l = 0; l < layers; ++l) {
@@ -839,9 +909,9 @@ void bench_sessions(int layers, int hv, int lanes, int steps, const char* label)
             roots.push_back(r.out);
             roots.insert(roots.end(), r.state_out.begin(), r.state_out.end());
             roots.insert(roots.end(), r.conv_out.begin(), r.conv_out.end());
-            if (r.state_checkpoints) {
-                roots.push_back(*r.state_checkpoints);
-                roots.push_back(*r.conv_checkpoints);
+            if (r.replay) {
+                roots.push_back(r.replay->k);
+                roots.push_back(r.replay->gd);
             }
         }
         mx::eval(std::move(roots));

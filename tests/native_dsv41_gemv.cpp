@@ -210,7 +210,7 @@ void test_bf16_head_parity() {
     const array w(std::move(weights), {n, k}, mx::bfloat16);
     auto wt = mx::transpose(w);
 
-    for (int width : {2, 3, 4}) {
+    for (int width : {2, 3, 4, 5, 6}) {
         auto x = make_distinct_lanes_bf16(width, k, 7100u + static_cast<uint64_t>(width));
         mx::eval(x);
 
@@ -281,7 +281,7 @@ void test_bf16_head_parity() {
         }
     }
     mx::clear_cache();
-    std::printf("PASS [bf16_head_parity]: W=2,3,4 x 129280 logits 0-ULP + tail + env toggle\n");
+    std::printf("PASS [bf16_head_parity]: W=2..6 x 129280 logits 0-ULP + tail + env toggle\n");
 }
 
 void test_bf16_woa_grouped_parity() {
@@ -293,7 +293,7 @@ void test_bf16_woa_grouped_parity() {
     auto w_3d_t = mx::transpose(w_3d, {0, 2, 1});
     mx::eval(w_2d);
 
-    for (int width : {2, 3, 4}) {
+    for (int width : {2, 3, 4, 5, 6}) {
         auto x_flat = make_distinct_lanes_bf16(width, groups * k, 7500u + static_cast<uint64_t>(width));
         auto o = mx::reshape(x_flat, {width, groups, k});
         mx::eval(o);
@@ -335,7 +335,7 @@ void test_bf16_woa_grouped_parity() {
     }
 
     mx::clear_cache();
-    std::printf("PASS [bf16_woa_grouped_parity]: W=2,3,4 x 8x[1024,4096] 0-ULP + decode_linear\n");
+    std::printf("PASS [bf16_woa_grouped_parity]: W=2..6 x 8x[1024,4096] 0-ULP + decode_linear\n");
 }
 
 // Exhaustively verify all 256 E4M3 codes (including +/-0, subnormals, max, NaN)
@@ -371,7 +371,7 @@ void test_mxfp8_special_codes_parity() {
     auto sc = mx::contiguous(array(sc_bytes.data(), {n, k / 32}, mx::uint8));
     mx::eval(w, sc);
 
-    for (int width : {1, 2, 3, 4}) {
+    for (int width : {1, 2, 3, 4, 5, 6}) {
         auto x = make_distinct_lanes_bf16(width, k, 7700u + static_cast<uint64_t>(width));
         mx::eval(x);
         auto ref = mx::squeeze(mx::quantized_matmul(
@@ -398,7 +398,7 @@ void test_mxfp8_special_codes_parity() {
         }
     }
     mx::clear_cache();
-    std::printf("PASS [mxfp8_special_codes_parity]: all 256 E4M3 x 256 E8M0 codes W=1..4 0-ULP\n");
+    std::printf("PASS [mxfp8_special_codes_parity]: all 256 E4M3 x 256 E8M0 codes W=1..6 0-ULP\n");
 }
 
 void test_mxfp8_shapes_parity() {
@@ -422,7 +422,7 @@ void test_mxfp8_shapes_parity() {
         auto w = mx::contiguous(q[0]);
         auto sc = mx::contiguous(q[1]);
         mx::eval(w, sc);
-        for (int width : {1, 2, 3, 4}) {
+        for (int width : {1, 2, 3, 4, 5, 6}) {
             auto x = make_distinct_lanes_bf16(width, s.k, 7850u + static_cast<uint64_t>(width));
             mx::eval(x);
             std::vector<array> ref_lanes;
@@ -488,7 +488,7 @@ void test_mxfp8_shapes_parity() {
         }
     }
     mx::clear_cache();
-    std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..4 0-ULP + tail + env toggle\n");
+    std::printf("PASS [mxfp8_shapes_parity]: all 7 DeepSeek shapes W=1..6 0-ULP + tail + env toggle\n");
 }
 
 // Exhaustively verify all non-NaN E4M3 codes x 8 E8M0 exponents including e=0
@@ -535,7 +535,7 @@ void test_woa8_special_codes_parity() {
         mx::dequantize(w_u32, sc_u8, std::nullopt, 32, 8, "mxfp8", std::nullopt, mx::bfloat16));
     mx::eval(w_u32, sc_u8, w_bf16);
 
-    for (int width : {1, 2, 3, 4}) {
+    for (int width : {1, 2, 3, 4, 5, 6}) {
         auto x = mx::reshape(make_distinct_lanes_bf16(width, groups * k, 5100u + static_cast<uint64_t>(width)),
                              {width, groups, k});
         mx::eval(x);
@@ -552,7 +552,7 @@ void test_woa8_special_codes_parity() {
     }
 
     mx::clear_cache();
-    std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..4 0-ULP\n");
+    std::printf("PASS [woa8_special_codes_parity]: all 254 non-NaN E4M3 x 8 E8M0 + subnormals + cancellation W=1..6 0-ULP\n");
 }
 
 // Full M-range, transposed-stride, exact_lanes=true/false, probe rejection,
@@ -588,8 +588,8 @@ void test_woa8_dispatch_full_range_parity() {
             throw std::runtime_error("woa8_probe_policy accepted non-exact BF16 weights");
         }
 
-        // Verify exact_lanes=true for M in {1, 2, 3, 4, 5}, including non-contiguous transposed stride.
-        for (int m : {1, 2, 3, 4, 5}) {
+        // Verify exact_lanes=true for M in {1, 2, 3, 4, 5, 6, 7}, including non-contiguous transposed stride.
+        for (int m : {1, 2, 3, 4, 5, 6, 7}) {
             auto x_gmk = make_rand_bf16({groups, m, k}, 9600u + static_cast<uint64_t>(m));
             // Non-contiguous transposed [M, G, K] view exercising real transpose strides.
             auto x_trans = mx::transpose(x_gmk, {1, 0, 2});
@@ -598,11 +598,11 @@ void test_woa8_dispatch_full_range_parity() {
             vf::dsv41::Woa8Route route = vf::dsv41::Woa8Route::dequant_bf16_fallback;
             auto ref = vf::dsv41::woa8_stock_bf16_reference(x_trans, w_bf16, groups, n, k, true);
             auto got = vf::dsv41::woa8_dispatch(x_trans, w_u32, sc_u8, groups, n, k, true, policy, &route);
-            if (m <= 4 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
-                throw std::runtime_error("exact_lanes W<=4 did not route to gemv_q8_to_bf16");
+            if (m <= 6 && route != vf::dsv41::Woa8Route::gemv_q8_to_bf16) {
+                throw std::runtime_error("exact_lanes W<=6 did not route to gemv_q8_to_bf16");
             }
-            if (m == 5 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
-                throw std::runtime_error("exact_lanes M=5 did not route to dequant_bf16_fallback");
+            if (m == 7 && route != vf::dsv41::Woa8Route::dequant_bf16_fallback) {
+                throw std::runtime_error("exact_lanes M=7 did not route to dequant_bf16_fallback");
             }
             require_zero_diff(compare_bf16(ref, got), "woa8_exact_transposed_m" + std::to_string(m));
         }
@@ -759,7 +759,7 @@ void run_bench_bf16() {
         auto wt_exp = mx::expand_dims(wt, 0);
         mx::eval(w);
         const double gb = static_cast<double>(n) * k * 2.0 / 1e9;
-        for (int width : {1, 2, 3, 4}) {
+        for (int width : {1, 2, 3, 4, 5, 6}) {
             auto x = make_distinct_lanes_bf16(width, k, 8010u + static_cast<uint64_t>(width));
             mx::eval(x);
             const double us_ex = bench_gpu_us([&](int) {
@@ -799,7 +799,7 @@ void run_bench_bf16() {
             wt_exps.push_back(mx::expand_dims(wt, 1));
         }
         const double gb = static_cast<double>(g) * n * k * 2.0 / 1e9;
-        for (int width : {1, 2, 3, 4}) {
+        for (int width : {1, 2, 3, 4, 5, 6}) {
             auto x_flat = make_distinct_lanes_bf16(width, g * k, 8200u + static_cast<uint64_t>(width));
             auto o = mx::reshape(x_flat, {width, g, k});
             mx::eval(o);

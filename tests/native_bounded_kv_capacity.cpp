@@ -1,5 +1,6 @@
 #include "glm53.hpp"
 #include "qwen35.hpp"
+#include "session_transaction.hpp"
 
 #include <array>
 #include <cassert>
@@ -13,14 +14,23 @@ constexpr std::array chunks{128, 32640, 32768, 1, 127};
 static_assert(kv_capacity(1, 17) == 17);
 static_assert(kv_capacity(128, limit) == 256);
 static_assert(kv_capacity(2048, limit) == 2048);
-static_assert(kv_capacity(2049, limit) == limit);
-static_assert(kv_capacity(32768, limit) == limit);
-static_assert(kv_capacity(32769, limit) == limit);
+static_assert(kv_capacity(2049, limit) == 4096);
+static_assert(kv_capacity(32768, limit) == 32768);
+static_assert(kv_capacity(32769, limit) == 65536);
+static_assert(kv_capacity(32832, limit) == limit);
 static_assert(kv_capacity(65537, limit) == limit);
 static_assert(kv_capacity(65537, 0) == 131072);
 static_assert(kv_capacity(16385, 16416) == 16416);
+static_assert(kv_capacity(66000, 70096) == 70096);
 static_assert(kv_capacity(2048, 1048576) == 2048);
-static_assert(kv_capacity(4096, 1048576) == 1048576);
+static_assert(kv_capacity(2049, 1048576) == 4096);
+static_assert(kv_capacity(4096, 1048576) == 4096);
+static_assert(kv_capacity(65536, 1048576) == 65536);
+static_assert(kv_capacity(65537, 1048576) == 131072);
+static_assert(kv_capacity(131073, 1048576) == 196608);
+static_assert(kv_capacity(524287, 1048576) == 524288);
+static_assert(kv_capacity(524288, 1048576) == 1048576);
+static_assert(kv_capacity(1048576, 1048576) == 1048576);
 
 template<class Append>
 void check_attention(int heads, int dim, Append append) {
@@ -70,6 +80,63 @@ void check_rows(int budget, int prefix) {
         assert(bounded.size() == budget);
     }
 }
+
+void check_segmented_1m_and_rollback() {
+    constexpr int one_m = 1048576;
+    const int heads = attention_detail::kv_heads;
+    const int dim = attention_detail::full_head_dim;
+    AttentionCache cache;
+    cache.max_capacity = one_m;
+    std::optional<Array> unbounded;
+
+    auto make_block = [&](int past, int count, uint16_t salt) {
+        std::vector<uint16_t> bits(size_t(heads) * count * dim);
+        for (size_t i = 0; i < bits.size(); ++i) {
+            bits[i] = 0x3e00 + (i * 13 + past * 7 + salt) % 1024;
+        }
+        return mx::view(Array(bits.begin(), {heads, count, dim}, mx::uint16), mx::bfloat16);
+    };
+
+    const std::array<std::pair<int, int>, 5> steps{{
+        {2048, 2048},
+        {1, 4096},
+        {63487, 65536},
+        {1, 131072},
+        {7, 131072},
+    }};
+    for (const auto& [count, expected_cap] : steps) {
+        const int past = cache.kv_length;
+        auto block = make_block(past, count, 1);
+        auto actual = attention_detail::append_kv(cache.keys, block, past, true, cache.max_capacity);
+        auto v_actual = attention_detail::append_kv(cache.values, block, past, true, cache.max_capacity);
+        auto expected = attention_detail::append_kv(unbounded, block, past, true, 0);
+        cache.kv_length = past + count;
+        assert(cache.keys->shape(1) == expected_cap);
+        assert(cache.values->shape(1) == expected_cap);
+        assert(glm_g6::same_bits(actual, expected));
+        assert(glm_g6::same_bits(v_actual, expected));
+    }
+
+    // Rollback must keep the backing buffers identical without reallocating or shrinking.
+    const auto mark = transaction::capture(cache);
+    auto spec = make_block(cache.kv_length, 8, 99);
+    attention_detail::append_kv(cache.keys, spec, cache.kv_length, true, cache.max_capacity);
+    attention_detail::append_kv(cache.values, spec, cache.kv_length, true, cache.max_capacity);
+    cache.kv_length += 8;
+    const auto keys_id = transaction::buffer_identity(cache.keys);
+    const auto values_id = transaction::buffer_identity(cache.values);
+    transaction::restore(cache, mark);
+    assert(transaction::buffer_identity(cache.keys) == keys_id);
+    assert(transaction::buffer_identity(cache.values) == values_id);
+    assert(cache.keys->shape(1) == 131072);
+    assert(cache.values->shape(1) == 131072);
+
+    // Next forward append writes in place and matches the unbounded reference at 0 ULP.
+    auto retry = make_block(cache.kv_length, 4, 23);
+    auto after = attention_detail::append_kv(cache.keys, retry, cache.kv_length, true, cache.max_capacity);
+    auto expected = attention_detail::append_kv(unbounded, retry, cache.kv_length, true, 0);
+    assert(glm_g6::same_bits(after, expected));
+}
 }  // namespace
 
 int main() {
@@ -88,5 +155,6 @@ int main() {
         });
     check_rows(limit, 65536);
     check_rows((limit + glm53::pool_width - 1) / glm53::pool_width, 16384);
+    check_segmented_1m_and_rollback();
     std::cout << "bounded KV capacity and active-prefix bits match expectations\n";
 }

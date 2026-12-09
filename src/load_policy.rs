@@ -30,6 +30,8 @@ pub const TEXT_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
 /// MLX buffer-cache limits for DeepSeek prefill and decode, respectively.
 pub const DEEPSEEK41_PREFILL_CACHE_BYTES: u64 = 3 * GIB / 2;
 pub const DEEPSEEK41_DECODE_CACHE_BYTES: u64 = GIB;
+/// Extra headroom margin required above trunk + mtp before admitting DSpark weights.
+pub const DEEPSEEK41_DSPARK_OVERHEAD_BYTES: u64 = 2 * GIB;
 /// Wired budgets (GiB, best first) for GLM with its NextN head loaded.
 pub const GLM_NEXTN_WIRED_GIB: &[u64] = &[192, 188, 184];
 /// Wired budgets (GiB, best first) for GLM without NextN.
@@ -516,6 +518,54 @@ fn deepseek41_host_reserve(recommended: u64) -> u64 {
     HOST_RESERVE_BYTES.min(recommended / 4)
 }
 
+/// Set `VESPERFORGE_DSV41_DSPARK=0` or `VESPERFORGE_MTP=0` to skip mapping `mtp.*` tensors.
+pub fn deepseek41_dspark_enabled_env() -> bool {
+    let dspark = std::env::var_os("VESPERFORGE_DSV41_DSPARK");
+    let mtp = std::env::var_os("VESPERFORGE_MTP");
+    dspark.as_deref() != Some(OsStr::new("0")) && mtp.as_deref() != Some(OsStr::new("0"))
+}
+
+/// Dynamic DSpark K-cap for batched `W > 1` decode (default 0, disabled until verified).
+/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable.
+pub fn deepseek41_dspark_batch_k() -> usize {
+    std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|k| k.min(5))
+        .unwrap_or(0)
+}
+
+/// Admit DeepSeek DSpark weights only when `working_set - (trunk + mtp + 2 GiB) >= reserve`,
+/// preventing swap on tight hosts by degrading to `include_mtp = false` before mapping `mtp.*`.
+pub fn deepseek41_dspark_admitted(trunk_bytes: u64, mtp_bytes: u64, working_set: u64) -> bool {
+    if mtp_bytes == 0 {
+        return false;
+    }
+    if working_set == 0 {
+        return true;
+    }
+    let reserve = deepseek41_host_reserve(working_set);
+    let overhead = if trunk_bytes >= GIB { DEEPSEEK41_DSPARK_OVERHEAD_BYTES } else { 0 };
+    let total = trunk_bytes.saturating_add(mtp_bytes).saturating_add(overhead);
+    working_set.saturating_sub(total) >= reserve
+}
+
+/// Admit DeepSeek DSpark weights only when static headroom and live wired headroom both fit.
+pub fn deepseek41_dspark_can_admit(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    limits: [u64; 4],
+    streams: usize,
+) -> bool {
+    manifest.has_dspark_weights()
+        && manifest.config.dspark_config().is_some()
+        && deepseek41_dspark_admitted(
+            manifest.trunk_bytes(),
+            manifest.mtp_bytes(),
+            static_wired_cap(limits),
+        )
+        && deepseek41_wired_limit(manifest, limits, streams).is_some()
+}
+
 /// Plan a wired pool from the adopted weights and current host headroom.
 pub fn deepseek41_wired_limit(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest, limits: [u64; 4], streams: usize,
@@ -529,11 +579,21 @@ pub fn deepseek41_wired_limit(
 
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
 pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
-    let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, false)
+    let want_dspark = deepseek41_dspark_enabled_env();
+    let mut manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
         .map_err(TextError::other)?;
     let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
     let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    if deepseek41_wired_floor(&manifest, streams) >= static_wired_cap(limits) {
+    let static_cap = static_wired_cap(limits);
+    let try_mtp = want_dspark
+        && manifest.has_dspark_weights()
+        && manifest.config.dspark_config().is_some()
+        && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
+        && deepseek41_wired_floor(&manifest, streams) < static_cap;
+    if !try_mtp {
+        manifest.drop_mtp();
+    }
+    if deepseek41_wired_floor(&manifest, streams) >= static_cap {
         return Err(unavailable());
     }
     // A process can exit before IOGPU finishes unpinning its wired pool.
@@ -546,7 +606,17 @@ pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), Tex
             limits = updated;
         }
     }
-    let bytes = deepseek41_wired_limit(&manifest, limits, streams).ok_or_else(unavailable)?;
+    let bytes = match deepseek41_wired_limit(&manifest, limits, streams) {
+        Some(bytes) => bytes,
+        None if try_mtp => {
+            manifest.drop_mtp();
+            if deepseek41_wired_floor(&manifest, streams) >= static_wired_cap(limits) {
+                return Err(unavailable());
+            }
+            deepseek41_wired_limit(&manifest, limits, streams).ok_or_else(unavailable)?
+        }
+        None => return Err(unavailable()),
+    };
     let mut previous = 0;
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
         Ok(())
@@ -807,6 +877,11 @@ mod tests {
         assert_eq!(deepseek41_default_engram_cache_bytes(240 * GIB, 256 * GIB), GIB);
         assert_eq!(deepseek41_default_engram_cache_bytes(240 * GIB + 1, 256 * GIB), 256 << 20);
         assert_eq!(deepseek41_default_engram_cache_bytes(200 * GIB, 0), GIB);
+        // Zero-swap DSpark admission: working_set - (trunk + mtp + 2 GiB) >= 16 GiB.
+        assert!(deepseek41_dspark_admitted(195 * GIB, 8 * GIB, 240 * GIB));
+        assert!(!deepseek41_dspark_admitted(195 * GIB, 8 * GIB, 218 * GIB));
+        assert!(!deepseek41_dspark_admitted(195 * GIB, 0, 240 * GIB));
+        assert!(deepseek41_dspark_admitted(16 << 20, 4 << 20, 10 * GIB));
     }
 
     #[test]

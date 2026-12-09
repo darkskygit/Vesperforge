@@ -90,6 +90,45 @@ struct Config {
     int global_kv_group_size = 16;
     int index_k_group_size = 32;
 
+    // Optional checkpoint-local 3-layer DSpark speculative draft configuration.
+    int dspark_num_stages = 0;
+    int dspark_block_size = 5;
+    int dspark_noise_token_id = 128799;
+    std::vector<int> dspark_target_layer_ids;
+    int dspark_markov_rank = 256;
+    int dspark_n_routed_experts = 128;
+    int dspark_num_experts_per_tok = 3;
+    int dspark_ring_size = 256;
+
+    bool has_dspark() const {
+        return dspark_num_stages > 0 && !dspark_target_layer_ids.empty();
+    }
+
+    int dspark_tap_index(int layer) const {
+        for (int idx = 0; idx < static_cast<int>(dspark_target_layer_ids.size()); ++idx) {
+            if (dspark_target_layer_ids[static_cast<size_t>(idx)] == layer) {
+                return idx;
+            }
+        }
+        return -1;
+    }
+
+    Config dspark_stage_config() const {
+        Config s = *this;
+        s.num_layers = dspark_num_stages;
+        s.moe_experts = dspark_n_routed_experts;
+        s.moe_topk = dspark_num_experts_per_tok;
+        s.compress_ratios.assign(static_cast<size_t>(std::max(0, dspark_num_stages)), 0);
+        s.kv_sources.clear();
+        s.index_sources.clear();
+        s.engram_layers.clear();
+        s.candidate_source_layer = -1;
+        s.swa_ring_size = dspark_ring_size;
+        s.dspark_num_stages = 0;
+        s.dspark_target_layer_ids.clear();
+        return s;
+    }
+
     static Config production_40() {
         Config c;
         c.compress_ratios.assign(40, 1);
@@ -249,6 +288,29 @@ struct Config {
         }
         if (global_page_rows <= 0 || max_position_embeddings <= 0) {
             throw std::invalid_argument("invalid paging or position limit");
+        }
+        if (dspark_num_stages < 0) {
+            throw std::invalid_argument("invalid dspark_num_stages");
+        }
+        if (dspark_num_stages > 0) {
+            if (dspark_block_size < 1 || dspark_block_size >= window_size ||
+                dspark_noise_token_id < 0 || dspark_noise_token_id >= vocab_size ||
+                dspark_markov_rank <= 0 || dspark_n_routed_experts <= 0 ||
+                dspark_num_experts_per_tok <= 0 ||
+                dspark_num_experts_per_tok > dspark_n_routed_experts ||
+                dspark_ring_size < window_size + kDefaultRingSlack ||
+                dspark_target_layer_ids.empty()) {
+                throw std::invalid_argument("invalid DSpark configuration");
+            }
+            for (size_t i = 0; i < dspark_target_layer_ids.size(); ++i) {
+                const int tid = dspark_target_layer_ids[i];
+                if (tid < 0 || tid >= num_layers) {
+                    throw std::invalid_argument("DSpark target layer out of range");
+                }
+                if (i > 0 && tid <= dspark_target_layer_ids[i - 1]) {
+                    throw std::invalid_argument("DSpark target layers must be strictly ascending");
+                }
+            }
         }
     }
 };
@@ -547,6 +609,140 @@ private:
     std::shared_ptr<SwaRingPage> page_;
 };
 
+// Single-page COW GPU BF16 ring buffer for one DSpark draft stage (DR = 256 default).
+// Holds FP8-round-tripped BF16 KV rows [ring_size, head_dim] with zero-copy rollback
+// across at least window_size + 8 positions.
+struct DsparkRingPage {
+    Array kv_bf16;
+    int slots = 0;
+
+    DsparkRingPage(int num_slots, int head_dim)
+        : kv_bf16(mx::zeros({num_slots, head_dim}, mx::bfloat16)), slots(num_slots) {}
+    DsparkRingPage(const DsparkRingPage& other)
+        : kv_bf16(mx::copy(other.kv_bf16)), slots(other.slots) {}
+};
+
+struct DsparkRingMark {
+    int length = 0;
+    int valid_start = 0;
+    std::shared_ptr<DsparkRingPage> page;
+};
+
+class DsparkRing {
+public:
+    DsparkRing() = default;
+    DsparkRing(int ring_size, int window_size, int head_dim)
+        : ring_size_(ring_size),
+          window_size_(window_size),
+          head_dim_(head_dim),
+          page_(std::make_shared<DsparkRingPage>(ring_size, head_dim)) {}
+
+    int ring_size() const { return ring_size_; }
+    int window_size() const { return window_size_; }
+    int head_dim() const { return head_dim_; }
+    int length() const { return length_; }
+    int valid_start() const { return valid_start_; }
+
+    void write_rows_gpu(int start_pos, const Array& bf16_rows) {
+        const int count = bf16_rows.shape(0);
+        if (count <= 0) {
+            return;
+        }
+        if (page_.use_count() > 1) {
+            page_ = std::make_shared<DsparkRingPage>(*page_);
+        }
+        const Array src = bf16_rows.dtype() == mx::bfloat16 ? bf16_rows : mx::astype(bf16_rows, mx::bfloat16);
+        const int keep = std::min(count, ring_size_);
+        const int src_base = count - keep;
+        const int pos_base = start_pos + src_base;
+
+        int written = 0;
+        while (written < keep) {
+            const int slot = (pos_base + written) % ring_size_;
+            const int take = std::min(keep - written, ring_size_ - slot);
+            auto chunk = (src_base + written == 0 && take == count)
+                             ? src
+                             : mx::slice(src, {src_base + written, 0},
+                                         {src_base + written + take, head_dim_});
+            page_->kv_bf16 = mx::slice_update(page_->kv_bf16, chunk,
+                                              {slot, 0}, {slot + take, head_dim_});
+            written += take;
+        }
+        if (length_ == 0 || pos_base > length_) {
+            valid_start_ = pos_base;
+        }
+        if (start_pos + count > length_) {
+            length_ = start_pos + count;
+        }
+        if (length_ - valid_start_ > ring_size_) {
+            valid_start_ = length_ - ring_size_;
+        }
+    }
+
+    Array ring_array() const {
+        return page_->kv_bf16;
+    }
+
+    // Read the chronological history window ending at `end_pos` (up to `window_size_` rows).
+    Array read_window_gpu(int end_pos) const {
+        const int clamped_end = std::min(end_pos, length_);
+        const int avail = std::max(0, clamped_end - valid_start_);
+        const int valid = std::min(avail, window_size_);
+        if (valid <= 0 || !page_) {
+            return mx::zeros({0, head_dim_}, mx::bfloat16);
+        }
+        const int start_pos = clamped_end - valid;
+        const Array& full = page_->kv_bf16;
+        const int s0 = start_pos % ring_size_;
+        if (s0 + valid <= ring_size_) {
+            return mx::slice(full, {s0, 0}, {s0 + valid, head_dim_});
+        }
+        return mx::concatenate({mx::slice(full, {s0, 0}, {ring_size_, head_dim_}),
+                                mx::slice(full, {0, 0}, {s0 + valid - ring_size_, head_dim_})}, 0);
+    }
+
+    DsparkRingMark capture_cow() const {
+        return {length_, valid_start_, page_};
+    }
+
+    void restore_cow(const DsparkRingMark& mark) {
+        if (mark.length < 0 || mark.length > length_) {
+            throw std::logic_error("DSpark ring COW rollback past current length");
+        }
+        length_ = mark.length;
+        valid_start_ = mark.valid_start;
+        page_ = mark.page;
+    }
+
+    void truncate_zero_copy(int new_length) {
+        if (new_length < 0 || new_length > length_) {
+            throw std::logic_error("DSpark ring step rollback past current length");
+        }
+        if (length_ - new_length > (ring_size_ - window_size_)) {
+            throw std::logic_error("DSpark ring zero-copy rollback exceeds ring slack");
+        }
+        length_ = new_length;
+        if (valid_start_ > length_) {
+            valid_start_ = length_;
+        }
+    }
+
+    void set_length_unchecked(int new_length) {
+        length_ = new_length;
+        if (valid_start_ > length_) {
+            valid_start_ = length_;
+        }
+    }
+
+private:
+    int ring_size_ = 256;
+    int window_size_ = 128;
+    int head_dim_ = 512;
+    int length_ = 0;
+    int valid_start_ = 0;
+    std::shared_ptr<DsparkRingPage> page_;
+};
+
 // Odd-token pending GPU FP32 state for a ratio-2 compressor owner ([2, 8, 14]).
 struct Ratio2Pending {
     bool has_pending = false;
@@ -664,6 +860,7 @@ struct TurnMark {
     int cursor = 0;
     std::vector<int> global_lengths;           // append-only integer lengths only
     std::vector<SwaRingMark> swa_marks;        // COW page handles per layer
+    std::vector<DsparkRingMark> dspark_marks;  // COW page handles per DSpark stage
     std::vector<Ratio2Pending> ratio2_pending; // per kv_source owner
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
@@ -676,6 +873,7 @@ struct StepMark {
     int start_cursor = 0;
     std::vector<int> global_lengths;
     std::vector<int> swa_lengths;
+    std::vector<int> dspark_lengths;
     std::vector<Ratio2Pending> ratio2_mark0;
     std::vector<std::vector<Ratio2TapeEntry>> ratio2_tape;
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
@@ -690,6 +888,7 @@ struct Session {
 
     std::vector<PagedGlobalPool> global_pools;
     std::vector<PagedSwaRing> swa_rings;
+    std::vector<DsparkRing> dspark_rings;
     std::vector<Ratio2Pending> ratio2_pending;
     std::array<int32_t, kEngramHistoryLen> eng_hist = {-1, -1, -1};
     std::array<uint8_t, kEngramHistoryLen> eng_hist_image = {0, 0, 0};
@@ -730,6 +929,25 @@ struct Session {
             swa_rings.emplace_back(config.swa_ring_size, config.window_size, swa_stride);
         }
 
+        if (config.has_dspark()) {
+            dspark_rings.reserve(static_cast<size_t>(config.dspark_num_stages));
+            for (int s = 0; s < config.dspark_num_stages; ++s) {
+                dspark_rings.emplace_back(config.dspark_ring_size, config.window_size, config.head_dim);
+            }
+        }
+    }
+
+    bool dspark_warm() const {
+        if (!config.has_dspark() ||
+            static_cast<int>(dspark_rings.size()) != config.dspark_num_stages) {
+            return false;
+        }
+        if (cursor == 0) {
+            return true;
+        }
+        const auto& ring = dspark_rings[0];
+        const int required = std::min(cursor, config.window_size);
+        return ring.length() == cursor && (ring.length() - ring.valid_start()) >= required;
     }
 
     void set_context_limit(int limit) {
@@ -782,6 +1000,10 @@ struct Session {
         for (const auto& ring : swa_rings) {
             mark.swa_marks.push_back(ring.capture_cow());
         }
+        mark.dspark_marks.reserve(dspark_rings.size());
+        for (const auto& ring : dspark_rings) {
+            mark.dspark_marks.push_back(ring.capture_cow());
+        }
         mark.ratio2_pending = ratio2_pending;
         mark.eng_hist = eng_hist;
         mark.eng_hist_image = eng_hist_image;
@@ -802,6 +1024,9 @@ struct Session {
         }
         for (size_t l = 0; l < swa_rings.size(); ++l) {
             swa_rings[l].restore_cow(mark.swa_marks[l]);
+        }
+        for (size_t s = 0; s < dspark_rings.size() && s < mark.dspark_marks.size(); ++s) {
+            dspark_rings[s].restore_cow(mark.dspark_marks[s]);
         }
         ratio2_pending = mark.ratio2_pending;
         eng_hist = mark.eng_hist;
@@ -834,6 +1059,10 @@ struct Session {
         mark.swa_lengths.reserve(swa_rings.size());
         for (const auto& ring : swa_rings) {
             mark.swa_lengths.push_back(ring.length());
+        }
+        mark.dspark_lengths.reserve(dspark_rings.size());
+        for (const auto& ring : dspark_rings) {
+            mark.dspark_lengths.push_back(ring.length());
         }
         mark.ratio2_mark0 = ratio2_pending;
         mark.ratio2_tape.resize(global_pools.size());
@@ -915,6 +1144,11 @@ struct Session {
 
         for (size_t l = 0; l < swa_rings.size(); ++l) {
             swa_rings[l].truncate_zero_copy(new_cursor);
+        }
+        for (size_t s = 0; s < dspark_rings.size(); ++s) {
+            if (dspark_rings[s].length() > new_cursor) {
+                dspark_rings[s].truncate_zero_copy(new_cursor);
+            }
         }
 
         eng_hist = mark.eng_hist;

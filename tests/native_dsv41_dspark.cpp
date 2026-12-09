@@ -1,0 +1,731 @@
+// DeepSeek-V4.1 3-layer DSpark speculative draft parity suite (4L trunk + 3L DSpark).
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     native/deepseek41.cpp tests/native_dsv41_dspark.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_dsv41_dspark
+//   /tmp/native_dsv41_dspark
+
+#include "deepseek41.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf;
+using namespace vf::dsv41;
+
+void require(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
+        throw std::runtime_error(msg);
+    }
+}
+
+Array synth_array(const mx::Shape& shape, mx::Dtype dtype, uint32_t seed, float scale) {
+    size_t n = 1;
+    for (auto d : shape) n *= static_cast<size_t>(d);
+    std::vector<float> vals(n);
+    uint32_t x = seed;
+    for (size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        float u = static_cast<float>(static_cast<int32_t>(x)) * (1.0f / 2147483648.0f);
+        vals[i] = u * scale;
+    }
+    auto buf = mx::allocator::malloc(n * sizeof(float));
+    std::memcpy(buf.buffer().raw_ptr(), vals.data(), n * sizeof(float));
+    Array f32(std::move(buf), shape, mx::float32);
+    return dtype == mx::float32 ? f32 : mx::astype(f32, dtype);
+}
+
+void assert_exact_f32(const Array& a_in, const Array& b_in, const std::string& label) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::float32));
+    auto b = mx::contiguous(mx::astype(b_in, mx::float32));
+    mx::eval({a, b});
+    require(a.shape() == b.shape(), label + ": shape mismatch");
+    const float* pa = a.data<float>();
+    const float* pb = b.data<float>();
+    for (size_t i = 0; i < a.size(); ++i) {
+        const uint32_t ba = std::bit_cast<uint32_t>(pa[i]);
+        const uint32_t bb = std::bit_cast<uint32_t>(pb[i]);
+        if (ba != bb) {
+            std::fprintf(stderr, "FAIL [%s]: idx=%zu a=0x%08x b=0x%08x\n",
+                         label.c_str(), i, ba, bb);
+            throw std::runtime_error(label + ": f32 bit mismatch");
+        }
+    }
+}
+
+void assert_exact_bf16(const Array& a_in, const Array& b_in, const std::string& label) {
+    auto a = mx::contiguous(mx::astype(a_in, mx::bfloat16));
+    auto b = mx::contiguous(mx::astype(b_in, mx::bfloat16));
+    mx::eval({a, b});
+    require(a.shape() == b.shape(), label + ": shape mismatch");
+    const auto* pa = reinterpret_cast<const uint16_t*>(a.data<mx::bfloat16_t>());
+    const auto* pb = reinterpret_cast<const uint16_t*>(b.data<mx::bfloat16_t>());
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (pa[i] != pb[i]) {
+            std::fprintf(stderr, "FAIL [%s]: idx=%zu a=0x%04x b=0x%04x\n",
+                         label.c_str(), i, pa[i], pb[i]);
+            throw std::runtime_error(label + ": bf16 bit mismatch");
+        }
+    }
+}
+
+Config make_dspark_mini_config(std::vector<int> target_layers = {1, 2, 3}) {
+    Config cfg = Config::mini_4();
+    cfg.dspark_num_stages = 3;
+    cfg.dspark_block_size = 5;
+    cfg.dspark_noise_token_id = 250;
+    cfg.dspark_target_layer_ids = std::move(target_layers);
+    cfg.dspark_markov_rank = 16;
+    cfg.dspark_n_routed_experts = 6;
+    cfg.dspark_num_experts_per_tok = 2;
+    cfg.dspark_ring_size = 32;
+    cfg.validate();
+    return cfg;
+}
+
+Model build_mini_dspark_model(const Config& cfg, uint32_t seed = 77u) {
+    Weights w;
+    uint32_t s = seed;
+    auto add = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt, float scale = 0.08f) {
+        insert_tensor(w, name, synth_array(shape, dt, s += 137u, scale));
+    };
+    auto add_ones = [&](const std::string& name, const mx::Shape& shape, mx::Dtype dt) {
+        insert_tensor(w, name, mx::ones(shape, dt));
+    };
+
+    const std::string pfx = "language_model";
+    add(pfx + ".embed.weight", {cfg.vocab_size, cfg.hidden_size}, mx::bfloat16, 0.15f);
+    add_ones(pfx + ".norm.weight", {cfg.hidden_size}, mx::float32);
+    add(pfx + ".head.weight", {cfg.vocab_size, cfg.hidden_size}, mx::float32, 0.12f);
+
+    const int mix_hc = (2 + cfg.hc_mult) * cfg.hc_mult;
+    const int hc_dim = cfg.hc_mult * cfg.hidden_size;
+    const int heads_per_group = cfg.num_heads / cfg.o_groups;
+
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        const std::string lp = pfx + ".layers." + std::to_string(l);
+        add_ones(lp + ".attn_norm.weight", {cfg.hidden_size}, mx::float32);
+        add_ones(lp + ".ffn_norm.weight", {cfg.hidden_size}, mx::float32);
+        add(lp + ".hc_attn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+        add(lp + ".hc_ffn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+        add(lp + ".hc_attn_base", {mix_hc}, mx::float32, 0.1f);
+        add(lp + ".hc_ffn_base", {mix_hc}, mx::float32, 0.1f);
+        add(lp + ".hc_attn_scale", {3}, mx::float32, 0.25f);
+        add(lp + ".hc_ffn_scale", {3}, mx::float32, 0.25f);
+
+        const std::string ap = lp + ".attn";
+        add(ap + ".attn_sink", {cfg.num_heads}, mx::float32, 0.5f);
+        add(ap + ".wq_a.weight", {cfg.q_lora_rank, cfg.hidden_size}, mx::bfloat16);
+        add_ones(ap + ".q_norm.weight", {cfg.q_lora_rank}, mx::float32);
+        add(ap + ".wq_b.weight", {cfg.num_heads * cfg.head_dim, cfg.q_lora_rank}, mx::bfloat16);
+        add(ap + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::bfloat16);
+        add_ones(ap + ".kv_norm.weight", {cfg.head_dim}, mx::float32);
+        add(ap + ".wo_a.weight", {cfg.o_groups * cfg.o_lora_rank, heads_per_group * cfg.head_dim}, mx::bfloat16);
+        add(ap + ".wo_b.weight", {cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank}, mx::bfloat16);
+
+        const int ratio = cfg.compress_ratio(l);
+        if (ratio > 0 && cfg.is_kv_source(l)) {
+            const std::string cp = ap + ".compressor";
+            add_ones(cp + ".norm.weight", {cfg.head_dim}, mx::float32);
+            if (ratio == 1) {
+                add(cp + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::bfloat16);
+            } else {
+                add(cp + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::float32);
+                add(cp + ".wgate.weight", {cfg.head_dim, cfg.hidden_size}, mx::float32);
+            }
+            const std::string ip = ap + ".indexer";
+            add(ip + ".wk.weight", {cfg.index_head_dim, cfg.head_dim}, mx::bfloat16);
+            add_ones(ip + ".k_norm.weight", {cfg.index_head_dim}, mx::float32);
+        }
+        if (ratio > 0 && cfg.is_index_source(l)) {
+            const std::string ip = ap + ".indexer";
+            add(ip + ".wq_b.weight", {cfg.index_n_heads * cfg.index_head_dim, cfg.q_lora_rank}, mx::bfloat16);
+            add(ip + ".weights_proj.weight", {cfg.index_n_heads, cfg.hidden_size}, mx::bfloat16);
+        }
+
+        if (cfg.has_engram(l)) {
+            const std::string ep = lp + ".engram";
+            add(ep + ".wkv.weight",
+                {(cfg.hc_mult + 1) * cfg.hidden_size, cfg.engram_n_cols * cfg.engram_head_dim},
+                mx::bfloat16, 0.08f);
+            add(ep + ".q_weight", {cfg.hc_mult, cfg.hidden_size}, mx::float32, 0.8f);
+            add(ep + ".k_weight", {cfg.hc_mult, cfg.hidden_size}, mx::float32, 0.8f);
+        }
+
+        const std::string fp = lp + ".ffn";
+        add(fp + ".gate.weight", {cfg.moe_experts, cfg.hidden_size}, mx::float32, 0.1f);
+        add(fp + ".gate.bias", {cfg.moe_experts}, mx::float32, 0.05f);
+        add(fp + ".gate.bias_vl", {cfg.moe_experts}, mx::float32, 0.05f);
+        const std::string ep = fp + ".experts";
+        add(ep + ".w1.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(ep + ".w3.weight", {cfg.moe_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(ep + ".w2.weight", {cfg.moe_experts, cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+        const std::string shp = fp + ".shared_experts";
+        add(shp + ".w1.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(shp + ".w3.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+        add(shp + ".w2.weight", {cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+    }
+
+    if (cfg.has_dspark()) {
+        const std::string p0 = pfx + ".mtp.0";
+        const int tap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+        add(p0 + ".main_proj.weight", {cfg.hidden_size, tap_in}, mx::bfloat16, 0.08f);
+        add(p0 + ".main_norm.weight", {cfg.hidden_size}, mx::bfloat16, 0.9f);
+
+        for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+            const std::string sp = pfx + ".mtp." + std::to_string(st);
+            add_ones(sp + ".attn_norm.weight", {cfg.hidden_size}, mx::float32);
+            add_ones(sp + ".ffn_norm.weight", {cfg.hidden_size}, mx::float32);
+            add(sp + ".hc_attn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+            add(sp + ".hc_ffn_fn", {mix_hc, hc_dim}, mx::float32, 0.05f);
+            add(sp + ".hc_attn_base", {mix_hc}, mx::float32, 0.1f);
+            add(sp + ".hc_ffn_base", {mix_hc}, mx::float32, 0.1f);
+            add(sp + ".hc_attn_scale", {3}, mx::float32, 0.25f);
+            add(sp + ".hc_ffn_scale", {3}, mx::float32, 0.25f);
+
+            const std::string ap = sp + ".attn";
+            add(ap + ".attn_sink", {cfg.num_heads}, mx::float32, 0.4f);
+            add(ap + ".wq_a.weight", {cfg.q_lora_rank, cfg.hidden_size}, mx::bfloat16);
+            add_ones(ap + ".q_norm.weight", {cfg.q_lora_rank}, mx::float32);
+            add(ap + ".wq_b.weight", {cfg.num_heads * cfg.head_dim, cfg.q_lora_rank}, mx::bfloat16);
+            add(ap + ".wkv.weight", {cfg.head_dim, cfg.hidden_size}, mx::bfloat16);
+            add_ones(ap + ".kv_norm.weight", {cfg.head_dim}, mx::float32);
+            add(ap + ".wo_a.weight", {cfg.o_groups * cfg.o_lora_rank, heads_per_group * cfg.head_dim}, mx::bfloat16);
+            add(ap + ".wo_b.weight", {cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank}, mx::bfloat16);
+
+            const std::string fp = sp + ".ffn";
+            add(fp + ".gate.weight", {cfg.dspark_n_routed_experts, cfg.hidden_size}, mx::float32, 0.1f);
+            add(fp + ".gate.bias", {cfg.dspark_n_routed_experts}, mx::float32, 0.05f);
+            add(fp + ".gate.bias_vl", {cfg.dspark_n_routed_experts}, mx::float32, 0.05f);
+            const std::string ep = fp + ".experts";
+            add(ep + ".w1.weight", {cfg.dspark_n_routed_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+            add(ep + ".w3.weight", {cfg.dspark_n_routed_experts, cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+            add(ep + ".w2.weight", {cfg.dspark_n_routed_experts, cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+            const std::string shp = fp + ".shared_experts";
+            add(shp + ".w1.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+            add(shp + ".w3.weight", {cfg.moe_inter_dim, cfg.hidden_size}, mx::bfloat16, 0.06f);
+            add(shp + ".w2.weight", {cfg.hidden_size, cfg.moe_inter_dim}, mx::bfloat16, 0.06f);
+        }
+
+        const std::string lp = pfx + ".mtp." + std::to_string(cfg.dspark_num_stages - 1);
+        add_ones(lp + ".norm.weight", {cfg.hidden_size}, mx::bfloat16);
+        add(lp + ".markov_head.embed.weight", {cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 0.12f);
+        add(lp + ".markov_head.head.weight", {cfg.vocab_size, cfg.dspark_markov_rank}, mx::bfloat16, 0.12f);
+        add(lp + ".confidence_head.proj.weight", {1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::bfloat16, 0.2f);
+    }
+
+    return Model(cfg, std::move(w), pfx);
+}
+
+void test_tap_mean_folding() {
+    std::printf("[1/7] Tap 4-stream FP32 left-associative mean folding...\n");
+    const int n = 7;
+    const int hc = 4;
+    const int dim = 64;
+    auto h = synth_array({n, hc, dim}, mx::bfloat16, 101u, 1.3f);
+    auto actual = fold_tap_mean_bf16(h);
+
+    auto hf = mx::contiguous(mx::astype(h, mx::float32));
+    mx::eval(hf);
+    const float* hp = hf.data<float>();
+    std::vector<float> expected(static_cast<size_t>(n * dim));
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < dim; ++c) {
+            const float h0 = hp[(r * hc + 0) * dim + c];
+            const float h1 = hp[(r * hc + 1) * dim + c];
+            const float h2 = hp[(r * hc + 2) * dim + c];
+            const float h3 = hp[(r * hc + 3) * dim + c];
+            expected[static_cast<size_t>(r * dim + c)] = 0.25f * (((h0 + h1) + h2) + h3);
+        }
+    }
+    Array exp_arr(expected.data(), {n, dim}, mx::float32);
+    assert_exact_bf16(actual, mx::astype(exp_arr, mx::bfloat16), "fold_tap_mean_bf16");
+}
+
+void test_bidirectional_vs_causal_and_no_ring_mutation() {
+    std::printf("[2/7] Bidirectional block attention vs causal contrast and ring immutability...\n");
+    const int block_len = 5;
+    const int hist_len = 6;
+    const int num_heads = 8;
+    const int head_dim = 64;
+
+    auto q = synth_array({block_len, num_heads, head_dim}, mx::bfloat16, 201u, 0.4f);
+    auto kv_hist = synth_array({hist_len, head_dim}, mx::bfloat16, 202u, 0.4f);
+    auto kv_blk_a = synth_array({block_len, head_dim}, mx::bfloat16, 203u, 0.4f);
+    auto kv_blk_b = mx::slice_update(
+        kv_blk_a, synth_array({1, head_dim}, mx::bfloat16, 299u, 1.5f),
+        {block_len - 1, 0}, {block_len, head_dim});
+    auto sink = synth_array({num_heads}, mx::float32, 204u, 0.5f);
+
+    auto out_bidir_a = dspark_block_attention(q, kv_hist, kv_blk_a, sink, head_dim, false);
+    auto out_bidir_b = dspark_block_attention(q, kv_hist, kv_blk_b, sink, head_dim, false);
+    auto out_causal_a = dspark_block_attention(q, kv_hist, kv_blk_a, sink, head_dim, true);
+    auto out_causal_b = dspark_block_attention(q, kv_hist, kv_blk_b, sink, head_dim, true);
+
+    // Causal row 0 must ignore block key B-1.
+    auto c0_a = mx::slice(out_causal_a, {0, 0, 0}, {1, num_heads, head_dim});
+    auto c0_b = mx::slice(out_causal_b, {0, 0, 0}, {1, num_heads, head_dim});
+    assert_exact_bf16(c0_a, c0_b, "causal_row0_ignores_future");
+
+    // Bidirectional row 0 must attend to block key B-1 and differ from causal row 0.
+    auto b0_a = mx::contiguous(mx::astype(mx::slice(out_bidir_a, {0, 0, 0}, {1, num_heads, head_dim}), mx::float32));
+    auto b0_b = mx::contiguous(mx::astype(mx::slice(out_bidir_b, {0, 0, 0}, {1, num_heads, head_dim}), mx::float32));
+    auto c0_af = mx::contiguous(mx::astype(c0_a, mx::float32));
+    mx::eval({b0_a, b0_b, c0_af});
+    bool bidir_changed = false;
+    bool bidir_differs_causal = false;
+    for (size_t i = 0; i < b0_a.size(); ++i) {
+        if (b0_a.data<float>()[i] != b0_b.data<float>()[i]) bidir_changed = true;
+        if (b0_a.data<float>()[i] != c0_af.data<float>()[i]) bidir_differs_causal = true;
+    }
+    require(bidir_changed, "bidirectional row 0 did not attend to future block key");
+    require(bidir_differs_causal, "bidirectional attention matched causal attention");
+
+    // Verify propose_dspark_block never mutates session.dspark_rings.
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 301u);
+    Session session(cfg);
+    std::vector<Session*> sessions{&session};
+    std::vector<Array> logits;
+    PrefillSegment seg{.tokens = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39}, .flush_cone = true, .emit_logits = true};
+    forward_prefill_cohort(model, sessions, {seg}, nullptr, vf::precision::exact, false, logits);
+
+    std::vector<Array> before_rings;
+    for (const auto& ring : session.dspark_rings) {
+        before_rings.push_back(mx::copy(ring.ring_array()));
+    }
+    mx::eval(before_rings);
+
+    auto prop = forward_dspark_propose(model, session, 42u, 5, 0.0f, true);
+    require(prop.draft_tokens.size() == 5, "expected 5 DSpark draft tokens");
+    for (size_t s = 0; s < session.dspark_rings.size(); ++s) {
+        require(session.dspark_rings[s].length() == 10, "dspark_ring length mutated during propose");
+        assert_exact_bf16(session.dspark_rings[s].ring_array(), before_rings[s], "dspark_ring_immutable");
+    }
+}
+
+void test_main_proj_norm_and_trailing_kv_proj_only() {
+    std::printf("[3/7] main_proj -> main_norm order and trailing-window kv_proj_only with DS_CONE...\n");
+    // Target layers {2, 3} all live >= candidate_source_layer (2), so DS_CONE runs cleanly.
+    Config cfg = make_dspark_mini_config({2, 3});
+    Model model = build_mini_dspark_model(cfg, 401u);
+
+    // Prefill > dspark_ring_size (32) tokens in two chunks with DS_CONE vs without DS_CONE.
+    std::vector<int32_t> prompt(44);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>((i * 17 + 5) % 200);
+    }
+
+    Session s_plain(cfg);
+    std::vector<Session*> p_vec{&s_plain};
+    std::vector<Array> p_logits;
+    forward_prefill_cohort(model, p_vec, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_logits);
+
+    Session s_cone(cfg);
+    std::vector<Session*> c_vec{&s_cone};
+    std::vector<Array> c_logits;
+    std::vector<int32_t> chunk1(prompt.begin(), prompt.begin() + 24);
+    std::vector<int32_t> chunk2(prompt.begin() + 24, prompt.end());
+    forward_prefill_cohort(model, c_vec, {{.tokens = chunk1, .flush_cone = false, .emit_logits = false}},
+                           nullptr, vf::precision::exact, true, c_logits);
+    forward_prefill_cohort(model, c_vec, {{.tokens = chunk2, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, true, c_logits);
+
+    require(s_plain.dspark_warm() && s_cone.dspark_warm(), "DSpark rings must be warm after prefill");
+    for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+        require(s_plain.dspark_rings[static_cast<size_t>(st)].length() == 44, "plain ring length");
+        require(s_cone.dspark_rings[static_cast<size_t>(st)].length() == 44, "cone ring length");
+        auto win_p = s_plain.dspark_rings[static_cast<size_t>(st)].read_window_gpu(44);
+        auto win_c = s_cone.dspark_rings[static_cast<size_t>(st)].read_window_gpu(44);
+        assert_exact_bf16(win_p, win_c, "cone_vs_plain_dspark_window");
+    }
+
+    // Verify main_norm is applied after main_proj by mutating main_norm.weight and checking output changes.
+    Session s_direct(cfg);
+    std::vector<Array> fake_taps{
+        synth_array({4, cfg.hidden_size}, mx::bfloat16, 410u, 0.3f),
+        synth_array({4, cfg.hidden_size}, mx::bfloat16, 411u, 0.3f),
+    };
+    inject_dspark_context_kv(model.weights, model.prefix, cfg, s_direct, fake_taps, 0, true);
+    auto before_w = mx::copy(s_direct.dspark_rings[0].read_window_gpu(4));
+    mx::eval(before_w);
+
+    auto saved_norm = model.weights.get("language_model.mtp.0.main_norm.weight");
+    model.weights.tensors.insert_or_assign(
+        "language_model.mtp.0.main_norm.weight",
+        mx::multiply(saved_norm, Array(2.5f, mx::bfloat16)));
+    Session s_scaled(cfg);
+    inject_dspark_context_kv(model.weights, model.prefix, cfg, s_scaled, fake_taps, 0, true);
+    auto after_w = mx::contiguous(mx::astype(s_scaled.dspark_rings[0].read_window_gpu(4), mx::float32));
+    auto before_f = mx::contiguous(mx::astype(before_w, mx::float32));
+    mx::eval({after_w, before_f});
+    bool norm_affected = false;
+    for (size_t i = 0; i < after_w.size(); ++i) {
+        if (after_w.data<float>()[i] != before_f.data<float>()[i]) {
+            norm_affected = true;
+            break;
+        }
+    }
+    require(norm_affected, "main_norm.weight must affect injected context KV");
+}
+
+void test_ring_zero_copy_rollback() {
+    std::printf("[4/7] DSpark ring partial-rejection zero-copy rollback...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    const int init_len = 20;
+    DsparkRing ring(cfg.dspark_ring_size, cfg.window_size, cfg.head_dim);
+    auto init_kv = synth_array({init_len, cfg.head_dim}, mx::bfloat16, 501u, 0.5f);
+    ring.write_rows_gpu(0, init_kv);
+    auto expected_win = mx::copy(ring.read_window_gpu(init_len));
+    mx::eval(expected_win);
+
+    // Speculatively write 6 rows, then zero-copy rollback keeping only 2 rows.
+    auto spec_kv = synth_array({6, cfg.head_dim}, mx::bfloat16, 502u, 0.9f);
+    ring.write_rows_gpu(init_len, spec_kv);
+    require(ring.length() == init_len + 6, "dspark ring length after speculative write");
+    ring.truncate_zero_copy(init_len + 2);
+    require(ring.length() == init_len + 2, "dspark ring length after partial rollback");
+
+    // History window ending at init_len must still match bit-for-bit (zero-copy slack preserved).
+    auto win_before = ring.read_window_gpu(init_len);
+    assert_exact_bf16(win_before, expected_win, "zero_copy_rollback_preserves_history");
+}
+
+void test_markov_tie_break_and_confidence_truncation() {
+    std::printf("[5/7] Sequential Markov head tie-break and confidence head truncation...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 601u);
+
+    // Force base logits to zero and make Markov head drive exact deterministic chain:
+    // anchor 10 -> 11 -> 12 -> 13 -> 14 -> 15, with tie at step 0 between token 11 and 20
+    // (must pick lowest ID = 11).
+    model.weights.tensors.insert_or_assign(
+        "language_model.head.weight", mx::zeros({cfg.vocab_size, cfg.hidden_size}, mx::float32));
+
+    std::vector<float> m_embed(static_cast<size_t>(cfg.vocab_size * cfg.dspark_markov_rank), 0.0f);
+    std::vector<float> m_head(static_cast<size_t>(cfg.vocab_size * cfg.dspark_markov_rank), 0.0f);
+    for (int step = 0; step < 5; ++step) {
+        const int prev = 10 + step;
+        const int next = 11 + step;
+        m_embed[static_cast<size_t>(prev * cfg.dspark_markov_rank + step)] = 1.0f;
+        m_head[static_cast<size_t>(next * cfg.dspark_markov_rank + step)] = 4.0f;
+        if (step == 0) {
+            // Exact tie at higher token ID 20 must lose to lowest ID 11.
+            m_head[static_cast<size_t>(20 * cfg.dspark_markov_rank + step)] = 4.0f;
+        }
+    }
+    const std::string lp = "language_model.mtp.2";
+    model.weights.tensors.insert_or_assign(
+        lp + ".markov_head.embed.weight",
+        mx::astype(Array(m_embed.data(), {cfg.vocab_size, cfg.dspark_markov_rank}, mx::float32), mx::bfloat16));
+    model.weights.tensors.insert_or_assign(
+        lp + ".markov_head.head.weight",
+        mx::astype(Array(m_head.data(), {cfg.vocab_size, cfg.dspark_markov_rank}, mx::float32), mx::bfloat16));
+
+    // Confidence projection reads only the Markov latent slice [hidden_size .. hidden_size + rank):
+    // give steps 0, 1 positive confidence (+3.0 -> prob ~0.953) and step 2 negative (-3.0 -> prob ~0.047).
+    std::vector<float> conf_w(static_cast<size_t>(cfg.hidden_size + cfg.dspark_markov_rank), 0.0f);
+    conf_w[static_cast<size_t>(cfg.hidden_size + 0)] = 3.0f;
+    conf_w[static_cast<size_t>(cfg.hidden_size + 1)] = 3.0f;
+    conf_w[static_cast<size_t>(cfg.hidden_size + 2)] = -3.0f;
+    conf_w[static_cast<size_t>(cfg.hidden_size + 3)] = 3.0f;
+    conf_w[static_cast<size_t>(cfg.hidden_size + 4)] = 3.0f;
+    model.weights.tensors.insert_or_assign(
+        lp + ".confidence_head.proj.weight",
+        mx::astype(Array(conf_w.data(), {1, cfg.hidden_size + cfg.dspark_markov_rank}, mx::float32), mx::bfloat16));
+
+    Session session(cfg);
+    std::vector<Session*> sessions{&session};
+    std::vector<Array> logits;
+    forward_prefill_cohort(model, sessions, {{.tokens = {1, 2, 3, 4, 5}, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, logits);
+
+    // Default threshold=0.0f with always_eval_confidence=false skips confidence_head.
+    auto skipped_conf = forward_dspark_propose(model, session, 10u, 5, 0.0f, true, false, false);
+    require(skipped_conf.draft_tokens == std::vector<uint32_t>({11, 12, 13, 14, 15}),
+            "sequential Markov chain with lowest-ID tie-break mismatch");
+    require(skipped_conf.confidence_probs.empty(),
+            "confidence_head must be skipped when threshold=0 and always_eval_confidence=false");
+
+    // Passing always_eval_confidence=true evaluates confidence_head without truncating.
+    auto full_prop = forward_dspark_propose(model, session, 10u, 5, 0.0f, true, false, true);
+    require(full_prop.draft_tokens == std::vector<uint32_t>({11, 12, 13, 14, 15}),
+            "sequential Markov chain mismatch with confidence enabled");
+    require(full_prop.confidence_probs.size() == 5, "confidence probs size");
+    require(full_prop.confidence_probs[0] > 0.9f && full_prop.confidence_probs[1] > 0.9f &&
+                full_prop.confidence_probs[2] < 0.1f,
+            "confidence probabilities did not match [hidden_before_norm, markov_latent] layout");
+
+    auto trunc_prop = forward_dspark_propose(model, session, 10u, 5, 0.5f, true, false, false);
+    require(trunc_prop.draft_tokens == std::vector<uint32_t>({11, 12}),
+            "confidence threshold truncation must stop at step 2");
+
+    // Non-finite logit at a mid-chain Markov step must safely clamp the GPU token index
+    // and return an empty proposal without crashing or emitting partial drafts.
+    std::vector<float> bad_head = m_head;
+    bad_head[static_cast<size_t>(12 * cfg.dspark_markov_rank + 1)] = std::numeric_limits<float>::quiet_NaN();
+    model.weights.tensors.insert_or_assign(
+        lp + ".markov_head.head.weight",
+        Array(bad_head.data(), {cfg.vocab_size, cfg.dspark_markov_rank}, mx::float32));
+    auto nan_prop = forward_dspark_propose(model, session, 10u, 5, 0.5f, true, false, false);
+    require(nan_prop.draft_tokens.empty(),
+            "non-finite Markov logit must abort single-graph proposal safely");
+}
+
+void test_six_row_verify_zero_ulp_parity() {
+    std::printf("[6/7] 6-row forward_verify_step (1 anchor + 5 drafts) 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 701u);
+
+    std::vector<int32_t> prompt = {5, 12, 23, 34, 45, 56, 67, 78, 89, 91, 102, 113};
+    Session ref_sess(cfg);
+    Session ver_sess(cfg);
+    std::vector<Session*> ref_v{&ref_sess};
+    std::vector<Session*> ver_v{&ver_sess};
+    std::vector<Array> ref_pref, ver_pref;
+    forward_prefill_cohort(model, ref_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, ref_pref);
+    forward_prefill_cohort(model, ver_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, ver_pref);
+
+    auto readout = vf::verify_readout(ref_pref[0]);
+    mx::eval(readout);
+    uint32_t anchor = readout.data<uint32_t>()[1];
+
+    // Run 6 sequential 1-row decodes on ref_sess to get exact ground-truth tokens and logits.
+    std::vector<uint32_t> ref_emitted;
+    std::vector<Array> ref_logits;
+    uint32_t cur = anchor;
+    for (int step = 0; step < 6; ++step) {
+        Array step_l(0.0f);
+        forward_decode_batch(model, ref_v, {static_cast<int32_t>(cur)}, nullptr, nullptr,
+                             vf::precision::exact, step_l);
+        auto ro = vf::verify_readout(step_l);
+        mx::eval({step_l, ro});
+        ref_logits.push_back(step_l);
+        cur = ro.data<uint32_t>()[1];
+        ref_emitted.push_back(cur);
+    }
+
+    // Case A: Full acceptance of all 5 drafts (6 rows verified at once).
+    std::vector<int32_t> full_verify_ids = {
+        static_cast<int32_t>(anchor),
+        static_cast<int32_t>(ref_emitted[0]),
+        static_cast<int32_t>(ref_emitted[1]),
+        static_cast<int32_t>(ref_emitted[2]),
+        static_cast<int32_t>(ref_emitted[3]),
+        static_cast<int32_t>(ref_emitted[4]),
+    };
+    Array ver_logits(0.0f);
+    auto res_full = forward_verify_step(model, ver_sess, full_verify_ids, nullptr, nullptr,
+                                        vf::precision::exact, 0, {}, &ver_logits);
+    require(res_full.accepted_drafts == 5, "expected all 5 drafts accepted");
+    require(res_full.kept_inputs == 6, "expected 6 kept inputs");
+    require(res_full.emitted == ref_emitted, "6-row full accept emitted mismatch");
+    for (int r = 0; r < 6; ++r) {
+        assert_exact_f32(mx::slice(ver_logits, {r, 0}, {r + 1, cfg.vocab_size}),
+                         ref_logits[static_cast<size_t>(r)],
+                         "verify_6row_logits_" + std::to_string(r));
+    }
+
+    // Next token after 6-row verify must also match ref_sess at 0 ULP.
+    Array next_ref(0.0f), next_ver(0.0f);
+    forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_emitted.back())}, nullptr, nullptr,
+                         vf::precision::exact, next_ref);
+    forward_decode_batch(model, ver_v, {static_cast<int32_t>(ref_emitted.back())}, nullptr, nullptr,
+                         vf::precision::exact, next_ver);
+    assert_exact_f32(next_ver, next_ref, "post_6row_verify_next_logits");
+
+    // Case B: Partial acceptance (corrupt draft 2 out of 5 -> accepts 2 drafts, keeps 3 inputs).
+    Session part_sess(cfg);
+    std::vector<Session*> part_v{&part_sess};
+    std::vector<Array> part_pref;
+    forward_prefill_cohort(model, part_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, part_pref);
+    std::vector<int32_t> partial_ids = full_verify_ids;
+    partial_ids[3] = static_cast<int32_t>((ref_emitted[2] + 17) % static_cast<uint32_t>(cfg.vocab_size));
+    auto res_part = forward_verify_step(model, part_sess, partial_ids, nullptr, nullptr,
+                                        vf::precision::exact, 0, {});
+    require(res_part.accepted_drafts == 2, "expected 2 accepted drafts on mismatch at draft 2");
+    require(res_part.kept_inputs == 3, "expected 3 kept inputs");
+    require(part_sess.cursor == static_cast<int>(prompt.size()) + 3, "partial rollback cursor");
+    require(part_sess.dspark_rings[0].length() == part_sess.cursor, "partial rollback dspark ring length");
+
+    // Next decode after partial rollback must match ref_logits[3] at 0 ULP.
+    Array after_part(0.0f);
+    forward_decode_batch(model, part_v, {static_cast<int32_t>(ref_emitted[2])}, nullptr, nullptr,
+                         vf::precision::exact, after_part);
+    assert_exact_f32(after_part, ref_logits[3], "post_partial_rollback_0ulp");
+}
+
+void test_end_to_end_dspark_loop_zero_ulp() {
+    std::printf("[7/7] End-to-end 4L+3L DSpark propose + verify loop 0-ULP parity...\n");
+    Config cfg = make_dspark_mini_config({1, 2, 3});
+    Model model = build_mini_dspark_model(cfg, 801u);
+
+    std::vector<int32_t> prompt = {2, 9, 14, 27, 33, 41, 55, 62, 71, 84};
+    Session ref_sess(cfg);
+    Session spec_sess(cfg);
+    std::vector<Session*> ref_v{&ref_sess};
+    std::vector<Session*> spec_v{&spec_sess};
+    std::vector<Array> ref_pref, spec_pref;
+    forward_prefill_cohort(model, ref_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, ref_pref);
+    forward_prefill_cohort(model, spec_v, {{.tokens = prompt, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, spec_pref);
+
+    auto ro = vf::verify_readout(ref_pref[0]);
+    mx::eval(ro);
+    const uint32_t seed_tok = ro.data<uint32_t>()[1];
+
+    const int target_tokens = 12;
+    std::vector<uint32_t> ref_out;
+    uint32_t ref_cur = seed_tok;
+    for (int i = 0; i < target_tokens; ++i) {
+        Array l(0.0f);
+        forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_cur)}, nullptr, nullptr,
+                             vf::precision::exact, l);
+        auto r = vf::verify_readout(l);
+        mx::eval(r);
+        ref_cur = r.data<uint32_t>()[1];
+        ref_out.push_back(ref_cur);
+    }
+
+    std::vector<uint32_t> spec_out;
+    uint32_t spec_cur = seed_tok;
+    while (static_cast<int>(spec_out.size()) < target_tokens) {
+        const int rem = target_tokens - static_cast<int>(spec_out.size());
+        auto prop = forward_dspark_propose(model, spec_sess, spec_cur, std::min(4, std::max(1, rem - 1)),
+                                           0.0f, true);
+        std::vector<int32_t> ids;
+        ids.push_back(static_cast<int32_t>(spec_cur));
+        for (uint32_t dt : prop.draft_tokens) {
+            if (static_cast<int>(ids.size()) >= rem) break;
+            ids.push_back(static_cast<int32_t>(dt));
+        }
+        auto res = forward_verify_step(model, spec_sess, ids, nullptr, nullptr,
+                                       vf::precision::exact, rem);
+        for (uint32_t tok : res.emitted) {
+            spec_out.push_back(tok);
+            spec_cur = tok;
+        }
+    }
+
+    require(spec_out == ref_out, "end-to-end DSpark speculative sequence diverged from 1-by-1 decode");
+    Array ref_next(0.0f), spec_next(0.0f);
+    forward_decode_batch(model, ref_v, {static_cast<int32_t>(ref_cur)}, nullptr, nullptr,
+                         vf::precision::exact, ref_next);
+    forward_decode_batch(model, spec_v, {static_cast<int32_t>(spec_cur)}, nullptr, nullptr,
+                         vf::precision::exact, spec_next);
+    assert_exact_f32(spec_next, ref_next, "end_to_end_final_logits_0ulp");
+
+    // Verify batched W=2 decode DSpark KV injection matches W=1 at 0 ULP.
+    Session b0(cfg), b1(cfg), s0(cfg), s1(cfg);
+    std::vector<Session*> b_all{&b0, &b1};
+    std::vector<Session*> s0_v{&s0}, s1_v{&s1};
+    std::vector<Array> p_out;
+    std::vector<int32_t> p0 = {3, 6, 9, 12, 15};
+    std::vector<int32_t> p1 = {4, 8, 12, 16, 20, 24, 28};
+    forward_prefill_cohort(model, s0_v, {{.tokens = p0, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+    forward_prefill_cohort(model, s1_v, {{.tokens = p1, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+    std::vector<Session*> b0_v{&b0}, b1_v{&b1};
+    forward_prefill_cohort(model, b0_v, {{.tokens = p0, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+    forward_prefill_cohort(model, b1_v, {{.tokens = p1, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+
+    Array l_s0(0.0f), l_s1(0.0f), l_b(0.0f);
+    forward_decode_batch(model, s0_v, {19}, nullptr, nullptr, vf::precision::exact, l_s0);
+    forward_decode_batch(model, s1_v, {33}, nullptr, nullptr, vf::precision::exact, l_s1);
+    forward_decode_batch(model, b_all, {19, 33}, nullptr, nullptr, vf::precision::exact, l_b);
+    mx::eval({l_s0, l_s1, l_b});
+    for (int st = 0; st < cfg.dspark_num_stages; ++st) {
+        assert_exact_bf16(b0.dspark_rings[static_cast<size_t>(st)].read_window_gpu(b0.cursor),
+                          s0.dspark_rings[static_cast<size_t>(st)].read_window_gpu(s0.cursor),
+                          "batched_decode_dspark_ring_lane0_stage" + std::to_string(st));
+        assert_exact_bf16(b1.dspark_rings[static_cast<size_t>(st)].read_window_gpu(b1.cursor),
+                          s1.dspark_rings[static_cast<size_t>(st)].read_window_gpu(s1.cursor),
+                          "batched_decode_dspark_ring_lane1_stage" + std::to_string(st));
+    }
+
+    // Verify snapshot-import gap guard: writing 1 row at pos=1000 to an empty ring
+    // tracks valid_start=1000, exposes only the 1 valid row, and keeps dspark_warm false
+    // until window_size contiguous rows accumulate.
+    Session snap_s(cfg);
+    snap_s.cursor = 1000;
+    require(!snap_s.dspark_warm(), "snapshot_empty_ring_not_warm");
+    auto one_row = mx::ones({1, cfg.head_dim}, mx::bfloat16);
+    for (auto& ring : snap_s.dspark_rings) {
+        ring.write_rows_gpu(1000, one_row);
+    }
+    snap_s.cursor = 1001;
+    require(snap_s.dspark_rings[0].valid_start() == 1000, "snapshot_gap_valid_start");
+    require(snap_s.dspark_rings[0].read_window_gpu(1001).shape(0) == 1, "snapshot_gap_window_len_1");
+    require(!snap_s.dspark_warm(), "snapshot_gap_partial_ring_not_warm");
+    auto rest_rows = mx::ones({cfg.window_size - 1, cfg.head_dim}, mx::bfloat16);
+    for (auto& ring : snap_s.dspark_rings) {
+        ring.write_rows_gpu(1001, rest_rows);
+    }
+    snap_s.cursor = 1000 + cfg.window_size;
+    require(snap_s.dspark_warm(), "snapshot_gap_full_window_becomes_warm");
+    require(snap_s.dspark_rings[0].read_window_gpu(snap_s.cursor).shape(0) == cfg.window_size,
+            "snapshot_gap_full_window_len");
+
+    // Verify maintain_dspark=false skips ring writes in batched decode and safely marks
+    // the ring cold upon resumption until window_size contiguous rows accumulate again.
+    Session skip0(cfg), skip1(cfg);
+    std::vector<Session*> skip0_v{&skip0}, skip1_v{&skip1}, skip_all{&skip0, &skip1};
+    forward_prefill_cohort(model, skip0_v, {{.tokens = p0, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+    forward_prefill_cohort(model, skip1_v, {{.tokens = p1, .flush_cone = true, .emit_logits = true}},
+                           nullptr, vf::precision::exact, false, p_out);
+    const int before_len0 = skip0.dspark_rings[0].length();
+    const int before_len1 = skip1.dspark_rings[0].length();
+    Array l_skip(0.0f);
+    forward_decode_batch(model, skip_all, {19, 33}, nullptr, nullptr, vf::precision::exact, l_skip, false);
+    mx::eval(l_skip);
+    assert_exact_f32(l_skip, l_b, "batched_decode_maintain_dspark_false_0ulp");
+    require(skip0.dspark_rings[0].length() == before_len0, "skip_maintain_keeps_ring0_len");
+    require(skip1.dspark_rings[0].length() == before_len1, "skip_maintain_keeps_ring1_len");
+    // Resuming single-lane maintenance creates a gap -> valid_start jumps to cursor -> cold until warm.
+    Array l_resume(0.0f);
+    forward_decode_batch(model, skip0_v, {21}, nullptr, nullptr, vf::precision::exact, l_resume, true);
+    mx::eval(l_resume);
+    require(skip0.dspark_rings[0].valid_start() == before_len0 + 1, "resume_after_skip_advances_valid_start");
+    require(!skip0.dspark_warm(), "resume_after_skip_stays_cold_until_full_window");
+}
+
+}  // namespace
+
+int main() {
+    try {
+        mx::set_default_device(mx::Device::gpu);
+        test_tap_mean_folding();
+        test_bidirectional_vs_causal_and_no_ring_mutation();
+        test_main_proj_norm_and_trailing_kv_proj_only();
+        test_ring_zero_copy_rollback();
+        test_markov_tie_break_and_confidence_truncation();
+        test_six_row_verify_zero_ulp_parity();
+        test_end_to_end_dspark_loop_zero_ulp();
+        std::printf("ALL 7 native_dsv41_dspark TESTS PASSED (0 ULP)\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "native_dsv41_dspark FAILED: %s\n", e.what());
+        return 1;
+    }
+}

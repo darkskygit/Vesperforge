@@ -69,6 +69,28 @@ int main() {
         }
     }
 
+    {
+        const auto x = mx::random::normal({197, hidden}, mx::float32, mx::random::key(6001));
+        const auto proj = mx::random::normal({197, hidden}, mx::float32, mx::random::key(6002));
+        const auto gate = mx::random::normal({1, hidden}, mx::float32, mx::random::key(6003));
+        const auto shift = mx::random::normal({1, hidden}, mx::float32, mx::random::key(6004));
+        const auto scale = mx::random::normal({1, hidden}, mx::float32, mx::random::key(6005));
+        const auto weight = mx::ones({hidden}, mx::bfloat16);
+        std::optional<vf::moss::fp16_nax::PrescaledTensor> fused;
+        const auto candidate = apply(x, gate, proj, weight, shift, scale, &fused);
+        const auto reference = apply(x, gate, proj, weight, shift, scale);
+        const auto scaled = vf::moss::fp16_nax::prescale_2d(reference.b);
+        if (!fused || !mx::array_equal(candidate.y, reference.y).item<bool>() ||
+            !mx::array_equal(candidate.b, reference.b).item<bool>() ||
+            !mx::array_equal(fused->meta, scaled.meta).item<bool>() ||
+            !mx::array_equal(mx::view(fused->fp16, mx::uint16),
+                             mx::view(scaled.fp16, mx::uint16)).item<bool>()) {
+            std::fprintf(stderr, "FAIL fused RMS prescale differs from unfused reference\n");
+            return 1;
+        }
+        std::printf("fused RMS prescale matches unfused reference at 0 ULP\n");
+    }
+
     // Verify skip_negative sliced subset (rows(x, 0, split) from [8450, 3072]) and FP32 norm_weight.
     {
         constexpr int full_rows = 8450;

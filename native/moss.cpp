@@ -130,6 +130,8 @@ Weights load(const char* path, std::string_view prefix = {}) {
     return weights;
 }
 
+constexpr uint64_t gib = 1024ULL * 1024 * 1024;
+
 uint64_t host_memory_bytes() {
     uint64_t memsize = 0;
     size_t len = sizeof(memsize);
@@ -137,6 +139,16 @@ uint64_t host_memory_bytes() {
         return 0;
     }
     return memsize;
+}
+
+size_t moss_cache_limit(uint64_t memory, int latent_tokens) {
+    if (latent_tokens <= 4096) {
+        return 4 * gib;
+    }
+    if (memory >= 192 * gib) {
+        return 12 * gib;
+    }
+    return memory >= 64 * gib ? 8 * gib : 4 * gib;
 }
 
 std::vector<uint8_t> extract_rgb_u8(const Array& image, int& h, int& w) {
@@ -296,8 +308,9 @@ ResolvedRouteConfig resolve_route_config(
         false,
         false,
         enabled("VESPERFORGE_MOSS_FP16_KEEP_O_FP32", false),
+        host_memory_bytes() <= 64 * gib,
     };
-    const bool enough_mem_for_precast = host_memory_bytes() >= (64ULL * 1024 * 1024 * 1024);
+    const bool enough_mem_for_precast = host_memory_bytes() >= 64 * gib;
     if (route == DenoiseRoute::environment) {
         if (env_sequential || env_bf16_trunk) {
             res.paired = false;
@@ -367,8 +380,9 @@ Receipt build_receipt(const MossRun& run, bool use_nax_f32_out, Precision reques
 
 void generate(const Request& r) {
     validate_sigma_schedule(r.sigmas, r.sigma_count);
+    const int h = r.height / 16, width = r.width / 16;
     mx::set_default_device(mx::Device::gpu);
-    mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
+    mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), h * width));
     using Clock = std::chrono::steady_clock;
     const auto steps = r.sigma_count - 1;
     const auto sampler = sampler_from_raw(static_cast<int32_t>(r.sampler));
@@ -379,15 +393,16 @@ void generate(const Request& r) {
             std::fprintf(stderr, "moss_timing %s %.9f\n", stage, elapsed.count());
         }
     };
+    const bool bounded = cfg.options.bound_high_resolution(h * width);
     if (cfg.timing) {
         std::fprintf(stderr, "moss_config compiled_situ=%d compiled_residual=%d\n",
                      cfg.options.compiled_situ, cfg.options.compiled_residual);
         std::fprintf(stderr, "moss_routes paired_cfg=%d precast_f32=%d async_blocks=%d bf16_trunk=%d nax_keep_o_fp32=%d\n",
-                     cfg.paired, cfg.precast_f32, cfg.options.async_blocks, cfg.options.bf16_trunk, cfg.options.nax_keep_o_fp32);
+                     cfg.paired && !bounded, cfg.precast_f32, cfg.options.async_blocks && !bounded,
+                     cfg.options.bf16_trunk, cfg.options.nax_keep_o_fp32);
     }
 
     const auto text_start = Clock::now();
-    const int h = r.height / 16, width = r.width / 16;
     Array positive(0.0f), negative(0.0f);
     std::fprintf(stderr, "MOSS text encoder\n");
     {
@@ -449,6 +464,7 @@ void generate(const Request& r) {
                 cfg.options,
                 cfg.precast_f32,
                 supports_bf16);
+            mx::clear_cache();
             if (cfg.timing) {
                 std::fprintf(stderr, "moss_model_load dit\n");
             }
@@ -564,7 +580,7 @@ extern "C" int vf_moss_model_create_empty(
         using namespace vf;
         using namespace vf::moss;
         mx::set_default_device(mx::Device::gpu);
-        mx::set_cache_limit(4ULL * 1024 * 1024 * 1024);
+        mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), 4096));
         const auto route = static_cast<DenoiseRoute>(route_raw);
         const auto precision = static_cast<Precision>(precision_raw);
         auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
@@ -628,6 +644,7 @@ extern "C" int vf_moss_model_finalize(
         h->use_nax_f32_out = h->use_nax_f32_out && supports_bf16
             && nax_proj::available(mx::default_device());
         h->model.finalize_dit_weights(h->use_d1c, h->use_nax_f32_out, h->timing);
+        mx::clear_cache();
         if (out_precast_f32) *out_precast_f32 = h->model.resident_block_fp32();
         if (out_supports_bf16) *out_supports_bf16 = supports_bf16;
         if (out_use_d1c) *out_use_d1c = h->use_d1c;
@@ -932,6 +949,7 @@ extern "C" int vf_moss_run_create(
         const auto sampler = sampler_from_raw(sampler_raw);
         const int h = height / 16;
         const int w = width / 16;
+        mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), h * w));
         auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
         std::vector<float> sigma_vec(sigmas, sigmas + sigma_count);
         const Array* neg_ptr = (guidance != 1.0f && ch->negative) ? &*ch->negative : nullptr;

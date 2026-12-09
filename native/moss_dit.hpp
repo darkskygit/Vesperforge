@@ -52,6 +52,11 @@ struct Modulation {
     Array gate2;
 };
 
+struct DitNormInput {
+    Array original;
+    std::optional<fp16_nax::PrescaledTensor> prescaled;
+};
+
 struct DitStepCursor {
     bool active = false;
     bool paired = false;
@@ -66,7 +71,7 @@ struct DitStepCursor {
     Array latent;
     Array image;
     Array x;
-    std::optional<Array> pre_norm1;
+    std::optional<DitNormInput> pre_norm1;
     std::optional<Modulation> mod;
     bool record_residual = false;
     bool dump_step0 = false;

@@ -1371,7 +1371,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Copy(slot));
             self.clock += Duration::from_millis(10);
             let count = 2usize.min(max_rows);
-            let mut tokens = [0; 5];
+            let mut tokens = [0; 6];
             for item in &mut tokens[..count] {
                 *item = self.token(slot);
             }

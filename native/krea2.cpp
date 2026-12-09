@@ -4,6 +4,8 @@
 #include "krea2.hpp"
 #include "image_vae_qwen16.hpp"
 
+#include <mlx/compile.h>
+
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <ImageIO/ImageIO.h>
@@ -706,8 +708,11 @@ Array dit_forward_with_mod(const Weights& w,
         // 1. Attention with zero-center FP32 RMSNorm, 4:1 GQA, 3D RoPE on image tokens, and sigmoid gate
         {
             const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-            const auto norm1 = zero_center_rms_norm(x_f32, w.get(blk + ".prenorm.scale"), cfg.norm_eps);
-            const auto h1_f32 = (Array(1.0f, mx::float32) + scale1) * norm1 + shift1;
+            const auto& norm_scale1 = w.get(blk + ".prenorm.scale");
+            const auto norm_weight1 = Array(1.0f, mx::float32) + mx::astype(norm_scale1, mx::float32);
+            const auto norm1 = mx::fast::rms_norm(x_f32, norm_weight1, cfg.norm_eps);
+            const auto gain1 = Array(1.0f, mx::float32) + scale1;
+            const auto h1_f32 = gain1 * norm1 + shift1;
             const auto h1 = h1_f32.dtype() == trunk_dtype ? h1_f32 : mx::astype(h1_f32, trunk_dtype);
 
             const std::string wqk = blk + ".attn.wq";
@@ -719,7 +724,8 @@ Array dit_forward_with_mod(const Weights& w,
                 vf::image_proj::is_int8_convrot_layer(w, wkk) ||
                 vf::image_proj::is_int8_convrot_layer(w, wvk) ||
                 vf::image_proj::is_int8_convrot_layer(w, wgk)) {
-                qh.emplace(vf::image_proj::rotate_quantize_h256(h1));
+                qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    x, norm_weight1, gain1, shift1, cfg.norm_eps, h1));
             }
             const auto* shared = qh ? &*qh : nullptr;
             auto q = mx::reshape(linear_typed_shared(h1, shared, w, wqk, loras), {seq, hq, dh});
@@ -753,8 +759,11 @@ Array dit_forward_with_mod(const Weights& w,
         // 2. SwiGLU FFN
         {
             const auto x_f32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-            const auto norm2 = zero_center_rms_norm(x_f32, w.get(blk + ".postnorm.scale"), cfg.norm_eps);
-            const auto h2_f32 = (Array(1.0f, mx::float32) + scale2) * norm2 + shift2;
+            const auto& norm_scale2 = w.get(blk + ".postnorm.scale");
+            const auto norm_weight2 = Array(1.0f, mx::float32) + mx::astype(norm_scale2, mx::float32);
+            const auto norm2 = mx::fast::rms_norm(x_f32, norm_weight2, cfg.norm_eps);
+            const auto gain2 = Array(1.0f, mx::float32) + scale2;
+            const auto h2_f32 = gain2 * norm2 + shift2;
             const auto h2 = h2_f32.dtype() == trunk_dtype ? h2_f32 : mx::astype(h2_f32, trunk_dtype);
 
             const std::string fgk = blk + ".mlp.gate";
@@ -762,7 +771,8 @@ Array dit_forward_with_mod(const Weights& w,
             std::optional<vf::image_proj::RotatedQuantActivation> qh;
             if (vf::image_proj::is_int8_convrot_layer(w, fgk) ||
                 vf::image_proj::is_int8_convrot_layer(w, fuk)) {
-                qh.emplace(vf::image_proj::rotate_quantize_h256(h2));
+                qh.emplace(vf::image_proj::rms_modulate_rotate_quantize_h256(
+                    x, norm_weight2, gain2, shift2, cfg.norm_eps, h2));
             }
             const auto* shared = qh ? &*qh : nullptr;
             const auto g = silu(linear_typed_shared(h2, shared, w, fgk, loras));
@@ -1214,12 +1224,16 @@ Array zero_center_rms_norm(const Array& x, const Array& weight, float eps) {
 }
 
 Array gelu_tanh(const Array& x) {
-    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    const auto t = mx::clip(x32, Array(-10.0f, mx::float32), Array(10.0f, mx::float32));
-    const auto inner = Array(0.7978845608028654f, mx::float32) *
-                       (t + Array(0.044715f, mx::float32) * t * t * t);
-    const auto y32 = Array(0.5f, mx::float32) * x32 * (Array(1.0f, mx::float32) + mx::tanh(inner));
-    return x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype());
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto& x = inputs[0];
+        const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        const auto t = mx::clip(x32, Array(-10.0f, mx::float32), Array(10.0f, mx::float32));
+        const auto inner = Array(0.7978845608028654f, mx::float32) *
+                           (t + Array(0.044715f, mx::float32) * t * t * t);
+        const auto y32 = Array(0.5f, mx::float32) * x32 * (Array(1.0f, mx::float32) + mx::tanh(inner));
+        return std::vector<Array>{x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype())};
+    });
+    return compiled({x})[0];
 }
 
 Array patchify_symmetric(const Array& latent_nchw, int patch_h, int patch_w) {
@@ -1311,9 +1325,15 @@ Array apply_3d_interleaved_rope_fp32(const Array& x, const Rope3DTable& rope) {
     const auto pairs = mx::reshape(x32, {rows, heads, half, 2});
     const auto x_even = mx::squeeze(mx::slice(pairs, {0, 0, 0, 0}, {rows, heads, half, 1}), -1);
     const auto x_odd = mx::squeeze(mx::slice(pairs, {0, 0, 0, 1}, {rows, heads, half, 2}), -1);
-    const auto y_even = x_even * rope.cos - x_odd * rope.sin;
-    const auto y_odd = x_odd * rope.cos + x_even * rope.sin;
-    const auto out = mx::reshape(mx::stack({y_even, y_odd}, -1), {rows, heads, dh});
+    static const auto rotate = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto& a = inputs[0];
+        const auto& b = inputs[1];
+        const auto& cos = inputs[2];
+        const auto& sin = inputs[3];
+        return std::vector<Array>{a * cos - b * sin, b * cos + a * sin};
+    });
+    const auto pair = rotate({x_even, x_odd, rope.cos, rope.sin});
+    const auto out = mx::reshape(mx::stack(pair, -1), {rows, heads, dh});
     return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
 }
 
@@ -1614,6 +1634,16 @@ extern "C" int vf_krea2_generate(const VfKrea2Request* req,
             if (dump) {
                 stage_dump.emplace("txtfusion_out", mx::astype(pos_txt, mx::float32));
             }
+
+            std::vector<Array> static_modulations;
+            for (auto& [name, value] : dw.tensors) {
+                if ((ends_with(name, ".mod.lin") || name == "last.modulation.lin") &&
+                    value.dtype() != mx::float32) {
+                    value = mx::astype(value, mx::float32);
+                    static_modulations.push_back(value);
+                }
+            }
+            mx::eval(static_modulations);
 
             const auto rope = build_3d_interleaved_rope(lat_h / dcfg.patch_h, lat_w / dcfg.patch_w, dcfg);
             std::optional<Array> prev_d1;

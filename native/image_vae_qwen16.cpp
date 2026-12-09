@@ -391,7 +391,7 @@ Array mid_attention_2d(const Array& x, const Weights& w, const std::string& pref
     return x + conv2d_nhwc(attn_nhwc, w, prefix + ".proj", 0);
 }
 
-Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw) {
+Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw, bool eval_stages) {
     const auto& w = vae.weights;
     const auto& cfg = vae.config;
 
@@ -413,6 +413,9 @@ Array decode_tile_nchw(const Qwen16VaeWeights& vae, const Array& z_nchw) {
         if (b + 1 < num_stages) {
             x = mx::repeat(mx::repeat(x, 2, 1), 2, 2);
             x = conv2d_nhwc(x, w, up + ".upsamplers.0.resample.1", 1);
+        }
+        if (eval_stages) {
+            mx::eval(x);
         }
     }
 
@@ -543,7 +546,7 @@ Array decode_qwen16_latent(const Qwen16VaeWeights& vae, const Array& latent_nchw
     }
 
     if (cfg.tile_size == 0 || (out_h <= cfg.tile_size && out_w <= cfg.tile_size)) {
-        auto out = decode_tile_nchw(vae, z);
+        auto out = decode_tile_nchw(vae, z, true);
         const auto finite_ok = mx::all(mx::isfinite(out));
         mx::eval(out, finite_ok);
         if (!finite_ok.item<bool>()) {
@@ -564,7 +567,7 @@ Array decode_qwen16_latent(const Qwen16VaeWeights& vae, const Array& latent_nchw
         for (int j = 0; j < w_lat; j += stride_lat) {
             const int j_end = std::min(j + tile_lat, w_lat);
             const auto tile_z = mx::slice(z, {0, 0, i, j}, {batch, cfg.z_dim, i_end, j_end});
-            auto decoded = decode_tile_nchw(vae, tile_z);
+            auto decoded = decode_tile_nchw(vae, tile_z, false);
             mx::eval(decoded);
             row.push_back(std::move(decoded));
             if (j_end == w_lat) {

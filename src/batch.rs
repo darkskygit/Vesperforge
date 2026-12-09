@@ -606,6 +606,12 @@ struct Stats {
     deepseek_copy_draft_tokens: u64,
     deepseek_copy_accepted: u64,
     deepseek_copy_committed: u64,
+    deepseek_dspark_loaded: bool,
+    deepseek_dspark_steps: u64,
+    deepseek_dspark_draft_tokens: u64,
+    deepseek_dspark_accepted: u64,
+    deepseek_dspark_committed: u64,
+    deepseek_dspark_copy_short_circuits: u64,
 }
 
 impl Stats {
@@ -807,6 +813,13 @@ impl<'a, 'model> Run<'a, 'model> {
             self.stats.deepseek_copy_draft_tokens += dsv_copy.draft_tokens;
             self.stats.deepseek_copy_accepted += dsv_copy.accepted;
             self.stats.deepseek_copy_committed += dsv_copy.committed;
+            let dsv_dspark = session.deepseek_dspark_stats();
+            self.stats.deepseek_dspark_loaded |= dsv_dspark.dspark_loaded;
+            self.stats.deepseek_dspark_steps += dsv_dspark.steps;
+            self.stats.deepseek_dspark_draft_tokens += dsv_dspark.draft_tokens;
+            self.stats.deepseek_dspark_accepted += dsv_dspark.accepted;
+            self.stats.deepseek_dspark_committed += dsv_dspark.committed;
+            self.stats.deepseek_dspark_copy_short_circuits += dsv_dspark.copy_short_circuits;
         }
         self.retire(session);
         let (first_token_s, last_token_s) = if let Some((first, last)) = token_window {
@@ -2242,6 +2255,21 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             "accepted": stats.deepseek_copy_accepted,
             "committed": stats.deepseek_copy_committed,
             "tokens_per_step": stats.deepseek_copy_committed as f64 / stats.deepseek_copy_steps as f64,
+        });
+    }
+    if stats.deepseek_dspark_loaded || stats.deepseek_dspark_steps > 0 {
+        summary["dspark"] = json!({
+            "dspark_loaded": stats.deepseek_dspark_loaded,
+            "steps": stats.deepseek_dspark_steps,
+            "draft_tokens": stats.deepseek_dspark_draft_tokens,
+            "accepted": stats.deepseek_dspark_accepted,
+            "committed": stats.deepseek_dspark_committed,
+            "copy_short_circuits": stats.deepseek_dspark_copy_short_circuits,
+            "acceptance": (stats.deepseek_dspark_draft_tokens > 0)
+                .then(|| stats.deepseek_dspark_accepted as f64 / stats.deepseek_dspark_draft_tokens as f64),
+            "tokens_per_step": (stats.deepseek_dspark_steps > 0)
+                .then(|| stats.deepseek_dspark_committed as f64 / stats.deepseek_dspark_steps as f64),
+            "batch_k_cap": crate::load_policy::deepseek41_dspark_batch_k(),
         });
     }
     if !run.retired.stats().is_empty() {

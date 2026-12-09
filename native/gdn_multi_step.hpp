@@ -27,6 +27,8 @@ inline constexpr auto decode = R"metal(
 #else
 #define VF_GDN_LANE_BASE size_t(w_idx)
 #endif
+    {
+    #pragma clang fp reassociate(off) contract(off)
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint wg = threadgroup_position_in_grid.z;
@@ -103,7 +105,7 @@ inline constexpr auto decode = R"metal(
                 const T taps[4] = {c0[i], c1[i], c2[i], x_cur};
                 float acc = 0.0f;
                 for (uint tap = 0; tap < 4; ++tap) {
-                    acc += float(taps[tap]) * float(conv_w[channel * 4 + tap]);
+                    acc = metal::fma(float(taps[tap]), float(conv_w[channel * 4 + tap]), acc);
                 }
                 const T conv = T(acc);
                 const auto sy = 1 / (1 + metal::precise::exp(metal::abs(conv)));
@@ -111,7 +113,7 @@ inline constexpr auto decode = R"metal(
                 activated[i] = act;
                 if constexpr (DenseVariant) {
                     const float val = float(act);
-                    sumsq += val * val;
+                    sumsq = metal::fma(val, val, sumsq);
                 } else {
                     const T sqv = T(float(act) * float(act));
                     l2acc = T(float(l2acc) + float(sqv));
@@ -120,28 +122,11 @@ inline constexpr auto decode = R"metal(
                 c0[i] = c1[i];
                 c1[i] = c2[i];
                 c2[i] = x_cur;
-                if (write_conv) {
-#ifdef VF_GDN_MULTISTEP_CHECKPOINTS
-                    if (step + 1 < n_steps) {
-                        const size_t cp_base =
-                            (size_t(w_idx) * size_t(n_steps - 1) + size_t(step)) * 3u * size_t(C);
-                        conv_checkpoints_out[cp_base + channel] = c0[i];
-                        conv_checkpoints_out[cp_base + size_t(C) + channel] = c1[i];
-                        conv_checkpoints_out[cp_base + 2u * size_t(C) + channel] = c2[i];
-                    } else {
-                        const size_t lane_conv_out = VF_GDN_LANE_BASE * 3u * size_t(C);
-                        conv_out[lane_conv_out + channel] = c0[i];
-                        conv_out[lane_conv_out + size_t(C) + channel] = c1[i];
-                        conv_out[lane_conv_out + 2u * size_t(C) + channel] = c2[i];
-                    }
-#else
-                    if (step + 1 == n_steps) {
-                        const size_t lane_conv_out = VF_GDN_LANE_BASE * 3u * size_t(C);
-                        conv_out[lane_conv_out + channel] = c0[i];
-                        conv_out[lane_conv_out + size_t(C) + channel] = c1[i];
-                        conv_out[lane_conv_out + 2u * size_t(C) + channel] = c2[i];
-                    }
-#endif
+                if (write_conv && step + 1 == n_steps) {
+                    const size_t lane_conv_out = VF_GDN_LANE_BASE * 3u * size_t(C);
+                    conv_out[lane_conv_out + channel] = c0[i];
+                    conv_out[lane_conv_out + size_t(C) + channel] = c1[i];
+                    conv_out[lane_conv_out + 2u * size_t(C) + channel] = c2[i];
                 }
             }
 
@@ -172,6 +157,18 @@ inline constexpr auto decode = R"metal(
                         }
                     }
                 }
+#ifdef VF_GDN_MULTISTEP_REPLAY
+                if (is_k && write_conv && step + 1 < n_steps) {
+                    const size_t k_base =
+                        ((size_t(w_idx) * size_t(n_steps - 1) + size_t(step)) * size_t(HK) +
+                         size_t(hk)) *
+                            size_t(DK) +
+                        size_t(lane * 4);
+                    for (uint i = 0; i < 4; ++i) {
+                        replay_k[k_base + i] = tk[lane * 4 + i];
+                    }
+                }
+#endif
             } else {
                 for (uint i = 0; i < 4; ++i) {
                     tv[lane * 4 + i] = activated[i];
@@ -187,7 +184,16 @@ inline constexpr auto decode = R"metal(
             const T apd = T(float(a_in[step_head]) + float(dt_bias[hv]));
             const T sp = omlx_softplus(apd);
             float ea = metal::precise::exp(float(A_log[hv]));
-            tg_g[0] = metal::precise::exp(-(ea * float(sp)));
+            const float gt_val = metal::precise::exp(-(ea * float(sp)));
+            tg_g[0] = gt_val;
+#ifdef VF_GDN_MULTISTEP_REPLAY
+            if (step + 1 < n_steps) {
+                const size_t gd_base =
+                    ((size_t(w_idx) * size_t(n_steps - 1) + size_t(step)) * size_t(HV) + size_t(hv)) *
+                    size_t(DV + 1);
+                replay_gd[gd_base + size_t(DV)] = gt_val;
+            }
+#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -202,7 +208,7 @@ inline constexpr auto decode = R"metal(
                 for (int i = 0; i < 4; ++i) {
                     int e = pb * 4 + i;
                     state[e] = state[e] * gt;
-                    acc += state[e] * static_cast<float>(k_[e]);
+                    acc = metal::fma(state[e], static_cast<float>(k_[e]), acc);
                 }
                 part[pb] = acc;
             }
@@ -216,12 +222,22 @@ inline constexpr auto decode = R"metal(
                 (static_cast<float>(tv[dv_idx]) - kv_mem) *
                 static_cast<float>(tg_beta[0]);
 
+#ifdef VF_GDN_MULTISTEP_REPLAY
+            if (lane_in_row == 0 && step + 1 < n_steps) {
+                const size_t gd_base =
+                    ((size_t(w_idx) * size_t(n_steps - 1) + size_t(step)) * size_t(HV) +
+                     size_t(hv)) *
+                        size_t(DV + 1);
+                replay_gd[gd_base + size_t(dv_idx)] = delta;
+            }
+#endif
+
             for (int pb = 0; pb < partials_per_lane; ++pb) {
                 float acc = 0.0f;
                 for (int i = 0; i < 4; ++i) {
                     int e = pb * 4 + i;
-                    state[e] = state[e] + static_cast<float>(k_[e]) * delta;
-                    acc += state[e] * static_cast<float>(q_[e]);
+                    state[e] = metal::fma(static_cast<float>(k_[e]), delta, state[e]);
+                    acc = metal::fma(state[e], static_cast<float>(q_[e]), acc);
                 }
                 part[pb] = acc;
             }
@@ -234,25 +250,6 @@ inline constexpr auto decode = R"metal(
                 ty[dv_idx] = static_cast<T>(row_out);
             }
 
-#ifdef VF_GDN_MULTISTEP_CHECKPOINTS
-            if (step + 1 < n_steps) {
-                const size_t cp_head_base =
-                    ((size_t(w_idx) * size_t(n_steps - 1) + size_t(step)) * size_t(HV) +
-                     size_t(hv)) * size_t(DV) * size_t(DK);
-                auto cp_state4 =
-                    reinterpret_cast<device float4*>(checkpoints_out + cp_head_base + row_lane_offset);
-                for (int i = 0; i < values_per_lane / 4; ++i) {
-                    cp_state4[i] = float4(state[i * 4 + 0], state[i * 4 + 1],
-                                          state[i * 4 + 2], state[i * 4 + 3]);
-                }
-            } else {
-                auto o_state4 = reinterpret_cast<device float4*>(o_state);
-                for (int i = 0; i < values_per_lane / 4; ++i) {
-                    o_state4[i] = float4(state[i * 4 + 0], state[i * 4 + 1],
-                                         state[i * 4 + 2], state[i * 4 + 3]);
-                }
-            }
-#else
             if (step + 1 == n_steps) {
                 auto o_state4 = reinterpret_cast<device float4*>(o_state);
                 for (int i = 0; i < values_per_lane / 4; ++i) {
@@ -260,7 +257,6 @@ inline constexpr auto decode = R"metal(
                                          state[i * 4 + 2], state[i * 4 + 3]);
                 }
             }
-#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -273,7 +269,7 @@ inline constexpr auto decode = R"metal(
             float sumsq = 0.0f;
             for (uint i = 0; i < 4; ++i) {
                 xs[i] = float(ty[lane * 4 + i]);
-                sumsq += xs[i] * xs[i];
+                sumsq = metal::fma(xs[i], xs[i], sumsq);
             }
             sumsq = simd_sum(sumsq);
             float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
@@ -295,18 +291,154 @@ inline constexpr auto decode = R"metal(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
+    }
+)metal";
+
+inline constexpr auto rs_replay = R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg_y = threadgroup_position_in_grid.y;
+    const uint hv = threadgroup_position_in_grid.z;
+    const uint hk = hv / uint(HV / HK);
+
+    constexpr int lanes_per_row = 16;
+    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+    constexpr int rows_per_tg = rows_per_simdgroup * 4;
+    constexpr int values_per_lane = DK / lanes_per_row;
+    const int lane_in_row = int(lane) & (lanes_per_row - 1);
+    const int dv_idx =
+        int(tg_y) * rows_per_tg + int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
+    const int col_base = lane_in_row * values_per_lane;
+
+    const size_t head_offset =
+        (size_t(hv) * size_t(DV) + size_t(dv_idx)) * size_t(DK) + size_t(col_base);
+    const auto i_state4 = reinterpret_cast<const device float4*>(state_in + head_offset);
+    auto o_state4 = reinterpret_cast<device float4*>(state_out + head_offset);
+
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane / 4; ++i) {
+        const float4 v = i_state4[i];
+        state[i * 4 + 0] = v.x;
+        state[i * 4 + 1] = v.y;
+        state[i * 4 + 2] = v.z;
+        state[i * 4 + 3] = v.w;
+    }
+
+    const int n_accept = accept_steps;
+    const size_t l_idx = size_t(lane_idx);
+    const size_t n_max = size_t(max_steps);
+    for (int step = 0; step < n_accept; ++step) {
+        const size_t step_idx = l_idx * n_max + size_t(step);
+        const size_t gd_base = (step_idx * size_t(HV) + size_t(hv)) * size_t(DV + 1);
+        const float gt = replay_gd[gd_base + size_t(DV)];
+        const float d = replay_gd[gd_base + size_t(dv_idx)];
+        const size_t k_off = (step_idx * size_t(HK) + size_t(hk)) * size_t(DK) + size_t(col_base);
+        for (int i = 0; i < values_per_lane; ++i) {
+            const float kv = static_cast<float>(replay_k[k_off + size_t(i)]);
+            state[i] = state[i] * gt;
+            state[i] = metal::fma(kv, d, state[i]);
+        }
+    }
+
+    for (int i = 0; i < values_per_lane / 4; ++i) {
+        o_state4[i] = float4(state[i * 4 + 0], state[i * 4 + 1],
+                             state[i * 4 + 2], state[i * 4 + 3]);
+    }
 )metal";
 
 } // namespace metal
 
 inline thread_local uint64_t calls = 0;
+// Counts rs_replay graph nodes constructed (lazy until evaluated on rollback).
+inline thread_local uint64_t replay_calls = 0;
+
+struct ReplayRecord {
+    Array k;   // [lanes, steps - 1, hk, dim], bf16/fp16
+    Array gd;  // [lanes, steps - 1, hv, dim + 1], float32 (cols 0..dim-1: delta, col dim: gt)
+};
+
+inline std::vector<std::pair<std::string, mx::fast::TemplateArg>> geometry(
+    mx::Dtype dtype, bool dense_variant, int hv) {
+    return gdn::geometry(dtype, dense_variant, hv);
+}
+
+namespace detail {
+
+inline Array normalize(const Array& arr, const mx::Shape& shape, mx::StreamOrDevice stream) {
+    auto c = arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
+    return c.shape() == shape ? c : mx::reshape(c, shape, stream);
+}
+
+inline Array ensure_contiguous(const Array& arr, mx::StreamOrDevice stream) {
+    return arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
+}
+
+inline Array conv_tail_at(const Array& conv_in, const Array& qkv_rows, int step) {
+    const int c = conv_in.shape(1);
+    if (step >= 2) {
+        return mx::slice(qkv_rows, {step - 2, 0}, {step + 1, c});
+    }
+    auto head = mx::slice(conv_in, {step + 1, 0}, {gdn::tail, c});
+    auto tail = mx::slice(qkv_rows, {0, 0}, {step + 1, c});
+    return mx::concatenate({std::move(head), std::move(tail)}, 0);
+}
+
+} // namespace detail
+
+// Replays `accept_steps` updates from read-only `state_in` using the per-step `(gt, k, delta)` record.
+// Returns `state_in` unchanged for `accept_steps == 0` and `state_final` for `accept_steps == total_steps`.
+inline Array rs_replay(const Array& state_in, const ReplayRecord& replay,
+                       int lane, int accept_steps,
+                       const std::optional<Array>& state_final = std::nullopt,
+                       int total_steps = 0, mx::StreamOrDevice stream = {}) {
+    const int lanes = replay.gd.shape(0);
+    const int max_steps = replay.gd.shape(1);
+    const int hv = replay.gd.shape(2);
+    if (lane < 0 || lane >= lanes) {
+        throw std::invalid_argument("invalid GDN replay lane index");
+    }
+    auto lane_view = [&](const Array& arr) {
+        if (arr.shape(0) == 1) {
+            return arr;
+        }
+        return mx::slice(arr, {lane, 0, 0, 0}, {lane + 1, hv, gdn::dim, gdn::dim}, stream);
+    };
+    if (accept_steps == 0) {
+        return lane_view(state_in);
+    }
+    if (state_final && total_steps > 0 && accept_steps == total_steps) {
+        return lane_view(*state_final);
+    }
+    if (accept_steps < 1 || accept_steps > max_steps) {
+        throw std::invalid_argument("invalid GDN replay accept step count");
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vesperforge_gdn_rs_replay",
+        {"state_in", "replay_k", "replay_gd", "lane_idx", "accept_steps", "max_steps"},
+        {"state_out"},
+        metal::rs_replay);
+    const auto st = detail::normalize(lane_view(state_in), gdn::recurrent_shape(hv), stream);
+    const auto dtype = replay.k.dtype();
+    ++replay_calls;
+    return kernel({st, replay.k, replay.gd,
+                   Array(lane, mx::int32), Array(accept_steps, mx::int32),
+                   Array(max_steps, mx::int32)},
+                  {gdn::recurrent_shape(hv)}, {mx::float32},
+                  {32, gdn::dim / 2, hv}, {32, 4, 1},
+                  geometry(dtype, false, hv), std::nullopt, false, stream)[0];
+}
 
 struct Result {
     Array conv_out;                          // [lanes, tail, channels]
     Array state_out;                         // [lanes, hv, dim, dim]
     Array out;                               // [lanes * steps, hv * dim]
-    std::optional<Array> conv_checkpoints;   // [lanes, steps - 1, tail, channels]
-    std::optional<Array> state_checkpoints;  // [lanes, steps - 1, hv, dim, dim]
+    std::optional<ReplayRecord> replay;      // [lanes, steps - 1, ...]
+    std::optional<Array> state_in;           // [lanes, hv, dim, dim] when replay is captured
+    std::optional<Array> conv_in;            // [lanes, tail, channels] when replay is captured
+    std::optional<Array> qkv_in;             // [lanes * steps, channels] when replay is captured
+    int steps = 1;
+    mx::StreamOrDevice stream = {};
 
     Array lane_conv_out(int lane) const {
         const int c = conv_out.shape(2);
@@ -319,37 +451,43 @@ struct Result {
         return mx::slice(state_out, {lane, 0, 0, 0}, {lane + 1, hv, gdn::dim, gdn::dim});
     }
 
-    Array lane_out(int lane, int steps) const {
+    Array lane_out(int lane, int lane_steps) const {
         const int width = out.shape(1);
-        return mx::slice(out, {lane * steps, 0}, {(lane + 1) * steps, width});
+        return mx::slice(out, {lane * lane_steps, 0}, {(lane + 1) * lane_steps, width});
     }
 
     Array lane_conv_checkpoint(int lane, int step) const {
-        if (!conv_checkpoints) {
+        if (!replay || !conv_in || !qkv_in) {
             throw std::logic_error("conv_checkpoints were not requested");
         }
-        const int c = conv_checkpoints->shape(3);
-        return mx::reshape(
-            mx::slice(*conv_checkpoints, {lane, step, 0, 0}, {lane + 1, step + 1, gdn::tail, c}),
+        if (step < 0 || step >= steps - 1) {
+            throw std::out_of_range("conv checkpoint step out of range");
+        }
+        const int c = conv_out.shape(2);
+        auto c_lane = mx::reshape(
+            mx::slice(*conv_in, {lane, 0, 0}, {lane + 1, gdn::tail, c}),
             {gdn::tail, c});
+        auto q_lane = mx::slice(*qkv_in, {lane * steps, 0}, {(lane + 1) * steps, c});
+        return detail::conv_tail_at(c_lane, q_lane, step);
     }
 
     Array lane_state_checkpoint(int lane, int step) const {
-        if (!state_checkpoints) {
+        if (!replay || !state_in) {
             throw std::logic_error("state_checkpoints were not requested");
         }
-        const int hv = state_checkpoints->shape(2);
-        return mx::reshape(
-            mx::slice(*state_checkpoints, {lane, step, 0, 0, 0},
-                      {lane + 1, step + 1, hv, gdn::dim, gdn::dim}),
-            {1, hv, gdn::dim, gdn::dim});
+        if (step < 0 || step >= steps - 1) {
+            throw std::out_of_range("state checkpoint step out of range");
+        }
+        return rs_replay(*state_in, *replay, lane, step + 1, lane_state_out(lane), steps, stream);
+    }
+
+    Array replay_state(int lane, int accept_steps) const {
+        if (!replay || !state_in) {
+            throw std::logic_error("replay was not requested");
+        }
+        return rs_replay(*state_in, *replay, lane, accept_steps, lane_state_out(lane), steps, stream);
     }
 };
-
-inline std::vector<std::pair<std::string, mx::fast::TemplateArg>> geometry(
-    mx::Dtype dtype, bool dense_variant, int hv) {
-    return gdn::geometry(dtype, dense_variant, hv);
-}
 
 inline bool eligible(const Array& qkv, const Array& z, const Array& b, const Array& a,
                      const Array& conv_states, const Array& conv_weight,
@@ -399,33 +537,23 @@ inline bool eligible(const Array& qkv, const Array& z, const Array& b, const Arr
 
 namespace detail {
 
-inline Array normalize(const Array& arr, const mx::Shape& shape, mx::StreamOrDevice stream) {
-    auto c = arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
-    return c.shape() == shape ? c : mx::reshape(c, shape, stream);
-}
-
-inline Array ensure_contiguous(const Array& arr, mx::StreamOrDevice stream) {
-    return arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
-}
-
-template <bool DenseVariant, bool SaveCheckpoints>
+template <bool DenseVariant, bool SaveReplay>
 inline Result dispatch(const Array& qkv, const Array& z, const Array& b, const Array& a,
                        const Array& conv_states, const Array& conv_weight,
                        const Array& rate_log, const Array& step_bias,
                        const Array& states, const Array& norm,
                        float eps, int lanes, int steps, mx::StreamOrDevice stream) {
     static const auto kernel = [] {
-        const std::vector<std::string> outputs = SaveCheckpoints
-            ? std::vector<std::string>{
-                  "conv_out", "state_out", "out", "conv_checkpoints_out", "checkpoints_out"}
+        const std::vector<std::string> outputs = SaveReplay
+            ? std::vector<std::string>{"conv_out", "state_out", "out", "replay_k", "replay_gd"}
             : std::vector<std::string>{"conv_out", "state_out", "out"};
-        const std::string source = SaveCheckpoints
-            ? (std::string("#define VF_GDN_MULTISTEP_CHECKPOINTS 1\n") + metal::decode)
+        const std::string source = SaveReplay
+            ? (std::string("#define VF_GDN_MULTISTEP_REPLAY 1\n") + metal::decode)
             : std::string(metal::decode);
         return vf::metal_kernel(
-            SaveCheckpoints
-                ? (DenseVariant ? "vesperforge_gdn_decode_multistep_cp_dense"
-                                : "vesperforge_gdn_decode_multistep_cp")
+            SaveReplay
+                ? (DenseVariant ? "vesperforge_gdn_decode_multistep_replay_dense"
+                                : "vesperforge_gdn_decode_multistep_replay")
                 : (DenseVariant ? "vesperforge_gdn_decode_multistep_dense"
                                 : "vesperforge_gdn_decode_multistep"),
             {"qkv", "z", "b_in", "a_in", "conv_state", "conv_w", "q_scale", "k_scale",
@@ -465,22 +593,23 @@ inline Result dispatch(const Array& qkv, const Array& z, const Array& b, const A
     const auto tmpl = geometry(dtype, DenseVariant, hv);
 
     ++calls;
-    if constexpr (SaveCheckpoints) {
-        const mx::Shape cp_conv_shape{lanes, steps - 1, gdn::tail, c};
-        const mx::Shape cp_state_shape{lanes, steps - 1, hv, gdn::dim, gdn::dim};
+    if constexpr (SaveReplay) {
+        const mx::Shape k_shape{lanes, steps - 1, gdn::key_heads, gdn::dim};
+        const mx::Shape gd_shape{lanes, steps - 1, hv, gdn::dim + 1};
         auto outs = kernel(inputs,
-                           {conv_shape, state_shape, out_shape, cp_conv_shape, cp_state_shape},
+                           {conv_shape, state_shape, out_shape, k_shape, gd_shape},
                            {dtype, mx::float32, dtype, dtype, mx::float32},
                            grid, group, tmpl, std::nullopt, false, stream);
+        ReplayRecord rec{std::move(outs[3]), std::move(outs[4])};
         return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2]),
-                std::move(outs[3]), std::move(outs[4])};
+                std::move(rec), n_st, n_conv, n_qkv, steps, stream};
     } else {
         auto outs = kernel(inputs,
                            {conv_shape, state_shape, out_shape},
                            {dtype, mx::float32, dtype},
                            grid, group, tmpl, std::nullopt, false, stream);
         return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2]),
-                std::nullopt, std::nullopt};
+                std::nullopt, std::nullopt, std::nullopt, std::nullopt, steps, stream};
     }
 }
 
@@ -493,9 +622,10 @@ inline Result dispatch(const Array& qkv, const Array& z, const Array& b, const A
 //   z:           [lanes * steps, HV * DV]
 //   b, a:        [lanes * steps, HV]
 //   conv_states: [lanes, 3, C] or [lanes * 3, C]
-//   states:      [lanes, HV, DV, DK] (FP32)
-// When `save_checkpoints && steps > 1`, steps `0 .. steps - 2` are written out-of-band to
-// `conv_checkpoints` and `state_checkpoints` without re-reading them from DRAM.
+//   states:      [lanes, HV, DV, DK] (FP32, read-only)
+// When `save_checkpoints && steps > 1`, steps `0 .. steps - 2` record compact `(gt, k, delta)`
+// replay vectors instead of full FP32 state checkpoints, and `rs_replay` reconstructs any
+// rejected rollback point on demand.
 template <bool DenseVariant = false>
 inline Result decode(const Array& qkv, const Array& z, const Array& b, const Array& a,
                      const Array& conv_states, const Array& conv_weight,
@@ -556,28 +686,42 @@ struct SplitResult {
     std::vector<Array> conv_out;             // lanes x [tail, channels]
     std::vector<Array> state_out;            // lanes x [1, hv, dim, dim]
     Array out;                               // [lanes * steps, hv * dim]
-    std::optional<Array> conv_checkpoints;   // [lanes, steps - 1, tail, channels]
-    std::optional<Array> state_checkpoints;  // [lanes, steps - 1, hv, dim, dim]
+    std::optional<ReplayRecord> replay;      // [lanes, steps - 1, ...]
+    std::vector<Array> state_in;             // lanes x [1, hv, dim, dim] when replay is captured
+    std::vector<Array> conv_in;              // lanes x [tail, channels] when replay is captured
+    std::optional<Array> qkv_in;             // [lanes * steps, channels] when replay is captured
+    int steps = 1;
+    mx::StreamOrDevice stream = {};
 
     Array lane_conv_checkpoint(int lane, int step) const {
-        if (!conv_checkpoints) {
+        if (!replay || !qkv_in) {
             throw std::logic_error("conv_checkpoints were not requested");
         }
-        const int c = conv_checkpoints->shape(3);
-        return mx::reshape(
-            mx::slice(*conv_checkpoints, {lane, step, 0, 0}, {lane + 1, step + 1, gdn::tail, c}),
-            {gdn::tail, c});
+        if (step < 0 || step >= steps - 1) {
+            throw std::out_of_range("conv checkpoint step out of range");
+        }
+        const int c = conv_out.front().shape(1);
+        auto q_lane = mx::slice(*qkv_in, {lane * steps, 0}, {(lane + 1) * steps, c});
+        return detail::conv_tail_at(conv_in.at(static_cast<size_t>(lane)), q_lane, step);
     }
 
     Array lane_state_checkpoint(int lane, int step) const {
-        if (!state_checkpoints) {
+        if (!replay) {
             throw std::logic_error("state_checkpoints were not requested");
         }
-        const int hv = state_checkpoints->shape(2);
-        return mx::reshape(
-            mx::slice(*state_checkpoints, {lane, step, 0, 0, 0},
-                      {lane + 1, step + 1, hv, gdn::dim, gdn::dim}),
-            {1, hv, gdn::dim, gdn::dim});
+        if (step < 0 || step >= steps - 1) {
+            throw std::out_of_range("state checkpoint step out of range");
+        }
+        const auto idx = static_cast<size_t>(lane);
+        return rs_replay(state_in.at(idx), *replay, lane, step + 1, state_out.at(idx), steps, stream);
+    }
+
+    Array replay_state(int lane, int accept_steps) const {
+        if (!replay) {
+            throw std::logic_error("replay was not requested");
+        }
+        const auto idx = static_cast<size_t>(lane);
+        return rs_replay(state_in.at(idx), *replay, lane, accept_steps, state_out.at(idx), steps, stream);
     }
 };
 
@@ -592,7 +736,7 @@ inline std::string split_select(const std::string& type, const std::string& name
     return "    " + type + " " + name + " = " + expr + ";\n";
 }
 
-template <bool DenseVariant, bool SaveCheckpoints>
+template <bool DenseVariant, bool SaveReplay>
 inline const mx::fast::CustomKernelFunction& split_kernel(int lanes) {
     static const auto kernels = [] {
         std::vector<mx::fast::CustomKernelFunction> result;
@@ -618,13 +762,13 @@ inline const mx::fast::CustomKernelFunction& split_kernel(int lanes) {
                 outputs.push_back("state_out" + std::to_string(i));
             }
             outputs.push_back("out");
-            if (SaveCheckpoints) {
-                outputs.push_back("conv_checkpoints_out");
-                outputs.push_back("checkpoints_out");
+            if (SaveReplay) {
+                outputs.push_back("replay_k");
+                outputs.push_back("replay_gd");
             }
             std::string source = "#define VF_GDN_MULTISTEP_SPLIT 1\n";
-            if (SaveCheckpoints) {
-                source += "#define VF_GDN_MULTISTEP_CHECKPOINTS 1\n";
+            if (SaveReplay) {
+                source += "#define VF_GDN_MULTISTEP_REPLAY 1\n";
             }
             source += "    const uint vf_split_lane = threadgroup_position_in_grid.z / uint(HV);\n";
             source += split_select("const device T*", "conv_state", n);
@@ -633,7 +777,7 @@ inline const mx::fast::CustomKernelFunction& split_kernel(int lanes) {
             source += split_select("device float*", "state_out", n);
             source += metal::decode;
             std::string name = std::string("vesperforge_gdn_decode_multistep_split") +
-                std::to_string(n) + (SaveCheckpoints ? "_cp" : "") + (DenseVariant ? "_dense" : "");
+                std::to_string(n) + (SaveReplay ? "_replay" : "") + (DenseVariant ? "_dense" : "");
             result.push_back(vf::metal_kernel(name, inputs, outputs, source,
                                                     gdn::metal::decode_header));
         }
@@ -642,24 +786,34 @@ inline const mx::fast::CustomKernelFunction& split_kernel(int lanes) {
     return kernels.at(lanes - 1);
 }
 
-template <bool DenseVariant, bool SaveCheckpoints>
+template <bool DenseVariant, bool SaveReplay>
 inline SplitResult dispatch_split(const Array& qkv, const Array& z, const Array& b, const Array& a,
                                   std::span<const Array> conv_states, const Array& conv_weight,
                                   const Array& rate_log, const Array& step_bias,
                                   std::span<const Array> states, const Array& norm,
                                   float eps, int steps, mx::StreamOrDevice stream) {
     const int lanes = static_cast<int>(states.size());
-    const auto& kernel = split_kernel<DenseVariant, SaveCheckpoints>(lanes);
+    const auto& kernel = split_kernel<DenseVariant, SaveReplay>(lanes);
     const int hv = states.front().shape(1);
     const int c = gdn::channels_for(hv);
     const auto dtype = qkv.dtype();
     const float scale = 1.0f / std::sqrt(gdn::dim);
     const int rows = lanes * steps;
-    std::vector<Array> inputs{normalize(qkv, {rows, c}, stream),
+    const auto n_qkv = normalize(qkv, {rows, c}, stream);
+    std::vector<Array> inputs{n_qkv,
                               normalize(z, {rows, hv * gdn::dim}, stream),
                               normalize(b, {rows, hv}, stream), normalize(a, {rows, hv}, stream)};
+    std::vector<Array> conv_in_norm, state_in_norm;
+    if constexpr (SaveReplay) {
+        conv_in_norm.reserve(lanes);
+        state_in_norm.reserve(lanes);
+    }
     for (const auto& conv : conv_states) {
-        inputs.push_back(normalize(conv, {gdn::tail, c}, stream));
+        auto nc = normalize(conv, {gdn::tail, c}, stream);
+        if constexpr (SaveReplay) {
+            conv_in_norm.push_back(nc);
+        }
+        inputs.push_back(std::move(nc));
     }
     inputs.push_back(ensure_contiguous(conv_weight, stream));
     inputs.push_back(Array(DenseVariant ? scale * scale : scale, dtype));
@@ -667,7 +821,11 @@ inline SplitResult dispatch_split(const Array& qkv, const Array& z, const Array&
     inputs.push_back(ensure_contiguous(rate_log, stream));
     inputs.push_back(ensure_contiguous(step_bias, stream));
     for (const auto& state : states) {
-        inputs.push_back(normalize(state, gdn::recurrent_shape(hv), stream));
+        auto ns = normalize(state, gdn::recurrent_shape(hv), stream);
+        if constexpr (SaveReplay) {
+            state_in_norm.push_back(ns);
+        }
+        inputs.push_back(std::move(ns));
     }
     inputs.push_back(ensure_contiguous(norm, stream));
     inputs.push_back(Array(eps));
@@ -681,10 +839,10 @@ inline SplitResult dispatch_split(const Array& qkv, const Array& z, const Array&
     }
     shapes.push_back({rows, hv * gdn::dim});
     dtypes.push_back(dtype);
-    if constexpr (SaveCheckpoints) {
-        shapes.push_back({lanes, steps - 1, gdn::tail, c});
+    if constexpr (SaveReplay) {
+        shapes.push_back({lanes, steps - 1, gdn::key_heads, gdn::dim});
         dtypes.push_back(dtype);
-        shapes.push_back({lanes, steps - 1, hv, gdn::dim, gdn::dim});
+        shapes.push_back({lanes, steps - 1, hv, gdn::dim + 1});
         dtypes.push_back(mx::float32);
     }
     ++calls;
@@ -693,10 +851,12 @@ inline SplitResult dispatch_split(const Array& qkv, const Array& z, const Array&
                        false, stream);
     SplitResult result{{outs.begin(), outs.begin() + lanes},
                        {outs.begin() + lanes, outs.begin() + 2 * lanes},
-                       outs[2 * lanes], std::nullopt, std::nullopt};
-    if constexpr (SaveCheckpoints) {
-        result.conv_checkpoints = outs[2 * lanes + 1];
-        result.state_checkpoints = outs[2 * lanes + 2];
+                       outs[2 * lanes], std::nullopt, {}, {}, std::nullopt, steps, stream};
+    if constexpr (SaveReplay) {
+        result.replay = ReplayRecord{outs[2 * lanes + 1], outs[2 * lanes + 2]};
+        result.state_in = std::move(state_in_norm);
+        result.conv_in = std::move(conv_in_norm);
+        result.qkv_in = n_qkv;
     }
     return result;
 }
@@ -759,9 +919,8 @@ inline SplitResult decode_split(const Array& qkv, const Array& z, const Array& b
                               states, norm, eps, steps, save_checkpoints, stream);
 }
 
-// Pre-compiles both the checkpointed (steps >= 2) and non-checkpointed (steps >= 1) Metal
-// pipelines for `(hv, dense_variant, rate_dtype, dtype)` so runtime `lanes` / `steps`
-// changes incur zero Metal JIT compilation.
+// Pre-compiles the non-replay, replay-recording, and rs_replay Metal pipelines for
+// `(hv, dense_variant, rate_dtype, dtype)` so runtime changes incur zero Metal JIT compilation.
 inline void prewarm(int hv, bool dense_variant,
                     mx::Dtype rate_dtype = mx::float32,
                     mx::Dtype dtype = mx::bfloat16,
@@ -773,6 +932,7 @@ inline void prewarm(int hv, bool dense_variant,
         return;
     }
     const uint64_t saved_calls = calls;
+    const uint64_t saved_replay_calls = replay_calls;
     const int c = gdn::channels_for(hv);
     auto conv_states = mx::zeros({1, gdn::tail, c}, dtype, stream);
     auto conv_weight = mx::zeros({c, gdn::conv_width, 1}, dtype, stream);
@@ -797,7 +957,7 @@ inline void prewarm(int hv, bool dense_variant,
 
     std::vector<Array> to_eval{r1.conv_out, r1.state_out, r1.out,
                                r2.conv_out, r2.state_out, r2.out};
-    // Split-lane pipelines for 2..4 sessions, with and without checkpoints.
+    // Split-lane pipelines for 2..4 sessions, with and without replay records.
     const auto conv_tail = mx::zeros({gdn::tail, c}, dtype, stream);
     const auto state_one = mx::zeros(gdn::recurrent_shape(hv), mx::float32, stream);
     for (int lanes = 2; lanes <= max_split_lanes; ++lanes) {
@@ -813,20 +973,20 @@ inline void prewarm(int hv, bool dense_variant,
             to_eval.push_back(split.out);
             to_eval.insert(to_eval.end(), split.state_out.begin(), split.state_out.end());
             to_eval.insert(to_eval.end(), split.conv_out.begin(), split.conv_out.end());
-            if (split.state_checkpoints) {
-                to_eval.push_back(*split.state_checkpoints);
-                to_eval.push_back(*split.conv_checkpoints);
+            if (split.replay) {
+                to_eval.push_back(split.replay->k);
+                to_eval.push_back(split.replay->gd);
             }
         }
     }
-    if (r2.conv_checkpoints) {
-        to_eval.push_back(*r2.conv_checkpoints);
-    }
-    if (r2.state_checkpoints) {
-        to_eval.push_back(*r2.state_checkpoints);
+    if (r2.replay) {
+        to_eval.push_back(r2.replay->k);
+        to_eval.push_back(r2.replay->gd);
+        to_eval.push_back(r2.lane_state_checkpoint(0, 0));
     }
     mx::eval(std::move(to_eval));
     calls = saved_calls;
+    replay_calls = saved_replay_calls;
 }
 
 inline void prewarm_defaults(mx::StreamOrDevice stream = {}) {

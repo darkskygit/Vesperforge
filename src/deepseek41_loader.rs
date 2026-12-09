@@ -151,8 +151,33 @@ pub struct DeepSeek41Config {
     pub compress_ratios: Vec<usize>,
     pub max_position_embeddings: usize,
     pub num_hidden_layers: usize,
+    #[serde(default)]
+    pub num_nextn_predict_layers: Option<usize>,
+    #[serde(default)]
+    pub dspark_block_size: Option<usize>,
+    #[serde(default)]
+    pub dspark_noise_token_id: Option<u32>,
+    #[serde(default)]
+    pub dspark_target_layer_ids: Option<Vec<usize>>,
+    #[serde(default)]
+    pub dspark_markov_rank: Option<usize>,
+    #[serde(default)]
+    pub dspark_n_routed_experts: Option<usize>,
+    #[serde(default)]
+    pub dspark_num_experts_per_tok: Option<usize>,
     #[serde(flatten)]
     declared: DeepSeek41DeclaredGeometry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeepSeek41DsparkConfig {
+    pub num_stages: usize,
+    pub block_size: usize,
+    pub noise_token_id: u32,
+    pub target_layer_ids: Vec<usize>,
+    pub markov_rank: usize,
+    pub n_routed_experts: usize,
+    pub num_experts_per_tok: usize,
 }
 
 impl DeepSeek41Config {
@@ -210,6 +235,36 @@ impl DeepSeek41Config {
     }
     pub(crate) fn geometry(&self) -> Result<&'static DeepSeek41Geometry, String> {
         DeepSeek41Geometry::for_layers(self.num_hidden_layers)
+    }
+
+    pub fn dspark_config(&self) -> Option<DeepSeek41DsparkConfig> {
+        let num_stages = self.num_nextn_predict_layers.filter(|&n| n > 0)?;
+        let target_layer_ids = self.dspark_target_layer_ids.clone().filter(|v| !v.is_empty())?;
+        let block_size = self.dspark_block_size.unwrap_or(5);
+        let noise_token_id = self.dspark_noise_token_id?;
+        let markov_rank = self.dspark_markov_rank.unwrap_or(256);
+        let n_routed_experts = self.dspark_n_routed_experts.unwrap_or(128);
+        let num_experts_per_tok = self.dspark_num_experts_per_tok.unwrap_or(3);
+        if block_size == 0
+            || usize::try_from(noise_token_id).ok().is_none_or(|id| id >= self.vocab_size)
+            || markov_rank == 0
+            || n_routed_experts == 0
+            || num_experts_per_tok == 0
+            || num_experts_per_tok > n_routed_experts
+            || target_layer_ids.iter().any(|&l| l >= self.num_hidden_layers)
+            || target_layer_ids.windows(2).any(|w| w[1] <= w[0])
+        {
+            return None;
+        }
+        Some(DeepSeek41DsparkConfig {
+            num_stages,
+            block_size,
+            noise_token_id,
+            target_layer_ids,
+            markov_rank,
+            n_routed_experts,
+            num_experts_per_tok,
+        })
     }
 
     fn validate_declared_dimensions(&self, geometry: &DeepSeek41Geometry, required: bool) -> Result<(), String> {
@@ -616,6 +671,43 @@ impl DeepSeek41Manifest {
     /// Main model tensors keyed by their name within the language model.
     pub fn tensors(&self) -> &BTreeMap<String, DeepSeek41Tensor> {
         &self.tensors
+    }
+
+    /// Whether the inspected manifest includes checkpoint-local DSpark draft weights.
+    pub fn has_dspark_weights(&self) -> bool {
+        self.tensors.contains_key("mtp.0.main_proj.weight")
+    }
+
+    /// Total payload bytes of loaded `mtp.*` tensors.
+    pub fn mtp_bytes(&self) -> u64 {
+        self.tensors
+            .iter()
+            .filter(|(k, _)| k.starts_with("mtp."))
+            .map(|(_, t)| t.bytes())
+            .sum()
+    }
+
+    /// Total payload bytes of trunk tensors excluding `mtp.*`.
+    pub fn trunk_bytes(&self) -> u64 {
+        self.base_bytes.saturating_sub(self.mtp_bytes())
+    }
+
+    /// Drop `mtp.*` tensors from the in-memory manifest without re-opening shards.
+    pub fn drop_mtp(&mut self) {
+        let mut removed = 0u64;
+        self.tensors.retain(|k, t| {
+            if k.starts_with("mtp.") {
+                removed = removed.saturating_add(t.bytes());
+                false
+            } else {
+                true
+            }
+        });
+        if removed == 0 {
+            return;
+        }
+        self.base_bytes = self.base_bytes.saturating_sub(removed);
+        self.quant.retain(|k, _| !k.starts_with("mtp."));
     }
 
     /// Layouts for tensors already packed in the checkpoint.

@@ -489,7 +489,7 @@ impl Device for Mock {
     }
 
     fn copy_step(&mut self, slot: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
-        let mut tokens = [0; 5];
+        let mut tokens = [0; 6];
         tokens[0] = self.lane(slot).token();
         self.check(slot);
         Ok(CopyStep { tokens, count: 1 })

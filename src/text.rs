@@ -304,10 +304,10 @@ pub struct MtpStats {
     pub norm_repairs: u64,
 }
 
-/// Output of one lossless unanchored n-gram copy-draft verification step.
+/// Output of one lossless speculative verification step (copy or DSpark).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CopyStep {
-    pub tokens: [u32; 5],
+    pub tokens: [u32; 6],
     pub count: usize,
 }
 
@@ -324,6 +324,16 @@ pub struct DeepSeekCopyStats {
     pub draft_tokens: u64,
     pub accepted: u64,
     pub committed: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct DeepSeekDsparkStats {
+    pub steps: u64,
+    pub draft_tokens: u64,
+    pub accepted: u64,
+    pub committed: u64,
+    pub copy_short_circuits: u64,
+    pub dspark_loaded: bool,
 }
 
 #[repr(C)]
@@ -1150,7 +1160,8 @@ impl TextModel {
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        let pinned = DeepSeek41Manifest::inspect_pinned(path, false)
+        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
+        let pinned = DeepSeek41Manifest::inspect_pinned(path, true)
             .map_err(|err| file_error(path, err))?;
         let root = pinned.root;
         let mut manifest = pinned.manifest;
@@ -1158,6 +1169,26 @@ impl TextModel {
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;
         let shard_names = pinned.names;
+        let dspark_cfg = if want_dspark && manifest.has_dspark_weights() {
+            let cfg_opt = manifest.config.dspark_config();
+            let admitted = cfg_opt.is_some()
+                && match crate::bench_memory::wired_limits() {
+                    Some(limits) => crate::load_policy::deepseek41_dspark_can_admit(
+                        &manifest, limits, streams,
+                    ),
+                    None => true,
+                };
+            if admitted {
+                cfg_opt
+            } else {
+                // Zero-swap auto-degradation: drop mtp.* tensors before wired check and loading.
+                manifest.drop_mtp();
+                None
+            }
+        } else {
+            manifest.drop_mtp();
+            None
+        };
 
         after_inspect().map_err(|err| file_error(path, err))?;
 
@@ -1207,6 +1238,24 @@ impl TextModel {
             vf_dsv41_model_new(native_context, ratios.as_ptr(), ratios.len(), cone,
                                crate::deepseek41_engram::IMAGE_ID as i32, &mut native, err, cap)
         })?;
+        if let Some(dspark) = &dspark_cfg {
+            let target_ids: Vec<i32> = dspark.target_layer_ids.iter().map(|&l| l as i32).collect();
+            native_call(|err, cap| unsafe {
+                vf_dsv41_set_dspark(
+                    native,
+                    dspark.num_stages as i32,
+                    dspark.block_size as i32,
+                    dspark.noise_token_id as i32,
+                    target_ids.as_ptr(),
+                    target_ids.len(),
+                    dspark.markov_rank as i32,
+                    dspark.n_routed_experts as i32,
+                    dspark.num_experts_per_tok as i32,
+                    err,
+                    cap,
+                )
+            })?;
+        }
         let mut model = Self {
             native: NonNull::new(native).expect("successful DeepSeek model creation"),
             routing: KernelRouting::from_env(),
@@ -1228,6 +1277,8 @@ impl TextModel {
             last_kv_probe_bucket: AtomicU64::new(0),
             glm_prefill_width: None,
             streams,
+            // TextModel::mtp is reserved for Qwen/Flash/GLM vf_text_mtp_* hooks.
+            // DeepSeek DSpark runs through vf_dsv41_copy_step instead.
             mtp: false,
             source_weight_fingerprint: Some(source),
             source: None,
@@ -3379,6 +3430,43 @@ impl TextSession<'_> {
         let (positions, next_position, spans) =
             prompt_positions(token_ids.len(), vision, self.model.spatial_merge_size)?;
 
+        if self.model.kind == ModelKind::DeepSeek41
+            && vision.is_empty()
+            && token_ids.len() > DEEPSEEK_PREFILL_CHUNK
+        {
+            self.start_text_prefill(token_ids.to_vec())?;
+            loop {
+                let more_than_one = self.pending_prefill.as_ref().is_some_and(|p| {
+                    p.cursor + p.deepseek_chunk(p.cursor).len() < p.tokens.len()
+                });
+                if !more_than_one {
+                    break;
+                }
+                self.model.prefill_cohort_lanes(&mut [self])?;
+                let done = self.pending_prefill.as_ref().map_or(token_ids.len(), |p| p.cursor);
+                progress(done);
+            }
+            let start = self.pending_prefill.take().map_or(0, |p| p.cursor);
+            let mut output = self.output();
+            self.model.maybe_evict_resident_tables(false, token_ids.len())?;
+            let mode = self.prefill_schedule().forward_mode(token_ids.len(), false);
+            if let Err(err) = self.forward(
+                &token_ids[start..],
+                &positions[start..],
+                &[],
+                mode,
+                Readout::Logits(&mut output),
+            ) {
+                if let Some(engram) = &self.model.deepseek_engram {
+                    engram.cancel();
+                }
+                return Err(err);
+            }
+            progress(token_ids.len());
+            self.complete_prefill(token_ids.len(), next_position);
+            return Ok(output);
+        }
+
         self.reset_prefill()?;
         let mut output = self.output();
         let schedule = self.prefill_schedule();
@@ -3686,9 +3774,9 @@ impl TextSession<'_> {
             return Err(TextError::other("deepseek_copy_step requires max_emit >= 1".into()));
         }
         self.check_ids(&[token], self.consumed)?;
-        let cap = max_emit.min(self.context_left()).min(5);
+        let cap = max_emit.min(self.context_left()).min(6);
         self.model.maybe_evict_resident_tables(false, self.consumed + cap)?;
-        let mut tokens = [0u32; 5];
+        let mut tokens = [0u32; 6];
         let mut count = 0usize;
         self.ready = false;
         native_call(|err, capacity| unsafe {
@@ -3719,6 +3807,20 @@ impl TextSession<'_> {
             draft_tokens: out[2],
             accepted: out[3],
             committed: out[4],
+        }
+    }
+
+    /// DeepSeek DSpark draft counters of this session.
+    pub fn deepseek_dspark_stats(&self) -> DeepSeekDsparkStats {
+        let mut out = [0u64; 6];
+        unsafe { vf_dsv41_dspark_stats(self.native.as_ptr(), out.as_mut_ptr()) };
+        DeepSeekDsparkStats {
+            steps: out[0],
+            draft_tokens: out[1],
+            accepted: out[2],
+            committed: out[3],
+            copy_short_circuits: out[4],
+            dspark_loaded: out[5] != 0,
         }
     }
 
@@ -4341,7 +4443,7 @@ pub fn safetensors_checkpoint_bytes(
     accepts: &dyn Fn(&str) -> bool,
 ) -> Result<u64, TextError> {
     if DeepSeek41Config::recognizes(raw) {
-        return DeepSeek41Manifest::inspect(path, false)
+        return DeepSeek41Manifest::inspect(path, crate::load_policy::deepseek41_dspark_enabled_env())
             .map(|manifest| manifest.device_projection_bytes(false, false, 0))
             .map_err(|err| file_error(path, err));
     }
@@ -4935,6 +5037,11 @@ unsafe extern "C" {
         max_context: i32, ratios: *const i32, layers: usize, cone: bool, image_token: i32,
         output: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
+    fn vf_dsv41_set_dspark(
+        model: *mut c_void, num_stages: i32, block_size: i32, noise_token_id: i32,
+        target_layer_ids: *const i32, target_layer_count: usize, markov_rank: i32,
+        n_routed_experts: i32, num_experts_per_tok: i32, error: *mut c_char, capacity: usize,
+    ) -> i32;
     fn vf_dsv41_load_shard(
         model: *mut c_void, fd: c_int, path: *const c_char, names: *const *const c_char,
         keys: *const *const c_char, count: usize, error: *mut c_char, capacity: usize,
@@ -5070,6 +5177,7 @@ unsafe extern "C" {
     ) -> i32;
     fn vf_dsv41_copy_ready(session: *const c_void) -> bool;
     fn vf_dsv41_copy_stats(session: *const c_void, out: *mut u64);
+    fn vf_dsv41_dspark_stats(session: *const c_void, out: *mut u64);
     fn vf_dsv41_copy_step(
         session: *mut c_void, token: u32, max_emit: i32, plan: u32,
         out_emitted: *mut u32, out_emitted_count: *mut usize,

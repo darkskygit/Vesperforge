@@ -43,7 +43,7 @@ int main() {
         for (const auto dtype : {mx::bfloat16, mx::float16}) {
             for (int group : {32, 64, 128}) {
                 for (int bits : {2, 3, 4, 5, 6, 8}) {
-                    for (int rows : {2, 3, 4}) {
+                    for (int rows : {2, 3, 4, 5}) {
                         if (!verify(rows, 22, 512, group, bits, dtype)) {
                             std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":%d,\"bits\":%d,\"k\":512,\"n\":22}\n",
                                         rows, group, bits);
@@ -56,7 +56,7 @@ int main() {
         }
         for (int k : {2560, 5120}) {
             for (int bits : {4, 5, 6, 8}) {
-                for (int rows : {2, 4}) {
+                for (int rows : {2, 4, 5, 6}) {
                     if (!verify(rows, 640, k, 64, bits, mx::bfloat16)) {
                         std::printf("{\"status\":\"fail\",\"width\":%d,\"group\":64,\"bits\":%d,\"k\":%d,\"n\":640}\n",
                                     rows, bits, k);

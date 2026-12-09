@@ -58,9 +58,14 @@ using namespace metal;
 //   partial_i64[tg, 0] = sum of floor(log2(|v|)) over nonzero finite elements
 //   partial_i64[tg, 1] = count of nonzero finite elements
 inline constexpr auto reduce_stats_source = R"metal(
+#ifdef VF_MOSS_SITU
+    #pragma clang fp reassociate(off)
+#endif
     const int R = params[0];
     const int C = params[1];
     const int num_tgs = params[2];
+    const auto row_stride = src_strides[0];
+    const auto col_stride = src_strides[1];
     const int tg = int(threadgroup_position_in_grid.x);
     const int tid = int(thread_position_in_threadgroup.x);
     const int lane = int(thread_index_in_simdgroup);
@@ -73,17 +78,29 @@ inline constexpr auto reduce_stats_source = R"metal(
     int64_t sg_sum_log2 = 0;
     int64_t sg_nz_count = 0;
 
-    const int vec_c = (C & 3) == 0 ? (C >> 2) : 0;
+    const int vec_c = col_stride == 1 && ((C | row_stride) & 3) == 0 ? (C >> 2) : 0;
     const int total_sgs = num_tgs * NUM_SG;
     const int global_sg = tg * NUM_SG + sg;
 
     for (int r = global_sg; r < R; r += total_sgs) {
-        const device T* row_ptr = src + int64_t(r) * C;
+        const device T* row_ptr = src + int64_t(r) * row_stride;
         float r_max = 0.0f;
         if (vec_c > 0) {
-            const device vec<T, 4>* row_v4 = reinterpret_cast<const device vec<T, 4>*>(row_ptr);
+            const device packed_vec<T, 4>* row_v4 = reinterpret_cast<const device packed_vec<T, 4>*>(row_ptr);
             for (int c4 = lane; c4 < vec_c; c4 += 32) {
-                const float4 v = float4(row_v4[c4]);
+                float4 v = float4(row_v4[c4]);
+#ifdef VF_MOSS_SITU
+                const device packed_float4* packed_gate =
+                    reinterpret_cast<const device packed_float4*>(row_ptr + C);
+                const float4 gate = float4(packed_gate[c4]);
+                const float4 tail = 1.0f / (1.0f + metal::precise::exp(metal::abs(gate)));
+                const float4 sigmoid = select(1.0f - tail, tail, gate < 0.0f);
+                const float4 bounded_gate = 4.0f * metal::precise::tanh(gate * 0.25f);
+                const float4 bounded_x = 25.0f * metal::precise::tanh(v / 25.0f);
+                v = (bounded_gate * sigmoid) * bounded_x;
+                device packed_float4* dst = reinterpret_cast<device packed_float4*>(activated);
+                dst[int64_t(r) * vec_c + c4] = packed_float4(v);
+#endif
                 vf_moss_accum_val(v.x, r_max, sg_nf, sg_sum_log2, sg_nz_count);
                 vf_moss_accum_val(v.y, r_max, sg_nf, sg_sum_log2, sg_nz_count);
                 vf_moss_accum_val(v.z, r_max, sg_nf, sg_sum_log2, sg_nz_count);
@@ -91,7 +108,7 @@ inline constexpr auto reduce_stats_source = R"metal(
             }
         } else {
             for (int c = lane; c < C; c += 32) {
-                vf_moss_accum_val(float(row_ptr[c]), r_max, sg_nf, sg_sum_log2, sg_nz_count);
+                vf_moss_accum_val(float(row_ptr[c * col_stride]), r_max, sg_nf, sg_sum_log2, sg_nz_count);
             }
         }
         r_max = simd_max(r_max);
@@ -151,7 +168,8 @@ inline constexpr auto finalize_meta_source = R"metal(
     uint nf = 0u;
     int64_t sum_log2 = 0;
     int64_t total_nz = 0;
-    for (int tg = 0; tg < num_tgs; ++tg) {
+    const uint lane = thread_index_in_simdgroup;
+    for (int tg = int(lane); tg < num_tgs; tg += 32) {
         const float a = as_type<float>(partial_scalars[tg * 3 + 0]);
         const float mr = as_type<float>(partial_scalars[tg * 3 + 1]);
         nf |= partial_scalars[tg * 3 + 2];
@@ -161,6 +179,21 @@ inline constexpr auto finalize_meta_source = R"metal(
         }
         sum_log2 += partial_i64[tg * 2 + 0];
         total_nz += partial_i64[tg * 2 + 1];
+    }
+    amax = simd_max(amax);
+    min_row = simd_min(min_row);
+    nf = simd_max(nf);
+    threadgroup int64_t logs[32];
+    threadgroup int64_t counts[32];
+    logs[lane] = sum_log2;
+    counts[lane] = total_nz;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane != 0u) {
+        return;
+    }
+    for (uint i = 1; i < 32u; ++i) {
+        sum_log2 += logs[i];
+        total_nz += counts[i];
     }
     if (nf != 0u || !isfinite(amax)) {
         meta[0] = 0;
@@ -262,11 +295,14 @@ inline constexpr auto balance_qk_source = R"metal(
     meta_qk[2] = 1;
 )metal";
 
-// Fused prescale for Q, K, V [N, H*D] (when total % 4 == 0) in 1 dispatch.
+// Fused prescale for Q, K, V [N, H*D] (when width % 4 == 0) in 1 2D dispatch with no division.
 inline constexpr auto sdpa_prescale_qkv_vec4_source = R"metal(
-    const int n4 = params[0];
-    const int idx = int(thread_position_in_grid.x);
-    if (idx >= n4) return;
+    const int row_width4 = params[0];
+    const int rows = params[1];
+    const int col4 = int(thread_position_in_grid.x);
+    const int row = int(thread_position_in_grid.y);
+    if (col4 >= row_width4 || row >= rows) return;
+    const int64_t idx = int64_t(row) * row_width4 + col4;
     device half4* q16_4 = reinterpret_cast<device half4*>(q16);
     device half4* k16_4 = reinterpret_cast<device half4*>(k16);
     device half4* v16_4 = reinterpret_cast<device half4*>(v16);
@@ -276,15 +312,21 @@ inline constexpr auto sdpa_prescale_qkv_vec4_source = R"metal(
         v16_4[idx] = half4(0.0h);
         return;
     }
-    const device float4* q32_4 = reinterpret_cast<const device float4*>(q32);
-    const device float4* k32_4 = reinterpret_cast<const device float4*>(k32);
-    const device float4* v32_4 = reinterpret_cast<const device float4*>(v32);
+    const device packed_float4* q32_4 = reinterpret_cast<const device packed_float4*>(q32);
+    const device packed_float4* k32_4 = reinterpret_cast<const device packed_float4*>(k32);
+    const auto v_row_stride = v32_strides[0];
+    const auto v_col_stride = v32_strides[1];
+    const int64_t v_idx = int64_t(row) * v_row_stride + int64_t(col4) * 4 * v_col_stride;
+    const float4 v_value = v_col_stride == 1
+        ? float4(*(const device packed_float4*)(v32 + v_idx))
+        : float4(v32[v_idx], v32[v_idx + v_col_stride],
+                 v32[v_idx + 2 * v_col_stride], v32[v_idx + 3 * v_col_stride]);
     const float sq = metal::ldexp(1.0f, -meta_qk[0]);
     const float sk = metal::ldexp(1.0f, -meta_qk[1]);
     const float sv = metal::ldexp(1.0f, -meta_v[0]);
-    q16_4[idx] = half4(q32_4[idx] * sq);
-    k16_4[idx] = half4(k32_4[idx] * sk);
-    v16_4[idx] = half4(v32_4[idx] * sv);
+    q16_4[idx] = half4(float4(q32_4[idx]) * sq);
+    k16_4[idx] = half4(float4(k32_4[idx]) * sk);
+    v16_4[idx] = half4(v_value * sv);
 )metal";
 
 // Fused transpose [1, H, N, D] -> [N, H*D] + FP16->FP32 + 2^(meta_v[0]) post-scaling.
@@ -452,6 +494,126 @@ inline constexpr auto nax_fp16_matmul_source = R"metal(
     }
 )metal";
 
+inline constexpr auto nax_fp16_matmul_sg4_source = R"metal(
+    using extents_t = metal::dextents<int32_t, 2>;
+    using strides_t = metal::array<int32_t, 2>;
+    using f16_tensor_t = metal::tensor<device half, extents_t, metal::tensor_inline>;
+    using f32_tensor_t = metal::tensor<device float, extents_t, metal::tensor_inline>;
+
+    constexpr int BM = 128;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    const int M = params[0];
+    const int N = params[1];
+    const int K = params[2];
+    const int swizzle_log = params[5];
+    const int tile_m = (int(threadgroup_position_in_grid.y) << swizzle_log)
+        + (int(threadgroup_position_in_grid.x) & ((1 << swizzle_log) - 1));
+    const int tile_n = int(threadgroup_position_in_grid.x) >> swizzle_log;
+    if (tile_m >= params[3] || tile_n >= params[4]) {
+        return;
+    }
+
+    const int m0 = tile_m * BM;
+    const int n0 = tile_n * BN;
+    const int exp_sum = meta_x[0] + meta_w[0];
+    if (!meta_x[1] || !meta_w[1] || exp_sum < -120 || exp_sum > 120) {
+        const int lane = int(thread_index_in_simdgroup);
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const float w_unscale = W_PRESCALED ? metal::ldexp(1.0f, meta_w[0]) : 1.0f;
+        for (int m = m0 + sg; m < min(m0 + BM, M); m += 4) {
+            const device auto* xr = x_orig + int64_t(m) * K;
+            for (int n = n0; n < min(n0 + BN, N); ++n) {
+                const device auto* wr = w_src + int64_t(n) * K;
+                float acc = 0.0f;
+                for (int k = lane; k < K; k += 32) {
+                    const float wv = W_PRESCALED ? float(wr[k]) * w_unscale : float(wr[k]);
+                    acc += float(xr[k]) * wv;
+                }
+                acc = simd_sum(acc);
+                if (lane == 0) {
+                    out[int64_t(m) * N + n] = acc;
+                }
+            }
+        }
+        return;
+    }
+
+    const int m_load = min(m0, M - BM);
+    const int n_load = min(n0, N - BN);
+    f16_tensor_t tA((device half*)a, extents_t(K, M), strides_t{1, K});
+    f16_tensor_t tB((device half*)b, extents_t(K, N), strides_t{1, K});
+    auto a_tile = [&](int k) { return tA.template slice<BK, BM>(k, m_load); };
+    auto b_tile = [&](int k) { return tB.template slice<BK, BN>(k, n_load); };
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroups<4>> op;
+    auto acc = op.template get_destination_cooperative_tensor<
+        decltype(a_tile(0)), decltype(b_tile(0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        acc[i] = 0.0f;
+    }
+    for (int k = 0; k < K; k += BK) {
+        auto a_block = a_tile(k);
+        auto b_block = b_tile(k);
+        op.run(a_block, b_block, acc);
+    }
+
+    const float scale = metal::ldexp(1.0f, exp_sum);
+    if (m_load == m0 && n_load == n0) {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            acc[i] *= scale;
+        }
+        f32_tensor_t tD(out, extents_t(N, M), strides_t{1, N});
+        auto d_tile = tD.template slice<BN, BM>(n0, m0);
+        acc.store(d_tile);
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+            if (acc.is_valid_element(i)) {
+                const auto idx = acc.get_multidimensional_index(i);
+                const int m = m_load + int(idx[1]);
+                const int n = n_load + int(idx[0]);
+                if (m >= m0 && n >= n0) {
+                    out[int64_t(m) * N + n] = acc[i] * scale;
+                }
+            }
+        }
+    }
+)metal";
+
+inline bool use_cooperative_tile(int rows, int cols, int inner) {
+    if (rows < 128 || cols < 64 || inner % 64 != 0 || !mx::metal::is_nax_available()) {
+        return false;
+    }
+    // Select the 64x64 control with VESPERFORGE_MOSS_FP16_TILE=64.
+    const char* override = std::getenv("VESPERFORGE_MOSS_FP16_TILE");
+    if (override && std::string_view(override) == "64") {
+        return false;
+    }
+    static const int cores = [] {
+        int count = 0;
+        if (auto* pipe = popen("/usr/sbin/ioreg -r -c AGXAccelerator -d 1", "r")) {
+            constexpr std::string_view key = "\"gpu-core-count\" = ";
+            char line[4096];
+            while (std::fgets(line, sizeof(line), pipe)) {
+                const auto offset = std::string_view(line).find(key);
+                if (offset != std::string_view::npos) {
+                    count = std::atoi(line + offset + key.size());
+                    break;
+                }
+            }
+            pclose(pipe);
+        }
+        return count;
+    }();
+    return cores > 0 && cores < 64;
+}
+
 inline constexpr auto proj_status_source = R"metal(
     const int exp_sum = meta_x[0] + meta_w[0];
     const bool ok = (meta_x[1] != 0) && (meta_w[1] != 0) && (exp_sum >= -120) && (exp_sum <= 120);
@@ -465,6 +627,29 @@ struct PrescaledTensor {
 
 inline Array ensure_row_contiguous(const Array& arr, mx::StreamOrDevice stream) {
     return arr.flags().row_contiguous ? arr : mx::contiguous(arr, false, stream);
+}
+
+inline Array finalize_prescale_meta(const Array& scalars, const Array& exponents, int num_tgs,
+                                    mx::StreamOrDevice stream = {}) {
+    static const auto k_finalize = vf::metal_kernel(
+        "vf_moss_fp16_finalize_v2",
+        {"partial_scalars", "partial_i64", "params"},
+        {"meta"},
+        finalize_meta_source,
+        scalar_kernel_header,
+        true);
+
+    const Array f_params({num_tgs}, mx::int32);
+    return k_finalize(
+        {scalars, exponents, f_params},
+        {{4}},
+        {mx::int32},
+        {32, 1, 1},
+        {32, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        stream)[0];
 }
 
 inline Array compute_prescale_meta(const Array& src_rc, mx::StreamOrDevice stream = {}) {
@@ -485,15 +670,7 @@ inline Array compute_prescale_meta(const Array& src_rc, mx::StreamOrDevice strea
         {"partial_scalars", "partial_i64"},
         reduce_stats_source,
         scalar_kernel_header,
-        true);
-    static const auto k_finalize = vf::metal_kernel(
-        "vf_moss_fp16_finalize_v2",
-        {"partial_scalars", "partial_i64", "params"},
-        {"meta"},
-        finalize_meta_source,
-        scalar_kernel_header,
-        true);
-
+        false);
     const Array r_params({R, C, num_tgs}, mx::int32);
     auto partials = k_reduce(
         {src_rc, r_params},
@@ -505,17 +682,7 @@ inline Array compute_prescale_meta(const Array& src_rc, mx::StreamOrDevice strea
         std::nullopt,
         false,
         stream);
-    const Array f_params({num_tgs}, mx::int32);
-    return k_finalize(
-        {partials[0], partials[1], f_params},
-        {{4}},
-        {mx::int32},
-        {1, 1, 1},
-        {1, 1, 1},
-        {},
-        std::nullopt,
-        false,
-        stream)[0];
+    return finalize_prescale_meta(partials[0], partials[1], num_tgs, stream);
 }
 
 inline Array apply_prescale_with_meta(const Array& src_rc, const Array& meta,
@@ -583,6 +750,41 @@ inline PrescaledTensor prescale_2d(const Array& src, mx::StreamOrDevice stream =
     return {std::move(fp16), std::move(meta)};
 }
 
+struct PrescaledActivation {
+    Array original;
+    PrescaledTensor scaled;
+};
+
+inline PrescaledActivation prescale_packed_situ(const Array& packed, mx::StreamOrDevice stream = {}) {
+    if (packed.ndim() != 2 || packed.dtype() != mx::float32 || (packed.shape(1) & 7) != 0) {
+        throw std::invalid_argument("prescale_packed_situ expects 2D FP32 packed [rows, 2*width] with width % 4 == 0");
+    }
+    const int rows = packed.shape(0);
+    const int width = packed.shape(1) / 2;
+    const int num_tgs = std::min(128, std::max(1, (rows + 7) / 8));
+    constexpr int block = 256;
+    static const auto kernel = vf::metal_kernel(
+        "vf_moss_situ_reduce_fp16_stats",
+        {"src", "params"},
+        {"partial_scalars", "partial_i64", "activated"},
+        reduce_stats_source,
+        std::string(scalar_kernel_header) + "\n#define VF_MOSS_SITU 1\n",
+        true);
+    auto out = kernel(
+        {packed, Array({rows, width, num_tgs}, mx::int32)},
+        {{num_tgs, 3}, {num_tgs, 2}, {rows, width}},
+        {mx::uint32, mx::int64, mx::float32},
+        {num_tgs * block, 1, 1},
+        {block, 1, 1},
+        {{"T", mx::float32}},
+        std::nullopt,
+        false,
+        stream);
+    auto meta = finalize_prescale_meta(out[0], out[1], num_tgs, stream);
+    auto scaled = apply_prescale_with_meta(out[2], meta, stream);
+    return {std::move(out[2]), {std::move(scaled), std::move(meta)}};
+}
+
 // Scale an FP16 prescaled tensor back to FP32. The factor 2^meta[0] is built from its exponent bits, so the
 // product is exact for every meta[0] in [-110, 110].
 inline Array dequantize_prescaled(const PrescaledTensor& t, mx::StreamOrDevice stream = {}) {
@@ -639,12 +841,13 @@ inline Array matmul_prescaled_fp16_to_f32(
         return mx::matmul(a32, mx::transpose(b32, stream), stream);
     }
 
-    constexpr int BM = 64;
-    constexpr int BN = 64;
+    const bool cooperative = use_cooperative_tile(M, N, K);
+    const int bm = cooperative ? 128 : 64;
+    constexpr int bn = 64;
     constexpr int threads = 128;
-    const int tiles_m = (M + BM - 1) / BM;
-    const int tiles_n = (N + BN - 1) / BN;
-    const int swizzle_log = tiles_m >= 4 ? 2 : 0;
+    const int tiles_m = (M + bm - 1) / bm;
+    const int tiles_n = (N + bn - 1) / bn;
+    const int swizzle_log = cooperative && tiles_m >= 8 ? 3 : (tiles_m >= 4 ? 2 : 0);
     const int grid_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
     const int grid_x = (tiles_n << swizzle_log) * threads;
 
@@ -656,8 +859,16 @@ inline Array matmul_prescaled_fp16_to_f32(
         nax_kernel_header,
         true);
 
+    static const auto k_cooperative = vf::metal_kernel(
+        "vf_moss_nax_proj_fp16_sg4",
+        {"a", "b", "x_orig", "w_src", "meta_x", "meta_w", "params"},
+        {"out"},
+        nax_fp16_matmul_sg4_source,
+        nax_kernel_header,
+        true);
     const Array params({M, N, K, tiles_m, tiles_n, swizzle_log}, mx::int32);
-    return k_matmul(
+    const auto& kernel = cooperative ? k_cooperative : k_matmul;
+    return kernel(
         {a_f16, b_f16, x_rc, w_rc, meta_x, meta_w, params},
         {{M, N}},
         {mx::float32},
@@ -713,9 +924,13 @@ inline Array sdpa_prescaled_f16(
     const int H = q.shape(1);
     const int D = q.shape(2);
 
-    const auto q_2d = ensure_row_contiguous(mx::reshape(q, {N, H * D}, stream), stream);
-    const auto k_2d = ensure_row_contiguous(mx::reshape(k, {N, H * D}, stream), stream);
-    const auto v_2d = ensure_row_contiguous(mx::reshape(v, {N, H * D}, stream), stream);
+    const auto q_2d = mx::contiguous(mx::reshape(q, {N, H * D}, stream), false, stream);
+    const auto k_2d = mx::contiguous(mx::reshape(k, {N, H * D}, stream), false, stream);
+    const int width = H * D;
+    const int total = N * width;
+    const bool vectorized = (width & 3) == 0 && total >= 4096;
+    const auto v_view = mx::reshape(v, {N, width}, stream);
+    const auto v_2d = vectorized ? v_view : ensure_row_contiguous(v_view, stream);
 
     const auto meta_q = compute_prescale_meta(q_2d, stream);
     const auto meta_k = compute_prescale_meta(k_2d, stream);
@@ -747,26 +962,26 @@ inline Array sdpa_prescaled_f16(
     }
 
     Array q16_2d(0.0f), k16_2d(0.0f), v16_2d(0.0f);
-    const int total = N * H * D;
-    if ((total & 3) == 0 && total >= 4096) {
+    if (vectorized) {
         static const auto k_prescale_qkv = vf::metal_kernel(
-            "vf_moss_fp16_sdpa_prescale_qkv_v4",
+            "vf_moss_fp16_sdpa_prescale_qkv_v5",
             {"q32", "k32", "v32", "meta_qk", "meta_v", "params"},
             {"q16", "k16", "v16"},
             sdpa_prescale_qkv_vec4_source,
             scalar_kernel_header,
-            true);
+            false);
         const int n4 = total >> 2;
-        const Array params({n4}, mx::int32);
-        constexpr int threads = 256;
-        const int grid_x = ((n4 + threads - 1) / threads) * threads;
+        const int row_width4 = width >> 2;
+        const Array params({row_width4, N}, mx::int32);
+        constexpr int threads_x = 64;
+        const int grid_x = ((row_width4 + threads_x - 1) / threads_x) * threads_x;
         auto outs = k_prescale_qkv(
             {mx::reshape(q_2d, {n4, 4}, stream), mx::reshape(k_2d, {n4, 4}, stream),
-             mx::reshape(v_2d, {n4, 4}, stream), meta_qk, meta_v, params},
+             v_2d, meta_qk, meta_v, params},
             {{n4, 4}, {n4, 4}, {n4, 4}},
             {mx::float16, mx::float16, mx::float16},
-            {grid_x, 1, 1},
-            {threads, 1, 1},
+            {grid_x, N, 1},
+            {threads_x, 1, 1},
             {},
             std::nullopt,
             false,

@@ -166,6 +166,16 @@ class VerdictTest(unittest.TestCase):
         records_short = suite_records(fr_errors=[1e-4, 1e-4])
         self.assertFalse(self.verdict(records_short, "W")[1])
 
+    def test_recurrent_mixed_nonfinite_state_sample_fails(self):
+        for bad in (math.nan, math.inf, -math.inf, None):
+            records = suite_records(fr_errors=[1e-4] * 5 + [bad] + [1e-4] * 10)
+            checks, passed = self.verdict(records, "W")
+            self.assertFalse(passed)
+            failed = {c["name"] for c in checks if not c["pass"]}
+            self.assertEqual(failed, {"fr256_state_growth"})
+            state_check = next(c for c in checks if c["name"] == "fr256_state_growth")
+            self.assertEqual(state_check["value"], ["f(missing_state)"])
+
     def test_non_recurrent_model_marks_state_growth_na(self):
         records = suite_records(fr_errors=[])
         records[2]["has_recurrent_state"] = False

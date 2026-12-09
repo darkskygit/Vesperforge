@@ -4,6 +4,8 @@
 
 #include "anima.hpp"
 
+#include <mlx/compile.h>
+
 #if __has_include("image_text_encoder.hpp") && __has_include("image_vae_qwen16.hpp")
 #define VF_ANIMA_HAS_SHARED_STAGES 1
 #include "image_text_encoder.hpp"
@@ -597,6 +599,20 @@ std::tuple<Array, Array, Array> compute_adaln_triple(const Weights& w, const Tim
     return {std::move(shift), std::move(scale), std::move(gate)};
 }
 
+Array modulate_norm(const Array& normed, const Array& scale, const Array& shift, mx::Dtype dtype) {
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{inputs[0] * (inputs[3] + inputs[1]) + inputs[2]};
+    });
+    return compiled({normed, scale, shift, Array(1.0f, dtype)})[0];
+}
+
+Array add_gated(const Array& x, const Array& gate, const Array& update) {
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        return std::vector<Array>{inputs[0] + inputs[1] * inputs[2]};
+    });
+    return compiled({x, gate, update})[0];
+}
+
 Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                           const CrossKvCache& cross_kv, const Rope3DTable& rope,
                           const TimestepCond& tc, const DitConfig& cfg,
@@ -628,9 +644,8 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
         {
             const auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_self_attn", d, bypasses);
-            const auto h1 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
-                                (Array(1.0f, trunk_dtype) + sc) +
-                            shift;
+            const auto h1 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
             const std::string q_key = blk + ".self_attn.q_proj";
             const std::string k_key = blk + ".self_attn.k_proj";
             const std::string v_key = blk + ".self_attn.v_proj";
@@ -663,16 +678,15 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
                 pack(q), pack(k), pack(v), scale, -1, "", std::nullopt, std::nullopt);
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
             const std::string o_key = blk + ".self_attn.output_proj";
-            x = x + gate * vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key));
+            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, o_key, bypasses_for(bypasses, o_key)));
         }
 
         // 2. Cross-Attention (cached K/V + native MLX softmax sinks)
         {
             const auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_cross_attn", d, bypasses);
-            const auto h2 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
-                                (Array(1.0f, trunk_dtype) + sc) +
-                            shift;
+            const auto h2 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
             const std::string cq_key = blk + ".cross_attn.q_proj";
             auto q = mx::reshape(
                 vf::image_proj::linear_auto(h2, w, cq_key, bypasses_for(bypasses, cq_key)),
@@ -682,31 +696,28 @@ Array dit_forward_with_tc(const Weights& w, const Array& latent_nchw,
 
             const auto& kv = cross_kv.layers[static_cast<size_t>(i)];
             const auto q32 = q_packed.dtype() == mx::float32 ? q_packed : mx::astype(q_packed, mx::float32);
-            const auto k32 = kv.k.dtype() == mx::float32 ? kv.k : mx::astype(kv.k, mx::float32);
-            const auto v32 = kv.v.dtype() == mx::float32 ? kv.v : mx::astype(kv.v, mx::float32);
             auto attn = mx::fast::scaled_dot_product_attention(
-                q32, k32, v32, scale, -1, "", std::nullopt, sinks);
+                q32, kv.k, kv.v, scale, -1, "", std::nullopt, sinks);
             if (attn.dtype() != trunk_dtype) {
                 attn = mx::astype(attn, trunk_dtype);
             }
             const auto attn_flat = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}), {l_img, h * dh});
             const std::string co_key = blk + ".cross_attn.output_proj";
-            x = x + gate * vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key));
+            x = add_gated(x, gate, vf::image_proj::linear_auto(attn_flat, w, co_key, bypasses_for(bypasses, co_key)));
         }
 
         // 3. Exact erf GELU FFN (zero bias)
         {
             const auto [shift, sc, gate] =
                 compute_adaln_triple(w, tc, blk + ".adaln_modulation_mlp", d, bypasses);
-            const auto h3 = mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps) *
-                                (Array(1.0f, trunk_dtype) + sc) +
-                            shift;
+            const auto h3 = modulate_norm(
+                mx::fast::layer_norm(x, std::nullopt, std::nullopt, cfg.norm_eps), sc, shift, trunk_dtype);
             const std::string m1_key = blk + ".mlp.layer1";
             const std::string m2_key = blk + ".mlp.layer2";
             const auto ff_mid = exact_gelu(
                 vf::image_proj::linear_auto(h3, w, m1_key, bypasses_for(bypasses, m1_key)));
             const auto ff = vf::image_proj::linear_auto(ff_mid, w, m2_key, bypasses_for(bypasses, m2_key));
-            x = x + gate * ff;
+            x = add_gated(x, gate, ff);
         }
         if ((i + 1) % 4 == 0 && (i + 1) < cfg.num_layers) {
             mx::async_eval(x);
@@ -1143,10 +1154,14 @@ void apply_lora_file(Weights& weights, const std::filesystem::path& path, float 
 }
 
 Array exact_gelu(const Array& x) {
-    const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
-    const auto y32 = Array(0.5f, mx::float32) * x32 *
-                     (Array(1.0f, mx::float32) + mx::erf(x32 * Array(kInvSqrt2, mx::float32)));
-    return x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype());
+    static const auto compiled = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto& x = inputs[0];
+        const auto x32 = x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32);
+        const auto y32 = Array(0.5f, mx::float32) * x32 *
+                         (Array(1.0f, mx::float32) + mx::erf(x32 * Array(kInvSqrt2, mx::float32)));
+        return std::vector<Array>{x.dtype() == mx::float32 ? y32 : mx::astype(y32, x.dtype())};
+    });
+    return compiled({x})[0];
 }
 
 Array apply_1d_rope_fp32(const Array& x, double theta) {
@@ -1405,9 +1420,15 @@ Array apply_3d_ntk_rope_fp32(const Array& x, const Rope3DTable& rope) {
     const auto t2 = mx::slice(x32, {0, 0, half}, {l_img, h, half + ht});
     const auto u2 = mx::slice(x32, {0, 0, half + ht}, {l_img, h, dh});
 
-    const auto r1 = u1 * rope.cos - u2 * rope.sin;
-    const auto r2 = u2 * rope.cos + u1 * rope.sin;
-    const auto out = mx::concatenate({t1, r1, t2, r2}, -1);
+    static const auto rotate = mx::compile(+[](const std::vector<Array>& inputs) {
+        const auto& a = inputs[0];
+        const auto& b = inputs[1];
+        const auto& cos = inputs[2];
+        const auto& sin = inputs[3];
+        return std::vector<Array>{a * cos - b * sin, b * cos + a * sin};
+    });
+    const auto pair = rotate({u1, u2, rope.cos, rope.sin});
+    const auto out = mx::concatenate({t1, pair[0], t2, pair[1]}, -1);
     return x.dtype() == mx::float32 ? out : mx::astype(out, x.dtype());
 }
 
@@ -1472,6 +1493,8 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
 
     const int t_ctx = ctx.shape(0);
     cache.layers.resize(static_cast<size_t>(cfg.num_layers));
+    std::vector<Array> projected;
+    projected.reserve(2 * cache.layers.size());
     for (int i = 0; i < cfg.num_layers; ++i) {
         const std::string blk = "blocks." + std::to_string(i);
         const std::string k_key = blk + ".cross_attn.k_proj";
@@ -1490,7 +1513,10 @@ CrossKvCache precompute_cross_kv(const Weights& w, const Array& context_valid,
             k_t.dtype() == mx::float32 ? std::move(k_t) : mx::astype(k_t, mx::float32);
         cache.layers[static_cast<size_t>(i)].v =
             v_t.dtype() == mx::float32 ? std::move(v_t) : mx::astype(v_t, mx::float32);
+        projected.push_back(cache.layers[static_cast<size_t>(i)].k);
+        projected.push_back(cache.layers[static_cast<size_t>(i)].v);
     }
+    mx::eval(projected);
     return cache;
 }
 

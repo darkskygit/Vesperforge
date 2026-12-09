@@ -159,7 +159,9 @@ def summarize_fr256(record):
         [s["relative_frobenius"] for s in valid_states],
     )
     final_error = valid_states[-1]["relative_frobenius"] if valid_states else math.nan
-    missing_state = bool(has_recurrent_state) and (len(valid_states) < 3 or not finite(final_error))
+    missing_state = bool(has_recurrent_state) and (
+        len(valid_states) < 3 or len(valid_states) != len(states) or not finite(final_error)
+    )
     return {
         "id": record.get("id"),
         "has_recurrent_state": bool(has_recurrent_state),

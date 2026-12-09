@@ -572,6 +572,8 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
     let plain_step2 = plain_ref.decode(plain_step1.token_id).unwrap();
     let plain_step2_bits: Vec<u32> = plain_step2.logits.iter().map(|v| v.to_bits()).collect();
 
+    // DeepSeek never uses the Qwen/Flash/GLM vf_text_mtp_* protocol even when DSpark is enabled.
+    assert!(!model.mtp_loaded());
     // 5a. Rollback path (stay within SWA ring rollback window).
     let mut tx = model.session(2048).unwrap();
     let tx_seed = tx.prefill(&prompt).unwrap().token_id;
@@ -619,4 +621,93 @@ fn copy_draft_matches_plain_decode_across_direct_snapshot_and_batch() {
     let after_commit = tx2.decode(expected_tokens[1]).unwrap();
     let after_commit_bits: Vec<u32> = after_commit.logits.iter().map(|v| v.to_bits()).collect();
     assert_eq!(after_commit_bits, plain_step2_bits);
+}
+
+#[test]
+fn dspark_multishard_fingerprint_and_live_admission_degradation() {
+    let (fixture, _) = Fixture::new();
+    let root = &fixture.0;
+
+    // Split an indexed mtp.* shard next to the trunk shard without enabling dspark_config
+    // so load_deepseek41 auto-drops mtp.* while still hashing all indexed shards identically
+    // to session_cache::weights_fingerprint_in_cache.
+    let trunk_bytes = fs::read(root.join("model.safetensors")).unwrap();
+    let hdr_len = u64::from_le_bytes(trunk_bytes[..8].try_into().unwrap()) as usize;
+    let trunk_hdr: Value = serde_json::from_slice(&trunk_bytes[8..8 + hdr_len]).unwrap();
+    let mut weight_map = serde_json::Map::new();
+    for key in trunk_hdr.as_object().unwrap().keys() {
+        if key != "__metadata__" {
+            weight_map.insert(key.clone(), json!("model.safetensors"));
+        }
+    }
+    let mtp_key = "language_model.mtp.0.main_proj.weight";
+    let mtp_hdr = json!({
+        mtp_key: { "dtype": "BF16", "shape": [64, 64], "data_offsets": [0, 64 * 64 * 2] }
+    })
+    .to_string();
+    let mut mtp_file = Vec::with_capacity(8 + mtp_hdr.len() + 64 * 64 * 2);
+    mtp_file.extend_from_slice(&(mtp_hdr.len() as u64).to_le_bytes());
+    mtp_file.extend_from_slice(mtp_hdr.as_bytes());
+    mtp_file.resize(mtp_file.len() + 64 * 64 * 2, 0u8);
+    fs::write(root.join("mtp.safetensors"), &mtp_file).unwrap();
+    weight_map.insert(mtp_key.to_owned(), json!("mtp.safetensors"));
+    fs::write(
+        root.join("model.safetensors.index.json"),
+        json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    // 1. Multi-shard fingerprint parity between session_cache and loaded TextModel.
+    let unpinned = session_cache::weights_fingerprint_in_cache(root, None).unwrap();
+    let model = TextModel::load_batch(root).unwrap();
+    assert_eq!(model.source_weight_fingerprint(), Some(unpinned));
+    assert!(!model.mtp_loaded());
+
+    // 2. drop_mtp() clears mtp.* bytes while preserving trunk bytes, and live reclaimable,
+    //    override_limit, and missing dspark_config all cleanly reject DSpark admission.
+    let mut manifest = DeepSeek41Manifest::inspect(root, true).unwrap();
+    assert!(manifest.has_dspark_weights());
+    let trunk_only = manifest.trunk_bytes();
+    let mtp_sz = manifest.mtp_bytes();
+    assert_eq!(mtp_sz, 64 * 64 * 2);
+    // Missing dspark_config must reject admission even on abundant headroom.
+    assert!(!load_policy::deepseek41_dspark_can_admit(
+        &manifest,
+        [240 << 30, 240 << 30, 1, 0],
+        1
+    ));
+    // With valid dspark_config, abundant headroom admits while tight reclaimable or override rejects.
+    let cfg_path = root.join("config.json");
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg["text_config"]["num_nextn_predict_layers"] = json!(1);
+    cfg["text_config"]["dspark_block_size"] = json!(4);
+    cfg["text_config"]["dspark_noise_token_id"] = json!(3);
+    cfg["text_config"]["dspark_target_layer_ids"] = json!([2, 3]);
+    cfg["text_config"]["dspark_markov_rank"] = json!(16);
+    cfg["text_config"]["dspark_n_routed_experts"] = json!(8);
+    cfg["text_config"]["dspark_num_experts_per_tok"] = json!(2);
+    fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+    let mut with_cfg = DeepSeek41Manifest::inspect(root, true).unwrap();
+    assert!(load_policy::deepseek41_dspark_can_admit(
+        &with_cfg,
+        [240 << 30, 240 << 30, 1, 0],
+        4
+    ));
+    assert!(!load_policy::deepseek41_dspark_can_admit(
+        &with_cfg,
+        [240 << 30, 16 << 30, 1, 0],
+        4
+    ));
+    assert!(!load_policy::deepseek41_dspark_can_admit(
+        &with_cfg,
+        [240 << 30, 240 << 30, 1, 1],
+        4
+    ));
+    with_cfg.drop_mtp();
+    assert!(!with_cfg.has_dspark_weights());
+    assert_eq!(with_cfg.mtp_bytes(), 0);
+    assert_eq!(with_cfg.trunk_bytes(), trunk_only);
+    manifest.drop_mtp();
+    assert_eq!(manifest.resident_bytes(false), trunk_only);
 }

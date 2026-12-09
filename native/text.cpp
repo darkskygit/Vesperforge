@@ -207,6 +207,64 @@ struct DeepSeekCopyStats {
     uint64_t committed = 0;
 };
 
+struct DeepSeekDsparkStats {
+    uint64_t steps = 0;
+    uint64_t draft_tokens = 0;
+    uint64_t accepted = 0;
+    uint64_t committed = 0;
+    uint64_t copy_short_circuits = 0;
+};
+
+// Set VESPERFORGE_DSV41_DSPARK=0 to disable DSpark drafting at runtime.
+bool deepseek_dspark_enabled() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
+// Maximum draft tokens per W=1 DSpark step (default 4 below 64K cursor, 3 at >= 64K,
+// bounded to [0, 5]). Explicit VESPERFORGE_DSV41_DSPARK_K overrides the cursor default.
+int deepseek_dspark_k(int cursor = 0) {
+    const int fallback = (cursor < 65536) ? 4 : 3;
+    const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_K");
+    if (!env || !*env) {
+        return fallback;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (!end || *end != '\0' || val < 0) {
+        return fallback;
+    }
+    return static_cast<int>(std::min<long>(val, 5));
+}
+
+// Maximum draft tokens per batched W > 1 DSpark step (default 0, bounded to [0, 5]).
+int deepseek_dspark_batch_k() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_BATCH_K");
+    if (!env || !*env) {
+        return 0;
+    }
+    char* end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (!end || *end != '\0' || val < 0) {
+        return 0;
+    }
+    return static_cast<int>(std::min<long>(val, 5));
+}
+
+// Optional confidence probability threshold for DSpark prefix truncation (default 0.4).
+float deepseek_dspark_conf_threshold() {
+    const char* env = std::getenv("VESPERFORGE_DSV41_DSPARK_CONF");
+    if (!env || !*env) {
+        return 0.4f;
+    }
+    char* end = nullptr;
+    const float val = std::strtof(env, &end);
+    if (!end || *end != '\0' || !std::isfinite(val)) {
+        return 0.4f;
+    }
+    return std::clamp(val, 0.0f, 1.0f);
+}
+
 // Number of unanchored n-gram copy drafts per DeepSeek single-lane step (0 disables).
 // Defaults to 3 (4 verify rows total, staying inside the M <= 4 fast-kernel regime).
 int deepseek_copy_draft_k() {
@@ -246,6 +304,7 @@ struct Session {
     std::optional<dsv41::Session> deepseek;
     std::optional<flash_mtp::CopyHistory> deepseek_copy;
     DeepSeekCopyStats deepseek_copy_stats{};
+    DeepSeekDsparkStats deepseek_dspark_stats{};
     transaction::Stack<SessionMark> savepoints;
     // Same-process plan comparison (tools/lossy_gate.py): device scores captured by the
     // next single-lane readout, and recurrent-state probes.
@@ -322,6 +381,7 @@ struct Session {
                 deepseek_copy.reset();
             }
             deepseek_copy_stats = {};
+            deepseek_dspark_stats = {};
         }
         captured = {};
         probes.clear();
@@ -984,9 +1044,10 @@ void deepseek_forward(Session& state, std::span<const uint32_t> ids, const int32
     Array scores(0.0f);
     auto image_mask = deepseek_image_mask(state.model, tokens);
     if (decoding) {
+        const bool maintain_dspark = deepseek_dspark_enabled() && deepseek_dspark_k() > 0;
         dsv41::forward_decode_batch(*state.model.deepseek, sessions, tokens,
                                    image_mask.empty() ? nullptr : &image_mask, &engram,
-                                   plan, scores);
+                                   plan, scores, maintain_dspark);
     } else {
         std::vector<Array> result;
         const bool emit = seed != nullptr;
@@ -1839,9 +1900,11 @@ void decode_deepseek_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     const auto engram = deepseek_engram(model, inputs);
     Array scores(0.0f);
     const auto image_mask = deepseek_image_mask(model, tokens);
+    const bool maintain_dspark = deepseek_dspark_enabled()
+        && (lanes.size() == 1 ? deepseek_dspark_k() > 0 : deepseek_dspark_batch_k() > 0);
     dsv41::forward_decode_batch(*model.deepseek, sessions, tokens,
                                image_mask.empty() ? nullptr : &image_mask, &engram,
-                               plan, scores);
+                               plan, scores, maintain_dspark);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.deepseek->config.vocab_size, "DeepSeek");
     for (const auto& lane : lanes) {
@@ -2061,6 +2124,8 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
                     attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled());
                 saved[i].conv_tail = cache.delta.conv_tail;
                 saved[i].recurrent = cache.delta.recurrent;
+                pending.keep(*saved[i].conv_tail);
+                pending.keep(*saved[i].recurrent);
                 auto second = attention_detail::delta_state(
                     w, name, projected.lane(1), cache.delta,
                     attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled());
@@ -2074,10 +2139,6 @@ void verify_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t posit
             return w.linear(state, name + ".o_proj", true);
         }, true);
         pending.keep(cache);
-        if (saved[i].recurrent) {
-            pending.keep(*saved[i].conv_tail);
-            pending.keep(*saved[i].recurrent);
-        }
         pending.submit(i + 1, x);
     }
     auto normed = qwen35::norm(w, x, qwen35::norm_name);
@@ -4162,6 +4223,35 @@ int vf_dsv41_model_new(int max_context, const int32_t* ratios, size_t count,
     });
 }
 
+extern "C" int vf_dsv41_set_dspark(void* handle,
+                                   int32_t num_stages,
+                                   int32_t block_size,
+                                   int32_t noise_token_id,
+                                   const int32_t* target_layer_ids,
+                                   size_t target_layer_count,
+                                   int32_t markov_rank,
+                                   int32_t n_routed_experts,
+                                   int32_t num_experts_per_tok,
+                                   char* error,
+                                   size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!handle || num_stages <= 0 || !target_layer_ids || target_layer_count == 0) {
+            throw std::invalid_argument("invalid DeepSeek DSpark configuration");
+        }
+        auto& ds = *static_cast<vf::Model*>(handle)->deepseek;
+        ds.config.dspark_num_stages = num_stages;
+        ds.config.dspark_block_size = block_size;
+        ds.config.dspark_noise_token_id = noise_token_id;
+        ds.config.dspark_target_layer_ids.assign(target_layer_ids, target_layer_ids + target_layer_count);
+        ds.config.dspark_markov_rank = markov_rank;
+        ds.config.dspark_n_routed_experts = n_routed_experts;
+        ds.config.dspark_num_experts_per_tok = num_experts_per_tok;
+        ds.config.dspark_ring_size = std::max(ds.config.dspark_ring_size,
+                                              ds.config.window_size + vf::dsv41::kDefaultRingSlack);
+        ds.config.validate();
+    });
+}
+
 static void materialize_tensors(std::vector<vf::Array>& loaded) {
     constexpr size_t batch_size = 64;
     for (size_t start = 0; start < loaded.size(); start += batch_size) {
@@ -4443,6 +4533,36 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
                 vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
                 vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim, cfg.moe_experts);
                 vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size, cfg.moe_experts);
+            }
+            if (cfg.has_dspark()) {
+                const auto p0 = deepseek.key("mtp.0");
+                const int tap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+                vf::check_projection(weights, p0 + ".main_proj", tap_in, cfg.hidden_size);
+                vf::check_shape(weights, p0 + ".main_norm.weight", {cfg.hidden_size});
+                for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+                    const auto base = deepseek.key("mtp." + std::to_string(s));
+                    vf::check_projection(weights, base + ".attn.wq_a", cfg.hidden_size, cfg.q_lora_rank);
+                    vf::check_projection(weights, base + ".attn.wq_b", cfg.q_lora_rank, cfg.num_heads * cfg.head_dim);
+                    vf::check_projection(weights, base + ".attn.wkv", cfg.hidden_size, cfg.head_dim);
+                    vf::check_projection(weights, base + ".attn.wo_a",
+                        cfg.num_heads / cfg.o_groups * cfg.head_dim, cfg.o_groups * cfg.o_lora_rank);
+                    vf::check_projection(weights, base + ".attn.wo_b", cfg.o_groups * cfg.o_lora_rank, cfg.hidden_size);
+                    const auto experts = base + ".ffn.experts";
+                    vf::check_projection(weights, experts + ".w1", cfg.hidden_size, cfg.moe_inter_dim,
+                                         cfg.dspark_n_routed_experts);
+                    vf::check_projection(weights, experts + ".w3", cfg.hidden_size, cfg.moe_inter_dim,
+                                         cfg.dspark_n_routed_experts);
+                    vf::check_projection(weights, experts + ".w2", cfg.moe_inter_dim, cfg.hidden_size,
+                                         cfg.dspark_n_routed_experts);
+                }
+                const auto last_p = deepseek.key("mtp." + std::to_string(cfg.dspark_num_stages - 1));
+                vf::check_shape(weights, last_p + ".norm.weight", {cfg.hidden_size});
+                vf::check_projection(weights, last_p + ".markov_head.embed", cfg.dspark_markov_rank, cfg.vocab_size);
+                vf::check_projection(weights, last_p + ".markov_head.head", cfg.dspark_markov_rank, cfg.vocab_size);
+                if (weights.has(last_p + ".confidence_head.proj.weight")) {
+                    vf::check_projection(weights, last_p + ".confidence_head.proj",
+                                         cfg.hidden_size + cfg.dspark_markov_rank, 1);
+                }
             }
             return;
         }
@@ -4982,7 +5102,7 @@ extern "C" int vf_dsv41_verify_step(void* session_handle,
                                     char* error,
                                     size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
-        if (!session_handle || !tokens || count == 0 || count > 5 || !out_emitted || !out_emitted_count) {
+        if (!session_handle || !tokens || count == 0 || count > 6 || !out_emitted || !out_emitted_count) {
             throw std::invalid_argument("invalid DeepSeek verify step arguments");
         }
         auto& state = *static_cast<vf::Session*>(session_handle);
@@ -5002,9 +5122,11 @@ extern "C" int vf_dsv41_verify_step(void* session_handle,
                                 : std::span<const uint32_t>{state.stop_ids};
         vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
                                                     nullptr, 1));
+        const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
         auto result = vf::dsv41::forward_verify_step(
             *state.model.deepseek, *state.deepseek, ids,
-            image_mask.empty() ? nullptr : &image_mask, &engram, plan, max_emit, stops);
+            image_mask.empty() ? nullptr : &image_mask, &engram, plan, max_emit, stops,
+            nullptr, maintain_dspark);
         for (size_t i = 0; i < result.emitted.size(); ++i) {
             out_emitted[i] = result.emitted[i];
         }
@@ -5023,9 +5145,33 @@ extern "C" bool vf_dsv41_copy_ready(const void* session_handle) noexcept {
         return false;
     }
     const auto& state = *static_cast<const vf::Session*>(session_handle);
-    return state.model.deepseek.has_value() && state.deepseek.has_value() &&
-           !state.deepseek->active_step.has_value() &&
-           state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() > 0;
+    if (!state.model.deepseek.has_value() || !state.deepseek.has_value() ||
+        state.deepseek->active_step.has_value()) {
+        return false;
+    }
+    const bool copy_on = state.deepseek_copy.has_value() && vf::deepseek_copy_draft_k() > 0;
+    const bool dspark_on = state.model.deepseek->config.has_dspark() &&
+                           vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0 &&
+                           state.deepseek->dspark_warm();
+    return copy_on || dspark_on;
+}
+
+extern "C" void vf_dsv41_dspark_stats(const void* session_handle, uint64_t* out) noexcept {
+    if (!out) {
+        return;
+    }
+    if (!session_handle) {
+        std::fill_n(out, 6, uint64_t{0});
+        return;
+    }
+    const auto& state = *static_cast<const vf::Session*>(session_handle);
+    const auto& s = state.deepseek_dspark_stats;
+    out[0] = s.steps;
+    out[1] = s.draft_tokens;
+    out[2] = s.accepted;
+    out[3] = s.committed;
+    out[4] = s.copy_short_circuits;
+    out[5] = (state.model.deepseek && state.model.deepseek->config.has_dspark()) ? 1u : 0u;
 }
 
 extern "C" void vf_dsv41_copy_stats(const void* session_handle, uint64_t* out) noexcept {
@@ -5063,24 +5209,54 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         auto& ds = *state.deepseek;
         vf::deepseek_validate(state, {&token, 1}, nullptr, false);
 
-        const int copy_k = vf::deepseek_copy_draft_k();
-        const int cap_left = ds.context_limit - ds.cursor;
-        const int ring_slack = static_cast<int>(ds.swa_rings[0].ring_size()) - ds.config.window_size;
-        const int draft_limit = std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1, 4});
-
-        std::array<uint32_t, 4> drafts{};
-        int draft_count = 0;
-        if (draft_limit > 0 && state.deepseek_copy && !ds.active_step.has_value()) {
-            draft_count = state.deepseek_copy->propose_unanchored(
-                token, draft_limit, drafts, [&](uint32_t t) { return state.stops(t); });
-        }
-
         vf::precision::Scope scope(vf::call_context(&state.model, plan, vf::precision::Phase::decode,
                                                     nullptr, 1));
         const auto effective_plan = vf::precision::current().effective();
         if (!vf::deepseek_plan_supported(effective_plan)) {
             throw std::invalid_argument("unsupported DeepSeek precision plan");
         }
+
+        const int copy_k = vf::deepseek_copy_draft_k();
+        const int cap_left = ds.context_limit - ds.cursor;
+        const int ring_slack = static_cast<int>(ds.swa_rings[0].ring_size()) - ds.config.window_size;
+        const int draft_limit = std::min({copy_k, max_emit - 1, cap_left - 1, ring_slack - 1, 4});
+
+        std::array<uint32_t, 5> drafts{};
+        int draft_count = 0;
+        bool used_dspark = false;
+        if (draft_limit > 0 && state.deepseek_copy && !ds.active_step.has_value()) {
+            std::array<uint32_t, 4> copy_drafts{};
+            draft_count = state.deepseek_copy->propose_unanchored(
+                token, draft_limit, copy_drafts, [&](uint32_t t) { return state.stops(t); });
+            for (int j = 0; j < draft_count; ++j) {
+                drafts[static_cast<size_t>(j)] = copy_drafts[static_cast<size_t>(j)];
+            }
+        }
+
+        const bool dspark_available = ds.config.has_dspark() && vf::deepseek_dspark_enabled() &&
+                                      ds.dspark_warm() && !ds.active_step.has_value();
+        if (draft_count == 0 && dspark_available) {
+            const int dspark_limit = std::min({vf::deepseek_dspark_k(ds.cursor), ds.config.dspark_block_size,
+                                               max_emit - 1, cap_left - 1, ring_slack - 1, 5});
+            if (dspark_limit > 0) {
+                auto proposal = vf::dsv41::forward_dspark_propose(
+                    *state.model.deepseek, ds, token, dspark_limit,
+                    vf::deepseek_dspark_conf_threshold(), dspark_limit > 1);
+                for (uint32_t dt : proposal.draft_tokens) {
+                    if (state.stops(dt)) {
+                        break;
+                    }
+                    drafts[static_cast<size_t>(draft_count++)] = dt;
+                    if (draft_count >= dspark_limit) {
+                        break;
+                    }
+                }
+                if (draft_count > 0) {
+                    used_dspark = true;
+                }
+            }
+        }
+
         if (draft_count == 0) {
             std::vector<vf::dsv41::Session*> sessions{&ds};
             std::vector<int32_t> ids{static_cast<int32_t>(token)};
@@ -5088,9 +5264,10 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
             auto image_mask = vf::deepseek_image_mask(state.model, ids);
             vf::Array scores(0.0f);
+            const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
             vf::dsv41::forward_decode_batch(*state.model.deepseek, sessions, ids,
                                             image_mask.empty() ? nullptr : &image_mask, &engram,
-                                            effective_plan, scores);
+                                            effective_plan, scores, maintain_dspark);
             const uint32_t next = vf::read_scores(scores, {});
             if (state.deepseek_copy) {
                 state.deepseek_copy->append({&token, 1});
@@ -5103,7 +5280,7 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         }
 
         const size_t count = static_cast<size_t>(1 + draft_count);
-        std::array<uint32_t, 5> u32_tokens{};
+        std::array<uint32_t, 6> u32_tokens{};
         u32_tokens[0] = token;
         std::vector<int32_t> ids(count);
         ids[0] = static_cast<int32_t>(token);
@@ -5115,9 +5292,10 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
         auto image_mask = vf::deepseek_image_mask(state.model, ids);
         const auto lane = vf::deepseek_lane(ds, ids);
         const auto engram = vf::deepseek_engram(state.model, {&lane, 1});
+        const bool maintain_dspark = vf::deepseek_dspark_enabled() && vf::deepseek_dspark_k() > 0;
         auto result = vf::dsv41::forward_verify_step(
             *state.model.deepseek, ds, ids, image_mask.empty() ? nullptr : &image_mask,
-            &engram, effective_plan, max_emit, state.stop_ids);
+            &engram, effective_plan, max_emit, state.stop_ids, nullptr, maintain_dspark);
         if (state.deepseek_copy && result.kept_inputs > 0) {
             state.deepseek_copy->append(
                 {u32_tokens.data(), static_cast<size_t>(result.kept_inputs)});
@@ -5126,11 +5304,21 @@ extern "C" int vf_dsv41_copy_step(void* session_handle,
             out_emitted[i] = result.emitted[i];
         }
         *out_emitted_count = result.emitted.size();
-        ++state.deepseek_copy_stats.steps;
-        ++state.deepseek_copy_stats.draft_steps;
-        state.deepseek_copy_stats.draft_tokens += static_cast<uint64_t>(draft_count);
-        state.deepseek_copy_stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
-        state.deepseek_copy_stats.committed += static_cast<uint64_t>(result.emitted.size());
+        if (used_dspark) {
+            ++state.deepseek_dspark_stats.steps;
+            state.deepseek_dspark_stats.draft_tokens += static_cast<uint64_t>(draft_count);
+            state.deepseek_dspark_stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+            state.deepseek_dspark_stats.committed += static_cast<uint64_t>(result.emitted.size());
+        } else {
+            ++state.deepseek_copy_stats.steps;
+            ++state.deepseek_copy_stats.draft_steps;
+            state.deepseek_copy_stats.draft_tokens += static_cast<uint64_t>(draft_count);
+            state.deepseek_copy_stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+            state.deepseek_copy_stats.committed += static_cast<uint64_t>(result.emitted.size());
+            if (dspark_available) {
+                ++state.deepseek_dspark_stats.copy_short_circuits;
+            }
+        }
     });
 }
 

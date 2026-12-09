@@ -870,7 +870,7 @@ pub fn weights_fingerprint_in_cache(
         return PinnedSource::open(checkpoint)?.fingerprint(cache_dir);
     }
     let invalid = |err| io::Error::new(io::ErrorKind::InvalidData, err);
-    let pinned = crate::deepseek41_loader::DeepSeek41Manifest::inspect_pinned(checkpoint, false)
+    let pinned = crate::deepseek41_loader::DeepSeek41Manifest::inspect_pinned(checkpoint, true)
         .map_err(invalid)?;
     let path = checkpoint.join("tokenizer.json");
     let engram = crate::deepseek41_engram::DeepSeek41EngramHasher::from_tokenizer(

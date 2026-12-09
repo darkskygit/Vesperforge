@@ -211,8 +211,15 @@ void test_ragged_lanes() {
             int ratio;
             int topk;
         };
-        const std::vector<Spec> specs{{8191, g.window, 2, 512}, {200, 65, 1, 63}, {3, 4, 0, 1}, {4095, 0, 1, 65}};
-        for (size_t width : {size_t{1}, size_t{2}, size_t{4}}) {
+        const std::vector<Spec> specs{
+            {8191, g.window, 2, 512},
+            {200, 65, 1, 63},
+            {3, 4, 0, 1},
+            {4095, 0, 1, 65},
+            {1024, 32, 1, 128},
+            {4097, g.window, 2, 256},
+        };
+        for (size_t width : {size_t{1}, size_t{2}, size_t{4}, size_t{5}, size_t{6}}) {
             std::vector<LaneData> data;
             std::vector<SparseAttnLane> lanes;
             for (size_t i = 0; i < width; ++i) {
@@ -250,7 +257,7 @@ void test_ragged_lanes() {
                                 sink, g, "chunked W=" + std::to_string(width) + " lane " + std::to_string(i));
         }
     }
-    std::printf("[split] ragged W=1/2/4 and chunked W=%d lanes 0-ULP\n", kSparseSplitMaxLanes + 3);
+    std::printf("[split] ragged W=1/2/4/5/6 and chunked W=%d lanes 0-ULP\n", kSparseSplitMaxLanes + 3);
 }
 
 // Decode timing on production geometry. Each layer feeds the previous output in as Q, so the

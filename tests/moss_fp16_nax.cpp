@@ -283,6 +283,32 @@ bool check_prescale_special_bits() {
     return true;
 }
 
+bool check_situ_prescale() {
+    constexpr int rows = 129;
+    constexpr int width = 8192;
+    const auto packed = mx::random::normal({rows, 2 * width}, mx::float32, mx::random::key(811));
+    const auto x = mx::slice(packed, {0, 0}, {rows, width});
+    const auto gate = mx::slice(packed, {0, width}, {rows, 2 * width});
+    static const auto stock = mx::compile(+[](const std::vector<mx::array>& inputs) {
+        const auto& x = inputs[0];
+        const auto& gate = inputs[1];
+        return std::vector<mx::array>{
+            (4.0f * mx::tanh(gate / 4.0f) * mx::sigmoid(gate)) * (25.0f * mx::tanh(x / 25.0f))};
+    });
+    const auto reference = stock({x, gate})[0];
+    const auto fused = prescale_packed_situ(packed);
+    const float error = mx::max(mx::abs(fused.original - reference)).item<float>();
+    const auto control = prescale_2d(reference);
+    if (error > 1e-4f || !mx::array_equal(control.meta, fused.scaled.meta).item<bool>() ||
+        !mx::array_equal(mx::view(control.fp16, mx::uint16),
+                         mx::view(fused.scaled.fp16, mx::uint16)).item<bool>()) {
+        std::fprintf(stderr, "FAIL fused SiTU prescale max error %.9g\n", error);
+        return false;
+    }
+    std::printf("fused SiTU prescale metadata and FP16 match at 0 ULP max error %.9g\n", error);
+    return true;
+}
+
 bool check_sdpa_accuracy() {
     const double tol = 3e-3;
     const int N = 512;
@@ -301,6 +327,20 @@ bool check_sdpa_accuracy() {
         if (!check_sdpa_case("sdpa_iid", q, k, v, 1, tol)) {
             return false;
         }
+    }
+
+    {
+        const auto q = mx::random::normal({N, H, D}, mx::float32, mx::random::key(211));
+        const auto k = mx::random::normal({N, H, D}, mx::float32, mx::random::key(212));
+        const auto qkv = mx::random::normal({N, 3 * H * D}, mx::float32, mx::random::key(213));
+        const auto v = mx::reshape(mx::slice(qkv, {0, 2 * H * D}, {N, 3 * H * D}), {N, H, D});
+        const auto result = sdpa_prescaled_f16(q, k, v, scale);
+        const auto reference = sdpa_prescaled_f16(q, k, mx::contiguous(v), scale);
+        if (!mx::array_equal(mx::view(result, mx::uint32), mx::view(reference, mx::uint32)).item<bool>()) {
+            std::fprintf(stderr, "FAIL strided SDPA values differ from contiguous values\n");
+            return false;
+        }
+        std::printf("strided SDPA values match contiguous values at 0 ULP\n");
     }
 
     // sharp softmax case (clustered Q/K with gain=2.5)
@@ -379,6 +419,8 @@ bool check_nax_shapes_and_nonfinite() {
         {"o_aligned", 64, 128, 128},
         {"gate_up_aligned", 64, 512, 128},
         {"down_aligned", 64, 128, 256},
+        {"cooperative_aligned", 256, 128, 192},
+        {"cooperative_edge", 257, 131, 192},
         {"qkv_nonaligned", 67, 387, 132},
         {"o_nonaligned", 71, 133, 132},
         {"gate_up_nonaligned", 65, 519, 132},
@@ -514,6 +556,7 @@ int main() {
     const bool has_nax = available(mx::Device::gpu);
     bool ok = true;
     ok = ok && check_prescale_special_bits();
+    ok = ok && check_situ_prescale();
     ok = ok && check_sdpa_accuracy();
     // The projection kernel also runs without NAX acceleration on some GPUs.
     if (has_nax || projection_kernel_runs()) {

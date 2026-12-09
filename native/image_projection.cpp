@@ -101,6 +101,12 @@ inline constexpr auto conference_h256_source = R"metal(
 // `saved[ITERS]` stays in registers (1R+1W DRAM, zero stack spill).
 inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
     #pragma clang fp contract(off)
+#ifdef VF_ADALN
+    constexpr int wings = 4;
+#else
+    constexpr int wings = 2;
+#endif
+    constexpr int simdgroups = wings * 8;
     const int groups = params[0];
     const int row = int(threadgroup_position_in_grid.x);
     const uint tid = thread_position_in_threadgroup.x;
@@ -112,17 +118,44 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
     const uint sg = simdgroup_index_in_threadgroup;
     const int64_t row_base = int64_t(row) * int64_t(groups) * 256;
 
-    threadgroup float buf[2][272];
-    threadgroup float tg_max[16];
+#ifdef VF_ADALN
+    const uint width = uint(groups) * 256u;
+    float squares = 0.0f;
+    for (uint base = tid * 4u; base < width; base += 4096u) {
+        #pragma clang loop unroll(full)
+        for (uint i = 0; i < 4u; ++i) {
+            const float xi = float(x[row_base + base + i]);
+            squares = metal::fma(xi, xi, squares);
+        }
+    }
+    const float sg_squares = simd_sum(squares);
+    threadgroup float sums[32];
+    if (lane == 0u) {
+        sums[sg] = sg_squares;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float sum = simd_sum(sums[lane]);
+    const float inverse_rms = metal::precise::rsqrt(sum / float(width) + eps);
+#endif
+
+    threadgroup float buf[wings][272];
+    threadgroup float tg_max[simdgroups];
     float saved[ITERS];
     float local_amax = 0.0f;
     bool local_nonfinite = false;
 
     #pragma clang loop unroll(full)
     for (int it = 0; it < ITERS; ++it) {
-        const int g = int(wing) + (it << 1);
+        const int g = int(wing) + it * wings;
         const bool valid = (g < groups);
-        float v = valid ? float(x[row_base + int64_t(g) * 256 + ltid]) : 0.0f;
+        const int col = g * 256 + int(ltid);
+        float v = valid ? float(x[row_base + col]) : 0.0f;
+#ifdef VF_ADALN
+        if (valid) {
+            const float normed = (v * inverse_rms) * weight[col];
+            v = float(OUT_T(float(gain[col]) * normed + float(shift[col])));
+        }
+#endif
         if (valid && !isfinite(v)) {
             local_nonfinite = true;
         }
@@ -186,7 +219,7 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
 
     float amax = 0.0f;
     #pragma clang loop unroll(full)
-    for (int s = 0; s < 16; ++s) {
+    for (int s = 0; s < simdgroups; ++s) {
         amax = fmax(amax, tg_max[s]);
     }
     const bool row_nonfinite = !isfinite(amax);
@@ -195,7 +228,7 @@ inline constexpr auto rotate_quantize_h256_reg_source = R"metal(
 
     #pragma clang loop unroll(full)
     for (int it = 0; it < ITERS; ++it) {
-        const int g = int(wing) + (it << 1);
+        const int g = int(wing) + it * wings;
         if (g < groups) {
             const float qf = row_nonfinite ? 0.0f : clamp(rint(saved[it] * inv_scale), -127.0f, 127.0f);
             out_q[row_base + int64_t(g) * 256 + ltid] = int8_t(int(qf));
@@ -451,11 +484,26 @@ inline constexpr auto w8a8_nax_sg4_source = R"metal(
     const int tiles_n = params[4];
     const int swizzle_log = params[5];
 
-    const int tile_m = (int(threadgroup_position_in_grid.y) << swizzle_log)
-        + (int(threadgroup_position_in_grid.x) & ((1 << swizzle_log) - 1));
-    const int tile_n = int(threadgroup_position_in_grid.x) >> swizzle_log;
-    if (tile_m >= tiles_m || tile_n >= tiles_n) {
-        return;
+    const int gx = int(threadgroup_position_in_grid.x);
+    const int gy = int(threadgroup_position_in_grid.y);
+    int tile_m;
+    int tile_n;
+    if constexpr (COMPACT_SWIZZLE) {
+        const int span = 1 << swizzle_log;
+        const int slab_size = tiles_n * span;
+        const int linear = gy * tiles_n + gx;
+        const int row_start = (linear / slab_size) << swizzle_log;
+        const int local = linear % slab_size;
+        const int rows = min(span, tiles_m - row_start);
+        const int local_n = rows == span ? local >> swizzle_log : local / rows;
+        tile_m = row_start + local - local_n * rows;
+        tile_n = local_n;
+    } else {
+        tile_m = (gy << swizzle_log) + (gx & ((1 << swizzle_log) - 1));
+        tile_n = gx >> swizzle_log;
+        if (tile_m >= tiles_m || tile_n >= tiles_n) {
+            return;
+        }
     }
 
     const int orig_m0 = tile_m * BM;
@@ -714,9 +762,11 @@ Array run_w8a8_nax(const Array& a_i8, const Array& x_scale_1d, const Array& b_i8
         constexpr int threads = 128;
         const int tiles_m = (M + bm - 1) / bm;
         const int tiles_n = (N + bn - 1) / bn;
-        const int swizzle_log = tiles_m >= 4 ? 2 : 0;
-        const int grid_y = (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
-        const int grid_x = (tiles_n << swizzle_log) * threads;
+        // Group eight row tiles for weight reuse without padding the last group.
+        const bool compact_swizzle = M >= 4096 && M <= 4608;
+        const int swizzle_log = compact_swizzle ? 3 : (tiles_m >= 4 ? 2 : 0);
+        const int grid_y = compact_swizzle ? tiles_m : (tiles_m + (1 << swizzle_log) - 1) >> swizzle_log;
+        const int grid_x = (compact_swizzle ? tiles_n : tiles_n << swizzle_log) * threads;
 
         static const auto k_nax_sg4 = vf::metal_kernel(
             "vf_w8a8_nax_sg4",
@@ -733,7 +783,7 @@ Array run_w8a8_nax(const Array& a_i8, const Array& x_scale_1d, const Array& b_i8
             {out_dtype},
             {grid_x, grid_y, 1},
             {threads, 1, 1},
-            {{"OUT_T", out_dtype}, {"HAS_BIAS", has_bias}, {"BM", bm}, {"BN", bn}, {"BK", bk}},
+            {{"OUT_T", out_dtype}, {"HAS_BIAS", has_bias}, {"COMPACT_SWIZZLE", compact_swizzle}, {"BM", bm}, {"BN", bn}, {"BK", bk}},
             std::nullopt,
             false,
             stream)[0];
@@ -1192,6 +1242,44 @@ RotatedQuantActivation rotate_quantize_h256(const Array& x) {
     out.x_scale = mx::reshape(outs[1], sshape);
     out.x_orig = x;
     return out;
+}
+
+RotatedQuantActivation rms_modulate_rotate_quantize_h256(
+    const Array& x, const Array& weight, const Array& gain, const Array& shift, float eps,
+    const Array& modulated) {
+    if (mx::default_device() != mx::Device::gpu || x.ndim() != 2 ||
+        x.shape() != modulated.shape() || x.size() == 0 || x.shape(1) % 256 != 0 ||
+        x.shape(1) > 8192 || weight.shape() != mx::Shape{x.shape(1)} ||
+        gain.size() != static_cast<size_t>(x.shape(1)) || shift.shape() != gain.shape() ||
+        weight.dtype() != mx::float32 || gain.dtype() != mx::float32 || shift.dtype() != mx::float32) {
+        return rotate_quantize_h256(modulated);
+    }
+    const int rows = x.shape(0);
+    const int width = x.shape(1);
+    const int groups = width / 256;
+    constexpr int threads = 1024;
+    static const auto kernel = vf::metal_kernel(
+        "vf_rms_modulate_rotate_quantize_h256",
+        {"x", "params", "weight", "gain", "shift", "eps"},
+        {"out_q", "out_scale"},
+        rotate_quantize_h256_reg_source,
+        std::string(metal3_header) + "\n#define VF_ADALN 1\n",
+        true);
+    auto out = kernel(
+        {x, Array({groups}, mx::int32), weight, gain, shift, Array(eps)},
+        {{rows, width}, {rows, 1}},
+        {mx::int8, mx::float32},
+        {rows * threads, 1, 1},
+        {threads, 1, 1},
+        {{"ITERS", (groups + 3) / 4}, {"OUT_T", modulated.dtype()}},
+        std::nullopt,
+        false,
+        {});
+    RotatedQuantActivation result;
+    result.x_q = std::move(out[0]);
+    result.x_scale = std::move(out[1]);
+    result.x_orig = modulated;
+    return result;
 }
 
 Array take_dequant_embed_h256(const Weights& w, const std::string& prefix,

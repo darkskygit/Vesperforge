@@ -1991,9 +1991,9 @@ struct SparseAttnLane {
     bool has_global = false;
 };
 
-// Metal binds at most 31 buffers per dispatch. Pass 1 takes four per lane plus three, and the
-// engine decodes at most four lanes at once.
-inline constexpr int kSparseSplitMaxLanes = 4;
+// Metal binds at most 31 buffers per dispatch. Pass 1 binds 4*N + 3 buffers
+// (27 at N = 6), covering single-session 6-row speculative verification in one dispatch.
+inline constexpr int kSparseSplitMaxLanes = 6;
 inline constexpr int kSparseSplitLaneParams = 8;
 
 inline bool sparse_attn_split_supported(int num_heads, int head_dim, int swa_gs, int global_gs) {

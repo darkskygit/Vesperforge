@@ -68,6 +68,10 @@ Array apply_conference_h256(const Array& x_f32);
 // projections that consume the same input activation.
 RotatedQuantActivation rotate_quantize_h256(const Array& x);
 
+RotatedQuantActivation rms_modulate_rotate_quantize_h256(
+    const Array& x, const Array& weight, const Array& gain, const Array& shift, float eps,
+    const Array& modulated);
+
 // Dequantizes selected token rows [L] from an int8_convrot embedding table
 // (`prefix + ".weight"`, `prefix + ".weight_scale"`, `prefix + ".comfy_quant"`)
 // via row-wise scale and inverse Conference-4 H_256, returning out_dtype [L, D]

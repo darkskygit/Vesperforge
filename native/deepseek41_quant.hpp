@@ -75,8 +75,8 @@ inline mlx::core::array woa8_dispatch(const mlx::core::array& o_wgn,
     const auto w_c = w_2d.flags().row_contiguous ? w_2d : mx::contiguous(w_2d, false, stream);
     const auto s_c = s_2d.flags().row_contiguous ? s_2d : mx::contiguous(s_2d, false, stream);
 
-    // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..4.
-    const bool use_gemv = total_n == 1 || (exact_lanes && total_n >= 2 && total_n <= 4);
+    // Tier 1: register-reconstructed WOA8 -> BF16 grouped GEMV for W = 1..6.
+    const bool use_gemv = total_n == 1 || (exact_lanes && total_n >= 2 && total_n <= 6);
     if (use_gemv) {
         if (auto out = bf16_gemv::project_grouped_woa8_wgn(o_wgn, w_c, s_c)) {
             if (route_out) *route_out = Woa8Route::gemv_q8_to_bf16;
@@ -167,7 +167,7 @@ inline std::optional<Woa8Policy> woa8_probe_policy(const mlx::core::array& packe
         matches(256, false, Woa8Policy{true});
 
     // Step 3: verify decode (exact_lanes = true/false) and prefill through woa8_dispatch.
-    for (int width : {1, 2, 3, 4}) {
+    for (int width : {1, 2, 3, 4, 5, 6}) {
         if (!matches(width, true, policy)) {
             return std::nullopt;
         }

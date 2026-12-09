@@ -66,6 +66,11 @@ struct DenoiseOptions {
     bool fp16_proj = false;
     bool fp16_sdpa = false;
     bool fp16_keep_o_fp32 = false;
+    bool limited_memory = false;
+
+    bool bound_high_resolution(int pixels) const {
+        return limited_memory && pixels > 4096;
+    }
 };
 
 enum class ProjectionMode {

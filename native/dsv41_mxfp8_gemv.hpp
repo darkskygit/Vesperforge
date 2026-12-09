@@ -6,7 +6,7 @@
 // Preserves the exact M=1 stock reduction order of 8 E4M3 values per SIMD lane
 // per 256-element K step: FP32 8-element local dot product, multiply by the
 // group-32 E8M0 scale, accumulate across K, simd_sum, and round to BF16.
-// Loads each weight row once for W active lanes (1 <= W <= 4) with vectorized
+// Loads each weight row once for W active lanes (1 <= W <= 6) with vectorized
 // 64-bit weight loads and 4-wide FP16 E4M3 unpacking.
 
 #include "metal_kernel.hpp"
@@ -32,11 +32,11 @@ inline bool enabled() {
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
-// Enable W=2..4 for all qualifying shapes because single-read weight sharing
+// Enable W=2..6 for all qualifying shapes because single-read weight sharing
 // avoids W-way DRAM re-reads. Leave W=1 on stock MLX fp_qmv_fast, which already
 // saturates DRAM bandwidth across the DeepSeek-V4.1 projections.
 inline bool shape_qualified(int lanes, int k, int n) {
-    return lanes >= 2 && lanes <= 4 &&
+    return lanes >= 2 && lanes <= 6 &&
            n >= 512 && k >= 1024 && (k % 256) == 0;
 }
 
@@ -56,7 +56,7 @@ inline bool supports(const Array& x, const Array& w, const Array& scales,
     const int lanes = x.shape(0);
     const int k = x.shape(1);
     const int n = w.shape(0);
-    if (lanes < 1 || lanes > 4 || n <= 0 || k <= 0 || (k % 256) != 0) {
+    if (lanes < 1 || lanes > 6 || n <= 0 || k <= 0 || (k % 256) != 0) {
         return false;
     }
     if (w.shape(1) != k / 4 || scales.shape(0) != n || scales.shape(1) != k / 32) {
@@ -93,7 +93,33 @@ inline Array launch(const Array& x, const Array& w, const Array& scales, int sg,
         }
 
         const int valid_rows = min(RPS, N_OUT - base_row);
-        if (valid_rows == RPS) {
+        if (RPS == 1 && W_LANES > 4) {
+            for (int k = 0; k < K_IN; k += 256) {
+                const uint2 words = w2[0];
+                const float s = decode_e8m0_f(scs[0]);
+                const float4 wa = decode_e4m3x4_f(words.x);
+                const float4 wb = decode_e4m3x4_f(words.y);
+                #pragma unroll
+                for (int l = 0; l < W_LANES; ++l) {
+                    const device bfloat4* xl = x4 + size_t(l) * k4;
+                    const float4 xa = float4(xl[0]);
+                    const float4 xb = float4(xl[1]);
+                    float acc = 0.0f;
+                    acc += xa.x * wa.x;
+                    acc += xa.y * wa.y;
+                    acc += xa.z * wa.z;
+                    acc += xa.w * wa.w;
+                    acc += xb.x * wb.x;
+                    acc += xb.y * wb.y;
+                    acc += xb.z * wb.z;
+                    acc += xb.w * wb.w;
+                    res[0][l] += s * acc;
+                }
+                w2 += 32;
+                scs += 8;
+                x4 += 64;
+            }
+        } else if (valid_rows == RPS) {
             for (int k = 0; k < K_IN; k += 256) {
                 float4 xa[W_LANES];
                 float4 xb[W_LANES];

@@ -317,7 +317,8 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
                        ProjectionMode mode, bool is_o_proj, const DenoiseOptions& options,
                        DenoiseStats* stats,
                        const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
-                       std::vector<Array>* proj_status_flags = nullptr) {
+                       std::vector<Array>* proj_status_flags = nullptr,
+                       const fp16_nax::PrescaledTensor* activation = nullptr) {
     if (mode == ProjectionMode::fp32
         || (mode == ProjectionMode::nax_f32 && options.nax_keep_o_fp32 && is_o_proj)
         || (mode == ProjectionMode::fp16_nax && options.fp16_keep_o_fp32 && is_o_proj)) {
@@ -335,11 +336,15 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
                 cached = &it->second;
             }
         }
-        const auto output = cached
-            ? fp16_nax::project_fp16_nax(x, *cached, proj_status_flags)
-            : fp16_nax::project_fp16_nax(x, w.get(weight_name), proj_status_flags);
+        const auto input = activation ? *activation : fp16_nax::prescale_2d(x);
+        const auto output = [&](const fp16_nax::ProjectionWeight& weight) {
+            return fp16_nax::matmul_prescaled_fp16_to_f32(
+                input.fp16, x, input.meta, weight, proj_status_flags);
+        };
+        const auto& source = cached ? cached->fp16 : w.get(weight_name);
+        const auto y = cached ? output({*cached}) : output({fp16_nax::prescale_2d(source), &source});
         const auto bias = name + ".bias";
-        return w.has(bias) ? output + mx::astype(w.get(bias), mx::float32) : output;
+        return w.has(bias) ? y + mx::astype(w.get(bias), mx::float32) : y;
     }
     if (mode == ProjectionMode::nax_f32) {
         const auto output = nax_proj::project(x, w.get(name + ".weight"));
@@ -362,43 +367,62 @@ Array block_projection(const Weights& w, const Array& x, const std::string& name
 }
 
 template <typename Attend>
-std::pair<Array, std::optional<Array>> block(
+std::pair<Array, std::optional<DitNormInput>> block(
     const Weights& w, const DitConfig& cfg, const Array& x, int layer, const Modulation& m,
     const DenoiseOptions& options, DenoiseStats* stats, ProjectionMode projection_mode,
-    Attend attend, std::optional<Array> pre_norm1 = std::nullopt,
+    Attend attend, std::optional<DitNormInput> pre_norm1 = std::nullopt,
     const std::string* next_norm1 = nullptr,
     const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache = nullptr,
     std::vector<Array>* proj_status_flags = nullptr) {
     const auto name = "layers." + std::to_string(layer);
     const bool bf16 = options.bf16_trunk;
     const auto a = pre_norm1
-        ? std::move(*pre_norm1)
+        ? std::move(pre_norm1->original)
         : trunk(detach_gain(w, x, name + ".norm1", m.shift1, m.scale1, options), bf16);
-    const auto project = [&](const Array& input, const char* suffix, bool is_o_proj = false) {
+    const auto project = [&](const Array& input, const char* suffix, bool is_o_proj = false,
+                             const fp16_nax::PrescaledTensor* activation = nullptr) {
         return block_projection(w, input, name + suffix, projection_mode, is_o_proj,
-                                options, stats, fp16_cache, proj_status_flags);
+                                options, stats, fp16_cache, proj_status_flags, activation);
     };
-    const auto qkv = project(a, ".proj.qkv");
+    const auto* a_prescaled = pre_norm1 && pre_norm1->prescaled ? &*pre_norm1->prescaled : nullptr;
+    const auto qkv = project(a, ".proj.qkv", false, a_prescaled);
     const auto attn_proj = project(trunk(attend(qkv, name), bf16), ".proj.o", true);
     const auto& norm2_w = w.get(name + ".norm2.weight");
     Array y(0.0f), b(0.0f);
+    std::optional<fp16_nax::PrescaledTensor> b_prescaled;
     if (norm_residual::enabled(options.compiled_residual, bf16, x, m.gate1, attn_proj,
                                norm2_w, m.shift2, m.scale2)) {
-        auto fused = norm_residual::apply(x, m.gate1, attn_proj, norm2_w, m.shift2, m.scale2);
+        auto fused = norm_residual::apply(
+            x, m.gate1, attn_proj, norm2_w, m.shift2, m.scale2,
+            projection_mode == ProjectionMode::fp16_nax ? &b_prescaled : nullptr);
         y = std::move(fused.y);
         b = std::move(fused.b);
     } else {
         y = trunk(gated_residual(x, m.gate1, attn_proj, options), bf16);
         b = trunk(detach_gain(w, y, name + ".norm2", m.shift2, m.scale2, options), bf16);
     }
-    const auto h = trunk(project(b, ".proj.ffn_up_gate"), bf16);
-    const auto ffn_proj = project(dit_situ(h, cfg, options, stats), ".proj.ffn_down");
+    const auto h = trunk(project(b, ".proj.ffn_up_gate", false,
+                                 b_prescaled ? &*b_prescaled : nullptr), bf16);
+    const auto ffn_proj = [&] {
+        if (projection_mode == ProjectionMode::fp16_nax && options.compiled_situ &&
+            h.dtype() == mx::float32 && cfg.ffn == stock_ffn) {
+            if (stats) {
+                ++stats->fp32_inputs;
+            }
+            const auto activated = fp16_nax::prescale_packed_situ(h);
+            return project(activated.original, ".proj.ffn_down", false, &activated.scaled);
+        }
+        return project(dit_situ(h, cfg, options, stats), ".proj.ffn_down");
+    }();
     if (next_norm1) {
         const auto& next_w = w.get(*next_norm1);
         if (norm_residual::enabled(options.compiled_residual, bf16, y, m.gate2, ffn_proj,
                                    next_w, m.shift1, m.scale1)) {
-            auto fused = norm_residual::apply(y, m.gate2, ffn_proj, next_w, m.shift1, m.scale1);
-            return {std::move(fused.y), std::move(fused.b)};
+            std::optional<fp16_nax::PrescaledTensor> next_scaled;
+            auto fused = norm_residual::apply(
+                y, m.gate2, ffn_proj, next_w, m.shift1, m.scale1,
+                projection_mode == ProjectionMode::fp16_nax ? &next_scaled : nullptr);
+            return {std::move(fused.y), DitNormInput{std::move(fused.b), std::move(next_scaled)}};
         }
     }
     return {trunk(gated_residual(y, m.gate2, ffn_proj, options), bf16), std::nullopt};
@@ -670,7 +694,8 @@ bool advance_dit_blocks(
     const std::unordered_map<std::string, fp16_nax::PrescaledTensor>* fp16_cache,
     std::vector<Array>* proj_status_flags,
     std::vector<Array>* sdpa_ok_flags) {
-    (void)pixels;
+    const bool bounded = options.bound_high_resolution(pixels);
+    const bool async_blocks = options.async_blocks && !bounded;
     executed_blocks = 0;
     if (!cursor.active) {
         return true;
@@ -748,17 +773,24 @@ bool advance_dit_blocks(
         }
 
         if (cursor.next_block < cursor.num_layers && executed_blocks < budget) {
-            if (!options.async_blocks) {
-                mx::eval(cursor.x);
+            const auto collect_eval = [&]() {
+                std::vector<Array> roots{cursor.x};
+                if (cursor.pre_norm1) {
+                    roots.push_back(cursor.pre_norm1->original);
+                    if (cursor.pre_norm1->prescaled) {
+                        roots.push_back(cursor.pre_norm1->prescaled->fp16);
+                        roots.push_back(cursor.pre_norm1->prescaled->meta);
+                    }
+                }
+                return roots;
+            };
+            if (!async_blocks) {
+                mx::eval(collect_eval());
                 if (stats) {
                     ++stats->block_syncs;
                 }
             } else if (++cursor.pending_async == 7) {
-                if (cursor.pre_norm1) {
-                    mx::async_eval(cursor.x, *cursor.pre_norm1);
-                } else {
-                    mx::async_eval(cursor.x);
-                }
+                mx::async_eval(collect_eval());
                 cursor.pending_async = 0;
                 if (stats) {
                     ++stats->async_evals;
@@ -769,15 +801,26 @@ bool advance_dit_blocks(
 
     if (cursor.next_block < cursor.num_layers) {
         // Yield boundary at the end of a block group: force one GPU eval sync and return control.
+        std::vector<Array> roots{cursor.x};
         if (cursor.pre_norm1) {
-            mx::eval(cursor.x, *cursor.pre_norm1);
-        } else {
-            mx::eval(cursor.x);
+            roots.push_back(cursor.pre_norm1->original);
+            if (cursor.pre_norm1->prescaled) {
+                roots.push_back(cursor.pre_norm1->prescaled->fp16);
+                roots.push_back(cursor.pre_norm1->prescaled->meta);
+            }
         }
+        mx::eval(std::move(roots));
+        cursor.pending_async = 0;
         if (stats) {
             ++stats->block_syncs;
         }
         return false;
+    }
+    if (bounded && executed_blocks > 0) {
+        mx::eval(cursor.x);
+        if (stats) {
+            ++stats->block_syncs;
+        }
     }
     return true;
 }
@@ -912,7 +955,7 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
                            latent.shape());
     }
     auto x = mx::concatenate({image, trunk(text_, bf16)}, 0);
-    std::optional<Array> pre_norm1;
+    std::optional<DitNormInput> pre_norm1;
     int pending = 0;
     for (int i = 0; i < cfg.num_layers; ++i) {
         if (i == skip_layer) {
@@ -937,11 +980,15 @@ Array Denoiser::forward(const Array& latent, float sigma, int skip_layer, Denois
                 ++stats->block_syncs;
             }
         } else if (++pending == 7) {
+            std::vector<Array> roots{x};
             if (pre_norm1) {
-                mx::async_eval(x, *pre_norm1);
-            } else {
-                mx::async_eval(x);
+                roots.push_back(pre_norm1->original);
+                if (pre_norm1->prescaled) {
+                    roots.push_back(pre_norm1->prescaled->fp16);
+                    roots.push_back(pre_norm1->prescaled->meta);
+                }
             }
+            mx::async_eval(std::move(roots));
             pending = 0;
             if (stats) {
                 ++stats->async_evals;
@@ -972,7 +1019,7 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
     const int split = pixels_ + text_.shape(0);
     auto x = mx::concatenate({image, text_, image, negative.text_}, 0);
     const int total = x.shape(0);
-    std::optional<Array> pre_norm1;
+    std::optional<DitNormInput> pre_norm1;
     int pending = 0;
     for (int i = 0; i < cfg.num_layers; ++i) {
         if (i == skip_negative) {
@@ -1015,11 +1062,15 @@ std::pair<Array, Array> Denoiser::forward_pair(const Denoiser& negative, const A
                 ++stats->block_syncs;
             }
         } else if (++pending == 7) {
+            std::vector<Array> roots{x};
             if (pre_norm1) {
-                mx::async_eval(x, *pre_norm1);
-            } else {
-                mx::async_eval(x);
+                roots.push_back(pre_norm1->original);
+                if (pre_norm1->prescaled) {
+                    roots.push_back(pre_norm1->prescaled->fp16);
+                    roots.push_back(pre_norm1->prescaled->meta);
+                }
             }
+            mx::async_eval(std::move(roots));
             pending = 0;
             if (stats) {
                 ++stats->async_evals;
@@ -1366,7 +1417,7 @@ MossRun::MossRun(
       total_steps_(sigmas_.size() >= 2 ? sigmas_.size() - 1 : 0),
       guidance_(guidance),
       skip_unconditional_(skip_unconditional),
-      paired_cfg_(paired && negative_encoded != nullptr),
+      paired_cfg_(paired && negative_encoded != nullptr && !model.options().bound_high_resolution(pixels_)),
       use_d1c_(use_d1c),
       use_nax_f32_out_(use_nax_f32_out),
       use_fp16_proj_(model.options().fp16_proj && !use_d1c),
@@ -1527,9 +1578,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
             fp16_proj_steps_ = 0;
             fp16_sdpa_steps_ = 0;
             stats_.fp16_proj_calls = 0;
-            stats_.fp16_proj_fallbacks = 0;
             stats_.fp16_sdpa_calls = 0;
-            stats_.fp16_sdpa_fallbacks = 0;
             ++nonfinite_fallbacks_;
             step_seconds_.clear();
             current_step_accum_seconds_ = 0.0;
@@ -1879,7 +1928,7 @@ MossRunStepProgress MossRun::advance(size_t max_blocks) {
                         model_.options(), model_.options().bf16_trunk),
                     cursor_.latent.shape());
                 flow = mx::astype(flow_raw, mx::float32);
-                if (!model_.options().async_blocks) {
+                if (!model_.options().async_blocks || model_.options().bound_high_resolution(pixels_)) {
                     mx::eval(flow);
                     if (timing_) {
                         ++stats_.flow_syncs;

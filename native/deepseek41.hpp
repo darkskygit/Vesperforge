@@ -4,6 +4,7 @@
 // versioned snapshots, and shared-weight W=1..4 prefill cohort / batched decode.
 
 #include "deepseek41_block.hpp"
+#include "deepseek41_dspark.hpp"
 #include "deepseek41_snapshot.hpp"
 #include "precision.hpp"
 
@@ -92,7 +93,8 @@ void forward_decode_batch(const Model& model,
                           const std::vector<uint8_t>* is_image,
                           const EngramBatchInput* engram_inputs,
                           vf::precision::Plan plan,
-                          Array& out_logits);
+                          Array& out_logits,
+                          bool maintain_dspark = true);
 
 // Result of a single-session speculative verification step over [tok0, d1, ..., dK].
 struct VerifyStepResult {
@@ -102,7 +104,7 @@ struct VerifyStepResult {
     std::vector<uint32_t> emitted;  // Committed output tokens after stop and budget truncation.
 };
 
-// Verify one committed token plus K draft tokens (1 <= tokens.size() <= 5) for one session
+// Verify one committed token plus K draft tokens (1 <= tokens.size() <= 6) for one session
 // at 0-ULP parity against sequential single-row decode. Flushes any active cone tail before
 // saving the step mark, runs causal multi-row forward with exact_lanes enabled, reads back
 // device argmax once, and rolls back rejected suffix rows through save_step_mark, rollback_step
@@ -115,7 +117,19 @@ VerifyStepResult forward_verify_step(const Model& model,
                                      vf::precision::Plan plan,
                                      int max_emit = 0,
                                      std::span<const uint32_t> stop_tokens = {},
-                                     Array* out_logits = nullptr);
+                                     Array* out_logits = nullptr,
+                                     bool maintain_dspark = true);
+
+// Propose up to max_drafts speculative tokens from the checkpoint-local DSpark drafter
+// without mutating session state.
+DsparkProposal forward_dspark_propose(const Model& model,
+                                      const Session& session,
+                                      uint32_t anchor_token,
+                                      int max_drafts,
+                                      float confidence_threshold = 0.0f,
+                                      bool exact_lanes = false,
+                                      bool causal_block_for_test = false,
+                                      bool always_eval_confidence = false);
 
 // Flush any pending DS_CONE midpoint tail on a session (for example at a canonical
 // anchor boundary before exporting a snapshot).

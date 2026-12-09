@@ -281,6 +281,26 @@ void test_rotate_quantize_h256_parity_and_zero_row() {
     check(zero_row_ok, "rotate_quantize_h256_zero_row_safe_floor");
 }
 
+void test_rms_modulate_rotate_quantize_matches_unfused() {
+    bool exact = true;
+    for (const int width : {256, 768, 4096, 6144, 8192}) {
+        const auto x = mx::random::normal({9, width}, mx::float32, mx::random::key(601));
+        const auto weight = 1.0f + mx::random::normal({width}, mx::float32, mx::random::key(604));
+        const auto normed = mx::fast::rms_norm(x, weight, 1e-6f);
+        const auto gain = 1.0f + mx::random::normal({1, width}, mx::float32, mx::random::key(602));
+        const auto shift = mx::random::normal({1, width}, mx::float32, mx::random::key(603));
+        for (const mx::Dtype dtype : {mx::float32, mx::bfloat16, mx::float16}) {
+            const auto modulated = mx::astype(gain * normed + shift, dtype);
+            const auto stock = rotate_quantize_h256(modulated);
+            const auto fused = rms_modulate_rotate_quantize_h256(x, weight, gain, shift, 1e-6f, modulated);
+            exact &= mx::array_equal(stock.x_q, fused.x_q).item<bool>();
+            exact &= mx::array_equal(mx::view(stock.x_scale, mx::uint32),
+                                     mx::view(fused.x_scale, mx::uint32)).item<bool>();
+        }
+    }
+    check(exact, "rms_adaln_rotation_quantization_matches_unfused_at_0_ulp");
+}
+
 void test_saturated_k_sweep_zero_overflow() {
     const int ks[] = {256, 1024, 2048, 6144, 9728, 16384};
     // Cover SIMD (M=4, N=12), SIMD small-N (M=33, N=16), NAX SG1 (M=33, N=37),
@@ -395,7 +415,8 @@ void test_shape_matrix_scale_variants_bias_and_ref_parity() {
         {129, 65, 512, 0, true, mx::float32},
         {129, 4096, 256, 0, false, mx::bfloat16},
         {130, 128, 8192, 1, true, mx::bfloat16},
-        {4160, 64, 256, 0, false, mx::bfloat16},
+        {4096, 128, 256, 0, false, mx::bfloat16},
+        {4160, 131, 256, 0, false, mx::bfloat16},
     };
 
     bool matrix_ok = true;
@@ -734,6 +755,7 @@ int main() {
     mx::set_default_device(mx::Device::gpu);
     test_conference_h256_math_and_involutory();
     test_rotate_quantize_h256_parity_and_zero_row();
+    test_rms_modulate_rotate_quantize_matches_unfused();
     test_saturated_k_sweep_zero_overflow();
     test_shape_matrix_scale_variants_bias_and_ref_parity();
     test_shared_activation_lora_bypass_and_embed_take();

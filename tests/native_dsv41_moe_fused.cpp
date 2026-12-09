@@ -408,7 +408,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
     };
 
     run_width_overlap(1, OverlapKind::partial_random, "partial", 17u);
-    for (int width : {2, 3, 4}) {
+    for (int width : {2, 3, 4, 5, 6}) {
         run_width_overlap(width, OverlapKind::disjoint, "disjoint", static_cast<uint32_t>(101 + width));
         run_width_overlap(width, OverlapKind::partial_random, "partial", static_cast<uint32_t>(201 + width));
         run_width_overlap(width, OverlapKind::full_shared, "shared", static_cast<uint32_t>(301 + width));
@@ -416,7 +416,7 @@ void run_production_type_suite(const char* label, int w13_bits, int w2_bits, flo
 
     weights.tensors.clear();
     mx::clear_cache();
-    std::printf("PASS [%s]: W=1..4 (disjoint/partial/shared) mid BF16 + final moe_routed 0-ULP\n", label);
+    std::printf("PASS [%s]: W=1..6 (disjoint/partial/shared) mid BF16 + final moe_routed 0-ULP\n", label);
 }
 
 // Exhaustively exercise all 4 2-bit codes and all 8 3-bit codes at every bit
@@ -495,9 +495,9 @@ void run_exhaustive_codes_and_guards() {
             require_zero_diff(compare_bf16(stock, fused), tag + "_final");
         }
 
-        // Guard test: with VESPERFORGE_DSV41_MOE_FUSED_BATCH=0, W = 2..5 decline.
-        // With VESPERFORGE_DSV41_MOE_FUSED_BATCH unset (default 1), W = 2..4 run at 0-ULP and W = 5 declines.
-        for (int multi_w : {2, 3, 4, 5}) {
+        // Guard test: with VESPERFORGE_DSV41_MOE_FUSED_BATCH=0, W = 2..7 decline.
+        // With VESPERFORGE_DSV41_MOE_FUSED_BATCH unset (default 1), W = 2..6 run at 0-ULP and W = 7 declines.
+        for (int multi_w : {2, 3, 4, 5, 6, 7}) {
             auto xm = make_distinct_lanes_bf16(multi_w, hidden, 65000u + static_cast<uint64_t>(multi_w));
             auto selm = make_unsorted_routes(multi_w, topk, num_experts, OverlapKind::partial_random,
                                              65010u + static_cast<uint32_t>(multi_w));
@@ -510,9 +510,9 @@ void run_exhaustive_codes_and_guards() {
 
             unsetenv("VESPERFORGE_DSV41_MOE_FUSED_BATCH");
             auto batch_opt = vf::dsv41::moe_fused::project_routed(xm, sidxm, swm, weights, ep, lim);
-            if (multi_w <= 4) {
+            if (multi_w <= 6) {
                 require_true(batch_opt.has_value(),
-                             "W=2..4 must run fused MoE by default");
+                             "W=2..6 must run fused MoE by default");
                 auto x_exp = mx::expand_dims(mx::expand_dims(xm, 1), 2);
                 auto g_ref = mx::gather_qmm(x_exp, w1_w, w1_s, w1_b, std::nullopt, sidxm, true, gs, w13_bits);
                 auto u_ref = mx::gather_qmm(x_exp, w3_w, w3_s, w3_b, std::nullopt, sidxm, true, gs, w13_bits);
@@ -526,7 +526,7 @@ void run_exhaustive_codes_and_guards() {
                                   "exhaustive_batch_W" + std::to_string(multi_w));
             } else {
                 require_true(!batch_opt.has_value(),
-                             "W = 5 must decline fused MoE by default");
+                             "W = 7 must decline fused MoE by default");
             }
         }
 

@@ -110,8 +110,6 @@ void verify_qwen27_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> 
                                 auto& mark = saved[i * width + n];
                                 mark.conv_tail = row0.conv_tail;
                                 mark.recurrent = row0.recurrent;
-                                pending.keep(*mark.conv_tail);
-                                pending.keep(*mark.recurrent);
                             })) {
                         return w.linear(*out, name + ".out_proj", true);
                     }

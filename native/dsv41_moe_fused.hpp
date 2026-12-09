@@ -4,7 +4,7 @@
 //
 // Fuses w1, w3 and clamped weighted SwiGLU into one direct [N_blocks, 1, W * topk]
 // dispatch with no pre-pass, sort or deduplication barrier, matching stock MLX affine
-// gather_qmm and BF16 rounding bit for bit. Enabled by default for W = 1..4 decode.
+// gather_qmm and BF16 rounding bit for bit. Enabled by default for W = 1..6 decode.
 // Set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1.
 
 #include "metal_kernel.hpp"
@@ -294,7 +294,7 @@ inline std::optional<int> check_layout(const Array& x,
     const int w = x.shape(0);
     const int k_in = x.shape(1);
     const int topk = sorted_idx.shape(1);
-    const bool width_ok = (w == 1) || (w >= 2 && w <= 4 && batch_enabled());
+    const bool width_ok = (w == 1) || (w >= 2 && w <= 6 && batch_enabled());
     if (!width_ok || topk < 1 || topk > 16 ||
         sorted_idx.shape(0) != w || sorted_w.shape(0) != w || sorted_w.shape(1) != topk) {
         return std::nullopt;
@@ -358,7 +358,7 @@ inline bool moe_lut_enabled() {
     return !env || std::strcmp(env, "0") != 0;
 }
 
-// Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..4 by default
+// Compute routed expert down outputs [W, topk, hidden] in BF16 for W = 1..6 by default
 // (set VESPERFORGE_DSV41_MOE_FUSED_BATCH=0 to restrict to W = 1), matching stock
 // gather_qmm + swiglu_clamped * sorted_w + gather_qmm bit for bit.
 inline std::optional<Array> project_routed(const Array& x,
