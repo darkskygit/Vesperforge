@@ -142,7 +142,9 @@ def linear_slope(xs, ys):
 
 def summarize_fr256(record):
     kls = [max(0.0, float(step["kl_full"])) for step in record["steps"] if finite(step.get("kl_full"))]
-    window = min(FR_WINDOW, len(kls) // 2)
+    steps = len(record["steps"])
+    kl_nonfinite = steps - len(kls)
+    window = min(FR_WINDOW, steps // 2) if kl_nonfinite == 0 else 0
     head = sum(kls[:window]) / window if window else math.nan
     tail = sum(kls[-window:]) / window if window else math.nan
     if window and head > 0:
@@ -167,6 +169,8 @@ def summarize_fr256(record):
         "has_recurrent_state": bool(has_recurrent_state),
         "state_samples": len(valid_states),
         "state_missing": missing_state,
+        "steps": steps,
+        "kl_nonfinite": kl_nonfinite,
         "kl_head": head,
         "kl_tail": tail,
         "kl_ratio": ratio,
@@ -239,6 +243,8 @@ def verdict(lossy_class, summary, required=STAGES):
         ]
     if "fr256" in required:
         runs = summary.get("fr256") or []
+        nonfinite = sum(r["kl_nonfinite"] for r in runs)
+        checks.append(check("fr256_nonfinite_steps", nonfinite, 0, bool(runs) and nonfinite == 0))
         worst = max((r["kl_ratio"] for r in runs), default=None)
         checks.append(check("fr256_kl_ratio", worst, FR_RATIO_MAX, runs and worst <= FR_RATIO_MAX))
         growing = [r["id"] for r in runs if r["state_growth_significant"]]

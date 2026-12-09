@@ -70,11 +70,15 @@ The host gate takes the smaller margin between `policy_cap_bytes` minus
 projected peak and OS available memory minus `os_reserve_bytes` and pending
 allocations. Configured caps override host-derived defaults. An explicit Metal cap for
 the native adapter also sets the MLX wired limit at device startup.
-`mlx_cache_limit_bytes` optionally sets the MLX allocator cache limit on
-the same thread. Set any process-wide TF32 environment choice before launch.
+`mlx_cache_limit_bytes` optionally sets the process-wide MLX allocator cache limit.
+Each MOSS-Image run may lower this limit and restores the prior limit when it ends.
+A value of zero disables the allocator cache. Set any process-wide TF32 environment choice before launch.
 Saturated lanes return 429. Memory pressure returns 503. Both carry
 `Retry-After`. A request admitted at one fence can still fail if native
 execution returns an allocation or model error.
+
+DeepSeek-V4.1-Flash skips DSpark when its weights would exceed the host or service
+memory budgets. The startup estimate counts the weights selected for loading.
 
 The DeepSeek-V4.1-Flash wired estimate covers the adopted checkpoint
 tensors, each lane's SWA rings, and about 890 bytes per leased token for

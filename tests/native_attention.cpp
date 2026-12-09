@@ -480,22 +480,44 @@ bool check_qsa_simdgroup() {
         constexpr int dense_past = 512;
         constexpr int sparse_past = 2052;
         constexpr float sdpa_scale = 1.0f / 16.0f;
+        const std::string prefix = "dense";
+        Weights weights;
+        for (const auto* name : {".q_norm.weight", ".k_norm.weight"}) {
+            weights.tensors.emplace(prefix + name, mx::ones({256}, mx::bfloat16));
+        }
+        weights.tensors.emplace(prefix + ".indexer.k_layernorm.weight", mx::ones({128}, mx::bfloat16));
         for (const int heads : {16, 24}) {
             const auto& qh = heads == 16 ? q16 : q24;
-            for (const int rows : {8, 9, 16, 64}) {
-                auto dq = mx::transpose(mx::slice(qh, {0, 0, 0}, {rows, heads, 256}), {1, 0, 2});
+            for (const int rows : {1, 8, 9, 16, 64}) {
+                auto q = mx::slice(qh, {0, 0, 0}, {rows, heads, 256});
+                auto dq = mx::transpose(q, {1, 0, 2});
                 auto dk = mx::slice(k, {0, 0, 0}, {2, dense_past + rows, 256});
                 auto dv = mx::slice(v, {0, 0, 0}, {2, dense_past + rows, 256});
-                auto got_dense = mx::transpose(mx::squeeze(
-                    mx::fast::scaled_dot_product_attention(
-                        mx::expand_dims(dq, 0), mx::expand_dims(dk, 0), mx::expand_dims(dv, 0),
-                        sdpa_scale, -1, rows == 1 ? "" : "causal"), 0), {1, 0, 2});
+                auto gate = mx::zeros(q.shape(), q.dtype());
+                FullInputs input{
+                    mx::reshape(mx::concatenate({q, gate}, 2), {rows, heads * 512}),
+                    mx::zeros({rows, 512}, q.dtype()),
+                    mx::transpose(mx::slice(dv, {0, dense_past, 0}, {2, dense_past + rows, 256}), {1, 0, 2}),
+                    mx::zeros({rows, 5 * 128}, q.dtype()),
+                };
+                const std::vector<Array> prepared{
+                    q, mx::slice(dk, {0, dense_past, 0}, {2, dense_past + rows, 256}),
+                };
+                AttentionCache cache;
+                cache.keys = mx::slice(dk, {0, 0, 0}, {2, dense_past, 256});
+                cache.values = mx::slice(dv, {0, 0, 0}, {2, dense_past, 256});
+                cache.kv_length = dense_past;
+                auto positions = mx::broadcast_to(
+                    mx::reshape(mx::arange(dense_past, dense_past + rows, mx::int32), {rows, 1}), {rows, 3});
+                auto got_dense = full_attention_state(weights, prefix, input, positions, cache,
+                    RotaryEmbedding{}, false, false, false, 0, &prepared);
                 auto ref_dense = mx::transpose(mx::squeeze(
                     mx::fast::scaled_dot_product_attention(
                         mx::expand_dims(dq, 0), mx::expand_dims(dk, 0), mx::expand_dims(dv, 0),
                         sdpa_scale, -1, rows == 1 ? "" : "causal", {}, {}, false), 0), {1, 0, 2});
                 const std::string tag = "sdpa_dense_exact_h" + std::to_string(heads) + "_r" + std::to_string(rows);
-                pass &= compare(tag, got_dense, ref_dense, 0.0f, 0.0f);
+                auto gated_ref = mx::reshape(ref_dense * mx::array(0.5f, ref_dense.dtype()), {rows, heads * 256});
+                pass &= compare(tag, got_dense, gated_ref, 0.0f, 0.0f);
             }
         }
         for (const int rows : {8, 9, 16, 64}) {

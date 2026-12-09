@@ -85,6 +85,8 @@ class SummaryTest(unittest.TestCase):
 
     def test_fr256_ratio_and_state_slope(self):
         flat = gate.summarize_fr256(fr256([1e-3] * 256, [1e-3 + 1e-6 * (i % 2) for i in range(16)]))
+        self.assertEqual(flat["steps"], 256)
+        self.assertEqual(flat["kl_nonfinite"], 0)
         self.assertAlmostEqual(flat["kl_ratio"], 1.0)
         self.assertFalse(flat["state_growth_significant"])
         drifting = gate.summarize_fr256(fr256([1e-3] * 128 + [3e-3] * 128, [1e-3 * (i + 1) for i in range(16)]))
@@ -155,6 +157,25 @@ class VerdictTest(unittest.TestCase):
         records = suite_records()
         records[-1]["hits"] = [True] * 63
         self.assertFalse(self.verdict(records, "W")[1])
+
+    def test_fr256_rejects_invalid_kl_steps(self):
+        for bad in (None, math.nan, math.inf, -math.inf, "missing"):
+            with self.subTest(kl=bad):
+                records = suite_records()
+                step = records[2]["steps"][128]
+                if bad == "missing":
+                    del step["kl_full"]
+                else:
+                    step["kl_full"] = bad
+                summary = gate.summarize(records)
+                run = summary["fr256"][0]
+                self.assertEqual(run["steps"], 256)
+                self.assertEqual(run["kl_nonfinite"], 1)
+                self.assertEqual(run["kl_ratio"], math.inf)
+                checks, passed = gate.verdict("W", summary)
+                self.assertFalse(passed)
+                self.assertEqual({c["name"] for c in checks if not c["pass"]},
+                                 {"fr256_nonfinite_steps", "fr256_kl_ratio"})
 
     def test_recurrent_missing_state_samples_fail(self):
         records = suite_records(fr_errors=[])

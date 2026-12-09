@@ -60,10 +60,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wait = Duration::from_millis(config.device_max_wait_ms);
     let (text, device): (Arc<dyn TextEngineBackend>, _) = match config.text_model.clone() {
         Some(model) => {
-            let text = Arc::new(NativeText::load(model).map_err(fault)?);
             let wired = config.metal_cap_bytes;
             let cache = config.mlx_cache_limit_bytes;
             let lanes = config.max_active_lanes;
+            let text = Arc::new(
+                NativeText::load_with_limits(
+                    model,
+                    Some(budget.policy_cap_bytes),
+                    Some(budget.metal_cap_bytes),
+                    lanes,
+                )
+                .map_err(fault)?,
+            );
             let init = text.clone();
             let device = Coordinator::with_text(
                 budget,
@@ -76,10 +84,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             (text, device)
         }
-        None => (
-            Arc::new(NoText),
-            Coordinator::new(budget, wait, host_available_bytes)?,
-        ),
+        None => {
+            if let Some(limit) = config.mlx_cache_limit_bytes {
+                vesperforge::load_policy::exchange_cache_limit(limit)?;
+            }
+            (Arc::new(NoText), Coordinator::new(budget, wait, host_available_bytes)?)
+        }
     };
     let listen = config.listen;
     let drain = Duration::from_secs(config.drain_seconds);

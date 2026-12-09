@@ -1,5 +1,6 @@
 #include "moss.hpp"
 #include "moss_cache.hpp"
+#include "moss_cache_limit.hpp"
 #include "moss_dit.hpp"
 #include "moss_nax_proj.hpp"
 
@@ -109,6 +110,7 @@ struct NativeMossModelHandle {
 };
 
 struct NativeMossRunHandle {
+    std::unique_ptr<MossCacheLimit> cache_limit;
     MossRun run;
     Array noise;
     Array positive_encoded;
@@ -382,7 +384,7 @@ void generate(const Request& r) {
     validate_sigma_schedule(r.sigmas, r.sigma_count);
     const int h = r.height / 16, width = r.width / 16;
     mx::set_default_device(mx::Device::gpu);
-    mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), h * width));
+    const MossCacheLimit cache_limit(moss_cache_limit(host_memory_bytes(), h * width));
     using Clock = std::chrono::steady_clock;
     const auto steps = r.sigma_count - 1;
     const auto sampler = sampler_from_raw(static_cast<int32_t>(r.sampler));
@@ -580,7 +582,6 @@ extern "C" int vf_moss_model_create_empty(
         using namespace vf;
         using namespace vf::moss;
         mx::set_default_device(mx::Device::gpu);
-        mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), 4096));
         const auto route = static_cast<DenoiseRoute>(route_raw);
         const auto precision = static_cast<Precision>(precision_raw);
         auto cfg = resolve_route_config(route, precision, experimental_d1c, fp32_edge_steps, 50);
@@ -949,11 +950,12 @@ extern "C" int vf_moss_run_create(
         const auto sampler = sampler_from_raw(sampler_raw);
         const int h = height / 16;
         const int w = width / 16;
-        mx::set_cache_limit(moss_cache_limit(host_memory_bytes(), h * w));
+        auto cache_limit = std::make_unique<MossCacheLimit>(moss_cache_limit(host_memory_bytes(), h * w));
         auto noise = initial_noise(noise_path, seed, mh->model.config().latent_channels, h, w);
         std::vector<float> sigma_vec(sigmas, sigmas + sigma_count);
         const Array* neg_ptr = (guidance != 1.0f && ch->negative) ? &*ch->negative : nullptr;
         auto* rh = new NativeMossRunHandle{
+            std::move(cache_limit),
             MossRun(
                 mh->model,
                 ch->positive,

@@ -201,3 +201,11 @@ test("fullTable groups merged format variants and discloses M5 Max fallback stop
   assert.ok(table.includes("Vesperforge (GGUF, 128K)"));
   assert.ok(table.includes("llama.cpp (GGUF)"));
 });
+
+
+test("fullTable states when DeepSeek drafts and lists both Qwen3.8-27B formats", () => {
+  const table = fullTable();
+  assert.match(table, /One session \(W=1\) uses the native 3-layer DSpark speculative head/);
+  assert.match(table, /Four concurrent sessions \(W=4\) decode without drafting/);
+  assert.match(table, /Qwen3\.8-27B runs 4-bit SafeTensors and Q4_0 GGUF checkpoints/);
+});

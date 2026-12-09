@@ -163,7 +163,7 @@ export function fullTable() {
     ${sections}
   </table>
 </div>
-<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint without a speculative head. Qwen3.8-27B runs a 4-bit SafeTensors checkpoint. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head.</p>`;
+<p class="fine table-note">Qwen4-35B-A3B, Qwen3.8-Flash-Next and GLM-5.3-Flash SafeTensors rows run 4-bit quantized checkpoints with a speculative head. DeepSeek-V4.1-Flash runs the 3-bit mixed-precision SafeTensors checkpoint. One session (W=1) uses the native 3-layer DSpark speculative head. Four concurrent sessions (W=4) decode without drafting. Qwen3.8-27B runs 4-bit SafeTensors and Q4_0 GGUF checkpoints. Qwen4-35B-A3B GGUF rows run the three-shard Q4_K_M checkpoint without a speculative head.</p>`;
 }
 
 /** The hero's readout: the lead figure, its comparison, and three supporting numbers. */

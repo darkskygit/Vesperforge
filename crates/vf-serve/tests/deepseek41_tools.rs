@@ -1744,6 +1744,47 @@ async fn native_cancelled_cohort_lane_keeps_its_lease_until_the_cohort_flushes()
     server.abort();
 }
 
+#[test]
+fn native_start_uses_the_dspark_weights_selected_under_the_policy_cap() {
+    use vesperforge::{deepseek41_loader::DeepSeek41Manifest, load_policy};
+    use vf_serve::{config::TextModelConfig, native::NativeText};
+
+    let (fixture, _) = checkpoint_fixture::Fixture::new();
+    fixture.add_dspark(false);
+    let manifest = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+    let trunk = manifest.trunk_bytes();
+    let full = manifest.device_projection_bytes(false, false, 0);
+    let cache = load_policy::deepseek41_engram_cache_bytes(&manifest);
+    let start = |cap, expected| {
+        let native = NativeText::load_with_limits(
+            TextModelConfig {
+                id: "deepseek".into(),
+                checkpoint: fixture.0.clone(),
+                lane_base_bytes: 1,
+                lane_bytes_per_token: 1,
+                lane_reserve_tokens: 32,
+                precision: PrecisionMode::Exact,
+                convert_target: None,
+                quant_cache_dir: None,
+            },
+            Some(cap),
+            None,
+            4,
+        )
+        .unwrap();
+        assert_eq!(native.resident_memory().wired, expected);
+        assert_eq!(native.minimum_resident_memory().peak, expected + cache);
+        let device = native.start_device(None, None, 4).unwrap();
+        let resident = device.resident_weight_bytes().unwrap();
+        assert_eq!(native.resident_memory().wired, resident);
+        resident
+    };
+
+    let tight = start(trunk + cache, trunk);
+    let loose = start(full + cache, full);
+    assert_eq!(loose - tight, full - trunk);
+}
+
 /// A streamed shard edited under a running daemon fails the next request instead of looking
 /// like a snapshot miss.
 #[test]

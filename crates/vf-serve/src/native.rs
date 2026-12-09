@@ -239,6 +239,7 @@ pub struct NativeText {
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
+    deepseek41_dspark: bool,
     host_cache_bytes: u64,
     lane_reserve_tokens: u64,
     precision: PrecisionMode,
@@ -292,6 +293,15 @@ fn unsupported(message: &str) -> Fault {
 
 impl NativeText {
     pub fn load(config: TextModelConfig) -> Result<Self> {
+        Self::load_with_limits(config, None, None, 1)
+    }
+
+    pub fn load_with_limits(
+        config: TextModelConfig,
+        policy_cap_bytes: Option<u64>,
+        metal_cap_bytes: Option<u64>,
+        lanes: usize,
+    ) -> Result<Self> {
         if config.id.is_empty()
             || config.lane_base_bytes == 0
             || config.lane_bytes_per_token == 0
@@ -374,11 +384,20 @@ impl NativeText {
             &EnvKnobs::from_env(),
         );
         let deepseek = if vesperforge::deepseek41_loader::DeepSeek41Config::recognizes(&raw) {
-            Some(vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(&checkpoint, false)
-                .map_err(|error| {
-                    eprintln!("Checkpoint resident weight estimation failed: {error}");
-                    unavailable()
-                })?)
+            let mut manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
+                &checkpoint, load_policy::deepseek41_dspark_enabled_env(),
+            ).map_err(|error| {
+                eprintln!("Checkpoint resident weight estimation failed: {error}");
+                unavailable()
+            })?;
+            load_policy::select_deepseek41_dspark(
+                &mut manifest,
+                vesperforge::bench_memory::wired_limits(),
+                lanes.clamp(1, text_engine::MAX_BATCH),
+                policy_cap_bytes,
+                metal_cap_bytes,
+            );
+            Some(manifest)
         } else {
             None
         };
@@ -452,6 +471,7 @@ impl NativeText {
             lane_base_bytes,
             lane_bytes_per_token,
             deepseek41_lane_memory,
+            deepseek41_dspark: deepseek.as_ref().is_some_and(|manifest| manifest.has_dspark_weights()),
             host_cache_bytes,
             lane_reserve_tokens: config.lane_reserve_tokens,
             precision: config.precision,
@@ -511,14 +531,13 @@ impl NativeText {
             &EnvKnobs::from_env(),
         );
         let streams = lanes.clamp(1, text_engine::MAX_BATCH);
-        if checkpoint.deepseek41 && wired_limit.is_none() {
-            load_policy::configure_deepseek41_wired(&self.checkpoint, streams).map_err(|error| {
-                eprintln!("Checkpoint memory admission failed: {error}");
-                unavailable()
-            })?;
-        }
+        let deepseek41 = self.deepseek41_lane_memory.is_some();
         let wired_limit = wired_limit.or_else(|| {
-            load_policy::default_wired_bytes(&self.checkpoint, policy.wired_candidates_gib)
+            if deepseek41 {
+                None
+            } else {
+                load_policy::default_wired_bytes(&self.checkpoint, policy.wired_candidates_gib)
+            }
         });
         let cache_limit = cache_limit.or(policy.cache_limit_bytes);
         let mut previous = 0;
@@ -532,9 +551,17 @@ impl NativeText {
         }
         let mut load = policy.load;
         let model = loop {
-            match load.load_batch(&self.checkpoint, streams, |_| Ok(())) {
+            let result = if deepseek41 {
+                vesperforge::text::TextModel::load_deepseek41_admitted(
+                    &self.checkpoint, streams, self.deepseek41_dspark, self.checkpoint_bytes,
+                    wired_limit.is_none(),
+                )
+            } else {
+                load.load_batch(&self.checkpoint, streams, |_| Ok(()))
+            };
+            match result {
                 Ok(model) => break model,
-                Err(error) => match load.degrade() {
+                Err(error) => match if deepseek41 { None } else { load.degrade() } {
                     Some(next) => {
                         eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
                         load = next;

@@ -545,6 +545,10 @@ impl DeepSeek41Manifest {
         let config_path = checkpoint_file(&root, Path::new("config.json"))?;
         let config_bytes = read_pinned_bytes(&config_path)?;
         let config = DeepSeek41Config::parse(&config_bytes)?;
+        let raw: serde_json::Value = serde_json::from_slice(&config_bytes).map_err(|err| err.to_string())?;
+        if raw.get("omlx_oqh").is_some() {
+            return Err("rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint".into());
+        }
         let (index, index_bytes) = read_index_pinned(&root)?;
         let mut files: BTreeSet<_> = index.iter().flat_map(|map| map.values()).cloned().collect();
         if index.is_none() {
@@ -586,7 +590,13 @@ impl DeepSeek41Manifest {
                     return Err(format!("unindexed model tensor {name}"));
                 }
                 let key = name.strip_prefix("language_model.").unwrap_or(name);
-                if !sidecar && (excluded(key) || (!include_mtp && key.starts_with("mtp."))) {
+                if !sidecar && !include_mtp && key.starts_with("mtp.") {
+                    // Keep the source fingerprint independent of which tensors we map.
+                    adopted.insert(root.join(&relative), path.clone());
+                    shard_adopted = true;
+                    continue;
+                }
+                if !sidecar && excluded(key) {
                     continue;
                 }
                 let entry: Entry = serde_json::from_value(value.clone())

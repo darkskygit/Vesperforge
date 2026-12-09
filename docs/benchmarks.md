@@ -1398,7 +1398,7 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` swap across ever
 
 Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta across every cell, default `--precision auto` with zero `VESPERFORGE_*` environment overrides) after full `cargo test --release --workspace` (`52.59 s`), all `15/15` touched native C++20 `-Werror` NAX suites (`113.75 s`: `native_dsv41_dspark`, `native_deepseek41`, `native_dsv41_gemv`, `native_dsv41_moe_fused`, `native_dsv41_sparse_split`, `native_row_exact_qmv`, `moss_fp16_nax`, `native_moss_residual`, `native_image_projection`, `native_anima`, `native_krea2`, `native_image_vae_qwen16`, `native_bounded_kv_capacity`, `native_gdn_multistep`, `native_flash_batch_mtp`), and `17/17` `tests/test_lossy_gate.py` passed with `0.0 MiB` swap:
 
-- **`DeepSeek-V4.1-Flash` (`3`-bit MLX SafeTensors, native 3-layer DSpark speculative drafter + async prefill Engram, `0-ULP` bit-exact SHA-256 parity with `0.0.20` across every depth, cursor-adaptive default `K=4` below `64K` and `K=3` at `64K` and above with confidence cutoff `0.4`, six-row Metal decode kernels):**
+- **`DeepSeek-V4.1-Flash` (`3`-bit MLX SafeTensors, native 3-layer DSpark speculative drafter + async prefill Engram, cursor-adaptive default `K=4` below `64K` and `K=3` at `64K` and above with confidence cutoff `0.4`, six-row Metal decode kernels):**
 
 | Context | W | Prefill tok/s | TG union (active) tok/s | vs `0.0.20` TG | DSpark acc (tok/step) | Peak GiB | Output SHA-256 vs `0.0.20` |
 | --- | --: | --: | --: | --: | --: | --: | --- |
@@ -1409,6 +1409,8 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta 
 | `200K` (`199.8K`) | 1 | `1,355.7` | `40.5 (40.5)` | `+45.8%` | `57.6%` (`2.46`) | `212.7` | exact (`2ecdee570c80...`) |
 | `200K` (`198.8K` to `200.9K`) | 4 | `1,406.7` | `60.4 (60.4)` | `+0.3%` | n/a (`W=4`) | `216.2` | exact (`f4b3e1e6eeb2...`) |
 
+  Operator parity suites check `0 ULP` against stock MLX. Separately, all six measured decode runs produced byte-identical output text to `0.0.20`, as verified by SHA-256.
+
   On `8K W=1` with DSpark explicitly disabled (`VESPERFORGE_DSV41_DSPARK=0`), the baseline control path measures `55.5 (55.6) tok/s` at `203.3 GiB` (`+0.5%` vs `0.0.20` `55.2 tok/s`), confirming zero regression when drafting is off. Four-stream `200K W=4` holds DSpark weights resident under the `218 GiB` zero-swap budget (`216.2 GiB`, `0.000 s` first-token spread, `0.0 MiB` swap).
 - **M5 Ultra foundation and `64`-core `MOSS-Image` guard (`0.0 MiB` swap):**
   - `Qwen4-35B-A3B` `256K W=1` (paginated KV capacity + GDN rollback replay): `8,883.9` PP, `187.2 (191.3)` TG (`86.5%` MTP acceptance), `47.1 GiB` peak.
@@ -1417,11 +1419,12 @@ Measured on Apple M5 Ultra (`64`-core GPU, `256 GiB`, `0.0 MiB` host swap delta 
   - **M5 Max `Anima Turbo` (`10` steps, `CFG=1`):** `1.09 / 2.20 / 4.14 / 11.37 / 26.30 s` (`4.8 / 5.6 / 9.9 / 5.1 / 5.8 GiB`, `-13.1%` to `-20.3%` faster than `0.0.20`, up to `-2.0 GiB` peak RAM).
   - **M5 Max `Anima Base` (`30` steps, `CFG=4`):** `4.99 / 11.33 / 22.09 / 64.88 / 171.80 s` (`4.8 / 5.6 / 9.9 / 5.2 / 5.8 GiB`, `-10.7%` to `-23.3%` faster than `0.0.20`).
   - **M5 Max `MOSS-Image-SFT` (`50` steps, `CFG=3`):** `25.39 / 54.66 / 122.89 / 434.58 / 1102.29 s` (`15.9 / 15.9 / 17.0 / 23.6 / 34.5 GiB`, first completion of `2048^2` under the `1200 s` wall cap at `0.0 MiB` swap, `-2.3%` to `-19.8%` faster across `512^2` to `1024^2`).
+  - The M5 Max `Krea 2` reference curve (measured on 0.0.20) uses the values in the previous section.
   - **M5 Pro `Anima Turbo` (`10` steps, `CFG=1`):** `2.09 / 4.77 / 9.24 / 26.45 / 62.06 s` (`4.7 / 5.5 / 9.9 / 5.0 / 5.7 GiB`, `-12.4%` to `-23.3%` faster than `0.0.20`, beating `mflux 0.24.0` across all five resolutions at `5.0x` to `10.2x` less memory).
   - **M5 Pro `Anima Base` (`30` steps, `CFG=4`):** `10.97 / 26.33 / 51.89 / 149.85 / 359.21 s` (`4.7 / 5.5 / 9.8 / 5.1 / 5.7 GiB`, `-11.5%` to `-21.0%` faster than `0.0.20`, beating `mflux 0.24.0` across all five resolutions by `1.06x` to `1.25x` at `5.0x` to `10.2x` less memory).
   - **M5 Pro `Krea 2` Turbo (`8` steps, `CFG=1`):** `int8_convrot` `7.41 / 15.96 / 33.38 / 101.06 / 219.05 s` (`13.8 / 14.0 / 14.6 / 16.5 / 19.2 GiB`) and `BF16` `12.16 / 26.18 / 46.64 / 117.71 / 240.76 s` (`24.8 / 24.9 / 25.6 / 27.4 / 30.1 GiB`), faster and lower memory than `0.0.20` on all `10/10` cells.
   - **M5 Pro `MOSS-Image-SFT` (`50` steps, `CFG=3`):** `54.54 / 141.13 / 312.80 / 853.84 s` (`15.8 / 15.8 / 15.8 / 29.2 GiB`, `0.0 MiB` swap, `-1.4%` to `-8.6%` faster than `0.0.20` and beating `mflux 0.24.0` at `512^2`, `2048^2` exceeds `1200 s`).
-- **Apple M5 Pro (`64 GiB`) `Qwen3.8-27B` `Q4_0` GGUF (`unsloth/Qwen3.8-27B-GGUF`, `0.0 MiB` swap, embedded speculative head auto-enabled at `82.6%` to `87.4%` acceptance):**
+- **Apple M5 Pro (`64 GiB`) `Qwen3.8-27B` `Q4_0` GGUF (measured on 0.0.20) (`unsloth/Qwen3.8-27B-GGUF`, `0.0 MiB` swap, embedded speculative head auto-enabled at `82.6%` to `87.4%` acceptance):**
   - `W=1`: `8K` `452.7/22.1 (20.0 GiB)`, `64K` `342.2/17.9 (23.2 GiB)`, `200K` `205.8/11.5 (32.3 GiB)` (`+38%` to `+44%` faster decode and `+47%` to `+55%` faster prefill than `llama.cpp b13077` `Q4_0`, while completing `200K` where `llama.cpp` timed out past `1200 s`).
   - `W=4`: `8K` `429.7/24.0 (24.3 GiB)`, `64K` `325.0/18.3 (40.1 GiB)` (`3.29x` faster `8K W=4` decode than `llama.cpp` `7.3 tok/s`, completing `64K W=4` where `llama.cpp` returned HTTP 400).
 - **Additional `0-ULP` foundations included in `0.0.21`:** Paginated KV capacity allocation (`native/kv_capacity.hpp`) avoiding over-doubling jumps, GDN rollback replay (`native/gdn_multi_step.hpp`) replacing full recurrent-state rollback snapshots (`64x` less rollback write traffic), fail-closed rejection of mixed nonfinite states in `tools/lossy_gate.py`, fused `Anima` rotary/residual/modulate and `Krea 2` `rms_modulate_rotate_quantize_h256` kernels, and staged `image_vae_qwen16` memory bounds.

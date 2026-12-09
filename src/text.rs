@@ -986,10 +986,6 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
-        // Rotated expert banks load only on the Flash-Next and Qwen4 MoE graphs.
-        if raw.get("omlx_oqh").is_some() && DeepSeek41Config::recognizes(&raw) {
-            return Err(file_error(&path.join("config.json"), "rotated expert banks need a Flash-Next or Qwen4 MoE checkpoint"));
-        }
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
@@ -1140,7 +1136,28 @@ impl TextModel {
     /// header inspection, fingerprinting, MLX shard ingestion, WOA8 re-encoding
     /// and Engram sidecar binding.
     fn load_deepseek41(path: &Path, streams: usize, cache: Option<&Path>) -> Result<Self, TextError> {
-        Self::load_deepseek41_with_hooks(path, streams, cache, || Ok(()), || Ok(()))
+        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
+        Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), || Ok(()))
+    }
+
+    /// Load the DeepSeek weights selected during server admission.
+    /// A change in their byte count means the checkpoint must be planned again.
+    pub fn load_deepseek41_admitted(
+        path: &Path,
+        streams: usize,
+        include_mtp: bool,
+        checkpoint_bytes: u64,
+        configure_wired: bool,
+    ) -> Result<Self, TextError> {
+        Self::load_deepseek41_with_hooks(
+            path,
+            streams,
+            None,
+            include_mtp,
+            Some((checkpoint_bytes, configure_wired)),
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
     #[cfg(test)]
@@ -1150,18 +1167,20 @@ impl TextModel {
         cache: Option<&Path>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_deepseek41_with_hooks(path, streams, cache, || Ok(()), after_fingerprint)
+        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
+        Self::load_deepseek41_with_hooks(path, streams, cache, want_dspark, None, || Ok(()), after_fingerprint)
     }
 
     fn load_deepseek41_with_hooks(
         path: &Path,
         streams: usize,
         cache: Option<&Path>,
+        want_dspark: bool,
+        admitted: Option<(u64, bool)>,
         after_inspect: impl FnOnce() -> std::io::Result<()>,
         after_fingerprint: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        let want_dspark = crate::load_policy::deepseek41_dspark_enabled_env();
-        let pinned = DeepSeek41Manifest::inspect_pinned(path, true)
+        let pinned = DeepSeek41Manifest::inspect_pinned(path, want_dspark)
             .map_err(|err| file_error(path, err))?;
         let root = pinned.root;
         let mut manifest = pinned.manifest;
@@ -1169,24 +1188,23 @@ impl TextModel {
         let index_bytes = pinned.index_bytes;
         let pinned_files = pinned.files;
         let shard_names = pinned.names;
-        let dspark_cfg = if want_dspark && manifest.has_dspark_weights() {
-            let cfg_opt = manifest.config.dspark_config();
-            let admitted = cfg_opt.is_some()
-                && match crate::bench_memory::wired_limits() {
-                    Some(limits) => crate::load_policy::deepseek41_dspark_can_admit(
-                        &manifest, limits, streams,
-                    ),
-                    None => true,
-                };
-            if admitted {
-                cfg_opt
-            } else {
-                // Zero-swap auto-degradation: drop mtp.* tensors before wired check and loading.
-                manifest.drop_mtp();
-                None
+        if let Some((checkpoint_bytes, configure_wired)) = admitted {
+            if manifest.device_projection_bytes(false, false, 0) != checkpoint_bytes
+                || (want_dspark && !(manifest.has_dspark_weights() && manifest.config.dspark_config().is_some()))
+            {
+                return Err(TextError::other("DeepSeek checkpoint changed after memory planning".into()));
+            }
+            if configure_wired {
+                crate::load_policy::configure_deepseek41_wired_manifest(&manifest, streams, false)?;
             }
         } else {
-            manifest.drop_mtp();
+            crate::load_policy::select_deepseek41_dspark(
+                &mut manifest, crate::bench_memory::wired_limits(), streams, None, None,
+            );
+        }
+        let dspark_cfg = if manifest.has_dspark_weights() {
+            manifest.config.dspark_config()
+        } else {
             None
         };
 
@@ -5287,6 +5305,17 @@ mod tests {
     }
 
     #[test]
+    fn deepseek41_rejects_weight_bytes_changed_after_admission() {
+        let (fixture, _) = super::deepseek41_fixture::Fixture::new();
+        fixture.add_dspark(false);
+        let manifest = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+        let result = TextModel::load_deepseek41_admitted(
+            &fixture.0, 1, true, manifest.trunk_bytes(), false,
+        );
+        assert!(result.err().unwrap().to_string().contains("changed after memory planning"));
+    }
+
+    #[test]
     fn dense_mtp_auto_detects_and_filters_hf_and_mlx_head_names() {
         use crate::load_policy::ModelLoad;
         let path = std::env::temp_dir().join(format!("vf-dense-mtp-names-{}", std::process::id()));
@@ -7228,6 +7257,8 @@ mod tests {
             root,
             1,
             Some(&digest_cache),
+            crate::load_policy::deepseek41_dspark_enabled_env(),
+            None,
             || {
                 fs::rename(&staged_main_b, &main_path)?;
                 fs::rename(&staged_engram_b, &engram_path)

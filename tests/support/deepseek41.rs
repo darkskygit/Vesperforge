@@ -97,6 +97,52 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    pub fn add_dspark(&self, legacy: bool) {
+        let cfg_path = self.0.join("config.json");
+        let mut cfg: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+        let text = cfg["text_config"].as_object_mut().unwrap();
+        text.extend(serde_json::Map::from_iter([
+            ("num_nextn_predict_layers".into(), json!(1)),
+            ("dspark_block_size".into(), json!(4)),
+            ("dspark_noise_token_id".into(), json!(3)),
+            ("dspark_target_layer_ids".into(), json!([2, 3])),
+            ("dspark_markov_rank".into(), json!(16)),
+            ("dspark_n_routed_experts".into(), json!(8)),
+            ("dspark_num_experts_per_tok".into(), json!(2)),
+        ]));
+        fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+        let mut draft = Shard::default();
+        let base = "language_model.mtp.0";
+        for (name, shape) in [
+            ("main_proj.weight", &[64, 128][..]),
+            ("main_norm.weight", &[64]),
+            ("attn.wq_a.weight", &[64, 64]),
+            ("attn.wq_b.weight", &[512, 64]),
+            ("attn.wkv.weight", &[64, 64]),
+            ("attn.wo_a.weight", &[64, 256]),
+            ("attn.wo_b.weight", &[64, 64]),
+            ("norm.weight", &[64]),
+            ("markov_head.embed.weight", &[256, 16]),
+            ("markov_head.head.weight", &[256, 16]),
+        ] {
+            draft.bf16(&format!("{base}.{name}"), shape, |_| 0x3f80);
+        }
+        for name in ["w1", "w3", "w2"] {
+            draft.expert(&format!("{base}.ffn.experts.{name}"), 2);
+        }
+        if legacy {
+            draft.header.get_mut(&format!("{base}.main_proj.weight")).unwrap()["dtype"] = json!("LEGACY");
+        }
+        let shard = "mtp.safetensors";
+        draft.write(&self.0.join(shard));
+        let index_path = self.0.join("model.safetensors.index.json");
+        let mut index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        let map = index["weight_map"].as_object_mut().unwrap();
+        map.extend(draft.header.into_keys().map(|name| (name, json!(shard))));
+        fs::write(index_path, index.to_string()).unwrap();
+    }
+
     pub fn new() -> (Self, u64) {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);

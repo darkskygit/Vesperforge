@@ -711,3 +711,62 @@ fn dspark_multishard_fingerprint_and_live_admission_degradation() {
     manifest.drop_mtp();
     assert_eq!(manifest.resident_bytes(false), trunk_only);
 }
+
+
+#[test]
+fn dspark_policy_selects_the_same_weights_for_estimation_and_loading() {
+    let (fixture, _) = Fixture::new();
+    fixture.add_dspark(false);
+    let full = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+    let full_bytes = full.device_projection_bytes(false, false, 0);
+    let trunk_bytes = full.trunk_bytes();
+    let host_cache = load_policy::deepseek41_engram_cache_bytes(&full);
+    let limits = Some([240 << 30, 240 << 30, 1, 0]);
+
+    let plain = TextModel::load_deepseek41_admitted(&fixture.0, 1, false, trunk_bytes, false).unwrap();
+    for (cap, include_mtp, expected) in [
+        (None, true, full_bytes),
+        (Some(trunk_bytes + host_cache), false, trunk_bytes),
+        (Some(full_bytes + host_cache), true, full_bytes),
+    ] {
+        let mut selected = DeepSeek41Manifest::inspect(&fixture.0, true).unwrap();
+        load_policy::select_deepseek41_dspark(&mut selected, limits, 1, cap, None);
+        assert_eq!(selected.has_dspark_weights(), include_mtp);
+        let estimate = selected.device_projection_bytes(false, false, 0);
+        assert_eq!(estimate, expected);
+        let model = TextModel::load_deepseek41_admitted(&fixture.0, 1, include_mtp, estimate, false).unwrap();
+        let session = model.session(1024).unwrap();
+        assert_eq!(session.deepseek_dspark_stats().dspark_loaded, include_mtp);
+        assert_eq!(model.resident_weight_bytes() - plain.resident_weight_bytes(), estimate - trunk_bytes);
+    }
+}
+
+#[test]
+fn disabled_dspark_skips_legacy_draft_tensor_validation() {
+    if let Some(root) = std::env::var_os("VF_TEST_LEGACY_DRAFT") {
+        let root = Path::new(&root);
+        let model = TextModel::load_batch(root).unwrap();
+        let session = model.session(1024).unwrap();
+        assert!(!session.deepseek_dspark_stats().dspark_loaded);
+        assert_eq!(
+            model.source_weight_fingerprint(),
+            Some(session_cache::weights_fingerprint_in_cache(root, None).unwrap())
+        );
+        return;
+    }
+    let (fixture, _) = Fixture::new();
+    fixture.add_dspark(true);
+    assert!(DeepSeek41Manifest::inspect(&fixture.0, true).is_err());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "disabled_dspark_skips_legacy_draft_tensor_validation"])
+        .env("VF_TEST_LEGACY_DRAFT", &fixture.0)
+        .env("VESPERFORGE_DSV41_DSPARK", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

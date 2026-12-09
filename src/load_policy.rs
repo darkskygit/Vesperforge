@@ -525,8 +525,9 @@ pub fn deepseek41_dspark_enabled_env() -> bool {
     dspark.as_deref() != Some(OsStr::new("0")) && mtp.as_deref() != Some(OsStr::new("0"))
 }
 
-/// Dynamic DSpark K-cap for batched `W > 1` decode (default 0, disabled until verified).
-/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable.
+/// DSpark draft cap when the batch scheduler has exactly one ready lane.
+/// Set `VESPERFORGE_DSV41_DSPARK_BATCH_K` to `1..=5` to enable drafting on that lane.
+/// The default of 0 disables this route.
 pub fn deepseek41_dspark_batch_k() -> usize {
     std::env::var("VESPERFORGE_DSV41_DSPARK_BATCH_K")
         .ok()
@@ -566,39 +567,72 @@ pub fn deepseek41_dspark_can_admit(
         && deepseek41_wired_limit(manifest, limits, streams).is_some()
 }
 
+/// Select the weights that fit the host and the service's optional allocator and peak caps.
+pub fn select_deepseek41_dspark(
+    manifest: &mut crate::deepseek41_loader::DeepSeek41Manifest,
+    limits: Option<[u64; 4]>,
+    streams: usize,
+    policy_cap_bytes: Option<u64>,
+    metal_cap_bytes: Option<u64>,
+) {
+    let fits = manifest.has_dspark_weights()
+        && manifest.config.dspark_config().is_some()
+        && policy_cap_bytes.is_none_or(|cap| {
+            let resident = manifest.device_projection_bytes(false, false, 0);
+            resident.saturating_add(deepseek41_engram_cache_bytes(manifest)) <= cap
+        })
+        && metal_cap_bytes.is_none_or(|cap| deepseek41_wired_floor(manifest, streams) < cap)
+        && limits.is_none_or(|limits| deepseek41_dspark_can_admit(manifest, limits, streams));
+    if !fits {
+        manifest.drop_mtp();
+    }
+}
+
 /// Plan a wired pool from the adopted weights and current host headroom.
 pub fn deepseek41_wired_limit(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest, limits: [u64; 4], streams: usize,
 ) -> Option<u64> {
+    wired_limit_for_floor(deepseek41_wired_floor(manifest, streams), limits)
+}
+
+fn wired_limit_for_floor(floor: u64, limits: [u64; 4]) -> Option<u64> {
     let [recommended, reclaimable, pressure, _] = limits;
     let reserve = deepseek41_host_reserve(recommended);
     let available = static_wired_cap(limits).saturating_sub(1)
         .min(reclaimable.saturating_sub(reserve));
-    (pressure == 1 && available >= deepseek41_wired_floor(manifest, streams)).then_some(available)
+    (pressure == 1 && available >= floor).then_some(available)
 }
 
 /// Apply the host-admitted DeepSeek wired pool before loading weights.
 pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), TextError> {
     let want_dspark = deepseek41_dspark_enabled_env();
-    let mut manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
+    let manifest = crate::deepseek41_loader::DeepSeek41Manifest::inspect(path, want_dspark)
         .map_err(TextError::other)?;
+    configure_deepseek41_wired_manifest(&manifest, streams, true)
+}
+
+/// Set the wired pool for the same manifest that the loader will use.
+pub(crate) fn configure_deepseek41_wired_manifest(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    streams: usize,
+    allow_drop_mtp: bool,
+) -> Result<(), TextError> {
     let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
     let mut limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
     let static_cap = static_wired_cap(limits);
-    let try_mtp = want_dspark
-        && manifest.has_dspark_weights()
+    let full_floor = deepseek41_wired_floor(manifest, streams);
+    let trunk_floor = full_floor.saturating_sub(manifest.mtp_bytes());
+    let try_mtp = manifest.has_dspark_weights()
         && manifest.config.dspark_config().is_some()
         && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
-        && deepseek41_wired_floor(&manifest, streams) < static_cap;
-    if !try_mtp {
-        manifest.drop_mtp();
-    }
-    if deepseek41_wired_floor(&manifest, streams) >= static_cap {
+        && full_floor < static_cap;
+    let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
+    if floor >= static_cap {
         return Err(unavailable());
     }
     // A process can exit before IOGPU finishes unpinning its wired pool.
     for _ in 0..120 {
-        if deepseek41_wired_limit(&manifest, limits, streams).is_some() {
+        if wired_limit_for_floor(floor, limits).is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
@@ -606,17 +640,15 @@ pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), Tex
             limits = updated;
         }
     }
-    let bytes = match deepseek41_wired_limit(&manifest, limits, streams) {
-        Some(bytes) => bytes,
-        None if try_mtp => {
-            manifest.drop_mtp();
-            if deepseek41_wired_floor(&manifest, streams) >= static_wired_cap(limits) {
-                return Err(unavailable());
+    let bytes = wired_limit_for_floor(floor, limits)
+        .or_else(|| {
+            if allow_drop_mtp && try_mtp {
+                wired_limit_for_floor(trunk_floor, limits)
+            } else {
+                None
             }
-            deepseek41_wired_limit(&manifest, limits, streams).ok_or_else(unavailable)?
-        }
-        None => return Err(unavailable()),
-    };
+        })
+        .ok_or_else(unavailable)?;
     let mut previous = 0;
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
         Ok(())
