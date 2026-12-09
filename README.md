@@ -282,7 +282,7 @@ oMLX Lightning).
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 52.3 | 4.8 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` | 60.4 | 49.1 |
 | M5 Pro (64 GiB) | Anima Base, 30 steps | SafeTensors | 1024×1024 | 1 | `stable-diffusion.cpp` | 189.3 | 8.0 |
-| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 312.8 | 15.8 |
+| M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | Vesperforge | 230.6 | 15.9 |
 | M5 Pro (64 GiB) | MOSS-Image, 50 steps | SafeTensors | 1024×1024 | 1 | `mflux 0.24.0` (`BF16`) | 255.5 | 25.4 |
 
 All rows run the release binaries with default flags (`--precision auto`) and
@@ -301,7 +301,7 @@ speculative head at `82.6%` to `87.4%` acceptance). `Qwen4-35B-A3B` GGUF rows ru
 (without a speculative head). On a GGUF checkpoint with a native speculative
 head (`Unsloth UD-Q4_K_XL`), Vesperforge reaches `194.9 tok/s` (`W=1`,
 `69.0 GiB`) and `234.6 tok/s` (`W=4`, `136.7 GiB`) at `1M` context. `inferd 0.7.0` pre-allocates a static `186.6` to
-`186.7 GiB` pool at startup (`1M` memory cells were not separately probed). `MOSS-Image` on M5 Ultra runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` by `7.4%` to `12.7%` in speed and `21%` to `38%` in memory across `512×512` to `2048×2048` (the `W=4` queue row keeps its prior baseline). Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
+`186.7 GiB` pool at startup (`1M` memory cells were not separately probed). `MOSS-Image` runs native `BF16` block projections with an `FP32` residual trunk and direct Diffusers compact VAE loading, leading `mflux 0.24.0` across all measured resolutions on both M5 Ultra (`-7.4%` to `-12.7%` time, `-21%` to `-38%` memory across `512×512` to `2048×2048`, with the `W=4` queue row keeping its prior baseline) and M5 Pro (`-9.7%` to `-12.3%` time, `-36.9%` to `-41.9%` memory across `512×512` to `1536×1536`). Full [per-machine TTFT and E2E tables](docs/benchmarks.md#per-machine-ttft-and-e2e-tables), `8K` to `1M` curves, `unsloth` `UD-Q4_K_XL` GGUF results
 and reproduction steps live in [`docs/benchmarks.md`](docs/benchmarks.md) and
 interactively on [vesperforge.dev](https://vesperforge.dev/).
 

@@ -956,13 +956,13 @@ const ANIMA_BASE_M5PRO_SCALING = {
 const MOSS_M5PRO_SCALING = {
   stops: STOPS_IMG_4,
   defaultStop: "1024×1024",
-  note: "Measured on 64 GB Apple M5 Pro at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs an FP32 residual trunk with dynamically prescaled FP16 projections and staged unloading (15.8 to 29.2 GiB, saving 27% to 38% memory, and beating mflux at 512×512), while mflux runs unscaled BF16 keeping the 9B text encoder resident (25.2 to 40.1 GiB). Both runtimes exceeded the 1200 s single-image wall cap at 2048×2048.",
+  note: "Measured on 64 GB Apple M5 Pro at 50 steps (CFG 3, all 84 layers per step, no skipped layers) with 0.0 MiB host swap growth. Vesperforge runs native BF16 block projections with an FP32 residual trunk, direct Diffusers compact VAE loading and staged unloading (15.8 to 23.3 GiB, leading mflux in speed by 9.7% to 12.3% while saving 36.9% to 41.9% memory across all four resolutions), while mflux runs unscaled BF16 keeping the 9B text encoder resident (25.2 to 40.1 GiB). Both runtimes exceeded the 1200 s single-image wall cap at 2048×2048.",
   1: {
     vf: [
-      { res: "512×512", seconds: 54.5, memory: 15.8 },
-      { res: "768×768", seconds: 141.1, memory: 15.8 },
-      { res: "1024×1024", seconds: 312.8, memory: 15.8 },
-      { res: "1536×1536", seconds: 853.8, memory: 29.2 },
+      { res: "512×512", seconds: 51.4, memory: 15.9 },
+      { res: "768×768", seconds: 120.3, memory: 15.8 },
+      { res: "1024×1024", seconds: 230.6, memory: 15.9 },
+      { res: "1536×1536", seconds: 656.6, memory: 23.3 },
     ],
     mflux: [
       { res: "512×512", seconds: 58.6, memory: 25.2 },

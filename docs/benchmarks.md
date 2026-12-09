@@ -444,7 +444,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | Runtime | Version / build | Key flags and configuration |
 | --- | --- | --- |
 | Vesperforge | Release binary | Default `--precision auto`, zero `VESPERFORGE_*` overrides, `--requests <file> --streams W` for text (`--quant-cache <dir>` for GGUF), `vesperforge-image --steps 50 --cfg 3 --shift 5 --seed 42` for MOSS-Image |
-| oMLX | `0.8.5` (`0.8.4` at `200K`) | Default HTTP server with continuous batching (`mtp_enabled=False`) |
+| oMLX | `0.8.5` (`0.8.4` at `200K`) | Default continuous-batching server engine (`mtp_enabled=False`) |
 | oMLX Lightning | `0.8.5` | Same oMLX server with `mtp_enabled=True` |
 | inferd exact | `0.7.0` | `INFERD_PRESET=exact` (`BF16` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off` (256 GB host) |
 | inferd fast | `0.7.0` | `INFERD_PRESET=fast` (`8-bit` KV), `MTP=1`, `--agents 4 --context 1048576 --spill off` (256 GB host) |
@@ -457,9 +457,13 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 
 </details>
 
-## MOSS-Image scaling (Apple M5 Ultra, 256 GB)
+## MOSS-Image scaling (Apple M5 Ultra and Apple M5 Pro)
 
-Single-image 50-step Euler scaling (`CFG 3`, all 84 layers per step, `0.0 MiB` host swap delta across all five resolutions) using native `BF16` block projections with an `FP32` residual trunk, staged unloading and direct Diffusers compact VAE loading (`VAE/flux2-vae.safetensors`, `VAE/flux2-vae_small.safetensors` or `vae/diffusion_pytorch_model.safetensors`). Vesperforge beats `mflux 0.24.0` in speed by `7.4%` to `12.7%` and cuts peak physical footprint by `21%` to `38%` across all five resolutions:
+Single-image 50-step Euler scaling (`CFG 3`, all 84 layers per step, `0.0 MiB` host swap delta across every measured resolution) using native `BF16` block projections with an `FP32` residual trunk, staged unloading and direct Diffusers compact VAE loading (`VAE/flux2-vae.safetensors`, `VAE/flux2-vae_small.safetensors` or `vae/diffusion_pytorch_model.safetensors`).
+
+### Apple M5 Ultra (256 GB)
+
+Vesperforge beats `mflux 0.24.0` in speed by `7.4%` to `12.7%` and cuts peak physical footprint by `21%` to `38%` across all five resolutions:
 
 | Resolution | Vesperforge (s) | Vesperforge (GiB) | mflux 0.24.0 (s) | mflux 0.24.0 (GiB) | Speed delta vs mflux | Memory delta vs mflux |
 | --- | --: | --: | --: | --: | --: | --: |
@@ -469,7 +473,18 @@ Single-image 50-step Euler scaling (`CFG 3`, all 84 layers per step, `0.0 MiB` h
 | 1536×1536 | 156.3 | 31.6 | 177.8 | 40.2 | -12.1% | -21.4% |
 | 2048×2048 | 357.3 | 43.9 | 385.7 | 66.0 | -7.4% | -33.5% |
 
-The M5 Ultra four-image queue baseline (`1024×1024`, `64.2 s/image` at `23.3 GiB` vs ComfyUI `90.2 s/image` at `34.8 GiB`) was not re-run in this sweep and keeps its prior measurement. On Apple M5 Pro (`64 GB`), `MOSS-Image` keeps its prior four-resolution curve until the same-binary sweep finishes.
+The M5 Ultra four-image queue baseline (`1024×1024`, `64.2 s/image` at `23.3 GiB` vs ComfyUI `90.2 s/image` at `34.8 GiB`) was not re-run in this sweep and keeps its prior measurement.
+
+### Apple M5 Pro (64 GB)
+
+Using the official Diffusers compact VAE (`249 MB`) with `0.0 MiB` host swap delta across all four resolutions, Vesperforge beats `mflux 0.24.0` in speed by `9.7%` to `12.3%` and cuts peak physical footprint by `36.9%` to `41.9%` (matching `--precision exact` at `42.06` to `42.95 dB` PSNR / `0.9940` to `0.9984` SSIM at `512×512` and `31.78` to `40.05 dB` PSNR / `0.9830` to `0.9971` SSIM at `1024×1024` across two validation prompts, with `42.95 dB` and `40.05 dB` on the `seed=42` scaling prompt below). Both runtimes exceeded the `1200 s` single-image wall cap at `2048×2048`:
+
+| Resolution | Vesperforge (s) | Vesperforge (GiB) | mflux 0.24.0 (s) | mflux 0.24.0 (GiB) | Speed delta vs mflux | Memory delta vs mflux |
+| --- | --: | --: | --: | --: | --: | --: |
+| 512×512 | 51.4 | 15.9 | 58.6 | 25.2 | -12.3% | -36.9% |
+| 768×768 | 120.3 | 15.8 | 134.7 | 25.2 | -10.7% | -37.3% |
+| 1024×1024 | 230.6 | 15.9 | 255.5 | 25.4 | -9.7% | -37.4% |
+| 1536×1536 | 656.6 | 23.3 | 735.2 | 40.1 | -10.7% | -41.9% |
 
 ## Reproduction commands
 
