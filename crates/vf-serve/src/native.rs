@@ -227,6 +227,7 @@ pub struct NativeText {
     checkpoint: PathBuf,
     /// Where the weight fingerprint keeps its digest cache.
     digest_cache: Option<PathBuf>,
+    convert_options: vesperforge::quant_convert::Options,
     model: Model,
     chat: Arc<tokenizer::Chat>,
     dialect: Option<Dialect>,
@@ -327,10 +328,10 @@ impl NativeText {
                 .parse()
                 .map_err(|error: String| Fault::new("invalid_config", &error))?,
         };
-        vesperforge::quant_convert::set_options(vesperforge::quant_convert::Options {
+        let convert_options = vesperforge::quant_convert::Options {
             target,
             cache: config.quant_cache_dir.clone(),
-        });
+        };
         let checkpoint = config
             .checkpoint
             .canonicalize()
@@ -531,6 +532,7 @@ impl NativeText {
         Ok(Self {
             checkpoint,
             digest_cache: config.quant_cache_dir.clone(),
+            convert_options,
             model: Model {
                 id: config.id,
                 max_position_embeddings,
@@ -595,18 +597,13 @@ impl NativeText {
     }
 
     /// Called on the device owner before any session is created. Limits left open by the
-    /// configuration take the checkpoint's defaults. The model loads for `lanes` concurrent
-    /// lanes, so batch kernels are chosen before the load-time prewarm. A loader that fails
-    /// gives way to the next weaker one: the MTP head goes first, then the NAX route.
+    /// configuration take the checkpoint's defaults without blocking or direct MLX writes.
     pub fn start_device(
         &self,
         wired_limit: Option<u64>,
         cache_limit: Option<u64>,
         lanes: usize,
     ) -> Result<Box<dyn Device>> {
-        unsafe extern "C" {
-            fn vf_glm_wired_exchange(requested: u64, previous: *mut u64) -> bool;
-        }
         let checkpoint = Checkpoint::probe(&self.checkpoint);
         let policy = load_policy::resolve(
             &LoadPolicyInput::serve_with_precision(self.precision),
@@ -615,86 +612,205 @@ impl NativeText {
         );
         let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let deepseek41 = self.deepseek41_lane_memory.is_some();
-        let wired_limit = wired_limit.or_else(|| {
-            if deepseek41 {
-                None
-            } else {
-                load_policy::default_wired_bytes(&self.checkpoint, policy.wired_candidates_gib)
+        let planned_wired = if checkpoint.inkling2 {
+            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&self.checkpoint)
+                .map_err(|err| Fault::new("invalid_config", &err))?;
+            let (wired, _) = load_policy::plan_inkling2_wired(
+                &manifest,
+                limits,
+                streams,
+                self.inkling2_mtp == Some(true),
+                0,
+                wired_limit,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            Some(wired)
+        } else if checkpoint.bailing {
+            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let mut manifest = vesperforge::bailing_loader::BailingManifest::inspect(
+                &self.checkpoint,
+                matches!(policy.load, load_policy::ModelLoad::Mtp),
+            )
+            .map_err(|_| unavailable())?;
+            manifest
+                .config
+                .apply_runtime_context(0)
+                .map_err(|err| Fault::new("invalid_config", &err))?;
+            let wired = load_policy::plan_bailing_wired(
+                &manifest,
+                limits,
+                streams,
+                load_policy::bailing_kv_q8(),
+                wired_limit,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            Some(wired)
+        } else if deepseek41 {
+            match wired_limit {
+                Some(limit) => Some(limit),
+                None => {
+                    let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+                    let manifest = vesperforge::deepseek41_loader::DeepSeek41Manifest::inspect(
+                        &self.checkpoint,
+                        self.deepseek41_dspark,
+                    )
+                    .map_err(|_| unavailable())?;
+                    let wired = load_policy::plan_deepseek41_wired(&manifest, limits, streams, false)
+                        .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+                    Some(wired)
+                }
             }
-        });
-        let cache_limit = cache_limit.or(policy.cache_limit_bytes);
-        let mut previous = 0;
-        if (!checkpoint.bailing && !checkpoint.inkling2 && wired_limit.is_some_and(|limit| !unsafe { vf_glm_wired_exchange(limit, &mut previous) }))
-            || cache_limit.is_some_and(|limit| load_policy::exchange_cache_limit(limit).is_err())
-        {
-            return Err(Fault::new(
-                "invalid_config",
-                "MLX rejected an allocator limit",
-            ));
-        }
-        let mut load = policy.load;
-        let model = loop {
-            let result = if checkpoint.inkling2 {
-                vesperforge::text::TextModel::load_inkling2_for_context(
-                    &self.checkpoint, streams, self.inkling2_mtp == Some(true), 0, wired_limit,
-                )
-            } else if checkpoint.bailing {
-                vesperforge::text::TextModel::load_bailing_for_context(
-                    &self.checkpoint, streams, matches!(load, load_policy::ModelLoad::Mtp), 0, wired_limit,
-                )
-            } else if deepseek41 {
-                vesperforge::text::TextModel::load_deepseek41_admitted(
-                    &self.checkpoint, streams, self.deepseek41_dspark, self.checkpoint_bytes,
-                    wired_limit.is_none(),
-                )
-            } else {
-                load.load_batch(&self.checkpoint, streams, |_| Ok(()))
-            };
-            match result {
-                Ok(model) => break model,
-                Err(error) => match if deepseek41 || checkpoint.bailing || checkpoint.inkling2 { None } else { load.degrade() } {
-                    Some(next) => {
-                        eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
-                        load = next;
-                    }
-                    None => {
-                        eprintln!("Checkpoint initialization failed: {error}");
-                        return Err(unavailable());
-                    }
-                },
-            }
+        } else {
+            wired_limit.or_else(|| {
+                load_policy::default_wired_bytes_no_wait(&self.checkpoint, policy.wired_candidates_gib)
+            })
         };
+        let cache_limit = load_policy::resolve_serve_cache_limit(&checkpoint, cache_limit, &policy);
+        let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+        let slot = arbiter
+            .acquire_slot(vesperforge::governor::WiredDemand {
+                resident_wired_bytes: self.minimum_resident_memory().wired,
+                target_wired_bytes: planned_wired,
+                cache_limit_bytes: cache_limit,
+            })
+            .map_err(|_| Fault::new("invalid_config", "MLX rejected an allocator limit"))?;
+
+        let (loaded_tier, model) = (|| -> Result<(load_policy::ModelLoad, TextModel)> {
+            let mut load = policy.load;
+            loop {
+                let result = if checkpoint.inkling2 {
+                    vesperforge::text::TextModel::load_inkling2_for_context_admitted(
+                        &self.checkpoint,
+                        streams,
+                        self.inkling2_mtp == Some(true),
+                        0,
+                        wired_limit,
+                        false,
+                    )
+                } else if checkpoint.bailing {
+                    vesperforge::text::TextModel::load_bailing_for_context_admitted(
+                        &self.checkpoint,
+                        streams,
+                        matches!(load, load_policy::ModelLoad::Mtp),
+                        0,
+                        wired_limit,
+                        false,
+                    )
+                } else if deepseek41 {
+                    vesperforge::text::TextModel::load_deepseek41_admitted(
+                        &self.checkpoint,
+                        streams,
+                        self.deepseek41_dspark,
+                        self.checkpoint_bytes,
+                        false,
+                    )
+                } else {
+                    load.load_served_with_options(
+                        &self.checkpoint,
+                        streams,
+                        &self.convert_options,
+                    )
+                };
+                match result {
+                    Ok(model) => return Ok((load, model)),
+                    Err(error) => match if deepseek41 || checkpoint.bailing || checkpoint.inkling2 {
+                        None
+                    } else {
+                        load.degrade()
+                    } {
+                        Some(next) => {
+                            eprintln!("vesperforge: {load:?} load failed ({error}); trying {next:?}");
+                            load = next;
+                        }
+                        None => {
+                            eprintln!("Checkpoint initialization failed: {error}");
+                            return Err(unavailable());
+                        }
+                    },
+                }
+            }
+        })()
+        .map_err(|err| {
+            let _ = arbiter.complete_unload_barrier(slot);
+            err
+        })?;
         match model.flash_moe_routes() {
             Ok(Some(routes)) => eprintln!("Flash MoE {routes}"),
             Ok(None) => {}
             Err(error) => eprintln!("Flash MoE route summary unavailable ({error})"),
         }
         let resident = model.resident_weight_bytes();
+        let wired_resident = resident.saturating_sub(model.streamed_table_bytes());
+        let actual_wired = if loaded_tier != policy.load
+            && wired_limit.is_none()
+            && !checkpoint.inkling2
+            && !checkpoint.bailing
+            && !deepseek41
+        {
+            let candidates = match loaded_tier {
+                load_policy::ModelLoad::GlmSparseNax { mtp: true }
+                    if checkpoint.glm && checkpoint.glm_nextn =>
+                {
+                    load_policy::GLM_NEXTN_WIRED_GIB
+                }
+                _ if checkpoint.glm => load_policy::GLM_WIRED_GIB,
+                _ if checkpoint.flash_next => load_policy::FLASH_NEXT_WIRED_GIB,
+                _ => &[],
+            };
+            load_policy::default_wired_bytes_no_wait(&self.checkpoint, candidates)
+        } else {
+            planned_wired
+        };
         if checkpoint.bailing && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings)
         {
+            drop(model);
+            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
         }
         if checkpoint.inkling2 && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings
             || model.vocab_size() != self.vocab_size)
         {
+            drop(model);
+            let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Inkling 2 checkpoint changed during startup"));
         }
         let _ = self.loaded_resident.set(Memory {
             wired: resident,
             peak: resident.saturating_add(self.host_cache_bytes),
         });
+        if arbiter
+            .update_slot(
+                slot,
+                vesperforge::governor::WiredDemand {
+                    resident_wired_bytes: wired_resident,
+                    target_wired_bytes: actual_wired,
+                    cache_limit_bytes: cache_limit,
+                },
+            )
+            .is_err()
+        {
+            drop(model);
+            let _ = arbiter.complete_unload_barrier(slot);
+            return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
+        }
         // Snapshots name the weights by the files this model loaded, never by the paths.
         if !checkpoint.bailing && !checkpoint.inkling2 {
-            model.fingerprint_source_weights(self.digest_cache.as_deref()).map_err(|error| {
+            if let Err(error) = model.fingerprint_source_weights(self.digest_cache.as_deref()) {
                 eprintln!("Checkpoint weights changed during startup: {error}");
-                unavailable()
-            })?;
+                drop(model);
+                let _ = arbiter.complete_unload_barrier(slot);
+                return Err(unavailable());
+            }
         }
         let _ = self.layout.set((model.layout(), streams));
         let _ = self.streaming_weights.set(model.streaming_weights());
-        Ok(Box::new(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))))
+        Ok(Box::new(ArbiterDevice {
+            inner: Some(OwnedDevice::new(Rc::new(model), |model| ModelDevice::new(model))),
+            slot: Some(slot),
+        }))
     }
 }
 
@@ -1237,6 +1353,99 @@ impl Device for OwnedDevice {
     }
     fn now(&self) -> Duration {
         self.with_dependent(|_, device| device.now())
+    }
+}
+
+struct ArbiterDevice {
+    inner: Option<OwnedDevice>,
+    slot: Option<vesperforge::governor::WiredSlotId>,
+}
+
+impl ArbiterDevice {
+    fn inner(&self) -> &OwnedDevice {
+        self.inner.as_ref().expect("active arbiter device")
+    }
+
+    fn inner_mut(&mut self) -> &mut OwnedDevice {
+        self.inner.as_mut().expect("active arbiter device")
+    }
+}
+
+impl Drop for ArbiterDevice {
+    fn drop(&mut self) {
+        self.inner.take();
+        if let Some(slot) = self.slot.take() {
+            let _ = vesperforge::governor::WiredLimitArbiter::global().complete_unload_barrier(slot);
+        }
+    }
+}
+
+impl Device for ArbiterDevice {
+    fn open(&mut self, slot: usize, open: SessionOpen) -> std::result::Result<Opened, TextError> {
+        self.inner_mut().open(slot, open)
+    }
+    fn close(&mut self, slot: usize) {
+        self.inner_mut().close(slot)
+    }
+    fn retire(&mut self, slot: usize) -> bool {
+        self.inner_mut().retire(slot)
+    }
+    fn retired_due(&self, slots: &[usize]) -> Option<&'static str> {
+        self.inner().retired_due(slots)
+    }
+    fn release_retired(&mut self, reason: &'static str) {
+        self.inner_mut().release_retired(reason)
+    }
+    fn set_context_limit(&mut self, slot: usize, context_len: usize) -> std::result::Result<(), TextError> {
+        self.inner_mut().set_context_limit(slot, context_len)
+    }
+    fn facts(&self, slot: usize) -> Facts {
+        self.inner().facts(slot)
+    }
+    fn batch_mtp(&self) -> bool {
+        self.inner().batch_mtp()
+    }
+    fn prefill(&mut self, slot: usize, readout: &Readout) -> std::result::Result<Option<u32>, TextError> {
+        self.inner_mut().prefill(slot, readout)
+    }
+    fn prefill_cohort(&mut self, slots: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+        self.inner_mut().prefill_cohort(slots)
+    }
+    fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+        self.inner_mut().decode(lanes)
+    }
+    fn decode_one(&mut self, slot: usize, token: u32, readout: &Readout) -> std::result::Result<u32, TextError> {
+        self.inner_mut().decode_one(slot, token, readout)
+    }
+    fn mtp_draft(&mut self, slot: usize, token: u32) -> std::result::Result<u32, TextError> {
+        self.inner_mut().mtp_draft(slot, token)
+    }
+    fn mtp_verify(&mut self, lanes: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+        self.inner_mut().mtp_verify(lanes)
+    }
+    fn copy_step(&mut self, slot: usize, token: u32, max_rows: usize) -> std::result::Result<CopyStep, TextError> {
+        self.inner_mut().copy_step(slot, token, max_rows)
+    }
+    fn capture(&mut self, slot: usize, ragged: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+        self.inner_mut().capture(slot, ragged)
+    }
+    fn host_cache_memory(&self) -> Option<(u64, u64)> {
+        self.inner().host_cache_memory()
+    }
+    fn resident_weight_bytes(&self) -> Option<u64> {
+        self.inner().resident_weight_bytes()
+    }
+    fn streamed_table_bytes(&self) -> u64 {
+        self.inner().streamed_table_bytes()
+    }
+    fn take_evicted_table_bytes(&mut self) -> u64 {
+        self.inner_mut().take_evicted_table_bytes()
+    }
+    fn evict(&mut self) -> u64 {
+        self.inner_mut().evict()
+    }
+    fn now(&self) -> Duration {
+        self.inner().now()
     }
 }
 

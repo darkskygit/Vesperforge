@@ -25,12 +25,14 @@
 
 #include "metal_kernel.hpp"
 #include "glm_decode_profile.hpp"
+#include "precision.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_row_exact_qmv/source.hpp"
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -908,15 +910,30 @@ inline bool same_bits(const Array& lhs, const Array& rhs) {
     return mx::array_equal(mx::view(lhs, bits), mx::view(rhs, bits)).item<bool>();
 }
 
-inline Status*& last_status() {
-    static thread_local Status* last = nullptr;
+inline Status& last_status() {
+    static thread_local Status last;
     return last;
+}
+
+inline uint64_t& last_generation() {
+    static thread_local uint64_t gen = 0;
+    return gen;
 }
 
 // Diagnostic view of the most recent signature used on this host thread.
 inline Status& status_slot() {
     static thread_local Status unprobed;
-    return last_status() ? *last_status() : unprobed;
+    const uint64_t current = vf::precision::current().model_generation;
+    if (current != 0 && current != last_generation()) {
+        unprobed = Status{};
+        return unprobed;
+    }
+    return last_status();
+}
+
+inline void purge_tls_state() {
+    last_status() = Status{};
+    last_generation() = 0;
 }
 
 struct Probe {
@@ -928,18 +945,56 @@ struct Probe {
     bool pairs_enabled = false;
 };
 
-inline Probe& probe_for(const std::array<Projection, 6>& p, const Layer& layer) {
+struct ProbeKey {
+    uint64_t generation = 0;
+    unsigned signature = 0;
+
+    bool operator==(const ProbeKey&) const = default;
+};
+
+struct ProbeKeyHash {
+    size_t operator()(const ProbeKey& key) const noexcept {
+        size_t h = std::hash<uint64_t>{}(key.generation);
+        return h ^ (static_cast<size_t>(key.signature) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    }
+};
+
+inline std::unordered_map<ProbeKey, std::shared_ptr<Probe>, ProbeKeyHash>& probe_cache() {
+    static std::unordered_map<ProbeKey, std::shared_ptr<Probe>, ProbeKeyHash> probes;
+    return probes;
+}
+
+inline std::mutex& probe_mutex() {
     static std::mutex mutex;
-    static std::unordered_map<unsigned, Probe> probes;
+    return mutex;
+}
+
+inline void erase_generation(uint64_t generation) {
+    if (generation == 0) {
+        return;
+    }
+    std::lock_guard lock(probe_mutex());
+    std::erase_if(probe_cache(), [generation](const auto& entry) {
+        return entry.first.generation == generation;
+    });
+}
+
+inline std::shared_ptr<Probe> probe_for(const std::array<Projection, 6>& p, const Layer& layer,
+                                        uint64_t generation = 0) {
     auto append = [](unsigned key, Quant quant) {
         const unsigned bits = quant.bits == 4 ? 0 : quant.bits == 6 ? 1 : 2;
         return (key << 3) | bits | (quant.group_size == 32 ? 4 : 0);
     };
-    unsigned key = 0;
-    for (const auto& projection : p) key = append(key, projection.quant);
-    key = append(append(key, layer.fb.quant), layer.gb.quant);
-    std::lock_guard lock(mutex);
-    return probes.try_emplace(key).first->second;
+    unsigned signature = 0;
+    for (const auto& projection : p) signature = append(signature, projection.quant);
+    signature = append(append(signature, layer.fb.quant), layer.gb.quant);
+    const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    std::lock_guard lock(probe_mutex());
+    auto& slot = probe_cache()[ProbeKey{active_gen, signature}];
+    if (!slot) {
+        slot = std::make_shared<Probe>();
+    }
+    return slot;
 }
 
 // Stock(x [rows, 4096], lanes) -> {mixed [rows, 8192], conv per lane, state per lane}
@@ -1037,16 +1092,20 @@ void probe_status(const std::array<Projection, 6>& p, const Layer& layer, Stock&
 }
 
 template<class Stock>
-const Status& status(const std::array<Projection, 6>& p, const Layer& layer, Stock&& stock) {
-    auto& probe = probe_for(p, layer);
-    std::call_once(probe.once, [&] { probe_status(p, layer, stock, probe.result); });
-    last_status() = &probe.result;
-    return probe.result;
+const Status& status(const std::array<Projection, 6>& p, const Layer& layer, Stock&& stock,
+                     uint64_t generation = 0) {
+    const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    auto probe = probe_for(p, layer, active_gen);
+    std::call_once(probe->once, [&] { probe_status(p, layer, stock, probe->result); });
+    last_status() = probe->result;
+    last_generation() = active_gen;
+    return last_status();
 }
 
-inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, int mode) {
-    auto& probe = probe_for(p, layer);
-    std::call_once(probe.pair_once, [&] {
+inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, int mode,
+                       uint64_t generation = 0) {
+    auto probe = probe_for(p, layer, generation);
+    std::call_once(probe->pair_once, [&] {
         const auto saved = counts;
         try {
             const auto stream = mx::new_stream(mx::Device::gpu);
@@ -1062,21 +1121,21 @@ inline bool pair_ready(const std::array<Projection, 6>& p, const Layer& layer, i
             const auto projected = project(x, p);
             const auto expected = step_sequential(projected, lane, layer, mode);
             const auto candidate = step(projected, {&lane, 1}, layer, mode, true);
-            probe.pair_enabled = same_bits(candidate.mixed, expected.mixed);
+            probe->pair_enabled = same_bits(candidate.mixed, expected.mixed);
             for (int row = 0; row < 2; ++row) {
-                probe.pair_enabled = probe.pair_enabled &&
+                probe->pair_enabled = probe->pair_enabled &&
                     same_bits(candidate.conv[row], expected.conv[row]) &&
                     same_bits(candidate.state[row], expected.state[row]);
             }
         } catch (const std::exception&) {
-            probe.pair_enabled = false;
+            probe->pair_enabled = false;
         }
         counts = saved;
-        if (!probe.pair_enabled) {
+        if (!probe->pair_enabled) {
             std::fprintf(stderr, "vesperforge: GLM KDA pair probe failed; using two singleton steps.\n");
         }
     });
-    return probe.pair_enabled;
+    return probe->pair_enabled;
 }
 
 // step_pairs against the singleton step for two to four lanes. The second round starts from
@@ -1134,23 +1193,23 @@ inline bool pairs_match(const Layer& layer, const Array& constants, int mode) {
 }
 
 inline bool pairs_ready(const std::array<Projection, 6>& p, const Layer& layer,
-                        const Array& constants, int mode) {
-    auto& probe = probe_for(p, layer);
-    std::call_once(probe.pairs_once, [&] {
+                        const Array& constants, int mode, uint64_t generation = 0) {
+    auto probe = probe_for(p, layer, generation);
+    std::call_once(probe->pairs_once, [&] {
         const auto saved = counts;
         try {
             const auto stream = mx::new_stream(mx::Device::gpu);
             mx::StreamContext context(stream);
-            probe.pairs_enabled = pairs_match(layer, constants, mode);
+            probe->pairs_enabled = pairs_match(layer, constants, mode);
         } catch (const std::exception& error) {
             std::fprintf(stderr, "vesperforge: GLM KDA lane pair probe threw: %s\n", error.what());
         }
         counts = saved;
-        if (!probe.pairs_enabled) {
+        if (!probe->pairs_enabled) {
             std::fprintf(stderr, "vesperforge: GLM KDA lane pair probe failed; using singleton steps.\n");
         }
     });
-    return probe.pairs_enabled;
+    return probe->pairs_enabled;
 }
 
 } // namespace vf::glm_kda_decode

@@ -880,11 +880,12 @@ inline void prewarm_pair(Weights& w) {
             }
         }
         glm53::Parameters scratch;
+        scratch.generation = w.generation;
         for (int i = 0; i < layers; ++i) {
             const auto p = layer_name(i) + ".self_attn.";
             if (!sparse(i)) {
                 if (const auto bound = bind_kda_decode(w, scratch, i, p)) {
-                    glm_kda_decode::pair_ready(bound->inputs, bound->layer, bound->fb_mode);
+                    glm_kda_decode::pair_ready(bound->inputs, bound->layer, bound->fb_mode, w.generation);
                 }
                 continue;
             }

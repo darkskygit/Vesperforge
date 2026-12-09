@@ -247,14 +247,43 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
     ) -> Result<Self, TextError> {
+        Self::load_inkling2_for_context_admitted(path, streams, mtp, requested, wired_limit, true)
+    }
+
+    /// Load Inkling 2, optionally skipping direct wired-limit writes when an arbiter manages
+    /// the Metal wired limit.
+    pub fn load_inkling2_for_context_admitted(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+    ) -> Result<Self, TextError> {
         let manifest = Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
-        let budget = crate::load_policy::configure_inkling2_wired(
-            &manifest,
-            streams,
-            mtp && crate::load_policy::inkling2_mtp_enabled(),
-            requested,
-            wired_limit,
-        )?;
+        let mtp_enabled = mtp && crate::load_policy::inkling2_mtp_enabled();
+        let budget = if apply_wired {
+            crate::load_policy::configure_inkling2_wired(
+                &manifest,
+                streams,
+                mtp_enabled,
+                requested,
+                wired_limit,
+            )?
+        } else {
+            let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
+                TextError::other("Inkling 2 checkpoint exceeds available unified memory".into())
+            })?;
+            crate::load_policy::plan_inkling2_wired(
+                &manifest,
+                limits,
+                streams,
+                mtp_enabled,
+                requested,
+                wired_limit,
+            )?
+            .1
+        };
         let cfg = &manifest.config.text_config;
         let native_config = NativeConfig::new(&manifest.config, budget.with_mtp)?;
         let mut native = std::ptr::null_mut();

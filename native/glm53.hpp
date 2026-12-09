@@ -160,6 +160,7 @@ struct Cache {
 };
 
 struct Parameters {
+    uint64_t generation = next_weights_generation();
     std::array<std::optional<Array>, layers> conv, absorb_key, absorb_value;
     std::array<std::optional<Array>, layers> kda_pair_constants;
     std::array<bool, layers> experts_ready{};
@@ -219,14 +220,36 @@ inline Array columns(const Array& x, int start, int end) {
 }
 inline Array fp32(const Array& x) { return mx::astype(x, mx::float32); }
 
-// FP32 copies of small decode weights (hyper-connection scale/base), converted once per
-// tensor instead of adding an astype node at every site of every token. The entry holds
-// the source array, so its id stays unique while cached.
+// Named TLS cache of FP32 copies of small decode weights (hyper-connection scale/base),
+// converted once per tensor instead of adding an astype node at every site of every token.
+// The entry holds the source array so its id stays unique while cached, and
+// purge_tls_caches() clears it when unloading a model.
+inline std::unordered_map<std::uintptr_t, std::pair<Array, Array>>& fp32_weight_cache() {
+    static thread_local std::unordered_map<std::uintptr_t, std::pair<Array, Array>> cache;
+    return cache;
+}
+
+inline std::array<std::optional<bool>, 16>& select_decode_qualified_cache() {
+    static thread_local std::array<std::optional<bool>, 16> qualified;
+    return qualified;
+}
+
+inline bool& prewarm_decode_done() {
+    static thread_local bool done = false;
+    return done;
+}
+
+inline void purge_tls_caches() {
+    fp32_weight_cache().clear();
+    select_decode_qualified_cache().fill(std::nullopt);
+    prewarm_decode_done() = false;
+}
+
 inline const Array& fp32_weight(const Array& x) {
     if (x.dtype() == mx::float32) {
         return x;
     }
-    static thread_local std::unordered_map<std::uintptr_t, std::pair<Array, Array>> cache;
+    auto& cache = fp32_weight_cache();
     auto it = cache.find(x.id());
     if (it == cache.end()) {
         it = cache.emplace(x.id(), std::pair{x, fp32(x)}).first;
@@ -402,12 +425,16 @@ inline const glm_hc_prefill::Status* hyper_prefill_status(const Weights& w, cons
     if (!glm_hc_prefill::eligible(residual, norm_weight)) {
         return nullptr;
     }
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
     const auto& on = glm_hc_prefill::status(
         w.get(prefix + "fn"), w.get(prefix + "scale"), w.get(prefix + "base"), norm_weight, eps,
         [&](const Array& x) { return prepare_hyper(w, prefix, x, norm_weight, nullptr); },
         [&](const HyperInput& input, const Array& out) {
             return finish_hyper(input, out, norm_weight, nullptr);
-        });
+        },
+        gen);
     return on.any() ? &on : nullptr;
 }
 
@@ -549,6 +576,9 @@ inline const glm_hc_decode::Status* hc_decode_v2(const Weights& w, const std::st
         return nullptr;
     }
     const glm_hc_decode::Weights4 weights{fn, fp32_weight(scale), fp32_weight(base), norm_weight};
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
     const auto& on = glm_hc_decode::status(weights, eps,
         [&](const Array& row) {
             glm_schedule::Decode stock(32, 1);
@@ -559,7 +589,8 @@ inline const glm_hc_decode::Status* hc_decode_v2(const Weights& w, const std::st
             glm_schedule::Decode stock(32, 1);
             --glm_schedule::counts.decode_steps;
             return finish_hyper(input, out, norm_weight, &stock);
-        });
+        },
+        gen);
     return on.enabled ? &on : nullptr;
 }
 
@@ -1100,12 +1131,16 @@ inline std::vector<Array> kda_stock(const Parameters& params, const KdaInput& in
 inline const glm_kda_prefill::Plan& kda_fused_plan(const Parameters& params, const Array& weight,
                                                    const Array& a_log, const Array& dt_bias,
                                                    const Array& norm_weight, mx::Dtype dtype) {
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : params.generation;
     return glm_kda_prefill::plan(weight, a_log, dt_bias, norm_weight,
         [&](const Array& combined, const Array& forget, const Array& beta, const Array& gate,
             const Array& history, const std::optional<Array>& recurrent) {
             return kda_stock(params, KdaInput{combined, forget, beta, gate}, history, weight,
                              a_log, dt_bias, norm_weight, recurrent, dtype, nullptr);
-        });
+        },
+        gen);
 }
 
 inline Array advance_kda(const Weights& w, Parameters& params, int layer, const std::string& p,
@@ -1248,7 +1283,8 @@ inline std::optional<KdaDecodeBinding> bind_kda_decode(const Weights& w, Paramet
                 state.push_back(out[2]);
             }
             return std::tuple{mx::concatenate(mixed, 0), conv, state};
-        });
+        },
+        params.generation);
     if (!on.enabled) {
         return std::nullopt;
     }
@@ -1738,9 +1774,9 @@ inline Array select_decode(const Array& q, const Array& weights, const Array& ba
         pools >= pool_budget &&
         (past + 1) / pool_width >= pool_budget && past + rows <= context) {
         // One qualification per row count, bank type and scoring kernel.
-        static thread_local std::array<std::optional<bool>, 16> qualified;
         const bool heads = decode_head_tiles();
-        auto& available = qualified[(rows - 1) * 4 + (bank.dtype() == mx::bfloat16) * 2 + heads];
+        auto& available =
+            select_decode_qualified_cache()[(rows - 1) * 4 + (bank.dtype() == mx::bfloat16) * 2 + heads];
         if (!available) {
             ++fast_select_counts.probes;
             available = probe_decode_pool_selection(q, weights, bank, past, context, heads);
@@ -2176,7 +2212,7 @@ struct PrewarmCounts {
 inline thread_local PrewarmCounts prewarm_counts;
 
 inline void prewarm_decode(const Weights& w) {
-    static thread_local bool done = false;
+    bool& done = prewarm_decode_done();
     if (done || mx::default_device() != mx::Device::gpu ||
         !glm_proj::env_flag("VESPERFORGE_GLM_DECODE_PREWARM")) {
         return;

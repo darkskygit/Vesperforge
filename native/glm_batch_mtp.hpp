@@ -69,6 +69,9 @@ inline const glm_hc_decode::Status* batch_hc_v2_status(
     }
     const glm_hc_decode::Weights4 weights{
         fn, glm53::fp32_weight(scale), glm53::fp32_weight(base), norm_weight};
+    const uint64_t gen = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
     const auto& on = glm_hc_decode::status(
         weights, glm53::eps,
         [&](const Array& row) {
@@ -80,7 +83,8 @@ inline const glm_hc_decode::Status* batch_hc_v2_status(
             glm_schedule::Decode stock(32, 1);
             --glm_schedule::counts.decode_steps;
             return glm53::finish_hyper(input, out, norm_weight, &stock);
-        });
+        },
+        gen);
     return on.enabled ? &on : nullptr;
 }
 
@@ -963,6 +967,7 @@ inline void prewarm_batch_shapes(Weights& w) {
     // Prewarm KDA project for rows = 3, 4, 6, 8 and step_pairs for 2..4 lanes (its probe runs
     // every width) across every unique KDA bit-width signature.
     glm53::Parameters scratch;
+    scratch.generation = w.generation;
     std::vector<int> seen_kda_bits;
     for (int i = 0; i < layers; ++i) {
         if (sparse(i)) {
@@ -971,7 +976,8 @@ inline void prewarm_batch_shapes(Weights& w) {
         const auto p = layer_name(i) + ".self_attn.";
         if (const auto bound = bind_kda_decode(w, scratch, i, p)) {
             glm_kda_decode::pairs_ready(bound->inputs, bound->layer,
-                                        kda_pair_constants(scratch, i, bound->layer), bound->fb_mode);
+                                        kda_pair_constants(scratch, i, bound->layer), bound->fb_mode,
+                                        w.generation);
             int sig = bound->fb_mode;
             const auto add = [&](Quant q) {
                 sig = (sig << 3) | (q.bits == 4 ? 0 : q.bits == 6 ? 1 : 2) |

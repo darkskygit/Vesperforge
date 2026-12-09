@@ -31,6 +31,7 @@
 #include "glm_batch_mtp.hpp"
 #endif
 #include "vision.h"
+#include "moss_cache_limit.hpp"
 #include "mlx/config.h"
 #include "mlx/io/load.h"
 #include "flash_decode_eval.hpp"
@@ -164,6 +165,19 @@ struct Model {
     std::unique_ptr<oqh::Topology> oqh;
 
     Model(bool yarn_4x, bool dense_27b) : rotary(yarn_4x), dense_27b(dense_27b) {}
+
+    ~Model() {
+        const uint64_t gen = weights.generation;
+        glm_kda_prefill::erase_generation(gen);
+        glm_kda_decode::erase_generation(gen);
+        glm_hc_prefill::erase_generation(gen);
+        glm_hc_decode::erase_generation(gen);
+        glm53::erase_mla_hoist_generation(gen);
+        if (glm && glm->generation != gen) {
+            glm_kda_prefill::erase_generation(glm->generation);
+            glm_kda_decode::erase_generation(glm->generation);
+        }
+    }
 
     int width() const { return dense_27b ? qwen35::hidden_size : flash_geom.hidden_size; }
     int stream_count() const { return dense_27b ? 1 : streams; }
@@ -1059,6 +1073,15 @@ struct SampledReadout {
     std::span<const uint32_t> mask;
 };
 thread_local const SampledReadout* sampled_readout = nullptr;
+thread_local SampledReadout sampled_readout_storage{};
+thread_local std::vector<uint32_t> sampled_readout_mask;
+
+void sync_all_streams() {
+    for (const auto& stream : mx::get_streams()) {
+        mx::synchronize(stream);
+    }
+    mx::synchronize();
+}
 
 template <class Eval>
 uint32_t read_scores(const Array& scores, std::span<float> logits, Eval&& eval) {
@@ -4264,6 +4287,7 @@ precision::Context call_context(const Model* model, precision::Plan plan, precis
     if (model) {
         context.routing = model->routing;
         context.default_row_exact_qmv = !model->glm;
+        context.model_generation = model->weights.generation;
     }
     context.health = health;
     context.health_lanes = health ? lanes : 0;
@@ -4305,22 +4329,26 @@ float relative_frobenius_distance(const std::vector<Array>& cand_states, Session
 }
 
 extern "C" {
-int vf_glm_model_new(int group_size, int bits, int mode, void** output, char* error,
-                     size_t capacity) noexcept {
+int vf_glm_model_new_managed(int group_size, int bits, int mode, bool clamp_cache,
+                             void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         vf::mx::set_default_device(vf::mx::Device::gpu);
-        // Keep freed expert staging buffers from accumulating beside the packed weights.
-        constexpr auto cache_limit = size_t{4} << 30;
-        const auto previous_limit = vf::mx::set_cache_limit(cache_limit);
-        if (previous_limit < cache_limit) {
-            vf::mx::set_cache_limit(previous_limit);
+        if (clamp_cache) {
+            // Keep freed expert staging buffers from accumulating beside the packed weights.
+            vf::moss::MossCacheLimit::clamp_base_limit(size_t{4} << 30);
         }
         auto model = std::make_unique<vf::Model>(false, false);
         model->glm.emplace();
+        model->glm->generation = model->weights.generation;
         model->weights.defaults = {group_size, bits};
         model->weights.default_mode = vf::quant_mode(mode);
         *output = model.release();
     });
+}
+
+int vf_glm_model_new(int group_size, int bits, int mode, void** output, char* error,
+                     size_t capacity) noexcept {
+    return vf_glm_model_new_managed(group_size, bits, mode, true, output, error, capacity);
 }
 
 void vf_text_flash_batch_defaults(void* model) noexcept {
@@ -4480,11 +4508,7 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
             throw std::invalid_argument("null model handle for table eviction");
         }
         auto& model = *static_cast<vf::Model*>(handle);
-        if (vf::mx::default_device() == vf::mx::Device::gpu) {
-            vf::mx::synchronize(vf::mx::default_stream(vf::mx::Device::gpu));
-        } else {
-            vf::mx::synchronize();
-        }
+        vf::sync_all_streams();
         if (model.glm && model.glm_embedding_standby) {
             model.glm_embedding = model.glm_embedding_standby;
         }
@@ -5409,15 +5433,26 @@ extern "C" int vf_text_decode(void* session, const uint32_t* ids, const int32_t*
 // decode path itself is unchanged, so a sampled lane runs the same trunk as a greedy one.
 extern "C" void vf_text_sampled_readout(const vf::sampling::Params* params, const uint32_t* mask,
                                         size_t words) noexcept {
-    static thread_local vf::SampledReadout readout{};
-    static thread_local std::vector<uint32_t> mask_copy;
     if (!params) {
         vf::sampled_readout = nullptr;
+        vf::sampled_readout_storage = {};
+        std::vector<uint32_t>().swap(vf::sampled_readout_mask);
         return;
     }
-    mask_copy.assign(mask, mask + (mask ? words : 0));
-    readout = {*params, {mask_copy.data(), mask_copy.size()}};
-    vf::sampled_readout = &readout;
+    vf::sampled_readout_mask.assign(mask, mask + (mask ? words : 0));
+    vf::sampled_readout_storage = {*params, {vf::sampled_readout_mask.data(), vf::sampled_readout_mask.size()}};
+    vf::sampled_readout = &vf::sampled_readout_storage;
+}
+
+// Clear thread-local weight/mask caches holding MLX arrays or heap buffers on unload.
+extern "C" void vf_device_purge_tls_caches() noexcept {
+    vf::glm53::purge_tls_caches();
+    vf::glm_kda_decode::purge_tls_state();
+    vf::glm_hc_prefill::purge_tls_state();
+    vf::glm_hc_decode::purge_tls_state();
+    vf::sampled_readout = nullptr;
+    vf::sampled_readout_storage = {};
+    std::vector<uint32_t>().swap(vf::sampled_readout_mask);
 }
 
 // Terminal tokens of the request running on `session` (see Session::stop_ids).

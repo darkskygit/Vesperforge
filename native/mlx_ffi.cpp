@@ -1,3 +1,4 @@
+#include "moss_cache_limit.hpp"
 #include "quant_repack.hpp"
 
 #include <mlx/backend/metal/device.h>
@@ -38,8 +39,8 @@ extern "C" void vf_mlx_memory(uint64_t* active, uint64_t* peak, uint64_t* cache)
 
 extern "C" bool vf_bench_set_cache_limit(uint64_t limit) noexcept {
     try {
-        mlx::core::set_cache_limit(limit);
-        return mlx::core::set_cache_limit(limit) == limit;
+        vf::moss::MossCacheLimit::exchange_base_limit(limit);
+        return true;
     } catch (...) {
         return false;
     }
@@ -50,7 +51,28 @@ extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous
         return false;
     }
     try {
-        *previous = mlx::core::set_cache_limit(limit);
+        *previous = vf::moss::MossCacheLimit::exchange_base_limit(limit);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" bool vf_device_sync_all_streams() noexcept {
+    try {
+        for (const auto& stream : mlx::core::get_streams()) {
+            mlx::core::synchronize(stream);
+        }
+        mlx::core::synchronize();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+extern "C" bool vf_device_clear_cache() noexcept {
+    try {
+        mlx::core::clear_cache();
         return true;
     } catch (...) {
         return false;
@@ -59,7 +81,9 @@ extern "C" bool vf_bench_exchange_cache_limit(uint64_t limit, uint64_t* previous
 
 extern "C" bool vf_bench_switch_cache_limit(uint64_t limit) noexcept {
     try {
-        mlx::core::synchronize();
+        if (!vf_device_sync_all_streams()) {
+            return false;
+        }
         mlx::core::clear_cache();
         return vf_bench_set_cache_limit(limit);
     } catch (...) {
@@ -87,6 +111,9 @@ extern "C" void vf_bench_flash_phase(bool decode, bool begin) noexcept {
 }
 
 extern "C" bool vf_text_wired_exchange(uint64_t requested, uint64_t* previous) noexcept {
+    if (!previous) {
+        return false;
+    }
     try {
         mlx::core::synchronize(mlx::core::default_stream(mlx::core::Device::gpu));
         *previous = mlx::core::set_wired_limit(requested);

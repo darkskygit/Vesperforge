@@ -195,7 +195,19 @@ pub struct TextOptions {
 
 pub struct Coordinator {
     shared: Arc<Shared>,
-    tx: mpsc::Sender<Submission>,
+    tx: Option<mpsc::Sender<Submission>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Coordinator {
@@ -258,7 +270,7 @@ impl Coordinator {
         let (tx, rx) = mpsc::channel();
         let health = shared.clone();
         let (started, ready) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("vf-device".into())
             .spawn(move || {
                 let outcome =
@@ -300,11 +312,23 @@ impl Coordinator {
                     health.device_failed.store(true, Ordering::Release);
                 }
             })?;
-        ready
-            .recv()
-            .map_err(|_| std::io::Error::other("Device startup stopped"))?
-            .map_err(|fault| std::io::Error::other(fault.message))?;
-        Ok(Self { shared, tx })
+        match ready.recv() {
+            Ok(Ok(())) => Ok(Self {
+                shared,
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+            Ok(Err(fault)) => {
+                drop(tx);
+                let _ = handle.join();
+                Err(std::io::Error::other(fault.message))
+            }
+            Err(_) => {
+                drop(tx);
+                let _ = handle.join();
+                Err(std::io::Error::other("Device startup stopped"))
+            }
+        }
     }
 
     pub fn active_lanes(&self) -> usize {
@@ -361,7 +385,13 @@ impl Coordinator {
     }
 
     fn send(&self, submission: Submission) -> Result<()> {
-        self.tx.send(submission).map_err(|_| {
+        let Some(tx) = &self.tx else {
+            return Err(Fault::new(
+                "device_unavailable",
+                "The device coordinator is unavailable",
+            ));
+        };
+        tx.send(submission).map_err(|_| {
             Fault::new(
                 "device_unavailable",
                 "The device coordinator is unavailable",
@@ -552,5 +582,162 @@ mod tests {
         shared.reserved.lock().unwrap().active_peak = 50;
         assert_eq!(shared.reserve(Memory::default(), 1, false).unwrap_err().code,
             "memory_pressure");
+    }
+
+    #[test]
+    fn coordinator_drop_runs_device_barrier_on_device_thread_before_join_returns() {
+        use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter, WiredSlotId};
+        use vesperforge::text::{CohortPrefill, CopyStep, MtpStep, TextError};
+        use vesperforge::text_engine::{Facts, Opened, Readout, SessionOpen};
+
+        struct RecordingBackend {
+            events: Mutex<Vec<String>>,
+            wired: Mutex<u64>,
+            cache: Mutex<u64>,
+        }
+
+        impl RecordingBackend {
+            fn new(wired: u64, cache: u64) -> Self {
+                Self {
+                    events: Mutex::new(Vec::new()),
+                    wired: Mutex::new(wired),
+                    cache: Mutex::new(cache),
+                }
+            }
+        }
+
+        impl LimitBackend for RecordingBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                let mut wired = self.wired.lock().unwrap();
+                let prev = *wired;
+                *wired = requested;
+                self.events.lock().unwrap().push(format!("wired:{requested}"));
+                Ok(prev)
+            }
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                let mut cache = self.cache.lock().unwrap();
+                let prev = *cache;
+                *cache = requested;
+                self.events.lock().unwrap().push(format!("cache:{requested}"));
+                Ok(prev)
+            }
+            fn purge_tls_caches(&self) {
+                let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
+                self.events.lock().unwrap().push(format!("purge_tls@{name}"));
+            }
+            fn sync_all_streams(&self) -> std::result::Result<(), String> {
+                let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
+                self.events.lock().unwrap().push(format!("sync_all@{name}"));
+                Ok(())
+            }
+            fn clear_cache(&self) -> std::result::Result<(), String> {
+                self.events.lock().unwrap().push("clear_cache".into());
+                Ok(())
+            }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> {
+                Some(UnloadBarrierSnapshot::default())
+            }
+        }
+
+        struct DroppingDevice {
+            arbiter: Arc<WiredLimitArbiter<RecordingBackend>>,
+            slot: Option<WiredSlotId>,
+            drop_thread: Arc<Mutex<Option<String>>>,
+        }
+
+        impl Drop for DroppingDevice {
+            fn drop(&mut self) {
+                *self.drop_thread.lock().unwrap() =
+                    std::thread::current().name().map(str::to_owned);
+                if let Some(slot) = self.slot.take() {
+                    let _ = self.arbiter.complete_unload_barrier(slot);
+                }
+            }
+        }
+
+        impl Device for DroppingDevice {
+            fn open(&mut self, _: usize, _: SessionOpen) -> std::result::Result<Opened, TextError> {
+                unreachable!()
+            }
+            fn close(&mut self, _: usize) {}
+            fn retire(&mut self, _: usize) -> bool { false }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> std::result::Result<(), TextError> {
+                Ok(())
+            }
+            fn facts(&self, _: usize) -> Facts { unreachable!() }
+            fn batch_mtp(&self) -> bool { false }
+            fn prefill(&mut self, _: usize, _: &Readout) -> std::result::Result<Option<u32>, TextError> {
+                unreachable!()
+            }
+            fn prefill_cohort(&mut self, _: &[usize]) -> Vec<std::result::Result<CohortPrefill, TextError>> {
+                unreachable!()
+            }
+            fn decode(&mut self, _: &[(usize, u32)]) -> Vec<std::result::Result<u32, TextError>> {
+                unreachable!()
+            }
+            fn decode_one(&mut self, _: usize, _: u32, _: &Readout) -> std::result::Result<u32, TextError> {
+                unreachable!()
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> std::result::Result<u32, TextError> {
+                unreachable!()
+            }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<std::result::Result<MtpStep, TextError>> {
+                unreachable!()
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> std::result::Result<CopyStep, TextError> {
+                unreachable!()
+            }
+            fn capture(&mut self, _: usize, _: bool) -> std::result::Result<Option<[u8; 32]>, TextError> {
+                Ok(None)
+            }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        const GIB: u64 = 1_u64 << 30;
+        let arbiter = Arc::new(WiredLimitArbiter::with_backend(
+            RecordingBackend::new(8 * GIB, 8 * GIB),
+            Some(64 * GIB),
+            None,
+        ));
+        let slot = arbiter
+            .acquire_slot(WiredDemand {
+                resident_wired_bytes: 20 * GIB,
+                target_wired_bytes: None,
+                cache_limit_bytes: Some(4 * GIB),
+            })
+            .unwrap();
+        let drop_thread = Arc::new(Mutex::new(None));
+        let dev_arbiter = arbiter.clone();
+        let dev_thread = drop_thread.clone();
+        let coord = Coordinator::with_text(
+            DualGateBudget {
+                metal_cap_bytes: 64 * GIB,
+                policy_cap_bytes: 64 * GIB,
+                os_reserve_bytes: 0,
+                max_active_lanes: 4,
+            },
+            Duration::from_millis(5),
+            || 64 * GIB,
+            Memory::default(),
+            Memory::default(),
+            TextOptions { stall_limit: Duration::from_secs(5) },
+            move || {
+                Ok(Box::new(DroppingDevice {
+                    arbiter: dev_arbiter,
+                    slot: Some(slot),
+                    drop_thread: dev_thread,
+                }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(arbiter.active_slot_count(), 1);
+        drop(coord);
+        // Synchronous Coordinator::drop must finish the device thread barrier before returning.
+        assert_eq!(drop_thread.lock().unwrap().as_deref(), Some("vf-device"));
+        assert_eq!(arbiter.active_slot_count(), 0);
+        assert_eq!(arbiter.current_limits(), (None, None));
+        arbiter.restore_initial().unwrap();
     }
 }

@@ -19,10 +19,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::{Value, json};
@@ -176,17 +173,6 @@ impl Default for Options {
     fn default() -> Self {
         Self { target: Target::Auto, cache: None }
     }
-}
-
-static OPTIONS: Mutex<Options> = Mutex::new(Options { target: Target::Auto, cache: None });
-
-/// Set how later model loads convert Hugging Face packed checkpoints.
-pub fn set_options(options: Options) {
-    *OPTIONS.lock().unwrap_or_else(|err| err.into_inner()) = options;
-}
-
-pub(crate) fn options() -> Options {
-    OPTIONS.lock().unwrap_or_else(|err| err.into_inner()).clone()
 }
 
 /// A GPTQ projection carrying `g_idx` whose header alone cannot distinguish contiguous
@@ -945,8 +931,8 @@ impl<'a> CacheInput<'a> {
         let digests = weight_digest::digest_files(&reader.regions(), Some(cache))
             .map_err(|err| err.to_string())?;
         reader.verify_versions()?;
-        let key = cache_key(&reader, config_bytes, index, &plan, &digests, accepts, target, host_bytes);
         let picked = target.pick(&plan.sizes, host_bytes);
+        let key = cache_key(&reader, config_bytes, index, &plan, &digests, accepts, target, picked, host_bytes);
         Ok(Self { reader, config, quant, plan, picked, digests, key })
     }
 }
@@ -959,11 +945,14 @@ fn cache_key(
     digests: &[[u8; 32]],
     accepts: &dyn Fn(&str) -> bool,
     target: Target,
+    picked: Target,
     host_bytes: u64,
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"vf-quant-cache-v4\0");
     hasher.update(target.name().as_bytes());
+    hasher.update(&[0]);
+    hasher.update(picked.name().as_bytes());
     hasher.update(&[0]);
     if target == Target::Auto {
         hasher.update(&host_bytes.to_le_bytes());
@@ -1174,6 +1163,20 @@ pub fn cached(
 ) -> Result<PathBuf, String> {
     let source = PinnedSource::open(path).map_err(|err| format!("{}: {err}", path.display()))?;
     cached_pinned(&source, quant, accepts, target, host_bytes, cache)
+}
+
+/// Like [`cached`], using explicit conversion [`Options`].
+pub fn cached_with_options(
+    path: &Path,
+    quant: &Quantization,
+    accepts: &dyn Fn(&str) -> bool,
+    options: &Options,
+    host_bytes: u64,
+) -> Result<Option<PathBuf>, String> {
+    let Some(cache) = options.cache.as_deref() else {
+        return Ok(None);
+    };
+    cached(path, quant, accepts, options.target, host_bytes, cache).map(Some)
 }
 
 /// Like [`cached`], reading the checkpoint through the descriptors of `source`.
@@ -2326,6 +2329,44 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("has no scale"), "unexpected error: {err}");
             let _ = fs::remove_dir_all(&dir_bad);
+        }
+
+        #[test]
+        fn explicit_options_isolate_distinct_targets_for_same_source_weights() {
+            let (n, k) = (128usize, 128usize);
+            let codes: Vec<u8> = (0..n * k).map(|i| ((i * 17) as u8) & 0x7e).collect();
+            let dir = scratch("explicit-opts");
+            let cache = scratch("explicit-opts-cache");
+            let _ = fs::remove_dir_all(&cache);
+            let cfg = json!({
+                "model_type": "synthetic",
+                "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+            });
+            write_checkpoint(
+                &dir,
+                cfg,
+                vec![vec![
+                    tensor("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[n, k], codes),
+                    tensor("model.layers.0.self_attn.q_proj.weight_scale_inv", "F32", &[1, 1], floats(&[0.02])),
+                ]],
+            );
+            let quant = Quantization::from_config(
+                &serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let opts_q8 = Options { target: Target::Q8, cache: Some(cache.clone()) };
+            let opts_bf16 = Options { target: Target::Bf16, cache: Some(cache.clone()) };
+            let opts_stream = Options { target: Target::Oq4, cache: None };
+
+            assert_eq!(cached_with_options(&dir, &quant, &accepts, &opts_stream, 64 * GIB).unwrap(), None);
+            let q8_dir = cached_with_options(&dir, &quant, &accepts, &opts_q8, 64 * GIB).unwrap().unwrap();
+            let bf16_dir = cached_with_options(&dir, &quant, &accepts, &opts_bf16, 64 * GIB).unwrap().unwrap();
+            assert_ne!(q8_dir, bf16_dir);
+            assert!(q8_dir.join("READY").is_file());
+            assert!(bf16_dir.join("READY").is_file());
+
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_dir_all(&cache);
         }
     }
 

@@ -4,7 +4,9 @@
 
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace vf::glm53 {
 
@@ -124,24 +126,103 @@ struct MlaHoistStatus {
 
 inline thread_local std::array<uint64_t, max_batch_lanes + 1> mla_hoisted_layers{};
 
-// One-time bitwise probe: the hoisted (all lanes in one dispatch) norms, gate GEMV
+struct MlaHoistKey {
+    uint64_t generation = 0;
+    int q_norm_dtype = 0;
+    int kv_norm_dtype = 0;
+    int gate_dtype = 0;
+    int key_dtype = 0;
+    int value_dtype = 0;
+    int q_norm_dim = 0;
+    int kv_norm_dim = 0;
+
+    bool operator==(const MlaHoistKey&) const = default;
+};
+
+struct MlaHoistKeyHash {
+    size_t operator()(const MlaHoistKey& key) const noexcept {
+        size_t h = std::hash<uint64_t>{}(key.generation);
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<uint64_t>(key.q_norm_dtype));
+        mix(static_cast<uint64_t>(key.kv_norm_dtype));
+        mix(static_cast<uint64_t>(key.gate_dtype));
+        mix(static_cast<uint64_t>(key.key_dtype));
+        mix(static_cast<uint64_t>(key.value_dtype));
+        mix(static_cast<uint64_t>(key.q_norm_dim));
+        mix(static_cast<uint64_t>(key.kv_norm_dim));
+        return h;
+    }
+};
+
+inline std::unordered_map<MlaHoistKey, std::unique_ptr<MlaHoistStatus>, MlaHoistKeyHash>&
+mla_hoist_cache() {
+    static std::unordered_map<MlaHoistKey, std::unique_ptr<MlaHoistStatus>, MlaHoistKeyHash> cache;
+    return cache;
+}
+
+inline std::mutex& mla_hoist_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline void erase_mla_hoist_generation(uint64_t generation) {
+    if (generation == 0) {
+        return;
+    }
+    std::lock_guard lock(mla_hoist_mutex());
+    std::erase_if(mla_hoist_cache(), [generation](const auto& entry) {
+        return entry.first.generation == generation;
+    });
+}
+
+// Per-model/dtype bitwise probe: the hoisted (all lanes in one dispatch) norms, gate GEMV
 // and head contractions against the per-lane operators of the batch path.
 inline const MlaHoistStatus& mla_hoist_status(const Weights& w, const std::string& prefix,
                                               const Array& key_weight, const Array& value_weight) {
-    static MlaHoistStatus status;
-    static std::mutex mutex;
-    static std::atomic<bool> done{false};
-    if (done.load(std::memory_order_acquire)) {
-        return status;
+    static const MlaHoistStatus ineligible{};
+    if (mx::default_device() != mx::Device::gpu ||
+        !w.has(prefix + "q_a_layernorm.weight") ||
+        !w.has(prefix + "kv_a_layernorm.weight") ||
+        !w.has(prefix + "indexer.index_kpool_compress_gate")) {
+        return ineligible;
     }
-    std::lock_guard lock(mutex);
+    const auto& q_norm_probe = w.get(prefix + "q_a_layernorm.weight");
+    const auto& kv_norm_probe = w.get(prefix + "kv_a_layernorm.weight");
+    const auto& gate_probe = w.get(prefix + "indexer.index_kpool_compress_gate");
+    if (q_norm_probe.ndim() != 1 || kv_norm_probe.ndim() != 1 ||
+        q_norm_probe.dtype() != mx::bfloat16 || kv_norm_probe.dtype() != mx::bfloat16 ||
+        gate_probe.dtype() != mx::bfloat16 ||
+        gate_probe.shape() != mx::Shape{index_dim, hidden} ||
+        key_weight.dtype() != mx::bfloat16 || value_weight.dtype() != mx::bfloat16 ||
+        key_weight.shape() != mx::Shape{heads, q_dim, rank} ||
+        value_weight.shape() != mx::Shape{heads, q_dim, rank}) {
+        return ineligible;
+    }
+    const uint64_t generation = precision::current().model_generation
+        ? precision::current().model_generation
+        : w.generation;
+    const MlaHoistKey cache_key{
+        generation,
+        static_cast<int>(q_norm_probe.dtype().val()),
+        static_cast<int>(kv_norm_probe.dtype().val()),
+        static_cast<int>(gate_probe.dtype().val()),
+        static_cast<int>(key_weight.dtype().val()),
+        static_cast<int>(value_weight.dtype().val()),
+        q_norm_probe.shape(0),
+        kv_norm_probe.shape(0),
+    };
+    std::lock_guard lock(mla_hoist_mutex());
+    auto& slot = mla_hoist_cache()[cache_key];
+    if (!slot) {
+        slot = std::make_unique<MlaHoistStatus>();
+    }
+    auto& status = *slot;
     if (status.probed) {
         return status;
     }
     status.probed = true;
-    struct Publish {
-        ~Publish() { done.store(true, std::memory_order_release); }
-    } publish;
     static const auto probe_stream = mx::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
     std::string failed;

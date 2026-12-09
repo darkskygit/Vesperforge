@@ -84,6 +84,7 @@ struct Options {
     precision: PrecisionMode,
     mtp: MtpMode,
     no_mtp: bool,
+    convert: quant_convert::Options,
     context_cache: Option<PathBuf>,
 }
 
@@ -285,8 +286,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         }
     }
 
-    // Conversion settings apply to every model this process loads.
-    quant_convert::set_options(convert);
     if let Some(requests) = requests {
         if mtp == Some(MtpMode::Probe) {
             return Err("--mtp-probe applies to a single --prompt run".into());
@@ -308,6 +307,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
             stream,
             precision,
             sentinel: sentinel.unwrap_or_default(),
+            convert,
         }));
     }
     if stream {
@@ -350,6 +350,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> CliResult<Command> {
         precision,
         mtp,
         no_mtp,
+        convert,
         context_cache,
     }))
 }
@@ -485,8 +486,8 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .map_or(token_ids.len(), |prompt| prompt.token_ids.len());
     let model = if let Some(checkpoint) = &gguf {
         let sparse_nax = matches!(policy.load, load_policy::ModelLoad::GlmSparseNax { .. });
-        vesperforge::text::TextModel::load_gguf_prompt(
-            &model_path, checkpoint, None, sparse_nax, options.mtp != MtpMode::Off,
+        vesperforge::text::TextModel::load_gguf_prompt_with_options(
+            &model_path, checkpoint, &options.convert, sparse_nax, options.mtp != MtpMode::Off,
         )?
     } else if checkpoint.inkling2 {
         let requested = options.max_tokens.map_or(
@@ -504,7 +505,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
             requested, None,
         )?
     } else {
-        policy.load.load_single(&model_path)?
+        policy.load.load_single_with_options(&model_path, &options.convert)?
     };
     if let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
@@ -542,7 +543,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         .map_err(|error| format!("Open the context cache: {error}"))?
         .map(Arc::new);
     let weights = if multimodal.is_none() && cache.is_some() {
-        Some(model.fingerprint_source_weights(None)?)
+        Some(model.fingerprint_source_weights(options.convert.cache.as_deref())?)
     } else {
         None
     };

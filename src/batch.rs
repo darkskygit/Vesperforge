@@ -47,6 +47,7 @@ pub struct Options {
     pub stream: bool,
     pub precision: PrecisionMode,
     pub sentinel: SentinelMode,
+    pub convert: crate::quant_convert::Options,
 }
 
 #[derive(Deserialize)]
@@ -2023,7 +2024,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
             TextModel::load_bailing_for_context(&path, options.streams, mtp, max_requested, None)?
         }
     } else {
-        load.load_batch(&path, options.streams, configure_cache)?
+        load.load_batch_with_options(&path, options.streams, &options.convert, configure_cache)?
     };
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;

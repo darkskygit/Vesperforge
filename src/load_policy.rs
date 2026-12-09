@@ -27,6 +27,23 @@ const GIB: u64 = 1 << 30;
 const HOST_RESERVE_BYTES: u64 = 16 * GIB;
 /// MLX buffer-cache limit for GLM-5.3.
 pub const GLM_CACHE_LIMIT_BYTES: u64 = 2 * GIB;
+/// Upper bound GLM staging caches stay within under arbiter management (matches CLI 4 GiB clamp).
+pub const GLM_MAX_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
+
+/// Resolve the served MLX buffer-cache limit so GLM keeps its 4 GiB ceiling inside
+/// `WiredLimitArbiter` instead of clamping MLX directly in C++.
+pub fn resolve_serve_cache_limit(
+    checkpoint: &Checkpoint,
+    configured: Option<u64>,
+    policy: &ResolvedLoadPolicy,
+) -> Option<u64> {
+    let limit = configured.or(policy.cache_limit_bytes);
+    if checkpoint.glm {
+        Some(limit.map_or(GLM_MAX_CACHE_LIMIT_BYTES, |bytes| bytes.min(GLM_MAX_CACHE_LIMIT_BYTES)))
+    } else {
+        limit
+    }
+}
 /// MLX buffer-cache limit for the other text families outside the Flash batch pool.
 pub const TEXT_CACHE_LIMIT_BYTES: u64 = 4 * GIB;
 /// MLX buffer-cache limits for DeepSeek prefill and decode, respectively.
@@ -209,14 +226,29 @@ impl ModelLoad {
         streams: usize,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<TextModel, TextError> {
+        self.load_batch_with_options(path, streams, &crate::quant_convert::Options::default(), before_weights)
+    }
+
+    /// Load for a batch run with explicit conversion options and `streams` slots.
+    pub fn load_batch_with_options(
+        self,
+        path: &Path,
+        streams: usize,
+        convert: &crate::quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<TextModel, TextError> {
         match self {
-            Self::GlmSparseNax { mtp: true } => TextModel::load_glm_sparse_nax_mtp_with(path, before_weights),
-            Self::GlmSparseNax { mtp: false } => TextModel::load_glm_sparse_nax_with(path, before_weights),
-            Self::Mtp => TextModel::load_batch_streams_mtp(path, streams, before_weights),
-            Self::AutoMtp { dense, flash } => {
-                TextModel::load_batch_streams_auto_mtp_with(path, streams, dense, flash, before_weights)
+            Self::GlmSparseNax { mtp: true } => {
+                TextModel::load_glm_sparse_nax_mtp_with_options(path, convert, before_weights)
             }
-            Self::Plain => TextModel::load_batch_streams_with(path, streams, before_weights),
+            Self::GlmSparseNax { mtp: false } => {
+                TextModel::load_glm_sparse_nax_with_options(path, convert, before_weights)
+            }
+            Self::Mtp => TextModel::load_batch_streams_mtp_with_options(path, streams, convert, before_weights),
+            Self::AutoMtp { dense, flash } => {
+                TextModel::load_batch_streams_auto_mtp_with_options(path, streams, dense, flash, convert, before_weights)
+            }
+            Self::Plain => TextModel::load_batch_streams_with_options(path, streams, convert, before_weights),
         }
     }
 
@@ -225,6 +257,40 @@ impl ModelLoad {
     /// lossless fused kernels before the load-time prewarm.
     pub fn load_single(self, path: &Path) -> Result<TextModel, TextError> {
         self.load_batch(path, 1, |_| Ok(()))
+    }
+
+    /// Like [`Self::load_single`], using explicit conversion [`Options`](crate::quant_convert::Options).
+    pub fn load_single_with_options(
+        self,
+        path: &Path,
+        convert: &crate::quant_convert::Options,
+    ) -> Result<TextModel, TextError> {
+        self.load_batch_with_options(path, 1, convert, |_| Ok(()))
+    }
+
+    /// Like [`Self::load_single_with_options`], skipping GLM's direct base-cache clamp so
+    /// `WiredLimitArbiter` owns the 4 GiB cache ceiling for `vf-serve`.
+    pub fn load_served_with_options(
+        self,
+        path: &Path,
+        streams: usize,
+        convert: &crate::quant_convert::Options,
+    ) -> Result<TextModel, TextError> {
+        let (sparse_nax, mtp, auto_dense, auto_flash) = match self {
+            Self::GlmSparseNax { mtp } => (true, mtp, false, false),
+            Self::Mtp => (false, true, false, false),
+            Self::AutoMtp { dense, flash } => (false, false, dense, flash),
+            Self::Plain => (false, false, false, false),
+        };
+        TextModel::load_served_policy_with_options(
+            path,
+            streams,
+            sparse_nax,
+            mtp,
+            auto_dense,
+            auto_flash,
+            convert,
+        )
     }
 
     /// The next weaker loader to try when this one fails: drop the head, then the NAX route.
@@ -654,6 +720,36 @@ pub fn configure_deepseek41_wired(path: &Path, streams: usize) -> Result<(), Tex
     configure_deepseek41_wired_manifest(&manifest, streams, true)
 }
 
+/// Compute the DeepSeek wired pool from one live headroom snapshot with no sleep or FFI write.
+pub fn plan_deepseek41_wired(
+    manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
+    limits: [u64; 4],
+    streams: usize,
+    allow_drop_mtp: bool,
+) -> Result<u64, TextError> {
+    let unavailable = || TextError::other("DeepSeek checkpoint exceeds available unified memory".into());
+    let static_cap = static_wired_cap(limits);
+    let full_floor = deepseek41_wired_floor(manifest, streams);
+    let trunk_floor = full_floor.saturating_sub(manifest.mtp_bytes());
+    let try_mtp = manifest.has_dspark_weights()
+        && manifest.config.dspark_config().is_some()
+        && deepseek41_dspark_admitted(manifest.trunk_bytes(), manifest.mtp_bytes(), static_cap)
+        && full_floor < static_cap;
+    let floor = if allow_drop_mtp && !try_mtp { trunk_floor } else { full_floor };
+    if floor >= static_cap {
+        return Err(unavailable());
+    }
+    wired_limit_for_floor(floor, limits)
+        .or_else(|| {
+            if allow_drop_mtp && try_mtp {
+                wired_limit_for_floor(trunk_floor, limits)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(unavailable)
+}
+
 /// Set the wired pool for the same manifest that the loader will use.
 pub(crate) fn configure_deepseek41_wired_manifest(
     manifest: &crate::deepseek41_loader::DeepSeek41Manifest,
@@ -683,15 +779,7 @@ pub(crate) fn configure_deepseek41_wired_manifest(
             limits = updated;
         }
     }
-    let bytes = wired_limit_for_floor(floor, limits)
-        .or_else(|| {
-            if allow_drop_mtp && try_mtp {
-                wired_limit_for_floor(trunk_floor, limits)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(unavailable)?;
+    let bytes = plan_deepseek41_wired(manifest, limits, streams, allow_drop_mtp)?;
     let mut previous = 0;
     if unsafe { vf_text_wired_exchange(bytes, &mut previous) } {
         Ok(())
@@ -756,15 +844,29 @@ pub fn inkling2_preflight(
     inkling2_budget(manifest, streams, mtp, 0, cap.map_or(wired, |cap| cap.min(wired)))
 }
 
+/// Plan the Inkling 2 wired budget from one live headroom snapshot with no sleep or FFI write.
+pub fn plan_inkling2_wired(
+    manifest: &Inkling2Manifest,
+    limits: [u64; 4],
+    streams: usize,
+    mtp: bool,
+    requested: usize,
+    cap: Option<u64>,
+) -> Result<(u64, Inkling2MemoryBudget), TextError> {
+    let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
+    let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
+    let wired = cap.map_or(wired, |cap| cap.min(wired));
+    let budget = inkling2_budget(manifest, streams, mtp, requested, wired)?;
+    Ok((wired, budget))
+}
+
 /// Adopt a live wired budget and select the draft head before allocating any weights.
 pub fn configure_inkling2_wired(
     manifest: &Inkling2Manifest, streams: usize, mtp: bool, requested: usize, cap: Option<u64>,
 ) -> Result<Inkling2MemoryBudget, TextError> {
     let unavailable = || TextError::other("Inkling 2 checkpoint exceeds available unified memory".into());
     let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
-    let wired = wired_limit_for_floor(0, limits).ok_or_else(unavailable)?;
-    let wired = cap.map_or(wired, |cap| cap.min(wired));
-    let budget = inkling2_budget(manifest, streams, mtp, requested, wired)?;
+    let (wired, budget) = plan_inkling2_wired(manifest, limits, streams, mtp, requested, cap)?;
     let mut previous = 0;
     if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
         return Err(TextError::other("MLX rejected the Inkling 2 wired limit".into()));
@@ -806,6 +908,31 @@ fn bailing_wired_bytes(floor: u64, limits: [u64; 4], cap: Option<u64>) -> Option
     (bytes >= floor).then_some(bytes)
 }
 
+/// Compute the Bailing wired pool from one live headroom snapshot with no sleep or FFI write.
+pub fn plan_bailing_wired(
+    manifest: &crate::bailing_loader::BailingManifest,
+    limits: [u64; 4],
+    streams: usize,
+    q8: bool,
+    requested: Option<u64>,
+) -> Result<u64, TextError> {
+    let unavailable = || TextError::other("Bailing checkpoint exceeds available unified memory".into());
+    let (base, _) = bailing_lane_memory(&manifest.config, manifest.has_mtp_weights(), q8);
+    let resident = manifest.resident_bytes();
+    let floor = resident.saturating_add(base.saturating_mul(streams as u64));
+    if requested.is_some_and(|cap| cap < floor) || !bailing_wired_fits_host(floor, limits) {
+        return Err(unavailable());
+    }
+    let load_peak = resident.saturating_add(manifest.staging_bytes());
+    let host_reserve = HOST_RESERVE_BYTES.min(limits[0] / 4);
+    if crate::text::host_memory_bytes().is_some_and(|total| load_peak > total.saturating_sub(host_reserve)) {
+        return Err(unavailable());
+    }
+    bailing_wired_bytes(floor, limits, requested)
+        .filter(|_| load_peak <= limits[1].saturating_sub(host_reserve))
+        .ok_or_else(unavailable)
+}
+
 /// Check device and host headroom before copying checkpoint tensors into Metal.
 pub fn configure_bailing_wired(
     manifest: &crate::bailing_loader::BailingManifest, streams: usize, q8: bool, requested: Option<u64>,
@@ -844,6 +971,38 @@ pub fn configure_bailing_wired(
     } else {
         Err(TextError::other("MLX rejected the Bailing wired limit".into()))
     }
+}
+
+/// Non-blocking wired budget selection for `path` using a single live headroom sample.
+pub fn default_wired_for_checkpoint_no_wait(
+    path: &Path,
+    candidates_gib: &[u64],
+) -> Result<Option<(u64, u64)>, TextError> {
+    let Some(limits) = crate::bench_memory::wired_limits() else {
+        return Ok(None);
+    };
+    let top = candidates_gib
+        .iter()
+        .filter_map(|gib| gib.checked_mul(GIB))
+        .find(|&req| req < limits[0] && (limits[3] == 0 || req < limits[3]));
+    if top.is_none() {
+        return Ok(None);
+    }
+    let checkpoint = if crate::gguf::is_gguf(path) {
+        let checkpoint = crate::gguf::Checkpoint::open(path)?;
+        checkpoint.file_bytes()?.max(checkpoint.resident_bytes())
+    } else {
+        crate::text::indexed_checkpoint_bytes(path)?
+    };
+    Ok(select_wired_bytes(candidates_gib, limits, checkpoint).map(|req| (req, checkpoint)))
+}
+
+/// Non-blocking default wired budget for `path` in bytes.
+pub fn default_wired_bytes_no_wait(path: &Path, candidates_gib: &[u64]) -> Option<u64> {
+    default_wired_for_checkpoint_no_wait(path, candidates_gib)
+        .ok()
+        .flatten()
+        .map(|(requested, _)| requested)
 }
 
 /// Default wired budget for `path` in bytes, or `None` when no candidate fits this host.
@@ -1065,6 +1224,10 @@ mod tests {
         let dense = resolve(&LoadPolicyInput::serve(), &DENSE, &env);
         assert_eq!(dense.load, ModelLoad::Mtp);
         assert!(dense.wired_candidates_gib.is_empty());
+        assert_eq!(resolve_serve_cache_limit(&GLM, None, &glm), Some(GLM_CACHE_LIMIT_BYTES));
+        assert_eq!(resolve_serve_cache_limit(&GLM, Some(8 * GIB), &glm), Some(GLM_MAX_CACHE_LIMIT_BYTES));
+        assert_eq!(resolve_serve_cache_limit(&GLM, Some(1 * GIB), &glm), Some(1 * GIB));
+        assert_eq!(resolve_serve_cache_limit(&DENSE, Some(8 * GIB), &dense), Some(8 * GIB));
     }
 
     #[test]
@@ -1167,5 +1330,17 @@ mod tests {
         assert_eq!(no_copy.base, with_copy.base);
         assert_eq!(no_copy.copy_history_host_bytes(), 0);
         assert_eq!(with_copy.copy_history_host_bytes(), 1_572_864);
+    }
+
+    #[test]
+    fn no_wait_wired_budget_returns_immediately_when_candidates_exceed_host() {
+        let dir = std::env::temp_dir().join(format!("vf-no-wait-wired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"glm5_next"}"#).unwrap();
+        let start = std::time::Instant::now();
+        let result = default_wired_for_checkpoint_no_wait(&dir, &[1024 * 1024]).unwrap();
+        assert_eq!(result, None);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

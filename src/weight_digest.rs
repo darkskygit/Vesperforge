@@ -254,9 +254,6 @@ fn resolve_cache_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(dir) = explicit {
         return Some(dir.to_path_buf());
     }
-    if let Some(dir) = crate::quant_convert::options().cache {
-        return Some(dir);
-    }
     if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(xdg).join("vesperforge"));
     }

@@ -7,6 +7,7 @@
 
 #include <mlx/mlx.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -264,7 +265,13 @@ inline Array dequantize_rows(const Array& raw_rows) {
 
 } // namespace iq4_nl
 
+inline uint64_t next_weights_generation() {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct Weights {
+    uint64_t generation = next_weights_generation();
     std::unordered_map<std::string, Array> tensors;
     std::unordered_map<std::string, Quant> overrides;
     Quant defaults{64, 4};

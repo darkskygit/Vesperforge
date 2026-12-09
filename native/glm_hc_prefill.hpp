@@ -33,6 +33,7 @@
 // VESPERFORGE_GLM_HC_PREFILL=0 keeps every component on the stock operators.
 
 #include "metal_kernel.hpp"
+#include "precision.hpp"
 #include "text_weights.hpp"
 
 #include <mlx/config.h>
@@ -45,10 +46,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace vf::glm_hc_prefill {
 
@@ -1041,9 +1044,55 @@ inline bool same_bits(const Array& lhs, const Array& rhs) {
     return mx::array_equal(mx::view(lhs, bits), mx::view(rhs, bits)).item<bool>();
 }
 
+struct StatusKey {
+    uint64_t generation = 0;
+    int fn_dtype = 0;
+    int scale_dtype = 0;
+    int base_dtype = 0;
+    int norm_dtype = 0;
+    uint32_t env_bits = 0;
+
+    bool operator==(const StatusKey&) const = default;
+};
+
+struct StatusKeyHash {
+    size_t operator()(const StatusKey& key) const noexcept {
+        size_t h = std::hash<uint64_t>{}(key.generation);
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<uint64_t>(key.fn_dtype));
+        mix(static_cast<uint64_t>(key.scale_dtype));
+        mix(static_cast<uint64_t>(key.base_dtype));
+        mix(static_cast<uint64_t>(key.norm_dtype));
+        mix(static_cast<uint64_t>(key.env_bits));
+        return h;
+    }
+};
+
+inline Status& last_status() {
+    static thread_local Status last;
+    return last;
+}
+
+inline uint64_t& last_generation() {
+    static thread_local uint64_t gen = 0;
+    return gen;
+}
+
 inline Status& status_slot() {
-    static Status status;
-    return status;
+    static thread_local Status unprobed;
+    const uint64_t current = vf::precision::current().model_generation;
+    if (current != 0 && current != last_generation()) {
+        unprobed = Status{};
+        return unprobed;
+    }
+    return last_status();
+}
+
+inline void purge_tls_state() {
+    last_status() = Status{};
+    last_generation() = 0;
 }
 
 // The existing GLM caller uses this entry point for fused HC scores. The
@@ -1093,166 +1142,203 @@ inline std::optional<ChainScores> chain_scores(int rows) {
     return std::nullopt;
 }
 
+inline std::unordered_map<StatusKey, std::unique_ptr<Status>, StatusKeyHash>& status_cache() {
+    static std::unordered_map<StatusKey, std::unique_ptr<Status>, StatusKeyHash> cache;
+    return cache;
+}
+
 inline std::mutex& probe_mutex() {
     static std::mutex mutex;
     return mutex;
 }
 
-inline std::atomic<bool>& probe_done() {
-    static std::atomic<bool> done{false};
-    return done;
+inline void erase_generation(uint64_t generation) {
+    if (generation == 0) {
+        return;
+    }
+    std::lock_guard lock(probe_mutex());
+    std::erase_if(status_cache(), [generation](const auto& entry) {
+        return entry.first.generation == generation;
+    });
 }
 
-// One-time probe against master's operators. `prepare(residual)` returns the
+// Per-model/dtype probe against master's operators. `prepare(residual)` returns the
 // stock HyperInput (branch, post, comb) and `finish(input, out)` the stock write.
 template<class Prepare, class Finish>
 const Status& status(const Array& fn, const Array& scale, const Array& base,
-                     const Array& norm_weight, float eps, Prepare&& prepare, Finish&& finish) {
-    auto& status = status_slot();
-    if (probe_done().load(std::memory_order_acquire)) {
-        return status;
+                     const Array& norm_weight, float eps, Prepare&& prepare, Finish&& finish,
+                     uint64_t generation = 0) {
+    static const Status ineligible{};
+    const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    if (!requested() || mx::default_device() != mx::Device::gpu ||
+        !weights_supported(fn, scale, base) ||
+        norm_weight.dtype() != mx::bfloat16 ||
+        norm_weight.shape() != mx::Shape{hidden}) {
+        last_status() = ineligible;
+        last_generation() = active_gen;
+        return ineligible;
     }
+    const uint32_t env_bits =
+        (chain_requested() ? 1u : 0u) |
+        (invariant_requested() ? 2u : 0u) |
+        (fast_sinkhorn_requested() ? 4u : 0u) |
+        (stock_tree_requested() ? 8u : 0u) |
+        (stock_tree_version() ? 16u : 0u);
+    const StatusKey cache_key{
+        active_gen,
+        static_cast<int>(fn.dtype().val()),
+        static_cast<int>(scale.dtype().val()),
+        static_cast<int>(base.dtype().val()),
+        static_cast<int>(norm_weight.dtype().val()),
+        env_bits,
+    };
     std::lock_guard lock(probe_mutex());
-    if (status.probed) {
-        return status;
+    auto& slot = status_cache()[cache_key];
+    if (!slot) {
+        slot = std::make_unique<Status>();
     }
-    status.probed = true;
-    struct Publish {
-        ~Publish() { probe_done().store(true, std::memory_order_release); }
-    } publish;
-    if (!requested() || !weights_supported(fn, scale, base)) {
+    auto& status = *slot;
+    if (status.probed) {
+        last_status() = status;
+        last_generation() = active_gen;
         return status;
     }
     static const auto probe_stream = mx::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
-    constexpr int rows = 67; // not a multiple of the 8-row invariant tile
-    const auto [residual_key, out_key] = mx::random::split(mx::random::key(0x6c6d3533));
-    const auto residual = mx::astype(
-        mx::random::normal({rows, streams, hidden}, mx::float32, 0.f, 1.f, residual_key),
-        mx::bfloat16);
-    const auto out = mx::astype(
-        mx::random::normal({rows, hidden}, mx::float32, 0.f, 1.f, out_key), mx::bfloat16);
-    mx::eval(residual, out);
-    const auto normalized = mx::fast::rms_norm(
-        mx::reshape(mx::astype(residual, mx::float32), {rows, width}), std::nullopt, eps);
-    const auto scores = mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
-    const auto stock = prepare(residual);
-    const auto written = finish(stock, out);
-    mx::eval(normalized, scores, stock.branch, stock.post, stock.comb, written);
-    const auto scale32 = mx::astype(scale, mx::float32);
-    const auto base32 = mx::astype(base, mx::float32);
     std::string failed;
     try {
-        status.normalize = same_bits(normalize(residual, eps), normalized);
-    } catch (const std::exception& error) {
-        failed += std::string(" normalize: ") + error.what();
-    }
-    for (int order : {0, 1}) {
+        constexpr int rows = 67; // not a multiple of the 8-row invariant tile
+        const auto [residual_key, out_key] = mx::random::split(mx::random::key(0x6c6d3533));
+        const auto residual = mx::astype(
+            mx::random::normal({rows, streams, hidden}, mx::float32, 0.f, 1.f, residual_key),
+            mx::bfloat16);
+        const auto out = mx::astype(
+            mx::random::normal({rows, hidden}, mx::float32, 0.f, 1.f, out_key), mx::bfloat16);
+        mx::eval(residual, out);
+        const auto normalized = mx::fast::rms_norm(
+            mx::reshape(mx::astype(residual, mx::float32), {rows, width}), std::nullopt, eps);
+        const auto scores = mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
+        const auto stock = prepare(residual);
+        const auto written = finish(stock, out);
+        mx::eval(normalized, scores, stock.branch, stock.post, stock.comb, written);
+        const auto scale32 = mx::astype(scale, mx::float32);
+        const auto base32 = mx::astype(base, mx::float32);
         try {
-            auto fused = collapse(scores, residual, scale32, base32, norm_weight, eps, order, false);
-            mx::eval(fused.branch, fused.post, fused.comb);
-            if (same_bits(fused.branch, stock.branch) && same_bits(fused.post, stock.post) &&
-                same_bits(fused.comb, stock.comb)) {
-                status.collapse = true;
-                status.collapse_order = order;
-                break;
-            }
+            status.normalize = same_bits(normalize(residual, eps), normalized);
         } catch (const std::exception& error) {
-            failed += std::string(" collapse: ") + error.what();
-            break;
+            failed += std::string(" normalize: ") + error.what();
         }
-    }
-    if (status.collapse && fast_sinkhorn_requested()) {
-        try {
-            auto fast = collapse(scores, residual, scale32, base32, norm_weight, eps,
-                                 status.collapse_order, true);
-            mx::eval(fast.branch, fast.post, fast.comb);
-            status.fast_sinkhorn = same_bits(fast.branch, stock.branch) &&
-                same_bits(fast.post, stock.post) && same_bits(fast.comb, stock.comb);
-        } catch (const std::exception& error) {
-            failed += std::string(" fast_sinkhorn_collapse: ") + error.what();
-        }
-    }
-    for (int mode : {0, 1}) {
-        try {
-            if (same_bits(expand(residual, out, stock.post, stock.comb, mode), written)) {
-                status.expand = true;
-                status.expand_mode = mode;
-                break;
-            }
-        } catch (const std::exception& error) {
-            failed += std::string(" expand: ") + error.what();
-        }
-    }
-    if (stock_tree_version()) {
-        try {
-            mx::config::ScopedUpdate precision(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
-            auto exact = mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
-            bool ok = same_bits(stock_tree_scores(residual, fn, eps), exact);
-            const auto range = mx::max(mx::abs(exact)).item<float>();
-            for (int parts : {16, 8}) {
-                auto alt = mix_scores(residual, fn, eps, parts, true);
-                const auto err = mx::max(mx::abs(alt - exact)).item<float>();
-                ok = ok && std::isfinite(err) && err <= 1e-4f * std::max(range, 1.f);
-            }
-            status.stock_tree = ok;
-        } catch (const std::exception& error) {
-            failed += std::string(" stock tree: ") + error.what();
-        }
-    }
-    if (invariant_requested()) {
-        try {
-            auto fused = fixed_tree_scores(residual, fn, eps);
-            auto error = mx::max(mx::abs(fused - scores)).item<float>();
-            auto range = mx::max(mx::abs(scores)).item<float>();
-            status.fixed_tree = std::isfinite(error) && error <= 1e-4f * std::max(range, 1.f);
-        } catch (const std::exception& error) {
-            failed += std::string(" invariant: ") + error.what();
-        }
-    }
-    status.invariant = status.stock_tree || status.fixed_tree;
-    if (chain_requested() && status.collapse && status.expand && status.invariant) {
-        // The chained kernel against expand -> scores -> collapse, for each score
-        // tree the caller may select, on the stock site's post/comb as the
-        // previous site's write.
-        auto probe_chain = [&](bool use_fast_sinkhorn) {
-            bool same = true;
-            for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
-                                                   std::pair{16, true},
-                                                   std::pair{8, true},
-                                                   std::pair{32, false}}) {
-                if ((stock_order && !status.stock_tree) || (!stock_order && !status.fixed_tree)) {
-                    continue;
+        for (int order : {0, 1}) {
+            try {
+                auto fused = collapse(scores, residual, scale32, base32, norm_weight, eps, order, false);
+                mx::eval(fused.branch, fused.post, fused.comb);
+                if (same_bits(fused.branch, stock.branch) && same_bits(fused.post, stock.post) &&
+                    same_bits(fused.comb, stock.comb)) {
+                    status.collapse = true;
+                    status.collapse_order = order;
+                    break;
                 }
-                auto written = expand(residual, out, stock.post, stock.comb, status.expand_mode);
-                auto scores = mix_scores(written, fn, eps, partitions, stock_order);
-                auto reference = collapse(scores, written, scale32, base32, norm_weight, eps,
-                                          status.collapse_order, false);
-                auto fused = chain(residual, out, stock.post, stock.comb, fn, scale32, base32,
-                                   norm_weight, eps, partitions, stock_order, status.expand_mode,
-                                   status.collapse_order, use_fast_sinkhorn);
-                same = same && same_bits(fused.residual, written) &&
-                    same_bits(fused.pre.branch, reference.branch) &&
-                    same_bits(fused.pre.pre, reference.pre) &&
-                    same_bits(fused.pre.post, reference.post) &&
-                    same_bits(fused.pre.comb, reference.comb);
+            } catch (const std::exception& error) {
+                failed += std::string(" collapse: ") + error.what();
+                break;
             }
-            return same;
-        };
-        try {
-            if (status.fast_sinkhorn && probe_chain(true)) {
-                status.chain = true;
-            } else {
-                status.fast_sinkhorn = false;
-                status.chain = probe_chain(false);
-            }
-        } catch (const std::exception& error) {
-            status.fast_sinkhorn = false;
-            failed += std::string(" chain: ") + error.what();
         }
+        if (status.collapse && fast_sinkhorn_requested()) {
+            try {
+                auto fast = collapse(scores, residual, scale32, base32, norm_weight, eps,
+                                     status.collapse_order, true);
+                mx::eval(fast.branch, fast.post, fast.comb);
+                status.fast_sinkhorn = same_bits(fast.branch, stock.branch) &&
+                    same_bits(fast.post, stock.post) && same_bits(fast.comb, stock.comb);
+            } catch (const std::exception& error) {
+                failed += std::string(" fast_sinkhorn_collapse: ") + error.what();
+            }
+        }
+        for (int mode : {0, 1}) {
+            try {
+                if (same_bits(expand(residual, out, stock.post, stock.comb, mode), written)) {
+                    status.expand = true;
+                    status.expand_mode = mode;
+                    break;
+                }
+            } catch (const std::exception& error) {
+                failed += std::string(" expand: ") + error.what();
+            }
+        }
+        if (stock_tree_version()) {
+            try {
+                mx::config::ScopedUpdate precision(mx::config::ConfigDict{{"MLX_ENABLE_TF32", 0}});
+                auto exact = mx::matmul(normalized, mx::transpose(mx::astype(fn, mx::float32)));
+                bool ok = same_bits(stock_tree_scores(residual, fn, eps), exact);
+                const auto range = mx::max(mx::abs(exact)).item<float>();
+                for (int parts : {16, 8}) {
+                    auto alt = mix_scores(residual, fn, eps, parts, true);
+                    const auto err = mx::max(mx::abs(alt - exact)).item<float>();
+                    ok = ok && std::isfinite(err) && err <= 1e-4f * std::max(range, 1.f);
+                }
+                status.stock_tree = ok;
+            } catch (const std::exception& error) {
+                failed += std::string(" stock tree: ") + error.what();
+            }
+        }
+        if (invariant_requested()) {
+            try {
+                auto fused = fixed_tree_scores(residual, fn, eps);
+                auto error = mx::max(mx::abs(fused - scores)).item<float>();
+                auto range = mx::max(mx::abs(scores)).item<float>();
+                status.fixed_tree = std::isfinite(error) && error <= 1e-4f * std::max(range, 1.f);
+            } catch (const std::exception& error) {
+                failed += std::string(" invariant: ") + error.what();
+            }
+        }
+        status.invariant = status.stock_tree || status.fixed_tree;
+        if (chain_requested() && status.collapse && status.expand && status.invariant) {
+            // The chained kernel against expand -> scores -> collapse, for each score
+            // tree the caller may select, on the stock site's post/comb as the
+            // previous site's write.
+            auto probe_chain = [&](bool use_fast_sinkhorn) {
+                bool same = true;
+                for (const auto [partitions, stock_order] : {std::pair{stock_tree_partitions(rows), true},
+                                                       std::pair{16, true},
+                                                       std::pair{8, true},
+                                                       std::pair{32, false}}) {
+                    if ((stock_order && !status.stock_tree) || (!stock_order && !status.fixed_tree)) {
+                        continue;
+                    }
+                    auto written = expand(residual, out, stock.post, stock.comb, status.expand_mode);
+                    auto scores = mix_scores(written, fn, eps, partitions, stock_order);
+                    auto reference = collapse(scores, written, scale32, base32, norm_weight, eps,
+                                              status.collapse_order, false);
+                    auto fused = chain(residual, out, stock.post, stock.comb, fn, scale32, base32,
+                                       norm_weight, eps, partitions, stock_order, status.expand_mode,
+                                       status.collapse_order, use_fast_sinkhorn);
+                    same = same && same_bits(fused.residual, written) &&
+                        same_bits(fused.pre.branch, reference.branch) &&
+                        same_bits(fused.pre.pre, reference.pre) &&
+                        same_bits(fused.pre.post, reference.post) &&
+                        same_bits(fused.pre.comb, reference.comb);
+                }
+                return same;
+            };
+            try {
+                if (status.fast_sinkhorn && probe_chain(true)) {
+                    status.chain = true;
+                } else {
+                    status.fast_sinkhorn = false;
+                    status.chain = probe_chain(false);
+                }
+            } catch (const std::exception& error) {
+                status.fast_sinkhorn = false;
+                failed += std::string(" chain: ") + error.what();
+            }
+        }
+        status.probed = true;
+    } catch (const std::exception& error) {
+        status = {};
+        failed += std::string(" setup: ") + error.what();
     }
     counts = {};
-    if (!status.normalize || !status.collapse || !status.expand ||
+    if (!status.probed || !status.normalize || !status.collapse || !status.expand ||
         (stock_tree_requested() && stock_tree_version() && !status.stock_tree) ||
         (invariant_requested() && !status.fixed_tree) ||
         (chain_requested() && status.collapse && status.expand && status.invariant &&
@@ -1264,6 +1350,8 @@ const Status& status(const Array& fn, const Array& scale, const Array& base,
                      status.fixed_tree, status.chain, status.fast_sinkhorn,
                      failed.c_str());
     }
+    last_status() = status;
+    last_generation() = active_gen;
     return status;
 }
 

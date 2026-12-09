@@ -708,15 +708,15 @@ inline void prewarm(Weights& w, Parameters& params, glm_decode_moe::State& state
         const auto dtype = w.get(layer_name(0) + ".input_layernorm.weight").dtype();
         // HC chain.
         for (int rows : {4096, 2048}) {
-            const auto mode = glm_hc_prefill::chain_scores(rows);
             const auto prefix = layer_name(0) + ".hc_attn_";
             const auto& norm = w.get(layer_name(0) + ".input_layernorm.weight");
-            if (!mode || !glm_hc_prefill::weights_supported(w.get(prefix + "fn"), w.get(prefix + "scale"),
-                                                           w.get(prefix + "base"))) {
+            auto residual = normal({rows, streams, hidden}, 1, 1.f, mx::bfloat16);
+            if (!hyper_prefill_status(w, prefix, residual, norm)) {
                 continue;
             }
-            auto residual = normal({rows, streams, hidden}, 1, 1.f, mx::bfloat16);
-            if (!glm_hc_prefill::eligible(residual, norm)) {
+            const auto mode = glm_hc_prefill::chain_scores(rows);
+            if (!mode || !glm_hc_prefill::weights_supported(w.get(prefix + "fn"), w.get(prefix + "scale"),
+                                                           w.get(prefix + "base"))) {
                 continue;
             }
             const auto& on = glm_hc_prefill::status_slot();

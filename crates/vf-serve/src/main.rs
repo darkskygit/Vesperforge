@@ -58,6 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(NoImages)
         };
     let wait = Duration::from_millis(config.device_max_wait_ms);
+    let arbiter = vesperforge::governor::WiredLimitArbiter::global();
+    arbiter
+        .configure(config.metal_cap_bytes, config.mlx_cache_limit_bytes)
+        .map_err(std::io::Error::other)?;
     let (text, device): (Arc<dyn TextEngineBackend>, _) = match config.text_model.clone() {
         Some(model) => {
             let wired = config.metal_cap_bytes;
@@ -84,46 +88,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
             (text, device)
         }
-        None => {
-            if let Some(limit) = config.mlx_cache_limit_bytes {
-                vesperforge::load_policy::exchange_cache_limit(limit)?;
-            }
-            (Arc::new(NoText), Coordinator::new(budget, wait, host_available_bytes)?)
-        }
+        None => (Arc::new(NoText), Coordinator::new(budget, wait, host_available_bytes)?),
     };
     let listen = config.listen;
     let drain = Duration::from_secs(config.drain_seconds);
     let app = App::with_context(config, token.as_deref(), text, images, device, context_store)
         .await
         .map_err(fault)?;
-    let maintenance = {
-        let app = app.clone();
-        tokio::spawn(async move { app.maintenance().await })
-    };
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    eprintln!("Listening on {}", listener.local_addr()?);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, app.router()).with_graceful_shutdown(async {
-        let _ = stop_rx.await;
-    });
-    let served = std::future::IntoFuture::into_future(server);
-    tokio::pin!(served);
-    tokio::select! {
-        result = &mut served => return result.map_err(Into::into),
-        _ = term.recv() => {},
-        _ = interrupt.recv() => {},
+    let outcome: std::result::Result<(), Box<dyn std::error::Error>> = async {
+        let maintenance = {
+            let app = app.clone();
+            tokio::spawn(async move { app.maintenance().await })
+        };
+        let listener = tokio::net::TcpListener::bind(listen).await?;
+        eprintln!("Listening on {}", listener.local_addr()?);
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server = axum::serve(listener, app.router()).with_graceful_shutdown(async {
+            let _ = stop_rx.await;
+        });
+        let served = std::future::IntoFuture::into_future(server);
+        tokio::pin!(served);
+        let early = tokio::select! {
+            result = &mut served => Some(result),
+            _ = term.recv() => None,
+            _ = interrupt.recv() => None,
+        };
+        app.begin_shutdown();
+        let _ = stop_tx.send(());
+        match early {
+            Some(result) => {
+                let _ = tokio::time::timeout(drain, async {
+                    let _ = tokio::join!(app.drained(), maintenance);
+                })
+                .await;
+                result?;
+            }
+            None => {
+                tokio::time::timeout(drain, async {
+                    let (result, _, _) = tokio::join!(served, app.drained(), maintenance);
+                    result
+                })
+                .await
+                .map_err(|_| "Graceful shutdown timed out")??;
+            }
+        }
+        Ok(())
     }
-    app.begin_shutdown();
-    let _ = stop_tx.send(());
-    tokio::time::timeout(drain, async {
-        let (result, _, _) = tokio::join!(served, app.drained(), maintenance);
-        result
-    })
-    .await
-    .map_err(|_| "Graceful shutdown timed out")??;
-    Ok(())
+    .await;
+    drop(app);
+    let _ = arbiter.restore_initial();
+    outcome
 }
 
 fn fault(error: Fault) -> std::io::Error {

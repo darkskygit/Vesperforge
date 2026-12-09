@@ -110,6 +110,8 @@ struct Context {
     size_t health_lanes = 0;
     // Optional device scores capture for same-process plan comparison.
     std::optional<mlx::core::array>* scores = nullptr;
+    // Monotonic instance generation of the active model (0 in standalone probes).
+    uint64_t model_generation = 0;
 
     bool default_row_exact_qmv = false;
 

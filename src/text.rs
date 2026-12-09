@@ -911,11 +911,27 @@ impl TextModel {
         streams: usize,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(
+        Self::load_batch_streams_with_options(
+            path,
+            streams,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    /// Like [`Self::load_batch_streams_with`], using explicit conversion [`quant_convert::Options`].
+    pub fn load_batch_streams_with_options(
+        path: impl AsRef<Path>,
+        streams: usize,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
             path.as_ref(),
             LoadMode::Batch(streams),
             false,
             AutoMtp::OFF,
+            convert,
             before_weights,
         )
     }
@@ -925,8 +941,14 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::Batch(1), false,
-                             AutoMtp { dense: true, flash: false }, before_weights)
+        Self::load_checkpoint_with_options(
+            path.as_ref(),
+            LoadMode::Batch(1),
+            false,
+            AutoMtp { dense: true, flash: false },
+            &quant_convert::Options::default(),
+            before_weights,
+        )
     }
 
     /// Load a batch checkpoint with opportunistic native MTP: Dense Qwen when `dense` and
@@ -948,11 +970,31 @@ impl TextModel {
         flash: bool,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(
+        Self::load_batch_streams_auto_mtp_with_options(
+            path,
+            streams,
+            dense,
+            flash,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    /// Like [`Self::load_batch_streams_auto_mtp_with`], using explicit conversion [`quant_convert::Options`].
+    pub fn load_batch_streams_auto_mtp_with_options(
+        path: impl AsRef<Path>,
+        streams: usize,
+        dense: bool,
+        flash: bool,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
             path.as_ref(),
             LoadMode::Batch(streams),
             false,
             AutoMtp { dense, flash },
+            convert,
             before_weights,
         )
     }
@@ -971,40 +1013,132 @@ impl TextModel {
         streams: usize,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(
+        Self::load_batch_streams_mtp_with_options(
+            path,
+            streams,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    /// Like [`Self::load_batch_streams_mtp`], using explicit conversion [`quant_convert::Options`].
+    pub fn load_batch_streams_mtp_with_options(
+        path: impl AsRef<Path>,
+        streams: usize,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
             path.as_ref(),
             LoadMode::Batch(streams),
             true,
             AutoMtp::OFF,
+            convert,
             before_weights,
         )
     }
 
     /// Load a Flash-Next checkpoint for existing batch callers.
     pub fn load_flash_batch(path: impl AsRef<Path>) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::FlashBatch, false, AutoMtp::OFF, |_| Ok(()))
+        Self::load_checkpoint_with_options(
+            path.as_ref(),
+            LoadMode::FlashBatch,
+            false,
+            AutoMtp::OFF,
+            &quant_convert::Options::default(),
+            |_| Ok(()),
+        )
     }
 
     fn load_checkpoint(
-        path: &Path, mode: LoadMode, mtp: bool, auto_mtp: AutoMtp,
+        path: &Path,
+        mode: LoadMode,
+        mtp: bool,
+        auto_mtp: AutoMtp,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    fn load_checkpoint_with_options(
+        path: &Path,
+        mode: LoadMode,
+        mtp: bool,
+        auto_mtp: AutoMtp,
+        convert: &quant_convert::Options,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
         let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
-        Self::load_checkpoint_source(path, mode, mtp, auto_mtp, before_weights, checkpoint.as_ref(), None)
+        Self::load_checkpoint_source(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            before_weights,
+            checkpoint.as_ref(),
+            convert,
+            true,
+        )
+    }
+
+    pub(crate) fn load_served_policy_with_options(
+        path: &Path,
+        streams: usize,
+        sparse_nax: bool,
+        mtp: bool,
+        auto_dense: bool,
+        auto_flash: bool,
+        convert: &quant_convert::Options,
+    ) -> Result<Self, TextError> {
+        let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(streams) };
+        let auto_mtp = AutoMtp { dense: auto_dense, flash: auto_flash };
+        let checkpoint = gguf::is_gguf(path).then(|| gguf::Checkpoint::open(path)).transpose()?;
+        Self::load_checkpoint_source(
+            path,
+            mode,
+            mtp,
+            auto_mtp,
+            |_| Ok(()),
+            checkpoint.as_ref(),
+            convert,
+            false,
+        )
     }
 
     /// Load a parsed GGUF checkpoint with an optional persistent affine cache.
     pub fn load_gguf_prompt(
         path: &Path, checkpoint: &gguf::Checkpoint, cache: Option<&Path>, sparse_nax: bool, mtp: bool,
     ) -> Result<Self, TextError> {
+        let convert = quant_convert::Options {
+            cache: cache.map(Path::to_path_buf),
+            ..quant_convert::Options::default()
+        };
+        Self::load_gguf_prompt_with_options(path, checkpoint, &convert, sparse_nax, mtp)
+    }
+
+    /// Load a parsed GGUF checkpoint using explicit conversion [`quant_convert::Options`].
+    pub fn load_gguf_prompt_with_options(
+        path: &Path,
+        checkpoint: &gguf::Checkpoint,
+        convert: &quant_convert::Options,
+        sparse_nax: bool,
+        mtp: bool,
+    ) -> Result<Self, TextError> {
         let mode = if sparse_nax { LoadMode::GlmSparseNax } else { LoadMode::Batch(1) };
-        Self::load_checkpoint_source(path, mode, mtp, AutoMtp::OFF, |_| Ok(()), Some(checkpoint), cache)
+        Self::load_checkpoint_source(path, mode, mtp, AutoMtp::OFF, |_| Ok(()), Some(checkpoint), convert, true)
     }
 
     fn load_checkpoint_source(
         path: &Path, mode: LoadMode, mtp: bool, auto_mtp: AutoMtp,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
-        gguf: Option<&gguf::Checkpoint>, cache: Option<&Path>,
+        gguf: Option<&gguf::Checkpoint>, convert: &quant_convert::Options, clamp_glm_cache: bool,
     ) -> Result<Self, TextError> {
         let raw: serde_json::Value = match gguf {
             Some(checkpoint) => checkpoint.config()?,
@@ -1021,7 +1155,7 @@ impl TextModel {
         // DeepSeek V4.1 pins its own manifest, which may list shards without an index.
         if DeepSeek41Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_deepseek41(path, mode.streams(), cache);
+            return Self::load_deepseek41(path, mode.streams(), convert.cache.as_deref());
         }
         let source = match gguf {
             Some(checkpoint) => PinnedSource::gguf(path, Some(checkpoint)),
@@ -1040,7 +1174,16 @@ impl TextModel {
                 return Err(TextError::other("batch requests require a Flash-Next or Qwen4 MoE checkpoint".into()));
             }
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
-            return Self::load_glm(path, source, raw, matches!(mode, LoadMode::GlmSparseNax), mtp, gguf, cache);
+            return Self::load_glm(
+                path,
+                source,
+                raw,
+                matches!(mode, LoadMode::GlmSparseNax),
+                mtp,
+                gguf,
+                convert,
+                clamp_glm_cache,
+            );
         }
         if matches!(mode, LoadMode::GlmSparseNax) {
             return Err(TextError::other("--glm-sparse-nax requires a GLM checkpoint".into()));
@@ -1156,12 +1299,12 @@ impl TextModel {
             }
         }
         if let Some(checkpoint) = gguf {
-            return model.finish_gguf(source, checkpoint, cache);
+            return model.finish_gguf(source, checkpoint, convert.cache.as_deref());
         }
         let accepts = non_glm_accepts(mtp);
         let ple_spec = (!matches!(family, ModelFamily::Dense27B) && !flash.ple_layer_ids.is_empty())
             .then_some((plan.as_slice(), flash.ple_head_width()));
-        model.finish_load(source, quant, accepts, false, ple_spec)
+        model.finish_load(source, quant, accepts, false, ple_spec, convert)
     }
 
     /// Load a DeepSeek V4.1 checkpoint using pinned file descriptors across
@@ -1453,7 +1596,27 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::GlmSparseNax, false, AutoMtp::OFF, before_weights)
+        Self::load_glm_sparse_nax_with_options(
+            path,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    /// Like [`Self::load_glm_sparse_nax_with`], using explicit conversion [`quant_convert::Options`].
+    pub fn load_glm_sparse_nax_with_options(
+        path: impl AsRef<Path>,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
+            path.as_ref(),
+            LoadMode::GlmSparseNax,
+            false,
+            AutoMtp::OFF,
+            convert,
+            before_weights,
+        )
     }
 
     /// Set the allocator before loading GLM weights with long NAX prefill and NextN MTP.
@@ -1461,7 +1624,27 @@ impl TextModel {
         path: impl AsRef<Path>,
         before_weights: impl FnOnce(bool) -> std::io::Result<()>,
     ) -> Result<Self, TextError> {
-        Self::load_checkpoint(path.as_ref(), LoadMode::GlmSparseNax, true, AutoMtp::OFF, before_weights)
+        Self::load_glm_sparse_nax_mtp_with_options(
+            path,
+            &quant_convert::Options::default(),
+            before_weights,
+        )
+    }
+
+    /// Like [`Self::load_glm_sparse_nax_mtp_with`], using explicit conversion [`quant_convert::Options`].
+    pub fn load_glm_sparse_nax_mtp_with_options(
+        path: impl AsRef<Path>,
+        convert: &quant_convert::Options,
+        before_weights: impl FnOnce(bool) -> std::io::Result<()>,
+    ) -> Result<Self, TextError> {
+        Self::load_checkpoint_with_options(
+            path.as_ref(),
+            LoadMode::GlmSparseNax,
+            true,
+            AutoMtp::OFF,
+            convert,
+            before_weights,
+        )
     }
 
     fn load_glm(
@@ -1471,7 +1654,8 @@ impl TextModel {
         sparse_nax: bool,
         mtp: bool,
         gguf: Option<&gguf::Checkpoint>,
-        cache: Option<&Path>,
+        convert: &quant_convert::Options,
+        clamp_cache: bool,
     ) -> Result<Self, TextError> {
         let cfg: crate::glm53::Config = Deserialize::deserialize(&raw)
             .map_err(|err| file_error(&path.join("config.json"), err))?;
@@ -1496,7 +1680,15 @@ impl TextModel {
         }
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
-            vf_glm_model_new(defaults.group_size, defaults.bits, defaults.mode.code(), &mut native, err, cap)
+            vf_glm_model_new_managed(
+                defaults.group_size,
+                defaults.bits,
+                defaults.mode.code(),
+                clamp_cache,
+                &mut native,
+                err,
+                cap,
+            )
         })?;
         unsafe { vf_text_model_set_max_context(native, cfg.text_config.max_position_embeddings) };
         let model = Self {
@@ -1563,12 +1755,12 @@ impl TextModel {
             })?;
         }
         if let Some(checkpoint) = gguf {
-            return model.finish_gguf(source, checkpoint, cache);
+            return model.finish_gguf(source, checkpoint, convert.cache.as_deref());
         }
         if mtp {
-            model.finish_load(source, quant, |name| crate::glm53::text_tensor_with_mtp(name, true), true, None)
+            model.finish_load(source, quant, |name| crate::glm53::text_tensor_with_mtp(name, true), true, None, convert)
         } else {
-            model.finish_load(source, quant, crate::glm53::text_tensor, true, None)
+            model.finish_load(source, quant, crate::glm53::text_tensor, true, None, convert)
         }
     }
 
@@ -1608,8 +1800,6 @@ impl TextModel {
             )
         });
 
-        let global_cache = quant_convert::options().cache;
-        let dir = dir.or(global_cache.as_deref());
         let full_cache = dir.map(|dir| checkpoint.cache_path(dir, self.mtp)).transpose()?;
         let cache = full_cache.as_ref().map(|path| {
             if stream_at_load {
@@ -1660,6 +1850,7 @@ impl TextModel {
         accepts: impl Fn(&str) -> bool,
         needs_index: bool,
         ple: Option<(&[u8], usize)>,
+        convert: &quant_convert::Options,
     ) -> Result<Self, TextError> {
         let mut model = self;
         // Native kernels read exact-preserving routes from the model, never from getenv.
@@ -1684,14 +1875,13 @@ impl TextModel {
             return Err(file_error(&root, "rotated expert banks need MLX tensors"));
         }
         let (loading, quant) = if hf_convert {
-            let options = quant_convert::options();
             let host = host_memory_bytes().unwrap_or(0);
-            let Some(cache) = options.cache else {
+            let Some(cache) = convert.cache.as_deref() else {
                 let (layouts, picked, loaded_bytes) = quant_convert::stream(
                     &source,
                     quant,
                     &accepts,
-                    options.target,
+                    convert.target,
                     host,
                     &mut |batch| model.adopt(batch).map_err(|err| err.message),
                 )
@@ -1711,7 +1901,7 @@ impl TextModel {
                 model.source = Some(source);
                 return Ok(model);
             };
-            let dir = quant_convert::cached_pinned(&source, quant, &accepts, options.target, host, &cache)
+            let dir = quant_convert::cached_pinned(&source, quant, &accepts, convert.target, host, cache)
                 .map_err(|err| file_error(&root, err))?;
             converted = PinnedSource::open(&dir).map_err(|err| file_error(&dir, err))?;
             let raw: serde_json::Value = serde_json::from_slice(converted.config())
@@ -2115,8 +2305,15 @@ impl TextModel {
             .map_err(|err| TextError::other(format!("weights changed after load: {err}")))
     }
 
-    pub(crate) fn host_cache_memory(&self) -> Option<(u64, u64)> {
+    pub fn host_cache_memory(&self) -> Option<(u64, u64)> {
         self.deepseek_engram.as_ref().map(|engram| engram.rows.cache_memory())
+    }
+
+    /// Shrink the DeepSeek host table cache to at most `target_bytes`, returning bytes freed.
+    pub fn shrink_host_cache(&self, target_bytes: u64) -> u64 {
+        self.deepseek_engram
+            .as_ref()
+            .map_or(0, |engram| engram.rows.evict_to(target_bytes))
     }
 
     /// Actual resident weight bytes loaded into device memory after subtracting tables
@@ -5106,10 +5303,11 @@ unsafe extern "C" {
         error: *mut c_char,
         capacity: usize,
     ) -> i32;
-    fn vf_glm_model_new(
+    fn vf_glm_model_new_managed(
         group_size: i32,
         bits: i32,
         mode: i32,
+        clamp_cache: bool,
         output: *mut *mut c_void,
         error: *mut c_char,
         capacity: usize,

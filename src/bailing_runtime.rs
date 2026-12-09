@@ -345,6 +345,19 @@ impl TextModel {
         requested: usize,
         wired_limit: Option<u64>,
     ) -> Result<Self, TextError> {
+        Self::load_bailing_for_context_admitted(path, streams, mtp, requested, wired_limit, true)
+    }
+
+    /// Load the Bailing checkpoint, optionally skipping direct wired-limit writes and waits
+    /// when a process-wide arbiter already manages the Metal wired limit.
+    pub fn load_bailing_for_context_admitted(
+        path: &Path,
+        streams: usize,
+        mtp: bool,
+        requested: usize,
+        wired_limit: Option<u64>,
+        apply_wired: bool,
+    ) -> Result<Self, TextError> {
         let mut manifest =
             BailingManifest::inspect(path, mtp && crate::load_policy::bailing_mtp_enabled())
                 .map_err(|err| file_error(path, err))?;
@@ -355,7 +368,20 @@ impl TextModel {
         let cfg = &manifest.config;
         let kv_q8 = crate::load_policy::bailing_kv_q8();
         let native_config = NativeConfig::new(cfg)?;
-        crate::load_policy::configure_bailing_wired(&manifest, streams, kv_q8, wired_limit)?;
+        if apply_wired {
+            crate::load_policy::configure_bailing_wired(&manifest, streams, kv_q8, wired_limit)?;
+        } else {
+            let limits = crate::bench_memory::wired_limits().ok_or_else(|| {
+                TextError::other("Bailing checkpoint exceeds available unified memory".into())
+            })?;
+            let _ = crate::load_policy::plan_bailing_wired(
+                &manifest,
+                limits,
+                streams,
+                kv_q8,
+                wired_limit,
+            )?;
+        }
         let mut native = std::ptr::null_mut();
         native_call(|err, cap| unsafe {
             vf_bailing_model_new(&native_config, u32::from(kv_q8), &mut native, err, cap)

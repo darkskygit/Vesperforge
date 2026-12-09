@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal_kernel.hpp"
+#include "precision.hpp"
 #include "text_weights.hpp"
 #include "vendor/omlx_glm/kda_prework.hpp"
 
@@ -11,11 +12,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace vf::glm_kda_prefill {
@@ -795,154 +798,209 @@ inline bool same_bits(const Array& lhs, const Array& rhs) {
     return mx::array_equal(mx::view(lhs, bits), mx::view(rhs, bits)).item<bool>();
 }
 
-inline Plan& plan_slot() {
-    static Plan plan;
-    return plan;
+struct PlanKey {
+    uint64_t generation = 0;
+    int weight_dtype = 0;
+    int a_log_dtype = 0;
+    int dt_bias_dtype = 0;
+    int norm_dtype = 0;
+    uint32_t env_bits = 0;
+
+    bool operator==(const PlanKey&) const = default;
+};
+
+struct PlanKeyHash {
+    size_t operator()(const PlanKey& key) const noexcept {
+        size_t h = std::hash<uint64_t>{}(key.generation);
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<uint64_t>(key.weight_dtype));
+        mix(static_cast<uint64_t>(key.a_log_dtype));
+        mix(static_cast<uint64_t>(key.dt_bias_dtype));
+        mix(static_cast<uint64_t>(key.norm_dtype));
+        mix(static_cast<uint64_t>(key.env_bits));
+        return h;
+    }
+};
+
+inline std::unordered_map<PlanKey, std::unique_ptr<Plan>, PlanKeyHash>& plan_cache() {
+    static std::unordered_map<PlanKey, std::unique_ptr<Plan>, PlanKeyHash> cache;
+    return cache;
 }
 inline std::mutex& plan_mutex() {
     static std::mutex mutex;
     return mutex;
 }
-inline std::atomic<bool>& plan_done() {
-    static std::atomic<bool> done{false};
-    return done;
+
+inline void erase_generation(uint64_t generation) {
+    if (generation == 0) {
+        return;
+    }
+    std::lock_guard lock(plan_mutex());
+    std::erase_if(plan_cache(), [generation](const auto& entry) {
+        return entry.first.generation == generation;
+    });
 }
 
-// One-time probe: two lanes (77 and 64 rows, a partial 12-token block in the
+// Per-model/dtype probe: two lanes (77 and 64 rows, a partial 12-token block in the
 // first) against master's per-segment advance, `reference(combined, forget,
 // beta, gate, history, recurrent) -> {mixed, conv, recurrent}`, bit for bit.
 // It picks the widest recurrence threadgroup that launches and matches.
 template<class Reference>
 const Plan& plan(const Array& weight, const Array& a_log, const Array& dt_bias,
-                 const Array& norm_weight, Reference&& reference) {
-    auto& plan = plan_slot();
-    if (plan_done().load(std::memory_order_acquire)) {
-        return plan;
-    }
-    std::lock_guard lock(plan_mutex());
-    if (plan.probed) {
-        return plan;
-    }
-    plan.probed = true;
-    struct Publish {
-        ~Publish() { plan_done().store(true, std::memory_order_release); }
-    } publish;
+                 const Array& norm_weight, Reference&& reference,
+                 uint64_t generation = 0) {
+    static const Plan ineligible{};
     if (!fused_requested() || mx::default_device() != mx::Device::gpu ||
-        weight.dtype() != mx::bfloat16) {
+        weight.dtype() != mx::bfloat16 ||
+        weight.shape() != mx::Shape{channels, 4, 1} ||
+        a_log.size() != heads || dt_bias.size() != width ||
+        norm_weight.shape() != mx::Shape{dim}) {
+        return ineligible;
+    }
+    const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    const uint32_t env_bits =
+        (staged_requested() ? 1u : 0u) |
+        (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true) ? 2u : 0u) |
+        (split_requested() ? 4u : 0u) |
+        (static_cast<uint32_t>(rows_requested()) << 4) |
+        (static_cast<uint32_t>(percore_groups()) << 10);
+    const PlanKey cache_key{
+        active_gen,
+        static_cast<int>(weight.dtype().val()),
+        static_cast<int>(a_log.dtype().val()),
+        static_cast<int>(dt_bias.dtype().val()),
+        static_cast<int>(norm_weight.dtype().val()),
+        env_bits,
+    };
+    std::lock_guard lock(plan_mutex());
+    auto& slot = plan_cache()[cache_key];
+    if (!slot) {
+        slot = std::make_unique<Plan>();
+    }
+    auto& plan = *slot;
+    if (plan.probed) {
         return plan;
     }
     static const auto probe_stream = mx::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
-    constexpr int first = 77, second = 64, total = first + second;
-    const auto dtype = mx::bfloat16;
-    auto keys = mx::random::split(mx::random::key(0x6b646133), 7);
-    auto key = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
-    auto normal = [&](mx::Shape shape, int i, float scale, mx::Dtype type) {
-        return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, key(i)), type);
-    };
-    const auto combined = normal({total, channels}, 0, 1.f, dtype);
-    const auto forget = normal({total, width}, 1, 1.f, dtype);
-    const auto beta = normal({total, heads}, 2, 1.f, dtype);
-    const auto gate = normal({total, width}, 3, 1.f, dtype);
-    const auto history = normal({3, channels}, 4, 1.f, dtype);
-    const auto recurrent = normal({heads, dim, dim}, 5, 0.1f, mx::float32);
-    mx::eval(combined, forget, beta, gate, history, recurrent);
-    auto rows = [](const Array& x, int begin, int end) {
-        return mx::slice(x, {begin, 0}, {end, x.shape(1)});
-    };
-    // Lane 0 starts from a cache, lane 1 from an empty session.
-    auto expected0 = reference(rows(combined, 0, first), rows(forget, 0, first),
-                               rows(beta, 0, first), rows(gate, 0, first), history,
-                               std::optional<Array>(recurrent));
-    auto expected1 = reference(rows(combined, first, total), rows(forget, first, total),
-                               rows(beta, first, total), rows(gate, first, total),
-                               mx::zeros({3, channels}, dtype), std::optional<Array>());
-    {
-        std::vector<Array> roots(expected0);
-        roots.insert(roots.end(), expected1.begin(), expected1.end());
-        mx::eval(roots);
-    }
-    const std::array<Lane, 2> lanes{
-        Lane{history, recurrent, 0, first},
-        Lane{std::nullopt, std::nullopt, first, second},
-    };
     std::string failed;
-    // The requested arm first; master-layout rows (R = 1) last.
-    std::vector<Plan> candidates;
-    if (staged_requested()) {
-        for (int value_rows : {32, 16, 8}) {
-            candidates.push_back({true, true, Scan::staged, value_rows});
+    try {
+        constexpr int first = 77, second = 64, total = first + second;
+        const auto dtype = mx::bfloat16;
+        auto keys = mx::random::split(mx::random::key(0x6b646133), 7);
+        auto key = [&](int i) { return mx::reshape(mx::slice(keys, {i, 0}, {i + 1, 2}), {2}); };
+        auto normal = [&](mx::Shape shape, int i, float scale, mx::Dtype type) {
+            return mx::astype(mx::random::normal(shape, mx::float32, 0.f, scale, key(i)), type);
+        };
+        const auto combined = normal({total, channels}, 0, 1.f, dtype);
+        const auto forget = normal({total, width}, 1, 1.f, dtype);
+        const auto beta = normal({total, heads}, 2, 1.f, dtype);
+        const auto gate = normal({total, width}, 3, 1.f, dtype);
+        const auto history = normal({3, channels}, 4, 1.f, dtype);
+        const auto recurrent = normal({heads, dim, dim}, 5, 0.1f, mx::float32);
+        mx::eval(combined, forget, beta, gate, history, recurrent);
+        auto rows = [](const Array& x, int begin, int end) {
+            return mx::slice(x, {begin, 0}, {end, x.shape(1)});
+        };
+        // Lane 0 starts from a cache, lane 1 from an empty session.
+        auto expected0 = reference(rows(combined, 0, first), rows(forget, 0, first),
+                                   rows(beta, 0, first), rows(gate, 0, first), history,
+                                   std::optional<Array>(recurrent));
+        auto expected1 = reference(rows(combined, first, total), rows(forget, first, total),
+                                   rows(beta, first, total), rows(gate, first, total),
+                                   mx::zeros({3, channels}, dtype), std::optional<Array>());
+        {
+            std::vector<Array> roots(expected0);
+            roots.insert(roots.end(), expected1.begin(), expected1.end());
+            mx::eval(roots);
         }
-    } else if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
-        candidates.push_back({true, true, Scan::percore, percore_groups()});
-    }
-    for (int value_rows : {rows_requested(), 4, 1}) {
-        candidates.push_back({true, true, Scan::rows, value_rows});
-    }
-    for (const auto& candidate : candidates) {
-        const auto name = std::string(candidate.scan == Scan::percore ? " percore groups=" :
-                                      candidate.scan == Scan::staged ? " staged CB=" : " rows R=") +
-            std::to_string(candidate.value_rows);
-        try {
-            if (candidate.scan == Scan::percore) {
-                const auto table = lane_table(lanes);
-                auto histories = mx::stack({history, mx::zeros_like(history)}, 0);
-                auto initial = mx::stack({recurrent, mx::zeros_like(recurrent)}, 0);
-                auto [q, k, v, tails] = lane_prework(combined, histories, weight, table, 2, first);
-                auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
-                auto [y_ref, state_ref] = rows_recurrence(q, k, v, decay, beta_s, initial, table, 2, 4);
-                auto [y, state] = percore_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial,
-                                                      table, 2, candidate.value_rows);
-                if (!same_bits(y, y_ref) || !same_bits(state, state_ref)) {
-                    failed += name + ": scan bits differ";
-                    continue;
+        const std::array<Lane, 2> lanes{
+            Lane{history, recurrent, 0, first},
+            Lane{std::nullopt, std::nullopt, first, second},
+        };
+        // The requested arm first, master-layout rows (R = 1) last.
+        std::vector<Plan> candidates;
+        if (staged_requested()) {
+            for (int value_rows : {32, 16, 8}) {
+                candidates.push_back({true, true, Scan::staged, value_rows});
+            }
+        } else if (env_flag("VESPERFORGE_GLM_KDA_PERCORE", true)) {
+            candidates.push_back({true, true, Scan::percore, percore_groups()});
+        }
+        for (int value_rows : {rows_requested(), 4, 1}) {
+            candidates.push_back({true, true, Scan::rows, value_rows});
+        }
+        for (const auto& candidate : candidates) {
+            const auto name = std::string(candidate.scan == Scan::percore ? " percore groups=" :
+                                          candidate.scan == Scan::staged ? " staged CB=" : " rows R=") +
+                std::to_string(candidate.value_rows);
+            try {
+                if (candidate.scan == Scan::percore) {
+                    const auto table = lane_table(lanes);
+                    auto histories = mx::stack({history, mx::zeros_like(history)}, 0);
+                    auto initial = mx::stack({recurrent, mx::zeros_like(recurrent)}, 0);
+                    auto [q, k, v, tails] = lane_prework(combined, histories, weight, table, 2, first);
+                    auto [decay, beta_s] = lane_gates(forget, beta, a_log, dt_bias);
+                    auto [y_ref, state_ref] = rows_recurrence(q, k, v, decay, beta_s, initial, table, 2, 4);
+                    auto [y, state] = percore_recurrence(q, k, v, forget, beta, a_log, dt_bias, initial,
+                                                          table, 2, candidate.value_rows);
+                    if (!same_bits(y, y_ref) || !same_bits(state, state_ref)) {
+                        failed += name + ": scan bits differ";
+                        continue;
+                    }
                 }
+                auto fused = advance(combined, forget, beta, gate, weight, a_log, dt_bias,
+                                     norm_weight, lanes, candidate);
+                auto single = advance(combined, forget, beta, gate, weight, a_log, dt_bias,
+                                      norm_weight, std::span<const Lane>(lanes).first(1), candidate);
+                const bool same =
+                    same_bits(rows(fused.mixed, 0, first), expected0[0]) &&
+                    same_bits(fused.conv[0], expected0[1]) &&
+                    same_bits(fused.recurrent[0], expected0[2]) &&
+                    same_bits(rows(fused.mixed, first, total), expected1[0]) &&
+                    same_bits(fused.conv[1], expected1[1]) &&
+                    same_bits(fused.recurrent[1], expected1[2]) &&
+                    same_bits(rows(single.mixed, 0, first), expected0[0]) &&
+                    same_bits(single.conv[0], expected0[1]) &&
+                    same_bits(single.recurrent[0], expected0[2]);
+                if (same) {
+                    plan = candidate;
+                    break;
+                }
+                failed += name + ": bits differ";
+            } catch (const std::exception& error) {
+                failed += name + ": " + error.what();
             }
-            auto fused = advance(combined, forget, beta, gate, weight, a_log, dt_bias,
-                                 norm_weight, lanes, candidate);
-            auto single = advance(combined, forget, beta, gate, weight, a_log, dt_bias,
-                                  norm_weight, std::span<const Lane>(lanes).first(1), candidate);
-            const bool same =
-                same_bits(rows(fused.mixed, 0, first), expected0[0]) &&
-                same_bits(fused.conv[0], expected0[1]) &&
-                same_bits(fused.recurrent[0], expected0[2]) &&
-                same_bits(rows(fused.mixed, first, total), expected1[0]) &&
-                same_bits(fused.conv[1], expected1[1]) &&
-                same_bits(fused.recurrent[1], expected1[2]) &&
-                same_bits(rows(single.mixed, 0, first), expected0[0]) &&
-                same_bits(single.conv[0], expected0[1]) &&
-                same_bits(single.recurrent[0], expected0[2]);
-            if (same) {
-                plan = candidate;
-                break;
-            }
-            failed += name + ": bits differ";
-        } catch (const std::exception& error) {
-            failed += name + ": " + error.what();
         }
-    }
-    if (plan.enabled && split_requested()) {
-        try {
-            std::array<Array, 3> qkv{
-                mx::slice(combined, {0, 0}, {total, width}),
-                mx::slice(combined, {0, width}, {total, 2 * width}),
-                mx::slice(combined, {0, 2 * width}, {total, channels}),
-            };
-            auto split = run_cohort_qkv(qkv, forget, beta, gate, weight, a_log, dt_bias,
-                                        norm_weight, lanes, plan);
-            plan.split_prework =
-                same_bits(rows(split.mixed, 0, first), expected0[0]) &&
-                same_bits(split.conv[0], expected0[1]) &&
-                same_bits(split.recurrent[0], expected0[2]) &&
-                same_bits(rows(split.mixed, first, total), expected1[0]) &&
-                same_bits(split.conv[1], expected1[1]) &&
-                same_bits(split.recurrent[1], expected1[2]);
-            if (!plan.split_prework) {
-                failed += " split QKV: bits differ";
+        if (plan.enabled && split_requested()) {
+            try {
+                std::array<Array, 3> qkv{
+                    mx::slice(combined, {0, 0}, {total, width}),
+                    mx::slice(combined, {0, width}, {total, 2 * width}),
+                    mx::slice(combined, {0, 2 * width}, {total, channels}),
+                };
+                auto split = run_cohort_qkv(qkv, forget, beta, gate, weight, a_log, dt_bias,
+                                            norm_weight, lanes, plan);
+                plan.split_prework =
+                    same_bits(rows(split.mixed, 0, first), expected0[0]) &&
+                    same_bits(split.conv[0], expected0[1]) &&
+                    same_bits(split.recurrent[0], expected0[2]) &&
+                    same_bits(rows(split.mixed, first, total), expected1[0]) &&
+                    same_bits(split.conv[1], expected1[1]) &&
+                    same_bits(split.recurrent[1], expected1[2]);
+                if (!plan.split_prework) {
+                    failed += " split QKV: bits differ";
+                }
+            } catch (const std::exception& error) {
+                failed += std::string(" split QKV: ") + error.what();
             }
-        } catch (const std::exception& error) {
-            failed += std::string(" split QKV: ") + error.what();
         }
+        plan.probed = true;
+    } catch (const std::exception& error) {
+        plan = {};
+        failed += std::string(" setup: ") + error.what();
     }
     counts = {};
     if (!plan.enabled || !failed.empty()) {

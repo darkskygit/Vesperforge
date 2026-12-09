@@ -29,15 +29,18 @@
 #include "glm_g6.hpp"
 #include "glm_hc_mix.hpp"
 #include "glm_hc_prefill.hpp"
+#include "precision.hpp"
 #include "text_weights.hpp"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace vf::glm_hc_decode {
 
@@ -334,9 +337,60 @@ inline bool same_bits(const Array& lhs, const Array& rhs) {
     return glm_hc_prefill::same_bits(lhs, rhs);
 }
 
+struct StatusKey {
+    uint64_t generation = 0;
+    int fn_dtype = 0;
+    int scale_dtype = 0;
+    int base_dtype = 0;
+    int norm_dtype = 0;
+    uint32_t env_bits = 0;
+
+    bool operator==(const StatusKey&) const = default;
+};
+
+struct StatusKeyHash {
+    size_t operator()(const StatusKey& key) const noexcept {
+        size_t h = std::hash<uint64_t>{}(key.generation);
+        auto mix = [&](uint64_t v) {
+            h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(static_cast<uint64_t>(key.fn_dtype));
+        mix(static_cast<uint64_t>(key.scale_dtype));
+        mix(static_cast<uint64_t>(key.base_dtype));
+        mix(static_cast<uint64_t>(key.norm_dtype));
+        mix(static_cast<uint64_t>(key.env_bits));
+        return h;
+    }
+};
+
+inline Status& last_status() {
+    static thread_local Status last;
+    return last;
+}
+
+inline uint64_t& last_generation() {
+    static thread_local uint64_t gen = 0;
+    return gen;
+}
+
 inline Status& status_slot() {
-    static Status status;
-    return status;
+    static thread_local Status unprobed;
+    const uint64_t current = vf::precision::current().model_generation;
+    if (current != 0 && current != last_generation()) {
+        unprobed = Status{};
+        return unprobed;
+    }
+    return last_status();
+}
+
+inline void purge_tls_state() {
+    last_status() = Status{};
+    last_generation() = 0;
+}
+
+inline std::unordered_map<StatusKey, std::unique_ptr<Status>, StatusKeyHash>& status_cache() {
+    static std::unordered_map<StatusKey, std::unique_ptr<Status>, StatusKeyHash> cache;
+    return cache;
 }
 
 inline std::mutex& probe_mutex() {
@@ -344,9 +398,14 @@ inline std::mutex& probe_mutex() {
     return mutex;
 }
 
-inline std::atomic<bool>& probe_done() {
-    static std::atomic<bool> done{false};
-    return done;
+inline void erase_generation(uint64_t generation) {
+    if (generation == 0) {
+        return;
+    }
+    std::lock_guard lock(probe_mutex());
+    std::erase_if(status_cache(), [generation](const auto& entry) {
+        return entry.first.generation == generation;
+    });
 }
 
 inline bool supports(const Array& residual, const Array& fn, const Array& scale,
@@ -360,19 +419,39 @@ inline bool supports(const Array& residual, const Array& fn, const Array& scale,
 // StockPre(row [1,4,4096]) -> input with {branch, post, comb}; StockFinish(input, out)
 // -> next residual row. Both run the stock decode path.
 template<class StockPre, class StockFinish>
-const Status& status(const Weights4& w, float eps, StockPre&& stock_pre, StockFinish&& stock_finish) {
-    auto& status = status_slot();
-    if (probe_done().load(std::memory_order_acquire)) {
-        return status;
+const Status& status(const Weights4& w, float eps, StockPre&& stock_pre, StockFinish&& stock_finish,
+                     uint64_t generation = 0) {
+    static const Status ineligible{};
+    const uint64_t active_gen = generation ? generation : vf::precision::current().model_generation;
+    if (mx::default_device() != mx::Device::gpu ||
+        !glm_hc_mix::supports_weight(w.fn) ||
+        w.scale.size() != 3 || w.base.size() != mixes ||
+        w.norm.dtype() != mx::bfloat16 || w.norm.shape() != mx::Shape{hidden}) {
+        last_status() = ineligible;
+        last_generation() = active_gen;
+        return ineligible;
     }
+    const uint32_t env_bits = glm_decode_profile::hc_v2_widths();
+    const StatusKey cache_key{
+        active_gen,
+        static_cast<int>(w.fn.dtype().val()),
+        static_cast<int>(w.scale.dtype().val()),
+        static_cast<int>(w.base.dtype().val()),
+        static_cast<int>(w.norm.dtype().val()),
+        env_bits,
+    };
     std::lock_guard lock(probe_mutex());
+    auto& slot = status_cache()[cache_key];
+    if (!slot) {
+        slot = std::make_unique<Status>();
+    }
+    auto& status = *slot;
     if (status.probed) {
+        last_status() = status;
+        last_generation() = active_gen;
         return status;
     }
     status.probed = true;
-    struct Publish {
-        ~Publish() { probe_done().store(true, std::memory_order_release); }
-    } publish;
     ++counts.probes;
     static const auto probe_stream = mx::new_stream(mx::Device::gpu);
     mx::StreamContext context(probe_stream);
@@ -489,6 +568,8 @@ const Status& status(const Weights4& w, float eps, StockPre&& stock_pre, StockFi
                      "vesperforge: GLM HC decode v2 probe failed (%s); decode keeps the stock "
                      "hyper-connection path.\n", failed.c_str());
     }
+    last_status() = status;
+    last_generation() = active_gen;
     return status;
 }
 
