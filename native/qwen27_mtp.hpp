@@ -216,15 +216,20 @@ inline Array draft_scores(const Weights& weights, const Layout& layout,
     if (keep == vocab) {
         return weights.linear(out, head);
     }
+    if (weights.global_scale(head)) {
+        return mx::slice(weights.linear(out, head), {0, 0}, {out.shape(0), keep});
+    }
     // Leading rows of the shared head. BPE vocabularies put frequent tokens first.
     auto prefix = [keep](const Array& x) { return mx::slice(x, {0, 0}, {keep, x.shape(1)}); };
     if (!weights.has(head + ".scales")) {
         return mx::matmul(out, mx::transpose(prefix(weight)));
     }
     const auto params = weights.quant(head);
+    auto biases = weights.biases(head);
+    if (biases) biases = prefix(*biases);
     return mx::quantized_matmul(out, prefix(weight), prefix(weights.get(head + ".scales")),
-                                prefix(weights.get(head + ".biases")), true,
-                                params.group_size, params.bits);
+                                biases, true, params.group_size, params.bits,
+                                mode_name(weights.mode(head)));
 }
 
 // Fold `pairs` and return the lazy draft token (uint32 scalar).
@@ -277,7 +282,8 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
     const auto project_fold = [&](const Array& all, const std::string& projection) {
         std::vector<Array> outputs;
         const auto& weight = weights.get(projection + ".weight");
-        const bool affine = weights.has(projection + ".scales");
+        const bool quantized = weights.has(projection + ".scales");
+        const bool global = weights.global_scale(projection).has_value();
         const int width = all.shape(1);
         int offset = 0;
         for (const int height : {1, 2}) {
@@ -291,9 +297,15 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
                 outputs.push_back(weights.linear(packed, projection));
                 continue;
             }
+            if (global) {
+                for (int lane = 0; lane < count; ++lane) {
+                    outputs.push_back(weights.linear(rows(packed, lane * height, (lane + 1) * height), projection));
+                }
+                continue;
+            }
             auto input = mx::reshape(packed, {count, height, width});
             auto projected = [&] {
-                if (!affine) {
+                if (!quantized) {
                     // A gap between otherwise contiguous matrices prevents dense
                     // matmul from flattening the batch axis into the matrix rows.
                     auto gap = mx::slice(input, {0, 0, 0}, {count, 1, width});
@@ -302,10 +314,11 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
                     return mx::matmul(strided, mx::expand_dims(mx::transpose(weight), 0));
                 }
                 const auto params = weights.quant(projection);
+                auto biases = weights.biases(projection);
+                if (biases) biases = mx::expand_dims(*biases, 0);
                 return mx::quantized_matmul(input, mx::expand_dims(weight, 0),
-                    mx::expand_dims(weights.get(projection + ".scales"), 0),
-                    mx::expand_dims(weights.get(projection + ".biases"), 0), true,
-                    params.group_size, params.bits);
+                    mx::expand_dims(weights.get(projection + ".scales"), 0), biases, true,
+                    params.group_size, params.bits, mode_name(weights.mode(projection)));
             }();
             outputs.push_back(mx::reshape(projected, {count * height, projected.shape(-1)}));
         }
@@ -371,6 +384,9 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
         if (largest == vocab) {
             return exact(out, head);
         }
+        if (weights.global_scale(head)) {
+            return mx::slice(exact(out, head), {0, 0}, {out.shape(0), largest});
+        }
         const auto prefix = [largest](const Array& weight) { return rows(weight, 0, largest); };
         auto weight = prefix(weights.get(head + ".weight"));
         auto x = mx::expand_dims(out, 1);
@@ -378,17 +394,19 @@ inline Array draft_lanes(const Weights& weights, const Layout& layout,
             return mx::squeeze(mx::matmul(x, mx::expand_dims(mx::transpose(weight), 0)), 1);
         }
         auto scales = prefix(weights.get(head + ".scales"));
-        auto biases = prefix(weights.get(head + ".biases"));
+        auto biases = weights.biases(head);
+        if (biases) biases = prefix(*biases);
         const auto params = weights.quant(head);
-        if (row_exact_qmv::enabled()) {
-            if (auto shared = row_exact_qmv::project(out, weight, scales, biases,
+        if (biases && row_exact_qmv::enabled()) {
+            if (auto shared = row_exact_qmv::project(out, weight, scales, *biases,
                                                      params.group_size, params.bits)) {
                 return *shared;
             }
         }
+        if (biases) biases = mx::expand_dims(*biases, 0);
         return mx::squeeze(mx::quantized_matmul(x, mx::expand_dims(weight, 0),
-            mx::expand_dims(scales, 0), mx::expand_dims(biases, 0), true,
-            params.group_size, params.bits), 1);
+            mx::expand_dims(scales, 0), biases, true,
+            params.group_size, params.bits, mode_name(weights.mode(head))), 1);
     }();
     std::vector<Array> proposals;
     for (int n = 0; n < static_cast<int>(lanes.size()); ++n) {

@@ -5,6 +5,7 @@
 #include "ple.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -48,6 +49,112 @@ unsigned code(const Array& packed, size_t index, unsigned bits) {
     uint32_t value = words[offset / 32] >> shift;
     if (shift + bits > 32) value |= words[offset / 32 + 1] << (32 - shift);
     return value & ((1u << bits) - 1);
+}
+
+void mxfp4_blocks() {
+    constexpr std::array<uint8_t, 6> scales{0, 1, 2, 126, 127, 130};
+    constexpr std::array<float, 8> magnitudes{0, 0.5f, 1, 1.5f, 2, 3, 4, 6};
+    std::vector<uint8_t> blocks;
+    std::vector<float> expected;
+    std::vector<unsigned> nibbles;
+    for (uint8_t scale : scales) {
+        blocks.push_back(scale);
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned high = (j * 7 + scale + 3) % 16;
+            blocks.push_back(uint8_t(j | (high << 4)));
+        }
+        for (unsigned j = 0; j < 32; ++j) {
+            const auto byte = blocks[blocks.size() - 16 + j % 16];
+            const unsigned nibble = j < 16 ? byte & 15 : byte >> 4;
+            const float value = std::ldexp(magnitudes[nibble & 7], int(scale) - 127);
+            nibbles.push_back(nibble);
+            expected.push_back(nibble & 8 ? -value : value);
+        }
+    }
+    auto packed = load(blocks, {2, 96}, Encoding::mxfp4);
+    require(packed.mode == vf::QuantMode::mxfp4 && packed.weight.dtype() == mx::uint32 &&
+            packed.scales && packed.scales->dtype() == mx::uint8 && !packed.biases,
+            "MXFP4 uses packed U32 weights and U8 scales");
+    require(std::equal(scales.begin(), scales.end(), packed.scales->data<uint8_t>()),
+            "MXFP4 keeps E8M0 bytes through unaligned source blocks");
+    for (size_t j = 0; j < nibbles.size(); ++j) {
+        if (code(packed.weight, j, 4) != nibbles[j]) throw std::runtime_error("MXFP4 nibble order");
+    }
+    const auto cpu = mx::dequantize(packed.weight, *packed.scales, std::nullopt, 32, 4,
+                                    "mxfp4", std::nullopt, mx::float32, mx::Device::cpu);
+    require(same(cpu, Array(expected.data(), {2, 96})), "MLX CPU MXFP4 dequantize at 0 ULP");
+    // Metal flushes FP32 subnormals. Its normal-range result must still match bitwise.
+    const auto gpu = mx::dequantize(packed.weight, *packed.scales, std::nullopt, 32, 4,
+                                   "mxfp4", std::nullopt, mx::float32, mx::Device::gpu);
+    require(same(mx::slice(gpu, {1, 0}, {2, 96}), Array(expected.data() + 96, {1, 96})),
+            "MLX GPU MXFP4 normal-range dequantize at 0 ULP");
+    vf::Weights weights;
+    gguf::insert(weights, "embedding.weight", std::move(packed));
+    gguf::tie_output(weights, "head", "embedding");
+    require(weights.mode("head") == vf::QuantMode::mxfp4 && !weights.biases("head"),
+            "MXFP4 tied output inherits packed quantization");
+    // A GGUF selector can store its single row as a rank-one tensor.
+    auto selector = load(blocks, {96}, Encoding::mxfp4, false, {}, {1, 96});
+    require(selector.weight.shape() == mx::Shape{1, 12}, "MXFP4 selector gets a matrix shape");
+    gguf::insert(weights, "selector.weight", std::move(selector));
+    gguf::tie_output(weights, "copy", "selector");
+    gguf::combine(weights, "joined", "selector", "copy", false);
+    require(weights.mode("joined") == vf::QuantMode::mxfp4 &&
+            weights.get("joined.weight").shape() == mx::Shape{2, 12}, "joined MXFP4 stays packed");
+
+    const auto cache = std::filesystem::temp_directory_path() /
+        ("vf-gguf-mxfp4-" + std::to_string(getpid()) + ".safetensors");
+    gguf::cache_weights(weights, cache.c_str(), false);
+    vf::Weights restored;
+    gguf::cache_weights(restored, cache.c_str(), true);
+    std::filesystem::remove(cache);
+    require(restored.mode("embedding") == vf::QuantMode::mxfp4 &&
+            same(restored.get("embedding.weight"), weights.get("embedding.weight")) &&
+            mx::array_equal(restored.get("embedding.scales"),
+                            weights.get("embedding.scales")).item<bool>(),
+            "MXFP4 cache restores packed bytes and quantization mode");
+
+    bool rejected = false;
+    try {
+        (void)load(blocks, {2, 95}, Encoding::mxfp4);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "MXFP4 rejects partial column blocks");
+}
+
+void mxfp4_glm_nextn_alias() {
+    namespace glm = vf::glm53;
+    const auto cpu = mx::Device::cpu;
+    mx::set_default_device(cpu);
+    vf::Weights weights;
+    const std::string alias = "model.layers.45.";
+    for (const auto* norm : {"enorm.weight", "hnorm.weight", "input_layernorm.weight",
+                             "post_attention_layernorm.weight", "shared_head.norm.weight"}) {
+        weights.tensors.emplace(alias + norm, mx::ones({glm::hidden}, mx::bfloat16));
+    }
+    weights.tensors.emplace(alias + "eh_proj.weight", mx::zeros({glm::hidden, 2 * glm::hidden}));
+    // The expert banks are already stacked. This test only materializes the MLA projections.
+    for (const auto* proj : {"gate_proj", "up_proj", "down_proj"}) {
+        weights.tensors.emplace(alias + "mlp.switch_mlp." + proj + ".weight",
+                                mx::zeros({glm::routed, 1, 1}));
+    }
+    const auto kv = alias + "self_attn.kv_b_proj";
+    constexpr int outputs = glm::heads * 2 * glm::q_dim;
+    auto weights_packed = mx::full({outputs, glm::rank / 8}, Array(0x22222222u));
+    auto scales = mx::full({outputs, glm::rank / 32}, Array(uint8_t(127), mx::uint8));
+    gguf::insert(weights, kv + ".weight",
+                 {weights_packed, scales, {}, 32, 4, false, vf::QuantMode::mxfp4});
+
+    vf::glm_mtp::Parameters params;
+    vf::glm_mtp::prepare(weights, params);
+    const auto canonical = vf::glm_mtp::attention + "kv_b_proj";
+    require(weights.mode(canonical) == vf::QuantMode::mxfp4 &&
+            !weights.modes.contains(kv), "GLM NextN alias preserves MXFP4 mode");
+    const auto expected = mx::ones({glm::heads, glm::q_dim, glm::rank}, mx::bfloat16);
+    require(same(*params.absorb_key, expected) && same(*params.absorb_value, expected),
+            "GLM NextN MLA dequantizes MXFP4 without affine biases");
+    mx::set_default_device(mx::Device::gpu);
 }
 
 void linear_blocks() {
@@ -790,6 +897,8 @@ int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
         pinned_fd_aligned_nocache_parity();
+        mxfp4_blocks();
+        mxfp4_glm_nextn_alias();
         linear_blocks();
         superblocks();
         row_layouts();
@@ -797,8 +906,7 @@ int main(int argc, char**) {
 #ifdef VF_GGUF_TEST_ABI
         abi_cache();
 #endif
-        if (argc > 1) return 0;
-        require(mx::metal::is_nax_available(), "NAX available");
+        if (argc > 1 || !mx::metal::is_nax_available()) return 0;
         const auto stream = mx::new_stream(mx::Device::gpu);
         namespace gp = vf::glm_prefill_moe;
         require(vf::flash_prefill_moe::exact_probe(stream, 2048, 512, 32), "Flash split gate/up G32");

@@ -17,7 +17,7 @@
 //   qmv [--ticks T]                             row-exact QMV tile shapes: 0-ULP and timing
 //
 // c++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" -isystem "$MLX_ROOT/include/metal_cpp" \
-//   native/deepseek41.cpp tests/native_flash_batch_mtp.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//   native/deepseek41.cpp native/bailing.cpp tests/native_flash_batch_mtp.cpp -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //   -framework Foundation -framework Metal -o target/native_flash_batch_mtp
 
 #include "text.cpp"
@@ -346,7 +346,7 @@ uint32_t decode(void* session, uint32_t token, int position, std::vector<float>&
 
 using Clock = std::chrono::steady_clock;
 
-void* make_model(const Geo& g, bool mtp) {
+void* make_model(const Geo& g, bool mtp, bool mxfp4 = false) {
     std::vector<uint8_t> plan;
     for (int i = 0; i < trunk_layers; ++i) {
         plan.push_back(static_cast<uint8_t>((is_qsa(i) ? 0 : 1) | (i == ple_index ? 2 : 0)));
@@ -357,6 +357,25 @@ void* make_model(const Geo& g, bool mtp) {
     auto& model = *static_cast<vf::Model*>(handle);
     vf_text_flash_batch_defaults(handle);
     build_model(model, g);
+    if (mxfp4) {
+        constexpr auto projection = "mtp.fc_embedding";
+        for (const auto* suffix : {".weight", ".scales", ".biases"}) {
+            model.weights.tensors.erase(std::string(projection) + suffix);
+        }
+        model.weights.overrides.erase(projection);
+        std::vector<uint8_t> blocks(size_t(g.hidden) * (g.hidden / 32) * 17, 0x91);
+        for (size_t i = 0; i < blocks.size(); i += 17) blocks[i] = 118;
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), std::fclose);
+        if (!file || std::fwrite(blocks.data(), 1, blocks.size(), file.get()) != blocks.size() ||
+            std::fflush(file.get()) != 0) {
+            throw std::runtime_error("could not write the GGUF MXFP4 head tensor");
+        }
+        const int32_t shape[]{g.hidden, g.hidden};
+        const vf::gguf::Transform transform{};
+        ok(vf_gguf_load_tensor(handle, fileno(file.get()), 0, 39, shape, 2, shape, 2,
+                               &transform, "mtp.fc_embedding.weight", error_buffer, sizeof(error_buffer)),
+           "load GGUF MXFP4 head projection");
+    }
     if (mtp) {
         ok(vf_text_mtp_request(handle, error_buffer, sizeof(error_buffer)), "mtp request");
     }
@@ -510,10 +529,46 @@ void run_qmv(int reps) {
 // the trunk state after the batch equals the state after the one-lane steps (plain decodes
 // that follow produce identical logits).
 
-int run_mtp(const Geo& g, int prompt_len) {
+int run_mtp(const Geo& g, int prompt_len, bool mxfp4 = false) {
     mx::set_default_device(mx::Device::gpu);
     mx::set_cache_limit(size_t{512} << 20);
-    auto* handle = make_model(g, true);
+    auto* handle = make_model(g, true, mxfp4);
+    auto& model = *static_cast<vf::Model*>(handle);
+    const auto routes = vf::flash_moe_routes(model);
+    CHECK(routes.find("flash_decode_moe=eligible(") != std::string::npos &&
+          routes.find("shared_expert=eligible(") != std::string::npos,
+          "fused MoE capability summary differs: %s", routes.c_str());
+    CHECK(mx::metal::is_nax_available() || routes.find("flash_prefill_seg=non-NAX(") != std::string::npos,
+          "non-NAX fallback missing from capability summary: %s", routes.c_str());
+    const auto bank = model.layers.front().prefix + ".mlp.switch_mlp.gate_proj";
+    model.weights.modes.emplace(bank, vf::QuantMode::mxfp4);
+    CHECK(vf::flash_moe_routes(model).find("mxfp4(1)") != std::string::npos,
+          "MXFP4 fallback missing from capability summary");
+    model.weights.modes.erase(bank);
+    auto& quant = model.weights.overrides.at(bank);
+    const int saved_bits = quant.bits;
+    quant.bits = 2;
+    CHECK(vf::flash_moe_routes(model).find("unsupported_bits(1)") != std::string::npos,
+          "unsupported bit width missing from capability summary");
+    quant.bits = saved_bits;
+    if (mxfp4) {
+        CHECK(model.flash_mtp && model.weights.mode("mtp.fc_embedding") == vf::QuantMode::mxfp4,
+              "GGUF MXFP4 must survive MTP model validation");
+    }
+    const auto fast_weight = model.layers.front().prefix + ".mlp.shared_expert.gate_proj.fast.weight";
+    model.weights.tensors.emplace(fast_weight, Array(0));
+    model.weights.has_fast_hot_weights = true;
+    const auto shared_proj = model.layers.front().prefix + ".mlp.shared_expert.gate_proj";
+    const bool fast_enabled = [&] {
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 1, true);
+        return model.weights.has_fast(shared_proj);
+    }();
+    const auto fast_routes = vf::flash_moe_routes(model);
+    CHECK((fast_routes.find("fast_weights(1)") != std::string::npos) == fast_enabled,
+          "shared expert capability did not reflect fast weights: %s", fast_routes.c_str());
+    CHECK(!model.weights.has_fast(shared_proj), "route diagnostics leaked decode-hot state");
+    model.weights.tensors.erase(fast_weight);
+    model.weights.has_fast_hot_weights = false;
     const int vocab = vf::vocabulary;
     std::vector<float> logits(vocab), other(vocab);
     constexpr int lanes_max = 4, steps = 6, greedy_len = 2 * steps + 4;
@@ -571,8 +626,15 @@ int run_mtp(const Geo& g, int prompt_len) {
             (accept ? accepted : rejected)++;
         }
         std::vector<vf::MtpStep> got(lanes.size());
+        const auto fused_before = vf::flash_batch_counts.fused_moe_layers_by_width[active.size()];
         ok(vf_flash_verify_mtp2_batch(lanes.data(), lanes.size(), got.data(), error_buffer,
                                       sizeof(error_buffer)), "batch verify");
+        if (active.size() > 1) {
+            uint64_t counts[15];
+            vf_flash_batch_counts(counts);
+            CHECK(counts[10 + active.size()] - fused_before == size_t(trunk_layers),
+                  "width %zu did not count each fused verify layer", active.size());
+        }
         for (size_t k = 0; k < active.size(); ++k) {
             const int lane = active[k];
             CHECK(got[k].count == expect[k].count && got[k].tokens[0] == expect[k].tokens[0] &&
@@ -657,6 +719,11 @@ int run_mtp(const Geo& g, int prompt_len) {
     std::printf("   verify: %d accepted, %d rejected rows; batch steps by width 1..4: %llu %llu %llu %llu\n",
                 accepted, rejected, (unsigned long long)widths[1], (unsigned long long)widths[2],
                 (unsigned long long)widths[3], (unsigned long long)widths[4]);
+    uint64_t fused[15];
+    vf_flash_batch_counts(fused);
+    std::printf("   fused MoE layers W1/W2/W3/W4: %llu/%llu/%llu/%llu\n",
+                (unsigned long long)fused[11], (unsigned long long)fused[12],
+                (unsigned long long)fused[13], (unsigned long long)fused[14]);
     const auto& rx = vf::row_exact_qmv::calls;
     std::printf("   routes at 6/8 rows: row-exact %llu/%llu, HC-v2 %llu/%llu, router softmax %llu/%llu, "
                 "router GEMV %llu/%llu\n",
@@ -1912,8 +1979,8 @@ int main(int argc, char** argv) {
             run_seg(g);
         } else if (command == "mtp-nonfinite") {
             run_mtp_nonfinite(g, ctx);
-        } else if (command == "mtp") {
-            run_mtp(g, ctx);
+        } else if (command == "mtp" || command == "mtp-mxfp4") {
+            run_mtp(g, ctx, command == "mtp-mxfp4");
         } else if (command == "qmv") {
             run_qmv(ticks);
         }

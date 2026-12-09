@@ -1914,10 +1914,13 @@ inline void prepare_mla_weights(const Weights& w, std::optional<Array>& key_weig
     if (!key_weight) {
         const auto kv = p + "kv_b_proj";
         const auto quant = w.quant(kv);
-        auto dense = w.has(kv+".scales")
-            ? mx::dequantize(w.get(kv+".weight"),w.get(kv+".scales"),w.get(kv+".biases"),
-                             quant.group_size,quant.bits)
-            : w.get(kv+".weight");
+        auto dense = w.get(kv + ".weight");
+        if (w.has(kv + ".scales")) {
+            dense = w.affine(kv)
+                ? mx::dequantize(dense, w.get(kv + ".scales"), w.biases(kv), quant.group_size, quant.bits)
+                : mx::dequantize(dense, w.get(kv + ".scales"), std::nullopt, quant.group_size, quant.bits,
+                                 mode_name(w.mode(kv)), w.global_scale(kv), mx::bfloat16);
+        }
         dense = mx::reshape(dense,{heads,2*q_dim,rank});
         key_weight = mx::contiguous(mx::slice(dense,{0,0,0},{heads,q_dim,rank}));
         value_weight = mx::contiguous(mx::slice(dense,{0,q_dim,0},{heads,2*q_dim,rank}));

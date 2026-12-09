@@ -900,7 +900,8 @@ inline std::optional<Array> activate(const Weights& weights, const std::string& 
     const auto gate_quant = weights.quant(gate);
     const auto up_quant = weights.quant(up);
     const int group = gate_quant.group_size;
-    if (gate_quant.bits != 4 || (group != 32 && group != 64) || up_quant.bits != 4 ||
+    if (!weights.affine(gate) || !weights.affine(up) || gate_quant.bits != 4 ||
+        (group != 32 && group != 64) || up_quant.bits != 4 ||
         up_quant.group_size != group || !weights.has(gate + ".scales") || !weights.has(up + ".scales")) {
         return std::nullopt;
     }

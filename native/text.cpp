@@ -49,9 +49,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -673,6 +675,66 @@ Array hc_layer(const Weights& weights, const std::string& prefix, Array x,
     return hc_write(m->residual, output, m->injection);
 }
 
+std::string flash_moe_routes(const Model& model) {
+    using Reasons = std::map<std::string_view, size_t>;
+    Reasons prefill, decode, shared;
+    const auto& w = model.weights;
+    const DecodeHotWeightsScope hot(w, true, 1, true);
+    const bool gpu = mx::default_device() == mx::Device::gpu;
+    const bool nax = gpu && mx::metal::is_nax_available();
+    const bool decode_enabled = flash_decode_moe::flag("VESPERFORGE_FLASH_DECODE_MOE", true);
+    const auto format = [&](const std::string& base) -> std::string_view {
+        if (w.mode(base) == QuantMode::mxfp4) return "mxfp4";
+        if (w.has(base + ".scales") && !flash_decode_moe::supported_bits(w.quant(base).bits)) {
+            return "unsupported_bits";
+        }
+        return {};
+    };
+    for (const auto& layer : model.layers) {
+        const auto mlp = layer.prefix + ".mlp";
+        const auto routed = mlp + ".switch_mlp";
+        const auto expert = mlp + ".shared_expert";
+        const auto* rotation = model.oqh ? model.oqh->find(routed) : nullptr;
+        const auto reason = [&](const std::string& prefix, const std::string& selector = {}) {
+            for (const auto* proj : {".gate_proj", ".up_proj", ".down_proj"}) {
+                if (const auto why = format(prefix + proj); !why.empty()) return why;
+            }
+            return selector.empty() ? std::string_view{} : format(selector);
+        };
+        const auto quant = reason(routed);
+        const bool rotated_separately = rotation && rotation->up != rotation->gate;
+        const auto plan = gpu && decode_enabled && quant.empty() && !rotated_separately
+            ? flash_decode_moe::make_plan(w, mlp, false) : std::nullopt;
+        const bool decode_ok = plan && flash_decode_moe::supported_top_k(model.top_k, plan->experts);
+        ++decode[!gpu ? "cpu" : !decode_enabled ? "disabled" : !quant.empty() ? quant :
+                 rotated_separately ? "split_rotation" : !plan ? "layout" :
+                 !decode_ok ? "top_k" : "eligible"];
+        const auto shared_quant = reason(expert, mlp + ".shared_expert_gate");
+        ++shared[!shared_quant.empty() ? shared_quant : !decode_ok ? "decode_fallback" :
+                 w.has_fast_mlp(expert) || w.has_fast(mlp + ".shared_expert_gate") ? "fast_weights" :
+                 plan->fuse_shared() ? "eligible" : "layout"];
+        ++prefill[!gpu ? "cpu" : !nax ? "non-NAX" : !flash_prefill_seg::requested() ||
+                  !flash_prefill_moe::requested() ? "disabled" : !quant.empty() ? quant :
+                  rotated_separately ? "split_rotation" :
+                  !flash_prefill_seg::banks(w, routed, model.flash_geom.hidden_size) ? "layout" :
+                  model.prefill_gate_up ? "eligible" : "probe"];
+    }
+    std::ostringstream out;
+    out << "NAX=" << (nax ? "yes" : "no");
+    const auto append = [&](const char* name, const Reasons& reasons) {
+        out << ' ' << name << '=';
+        const char* separator = "";
+        for (const auto& [reason, count] : reasons) {
+            out << separator << reason << '(' << count << ')';
+            separator = ",";
+        }
+    };
+    append("flash_prefill_seg", prefill);
+    append("flash_decode_moe", decode);
+    append("shared_expert", shared);
+    return out.str();
+}
+
 Array moe(const Model& model, const std::string& prefix, const Array& x,
           flash_decode_moe::State* decode, bool exact_lanes = false, int top_k = 0) {
     const auto& w = model.weights;
@@ -749,11 +811,8 @@ Array moe(const Model& model, const std::string& prefix, const Array& x,
 
     std::optional<Array> fused;
     bool fused_shared = false;
-    // The fused kernels reproduce MLX's strided top-k reduction at (H 2560, k 10) and
-    // (H 2048, k 8). Any other top-k or distinct gate and up signs keep the stock gathered QMM.
-    const bool fused_k = (hidden == flash_decode_moe::width && k == flash_decode_moe::top_k) ||
-                         (hidden == 2048 && k == 8);
-    if (decode && fused_k && shared_input && x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype()) {
+    if (decode && rows <= 8 && flash_decode_moe::supported_top_k(k, experts) && shared_input &&
+        x.dtype() == mx::bfloat16 && scores.dtype() == x.dtype() && mx::default_device() == mx::Device::gpu) {
         const auto& bound = decode->plans.get(precision::current().effective(), [&] {
             return flash_decode_moe::make_plan(
                 w, prefix, !flash_decode_moe::flag("VESPERFORGE_FLASH_DECODE_MOE_FULL_BINDINGS"));
@@ -2920,6 +2979,7 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
     }
     if (width == 1) {
         const auto& lane = lanes.front();
+        const auto fused_before = flash_decode_moe::counts.layers;
         try {
             verify_flash_mtp2(*lane.session, lane.tok0, lane.draft1, lane.position, results.front(), {},
                               static_cast<int>(std::min<uint32_t>(lane.max_rows, flash_mtp::max_verify_rows)));
@@ -2927,6 +2987,8 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
             lane.session->flash_mtp->invalidate();
             results.front() = {{0, 0}, 0, std::numeric_limits<uint32_t>::max()};
         }
+        flash_batch_counts.fused_moe_layers_by_width[width] +=
+            flash_decode_moe::counts.layers - fused_before;
         ++mtp_batch_steps_by_width[width];
         return;
     }
@@ -3121,10 +3183,13 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
         };
         // Every lane binds the same fused plan; the first lane's cache holds it.
         auto& expert_plan = lanes.front().session->layers[i].decode_moe;
+        const auto fused_before = flash_decode_moe::counts.layers;
         const auto mlp = [&](const Array& mixed) {
             return moe(model, prefix + ".mlp", mixed, fuse_moe ? &expert_plan : nullptr, true);
         };
         x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, true, hc_cross ? &hc_residual : nullptr);
+        flash_batch_counts.fused_moe_layers_by_width[width] +=
+            flash_decode_moe::counts.layers - fused_before;
         for (const auto& lane : lanes) {
             keep_cache_roots(pending, lane.session->layers[i]);
         }
@@ -3726,7 +3791,7 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
     bool ple_seen = false;
     struct MoeSig {
         int gu_bits, gu_group, down_bits, down_group;
-        int shared_group, selector_group;
+        int shared_group, selector_group, shared_bits, shared_down_bits, shared_down_group, selector_bits;
         bool rotated_gate, rotated_down, fuse_shared, dense_selector;
         bool operator==(const MoeSig&) const = default;
     };
@@ -3737,13 +3802,14 @@ std::vector<Array> flash_decode_warmup(const Model& model, int lanes, int lane_r
         const bool shared_in = !rot || rot->up == rot->gate;
         if (const auto plan = flash_decode_moe::make_plan(w, mlp, false)) {
             return {plan->gu_bits, plan->gu_group, plan->down_bits, plan->down_group,
-                    plan->shared_group, plan->selector_group,
+                    plan->shared_group, plan->selector_group, plan->shared_bits,
+                    plan->shared_down_bits, plan->shared_down_group, plan->selector_bits,
                     rot && rot->gate && shared_in, rot && rot->down && shared_in,
                     plan->fuse_shared(), plan->dense_selector.has_value()};
         }
         const auto gq = w.quant(routed + ".gate_proj");
         const auto dq = w.quant(routed + ".down_proj");
-        return {gq.bits, gq.group_size, dq.bits, dq.group_size, 0, 0,
+        return {gq.bits, gq.group_size, dq.bits, dq.group_size, 0, 0, 0, 0, 0, 0,
                 rot && rot->gate && shared_in, rot && rot->down && shared_in, false, false};
     };
     for (const auto& layer : model.layers) {
@@ -4129,6 +4195,21 @@ int vf_glm_model_new(int group_size, int bits, int mode, void** output, char* er
 
 void vf_text_flash_batch_defaults(void* model) noexcept {
     static_cast<vf::Model*>(model)->scoped_batch_defaults = true;
+}
+
+int vf_text_flash_moe_routes(const void* model, char* output, size_t size,
+                             char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        const auto routes = vf::flash_moe_routes(*static_cast<const vf::Model*>(model));
+        if (routes.size() >= size) throw std::runtime_error("Flash MoE route summary exceeds buffer");
+        std::memcpy(output, routes.c_str(), routes.size() + 1);
+    });
+}
+
+void vf_flash_moe_route_counts(uint64_t* out) noexcept {
+    out[0] = vf::flash_prefill_seg::usage.calls;
+    out[1] = vf::flash_decode_moe::counts.layers;
+    out[2] = vf::flash_decode_moe::counts.shared_layers;
 }
 
 int vf_glm_model_prefill_options(void* handle, bool sort_experts, bool own_conv_tail,
@@ -4742,10 +4823,6 @@ int vf_text_model_check(void* handle, char* error, size_t capacity) noexcept {
         auto& weights = model.weights;
         weights.has_fast_hot_weights = std::any_of(weights.tensors.begin(), weights.tensors.end(),
             [](const auto& entry) { return entry.first.ends_with(".fast.weight"); });
-        // The MTP heads read affine biases directly, so they need affine or float weights.
-        if (model.mtp_requested && !weights.all_affine()) {
-            throw std::runtime_error("MTP needs affine or unquantized weights");
-        }
         if (model.glm) {
             const auto prefix = std::string(vf::glm53::trunk);
             if (!model.glm_embedding) {

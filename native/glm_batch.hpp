@@ -42,7 +42,7 @@ inline Array batch_linear(const Weights& w, const std::string& name, const Array
     if (track_width && w.has_fast(name)) {
         return w.linear(x, name, true);
     }
-    if (width >= 2 && w.has(name + ".scales")) {
+    if (width >= 2 && w.affine(name) && w.has(name + ".scales")) {
         const auto quant = w.quant(name);
         if (auto out = row_exact_qmv::project(
                 mx::contiguous(x), w.get(name + ".weight"), w.get(name + ".scales"),

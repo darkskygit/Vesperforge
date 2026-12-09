@@ -26,7 +26,7 @@ using Array = mx::array;
 
 enum class Encoding : uint32_t {
     f32 = 0, f16 = 1, q4_0 = 2, q4_1 = 3, q5_0 = 6, q5_1 = 7, q8_0 = 8,
-    q4_k = 12, q5_k = 13, q6_k = 14, iq4_nl = 20, i32 = 26, bf16 = 30,
+    q4_k = 12, q5_k = 13, q6_k = 14, iq4_nl = 20, i32 = 26, bf16 = 30, mxfp4 = 39,
 };
 
 struct Layout {
@@ -48,6 +48,7 @@ inline Layout layout(Encoding encoding) {
     case Encoding::q5_k: return {256, 176, 5};
     case Encoding::q6_k: return {256, 210, 6};
     case Encoding::iq4_nl: return {32, 18, 0};
+    case Encoding::mxfp4: return {32, 17, 4};
     }
     throw std::invalid_argument("unsupported GGUF encoding");
 }
@@ -258,13 +259,34 @@ struct Packed {
     int group = 0;
     int bits = 0;
     bool iq4_nl = false;
+    QuantMode mode = QuantMode::affine;
 };
+
+inline void split_mxfp4(const std::vector<uint8_t>& blocks, Array& weight, Array& scales) {
+    auto* packed = weight.data<uint8_t>();
+    auto* exponents = scales.data<uint8_t>();
+    for (size_t i = 0; i < scales.size(); ++i) {
+        const auto* block = blocks.data() + i * 17;
+        if (block[0] == 0xff) {
+            throw std::invalid_argument("reserved GGUF MXFP4 scale 255");
+        }
+        // GGUF stores element j in the low nibble and j + 16 in the high nibble.
+        // MLX packs consecutive elements. Both use the same E8M0 scale byte.
+        exponents[i] = block[0];
+        for (size_t j = 0; j < 8; ++j) {
+            const auto a = block[1 + 2 * j], b = block[2 + 2 * j];
+            packed[i * 16 + j] = (a & 15) | ((b & 15) << 4);
+            packed[i * 16 + 8 + j] = (a >> 4) | (b & 0xf0);
+        }
+    }
+}
 
 inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape output,
                      Encoding encoding, bool output_head, Transform transform = {}) {
     const auto format = layout(encoding);
     const int columns = input.back();
-    const bool vector = input.size() == 1;
+    const bool mxfp4 = encoding == Encoding::mxfp4;
+    const bool vector = input.size() == 1 && !(mxfp4 && output.size() == 2 && output[0] == 1);
     const bool is_iq4_nl = encoding == Encoding::iq4_nl;
     const bool quantized = format.bits != 0;
     if (columns <= 0 || columns % format.columns != 0 || (vector && (quantized || is_iq4_nl))) {
@@ -297,6 +319,9 @@ inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape 
             first += count;
         }
         return packed;
+    }
+    if (mxfp4 && (transform.flags & 15)) {
+        throw std::invalid_argument("GGUF MXFP4 cannot apply a dense tensor transform");
     }
     const bool q6 = encoding == Encoding::q6_k;
     const int bits = q6 ? (output_head ? 6 : 8) : format.bits;
@@ -339,8 +364,12 @@ inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape 
     Packed packed{resident(packed_shape, quantized ? mx::uint32 : dtype), {}, {}, group, bits};
     if (quantized) {
         output.back() = out_columns / group;
-        packed.scales = resident(output, mx::bfloat16);
-        packed.biases = resident(output, mx::bfloat16);
+        packed.scales = resident(output, mxfp4 ? mx::uint8 : mx::bfloat16);
+        if (mxfp4) {
+            packed.mode = QuantMode::mxfp4;
+        } else {
+            packed.biases = resident(output, mx::bfloat16);
+        }
     }
 
     const size_t chunk_rows = max_bytes / std::max(row_bytes, size_t(columns) * 2);
@@ -356,6 +385,17 @@ inline Packed repack(int fd, uint64_t offset, const mx::Shape& input, mx::Shape 
         const size_t source = expert_slice ? first / output[1] * input[1] + row_in_expert : first;
         slab.resize(count * row_bytes);
         read_at(fd, offset + (source + transform.first_row) * row_bytes, slab);
+        if (mxfp4) {
+            auto weight = resident({count, columns / 8}, mx::uint32);
+            auto scales = resident({count, columns / 32}, mx::uint8);
+            split_mxfp4(slab, weight, scales);
+            copy_rows(packed.weight, weight, first, count, columns / 2, out_columns / 2,
+                      transform.first_column / 2, transform);
+            copy_rows(*packed.scales, scales, first, count, columns / 32, out_columns / 32,
+                      transform.first_column / 32, transform);
+            first += count;
+            continue;
+        }
         const auto raw = Array(slab.data(), {int(slab.size())}, mx::uint8);
         if (quantized) {
             const auto values = q6 ? mx::quantize(dense(raw, count, columns, encoding, false, dtype),
@@ -394,10 +434,11 @@ inline void insert(Weights& weights, std::string name, Packed packed) {
     if (packed.iq4_nl) {
         weights.iq4_nl.insert(base);
     }
-    if (packed.scales && packed.biases) {
+    if (packed.scales) {
         weights.tensors.emplace(base + ".scales", std::move(*packed.scales));
-        weights.tensors.emplace(base + ".biases", std::move(*packed.biases));
         weights.overrides.emplace(base, Quant{packed.group, packed.bits});
+        if (packed.biases) weights.tensors.emplace(base + ".biases", std::move(*packed.biases));
+        if (packed.mode != QuantMode::affine) weights.modes.emplace(base, packed.mode);
     }
 }
 
@@ -416,16 +457,25 @@ inline void combine(Weights& weights, const std::string& target,
                     const std::string& first, const std::string& second, bool mla) {
     if (!weights.has(first + ".weight") && !weights.has(second + ".weight")) return;
     const auto q1 = weights.quant(first), q2 = weights.quant(second);
-    const bool same_affine = !mla && q1.group_size == q2.group_size && q1.bits == q2.bits &&
-        weights.has(first + ".scales") && weights.has(second + ".scales");
+    const auto mode = weights.mode(first);
+    const bool same_packed = !mla && q1.group_size == q2.group_size && q1.bits == q2.bits &&
+        mode == weights.mode(second) && weights.has(first + ".scales") && weights.has(second + ".scales");
     Packed packed{Array(0), {}, {}, 0, 0};
-    if (same_affine) {
+    if (same_packed) {
         auto join = [&](const char* leaf) {
             return mx::concatenate({weights.get(first + leaf), weights.get(second + leaf)}, 0);
         };
-        packed = {join(".weight"), join(".scales"), join(".biases"), q1.group_size, q1.bits};
-        mx::eval(packed.weight, *packed.scales, *packed.biases);
+        packed = {join(".weight"), join(".scales"), {}, q1.group_size, q1.bits, false, mode};
+        if (mode == QuantMode::affine) {
+            packed.biases = join(".biases");
+            mx::eval(packed.weight, *packed.scales, *packed.biases);
+        } else {
+            mx::eval(packed.weight, *packed.scales);
+        }
     } else {
+        if (!weights.affine(first) || !weights.affine(second)) {
+            throw std::runtime_error("GGUF MXFP4 cannot join projections with different layouts: " + target);
+        }
         auto a = as_dense(weights, first);
         auto b = as_dense(weights, second);
         if (mla) {
@@ -446,6 +496,7 @@ inline void combine(Weights& weights, const std::string& target,
     for (const auto* base : {&first, &second}) {
         for (const auto* leaf : {".weight", ".scales", ".biases"}) weights.tensors.erase(*base + leaf);
         weights.overrides.erase(*base);
+        weights.modes.erase(*base);
     }
 }
 
@@ -457,7 +508,8 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
     Packed packed{weights.get(embedding + ".weight"), {}, {}, 0, 0};
     if (weights.has(embedding + ".scales")) {
         packed.scales = weights.get(embedding + ".scales");
-        packed.biases = weights.get(embedding + ".biases");
+        packed.biases = weights.biases(embedding);
+        packed.mode = weights.mode(embedding);
         const auto quant = weights.quant(embedding);
         packed.group = quant.group_size;
         packed.bits = quant.bits;
@@ -466,11 +518,16 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
 }
 inline void cache_weights(Weights& weights, const char* path, bool load) {
     if (!load) {
-        std::ostringstream specs;
+        std::ostringstream specs, mxfp4;
         for (const auto& [key, q] : weights.overrides) {
-            specs << q.group_size << ' ' << q.bits << ' ' << key << '\n';
+            if (weights.mode(key) == QuantMode::mxfp4) {
+                mxfp4 << key << '\n';
+            } else {
+                specs << q.group_size << ' ' << q.bits << ' ' << key << '\n';
+            }
         }
         std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", specs.str()}};
+        if (!weights.modes.empty()) meta.emplace("vesperforge_mxfp4", mxfp4.str());
         if (!weights.iq4_nl.empty()) {
             std::ostringstream iq4;
             for (const auto& key : weights.iq4_nl) {
@@ -509,6 +566,24 @@ inline void cache_weights(Weights& weights, const char* path, bool load) {
         }
     }
     if (!entries.eof()) throw std::runtime_error("invalid GGUF cache quantization table");
+    std::unordered_map<std::string, QuantMode> modes;
+    if (const auto meta = metadata.find("vesperforge_mxfp4"); meta != metadata.end()) {
+        std::istringstream entries(meta->second);
+        while (entries >> key) {
+            const auto w = tensors.find(key + ".weight");
+            const auto s = tensors.find(key + ".scales");
+            if (w == tensors.end() || s == tensors.end() || tensors.contains(key + ".biases") ||
+                w->second.dtype() != mx::uint32 || s->second.dtype() != mx::uint8 ||
+                w->second.ndim() < 2 || w->second.ndim() != s->second.ndim() ||
+                w->second.shape(-1) != 4 * int64_t(s->second.shape(-1)) ||
+                !std::equal(w->second.shape().begin(), w->second.shape().end() - 1,
+                            s->second.shape().begin()) ||
+                !overrides.emplace(key, Quant{32, 4}).second) {
+                throw std::runtime_error("invalid GGUF cache MXFP4 tensor");
+            }
+            modes.emplace(key, QuantMode::mxfp4);
+        }
+    }
     std::unordered_set<std::string> iq4_nl;
     if (const auto iq4_meta = metadata.find("vesperforge_iq4_nl"); iq4_meta != metadata.end()) {
         std::istringstream iq4_entries(iq4_meta->second);
@@ -538,6 +613,7 @@ inline void cache_weights(Weights& weights, const char* path, bool load) {
     }
     weights.tensors = std::move(tensors);
     weights.overrides = std::move(overrides);
+    weights.modes = std::move(modes);
     weights.iq4_nl = std::move(iq4_nl);
 }
 }  // namespace vf::gguf

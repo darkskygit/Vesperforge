@@ -312,12 +312,6 @@ struct Weights {
         return iq4_nl.contains(prefix);
     }
 
-    bool all_affine() const {
-        return default_mode == QuantMode::affine &&
-            std::all_of(modes.begin(), modes.end(),
-                        [](const auto& entry) { return entry.second == QuantMode::affine; });
-    }
-
     std::optional<Array> biases(const std::string& prefix) const {
         if (affine(prefix)) {
             return get(prefix + ".biases");

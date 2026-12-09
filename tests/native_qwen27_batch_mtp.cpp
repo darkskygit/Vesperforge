@@ -1,7 +1,7 @@
 // Synthetic GPU parity and timing for the Qwen27 verification ABI.
 // Compile text.cpp through this translation unit to inspect the logical cache state:
 //   clang++ -std=c++20 -O2 -Inative -isystem "$MLX_ROOT/include" \
-//     -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp tests/native_qwen27_batch_mtp.cpp \
+//     -isystem "$MLX_ROOT/include/metal_cpp" native/deepseek41.cpp native/bailing.cpp tests/native_qwen27_batch_mtp.cpp \
 //     -L"$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
 //     -framework Foundation -framework Metal -o native_qwen27_batch_mtp
 // Run again with VESPERFORGE_HOST_VERIFY_READOUT=1 to cover host readout.
@@ -65,6 +65,20 @@ struct Fixture {
         tensor(name + ".scales", scales);
         tensor(name + ".biases", scales * Array(-0.5f * levels, mx::bfloat16));
         model.weights.overrides.emplace(name, vf::Quant{group, bits});
+    }
+
+    void mxfp4(const std::string& name) {
+        auto& weights = model.weights;
+        const auto quant = weights.quant(name);
+        auto dense = mx::dequantize(weights.get(name + ".weight"), weights.get(name + ".scales"),
+                                    weights.biases(name), quant.group_size, quant.bits);
+        auto packed = mx::quantize(dense, 32, 4, "mxfp4");
+        weights.tensors.insert_or_assign(name + ".weight", packed[0]);
+        weights.tensors.insert_or_assign(name + ".scales", packed[1]);
+        weights.tensors.erase(name + ".biases");
+        weights.overrides.insert_or_assign(name, vf::Quant{32, 4});
+        weights.modes.emplace(name, vf::QuantMode::mxfp4);
+        mx::eval(packed);
     }
 
     void block(const std::string& prefix, bool linear, int bits, int intermediate) {
@@ -458,8 +472,9 @@ int parity(const vf::Model& model, int width, bool pre_norm) {
         const auto projections = vf::row_exact_qmv::calls[2 * width];
         batch.verify(true);
         if (width > 1) {
-            require(vf::row_exact_qmv::calls[2 * width] >= projections + 16,
-                    "verification did not share trunk and vocabulary projections");
+            const uint64_t expected = 15 + model.weights.affine(std::string(vf::qwen27_mtp::qwen27.head));
+            require(vf::row_exact_qmv::calls[2 * width] >= projections + expected,
+                    "verification did not share its affine projections");
         }
         compare(batch, serial, tick);
         for (int n = 0; n < width; ++n) {
@@ -539,6 +554,12 @@ int main(int argc, char** argv) {
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
             Fixture fixture(4);
             check_nonfinite_batch(fixture.model);
+        } else if (argc == 2 && std::string_view(argv[1]) == "mtp-mxfp4") {
+            Fixture fixture(4, false, false);
+            fixture.mxfp4("language_model.lm_head");
+            fixture.mxfp4("language_model.mtp.fc");
+            fixture.mxfp4("language_model.mtp.layers.0.self_attn.k_proj");
+            parity(fixture.model, 2, true);
         } else if (argc == 2 && std::string_view(argv[1]) == "context-growth") {
             Fixture fixture(4);
             check_context_growth(fixture.model);

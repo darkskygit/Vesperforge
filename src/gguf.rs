@@ -118,11 +118,12 @@ pub(crate) enum Encoding {
     Iq4Nl = 20,
     I32 = 26,
     Bf16 = 30,
+    Mxfp4 = 39,
 }
 
 impl Encoding {
-    pub(crate) fn new(kind: u32) -> io::Result<Self> {
-        Ok(match kind {
+    fn new(kind: u32) -> Option<Self> {
+        Some(match kind {
             0 => Self::F32,
             1 => Self::F16,
             2 => Self::Q4_0,
@@ -136,30 +137,8 @@ impl Encoding {
             20 => Self::Iq4Nl,
             26 => Self::I32,
             30 => Self::Bf16,
-            _ => {
-                let label = match kind {
-                    9 => Some("Q8_1"),
-                    10 => Some("Q2_K"),
-                    11 => Some("Q3_K"),
-                    15 => Some("Q8_K"),
-                    16 => Some("IQ2_XXS"),
-                    17 => Some("IQ2_XS"),
-                    18 => Some("IQ3_XXS"),
-                    19 => Some("IQ1_S"),
-                    21 => Some("IQ3_S"),
-                    22 => Some("IQ2_S"),
-                    23 => Some("IQ4_XS"),
-                    29 => Some("IQ1_M"),
-                    34 => Some("TQ1_0"),
-                    35 => Some("TQ2_0"),
-                    39 => Some("MXFP4"),
-                    _ => None,
-                };
-                return Err(invalid(match label {
-                    Some(name) => format!("unsupported GGUF tensor type {kind} ({name})"),
-                    None => format!("unsupported GGUF tensor type {kind}"),
-                }));
-            }
+            39 => Self::Mxfp4,
+            _ => return None,
         })
     }
 
@@ -175,7 +154,44 @@ impl Encoding {
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
+            Self::Mxfp4 => (32, 17),
         }
+    }
+}
+
+fn unsupported_type_name(kind: u32) -> &'static str {
+    match kind {
+        4 => "retired Q4_2",
+        5 => "retired Q4_3",
+        9 => "Q8_1",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        15 => "Q8_K",
+        16 => "IQ2_XXS",
+        17 => "IQ2_XS",
+        18 => "IQ3_XXS",
+        19 => "IQ1_S",
+        21 => "IQ3_S",
+        22 => "IQ2_S",
+        23 => "IQ4_XS",
+        24 => "I8",
+        25 => "I16",
+        27 => "I64",
+        28 => "F64",
+        29 => "IQ1_M",
+        31 => "retired Q4_0_4_4",
+        32 => "retired Q4_0_4_8",
+        33 => "retired Q4_0_8_8",
+        34 => "TQ1_0",
+        35 => "TQ2_0",
+        36 => "retired IQ4_NL_4_4",
+        37 => "retired IQ4_NL_4_8",
+        38 => "retired IQ4_NL_8_8",
+        40 => "NVFP4",
+        41 => "Q1_0",
+        42 => "Q2_0 in upstream ggml or a non-standard/fork type",
+        43 => "F8_E4M3",
+        _ => "non-standard/fork type",
     }
 }
 
@@ -224,9 +240,10 @@ impl Checkpoint {
         let mut metadata = BTreeMap::new();
         let mut shards = Vec::new();
         let mut names = BTreeSet::new();
+        let mut unsupported = BTreeMap::new();
         let paths = shard_paths(path)?;
         for (index, path) in paths.iter().enumerate() {
-            let (shard, entries) = read_shard(path)?;
+            let (shard, entries) = read_shard(path, &mut unsupported)?;
             if paths.len() > 1
                 && (entries.get("split.no").and_then(Value::as_u64) != Some(index as u64)
                     || entries.get("split.count").and_then(Value::as_u64)
@@ -253,6 +270,14 @@ impl Checkpoint {
                 }
             }
             shards.push(shard);
+        }
+        if !unsupported.is_empty() {
+            let types = unsupported
+                .into_iter()
+                .map(|(id, count)| format!("{id} ({}): {count}", unsupported_type_name(id)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(invalid(format!("unsupported GGUF tensor types (tensor counts): {types}")));
         }
         let checkpoint = Self { metadata, shards };
         if checkpoint.architecture().is_empty() {
@@ -306,7 +331,10 @@ pub(crate) fn shard_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-fn read_shard(path: &Path) -> io::Result<(Shard, BTreeMap<String, Value>)> {
+fn read_shard(
+    path: &Path,
+    unsupported: &mut BTreeMap<u32, usize>,
+) -> io::Result<(Shard, BTreeMap<String, Value>)> {
     let pin = PinnedShard::open(path)?;
     let length = pin.identity.size;
     let mut header = Header {
@@ -353,8 +381,12 @@ fn read_shard(path: &Path) -> io::Result<(Shard, BTreeMap<String, Value>)> {
                     .ok_or_else(|| invalid("invalid GGUF tensor dimension"))
             })
             .collect::<io::Result<Vec<_>>>()?;
-        let encoding = Encoding::new(header.u32()?)?;
+        let kind = header.u32()?;
         let offset = header.u64()?;
+        let Some(encoding) = Encoding::new(kind) else {
+            *unsupported.entry(kind).or_default() += 1;
+            continue;
+        };
         let (block, block_bytes) = encoding.block();
         let columns = dims[0] as u64;
         if columns % block != 0 || offset % align != 0 {
@@ -819,7 +851,7 @@ impl Checkpoint {
                     let (e2, k2) = entries.remove(&second_key).unwrap();
                     let combined_kind = if glm {
                         RepackedKind::Affine { group: 64, bits: 8 }
-                    } else if matches!(k1, RepackedKind::Affine { .. }) && k1 == k2 {
+                    } else if matches!(k1, RepackedKind::Affine { .. } | RepackedKind::Mxfp4) && k1 == k2 {
                         k1
                     } else {
                         RepackedKind::Dense { elem_bytes: 2 }
@@ -899,6 +931,7 @@ impl StreamablePle<'_> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RepackedKind {
     Iq4Nl,
+    Mxfp4,
     Dense { elem_bytes: u64 },
     Affine { group: u64, bits: u64 },
 }
@@ -906,6 +939,7 @@ enum RepackedKind {
 fn repacked_kind(encoding: Encoding, output_head: bool, as_f32: bool) -> RepackedKind {
     match encoding {
         Encoding::Iq4Nl => RepackedKind::Iq4Nl,
+        Encoding::Mxfp4 => RepackedKind::Mxfp4,
         Encoding::I32 => RepackedKind::Dense { elem_bytes: 4 },
         Encoding::F32 | Encoding::F16 | Encoding::Bf16 => {
             RepackedKind::Dense { elem_bytes: if as_f32 { 4 } else { 2 } }
@@ -921,6 +955,7 @@ fn repacked_kind(encoding: Encoding, output_head: bool, as_f32: bool) -> Repacke
 fn repacked_bytes(kind: RepackedKind, elements: u64) -> u64 {
     match kind {
         RepackedKind::Iq4Nl => (elements / 32).saturating_mul(18),
+        RepackedKind::Mxfp4 => (elements / 32).saturating_mul(17),
         RepackedKind::Dense { elem_bytes } => elements.saturating_mul(elem_bytes),
         RepackedKind::Affine { group, bits } => elements
             .saturating_mul(bits)
@@ -942,6 +977,7 @@ impl Tensor {
             Encoding::Q5K => 24 * 8,
             Encoding::Q6K => elements + 16,
             Encoding::Iq4Nl => 18,
+            Encoding::Mxfp4 => 17,
         };
         (self.bytes / bytes).saturating_mul(output_block_bytes)
     }
@@ -2099,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_resident_bytes_for_matches_native_repack_nbytes_across_q6k_f32_tie_and_cache() {
+    fn gguf_resident_bytes_match_native_repack_and_cache() {
         unsafe extern "C" {
             fn vf_text_model_new(
                 layers: *const u8,
@@ -2164,11 +2200,13 @@ mod tests {
             // - optional output.weight: Q6_K [64, 256] -> 6-bit/g32 = (16384/256)*224 = 14,336 B (NOT 17,408 B!)
             let embd_data = vec![0u8; 64 * 256 * 2];
             let q_f32_data = vec![0u8; 64 * 256 * 4];
+            let mxfp4_data = vec![0u8; (64 * 256 / 32) * 17];
             let draft_q8_data = vec![0u8; (64 * 256 / 32) * 34];
             let out_q6k_data = vec![0u8; (64 * 256 / 256) * 210];
             let mut tensors: Vec<(&str, &[u64], u32, &[u8])> = vec![
                 ("token_embd.weight", &[256, 64], 30, &embd_data),
                 ("blk.0.attn_q.weight", &[256, 64], 0, &q_f32_data),
+                ("blk.0.attn_k.weight", &[256, 64], 39, &mxfp4_data),
                 ("blk.4.ffn_gate.weight", &[256, 64], 8, &draft_q8_data),
             ];
             if include_output {
@@ -2206,7 +2244,8 @@ mod tests {
         let untied_path = dir.join("untied.gguf");
         write_gguf(&untied_path, true);
         let cp = Checkpoint::open(&untied_path).unwrap();
-        let expected_no_mtp: u64 = 32_768 + 32_768 + 14_336;
+        let expected_mxfp4: u64 = 64 * 256 / 32 * 17;
+        let expected_no_mtp: u64 = 32_768 + 32_768 + 14_336 + expected_mxfp4;
         let expected_draft: u64 = 18_432;
         assert_eq!(cp.resident_bytes_for(false).unwrap(), expected_no_mtp);
         assert_eq!(cp.resident_bytes_for(true).unwrap(), expected_no_mtp + expected_draft);
@@ -2233,7 +2272,7 @@ mod tests {
         let tied_path = dir.join("tied.gguf");
         write_gguf(&tied_path, false);
         let tied_cp = Checkpoint::open(&tied_path).unwrap();
-        let expected_tied_no_mtp: u64 = 32_768 + 32_768;
+        let expected_tied_no_mtp: u64 = 32_768 + 32_768 + expected_mxfp4;
         assert_eq!(tied_cp.resident_bytes_for(false).unwrap(), expected_tied_no_mtp);
         let m = new_model();
         tied_cp.load_weights(m, false, false).unwrap();
@@ -2245,11 +2284,45 @@ mod tests {
     }
 
     #[test]
-    fn gguf_unsupported_types_report_ggml_names() {
-        for (kind, name) in [(9, "Q8_1"), (15, "Q8_K")] {
-            let err = Encoding::new(kind).unwrap_err().to_string();
-            assert!(err.contains(name), "expected {name} in {err}");
+    fn gguf_reports_all_unsupported_types_across_shards() {
+        let dir = std::env::temp_dir().join(format!("vf-gguf-types-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shards = [
+            dir.join("types-00001-of-00002.gguf"),
+            dir.join("types-00002-of-00002.gguf"),
+        ];
+        let push_str = |out: &mut Vec<u8>, value: &str| {
+            out.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            out.extend_from_slice(value.as_bytes());
+        };
+        for (shard, kinds) in [[23u32, 18, 42], [23u32, 22, 100]].into_iter().enumerate() {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&3u64.to_le_bytes());
+            bytes.extend_from_slice(&2u64.to_le_bytes());
+            for (key, value) in [("split.no", shard as u32), ("split.count", 2)] {
+                push_str(&mut bytes, key);
+                bytes.extend_from_slice(&4u32.to_le_bytes());
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for (index, kind) in kinds.into_iter().enumerate() {
+                push_str(&mut bytes, &format!("tensor_{shard}_{index}"));
+                bytes.extend_from_slice(&2u32.to_le_bytes());
+                bytes.extend_from_slice(&256u64.to_le_bytes());
+                bytes.extend_from_slice(&1u64.to_le_bytes());
+                bytes.extend_from_slice(&kind.to_le_bytes());
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+            }
+            std::fs::write(&shards[shard], bytes).unwrap();
         }
+        let error = Checkpoint::read(&shards[0]).err().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(error.to_string(), concat!(
+            "unsupported GGUF tensor types (tensor counts): 18 (IQ3_XXS): 1, ",
+            "22 (IQ2_S): 1, 23 (IQ4_XS): 2, ",
+            "42 (Q2_0 in upstream ggml or a non-standard/fork type): 1, ",
+            "100 (non-standard/fork type): 1",
+        ));
     }
 
     #[test]

@@ -102,6 +102,7 @@ inline void prepare(Weights& w, Parameters& params) {
     for (const auto* alias : {"model.layers.45.", "language_model.model.layers.45."}) {
         canonicalize(w.tensors, alias);
         canonicalize(w.overrides, alias);
+        canonicalize(w.modes, alias);
     }
     for (const auto* name : {"enorm.weight", "hnorm.weight", "input_layernorm.weight",
                              "post_attention_layernorm.weight", "shared_head.norm.weight"}) {
@@ -499,6 +500,7 @@ inline bool joined_observe_weight(const Weights& w, const std::string& name, int
     if (!w.has(name + ".scales")) {
         return weight.dtype() == mx::bfloat16 && weight.shape() == mx::Shape{n, k};
     }
+    if (!w.affine(name)) return false;
     const auto [group, bits] = w.quant(name);
     const auto& scale = w.get(name + ".scales");
     const auto& bias = w.get(name + ".biases");

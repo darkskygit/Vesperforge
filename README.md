@@ -65,9 +65,13 @@ Official `MiniMax-H3-Image` weights are governed by the MiniMax Model License (i
 Each format loads every variant except these:
 
 - GGUF matrix types `Q2_K`, `Q3_K`, `Q8_1`, `Q8_K`, `IQ4_XS`, `IQ3`, `IQ2`,
-  `IQ1`, `TQ1_0`, `TQ2_0`, `MXFP4` and matrix-layer `IQ4_NL` (embedding lookup
-  tables are supported) fail fast with their GGML type name, and so do
-  big-endian GGUF files.
+  `IQ1`, `TQ1_0`, `TQ2_0` and `Q2_0` are unsupported. Loading reports the
+  count for each unsupported type across all shards. `IQ4_NL` works for
+  embedding lookup tables, and GGUF files must be little-endian.
+- GGUF `MXFP4` matrix weights keep their packed codes and scales and use
+  stock MLX quantized projections. PLE uses the resident lookup path.
+  Dense tensor transforms and mixed-layout projection joins require other
+  GGUF encodings.
 - Hugging Face `AWQ` loads 4-bit `GEMM` and `GEMV` layouts with zero points
   and `group_size` 32, 64 or 128, and `GPTQ` loads 2, 4 and 8-bit with
   `group_size` 32, 64 or 128. Other `quant_method` values, such as
@@ -98,7 +102,7 @@ module unquantized. MLX `mxfp4`, `nvfp4` and `mxfp8` layers run as stored, and
 unquantized `BF16` and `FP16` checkpoints load directly. Hugging Face
 SafeTensors (`AWQ`, `GPTQ`, `FP8`, packed `NVFP4`/`MXFP4`) and single-file or
 split-shard `.gguf` (`v2`/`v3`: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`,
-`Q5_K`, `Q6_K`, plus native `IQ4_NL` embedding/PLE row lookup decoded directly
+`Q5_K`, `Q6_K`, `MXFP4`, plus native `IQ4_NL` embedding/PLE row lookup decoded directly
 into `BF16` through the exact 16-entry LUT without re-quantizing, with embedded
 tokenizer and Jinja chat template) convert before inference into native MLX
 layouts with no per-token runtime conversion overhead. `Q6_K` re-quantizes to

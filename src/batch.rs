@@ -666,6 +666,7 @@ unsafe extern "C" {
     fn vf_flash_gdn_prefill_prework_count() -> u64;
     fn vf_flash_qsa_indexed_decode_count() -> u64;
     fn vf_flash_prefill_gate_up_usage(out: *mut u64);
+    fn vf_flash_moe_route_counts(out: *mut u64);
     fn vf_flash_qsa_counts(out: *mut u64);
     fn vf_bench_memory(out: *mut u64);
     fn vf_glm_hc_mix_dispatches(out: *mut u64);
@@ -2022,6 +2023,12 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if model.is_flash_next() {
         model.enable_flash_batch_defaults()?;
     }
+    let moe_routes = model.flash_moe_routes()?;
+    if let Some(routes) = &moe_routes {
+        eprintln!("Flash MoE {routes}");
+    }
+    let mut moe_route_start = [0u64; 3];
+    unsafe { vf_flash_moe_route_counts(moe_route_start.as_mut_ptr()) };
     let glm_post_load_memory = model.is_glm().then(vesperforge::bench_memory::Memory::sample);
     let started = Instant::now();
     let observe_margins = comparison.is_some()
@@ -2258,6 +2265,18 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         "wall_seconds":wall, "physical_peak_bytes":m[3], "mlx_peak_bytes":m[6],
         "swap_increase_bytes":m[13].saturating_sub(swap_before),
     });
+    if let Some(routes) = moe_routes {
+        let mut counts = [0u64; 3];
+        unsafe { vf_flash_moe_route_counts(counts.as_mut_ptr()) };
+        let [prefill, decode, shared] =
+            std::array::from_fn(|i| counts[i].saturating_sub(moe_route_start[i]));
+        summary["flash_moe_routes"] = json!({
+            "capabilities": routes,
+            "flash_prefill_seg_calls": prefill,
+            "flash_decode_moe_calls": decode,
+            "shared_expert_calls": shared,
+        });
+    }
     summary["decode_seconds_by_width"] = json!(stats.decode_seconds_by_width);
     // The same figures without the calls that only ran warm-up lanes.
     summary["timed_decode_ticks_by_width"] = json!(stats.timed_ticks);

@@ -454,7 +454,7 @@ inline Array project_index_k(const Weights& weights, const std::string& prefix, 
     const auto quant = weights.quant(prefix);
     // The stock 640-output projection uses several vector kernels on these short tails.
     // Keeping their dispatch intact avoids changing the arithmetic of cache updates.
-    if (rows < 33 || (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) ||
+    if (!weights.affine(prefix) || rows < 33 || (quant.group_size != 32 && quant.group_size != 64 && quant.group_size != 128) ||
         (quant.bits != 4 && quant.bits != 6 && quant.bits != 8)) {
         return fallback();
     }

@@ -403,7 +403,7 @@ inline std::optional<Array> packed_singleton(const Weights& weights, const std::
     for (int shard = 0; shard < shards; ++shard) {
         if (buckets[shard].empty()) continue;
         const auto key = prefix + std::to_string(shard);
-        if (!weights.has(key + ".scales")) return std::nullopt;
+        if (!weights.affine(key) || !weights.has(key + ".scales")) return std::nullopt;
         const auto quant = weights.quant(key);
         const auto& w = weights.get(key + ".weight");
         const auto& s = weights.get(key + ".scales");

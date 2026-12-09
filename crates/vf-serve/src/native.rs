@@ -621,6 +621,11 @@ impl NativeText {
                 },
             }
         };
+        match model.flash_moe_routes() {
+            Ok(Some(routes)) => eprintln!("Flash MoE {routes}"),
+            Ok(None) => {}
+            Err(error) => eprintln!("Flash MoE route summary unavailable ({error})"),
+        }
         let resident = model.resident_weight_bytes();
         if checkpoint.bailing && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings)

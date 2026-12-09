@@ -8,6 +8,7 @@
 #include "vendor/omlx_router/gemv_source.hpp"
 #include "vendor/omlx_router/softmax_source.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -78,6 +79,10 @@ struct Plan {
     int down_group = 64;
     int shared_group = 128;
     int selector_group = 64;
+    int shared_bits = 8;
+    int shared_down_bits = 8;
+    int shared_down_group = 128;
+    int selector_bits = 8;
     std::optional<Array> dense_selector = std::nullopt;
 
     bool fuse_shared() const {
@@ -107,14 +112,14 @@ inline Array binding(const Array& weight, bool alias) {
 inline std::optional<Projection> projection(const Weights& w, const std::string& base, int k,
                                             int n, int bits, int group, int experts, bool alias) {
     const auto quant = w.quant(base);
-    if (quant.bits != bits || quant.group_size != group ||
+    if (!w.affine(base) || quant.bits != bits || quant.group_size != group ||
         !w.has(base + ".weight") || !w.has(base + ".scales") || !w.has(base + ".biases")) {
         return std::nullopt;
     }
     const auto& packed = w.get(base + ".weight");
     const auto& scales = w.get(base + ".scales");
     const auto& biases = w.get(base + ".biases");
-    mx::Shape packed_shape{n, k * bits / 32};
+    mx::Shape packed_shape{n, int(int64_t(k) * bits / 32)};
     mx::Shape scale_shape{n, k / group};
     if (experts > 0) {
         packed_shape.insert(packed_shape.begin(), experts);
@@ -144,7 +149,7 @@ inline constexpr bool supported_bits(int bits) {
 
 inline constexpr bool supported_qmv(int bits, int group, int k) {
     if (!supported_bits(bits) || !supported_group(group) || k <= 0 || k % group != 0 ||
-        (k * bits) % 32 != 0) {
+        (int64_t(k) * bits) % 32 != 0) {
         return false;
     }
     const int pack = bits == 5 ? 8 : (bits == 6 ? 4 : 32 / bits);
@@ -155,9 +160,13 @@ inline constexpr bool supported_qmv(int bits, int group, int k) {
 
 inline bool dense_selector_qualified(int hidden);
 
-// Fused bindings of one MoE layer: routed experts at 4, 5, 6 or 8 bits and optional Q8 shared
-// expert with affine groups of 32, 64 or 128 and an affine Q8 or BF16 selector, at (H 2560, I 640, E 512) or
-// (H 2048, I 512, E 256). Any other bit width or geometry keeps the stock gathered QMM.
+// The down kernel uses one 32-thread SIMD group per selected expert and one
+// for the shared expert. Keep the launch within 512 threads and 64 bytes of threadgroup memory.
+inline constexpr bool supported_top_k(int k, int experts) {
+    constexpr int max_slots = 512 / 32;
+    return k >= 1 && k <= max_slots - 1 && k <= experts;
+}
+
 inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix, bool use_aliases) {
     const auto routed = prefix + ".switch_mlp.";
     const auto shared = prefix + ".shared_expert.";
@@ -183,10 +192,13 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
     }
     const int experts = routed_packed.shape(0);
     const int inner = routed_packed.shape(1);
-    const int hidden = routed_packed.shape(2) * 32 / gu_bits;
-    const bool flash_80b = hidden == width && inner == intermediate && experts == expert_count;
-    const bool qwen4_a3b = hidden == 2048 && inner == 512 && experts == 256;
-    if ((!flash_80b && !qwen4_a3b) || !supported_qmv(gu_bits, gu_group, hidden) ||
+    const int64_t packed_bits = int64_t(routed_packed.shape(2)) * 32;
+    if (packed_bits % gu_bits || packed_bits / gu_bits > INT32_MAX) return std::nullopt;
+    const int hidden = int(packed_bits / gu_bits);
+    // The kernels use uint row offsets and int dispatch dimensions.
+    if (experts <= 0 || int64_t(experts) * std::max(hidden, inner) > UINT32_MAX ||
+        std::max(hidden, inner) > INT32_MAX / 32 || inner % 4 || hidden % 2 ||
+        !supported_qmv(gu_bits, gu_group, hidden) ||
         !supported_qmv(down_bits, down_group, inner)) {
         return std::nullopt;
     }
@@ -201,24 +213,32 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
     std::optional<Projection> shared_down;
     std::optional<Projection> selector;
     std::optional<Array> dense_selector;
-    int sg = gu_group;
-    int selg = gu_group;
+    auto sg = gate_quant;
+    auto sd = down_quant;
+    auto sel = gate_quant;
     const auto selector_name = prefix + ".shared_expert_gate";
     if (w.has(shared + "gate_proj.weight") && w.has(shared + "up_proj.weight") &&
         w.has(shared + "down_proj.weight") && w.has(selector_name + ".weight")) {
-        const int cand_sg = w.quant(shared + "gate_proj").group_size;
-        const int cand_selg = w.quant(selector_name).group_size;
-        if (supported_qmv(8, cand_sg, hidden) && supported_qmv(8, cand_sg, inner)) {
-            auto cand_gate = projection(w, shared + "gate_proj", hidden, inner, 8, cand_sg, 0, false);
-            auto cand_up = projection(w, shared + "up_proj", hidden, inner, 8, cand_sg, 0, false);
-            auto cand_down = projection(w, shared + "down_proj", inner, hidden, 8, cand_sg, 0, false);
+        const auto cand_sg = w.quant(shared + "gate_proj");
+        const auto cand_sd = w.quant(shared + "down_proj");
+        const auto cand_selq = w.quant(selector_name);
+        if (supported_qmv(cand_sg.bits, cand_sg.group_size, hidden) &&
+            supported_qmv(cand_sd.bits, cand_sd.group_size, inner)) {
+            auto cand_gate = projection(w, shared + "gate_proj", hidden, inner,
+                                        cand_sg.bits, cand_sg.group_size, 0, false);
+            auto cand_up = projection(w, shared + "up_proj", hidden, inner,
+                                      cand_sg.bits, cand_sg.group_size, 0, false);
+            auto cand_down = projection(w, shared + "down_proj", inner, hidden,
+                                        cand_sd.bits, cand_sd.group_size, 0, false);
             const auto& weight = w.get(selector_name + ".weight");
+            const bool fast_selector = w.has(selector_name + ".fast.weight");
             const bool dense = !w.has(selector_name + ".scales") && !w.has(selector_name + ".biases") &&
-                !w.has_fast(selector_name) && weight.dtype() == mx::bfloat16 &&
+                !fast_selector && weight.dtype() == mx::bfloat16 &&
                 weight.shape() == mx::Shape{1, hidden} && weight.is_available() &&
                 weight.flags().row_contiguous && weight.data_size() == weight.size();
-            auto cand_sel = supported_qmv(8, cand_selg, hidden)
-                ? projection(w, selector_name, hidden, 1, 8, cand_selg, 0, false) : std::nullopt;
+            auto cand_sel = !fast_selector && supported_qmv(cand_selq.bits, cand_selq.group_size, hidden)
+                ? projection(w, selector_name, hidden, 1, cand_selq.bits, cand_selq.group_size, 0, false)
+                : std::nullopt;
             const bool use_dense = dense && cand_gate && cand_up && cand_down &&
                 dense_selector_qualified(hidden);
             if (cand_gate && cand_up && cand_down && (use_dense || cand_sel)) {
@@ -227,7 +247,8 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
                 shared_down = std::move(cand_down);
                 selector = std::move(cand_sel);
                 sg = cand_sg;
-                selg = use_dense ? cand_sg : cand_selg;
+                sd = cand_sd;
+                sel = use_dense ? cand_sg : cand_selq;
                 if (use_dense) {
                     dense_selector = weight;
                 }
@@ -236,17 +257,21 @@ inline std::optional<Plan> make_plan(const Weights& w, const std::string& prefix
     }
     return Plan{*gate, *up, *down, std::move(shared_gate), std::move(shared_up),
                 std::move(shared_down), std::move(selector), use_aliases,
-                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group, sg, selg,
+                hidden, inner, experts, gu_bits, gu_group, down_bits, down_group,
+                sg.group_size, sel.group_size, sg.bits, sd.bits, sd.group_size, sel.bits,
                 std::move(dense_selector)};
 }
 
 inline constexpr auto metal_header = R"metal(
 // Match MLX's affine QMV lane partition and FP32 accumulation.
 // Packed widths prescale activation lanes to multiply unshifted masked bitfields.
-template <int Bits, int Group, int K, int A, int B, typename T>
-inline void flash_qmv(const device uint32_t* wa, const device T* sa, const device T* ba,
-                      const device uint32_t* wb, const device T* sb, const device T* bb,
+template <int Bits, int Group, int K, int A, int B, typename T, typename W, typename S, typename Bias>
+inline void flash_qmv(W wa, S sa, Bias ba, W wb, S sb, Bias bb,
                       const device T* x, uint row, uint lane, thread float* results) {
+    using Bytes = metal::conditional_t<metal::is_same_v<W, const constant uint32_t*>,
+                                       const constant uint8_t*, const device uint8_t*>;
+    using Words = metal::conditional_t<metal::is_same_v<W, const constant uint32_t*>,
+                                       const constant uint16_t*, const device uint16_t*>;
     constexpr int pack = (Bits == 3 || Bits == 5) ? 8 : (Bits == 6 ? 4 : 32 / Bits);
     constexpr int words = (K % (32 * pack * 2) == 0 && Group % (pack * 2) == 0) ? 2 : 1;
     constexpr int values = pack * words;
@@ -307,12 +332,12 @@ inline void flash_qmv(const device uint32_t* wa, const device T* sa, const devic
             const uint out = row + (r < A ? r : r - A);
             const size_t byte_off = size_t(out) * packed_bytes + size_t(offset) * Bits / 8;
             const uint group = out * group_stride + offset / Group;
-            const device uint8_t* wb_ptr = reinterpret_cast<const device uint8_t*>(r < A ? wa : wb) + byte_off;
-            const device T* scales = r < A ? sa : sb;
-            const device T* biases = r < A ? ba : bb;
+            const auto wb_ptr = reinterpret_cast<Bytes>(r < A ? wa : wb) + byte_off;
+            const auto scales = r < A ? sa : sb;
+            const auto biases = r < A ? ba : bb;
             float dot = 0;
             if constexpr (Bits == 4) {
-                const device uint16_t* p = reinterpret_cast<const device uint16_t*>(wb_ptr);
+                const auto p = reinterpret_cast<Words>(wb_ptr);
                 for (int i = 0; i < values / 4; ++i) {
                     dot += (activations[4 * i] * (p[i] & 0x000f) +
                             activations[4 * i + 1] * (p[i] & 0x00f0) +
@@ -322,7 +347,7 @@ inline void flash_qmv(const device uint32_t* wa, const device T* sa, const devic
             } else if constexpr (Bits == 5) {
                 for (int i = 0; i < values / 8; ++i) {
                     const thread float* xt = activations + 8 * i;
-                    const device uint8_t* p = wb_ptr + 5 * i;
+                    const auto p = wb_ptr + 5 * i;
                     dot += (p[0] & 0x1f) * xt[0];
                     dot += (p[0] & 0xe0) * xt[1];
                     dot += (p[1] & 0x03) * (xt[1] * 256.0f);
@@ -339,7 +364,7 @@ inline void flash_qmv(const device uint32_t* wa, const device T* sa, const devic
             } else if constexpr (Bits == 6) {
                 for (int i = 0; i < values / 4; ++i) {
                     const thread float* xt = activations + 4 * i;
-                    const device uint8_t* p = wb_ptr + 3 * i;
+                    const auto p = wb_ptr + 3 * i;
                     dot += (p[0] & 0x3f) * xt[0];
                     dot += (p[0] & 0xc0) * xt[1];
                     dot += (p[1] & 0x0f) * (xt[1] * 256.0f);
@@ -376,14 +401,15 @@ inline T flash_swiglu(float gate, float up) {
     return T(float(silu) * float(T(up)));
 }
 
-template <int GB, int RG, int SG, int SELG, int H, int I, int K, int SLOTS, int SHARED, bool DENSE, typename T>
+template <int GB, int RG, int SB, int SG, int SELB, int SELG, int H, int I, int K, int SLOTS, int SHARED, bool DENSE, typename T,
+          typename Ids, typename W, typename S, typename Bias>
 inline void flash_decode_gate_up_body(
-    const device T* x_shared, const device T* x_routed, const device uint32_t* ids,
+    const device T* x_shared, const device T* x_routed, Ids ids,
     const device uint32_t* gw, const device T* gs, const device T* gb,
     const device uint32_t* uw, const device T* us, const device T* ub,
     const device uint32_t* sgw, const device T* sgs, const device T* sgb,
     const device uint32_t* suw, const device T* sus, const device T* sub,
-    const device uint32_t* sw, const device T* ss, const device T* sb,
+    W sw, S ss, Bias sb,
     const device T* dense, device T* out, uint lane, uint simd, uint tile) {
     constexpr int tiles_per_expert = I / 4;
     float values[4];
@@ -392,7 +418,7 @@ inline void flash_decode_gate_up_body(
             if constexpr (DENSE) {
                 omlx_router_gemv_rows<T, H, 1>(dense, x_shared, lane, values);
             } else {
-                flash_qmv<8, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x_shared, 0, lane, values);
+                flash_qmv<SELB, SELG, H, 1, 0>(sw, ss, sb, sw, ss, sb, x_shared, 0, lane, values);
             }
             if (lane == 0) {
                 out[(K + 1) * I] = T(values[0]);
@@ -404,7 +430,7 @@ inline void flash_decode_gate_up_body(
     const uint slot = index / tiles_per_expert;
     const uint row = (index % tiles_per_expert) * 4 + simd * 2;
     if (slot == K) {
-        flash_qmv<8, SG, H, 2, 2>(sgw, sgs, sgb, suw, sus, sub, x_shared, row, lane, values);
+        flash_qmv<SB, SG, H, 2, 2>(sgw, sgs, sgb, suw, sus, sub, x_shared, row, lane, values);
     } else {
         const uint expert_row = ids[slot] * I + row;
         flash_qmv<GB, RG, H, 2, 2>(gw, gs, gb, uw, us, ub, x_routed, expert_row, lane, values);
@@ -415,15 +441,15 @@ inline void flash_decode_gate_up_body(
     }
 }
 
-template <int DB, int DG, int SG, int H, int I, int K, int SLOTS, int SHARED, typename T>
+template <int DB, int DG, int SB, int SG, int H, int I, int K, int SLOTS, int SHARED, typename T, typename Ids, typename Scores>
 inline void flash_decode_down_reduce_body(
-    const device T* x_shared, const device T* x_routed, const device uint32_t* ids,
-    const device T* scores, const device uint32_t* dw, const device T* ds, const device T* db,
+    const device T* x_shared, const device T* x_routed, Ids ids,
+    Scores scores, const device uint32_t* dw, const device T* ds, const device T* db,
     const device uint32_t* sw, const device T* ss, const device T* sb,
     device T* out, threadgroup T* projected, uint lane, uint slot, uint row) {
     float values[2];
     if (slot == K) {
-        flash_qmv<8, SG, I, 2, 0>(sw, ss, sb, sw, ss, sb, x_shared + slot * I, row, lane, values);
+        flash_qmv<SB, SG, I, 2, 0>(sw, ss, sb, sw, ss, sb, x_shared + slot * I, row, lane, values);
     } else {
         const uint expert_row = ids[slot] * H + row;
         flash_qmv<DB, DG, I, 2, 0>(dw, ds, db, dw, ds, db, x_routed + slot * I, expert_row, lane, values);
@@ -434,7 +460,7 @@ inline void flash_decode_down_reduce_body(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (slot == 0 && lane < 2) {
-        // MLX small strided sum distributes the K ranks (10 or 8) over eight lanes.
+        // MLX small strided sum distributes ranks over eight accumulators.
         T sums[8] = {T(0), T(0), T(0), T(0), T(0), T(0), T(0), T(0)};
         for (int j = 0; j < K; ++j) {
             const T p = T(float(projected[j * 2 + lane]) * float(scores[j]));
@@ -528,7 +554,7 @@ inline bool dense_selector_qualified(int hidden) {
     if (mx::default_device() != mx::Device::gpu) {
         return false;
     }
-    return hidden == 2048 ? dense_selector_probe<2048>() : dense_selector_probe<2560>();
+    return hidden == 2048 ? dense_selector_probe<2048>() : hidden == 2560 && dense_selector_probe<2560>();
 }
 
 inline Array fused_swiglu(const Array& gate, const Array& up, mx::StreamOrDevice stream = {}) {
@@ -706,7 +732,7 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
         R"metal(
         const uint request = threadgroup_position_in_grid.z;
         const device T* x_row = x + request * H;
-        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
+        flash_decode_gate_up_body<GB, RG, SB, SG, SELB, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x_row, x_row, ids + request * K, gw, gs, gb, uw, us, ub,
             sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
@@ -719,7 +745,7 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
          "suw", "sus", "sub", "sw", "ss", "sb", "dense"}, {"out"},
         R"metal(
         const uint request = threadgroup_position_in_grid.z;
-        flash_decode_gate_up_body<GB, RG, SG, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
+        flash_decode_gate_up_body<GB, RG, SB, SG, SELB, SELG, H, I, K, SLOTS, SHARED, DENSE, T>(
             x + request * H, xr + request * H, ids + request * K, gw, gs, gb, uw, us, ub,
             sgw, sgs, sgb, suw, sus, sub, sw, ss, sb, dense,
             out + request * (SLOTS * I + SHARED),
@@ -751,8 +777,9 @@ inline Array activate(const Plan& plan, const Array& x, const Array& ids, bool s
                   {32, 2 * (use_shared + slots * inner / 4), requests}, {32, 2, 1},
                   {{"T", x.dtype()}, {"H", plan.hidden}, {"I", inner}, {"K", k},
                    {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
-                   {"GB", plan.gu_bits}, {"RG", plan.gu_group}, {"SG", plan.shared_group},
-                   {"SELG", plan.selector_group}, {"DENSE", dense}},
+                   {"GB", plan.gu_bits}, {"RG", plan.gu_group},
+                   {"SB", plan.shared_bits}, {"SG", plan.shared_group},
+                   {"SELB", plan.selector_bits}, {"SELG", plan.selector_group}, {"DENSE", dense}},
                   std::nullopt, false, {})[0];
 }
 
@@ -766,7 +793,7 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
         const uint request = threadgroup_position_in_grid.z;
         const device T* x_row = x + request * (SLOTS * I + SHARED);
         threadgroup T projected[SLOTS * 2];
-        flash_decode_down_reduce_body<DB, DG, SG, H, I, K, SLOTS, SHARED, T>(
+        flash_decode_down_reduce_body<DB, DG, SB, SG, H, I, K, SLOTS, SHARED, T>(
             x_row, x_row, ids + request * K, scores + request * K,
             dw, ds, db, sw, ss, sb, out + request * H, projected,
             thread_index_in_simdgroup, simdgroup_index_in_threadgroup,
@@ -778,7 +805,7 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
         R"metal(
         const uint request = threadgroup_position_in_grid.z;
         threadgroup T projected[SLOTS * 2];
-        flash_decode_down_reduce_body<DB, DG, SG, H, I, K, SLOTS, SHARED, T>(
+        flash_decode_down_reduce_body<DB, DG, SB, SG, H, I, K, SLOTS, SHARED, T>(
             x + request * (SLOTS * I + SHARED), xr + request * (K * I),
             ids + request * K, scores + request * K,
             dw, ds, db, sw, ss, sb, out + request * H, projected,
@@ -807,7 +834,8 @@ inline Array combine(const Plan& plan, const Array& activations, const Array& id
                   {32, slots * hidden / 2, requests}, {32, slots, 1},
                   {{"T", activations.dtype()}, {"H", hidden}, {"I", plan.intermediate}, {"K", k},
                    {"SLOTS", slots}, {"SHARED", static_cast<int>(use_shared)},
-                   {"DB", plan.down_bits}, {"DG", plan.down_group}, {"SG", plan.shared_group}},
+                   {"DB", plan.down_bits}, {"DG", plan.down_group},
+                   {"SB", plan.shared_down_bits}, {"SG", plan.shared_down_group}},
                   std::nullopt, false, {})[0];
 }
 

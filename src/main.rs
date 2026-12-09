@@ -491,6 +491,9 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     } else {
         policy.load.load_single(&model_path)?
     };
+    if let Some(routes) = model.flash_moe_routes()? {
+        eprintln!("Flash MoE {routes}");
+    }
     let mtp = if checkpoint.bailing && !load_policy::bailing_mtp_enabled() {
         MtpMode::Off
     } else {

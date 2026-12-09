@@ -2197,6 +2197,26 @@ impl TextModel {
         self.routing
     }
 
+    /// Describe which Flash MoE routes the loaded weights and device can use.
+    pub fn flash_moe_routes(&self) -> Result<Option<String>, TextError> {
+        if !self.is_flash_next() {
+            return Ok(None);
+        }
+        let mut output = [0u8; 1024];
+        native_call(|err, cap| unsafe {
+            vf_text_flash_moe_routes(
+                self.native.as_ptr(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+                err,
+                cap,
+            )
+        })?;
+        let summary = std::ffi::CStr::from_bytes_until_nul(&output)
+            .map_err(|error| TextError::other(error.to_string()))?;
+        Ok(Some(summary.to_string_lossy().into_owned()))
+    }
+
     /// Enable the Flash JSONL compute profile after acquiring a scoped allocator.
     pub fn enable_flash_batch_defaults(&mut self) -> Result<(), TextError> {
         if !self.is_flash_next() {
@@ -5071,6 +5091,13 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_text_flash_batch_defaults(model: *mut c_void);
+    fn vf_text_flash_moe_routes(
+        model: *const c_void,
+        output: *mut c_char,
+        size: usize,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> c_int;
     fn vf_text_model_set_routing(model: *mut c_void, routing: *const KernelRouting);
     fn vf_text_forward_p(
         session: *mut c_void, ids: *const u32, positions: *const i32, len: usize,

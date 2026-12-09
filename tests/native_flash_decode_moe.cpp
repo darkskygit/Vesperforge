@@ -56,8 +56,8 @@ Array linear(const moe::Projection& p, const Array& x, int group, int bits) {
     return mx::quantized_matmul(x, p.packed, p.scales, p.biases, true, group, bits);
 }
 
-Array gather(const moe::Projection& p, const Array& x, const Array& ids) {
-    return mx::gather_qmm(x, p.packed, p.scales, p.biases, std::nullopt, ids, true, 64, 4);
+Array gather(const moe::Projection& p, const Array& x, const Array& ids, int group = 64) {
+    return mx::gather_qmm(x, p.packed, p.scales, p.biases, std::nullopt, ids, true, group, 4);
 }
 
 Array swiglu(const Array& gate, const Array& up) {
@@ -199,6 +199,9 @@ int check_dense_shared_selector() {
             output_mismatches += comparison(moe::combine(*plan, act, ids, scores), expected);
         }
     }
+    weights.tensors.emplace(selector + ".fast.weight", Array(0));
+    const auto plan = moe::make_plan(weights, "mlp", true);
+    assert(plan && !plan->fuse_shared() && !plan->dense_selector);
     const auto launches = moe::counts.shared_layers - before;
     std::cout << "{\"bf16_selector_cases\":" << trials * 2
               << ",\"fused_shared_launches\":" << launches
@@ -209,13 +212,75 @@ int check_dense_shared_selector() {
         activation_mismatches != 0 || output_mismatches != 0;
 }
 
+int check_shared_quantization_and_geometry(int hidden, int inner, int group) {
+    constexpr int experts = 16;
+    std::mt19937 rng(9182);
+    Weights weights;
+    const auto put = [&](const std::string& name, const moe::Projection& p, int bits) {
+        weights.tensors.insert_or_assign(name + ".weight", p.packed);
+        weights.tensors.insert_or_assign(name + ".scales", p.scales);
+        weights.tensors.insert_or_assign(name + ".biases", p.biases);
+        weights.overrides.insert_or_assign(name, vf::Quant{group, bits});
+    };
+    const auto gate = make_projection(rng, hidden, inner, 4, group, experts);
+    const auto up = make_projection(rng, hidden, inner, 4, group, experts);
+    const auto down = make_projection(rng, inner, hidden, 4, group, experts);
+    put("mlp.switch_mlp.gate_proj", gate, 4);
+    put("mlp.switch_mlp.up_proj", up, 4);
+    put("mlp.switch_mlp.down_proj", down, 4);
+    const auto x = mx::astype(mx::random::normal({1, hidden}, mx::float32, 0.0f, 0.4f,
+                                                 mx::random::key(19)), mx::bfloat16);
+    int failures = 0;
+    int cases = 0;
+    for (int bits : {4, 5, 6, 8}) {
+        const auto sg = make_projection(rng, hidden, inner, bits, group, 0);
+        const auto su = make_projection(rng, hidden, inner, bits, group, 0);
+        const auto sd = make_projection(rng, inner, hidden, bits, group, 0);
+        const auto sel = make_projection(rng, hidden, 1, bits, group, 0);
+        put("mlp.shared_expert.gate_proj", sg, bits);
+        put("mlp.shared_expert.up_proj", su, bits);
+        put("mlp.shared_expert.down_proj", sd, bits);
+        put("mlp.shared_expert_gate", sel, bits);
+        const auto plan = moe::make_plan(weights, "mlp", true);
+        assert(plan && plan->fuse_shared() && plan->shared_bits == bits && plan->selector_bits == bits);
+        const auto shared_act = swiglu(linear(sg, x, group, bits), linear(su, x, group, bits));
+        const auto selector = linear(sel, x, group, bits);
+        const auto shared = mx::sigmoid(selector) * linear(sd, shared_act, group, bits);
+        for (int k = 1; k <= 15; ++k) {
+            assert(moe::supported_top_k(k, experts));
+            const auto ids = mx::reshape(mx::arange(k, mx::uint32), {1, k});
+            const auto scores = mx::astype(mx::random::uniform(0.f, 1.f, {1, k}, mx::float32,
+                                                              mx::random::key(k)), mx::bfloat16);
+            const auto input = mx::reshape(x, {1, 1, 1, hidden});
+            const auto act = swiglu(gather(gate, input, ids, group), gather(up, input, ids, group));
+            const auto projected = mx::reshape(gather(down, act, ids, group), {1, k, hidden});
+            const auto ref = mx::sum(projected * mx::expand_dims(scores, -1), -2) + shared;
+            const auto fused = moe::activate(*plan, x, ids);
+            const auto shared_rows = mx::slice(fused, {0, k * inner}, {1, (k + 1) * inner});
+            const auto selector_cell = mx::slice(fused, {0, (k + 1) * inner}, {1, (k + 1) * inner + 1});
+            const int mismatch = comparison(shared_rows, shared_act) + comparison(selector_cell, selector) +
+                comparison(moe::combine(*plan, fused, ids, scores), ref);
+            if (mismatch) std::cerr << "bits=" << bits << " k=" << k << " mismatches=" << mismatch << '\n';
+            failures += mismatch != 0;
+            ++cases;
+        }
+    }
+    assert(!moe::supported_top_k(0, experts) && !moe::supported_top_k(16, experts) &&
+           !moe::supported_top_k(2, 1) && !moe::supported_qmv(4, 64, 63));
+    std::cout << "shared 4/5/6/8-bit geometry " << hidden << 'x' << inner << " cases: " << cases
+              << ", failed: " << failures << '\n';
+    return failures != 0;
+}
+
 int main(int argc, char** argv) {
     mx::set_default_device(mx::Device::cpu);
     check_alias();
     if (argc == 2 && std::string_view(argv[1]) == "--gpu") {
         mx::set_default_device(mx::Device::gpu);
         const int q8 = gpu_checks();
-        return check_dense_shared_selector() || q8;
+        const int variable = check_shared_quantization_and_geometry(384, 192, 64);
+        const int minimum = check_shared_quantization_and_geometry(32, 32, 32);
+        return check_dense_shared_selector() || q8 || variable || minimum;
     }
     return 0;
 }
