@@ -60,6 +60,19 @@ tokens per lane. The exact plan shares projections across up to four decode
 lanes. NextN verifies two rows at width one and maintains its prefix across
 wider decode. Disk prompt snapshots are unavailable for this family.
 
+ERNIE 5.5 Flash Preview uses four mHC residual streams across 43 layers.
+Layer 0 uses a dense SiTU-GLU MLP. The remaining layers use latent MoE with
+one resident 3D MXFP4 bank per projection and layer. The checkpoint loader
+reads packed words and E8M0 scales into the final MLX buffers. HCA layers keep
+a sliding window, an unfinished compressor block, and paged compressed rows.
+Layers 7, 14, 21, 28, 35, and 42 use paged MLA latent and Lightning Indexer
+caches. The output head contracts the four streams before RMSNorm, vocabulary
+projection, and MultiMax. Ragged prefill and decode share the trunk across
+up to four independent sessions. Prefill evaluates at chunk boundaries with
+up to 1,024 total rows. In-memory savepoints include the optional target
+captures used by speculation. The 3-stage DSpark drafter loads by default and
+can be disabled with `--no-mtp` or `VESPERFORGE_MTP=0`.
+
 DeepSeek-V4.1-Flash batches decode across up to four lanes and prefills in
 1,024-token chunks (`<= 4,096` ragged cohort rows) with phase-aware MLX buffer
 cache limits (`1.5 GiB` during prefill, dropping to `1.0 GiB` during decode).

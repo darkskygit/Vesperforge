@@ -120,6 +120,10 @@ impl Codec for ChatCodec<'_> {
         self.0.encode_dialect_text(text).unwrap_or_default()
     }
 
+    fn try_encode_text(&self, text: &str) -> std::result::Result<Vec<u32>, String> {
+        self.0.encode_dialect_text(text).map_err(|err| err.to_string())
+    }
+
     fn decode(&self, ids: &[u32]) -> String {
         self.0.tokenizer.decode(ids, false).unwrap_or_default()
     }
@@ -462,13 +466,21 @@ impl NativeText {
                 .and_then(|data| serde_json::from_slice(&data).ok())
                 .ok_or_else(unavailable)?,
         };
+        let ernie55 = if vesperforge::ernie55_loader::Ernie55Config::recognizes(&raw) {
+            Some(vesperforge::ernie55_loader::Ernie55Manifest::inspect(&checkpoint)
+                .map_err(|err| Fault::new("invalid_config", &err))?)
+        } else {
+            None
+        };
         let inkling2 = if vesperforge::inkling2_loader::Inkling2Config::recognizes(&raw) {
             Some(vesperforge::inkling2_loader::Inkling2Manifest::inspect(&checkpoint)
                 .map_err(|err| Fault::new("invalid_config", &err))?)
         } else {
             None
         };
-        let (max_position_embeddings, vocab_size) = if let Some(manifest) = &inkling2 {
+        let (max_position_embeddings, vocab_size) = if let Some(manifest) = &ernie55 {
+            (manifest.config.max_position_embeddings as u64, manifest.config.vocab_size)
+        } else if let Some(manifest) = &inkling2 {
             (manifest.config.text_config.model_max_length as u64, manifest.config.text_config.unpadded_vocab_size)
         } else {
             let context = raw["text_config"]["max_position_embeddings"]
@@ -509,6 +521,9 @@ impl NativeText {
             },
             &EnvKnobs::from_env(),
         );
+        if ernie55.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Ernie55) {
+            return Err(Fault::new("invalid_config", "ERNIE 5.5 tokenizer lacks its chat control tokens"));
+        }
         if inkling2.is_some() && dialect.as_ref().is_none_or(|dialect| dialect.kind != DialectKind::Inkling2) {
             return Err(Fault::new("invalid_config", "Inkling 2 tokenizer lacks its chat control tokens"));
         }
@@ -562,7 +577,10 @@ impl NativeText {
         } else {
             None
         };
-        let checkpoint_bytes = if let Some(budget) = inkling2_budget {
+        let ernie55_mtp = ernie55.is_some() && matches!(policy.load, load_policy::ModelLoad::Mtp);
+        let checkpoint_bytes = if ernie55.is_some() {
+            load_policy::ernie55_weight_bytes(ernie55_mtp)
+        } else if let Some(budget) = inkling2_budget {
             budget.resident_bytes
         } else if let Some(manifest) = &bailing {
             manifest.resident_bytes()
@@ -609,7 +627,7 @@ impl NativeText {
         if checkpoint_bytes == 0 {
             return Err(unavailable());
         }
-        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() || inkling2.is_some() {
+        let streamable_table_bytes = if deepseek.is_some() || bailing.is_some() || inkling2.is_some() || ernie55.is_some() {
             0
         } else {
             vesperforge::text::streamable_table_bytes(&checkpoint).min(checkpoint_bytes)
@@ -627,7 +645,9 @@ impl NativeText {
                 &manifest.config, manifest.has_mtp_weights(), load_policy::bailing_kv_q8(),
             ),
         );
-        let (lane_base_bytes, lane_bytes_per_token) = if let Some((manifest, budget)) = inkling2.as_ref().zip(inkling2_budget) {
+        let (lane_base_bytes, lane_bytes_per_token) = if ernie55.is_some() {
+            load_policy::ernie55_lane_memory(ernie55_mtp)
+        } else if let Some((manifest, budget)) = inkling2.as_ref().zip(inkling2_budget) {
             load_policy::inkling2_lane_memory(manifest, budget.with_mtp)
                 .map_err(|err| Fault::new("invalid_config", &err.to_string()))?
         } else {
@@ -750,7 +770,20 @@ impl NativeText {
         );
         let streams = lanes.clamp(1, text_engine::MAX_BATCH);
         let deepseek41 = self.deepseek41_lane_memory.is_some();
-        let planned_wired = if checkpoint.inkling2 {
+        let planned_wired = if checkpoint.ernie55 {
+            let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
+            let with_dspark = matches!(policy.load, load_policy::ModelLoad::Mtp)
+                && load_policy::ernie55_mtp_enabled();
+            let wired = load_policy::plan_ernie55_wired(
+                with_dspark,
+                0,
+                streams,
+                limits,
+                wired_limit,
+            )
+            .map_err(|err| Fault::new("invalid_config", &err.to_string()))?;
+            Some(wired)
+        } else if checkpoint.inkling2 {
             let limits = vesperforge::bench_memory::wired_limits().ok_or_else(unavailable)?;
             let manifest = vesperforge::inkling2_loader::Inkling2Manifest::inspect(&self.checkpoint)
                 .map_err(|err| Fault::new("invalid_config", &err))?;
@@ -817,7 +850,16 @@ impl NativeText {
         let (loaded_tier, model) = (|| -> Result<(load_policy::ModelLoad, TextModel)> {
             let mut load = policy.load;
             loop {
-                let result = if checkpoint.inkling2 {
+                let result = if checkpoint.ernie55 {
+                    vesperforge::text::TextModel::load_ernie55_for_context_admitted(
+                        &self.checkpoint,
+                        streams,
+                        matches!(load, load_policy::ModelLoad::Mtp),
+                        0,
+                        wired_limit,
+                        false,
+                    )
+                } else if checkpoint.inkling2 {
                     vesperforge::text::TextModel::load_inkling2_for_context_admitted(
                         &self.checkpoint,
                         streams,
@@ -852,7 +894,11 @@ impl NativeText {
                 };
                 match result {
                     Ok(model) => return Ok((load, model)),
-                    Err(error) => match if deepseek41 || checkpoint.bailing || checkpoint.inkling2 {
+                    Err(error) => match if deepseek41
+                        || checkpoint.bailing
+                        || checkpoint.inkling2
+                        || checkpoint.ernie55
+                    {
                         None
                     } else {
                         load.degrade()
@@ -882,6 +928,7 @@ impl NativeText {
         let wired_resident = resident.saturating_sub(model.streamed_table_bytes());
         let actual_wired = if loaded_tier != policy.load
             && wired_limit.is_none()
+            && !checkpoint.ernie55
             && !checkpoint.inkling2
             && !checkpoint.bailing
             && !deepseek41
@@ -907,6 +954,14 @@ impl NativeText {
             let _ = arbiter.complete_unload_barrier(slot);
             return Err(Fault::new("invalid_config", "Bailing checkpoint changed during startup"));
         }
+        if checkpoint.ernie55 && (resident > self.checkpoint_bytes
+            || model.max_context() as u64 != self.model.max_position_embeddings
+            || model.vocab_size() != self.vocab_size)
+        {
+            drop(model);
+            let _ = arbiter.complete_unload_barrier(slot);
+            return Err(Fault::new("invalid_config", "ERNIE 5.5 checkpoint changed during startup"));
+        }
         if checkpoint.inkling2 && (resident > self.checkpoint_bytes
             || model.max_context() as u64 != self.model.max_position_embeddings
             || model.vocab_size() != self.vocab_size)
@@ -931,7 +986,7 @@ impl NativeText {
             return Err(Fault::new("invalid_config", "MLX rejected an allocator limit"));
         }
         // Snapshots name the weights by the files this model loaded, never by the paths.
-        if !checkpoint.bailing && !checkpoint.inkling2 {
+        if !checkpoint.bailing && !checkpoint.inkling2 && !checkpoint.ernie55 {
             if let Err(error) = model.fingerprint_source_weights(self.digest_cache.as_deref()) {
                 eprintln!("Checkpoint weights changed during startup: {error}");
                 drop(model);
@@ -1215,12 +1270,13 @@ fn render_dialect_prompt(
     history: &[HistoryItem],
     tools: Vec<dialect::ToolDef>,
     reasoning: &Value,
+    parallel_tool_calls: bool,
     codec: &dyn Codec,
 ) -> Result<dialect::PromptPlan> {
     let options = RenderOptions { tools, thinking: reasoning_enabled(reasoning), ..RenderOptions::default() };
     let effort = reasoning["effort"].as_str()
         .filter(|&effort| dialect.kind == DialectKind::Inkling2 || effort != "off");
-    dialect.assemble_with_effort(history, &options, effort, codec)
+    dialect.assemble_with_tool_mode(history, &options, effort, Some(parallel_tool_calls), codec)
         .map_err(|err| crate::text_api::invalid(&err.to_string()))
 }
 
@@ -1246,7 +1302,7 @@ impl TextEngineBackend for NativeText {
                     items.push(HistoryItem::Assistant(stored_turn_assistant(turn)?));
                 }
                 append_history_items(&request.input, &mut items)?;
-                let plan = render_dialect_prompt(dialect, &items, tools.clone(), &request.reasoning, &ChatCodec(&self.chat))?;
+                let plan = render_dialect_prompt(dialect, &items, tools.clone(), &request.reasoning, request.parallel_tool_calls, &ChatCodec(&self.chat))?;
                 (plan.ids, plan.starts_in_reasoning, plan.reasoning_prefix)
             } else {
                 if tools_enabled {
@@ -1357,8 +1413,11 @@ impl TextEngineBackend for NativeText {
                     size as usize,
                     width,
                 );
-                let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
-                    && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+                let mtp = !matches!(
+                    layout.kind(),
+                    vesperforge::precision::ModelKind::Inkling2
+                        | vesperforge::precision::ModelKind::Ernie55
+                ) && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
                 // A changed checkpoint is an error here, never a snapshot miss.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
                 let snapshots = layout
@@ -1469,8 +1528,11 @@ impl TextEngineBackend for NativeText {
             prepared.budget.max_tokens as usize,
             width,
         );
-        let mtp = layout.kind() != vesperforge::precision::ModelKind::Inkling2
-            && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
+        let mtp = !matches!(
+            layout.kind(),
+            vesperforge::precision::ModelKind::Inkling2
+                | vesperforge::precision::ModelKind::Ernie55
+        ) && text_engine::lane_mtp(layout.mtp_loaded(), plan, greedy);
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         let ids = &prepared.lane.open.prompt;
@@ -2483,7 +2545,7 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
         (json!(true), "0.9"),
         (json!({"effort": "high"}), "0.9"),
     ] {
-        let prompt = render_dialect_prompt(&dialect, &items, vec![], &reasoning, &codec).unwrap();
+        let prompt = render_dialect_prompt(&dialect, &items, vec![], &reasoning, true, &codec).unwrap();
         let text = codec.decode(&prompt.ids);
         assert!(text.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{reasoning}: {text}");
     }
@@ -3503,4 +3565,39 @@ mod gguf_tests {
         .expect("Q6_K output + F32->BF16 + skipped draft GGUF must be admitted at 220,000 B");
         drop(gguf_coord);
     }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/ernie55.rs"]
+mod ernie55_fixture;
+
+#[cfg(test)]
+#[test]
+fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
+    let directory = ernie55_fixture::Fixture::new();
+    ernie55_fixture::write_chat(directory.path());
+    ernie55_fixture::write_sparse_weights(directory.path());
+    let native = NativeText::load(TextModelConfig {
+        id: "ernie-fixture".into(),
+        checkpoint: directory.path().to_owned(),
+        lane_base_bytes: 1,
+        lane_bytes_per_token: 1,
+        lane_reserve_tokens: 16,
+        precision: PrecisionMode::Exact,
+        convert_target: None,
+        quant_cache_dir: None,
+    }).unwrap();
+    assert_eq!(native.models()[0].max_position_embeddings, 1_048_576);
+    assert_eq!(native.vocab_size, 201_216);
+    let with_dspark = load_policy::ernie55_mtp_enabled();
+    assert_eq!(native.minimum_resident_memory().wired, load_policy::ernie55_weight_bytes(with_dspark));
+    assert_eq!((native.lane_base_bytes, native.lane_bytes_per_token), load_policy::ernie55_lane_memory(with_dspark));
+    let dialect = native.dialect.as_ref().unwrap();
+    assert_eq!(dialect.kind, DialectKind::Ernie55);
+    let prompt = render_dialect_prompt(
+        dialect, &[HistoryItem::User("Test".into())], vec![], &json!({"effort":"low"}),
+        true, &ChatCodec(&native.chat),
+    ).unwrap();
+    assert!(prompt.starts_in_reasoning);
+    assert_eq!(prompt.reasoning_prefix, [vesperforge::ernie55_chat::Control::ThinkOpen as u32]);
 }

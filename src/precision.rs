@@ -189,6 +189,7 @@ pub enum ModelKind {
     DeepSeek41,
     Bailing,
     Inkling2,
+    Ernie55,
     Moss,
 }
 

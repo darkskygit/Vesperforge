@@ -893,7 +893,7 @@ impl<'m> ModelDevice<'m> {
 
 impl Device for ModelDevice<'_> {
     fn batch_mtp(&self) -> bool {
-        self.model.kind() != ModelKind::Bailing
+        !matches!(self.model.kind(), ModelKind::Bailing | ModelKind::Ernie55)
     }
 
     fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {

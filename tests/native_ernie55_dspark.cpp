@@ -1,0 +1,1122 @@
+// Build on Apple silicon with MLX_ROOT set.
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_dspark.cpp \
+//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_dspark
+
+#include "ernie55_dspark.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf::ernie55;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        throw std::runtime_error(msg);
+    }
+}
+
+template <typename Fn>
+void check_throws_logic(Fn&& fn, const char* msg) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    if (!threw) {
+        throw std::runtime_error(msg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Synthetic Builders
+// ---------------------------------------------------------------------------
+
+Array make_f32(const mx::Shape& shape, uint32_t seed, float amplitude = 0.5f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-amplitude, amplitude);
+    const size_t n = mx::zeros(shape).size();
+    std::vector<float> buf(n);
+    for (float& v : buf) {
+        v = dist(rng);
+    }
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array make_bf16(const mx::Shape& shape, uint32_t seed, float amplitude = 0.5f) {
+    return mx::astype(make_f32(shape, seed, amplitude), mx::bfloat16);
+}
+
+Array make_pos_bf16(const mx::Shape& shape, uint32_t seed, float base = 0.9f, float span = 0.2f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(base, base + span);
+    const size_t n = mx::zeros(shape).size();
+    std::vector<float> buf(n);
+    for (float& v : buf) {
+        v = dist(rng);
+    }
+    return mx::astype(Array(buf.data(), shape, mx::float32), mx::bfloat16);
+}
+
+LinearWeight make_dense_linear(int out_dim, int in_dim, uint32_t seed, float amp = 0.15f) {
+    return LinearWeight::make_dense(make_bf16({out_dim, in_dim}, seed, amp));
+}
+
+Mxfp4ExpertBank3D make_mxfp4_bank(int num_experts, int out_dim, int in_dim, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+    std::uniform_int_distribution<int> exp_dist(121, 124);  // 2^-6 .. 2^-3
+
+    const int packed_k = in_dim / kMxfp4ValsPerU32;
+    const int scale_k = in_dim / kMxfp4GroupSize;
+
+    std::vector<uint32_t> packed(static_cast<size_t>(num_experts) * out_dim * packed_k);
+    std::vector<uint8_t> scales(static_cast<size_t>(num_experts) * out_dim * scale_k);
+    for (auto& v : packed) {
+        v = u32_dist(rng);
+    }
+    for (auto& s : scales) {
+        s = static_cast<uint8_t>(exp_dist(rng));
+    }
+    Array p_arr(packed.data(), {num_experts, out_dim, packed_k}, mx::uint32);
+    Array s_arr(scales.data(), {num_experts, out_dim, scale_k}, mx::uint8);
+    return Mxfp4ExpertBank3D::make(p_arr, s_arr);
+}
+
+MhcWeights make_mhc_weights(const Ernie55Config& cfg, uint32_t seed) {
+    MhcWeights w;
+    w.mapping_proj = make_f32({cfg.mhc_flat_dim(), cfg.mhc_proj_dim()}, seed + 1, 0.12f);
+    float ap = 0.25f;
+    float aq = 0.20f;
+    float ar = 0.30f;
+    w.alpha_pre = Array(&ap, {1}, mx::float32);
+    w.alpha_post = Array(&aq, {1}, mx::float32);
+    w.alpha_res = Array(&ar, {1}, mx::float32);
+    w.bias = make_f32({cfg.mhc_proj_dim()}, seed + 2, 0.15f);
+    return w;
+}
+
+MhcContractWeights make_mhc_contract(const Ernie55Config& cfg, uint32_t seed) {
+    MhcContractWeights w;
+    w.hc_head_fn = make_f32({cfg.mhc_flat_dim(), cfg.hc_mult}, seed + 1, 0.12f);
+    w.hc_head_base = make_f32({cfg.hc_mult}, seed + 2, 0.15f);
+    float sc = 0.35f;
+    w.hc_head_scale = Array(&sc, {1}, mx::float32);
+    return w;
+}
+
+LatentMoeWeights make_latent_moe(const Ernie55Config& cfg, uint32_t seed) {
+    LatentMoeWeights w;
+    w.gate = make_dense_linear(cfg.n_routed_experts, cfg.hidden_size, seed + 1, 0.2f);
+    w.gate_1 = make_dense_linear(cfg.n_routed_experts, cfg.hidden_size, seed + 2, 0.2f);
+    w.e_score_correction_bias = make_f32({cfg.n_routed_experts}, seed + 3, 0.1f);
+    w.routed_scaling_factor_param = make_f32({cfg.n_routed_experts}, seed + 4, 0.5f);
+    w.fc1_latent_proj = make_dense_linear(cfg.moe_latent_size, cfg.hidden_size, seed + 5, 0.12f);
+    w.fc2_latent_proj = make_dense_linear(cfg.hidden_size, cfg.moe_latent_size, seed + 6, 0.12f);
+    w.latent_norm = make_pos_bf16({cfg.moe_latent_size}, seed + 7);
+    w.w1_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, seed + 8);
+    w.w2_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_latent_size, cfg.moe_intermediate_size, seed + 9);
+    w.w3_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, seed + 10);
+    w.shared_w1 = make_dense_linear(cfg.moe_intermediate_size, cfg.hidden_size, seed + 11, 0.1f);
+    w.shared_w2 = make_dense_linear(cfg.hidden_size, cfg.moe_intermediate_size, seed + 12, 0.1f);
+    w.shared_w3 = make_dense_linear(cfg.moe_intermediate_size, cfg.hidden_size, seed + 13, 0.1f);
+    return w;
+}
+
+Ernie55Config make_mini_dspark_config() {
+    Ernie55Config cfg;
+    cfg.vocab_size = 64;
+    cfg.hidden_size = 64;
+    cfg.num_hidden_layers = 4;
+    cfg.first_k_dense_replace = 1;
+    cfg.intermediate_size = 128;
+    cfg.max_position_embeddings = 1048576;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.compress_ratios = {128, 128, 128, -2};
+
+    cfg.num_attention_heads = 8;
+    cfg.num_key_value_heads = 1;
+    cfg.head_dim = 64;
+    cfg.v_head_dim = 64;
+    cfg.q_lora_rank = 32;
+    cfg.kv_lora_rank = 64;
+    cfg.qk_nope_head_dim = 32;
+    cfg.qk_rope_head_dim = 32;
+    cfg.sliding_window = 128;
+    cfg.o_groups = 4;
+    cfg.o_lora_rank = 32;
+    cfg.vha_rank = 4;
+    cfg.use_vha_attention = true;
+    cfg.use_gated_attn = true;
+    cfg.rope_interleave = true;
+    cfg.rope_theta = 8000000.0f;
+
+    cfg.hc_mult = 4;
+    cfg.hc_eps = 1e-6f;
+    cfg.hc_sinkhorn_iters = 20;
+
+    cfg.moe_latent_size = 32;
+    cfg.moe_intermediate_size = 32;
+    cfg.n_routed_experts = 8;
+    cfg.num_experts_per_tok = 2;
+
+    cfg.use_multimax = true;
+    cfg.dspark_num_stages = 3;
+    cfg.dspark_block_size = 7;
+    cfg.dspark_markov_rank = 16;
+    cfg.dspark_noise_token_id = 7;
+    cfg.dspark_target_layer_ids = {1, 2, 3};
+    cfg.validate();
+    return cfg;
+}
+
+struct SyntheticDsparkFixture {
+    Ernie55Config cfg;
+    Ernie55DsparkWeights dspark;
+    Array embed_tokens;
+    LinearWeight lm_head;
+    MultiMaxWeights multimax;
+
+    SyntheticDsparkFixture() : embed_tokens(Array(0.0f)) {}
+};
+
+SyntheticDsparkFixture make_fixture(uint32_t seed) {
+    SyntheticDsparkFixture f;
+    f.cfg = make_mini_dspark_config();
+    const auto& cfg = f.cfg;
+
+    f.embed_tokens = make_bf16({cfg.vocab_size, cfg.hidden_size}, seed + 100, 0.4f);
+    f.lm_head = make_dense_linear(cfg.vocab_size, cfg.hidden_size, seed + 101, 0.25f);
+
+    // Real ERNIE 5.5 MultiMax checkpoint constants.
+    const float r_vals[4] = {15.625f, 15.9375f, 8.75f, 0.3671875f};
+    const float t_vals[4] = {-0.1337890625f, 0.279296875f, -0.09765625f, -0.0301513671875f};
+    f.multimax.ranges = mx::astype(Array(r_vals, {4}, mx::float32), mx::bfloat16);
+    f.multimax.ts = mx::astype(Array(t_vals, {4}, mx::float32), mx::bfloat16);
+
+    const int cap_in = static_cast<int>(cfg.dspark_target_layer_ids.size()) * cfg.hidden_size;
+    f.dspark.feature_projection = make_dense_linear(cfg.hidden_size, cap_in, seed + 200, 0.12f);
+    f.dspark.feature_norm = make_pos_bf16({cfg.hidden_size}, seed + 201);
+
+    f.dspark.stages.resize(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const uint32_t sb = seed + 1000u * static_cast<uint32_t>(s + 1);
+        auto& st = f.dspark.stages[static_cast<size_t>(s)];
+        st.attn_mhc = make_mhc_weights(cfg, sb + 10);
+        st.input_layernorm = make_pos_bf16({cfg.hidden_size}, sb + 20);
+
+        auto& sa = st.attn;
+        sa.linear_q_down_proj = make_dense_linear(cfg.q_lora_rank, cfg.hidden_size, sb + 30, 0.15f);
+        sa.q_layernorm = make_pos_bf16({cfg.q_lora_rank}, sb + 31);
+        sa.linear_q_up_proj = make_dense_linear(
+            cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank, sb + 32, 0.15f);
+        sa.linear_kv_proj = make_dense_linear(cfg.head_dim, cfg.hidden_size, sb + 33, 0.15f);
+        sa.kv_layernorm = make_pos_bf16({cfg.head_dim}, sb + 34);
+        sa.attn_sink = make_f32({cfg.num_attention_heads}, sb + 35, 0.8f);
+        sa.vha_postmix_U = make_bf16({cfg.num_attention_heads, cfg.vha_rank}, sb + 36, 0.2f);
+        sa.vha_postmix_V = make_bf16({cfg.num_attention_heads, cfg.vha_rank}, sb + 37, 0.2f);
+        sa.linear_o_group_proj = GroupedLinearWeight::make_dense_grouped(
+            make_bf16({cfg.o_groups, cfg.o_lora_rank, cfg.hca_o_group_in_dim()}, sb + 38, 0.12f));
+        sa.gate_proj = make_dense_linear(
+            cfg.hca_o_group_total_out_dim(), cfg.q_lora_rank, sb + 39, 0.2f);
+        sa.o_proj = make_dense_linear(
+            cfg.hidden_size, cfg.hca_o_group_total_out_dim(), sb + 40, 0.12f);
+
+        st.mlp_mhc = make_mhc_weights(cfg, sb + 50);
+        st.post_attention_layernorm = make_pos_bf16({cfg.hidden_size}, sb + 60);
+        st.moe = make_latent_moe(cfg, sb + 70);
+    }
+
+    f.dspark.mhc_contract = make_mhc_contract(cfg, seed + 5000);
+    f.dspark.norm = make_pos_bf16({cfg.hidden_size}, seed + 5010);
+    f.dspark.markov_w1 = make_bf16({cfg.dspark_markov_rank, cfg.vocab_size}, seed + 5020, 0.35f);
+    f.dspark.markov_w2 = make_dense_linear(cfg.vocab_size, cfg.dspark_markov_rank, seed + 5030, 0.35f);
+    f.dspark.confidence_proj = make_dense_linear(
+        1, cfg.hidden_size + cfg.dspark_markov_rank, seed + 5040, 0.2f);
+    return f;
+}
+
+// ---------------------------------------------------------------------------
+// Host FP32 Reference Implementation
+// ---------------------------------------------------------------------------
+
+std::vector<float> to_host_f32(const Array& a) {
+    Array f = mx::contiguous(a.dtype() == mx::float32 ? a : mx::astype(a, mx::float32));
+    mx::eval(f);
+    const float* p = f.data<float>();
+    return std::vector<float>(p, p + f.size());
+}
+
+std::vector<uint16_t> to_host_bf16_bits(const Array& a) {
+    Array c = mx::contiguous(a.dtype() == mx::bfloat16 ? a : mx::astype(a, mx::bfloat16));
+    mx::eval(c);
+    std::vector<uint16_t> out(c.size());
+    std::memcpy(out.data(), c.data<uint16_t>(), out.size() * sizeof(uint16_t));
+    return out;
+}
+
+std::vector<float> host_linear(const std::vector<float>& x, int rows, int in_dim,
+                               const LinearWeight& w) {
+    auto wf = to_host_f32(w.weight);
+    const int out_dim = w.out_dim;
+    std::vector<float> y(static_cast<size_t>(rows) * out_dim, 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        for (int o = 0; o < out_dim; ++o) {
+            double acc = 0.0;
+            for (int k = 0; k < in_dim; ++k) {
+                acc += static_cast<double>(x[static_cast<size_t>(r) * in_dim + k]) *
+                       static_cast<double>(wf[static_cast<size_t>(o) * in_dim + k]);
+            }
+            y[static_cast<size_t>(r) * out_dim + o] = static_cast<float>(acc);
+        }
+    }
+    return y;
+}
+
+std::vector<float> host_rms_norm(const std::vector<float>& x, int rows, int dim,
+                                 const std::vector<float>* weight, float eps) {
+    std::vector<float> y(static_cast<size_t>(rows) * dim);
+    for (int r = 0; r < rows; ++r) {
+        double sq = 0.0;
+        for (int d = 0; d < dim; ++d) {
+            const double v = x[static_cast<size_t>(r) * dim + d];
+            sq += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(sq / static_cast<double>(dim) + static_cast<double>(eps));
+        for (int d = 0; d < dim; ++d) {
+            double v = static_cast<double>(x[static_cast<size_t>(r) * dim + d]) * inv;
+            if (weight != nullptr) {
+                v *= static_cast<double>((*weight)[static_cast<size_t>(d)]);
+            }
+            y[static_cast<size_t>(r) * dim + d] = static_cast<float>(v);
+        }
+    }
+    return y;
+}
+
+std::vector<float> host_plain_interleaved_rope(const std::vector<float>& x,
+                                               int seq, int heads, int dim,
+                                               int start_pos, int rope_offset, int rope_dim,
+                                               float theta, bool inverse) {
+    std::vector<float> out = x;
+    const int half = rope_dim / 2;
+    std::vector<double> inv_freqs(static_cast<size_t>(half));
+    for (int i = 0; i < half; ++i) {
+        inv_freqs[static_cast<size_t>(i)] =
+            1.0 / std::pow(static_cast<double>(theta),
+                           static_cast<double>(2 * i) / static_cast<double>(rope_dim));
+    }
+    for (int t = 0; t < seq; ++t) {
+        const double pos = static_cast<double>(start_pos + t);
+        for (int h = 0; h < heads; ++h) {
+            const size_t base = (static_cast<size_t>(t) * heads + h) * dim + rope_offset;
+            for (int i = 0; i < half; ++i) {
+                const double ang = pos * inv_freqs[static_cast<size_t>(i)];
+                const double c = std::cos(ang);
+                const double s = inverse ? -std::sin(ang) : std::sin(ang);
+                const double re = x[base + 2 * i];
+                const double im = x[base + 2 * i + 1];
+                out[base + 2 * i] = static_cast<float>(re * c - im * s);
+                out[base + 2 * i + 1] = static_cast<float>(re * s + im * c);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> host_vha_postmix(const std::vector<float>& o,
+                                    const std::vector<float>& u,
+                                    const std::vector<float>& v,
+                                    int seq, int heads, int dim, int rank) {
+    std::vector<float> out = o;
+    for (int t = 0; t < seq; ++t) {
+        for (int d = 0; d < dim; ++d) {
+            std::vector<double> dot_r(static_cast<size_t>(rank), 0.0);
+            for (int r = 0; r < rank; ++r) {
+                for (int h = 0; h < heads; ++h) {
+                    const double ov = o[(static_cast<size_t>(t) * heads + h) * dim + d];
+                    dot_r[static_cast<size_t>(r)] +=
+                        static_cast<double>(u[static_cast<size_t>(h) * rank + r]) * ov;
+                }
+            }
+            for (int h = 0; h < heads; ++h) {
+                double acc = o[(static_cast<size_t>(t) * heads + h) * dim + d];
+                for (int r = 0; r < rank; ++r) {
+                    acc += static_cast<double>(v[static_cast<size_t>(h) * rank + r]) *
+                           dot_r[static_cast<size_t>(r)];
+                }
+                out[(static_cast<size_t>(t) * heads + h) * dim + d] = static_cast<float>(acc);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> host_swa_block_attn(const std::vector<float>& q,
+                                       const std::vector<float>& kv_hist,
+                                       const std::vector<float>& kv_blk,
+                                       const std::vector<float>& sink,
+                                       int gamma, int heads, int dim, int hist_len) {
+    const int total_k = hist_len + gamma;
+    std::vector<float> kv_all;
+    kv_all.reserve(static_cast<size_t>(total_k) * dim);
+    kv_all.insert(kv_all.end(), kv_hist.begin(), kv_hist.end());
+    kv_all.insert(kv_all.end(), kv_blk.begin(), kv_blk.end());
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
+    std::vector<float> out(static_cast<size_t>(gamma) * heads * dim, 0.0f);
+    for (int h = 0; h < heads; ++h) {
+        for (int qi = 0; qi < gamma; ++qi) {
+            std::vector<double> sc(static_cast<size_t>(total_k));
+            double m = static_cast<double>(sink[static_cast<size_t>(h)]);
+            for (int ki = 0; ki < total_k; ++ki) {
+                double dot = 0.0;
+                for (int d = 0; d < dim; ++d) {
+                    dot += static_cast<double>(q[(static_cast<size_t>(qi) * heads + h) * dim + d]) *
+                           static_cast<double>(kv_all[static_cast<size_t>(ki) * dim + d]);
+                }
+                sc[static_cast<size_t>(ki)] = dot * scale;
+                m = std::max(m, sc[static_cast<size_t>(ki)]);
+            }
+            double denom = std::exp(static_cast<double>(sink[static_cast<size_t>(h)]) - m);
+            std::vector<double> w(static_cast<size_t>(total_k));
+            for (int ki = 0; ki < total_k; ++ki) {
+                w[static_cast<size_t>(ki)] = std::exp(sc[static_cast<size_t>(ki)] - m);
+                denom += w[static_cast<size_t>(ki)];
+            }
+            for (int d = 0; d < dim; ++d) {
+                double acc = 0.0;
+                for (int ki = 0; ki < total_k; ++ki) {
+                    acc += (w[static_cast<size_t>(ki)] / denom) *
+                           static_cast<double>(kv_all[static_cast<size_t>(ki) * dim + d]);
+                }
+                out[(static_cast<size_t>(qi) * heads + h) * dim + d] = static_cast<float>(acc);
+            }
+        }
+    }
+    return out;
+}
+
+float host_multimax_scalar(float l, const float r[4], const float t[4]) {
+    const float d0 = std::max(r[0] - l, 0.0f);
+    const float d1 = std::max(l - r[1], 0.0f);
+    const float d2 = std::max(r[2] - l, 0.0f);
+    const float d3 = std::max(l - r[3], 0.0f);
+    float y = l + t[0] * d0;
+    y += t[1] * d1;
+    y += t[2] * (d2 * d2);
+    y += t[3] * (d3 * d3);
+    return y;
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    check(a.size() == b.size(), "max_abs_diff: size mismatch");
+    float mx_d = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        mx_d = std::max(mx_d, std::abs(a[i] - b[i]));
+    }
+    return mx_d;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: 3-Stage SWA-128 + Bidirectional Draft Block vs Host FP32 Reference
+// ---------------------------------------------------------------------------
+
+void test_3stage_swa_bidirectional_parity() {
+    auto f = make_fixture(1001);
+    const auto& cfg = f.cfg;
+    const int gamma = cfg.dspark_block_size;
+    const int ctx_len = 140;  // exceeds sliding_window = 128
+
+    // Build 3 target layer 4-stream captures [140, 4, D].
+    std::vector<Array> layer_streams;
+    for (int k = 0; k < 3; ++k) {
+        layer_streams.push_back(
+            make_bf16({ctx_len, cfg.hc_mult, cfg.hidden_size}, 3000 + k * 17, 0.35f));
+    }
+    Array cap_cat = concat_target_captures(layer_streams, cfg);
+
+    Ernie55DsparkState state(cfg);
+    commit_context(cfg, f.dspark, state, cap_cat, 0, true);
+    check(state.committed_length() == ctx_len, "test1: committed length mismatch");
+
+    // Host FP32 reference for committed context KV across all 3 stages (last 128 rows).
+    const int win = cfg.sliding_window;
+    const int win_start = ctx_len - win;
+    auto cap_host_all = to_host_f32(cap_cat);
+    const int cap_dim = 3 * cfg.hidden_size;
+    std::vector<float> cap_tail(
+        cap_host_all.begin() + static_cast<size_t>(win_start) * cap_dim, cap_host_all.end());
+    auto feat_proj_h = host_linear(cap_tail, win, cap_dim, f.dspark.feature_projection);
+    auto feat_norm_w = to_host_f32(f.dspark.feature_norm);
+    auto feat_h = host_rms_norm(feat_proj_h, win, cfg.hidden_size, &feat_norm_w, cfg.rms_norm_eps);
+
+    std::vector<std::vector<float>> stage_hist_kv(static_cast<size_t>(cfg.dspark_num_stages));
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& sa = f.dspark.stages[static_cast<size_t>(s)].attn;
+        auto kv_p = host_linear(feat_h, win, cfg.hidden_size, sa.linear_kv_proj);
+        auto kv_nw = to_host_f32(sa.kv_layernorm);
+        auto kv_n = host_rms_norm(kv_p, win, cfg.head_dim, &kv_nw, cfg.rms_norm_eps);
+        stage_hist_kv[static_cast<size_t>(s)] = host_plain_interleaved_rope(
+            kv_n, win, 1, cfg.head_dim, win_start,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_theta, false);
+
+        auto gpu_hist = to_host_f32(state.stage_rings[static_cast<size_t>(s)]
+                                        .read_recent_chronological(cfg.sliding_window));
+        const float kv_err = max_abs_diff(gpu_hist, stage_hist_kv[static_cast<size_t>(s)]);
+        check(kv_err < 0.03f, "test1: committed context KV exceeds tolerance vs host FP32");
+    }
+
+    // Verify full 3-stage attention block parity by stepping through each stage's
+    // attention sub-branch (SWA-128 + bidirectional block + attn_sink + VHA + inv_rope)
+    // against host FP32 on the exact same inputs.
+    const uint32_t anchor = 13;
+    std::vector<int32_t> blk_ids(static_cast<size_t>(gamma), cfg.dspark_noise_token_id);
+    blk_ids[0] = static_cast<int32_t>(anchor);
+    Array x_gpu = mhc_expand_streams(
+        mx::take(f.embed_tokens, Array(blk_ids.data(), {gamma}, mx::int32), 0), cfg.hc_mult);
+
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& st = f.dspark.stages[static_cast<size_t>(s)];
+        const auto& sa = st.attn;
+
+        MhcMixes amix = mhc_compute_mixes(x_gpu, st.attn_mhc, cfg, true);
+        Array x_attn = mhc_pre_norm(x_gpu, amix.pre, st.input_layernorm, cfg.rms_norm_eps);
+
+        // GPU attention path.
+        Array qr = rms_norm(ernie55_linear(x_attn, sa.linear_q_down_proj, true, mx::bfloat16),
+                            sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+        Array q_heads = mx::reshape(
+            ernie55_linear(qr, sa.linear_q_up_proj, true, mx::bfloat16),
+            {gamma, cfg.num_attention_heads, cfg.head_dim});
+        Array q_norm = rms_norm(q_heads, std::nullopt, cfg.rms_norm_eps, mx::bfloat16);
+        Array q_rot = apply_partial_rope_range(
+            q_norm, plain_freqs, ctx_len, 1,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+
+        Array kv_blk = apply_partial_rope_range(
+            rms_norm(ernie55_linear(x_attn, sa.linear_kv_proj, true, mx::bfloat16),
+                     sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16),
+            plain_freqs, ctx_len, 1,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+        Array kv_hist = state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(win);
+
+        Array attn_bidir = dspark_swa_block_attention(
+            q_rot, kv_hist, kv_blk, sa.attn_sink, cfg.head_dim, false);
+        Array attn_causal = dspark_swa_block_attention(
+            q_rot, kv_hist, kv_blk, sa.attn_sink, cfg.head_dim, true);
+        Array o_vha = apply_vha_postmix(attn_bidir, sa.vha_postmix_U, sa.vha_postmix_V);
+        Array o_inv = apply_partial_rope_range(
+            o_vha, plain_freqs, ctx_len, 1,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
+
+        // Host FP32 attention path on same x_attn.
+        auto x_h = to_host_f32(x_attn);
+        auto q_nw = to_host_f32(sa.q_layernorm);
+        auto qr_h = host_rms_norm(
+            host_linear(x_h, gamma, cfg.hidden_size, sa.linear_q_down_proj),
+            gamma, cfg.q_lora_rank, &q_nw, cfg.rms_norm_eps);
+        auto q_up_h = host_linear(qr_h, gamma, cfg.q_lora_rank, sa.linear_q_up_proj);
+        auto q_norm_h = host_rms_norm(
+            q_up_h, gamma * cfg.num_attention_heads, cfg.head_dim, nullptr, cfg.rms_norm_eps);
+        auto q_rot_h = host_plain_interleaved_rope(
+            q_norm_h, gamma, cfg.num_attention_heads, cfg.head_dim, ctx_len,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_theta, false);
+
+        auto kv_nw = to_host_f32(sa.kv_layernorm);
+        auto kv_blk_h = host_plain_interleaved_rope(
+            host_rms_norm(host_linear(x_h, gamma, cfg.hidden_size, sa.linear_kv_proj),
+                          gamma, cfg.head_dim, &kv_nw, cfg.rms_norm_eps),
+            gamma, 1, cfg.head_dim, ctx_len,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_theta, false);
+
+        auto sink_h = to_host_f32(sa.attn_sink);
+        auto attn_h = host_swa_block_attn(
+            q_rot_h, stage_hist_kv[static_cast<size_t>(s)], kv_blk_h, sink_h,
+            gamma, cfg.num_attention_heads, cfg.head_dim, win);
+        auto u_h = to_host_f32(sa.vha_postmix_U);
+        auto v_h = to_host_f32(sa.vha_postmix_V);
+        auto vha_h = host_vha_postmix(
+            attn_h, u_h, v_h, gamma, cfg.num_attention_heads, cfg.head_dim, cfg.vha_rank);
+        auto inv_h = host_plain_interleaved_rope(
+            vha_h, gamma, cfg.num_attention_heads, cfg.head_dim, ctx_len,
+            cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_theta, true);
+
+        const float err = max_abs_diff(to_host_f32(o_inv), inv_h);
+        check(err < 0.04f, "test1: stage SWA+VHA+inv_rope output exceeds tolerance vs host FP32");
+
+        // Bidirectional block visibility must differ from causal mask on non-final positions.
+        const float bidir_vs_causal = max_abs_diff(to_host_f32(attn_bidir), to_host_f32(attn_causal));
+        check(bidir_vs_causal > 1e-3f, "test1: bidirectional attention did not attend to future block slots");
+
+        // Verify attn_sink sensitivity.
+        Array bumped_sink = mx::add(sa.attn_sink, Array(4.0f, mx::float32));
+        Array attn_sink_shifted = dspark_swa_block_attention(
+            q_rot, kv_hist, kv_blk, bumped_sink, cfg.head_dim, false);
+        check(max_abs_diff(to_host_f32(attn_bidir), to_host_f32(attn_sink_shifted)) > 1e-2f,
+              "test1: attn_sink had no effect");
+
+        // Advance x_gpu through rest of stage so all 3 stages are exercised on realistic states.
+        Array wo_a = grouped_wo_a_project(o_inv, sa.linear_o_group_proj, true, mx::bfloat16);
+        Array gate = mx::astype(
+            mx::sigmoid(ernie55_linear(qr, sa.gate_proj, true, mx::float32)), mx::bfloat16);
+        Array attn_proj = ernie55_linear(mx::multiply(wo_a, gate), sa.o_proj, true, mx::bfloat16);
+        x_gpu = mhc_post_combine(x_gpu, attn_proj, amix.post, amix.comb);
+
+        MhcMixes mmix = mhc_compute_mixes(x_gpu, st.mlp_mhc, cfg, true);
+        Array x_mlp = mhc_pre_norm(x_gpu, mmix.pre, st.post_attention_layernorm, cfg.rms_norm_eps);
+        Array mlp_out = latent_moe_forward(x_mlp, st.moe, cfg, true);
+        x_gpu = mhc_post_combine(x_gpu, mlp_out, mmix.post, mmix.comb);
+    }
+
+    // Also verify end-to-end propose_dspark_block differs between bidirectional and causal.
+    DsparkProposeOptions opt_bidir;
+    opt_bidir.return_step_logits = true;
+    auto prop_bidir = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, anchor, opt_bidir);
+
+    DsparkProposeOptions opt_causal = opt_bidir;
+    opt_causal.causal_block_for_test = true;
+    auto prop_causal = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, anchor, opt_causal);
+
+    check(prop_bidir.step_logits.has_value() && prop_causal.step_logits.has_value(),
+          "test1: missing step_logits");
+    check(max_abs_diff(to_host_f32(*prop_bidir.step_logits), to_host_f32(*prop_causal.step_logits)) > 1e-4f,
+          "test1: full 3-stage bidirectional and causal logits unexpectedly identical");
+
+    // Also verify gamma = 1 and empty-context (hist_len = 0) edge cases.
+    {
+        Ernie55DsparkState empty_state(cfg);
+        DsparkProposeOptions opt_g1;
+        opt_g1.gamma = 1;
+        opt_g1.return_step_logits = true;
+        auto p_empty = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, empty_state, anchor, opt_g1);
+        check(p_empty.draft_tokens.size() == 1 && p_empty.confidence_probs.size() == 1,
+              "test1: gamma=1 empty context proposal shape mismatch");
+        check(empty_state.committed_length() == 0, "test1: empty state mutated");
+    }
+
+    std::cout << "[PASS] test_3stage_swa_bidirectional_parity\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Markov Recursion + Post-Add MultiMax + Confidence Head vs Host FP32
+// ---------------------------------------------------------------------------
+
+void test_markov_multimax_confidence_parity() {
+    auto f = make_fixture(2002);
+    const auto& cfg = f.cfg;
+    const int gamma = cfg.dspark_block_size;
+
+    // Amplify lm_head and markov_w2 so raw logits span MultiMax breakpoints (0.37 .. 16).
+    f.lm_head = make_dense_linear(cfg.vocab_size, cfg.hidden_size, 9101, 2.5f);
+    f.dspark.markov_w2 = make_dense_linear(cfg.vocab_size, cfg.dspark_markov_rank, 9102, 2.5f);
+
+    Ernie55DsparkState state(cfg);
+    Array cap = make_bf16({20, 3 * cfg.hidden_size}, 2050, 0.35f);
+    commit_context(cfg, f.dspark, state, cap, 0, true);
+
+    const uint32_t anchor = 5;
+    DsparkProposeOptions opts;
+    opts.return_step_logits = true;
+    opts.eval_confidence = true;
+    auto prop = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, anchor, opts);
+    check(static_cast<int>(prop.draft_tokens.size()) == gamma, "test2: expected full gamma drafts");
+    check(prop.step_logits.has_value(), "test2: missing step_logits");
+
+    // Recompute backbone final x up to h_pre_norm and base_logits to isolate Markov + MultiMax + conf.
+    std::vector<int32_t> blk_ids(static_cast<size_t>(gamma), cfg.dspark_noise_token_id);
+    blk_ids[0] = static_cast<int32_t>(anchor);
+    Array x = mhc_expand_streams(
+        mx::take(f.embed_tokens, Array(blk_ids.data(), {gamma}, mx::int32), 0), cfg.hc_mult);
+    const Array plain_freqs = detail::plain_inv_freqs_gpu(cfg.qk_rope_head_dim, cfg.rope_theta);
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        const auto& st = f.dspark.stages[static_cast<size_t>(s)];
+        const auto& sa = st.attn;
+        MhcMixes amix = mhc_compute_mixes(x, st.attn_mhc, cfg, true);
+        Array x_attn = mhc_pre_norm(x, amix.pre, st.input_layernorm, cfg.rms_norm_eps);
+        Array qr = rms_norm(ernie55_linear(x_attn, sa.linear_q_down_proj, true, mx::bfloat16),
+                            sa.q_layernorm, cfg.rms_norm_eps, mx::bfloat16);
+        Array q_heads = mx::reshape(
+            ernie55_linear(qr, sa.linear_q_up_proj, true, mx::bfloat16),
+            {gamma, cfg.num_attention_heads, cfg.head_dim});
+        Array q_rot = apply_partial_rope_range(
+            rms_norm(q_heads, std::nullopt, cfg.rms_norm_eps, mx::bfloat16),
+            plain_freqs, 20, 1, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+        Array kv_blk = apply_partial_rope_range(
+            rms_norm(ernie55_linear(x_attn, sa.linear_kv_proj, true, mx::bfloat16),
+                     sa.kv_layernorm, cfg.rms_norm_eps, mx::bfloat16),
+            plain_freqs, 20, 1, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+        Array kv_hist = state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(cfg.sliding_window);
+        Array attn_out = dspark_swa_block_attention(q_rot, kv_hist, kv_blk, sa.attn_sink, cfg.head_dim, false);
+        Array o_inv = apply_partial_rope_range(
+            apply_vha_postmix(attn_out, sa.vha_postmix_U, sa.vha_postmix_V),
+            plain_freqs, 20, 1, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
+        Array wo_a = grouped_wo_a_project(o_inv, sa.linear_o_group_proj, true, mx::bfloat16);
+        Array gate = mx::astype(
+            mx::sigmoid(ernie55_linear(qr, sa.gate_proj, true, mx::float32)), mx::bfloat16);
+        Array attn_proj = ernie55_linear(mx::multiply(wo_a, gate), sa.o_proj, true, mx::bfloat16);
+        x = mhc_post_combine(x, attn_proj, amix.post, amix.comb);
+        MhcMixes mmix = mhc_compute_mixes(x, st.mlp_mhc, cfg, true);
+        Array x_mlp = mhc_pre_norm(x, mmix.pre, st.post_attention_layernorm, cfg.rms_norm_eps);
+        x = mhc_post_combine(x, latent_moe_forward(x_mlp, st.moe, cfg, true), mmix.post, mmix.comb);
+    }
+
+    Array h_pre_norm = mhc_contract_collapse(x, f.dspark.mhc_contract, cfg, std::nullopt, true);
+    Array h_normed = mx::fast::rms_norm(h_pre_norm, f.dspark.norm, cfg.rms_norm_eps);
+    Array base_logits = ernie55_linear(h_normed, f.lm_head, true, mx::float32);
+
+    auto h_pre_h = to_host_f32(h_pre_norm);
+    auto base_h = to_host_f32(base_logits);
+    auto w1_h = to_host_f32(f.dspark.markov_w1);  // [rank, vocab]
+    auto w2_h = to_host_f32(f.dspark.markov_w2.weight);  // [vocab, rank]
+    auto conf_w_h = to_host_f32(f.dspark.confidence_proj.weight);  // [1, D + rank]
+    auto ranges_h = to_host_f32(f.multimax.ranges);
+    auto ts_h = to_host_f32(f.multimax.ts);
+
+    const float r_arr[4] = {ranges_h[0], ranges_h[1], ranges_h[2], ranges_h[3]};
+    const float t_arr[4] = {ts_h[0], ts_h[1], ts_h[2], ts_h[3]};
+
+    auto gpu_logits_h = to_host_f32(*prop.step_logits);
+    uint32_t prev = anchor;
+    float max_logit_err = 0.0f;
+    float max_pre_add_diff = 0.0f;
+    float max_conf_err = 0.0f;
+
+    for (int j = 0; j < gamma; ++j) {
+        std::vector<float> e_j(static_cast<size_t>(cfg.dspark_markov_rank));
+        for (int r = 0; r < cfg.dspark_markov_rank; ++r) {
+            e_j[static_cast<size_t>(r)] =
+                w1_h[static_cast<size_t>(r) * cfg.vocab_size + prev];
+        }
+
+        uint32_t best_id = 0;
+        float best_val = -std::numeric_limits<float>::infinity();
+        for (int v = 0; v < cfg.vocab_size; ++v) {
+            double bias = 0.0;
+            for (int r = 0; r < cfg.dspark_markov_rank; ++r) {
+                bias += static_cast<double>(w2_h[static_cast<size_t>(v) * cfg.dspark_markov_rank + r]) *
+                        static_cast<double>(e_j[static_cast<size_t>(r)]);
+            }
+            const float b_val = base_h[static_cast<size_t>(j) * cfg.vocab_size + v];
+            const float raw = b_val + static_cast<float>(bias);
+            const float post_mm = host_multimax_scalar(raw, r_arr, t_arr);
+            const float pre_mm = host_multimax_scalar(b_val, r_arr, t_arr) + static_cast<float>(bias);
+
+            const float gpu_v = gpu_logits_h[static_cast<size_t>(j) * cfg.vocab_size + v];
+            max_logit_err = std::max(max_logit_err, std::abs(gpu_v - post_mm));
+            max_pre_add_diff = std::max(max_pre_add_diff, std::abs(gpu_v - pre_mm));
+
+            if (post_mm > best_val) {
+                best_val = post_mm;
+                best_id = static_cast<uint32_t>(v);
+            }
+        }
+        check(prop.draft_tokens[static_cast<size_t>(j)] == best_id,
+              "test2: greedy Markov token mismatch vs host FP32");
+
+        // Confidence head: sigmoid(w_conf . concat(h_pre_norm[j], e_j)).
+        double clogit = 0.0;
+        for (int d = 0; d < cfg.hidden_size; ++d) {
+            clogit += static_cast<double>(conf_w_h[static_cast<size_t>(d)]) *
+                      static_cast<double>(h_pre_h[static_cast<size_t>(j) * cfg.hidden_size + d]);
+        }
+        for (int r = 0; r < cfg.dspark_markov_rank; ++r) {
+            clogit += static_cast<double>(conf_w_h[static_cast<size_t>(cfg.hidden_size + r)]) *
+                      static_cast<double>(e_j[static_cast<size_t>(r)]);
+        }
+        const float cprob = static_cast<float>(1.0 / (1.0 + std::exp(-clogit)));
+        max_conf_err = std::max(max_conf_err, std::abs(prop.confidence_probs[static_cast<size_t>(j)] - cprob));
+
+        prev = best_id;
+    }
+
+    check(max_logit_err < 1e-3f, "test2: post-add MultiMax logits exceed tolerance vs host FP32");
+    check(max_pre_add_diff > 1e-2f, "test2: MultiMax was not distinguishable from pre-add MultiMax");
+    check(max_conf_err < 1e-3f, "test2: confidence_head probs exceed tolerance vs host FP32");
+
+    // Verify optional confidence early-stop threshold truncates at first step below threshold.
+    const float min_prob = *std::min_element(prop.confidence_probs.begin(), prop.confidence_probs.end());
+    const float max_prob = *std::max_element(prop.confidence_probs.begin(), prop.confidence_probs.end());
+    if (max_prob > min_prob + 1e-4f) {
+        const float mid_thresh = 0.5f * (min_prob + max_prob);
+        int expected_keep = gamma;
+        for (int j = 0; j < gamma; ++j) {
+            if (prop.confidence_probs[static_cast<size_t>(j)] < mid_thresh) {
+                expected_keep = j;
+                break;
+            }
+        }
+        DsparkProposeOptions opts_t = opts;
+        opts_t.confidence_threshold = mid_thresh;
+        auto prop_t = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, anchor, opts_t);
+        check(static_cast<int>(prop_t.draft_tokens.size()) == expected_keep,
+              "test2: confidence_threshold truncation length mismatch");
+        check(prop_t.raw_block_size == gamma, "test2: raw_block_size changed under threshold");
+        for (int j = 0; j < expected_keep; ++j) {
+            check(prop_t.draft_tokens[static_cast<size_t>(j)] == prop.draft_tokens[static_cast<size_t>(j)],
+                  "test2: truncated prefix tokens mismatch");
+        }
+    }
+
+    std::cout << "[PASS] test_markov_multimax_confidence_parity\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Ring Isolation and 0-ULP Truncate / COW Restore Reversibility
+// ---------------------------------------------------------------------------
+
+void test_ring_isolation_and_rollback() {
+    auto f = make_fixture(3003);
+    const auto& cfg = f.cfg;
+
+    Ernie55DsparkState state(cfg, 16);
+    const int base_len = 135;  // crosses sliding_window = 128
+    Array cap_init = make_bf16({base_len, 3 * cfg.hidden_size}, 3100, 0.3f);
+    commit_context(cfg, f.dspark, state, cap_init, 0, true);
+    check(state.committed_length() == base_len, "test3: base length mismatch");
+
+    auto snapshot_rings = [&](const Ernie55DsparkState& st) {
+        std::vector<std::vector<uint16_t>> snaps;
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            snaps.push_back(to_host_bf16_bits(
+                st.stage_rings[static_cast<size_t>(s)].read_recent_chronological(cfg.sliding_window)));
+        }
+        return snaps;
+    };
+
+    const auto snap_base = snapshot_rings(state);
+
+    // Run greedy and sampled draft proposals: committed rings must stay 0-bit-diff identical.
+    DsparkProposeOptions opt_g;
+    opt_g.return_step_logits = true;
+    auto prop_base = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 11, opt_g);
+
+    DsparkProposeOptions opt_s = opt_g;
+    opt_s.temperature = 0.75f;
+    opt_s.sample_seed = 777;
+    (void)propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 29, opt_s);
+
+    check(state.committed_length() == base_len, "test3: draft mutated committed length");
+    check(snapshot_rings(state) == snap_base, "test3: draft polluted committed context rings");
+
+    // Capture COW mark at 135, commit 10 rows (within slack=16), then zero-copy truncate back.
+    Ernie55DsparkMark mark_135 = state.capture_mark();
+    Array cap_extra10 = make_bf16({10, 3 * cfg.hidden_size}, 3200, 0.3f);
+    commit_context(cfg, f.dspark, state, cap_extra10, base_len, true);
+    check(state.committed_length() == base_len + 10, "test3: extra10 commit length mismatch");
+    check(snapshot_rings(state) != snap_base, "test3: ring did not change after commit");
+
+    state.truncate(base_len);
+    check(state.committed_length() == base_len, "test3: length mismatch after truncate");
+    check(snapshot_rings(state) == snap_base, "test3: truncate was not 0-ULP reversible");
+
+    auto prop_after_trunc = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 11, opt_g);
+    check(prop_after_trunc.draft_tokens == prop_base.draft_tokens,
+          "test3: draft tokens differed after truncate");
+    check(to_host_f32(*prop_after_trunc.step_logits) == to_host_f32(*prop_base.step_logits),
+          "test3: draft logits differed after truncate");
+
+    // Commit 40 rows (beyond slack=16): truncate must refuse and restore_mark must recover 0-ULP.
+    Array cap_extra40 = make_bf16({40, 3 * cfg.hidden_size}, 3300, 0.3f);
+    commit_context(cfg, f.dspark, state, cap_extra40, base_len, true);
+    check(state.committed_length() == base_len + 40, "test3: extra40 commit length mismatch");
+    check_throws_logic([&] { state.truncate(base_len); },
+                       "test3: truncate beyond slack should throw");
+
+    state.restore_mark(mark_135);
+    check(state.committed_length() == base_len, "test3: length mismatch after restore_mark");
+    check(snapshot_rings(state) == snap_base, "test3: restore_mark was not 0-ULP reversible");
+
+    auto prop_after_restore = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, state, 11, opt_g);
+    check(prop_after_restore.draft_tokens == prop_base.draft_tokens,
+          "test3: draft tokens differed after restore_mark");
+    check(to_host_f32(*prop_after_restore.step_logits) == to_host_f32(*prop_base.step_logits),
+          "test3: draft logits differed after restore_mark");
+
+    // Verify large single-shot commit (T = 200 > ring_size = 144) matches chunked commits 0-ULP.
+    {
+        const int long_t = 200;
+        Array cap_long = make_bf16({long_t, 3 * cfg.hidden_size}, 3400, 0.3f);
+        Ernie55DsparkState st_one(cfg, 16);
+        Ernie55DsparkState st_chunk(cfg, 16);
+        commit_context(cfg, f.dspark, st_one, cap_long, 0, true);
+        for (int off = 0; off < long_t; off += 50) {
+            Array sub = mx::slice(cap_long, {off, 0}, {off + 50, 3 * cfg.hidden_size});
+            commit_context(cfg, f.dspark, st_chunk, sub, off, true);
+        }
+        check(st_one.committed_length() == long_t && st_chunk.committed_length() == long_t,
+              "test3: long commit length mismatch");
+        check(snapshot_rings(st_one) == snapshot_rings(st_chunk),
+              "test3: T > ring_size single commit differed from chunked commits");
+    }
+
+    std::cout << "[PASS] test_ring_isolation_and_rollback\n";
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Greedy 0-Bit-Diff Verify Loop and Sampled Rejection/Bonus Verification
+// ---------------------------------------------------------------------------
+
+// Deterministic synthetic target oracle producing per-position logits and captures.
+struct SyntheticTargetOracle {
+    int vocab = 64;
+    int cap_dim = 192;
+
+    Array capture_row(int pos, uint32_t tok) const {
+        return make_bf16({1, cap_dim},
+                         700001u + static_cast<uint32_t>(pos) * 131u + tok * 17u, 0.3f);
+    }
+
+    Array captures_for(int start_pos, const std::vector<uint32_t>& toks) const {
+        std::vector<Array> rows;
+        rows.reserve(toks.size());
+        for (size_t i = 0; i < toks.size(); ++i) {
+            rows.push_back(capture_row(start_pos + static_cast<int>(i), toks[i]));
+        }
+        return rows.size() == 1 ? rows[0] : mx::concatenate(rows, 0);
+    }
+
+    // Build [N, vocab] logits whose argmax at row i is forced_argmax[i].
+    Array logits_with_argmax(const std::vector<uint32_t>& forced_argmax, uint32_t seed) const {
+        const int n = static_cast<int>(forced_argmax.size());
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-2.0f, 1.0f);
+        std::vector<float> buf(static_cast<size_t>(n) * vocab);
+        for (int i = 0; i < n; ++i) {
+            for (int v = 0; v < vocab; ++v) {
+                buf[static_cast<size_t>(i) * vocab + v] = dist(rng);
+            }
+            buf[static_cast<size_t>(i) * vocab + forced_argmax[static_cast<size_t>(i)]] = 8.0f;
+        }
+        return Array(buf.data(), {n, vocab}, mx::float32);
+    }
+};
+
+void test_greedy_and_sampled_verify() {
+    auto f = make_fixture(4004);
+    const auto& cfg = f.cfg;
+    SyntheticTargetOracle oracle{cfg.vocab_size, 3 * cfg.hidden_size};
+
+    // Start at pos 124 so the greedy loop crosses the 128-token SWA boundary.
+    const int init_len = 124;
+    std::vector<uint32_t> init_toks(static_cast<size_t>(init_len));
+    for (int i = 0; i < init_len; ++i) {
+        init_toks[static_cast<size_t>(i)] = static_cast<uint32_t>((i * 5 + 3) % cfg.vocab_size);
+    }
+    Array init_caps = oracle.captures_for(0, init_toks);
+
+    Ernie55DsparkState spec_state(cfg);
+    Ernie55DsparkState ref_state(cfg);
+    commit_context(cfg, f.dspark, spec_state, init_caps, 0, true);
+    commit_context(cfg, f.dspark, ref_state, init_caps, 0, true);
+
+    uint32_t anchor = 9;
+    std::vector<uint32_t> spec_emitted;
+    std::vector<uint32_t> ref_emitted;
+
+    // 4 greedy verify rounds: first reject (0), partial accept (3), full accept (7), partial (2).
+    const std::array<int, 4> target_accepts = {0, 3, cfg.dspark_block_size, 2};
+    for (size_t round = 0; round < target_accepts.size(); ++round) {
+        const int base_pos = spec_state.committed_length();
+        auto prop = propose_dspark_block(
+            cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, spec_state, anchor);
+        const int k = static_cast<int>(prop.draft_tokens.size());
+        check(k == cfg.dspark_block_size, "test4: expected full draft block");
+
+        const int want_acc = target_accepts[round];
+        std::vector<uint32_t> verify_inputs;
+        verify_inputs.reserve(static_cast<size_t>(k + 1));
+        verify_inputs.push_back(anchor);
+        verify_inputs.insert(verify_inputs.end(), prop.draft_tokens.begin(), prop.draft_tokens.end());
+
+        std::vector<uint32_t> target_argmax(static_cast<size_t>(k + 1));
+        for (int i = 0; i < k; ++i) {
+            if (i < want_acc) {
+                target_argmax[static_cast<size_t>(i)] = prop.draft_tokens[static_cast<size_t>(i)];
+            } else {
+                target_argmax[static_cast<size_t>(i)] =
+                    (prop.draft_tokens[static_cast<size_t>(i)] + 1u + static_cast<uint32_t>(round)) %
+                    static_cast<uint32_t>(cfg.vocab_size);
+            }
+        }
+        target_argmax[static_cast<size_t>(k)] =
+            static_cast<uint32_t>((anchor + 17u + round) % static_cast<uint32_t>(cfg.vocab_size));
+
+        Array target_logits = oracle.logits_with_argmax(target_argmax, 8000u + static_cast<uint32_t>(round));
+        Array verify_caps = oracle.captures_for(base_pos, verify_inputs);
+
+        auto vres = verify_dspark_greedy(prop.draft_tokens, target_logits, base_pos);
+        check(vres.accepted_drafts == want_acc, "test4: accepted_drafts mismatch");
+        check(vres.kept_verify_rows == want_acc + 1, "test4: kept_verify_rows mismatch");
+        check(vres.new_committed_len == base_pos + want_acc + 1, "test4: new_committed_len mismatch");
+        check(static_cast<int>(vres.emitted_tokens.size()) == want_acc + 1, "test4: emitted count mismatch");
+
+        // Zero-rerun commit of accepted prefix [anchor, accepted_0 .. accepted_{want_acc-1}].
+        commit_accepted_prefix(cfg, f.dspark, spec_state, verify_caps, base_pos, vres, true);
+        check(spec_state.committed_length() == vres.new_committed_len,
+              "test4: spec_state length mismatch after commit_accepted_prefix");
+
+        // Non-speculative ground-truth reference: step token by token.
+        uint32_t cur_tok = anchor;
+        for (int step = 0; step < vres.kept_verify_rows; ++step) {
+            Array one_cap = oracle.capture_row(base_pos + step, cur_tok);
+            commit_context(cfg, f.dspark, ref_state, one_cap, base_pos + step, true);
+            const uint32_t next_tok = target_argmax[static_cast<size_t>(step)];
+            ref_emitted.push_back(next_tok);
+            cur_tok = next_tok;
+        }
+        spec_emitted.insert(spec_emitted.end(),
+                            vres.emitted_tokens.begin(), vres.emitted_tokens.end());
+        anchor = vres.next_anchor;
+    }
+
+    // 0-bit-diff token sequence and 0-bit-diff committed rings across 128 boundary.
+    check(spec_emitted == ref_emitted, "test4: greedy speculative tokens differed from reference");
+    check(spec_state.committed_length() == ref_state.committed_length(),
+          "test4: committed length differed from reference");
+    check(spec_state.committed_length() > 128, "test4: did not cross 128 SWA boundary");
+    for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+        auto a_bits = to_host_bf16_bits(
+            spec_state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(cfg.sliding_window));
+        auto b_bits = to_host_bf16_bits(
+            ref_state.stage_rings[static_cast<size_t>(s)].read_recent_chronological(cfg.sliding_window));
+        check(a_bits == b_bits, "test4: speculative committed ring bits differed from token-by-token reference");
+    }
+
+    // Verify lowest-ID tie-breaking in greedy readout.
+    {
+        std::vector<float> tie_logits(static_cast<size_t>(2) * cfg.vocab_size, 0.0f);
+        tie_logits[4] = 5.0f;
+        tie_logits[12] = 5.0f;  // tie at row 0 -> lowest ID 4 must win
+        tie_logits[cfg.vocab_size + 2] = 3.0f;
+        tie_logits[cfg.vocab_size + 10] = 3.0f;  // tie at row 1 -> lowest ID 2 must win
+        Array tie_arr(tie_logits.data(), {2, cfg.vocab_size}, mx::float32);
+        auto tres = verify_dspark_greedy({4u}, tie_arr, 100);
+        check(tres.accepted_drafts == 1 && tres.emitted_tokens == std::vector<uint32_t>({4u, 2u}),
+              "test4: greedy lowest-ID tie-breaking failed");
+    }
+
+    // Sampled draft + verify deterministic replay and boundary checks.
+    DsparkProposeOptions sopt;
+    sopt.temperature = 0.8f;
+    sopt.sample_seed = 20261210ULL;
+    auto sp1 = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, spec_state, anchor, sopt);
+    auto sp2 = propose_dspark_block(
+        cfg, f.dspark, f.embed_tokens, f.lm_head, &f.multimax, spec_state, anchor, sopt);
+    check(sp1.draft_tokens == sp2.draft_tokens, "test4: sampled propose not deterministic for same seed");
+    check(sp1.step_logits.has_value(), "test4: sampled propose missing step_logits");
+
+    // Case A: identical distribution p == q must accept all K drafts and emit a bonus token.
+    {
+        Array bonus_row = make_f32({1, cfg.vocab_size}, 9901, 1.0f);
+        Array target_same = mx::concatenate({*sp1.step_logits, bonus_row}, 0);
+        auto sv1 = verify_dspark_sampled(
+            sp1.draft_tokens, *sp1.step_logits, target_same, 0.8f, 200, 12345ULL);
+        auto sv2 = verify_dspark_sampled(
+            sp1.draft_tokens, *sp1.step_logits, target_same, 0.8f, 200, 12345ULL);
+        check(sv1.accepted_drafts == cfg.dspark_block_size,
+              "test4: identical p==q must accept all K drafts");
+        check(sv1.kept_verify_rows == cfg.dspark_block_size + 1,
+              "test4: identical p==q kept_verify_rows mismatch");
+        check(sv1.emitted_tokens == sv2.emitted_tokens,
+              "test4: sampled verify not deterministic for same seed");
+    }
+
+    // Case B: disjoint support must reject draft 0 and emit the target support token.
+    {
+        const uint32_t forced_v = (sp1.draft_tokens[0] + 1u) % static_cast<uint32_t>(cfg.vocab_size);
+        std::vector<float> t_disjoint(
+            static_cast<size_t>(cfg.dspark_block_size + 1) * cfg.vocab_size, -40.0f);
+        for (int i = 0; i <= cfg.dspark_block_size; ++i) {
+            t_disjoint[static_cast<size_t>(i) * cfg.vocab_size + forced_v] = 20.0f;
+        }
+        Array t_arr(t_disjoint.data(), {cfg.dspark_block_size + 1, cfg.vocab_size}, mx::float32);
+        auto sv_rej = verify_dspark_sampled(
+            sp1.draft_tokens, *sp1.step_logits, t_arr, 1.0f, 200, 54321ULL);
+        check(sv_rej.accepted_drafts == 0, "test4: disjoint support must reject first draft");
+        check(sv_rej.kept_verify_rows == 1, "test4: disjoint support kept_verify_rows must be 1");
+        check(sv_rej.emitted_tokens.size() == 1 && sv_rej.emitted_tokens[0] == forced_v,
+              "test4: disjoint support residual correction emitted wrong token");
+    }
+
+    // Case C: Monte Carlo unbiasedness check (marginal of rejection+residual equals target p).
+    {
+        const float q_raw[4] = {1.2f, 0.4f, -0.5f, 0.1f};
+        const float p_raw[8] = {0.2f, 1.1f, 0.8f, -0.4f, 0.0f, 0.0f, 0.0f, 0.0f};
+        Array q_arr(q_raw, {1, 4}, mx::float32);
+        Array p_arr(p_raw, {2, 4}, mx::float32);
+        auto q_probs = detail::softmax_probs_f64(q_raw, 4, 1.0f);
+        auto p_probs = detail::softmax_probs_f64(p_raw, 4, 1.0f);
+
+        std::mt19937_64 draft_rng(11111ULL);
+        std::mt19937_64 ver_rng(22222ULL);
+        std::array<int, 4> counts = {0, 0, 0, 0};
+        constexpr int kTrials = 4000;
+        for (int t = 0; t < kTrials; ++t) {
+            uint32_t d_tok = detail::sample_categorical(q_probs, draft_rng);
+            auto r = verify_dspark_sampled({d_tok}, q_arr, p_arr, 1.0f, 0, ver_rng);
+            counts[r.emitted_tokens[0]]++;
+        }
+        for (int v = 0; v < 4; ++v) {
+            const double emp = static_cast<double>(counts[static_cast<size_t>(v)]) / kTrials;
+            check(std::abs(emp - p_probs[static_cast<size_t>(v)]) < 0.025,
+                  "test4: sampled rejection+residual marginal deviates from target distribution");
+        }
+    }
+
+    // Case D: K == 0 (empty draft list, e.g. early-stopped by confidence threshold).
+    {
+        Array one_row = oracle.logits_with_argmax({23u}, 9955);
+        auto gv0 = verify_dspark_greedy({}, one_row, 50);
+        check(gv0.accepted_drafts == 0 && gv0.kept_verify_rows == 1 &&
+              gv0.new_committed_len == 51 && gv0.emitted_tokens == std::vector<uint32_t>({23u}),
+              "test4: greedy K==0 verify failed");
+        Array empty_d = mx::zeros({0, cfg.vocab_size}, mx::float32);
+        auto sv0 = verify_dspark_sampled({}, empty_d, one_row, 0.8f, 50, 99ULL);
+        check(sv0.accepted_drafts == 0 && sv0.kept_verify_rows == 1 &&
+              sv0.new_committed_len == 51 && sv0.emitted_tokens.size() == 1,
+              "test4: sampled K==0 verify failed");
+    }
+
+    std::cout << "[PASS] test_greedy_and_sampled_verify\n";
+}
+
+}  // namespace
+
+int main() {
+    try {
+        test_3stage_swa_bidirectional_parity();
+        test_markov_multimax_confidence_parity();
+        test_ring_isolation_and_rollback();
+        test_greedy_and_sampled_verify();
+        std::cout << "ALL ERNIE 5.5 DSPARK TESTS PASSED\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        return 1;
+    }
+}

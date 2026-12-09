@@ -485,6 +485,7 @@ enum ChatTemplate {
     Qwen4,
     DeepSeek41,
     Inkling2,
+    Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer),
 }
 
 pub struct Chat {
@@ -529,7 +530,7 @@ impl Chat {
     pub fn template_source(&self) -> Option<&str> {
         match &self.template {
             ChatTemplate::Jinja(source, _) => Some(source),
-            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 | ChatTemplate::Inkling2 => None,
+            ChatTemplate::Qwen4 | ChatTemplate::DeepSeek41 | ChatTemplate::Inkling2 | ChatTemplate::Ernie55(_) => None,
         }
     }
 
@@ -548,7 +549,10 @@ impl Chat {
         let root_tokenizer = model.join("tokenizer.json");
         let ranks_path = model.join("tiktoken.model");
         let is_inkling2 = Inkling2Config::recognizes(&config);
-        let root_template = if is_inkling2 {
+        let is_ernie55 = vesperforge::ernie55_loader::Ernie55Config::recognizes(&config);
+        let root_template = if is_ernie55 {
+            Some(ChatTemplate::Ernie55(vesperforge::ernie55_chat::ErnieChatTokenizer::from_file(&root_tokenizer)?))
+        } else if is_inkling2 {
             Some(ChatTemplate::Inkling2)
         } else {
             load_template(&tokenizer_config_path, &tokenizer_config)?
@@ -594,6 +598,9 @@ impl Chat {
             &tokenizer,
         )?;
 
+        if is_ernie55 {
+            ControlIds::resolve(DialectKind::Ernie55, |token| tokenizer.token_to_id(token), &eos_token_ids)?;
+        }
         let inkling2_ordinary = match &tokenizer {
             ChatTokenizer::Hf(tokenizer) if is_inkling2 => {
                 let mut ordinary = tokenizer.clone();
@@ -658,6 +665,9 @@ impl Chat {
 
     /// Encode prompt payloads with the tokenizer's dedicated control IDs disabled for Inkling 2.
     pub fn encode_dialect_text(&self, text: &str) -> CliResult<Vec<u32>> {
+        if let ChatTemplate::Ernie55(tokenizer) = &self.template {
+            return Ok(tokenizer.encode_text(text)?);
+        }
         if let Some(tokenizer) = &self.inkling2_ordinary {
             return Ok(tokenizer.encode(text, false)?.get_ids().to_vec());
         }
@@ -694,6 +704,22 @@ impl Chat {
         reasoning_effort: Option<&str>,
     ) -> CliResult<(String, Vec<u32>)> {
         let (prompt, tokens) = match &self.template {
+            ChatTemplate::Ernie55(tokenizer) => {
+                if image_count != 0 {
+                    return Err("ERNIE 5.5 accepts text prompts only".into());
+                }
+                let kind = DialectKind::Ernie55;
+                let ids = ControlIds::resolve(kind, |token| self.tokenizer.token_to_id(token), &self.eos_token_ids)?;
+                let dialect = Dialect::new(kind, ids)?;
+                let mut history = Vec::new();
+                if let Some(text) = system {
+                    history.push(HistoryItem::System(text.into()));
+                }
+                history.push(HistoryItem::User(user.into()));
+                let options = RenderOptions { thinking: thinking != Some(false), ..Default::default() };
+                let rendered = dialect.render_ernie55(&history, &options, reasoning_effort, None)?;
+                (rendered.text(), tokenizer.encode(&rendered)?)
+            }
             ChatTemplate::Inkling2 => {
                 if image_count != 0 {
                     return Err("Inkling 2 accepts text prompts only".into());

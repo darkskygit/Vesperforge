@@ -70,6 +70,8 @@ pub enum DialectKind {
     Bailing,
     /// Inkling 2 message records with individual reasoning, text and tool content tags.
     Inkling2,
+    /// ERNIE 5.5 typed role, reasoning and tool records.
+    Ernie55,
 }
 
 impl DialectKind {
@@ -84,6 +86,7 @@ impl DialectKind {
             }
             "bailing_moe_v3_vl" | "bailing_hybrid" | "bailing_moe_v3" => Some(Self::Bailing),
             "inkling2_loop" | "inkling2_loop_text" => Some(Self::Inkling2),
+            "ernie5_5_moe" => Some(Self::Ernie55),
             _ => None,
         }
     }
@@ -170,6 +173,15 @@ impl ControlIds {
     ) -> Result<Self, DialectError> {
         let need = |token: &str| lookup(token).ok_or_else(|| error(format!("tokenizer lacks control token {token}")));
         let (think_open, think_close, tool_open, tool_close) = match kind {
+            DialectKind::Ernie55 => {
+                use crate::ernie55_chat::Control::*;
+                for control in crate::ernie55_chat::Control::ALL {
+                    if need(control.spelling())? != control as u32 {
+                        return Err(error(format!("wrong ID for {}", control.spelling())));
+                    }
+                }
+                (ThinkOpen as u32, ThinkClose as u32, CallOpen as u32, CallClose as u32)
+            }
             DialectKind::DeepSeek41 => (need("<think>")?, need("</think>")?, u32::MAX, u32::MAX),
             DialectKind::Inkling2 => {
                 let end = need("<|end_message|>")?;
@@ -247,6 +259,15 @@ impl ControlIds {
                 ids.arg_value_close = lookup("</arg_value>");
                 ids.turn_end = lookup("<|role_end|>").or_else(|| ids.stop.first().copied());
             }
+            DialectKind::Ernie55 => {
+                use crate::ernie55_chat::{Control, STOP_IDS};
+                ids.turn_start = Some(Control::Start as u32);
+                ids.turn_end = Some(Control::End as u32);
+                ids.prompt_prefix.push(Control::Mask as u32);
+                if !ids.stop.iter().copied().eq(STOP_IDS) {
+                    return Err(error("ERNIE 5.5 requires its mask and end-of-message stop IDs"));
+                }
+            }
             DialectKind::Inkling2 => {
                 let eos = need("<|content_model_end_sampling|>")?;
                 if eos != crate::inkling2_loader::EOS_TOKEN_ID {
@@ -302,6 +323,9 @@ impl ControlIds {
 /// renderer inserts every structural control token as an ID itself.
 pub trait Codec {
     fn encode_text(&self, text: &str) -> Vec<u32>;
+    fn try_encode_text(&self, text: &str) -> Result<Vec<u32>, String> {
+        Ok(self.encode_text(text))
+    }
     fn decode(&self, ids: &[u32]) -> String;
 }
 
@@ -653,6 +677,11 @@ impl Dialect {
                     return Err(error("DeepSeek41 dialect needs BOS, role, and turn-end control tokens"));
                 }
             }
+            DialectKind::Ernie55 => {
+                if !ids.stop.iter().copied().eq(crate::ernie55_chat::STOP_IDS) {
+                    return Err(error("ERNIE 5.5 requires its mask and end-of-message stop IDs"));
+                }
+            }
             DialectKind::Bailing => {
                 if ids.stop.is_empty() {
                     return Err(error("Bailing dialect needs at least one stop token"));
@@ -710,7 +739,7 @@ impl Dialect {
         match (policy, after_last_user) {
             (_, true) | (HistoryReasoning::Preserve, _) => ThinkingRetention::Keep,
             (HistoryReasoning::ClearBeforeLastUser, false) => match self.kind {
-                DialectKind::Glm53 | DialectKind::Bailing => ThinkingRetention::EmptyPair,
+                DialectKind::Glm53 | DialectKind::Bailing | DialectKind::Ernie55 => ThinkingRetention::EmptyPair,
                 DialectKind::Qwen4 | DialectKind::Qwen38 | DialectKind::DeepSeek41 | DialectKind::Inkling2 => ThinkingRetention::Drop,
             },
         }
@@ -791,6 +820,7 @@ impl Dialect {
                 Self::ctrl_or_text(out, Some(self.ids.tool_close), "</tool_call>");
                 out.text("\n");
             }
+            DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
             DialectKind::Inkling2 => {
                 self.role(out, "system");
                 out.text("tool_declare");
@@ -844,6 +874,12 @@ impl Dialect {
 
     /// Render one tool call in its canonical wire form (control IDs plus text).
     fn tool_call(&self, out: &mut Pieces<'_>, call: &ToolCallItem) -> Result<(), DialectError> {
+        if self.kind == DialectKind::Ernie55 {
+            out.ctrl(self.ids.tool_open);
+            crate::ernie55_chat::render_invocation(call, |text| out.text(text)).map_err(error)?;
+            out.ctrl(self.ids.tool_close);
+            return Ok(());
+        }
         if self.kind == DialectKind::DeepSeek41 {
             out.text("<｜DSML｜ calls>\n");
             self.dsml_invoke(out, call)?;
@@ -906,7 +942,7 @@ impl Dialect {
                     out.ctrl(self.ids.arg_value_close.expect("GLM ids"));
                 }
             }
-            DialectKind::DeepSeek41 | DialectKind::Bailing | DialectKind::Inkling2 => unreachable!(),
+            DialectKind::DeepSeek41 | DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55 => unreachable!(),
         }
         out.ctrl(self.ids.tool_close);
         Ok(())
@@ -956,6 +992,7 @@ impl Dialect {
                 };
                 out.ctrl(id.expect("Inkling 2 role token"));
             }
+            DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
             DialectKind::Bailing => {
                 let tag = match role {
                     "system" => "<role>SYSTEM</role>",
@@ -999,6 +1036,30 @@ impl Dialect {
         reasoning_effort: Option<&str>,
         codec: &dyn Codec,
     ) -> Result<PromptPlan, DialectError> {
+        self.assemble_with_tool_mode(history, options, reasoning_effort, None, codec)
+    }
+
+    pub fn assemble_with_tool_mode(
+        &self, history: &[HistoryItem], options: &RenderOptions, reasoning_effort: Option<&str>,
+        parallel_tool_calls: Option<bool>, codec: &dyn Codec,
+    ) -> Result<PromptPlan, DialectError> {
+        if self.kind == DialectKind::Ernie55 {
+            let rendered = self.render_ernie55(history, options, reasoning_effort, parallel_tool_calls)?;
+            use crate::ernie55_chat::Control;
+            let ids = rendered.encode_with(|text| codec.try_encode_text(text)).map_err(error)?;
+            let starts_in_reasoning = rendered.generation_prefix == [Control::ThinkOpen];
+            let reasoning_prefix = if starts_in_reasoning { vec![Control::ThinkOpen as u32] } else { vec![] };
+            let turn_start = ids.iter().rposition(|&id| id == Control::Start as u32)
+                .expect("ERNIE assistant header");
+            return Ok(PromptPlan {
+                ids,
+                starts_in_reasoning,
+                reasoning_prefix,
+                turn_start,
+                rendered_turns: history.iter().filter(|item| matches!(item, HistoryItem::Assistant(_))).count(),
+                ..PromptPlan::default()
+            });
+        }
         if self.kind == DialectKind::Inkling2 {
             return self.assemble_inkling2(history, options, reasoning_effort, codec);
         }
@@ -1179,6 +1240,35 @@ impl Dialect {
         Ok(plan)
     }
 
+    pub fn render_ernie55(
+        &self, history: &[HistoryItem], options: &RenderOptions, effort: Option<&str>, parallel_tool_calls: Option<bool>,
+    ) -> Result<crate::ernie55_chat::RenderedChat, DialectError> {
+        use crate::ernie55_chat::{RenderOptions, Thinking, render_chat};
+        let thinking = match (options.thinking, effort) {
+            (false, _) | (_, Some("none")) => Thinking::Off,
+            (_, Some("minimal" | "low")) => Thinking::Low,
+            (_, Some("medium")) => Thinking::Medium,
+            (_, None | Some("high" | "xhigh" | "max")) => Thinking::High,
+            (_, Some(effort)) => return Err(error(format!("invalid reasoning_effort: {effort}"))),
+        };
+        let tools: Vec<_> = options.tools.iter().map(|tool| serde_json::json!({
+            "type": "function", "function": tool.canonical,
+        })).collect();
+        let mut history = history.to_vec();
+        if options.history_reasoning == HistoryReasoning::ClearBeforeLastUser
+            && let Some(last_user) = history.iter().rposition(|item| matches!(item, HistoryItem::User(_)))
+        {
+            for item in &mut history[..last_user] {
+                if let HistoryItem::Assistant(turn) = item {
+                    turn.reasoning = Some(String::new());
+                }
+            }
+        }
+        render_chat(&history, &RenderOptions {
+            thinking, tools: &tools, parallel_tool_calls, ..Default::default()
+        }).map_err(error)
+    }
+
     fn assemble_inkling2(
         &self,
         history: &[HistoryItem],
@@ -1259,7 +1349,7 @@ impl Dialect {
     ) -> Result<bool, DialectError> {
         let reasoning = turn.reasoning.as_deref().unwrap_or("");
         let keep = retention == ThinkingRetention::Keep;
-        let replay = self.replayable(turn);
+        let replay = self.replay_matches(turn);
         let hash = reasoning_item_hash(reasoning);
         let mut recorded = turn.replay.iter().filter(|seg| seg.kind == ReplaySegKind::Reasoning).peekable();
         let reuse_reasoning = recorded.peek().is_some() && recorded.all(|seg| seg.item_hash == hash);
@@ -1346,6 +1436,7 @@ impl Dialect {
                 self.end_turn(out);
             }
             DialectKind::Inkling2 => unreachable!("Inkling 2 renders tool results in message order"),
+            DialectKind::Ernie55 => unreachable!("ERNIE 5.5 takes typed chat messages"),
         }
     }
 
@@ -1395,7 +1486,7 @@ impl Dialect {
             }
         }
         let kept = retention == ThinkingRetention::Keep && has_reasoning;
-        if self.replayable(turn) && !(self.kind == DialectKind::Qwen38 && !kept && has_reasoning) {
+        if self.replay_matches(turn) && !(self.kind == DialectKind::Qwen38 && !kept && has_reasoning) {
             for seg in &turn.replay {
                 match &seg.kind {
                     ReplaySegKind::Reasoning => {}
@@ -1482,7 +1573,7 @@ impl Dialect {
     }
 
     /// Every content and tool-call segment is structurally equal to the client's items.
-    fn replayable(&self, turn: &AssistantTurn) -> bool {
+    pub fn replay_matches(&self, turn: &AssistantTurn) -> bool {
         let mut calls = turn.tool_calls.iter();
         let mut saw_content = false;
         let content_hash = content_item_hash(&turn.content);

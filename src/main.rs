@@ -404,7 +404,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     }
 
     let checkpoint = gguf.as_ref().map_or_else(|| Checkpoint::probe(&model_path), Checkpoint::from_gguf);
-    let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2)
+    let wired = options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55)
         .map(|gib| glm_wired::Budget::for_checkpoint(gib, &model_path))
         .transpose()?;
     let chat = match &gguf {
@@ -437,11 +437,11 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
 
     // Under `auto`, GLM defaults to long indexed NAX prefill, a host-admitted wired budget and
     // a 2 GiB MLX cache; explicit flags and `--precision exact|fast` keep their meaning.
-    if (checkpoint.bailing || checkpoint.inkling2) && options.context_cache.is_some() {
+    if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.context_cache.is_some() {
         return Err("This checkpoint does not support disk snapshots".into());
     }
-    if checkpoint.inkling2 && options.mtp == MtpMode::Probe {
-        return Err("Inkling 2 DSpark does not support --mtp-probe".into());
+    if (checkpoint.inkling2 || checkpoint.ernie55) && options.mtp == MtpMode::Probe {
+        return Err("DSpark does not support --mtp-probe".into());
     }
     let policy = load_policy::resolve(
         &LoadPolicyInput {
@@ -489,6 +489,14 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
         vesperforge::text::TextModel::load_gguf_prompt_with_options(
             &model_path, checkpoint, &options.convert, sparse_nax, options.mtp != MtpMode::Off,
         )?
+    } else if checkpoint.ernie55 {
+        let requested = options.max_tokens.map_or(
+            Ok(prompt_tokens.saturating_add(1)), |limit| context_len(prompt_tokens, limit),
+        )?;
+        vesperforge::text::TextModel::load_ernie55_for_context(
+            &model_path, 1, !options.no_mtp && matches!(policy.load, load_policy::ModelLoad::Mtp),
+            requested, options.glm_wired_gib.map(|gib| gib << 30),
+        )?
     } else if checkpoint.inkling2 {
         let requested = options.max_tokens.map_or(
             Ok(prompt_tokens.saturating_add(1)),
@@ -510,7 +518,7 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     if let Some(routes) = model.flash_moe_routes()? {
         eprintln!("Flash MoE {routes}");
     }
-    let mtp = if checkpoint.inkling2 || (checkpoint.bailing && !load_policy::bailing_mtp_enabled()) {
+    let mtp = if checkpoint.inkling2 || checkpoint.ernie55 || (checkpoint.bailing && !load_policy::bailing_mtp_enabled()) {
         MtpMode::Off
     } else {
         options.mtp
@@ -565,14 +573,16 @@ fn run(options: Options, output: &mut impl Write) -> CliResult<()> {
     let mut generated = Vec::new();
     let mut stop_reason = "length";
     let mut stream = chat.tokenizer.decode_stream(true);
-    let mut parser = if checkpoint.inkling2 {
+    let mut parser = if checkpoint.inkling2 || checkpoint.ernie55 {
         use vesperforge::dialect::{ControlIds, Dialect, DialectKind};
         use vesperforge::stream_parser::{ParserConfig, StreamParser};
-        let kind = DialectKind::Inkling2;
+        let kind = if checkpoint.ernie55 { DialectKind::Ernie55 } else { DialectKind::Inkling2 };
         let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids())?;
+        let starts_in_reasoning = checkpoint.ernie55 && options.thinking;
+        let reasoning_prefix = if starts_in_reasoning { vec![ids.think_open] } else { vec![] };
         Some(StreamParser::new(ParserConfig {
-            dialect: Dialect::new(kind, ids)?, tools: vec![], starts_in_reasoning: false,
-            reasoning_prefix: vec![], parallel_tool_calls: false, tools_enabled: false,
+            dialect: Dialect::new(kind, ids)?, tools: vec![], starts_in_reasoning,
+            reasoning_prefix, parallel_tool_calls: false, tools_enabled: false,
             call_id_prefix: "call".into(),
         }))
     } else {

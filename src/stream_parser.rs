@@ -628,6 +628,7 @@ pub struct StreamParser {
     inkling2: Inkling2Frame,
     inkling2_stop: Option<u32>,
     inkling2_call_index: usize,
+    ernie55: Option<crate::ernie55_chat::Ernie55StreamParser<'static>>,
 }
 
 fn json_string(text: &str) -> String {
@@ -643,6 +644,15 @@ fn json_escaped(text: &str) -> String {
 impl StreamParser {
     pub fn new(cfg: ParserConfig) -> Self {
         let mode = if cfg.starts_in_reasoning { Mode::Reasoning } else { Mode::Content };
+        let ernie55 = (cfg.dialect.kind == DialectKind::Ernie55).then(|| {
+            use crate::ernie55_chat::{ArgumentMode, Control, Ernie55StreamParser};
+            let prefix: &[Control] = if cfg.starts_in_reasoning {
+                &[Control::ThinkOpen]
+            } else {
+                &[Control::ThinkOpen, Control::ThinkClose]
+            };
+            Ernie55StreamParser::new(prefix, ArgumentMode::Infer).expect("valid ERNIE generation prefix")
+        });
         let mut parser = Self {
             mode,
             text_utf8: Utf8Pending::default(),
@@ -670,6 +680,7 @@ impl StreamParser {
             inkling2: Inkling2Frame::Between,
             inkling2_stop: None,
             inkling2_call_index: 0,
+            ernie55,
             cfg,
         };
         if mode == Mode::Reasoning {
@@ -696,6 +707,9 @@ impl StreamParser {
     pub fn push(&mut self, id: u32, bytes: &[u8]) -> Step {
         if self.mode == Mode::Done {
             return Step::StopAfterFirstCall;
+        }
+        if self.ernie55.is_some() {
+            return self.ernie55_push(id, bytes);
         }
         if self.cfg.dialect.kind == DialectKind::DeepSeek41 {
             return self.dsml_push(id, bytes);
@@ -802,6 +816,22 @@ impl StreamParser {
             self.dsml_finish();
         } else if self.cfg.dialect.kind == DialectKind::Bailing {
             self.bailing_finish();
+        } else if let Some(parser) = self.ernie55.take() {
+            match parser.finish(true) {
+                Ok(completion) => {
+                    if let Some(tail) = completion.reasoning_content.strip_prefix(&self.reasoning).filter(|tail| !tail.is_empty()) {
+                        self.ernie55_text(tail.to_owned(), true);
+                    }
+                    if let Some(tail) = completion.content.strip_prefix(&self.content).filter(|tail| !tail.is_empty()) {
+                        self.ernie55_text(tail.to_owned(), false);
+                    }
+                    if !completion.unparsed_tool_text.is_empty() {
+                        self.errors.push("incomplete ERNIE 5.5 tool call block".into());
+                    }
+                }
+                Err(err) if self.errors.last() != Some(&err) => self.errors.push(err),
+                Err(_) => {}
+            }
         } else if self.cfg.dialect.kind == DialectKind::Inkling2 {
             self.inkling2_finish_frame();
         } else {
@@ -833,7 +863,7 @@ impl StreamParser {
         let content_hash = content_item_hash(&self.content);
         let mut replay = Vec::with_capacity(self.segs.len() + 1);
         for (kind, ids, call) in std::mem::take(&mut self.segs) {
-            if ids.is_empty() {
+            if ids.is_empty() && call.is_none() {
                 continue;
             }
             let seg = match kind {
@@ -880,6 +910,90 @@ impl StreamParser {
             replay,
             stop_reason,
             errors: self.errors.clone(),
+        }
+    }
+
+    fn ernie55_text(&mut self, text: String, reasoning: bool) {
+        let (body, item) = if reasoning {
+            (&mut self.reasoning, &mut self.reasoning_item)
+        } else {
+            (&mut self.content, &mut self.message_item)
+        };
+        let item_index = *item.get_or_insert_with(|| {
+            let index = self.next_item;
+            self.next_item += 1;
+            index
+        });
+        body.push_str(&text);
+        self.events.push(if reasoning {
+            SemanticEvent::ReasoningDelta { item_index, text }
+        } else {
+            SemanticEvent::OutputTextDelta { item_index, text }
+        });
+    }
+
+    fn ernie55_push(&mut self, id: u32, bytes: &[u8]) -> Step {
+        use crate::ernie55_chat::{ArgumentMode, Control, StreamEvent};
+        let arguments = ArgumentMode::Schema(&self.cfg.tools);
+        let events = self.ernie55.as_mut().expect("ERNIE parser").push_with_mode(id, bytes, arguments);
+        let events = match events {
+            Ok(events) => events,
+            Err(error) => {
+                if self.errors.last() != Some(&error) { self.errors.push(error); }
+                return Step::Continue;
+            }
+        };
+        if id == Control::ThinkOpen as u32 {
+            self.open_seg(SegBuilder::Reasoning);
+            self.mode = Mode::Reasoning;
+        } else if id == Control::CallOpen as u32 {
+            self.open_seg(SegBuilder::ToolCall);
+            self.mode = Mode::Call;
+        }
+        if !self.cfg.dialect.ids.stop.contains(&id) {
+            if self.mode == Mode::AfterCall {
+                self.loose.push(id);
+            } else {
+                self.record(id);
+            }
+        }
+        for event in events {
+            match event {
+                StreamEvent::Reasoning(text) => self.ernie55_text(text, true),
+                StreamEvent::Content(text) => self.ernie55_text(text, false),
+                StreamEvent::End => {}
+                StreamEvent::ToolCall(call) if self.cfg.tools_enabled
+                    && (self.cfg.parallel_tool_calls || self.calls.is_empty()) =>
+                {
+                    let item_index = self.next_item;
+                    self.next_item += 1;
+                    let call_id = format!("{}_{}", self.cfg.call_id_prefix, self.calls.len());
+                    let arguments_json = canonical_json(&Value::Object(call.arguments));
+                    let name = call.name;
+                    self.events.push(SemanticEvent::ToolCallAdded { item_index, call_id: call_id.clone(), name: name.clone() });
+                    self.events.push(SemanticEvent::ToolCallArgsDelta { item_index, call_id: call_id.clone(), delta: arguments_json.clone() });
+                    self.events.push(SemanticEvent::ToolCallDone { item_index, call_id: call_id.clone(), name: name.clone(), arguments_json: arguments_json.clone() });
+                    let item = ToolCallItem { call_id, name, arguments_json };
+                    match self.segs.last_mut() {
+                        Some((SegBuilder::ToolCall, _, slot @ None)) => *slot = Some(item.clone()),
+                        _ => self.segs.push((SegBuilder::ToolCall, Vec::new(), Some(item.clone()))),
+                    }
+                    self.calls.push(item);
+                }
+                StreamEvent::ToolCall(_) => {}
+            }
+        }
+        if id == Control::ThinkClose as u32 {
+            self.mode = Mode::Content;
+            self.open_seg(SegBuilder::Content);
+        } else if id == Control::CallClose as u32 {
+            self.mode = Mode::AfterCall;
+        }
+        if !self.cfg.parallel_tool_calls && !self.calls.is_empty() {
+            self.mode = Mode::Done;
+            Step::StopAfterFirstCall
+        } else {
+            Step::Continue
         }
     }
 

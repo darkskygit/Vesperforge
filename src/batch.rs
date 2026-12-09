@@ -306,6 +306,10 @@ impl Codec for ChatCodec<'_> {
         self.0.encode_dialect_text(text).unwrap_or_default()
     }
 
+    fn try_encode_text(&self, text: &str) -> std::result::Result<Vec<u32>, String> {
+        self.0.encode_dialect_text(text).map_err(|err| err.to_string())
+    }
+
     fn decode(&self, ids: &[u32]) -> String {
         self.0.tokenizer.decode(ids, false).unwrap_or_default()
     }
@@ -395,7 +399,7 @@ impl LaneCore {
             constraint.advance(id).map_err(|_| "grammar")?;
         }
         let Some(parser) = &mut self.parser else { return Ok(Step::Continue) };
-        if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2)) {
+        if self.parser_cfg.as_ref().is_some_and(|cfg| matches!(cfg.dialect.kind, DialectKind::Bailing | DialectKind::Inkling2 | DialectKind::Ernie55)) {
             return Ok(parser.push(id, &chat.tokenizer.raw_token_bytes(id).unwrap_or_default()));
         }
         let text = self.detok.step(chat, id).map_err(|_| "detokenize")?;
@@ -455,8 +459,8 @@ fn render_request_prompt(
     chat: &Chat, core: &TextCore, request: &Request, tools: &[dialect::ToolDef],
 ) -> Result<(Vec<u32>, Vec<u32>), &'static str> {
     let prompt = request.prompt.as_deref().ok_or("invalid_request")?;
-    let inkling2 = core.dialect.as_ref().is_some_and(|dialect| dialect.kind == DialectKind::Inkling2);
-    if tools.is_empty() && !inkling2 {
+    let typed_prompt = core.dialect.as_ref().is_some_and(|dialect| matches!(dialect.kind, DialectKind::Inkling2 | DialectKind::Ernie55));
+    if tools.is_empty() && !typed_prompt {
         let (_, ids) = chat.prompt(prompt, request.system.as_deref(), 0, request.thinking)
             .map_err(|_| "prompt_render")?;
         return Ok((ids, Vec::new()));
@@ -468,7 +472,7 @@ fn render_request_prompt(
     }
     history.push(HistoryItem::User(prompt.to_owned()));
     let options = RenderOptions { tools: tools.to_vec(), thinking: request.thinking, ..Default::default() };
-    let plan = dialect.assemble(&history, &options, &ChatCodec(chat)).map_err(|_| "prompt_render")?;
+    let plan = dialect.assemble_with_tool_mode(&history, &options, None, request.parallel_tool_calls, &ChatCodec(chat)).map_err(|_| "prompt_render")?;
     Ok((plan.ids, plan.reasoning_prefix))
 }
 
@@ -535,7 +539,7 @@ fn admit<'model>(
         .map_err(|_| "output_grammar")?;
     let special = !spec.is_greedy_unconstrained() || grammar.is_some();
     let stream = request.stream || core.stream_all;
-    let parser_cfg = (stream || !tools.is_empty() || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2))
+    let parser_cfg = (stream || !tools.is_empty() || matches!(model.kind(), precision::ModelKind::Bailing | precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55))
         .then(|| -> Result<ParserConfig, &'static str> {
             Ok(ParserConfig {
                 dialect: core.dialect.clone().ok_or("stream_unsupported")?,
@@ -571,7 +575,9 @@ fn admit<'model>(
     session.set_plan(plan).map_err(|_| "precision_plan")?;
     // An MTP verification whose row 0 is terminal commits only row 0 (the S1 frontier).
     session.set_stop_ids(&terminal);
-    if model.kind() != precision::ModelKind::Inkling2 && text_engine::lane_mtp(model.mtp_loaded(), plan, !special) {
+    if !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
+        && text_engine::lane_mtp(model.mtp_loaded(), plan, !special)
+    {
         session.enable_mtp().map_err(|_| "mtp")?;
     }
     session
@@ -1662,7 +1668,7 @@ fn sibling_converge(kind: precision::ModelKind, flash_mtp: bool, glm_mtp: bool) 
             prefill_tokens: GLM53_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
-        DeepSeek41 | Bailing | Inkling2 => Some(SiblingConverge {
+        DeepSeek41 | Bailing | Inkling2 | Ernie55 => Some(SiblingConverge {
             prefill_tokens: DEEPSEEK41_CONVERGE_PREFILL_TOKENS,
             drain_far_short_tails: true,
         }),
@@ -2001,7 +2007,7 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         }
         Ok(())
     };
-    let wired_budget = match options.glm_wired_gib.filter(|_| !checkpoint.inkling2) {
+    let wired_budget = match options.glm_wired_gib.filter(|_| !checkpoint.inkling2 && !checkpoint.ernie55) {
         Some(gib) => Some(glm_wired::Budget::for_checkpoint(gib, &path)?),
         None if !policy.wired_candidates_gib.is_empty() => {
             glm_wired::Budget::default_for_indexed_checkpoint(&path, policy.wired_candidates_gib)?
@@ -2018,8 +2024,8 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
     if checkpoint.deepseek41 {
         load_policy::configure_deepseek41_wired(&path, options.streams)?;
     }
-    let load = if (checkpoint.bailing || checkpoint.inkling2) && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
-    let mut model = if checkpoint.bailing || checkpoint.inkling2 {
+    let load = if (checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55) && options.no_mtp { load_policy::ModelLoad::Plain } else { policy.load };
+    let mut model = if checkpoint.bailing || checkpoint.inkling2 || checkpoint.ernie55 {
         // A seekable request file has a known horizon. A pipe stays live and can opt into YaRN.
         let max_requested = if matches!(input, Input::File(_)) {
             let core = TextCore::load(&path, gguf_config.as_ref(), &chat, 0, options.stream);
@@ -2033,7 +2039,10 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         };
         configure_cache(false)?;
         let mtp = matches!(load, load_policy::ModelLoad::Mtp);
-        if checkpoint.inkling2 {
+        if checkpoint.ernie55 {
+            TextModel::load_ernie55_for_context(&path, options.streams, mtp, max_requested,
+                options.glm_wired_gib.map(|gib| gib << 30))?
+        } else if checkpoint.inkling2 {
             TextModel::load_inkling2_for_context(&path, options.streams, mtp, max_requested,
                 options.glm_wired_gib.map(|gib| gib << 30))?
         } else {
@@ -2072,7 +2081,12 @@ pub fn run(options: Options, output: &mut dyn Write) -> CliResult<()> {
         rotation: Rotation::default(),
         retired: Retired::default(),
     };
-    let think = (chat.tokenizer.token_to_id("<think>"), chat.tokenizer.token_to_id("</think>"));
+    let think = if checkpoint.ernie55 {
+        let (open, close) = (vesperforge::ernie55_chat::Control::ThinkOpen, vesperforge::ernie55_chat::Control::ThinkClose);
+        (Some(open as u32), Some(close as u32))
+    } else {
+        (chat.tokenizer.token_to_id("<think>"), chat.tokenizer.token_to_id("</think>"))
+    };
     let mut pending = VecDeque::new();
     let batch_prefill = model.prefill_batch_enabled() && !observe_margins;
     let mut seen = HashSet::new();
@@ -2757,5 +2771,35 @@ mod tests {
         ).unwrap();
         assert!(!ids_with_tools.valid());
         assert!(serde_json::from_str::<Request>(r#"{"id":"d","prompt":"x","sampling":{"temp":1}}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/ernie55.rs"]
+mod ernie55_fixture;
+
+#[cfg(test)]
+#[test]
+fn ernie55_batch_prompt_keeps_tool_mode_and_reasoning_tokens() {
+    use vesperforge::ernie55_chat::Control;
+    let directory = ernie55_fixture::Fixture::new();
+    ernie55_fixture::write_chat(directory.path());
+    let chat = Chat::load(directory.path()).unwrap();
+    let core = TextCore::load(directory.path(), None, &chat, 201_216, false);
+    assert_eq!(core.dialect.as_ref().unwrap().kind, DialectKind::Ernie55);
+    for (thinking, parallel) in [(false, true), (true, false)] {
+        let request: Request = serde_json::from_value(json!({
+            "id": "request", "prompt":"<ernie:think>", "thinking":thinking,
+            "parallel_tool_calls":parallel, "tools":[{"type":"function","name":"read"}],
+        })).unwrap();
+        let tools = dialect::canonical_tools(&request.tools).unwrap();
+        let (ids, prefix) = render_request_prompt(&chat, &core, &request, &tools).unwrap();
+        let open = Control::ThinkOpen as u32;
+        let close = Control::ThinkClose as u32;
+        assert_eq!(ids.iter().filter(|&&id| id == open).count(), 1);
+        assert_eq!(ids.last(), Some(&(if thinking { open } else { close })));
+        assert_eq!(prefix, if thinking { vec![open] } else { vec![] });
+        let rendered = chat.tokenizer.decode(&ids, false).unwrap();
+        assert_eq!(rendered.contains("parallel_tool_calls=True"), parallel);
     }
 }

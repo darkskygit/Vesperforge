@@ -1,5 +1,6 @@
 #include "bailing_load.hpp"
 #include "inkling2.hpp"
+#include "ernie55.hpp"
 #include "deepseek41.hpp"
 #include "deepseek41_quant.hpp"
 #include "cohort_types.hpp"
@@ -126,6 +127,8 @@ struct Model {
     std::optional<bailing::BailingModel> bailing;
     std::optional<inkling2::Inkling2Model> inkling2;
     bool inkling2_finished = false;
+    std::optional<ernie55::Ernie55Model> ernie55;
+    bool ernie55_finished = false;
     bailing::LatentKvMode bailing_kv_mode = bailing::LatentKvMode::bf16;
     int bailing_shared_size = 0;
     bool bailing_finished = false;
@@ -238,6 +241,13 @@ struct Inkling2DsparkStats {
     uint64_t committed = 0;
 };
 
+struct Ernie55DsparkStats {
+    uint64_t steps = 0;
+    uint64_t draft_tokens = 0;
+    uint64_t accepted = 0;
+    uint64_t committed = 0;
+};
+
 struct DeepSeekDsparkStats {
     uint64_t steps = 0;
     uint64_t draft_tokens = 0;
@@ -336,6 +346,9 @@ struct Session {
     std::optional<bailing::BailingSession> bailing;
     std::optional<inkling2::Inkling2Session> inkling2;
     Inkling2DsparkStats inkling2_dspark_stats{};
+    std::optional<ernie55::Ernie55Session> ernie55;
+    Ernie55DsparkStats ernie55_dspark_stats{};
+    transaction::Stack<ernie55::Ernie55Mark> ernie55_savepoints;
     transaction::Stack<std::optional<bailing::BailingSession>> bailing_savepoints;
     std::optional<flash_mtp::CopyHistory> deepseek_copy;
     DeepSeekCopyStats deepseek_copy_stats{};
@@ -409,6 +422,14 @@ struct Session {
     void reset() {
         savepoints.clear();
         bailing_savepoints.clear();
+        ernie55_savepoints.clear();
+        if (model.ernie55) {
+            if (!model.ernie55_finished) throw std::invalid_argument("ERNIE 5.5 weights are incomplete");
+            if (ernie55) ernie55->reset();
+            else ernie55.emplace(*model.ernie55);
+            ernie55_dspark_stats = {};
+            return;
+        }
         if (model.inkling2) {
             if (!model.inkling2_finished) throw std::invalid_argument("Inkling 2 weights are incomplete");
             if (inkling2) {
@@ -478,6 +499,7 @@ struct Session {
     }
 
     uint64_t savepoint() {
+        if (ernie55) return ernie55_savepoints.push(ernie55->capture_mark());
         if (inkling2) return inkling2->savepoint();
         if (bailing) return bailing_savepoints.push(*bailing);
         if (deepseek) {
@@ -488,6 +510,10 @@ struct Session {
 
     // A rollback moves the trunk off the head's timeline: the head stops drafting.
     void rollback(uint64_t id) {
+        if (ernie55) {
+            ernie55->restore_mark(ernie55_savepoints.rollback_to(id));
+            return;
+        }
         if (inkling2) {
             inkling2->rollback(id);
             return;
@@ -526,6 +552,10 @@ struct Session {
     void restore_trunk(uint64_t id) { restore_trunk(savepoints.rollback_to(id)); }
 
     void commit(uint64_t id) {
+        if (ernie55) {
+            ernie55_savepoints.commit(id);
+            return;
+        }
         if (inkling2) {
             inkling2->commit(id);
             return;
@@ -1236,6 +1266,38 @@ void inkling2_forward(Session& state, std::span<const uint32_t> ids, const int32
     if (seed) *seed = read_scores(scores, logits);
 }
 
+void ernie55_validate(const Session& state, std::span<const uint32_t> tokens,
+                      const int32_t* positions, size_t stride) {
+    const auto& session = *state.ernie55;
+    const auto vocab = static_cast<uint32_t>(session.model.config.vocab_size);
+    const size_t position = session.position();
+    const size_t capacity = state.context_len > 0 ? state.context_len : state.model.max_context;
+    if (tokens.empty() || position > capacity || tokens.size() > capacity - position) {
+        throw std::invalid_argument("invalid ERNIE 5.5 input length");
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] >= vocab || (positions && positions[i * stride] != static_cast<int32_t>(position + i))) {
+            throw std::invalid_argument("invalid ERNIE 5.5 token or position");
+        }
+    }
+}
+
+void ernie55_forward(Session& state, std::span<const uint32_t> ids, const int32_t* positions,
+                     std::span<float> logits, uint32_t* seed, bool decoding) {
+    ernie55_validate(state, ids, positions, 3);
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || (decoding && ids.size() != 1)) {
+        throw std::invalid_argument("invalid ERNIE 5.5 decode length or precision plan");
+    }
+    std::vector<int32_t> tokens(ids.begin(), ids.end());
+    std::vector<ernie55::Ernie55Session*> sessions{&*state.ernie55};
+    const auto& model = *state.model.ernie55;
+    const auto scores = decoding
+        ? ernie55::forward_decode_batch(model, sessions, tokens, plan)
+        : ernie55::forward_prefill(model, *state.ernie55, tokens, plan);
+    if (seed) *seed = read_scores(scores, logits);
+}
+
 void bailing_validate(const Session& state, std::span<const uint32_t> tokens,
                       const int32_t* positions, size_t stride) {
     const auto& session = *state.bailing;
@@ -1279,6 +1341,11 @@ void forward(Session& session, std::span<const uint32_t> tokens, const int32_t* 
     if (model.inkling2) {
         if (!vision.empty()) throw std::invalid_argument("Inkling 2 sessions require text tokens");
         inkling2_forward(session, tokens, position_ids, logits, token_id, decoding);
+        return;
+    }
+    if (model.ernie55) {
+        if (!vision.empty()) throw std::invalid_argument("ERNIE 5.5 sessions require text tokens");
+        ernie55_forward(session, tokens, position_ids, logits, token_id, decoding);
         return;
     }
     if (model.bailing) {
@@ -1925,6 +1992,34 @@ void prefill_cohort(const Model& model, std::span<const VfCohortSegment> segment
         }
         return;
     }
+    if (model.ernie55) {
+        const auto plan = precision::current().effective();
+        if (plan != precision::exact || segments.size() > 4) {
+            throw std::invalid_argument("invalid ERNIE 5.5 prefill plan or width");
+        }
+        std::vector<ernie55::PrefillLane> lanes;
+        std::vector<std::vector<int32_t>> tokens;
+        tokens.reserve(segments.size());
+        for (const auto& segment : segments) {
+            auto* state = static_cast<Session*>(segment.session);
+            if (!state || &state->model != &model || std::any_of(lanes.begin(), lanes.end(),
+                [&](const auto& lane) { return lane.session == &*state->ernie55; })) {
+                throw std::invalid_argument("invalid ERNIE 5.5 prefill lane");
+            }
+            const std::span<const uint32_t> ids{segment.tokens, segment.rows};
+            ernie55_validate(*state, ids, segment.positions, 3);
+            tokens.emplace_back(ids.begin(), ids.end());
+            lanes.push_back({&*state->ernie55, tokens.back()});
+        }
+        const auto logits = ernie55::forward_prefill_cohort(*model.ernie55, lanes, plan);
+        for (size_t i = 0; i < seeds.size(); ++i) {
+            if (segments[i].flags & vf_cohort_emit_seed) {
+                seeds[i] = read_scores(mx::slice(logits, {static_cast<int>(i), 0},
+                    {static_cast<int>(i + 1), model.ernie55->config.vocab_size}), {});
+            }
+        }
+        return;
+    }
     if (model.bailing) {
         const auto plan = precision::current().effective();
         if ((plan & ~precision::c_bailing_prefill) != precision::exact || segments.size() > 4) {
@@ -2166,6 +2261,30 @@ void decode_inkling2_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t
     auto scores = inkling2::forward_decode_batch(*model.inkling2, sessions, {tokens.data(), lanes.size()}, plan);
     read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
                       model.inkling2->config.unpadded_vocab_size, "Inkling 2");
+}
+
+void decode_ernie55_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
+                          std::span<float> margins, const Model& model) {
+    const auto plan = precision::current().effective();
+    if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
+        throw std::invalid_argument("invalid ERNIE 5.5 decode plan or width");
+    }
+    std::vector<ernie55::Ernie55Session*> sessions;
+    std::array<int32_t, 4> tokens{};
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        const auto& lane = lanes[i];
+        auto* state = lane.session;
+        if (!state || &state->model != &model ||
+            std::find(sessions.begin(), sessions.end(), &*state->ernie55) != sessions.end()) {
+            throw std::invalid_argument("invalid ERNIE 5.5 decode lane");
+        }
+        ernie55_validate(*state, {&lane.token, 1}, &lane.position, 1);
+        sessions.push_back(&*state->ernie55);
+        tokens[i] = static_cast<int32_t>(lane.token);
+    }
+    auto scores = ernie55::forward_decode_batch(*model.ernie55, sessions, {tokens.data(), lanes.size()}, plan);
+    read_batch_scores(scores, next, margins, [](const auto&... out) { mx::eval(out...); },
+                      model.ernie55->config.vocab_size, "ERNIE 5.5");
 }
 
 void decode_bailing_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
@@ -4559,6 +4678,73 @@ int vf_text_evict_resident_tables(void* handle, uint64_t* evicted_bytes,
     });
 }
 
+extern "C" int vf_ernie55_model_new(int32_t max_context, bool with_dspark, void** output,
+                                    char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!output) throw std::invalid_argument("missing ERNIE 5.5 model output");
+        vf::mx::set_default_device(vf::mx::Device::gpu);
+        auto model = std::make_unique<vf::Model>(false, false);
+        vf::ernie55::Ernie55Config config;
+        config.max_position_embeddings = max_context;
+        model->max_context = max_context;
+        model->ernie55.emplace(std::move(config), with_dspark);
+        *output = model.release();
+    });
+}
+
+static vf::Model& ernie55_loading_model(void* handle) {
+    if (!handle) throw std::invalid_argument("missing ERNIE 5.5 model");
+    auto& model = *static_cast<vf::Model*>(handle);
+    if (!model.ernie55 || model.ernie55_finished) {
+        throw std::invalid_argument("ERNIE 5.5 model cannot accept more weights");
+    }
+    return model;
+}
+
+extern "C" int vf_ernie55_load_tensor(void* handle, const char* name,
+                                      const vf::bailing::TensorView* tensor,
+                                      char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!name || !tensor) throw std::invalid_argument("invalid ERNIE 5.5 tensor");
+        ernie55_loading_model(handle).ernie55->load_tensor(name, tensor->copy());
+    });
+}
+
+extern "C" int vf_ernie55_load_expert_bank(void* handle, int32_t layer, int32_t projection,
+                                           bool draft, uint32_t** packed, uint8_t** scales,
+                                           char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& model = *ernie55_loading_model(handle).ernie55;
+        const bool valid_layer = draft
+            ? (model.dspark && layer >= 0 && layer < static_cast<int>(model.dspark->stages.size()))
+            : model.config.is_moe_layer(layer);
+        if (!packed || !scales || !valid_layer || projection < 0 || projection > 2) {
+            throw std::invalid_argument("invalid ERNIE 5.5 expert bank");
+        }
+        const auto& cfg = model.config;
+        const int rows = projection == 1 ? cfg.moe_latent_size : cfg.moe_intermediate_size;
+        const int cols = projection == 1 ? cfg.moe_intermediate_size : cfg.moe_latent_size;
+        const size_t elements = static_cast<size_t>(cfg.n_routed_experts) * rows * cols;
+        constexpr int pack = vf::ernie55::kMxfp4ValsPerU32;
+        constexpr int group = vf::ernie55::kMxfp4GroupSize;
+        vf::mx::array weight(vf::mx::allocator::malloc(elements / pack * sizeof(uint32_t)),
+                             {cfg.n_routed_experts, rows, cols / pack}, vf::mx::uint32);
+        vf::mx::array scale(vf::mx::allocator::malloc(elements / group),
+                            {cfg.n_routed_experts, rows, cols / group}, vf::mx::uint8);
+        model.load_expert_bank(layer, projection, weight, scale, draft);
+        *packed = weight.data<uint32_t>();
+        *scales = scale.data<uint8_t>();
+    });
+}
+
+extern "C" int vf_ernie55_finish(void* handle, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        auto& model = ernie55_loading_model(handle);
+        model.ernie55->finish_weights();
+        model.ernie55_finished = true;
+    });
+}
+
 extern "C" int vf_inkling2_model_new(const vf::inkling2::NativeConfig* config,
                                      void** output, char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
@@ -4968,6 +5154,7 @@ extern "C" uint64_t vf_text_model_weight_bytes(const void* handle) noexcept {
     }
     const auto& model = *static_cast<const vf::Model*>(handle);
     if (model.inkling2) return model.inkling2->weight_bytes();
+    if (model.ernie55) return model.ernie55->weight_bytes();
     if (model.bailing) return model.bailing->weight_bytes();
     if (model.deepseek) {
         return model.deepseek->weight_bytes();
@@ -5219,6 +5406,7 @@ int vf_text_session_reset(void* handle, char* error, size_t capacity) noexcept {
 extern "C" uint64_t vf_text_session_cache_bytes(const void* handle) noexcept {
     if (!handle) return 0;
     const auto& session = *static_cast<const vf::Session*>(handle);
+    if (session.ernie55) return session.ernie55->state_bytes();
     return session.inkling2 ? session.inkling2->state_bytes() : 0;
 }
 
@@ -5535,6 +5723,8 @@ extern "C" int vf_text_decode_batch_p(const vf::DecodeLane* lanes, size_t count,
         const auto* model = vf::lane_model(lanes, count);
         if (model && model->inkling2) {
             vf::decode_inkling2_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
+        } else if (model && model->ernie55) {
+            vf::decode_ernie55_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
         } else if (model && model->bailing) {
             vf::decode_bailing_lanes({lanes, count}, {next, count}, {margins, margins ? count : 0}, *model);
         } else if (model && model->deepseek) {
@@ -5695,6 +5885,74 @@ extern "C" void vf_inkling2_dspark_stats(const void* handle, uint64_t* out) noex
     out[2] = stats.accepted;
     out[3] = stats.committed;
     out[5] = state.model.inkling2->mtp ? 1 : 0;
+}
+
+extern "C" bool vf_ernie55_dspark_ready(const void* handle) noexcept {
+    if (!handle) return false;
+    const auto& state = *static_cast<const vf::Session*>(handle);
+    return state.ernie55 && state.model.ernie55->dspark && state.ernie55->dspark_ready();
+}
+
+extern "C" int vf_ernie55_dspark_step(void* handle, uint32_t token, int32_t max_emit,
+                                      uint32_t plan, uint32_t* out, size_t* count,
+                                      char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!vf_ernie55_dspark_ready(handle) || max_emit < 1 || !out || !count || plan != vf::precision::exact) {
+            throw std::invalid_argument("invalid ERNIE 5.5 DSpark step");
+        }
+        auto& state = *static_cast<vf::Session*>(handle);
+        auto& session = *state.ernie55;
+        const auto& model = *state.model.ernie55;
+        vf::ernie55_validate(state, {&token, 1}, nullptr, 1);
+        const int capacity_rows = state.context_len > 0 ? state.context_len : model.config.max_position_embeddings;
+        const int draft_limit = std::min({model.config.dspark_block_size, max_emit - 1,
+            capacity_rows - session.position() - 1, vf::ernie55::kDefaultSwaSlack - 1, 7});
+        std::array<int32_t, 8> tokens{static_cast<int32_t>(token)};
+        size_t rows = 1;
+        if (draft_limit > 0) {
+            vf::ernie55::DsparkProposeOptions opts;
+            opts.gamma = draft_limit;
+            opts.exact_lanes = true;
+            opts.eval_confidence = false;
+            const auto draft = vf::ernie55::propose_dspark_block(
+                model.config, *model.dspark, model.embed_tokens, model.lm_head,
+                model.config.use_multimax ? &model.multimax : nullptr,
+                *session.dspark_state, token, opts);
+            for (const uint32_t next : draft.draft_tokens) {
+                if (rows > static_cast<size_t>(draft_limit) || state.stops(next)) break;
+                tokens[rows++] = static_cast<int32_t>(next);
+            }
+        }
+        auto& stats = state.ernie55_dspark_stats;
+        if (rows == 1) {
+            std::vector<vf::ernie55::Ernie55Session*> lanes{&session};
+            out[0] = vf::read_scores(vf::ernie55::forward_decode_batch(model, lanes, {tokens.data(), 1}, plan), {});
+            *count = 1;
+        } else {
+            const auto result = vf::ernie55::forward_dspark_verify(
+                model, session, {tokens.data(), rows}, plan, state.stop_ids);
+            for (size_t i = 0; i < result.emitted_tokens.size(); ++i) out[i] = result.emitted_tokens[i];
+            *count = result.emitted_tokens.size();
+            stats.accepted += static_cast<uint64_t>(result.accepted_drafts);
+        }
+        ++stats.steps;
+        stats.draft_tokens += rows - 1;
+        stats.committed += *count;
+    });
+}
+
+extern "C" void vf_ernie55_dspark_stats(const void* handle, uint64_t* out) noexcept {
+    if (!out) return;
+    std::fill_n(out, 6, uint64_t{0});
+    if (!handle) return;
+    const auto& state = *static_cast<const vf::Session*>(handle);
+    if (!state.ernie55) return;
+    const auto& stats = state.ernie55_dspark_stats;
+    out[0] = stats.steps;
+    out[1] = stats.draft_tokens;
+    out[2] = stats.accepted;
+    out[3] = stats.committed;
+    out[5] = state.model.ernie55->dspark ? 1 : 0;
 }
 
 extern "C" bool vf_dsv41_copy_ready(const void* session_handle) noexcept {
@@ -6341,6 +6599,12 @@ extern "C" int vf_text_mtp_enable(void* handle, char* error, size_t capacity) no
     return vf::call(error, capacity, [&] {
         auto& session = *static_cast<vf::Session*>(handle);
         const auto& model = session.model;
+        if (session.ernie55) {
+            if (!model.ernie55->dspark || session.ernie55->position() != 0) {
+                throw std::invalid_argument("enable ERNIE 5.5 DSpark before prefill with draft weights loaded");
+            }
+            return;
+        }
         if (session.inkling2) {
             if (!model.inkling2->mtp || session.inkling2->position() != 0) {
                 throw std::invalid_argument("enable Inkling 2 DSpark before prefill with draft weights loaded");
@@ -6693,7 +6957,7 @@ extern "C" int vf_text_session_snapshot_export(
             throw std::invalid_argument("invalid snapshot export arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        if (session.inkling2) throw std::invalid_argument("Inkling 2 sessions do not support disk snapshots");
+        if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
         const auto write = [&](bool is_anchor, uint64_t end, std::span<const uint8_t> record) {
             return sink(user, is_anchor ? 1u : 0u, end, record.data(), record.size());
@@ -6718,7 +6982,7 @@ extern "C" int vf_text_session_snapshot_import(
             throw std::invalid_argument("invalid snapshot import arguments");
         }
         auto& session = *static_cast<vf::Session*>(handle);
-        if (session.inkling2) throw std::invalid_argument("Inkling 2 sessions do not support disk snapshots");
+        if (session.inkling2 || session.ernie55) throw std::invalid_argument("This model does not support disk snapshots");
         if (session.bailing) throw std::invalid_argument("Bailing sessions do not support disk snapshots");
         std::vector<std::span<const uint8_t>> records;
         records.reserve(count);

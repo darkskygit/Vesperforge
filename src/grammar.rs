@@ -846,6 +846,10 @@ const DSML_PARAM_OPEN: &[u8] = b"<\xef\xbd\x9cDSML\xef\xbd\x9c parameter name=\"
 const DSML_PARAM_END: &[u8] = b"</\xef\xbd\x9cDSML\xef\xbd\x9c parameter>";
 const DSML_ATTR_STR_TRUE: &[u8] = b" string=\"true\">";
 const DSML_ATTR_STR_FALSE: &[u8] = b" string=\"false\">";
+const ERNIE_INVOKE_OPEN: &[u8] = b"<invoke name=\"";
+const ERNIE_INVOKE_END: &[u8] = b"</invoke>";
+const ERNIE_PARAM_OPEN: &[u8] = b"<parameter name=\"";
+const ERNIE_PARAM_END: &[u8] = b"</parameter>";
 const DSML_THINK_END: &[u8] = b"</think>";
 
 /// Automaton state; equal states share one cached mask.
@@ -873,6 +877,7 @@ pub enum GrammarState {
     GJson { tool: u16, seen: u64, stack: Vec<Frame> },
     GBetween { tool: u16, seen: u64 },
     DReason { pos: u8 },
+    ErnieInvokeStart { ws: u8 },
     DCallsHead { pos: u8 },
     DInvokeHead { pos: u8 },
     DName { buf: Vec<u8> },
@@ -964,8 +969,8 @@ impl Grammar {
                 if tools.is_empty() {
                     return Err(error("strict tool calling needs at least one tool"));
                 }
-                if dialect.kind == DialectKind::Inkling2 && tools.len() > u16::MAX as usize {
-                    return Err(error("too many Inkling 2 tools"));
+                if tools.len() > u16::MAX as usize {
+                    return Err(error("too many tools"));
                 }
                 let mut wire = Vec::new();
                 for tool in tools {
@@ -983,22 +988,23 @@ impl Grammar {
                     let mut mask = 0u64;
                     for (i, name) in names.iter().enumerate() {
                         let node = schemas.compile(&props[name.as_str()], true, 1)?;
-                        if dialect.kind == DialectKind::DeepSeek41
+                        if matches!(dialect.kind, DialectKind::DeepSeek41 | DialectKind::Ernie55)
                             && let Node::Str { enums: Some(enums), dsml } = &mut schemas.nodes[node as usize]
                         {
+                            let end = if dialect.kind == DialectKind::Ernie55 { ERNIE_PARAM_END } else { DSML_PARAM_END };
                             for escaped in enums {
                                 let mut quoted = vec![b'"'];
                                 quoted.extend(escaped.iter());
                                 quoted.push(b'"');
                                 let value = serde_json::from_slice::<String>(&quoted).expect("serialized string");
                                 let mut bytes = value.into_bytes();
-                                if !bytes.windows(DSML_PARAM_END.len()).any(|part| part == DSML_PARAM_END) {
-                                    bytes.extend_from_slice(DSML_PARAM_END);
+                                if !bytes.windows(end.len()).any(|part| part == end) {
+                                    bytes.extend_from_slice(end);
                                     dsml.push(bytes);
                                 }
                             }
                             if dsml.is_empty() {
-                                return Err(error(format!("parameter {name} has no representable DSML string values")));
+                                return Err(error(format!("parameter {name} has no representable string values")));
                             }
                             dsml.sort_unstable();
                         }
@@ -1067,6 +1073,7 @@ impl Grammar {
             DialectKind::Glm53 => GrammarState::GName { buf: Vec::new() },
             DialectKind::Bailing => GrammarState::BName { buf: Vec::new() },
             DialectKind::DeepSeek41 => GrammarState::DCallsHead { pos: 0 },
+            DialectKind::Ernie55 => GrammarState::ErnieInvokeStart { ws: 0 },
             DialectKind::Inkling2 => unreachable!("Inkling 2 tool name precedes its content token"),
             DialectKind::Qwen4 | DialectKind::Qwen38 => GrammarState::QHead { pos: 0 },
         }
@@ -1143,7 +1150,7 @@ impl Grammar {
                 Some(self.open_call())
             }
             GrammarState::After { .. }
-                if dialect.kind != DialectKind::DeepSeek41
+                if !matches!(dialect.kind, DialectKind::DeepSeek41 | DialectKind::Ernie55)
                     && id != u32::MAX
                     && id == ids.tool_open
                     && *parallel =>
@@ -1151,6 +1158,12 @@ impl Grammar {
                 Some(self.open_call())
             }
             GrammarState::After { .. } if is_stop => Some(GrammarState::Dead),
+            GrammarState::DInvokeNl | GrammarState::DAfterInvoke { .. }
+                if dialect.kind == DialectKind::Ernie55 && id == ids.tool_close
+                    && !matches!(state, GrammarState::DAfterInvoke { buf } if !buf.is_empty()) =>
+            {
+                Some(GrammarState::After { ws: 0 })
+            }
             GrammarState::AwaitClose if id == ids.tool_close => Some(GrammarState::After { ws: 0 }),
             GrammarState::GName { buf } => {
                 let tool = tools.iter().position(|t| t.name == *buf)? as u16;
@@ -1222,6 +1235,12 @@ impl Grammar {
     /// Transition on one byte of an ordinary token.
     pub fn step_byte(&self, state: &GrammarState, b: u8) -> Option<GrammarState> {
         use GrammarState as S;
+        let ernie = self.tool_mode.as_ref().is_some_and(|(dialect, _, _)| dialect.kind == DialectKind::Ernie55);
+        let (invoke_open, invoke_end, param_open, param_end) = if ernie {
+            (ERNIE_INVOKE_OPEN, ERNIE_INVOKE_END, ERNIE_PARAM_OPEN, ERNIE_PARAM_END)
+        } else {
+            (DSML_INVOKE_OPEN, DSML_INVOKE_END, DSML_PARAM_OPEN, DSML_PARAM_END)
+        };
         match state {
             S::Dead | S::Inkling2Start | S::Inkling2CallEnd | S::Inkling2After => None,
             S::Json { stack, trailing } => {
@@ -1409,6 +1428,13 @@ impl Grammar {
                     Fed::Replay | Fed::Reject => None,
                 }
             }
+            S::ErnieInvokeStart { ws: count } => {
+                if ws(b) && *count < MAX_WS {
+                    Some(S::ErnieInvokeStart { ws: count + 1 })
+                } else {
+                    self.step_byte(&S::DInvokeHead { pos: 0 }, b)
+                }
+            }
             S::DCallsHead { pos } => {
                 (DSML_CALLS_OPEN[*pos as usize] == b).then(|| {
                     if *pos as usize + 1 == DSML_CALLS_OPEN.len() {
@@ -1419,8 +1445,8 @@ impl Grammar {
                 })
             }
             S::DInvokeHead { pos } => {
-                (DSML_INVOKE_OPEN[*pos as usize] == b).then(|| {
-                    if *pos as usize + 1 == DSML_INVOKE_OPEN.len() {
+                (invoke_open[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == invoke_open.len() {
                         S::DName { buf: Vec::new() }
                     } else {
                         S::DInvokeHead { pos: pos + 1 }
@@ -1437,7 +1463,10 @@ impl Grammar {
                 next.push(b);
                 tools.iter().any(|t| t.name.starts_with(&next)).then_some(S::DName { buf: next })
             }
-            S::DNameClose { tool } => (b == b'>').then_some(S::DNameNl { tool: *tool }),
+            S::DNameClose { tool } => (b == b'>').then(|| {
+                if ernie { S::DTag { tool: *tool, seen: 0, buf: Vec::new(), allow_nl: true } }
+                else { S::DNameNl { tool: *tool } }
+            }),
             S::DNameNl { tool } => {
                 (b == b'\n').then(|| S::DTag { tool: *tool, seen: 0, buf: Vec::new(), allow_nl: true })
             }
@@ -1445,20 +1474,20 @@ impl Grammar {
                 let wire = &self.tools()[*tool as usize];
                 let can_param = wire.params.iter().enumerate().any(|(i, _)| seen >> i & 1 == 0);
                 let can_end = wire.required & !seen == 0;
-                if buf.is_empty() && *allow_nl && can_end && b == b'\n' {
+                if buf.is_empty() && *allow_nl && (ernie && ws(b) || can_end && b == b'\n') {
                     return Some(S::DTag { tool: *tool, seen: *seen, buf: Vec::new(), allow_nl: false });
                 }
                 let mut next = buf.clone();
                 next.push(b);
-                if can_param && DSML_PARAM_OPEN.starts_with(&next) {
-                    return Some(if next == DSML_PARAM_OPEN {
+                if can_param && param_open.starts_with(&next) {
+                    return Some(if next == param_open {
                         S::DKey { tool: *tool, seen: *seen, buf: Vec::new() }
                     } else {
                         S::DTag { tool: *tool, seen: *seen, buf: next, allow_nl: false }
                     });
                 }
-                if can_end && DSML_INVOKE_END.starts_with(&next) {
-                    return Some(if next == DSML_INVOKE_END {
+                if can_end && invoke_end.starts_with(&next) {
+                    return Some(if next == invoke_end {
                         S::DInvokeNl
                     } else {
                         S::DTag { tool: *tool, seen: *seen, buf: next, allow_nl: false }
@@ -1487,7 +1516,7 @@ impl Grammar {
             }
             S::DAttr { tool, seen, param, pos } => {
                 let (_, _, is_string) = self.tools()[*tool as usize].params[*param as usize];
-                let expected = if is_string { DSML_ATTR_STR_TRUE } else { DSML_ATTR_STR_FALSE };
+                let expected = if ernie { b">" } else if is_string { DSML_ATTR_STR_TRUE } else { DSML_ATTR_STR_FALSE };
                 (expected[*pos as usize] == b).then(|| {
                     if *pos as usize + 1 == expected.len() {
                         self.dsml_value_state(*tool, *seen, *param)
@@ -1498,8 +1527,8 @@ impl Grammar {
             }
             S::DStr { tool, seen, k, utf8 } => {
                 let k = *k as usize;
-                if *utf8 == 0 && DSML_PARAM_END[k] == b {
-                    return Some(if k + 1 == DSML_PARAM_END.len() {
+                if *utf8 == 0 && param_end[k] == b {
+                    return Some(if k + 1 == param_end.len() {
                         S::DParamNl { tool: *tool, seen: *seen }
                     } else {
                         S::DStr { tool: *tool, seen: *seen, k: k as u8 + 1, utf8: 0 }
@@ -1539,33 +1568,37 @@ impl Grammar {
                 }
             }
             S::DEnd { tool, seen, pos } => {
-                (DSML_PARAM_END[*pos as usize] == b).then(|| {
-                    if *pos as usize + 1 == DSML_PARAM_END.len() {
+                (param_end[*pos as usize] == b).then(|| {
+                    if *pos as usize + 1 == param_end.len() {
                         S::DParamNl { tool: *tool, seen: *seen }
                     } else {
                         S::DEnd { tool: *tool, seen: *seen, pos: pos + 1 }
                     }
                 })
             }
-            S::DParamNl { tool, seen } => (b == b'\n').then(|| S::DTag {
-                tool: *tool,
-                seen: *seen,
-                buf: Vec::new(),
-                allow_nl: false,
-            }),
-            S::DInvokeNl => (b == b'\n').then(|| S::DAfterInvoke { buf: Vec::new() }),
+            S::DParamNl { tool, seen } => {
+                let next = S::DTag { tool: *tool, seen: *seen, buf: Vec::new(), allow_nl: ernie };
+                if ernie { self.step_byte(&next, b) } else { (b == b'\n').then_some(next) }
+            }
+            S::DInvokeNl => {
+                let next = S::DAfterInvoke { buf: Vec::new() };
+                if ernie { self.step_byte(&next, b) } else { (b == b'\n').then_some(next) }
+            }
             S::DAfterInvoke { buf } => {
                 let parallel = self.tool_mode.as_ref().is_some_and(|(_, _, p)| *p);
+                if ernie && buf.is_empty() && ws(b) {
+                    return Some(S::DAfterInvoke { buf: Vec::new() });
+                }
                 let mut next = buf.clone();
                 next.push(b);
-                if parallel && DSML_INVOKE_OPEN.starts_with(&next) {
-                    return Some(if next == DSML_INVOKE_OPEN {
+                if parallel && invoke_open.starts_with(&next) {
+                    return Some(if next == invoke_open {
                         S::DName { buf: Vec::new() }
                     } else {
                         S::DAfterInvoke { buf: next }
                     });
                 }
-                if DSML_CALLS_END.starts_with(&next) {
+                if !ernie && DSML_CALLS_END.starts_with(&next) {
                     return Some(if next == DSML_CALLS_END {
                         S::After { ws: 0 }
                     } else {

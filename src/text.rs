@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "bailing_runtime.rs"]
 mod bailing_runtime;
+#[path = "ernie55_runtime.rs"]
+mod ernie55_runtime;
 #[path = "inkling2_runtime.rs"]
 mod inkling2_runtime;
 
@@ -400,6 +402,7 @@ fn mtp_batch_route(kind: ModelKind, lanes: &[MtpLaneFacts]) -> Result<(MtpBatchR
         ModelKind::DeepSeek41 => return Err(TextError::other("DeepSeek has no draft head".into())),
         ModelKind::Bailing => return Err(TextError::other("Bailing MTP needs a single lane".into())),
         ModelKind::Inkling2 => return Err(TextError::other("Inkling 2 uses DSpark copy steps".into())),
+        ModelKind::Ernie55 => return Err(TextError::other("ERNIE 5.5 uses DSpark copy steps".into())),
         ModelKind::Moss => return Err(TextError::other("MOSS has no text sessions".into())),
     };
     let positions = lanes.iter().map(|lane| match route {
@@ -739,6 +742,7 @@ impl TextModel {
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => (1, 4096, DEEPSEEK_PREFILL_CHUNK),
             ModelKind::Inkling2 => (1, 4096, 1024),
+            ModelKind::Ernie55 => (1, 1024, 1024),
             ModelKind::Bailing => {
                 let seg = if sessions.len() == 1 {
                     bailing_prefill_chunk(host_memory_bytes())
@@ -783,7 +787,7 @@ impl TextModel {
             layout
         } else if matches!(
             self.kind(),
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27 | ModelKind::Glm53 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55
         )
             && pending.len() >= 2
             && pending.iter().all(|p| matches!(p.schedule, PrefillChunks::Full(width) if width >= 1024))
@@ -1144,6 +1148,10 @@ impl TextModel {
             Some(checkpoint) => checkpoint.config()?,
             None => read_json(&path.join("config.json"))?,
         };
+        if crate::ernie55_loader::Ernie55Config::recognizes(&raw) {
+            before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
+            return Self::load_ernie55_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
+        }
         if crate::inkling2_loader::Inkling2Config::recognizes(&raw) {
             before_weights(false).map_err(|err| TextError::other(err.to_string()))?;
             return Self::load_inkling2_for_context(path, mode.streams(), mtp || auto_mtp.dense, 0, None);
@@ -2477,7 +2485,7 @@ impl TextModel {
         margins: Option<&mut [f32]>,
         health: Option<&mut [VfHealth]>,
     ) -> Result<Vec<u32>, TextError> {
-        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2) || self.is_glm())
+        if !(self.is_flash_next() || matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) || self.is_glm())
             || !(1..=4).contains(&lanes.len()) {
             return Err(TextError::other(
                 "batch decode needs one to four sessions of a supported model".into(),
@@ -2532,7 +2540,7 @@ impl TextModel {
                     schedule, crate::glm53::decode_async_interval(), plan.bits(), health, err, cap,
                 )
             } else {
-                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
+                let decode = if matches!(self.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55) { vf_text_decode_batch_p } else { vf_flash_decode_batch_p };
                 decode(inputs.as_ptr(), inputs.len(), output.as_mut_ptr(), margins, plan.bits(),
                        health, err, cap)
             }
@@ -2667,7 +2675,7 @@ impl TextModel {
             PrefillChunks::Full(engram.prefill_rows)
         } else if let Some(width) = self.glm_prefill_width {
             PrefillChunks::Full(width)
-        } else if self.kind == ModelKind::Inkling2 {
+        } else if matches!(self.kind, ModelKind::Inkling2 | ModelKind::Ernie55) {
             PrefillChunks::Full(1024)
         } else if self.kind == ModelKind::Bailing {
             PrefillChunks::Full(bailing_prefill_chunk(host_memory_bytes()))
@@ -3928,7 +3936,8 @@ impl TextSession<'_> {
 
     /// Whether the session has at least two context slots left for a two-row MTP verify.
     pub fn can_verify_mtp_pair(&self) -> bool {
-        self.model.kind != ModelKind::Inkling2 && self.context_len - self.consumed >= 2
+        !matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55)
+            && self.context_len - self.consumed >= 2
     }
 
     /// Propose the token that follows `token`, the next trunk input.
@@ -4066,6 +4075,7 @@ impl TextSession<'_> {
             match self.model.kind {
                 ModelKind::DeepSeek41 => vf_dsv41_copy_ready(self.native.as_ptr()),
                 ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_ready(self.native.as_ptr()),
+                ModelKind::Ernie55 => ernie55_runtime::vf_ernie55_dspark_ready(self.native.as_ptr()),
                 _ => false,
             }
         }
@@ -4089,6 +4099,7 @@ impl TextSession<'_> {
         let step = match self.model.kind {
             ModelKind::DeepSeek41 => vf_dsv41_copy_step,
             ModelKind::Inkling2 => inkling2_runtime::vf_inkling2_dspark_step,
+            ModelKind::Ernie55 => ernie55_runtime::vf_ernie55_dspark_step,
             _ => return Err(TextError::other("this model does not support copy or DSpark drafting".into())),
         };
         if !self.ready {
@@ -4098,7 +4109,7 @@ impl TextSession<'_> {
             return Err(TextError::other("copy step requires max_emit >= 1".into()));
         }
         self.check_ids(&[token], self.consumed)?;
-        let native_cap = if self.model.kind == ModelKind::Inkling2 { 8 } else { 6 };
+        let native_cap = if matches!(self.model.kind, ModelKind::Inkling2 | ModelKind::Ernie55) { 8 } else { 6 };
         let cap = max_emit.min(self.context_left()).min(native_cap);
         self.model.maybe_evict_resident_tables(false, self.consumed + cap)?;
         let mut tokens = [0u32; 8];
@@ -4139,10 +4150,16 @@ impl TextSession<'_> {
     pub fn dspark_stats(&self) -> DeepSeekDsparkStats {
         let mut out = [0u64; 6];
         unsafe {
-            if self.model.kind == ModelKind::Inkling2 {
-                inkling2_runtime::vf_inkling2_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
-            } else {
-                vf_dsv41_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+            match self.model.kind {
+                ModelKind::Inkling2 => {
+                    inkling2_runtime::vf_inkling2_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+                }
+                ModelKind::Ernie55 => {
+                    ernie55_runtime::vf_ernie55_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+                }
+                _ => {
+                    vf_dsv41_dspark_stats(self.native.as_ptr(), out.as_mut_ptr());
+                }
             }
         };
         DeepSeekDsparkStats {
@@ -4273,7 +4290,7 @@ impl TextSession<'_> {
                     plan, health, err, cap,
                 ),
                 ForwardMode::Decode
-                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2)
+                    if matches!(self.model.kind, ModelKind::Qwen27 | ModelKind::DeepSeek41 | ModelKind::Bailing | ModelKind::Inkling2 | ModelKind::Ernie55)
                         || (cfg!(feature = "flash-decode-eval") && self.model.is_flash_next()) =>
                 {
                     vf_text_decode_p(
@@ -4791,6 +4808,10 @@ pub fn safetensors_checkpoint_bytes(
     raw: &serde_json::Value,
     accepts: &dyn Fn(&str) -> bool,
 ) -> Result<u64, TextError> {
+    if crate::ernie55_loader::Ernie55Config::recognizes(raw) {
+        crate::ernie55_loader::Ernie55Manifest::inspect(path).map_err(|err| file_error(path, err))?;
+        return Ok(crate::load_policy::ernie55_weight_bytes(crate::load_policy::ernie55_mtp_enabled()));
+    }
     if crate::inkling2_loader::Inkling2Config::recognizes(raw) {
         let manifest = crate::inkling2_loader::Inkling2Manifest::inspect(path).map_err(|err| file_error(path, err))?;
         return manifest.memory_budget(0, 1, manifest.has_mtp() && crate::load_policy::inkling2_mtp_enabled(),

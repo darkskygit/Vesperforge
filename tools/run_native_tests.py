@@ -82,6 +82,8 @@ RUNS: dict[str, list[tuple[list[str], dict[str, str]]]] = {
     "native_inkling2": [([], {})],
     "native_inkling2_attn": [([], {})],
     "native_inkling2_fused": [([], {})],
+    "native_ernie55": [([], {})],
+    "native_ernie55_dspark": [([], {})],
 }
 
 # Suites whose default mode reads an external checkpoint or fixture, with what it needs.
@@ -149,8 +151,10 @@ def discover() -> list[Suite]:
         # A translation unit compiled into the test through #include must not link again.
         inlined = {p.name for p in included if p.parent == NATIVE.resolve()}
         sources = [s for s in dict.fromkeys(sources) if s not in inlined]
-        if "text.cpp" in inlined and "deepseek41.cpp" not in sources:
-            sources.append("deepseek41.cpp")
+        if "text.cpp" in inlined or "text.cpp" in sources:
+            for dependency in ("deepseek41.cpp", "bailing.cpp", "inkling2.cpp", "ernie55.cpp"):
+                if dependency not in sources and dependency not in inlined:
+                    sources.append(dependency)
         suites.append(Suite(
             name=name,
             path=path,

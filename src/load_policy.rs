@@ -70,6 +70,7 @@ pub struct Checkpoint {
     pub deepseek41: bool,
     pub bailing: bool,
     pub inkling2: bool,
+    pub ernie55: bool,
 }
 
 impl Checkpoint {
@@ -83,6 +84,9 @@ impl Checkpoint {
             serde_json::from_reader(BufReader::new(File::open(path.join(name)).ok()?)).ok()
         };
         let config = read("config.json").unwrap_or_default();
+        if crate::ernie55_loader::Ernie55Config::recognizes(&config) {
+            return Self { ernie55: true, ..Self::default() };
+        }
         if Inkling2Config::recognizes(&config) {
             return Self { inkling2: true, ..Self::default() };
         }
@@ -100,7 +104,7 @@ impl Checkpoint {
                 .iter()
                 .any(|name| index["weight_map"].get(*name).is_some_and(Value::is_string))
             });
-        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing, inkling2: false }
+        Self { glm, flash_next: model_type == Some("qwen4_exp"), glm_nextn, deepseek41, bailing, inkling2: false, ernie55: false }
     }
 
     pub fn from_gguf(checkpoint: &crate::gguf::Checkpoint) -> Self {
@@ -112,6 +116,7 @@ impl Checkpoint {
             deepseek41: false,
             bailing: false,
             inkling2: false,
+            ernie55: false,
         }
     }
 }
@@ -340,6 +345,18 @@ pub struct ResolvedLoadPolicy {
 }
 
 pub fn resolve(input: &LoadPolicyInput, checkpoint: &Checkpoint, env: &EnvKnobs) -> ResolvedLoadPolicy {
+    if checkpoint.ernie55 {
+        let mtp = !env.mtp_disabled() && !input.comparison;
+        return ResolvedLoadPolicy {
+            auto_mtp: mtp && !input.mtp,
+            flash_mtp: false,
+            glm_mtp: false,
+            glm_sparse_nax: false,
+            load: if mtp { ModelLoad::Mtp } else { ModelLoad::Plain },
+            wired_candidates_gib: &[],
+            cache_limit_bytes: Some(TEXT_CACHE_LIMIT_BYTES),
+        };
+    }
     if checkpoint.inkling2 {
         let mtp = !env.mtp_disabled() && !input.comparison;
         return ResolvedLoadPolicy {
@@ -788,6 +805,86 @@ pub(crate) fn configure_deepseek41_wired_manifest(
     }
 }
 
+/// Disable loading the ERNIE 5.5 DSpark head with `VESPERFORGE_MTP=0`.
+pub fn ernie55_mtp_enabled() -> bool {
+    std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
+}
+
+/// Account for the absorbed MLA matrices and optional DSpark weights.
+pub fn ernie55_weight_bytes(with_dspark: bool) -> u64 {
+    const ABSORBED_MLA: u64 = 6 * 28_672 * 512 * 3;
+    crate::ernie55_loader::estimate_memory_bytes(0, 0, with_dspark)
+        .expect("fixed ERNIE 5.5 weights")
+        + ABSORBED_MLA
+}
+
+/// Page-rounded state and incremental context cost for the serving governor.
+pub fn ernie55_lane_memory(with_dspark: bool) -> (u64, u64) {
+    const MLA_ROW: u64 = 6 * (512 + 64 + 128) * 2;
+    const HCA_PAGE: u64 = 37 * 1024 * 512 * 2;
+    const OVERWRITTEN_HCA: u64 = 37 * (144 * 512 * 2 + 2 * 128 * 512 * 2 * 4);
+    const DSPARK_RINGS: u64 = 3 * 144 * 512 * 2;
+    let draft_base = if with_dspark { 3 * DSPARK_RINGS } else { 0 };
+    (
+        4095 * MLA_ROW + HCA_PAGE + 3 * OVERWRITTEN_HCA + draft_base,
+        MLA_ROW + HCA_PAGE / (1024 * 128),
+    )
+}
+
+pub(crate) struct Ernie55Wired(Option<u64>);
+
+impl Ernie55Wired {
+    pub(crate) fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Ernie55Wired {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0 {
+            let mut ignored = 0;
+            unsafe { vf_text_wired_exchange(previous, &mut ignored) };
+        }
+    }
+}
+
+/// Compute the ERNIE 5.5 wired pool from one live headroom snapshot with no sleep or FFI write.
+pub fn plan_ernie55_wired(
+    with_dspark: bool,
+    requested: usize,
+    streams: usize,
+    limits: [u64; 4],
+    cap: Option<u64>,
+) -> Result<u64, TextError> {
+    let (base, per_token) = ernie55_lane_memory(with_dspark);
+    let floor = ernie55_weight_bytes(with_dspark)
+        .saturating_add(
+            base.saturating_add((requested as u64).saturating_mul(per_token))
+                .saturating_mul(streams as u64),
+        )
+        .saturating_add(4 * GIB);
+    let unavailable = || TextError::other("ERNIE 5.5 checkpoint exceeds available unified memory".into());
+    let wired = wired_limit_for_floor(floor, limits).ok_or_else(unavailable)?;
+    let wired = cap.map_or(wired, |cap| cap.min(wired));
+    if wired < floor {
+        return Err(unavailable());
+    }
+    Ok(wired)
+}
+
+pub(crate) fn configure_ernie55_wired(
+    with_dspark: bool, requested: usize, streams: usize, cap: Option<u64>,
+) -> Result<Ernie55Wired, TextError> {
+    let unavailable = || TextError::other("ERNIE 5.5 checkpoint exceeds available unified memory".into());
+    let limits = crate::bench_memory::wired_limits().ok_or_else(unavailable)?;
+    let wired = plan_ernie55_wired(with_dspark, requested, streams, limits, cap)?;
+    let mut previous = 0;
+    if !unsafe { vf_text_wired_exchange(wired, &mut previous) } {
+        return Err(TextError::other("MLX rejected the ERNIE 5.5 wired limit".into()));
+    }
+    Ok(Ernie55Wired(Some(previous)))
+}
+
 /// Disable loading the Inkling 2 DSpark head with `VESPERFORGE_MTP=0`.
 pub fn inkling2_mtp_enabled() -> bool {
     std::env::var_os("VESPERFORGE_MTP").is_none_or(|mode| mode != "0")
@@ -1079,10 +1176,10 @@ mod tests {
         assert_eq!(bailing_wired_bytes(floor, limits, Some(12 * gib)), None);
     }
 
-    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false };
-    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
-    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
-    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false };
+    const GLM: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: true, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const GLM_NO_NEXTN: Checkpoint = Checkpoint { glm: true, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const FLASH: Checkpoint = Checkpoint { glm: false, flash_next: true, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
+    const DENSE: Checkpoint = Checkpoint { glm: false, flash_next: false, glm_nextn: false, deepseek41: false, bailing: false, inkling2: false, ernie55: false };
 
     fn input(entry: Entry) -> LoadPolicyInput {
         LoadPolicyInput { entry, precision: PrecisionMode::Auto, mtp: false, glm_sparse_nax: false, comparison: false }

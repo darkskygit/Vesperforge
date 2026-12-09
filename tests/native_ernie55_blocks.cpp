@@ -1,0 +1,737 @@
+// Build on Apple silicon with MLX_ROOT set.
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//   -isystem "$MLX_ROOT/include/metal_cpp" tests/native_ernie55_blocks.cpp \
+//   -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc -o /tmp/native_ernie55_blocks
+
+#include "ernie55_blocks.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf::ernie55;
+
+void check(bool cond, const char* msg) {
+    if (!cond) {
+        throw std::runtime_error(msg);
+    }
+}
+
+template <typename Fn>
+void check_throws(Fn&& fn, const char* msg) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        throw std::runtime_error(msg);
+    }
+}
+
+Array make_f32(const mx::Shape& shape, uint32_t seed, float amplitude = 1.0f) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-amplitude, amplitude);
+    const size_t n = mx::zeros(shape).size();
+    std::vector<float> buf(n);
+    for (float& v : buf) {
+        v = dist(rng);
+    }
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array make_bf16(const mx::Shape& shape, uint32_t seed, float amplitude = 1.0f) {
+    return mx::astype(make_f32(shape, seed, amplitude), mx::bfloat16);
+}
+
+Array make_fp8_bytes(const mx::Shape& shape, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> dist(0, 253);
+    const size_t n = mx::zeros(shape).size();
+    std::vector<uint8_t> buf(n);
+    for (uint8_t& v : buf) {
+        const int code = dist(rng);
+        v = static_cast<uint8_t>(code >= 127 ? code + 1 : code);
+    }
+    return Array(buf.data(), shape, mx::uint8);
+}
+
+Array make_fp8_scales(const mx::Shape& shape, uint32_t seed, float scale = 0.005f) {
+    return mx::add(mx::abs(make_f32(shape, seed, scale)), Array(scale * 0.1f, mx::float32));
+}
+
+Mxfp4ExpertBank3D make_mxfp4_bank(int num_experts, int out_dim, int in_dim, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<uint32_t> u32_dist(0u, 0xFFFFFFFFu);
+    std::uniform_int_distribution<int> exp_dist(121, 125);  // 2^-6 .. 2^-2
+
+    const int packed_k = in_dim / kMxfp4ValsPerU32;
+    const int scale_k = in_dim / kMxfp4GroupSize;
+    std::vector<uint32_t> packed(static_cast<size_t>(num_experts) * out_dim * packed_k);
+    std::vector<uint8_t> scales(static_cast<size_t>(num_experts) * out_dim * scale_k);
+    for (uint32_t& p : packed) {
+        p = u32_dist(rng);
+    }
+    for (uint8_t& s : scales) {
+        s = static_cast<uint8_t>(exp_dist(rng));
+    }
+    return Mxfp4ExpertBank3D::make(
+        Array(packed.data(), {num_experts, out_dim, packed_k}, mx::uint32),
+        Array(scales.data(), {num_experts, out_dim, scale_k}, mx::uint8));
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    if (a.shape() != b.shape() || a.dtype() != b.dtype()) {
+        return false;
+    }
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval(ac, bc);
+    return std::memcmp(ac.data<uint8_t>(), bc.data<uint8_t>(), ac.nbytes()) == 0;
+}
+
+float max_abs_diff(const Array& a, const Array& b) {
+    Array diff = mx::max(mx::abs(mx::subtract(mx::astype(a, mx::float32),
+                                              mx::astype(b, mx::float32))));
+    mx::eval(diff);
+    return diff.item<float>();
+}
+
+Array slice_rows(const Array& x, int begin, int end) {
+    mx::Shape start(x.ndim(), 0);
+    mx::Shape stop = x.shape();
+    start[0] = begin;
+    stop[0] = end;
+    return mx::slice(x, start, stop);
+}
+
+void test_config_validation() {
+    Ernie55Config cfg;
+    cfg.validate();
+    check(cfg.num_hidden_layers == 43, "default layers");
+    check(cfg.first_k_dense_replace == 1, "default dense replace");
+    check(cfg.hc_mult == 4, "default hc_mult");
+    check(cfg.hc_sinkhorn_iters == 20, "default sinkhorn iters");
+    check(cfg.o_groups == 8 && cfg.o_lora_rank == 1024, "default WO-A groups");
+    check(cfg.moe_latent_size == 2048 && cfg.moe_intermediate_size == 2048, "default MoE dims");
+    check(cfg.n_routed_experts == 512 && cfg.num_experts_per_tok == 10, "default expert counts");
+    check(cfg.vocab_size == 201216 && cfg.max_position_embeddings == 1048576, "default vocab/ctx");
+
+    int hca_count = 0;
+    int mla_count = 0;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        if (cfg.is_hca_layer(l)) ++hca_count;
+        if (cfg.is_mla_layer(l)) ++mla_count;
+    }
+    check(hca_count == 37 && mla_count == 6, "37 HCA + 6 MLA schedule");
+    for (int l : {7, 14, 21, 28, 35, 42}) {
+        check(cfg.is_mla_layer(l), "MLA layer index");
+    }
+    check(!cfg.is_moe_layer(0) && cfg.is_moe_layer(1) && cfg.is_moe_layer(42), "MoE layer mask");
+
+    check_throws([&]() {
+        Ernie55Config bad = cfg;
+        bad.compress_ratios.pop_back();
+        bad.validate();
+    }, "reject short compress_ratios");
+    check_throws([&]() {
+        Ernie55Config bad = cfg;
+        bad.o_groups = 6;
+        bad.validate();
+    }, "reject non-divisible o_groups");
+    check_throws([&]() {
+        Ernie55Config bad = cfg;
+        bad.moe_latent_size = 2050;
+        bad.validate();
+    }, "reject non-32-aligned moe_latent_size");
+    check_throws([&]() {
+        Ernie55Config bad = cfg;
+        bad.num_experts_per_tok = 600;
+        bad.validate();
+    }, "reject topk > experts");
+    std::cout << "PASS config validation\n";
+}
+
+void test_mhc_asymmetric_and_eps() {
+    Ernie55Config cfg;
+    cfg.hidden_size = 16;
+    cfg.hc_mult = 4;
+    cfg.hc_eps = 1e-6f;
+    cfg.hc_sinkhorn_iters = 20;
+
+    const int n = 4;
+    const int hc = cfg.hc_mult;
+    const int d = cfg.hidden_size;
+    const int k_dim = cfg.mhc_flat_dim();
+    const int mix_hc = cfg.mhc_proj_dim();
+
+    Array x = make_f32({n, hc, d}, 101, 0.5f);
+    Array branch_y = make_f32({n, d}, 102, 0.4f);
+
+    MhcWeights w;
+    w.mapping_proj = make_f32({k_dim, mix_hc}, 103, 0.2f);
+    const float ap = 0.7f;
+    const float aq = 1.1f;
+    const float ar = 0.9f;
+    w.alpha_pre = Array(&ap, {1}, mx::float32);
+    w.alpha_post = Array(&aq, {1}, mx::float32);
+    w.alpha_res = Array(&ar, {1}, mx::float32);
+
+    // Construct strongly asymmetric bias on C so A and A^T diverge cleanly.
+    std::vector<float> bias_vec(static_cast<size_t>(mix_hc), 0.0f);
+    for (int i = 0; i < hc; ++i) {
+        bias_vec[static_cast<size_t>(i)] = -0.3f + 0.2f * static_cast<float>(i);
+        bias_vec[static_cast<size_t>(hc + i)] = 0.1f - 0.15f * static_cast<float>(i);
+    }
+    // Cyclic shift pattern: stream i -> stream (i + 1) % 4 dominates A[i, j].
+    for (int i = 0; i < hc; ++i) {
+        for (int j = 0; j < hc; ++j) {
+            const bool shifted = (j == (i + 1) % hc);
+            bias_vec[static_cast<size_t>(2 * hc + i * hc + j)] = shifted ? 3.5f : -1.2f;
+        }
+    }
+    w.bias = Array(bias_vec.data(), {mix_hc}, mx::float32);
+
+    MhcMixes mixes = mhc_compute_mixes(x, w, cfg, true);
+    Array u = mhc_pre_mix(x, mixes.pre);
+    Array x_next = mhc_post_combine(x, branch_y, mixes.post, mixes.comb);
+    mx::eval(mixes.pre, mixes.post, mixes.comb, u, x_next);
+
+    // Host FP32 reference implementation.
+    Array xc = mx::contiguous(x);
+    Array yc = mx::contiguous(branch_y);
+    Array mpc = mx::contiguous(w.mapping_proj);
+    mx::eval(xc, yc, mpc);
+    const float* xd = xc.data<float>();
+    const float* yd = yc.data<float>();
+    const float* mpd = mpc.data<float>();
+
+    std::vector<float> ref_pre(static_cast<size_t>(n) * hc);
+    std::vector<float> ref_post(static_cast<size_t>(n) * hc);
+    std::vector<float> ref_comb(static_cast<size_t>(n) * hc * hc);
+    std::vector<float> ref_u(static_cast<size_t>(n) * d, 0.0f);
+    std::vector<float> ref_next(static_cast<size_t>(n) * hc * d, 0.0f);
+    std::vector<float> ref_next_transposed(static_cast<size_t>(n) * hc * d, 0.0f);
+
+    for (int t = 0; t < n; ++t) {
+        const float* v = xd + static_cast<size_t>(t) * k_dim;
+        double sum_sq = 0.0;
+        for (int k = 0; k < k_dim; ++k) {
+            sum_sq += static_cast<double>(v[k]) * static_cast<double>(v[k]);
+        }
+        const float r = 1.0f / (std::sqrt(static_cast<float>(sum_sq / k_dim)) + cfg.hc_eps);
+
+        std::vector<float> m(static_cast<size_t>(mix_hc), 0.0f);
+        for (int col = 0; col < mix_hc; ++col) {
+            float acc = 0.0f;
+            for (int k = 0; k < k_dim; ++k) {
+                acc += v[k] * mpd[static_cast<size_t>(k) * mix_hc + col];
+            }
+            m[static_cast<size_t>(col)] = acc * r;
+        }
+        for (int j = 0; j < hc; ++j) {
+            const float a = m[static_cast<size_t>(j)] * ap + bias_vec[static_cast<size_t>(j)];
+            ref_pre[static_cast<size_t>(t) * hc + j] = 1.0f / (1.0f + std::exp(-a)) + cfg.hc_eps;
+            const float b = m[static_cast<size_t>(hc + j)] * aq + bias_vec[static_cast<size_t>(hc + j)];
+            ref_post[static_cast<size_t>(t) * hc + j] = 2.0f / (1.0f + std::exp(-b));
+        }
+
+        float mat[16];
+        for (int i = 0; i < hc; ++i) {
+            float rmax = -1e30f;
+            for (int j = 0; j < hc; ++j) {
+                const int idx = 2 * hc + i * hc + j;
+                mat[i * hc + j] = m[static_cast<size_t>(idx)] * ar + bias_vec[static_cast<size_t>(idx)];
+                rmax = std::max(rmax, mat[i * hc + j]);
+            }
+            float s = 0.0f;
+            for (int j = 0; j < hc; ++j) {
+                mat[i * hc + j] = std::exp(mat[i * hc + j] - rmax);
+                s += mat[i * hc + j];
+            }
+            for (int j = 0; j < hc; ++j) {
+                mat[i * hc + j] = mat[i * hc + j] / s + cfg.hc_eps;
+            }
+        }
+        for (int j = 0; j < hc; ++j) {
+            float cs = 0.0f;
+            for (int i = 0; i < hc; ++i) cs += mat[i * hc + j];
+            for (int i = 0; i < hc; ++i) mat[i * hc + j] /= (cs + cfg.hc_eps);
+        }
+        for (int it = 0; it < cfg.hc_sinkhorn_iters - 1; ++it) {
+            for (int i = 0; i < hc; ++i) {
+                float rs = 0.0f;
+                for (int j = 0; j < hc; ++j) rs += mat[i * hc + j];
+                for (int j = 0; j < hc; ++j) mat[i * hc + j] /= (rs + cfg.hc_eps);
+            }
+            for (int j = 0; j < hc; ++j) {
+                float cs = 0.0f;
+                for (int i = 0; i < hc; ++i) cs += mat[i * hc + j];
+                for (int i = 0; i < hc; ++i) mat[i * hc + j] /= (cs + cfg.hc_eps);
+            }
+        }
+        for (int idx = 0; idx < hc * hc; ++idx) {
+            ref_comb[static_cast<size_t>(t) * hc * hc + idx] = mat[idx];
+        }
+
+        // u = sum_i pre_i * X_i
+        for (int c = 0; c < d; ++c) {
+            float acc = 0.0f;
+            for (int i = 0; i < hc; ++i) {
+                acc += ref_pre[static_cast<size_t>(t) * hc + i] *
+                       xd[(static_cast<size_t>(t) * hc + i) * d + c];
+            }
+            ref_u[static_cast<size_t>(t) * d + c] = acc;
+        }
+        // X'_j = sum_i A_{i,j} * X_i + post_j * y (and transposed control A_{j,i})
+        for (int j = 0; j < hc; ++j) {
+            for (int c = 0; c < d; ++c) {
+                float acc = ref_post[static_cast<size_t>(t) * hc + j] * yd[static_cast<size_t>(t) * d + c];
+                float acc_t = acc;
+                for (int i = 0; i < hc; ++i) {
+                    const float x_ic = xd[(static_cast<size_t>(t) * hc + i) * d + c];
+                    acc += mat[i * hc + j] * x_ic;
+                    acc_t += mat[j * hc + i] * x_ic;
+                }
+                ref_next[(static_cast<size_t>(t) * hc + j) * d + c] = acc;
+                ref_next_transposed[(static_cast<size_t>(t) * hc + j) * d + c] = acc_t;
+            }
+        }
+    }
+
+    check(max_abs_diff(mixes.pre, Array(ref_pre.data(), {n, hc}, mx::float32)) < 1e-5f,
+          "mHC pre parity");
+    check(max_abs_diff(mixes.post, Array(ref_post.data(), {n, hc}, mx::float32)) < 1e-5f,
+          "mHC post parity");
+    check(max_abs_diff(mixes.comb, Array(ref_comb.data(), {n, hc, hc}, mx::float32)) < 1e-5f,
+          "mHC comb Sinkhorn-20 parity");
+    check(max_abs_diff(u, Array(ref_u.data(), {n, d}, mx::float32)) < 1e-5f,
+          "mHC pre_mix parity");
+    check(max_abs_diff(x_next, Array(ref_next.data(), {n, hc, d}, mx::float32)) < 1e-5f,
+          "mHC post_combine A_{i,j} parity");
+
+    // Verify asymmetric fixture truly distinguishes A from A^T.
+    const float transpose_gap = max_abs_diff(
+        x_next, Array(ref_next_transposed.data(), {n, hc, d}, mx::float32));
+    check(transpose_gap > 0.25f, "mHC asymmetric fixture must distinguish A from A^T");
+
+    // Verify exact row independence across batch size.
+    for (int i = 0; i < n; ++i) {
+        MhcMixes one = mhc_compute_mixes(slice_rows(x, i, i + 1), w, cfg, true);
+        check(bits_equal(slice_rows(mixes.comb, i, i + 1), one.comb), "mHC row exactness");
+    }
+    std::cout << "PASS mHC Sinkhorn-20 + asymmetric A vs A^T (gap=" << transpose_gap << ")\n";
+}
+
+void test_mhc_contract_dual_mode() {
+    Ernie55Config cfg;
+    cfg.hidden_size = 16;
+    cfg.hc_mult = 4;
+    cfg.rms_norm_eps = 1e-6f;
+    cfg.hc_eps = 1e-6f;
+
+    const int n = 3;
+    const int hc = cfg.hc_mult;
+    const int d = cfg.hidden_size;
+    const int k_dim = cfg.mhc_flat_dim();
+
+    // Low-amplitude non-zero residual so sqrt(mean(v^2)) ~ 1e-6 cleanly separates
+    // eps outside sqrt (denom ~ 2e-6) from eps inside sqrt (denom ~ 1.414e-6).
+    Array x = make_f32({n, hc, d}, 201, 2e-6f);
+    MhcContractWeights w;
+    w.hc_head_fn = make_f32({k_dim, hc}, 202, 0.5f);
+    w.hc_head_base = make_f32({hc}, 203, 0.1f);
+    const float sc = 1.5f;
+    w.hc_head_scale = Array(&sc, {1}, mx::float32);
+
+    Array s_out = mhc_contract_scores(x, w, cfg, true, true);
+    Array s_in = mhc_contract_scores(x, w, cfg, false, true);
+    mx::eval(s_out, s_in);
+
+    // Host reference for both modes.
+    Array xc = mx::contiguous(x);
+    Array fnc = mx::contiguous(w.hc_head_fn);
+    Array basec = mx::contiguous(w.hc_head_base);
+    mx::eval(xc, fnc, basec);
+    const float* xd = xc.data<float>();
+    const float* fnd = fnc.data<float>();
+    const float* bd = basec.data<float>();
+
+    std::vector<float> ref_out(static_cast<size_t>(n) * hc);
+    std::vector<float> ref_in(static_cast<size_t>(n) * hc);
+    for (int t = 0; t < n; ++t) {
+        const float* v = xd + static_cast<size_t>(t) * k_dim;
+        double sum_sq = 0.0;
+        for (int k = 0; k < k_dim; ++k) sum_sq += static_cast<double>(v[k]) * v[k];
+        const float mean_sq = static_cast<float>(sum_sq / k_dim);
+        const float d_out = std::sqrt(mean_sq) + cfg.rms_norm_eps;
+        const float d_in = std::sqrt(mean_sq + cfg.rms_norm_eps);
+        for (int j = 0; j < hc; ++j) {
+            float dot = 0.0f;
+            for (int k = 0; k < k_dim; ++k) dot += v[k] * fnd[static_cast<size_t>(k) * hc + j];
+            const float lo = sc * dot / d_out + bd[j];
+            const float li = sc * dot / d_in + bd[j];
+            ref_out[static_cast<size_t>(t) * hc + j] = 1.0f / (1.0f + std::exp(-lo)) + cfg.hc_eps;
+            ref_in[static_cast<size_t>(t) * hc + j] = 1.0f / (1.0f + std::exp(-li)) + cfg.hc_eps;
+        }
+    }
+
+    check(max_abs_diff(s_out, Array(ref_out.data(), {n, hc}, mx::float32)) < 1e-6f,
+          "mhc_contract eps_outside_sqrt=true parity");
+    check(max_abs_diff(s_in, Array(ref_in.data(), {n, hc}, mx::float32)) < 1e-6f,
+          "mhc_contract eps_outside_sqrt=false parity");
+    const float mode_diff = max_abs_diff(s_out, s_in);
+    check(mode_diff > 1e-2f, "mhc_contract modes must differ on low-amplitude residuals");
+
+    Array norm_w = make_bf16({d}, 204, 1.0f);
+    Array h_norm = mhc_contract_norm(mx::astype(x, mx::bfloat16), w, norm_w, cfg, true, true);
+    Array h_raw = mhc_contract_collapse(mx::astype(x, mx::bfloat16), w, cfg, true, true);
+    Array h_exp = mx::fast::rms_norm(h_raw, norm_w, cfg.rms_norm_eps);
+    check(bits_equal(h_norm, h_exp), "mhc_contract_norm matches collapse + rms_norm");
+    std::cout << "PASS mhc_contract dual eps modes (mode_diff=" << mode_diff << ")\n";
+}
+
+void test_situ_glu_and_dense_mlp() {
+    const std::vector<float> g_vals = {-50.0f, -8.0f, -2.0f, -0.25f, 0.0f, 0.25f, 2.0f, 8.0f, 50.0f};
+    const std::vector<float> u_vals = {-100.0f, -25.0f, -5.0f, -0.5f, 0.0f, 0.5f, 5.0f, 25.0f, 100.0f};
+    const int n = static_cast<int>(g_vals.size());
+
+    Array g_f32(g_vals.data(), {1, n}, mx::float32);
+    Array u_f32(u_vals.data(), {1, n}, mx::float32);
+    Array y_f32 = situ_glu(g_f32, u_f32, 4.0f, 25.0f);
+    mx::eval(y_f32);
+    check(y_f32.dtype() == mx::float32, "situ_glu preserves f32 dtype");
+
+    std::vector<float> ref(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const float g = g_vals[static_cast<size_t>(i)];
+        const float u = u_vals[static_cast<size_t>(i)];
+        const float sig = 1.0f / (1.0f + std::exp(-g));
+        ref[static_cast<size_t>(i)] = 4.0f * std::tanh(g / 4.0f) * sig * 25.0f * std::tanh(u / 25.0f);
+    }
+    check(max_abs_diff(y_f32, Array(ref.data(), {1, n}, mx::float32)) < 1e-5f,
+          "situ_glu f32 parity");
+
+    Array g_bf = mx::astype(g_f32, mx::bfloat16);
+    Array u_bf = mx::astype(u_f32, mx::bfloat16);
+    Array y_bf = situ_glu(g_bf, u_bf, 4.0f, 25.0f);
+    check(y_bf.dtype() == mx::bfloat16, "situ_glu preserves bf16 dtype");
+
+    // Layer-0 dense SiTU-GLU MLP with FP8 [128, 128] weights.
+    Ernie55Config cfg;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 512;
+    DenseSituMlpWeights mlp;
+    mlp.gate_proj = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.intermediate_size, cfg.hidden_size}, 301),
+        make_fp8_scales({4, 2}, 302));
+    mlp.up_proj = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.intermediate_size, cfg.hidden_size}, 303),
+        make_fp8_scales({4, 2}, 304));
+    mlp.down_proj = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.hidden_size, cfg.intermediate_size}, 305),
+        make_fp8_scales({2, 4}, 306));
+
+    Array x = make_bf16({4, cfg.hidden_size}, 307, 0.5f);
+    Array out = dense_situ_mlp_forward(x, mlp, cfg, true);
+    mx::eval(out);
+    for (int i = 0; i < 4; ++i) {
+        Array single = dense_situ_mlp_forward(slice_rows(x, i, i + 1), mlp, cfg, true);
+        check(bits_equal(slice_rows(out, i, i + 1), single), "dense SiTU MLP row exactness");
+    }
+    std::cout << "PASS SiTU-GLU + L0 dense FP8 MLP\n";
+}
+
+void test_multimax_real_bf16() {
+    // Official checkpoint BF16 values decoded from model.lm_head.multimax_{ranges,ts}.
+    const std::array<float, 4> r_vals = {15.625f, 15.9375f, 8.75f, 0.3671875f};
+    const std::array<float, 4> t_vals = {-0.1337890625f, 0.279296875f, -0.09765625f, -0.0301513671875f};
+
+    MultiMaxWeights w;
+    w.ranges = mx::astype(Array(r_vals.data(), {4}, mx::float32), mx::bfloat16);
+    w.ts = mx::astype(Array(t_vals.data(), {4}, mx::float32), mx::bfloat16);
+
+    // Verify BF16 round-trip is exact for these real checkpoint constants.
+    check(max_abs_diff(w.ranges, Array(r_vals.data(), {4}, mx::float32)) == 0.0f,
+          "multimax ranges exact bf16");
+    check(max_abs_diff(w.ts, Array(t_vals.data(), {4}, mx::float32)) == 0.0f,
+          "multimax ts exact bf16");
+
+    // Probe all 5 piecewise regions plus boundary points.
+    const std::vector<float> logits_vec = {
+        -10.0f, 0.0f, 0.3671875f, 4.0f, 8.75f, 12.0f, 15.625f, 15.8f, 15.9375f, 25.0f
+    };
+    Array l_f32(logits_vec.data(), {2, 5}, mx::float32);
+    Array stock_f32 = multimax_apply_stock(l_f32, w);
+    Array fused_f32 = multimax_apply(l_f32, w);
+    check(bits_equal(stock_f32, fused_f32), "multimax f32 0-ULP stock vs fused");
+
+    std::vector<float> ref(logits_vec.size());
+    for (size_t i = 0; i < logits_vec.size(); ++i) {
+        const float l = logits_vec[i];
+        const float d0 = std::max(r_vals[0] - l, 0.0f);
+        const float d1 = std::max(l - r_vals[1], 0.0f);
+        const float d2 = std::max(r_vals[2] - l, 0.0f);
+        const float d3 = std::max(l - r_vals[3], 0.0f);
+        ref[i] = l + t_vals[0] * d0 + t_vals[1] * d1 + t_vals[2] * (d2 * d2) + t_vals[3] * (d3 * d3);
+    }
+    check(max_abs_diff(fused_f32, Array(ref.data(), {2, 5}, mx::float32)) < 1e-5f,
+          "multimax scalar CPU reference parity");
+
+    Array l_bf = mx::astype(l_f32, mx::bfloat16);
+    check(bits_equal(multimax_apply_stock(l_bf, w), multimax_apply(l_bf, w)),
+          "multimax bf16 0-ULP stock vs fused");
+    std::cout << "PASS MultiMax real BF16 constants (0 ULP stock vs fused)\n";
+}
+
+void test_latent_moe_mxfp4() {
+    Ernie55Config cfg;
+    cfg.hidden_size = 256;
+    cfg.moe_latent_size = 128;
+    cfg.moe_intermediate_size = 128;
+    cfg.n_routed_experts = 32;
+    cfg.num_experts_per_tok = 10;
+    cfg.routed_scaling_factor = 3.0f;
+    cfg.routed_scaling_factor_learnable = true;
+    cfg.norm_topk_prob = true;
+    cfg.latent_moe_use_norm = true;
+
+    LatentMoeWeights w;
+    w.gate = LinearWeight::make_dense(make_bf16({cfg.n_routed_experts, cfg.hidden_size}, 401, 0.25f));
+    w.gate_1 = LinearWeight::make_dense(make_bf16({cfg.n_routed_experts, cfg.hidden_size}, 402, 0.25f));
+    w.e_score_correction_bias = make_f32({cfg.n_routed_experts}, 403, 0.4f);
+    w.routed_scaling_factor_param = mx::add(
+        mx::abs(make_f32({cfg.n_routed_experts}, 404, 1.5f)), Array(0.5f, mx::float32));
+
+    w.fc1_latent_proj = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.moe_latent_size, cfg.hidden_size}, 405),
+        make_fp8_scales({1, 2}, 406));
+    w.fc2_latent_proj = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.hidden_size, cfg.moe_latent_size}, 407),
+        make_fp8_scales({2, 1}, 408));
+    w.latent_norm = make_bf16({cfg.moe_latent_size}, 409, 1.0f);
+
+    w.w1_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, 410);
+    w.w2_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_latent_size, cfg.moe_intermediate_size, 411);
+    w.w3_bank = make_mxfp4_bank(cfg.n_routed_experts, cfg.moe_intermediate_size, cfg.moe_latent_size, 412);
+
+    w.shared_w1 = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.moe_intermediate_size, cfg.hidden_size}, 413),
+        make_fp8_scales({1, 2}, 414));
+    w.shared_w2 = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.hidden_size, cfg.moe_intermediate_size}, 415),
+        make_fp8_scales({2, 1}, 416));
+    w.shared_w3 = LinearWeight::make_fp8_block(
+        make_fp8_bytes({cfg.moe_intermediate_size, cfg.hidden_size}, 417),
+        make_fp8_scales({1, 2}, 418));
+
+    // Pre-dequantize the small synthetic MXFP4 banks once for reference comparison.
+    Array w1_deq = mx::dequantize(
+        w.w1_bank.packed, w.w1_bank.scales, std::nullopt, 32, 4, "mxfp4", std::nullopt, mx::float32);
+    Array w2_deq = mx::dequantize(
+        w.w2_bank.packed, w.w2_bank.scales, std::nullopt, 32, 4, "mxfp4", std::nullopt, mx::float32);
+    Array w3_deq = mx::dequantize(
+        w.w3_bank.packed, w.w3_bank.scales, std::nullopt, 32, 4, "mxfp4", std::nullopt, mx::float32);
+    mx::eval(w1_deq, w2_deq, w3_deq);
+
+    // Test router bias-only ranking and learned scaling without extra 3.0 factor.
+    Array x_route = make_bf16({4, cfg.hidden_size}, 420, 0.4f);
+    MoeRouteOutput r = ernie55_moe_route(x_route, w, cfg, true);
+    mx::eval(r.expert_ids, r.weights, r.raw_scores);
+    Array s_sel = mx::take_along_axis(r.raw_scores, r.expert_ids, -1);
+    Array expected_w = mx::multiply(
+        mx::divide(s_sel, mx::maximum(mx::sum(s_sel, -1, true), Array(1e-20f, mx::float32))),
+        mx::take(w.routed_scaling_factor_param, r.expert_ids, 0));
+    check(max_abs_diff(r.weights, expected_w) < 1e-6f,
+          "router weights use unbiased s and learned per-expert scale");
+
+    // Verify deterministic tie-breaking to smaller expert indices when all biased scores match.
+    {
+        LatentMoeWeights zero_w = w;
+        zero_w.e_score_correction_bias = mx::zeros({cfg.n_routed_experts}, mx::float32);
+        MoeRouteOutput tie_r = ernie55_moe_route(mx::zeros({2, cfg.hidden_size}, mx::bfloat16), zero_w, cfg, true);
+        mx::eval(tie_r.expert_ids);
+        const uint32_t* ids = tie_r.expert_ids.data<uint32_t>();
+        for (int row = 0; row < 2; ++row) {
+            for (int k = 0; k < cfg.num_experts_per_tok; ++k) {
+                check(ids[row * cfg.num_experts_per_tok + k] == static_cast<uint32_t>(k),
+                      "router tie-break selects smaller expert indices");
+            }
+        }
+    }
+
+    // Verify MXFP4 low-nibble-even / high-nibble-odd E2M1 x UE8M0 decoding across all 16 codes.
+    {
+        constexpr std::array<float, 8> mag{0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+        std::array<uint8_t, 16> raw_bytes{};
+        for (size_t i = 0; i < 16; ++i) {
+            const uint8_t lo = static_cast<uint8_t>((2 * i) & 15u);
+            const uint8_t hi = static_cast<uint8_t>((2 * i + 1) & 15u);
+            raw_bytes[i] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+        auto packed_u32 = std::bit_cast<std::array<uint32_t, 4>>(raw_bytes);
+        const uint8_t scale_byte = 126u;  // 2^-1 = 0.5
+        Mxfp4ExpertBank3D mini = Mxfp4ExpertBank3D::make(
+            Array(packed_u32.data(), {1, 1, 4}, mx::uint32),
+            Array(&scale_byte, {1, 1, 1}, mx::uint8));
+        std::vector<float> eye(32 * 32, 0.0f);
+        for (int i = 0; i < 32; ++i) eye[static_cast<size_t>(i) * 32 + i] = 1.0f;
+        Array basis(eye.data(), {32, 32}, mx::float32);
+        Array eids = mx::zeros({32, 1}, mx::uint32);
+        Array proj = mxfp4_expert_bank_project(basis, mini, eids, mx::float32);
+        mx::eval(proj);
+        const float* pdata = proj.data<float>();
+        for (int i = 0; i < 32; ++i) {
+            const uint32_t nib = static_cast<uint32_t>(i & 15);
+            const float expected = std::ldexp((nib & 8u) ? -mag[nib & 7u] : mag[nib & 7u], -1);
+            check(pdata[i] == expected, "MXFP4 E2M1 nibble order and UE8M0 scale");
+        }
+    }
+
+    // Test T = 1, 4, 33, 64 for both mxfp4_expert_bank_project and full latent_moe_forward.
+    for (int t : {1, 4, 33, 64}) {
+        Array x = make_bf16({t, cfg.hidden_size}, 500 + static_cast<uint32_t>(t), 0.35f);
+        Array actual = latent_moe_forward(x, w, cfg, true);
+        mx::eval(actual);
+
+        // Explicit dequantize reference path.
+        MoeRouteOutput rt = ernie55_moe_route(x, w, cfg, true);
+        Array z = vf::bailing::linear_project(x, w.fc1_latent_proj, true, x.dtype());
+        Array z_f = mx::astype(z, mx::float32);
+        Array e_flat = mx::reshape(rt.expert_ids, {t * cfg.num_experts_per_tok});
+        Array z_rep = mx::reshape(
+            mx::broadcast_to(mx::expand_dims(z_f, 1), {t, cfg.num_experts_per_tok, cfg.moe_latent_size}),
+            {t * cfg.num_experts_per_tok, 1, cfg.moe_latent_size});
+
+        Array g_ref = mx::gather_mm(z_rep, mx::swapaxes(w1_deq, -2, -1), std::nullopt, e_flat);
+        Array u_ref = mx::gather_mm(z_rep, mx::swapaxes(w3_deq, -2, -1), std::nullopt, e_flat);
+        Array act_ref = situ_glu(
+            mx::astype(g_ref, x.dtype()), mx::astype(u_ref, x.dtype()),
+            cfg.activation_situ_beta, cfg.activation_situ_linear_beta, x.dtype());
+        Array e_ref = mx::gather_mm(
+            mx::astype(act_ref, mx::float32), mx::swapaxes(w2_deq, -2, -1), std::nullopt, e_flat);
+        Array e_ref_3d = mx::astype(
+            mx::reshape(mx::squeeze(e_ref, 1), {t, cfg.num_experts_per_tok, cfg.moe_latent_size}),
+            x.dtype());
+
+        Array routed_lat = mx::sum(
+            mx::multiply(mx::astype(e_ref_3d, mx::float32), mx::expand_dims(rt.weights, -1)), 1);
+        routed_lat = mx::fast::rms_norm(mx::astype(routed_lat, x.dtype()), w.latent_norm, cfg.rms_norm_eps);
+        Array routed_y = vf::bailing::linear_project(routed_lat, w.fc2_latent_proj, true, x.dtype());
+
+        Array sg = vf::bailing::linear_project(x, w.shared_w1, true, x.dtype());
+        Array su = vf::bailing::linear_project(x, w.shared_w3, true, x.dtype());
+        Array sh = situ_glu(sg, su, cfg.activation_situ_beta, cfg.activation_situ_linear_beta, x.dtype());
+        Array shared_y = vf::bailing::linear_project(sh, w.shared_w2, true, x.dtype());
+        Array ref_out = mx::astype(
+            mx::add(mx::astype(routed_y, mx::float32), mx::astype(shared_y, mx::float32)),
+            x.dtype());
+        mx::eval(ref_out);
+
+        const float err = max_abs_diff(actual, ref_out);
+        Array bank_out_f32 = mxfp4_expert_bank_project(z_f, w.w1_bank, rt.expert_ids, mx::float32);
+        Array bank_ref = mx::reshape(mx::squeeze(g_ref, 1), {t, cfg.num_experts_per_tok, cfg.moe_intermediate_size});
+        const float bank_err_f32 = max_abs_diff(bank_out_f32, bank_ref);
+        Array bank_out_bf16 = mxfp4_expert_bank_project(z, w.w1_bank, rt.expert_ids, mx::bfloat16);
+        const float bank_err_bf16 = max_abs_diff(bank_out_bf16, mx::astype(bank_ref, mx::bfloat16));
+        check(err < 1e-1f, "latent MoE MXFP4 vs dequantize reference");
+        check(bank_err_f32 < 1e-4f, "mxfp4_expert_bank_project f32 vs dequantize");
+        check(bank_err_bf16 < 1e-1f, "mxfp4_expert_bank_project bf16 vs dequantize");
+        std::cout << "PASS Latent MoE MXFP4 T=" << t
+                  << " (full_err=" << err
+                  << ", bank_f32_err=" << bank_err_f32
+                  << ", bank_bf16_err=" << bank_err_bf16 << ")\n";
+    }
+}
+
+void test_grouped_wo_a_and_tail_fp8() {
+    // Grouped WO-A: [8, 1024, 4096] FP8 with [8, 8, 32] scales (stacked [8192, 4096] + [64, 32]).
+    constexpr int o_groups = 8;
+    constexpr int o_lora_rank = 1024;
+    constexpr int group_in_dim = 4096;
+    constexpr int heads = 64;
+    constexpr int v_dim = 512;
+
+    Array w_stacked_u8 = make_fp8_bytes({o_groups * o_lora_rank, group_in_dim}, 601);
+    Array s_stacked = make_fp8_scales({o_groups * (o_lora_rank / 128), group_in_dim / 128}, 602, 0.002f);
+    LinearWeight stacked_lw = LinearWeight::make_fp8_block(w_stacked_u8, s_stacked);
+
+    GroupedLinearWeight gw_from_stacked = GroupedLinearWeight::make_from_stacked(stacked_lw, o_groups);
+    GroupedLinearWeight gw_from_3d = GroupedLinearWeight::make_fp8_grouped(
+        mx::reshape(w_stacked_u8, {o_groups, o_lora_rank, group_in_dim}),
+        mx::reshape(s_stacked, {o_groups, o_lora_rank / 128, group_in_dim / 128}));
+
+    Array x_hca = make_bf16({4, heads, v_dim}, 603, 0.3f);
+    Array y_stacked = grouped_wo_a_project(x_hca, gw_from_stacked, true, mx::float32);
+    Array y_3d = grouped_wo_a_project(x_hca, gw_from_3d, true, mx::float32);
+    check(bits_equal(y_stacked, y_3d), "grouped WO-A stacked vs 3D 0-ULP");
+
+    // Verify against explicit per-group FP8 dequantization.
+    Array x_g = mx::reshape(mx::astype(x_hca, mx::float32), {4, o_groups, group_in_dim});
+    std::vector<Array> ref_parts;
+    for (int g = 0; g < o_groups; ++g) {
+        Array wg_f32 = gw_from_stacked.groups[static_cast<size_t>(g)].dequantize_f32();
+        Array xg_i = mx::squeeze(mx::slice(x_g, {0, g, 0}, {4, g + 1, group_in_dim}), 1);
+        ref_parts.push_back(mx::matmul(xg_i, mx::transpose(wg_f32), mx::Device::cpu));
+    }
+    Array y_ref = mx::concatenate(ref_parts, -1);
+    const float wo_a_err = max_abs_diff(y_stacked, y_ref);
+    check(wo_a_err < 1e-3f, "grouped WO-A FP8 vs dequantized reference");
+    for (int i = 0; i < 4; ++i) {
+        Array one = grouped_wo_a_project(slice_rows(x_hca, i, i + 1), gw_from_stacked, true, mx::float32);
+        check(bits_equal(slice_rows(y_stacked, i, i + 1), one), "grouped WO-A row exactness");
+    }
+    std::cout << "PASS grouped WO-A [8, 1024, 4096] (err=" << wo_a_err << ")\n";
+
+    // Tail-block FP8: MLA kv_a_proj_with_mqa [576, 4096] with [5, 32] scale_inv (5th block has 64 rows).
+    constexpr int tail_out = 576;
+    constexpr int tail_in = 4096;
+    Array w_tail = make_fp8_bytes({tail_out, tail_in}, 701);
+    Array s_tail = make_fp8_scales({5, 32}, 702, 0.002f);
+    LinearWeight lw_tail = LinearWeight::make_fp8_block(w_tail, s_tail);
+
+    Array x_tail = make_bf16({4, tail_in}, 703, 0.3f);
+    Array y_tail = vf::bailing::linear_project(x_tail, lw_tail, true, mx::float32);
+    Array y_tail_ref = mx::matmul(
+        mx::astype(x_tail, mx::float32), mx::transpose(lw_tail.dequantize_f32()), mx::Device::cpu);
+    const float tail_err = max_abs_diff(y_tail, y_tail_ref);
+    check(tail_err < 1e-3f, "576x4096 tail-block FP8 full parity");
+    // Specifically check tail rows 512..575.
+    const float fifth_block_err = max_abs_diff(
+        mx::slice(y_tail, {0, 512}, {4, 576}),
+        mx::slice(y_tail_ref, {0, 512}, {4, 576}));
+    check(fifth_block_err < 1e-3f, "576x4096 5th tail block parity");
+    for (int i = 0; i < 4; ++i) {
+        Array one = vf::bailing::linear_project(slice_rows(x_tail, i, i + 1), lw_tail, true, mx::float32);
+        check(bits_equal(slice_rows(y_tail, i, i + 1), one), "576x4096 tail-block row exactness");
+    }
+    std::cout << "PASS 576x4096 tail-block FP8 (err=" << tail_err
+              << ", 5th_block_err=" << fifth_block_err << ")\n";
+}
+
+}  // namespace
+
+int main() {
+    test_config_validation();
+    test_mhc_asymmetric_and_eps();
+    test_mhc_contract_dual_mode();
+    test_situ_glu_and_dense_mlp();
+    test_multimax_real_bf16();
+    test_latent_moe_mxfp4();
+    test_grouped_wo_a_and_tail_fp8();
+    mx::synchronize();
+    std::cout << "ALL ERNIE 5.5 CORE BLOCK TESTS PASSED\n";
+    return 0;
+}

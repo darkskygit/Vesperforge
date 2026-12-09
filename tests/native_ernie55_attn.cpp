@@ -1,0 +1,1482 @@
+// ERNIE 5.5 Flash Preview native attention parity suite:
+//   - 37L HCA-C128 (16x YaRN interleaved RoPE, FP32 block-128 compressor,
+//     127/128/129 and 255/256/257 boundaries, rollback, attn_sink, VHA, inv_rope)
+//   - 6L MLA-DSA (interleaved plain RoPE, NeoX+Hadamard Lightning Indexer,
+//     top-2048 + near-128 dedup + tie-break + <=2176 bypass, absorbed sparse MLA,
+//     softmax_offset sink, VHA, multi-page >16 batches)
+//   - W=1 vs W=4 ragged batch independence and 0-ULP parity
+//
+// Standalone build and run command (macOS Apple silicon, MLX_ROOT set):
+//   clang++ -std=c++20 -O2 -Wall -Wextra -Werror -I native -isystem "$MLX_ROOT/include" \
+//     -isystem "$MLX_ROOT/include/metal_cpp" \
+//     tests/native_ernie55_attn.cpp \
+//     -L "$MLX_ROOT/lib" -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -lobjc \
+//     -framework Foundation -framework Metal -o /tmp/native_ernie55_attn
+//   DYLD_LIBRARY_PATH="$MLX_ROOT/lib" /tmp/native_ernie55_attn
+
+#include "ernie55_attn.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace vf::ernie55;
+using vf::bailing::LinearWeight;
+using vf::bailing::quantize_fp8_block_128;
+
+int failures = 0;
+
+void check(bool cond, const std::string& msg) {
+    if (!cond) {
+        ++failures;
+        std::cerr << "FAIL: " << msg << "\n";
+    }
+}
+
+Array rand_f32(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    size_t count = 1;
+    for (int d : shape) count *= static_cast<size_t>(d);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> buf(count);
+    for (size_t i = 0; i < count; ++i) buf[i] = dist(rng);
+    return Array(buf.data(), shape, mx::float32);
+}
+
+Array rand_bf16(const mx::Shape& shape, std::mt19937& rng, float scale = 0.25f) {
+    return mx::astype(rand_f32(shape, rng, scale), mx::bfloat16);
+}
+
+LinearWeight rand_dense_lw(int out_dim, int in_dim, std::mt19937& rng, float scale = 0.15f) {
+    Array w = rand_bf16({out_dim, in_dim}, rng, scale);
+    mx::eval(w);
+    return LinearWeight::make_dense(w);
+}
+
+LinearWeight rand_fp8_lw(int out_dim, int in_dim, std::mt19937& rng, float scale = 0.15f) {
+    Array w = rand_f32({out_dim, in_dim}, rng, scale);
+    auto [wu8, sc] = quantize_fp8_block_128(w);
+    mx::eval({wu8, sc});
+    return LinearWeight::make_fp8_block(wu8, sc);
+}
+
+bool bits_equal(const Array& a, const Array& b) {
+    Array ac = mx::contiguous(a);
+    Array bc = mx::contiguous(b);
+    mx::eval({ac, bc});
+    if (ac.shape() != bc.shape() || ac.dtype() != bc.dtype()) return false;
+    if (ac.dtype() == mx::float32) {
+        return mx::array_equal(mx::view(ac, mx::uint32), mx::view(bc, mx::uint32)).item<bool>();
+    }
+    if (ac.dtype() == mx::bfloat16) {
+        return mx::array_equal(mx::view(ac, mx::uint16), mx::view(bc, mx::uint16)).item<bool>();
+    }
+    return mx::array_equal(ac, bc).item<bool>();
+}
+
+float max_abs_diff(const Array& a, const Array& b) {
+    Array diff = mx::max(mx::abs(mx::astype(a, mx::float32) - mx::astype(b, mx::float32)));
+    mx::eval(diff);
+    return diff.item<float>();
+}
+
+std::vector<float> to_f32_vec(const Array& a) {
+    Array f = mx::contiguous(mx::astype(a, mx::float32));
+    mx::eval(f);
+    const float* p = f.data<float>();
+    return std::vector<float>(p, p + f.size());
+}
+
+std::vector<int32_t> to_i32_vec(const Array& a) {
+    Array c = mx::contiguous(mx::astype(a, mx::int32));
+    mx::eval(c);
+    const int32_t* p = c.data<int32_t>();
+    return std::vector<int32_t>(p, p + c.size());
+}
+
+std::vector<float> host_fwht_128(const std::vector<float>& x) {
+    constexpr int B = 128;
+    const float norm = 1.0f / std::sqrt(static_cast<float>(B));
+    std::vector<float> out = x;
+    for (size_t base = 0; base < out.size(); base += B) {
+        for (int stride = 1; stride < B; stride <<= 1) {
+            for (int i = 0; i < B; ++i) {
+                if ((i & stride) == 0) {
+                    const float a = out[base + i];
+                    const float b = out[base + i + stride];
+                    out[base + i] = a + b;
+                    out[base + i + stride] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < B; ++i) {
+            out[base + i] *= norm;
+        }
+    }
+    return out;
+}
+
+std::vector<float> host_rms_norm(const std::vector<float>& x, int rows, int dim,
+                                 const float* w, float eps) {
+    std::vector<float> out(x.size());
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0.0;
+        for (int d = 0; d < dim; ++d) {
+            const double v = x[static_cast<size_t>(r) * dim + d];
+            ss += v * v;
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / dim) + eps);
+        for (int d = 0; d < dim; ++d) {
+            const float scale = w ? w[d] : 1.0f;
+            out[static_cast<size_t>(r) * dim + d] =
+                x[static_cast<size_t>(r) * dim + d] * inv * scale;
+        }
+    }
+    return out;
+}
+
+std::vector<float> host_yarn_freqs(int rope_dim, float base, int orig_max, float factor,
+                                   int beta_fast, int beta_slow) {
+    const int half = rope_dim / 2;
+    std::vector<float> freqs(static_cast<size_t>(half));
+    for (int i = 0; i < half; ++i) {
+        freqs[static_cast<size_t>(i)] =
+            static_cast<float>(1.0 / std::pow(static_cast<double>(base),
+                                              static_cast<double>(2 * i) / rope_dim));
+    }
+    if (factor > 1.0f && orig_max > 0) {
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
+        auto corr = [&](double rot) -> double {
+            return static_cast<double>(rope_dim) *
+                   std::log(static_cast<double>(orig_max) / (rot * kTwoPi)) /
+                   (2.0 * std::log(static_cast<double>(base)));
+        };
+        const float low = std::max(std::floor(static_cast<float>(corr(beta_fast))), 0.0f);
+        const float high = std::min(std::ceil(static_cast<float>(corr(beta_slow))),
+                                    static_cast<float>(rope_dim - 1));
+        const float span = std::max(high - low, 1e-3f);
+        for (int i = 0; i < half; ++i) {
+            const float ramp = std::clamp((static_cast<float>(i) - low) / span, 0.0f, 1.0f);
+            const float smooth = 1.0f - ramp;
+            const float f = freqs[static_cast<size_t>(i)];
+            freqs[static_cast<size_t>(i)] = (f / factor) * (1.0f - smooth) + f * smooth;
+        }
+    }
+    return freqs;
+}
+
+void host_apply_rope(std::vector<float>& vec, int rows, int heads, int dim,
+                     int pos_start, int pos_stride, const std::vector<float>& freqs,
+                     int rope_offset, int rope_dim, bool interleaved, bool inverse) {
+    const int half = rope_dim / 2;
+    for (int t = 0; t < rows; ++t) {
+        const float pos = static_cast<float>(pos_start + t * pos_stride);
+        for (int h = 0; h < heads; ++h) {
+            float* ptr = vec.data() + (static_cast<size_t>(t) * heads + h) * dim + rope_offset;
+            for (int i = 0; i < half; ++i) {
+                const float ang = pos * freqs[static_cast<size_t>(i)];
+                const float c = std::cos(ang);
+                const float s = inverse ? -std::sin(ang) : std::sin(ang);
+                const int i0 = interleaved ? (2 * i) : i;
+                const int i1 = interleaved ? (2 * i + 1) : (i + half);
+                const float re = ptr[i0];
+                const float im = ptr[i1];
+                ptr[i0] = re * c - im * s;
+                ptr[i1] = re * s + im * c;
+            }
+        }
+    }
+}
+
+std::vector<float> host_matmul_nt(const std::vector<float>& a, int m, int k,
+                                  const std::vector<float>& w, int n) {
+    std::vector<float> y(static_cast<size_t>(m) * n, 0.0f);
+    for (int i = 0; i < m; ++i) {
+        for (int j = 0; j < n; ++j) {
+            double acc = 0.0;
+            for (int p = 0; p < k; ++p) {
+                acc += static_cast<double>(a[static_cast<size_t>(i) * k + p]) *
+                       static_cast<double>(w[static_cast<size_t>(j) * k + p]);
+            }
+            y[static_cast<size_t>(i) * n + j] = static_cast<float>(acc);
+        }
+    }
+    return y;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Config and zero preallocation
+// ---------------------------------------------------------------------------
+void test_config_and_zero_prealloc() {
+    std::cout << "[1/8] Config topology and zero-preallocation...\n";
+    auto prod = Ernie55AttnConfig::production();
+    prod.validate();
+    int hca_count = 0;
+    int mla_count = 0;
+    for (int l = 0; l < prod.num_hidden_layers; ++l) {
+        if (prod.is_hca_layer(l)) ++hca_count;
+        if (prod.is_mla_layer(l)) ++mla_count;
+    }
+    check(hca_count == 37, "production must have 37 HCA layers");
+    check(mla_count == 6, "production must have 6 MLA-DSA layers");
+    check(prod.max_position_embeddings == 1048576, "max_position_embeddings must be 1048576");
+    for (int l : {7, 14, 21, 28, 35, 42}) {
+        check(prod.is_mla_layer(l), "expected MLA-DSA layer");
+    }
+
+    Ernie55HcaState hca_state(prod);
+    Ernie55MlaDsaState mla_state(prod);
+    check(hca_state.global_pool.page_count() == 0, "HCA global pool must start with 0 pages");
+    check(hca_state.global_pool.allocated_bytes() == 0, "HCA global pool must start at 0 bytes");
+    check(hca_state.staging_bytes() == 2ull * 128ull * 512ull * 4ull,
+          "HCA staging must hold 2 x 128 x 512 FP32 rows");
+    check(mla_state.latent_pool.page_count() == 0, "MLA latent pool must start with 0 pages");
+    check(mla_state.index_k_pool.page_count() == 0, "MLA index pool must start with 0 pages");
+
+    mla_state.latent_pool.append(mx::zeros({10, 576}, mx::bfloat16));
+    mla_state.index_k_pool.append(mx::zeros({10, 128}, mx::bfloat16));
+    check(mla_state.latent_pool.page_count() == 1, "MLA latent pool must grow by 1 page");
+    check(mla_state.latent_pool.capacity_rows() == prod.mla_page_rows,
+          "MLA latent pool capacity must equal 1 page_rows, not 1M");
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: RoPE (16x YaRN interleaved + inv_rope + NeoX) and Hadamard-128
+// ---------------------------------------------------------------------------
+void test_rope_and_hadamard_parity() {
+    std::cout << "[2/8] RoPE (YaRN interleaved/inv, NeoX) and Hadamard-128...\n";
+    std::mt19937 rng(102);
+
+    // 16x YaRN interleaved + inverse RoPE round-trip
+    Array x = rand_bf16({5, 8, 512}, rng, 1.0f);
+    Array freqs = detail::yarn_inv_freqs_gpu(64, 160000.0f, 65536, 16.0f, 32, 1);
+    Array rot = apply_partial_rope_range(x, freqs, 128000, 1, 448, 64, true, false);
+    Array back = apply_partial_rope_range(rot, freqs, 128000, 1, 448, 64, true, true);
+
+    auto h_vec = to_f32_vec(x);
+    auto h_freqs = host_yarn_freqs(64, 160000.0f, 65536, 16.0f, 32, 1);
+    host_apply_rope(h_vec, 5, 8, 512, 128000, 1, h_freqs, 448, 64, true, false);
+    Array ref_rot = mx::astype(Array(h_vec.data(), {5, 8, 512}, mx::float32), mx::bfloat16);
+    check(max_abs_diff(rot, ref_rot) <= 1e-2f, "YaRN interleaved RoPE vs host");
+    check(max_abs_diff(back, x) <= 2e-2f, "inv_rope(rope(x)) round-trip");
+
+    // Non-rotary prefix [0..447] must be bit-identical
+    check(bits_equal(mx::slice(rot, {0, 0, 0}, {5, 8, 448}),
+                     mx::slice(x, {0, 0, 0}, {5, 8, 448})),
+          "YaRN RoPE non-rotary prefix must be bit-identical");
+
+    // NeoX plain RoPE on first 64 dims of 128-dim tensor
+    Array ix = rand_bf16({4, 16, 128}, rng, 1.0f);
+    Array p_freqs = detail::plain_inv_freqs_gpu(64, 8000000.0f);
+    Array ix_rot = apply_partial_rope_range(ix, p_freqs, 5000, 1, 0, 64, false, false);
+    auto ix_vec = to_f32_vec(ix);
+    auto hp_freqs = host_yarn_freqs(64, 8000000.0f, 0, 1.0f, 0, 0);
+    host_apply_rope(ix_vec, 4, 16, 128, 5000, 1, hp_freqs, 0, 64, false, false);
+    Array ref_ix = mx::astype(Array(ix_vec.data(), {4, 16, 128}, mx::float32), mx::bfloat16);
+    check(max_abs_diff(ix_rot, ref_ix) <= 1e-2f, "NeoX plain RoPE vs host");
+    check(bits_equal(mx::slice(ix_rot, {0, 0, 64}, {4, 16, 128}),
+                     mx::slice(ix, {0, 0, 64}, {4, 16, 128})),
+          "NeoX RoPE trailing non-rotary dims must be bit-identical");
+
+    // Orthogonal Hadamard-128: bit-exact 0-ULP vs host sequential FP32 Sylvester transform
+    Array hx = rand_bf16({7, 16, 128}, rng, 1.0f);
+    Array hy = apply_orthogonal_hadamard(hx);
+    auto hx_f = to_f32_vec(hx);
+    auto hy_ref_f = host_fwht_128(hx_f);
+    Array hy_ref = mx::astype(Array(hy_ref_f.data(), {7, 16, 128}, mx::float32), mx::bfloat16);
+    check(bits_equal(hy, hy_ref), "Hadamard-128 must match host FP32 Sylvester at 0 ULP");
+    Array h_back = apply_orthogonal_hadamard(hy);
+    check(max_abs_diff(h_back, hx) <= 2e-2f, "Hadamard-128 involution orthogonality");
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: VHA postmix + row-invariance
+// ---------------------------------------------------------------------------
+void test_vha_and_output_inv_rope() {
+    std::cout << "[3/8] VHA postmix and W=1 vs W=4 row invariance...\n";
+    std::mt19937 rng(203);
+    Array o = rand_bf16({4, 64, 512}, rng, 0.5f);
+    Array u = rand_bf16({64, 16}, rng, 0.25f);
+    Array v = rand_bf16({64, 16}, rng, 0.25f);
+
+    Array out4 = apply_vha_postmix(o, u, v);
+    for (int t = 0; t < 4; ++t) {
+        Array o1 = mx::slice(o, {t, 0, 0}, {t + 1, 64, 512});
+        Array out1 = apply_vha_postmix(o1, u, v);
+        Array out4_t = mx::slice(out4, {t, 0, 0}, {t + 1, 64, 512});
+        check(bits_equal(out4_t, out1), "VHA W=4 must match W=1 at 0 ULP");
+    }
+
+    Array ref = mx::astype(
+        mx::astype(o, mx::float32) +
+            mx::matmul(mx::astype(v, mx::float32),
+                       mx::matmul(mx::transpose(mx::astype(u, mx::float32)),
+                                  mx::astype(o, mx::float32))),
+        mx::bfloat16);
+    check(max_abs_diff(out4, ref) <= 1e-2f, "VHA postmix vs FP32 reference");
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Construct deterministic HCA weights and host reference
+// ---------------------------------------------------------------------------
+Ernie55HcaWeights make_hca_weights(const Ernie55AttnConfig& cfg, bool use_fp8, uint32_t seed) {
+    std::mt19937 rng(seed);
+    Ernie55HcaWeights w;
+    auto mk = [&](int m, int k) {
+        return use_fp8 ? rand_fp8_lw(m, k, rng, 0.12f) : rand_dense_lw(m, k, rng, 0.12f);
+    };
+    w.linear_q_down_proj = mk(cfg.q_lora_rank, cfg.hidden_size);
+    w.q_layernorm = rand_bf16({cfg.q_lora_rank}, rng, 0.5f);
+    w.linear_q_up_proj = mk(cfg.num_attention_heads * cfg.head_dim, cfg.q_lora_rank);
+    w.linear_kv_proj = mk(cfg.head_dim, cfg.hidden_size);
+    w.kv_layernorm = rand_bf16({cfg.head_dim}, rng, 0.5f);
+    w.attn_sink = rand_f32({cfg.num_attention_heads}, rng, 0.8f);
+    w.compressor_ape = rand_f32({cfg.compress_ratio, cfg.head_dim}, rng, 0.4f);
+    w.compressor_linear_wgate = rand_dense_lw(cfg.head_dim, cfg.hidden_size, rng, 0.12f);
+    w.compressor_linear_wkv = rand_dense_lw(cfg.head_dim, cfg.hidden_size, rng, 0.12f);
+    w.compressor_norm = rand_bf16({cfg.head_dim}, rng, 0.5f);
+    w.vha_postmix_U = rand_bf16({cfg.num_attention_heads, cfg.vha_rank}, rng, 0.2f);
+    w.vha_postmix_V = rand_bf16({cfg.num_attention_heads, cfg.vha_rank}, rng, 0.2f);
+    w.linear_o_group_proj = mk(cfg.o_groups * cfg.o_lora_rank, cfg.hca_o_group_in_dim());
+    w.gate_proj = mk(cfg.o_groups * cfg.o_lora_rank, cfg.q_lora_rank);
+    w.o_proj = mk(cfg.hidden_size, cfg.o_groups * cfg.o_lora_rank);
+    mx::eval({w.q_layernorm, w.kv_layernorm, w.attn_sink, w.compressor_ape,
+              w.compressor_norm, w.vha_postmix_U, w.vha_postmix_V});
+    return w;
+}
+
+std::vector<float> host_hca_full_ref(const Ernie55AttnConfig& cfg,
+                                     const Ernie55HcaWeights& w,
+                                     const Array& x_in) {
+    const int T = x_in.shape(0);
+    const int D = cfg.hidden_size;
+    const int H = cfg.num_attention_heads;
+    const int HD = cfg.head_dim;
+    const int C = cfg.compress_ratio;
+    const int W = cfg.sliding_window;
+
+    auto xf = to_f32_vec(x_in);
+    auto w_qd = to_f32_vec(w.linear_q_down_proj.dequantize_f32());
+    auto q_ln = to_f32_vec(w.q_layernorm);
+    auto w_qu = to_f32_vec(w.linear_q_up_proj.dequantize_f32());
+    auto w_kv = to_f32_vec(w.linear_kv_proj.dequantize_f32());
+    auto kv_ln = to_f32_vec(w.kv_layernorm);
+    auto sink = to_f32_vec(w.attn_sink);
+    auto ape = to_f32_vec(w.compressor_ape);
+    auto w_cg = to_f32_vec(w.compressor_linear_wgate.dequantize_f32());
+    auto w_ckv = to_f32_vec(w.compressor_linear_wkv.dequantize_f32());
+    auto c_norm = to_f32_vec(w.compressor_norm);
+    auto U = to_f32_vec(w.vha_postmix_U);
+    auto V = to_f32_vec(w.vha_postmix_V);
+    auto w_oa = to_f32_vec(w.linear_o_group_proj.dequantize_f32());
+    auto w_gate = to_f32_vec(w.gate_proj.dequantize_f32());
+    auto w_ob = to_f32_vec(w.o_proj.dequantize_f32());
+    auto freqs = host_yarn_freqs(cfg.qk_rope_head_dim, cfg.compress_rope_theta,
+                                 cfg.original_max_position_embeddings, cfg.yarn_factor,
+                                 cfg.yarn_beta_fast, cfg.yarn_beta_slow);
+
+    auto qr = host_rms_norm(host_matmul_nt(xf, T, D, w_qd, cfg.q_lora_rank),
+                            T, cfg.q_lora_rank, q_ln.data(), cfg.rms_norm_eps);
+    auto q_raw = host_matmul_nt(qr, T, cfg.q_lora_rank, w_qu, H * HD);
+    auto q = host_rms_norm(q_raw, T * H, HD, nullptr, cfg.rms_norm_eps);
+    host_apply_rope(q, T, H, HD, 0, 1, freqs, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+
+    auto raw_kv = host_rms_norm(host_matmul_nt(xf, T, D, w_kv, HD),
+                                T, HD, kv_ln.data(), cfg.rms_norm_eps);
+    host_apply_rope(raw_kv, T, 1, HD, 0, 1, freqs, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, false);
+
+    // Compressor blocks
+    const int n_blocks = T / C;
+    auto cg = host_matmul_nt(xf, T, D, w_cg, HD);
+    auto ckv = host_matmul_nt(xf, T, D, w_ckv, HD);
+    std::vector<float> comp_kv(static_cast<size_t>(n_blocks) * HD, 0.0f);
+    for (int b = 0; b < n_blocks; ++b) {
+        std::vector<float> pooled(HD, 0.0f);
+        for (int d = 0; d < HD; ++d) {
+            float m = -std::numeric_limits<float>::infinity();
+            for (int k = 0; k < C; ++k) {
+                const float g = cg[static_cast<size_t>(b * C + k) * HD + d] +
+                                ape[static_cast<size_t>(k) * HD + d];
+                m = std::max(m, g);
+            }
+            float s = 0.0f;
+            for (int k = 0; k < C; ++k) {
+                const float g = cg[static_cast<size_t>(b * C + k) * HD + d] +
+                                ape[static_cast<size_t>(k) * HD + d];
+                s += std::exp(g - m);
+            }
+            float sum_v = 0.0f;
+            for (int k = 0; k < C; ++k) {
+                const float g = cg[static_cast<size_t>(b * C + k) * HD + d] +
+                                ape[static_cast<size_t>(k) * HD + d];
+                const float alpha = std::exp(g - m) / s;
+                sum_v += alpha * ckv[static_cast<size_t>(b * C + k) * HD + d];
+            }
+            pooled[static_cast<size_t>(d)] = sum_v;
+        }
+        auto normed = host_rms_norm(pooled, 1, HD, c_norm.data(), cfg.rms_norm_eps);
+        host_apply_rope(normed, 1, 1, HD, b * C, 1, freqs, cfg.qk_nope_head_dim,
+                        cfg.qk_rope_head_dim, true, false);
+        std::copy(normed.begin(), normed.end(), comp_kv.begin() + static_cast<size_t>(b) * HD);
+    }
+
+    // Attention + sink
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+    std::vector<float> attn_o(static_cast<size_t>(T) * H * HD, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        const int ng = (t + 1) / C;
+        const int swa0 = std::max(0, t - W + 1);
+        for (int h = 0; h < H; ++h) {
+            const float* qp = q.data() + (static_cast<size_t>(t) * H + h) * HD;
+            std::vector<float> scores;
+            std::vector<const float*> ptrs;
+            for (int g = 0; g < ng; ++g) {
+                const float* kp = comp_kv.data() + static_cast<size_t>(g) * HD;
+                double dot = 0.0;
+                for (int d = 0; d < HD; ++d) dot += qp[d] * kp[d];
+                scores.push_back(static_cast<float>(dot) * sm_scale);
+                ptrs.push_back(kp);
+            }
+            for (int k = swa0; k <= t; ++k) {
+                const float* kp = raw_kv.data() + static_cast<size_t>(k) * HD;
+                double dot = 0.0;
+                for (int d = 0; d < HD; ++d) dot += qp[d] * kp[d];
+                scores.push_back(static_cast<float>(dot) * sm_scale);
+                ptrs.push_back(kp);
+            }
+            float m = sink[static_cast<size_t>(h)];
+            for (float s : scores) m = std::max(m, s);
+            float denom = std::exp(sink[static_cast<size_t>(h)] - m);
+            float* op = attn_o.data() + (static_cast<size_t>(t) * H + h) * HD;
+            for (size_t idx = 0; idx < scores.size(); ++idx) {
+                const float wt = std::exp(scores[idx] - m);
+                denom += wt;
+                for (int d = 0; d < HD; ++d) op[d] += wt * ptrs[idx][d];
+            }
+            for (int d = 0; d < HD; ++d) op[d] /= denom;
+        }
+    }
+
+    // VHA + inv_rope
+    std::vector<float> o_mix = attn_o;
+    const int R = cfg.vha_rank;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < HD; ++d) {
+            std::vector<float> ut_o(R, 0.0f);
+            for (int r = 0; r < R; ++r) {
+                for (int h = 0; h < H; ++h) {
+                    ut_o[r] += U[static_cast<size_t>(h) * R + r] *
+                               attn_o[(static_cast<size_t>(t) * H + h) * HD + d];
+                }
+            }
+            for (int h = 0; h < H; ++h) {
+                float add = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    add += V[static_cast<size_t>(h) * R + r] * ut_o[r];
+                }
+                o_mix[(static_cast<size_t>(t) * H + h) * HD + d] += add;
+            }
+        }
+    }
+    host_apply_rope(o_mix, T, H, HD, 0, 1, freqs, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, true, true);
+
+    // Grouped WO-A + gate + WO-B
+    const int g_in = cfg.hca_o_group_in_dim();
+    const int g_out = cfg.o_lora_rank;
+    std::vector<float> woa_all(static_cast<size_t>(T) * cfg.o_groups * g_out, 0.0f);
+    for (int g = 0; g < cfg.o_groups; ++g) {
+        for (int t = 0; t < T; ++t) {
+            const float* xp = o_mix.data() + static_cast<size_t>(t) * H * HD + g * g_in;
+            for (int r = 0; r < g_out; ++r) {
+                const float* wp = w_oa.data() + static_cast<size_t>(g * g_out + r) * g_in;
+                double acc = 0.0;
+                for (int c = 0; c < g_in; ++c) acc += xp[c] * wp[c];
+                woa_all[static_cast<size_t>(t) * cfg.o_groups * g_out + g * g_out + r] =
+                    static_cast<float>(acc);
+            }
+        }
+    }
+    auto g_log = host_matmul_nt(qr, T, cfg.q_lora_rank, w_gate, cfg.o_groups * g_out);
+    for (size_t i = 0; i < woa_all.size(); ++i) {
+        const float sig = 1.0f / (1.0f + std::exp(-g_log[i]));
+        woa_all[i] *= sig;
+    }
+    return host_matmul_nt(woa_all, T, cfg.o_groups * g_out, w_ob, D);
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: HCA C128 boundaries (127/128/129 and 255/256/257), chunked vs decode vs rollback
+// ---------------------------------------------------------------------------
+void test_hca_c128_boundaries_and_rollback() {
+    std::cout << "[4/8] HCA C128 boundaries (127/128/129, 255/256/257) and rollback...\n";
+    auto cfg = Ernie55AttnConfig::mini_synthetic(128, 128, 2048);
+    cfg.hca_global_page_rows = 2;
+    cfg.validate();
+    auto w = make_hca_weights(cfg, true, 404);
+
+    constexpr int T = 260;
+    std::mt19937 rng(405);
+    Array x_all = rand_bf16({T, cfg.hidden_size}, rng, 0.4f);
+    mx::eval(x_all);
+
+    // 4a. Full prefill vs host FP32 oracle
+    Ernie55HcaState st_full(cfg);
+    Array out_full = hca_forward(cfg, w, st_full, x_all, 0, true);
+    check(st_full.total_tokens == T, "HCA full prefill total_tokens");
+    check(st_full.global_count() == 2, "HCA T=260 must complete 2 blocks");
+    check(st_full.pending_count() == 4, "HCA T=260 must have 4 pending tokens");
+
+    auto h_ref = host_hca_full_ref(cfg, w, x_all);
+    Array ref_arr(h_ref.data(), {T, cfg.hidden_size}, mx::float32);
+    const float err_full = max_abs_diff(out_full, ref_arr);
+    check(err_full <= 2e-2f, "HCA full prefill vs host FP32 oracle (err=" + std::to_string(err_full) + ")");
+
+    // 4b. Chunked prefill hitting 127 / 128 / 129 / 255 / 256 / 257 boundaries
+    Ernie55HcaState st_chunk(cfg);
+    const std::vector<int> chunk_sizes = {127, 1, 1, 126, 1, 1, 3};
+    std::vector<Array> chunk_outs;
+    int pos = 0;
+    for (int clen : chunk_sizes) {
+        Array xc = mx::slice(x_all, {pos, 0}, {pos + clen, cfg.hidden_size});
+        chunk_outs.push_back(hca_forward(cfg, w, st_chunk, xc, pos, true));
+        pos += clen;
+        if (pos == 127) {
+            check(st_chunk.global_count() == 0 && st_chunk.pending_count() == 127, "boundary 127");
+        } else if (pos == 128) {
+            check(st_chunk.global_count() == 1 && st_chunk.pending_count() == 0, "boundary 128");
+        } else if (pos == 129) {
+            check(st_chunk.global_count() == 1 && st_chunk.pending_count() == 1, "boundary 129");
+        } else if (pos == 255) {
+            check(st_chunk.global_count() == 1 && st_chunk.pending_count() == 127, "boundary 255");
+        } else if (pos == 256) {
+            check(st_chunk.global_count() == 2 && st_chunk.pending_count() == 0, "boundary 256");
+        } else if (pos == 257) {
+            check(st_chunk.global_count() == 2 && st_chunk.pending_count() == 1, "boundary 257");
+        }
+    }
+    Array out_chunk = mx::concatenate(chunk_outs, 0);
+    check(bits_equal(out_chunk, out_full), "HCA chunked prefill must match full prefill at 0 ULP");
+    check(bits_equal(st_chunk.global_pool.read_prefix_eval(2),
+                     st_full.global_pool.read_prefix_eval(2)),
+          "HCA global pool must match at 0 ULP across boundaries");
+
+    // 4c. Token-by-token decode across 127..260
+    Ernie55HcaState st_tok(cfg);
+    Array prefix126 = mx::slice(x_all, {0, 0}, {126, cfg.hidden_size});
+    std::vector<Array> tok_outs;
+    tok_outs.push_back(hca_forward(cfg, w, st_tok, prefix126, 0, true));
+    for (int t = 126; t < T; ++t) {
+        Array xt = mx::slice(x_all, {t, 0}, {t + 1, cfg.hidden_size});
+        tok_outs.push_back(hca_forward(cfg, w, st_tok, xt, t, true));
+    }
+    Array out_tok = mx::concatenate(tok_outs, 0);
+    check(bits_equal(out_tok, out_full), "HCA token-by-token decode must match full prefill at 0 ULP");
+
+    // 4d. Truncate rollback across 127/128/129 and 255/256/257
+    Ernie55HcaState st_rb(cfg);
+    (void)hca_forward(cfg, w, st_rb, mx::slice(x_all, {0, 0}, {130, cfg.hidden_size}), 0, true);
+    st_rb.truncate(129);
+    check(st_rb.global_count() == 1 && st_rb.pending_count() == 1, "truncate to 129");
+    st_rb.truncate(128);
+    check(st_rb.global_count() == 1 && st_rb.pending_count() == 0, "truncate to 128");
+    st_rb.truncate(127);
+    check(st_rb.global_count() == 0 && st_rb.pending_count() == 127, "truncate back across 128 to 127");
+    Array resumed_127 = hca_forward(
+        cfg, w, st_rb, mx::slice(x_all, {127, 0}, {259, cfg.hidden_size}), 127, true);
+    check(bits_equal(resumed_127, mx::slice(out_full, {127, 0}, {259, cfg.hidden_size})),
+          "HCA resume after truncate(127) must match at 0 ULP");
+
+    st_rb.truncate(257);
+    check(st_rb.global_count() == 2 && st_rb.pending_count() == 1, "truncate to 257");
+    st_rb.truncate(256);
+    check(st_rb.global_count() == 2 && st_rb.pending_count() == 0, "truncate to 256");
+    st_rb.truncate(255);
+    check(st_rb.global_count() == 1 && st_rb.pending_count() == 127, "truncate back across 256 to 255");
+    Array resumed_255 = hca_forward(
+        cfg, w, st_rb, mx::slice(x_all, {255, 0}, {260, cfg.hidden_size}), 255, true);
+    check(bits_equal(resumed_255, mx::slice(out_full, {255, 0}, {260, cfg.hidden_size})),
+          "HCA resume after truncate(255) must match at 0 ULP");
+
+    // 4e. Mark capture/restore across long speculative span
+    Ernie55HcaState st_mark(cfg);
+    (void)hca_forward(cfg, w, st_mark, mx::slice(x_all, {0, 0}, {120, cfg.hidden_size}), 0, true);
+    auto mark = st_mark.capture_mark();
+    (void)hca_forward(cfg, w, st_mark, mx::slice(x_all, {120, 0}, {260, cfg.hidden_size}), 120, true);
+    st_mark.restore_mark(mark);
+    check(st_mark.total_tokens == 120 && st_mark.global_count() == 0 && st_mark.pending_count() == 120,
+          "HCA mark restore state");
+    Array tail_from_mark = hca_forward(
+        cfg, w, st_mark, mx::slice(x_all, {120, 0}, {260, cfg.hidden_size}), 120, true);
+    check(bits_equal(tail_from_mark, mx::slice(out_full, {120, 0}, {260, cfg.hidden_size})),
+          "HCA resume after restore_mark must match at 0 ULP");
+
+    // 4f. Production head geometry check (64 heads, head_dim=512, o_groups=8)
+    auto cfg64 = Ernie55AttnConfig::production();
+    cfg64.hidden_size = 256;
+    cfg64.q_lora_rank = 128;
+    cfg64.o_lora_rank = 128;
+    cfg64.compress_ratio = 8;
+    cfg64.sliding_window = 8;
+    cfg64.validate();
+    auto w64 = make_hca_weights(cfg64, true, 409);
+    Ernie55HcaState st64(cfg64);
+    Array x64 = rand_bf16({20, cfg64.hidden_size}, rng, 0.3f);
+    Array out64 = hca_forward(cfg64, w64, st64, x64, 0, true);
+    auto h64_ref = host_hca_full_ref(cfg64, w64, x64);
+    check(max_abs_diff(out64, Array(h64_ref.data(), {20, cfg64.hidden_size}, mx::float32)) <= 2e-2f,
+          "HCA 64-head D=512 parity vs host FP32 oracle");
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: MLA-DSA Indexer top-2048, near-128 dedup, tie-break, and <=2176 bypass
+// ---------------------------------------------------------------------------
+void test_mla_dsa_indexer_top2048_and_dedup() {
+    std::cout << "[5/8] MLA-DSA Indexer top-2048, near-128 dedup, tie-break...\n";
+    auto cfg = Ernie55AttnConfig::production();
+    cfg.mla_page_rows = 64;  // 40 pages at N=2500 without page concatenation
+    std::mt19937 rng(505);
+
+    constexpr int N = 2500;
+    PagedBf16Pool idx_pool(128, cfg.mla_page_rows, cfg.max_position_embeddings);
+    Array k_all = rand_bf16({N, 128}, rng, 0.5f);
+    // Force a tie region at indices [100..150] with identical rows to exercise tie-breaking
+    Array tie_row = rand_bf16({1, 128}, rng, 0.5f);
+    Array tie_block = mx::broadcast_to(tie_row, {51, 128});
+    k_all = mx::slice_update(k_all, tie_block, {100, 0}, {151, 128});
+    idx_pool.append(k_all);
+
+    // Query at positions {2175 (bypass boundary), 2176 (first >2176), 2400, 2499}
+    const std::vector<int> q_pos = {2175, 2176, 2400, 2499};
+    Array iq = rand_bf16({4, 64, 128}, rng, 0.5f);
+    Array u = rand_f32({4, 64}, rng, 0.5f);
+    Array sel = select_mla_dsa_indices(cfg, iq, u, idx_pool, q_pos);
+    mx::eval(sel);
+
+    auto sel_v = to_i32_vec(sel);
+    const int width = sel.shape(1);
+    check(width == 2048 + 128, "selected width must be 2176");
+
+    auto iq_f = to_f32_vec(iq);
+    auto k_f = to_f32_vec(k_all);
+    auto u_f = to_f32_vec(u);
+
+    for (int qi = 0; qi < 4; ++qi) {
+        const int p = q_pos[static_cast<size_t>(qi)];
+        const int old_cnt = std::max(0, p + 1 - 128);
+        std::vector<int32_t> row(sel_v.begin() + static_cast<size_t>(qi) * width,
+                                 sel_v.begin() + static_cast<size_t>(qi + 1) * width);
+
+        // Verify exact reference top-2048 over [0, old_cnt) with lower-index tie-breaking
+        std::vector<std::pair<float, int>> scored;
+        scored.reserve(static_cast<size_t>(old_cnt));
+        for (int j = 0; j < old_cnt; ++j) {
+            float sum = 0.0f;
+            for (int h = 0; h < 64; ++h) {
+                float dot = 0.0f;
+                const float* qp = iq_f.data() + (static_cast<size_t>(qi) * 64 + h) * 128;
+                const float* kp = k_f.data() + static_cast<size_t>(j) * 128;
+                for (int d = 0; d < 128; ++d) dot += qp[d] * kp[d];
+                if (dot > 0.0f) sum += dot * u_f[static_cast<size_t>(qi) * 64 + h];
+            }
+            scored.push_back({sum, j});
+        }
+        const int take_old = std::min(2048, old_cnt);
+        std::partial_sort(scored.begin(), scored.begin() + take_old, scored.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.first != b.first) return a.first > b.first;
+                              return a.second < b.second;
+                          });
+        std::vector<int> ref_old(static_cast<size_t>(take_old));
+        for (int i = 0; i < take_old; ++i) ref_old[static_cast<size_t>(i)] = scored[static_cast<size_t>(i)].second;
+        std::sort(ref_old.begin(), ref_old.end());
+
+        std::vector<int> got_old;
+        std::vector<int> got_near;
+        for (int i = 0; i < 2048; ++i) {
+            if (row[static_cast<size_t>(i)] >= 0) got_old.push_back(row[static_cast<size_t>(i)]);
+        }
+        for (int i = 2048; i < width; ++i) {
+            if (row[static_cast<size_t>(i)] >= 0) got_near.push_back(row[static_cast<size_t>(i)]);
+        }
+
+        // Verify near-128 exactness and zero duplicates
+        std::vector<int> ref_near;
+        for (int j = old_cnt; j <= p; ++j) ref_near.push_back(j);
+        check(got_near == ref_near, "near-128 window mismatch at p=" + std::to_string(p));
+
+        std::set<int> uniq(got_old.begin(), got_old.end());
+        uniq.insert(got_near.begin(), got_near.end());
+        check(uniq.size() == got_old.size() + got_near.size(), "duplicate index found");
+        check(uniq.count(p) == 1, "current token p must be selected");
+        check(got_old == ref_old, "top-2048 mismatch vs host FP32 oracle (including ties) at p=" +
+                                      std::to_string(p));
+    }
+
+    // Pure tie-break check: all IK rows equal -> strictly [0..2047] must win
+    PagedBf16Pool tie_pool(128, 64, cfg.max_position_embeddings);
+    tie_pool.append(mx::broadcast_to(tie_row, {2300, 128}));
+    Array tie_sel = select_mla_dsa_indices(cfg, mx::slice(iq, {0, 0, 0}, {1, 64, 128}),
+                                           mx::slice(u, {0, 0}, {1, 64}), tie_pool, {2299});
+    auto tie_v = to_i32_vec(tie_sel);
+    bool tie_ok = true;
+    for (int i = 0; i < 2048; ++i) {
+        if (tie_v[static_cast<size_t>(i)] != i) tie_ok = false;
+    }
+    for (int i = 0; i < 128; ++i) {
+        if (tie_v[static_cast<size_t>(2048 + i)] != (2299 - 127 + i)) tie_ok = false;
+    }
+    check(tie_ok, "pure tie-break must select lowest indices [0..2047] + [2172..2299]");
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Construct deterministic MLA-DSA weights
+// ---------------------------------------------------------------------------
+Ernie55MlaDsaWeights make_mla_weights(const Ernie55AttnConfig& cfg, bool use_fp8, uint32_t seed) {
+    std::mt19937 rng(seed);
+    Ernie55MlaDsaWeights w;
+    auto mk = [&](int m, int k) {
+        return use_fp8 ? rand_fp8_lw(m, k, rng, 0.12f) : rand_dense_lw(m, k, rng, 0.12f);
+    };
+    w.q_a_proj = mk(cfg.mla_q_lora_rank, cfg.hidden_size);
+    w.q_a_layernorm = rand_bf16({cfg.mla_q_lora_rank}, rng, 0.5f);
+    w.q_b_proj = mk(cfg.mla_num_attention_heads * (cfg.mla_qk_nope_head_dim + cfg.mla_qk_rope_head_dim),
+                    cfg.mla_q_lora_rank);
+    w.kv_a_proj_with_mqa = mk(cfg.mla_kv_lora_rank + cfg.mla_qk_rope_head_dim, cfg.hidden_size);
+    w.kv_a_layernorm = rand_bf16({cfg.mla_kv_lora_rank}, rng, 0.5f);
+    w.kv_b_proj = mk(cfg.mla_num_attention_heads * (cfg.mla_qk_nope_head_dim + cfg.mla_v_head_dim),
+                     cfg.mla_kv_lora_rank);
+    w.softmax_offset = rand_bf16({cfg.mla_num_attention_heads}, rng, 0.5f);
+    w.indexer_wq_b = mk(cfg.index_n_heads * cfg.index_head_dim, cfg.mla_q_lora_rank);
+    w.indexer_wk = rand_dense_lw(cfg.index_head_dim, cfg.hidden_size, rng, 0.12f);
+    w.indexer_k_norm_weight = rand_bf16({cfg.index_head_dim}, rng, 0.5f);
+    w.indexer_k_norm_bias = rand_bf16({cfg.index_head_dim}, rng, 0.1f);
+    w.indexer_weights_proj = rand_dense_lw(cfg.index_n_heads, cfg.hidden_size, rng, 0.12f);
+    w.vha_postmix_U = rand_bf16({cfg.mla_num_attention_heads, cfg.vha_rank}, rng, 0.2f);
+    w.vha_postmix_V = rand_bf16({cfg.mla_num_attention_heads, cfg.vha_rank}, rng, 0.2f);
+    w.gate_proj = mk(cfg.mla_num_attention_heads * cfg.mla_v_head_dim, cfg.mla_q_lora_rank);
+    w.o_proj = mk(cfg.hidden_size, cfg.mla_num_attention_heads * cfg.mla_v_head_dim);
+    mx::eval({w.q_a_layernorm, w.kv_a_layernorm, w.softmax_offset,
+              w.indexer_k_norm_weight, w.indexer_k_norm_bias,
+              w.vha_postmix_U, w.vha_postmix_V});
+    return w;
+}
+
+std::vector<float> host_mla_dense_ref(const Ernie55AttnConfig& cfg,
+                                      const Ernie55MlaDsaWeights& w,
+                                      const Array& x_in) {
+    const int T = x_in.shape(0);
+    const int D = cfg.hidden_size;
+    const int H = cfg.mla_num_attention_heads;
+    const int nope = cfg.mla_qk_nope_head_dim;
+    const int rdim = cfg.mla_qk_rope_head_dim;
+    const int vdim = cfg.mla_v_head_dim;
+    const int rkv = cfg.mla_kv_lora_rank;
+
+    auto xf = to_f32_vec(x_in);
+    auto w_qa = to_f32_vec(w.q_a_proj.dequantize_f32());
+    auto qa_ln = to_f32_vec(w.q_a_layernorm);
+    auto w_qb = to_f32_vec(w.q_b_proj.dequantize_f32());
+    auto w_kva = to_f32_vec(w.kv_a_proj_with_mqa.dequantize_f32());
+    auto kva_ln = to_f32_vec(w.kv_a_layernorm);
+    auto w_kvb = to_f32_vec(w.kv_b_proj.dequantize_f32());
+    auto sink = to_f32_vec(w.softmax_offset);
+    auto U = to_f32_vec(w.vha_postmix_U);
+    auto V = to_f32_vec(w.vha_postmix_V);
+    auto w_gate = to_f32_vec(w.gate_proj.dequantize_f32());
+    auto w_o = to_f32_vec(w.o_proj.dequantize_f32());
+    auto freqs = host_yarn_freqs(rdim, cfg.mla_rope_theta, 0, 1.0f, 0, 0);
+
+    auto qr = host_rms_norm(host_matmul_nt(xf, T, D, w_qa, cfg.mla_q_lora_rank),
+                            T, cfg.mla_q_lora_rank, qa_ln.data(), cfg.rms_norm_eps);
+    auto q_all = host_matmul_nt(qr, T, cfg.mla_q_lora_rank, w_qb, H * (nope + rdim));
+    auto kv_a = host_matmul_nt(xf, T, D, w_kva, rkv + rdim);
+
+    // Split Q into q_nope and q_rope, rotate q_rope
+    std::vector<float> q_nope(static_cast<size_t>(T) * H * nope);
+    std::vector<float> q_rope(static_cast<size_t>(T) * H * rdim);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < H; ++h) {
+            const float* src = q_all.data() + (static_cast<size_t>(t) * H + h) * (nope + rdim);
+            std::copy(src, src + nope, q_nope.data() + (static_cast<size_t>(t) * H + h) * nope);
+            std::copy(src + nope, src + nope + rdim,
+                      q_rope.data() + (static_cast<size_t>(t) * H + h) * rdim);
+        }
+    }
+    host_apply_rope(q_rope, T, H, rdim, 0, 1, freqs, 0, rdim, true, false);
+
+    // Split kv_a into c_kv (normed) and k_rope (rotated)
+    std::vector<float> c_kv_raw(static_cast<size_t>(T) * rkv);
+    std::vector<float> k_rope(static_cast<size_t>(T) * rdim);
+    for (int t = 0; t < T; ++t) {
+        const float* src = kv_a.data() + static_cast<size_t>(t) * (rkv + rdim);
+        std::copy(src, src + rkv, c_kv_raw.data() + static_cast<size_t>(t) * rkv);
+        std::copy(src + rkv, src + rkv + rdim, k_rope.data() + static_cast<size_t>(t) * rdim);
+    }
+    auto c_kv = host_rms_norm(c_kv_raw, T, rkv, kva_ln.data(), cfg.rms_norm_eps);
+    host_apply_rope(k_rope, T, 1, rdim, 0, 1, freqs, 0, rdim, true, false);
+
+    // Unabsorbed dense K_nope, V expansion from kv_b_proj
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(nope + rdim));
+    std::vector<float> attn_o(static_cast<size_t>(T) * H * vdim, 0.0f);
+    for (int h = 0; h < H; ++h) {
+        const float* wk_h = w_kvb.data() + static_cast<size_t>(h) * (nope + vdim) * rkv;
+        const float* wv_h = wk_h + static_cast<size_t>(nope) * rkv;
+        std::vector<float> k_exp(static_cast<size_t>(T) * nope, 0.0f);
+        std::vector<float> v_exp(static_cast<size_t>(T) * vdim, 0.0f);
+        for (int j = 0; j < T; ++j) {
+            for (int d = 0; d < nope; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < rkv; ++r) {
+                    acc += static_cast<double>(c_kv[static_cast<size_t>(j) * rkv + r]) *
+                           static_cast<double>(wk_h[static_cast<size_t>(d) * rkv + r]);
+                }
+                k_exp[static_cast<size_t>(j) * nope + d] = static_cast<float>(acc);
+            }
+            for (int d = 0; d < vdim; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < rkv; ++r) {
+                    acc += static_cast<double>(c_kv[static_cast<size_t>(j) * rkv + r]) *
+                           static_cast<double>(wv_h[static_cast<size_t>(d) * rkv + r]);
+                }
+                v_exp[static_cast<size_t>(j) * vdim + d] = static_cast<float>(acc);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            const float* qnp = q_nope.data() + (static_cast<size_t>(t) * H + h) * nope;
+            const float* qrp = q_rope.data() + (static_cast<size_t>(t) * H + h) * rdim;
+            std::vector<float> scores(static_cast<size_t>(t + 1));
+            float m = sink[static_cast<size_t>(h)];
+            for (int j = 0; j <= t; ++j) {
+                double dot = 0.0;
+                for (int d = 0; d < nope; ++d) {
+                    dot += qnp[d] * k_exp[static_cast<size_t>(j) * nope + d];
+                }
+                for (int d = 0; d < rdim; ++d) {
+                    dot += qrp[d] * k_rope[static_cast<size_t>(j) * rdim + d];
+                }
+                scores[static_cast<size_t>(j)] = static_cast<float>(dot) * sm_scale;
+                m = std::max(m, scores[static_cast<size_t>(j)]);
+            }
+            float denom = std::exp(sink[static_cast<size_t>(h)] - m);
+            float* op = attn_o.data() + (static_cast<size_t>(t) * H + h) * vdim;
+            for (int j = 0; j <= t; ++j) {
+                const float wt = std::exp(scores[static_cast<size_t>(j)] - m);
+                denom += wt;
+                for (int d = 0; d < vdim; ++d) op[d] += wt * v_exp[static_cast<size_t>(j) * vdim + d];
+            }
+            for (int d = 0; d < vdim; ++d) op[d] /= denom;
+        }
+    }
+
+    // VHA
+    std::vector<float> o_mix = attn_o;
+    const int R = cfg.vha_rank;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < vdim; ++d) {
+            std::vector<float> ut_o(R, 0.0f);
+            for (int r = 0; r < R; ++r) {
+                for (int h = 0; h < H; ++h) {
+                    ut_o[r] += U[static_cast<size_t>(h) * R + r] *
+                               attn_o[(static_cast<size_t>(t) * H + h) * vdim + d];
+                }
+            }
+            for (int h = 0; h < H; ++h) {
+                float add = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    add += V[static_cast<size_t>(h) * R + r] * ut_o[r];
+                }
+                o_mix[(static_cast<size_t>(t) * H + h) * vdim + d] += add;
+            }
+        }
+    }
+
+    auto g_log = host_matmul_nt(qr, T, cfg.mla_q_lora_rank, w_gate, H * vdim);
+    for (size_t i = 0; i < o_mix.size(); ++i) {
+        o_mix[i] *= 1.0f / (1.0f + std::exp(-g_log[i]));
+    }
+    return host_matmul_nt(o_mix, T, H * vdim, w_o, D);
+}
+
+std::vector<float> host_mla_sparse_ref(const Ernie55AttnConfig& cfg,
+                                       const Ernie55MlaDsaWeights& w,
+                                       const Array& x_in) {
+    const int T = x_in.shape(0);
+    const int D = cfg.hidden_size;
+    const int H = cfg.mla_num_attention_heads;
+    const int nope = cfg.mla_qk_nope_head_dim;
+    const int rdim = cfg.mla_qk_rope_head_dim;
+    const int vdim = cfg.mla_v_head_dim;
+    const int rkv = cfg.mla_kv_lora_rank;
+    const int ih = cfg.index_n_heads;
+    const int id = cfg.index_head_dim;
+    const int ird = cfg.index_rope_dim;
+
+    auto xf = to_f32_vec(x_in);
+    auto w_qa = to_f32_vec(w.q_a_proj.dequantize_f32());
+    auto qa_ln = to_f32_vec(w.q_a_layernorm);
+    auto w_qb = to_f32_vec(w.q_b_proj.dequantize_f32());
+    auto w_kva = to_f32_vec(w.kv_a_proj_with_mqa.dequantize_f32());
+    auto kva_ln = to_f32_vec(w.kv_a_layernorm);
+    auto w_kvb = to_f32_vec(w.kv_b_proj.dequantize_f32());
+    auto sink = to_f32_vec(w.softmax_offset);
+    auto w_iq = to_f32_vec(w.indexer_wq_b.dequantize_f32());
+    auto w_ik = to_f32_vec(w.indexer_wk.dequantize_f32());
+    auto ik_g = to_f32_vec(w.indexer_k_norm_weight);
+    auto ik_b = to_f32_vec(w.indexer_k_norm_bias);
+    auto w_iw = to_f32_vec(w.indexer_weights_proj.dequantize_f32());
+    auto U = to_f32_vec(w.vha_postmix_U);
+    auto V = to_f32_vec(w.vha_postmix_V);
+    auto w_gate = to_f32_vec(w.gate_proj.dequantize_f32());
+    auto w_o = to_f32_vec(w.o_proj.dequantize_f32());
+    auto freqs = host_yarn_freqs(rdim, cfg.mla_rope_theta, 0, 1.0f, 0, 0);
+    auto idx_freqs = host_yarn_freqs(ird, cfg.mla_rope_theta, 0, 1.0f, 0, 0);
+
+    auto qr = host_rms_norm(host_matmul_nt(xf, T, D, w_qa, cfg.mla_q_lora_rank),
+                            T, cfg.mla_q_lora_rank, qa_ln.data(), cfg.rms_norm_eps);
+    auto q_all = host_matmul_nt(qr, T, cfg.mla_q_lora_rank, w_qb, H * (nope + rdim));
+    auto kv_a = host_matmul_nt(xf, T, D, w_kva, rkv + rdim);
+
+    std::vector<float> q_nope(static_cast<size_t>(T) * H * nope);
+    std::vector<float> q_rope(static_cast<size_t>(T) * H * rdim);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < H; ++h) {
+            const float* src = q_all.data() + (static_cast<size_t>(t) * H + h) * (nope + rdim);
+            std::copy(src, src + nope, q_nope.data() + (static_cast<size_t>(t) * H + h) * nope);
+            std::copy(src + nope, src + nope + rdim,
+                      q_rope.data() + (static_cast<size_t>(t) * H + h) * rdim);
+        }
+    }
+    host_apply_rope(q_rope, T, H, rdim, 0, 1, freqs, 0, rdim, true, false);
+
+    std::vector<float> c_kv_raw(static_cast<size_t>(T) * rkv);
+    std::vector<float> k_rope(static_cast<size_t>(T) * rdim);
+    for (int t = 0; t < T; ++t) {
+        const float* src = kv_a.data() + static_cast<size_t>(t) * (rkv + rdim);
+        std::copy(src, src + rkv, c_kv_raw.data() + static_cast<size_t>(t) * rkv);
+        std::copy(src + rkv, src + rkv + rdim, k_rope.data() + static_cast<size_t>(t) * rdim);
+    }
+    auto c_kv = host_rms_norm(c_kv_raw, T, rkv, kva_ln.data(), cfg.rms_norm_eps);
+    host_apply_rope(k_rope, T, 1, rdim, 0, 1, freqs, 0, rdim, true, false);
+
+    // Indexer IQ, IK, u
+    auto iq = host_matmul_nt(qr, T, cfg.mla_q_lora_rank, w_iq, ih * id);
+    host_apply_rope(iq, T, ih, id, 0, 1, idx_freqs, 0, ird, false, false);
+    iq = host_fwht_128(iq);
+
+    auto ik_raw = host_matmul_nt(xf, T, D, w_ik, id);
+    std::vector<float> ik_ln(ik_raw.size());
+    for (int t = 0; t < T; ++t) {
+        double mean = 0.0;
+        for (int d = 0; d < id; ++d) mean += ik_raw[static_cast<size_t>(t) * id + d];
+        mean /= id;
+        double var = 0.0;
+        for (int d = 0; d < id; ++d) {
+            const double diff = ik_raw[static_cast<size_t>(t) * id + d] - mean;
+            var += diff * diff;
+        }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(var / id) + cfg.index_layer_norm_eps);
+        for (int d = 0; d < id; ++d) {
+            const float z = (ik_raw[static_cast<size_t>(t) * id + d] - static_cast<float>(mean)) * inv;
+            ik_ln[static_cast<size_t>(t) * id + d] = z * ik_g[d] + ik_b[d];
+        }
+    }
+    host_apply_rope(ik_ln, T, 1, id, 0, 1, idx_freqs, 0, ird, false, false);
+    auto ik = host_fwht_128(ik_ln);
+
+    auto u = host_matmul_nt(xf, T, D, w_iw, ih);
+    const float iw_scale = 1.0f / std::sqrt(static_cast<float>(id * ih));
+    for (float& v : u) v *= iw_scale;
+
+    // Select sparse indices per token
+    std::vector<std::vector<int>> sel_per_t(static_cast<size_t>(T));
+    for (int t = 0; t < T; ++t) {
+        if (t + 1 <= cfg.mla_max_selected()) {
+            for (int j = 0; j <= t; ++j) sel_per_t[static_cast<size_t>(t)].push_back(j);
+        } else {
+            const int old_cnt = t + 1 - cfg.mla_sliding_window;
+            std::vector<std::pair<float, int>> scored;
+            for (int j = 0; j < old_cnt; ++j) {
+                float sum = 0.0f;
+                for (int h = 0; h < ih; ++h) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < id; ++d) {
+                        dot += iq[(static_cast<size_t>(t) * ih + h) * id + d] *
+                               ik[static_cast<size_t>(j) * id + d];
+                    }
+                    if (dot > 0.0f) sum += dot * u[static_cast<size_t>(t) * ih + h];
+                }
+                scored.push_back({sum, j});
+            }
+            std::partial_sort(scored.begin(), scored.begin() + cfg.index_topk, scored.end(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first != b.first ? a.first > b.first : a.second < b.second;
+                              });
+            for (int i = 0; i < cfg.index_topk; ++i) {
+                sel_per_t[static_cast<size_t>(t)].push_back(scored[static_cast<size_t>(i)].second);
+            }
+            std::sort(sel_per_t[static_cast<size_t>(t)].begin(),
+                      sel_per_t[static_cast<size_t>(t)].end());
+            for (int j = old_cnt; j <= t; ++j) {
+                sel_per_t[static_cast<size_t>(t)].push_back(j);
+            }
+        }
+    }
+
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(nope + rdim));
+    std::vector<float> attn_o(static_cast<size_t>(T) * H * vdim, 0.0f);
+    for (int h = 0; h < H; ++h) {
+        const float* wk_h = w_kvb.data() + static_cast<size_t>(h) * (nope + vdim) * rkv;
+        const float* wv_h = wk_h + static_cast<size_t>(nope) * rkv;
+        std::vector<float> k_exp(static_cast<size_t>(T) * nope, 0.0f);
+        std::vector<float> v_exp(static_cast<size_t>(T) * vdim, 0.0f);
+        for (int j = 0; j < T; ++j) {
+            for (int d = 0; d < nope; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < rkv; ++r) {
+                    acc += static_cast<double>(c_kv[static_cast<size_t>(j) * rkv + r]) *
+                           static_cast<double>(wk_h[static_cast<size_t>(d) * rkv + r]);
+                }
+                k_exp[static_cast<size_t>(j) * nope + d] = static_cast<float>(acc);
+            }
+            for (int d = 0; d < vdim; ++d) {
+                double acc = 0.0;
+                for (int r = 0; r < rkv; ++r) {
+                    acc += static_cast<double>(c_kv[static_cast<size_t>(j) * rkv + r]) *
+                           static_cast<double>(wv_h[static_cast<size_t>(d) * rkv + r]);
+                }
+                v_exp[static_cast<size_t>(j) * vdim + d] = static_cast<float>(acc);
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            const float* qnp = q_nope.data() + (static_cast<size_t>(t) * H + h) * nope;
+            const float* qrp = q_rope.data() + (static_cast<size_t>(t) * H + h) * rdim;
+            const auto& sel = sel_per_t[static_cast<size_t>(t)];
+            std::vector<float> scores(sel.size());
+            float m = sink[static_cast<size_t>(h)];
+            for (size_t idx = 0; idx < sel.size(); ++idx) {
+                const int j = sel[idx];
+                double dot = 0.0;
+                for (int d = 0; d < nope; ++d) dot += qnp[d] * k_exp[static_cast<size_t>(j) * nope + d];
+                for (int d = 0; d < rdim; ++d) dot += qrp[d] * k_rope[static_cast<size_t>(j) * rdim + d];
+                scores[idx] = static_cast<float>(dot) * sm_scale;
+                m = std::max(m, scores[idx]);
+            }
+            float denom = std::exp(sink[static_cast<size_t>(h)] - m);
+            float* op = attn_o.data() + (static_cast<size_t>(t) * H + h) * vdim;
+            for (size_t idx = 0; idx < sel.size(); ++idx) {
+                const int j = sel[idx];
+                const float wt = std::exp(scores[idx] - m);
+                denom += wt;
+                for (int d = 0; d < vdim; ++d) op[d] += wt * v_exp[static_cast<size_t>(j) * vdim + d];
+            }
+            for (int d = 0; d < vdim; ++d) op[d] /= denom;
+        }
+    }
+
+    std::vector<float> o_mix = attn_o;
+    const int R = cfg.vha_rank;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < vdim; ++d) {
+            std::vector<float> ut_o(R, 0.0f);
+            for (int r = 0; r < R; ++r) {
+                for (int h = 0; h < H; ++h) {
+                    ut_o[r] += U[static_cast<size_t>(h) * R + r] *
+                               attn_o[(static_cast<size_t>(t) * H + h) * vdim + d];
+                }
+            }
+            for (int h = 0; h < H; ++h) {
+                float add = 0.0f;
+                for (int r = 0; r < R; ++r) {
+                    add += V[static_cast<size_t>(h) * R + r] * ut_o[r];
+                }
+                o_mix[(static_cast<size_t>(t) * H + h) * vdim + d] += add;
+            }
+        }
+    }
+    auto g_log = host_matmul_nt(qr, T, cfg.mla_q_lora_rank, w_gate, H * vdim);
+    for (size_t i = 0; i < o_mix.size(); ++i) {
+        o_mix[i] *= 1.0f / (1.0f + std::exp(-g_log[i]));
+    }
+    return host_matmul_nt(o_mix, T, H * vdim, w_o, D);
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Absorbed Sparse MLA vs Dense Reference + Straddle + Rollback
+// ---------------------------------------------------------------------------
+void test_mla_dsa_sparse_vs_dense_and_full_pipeline() {
+    std::cout << "[6/8] MLA-DSA dense bypass, straddling boundary, sparse vs dense, rollback...\n";
+    // 6a. Dense bypass (T=40 <= bypass) with FP8 kv_a tail block [576, 128] -> [5, 1] scale
+    auto cfg = Ernie55AttnConfig::mini_synthetic(128, 12, 24);
+    cfg.mla_num_attention_heads = 64;
+    cfg.mla_kv_lora_rank = 512;
+    cfg.mla_qk_nope_head_dim = 192;
+    cfg.mla_qk_rope_head_dim = 64;
+    cfg.mla_v_head_dim = 256;
+    cfg.mla_page_rows = 16;
+    cfg.validate();
+
+    auto w = make_mla_weights(cfg, true, 606);
+    std::mt19937 rng(607);
+    constexpr int T = 36;
+    Array x_all = rand_bf16({T, cfg.hidden_size}, rng, 0.35f);
+    mx::eval(x_all);
+
+    // bypass_limit = 24 + 12 = 36 (full prefix covered)
+    Ernie55MlaDsaState st_dense(cfg);
+    Array out_dense = mla_dsa_forward(cfg, w, st_dense, x_all, 0, true);
+    auto h_ref = host_mla_dense_ref(cfg, w, x_all);
+    Array ref_arr(h_ref.data(), {T, cfg.hidden_size}, mx::float32);
+    const float err_dense = max_abs_diff(out_dense, ref_arr);
+    check(err_dense <= 2e-2f, "MLA-DSA 64-head absorbed vs unabsorbed dense FP32 ref (err=" +
+                                  std::to_string(err_dense) + ")");
+
+    // 6b. Sparse + straddling bypass boundary (index_topk=8, window=8 => bypass=16, T=36)
+    auto cfg_sp = Ernie55AttnConfig::mini_synthetic(128, 8, 8);
+    cfg_sp.mla_page_rows = 8;
+    auto w_sp = make_mla_weights(cfg_sp, false, 608);
+    Array x_sp = rand_bf16({36, cfg_sp.hidden_size}, rng, 0.35f);
+    mx::eval(x_sp);
+
+    // Straddling chunk [10..24) crosses bypass=16
+    Ernie55MlaDsaState st_straddle(cfg_sp);
+    Array o0 = mla_dsa_forward(cfg_sp, w_sp, st_straddle,
+                               mx::slice(x_sp, {0, 0}, {10, cfg_sp.hidden_size}), 0, true);
+    Array o1 = mla_dsa_forward(cfg_sp, w_sp, st_straddle,
+                               mx::slice(x_sp, {10, 0}, {24, cfg_sp.hidden_size}), 10, true);
+    Array o2 = mla_dsa_forward(cfg_sp, w_sp, st_straddle,
+                               mx::slice(x_sp, {24, 0}, {36, cfg_sp.hidden_size}), 24, true);
+    Array out_straddle = mx::concatenate({o0, o1, o2}, 0);
+
+    // Compare against full single-shot prefill
+    Ernie55MlaDsaState st_single(cfg_sp);
+    Array out_single = mla_dsa_forward(cfg_sp, w_sp, st_single, x_sp, 0, true);
+    check(bits_equal(out_straddle, out_single),
+          "MLA-DSA straddling prefill must match single-shot at 0 ULP");
+
+    // Verify truly sparse absorbed MLA (positions 16..35 with topk=8, window=8)
+    // against independent host FP32 sparse unabsorbed reference
+    auto h_sp_oracle = host_mla_sparse_ref(cfg_sp, w_sp, x_sp);
+    const float err_sparse = max_abs_diff(
+        out_single, Array(h_sp_oracle.data(), {36, cfg_sp.hidden_size}, mx::float32));
+    check(err_sparse <= 2e-2f,
+          "MLA-DSA sparse absorbed vs host sparse unabsorbed FP32 oracle (err=" +
+              std::to_string(err_sparse) + ")");
+
+    // Verify fast auto prefill path (exact_lanes=false) matches oracle within tolerance
+    Ernie55MlaDsaState st_fast(cfg_sp);
+    Array out_fast = mla_dsa_forward(cfg_sp, w_sp, st_fast, x_sp, 0, false);
+    check(max_abs_diff(out_fast, Array(h_sp_oracle.data(), {36, cfg_sp.hidden_size}, mx::float32)) <=
+              3e-2f,
+          "MLA-DSA fast prefill (exact_lanes=false) vs host sparse FP32 oracle");
+
+    // Verify sparse decode against dense reference when topk covers all keys (topk=32 >= 36-8)
+    auto cfg_full = cfg_sp;
+    cfg_full.index_topk = 32;  // bypass=40 >= 36
+    Ernie55MlaDsaState st_full(cfg_full);
+    Array out_cov = mla_dsa_forward(cfg_full, w_sp, st_full, x_sp, 0, true);
+    auto h_sp_ref = host_mla_dense_ref(cfg_full, w_sp, x_sp);
+    check(max_abs_diff(out_cov, Array(h_sp_ref.data(), {36, cfg_sp.hidden_size}, mx::float32)) <= 2e-2f,
+          "MLA-DSA full coverage vs host dense FP32 oracle");
+
+    // 6c. Rollback via truncate and capture_mark/restore_mark
+    auto mark = st_single.capture_mark();
+    (void)mla_dsa_forward(cfg_sp, w_sp, st_single,
+                          mx::slice(x_sp, {0, 0}, {6, cfg_sp.hidden_size}), 36, true);
+    check(st_single.total_tokens == 42, "MLA advance to 42");
+    st_single.truncate(38);
+    check(st_single.total_tokens == 38 && st_single.latent_pool.length() == 38, "MLA truncate to 38");
+    st_single.restore_mark(mark);
+    check(st_single.total_tokens == 36 && st_single.latent_pool.length() == 36, "MLA restore mark to 36");
+    Array tok36_a = mla_dsa_forward(cfg_sp, w_sp, st_single,
+                                    mx::slice(x_sp, {0, 0}, {1, cfg_sp.hidden_size}), 36, true);
+    st_single.restore_mark(mark);
+    Array tok36_b = mla_dsa_forward(cfg_sp, w_sp, st_single,
+                                    mx::slice(x_sp, {0, 0}, {1, cfg_sp.hidden_size}), 36, true);
+    check(bits_equal(tok36_a, tok36_b), "MLA-DSA rollback repeatability at 0 ULP");
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: W=1 vs W=4 ragged batch independence and 0-ULP parity
+// ---------------------------------------------------------------------------
+void test_batch_w4_independence_and_parity() {
+    std::cout << "[7/8] W=1 vs W=4 ragged batch state independence and 0-ULP parity...\n";
+    std::mt19937 rng(707);
+
+    // 7a. HCA W=4 at ragged positions {5, 127, 128, 257}
+    auto cfg = Ernie55AttnConfig::mini_synthetic(128, 128, 2048);
+    auto wh = make_hca_weights(cfg, true, 708);
+    const std::vector<int> h_pos = {5, 127, 128, 257};
+    std::vector<Ernie55HcaState> h_ref_states;
+    std::vector<Ernie55HcaState> h_bat_states;
+    for (int i = 0; i < 4; ++i) {
+        h_ref_states.emplace_back(cfg);
+        h_bat_states.emplace_back(cfg);
+        Array pre = rand_bf16({h_pos[static_cast<size_t>(i)], cfg.hidden_size}, rng, 0.3f);
+        (void)hca_forward(cfg, wh, h_ref_states.back(), pre, 0, true);
+        (void)hca_forward(cfg, wh, h_bat_states.back(), pre, 0, true);
+    }
+
+    Array x_h4 = rand_bf16({4, cfg.hidden_size}, rng, 0.35f);
+    std::vector<Ernie55HcaState*> h_ptrs{&h_bat_states[0], &h_bat_states[1],
+                                         &h_bat_states[2], &h_bat_states[3]};
+    Array y_h4 = hca_forward_batch(cfg, wh, h_ptrs, x_h4, h_pos, true);
+    for (int i = 0; i < 4; ++i) {
+        Array x_l = mx::slice(x_h4, {i, 0}, {i + 1, cfg.hidden_size});
+        Array y_l = hca_forward(cfg, wh, h_ref_states[static_cast<size_t>(i)],
+                                x_l, h_pos[static_cast<size_t>(i)], true);
+        Array y_4l = mx::slice(y_h4, {i, 0}, {i + 1, cfg.hidden_size});
+        check(bits_equal(y_4l, y_l), "HCA W=4 lane " + std::to_string(i) + " must match W=1 at 0 ULP");
+        check(h_bat_states[static_cast<size_t>(i)].total_tokens == h_pos[static_cast<size_t>(i)] + 1,
+              "HCA W=4 lane state token count");
+    }
+
+    // 7b. MLA-DSA W=4 at ragged positions {10, 64, 2175, 2300}
+    auto cfg_m = Ernie55AttnConfig::mini_synthetic(128, 128, 2048);
+    cfg_m.mla_page_rows = 256;
+    auto wm = make_mla_weights(cfg_m, true, 709);
+    const std::vector<int> m_pos = {10, 64, 2175, 2300};
+    std::vector<Ernie55MlaDsaState> m_ref_states;
+    std::vector<Ernie55MlaDsaState> m_bat_states;
+    for (int i = 0; i < 4; ++i) {
+        m_ref_states.emplace_back(cfg_m);
+        m_bat_states.emplace_back(cfg_m);
+        Array pre = rand_bf16({m_pos[static_cast<size_t>(i)], cfg_m.hidden_size}, rng, 0.3f);
+        (void)mla_dsa_forward(cfg_m, wm, m_ref_states.back(), pre, 0, true);
+        (void)mla_dsa_forward(cfg_m, wm, m_bat_states.back(), pre, 0, true);
+    }
+
+    Array x_m4 = rand_bf16({4, cfg_m.hidden_size}, rng, 0.35f);
+    std::vector<Ernie55MlaDsaState*> m_ptrs{&m_bat_states[0], &m_bat_states[1],
+                                            &m_bat_states[2], &m_bat_states[3]};
+    Array y_m4 = mla_dsa_forward_batch(cfg_m, wm, m_ptrs, x_m4, m_pos, true);
+    for (int i = 0; i < 4; ++i) {
+        Array x_l = mx::slice(x_m4, {i, 0}, {i + 1, cfg_m.hidden_size});
+        Array y_l = mla_dsa_forward(cfg_m, wm, m_ref_states[static_cast<size_t>(i)],
+                                    x_l, m_pos[static_cast<size_t>(i)], true);
+        Array y_4l = mx::slice(y_m4, {i, 0}, {i + 1, cfg_m.hidden_size});
+        check(bits_equal(y_4l, y_l), "MLA-DSA W=4 lane " + std::to_string(i) + " must match W=1 at 0 ULP");
+        check(m_bat_states[static_cast<size_t>(i)].total_tokens == m_pos[static_cast<size_t>(i)] + 1,
+              "MLA-DSA W=4 lane state token count");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: Multi-page (>16 pages) batch handoff for both HCA and MLA-DSA
+// ---------------------------------------------------------------------------
+void test_multi_page_16_plus_boundary() {
+    std::cout << "[8/8] Multi-page (>16 pages) online-softmax handoff...\n";
+    std::mt19937 rng(808);
+
+    // 8a. HCA with 19 pages (page_rows=1, c_ratio=4, T=80 => 20 global rows = 20 pages > 16)
+    auto cfg_h1 = Ernie55AttnConfig::mini_synthetic(4, 8, 16);
+    cfg_h1.hca_global_page_rows = 1;
+    auto cfg_h2 = cfg_h1;
+    cfg_h2.hca_global_page_rows = 64;
+    auto wh = make_hca_weights(cfg_h1, false, 809);
+    Array xh = rand_bf16({80, cfg_h1.hidden_size}, rng, 0.3f);
+    Ernie55HcaState st_h1(cfg_h1), st_h2(cfg_h2);
+    Array yh1 = hca_forward(cfg_h1, wh, st_h1, xh, 0, true);
+    Array yh2 = hca_forward(cfg_h2, wh, st_h2, xh, 0, true);
+    check(st_h1.global_pool.page_count() == 20, "expected 20 HCA global pages");
+    check(bits_equal(yh1, yh2), "HCA 20-page multi-batch must match 1-page at 0 ULP");
+
+    // 8b. MLA-DSA with 18 pages (page_rows=8, T=140 => 18 pages > 16, both dense and sparse)
+    auto cfg_m1 = Ernie55AttnConfig::mini_synthetic(128, 16, 32);
+    cfg_m1.mla_page_rows = 8;
+    auto cfg_m2 = cfg_m1;
+    cfg_m2.mla_page_rows = 256;
+    auto wm = make_mla_weights(cfg_m1, false, 810);
+    Array xm = rand_bf16({140, cfg_m1.hidden_size}, rng, 0.3f);
+    Ernie55MlaDsaState st_m1(cfg_m1), st_m2(cfg_m2);
+    Array ym1 = mla_dsa_forward(cfg_m1, wm, st_m1, xm, 0, true);
+    Array ym2 = mla_dsa_forward(cfg_m2, wm, st_m2, xm, 0, true);
+    check(st_m1.latent_pool.page_count() == 18, "expected 18 MLA latent pages");
+    check(bits_equal(ym1, ym2), "MLA-DSA 18-page multi-batch must match 1-page at 0 ULP");
+
+    // 8c. Multi-batch sparse MLA (>16 pages, page_rows=4, T=96 => 24 pages across 2 batches)
+    // with 32 heads (4 head groups) and sparse indices spanning both batches so many 8-slot
+    // chunks hit any_ok == false. Verify 0-ULP parity vs 1-page and exact FP32 kernel oracle.
+    auto cfg_sp1 = Ernie55AttnConfig::mini_synthetic(128, 8, 12);
+    cfg_sp1.mla_num_attention_heads = 32;
+    cfg_sp1.mla_page_rows = 4;
+    cfg_sp1.validate();
+    auto cfg_sp2 = cfg_sp1;
+    cfg_sp2.mla_page_rows = 256;
+    auto w_sp = make_mla_weights(cfg_sp1, false, 811);
+    Array x_sp = rand_bf16({96, cfg_sp1.hidden_size}, rng, 0.35f);
+    mx::eval(x_sp);
+    Ernie55MlaDsaState st_sp1(cfg_sp1), st_sp2(cfg_sp2);
+    Array y_sp1 = mla_dsa_forward(cfg_sp1, w_sp, st_sp1, x_sp, 0, true);
+    Array y_sp2 = mla_dsa_forward(cfg_sp2, w_sp, st_sp2, x_sp, 0, true);
+    check(st_sp1.latent_pool.page_count() == 24, "expected 24 MLA latent pages (page_rows=4, T=96)");
+    check(bits_equal(y_sp1, y_sp2),
+          "MLA-DSA 24-page sparse multi-batch must match 1-page at 0 ULP");
+    {
+        constexpr int kT = 96;
+        constexpr int kH = 32;
+        constexpr int kRkv = 128;
+        constexpr int kRope = 64;
+        constexpr int kPageRows = 4;
+        constexpr int kMSel = 20;
+        Array qa = rand_bf16({kT, kH, kRkv}, rng, 0.3f);
+        Array qr = rand_bf16({kT, kH, kRope}, rng, 0.3f);
+        Array sink = rand_f32({kH}, rng, 0.5f);
+        Array kv = rand_bf16({kT, kRkv + kRope}, rng, 0.3f);
+        mx::eval({qa, qr, sink, kv});
+
+        PagedBf16Pool pool(kRkv + kRope, kPageRows, 1024);
+        pool.append(kv);
+        std::vector<const PagedBf16Page*> pages;
+        for (size_t p = 0; p < pool.page_count(); ++p) pages.push_back(pool.page_ptr(p));
+        check(pages.size() == 24, "expected 24 pages in direct sparse multi-batch pool");
+
+        std::vector<int32_t> sel(static_cast<size_t>(kT) * kMSel, -1);
+        std::vector<int32_t> pos(kT);
+        for (int t = 0; t < kT; ++t) {
+            pos[static_cast<size_t>(t)] = t;
+            int k = 0;
+            for (int j : {0, 3, 17, 29, 41, 55, 66, 72, 80, 91}) {
+                if (j <= t && k < kMSel) sel[static_cast<size_t>(t) * kMSel + k++] = j;
+            }
+            if (k < kMSel) sel[static_cast<size_t>(t) * kMSel + k++] = t;
+        }
+        Array sel_arr(sel.data(), {kT, kMSel}, mx::int32);
+        Array pos_arr(pos.data(), {kT}, mx::int32);
+        const float sm_scale = 1.0f / std::sqrt(static_cast<float>(64 + kRope));
+
+        std::optional<Array> m_run, l_run, acc_run;
+        Array out(0.0f);
+        for (size_t p0 = 0; p0 < pages.size(); p0 += 16) {
+            const bool first_b = (p0 == 0);
+            const bool last_b = (p0 + 16 >= pages.size());
+            const int b_start = static_cast<int>(p0) * kPageRows;
+            int b_rows = 0;
+            for (size_t p = p0; p < std::min(pages.size(), p0 + 16); ++p) {
+                b_rows += pool.page_valid_rows(p, kT);
+            }
+            std::optional<Array> m_n, l_n, a_n;
+            Array res = detail::run_mla_sparse_batch(
+                qa, qr, sink, sel_arr, pos_arr, pages, p0, b_rows, b_start,
+                kRkv, kRope, sm_scale, false, first_b, last_b,
+                m_run ? &*m_run : nullptr, l_run ? &*l_run : nullptr,
+                acc_run ? &*acc_run : nullptr, m_n, l_n, a_n);
+            if (last_b) {
+                out = std::move(res);
+            } else {
+                m_run = std::move(m_n);
+                l_run = std::move(l_n);
+                acc_run = std::move(a_n);
+            }
+        }
+        auto qa_f = to_f32_vec(qa);
+        auto qr_f = to_f32_vec(qr);
+        auto kv_f = to_f32_vec(kv);
+        auto sk_f = to_f32_vec(sink);
+        auto op_f = to_f32_vec(out);
+        float max_err = 0.0f;
+        for (int t = 0; t < kT; ++t) {
+            for (int h = 0; h < kH; ++h) {
+                float m = sk_f[static_cast<size_t>(h)];
+                std::vector<int> valid;
+                std::vector<float> scores;
+                for (int s = 0; s < kMSel; ++s) {
+                    const int j = sel[static_cast<size_t>(t) * kMSel + s];
+                    if (j < 0 || j > t) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < kRkv; ++d) {
+                        dot += qa_f[(static_cast<size_t>(t) * kH + h) * kRkv + d] *
+                               kv_f[static_cast<size_t>(j) * (kRkv + kRope) + d];
+                    }
+                    for (int d = 0; d < kRope; ++d) {
+                        dot += qr_f[(static_cast<size_t>(t) * kH + h) * kRope + d] *
+                               kv_f[static_cast<size_t>(j) * (kRkv + kRope) + kRkv + d];
+                    }
+                    const float sc = static_cast<float>(dot) * sm_scale;
+                    m = std::max(m, sc);
+                    valid.push_back(j);
+                    scores.push_back(sc);
+                }
+                float denom = std::exp(sk_f[static_cast<size_t>(h)] - m);
+                std::vector<float> acc(kRkv, 0.0f);
+                for (size_t i = 0; i < valid.size(); ++i) {
+                    const float wt = std::exp(scores[i] - m);
+                    denom += wt;
+                    for (int d = 0; d < kRkv; ++d) {
+                        acc[static_cast<size_t>(d)] +=
+                            wt * kv_f[static_cast<size_t>(valid[i]) * (kRkv + kRope) + d];
+                    }
+                }
+                for (int d = 0; d < kRkv; ++d) {
+                    const float err = std::abs(
+                        op_f[(static_cast<size_t>(t) * kH + h) * kRkv + d] -
+                        acc[static_cast<size_t>(d)] / denom);
+                    max_err = std::max(max_err, err);
+                }
+            }
+        }
+        check(max_err <= 2e-3f,
+              "MLA-DSA 24-page sparse multi-batch kernel vs FP32 reference (err=" +
+                  std::to_string(max_err) + ")");
+    }
+
+    // 8d. Indexer NaN guard for both SIMD (h_idx=16) and scalar fallback (h_idx=4) kernels.
+    for (int h_idx : {16, 4}) {
+        constexpr int d_idx = 64;
+        constexpr int rows_p = 12;
+        Array iq_nan = mx::ones({1, h_idx, d_idx}, mx::bfloat16);
+        std::vector<float> u_vals(static_cast<size_t>(h_idx), 1.0f);
+        u_vals[0] = std::numeric_limits<float>::quiet_NaN();
+        Array u_nan(u_vals.data(), {1, h_idx}, mx::float32);
+        Array page_k = mx::ones({rows_p, d_idx}, mx::bfloat16);
+        const int32_t old_cnt = rows_p;
+        Array old_arr(&old_cnt, {1}, mx::int32);
+        Array keys = detail::indexer_page_keys(iq_nan, u_nan, page_k, old_arr, 0);
+        Array keys_c = mx::contiguous(keys);
+        mx::eval(keys_c);
+        const uint64_t* kptr = keys_c.data<uint64_t>();
+        bool all_max = true;
+        for (int i = 0; i < rows_p; ++i) {
+            if (kptr[i] != 0xFFFFFFFFFFFFFFFFULL) all_max = false;
+        }
+        check(all_max, "indexer_page_keys must map NaN sum to UINT64_MAX for h_idx=" +
+                           std::to_string(h_idx));
+    }
+}
+
+}  // namespace
+
+int main() {
+    if (mx::default_device() != mx::Device::gpu) {
+        std::cerr << "FAIL: Metal GPU device is required\n";
+        return 1;
+    }
+
+    test_config_and_zero_prealloc();
+    test_rope_and_hadamard_parity();
+    test_vha_and_output_inv_rope();
+    test_hca_c128_boundaries_and_rollback();
+    test_mla_dsa_indexer_top2048_and_dedup();
+    test_mla_dsa_sparse_vs_dense_and_full_pipeline();
+    test_batch_w4_independence_and_parity();
+    test_multi_page_16_plus_boundary();
+
+    mx::synchronize();
+
+    if (failures > 0) {
+        std::cerr << "FAILED: " << failures << " checks failed\n";
+        return 1;
+    }
+    std::cout << "ALL PASS: native_ernie55_attn\n";
+    return 0;
+}

@@ -1,0 +1,488 @@
+// clang++ -std=c++20 -O2 -Wall -Wextra -Werror -isystem "$MLX_ROOT/include" \
+//   tests/native_ernie55.cpp native/ernie55.cpp -L"$MLX_ROOT/lib" \
+//   -Wl,-rpath,"$MLX_ROOT/lib" -lmlx -o /tmp/native_ernie55
+
+#include "../native/ernie55.hpp"
+
+#include <bit>
+#include <cmath>
+#include <iostream>
+#include <random>
+#include <string_view>
+
+namespace {
+
+using namespace vf::ernie55;
+
+void check(bool condition, std::string_view description) {
+    if (!condition) throw std::runtime_error(std::string(description));
+}
+
+Array random_array(const mx::Shape& shape, mx::Dtype dtype, std::mt19937& rng, float scale = 0.11f) {
+    size_t count = 1;
+    for (int dim : shape) count *= dim;
+    std::vector<float> values(count);
+    for (auto& value : values) value = (static_cast<int>(rng() % 1025) - 512) * (scale / 512.0f);
+    return mx::astype(Array(values.data(), shape), dtype);
+}
+
+Ernie55Config fixture_config(bool with_dspark = false, int max_pos = 1100) {
+    Ernie55Config cfg;
+    cfg.vocab_size = 96;
+    cfg.hidden_size = 64;
+    cfg.num_hidden_layers = 4;
+    cfg.intermediate_size = 128;
+    cfg.max_position_embeddings = max_pos;
+    cfg.compress_ratios = {128, 128, 128, -2};
+    cfg.num_attention_heads = 4;
+    cfg.head_dim = cfg.v_head_dim = 64;
+    cfg.qk_nope_head_dim = cfg.qk_rope_head_dim = 32;
+    cfg.q_lora_rank = 64;
+    cfg.kv_lora_rank = 64;
+    cfg.o_groups = 2;
+    cfg.o_lora_rank = 128;
+    cfg.vha_rank = 4;
+    cfg.hybrid_mla_num_attention_heads = cfg.hybrid_mla_num_key_value_heads = 4;
+    cfg.hybrid_mla_q_lora_rank = cfg.hybrid_mla_kv_lora_rank = 64;
+    cfg.hybrid_mla_qk_nope_head_dim = cfg.hybrid_mla_qk_rope_head_dim = 32;
+    cfg.hybrid_mla_v_head_dim = 32;
+    cfg.index_n_heads = 4;
+    cfg.index_head_dim = 64;
+    cfg.index_topk = 4;
+    cfg.sliding_window = 12;
+    cfg.moe_latent_size = cfg.moe_intermediate_size = 64;
+    cfg.n_routed_experts = 4;
+    cfg.num_experts_per_tok = 2;
+    cfg.dspark_num_stages = with_dspark ? 3 : 0;
+    cfg.dspark_block_size = 7;
+    cfg.dspark_markov_rank = 16;
+    cfg.dspark_noise_token_id = 3;
+    cfg.dspark_target_layer_ids = {1, 2, 3};
+    return cfg;
+}
+
+Ernie55Model fixture(bool with_dspark = false, int max_pos = 1100) {
+    Ernie55Model model(fixture_config(with_dspark, max_pos), with_dspark);
+    const auto& cfg = model.config;
+    std::mt19937 rng(81);
+    const int d = cfg.hidden_size;
+    const int m = cfg.mhc_proj_dim();
+    const auto load = [&](std::string key, mx::Shape shape, mx::Dtype dtype = mx::bfloat16) {
+        model.load_tensor(std::move(key), random_array(shape, dtype, rng));
+    };
+    const auto norm = [&](std::string key, int dim) {
+        model.load_tensor(std::move(key), mx::ones({dim}, mx::bfloat16));
+    };
+    const auto fp8 = [&](std::string key, int out, int in) {
+        std::vector<uint8_t> values(static_cast<size_t>(out) * in);
+        const std::array<uint8_t, 8> codes = {0x14, 0x18, 0x20, 0x22, 0x94, 0x98, 0xA0, 0xA2};
+        for (auto& value : values) value = codes[rng() % codes.size()];
+        model.load_tensor(key + "_scale_inv", mx::full({(out + 127) / 128, (in + 127) / 128}, 0.3f));
+        model.load_tensor(std::move(key), Array(values.data(), {out, in}, mx::uint8));
+    };
+
+    load("model.embed_tokens.weight", {cfg.vocab_size, d});
+    load("lm_head.weight", {cfg.vocab_size, d});
+    load("model.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32);
+    load("model.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32);
+    model.load_tensor("model.mhc_contract.hc_head_scale", Array({0.8f}));
+    norm("model.norm.weight", d);
+    model.load_tensor("model.lm_head.multimax_ranges", mx::astype(Array({0.1f, 0.25f, 0.3f, 0.0f}), mx::bfloat16));
+    model.load_tensor("model.lm_head.multimax_ts", mx::astype(Array({-0.13f, 0.28f, -0.10f, -0.03f}), mx::bfloat16));
+
+    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+        const std::string prefix = "model.layers." + std::to_string(layer) + ".";
+        const auto attn = prefix + "self_attn.";
+        const auto core = attn + "core_attention.";
+        for (const std::string_view branch : {"self_attention_hyper_connection.", "mlp_hyper_connection."}) {
+            const auto mix = prefix + std::string(branch);
+            load(mix + "mapping_proj.weight", {cfg.mhc_flat_dim(), m}, mx::float32);
+            load(mix + "bias", {m}, mx::float32);
+            for (const char* alpha : {"alpha_pre", "alpha_post", "alpha_res"}) {
+                model.load_tensor(mix + alpha, Array({1.0f}));
+            }
+        }
+        norm(prefix + "input_layernorm.weight", d);
+        norm(prefix + "post_attention_layernorm.weight", d);
+        load(attn + "vha_postmix_U", {4, 4});
+        load(attn + "vha_postmix_V", {4, 4});
+        if (cfg.is_hca_layer(layer)) {
+            load(attn + "linear_q_down_proj.weight", {64, d});
+            norm(attn + "q_layernorm.weight", 64);
+            fp8(attn + "linear_q_up_proj.weight", 256, 64);
+            load(attn + "linear_kv_proj.weight", {64, d});
+            norm(attn + "kv_layernorm.weight", 64);
+            load(core + "attn_sink", {4}, mx::float32);
+            load(core + "compressor.ape", {128, 64}, mx::float32);
+            load(core + "compressor.linear_wkv.weight", {64, d});
+            load(core + "compressor.linear_wgate.weight", {64, d});
+            norm(core + "compressor.norm.weight", 64);
+            fp8(attn + "linear_o_group_proj", 256, 128);
+            load(attn + "gate_proj.weight", {256, 64});
+            load(attn + "o_proj.weight", {d, 256});
+        } else {
+            load(attn + "q_a_proj.weight", {64, d});
+            norm(attn + "q_a_layernorm.weight", 64);
+            load(attn + "q_b_proj.weight", {256, 64});
+            fp8(attn + "kv_a_proj_with_mqa.weight", 96, d);
+            norm(attn + "kv_a_layernorm.weight", 64);
+            fp8(attn + "kv_b_proj.weight", 256, 64);
+            load(core + "softmax_offset", {4});
+            load(core + "indexer.wq_b.weight", {256, 64});
+            load(core + "indexer.wk.weight", {64, d});
+            norm(core + "indexer.k_norm.weight", 64);
+            load(core + "indexer.k_norm.bias", {64});
+            load(core + "indexer.weights_proj.weight", {4, d});
+            load(attn + "gate_proj.weight", {128, 64});
+            load(attn + "o_proj.weight", {d, 128});
+        }
+        if (cfg.is_moe_layer(layer)) {
+            const auto moe = prefix + "block_sparse_moe.";
+            load(moe + "gate.weight", {4, d});
+            load(moe + "gate.weight_1", {4, d});
+            load(moe + "e_score_correction_bias", {4}, mx::float32);
+            model.load_tensor(moe + "gate.routed_scaling_factor_param", Array({1.0f, 1.7f, 2.1f, 3.0f}));
+            load(moe + "fc1_latent_proj.weight", {64, d});
+            load(moe + "fc2_latent_proj.weight", {d, 64});
+            norm(moe + "latent_norm.weight", 64);
+            load(moe + "shared_experts.w1.weight", {64, d});
+            load(moe + "shared_experts.w2.weight", {d, 64});
+            load(moe + "shared_experts.w3.weight", {64, d});
+            for (int projection = 0; projection < 3; ++projection) {
+                std::vector<uint32_t> packed(4 * 64 * 8);
+                for (auto& word : packed) word = rng();
+                const auto scales = mx::full({4, 64, 2}, Array(uint8_t{122}), mx::uint8);
+                model.load_expert_bank(layer, projection, Array(packed.data(), {4, 64, 8}), scales);
+            }
+        } else {
+            fp8(prefix + "mlp.gate_proj.weight", 128, d);
+            load(prefix + "mlp.up_proj.weight", {128, d});
+            load(prefix + "mlp.down_proj.weight", {d, 128});
+        }
+    }
+    if (with_dspark) {
+        const int cap_dim = static_cast<int>(cfg.dspark_target_layer_ids.size()) * d;
+        fp8("model.mtp.feature_projection.weight", d, cap_dim);
+        norm("model.mtp.feature_norm.weight", d);
+        load("model.mtp.mhc_contract.hc_head_fn", {cfg.mhc_flat_dim(), cfg.hc_mult}, mx::float32);
+        load("model.mtp.mhc_contract.hc_head_base", {cfg.hc_mult}, mx::float32);
+        model.load_tensor("model.mtp.mhc_contract.hc_head_scale", Array({0.8f}));
+        norm("model.mtp.norm.weight", d);
+        load("model.mtp.markov_head.markov_w1.weight", {cfg.dspark_markov_rank, cfg.vocab_size});
+        load("model.mtp.markov_head.markov_w2.weight", {cfg.vocab_size, cfg.dspark_markov_rank});
+        load("model.mtp.confidence_head.projection.weight", {1, d + cfg.dspark_markov_rank});
+        for (int s = 0; s < cfg.dspark_num_stages; ++s) {
+            const std::string prefix = "model.mtp." + std::to_string(s) + ".";
+            const auto attn = prefix + "self_attn.";
+            const auto core = attn + "core_attention.";
+            for (const std::string_view branch : {"self_attention_hyper_connection.", "mlp_hyper_connection."}) {
+                const auto mix = prefix + std::string(branch);
+                load(mix + "mapping_proj.weight", {cfg.mhc_flat_dim(), m}, mx::float32);
+                load(mix + "bias", {m}, mx::float32);
+                for (const char* alpha : {"alpha_pre", "alpha_post", "alpha_res"}) {
+                    model.load_tensor(mix + alpha, Array({1.0f}));
+                }
+            }
+            norm(prefix + "input_layernorm.weight", d);
+            norm(prefix + "post_attention_layernorm.weight", d);
+            load(attn + "vha_postmix_U", {4, 4});
+            load(attn + "vha_postmix_V", {4, 4});
+            load(attn + "linear_q_down_proj.weight", {64, d});
+            norm(attn + "q_layernorm.weight", 64);
+            fp8(attn + "linear_q_up_proj.weight", 256, 64);
+            load(attn + "linear_kv_proj.weight", {64, d});
+            norm(attn + "kv_layernorm.weight", 64);
+            load(core + "attn_sink", {4}, mx::float32);
+            fp8(attn + "linear_o_group_proj", 256, 128);
+            load(attn + "gate_proj.weight", {256, 64});
+            load(attn + "o_proj.weight", {d, 256});
+            const auto moe = prefix + "block_sparse_moe.";
+            load(moe + "gate.weight", {4, d});
+            load(moe + "gate.weight_1", {4, d});
+            load(moe + "e_score_correction_bias", {4}, mx::float32);
+            model.load_tensor(moe + "gate.routed_scaling_factor_param", Array({1.0f, 1.7f, 2.1f, 3.0f}));
+            load(moe + "fc1_latent_proj.weight", {64, d});
+            load(moe + "fc2_latent_proj.weight", {d, 64});
+            norm(moe + "latent_norm.weight", 64);
+            load(moe + "shared_experts.w1.weight", {64, d});
+            load(moe + "shared_experts.w2.weight", {d, 64});
+            load(moe + "shared_experts.w3.weight", {64, d});
+            for (int projection = 0; projection < 3; ++projection) {
+                std::vector<uint32_t> packed(4 * 64 * 8);
+                for (auto& word : packed) word = rng();
+                const auto scales = mx::full({4, 64, 2}, Array(uint8_t{122}), mx::uint8);
+                model.load_expert_bank(s, projection, Array(packed.data(), {4, 64, 8}), scales, true);
+            }
+        }
+    }
+    model.finish_weights();
+    return model;
+}
+
+Array slice(const Array& a, int start, int end) {
+    return mx::slice(a, {start, 0}, {end, a.shape(1)});
+}
+
+void identical(const Array& a, const Array& b, std::string_view label) {
+    check(a.shape() == b.shape(), label);
+    const auto x = mx::contiguous(mx::astype(a, mx::float32));
+    const auto y = mx::contiguous(mx::astype(b, mx::float32));
+    mx::eval(x, y);
+    size_t different = 0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const float lhs = x.data<float>()[i];
+        const float rhs = y.data<float>()[i];
+        check(std::isfinite(lhs) && std::isfinite(rhs), "nonfinite trunk output");
+        different += std::bit_cast<uint32_t>(lhs) != std::bit_cast<uint32_t>(rhs);
+        max_abs = std::max(max_abs, std::abs(lhs - rhs));
+    }
+    if (different) {
+        std::cerr << label << ": " << different << '/' << x.size() << " values differ, max abs " << max_abs << '\n';
+        throw std::runtime_error(std::string(label));
+    }
+    std::cout << label << ": " << x.size() << " values at 0 ULP\n";
+}
+
+void test_trunk() {
+    auto model = fixture();
+    const auto& hca0 = std::get<Ernie55HcaWeights>(model.layers[0].attention);
+    check(hca0.linear_o_group_proj.out_dim == 0 &&
+          static_cast<int>(hca0.cached_o_groups.size()) == model.config.o_groups,
+          "HCA linear_o_group_proj releases stacked handle after building group views");
+    std::array<int32_t, 134> sequence{};
+    for (size_t i = 0; i < sequence.size(); ++i) sequence[i] = (11 * i + 1) % model.config.vocab_size;
+    const std::span<const int32_t> tokens = sequence;
+    constexpr int split = 126;
+    Ernie55Session whole(model, true);
+    auto full = forward_prefill(model, whole, tokens, vf::precision::exact, true, true);
+    check(whole.capture && whole.capture->start == 0 &&
+          whole.capture->rows.shape() == mx::Shape{134, 192}, "capture geometry");
+    Ernie55Session chunked(model, true);
+    auto prefix = forward_prefill(model, chunked, tokens.first(split), vf::precision::exact, true, true);
+    const auto mark = chunked.capture_mark();
+    auto suffix = forward_prefill(model, chunked, tokens.subspan(split), vf::precision::exact, true, true);
+    identical(mx::concatenate({prefix, suffix}, 0), full, "one segment vs split prefill");
+    identical(chunked.capture->rows, slice(whole.capture->rows, split, 134), "capture suffix");
+    chunked.truncate(split + 1);
+    identical(chunked.capture->rows, slice(whole.capture->rows, split, split + 1), "capture after truncate");
+    identical(forward_prefill(model, chunked, tokens.subspan(split + 1), vf::precision::exact, true, true),
+              slice(full, split + 1, 134), "truncate across compression boundary");
+    chunked.restore_mark(mark);
+    check(chunked.position() == split && chunked.capture->start == 0, "restore position and capture");
+    identical(chunked.capture->rows, slice(whole.capture->rows, 0, split), "capture after restore");
+    std::vector<Array> decode;
+    Ernie55Session* lane = &chunked;
+    for (size_t i = split; i < tokens.size(); ++i) {
+        decode.push_back(forward_decode_batch(model, {&lane, 1}, tokens.subspan(i, 1)));
+    }
+    identical(mx::concatenate(decode, 0), slice(full, split, 134), "token decode vs prefill");
+
+    Ernie55Session first(model, true), second(model, true), third(model, true), fourth(model, true);
+    std::array sessions{&first, &second, &third, &fourth};
+    std::array<PrefillLane, 4> ragged;
+    std::vector<Array> expected;
+    for (int i = 0; i < 4; ++i) {
+        const int end = 130 + i;
+        const int start = 123 + 2 * i;
+        forward_prefill(model, *sessions[i], tokens.first(start), vf::precision::exact, false, true);
+        ragged[i] = {sessions[i], tokens.subspan(start, end - start)};
+        expected.push_back(slice(full, start, end));
+    }
+    identical(forward_prefill_cohort(model, ragged, vf::precision::exact, true, true),
+              mx::concatenate(expected, 0), "ragged W=4 prefill");
+    std::array<int32_t, 4> next{};
+    expected.clear();
+    for (int i = 0; i < 4; ++i) {
+        next[i] = tokens[130 + i];
+        expected.push_back(slice(full, 130 + i, 131 + i));
+    }
+    identical(forward_decode_batch(model, sessions, next), mx::concatenate(expected, 0), "batched W=4 decode");
+
+    std::vector<int32_t> long_tokens(1027);
+    for (size_t i = 0; i < long_tokens.size(); ++i) long_tokens[i] = sequence[i % sequence.size()];
+    Ernie55Session internal_chunks(model, true), external_chunks(model);
+    const auto internal = forward_prefill(model, internal_chunks, long_tokens, vf::precision::exact, false, true);
+    const std::span<const int32_t> long_input = long_tokens;
+    forward_prefill(model, external_chunks, long_input.first(1024), vf::precision::exact, false, true);
+    identical(internal, forward_prefill(model, external_chunks, long_input.subspan(1024),
+                                        vf::precision::exact, false, true),
+              "automatic 1024-row chunk boundary");
+    check(internal_chunks.position() == static_cast<int>(long_tokens.size()) &&
+          internal_chunks.capture->rows.shape() == mx::Shape{1027, 192}, "capture across chunk boundary");
+}
+
+uint32_t greedy_id(const Array& logits_row) {
+    Array readout = vf::verify_readout(logits_row);
+    mx::eval(readout);
+    const uint32_t* ptr = readout.data<uint32_t>();
+    check(ptr[0] != 0, "nonfinite greedy readout");
+    return ptr[1];
+}
+
+void test_nax_prefill_parity() {
+    auto model = fixture();
+    std::array<int32_t, 134> sequence{};
+    for (size_t i = 0; i < sequence.size(); ++i) sequence[i] = (11 * i + 1) % model.config.vocab_size;
+    const std::span<const int32_t> tokens = sequence;
+
+    Ernie55Session exact_sess(model);
+    Ernie55Session nax_sess(model);
+    auto exact_logits = forward_prefill(model, exact_sess, tokens, vf::precision::exact, true, true);
+    auto nax_logits = forward_prefill(model, nax_sess, tokens, vf::precision::exact, true, false);
+    auto ex = mx::contiguous(mx::astype(exact_logits, mx::float32));
+    auto nx = mx::contiguous(mx::astype(nax_logits, mx::float32));
+    mx::eval(ex, nx);
+    check(ex.shape() == nx.shape(), "nax prefill shape");
+    float max_abs = 0.0f;
+    float max_val = 0.0f;
+    double sum_abs = 0.0;
+    int rows_gt_005 = 0;
+    int argmax_matches = 0;
+    const int n_rows = ex.shape(0);
+    const int vocab = ex.shape(1);
+    for (int r = 0; r < n_rows; ++r) {
+        float row_diff = 0.0f;
+        int best_e = 0, best_n = 0;
+        float best_ev = -1e30f, best_nv = -1e30f;
+        for (int c = 0; c < vocab; ++c) {
+            const float lhs = ex.data<float>()[static_cast<size_t>(r) * vocab + c];
+            const float rhs = nx.data<float>()[static_cast<size_t>(r) * vocab + c];
+            check(std::isfinite(lhs) && std::isfinite(rhs), "nonfinite nax prefill output");
+            const float diff = std::abs(lhs - rhs);
+            max_abs = std::max(max_abs, diff);
+            max_val = std::max(max_val, std::abs(lhs));
+            row_diff = std::max(row_diff, diff);
+            sum_abs += diff;
+            if (lhs > best_ev) { best_ev = lhs; best_e = c; }
+            if (rhs > best_nv) { best_nv = rhs; best_n = c; }
+        }
+        if (row_diff > 0.05f) ++rows_gt_005;
+        if (best_e == best_n) ++argmax_matches;
+    }
+    const double mean_abs = sum_abs / static_cast<double>(ex.size());
+    const uint32_t exact_last = greedy_id(slice(exact_logits, 133, 134));
+    const uint32_t nax_last = greedy_id(slice(nax_logits, 133, 134));
+    std::cout << "nax prefill parity: max_abs=" << max_abs << " max_val=" << max_val
+              << " mean_abs=" << mean_abs << " rows_gt_005=" << rows_gt_005 << "/" << n_rows
+              << " argmax_matches=" << argmax_matches << "/" << n_rows
+              << " exact_argmax=" << exact_last << " nax_argmax=" << nax_last << '\n';
+    check(mean_abs < 0.05 && exact_last == nax_last, "nax prefill parity");
+}
+
+void test_dspark_end_to_end() {
+    auto model = fixture(true, 2200);
+    check(model.dspark.has_value(), "dspark weights loaded");
+
+    // 1. Greedy generation with 3-stage DSpark vs plain single-token decode across the 128 boundary.
+    std::vector<int32_t> prompt(122);
+    for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = static_cast<int32_t>((7 * i + 5) % model.config.vocab_size);
+
+    Ernie55Session plain_sess(model);
+    Ernie55Session dspark_sess(model);
+    const auto plain_seed_logits = forward_prefill(model, plain_sess, prompt, vf::precision::exact, false, true);
+    const auto dspark_seed_logits = forward_prefill(model, dspark_sess, prompt, vf::precision::exact, false, true);
+    identical(plain_seed_logits, dspark_seed_logits, "dspark prefill seed parity");
+    check(dspark_sess.dspark_ready() && !dspark_sess.capture.has_value(), "dspark ready without capture bloat");
+
+    const auto saved_mark = dspark_sess.capture_mark();
+    uint32_t plain_tok = greedy_id(plain_seed_logits);
+    uint32_t dspark_tok = greedy_id(dspark_seed_logits);
+    check(plain_tok == dspark_tok, "initial seed token match");
+
+    constexpr int gen_steps = 18;
+    std::vector<uint32_t> plain_gen{plain_tok};
+    Ernie55Session* plain_lane = &plain_sess;
+    for (int step = 1; step < gen_steps; ++step) {
+        int32_t inp = static_cast<int32_t>(plain_tok);
+        plain_tok = greedy_id(forward_decode_batch(model, {&plain_lane, 1}, {&inp, 1}));
+        plain_gen.push_back(plain_tok);
+    }
+
+    std::vector<uint32_t> dspark_gen{dspark_tok};
+    while (static_cast<int>(dspark_gen.size()) < gen_steps) {
+        const int remaining = gen_steps - static_cast<int>(dspark_gen.size());
+        const int draft_limit = std::min({model.config.dspark_block_size, remaining, kDefaultSwaSlack - 1});
+        DsparkProposeOptions opts;
+        opts.gamma = draft_limit;
+        opts.exact_lanes = true;
+        opts.eval_confidence = false;
+        const auto proposal = propose_dspark_block(
+            model.config, *model.dspark, model.embed_tokens, model.lm_head, &model.multimax,
+            *dspark_sess.dspark_state, dspark_tok, opts);
+        std::vector<int32_t> verify_ids;
+        verify_ids.reserve(1 + proposal.draft_tokens.size());
+        verify_ids.push_back(static_cast<int32_t>(dspark_tok));
+        for (uint32_t dt : proposal.draft_tokens) {
+            verify_ids.push_back(static_cast<int32_t>(dt));
+        }
+        const auto verify = forward_dspark_verify(model, dspark_sess, verify_ids, vf::precision::exact);
+        for (uint32_t emitted : verify.emitted_tokens) {
+            if (static_cast<int>(dspark_gen.size()) < gen_steps) {
+                dspark_gen.push_back(emitted);
+            }
+        }
+        dspark_tok = verify.next_anchor;
+    }
+
+    check(plain_gen == dspark_gen, "dspark greedy 0-bit-diff vs plain decode");
+    check(dspark_sess.position() == plain_sess.position(), "dspark committed position matches plain");
+    check(dspark_sess.dspark_state->committed_length() == dspark_sess.position(),
+          "dspark ring length matches trunk position");
+    int32_t tail_plain = static_cast<int32_t>(plain_gen.back());
+    int32_t tail_dspark = static_cast<int32_t>(dspark_gen.back());
+    Ernie55Session* dspark_lane = &dspark_sess;
+    identical(forward_decode_batch(model, {&plain_lane, 1}, {&tail_plain, 1}),
+              forward_decode_batch(model, {&dspark_lane, 1}, {&tail_dspark, 1}),
+              "post-dspark decode logits 0-ULP vs plain");
+
+    // 2. Restore savepoint and verify stop-token truncation leaves trunk and DSpark aligned.
+    dspark_sess.restore_mark(saved_mark);
+    check(dspark_sess.position() == static_cast<int>(prompt.size()), "dspark savepoint restore position");
+    check(dspark_sess.dspark_state->committed_length() == static_cast<int>(prompt.size()),
+          "dspark savepoint restore ring length");
+    const uint32_t stop_tok = plain_gen[1];
+    std::array<uint32_t, 1> stops{stop_tok};
+    std::array<int32_t, 3> stop_verify{static_cast<int32_t>(plain_gen[0]),
+                                       static_cast<int32_t>(plain_gen[1]),
+                                       static_cast<int32_t>(plain_gen[2])};
+    const auto stop_res = forward_dspark_verify(model, dspark_sess, stop_verify, vf::precision::exact, stops);
+    check(stop_res.emitted_tokens.size() == 1 && stop_res.emitted_tokens[0] == stop_tok,
+          "stop token halts verified prefix");
+    check(dspark_sess.position() == static_cast<int>(prompt.size()) + 1 &&
+          dspark_sess.dspark_state->committed_length() == dspark_sess.position(),
+          "stop token leaves only anchor committed");
+
+    // 3. Long multi-chunk prefill streams into DSpark rings without capture bloat.
+    std::vector<int32_t> long_prompt(2100);
+    for (size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = static_cast<int32_t>((13 * i + 3) % model.config.vocab_size);
+    }
+    Ernie55Session long_sess(model);
+    forward_prefill(model, long_sess, long_prompt, vf::precision::exact, false, false);
+    check(!long_sess.capture.has_value(), "long prefill keeps capture empty when DSpark streams");
+    check(long_sess.dspark_ready() && long_sess.dspark_state->committed_length() == 2100,
+          "long prefill streams DSpark state across chunks");
+    std::vector<Array> dspark_roots;
+    long_sess.dspark_state->collect_roots(dspark_roots);
+    size_t dspark_bytes = 0;
+    for (const auto& r : dspark_roots) dspark_bytes += r.nbytes();
+    check(dspark_bytes <= 4 * 1024 * 1024, "dspark ring state bounded under 4 MiB");
+    std::cout << "dspark end-to-end: " << gen_steps << " tokens 0-bit-diff, long prefill ring="
+              << dspark_bytes << " bytes\n";
+}
+
+}  // namespace
+
+int main() {
+    mx::set_default_device(mx::Device::gpu);
+    try {
+        test_trunk();
+        test_nax_prefill_parity();
+        test_dspark_end_to_end();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "ERNIE 5.5 trunk test failed: " << error.what() << '\n';
+        return 1;
+    }
+}

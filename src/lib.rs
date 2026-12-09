@@ -7,6 +7,8 @@ pub mod deepseek41_engram;
 pub mod deepseek41_loader;
 pub mod dialect;
 mod engram_stream;
+pub mod ernie55_chat;
+pub mod ernie55_loader;
 pub mod gguf;
 mod glm53;
 mod glm_embed;

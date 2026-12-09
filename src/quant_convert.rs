@@ -801,7 +801,9 @@ pub fn estimated_resident_bytes(
     target: Target,
     host_bytes: u64,
 ) -> Result<Option<u64>, String> {
-    if crate::inkling2_loader::Inkling2Config::recognizes(raw_config) {
+    if crate::inkling2_loader::Inkling2Config::recognizes(raw_config)
+        || crate::ernie55_loader::Ernie55Config::recognizes(raw_config)
+    {
         return Ok(None);
     }
     let quant = Quantization::from_config(raw_config)?;
