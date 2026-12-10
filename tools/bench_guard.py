@@ -317,6 +317,11 @@ DISALLOWED_TOKEN_COUNT_SOURCES: frozenset[str] = frozenset(
 CHERRY_PICK_AGGREGATIONS: frozenset[str] = frozenset(
     {"best_of_n", "min_only", "max_only", "fastest_only", "best_only", "cherry_pick"}
 )
+ALLOWED_EXTERNAL_DRAFT_LICENSES: frozenset[str] = frozenset({"Apache-2.0", "MIT"})
+ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES: frozenset[str] = frozenset(
+    {"greedy_0ulp_certified", "stochastic_unbiased_certified"}
+)
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 CONSERVATION_REL_TOL: float = 0.001
 ITL_STARVATION_PREFILL_RATIO: float = 0.8
@@ -1234,6 +1239,120 @@ def check_environment_guard(
     return (not violations, violations)
 
 
+def check_external_draft(receipt: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Enforce license, provenance, and lossless hash parity for optional external drafts."""
+    violations: list[str] = []
+    ext = receipt.get("external_draft")
+    if ext is None:
+        return (True, violations)
+    if not isinstance(ext, Mapping):
+        return (False, ["INVALID_EXTERNAL_DRAFT: external_draft must be a JSON object"])
+
+    enabled = ext.get("enabled")
+    if not isinstance(enabled, bool):
+        return (False, [f"INVALID_EXTERNAL_DRAFT_ENABLED: enabled={enabled!r} must be boolean"])
+    if enabled is False:
+        return (True, violations)
+
+    license_spdx = ext.get("license_spdx")
+    if not isinstance(license_spdx, str) or license_spdx not in ALLOWED_EXTERNAL_DRAFT_LICENSES:
+        violations.append(
+            f"DISALLOWED_EXTERNAL_DRAFT_LICENSE: license_spdx={license_spdx!r} "
+            f"must be one of {sorted(ALLOWED_EXTERNAL_DRAFT_LICENSES)}"
+        )
+
+    for key, code in (
+        ("architecture", "INVALID_EXTERNAL_DRAFT_ARCHITECTURE"),
+        ("repo_or_path", "INVALID_EXTERNAL_DRAFT_REPO_OR_PATH"),
+        ("resident_quant", "INVALID_EXTERNAL_DRAFT_RESIDENT_QUANT"),
+    ):
+        val = ext.get(key)
+        if not isinstance(val, str) or not val.strip():
+            violations.append(f"{code}: {key}={val!r} must be a non-empty string")
+
+    sha = ext.get("safetensors_sha256")
+    if not isinstance(sha, str) or not _SHA256_HEX_RE.fullmatch(sha):
+        violations.append(
+            f"INVALID_EXTERNAL_DRAFT_SHA256: safetensors_sha256={sha!r} must be 64 hex chars"
+        )
+
+    parsed_nums: dict[str, int] = {}
+    for key, min_val, code in (
+        ("disk_bytes", 1, "INVALID_EXTERNAL_DRAFT_DISK_BYTES"),
+        ("resident_bytes", 1, "INVALID_EXTERNAL_DRAFT_RESIDENT_BYTES"),
+        ("block_size", 2, "INVALID_EXTERNAL_DRAFT_BLOCK_SIZE"),
+        ("verify_steps", 1, "INVALID_EXTERNAL_DRAFT_VERIFY_STEPS"),
+        ("committed_tokens", 1, "INVALID_EXTERNAL_DRAFT_COMMITTED_TOKENS"),
+    ):
+        val = ext.get(key)
+        if not _is_non_negative_int(val) or int(val) < min_val:
+            violations.append(f"{code}: {key}={val!r} must be an integer >= {min_val}")
+        else:
+            parsed_nums[key] = int(val)
+
+    if {"block_size", "verify_steps", "committed_tokens"} <= parsed_nums.keys():
+        blk = parsed_nums["block_size"]
+        steps = parsed_nums["verify_steps"]
+        committed = parsed_nums["committed_tokens"]
+        if committed < steps or committed > steps * blk:
+            violations.append(
+                f"INVALID_EXTERNAL_DRAFT_CONSERVATION: committed_tokens={committed} must satisfy "
+                f"verify_steps ({steps}) <= committed_tokens <= verify_steps * block_size ({steps * blk})"
+            )
+        if "mean_acceptance_length" in ext and ext.get("mean_acceptance_length") is not None:
+            mal = ext.get("mean_acceptance_length")
+            if isinstance(mal, bool) or not isinstance(mal, (int, float)) or not math.isfinite(float(mal)):
+                violations.append(
+                    f"INVALID_EXTERNAL_DRAFT_MEAN_ACCEPTANCE: mean_acceptance_length={mal!r} must be finite numeric"
+                )
+            else:
+                mal_f = float(mal)
+                expected_mal = committed / steps
+                if mal_f < 1.0 or mal_f > float(blk) or abs(mal_f - expected_mal) > 1e-2:
+                    violations.append(
+                        f"INVALID_EXTERNAL_DRAFT_MEAN_ACCEPTANCE: mean_acceptance_length={mal_f:.6f} "
+                        f"must lie in [1.0, {blk}] and match committed_tokens/verify_steps ({expected_mal:.6f})"
+                    )
+
+    lossless_mode = ext.get("lossless_mode")
+    if not isinstance(lossless_mode, str) or lossless_mode not in ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES:
+        violations.append(
+            f"INVALID_EXTERNAL_DRAFT_LOSSLESS_MODE: lossless_mode={lossless_mode!r} "
+            f"must be one of {sorted(ALLOWED_EXTERNAL_DRAFT_LOSSLESS_MODES)}"
+        )
+
+    if lossless_mode == "greedy_0ulp_certified":
+        out_hash = ext.get("output_tokens_sha256")
+        base_hash = ext.get("baseline_output_tokens_sha256")
+        if base_hash is None:
+            base_hash = receipt.get("baseline_output_tokens_sha256")
+        out_ok = isinstance(out_hash, str) and bool(_SHA256_HEX_RE.fullmatch(out_hash))
+        base_ok = isinstance(base_hash, str) and bool(_SHA256_HEX_RE.fullmatch(base_hash))
+        if not isinstance(out_hash, str) or not out_hash.strip():
+            violations.append(
+                "MISSING_EXTERNAL_DRAFT_OUTPUT_HASH: greedy_0ulp_certified requires 64-hex output_tokens_sha256"
+            )
+        elif not out_ok:
+            violations.append(
+                f"INVALID_EXTERNAL_DRAFT_OUTPUT_HASH: output_tokens_sha256={out_hash!r} must be 64 hex chars"
+            )
+        if not isinstance(base_hash, str) or not base_hash.strip():
+            violations.append(
+                "MISSING_EXTERNAL_DRAFT_BASELINE_HASH: greedy_0ulp_certified requires 64-hex baseline_output_tokens_sha256"
+            )
+        elif not base_ok:
+            violations.append(
+                f"INVALID_EXTERNAL_DRAFT_BASELINE_HASH: baseline_output_tokens_sha256={base_hash!r} must be 64 hex chars"
+            )
+        if out_ok and base_ok and out_hash.lower() != base_hash.lower():
+            violations.append(
+                f"EXTERNAL_DRAFT_HASH_MISMATCH: output_tokens_sha256 ({out_hash!r}) != "
+                f"baseline_output_tokens_sha256 ({base_hash!r})"
+            )
+
+    return (not violations, violations)
+
+
 def validate_benchmark_receipt(
     receipt: Mapping[str, Any],
     *,
@@ -1243,7 +1362,7 @@ def validate_benchmark_receipt(
     max_itl_p99_tpot_ratio: float | None = None,
     min_rounds: int = MIN_AB_ROUNDS,
 ) -> tuple[bool, list[str]]:
-    """Run all eight benchmark receipt integrity and track-isolation guardrails."""
+    """Run all nine benchmark receipt integrity and track-isolation guardrails."""
     if not isinstance(receipt, Mapping):
         return (False, ["INVALID_RECEIPT: receipt must be a JSON object"])
 
@@ -1264,6 +1383,7 @@ def validate_benchmark_receipt(
             max_swap_delta_mib=max_swap_delta_mib,
             min_rounds=min_rounds,
         ),
+        check_external_draft(receipt),
     ):
         violations.extend(check_violations)
     return (not violations, violations)

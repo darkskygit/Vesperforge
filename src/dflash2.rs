@@ -1,0 +1,1224 @@
+//! DFlash2 external draft checkpoint manifest, license gate, memory ledger, and receipt contract.
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::moss_lora::{Sha256, hex_sha256};
+
+const MAX_SAFETENSORS_HEADER: usize = 100_000_000;
+const QUANT_GROUP_SIZE: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftQuant {
+    Bf16,
+    Q8,
+    Q4,
+}
+
+impl DraftQuant {
+    pub fn bits(self) -> usize {
+        match self {
+            Self::Bf16 => 16,
+            Self::Q8 => 8,
+            Self::Q4 => 4,
+        }
+    }
+
+    pub fn receipt_tag(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8_g64_bf16_codebooks",
+            Self::Q4 => "oq4_g64_bf16_codebooks",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TapAdapter {
+    SingleStreamPostLayer,
+    NextLayerHcAttnMixed,
+    PostLayerHcMean4,
+    InklingUnrolled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlash2Config {
+    pub architecture: String,
+    pub num_hidden_layers: usize,
+    pub block_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub sliding_window: usize,
+    pub conv_kernel_size: usize,
+    pub conv_group_size: usize,
+    pub selector_rank: usize,
+    pub selector_top_k: usize,
+    pub vocab_size: usize,
+    pub valid_vocab_size: Option<usize>,
+    pub mask_token_id: usize,
+    pub rope_theta: f64,
+    pub rms_norm_eps: f64,
+    pub max_position_embeddings: usize,
+    pub is_causal: bool,
+    pub final_logit_softcapping: Option<f64>,
+    pub target_layer_ids: Vec<usize>,
+}
+
+impl DFlash2Config {
+    pub fn q_dim(&self) -> usize {
+        self.num_attention_heads * self.head_dim
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.num_key_value_heads * self.head_dim
+    }
+
+    pub fn conv_groups(&self) -> usize {
+        self.hidden_size / self.conv_group_size
+    }
+
+    pub fn conv_proj_dim(&self) -> usize {
+        2 * self.conv_kernel_size * self.conv_groups()
+    }
+
+    pub fn tap_in_dim(&self) -> usize {
+        self.target_layer_ids.len() * self.hidden_size
+    }
+
+    pub fn effective_valid_vocab_size(&self) -> usize {
+        self.valid_vocab_size.unwrap_or(self.vocab_size)
+    }
+
+    pub fn from_json(raw: &Value) -> Result<Self, String> {
+        let nested = raw.get("dflash_config").filter(|v| v.is_object());
+        let get_field = |key: &str| -> Option<&Value> {
+            raw.get(key)
+                .filter(|v| !v.is_null())
+                .or_else(|| nested.and_then(|n| n.get(key)).filter(|v| !v.is_null()))
+        };
+        let req_usize = |key: &str| -> Result<usize, String> {
+            get_field(key)
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| format!("DFlash2 config missing or invalid integer `{key}`"))
+        };
+        let opt_usize = |key: &str, default: usize| -> Result<usize, String> {
+            match get_field(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| format!("DFlash2 config invalid integer `{key}`")),
+            }
+        };
+        let opt_f64 = |key: &str, default: f64| -> Result<f64, String> {
+            match get_field(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| format!("DFlash2 config invalid float `{key}`")),
+            }
+        };
+
+        let architecture = raw
+            .get("architectures")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .unwrap_or("DFlash2DraftModel")
+            .to_string();
+
+        let target_layer_ids = get_field("target_layer_ids")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "DFlash2 config missing `target_layer_ids` array".to_string())?
+            .iter()
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "DFlash2 config `target_layer_ids` must hold non-negative integers".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let valid_vocab_size = get_field("valid_vocab_size")
+            .or_else(|| get_field("unpadded_vocab_size"))
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "DFlash2 config invalid `valid_vocab_size`".to_string())
+            })
+            .transpose()?;
+
+        let final_logit_softcapping = get_field("final_logit_softcapping")
+            .map(|v| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .ok_or_else(|| "DFlash2 config invalid `final_logit_softcapping`".to_string())
+            })
+            .transpose()?;
+
+        let is_causal = match get_field("is_causal") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "DFlash2 config `is_causal` must be boolean".to_string())?,
+        };
+
+        let cfg = Self {
+            architecture,
+            num_hidden_layers: req_usize("num_hidden_layers")?,
+            block_size: opt_usize("block_size", 8)?,
+            hidden_size: req_usize("hidden_size")?,
+            intermediate_size: req_usize("intermediate_size")?,
+            num_attention_heads: req_usize("num_attention_heads")?,
+            num_key_value_heads: req_usize("num_key_value_heads")?,
+            head_dim: req_usize("head_dim")?,
+            sliding_window: opt_usize("sliding_window", 2048)?,
+            conv_kernel_size: opt_usize("conv_kernel_size", 2)?,
+            conv_group_size: opt_usize("conv_group_size", 16)?,
+            selector_rank: opt_usize("selector_rank", 256)?,
+            selector_top_k: opt_usize("selector_top_k", 16)?,
+            vocab_size: req_usize("vocab_size")?,
+            valid_vocab_size,
+            mask_token_id: req_usize("mask_token_id")?,
+            rope_theta: opt_f64("rope_theta", 10_000.0)?,
+            rms_norm_eps: opt_f64("rms_norm_eps", 1e-6)?,
+            max_position_embeddings: opt_usize("max_position_embeddings", 1_048_576)?,
+            is_causal,
+            final_logit_softcapping,
+            target_layer_ids,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.num_hidden_layers == 0 || self.block_size < 2 {
+            return Err("DFlash2 config requires num_hidden_layers > 0 and block_size >= 2".into());
+        }
+        if self.hidden_size == 0 || self.intermediate_size == 0 {
+            return Err("DFlash2 config requires positive hidden_size and intermediate_size".into());
+        }
+        if self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || !self.num_attention_heads.is_multiple_of(self.num_key_value_heads)
+        {
+            return Err("DFlash2 config requires num_attention_heads divisible by num_key_value_heads".into());
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            return Err("DFlash2 config requires positive even head_dim".into());
+        }
+        if self.sliding_window == 0 || self.max_position_embeddings == 0 {
+            return Err("DFlash2 config requires positive sliding_window and max_position_embeddings".into());
+        }
+        if self.conv_kernel_size != 2
+            || self.conv_group_size == 0
+            || !self.hidden_size.is_multiple_of(self.conv_group_size)
+        {
+            return Err("DFlash2 config requires conv_kernel_size == 2 and hidden_size divisible by conv_group_size".into());
+        }
+        if self.selector_rank == 0 || self.selector_top_k == 0 {
+            return Err("DFlash2 config requires positive selector_rank and selector_top_k".into());
+        }
+        if self.vocab_size == 0 || self.effective_valid_vocab_size() > self.vocab_size {
+            return Err("DFlash2 config has invalid vocab_size or valid_vocab_size".into());
+        }
+        if self.mask_token_id >= self.effective_valid_vocab_size() {
+            return Err("DFlash2 config mask_token_id exceeds valid vocab range".into());
+        }
+        if !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+            || !self.rms_norm_eps.is_finite()
+            || self.rms_norm_eps <= 0.0
+        {
+            return Err("DFlash2 config requires finite positive rope_theta and rms_norm_eps".into());
+        }
+        if self.target_layer_ids.is_empty() {
+            return Err("DFlash2 config requires non-empty target_layer_ids".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetArchSpec {
+    pub model_type: String,
+    pub hidden_size: usize,
+    pub vocab_size: usize,
+    pub num_hidden_layers: usize,
+    pub max_position_embeddings: usize,
+    pub hc_streams: usize,
+    pub tap_layer_limit: Option<usize>,
+}
+
+impl TargetArchSpec {
+    pub fn effective_tap_layer_limit(&self) -> usize {
+        self.tap_layer_limit.unwrap_or(self.num_hidden_layers)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftMemoryBudget {
+    pub weights_bytes: u64,
+    pub ring_kv_bytes_per_stream: u64,
+    pub tap_buf_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalDraftReceipt {
+    pub enabled: bool,
+    pub architecture: String,
+    pub repo_or_path: String,
+    pub safetensors_sha256: String,
+    pub license_spdx: String,
+    pub disk_bytes: u64,
+    pub resident_quant: String,
+    pub resident_bytes: u64,
+    pub block_size: usize,
+    pub verify_steps: u64,
+    pub committed_tokens: u64,
+    pub mean_acceptance_length: f64,
+    pub lossless_mode: String,
+    pub output_tokens_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_output_tokens_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DFlash2Manifest {
+    pub dir: PathBuf,
+    pub config: DFlash2Config,
+    pub license_spdx: String,
+    pub safetensors_path: PathBuf,
+    pub disk_bytes: u64,
+    pub tensor_count: usize,
+    pub safetensors_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SafetensorEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+fn contains_hard_blocked_license(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    const BLOCKED: &[&str] = &[
+        "cc-by-nc",
+        "agpl",
+        "lgpl",
+        "gpl-",
+        "gplv",
+        "gnu general public license",
+        "gnu affero",
+        "bsl-1",
+        "business source license",
+    ];
+    BLOCKED.iter().copied().find(|pat| lower.contains(pat))
+}
+
+fn contains_blocked_tag_marker(text: &str) -> Option<&'static str> {
+    if let Some(hit) = contains_hard_blocked_license(text) {
+        return Some(hit);
+    }
+    let lower = text.to_ascii_lowercase();
+    ["noncommercial", "non-commercial"]
+        .into_iter()
+        .find(|pat| lower.contains(pat))
+}
+
+fn normalize_spdx_tag(raw: &str) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(hit) = contains_blocked_tag_marker(trimmed) {
+        return Err(format!("rejected disallowed license marker `{hit}` in `{trimmed}`"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "apache-2.0" || lower == "apache 2.0" || lower == "apache2" {
+        return Ok(Some("Apache-2.0"));
+    }
+    if lower == "mit" {
+        return Ok(Some("MIT"));
+    }
+    Err(format!("unsupported license `{trimmed}`, only Apache-2.0 and MIT are permitted"))
+}
+
+fn normalize_license_link(raw: &str) -> Result<Option<&'static str>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(hit) = contains_blocked_tag_marker(trimmed) {
+        return Err(format!("rejected disallowed license_link marker `{hit}` in `{trimmed}`"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("by-nc") {
+        return Err(format!("rejected disallowed non-commercial license_link `{trimmed}`"));
+    }
+    if lower.contains("apache-2.0") || lower.contains("license-2.0") {
+        return Ok(Some("Apache-2.0"));
+    }
+    if lower.ends_with("/mit") || lower.contains("/mit/") || lower.contains("mit-license") {
+        return Ok(Some("MIT"));
+    }
+    Err(format!("unsupported license_link `{trimmed}`, only Apache-2.0 and MIT are permitted"))
+}
+
+fn detect_license_text(text: &str) -> Result<Option<&'static str>, String> {
+    if let Some(hit) = contains_hard_blocked_license(text) {
+        return Err(format!("rejected disallowed license text containing `{hit}`"));
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("apache license") && lower.contains("version 2.0") {
+        return Ok(Some("Apache-2.0"));
+    }
+    if lower.contains("mit license")
+        || lower.contains("permission is hereby granted, free of charge")
+    {
+        return Ok(Some("MIT"));
+    }
+    if lower.contains("noncommercial") || lower.contains("non-commercial") {
+        return Err("rejected disallowed non-commercial license text".into());
+    }
+    Ok(None)
+}
+
+fn strip_yaml_scalar(s: &str) -> &str {
+    s.trim().trim_matches('"').trim_matches('\'').trim()
+}
+
+fn extract_readme_frontmatter_licenses(readme: &str) -> Result<Vec<&'static str>, String> {
+    let stripped = readme.strip_prefix('\u{feff}').unwrap_or(readme);
+    let norm = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = norm.lines();
+    let Some(first) = lines.next() else {
+        return Ok(Vec::new());
+    };
+    if first.trim() != "---" {
+        return Ok(Vec::new());
+    }
+
+    let mut front_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == "---" {
+            closed = true;
+            break;
+        }
+        front_lines.push(line);
+    }
+    if !closed {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < front_lines.len() {
+        let line = front_lines[i];
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0
+            && let Some((raw_key, raw_val)) = line.split_once(':')
+        {
+            let key = raw_key.trim();
+            if matches!(key, "license" | "license_name" | "license_link") {
+                let is_link = key == "license_link";
+                let parse_item = |v: &str| -> Result<Option<&'static str>, String> {
+                    if is_link {
+                        normalize_license_link(v)
+                    } else {
+                        normalize_spdx_tag(v)
+                    }
+                };
+                let val_trimmed = raw_val.trim();
+                if val_trimmed.starts_with('[') && val_trimmed.ends_with(']') {
+                    for part in val_trimmed[1..val_trimmed.len() - 1].split(',') {
+                        if let Some(spdx) = parse_item(strip_yaml_scalar(part))? {
+                            out.push(spdx);
+                        }
+                    }
+                } else if !val_trimmed.is_empty() {
+                    if let Some(spdx) = parse_item(strip_yaml_scalar(val_trimmed))? {
+                        out.push(spdx);
+                    }
+                } else {
+                    let mut j = i + 1;
+                    while j < front_lines.len() {
+                        let sub = front_lines[j];
+                        let sub_trim = sub.trim();
+                        if sub_trim.is_empty() || sub_trim.starts_with('#') {
+                            j += 1;
+                            continue;
+                        }
+                        if let Some(item) = sub_trim.strip_prefix('-') {
+                            if let Some(spdx) = parse_item(strip_yaml_scalar(item))? {
+                                out.push(spdx);
+                            }
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn check_json_license_field(
+    obj: &Value,
+    key: &str,
+    src: &str,
+) -> Result<Option<&'static str>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val
+        .as_str()
+        .ok_or_else(|| format!("invalid non-string `{key}` in {src}"))?;
+    normalize_spdx_tag(raw)
+}
+
+/// Mechanically verify checkpoint licensing across LICENSE, README.md, config.json, and safetensors metadata.
+pub fn validate_checkpoint_license(
+    license_text: Option<&str>,
+    readme_text: Option<&str>,
+    config_json: &Value,
+    safetensors_meta: Option<&Value>,
+) -> Result<String, String> {
+    let mut found: Option<&'static str> = None;
+    let mut record = |cand: Option<&'static str>, src: &str| -> Result<(), String> {
+        if let Some(spdx) = cand {
+            if let Some(prev) = found
+                && prev != spdx
+            {
+                return Err(format!("conflicting draft licenses: {prev} vs {spdx} in {src}"));
+            }
+            found = Some(spdx);
+        }
+        Ok(())
+    };
+
+    if let Some(meta) = safetensors_meta {
+        for key in ["license", "license_name"] {
+            record(check_json_license_field(meta, key, "safetensors __metadata__")?, "safetensors __metadata__")?;
+        }
+        let meta_str = meta.to_string();
+        if let Some(hit) = contains_hard_blocked_license(&meta_str) {
+            return Err(format!("rejected disallowed license `{hit}` in safetensors __metadata__"));
+        }
+    }
+
+    for key in ["license", "license_name"] {
+        record(check_json_license_field(config_json, key, "config.json")?, "config.json")?;
+    }
+    if let Some(nested) = config_json.get("dflash_config").filter(|v| v.is_object()) {
+        for key in ["license", "license_name"] {
+            record(check_json_license_field(nested, key, "config.json.dflash_config")?, "config.json.dflash_config")?;
+        }
+    }
+
+    if let Some(readme) = readme_text {
+        for spdx in extract_readme_frontmatter_licenses(readme)? {
+            record(Some(spdx), "README.md frontmatter")?;
+        }
+    }
+
+    if let Some(lic_body) = license_text {
+        let parsed = detect_license_text(lic_body)?;
+        if parsed.is_none() {
+            return Err("LICENSE file is neither Apache-2.0 nor MIT".into());
+        }
+        record(parsed, "LICENSE")?;
+    }
+
+    found
+        .map(str::to_string)
+        .ok_or_else(|| "missing verified Apache-2.0 or MIT license in draft checkpoint".into())
+}
+
+fn expected_tensors(cfg: &DFlash2Config) -> Vec<(String, Vec<usize>)> {
+    let d = cfg.hidden_size;
+    let i = cfg.intermediate_size;
+    let mut list = vec![
+        ("fc.weight".into(), vec![d, cfg.tap_in_dim()]),
+        ("hidden_norm.weight".into(), vec![d]),
+        ("norm.weight".into(), vec![d]),
+        ("candidate_selector.hidden_projection.weight".into(), vec![cfg.selector_rank, d]),
+        ("candidate_selector.predecessor_codebook".into(), vec![cfg.vocab_size, cfg.selector_rank]),
+        ("candidate_selector.successor_codebook".into(), vec![cfg.vocab_size, cfg.selector_rank]),
+    ];
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("layers.{l}.");
+        list.extend([
+            (format!("{p}input_layernorm.weight"), vec![d]),
+            (format!("{p}attention_conv.base_kernel"), vec![2, cfg.conv_kernel_size, d]),
+            (format!("{p}attention_conv.kernel_projection.weight"), vec![cfg.conv_proj_dim(), d]),
+            (format!("{p}self_attn.q_proj.weight"), vec![cfg.q_dim(), d]),
+            (format!("{p}self_attn.k_proj.weight"), vec![cfg.kv_dim(), d]),
+            (format!("{p}self_attn.v_proj.weight"), vec![cfg.kv_dim(), d]),
+            (format!("{p}self_attn.o_proj.weight"), vec![d, cfg.q_dim()]),
+            (format!("{p}self_attn.q_norm.weight"), vec![cfg.head_dim]),
+            (format!("{p}self_attn.k_norm.weight"), vec![cfg.head_dim]),
+            (format!("{p}post_attention_layernorm.weight"), vec![d]),
+            (format!("{p}mlp_conv.base_kernel"), vec![2, cfg.conv_kernel_size, d]),
+            (format!("{p}mlp_conv.kernel_projection.weight"), vec![cfg.conv_proj_dim(), d]),
+            (format!("{p}mlp.gate_proj.weight"), vec![i, d]),
+            (format!("{p}mlp.up_proj.weight"), vec![i, d]),
+            (format!("{p}mlp.down_proj.weight"), vec![d, i]),
+        ]);
+    }
+    list
+}
+
+fn read_safetensors_header(
+    path: &Path,
+) -> Result<(File, BTreeMap<String, Value>, Option<Value>, usize, u64), String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let disk_bytes = meta.len();
+    let file_len = usize::try_from(disk_bytes).map_err(|_| "safetensors file too large".to_string())?;
+    if file_len < 8 {
+        return Err("safetensors file smaller than 8-byte header length".into());
+    }
+    let mut len_buf = [0u8; 8];
+    file.read_exact_at(&mut len_buf, 0)
+        .map_err(|e| format!("read safetensors header length: {e}"))?;
+    let hdr_len = usize::try_from(u64::from_le_bytes(len_buf))
+        .map_err(|_| "invalid safetensors header length".to_string())?;
+    if hdr_len == 0 || hdr_len >= MAX_SAFETENSORS_HEADER || 8 + hdr_len > file_len {
+        return Err("invalid safetensors header bounds".into());
+    }
+    let mut json_bytes = vec![0u8; hdr_len];
+    file.read_exact_at(&mut json_bytes, 8)
+        .map_err(|e| format!("read safetensors header JSON: {e}"))?;
+    let mut entries: BTreeMap<String, Value> =
+        serde_json::from_slice(&json_bytes).map_err(|e| format!("parse safetensors header: {e}"))?;
+    let st_meta = entries.remove("__metadata__");
+    Ok((file, entries, st_meta, 8 + hdr_len, disk_bytes))
+}
+
+fn validate_safetensors_topology(
+    cfg: &DFlash2Config,
+    entries: &BTreeMap<String, Value>,
+    data_start: usize,
+    file_len: usize,
+) -> Result<usize, String> {
+    let expected = expected_tensors(cfg);
+    if entries.len() != expected.len() {
+        return Err(format!(
+            "DFlash2 safetensors tensor count mismatch: expected {}, got {}",
+            expected.len(),
+            entries.len()
+        ));
+    }
+    let mut spans: Vec<(usize, usize, &str)> = Vec::with_capacity(expected.len());
+    for (name, exp_shape) in &expected {
+        let raw = entries
+            .get(name)
+            .ok_or_else(|| format!("DFlash2 safetensors missing tensor `{name}`"))?;
+        let entry: SafetensorEntry = serde_json::from_value(raw.clone())
+            .map_err(|e| format!("DFlash2 safetensors invalid entry `{name}`: {e}"))?;
+        if entry.dtype != "BF16" {
+            return Err(format!(
+                "DFlash2 safetensors `{name}` must be BF16, got `{}`",
+                entry.dtype
+            ));
+        }
+        if &entry.shape != exp_shape {
+            return Err(format!(
+                "DFlash2 safetensors `{name}` shape mismatch: expected {exp_shape:?}, got {:?}",
+                entry.shape
+            ));
+        }
+        let elem_count: usize = exp_shape.iter().try_fold(1usize, |a, &b| a.checked_mul(b))
+            .ok_or_else(|| format!("tensor `{name}` element count overflow"))?;
+        let exp_bytes = elem_count
+            .checked_mul(2)
+            .ok_or_else(|| format!("tensor `{name}` byte size overflow"))?;
+        let [start, end] = entry.data_offsets;
+        if !start.is_multiple_of(2)
+            || end.checked_sub(start) != Some(exp_bytes)
+            || data_start.checked_add(end).is_none_or(|abs_end| abs_end > file_len)
+        {
+            return Err(format!("DFlash2 safetensors `{name}` has invalid data_offsets"));
+        }
+        spans.push((start, end, name.as_str()));
+    }
+    spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    for win in spans.windows(2) {
+        if win[0].1 > win[1].0 {
+            return Err(format!(
+                "DFlash2 safetensors overlapping data_offsets between `{}` and `{}`",
+                win[0].2, win[1].2
+            ));
+        }
+    }
+    Ok(expected.len())
+}
+
+fn sha256_opened_file_hex(file: &File, expected_bytes: u64, path: &Path) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read_at(&mut buf, total)
+            .map_err(|e| format!("read {} for sha256: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += u64::try_from(n).map_err(|_| "sha256 byte offset overflow".to_string())?;
+    }
+    if total != expected_bytes {
+        return Err(format!(
+            "safetensors size changed while reading {}: expected {expected_bytes}, read {total}",
+            path.display()
+        ));
+    }
+    Ok(hex_sha256(&hasher.finalize()))
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| format!("open {} for sha256: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("stat {} for sha256: {e}", path.display()))?;
+    sha256_opened_file_hex(&file, meta.len(), path)
+}
+
+pub fn load_and_validate_manifest(dir: &Path, compute_sha256: bool) -> Result<DFlash2Manifest, String> {
+    let config_bytes = fs::read(dir.join("config.json"))
+        .map_err(|e| format!("read {}: {e}", dir.join("config.json").display()))?;
+    let config_json: Value = serde_json::from_slice(&config_bytes)
+        .map_err(|e| format!("parse config.json: {e}"))?;
+    let config = DFlash2Config::from_json(&config_json)?;
+
+    let safetensors_path = dir.join("model.safetensors");
+    let (st_file, entries, st_meta, data_start, disk_bytes) = read_safetensors_header(&safetensors_path)?;
+    let tensor_count = validate_safetensors_topology(
+        &config,
+        &entries,
+        data_start,
+        usize::try_from(disk_bytes).map_err(|_| "safetensors file too large".to_string())?,
+    )?;
+
+    let license_text = fs::read_to_string(dir.join("LICENSE")).ok();
+    let readme_text = fs::read_to_string(dir.join("README.md")).ok();
+    let license_spdx = validate_checkpoint_license(
+        license_text.as_deref(),
+        readme_text.as_deref(),
+        &config_json,
+        st_meta.as_ref(),
+    )?;
+
+    let safetensors_sha256 = if compute_sha256 {
+        Some(sha256_opened_file_hex(&st_file, disk_bytes, &safetensors_path)?)
+    } else {
+        None
+    };
+
+    Ok(DFlash2Manifest {
+        dir: dir.to_path_buf(),
+        config,
+        license_spdx,
+        safetensors_path,
+        disk_bytes,
+        tensor_count,
+        safetensors_sha256,
+    })
+}
+
+pub fn check_target_compatibility(
+    draft: &DFlash2Config,
+    target: &TargetArchSpec,
+) -> Result<TapAdapter, String> {
+    draft.validate()?;
+    if draft.hidden_size != target.hidden_size {
+        return Err(format!(
+            "DFlash2 hidden_size {} does not match target {}",
+            draft.hidden_size, target.hidden_size
+        ));
+    }
+    if draft.vocab_size != target.vocab_size {
+        return Err(format!(
+            "DFlash2 vocab_size {} does not match target {}",
+            draft.vocab_size, target.vocab_size
+        ));
+    }
+    let tap_limit = target.effective_tap_layer_limit();
+    for &lid in &draft.target_layer_ids {
+        if lid >= tap_limit {
+            return Err(format!(
+                "DFlash2 target_layer_id {lid} exceeds target tap layer limit {tap_limit}"
+            ));
+        }
+    }
+    let is_inkling = target.model_type.starts_with("inkling2");
+    if is_inkling {
+        return Ok(TapAdapter::InklingUnrolled);
+    }
+    if target.hc_streams > 1 {
+        if draft.is_causal || matches!(target.model_type.as_str(), "qwen4_exp" | "glm5_next") {
+            for &lid in &draft.target_layer_ids {
+                if lid + 1 >= tap_limit {
+                    return Err(format!(
+                        "DFlash2 next-layer tap {} exceeds target limit {tap_limit}",
+                        lid + 1
+                    ));
+                }
+            }
+            return Ok(TapAdapter::NextLayerHcAttnMixed);
+        }
+        return Ok(TapAdapter::PostLayerHcMean4);
+    }
+    Ok(TapAdapter::SingleStreamPostLayer)
+}
+
+fn quantized_matrix_bytes(out_dim: usize, in_dim: usize, quant: DraftQuant) -> Result<u64, String> {
+    if quant == DraftQuant::Bf16 {
+        return Ok((out_dim as u64) * (in_dim as u64) * 2);
+    }
+    let bits = quant.bits();
+    if !in_dim.is_multiple_of(QUANT_GROUP_SIZE) || !(in_dim * bits).is_multiple_of(32) {
+        return Err(format!(
+            "DFlash2 in_dim {in_dim} does not align with 64-group {bits}-bit quantization"
+        ));
+    }
+    let packed_bytes = (in_dim * bits / 32) * 4;
+    let group_bytes = (in_dim / QUANT_GROUP_SIZE) * 2;
+    Ok((out_dim as u64) * ((packed_bytes + 2 * group_bytes) as u64))
+}
+
+pub fn estimate_memory_budget(
+    cfg: &DFlash2Config,
+    quant: DraftQuant,
+) -> Result<DraftMemoryBudget, String> {
+    cfg.validate()?;
+    let d = cfg.hidden_size;
+    let i = cfg.intermediate_size;
+    let l = cfg.num_hidden_layers as u64;
+
+    let mut weights_bytes = quantized_matrix_bytes(d, cfg.tap_in_dim(), quant)?;
+    let layer_q_bytes = quantized_matrix_bytes(cfg.q_dim(), d, quant)?
+        + quantized_matrix_bytes(cfg.kv_dim(), d, quant)?
+        + quantized_matrix_bytes(cfg.kv_dim(), d, quant)?
+        + quantized_matrix_bytes(d, cfg.q_dim(), quant)?
+        + quantized_matrix_bytes(i, d, quant)? * 2
+        + quantized_matrix_bytes(d, i, quant)?;
+    weights_bytes += l * layer_q_bytes;
+
+    // Non-quantized BF16 tensors: norms, conv kernels/projections, selector projections & codebooks.
+    let global_bf16_elems = (2 * d + cfg.selector_rank * d + 2 * cfg.vocab_size * cfg.selector_rank) as u64;
+    let layer_bf16_elems = (2 * d
+        + 2 * (2 * cfg.conv_kernel_size * d + cfg.conv_proj_dim() * d)
+        + 2 * cfg.head_dim) as u64;
+    weights_bytes += (global_bf16_elems + l * layer_bf16_elems) * 2;
+
+    let ring_slots = (cfg.sliding_window + cfg.block_size.max(16)) as u64;
+    let ring_kv_bytes_per_stream =
+        2 * l * ring_slots * (cfg.num_key_value_heads as u64) * (cfg.head_dim as u64) * 2;
+    let tap_buf_bytes =
+        (cfg.sliding_window as u64) * (cfg.target_layer_ids.len() as u64) * (d as u64) * 2;
+
+    Ok(DraftMemoryBudget {
+        weights_bytes,
+        ring_kv_bytes_per_stream,
+        tap_buf_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        p.push(format!("vf-dflash2-rs-{tag}-{pid}-{nanos}"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn qwen4_sample_config_json() -> Value {
+        json!({
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "block_size": 8,
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "sliding_window": 2048,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "vocab_size": 248320,
+            "mask_token_id": 248077,
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576,
+            "is_causal": true,
+            "target_layer_ids": [19, 23, 27, 31, 35]
+        })
+    }
+
+    fn mini_config_json() -> Value {
+        json!({
+            "architectures": ["DFlash2DraftModel"],
+            "num_hidden_layers": 5,
+            "block_size": 8,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "sliding_window": 2048,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 16,
+            "selector_top_k": 8,
+            "vocab_size": 128,
+            "mask_token_id": 1,
+            "rope_theta": 10000000.0,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1048576,
+            "is_causal": false,
+            "target_layer_ids": [2, 6, 10, 14, 18]
+        })
+    }
+
+    fn write_synthetic_safetensors(path: &Path, cfg: &DFlash2Config, meta: Option<Value>, drop_key: Option<&str>, extra_key: Option<&str>) {
+        let mut header = BTreeMap::<String, Value>::new();
+        if let Some(m) = meta {
+            header.insert("__metadata__".into(), m);
+        }
+        let mut offset = 0usize;
+        for (name, shape) in expected_tensors(cfg) {
+            if drop_key == Some(name.as_str()) {
+                continue;
+            }
+            let nbytes = shape.iter().product::<usize>() * 2;
+            header.insert(
+                name,
+                json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [offset, offset + nbytes]
+                }),
+            );
+            offset += nbytes;
+        }
+        if let Some(extra) = extra_key {
+            header.insert(
+                extra.into(),
+                json!({
+                    "dtype": "BF16",
+                    "shape": [cfg.vocab_size, cfg.hidden_size],
+                    "data_offsets": [offset, offset + cfg.vocab_size * cfg.hidden_size * 2]
+                }),
+            );
+            offset += cfg.vocab_size * cfg.hidden_size * 2;
+        }
+        let hdr_bytes = serde_json::to_vec(&header).unwrap();
+        let mut blob = Vec::with_capacity(8 + hdr_bytes.len() + offset);
+        blob.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        blob.extend_from_slice(&hdr_bytes);
+        blob.resize(8 + hdr_bytes.len() + offset, 0u8);
+        fs::write(path, blob).unwrap();
+    }
+
+    #[test]
+    fn license_gate_rejects_cc_by_nc_and_allows_apache_and_mit() {
+        let cfg_json = mini_config_json();
+        assert_eq!(
+            validate_checkpoint_license(
+                Some("Apache License\nVersion 2.0, January 2004"),
+                Some("---\nlicense: apache-2.0\n---\n"),
+                &cfg_json,
+                None,
+            ),
+            Ok("Apache-2.0".into())
+        );
+        assert_eq!(
+            validate_checkpoint_license(
+                Some("MIT License\nPermission is hereby granted, free of charge"),
+                None,
+                &cfg_json,
+                Some(&json!({"license": "MIT"})),
+            ),
+            Ok("MIT".into())
+        );
+
+        let err_readme = validate_checkpoint_license(
+            None,
+            Some("---\nlicense: cc-by-nc-nd-4.0\n---\n"),
+            &cfg_json,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_readme.contains("cc-by-nc"), "{err_readme}");
+
+        let err_meta = validate_checkpoint_license(
+            Some("Apache License\nVersion 2.0"),
+            None,
+            &cfg_json,
+            Some(&json!({"license": "CC-BY-NC-4.0"})),
+        )
+        .unwrap_err();
+        assert!(err_meta.contains("cc-by-nc"), "{err_meta}");
+
+        assert!(validate_checkpoint_license(None, None, &cfg_json, None).is_err());
+        assert!(validate_checkpoint_license(Some("GNU General Public License"), None, &cfg_json, None).is_err());
+
+        // README prose discussing non-commercial or cc-by-nc must not false-positive under Apache-2.0.
+        assert_eq!(
+            validate_checkpoint_license(
+                Some("Apache License\nVersion 2.0\nCopyright 2026 Acme. All rights reserved."),
+                Some(
+                    "\u{feff}---\r\nlicense:\r\n  - apache-2.0\r\nlicense_link: https://www.apache.org/licenses/LICENSE-2.0\r\n---\r\n\r\nSupports commercial and non-commercial use, unlike cc-by-nc releases. All rights reserved.\r\n"
+                ),
+                &cfg_json,
+                None,
+            ),
+            Ok("Apache-2.0".into())
+        );
+
+        // Frontmatter license_name and list-item cc-by-nc rejection.
+        let err_lic_name = validate_checkpoint_license(
+            Some("Apache License\nVersion 2.0"),
+            Some("---\nlicense_name: cc-by-nc-nd-4.0\n---\n"),
+            &cfg_json,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_lic_name.contains("cc-by-nc"), "{err_lic_name}");
+
+        let err_list = validate_checkpoint_license(
+            None,
+            Some("---\nlicense:\n  - apache-2.0\n  - cc-by-nc-4.0\n---\n"),
+            &cfg_json,
+            None,
+        )
+        .unwrap_err();
+        assert!(err_list.contains("cc-by-nc"), "{err_list}");
+
+        // Non-string non-null license in config.json / dflash_config / __metadata__ rejected.
+        assert!(validate_checkpoint_license(None, None, &json!({"license": 42}), None).is_err());
+        assert!(validate_checkpoint_license(None, None, &json!({"dflash_config": {"license_name": ["mit"]}}), None).is_err());
+        assert!(validate_checkpoint_license(None, None, &cfg_json, Some(&json!({"license": ["MIT"]}))).is_err());
+    }
+
+    #[test]
+    fn manifest_loader_validates_81_tensors_and_rejects_bad_topology_or_license() {
+        let dir = temp_dir("manifest-ok");
+        let cfg_val = mini_config_json();
+        let cfg = DFlash2Config::from_json(&cfg_val).unwrap();
+        fs::write(dir.join("config.json"), serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        fs::write(dir.join("LICENSE"), "Apache License\nVersion 2.0\n").unwrap();
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, Some(json!({"license": "apache-2.0"})), None, None);
+
+        let manifest = load_and_validate_manifest(&dir, true).unwrap();
+        assert_eq!(manifest.tensor_count, 81);
+        assert_eq!(manifest.license_spdx, "Apache-2.0");
+        assert!(manifest.safetensors_sha256.as_ref().is_some_and(|s| s.len() == 64));
+
+        // Reject missing tensor.
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, None, Some("layers.0.mlp.up_proj.weight"), None);
+        assert!(load_and_validate_manifest(&dir, false).is_err());
+
+        // Reject extra embed_tokens tensor.
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, None, None, Some("embed_tokens.weight"));
+        assert!(load_and_validate_manifest(&dir, false).is_err());
+
+        // Reject overlapping data_offsets.
+        {
+            let mut header = BTreeMap::<String, Value>::new();
+            let mut offset = 0usize;
+            let tensors = expected_tensors(&cfg);
+            for (idx, (name, shape)) in tensors.into_iter().enumerate() {
+                let nbytes = shape.iter().product::<usize>() * 2;
+                let s = if idx == 1 && offset >= 4 { offset - 4 } else { offset };
+                header.insert(
+                    name,
+                    json!({"dtype": "BF16", "shape": shape, "data_offsets": [s, s + nbytes]}),
+                );
+                offset = s + nbytes;
+            }
+            let hdr_bytes = serde_json::to_vec(&header).unwrap();
+            let mut blob = Vec::with_capacity(8 + hdr_bytes.len() + offset + 16);
+            blob.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+            blob.extend_from_slice(&hdr_bytes);
+            blob.resize(8 + hdr_bytes.len() + offset + 16, 0u8);
+            fs::write(dir.join("model.safetensors"), blob).unwrap();
+            let overlap_err = load_and_validate_manifest(&dir, false).unwrap_err();
+            assert!(overlap_err.contains("overlapping"), "{overlap_err}");
+        }
+
+        // Reject cc-by-nc in README even if LICENSE file is Apache-2.0.
+        write_synthetic_safetensors(&dir.join("model.safetensors"), &cfg, None, None, None);
+        fs::write(dir.join("README.md"), "---\nlicense: cc-by-nc-nd-4.0\n---\n").unwrap();
+        let err = load_and_validate_manifest(&dir, false).unwrap_err();
+        assert!(err.contains("cc-by-nc"), "{err}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compatibility_tap_adapter_and_memory_budget_match_expected_layouts() {
+        let q4_cfg = DFlash2Config::from_json(&qwen4_sample_config_json()).unwrap();
+        let q4_target = TargetArchSpec {
+            model_type: "qwen4_exp".into(),
+            hidden_size: 2048,
+            vocab_size: 248320,
+            num_hidden_layers: 40,
+            max_position_embeddings: 1_048_576,
+            hc_streams: 4,
+            tap_layer_limit: None,
+        };
+        assert_eq!(
+            check_target_compatibility(&q4_cfg, &q4_target),
+            Ok(TapAdapter::NextLayerHcAttnMixed)
+        );
+
+        let budget_bf16 = estimate_memory_budget(&q4_cfg, DraftQuant::Bf16).unwrap();
+        let budget_q4 = estimate_memory_budget(&q4_cfg, DraftQuant::Q4).unwrap();
+        assert_eq!(budget_bf16.weights_bytes, 790_317_568);
+        assert_eq!(budget_bf16.ring_kv_bytes_per_stream, 10_567_680);
+        assert_eq!(budget_bf16.tap_buf_bytes, 41_943_040);
+        assert!(budget_q4.weights_bytes < budget_bf16.weights_bytes);
+
+        let mut bad_target = q4_target.clone();
+        bad_target.num_hidden_layers = 30;
+        assert!(check_target_compatibility(&q4_cfg, &bad_target).is_err());
+
+        // Dense single-stream target.
+        let mut dense_cfg = q4_cfg.clone();
+        dense_cfg.is_causal = false;
+        let dense_target = TargetArchSpec {
+            model_type: "qwen3_5".into(),
+            hidden_size: 2048,
+            vocab_size: 248320,
+            num_hidden_layers: 64,
+            max_position_embeddings: 262_144,
+            hc_streams: 1,
+            tap_layer_limit: None,
+        };
+        assert_eq!(
+            check_target_compatibility(&dense_cfg, &dense_target),
+            Ok(TapAdapter::SingleStreamPostLayer)
+        );
+
+        // Inkling unrolled tap adapter.
+        let mut ink_cfg = dense_cfg.clone();
+        ink_cfg.vocab_size = 201_024;
+        ink_cfg.valid_vocab_size = Some(200_058);
+        ink_cfg.mask_token_id = 200_056;
+        ink_cfg.final_logit_softcapping = Some(30.0);
+        ink_cfg.target_layer_ids = vec![5, 23, 41, 48];
+        let ink_target = TargetArchSpec {
+            model_type: "inkling2_loop".into(),
+            hidden_size: 2048,
+            vocab_size: 201_024,
+            num_hidden_layers: 24,
+            max_position_embeddings: 1_048_576,
+            hc_streams: 1,
+            tap_layer_limit: Some(49),
+        };
+        assert_eq!(
+            check_target_compatibility(&ink_cfg, &ink_target),
+            Ok(TapAdapter::InklingUnrolled)
+        );
+
+        // Non-Inkling target with valid_vocab_size / softcapping must not misclassify as InklingUnrolled.
+        let non_ink_target = TargetArchSpec {
+            model_type: "qwen3_5".into(),
+            hidden_size: 2048,
+            vocab_size: 201_024,
+            num_hidden_layers: 64,
+            max_position_embeddings: 1_048_576,
+            hc_streams: 1,
+            tap_layer_limit: None,
+        };
+        assert_eq!(
+            check_target_compatibility(&ink_cfg, &non_ink_target),
+            Ok(TapAdapter::SingleStreamPostLayer)
+        );
+
+        // glm5_next with hc_streams > 1 selects NextLayerHcAttnMixed and checks lid + 1 < tap_limit.
+        let mut glm_cfg = q4_cfg.clone();
+        glm_cfg.is_causal = false;
+        let glm_target = TargetArchSpec {
+            model_type: "glm5_next".into(),
+            hidden_size: 2048,
+            vocab_size: 248320,
+            num_hidden_layers: 40,
+            max_position_embeddings: 1_048_576,
+            hc_streams: 4,
+            tap_layer_limit: None,
+        };
+        assert_eq!(
+            check_target_compatibility(&glm_cfg, &glm_target),
+            Ok(TapAdapter::NextLayerHcAttnMixed)
+        );
+        glm_cfg.target_layer_ids = vec![2, 10, 20, 30, 39];
+        assert!(check_target_compatibility(&glm_cfg, &glm_target).is_err());
+    }
+
+    #[test]
+    fn external_draft_receipt_json_roundtrip() {
+        let receipt = ExternalDraftReceipt {
+            enabled: true,
+            architecture: "DFlash2DraftModel".into(),
+            repo_or_path: "example/Qwen3.8-27B-DFlash2".into(),
+            safetensors_sha256: "a".repeat(64),
+            license_spdx: "Apache-2.0".into(),
+            disk_bytes: 3_848_817_896,
+            resident_quant: DraftQuant::Q4.receipt_tag().into(),
+            resident_bytes: 1_307_516_928,
+            block_size: 8,
+            verify_steps: 1024,
+            committed_tokens: 4918,
+            mean_acceptance_length: 4.8027,
+            lossless_mode: "greedy_0ulp_certified".into(),
+            output_tokens_sha256: "b".repeat(64),
+            baseline_output_tokens_sha256: Some("b".repeat(64)),
+        };
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        let decoded: ExternalDraftReceipt = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, receipt);
+
+        let mut old_val = serde_json::to_value(&receipt).unwrap();
+        old_val.as_object_mut().unwrap().remove("baseline_output_tokens_sha256");
+        let compat: ExternalDraftReceipt = serde_json::from_value(old_val).unwrap();
+        assert_eq!(compat.baseline_output_tokens_sha256, None);
+    }
+}

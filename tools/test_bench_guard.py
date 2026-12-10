@@ -886,6 +886,127 @@ class ReceiptGuardrailTest(unittest.TestCase):
             )
             self.assertEqual(res_missing.returncode, 2)
 
+    def test_guardrail_9_external_draft_license_and_lossless_hash_gate(self) -> None:
+        base_ext = {
+            "enabled": True,
+            "architecture": "DFlash2DraftModel",
+            "repo_or_path": "example/Qwen3.8-27B-DFlash2",
+            "safetensors_sha256": "a" * 64,
+            "license_spdx": "Apache-2.0",
+            "disk_bytes": 3848817896,
+            "resident_quant": "oq4_g64_bf16_codebooks",
+            "resident_bytes": 1307516928,
+            "block_size": 8,
+            "verify_steps": 1024,
+            "committed_tokens": 4918,
+            "mean_acceptance_length": 4.8027,
+            "lossless_mode": "greedy_0ulp_certified",
+            "output_tokens_sha256": "b" * 64,
+            "baseline_output_tokens_sha256": "b" * 64,
+        }
+        good = _valid_offline_receipt(external_draft=base_ext)
+        ok, violations = bench_guard.validate_benchmark_receipt(good)
+        self.assertTrue(ok, violations)
+
+        mit_ext = dict(base_ext, license_spdx="MIT")
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": mit_ext}
+        )
+        self.assertTrue(ok, violations)
+
+        # Disabled external draft passes regardless of missing fields.
+        ok, violations = bench_guard.validate_benchmark_receipt(
+            _valid_offline_receipt(external_draft={"enabled": False})
+        )
+        self.assertTrue(ok, violations)
+
+        for bad_lic in ("cc-by-nc-nd-4.0", "CC-BY-NC-4.0", "GPL-3.0", "AGPL-3.0-only", "", None):
+            bad_ext = dict(base_ext, license_spdx=bad_lic)
+            ok, violations = bench_guard.check_external_draft({"external_draft": bad_ext})
+            self.assertFalse(ok, bad_lic)
+            self.assertTrue(any("DISALLOWED_EXTERNAL_DRAFT_LICENSE" in v for v in violations), violations)
+
+        bad_sha = dict(base_ext, safetensors_sha256="not-a-sha256")
+        ok, violations = bench_guard.check_external_draft({"external_draft": bad_sha})
+        self.assertFalse(ok)
+        self.assertTrue(any("INVALID_EXTERNAL_DRAFT_SHA256" in v for v in violations), violations)
+
+        for key, bad_val, code in (
+            ("resident_bytes", 0, "INVALID_EXTERNAL_DRAFT_RESIDENT_BYTES"),
+            ("block_size", 1, "INVALID_EXTERNAL_DRAFT_BLOCK_SIZE"),
+            ("verify_steps", 0, "INVALID_EXTERNAL_DRAFT_VERIFY_STEPS"),
+            ("committed_tokens", 0, "INVALID_EXTERNAL_DRAFT_COMMITTED_TOKENS"),
+        ):
+            bad_num = dict(base_ext)
+            bad_num[key] = bad_val
+            ok, violations = bench_guard.check_external_draft({"external_draft": bad_num})
+            self.assertFalse(ok, key)
+            self.assertTrue(any(code in v for v in violations), violations)
+
+        missing_base = dict(base_ext)
+        del missing_base["baseline_output_tokens_sha256"]
+        ok, violations = bench_guard.validate_benchmark_receipt(
+            _valid_offline_receipt(external_draft=missing_base)
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("MISSING_EXTERNAL_DRAFT_BASELINE_HASH" in v for v in violations), violations)
+
+        mismatch = dict(base_ext, baseline_output_tokens_sha256="c" * 64)
+        ok, violations = bench_guard.validate_benchmark_receipt(
+            _valid_offline_receipt(external_draft=mismatch)
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("EXTERNAL_DRAFT_HASH_MISMATCH" in v for v in violations), violations)
+
+        # Case-insensitive 64-hex hash parity and stochastic_unbiased_certified pass.
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, output_tokens_sha256="B" * 64)}
+        )
+        self.assertTrue(ok, violations)
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, lossless_mode="stochastic_unbiased_certified")}
+        )
+        self.assertTrue(ok, violations)
+
+        # Strict bool check for enabled (missing/None/int/str rejected).
+        for bad_enabled_obj in ({}, {"enabled": None}, {"enabled": 1}, {"enabled": "true"}):
+            ok, violations = bench_guard.check_external_draft({"external_draft": bad_enabled_obj})
+            self.assertFalse(ok, bad_enabled_obj)
+            self.assertTrue(any("INVALID_EXTERNAL_DRAFT_ENABLED" in v for v in violations), violations)
+
+        # Unknown or missing lossless_mode rejected.
+        for bad_mode in (None, "", "lossy", "unverified"):
+            ok, violations = bench_guard.check_external_draft(
+                {"external_draft": dict(base_ext, lossless_mode=bad_mode)}
+            )
+            self.assertFalse(ok, bad_mode)
+            self.assertTrue(any("INVALID_EXTERNAL_DRAFT_LOSSLESS_MODE" in v for v in violations), violations)
+
+        # Non-hex output_tokens_sha256 / baseline_output_tokens_sha256 rejected under greedy_0ulp_certified.
+        ok, violations = bench_guard.check_external_draft(
+            {"external_draft": dict(base_ext, output_tokens_sha256="not-hex", baseline_output_tokens_sha256="not-hex")}
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("INVALID_EXTERNAL_DRAFT_OUTPUT_HASH" in v for v in violations), violations)
+        self.assertTrue(any("INVALID_EXTERNAL_DRAFT_BASELINE_HASH" in v for v in violations), violations)
+
+        # Missing disk_bytes / empty provenance strings / conservation / mean_acceptance_length bounds.
+        for bad_key, bad_val, code in (
+            ("disk_bytes", 0, "INVALID_EXTERNAL_DRAFT_DISK_BYTES"),
+            ("architecture", " ", "INVALID_EXTERNAL_DRAFT_ARCHITECTURE"),
+            ("repo_or_path", "", "INVALID_EXTERNAL_DRAFT_REPO_OR_PATH"),
+            ("resident_quant", None, "INVALID_EXTERNAL_DRAFT_RESIDENT_QUANT"),
+            ("committed_tokens", 100, "INVALID_EXTERNAL_DRAFT_CONSERVATION"),
+            ("committed_tokens", 9000, "INVALID_EXTERNAL_DRAFT_CONSERVATION"),
+            ("mean_acceptance_length", 7.5, "INVALID_EXTERNAL_DRAFT_MEAN_ACCEPTANCE"),
+            ("mean_acceptance_length", float("nan"), "INVALID_EXTERNAL_DRAFT_MEAN_ACCEPTANCE"),
+        ):
+            ok, violations = bench_guard.check_external_draft(
+                {"external_draft": dict(base_ext, **{bad_key: bad_val})}
+            )
+            self.assertFalse(ok, (bad_key, bad_val))
+            self.assertTrue(any(code in v for v in violations), violations)
+
 
 if __name__ == "__main__":
     unittest.main()
