@@ -78,7 +78,7 @@ Binary attachments and tool file snapshots share `harness.sqlite` with `assetpac
 
 ### 5.1 Five-Tier Capability Spectrum (L0 to L4)
 
-Capabilities L0 through L4 classify interface surface area rather than privilege escalation. Every capability requires explicit manifest declaration and grant:
+Capabilities L0 through L4 classify the target interface surface area rather than privilege escalation. Every capability requires explicit manifest declaration and grant. Section 6 notes which points are active today and which remain scheduled for Phase 2+:
 
 - **L0 (Declarative)**: Slash commands, CLI template tools, `pre_tool` rules (`Allow`, `AskHuman`, `Deny`), static prompt sections, theme tokens, keybindings, and static `ViewSpec` definitions evaluated inside the kernel with zero subprocesses. Untrusted repositories render in read-only preview only and never launch processes or MCP servers.
 - **L1 (Interception and rewriting)**: Custom tools (`tool:<name>` with optional deferred unlock), dynamic `section:<key>` prompt diffs committed as `config` nodes, `on_input`, trace-preserving `pre_request` injections, two-stage tool gating (`prepare_tool_args` rewrite chain followed by schema re-validation, parameter freeze, and unanimous `tool_guard` voting), `post_tool` display decoration, and `compact`. Tool outputs split cleanly into `model_content`, `structured`, and zero-token `ui_details`.
@@ -126,9 +126,9 @@ The Rust harness implements extensibility with immutable `Arc<RegistrySnapshot>`
 | Tier A: Zero-process `plugin.toml` | `[[rule]]`, `[[command]]`, `[[view]]` | Evaluated directly in Rust via `vf-harness-proto` in microseconds |
 | Tier B: Embedded `vf-js` worker | `entry = "plugin.js"` | QuickJS worker launched inside the Core OS sandbox with the same trust pinning as Tier C1 |
 | Tier C1: Project command | `run = ["argv0", ...]` | Gated by `(workspace, plugin_id, content_hash)` trust pinning and confined inside the Core OS sandbox (`env_clear()`, independent PGID) |
-| Tier C2: User-global service | `uses = "name@version"` | Installed under `~/.vf/`, referenced by name from `.vf/`, never committed as project binaries |
+| Tier C2: User-global service (Phase 2+) | `capabilities.uses_services` / user-global service references | Installed under `~/.vf/`, referenced by name from `.vf/`, never committed as project binaries (activation scheduled for Phase 2+) |
 
-**Core OS Sandbox**: `SandboxPolicy` (`ReadOnly`, `WorkspaceWrite`, `DangerFullAccess`, denied read paths, network flag) is owned by `Origin::Core` and enforces monotonic `tighten()` composition so project rules can restrict scope (such as forcing `ReadOnly`) but never relax user policy. Phase 1 ships native macOS Seatbelt and Linux Landlock/bubblewrap `SandboxBackend` implementations classifying OS denials (`allowed-once` elevation flow) separately from sandbox runner failures (fail-closed, never silent bypass).
+**Core OS Sandbox**: `SandboxPolicy` (`ReadOnly`, `WorkspaceWrite`, `DangerFullAccess`, denied read paths, network flag) is owned by `Origin::Core` and enforces monotonic `tighten()` composition so project rules can restrict scope (such as forcing `ReadOnly`) but never relax user policy. Phase 1 ships native macOS Seatbelt and Linux Landlock/seccomp `SandboxBackend` implementations classifying OS denials (`allowed-once` elevation flow) separately from sandbox runner failures (fail-closed, never silent bypass).
 
 #### Tier B JavaScript worker
 
@@ -167,7 +167,7 @@ The kernel never holds a transport handle. Every front end translates its wire p
 | --- | --- |
 | `open(cwd, host)` | Publishes the host overlay first, then creates the session and its `main` branch. A failed injection leaves no session row |
 | `attach(addr, host)` | Republishes the overlay and records a changed injection as a `config` node when the branch is idle |
-| `dispatch(KernelCommand)` | `Prompt`, `Steer`, `Cancel`, `SetConfig`, `Resolve`, `Fork`, `MoveHead`, and host `Action` (`instance = "host"` for `trust_plugin`, `cancel_plugin_trust`, `reload_plugin`, `retry_plugin`, `toggle_plugin_disabled`, `sandbox_allow_once`, and `sandbox_keep_denied`). `Compact` and non-host view `Action` return `unsupported` until Phase 2. Each command names its `SessionAddr { session, branch }` and carries an `OpId` idempotency key |
+| `dispatch(KernelCommand)` | `Prompt`, `Steer`, `Cancel`, `SetConfig`, `Resolve`, `Fork`, `MoveHead`, and host `Action` (`instance = "host"` for `trust_plugin`, `cancel_plugin_trust`, `reload_plugin`, `retry_plugin`, `toggle_plugin_disabled`, `sandbox_allow_once`, and `sandbox_keep_denied`). `SetStageLayout`, `FileRollback`, `Compact`, and non-host view `Action` return `unsupported` until Phase 2. Each command names its `SessionAddr { session, branch }` and carries an `OpId` idempotency key |
 | `subscribe(addr, cursor)` | Replays durable events after a change log sequence, then streams live events. Events with `seq = None` are volatile drafts that a slow reader may drop |
 | `snapshot(addr)` | Committed path, active run, pending approvals and steer receipts |
 
@@ -183,8 +183,8 @@ The kernel never holds a transport handle. Every front end translates its wire p
 ## 6. Phased Delivery Roadmap
 
 1. **Phase 0 (Foundation and minimal slotted GPUI client)**: Upgrade `vf-serve` to `rusqlite 0.39`, land `llm_adapter` codec/streaming fixes and `assetpack` integration, implement `vf-harness-proto` and the `vf-harness` Ring 0 + `ext/` core, and ship the excluded `web/` Wasm GPUI shell rendering built-in cards through `ViewSpec` with `/recovery` and prefix-hit probes.
-2. **Phase 1 (Core OS sandbox, fault-isolated plugins, L4 slots, multimodal vision)**: Add macOS Seatbelt and Linux Landlock/bwrap `SandboxBackend`, trust pinning, 3-strike circuit breaking, `vf-js` workers, L0/L1/L2a/L3 points, full U0/U1/U2/U4 UI slots, and local `vf-serve` vision input wiring.
-3. **Phase 2 (Custom drivers, stage re-layout, controlled file rollback)**: Add persistent daemon RPC data proxy (`/plugin-data/<token>/...`), L2b `LoopDriver`, U3 `stage.main` host widget re-layout, `exec(before, after)` file rollback with conflict detection, pluggable VM/SSH/container `SandboxBackend` providers, and portable session archive export.
+2. **Phase 1 (Core OS sandbox, fault-isolated plugins, L4 slots, multimodal vision)**: Add macOS Seatbelt and Linux Landlock/seccomp `SandboxBackend`, trust pinning, 3-strike circuit breaking, `vf-js` workers (`initialize`, `tool.invoke`, and `guard.decide`), declarative `plugin.toml` parsing for `rules`/`commands`/`sections`/`views`, L1 custom tools and `pre_tool`/`tool_guard` process guard voting, client `vf-gpui` U0 theme/keybinding validation primitives and U1/U2/U4 UI slots, and local `vf-serve` vision input wiring.
+3. **Phase 2+ (Remaining extension points, custom drivers, stage re-layout, controlled file rollback)**: Add U3 `stage.main` host widget re-layout, `exec(before, after)` controlled file rollback with conflict detection, declarative `plugin.toml` theme/keybinding loading, L0 CLI template tools, browser slash-menu wiring for `[[command]]` entries, Tier C2 user-global service activation (`uses_services`), remaining L1/L2a hooks (`on_input`, `pre_request`, `prepare_tool_args` rewrites, `post_tool`, `compact`, `on_yield`, `after_tools`, `after_run`, `park`), plugin RPC access to L3 scoped state tables (`plugin_state_patch`, `session_kv`), L2b `LoopDriver`, persistent daemon RPC data proxy (`/plugin-data/<token>/...`), pluggable VM/SSH/container `SandboxBackend` providers, and portable session archive export.
 
 ## 7. Delivery Scope and Building from Source
 

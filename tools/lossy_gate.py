@@ -87,8 +87,23 @@ def depth_bucket(depth):
     return f">={DEPTH_BUCKETS[-1]}"
 
 
+KL_NEG_TOL = -1e-6
+
+
 def finite(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def finite_flag(value):
+    return value is True or (type(value) is int and value == 1)
+
+
+def valid_kl(value):
+    return finite(value) and float(value) >= KL_NEG_TOL
+
+
+def nonneg_finite(value):
+    return finite(value) and float(value) >= 0.0
 
 
 def _valid_dflash_teacher_record(record, rows, verify_steps):
@@ -187,7 +202,7 @@ def summarize_teacher(records):
                 nll_targets += 1
                 nll_exact += exact
                 nll_cand += candidate
-            if not stats.get("finite", 1) or not finite(stats.get("kl_full")):
+            if not finite_flag(stats.get("finite")) or not valid_kl(stats.get("kl_full")):
                 nonfinite += 1
                 continue
             kl = max(0.0, float(stats["kl_full"]))
@@ -274,7 +289,7 @@ def summarize_fr256(record):
     for step in record["steps"]:
         flag = step.get("finite")
         kl = step.get("kl_full")
-        if (flag is True or type(flag) is int and flag == 1) and finite(kl):
+        if finite_flag(flag) and valid_kl(kl):
             kls.append(max(0.0, float(kl)))
     steps = len(record["steps"])
     kl_nonfinite = steps - len(kls)
@@ -290,7 +305,7 @@ def summarize_fr256(record):
     has_recurrent_state = record.get("has_recurrent_state", True)
     states = record.get("states", [])
     positions = [s.get("step") for s in states]
-    valid_states = [s for s in states if finite(s.get("relative_frobenius"))]
+    valid_states = [s for s in states if nonneg_finite(s.get("relative_frobenius"))]
     final_error = valid_states[-1]["relative_frobenius"] if valid_states else math.nan
     missing_state = bool(has_recurrent_state) and (
         len(valid_states) < 3 or len(valid_states) != len(states) or not finite(final_error)

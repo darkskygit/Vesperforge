@@ -431,7 +431,7 @@ class VerdictTest(unittest.TestCase):
                 self.assertFalse(width["pass"])
 
     def test_fr256_rejects_invalid_kl_steps(self):
-        for bad in (None, math.nan, math.inf, -math.inf, "missing"):
+        for bad in (None, math.nan, math.inf, -math.inf, -1e-4, -100_000_000.0, "missing"):
             with self.subTest(kl=bad):
                 records = suite_records()
                 step = records[2]["steps"][128]
@@ -448,6 +448,26 @@ class VerdictTest(unittest.TestCase):
                 self.assertFalse(passed)
                 self.assertEqual({c["name"] for c in checks if not c["pass"]},
                                  {"fr256_nonfinite_steps", "fr256_kl_ratio"})
+
+    def test_rejects_invalid_teacher_and_negative_state_evidence(self):
+        for scenario, mutate, failed_check in (
+            ("teacher_finite_str", lambda r: r[1]["steps"][0]["stats"].__setitem__("finite", "false"), "nonfinite_steps"),
+            ("teacher_finite_missing", lambda r: r[1]["steps"][0]["stats"].pop("finite", None), "nonfinite_steps"),
+            ("teacher_kl_negative", lambda r: r[1]["steps"][0]["stats"].__setitem__("kl_full", -100_000_000.0), "nonfinite_steps"),
+            ("fr256_negative_state_error", lambda r: r[2]["states"][-1].__setitem__("relative_frobenius", -4.0), "fr256_state_growth"),
+        ):
+            with self.subTest(scenario=scenario):
+                records = suite_records()
+                mutate(records)
+                result = gate.receipt(1, "C", records)
+                self.assertFalse(result["pass"])
+                self.assertIn(failed_check, {c["name"] for c in result["checks"] if not c["pass"]})
+
+        # Tiny FP32 sum rounding noise around zero still passes and clamps to 0.0.
+        records = suite_records()
+        records[1]["steps"][0]["stats"]["kl_full"] = -1e-7
+        records[2]["steps"][0]["kl_full"] = -1e-7
+        self.assertTrue(gate.receipt(1, "C", records)["pass"])
 
     def test_recurrent_missing_state_samples_fail(self):
         records = suite_records(fr_errors=[])
