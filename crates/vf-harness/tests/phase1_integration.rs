@@ -99,7 +99,10 @@ impl Harness {
         });
         let registry = Arc::new(Registry::new(items));
         let trust = Arc::new(TrustStore::json_file(data.path().join("trust.json")).unwrap());
-        let host = Arc::new(PluginHost::new(trust.clone(), SandboxPolicy::read_only()));
+        let host = Arc::new(
+            PluginHost::new(trust.clone(), SandboxPolicy::read_only())
+                .with_js_worker(env!("CARGO_BIN_EXE_vesperforge-harness")),
+        );
         let kernel = SessionKernel::start_with_plugin_host(
             KernelConfig {
                 data_dir: data.path().into(),
@@ -267,6 +270,75 @@ case "$frame" in
   *) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":"workspace plugin ran"}}' ;;
 esac
 "#;
+
+#[tokio::test]
+async fn js_plugin_routes_tools_and_guard_votes_through_the_kernel() {
+    if !require_native() {
+        return;
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    let path = workspace.path().join(".vf/plugins/fixture");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(
+        path.join("plugin.toml"),
+        MANIFEST.replace("run = [\"./worker\"]", "entry = \"plugin.js\""),
+    )
+    .unwrap();
+    fs::write(
+        path.join("plugin.js"),
+        r#"
+        module.exports = {
+            capabilities: { points: ["tool_guard"], tools: ["repo.check"] },
+            tools: [{ name: "repo.check", description: "Check project", parameters: {type:"object"} }],
+            invoke(name, input) {
+                return { content: name + ":" + input.text };
+            },
+            guard(input) {
+                if (input.point === "tool_guard" && input.args.block) {
+                    return { decision: "deny", reason: "JS guard declined" };
+                }
+                return { decision: "allow" };
+            }
+        };
+        "#,
+    )
+    .unwrap();
+    let preview = PluginPreview::read(workspace.path(), &path).unwrap();
+    let h = Harness::new(workspace, None).await;
+    let capsule = &h.kernel.snapshot(&h.addr).unwrap().plugins[0];
+    assert_eq!(capsule["tier"], "B");
+    assert_eq!(
+        capsule["permissions"][0],
+        json!({
+            "verb": "Runs", "detail": "plugin.js", "risk": "elevated"
+        })
+    );
+    assert!(
+        capsule["sandbox_summary"]
+            .as_str()
+            .unwrap()
+            .contains("Read only. Network off. 64 MiB memory")
+    );
+    h.action(
+        &h.addr,
+        "trust_plugin",
+        json!({"plugin_id": preview.manifest.id, "content_hash": preview.content_hash}),
+    )
+    .await
+    .unwrap();
+
+    let mut allowed = h
+        .prompt(&h.addr, "repo.check", json!({"text": "fixture"}))
+        .await;
+    assert_eq!(result(&mut allowed).await.1, "repo.check:fixture");
+    done(&mut allowed).await;
+
+    let mut denied = h
+        .prompt(&h.addr, "repo.check", json!({"block": true}))
+        .await;
+    assert!(result(&mut denied).await.1.contains("JS guard declined"));
+    done(&mut denied).await;
+}
 
 fn plugin(root: &Path) -> PathBuf {
     let dir = PathBuf::from(".vf/plugins/fixture");

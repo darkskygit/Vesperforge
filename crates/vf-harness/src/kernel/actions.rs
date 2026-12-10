@@ -269,14 +269,22 @@ impl SessionKernel {
     fn plugin_permissions(
         &self,
         manifest: &Manifest,
-    ) -> (&'static str, Option<&'static str>, Vec<Value>) {
+    ) -> (&'static str, Option<String>, Vec<Value>) {
         let mut permissions = Vec::new();
         let mut permission = |verb: &str, detail: String, risk: &str| {
             permissions.push(json!({"verb": verb, "detail": detail, "risk": risk}));
         };
         let (tier, summary) = match &manifest.runner {
             PluginRunner::Declarative => ("A", None),
-            PluginRunner::JsWorker { .. } => ("B", Some("JavaScript worker unavailable")),
+            PluginRunner::JsWorker { entry } => {
+                permission("Runs", entry.clone(), "elevated");
+                (
+                    "B",
+                    Some(crate::js_worker::sandbox_summary(
+                        self.inner.plugin_host.timeout(),
+                    )),
+                )
+            }
             PluginRunner::Command { argv } => {
                 permission("Runs", argv.join(" "), "high");
                 let policy = self.inner.plugin_host.policy();
@@ -287,7 +295,7 @@ impl SessionKernel {
                 } else {
                     "Runs inside the OS sandbox. Read only. Network off."
                 };
-                ("C1", Some(summary))
+                ("C1", Some(summary.to_owned()))
             }
             PluginRunner::ServiceRef { .. } => ("C2", None),
         };

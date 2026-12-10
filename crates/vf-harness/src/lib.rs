@@ -6,5 +6,7 @@
 pub mod builtin;
 pub mod ext;
 pub mod front;
+#[doc(hidden)]
+pub mod js_worker;
 pub mod kernel;
 pub mod sandbox;

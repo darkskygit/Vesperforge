@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use vf_harness_proto::expr::{EvalBudget, Expr, parse_expr};
-use vf_harness_proto::ext::{L0Rule, PluginCapabilities, PluginRunner, ToolDecision};
+use vf_harness_proto::ext::{L0Rule, PluginCapabilities, PluginRunner, SandboxMode, ToolDecision};
 use vf_harness_proto::view::{ViewSpec, validate_view_spec};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -283,11 +283,30 @@ impl ValidatedManifest {
         }
         if (!capabilities.tools.is_empty() || !capabilities.points.is_empty())
             && !levels.contains(&CapabilityLevel::L1)
-            && matches!(&runner, PluginRunner::Command { .. })
+            && matches!(
+                &runner,
+                PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
+            )
         {
             return Err(Diagnostic::new(
                 "/capabilities",
                 "process tools and guards require L1",
+            ));
+        }
+        if matches!(&runner, PluginRunner::Declarative) && !capabilities.tools.is_empty() {
+            return Err(Diagnostic::new(
+                "/capabilities/tools",
+                "declarative plugins cannot provide process tools",
+            ));
+        }
+        if matches!(&runner, PluginRunner::JsWorker { .. })
+            && capabilities
+                .sandbox
+                .is_some_and(|mode| mode != SandboxMode::ReadOnly)
+        {
+            return Err(Diagnostic::new(
+                "/capabilities/sandbox",
+                "JavaScript workers only support read-only sandboxes",
             ));
         }
         Ok(Self {

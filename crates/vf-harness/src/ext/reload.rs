@@ -17,7 +17,7 @@ use crate::sandbox::SandboxPolicy;
 use super::breaker::{CircuitBreaker, Health};
 use super::decl::{DeclarativeGuard, Rules, TryReport};
 use super::manifest::{Diagnostic, Manifest, SelfTest, is_guard_point};
-use super::proc::{Process, ProcessGuard, ProcessTool, RpcFailure, process_points};
+use super::proc::{Launcher, Process, ProcessGuard, ProcessTool, RpcFailure, process_points};
 use super::trust::{PluginContent, TrustStore};
 use super::{Contribution, Item, Registry, RegistrySnapshot};
 
@@ -27,6 +27,7 @@ pub struct PluginHost {
     breakers: Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>,
     policy: SandboxPolicy,
     timeout: Duration,
+    js_worker: Option<PathBuf>,
 }
 
 impl PluginHost {
@@ -36,12 +37,57 @@ impl PluginHost {
             breakers: Mutex::new(HashMap::new()),
             policy,
             timeout: Duration::from_secs(2),
+            js_worker: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.clamp(Duration::from_millis(1), Duration::from_secs(10));
         self
+    }
+
+    /// Use a host-supplied harness binary, for example from an integration test.
+    pub fn with_js_worker(mut self, path: impl Into<PathBuf>) -> Self {
+        self.js_worker = Some(path.into());
+        self
+    }
+
+    fn js_worker_exe(&self) -> io::Result<PathBuf> {
+        let path = match &self.js_worker {
+            Some(path) => path.clone(),
+            None => {
+                let exe = std::env::current_exe()?;
+                let name = "vesperforge-harness";
+                if exe.file_name().is_some_and(|file| file == name) {
+                    exe
+                } else {
+                    let directory = exe.parent().ok_or_else(|| {
+                        io::Error::other("cannot resolve the JavaScript worker executable")
+                    })?;
+                    let directory = if directory.ends_with("deps") {
+                        directory.parent().unwrap_or(directory)
+                    } else {
+                        directory
+                    };
+                    directory.join(name)
+                }
+            }
+        };
+        let path = path.canonicalize().map_err(|err| {
+            io::Error::other(format!(
+                "cannot resolve the JavaScript worker executable: {err}"
+            ))
+        })?;
+        if !path.is_file() {
+            return Err(io::Error::other(
+                "JavaScript worker executable is not a file",
+            ));
+        }
+        Ok(path)
+    }
+
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
     }
 
     pub(crate) fn trusted(&self, workspace: &Path, id: &str, hash: &str) -> io::Result<bool> {
@@ -452,12 +498,6 @@ async fn prepare(
         trust: host.trust.clone(),
         breaker,
     });
-    if matches!(manifest.runner, PluginRunner::JsWorker { .. }) {
-        return Err(Diagnostic::new(
-            "/entry",
-            "the JavaScript carrier is unavailable",
-        ));
-    }
     if !gate.active() {
         return Err(Diagnostic::new(
             "/capabilities",
@@ -491,7 +531,18 @@ async fn prepare(
         }));
     }
 
-    if let PluginRunner::Command { argv } = &manifest.runner {
+    let process_entry = match &manifest.runner {
+        PluginRunner::Command { argv } => Some(("/run/0", Launcher::Command(&argv[1..]))),
+        PluginRunner::JsWorker { .. } => Some((
+            "/entry",
+            Launcher::JsWorker(
+                host.js_worker_exe()
+                    .map_err(|err| Diagnostic::new("/entry", err))?,
+            ),
+        )),
+        _ => None,
+    };
+    if let Some((pointer, launcher)) = process_entry {
         for (index, point) in manifest.capabilities.points.iter().enumerate() {
             if !is_guard_point(point) {
                 return Err(Diagnostic::new(
@@ -512,22 +563,22 @@ async fn prepare(
         let entry = content
             .entry
             .as_deref()
-            .ok_or_else(|| Diagnostic::new("/run/0", "missing pinned executable"))?;
+            .ok_or_else(|| Diagnostic::new(pointer, "missing pinned plugin entry"))?;
         let runner = Arc::new(
             Process::new(
                 entry,
-                argv[1..].to_vec(),
+                launcher,
                 gate.clone(),
                 &host.policy,
                 manifest.capabilities.sandbox,
                 host.timeout,
             )
-            .map_err(|err| Diagnostic::new("/run/0", err))?,
+            .map_err(|err| Diagnostic::new(pointer, err))?,
         );
         let handshake = runner
             .initialize()
             .await
-            .map_err(|err| Diagnostic::new("/run/0", err))?;
+            .map_err(|err| Diagnostic::new(pointer, err))?;
         let mut advertised = handshake.capabilities;
         let mut declared = manifest.capabilities.clone();
         for capabilities in [&mut advertised, &mut declared] {

@@ -49,6 +49,8 @@ and `mlx.metallib` from the `mlx-metal` `0.32.5` wheel
 | `serde`, `serde_json` | `1.0.229`, `1.0.154` | MIT OR Apache-2.0 | Config, request and report serialization |
 | `rayon` | `1.12.0` | MIT OR Apache-2.0 | Host-side parallel weight packing |
 | `libc` | `0.2.191` | MIT OR Apache-2.0 | Mach memory statistics and private pipes |
+| `rquickjs`, `rquickjs-core`, `rquickjs-sys` | `0.15.0` | MIT | QuickJS bindings for the harness worker |
+| QuickJS-NG | `0.18.0` | MIT | JavaScript engine bundled by `rquickjs-sys` |
 | `cc` | `1.13.0` | MIT OR Apache-2.0 | Build-time C++ driver |
 
 `Cargo.lock` records the full graph, including the transitive `onig` and

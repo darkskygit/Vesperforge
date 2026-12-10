@@ -124,11 +124,35 @@ The Rust harness implements extensibility with immutable `Arc<RegistrySnapshot>`
 | Execution Tier | Declaration | Isolation and Lifecycle |
 | --- | --- | --- |
 | Tier A: Zero-process `plugin.toml` | `[[rule]]`, `[[command]]`, `[[view]]` | Evaluated directly in Rust via `vf-harness-proto` in microseconds |
-| Tier B: Embedded `vf-js` worker | `entry = "plugin.js"` | Out-of-process QuickJS subprocess speaking stdio JSON-RPC 2.0 with memory/stack/timeout caps and zero inference-binary footprint |
+| Tier B: Embedded `vf-js` worker | `entry = "plugin.js"` | QuickJS worker launched inside the Core OS sandbox with the same trust pinning as Tier C1 |
 | Tier C1: Project command | `run = ["argv0", ...]` | Gated by `(workspace, plugin_id, content_hash)` trust pinning and confined inside the Core OS sandbox (`env_clear()`, independent PGID) |
 | Tier C2: User-global service | `uses = "name@version"` | Installed under `~/.vf/`, referenced by name from `.vf/`, never committed as project binaries |
 
 **Core OS Sandbox**: `SandboxPolicy` (`ReadOnly`, `WorkspaceWrite`, `DangerFullAccess`, denied read paths, network flag) is owned by `Origin::Core` and enforces monotonic `tighten()` composition so project rules can restrict scope (such as forcing `ReadOnly`) but never relax user policy. Phase 1 ships native macOS Seatbelt and Linux Landlock/bubblewrap `SandboxBackend` implementations classifying OS denials (`allowed-once` elevation flow) separately from sandbox runner failures (fail-closed, never silent bypass).
+
+#### Tier B JavaScript worker
+
+The harness launches a fresh `vesperforge-harness js-worker --timeout-ms MS -- ENTRY` process for
+each request. It passes a read-only copy of the exact entry bytes approved for the workspace.
+The OS sandbox disables writes and network access. The manifest may declare `sandbox = "read-only"`
+or omit the sandbox setting.
+The worker reads and writes JSON-RPC 2.0 on stdio with a 256 KiB limit per NDJSON frame.
+`console.log`, `info`, `warn`, `error` and `debug` write to stderr.
+
+An entry is a classic script. It sets `module.exports` or adds properties to the initial
+`exports` object. Its synchronous exports match the supervisor's three methods:
+
+| Method | Export | Reply |
+| --- | --- | --- |
+| `initialize` | `capabilities` and `tools` data | `{ capabilities, tools: [{ name, description, parameters }] }` matching the manifest |
+| `tool.invoke` | `invoke(name, input)` | `{ content: string, is_error?: boolean }` |
+| `guard.decide` | `guard(input)` | `{ decision: "allow" \| "ask_human" \| "deny", reason?: string }` |
+
+The VM exposes computation and JSON built-ins. It disables dynamic code generation and has
+no filesystem, network or module loader APIs. It limits the QuickJS heap to 64 MiB and the
+VM stack to 1 MiB. The VM interrupts work before the supervisor's deadline, which defaults
+to two seconds. The supervisor enforces that deadline and terminates the process group if
+needed. JavaScript failures return JSON-RPC errors and count toward the plugin circuit breaker.
 
 ### 5.6 Snapshot Pinning and Agent Self-Repair Loop
 
@@ -153,7 +177,7 @@ The kernel never holds a transport handle. Every front end translates its wire p
 - **Session overlay**: `publish_overlay(addr, contribs)` stores host tools and prompt sections in memory as `Origin::Session`. `pin(addr)` returns the global snapshot merged with that overlay. A session tool may not shadow a registered tool.
 - **Steer**: `Steer` accepts input for the running turn named by its `turn_key`. The same `op_id` with the same content returns the original receipt and different content is a conflict. Entries become `User(steered)` nodes after a tool batch commits and before the next model call. A run only finishes when no entry is queued, so an entry is either consumed or refused, never lost. Cancel, fork and crash mark queued entries `unapplied` with a reason.
 - **Credentials and child processes**: `Secret` implements neither `Serialize`, `Debug` nor `Display` and zeroes its bytes on drop. Child processes get `Stdio::null()` or `Stdio::piped()`, never inherited stdio. `bash` runs each command in its own process group and kills the group when the call ends, times out or is cancelled. Built-in file tools refuse paths that leave the workspace through `..`, through a symlink or through a symlink whose target does not exist yet. Library code writes logs to stderr only, so stdout stays free for the protocol of the mode.
-- **One binary, three modes**: `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` is the plugin worker entry. Arguments are parsed by hand from `std::env::args_os()`.
+- **One binary, three modes**: `vesperforge-harness serve` runs the HTTP front end (`POST /v1/commands`, Server-Sent Events, `GET /blob/{hash}` with immutable caching, and the zero-Wasm `/recovery` page built from plain HTML forms). `vesperforge-harness acp` runs the Agent Client Protocol front end over stdio and reaches the same kernel in process. `vesperforge-harness js-worker` runs Tier B plugins. Arguments are parsed by hand from `std::env::args_os()`. When `VF_HARNESS_TOKEN` is set, the HTTP listener requires it as an inbound bearer token on every request.
 - **Layering checks**: `crates/vf-harness/tests/architecture.rs` fails when `src/kernel/` or `src/ext/` references a front end or an HTTP crate, when `vf-harness-proto` contains a transport word, when a child inherits stdio or when `Secret` gains a printable or serializable trait.
 
 ## 6. Phased Delivery Roadmap

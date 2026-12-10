@@ -13,7 +13,7 @@ use vf_harness_proto::ext::PluginRunner;
 use super::manifest::{Diagnostic, ValidatedManifest};
 
 const MANIFEST_LIMIT: u64 = 256 * 1024;
-const ENTRY_LIMIT: u64 = 32 * 1024 * 1024;
+pub(crate) const ENTRY_LIMIT: u64 = 32 * 1024 * 1024;
 const STORE_LIMIT: u64 = 1024 * 1024;
 
 pub(crate) struct PluginContent {

@@ -28,6 +28,7 @@ serve options:
   --listen ADDR             listen address (default 127.0.0.1:7878)
   --web-dir DIR             web shell directory (default ./web when web/index.html exists)
 
+js-worker --timeout-ms MS -- ENTRY runs a classic plugin script over stdio JSON-RPC.
 acp speaks the Agent Client Protocol on stdin and stdout.
 The model API key is read from VF_HARNESS_API_KEY.
 serve reads a bearer token from VF_HARNESS_TOKEN. With it every request must send
@@ -52,12 +53,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        Some("js-worker") => {
-            eprintln!(
-                "vesperforge-harness js-worker: this build does not include the plugin worker"
-            );
-            ExitCode::from(3)
-        }
+        Some("js-worker") => js_worker(&rest),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -65,6 +61,35 @@ fn main() -> ExitCode {
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn js_worker(args: &[OsString]) -> ExitCode {
+    let [flag, milliseconds, separator, entry] = args else {
+        eprintln!("usage: vesperforge-harness js-worker --timeout-ms MS -- ENTRY");
+        return ExitCode::from(2);
+    };
+    let timeout = milliseconds
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (1..=10_000).contains(value));
+    let Some(timeout) = timeout.filter(|_| flag == "--timeout-ms" && separator == "--") else {
+        eprintln!("js-worker expects --timeout-ms between 1 and 10000 followed by -- ENTRY");
+        return ExitCode::from(2);
+    };
+    let result = vf_harness::js_worker::run(
+        std::io::stdin().lock(),
+        std::io::stdout().lock(),
+        std::io::stderr().lock(),
+        std::fs::File::open(entry),
+        std::time::Duration::from_millis(timeout),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("js-worker: {err}");
+            ExitCode::FAILURE
         }
     }
 }

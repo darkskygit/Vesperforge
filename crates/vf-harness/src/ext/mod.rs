@@ -9,7 +9,7 @@ pub mod manifest;
 pub mod reload;
 pub mod trust;
 
-mod proc;
+pub(crate) mod proc;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;

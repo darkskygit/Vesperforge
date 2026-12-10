@@ -27,11 +27,17 @@ use super::{
     BoxFuture, GuardInput, Tool, ToolCtx, ToolDecision, ToolGuard, ToolOutput, ToolSpec, Verdict,
 };
 
-const MAX_FRAME: usize = 256 * 1024;
+pub(crate) const MAX_FRAME: usize = 256 * 1024;
+
+pub(crate) enum Launcher<'a> {
+    Command(&'a [String]),
+    JsWorker(PathBuf),
+}
 
 pub(crate) struct Process {
-    entry: StagedEntry,
+    program: PathBuf,
     args: Vec<String>,
+    _staged: StagedEntry,
     gate: Arc<PluginGate>,
     policy: SandboxPolicy,
     probe_policy: SandboxPolicy,
@@ -83,7 +89,7 @@ struct GuardReply {
 impl Process {
     pub(crate) fn new(
         entry: &[u8],
-        args: Vec<String>,
+        launcher: Launcher<'_>,
         gate: Arc<PluginGate>,
         core_policy: &SandboxPolicy,
         requested_mode: Option<SandboxMode>,
@@ -93,8 +99,10 @@ impl Process {
             .workspace
             .to_str()
             .ok_or_else(|| io::Error::other("workspace path must be UTF-8"))?;
-        let ceiling = match requested_mode {
-            Some(SandboxMode::WorkspaceWrite) => SandboxPolicy::workspace_write(workspace),
+        let ceiling = match (&launcher, requested_mode) {
+            (Launcher::Command(_), Some(SandboxMode::WorkspaceWrite)) => {
+                SandboxPolicy::workspace_write(workspace)
+            }
             _ => SandboxPolicy::read_only(),
         };
         let mut core_policy = core_policy.clone();
@@ -107,9 +115,34 @@ impl Process {
                 None => workspace.to_owned(),
             });
         }
+        let (staged, program, args) = match launcher {
+            Launcher::Command(args) => {
+                let staged = StagedEntry::new(entry, "entry", 0o500)?;
+                let program = staged.path.clone();
+                (staged, program, args.to_vec())
+            }
+            Launcher::JsWorker(program) => {
+                let staged = StagedEntry::new(entry, "entry.js", 0o400)?;
+                let args = vec![
+                    "js-worker".into(),
+                    "--timeout-ms".into(),
+                    crate::js_worker::interrupt_budget(timeout)
+                        .as_millis()
+                        .to_string(),
+                    "--".into(),
+                    staged
+                        .path
+                        .to_str()
+                        .ok_or_else(|| io::Error::other("staged plugin path must be UTF-8"))?
+                        .to_owned(),
+                ];
+                (staged, program, args)
+            }
+        };
         Ok(Self {
-            entry: StagedEntry::new(entry)?,
+            program,
             args,
+            _staged: staged,
             gate,
             policy: core_policy.tighten(&ceiling),
             probe_policy: core_policy.tighten(&SandboxPolicy::read_only()),
@@ -248,13 +281,7 @@ impl Process {
             ));
         }
         let mut command = backend
-            .prepare(
-                &self.entry.program,
-                &self.args,
-                &self.gate.workspace,
-                &[],
-                policy,
-            )
+            .prepare(&self.program, &self.args, &self.gate.workspace, &[], policy)
             .and_then(|prepared| prepared.into_command())
             .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
 
@@ -449,12 +476,12 @@ pub(crate) fn process_points(capabilities: &PluginCapabilities) -> Vec<String> {
 
 struct StagedEntry {
     directory: PathBuf,
-    program: PathBuf,
+    path: PathBuf,
 }
 
 impl StagedEntry {
     #[cfg(unix)]
-    fn new(bytes: &[u8]) -> io::Result<Self> {
+    fn new(bytes: &[u8], name: &str, mode: u32) -> io::Result<Self> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let directory = std::env::temp_dir()
@@ -462,20 +489,20 @@ impl StagedEntry {
             .join(format!("vf-plugin-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&directory)?;
         let staged = Self {
-            program: directory.join("entry"),
+            path: directory.join(name),
             directory,
         };
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o500)
-            .open(&staged.program)?
+            .mode(mode)
+            .open(&staged.path)?
             .write_all(bytes)?;
         Ok(staged)
     }
 
     #[cfg(not(unix))]
-    fn new(_bytes: &[u8]) -> io::Result<Self> {
+    fn new(_bytes: &[u8], _name: &str, _mode: u32) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "plugin process isolation is unavailable",
@@ -485,7 +512,7 @@ impl StagedEntry {
 
 impl Drop for StagedEntry {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.program);
+        let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.directory);
     }
 }
