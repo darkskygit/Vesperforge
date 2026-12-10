@@ -137,7 +137,7 @@ fn execute(
                 futures_util::pin_mut!(frames);
                 while let Some(frame) = frames.next().await { yield frame; }
             }
-            Err(fault) => yield Frame { wire: error(fault), ephemeral: None },
+            Err(fault) => yield Frame { wire: error(fault), ephemeral: None, stop_reason: None },
         }
     }
 }

@@ -45,6 +45,7 @@ struct Mock {
     preheated: AtomicUsize,
     sampled: AtomicUsize,
     captured_schema: Mutex<Option<String>>,
+    last_sampling: Mutex<Option<vesperforge::protocol::SamplingSpec>>,
     trace: Mutex<Vec<&'static str>>,
     scopes: Mutex<Vec<ContextScope>>,
     sampling_requests: Mutex<Vec<(u64, Option<u32>, Value, Value)>>,
@@ -83,8 +84,11 @@ impl TextEngineBackend for Backend {
             request.reasoning.clone(),
             request.input.clone(),
         ));
+        *self.0.last_sampling.lock().unwrap() = Some(request.sampling.clone());
         let array = request.input.as_array();
-        let input = request.input.as_str().unwrap_or_default().to_owned();
+        let input = request.input.as_str()
+            .or_else(|| array.and_then(|items| items.first()).and_then(|item| item["content"].as_str()))
+            .unwrap_or_default().to_owned();
         let has_image = array.is_some_and(|items| {
             items.iter().any(|item| {
                 item["content"]
@@ -291,6 +295,19 @@ impl TextFixture {
                 }),
             };
         }
+        if matches!(self.input.as_str(), "split stop" | "rewind stop" | "partial stop") {
+            let delta = |text: &str| E::OutputTextDelta { item_index: 0, text: text.into() };
+            return match self.step {
+                2 => Ok(TextStep::Decode(vec![delta("answer 終")])),
+                3 if self.input == "partial stop" => Ok(TextStep::Finished { events: vec![], terminal: end(2) }),
+                3 if self.input == "rewind stop" => Ok(TextStep::Decode(vec![
+                    E::SentinelRewind { from_position: 2, to_position: 1, reason: "fixture".into() },
+                    delta("点"),
+                ])),
+                3 => Ok(TextStep::Decode(vec![delta("点hidden")])),
+                _ => Ok(TextStep::Finished { events: vec![delta("!")], terminal: end(4) }),
+            };
+        }
         let text = if self.schema {
             r#"{"ok":true}"#.into()
         } else if self.has_image {
@@ -385,12 +402,20 @@ impl Harness {
     }
 
     async fn start_device(websocket: bool, available: u64, budget: DualGateBudget, device: support::Mock) -> Self {
+        Self::start_config(websocket, available, budget, device, |_, _| {}).await
+    }
+
+    async fn start_config(
+        websocket: bool, available: u64, budget: DualGateBudget, device: support::Mock,
+        update: impl FnOnce(&mut Config, &std::path::Path),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let config = Config {
+        let mut config = Config {
             database: dir.path().join("test.db"),
             websocket,
             ..Config::default()
         };
+        update(&mut config, dir.path());
         let mock = Arc::new(Mock::default());
         let device = Coordinator::with_text(
             budget,
@@ -871,7 +896,7 @@ async fn image_jobs_edits_upscale_and_text_priority() {
         "scale":2,"response_format":"url"}),
         )
         .await;
-    let file = h
+    let file = h.client
         .get(asset["data"][0]["url"].as_str().unwrap())
         .send()
         .await
@@ -1355,4 +1380,198 @@ async fn both_apis_validate_reasoning_efforts_against_backend_capabilities() {
     assert_eq!(prepared.len(), 2);
     assert_eq!(prepared[0].2["effort"], "1");
     assert_eq!(prepared[1].2["effort"], "100");
+}
+
+#[tokio::test]
+async fn stop_sequences_hold_utf8_prefixes_and_discard_them_on_rewind() {
+    let h = Harness::start(true, 1000).await;
+    for (input, expected) in [("split stop", "answer "), ("rewind stop", "answer 点!"), ("partial stop", "answer 終")] {
+        let response = h.post("/v1/responses").json(&json!({
+            "model":"fixture", "input":input, "stop":["終点","終点別"], "stream":true, "store":false
+        })).send().await.unwrap().error_for_status().unwrap();
+        let events = data_events(&response.text().await.unwrap());
+        let output: String = events.iter().filter(|event| event["type"] == "response.output_text.delta")
+            .map(|event| event["delta"].as_str().unwrap()).collect();
+        assert_eq!(output, expected);
+        assert_eq!(events.last().unwrap()["response"]["status"], "completed");
+    }
+    for stream in [false, true] {
+        let response = h.post("/v1/chat/completions").json(&json!({
+            "model":"fixture", "messages":[{"role":"user","content":"split stop"}],
+            "stop":"終点", "stream":stream, "stop_token_ids":[991]
+        })).send().await.unwrap().error_for_status().unwrap();
+        let text = response.text().await.unwrap();
+        if stream {
+            assert!(!text.contains("終") && !text.contains("点") && !text.contains("hidden"));
+            assert!(text.contains(r#""finish_reason":"stop""#));
+        } else {
+            let response: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(response["choices"][0]["finish_reason"], "stop");
+            assert_eq!(response["choices"][0]["message"]["content"], "answer ");
+        }
+    }
+    assert_eq!(h.mock.last_sampling.lock().unwrap().as_ref().unwrap().stop_token_ids, [991]);
+}
+
+#[tokio::test]
+async fn text_wire_rejects_unsupported_choices_and_schema_references() {
+    let h = Harness::start(true, 1000).await;
+    for (path, input) in [
+        ("/v1/chat/completions", json!({"messages":[{"role":"user","content":"test"}]})),
+        ("/v1/responses", json!({"input":"test"})),
+    ] {
+        for (field, value) in [
+            ("n", json!(0)), ("n", json!(2)), ("logprobs", json!(true)), ("stop", json!("")),
+            ("stop", json!([])), ("stop", json!(["a","b","c","d","e"])),
+        ] {
+            let mut body = input.clone();
+            body["model"] = json!("fixture");
+            body[field] = value;
+            let response = h.post(path).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {field}");
+            assert_eq!(response.json::<Value>().await.unwrap()["error"]["type"], "invalid_request_error");
+        }
+    }
+    for reference in ["https://example.com/schema", "#/$defs/missing", "#/$defs/loop"] {
+        let response = h.post("/v1/responses").json(&json!({
+            "model":"fixture", "input":"test", "text":{"format":{"type":"json_schema","name":"fixture",
+                "schema":{"$ref":reference,"$defs":{"loop":{"anyOf":[{"$ref":"#/$defs/loop"},{"type":"null"}]}}}}}
+        })).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.json::<Value>().await.unwrap()["error"]["message"].as_str().unwrap().contains("reference"));
+    }
+    h.value("/v1/chat/completions", json!({
+        "model":"fixture", "n":1, "temperature":0.7, "top_p":0, "logprobs":false,
+        "messages":[{"role":"user","content":"test"},{"role":"tool","tool_call_id":"call_fixture",
+            "content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"sample","strict":false,
+            "schema":{"$defs":{"Item":{"type":"object","properties":{"key":{"type":"string"}}}},
+                "anyOf":[{"$ref":"#/$defs/Item"},{"type":"null"}]}}}
+    })).await;
+    let sampling = h.mock.last_sampling.lock().unwrap().clone().unwrap();
+    assert!(matches!(sampling.contract, OutputContract::JsonSchema { strict:false, .. }));
+    assert_eq!(sampling.temperature, 0.0);
+    assert_eq!(h.mock.sampling_requests.lock().unwrap().last().unwrap().3[1]["output"], "firstsecond");
+}
+
+#[tokio::test]
+async fn stored_responses_support_retrieval_deletion_and_private_turn_isolation() {
+    let h = Harness::start(true, 1000).await;
+    let path = "/v1/responses";
+    let parent = h.value(path, json!({"model":"fixture","input":"parent"})).await;
+    let parent_path = format!("{path}/{}", parent["id"].as_str().unwrap());
+    let retrieved: Value = h.get(&parent_path).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(retrieved, parent);
+    let child = h.value(path, json!({"model":"fixture","input":"child","previous_response_id":parent["id"]})).await;
+    let deletion: Value = h.client.delete(format!("{}{parent_path}", h.base)).bearer_auth("fixture-token")
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(deletion, json!({"id":parent["id"],"object":"response.deleted","deleted":true}));
+    assert_eq!(h.get(&parent_path).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let response = h.post(path).json(&json!({"model":"fixture","input":"next","previous_response_id":child["id"]}))
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "previous_response_not_found");
+
+    let mut ws = h.ws().await;
+    ws_send(&mut ws, json!({"type":"response.create","model":"fixture","input":"private","store":false})).await;
+    let websocket = ws_terminal(&mut ws).await;
+    let private = h.value(path, json!({"model":"fixture","input":"private","store":false})).await;
+    let chat = h.value("/v1/chat/completions", json!({"model":"fixture","messages":[{"role":"user","content":"private"}]})).await;
+    let chat_response = chat["id"].as_str().unwrap().replacen("chatcmpl-", "resp_", 1);
+    for id in [private["id"].as_str().unwrap(), websocket["response"]["id"].as_str().unwrap(), &chat_response] {
+        let private_path = format!("{path}/{id}");
+        assert_eq!(h.get(&private_path).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(h.client.delete(format!("{}{private_path}", h.base)).bearer_auth("fixture-token")
+            .send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn asset_urls_validate_hosts_and_limit_capabilities_to_one_asset() {
+    let h = Harness::start(true, 1000).await;
+    let path = "/v1/images/generations";
+    let request = json!({"model":"fixture","prompt":"test","response_format":"url"});
+    for host in ["fixture@example.com", "fixture.example.com%2f", "fixture.example.com:99999", "a.example,b.example"] {
+        let result = h.post(path).header("host", host).json(&request).send().await.unwrap();
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST, "{host}");
+    }
+    let result = h.post(path).header("host", "one.example").header("host", "two.example")
+        .json(&request).send().await.unwrap();
+    assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+    let asset = h.post(path).header("x-forwarded-host", "other.example").header("x-forwarded-proto", "https")
+        .json(&request).send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+    let url = asset["data"][0]["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{}/vf/v1/assets/", h.base)));
+    let download = h.client.get(url).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(download.headers()["cache-control"], "private, no-store");
+    assert_eq!(download.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(download.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(download.bytes().await.unwrap().as_ref(), [137, 80, 78, 71]);
+    assert_eq!(h.client.head(url).send().await.unwrap().status(), StatusCode::OK);
+    let (asset_path, token) = url.split_once("?token=").unwrap();
+    assert_eq!(h.client.get(asset_path).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let second = h.value(path, request).await;
+    let second_path = second["data"][0]["url"].as_str().unwrap().split_once('?').unwrap().0;
+    for url in [format!("{second_path}?token={token}"), format!("{}/v1/models?token={token}", h.base)] {
+        assert_eq!(h.client.get(url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(h.client.post(url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let id = asset_path.rsplit('/').next().unwrap();
+    let (digest, expiration): (Vec<u8>, i64) = h.sql().query_row(
+        "SELECT token_sha256,token_expires FROM assets WHERE id=?1", [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(digest, Sha256::digest(token).to_vec());
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    assert!((now + 1..=now + 900).contains(&expiration));
+    h.sql().execute("UPDATE assets SET token_expires=0 WHERE id=?1", [id]).unwrap();
+    assert_eq!(h.client.get(url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(h.get(asset_path.strip_prefix(&h.base).unwrap()).send().await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn configured_text_default_and_image_base_apply_to_http_requests() {
+    let budget = DualGateBudget {
+        metal_cap_bytes: 64,
+        policy_cap_bytes: 100,
+        os_reserve_bytes: 10,
+        max_active_lanes: 16,
+    };
+    let h = Harness::start_config(true, 1000, budget, support::Mock::new().0, |config, dir| {
+        use vf_serve::config::{ModelEntryConfig, ModelKindConfig};
+        config.models.insert("fixture".into(), ModelEntryConfig {
+            path: Some(dir.to_owned()), kind: ModelKindConfig::Text,
+            default_for: vec!["text".into()], ..Default::default()
+        });
+    }).await;
+    let response = h.value("/v1/responses", json!({"input":"test"})).await;
+    assert_eq!(response["model"], "fixture");
+    let chat = h.value("/v1/chat/completions", json!({"messages":[{"role":"user","content":"test"}]})).await;
+    assert_eq!(chat["model"], "fixture");
+    let model: Value = h.get("/v1/models/fixture").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let all: Value = h.get("/v1/models").send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(model, all["data"][0]);
+    assert_eq!(model["object"], "model");
+    assert!(model["created"].as_i64().unwrap() > 0);
+    assert_eq!(h.get("/v1/models/missing").send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let images = Harness::start_config(true, 1000, budget, support::Mock::new().0, |config, _| {
+        config.public_base_url = Some("https://images.example.com:443/prefix/".into());
+    }).await;
+    let image: Value = images.post("/v1/images/generations").header("host", "invalid@host")
+        .header("x-forwarded-host", "other.example").json(&json!({"model":"fixture","prompt":"test","response_format":"url"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(image["data"][0]["url"].as_str().unwrap().starts_with("https://images.example.com:443/prefix/vf/v1/assets/"));
+    assert_eq!(images.post("/v1/responses").json(&json!({"input":"test"})).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn serve_version_flags_exit_without_configuration() {
+    for flag in ["-V","--version"] {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_vesperforge-serve")).arg(flag)
+            .current_dir(dir.path()).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, concat!("vesperforge-serve ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+    }
 }

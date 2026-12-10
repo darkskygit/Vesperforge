@@ -48,7 +48,13 @@ pub enum OutputContract {
     JsonSchema {
         name: String,
         canonical_schema_json: String,
+        #[serde(default = "strict_by_default")]
+        strict: bool,
     },
+}
+
+fn strict_by_default() -> bool {
+    true
 }
 
 /// Stateless position-keyed sampling parameters (`Philox PRF(seed, abs_pos, vocab_idx)`).

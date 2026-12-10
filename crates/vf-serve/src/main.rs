@@ -20,6 +20,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = match args.as_slice() {
         [] => Path::new("vesperforge.toml"),
         [flag, path] if flag == "--config" => Path::new(path),
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("vesperforge-serve {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("Usage: vesperforge-serve [--config PATH]");
             return Ok(());

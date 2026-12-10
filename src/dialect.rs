@@ -526,7 +526,10 @@ impl ToolDef {
 
     /// JSON Schema of the named parameter, if declared.
     pub fn parameter_schema(&self, key: &str) -> Option<&Value> {
-        self.canonical.get("parameters")?.get("properties")?.get(key)
+        let root = self.canonical.get("parameters")?;
+        let object = crate::grammar::resolve_schema_alias(root, root).ok()?;
+        let property = object.get("properties")?.get(key)?;
+        crate::grammar::resolve_schema_alias(root, property).ok()
     }
 }
 

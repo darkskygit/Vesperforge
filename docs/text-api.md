@@ -3,7 +3,9 @@
 `GET /v1/models` lists the configured model IDs with their
 `max_position_embeddings`, `kind`, `family`, `state`, `residency_tier`,
 `pinned`, byte counts and `load_count`. The token window comes from the
-checkpoint configuration. The backend accounts for the fully rendered input,
+checkpoint configuration. `GET /v1/models/{id}` returns one model object.
+`created` records the server start time. Use `capabilities.chat` to select
+chat models from a catalog that also contains image and upscale models. The backend accounts for the fully rendered input,
 history and output reservation within that window.
 
 ## Responses
@@ -14,18 +16,36 @@ accept message text, image parts, function calls and function outputs.
 checkpoint weights digest matches. Keep the returned response ID to continue a
 stored turn. Requests default to `store: true`, `parallel_tool_calls: true`,
 `tool_choice: "auto"`, `temperature: 0.0` (greedy, valid `0..=2`), `top_p: 1.0`
-(valid `(0, 1]`) and optional `top_k`, with `max_output_tokens` bounded by
+(valid `[0, 1]`, with zero selecting greedy decoding) and optional `top_k`, with `max_output_tokens` bounded by
 `max_position_embeddings`. When `temperature > 0` and `seed` is omitted, the
 server chooses a random seed per request (supplying `seed` keeps sampling
 deterministic). HTTP `POST /v1/responses` rejects `generate: false`.
 Requests with `store: false` leave no durable response record. Instructions
-apply to the current request.
+apply to the current request. When `model` is omitted, the server uses the
+configured `default_for = ["text"]` model or returns HTTP 400.
+
+`GET /v1/responses/{id}` returns the terminal object for a stored response.
+`DELETE /v1/responses/{id}` deletes its response record. A missing or expired
+response returns HTTP 404. A follow-up that requires a deleted or expired
+parent returns HTTP 400 with `previous_response_not_found`. Private HTTP and
+connection-local WebSocket turns are unavailable through these routes.
+
+Responses and Chat Completions accept one to four nonempty `stop` strings
+(up to 4096 UTF-8 bytes each) and a list of `stop_token_ids`. A single stop
+string can be sent directly. Matching text is omitted from the output, and
+streaming holds a possible stop prefix until the match resolves. Chat
+Completions reports `finish_reason: "stop"`. Both endpoints accept `n: 1`
+and reject other values or `logprobs: true` with HTTP 400.
 
 Function definitions use `tools`. `parallel_tool_calls` controls whether the
 backend may produce more than one call. `text.format` accepts `text`,
 `json_object` or `json_schema`. A schema format includes a name and a schema
-object. Serialization canonicalizes schema object keys before backend
-preparation.
+object. Local references under `#/$defs/` and `#/definitions/` can use
+JSON Pointer escapes. Remote, missing and recursive references return
+HTTP 400. By default all object properties are required and closed to
+additional properties. Set `strict: false` to honor the schema's own
+`required` and `additionalProperties` settings. The JSON grammar begins
+after the reasoning block on supported thinking templates.
 
 Without streaming, the server returns the terminal response object. With
 `stream: true`, it sends SSE events with increasing `sequence_number` values
@@ -80,7 +100,8 @@ structured errors.
 
 `POST /v1/chat/completions` maps messages, tools and response formatting to
 the same text request and semantic event source, forcing `store: false` and
-supporting `stream_options.include_usage`. Streaming chunks include
+supporting `stream_options.include_usage`. Tool messages accept string
+content or an array of text parts, which are joined in order. Streaming chunks include
 incremental `tool_calls` and `reasoning_content` and end with `[DONE]`.
 A `memory_pressure` stop after partial output maps to `finish_reason: "length"`,
 while a failure before any output returns the matching HTTP status on

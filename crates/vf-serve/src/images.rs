@@ -7,7 +7,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -365,6 +365,7 @@ async fn submit(
     app: Arc<App>,
     job: ImageJob,
     cancel: CancellationToken,
+    token_hash: Option<[u8; 32]>,
 ) -> Result<(String, oneshot::Receiver<Result<Asset>>)> {
     let id = crate::id("img");
     let submitted_at_ms = app.device.elapsed_ms();
@@ -571,7 +572,7 @@ async fn submit(
                     };
                     match app
                         .store
-                        .finish_job(id.clone(), record, ttl, cancel.clone())
+                        .finish_job(id.clone(), record, ttl, cancel.clone(), token_hash)
                         .await
                     {
                         Ok(true) => Ok(asset),
@@ -802,19 +803,48 @@ fn normalize(app: &App, value: Value, route: Route) -> Result<ImageJob> {
     })
 }
 
+fn image_url_base(app: &App, req: &Request) -> Result<String> {
+    if let Some(base) = &app.public_base_url {
+        return Ok(base.clone());
+    }
+    let invalid_host = || invalid("The request has an invalid Host authority");
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host = hosts.next().map(|value| value.to_str().map_err(|_| invalid_host())).transpose()?;
+    if hosts.next().is_some() {
+        return Err(invalid_host());
+    }
+    let authority = req.uri().authority().map(|authority| authority.as_str());
+    if [host, authority].into_iter().flatten().any(|value| !crate::config::valid_authority(value))
+        || matches!((host, authority), (Some(host), Some(authority)) if !host.eq_ignore_ascii_case(authority))
+    {
+        return Err(invalid_host());
+    }
+    Ok(format!("http://{}", authority.or(host).map_or_else(|| app.config.listen.to_string(), str::to_owned)))
+}
+
+fn asset_token() -> String {
+    let mut bytes = [0; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 async fn synchronous(app: Arc<App>, req: Request, route: Route) -> Result<Response> {
+    let base = image_url_base(&app, &req);
     let value = read_payload(&app, req, route).await?;
-    let as_url = match value["response_format"].as_str() {
-        None | Some("b64_json") => false,
-        Some("url") => true,
+    let url = match value.get("response_format") {
+        None | Some(Value::Null) => None,
+        Some(format) if format == "b64_json" => None,
+        Some(format) if format == "url" => Some((base?, asset_token())),
         _ => return Err(invalid("Unsupported response_format")),
     };
+    let token_hash = url.as_ref().map(|(_, token)| crate::hash(token));
     let job = normalize(&app, value, route)?;
     let guard = CancelOnDrop(app.abort_inflight.child_token());
-    let (id, output) = submit(app, job, guard.0.clone()).await?;
+    let (id, output) = submit(app, job, guard.0.clone(), token_hash).await?;
     let asset = output.await.map_err(|_| Fault::internal())??;
-    let item = if as_url {
-        json!({"url":format!("/vf/v1/assets/{id}")})
+    let item = if let Some((base, token)) = url {
+        json!({"url":format!("{base}/vf/v1/assets/{id}?token={token}")})
     } else {
         json!({"b64_json":STANDARD.encode(asset.bytes)})
     };
@@ -835,7 +865,7 @@ pub(crate) async fn upscale(State(app): State<Arc<App>>, req: Request) -> Result
 
 pub(crate) async fn create(State(app): State<Arc<App>>, req: Request) -> Result<Response> {
     let job = normalize(&app, read_payload(&app, req, Route::Job).await?, Route::Job)?;
-    let (id, _) = submit(app.clone(), job, app.abort_inflight.child_token()).await?;
+    let (id, _) = submit(app.clone(), job, app.abort_inflight.child_token(), None).await?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::LOCATION, format!("/vf/v1/image-jobs/{id}"))],
@@ -868,6 +898,8 @@ pub(crate) async fn asset(State(app): State<Arc<App>>, Path(id): Path<String>) -
     Response::builder()
         .header(header::CONTENT_TYPE, media_type)
         .header(header::CACHE_CONTROL, "private, no-store")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(bytes))
         .map_err(|_| Fault::internal())
 }

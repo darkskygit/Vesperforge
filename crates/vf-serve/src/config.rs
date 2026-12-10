@@ -13,12 +13,14 @@ use vesperforge::precision::PrecisionMode;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    pub public_base_url: Option<String>,
     pub database: PathBuf,
     pub bearer_token_env: Option<String>,
     pub websocket: bool,
     pub max_connections: usize,
     pub max_request_bytes: usize,
     pub max_history_bytes: usize,
+    pub max_stored_response_bytes: usize,
     pub max_asset_bytes: usize,
     pub max_event_count: usize,
     pub max_event_bytes: usize,
@@ -286,12 +288,14 @@ impl Default for Config {
         let event = EventCreditBudget::default();
         Self {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
+            public_base_url: None,
             database: "vesperforge.sqlite".into(),
             bearer_token_env: None,
             websocket: true,
             max_connections: 128,
             max_request_bytes: 32 << 20,
             max_history_bytes: 64 << 20,
+            max_stored_response_bytes: 256 << 20,
             max_asset_bytes: 32 << 20,
             max_event_count: event.max_events,
             max_event_bytes: event.max_bytes,
@@ -315,6 +319,33 @@ impl Default for Config {
             models: BTreeMap::new(),
         }
     }
+}
+
+pub(crate) fn valid_authority(raw: &str) -> bool {
+    if raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()
+        || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#' | b'%' | b','))
+    {
+        return false;
+    }
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else { return false };
+    let host = authority.host();
+    if let Some(port) = raw.strip_prefix(host).filter(|suffix| !suffix.is_empty())
+        && port.strip_prefix(':').filter(|port| port.bytes().all(|b| b.is_ascii_digit())).and_then(|port| port.parse::<u16>().ok()).is_none()
+    {
+        return false;
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<Ipv4Addr>().is_ok();
+    }
+    host.len() <= 253 && host.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63
+            && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 const LEGACY_KEYS: &[&str] = &["text_model", "image_model", "upscale_models"];
@@ -348,7 +379,29 @@ impl Config {
         Self::parse_toml(&raw).map_err(|fault| format!("{}: {}", fault.code, fault.message).into())
     }
 
+    pub(crate) fn normalized_public_base(&self) -> Result<Option<String>> {
+        self.public_base_url.as_ref().map(|base| {
+            let fault = || Fault::new("invalid_config", "public_base_url requires an HTTP(S) URL with a valid host and optional path");
+            let (scheme, rest) = base.split_once("://").ok_or_else(fault)?;
+            let authority = rest.split('/').next().unwrap();
+            if !matches!(scheme, "http" | "https")
+                || !valid_authority(authority)
+                || base.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'?' | b'#' | b'\\'))
+            {
+                return Err(fault());
+            }
+            let uri: axum::http::Uri = base.parse().map_err(|_| fault())?;
+            if uri.path().split('/').any(|segment| {
+                matches!(segment.to_ascii_lowercase().replace("%2e", ".").as_str(), "." | "..")
+            }) {
+                return Err(fault());
+            }
+            Ok(base.trim_end_matches('/').to_owned())
+        }).transpose()
+    }
+
     pub fn validate(&self, token: Option<&str>) -> Result<()> {
+        self.normalized_public_base()?;
         let limits = [
             self.max_connections,
             self.max_preparations,
@@ -360,6 +413,7 @@ impl Config {
             self.max_event_bytes,
             self.max_request_bytes,
             self.max_history_bytes,
+            self.max_stored_response_bytes,
             self.max_asset_bytes,
         ];
         if limits
@@ -446,6 +500,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_image_base_requires_a_safe_absolute_http_url() {
+        for (base, expected) in [
+            ("https://images.example.com/prefix/", "https://images.example.com/prefix"),
+            ("http://[::1]:8080/", "http://[::1]:8080"),
+            ("http://127.0.0.1", "http://127.0.0.1"),
+        ] {
+            let config = Config { public_base_url: Some(base.into()), ..Config::default() };
+            assert_eq!(config.normalized_public_base().unwrap().as_deref(), Some(expected));
+        }
+        for base in [
+            "file://example.com", "http://user@example.com", "http://example.com?query=1",
+            "https://example.com/#fragment", "http://example.com:65536", "http://example.com/a/../b",
+            "http://example.com/a/%2e%2e/b", "http://example.com\\host",
+        ] {
+            let config = Config { public_base_url: Some(base.into()), ..Config::default() };
+            assert_eq!(config.validate(None).unwrap_err().code, "invalid_config", "{base}");
+        }
+    }
 
     #[test]
     fn published_server_examples_parse_with_the_real_config() {

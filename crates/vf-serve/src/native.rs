@@ -26,7 +26,7 @@ use vesperforge::{
         ToolCallItem, ToolDef,
     },
     gguf,
-    grammar::{Constraint, Grammar, GrammarSpec, TokenMask, Vocabulary},
+    grammar::{Constraint, Grammar, GrammarSpec, JsonReasoning, TokenMask, Vocabulary},
     image_job::{
         CapabilityError, ControlInput, ControlKind, EncodeFormat, ImageFrame, ImageInput,
         ImageJobSpec, ImagePipeline, MaskInput, ModelCapabilities, ProcessorSpec, ReferenceImage,
@@ -41,7 +41,7 @@ use vesperforge::{
     moss_lora::{PristineSource, TargetModel, normalize_lora_layers},
     protocol::{MossLoraLayer, OutputContract, ReplaySeg, ReplaySegKind, SemanticEvent, StopReason},
     sampling::{Stop, StopRules},
-    stream_parser::{ParserConfig, Step, StreamParser},
+    stream_parser::{THINK_OPEN, THINK_CLOSE, ThinkParser, ParserConfig, Step, StreamParser},
     text::{CohortPrefill, CopyStep, MtpStep, StreamingWeights, TextError, TextLayout, TextModel},
     text_engine::{
         self, Device, Facts, LaneSpec, ModelDevice, Opened, Readout, SessionOpen, Snapshots,
@@ -1343,6 +1343,7 @@ fn append_history_items(input: &Value, out: &mut Vec<HistoryItem>) -> Result<()>
                     })?;
                 let output = match &item["output"] {
                     Value::String(s) => s.clone(),
+                    parts @ Value::Array(_) => text_parts(parts)?,
                     other if !other.is_null() => other.to_string(),
                     _ => {
                         return Err(crate::text_api::invalid(
@@ -1582,6 +1583,20 @@ impl TextEngineBackend for NativeText {
             return Err(crate::backend::context_length_exceeded());
         }
 
+        let think_ids = (self.chat.tokenizer.token_to_id(THINK_OPEN), self.chat.tokenizer.token_to_id(THINK_CLOSE));
+        let generic_thinking = self.dialect.is_none()
+            && (matches!(think_ids, (Some(_), Some(_)))
+                || self.chat.template_source().is_some_and(|template| template.contains(THINK_OPEN) && template.contains(THINK_CLOSE)));
+        let generic_prefix = generic_thinking && self.chat.tokenizer.decode(&ids[ids.len().saturating_sub(32)..], false)
+            .is_ok_and(|text| text.trim_end().ends_with(THINK_OPEN));
+        let json_reasoning = if generic_thinking {
+            JsonReasoning::ThinkTags { starts_in_reasoning: generic_prefix, open: think_ids.0, close: think_ids.1 }
+        } else if starts_in_reasoning {
+            JsonReasoning::DialectPrefix
+        } else {
+            JsonReasoning::None
+        };
+
         let stop_rules = StopRules::from_spec(&request.sampling, &self.chat.eos_token_ids);
         let terminal = stop_rules.terminal_ids();
         let grammar_spec = match &request.sampling.contract {
@@ -1591,29 +1606,25 @@ impl TextEngineBackend for NativeText {
                 starts_in_reasoning,
             }),
             OutputContract::Unconstrained => None,
-            _ if starts_in_reasoning => {
-                return Err(crate::text_api::invalid(
-                    "Structured JSON output requires reasoning effort set to none",
-                ));
-            }
             OutputContract::JsonObject => Some(GrammarSpec::Json {
                 schema: None,
                 strict: true,
             }),
             OutputContract::JsonSchema {
                 canonical_schema_json,
+                strict,
                 ..
             } => Some(GrammarSpec::Json {
                 schema: Some(
                     serde_json::from_str(canonical_schema_json)
                         .map_err(|_| crate::text_api::invalid("Invalid JSON Schema"))?,
                 ),
-                strict: true,
+                strict: *strict,
             }),
         };
         let grammar = grammar_spec
             .map(|spec| {
-                Grammar::compile(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal)
+                Grammar::compile_with_reasoning(&spec, self.dialect.as_ref(), self.vocabulary(), &terminal, json_reasoning)
                     .map(Arc::new)
             })
             .transpose()
@@ -1731,6 +1742,7 @@ impl TextEngineBackend for NativeText {
                 chat,
                 decoder,
                 parser,
+                think_parser: generic_thinking.then(|| (ThinkParser::new(generic_prefix), think_ids)),
                 reasoning_prefix_tokens,
                 inkling_controls: self.dialect.as_ref()
                     .filter(|dialect| dialect.kind == DialectKind::Inkling2)
@@ -2021,6 +2033,7 @@ struct NativeRun {
     chat: Arc<tokenizer::Chat>,
     decoder: Decoder,
     parser: Option<StreamParser>,
+    think_parser: Option<(ThinkParser, (Option<u32>, Option<u32>))>,
     reasoning_prefix_tokens: u64,
     inkling_controls: Option<ControlIds>,
     constraint: Option<Constraint>,
@@ -2056,6 +2069,9 @@ impl NativeRun {
                 });
             }
             (outcome.stop_reason, outcome.replay)
+        } else if let Some((parser, _)) = &mut self.think_parser {
+            events.extend(parser.finish());
+            (reason, Vec::new())
         } else {
             let replay = if self.tokens.is_empty() {
                 Vec::new()
@@ -2106,6 +2122,9 @@ fn inkling_reasoning_tokens(tokens: &[u32], controls: &ControlIds) -> u64 {
 
 impl TextRun for NativeRun {
     fn reasoning_tokens(&self, replay: &[ReplaySeg]) -> u64 {
+        if let Some((parser, _)) = &self.think_parser {
+            return parser.reasoning_tokens();
+        }
         if let Some(controls) = &self.inkling_controls {
             return inkling_reasoning_tokens(&self.tokens, controls);
         }
@@ -2144,7 +2163,13 @@ impl TextRun for NativeRun {
             } else {
                 StopReason::StopSequence
             };
-            return self.finish(Some(stop_id), reason, Vec::new());
+            let mut step = self.finish((reason == StopReason::EndTurn).then_some(stop_id), reason, Vec::new())?;
+            if self.stop_rules.stop_token_ids.contains(&stop_id)
+                && let TextStep::Finished { terminal: SemanticEvent::Completed { stop_reason, .. }, .. } = &mut step
+            {
+                *stop_reason = StopReason::StopSequence;
+            }
+            return Ok(step);
         }
 
         if let Some(constraint) = self.constraint.as_mut() {
@@ -2164,6 +2189,16 @@ impl TextRun for NativeRun {
                 parser_stop = Some(StopReason::StopSequence);
             }
             events.extend(parser.take_events());
+        } else if let Some((parser, (open, close))) = &mut self.think_parser {
+            if Some(token) == *open {
+                events.extend(parser.push(THINK_OPEN.as_bytes()));
+            } else if Some(token) == *close {
+                events.extend(parser.push(THINK_CLOSE.as_bytes()));
+            } else if let Some(text) = self.decoder.with_dependent_mut(|_, decode| decode(token))
+                .map_err(|_| unavailable())?
+            {
+                events.extend(parser.push(text.as_bytes()));
+            }
         } else {
             let delta = self
                 .decoder
@@ -4123,6 +4158,31 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
     let kind = DialectKind::Inkling2;
     let ids = ControlIds::resolve(kind, |token| chat.tokenizer.token_to_id(token), chat.eos_ids()).unwrap();
     let dialect = Dialect::new(kind, ids).unwrap();
+    let grammar = Grammar::compile_with_reasoning(
+        &GrammarSpec::Json { schema: None, strict: true },
+        Some(&dialect),
+        Arc::new(Vocabulary::new(Vec::new())),
+        chat.eos_ids(),
+        JsonReasoning::DialectPrefix,
+    ).unwrap();
+    let mut state = grammar.start();
+    let extra = dialect.ids.inkling2.as_ref().unwrap();
+    let assistant = dialect.ids.role_assistant.unwrap();
+    for id in [assistant, dialect.ids.think_open] {
+        state = grammar.step_special(&state, id).unwrap();
+    }
+    assert!(grammar.step_byte(&state, b'x').is_some());
+    for id in [dialect.ids.think_close, assistant, extra.text] {
+        state = grammar.step_special(&state, id).unwrap();
+    }
+    assert!(matches!(state, vesperforge::grammar::GrammarState::Json { .. }));
+    assert!(grammar.step_byte(&state, b'[').is_none());
+    for byte in b"{}" {
+        state = grammar.step_byte(&state, *byte).unwrap();
+    }
+    state = grammar.step_special(&state, dialect.ids.think_close).unwrap();
+    assert!(grammar.step_special(&state, extra.eos).is_some());
+
     let codec = ChatCodec(&chat);
     let items = [HistoryItem::User("test".into())];
     for (reasoning, expected) in [
@@ -4136,6 +4196,47 @@ fn native_inkling2_reasoning_controls_prompt_effort() {
         let text = codec.decode(&prompt.ids);
         assert!(text.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{reasoning}: {text}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn native_requested_stop_token_ends_before_parsing_or_visible_output() {
+    let fixture = inkling2_fixture::session_fixture();
+    let chat = Arc::new(tokenizer::Chat::load(&fixture.0).unwrap());
+    let decoder = Decoder::new(chat.clone(), |chat| {
+        let mut stream = chat.tokenizer.decode_stream(true);
+        Box::new(move |id| stream.step(id))
+    });
+    let stop = 77;
+    let mut run = NativeRun {
+        revision: 0,
+        chat: chat.clone(),
+        decoder,
+        parser: None,
+        think_parser: None,
+        reasoning_prefix_tokens: 0,
+        inkling_controls: None,
+        constraint: None,
+        stop_rules: StopRules {
+            eos: chat.eos_ids().to_vec(),
+            stop_token_ids: vec![stop],
+            ..Default::default()
+        },
+        id: "fixture".into(),
+        input_tokens: 1,
+        cached_tokens: 0,
+        tip: None,
+        limit: 8,
+        tokens: Vec::new(),
+        text: String::new(),
+    };
+    let TextStep::Finished { events, terminal } = run.accept(stop).unwrap() else {
+        panic!("request stop token must end the lane");
+    };
+    assert!(events.is_empty());
+    assert!(matches!(terminal, SemanticEvent::Completed {
+        stop_reason: StopReason::StopSequence, output_tokens: 0, ref replay_segments, ..
+    } if replay_segments.is_empty()));
 }
 
 #[cfg(test)]
@@ -4192,6 +4293,7 @@ async fn incomplete_tools_fail_at_eos_and_finish_at_token_or_memory_limits() {
             chat: chat.clone(),
             decoder,
             parser: Some(parser()),
+            think_parser: None,
             reasoning_prefix_tokens: 0,
             inkling_controls: None,
             constraint: None,
@@ -4535,6 +4637,7 @@ mod gguf_tests {
             chat: model.chat.clone(),
             decoder,
             parser: None,
+            think_parser: None,
             reasoning_prefix_tokens: 0,
             inkling_controls: None,
             constraint: None,

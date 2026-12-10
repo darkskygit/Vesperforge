@@ -10,8 +10,11 @@ close its connection after receiving 202 and collect the result later.
 `POST /v1/images/generations`, `POST /v1/images/edits` and
 `POST /vf/v1/images/upscale` wait for the same job engine. A transport
 disconnect cancels the synchronous job. Compatible responses return one
-image in `data` as `b64_json` by default or as an authenticated asset URL
-when requested. `POST /v1/images/edits` parses JSON or multipart `image` or
+image in `data` as `b64_json` by default. With `response_format: "url"`,
+the response contains an absolute asset URL. Its query token authorizes
+`GET` and `HEAD` on that asset for up to 15 minutes, bounded by the asset
+TTL. A valid server Bearer token can also download the asset throughout
+its lifetime. Configure `public_base_url` for a TLS proxy or path prefix. `POST /v1/images/edits` parses JSON or multipart `image` or
 `base` and an optional `mask` (normalizing multipart image bytes to data URLs),
 but no bundled image backend supports base-image editing, masked inpainting,
 references or strength yet: `MOSS-Image` rejects those slots with `501 Not

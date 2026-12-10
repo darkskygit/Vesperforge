@@ -75,6 +75,128 @@ impl Utf8Pending {
     }
 }
 
+pub const THINK_OPEN: &str = "<think>";
+pub const THINK_CLOSE: &str = "</think>";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThinkMode {
+    Start,
+    Reasoning,
+    Text,
+}
+
+/// Parse the leading thinking block of an untyped chat template.
+pub struct ThinkParser {
+    mode: ThinkMode,
+    prefix: String,
+    utf8: Utf8Pending,
+    output_index: u32,
+    reasoning_tokens: u64,
+}
+
+impl ThinkParser {
+    pub fn new(starts_in_reasoning: bool) -> Self {
+        Self {
+            mode: if starts_in_reasoning { ThinkMode::Reasoning } else { ThinkMode::Start },
+            prefix: String::new(),
+            utf8: Utf8Pending::default(),
+            output_index: u32::from(starts_in_reasoning),
+            reasoning_tokens: 0,
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<SemanticEvent> {
+        let text = self.utf8.push(bytes);
+        let mut text = if self.prefix.is_empty() {
+            text
+        } else {
+            let mut prefix = std::mem::take(&mut self.prefix);
+            prefix.push_str(&text);
+            prefix
+        };
+        if self.mode == ThinkMode::Start {
+            let lead = text.len() - text.trim_start_matches([' ', '\t', '\n', '\r']).len();
+            if lead <= 16 && text[lead..].starts_with(THINK_OPEN) {
+                self.mode = ThinkMode::Reasoning;
+                self.output_index = 1;
+                text.drain(..lead + THINK_OPEN.len());
+            } else if lead <= 16 && THINK_OPEN.starts_with(&text[lead..]) {
+                self.prefix = text;
+                return Vec::new();
+            } else {
+                self.mode = ThinkMode::Text;
+            }
+        }
+        if self.mode == ThinkMode::Reasoning {
+            if let Some(close) = text.find(THINK_CLOSE) {
+                let tail = text.split_off(close + THINK_CLOSE.len());
+                text.truncate(close);
+                self.mode = ThinkMode::Text;
+                let mut events: Vec<_> = self.reasoning(text).into_iter().collect();
+                events.extend(self.visible(tail));
+                return events;
+            }
+            let start = (text.len().saturating_sub(THINK_CLOSE.len() - 1)..text.len())
+                .find(|&i| text.is_char_boundary(i) && THINK_CLOSE.starts_with(&text[i..]));
+            if let Some(start) = start {
+                self.prefix = text.split_off(start);
+            }
+            return self.reasoning(text).into_iter().collect();
+        }
+        self.visible(text).into_iter().collect()
+    }
+
+    pub fn finish(&mut self) -> Option<SemanticEvent> {
+        let mut text = std::mem::take(&mut self.prefix);
+        text.push_str(&self.utf8.finish());
+        if self.mode == ThinkMode::Reasoning {
+            (!text.is_empty()).then_some(SemanticEvent::ReasoningDelta { item_index: 0, text })
+        } else {
+            self.visible(text)
+        }
+    }
+
+    pub fn reasoning_tokens(&self) -> u64 {
+        self.reasoning_tokens
+    }
+
+    fn reasoning(&mut self, text: String) -> Option<SemanticEvent> {
+        if text.is_empty() {
+            return None;
+        }
+        self.reasoning_tokens += 1;
+        Some(SemanticEvent::ReasoningDelta { item_index: 0, text })
+    }
+
+    fn visible(&self, text: String) -> Option<SemanticEvent> {
+        (!text.is_empty()).then_some(SemanticEvent::OutputTextDelta { item_index: self.output_index, text })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn generic_think_tags_and_utf8_span_arbitrary_token_boundaries() {
+    let mut parser = ThinkParser::new(false);
+    let mut reasoning = String::new();
+    let mut output = String::new();
+    for byte in "\n<think>考える</think>{\"ok\":true}".bytes() {
+        for event in parser.push(&[byte]) {
+            match event {
+                SemanticEvent::ReasoningDelta { item_index: 0, text } => reasoning.push_str(&text),
+                SemanticEvent::OutputTextDelta { item_index: 1, text } => output.push_str(&text),
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+    }
+    assert!(parser.finish().is_none());
+    assert_eq!(reasoning, "考える");
+    assert_eq!(output, r#"{"ok":true}"#);
+
+    let mut parser = ThinkParser::new(true);
+    assert_eq!(parser.push(b"x</think>y").len(), 2);
+    assert!(parser.finish().is_none());
+}
+
 /// What the caller should do after a token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {

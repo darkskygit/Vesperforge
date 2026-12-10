@@ -16,7 +16,7 @@ mod text_api;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -45,6 +45,8 @@ use store::Store;
 
 pub struct App {
     config: Config,
+    public_base_url: Option<String>,
+    started_at: i64,
     text: Arc<dyn TextEngineBackend>,
     images: Arc<dyn ImageEngineBackend>,
     context_store: Arc<dyn ContextStoreBackend>,
@@ -120,6 +122,8 @@ impl App {
         Ok(Arc::new(Self {
             sockets: Arc::new(Semaphore::new(config.max_connections)),
             preparations: Arc::new(Semaphore::new(config.max_preparations)),
+            public_base_url: config.normalized_public_base()?,
+            started_at: store::now(),
             config,
             text,
             images,
@@ -146,6 +150,8 @@ impl App {
             )
             .route("/v1/chat/completions", post(text_api::chat))
             .route("/v1/models", get(models))
+            .route("/v1/models/{id}", get(model))
+            .route("/v1/responses/{id}", get(text_api::retrieve).delete(text_api::delete))
             .route("/vf/v1/models/{id}/load", post(control_load))
             .route("/vf/v1/models/{id}/unload", post(control_unload))
             .route("/v1/realtime", get(realtime))
@@ -356,6 +362,24 @@ async fn cors(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
     response
 }
 
+fn asset_capability(req: &Request) -> Option<(String, [u8; 32])> {
+    if !matches!(*req.method(), Method::GET | Method::HEAD)
+        || !req.extensions().get::<MatchedPath>().is_some_and(|path| path.as_str() == "/vf/v1/assets/{id}")
+    {
+        return None;
+    }
+    let id = req.uri().path().strip_prefix("/vf/v1/assets/")?;
+    let query = req.uri().query()?;
+    let mut tokens = query.split('&').filter_map(|field| field.strip_prefix("token="));
+    let token = tokens.next()?;
+    if tokens.next().is_some() || token.len() != 43
+        || !token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some((id.to_owned(), hash(token)))
+}
+
 async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     if let Some(expected) = app.auth {
         let actual = req
@@ -365,7 +389,14 @@ async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
             .and_then(|value| value.split_once(' '))
             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
             .map(|(_, token)| hash(token));
-        if !actual.is_some_and(|actual| bool::from(expected.ct_eq(&actual))) {
+        let valid_bearer = actual.is_some_and(|actual| bool::from(expected.ct_eq(&actual)));
+        let capability = (!valid_bearer && !req.headers().contains_key(header::AUTHORIZATION))
+            .then(|| asset_capability(&req)).flatten();
+        let valid_capability = match capability {
+            Some((id, hash)) => app.store.authorizes_asset(id, hash).await.unwrap_or(false),
+            None => false,
+        };
+        if !valid_bearer && !valid_capability {
             let mut response =
                 Fault::new("invalid_api_key", "A valid bearer token is required").into_response();
             response
@@ -380,9 +411,9 @@ async fn authorize(State(app): State<Arc<App>>, req: Request, next: Next) -> Res
     next.run(req).await
 }
 
-async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+fn model_objects(app: &App) -> Vec<serde_json::Value> {
     if app.device.is_multi_model() {
-        let list: Vec<_> = app
+        return app
             .device
             .model_snapshots()
             .into_iter()
@@ -390,9 +421,14 @@ async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
                 json!({
                     "id": snap.id,
                     "object": "model",
-                    "created": 0,
+                    "created": app.started_at,
                     "owned_by": "local",
                     "kind": snap.kind,
+                    "capabilities": {
+                        "chat": snap.kind == registry::ModelKind::Text,
+                        "image_generation": snap.kind == registry::ModelKind::Image,
+                        "upscale": snap.kind == registry::ModelKind::Upscale,
+                    },
                     "family": snap.family,
                     "state": snap.state,
                     "residency_tier": snap.residency_tier,
@@ -411,19 +447,18 @@ async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
                 })
             })
             .collect();
-        return Json(json!({"object":"list","data":list}));
     }
-    let list: Vec<_> = app
-        .text
+    app.text
         .models()
         .into_iter()
         .map(|model| {
             json!({
                 "id": model.id,
                 "object": "model",
-                "created": 0,
+                "created": app.started_at,
                 "owned_by": "local",
                 "kind": "text",
+                "capabilities": {"chat":true,"image_generation":false,"upscale":false},
                 "family": "text",
                 "state": "loaded",
                 "residency_tier": "l0_full",
@@ -441,8 +476,16 @@ async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
                 "max_position_embeddings": model.max_position_embeddings,
             })
         })
-        .collect();
-    Json(json!({"object":"list","data":list}))
+        .collect()
+}
+
+async fn models(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
+    Json(json!({"object":"list","data":model_objects(&app)}))
+}
+
+async fn model(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<serde_json::Value>> {
+    model_objects(&app).into_iter().find(|model| model["id"] == id).map(Json)
+        .ok_or_else(|| Fault::new("model_not_found", "The model is unavailable"))
 }
 
 #[derive(Deserialize, Default)]
@@ -591,13 +634,13 @@ fn fault_status(code: &str) -> Option<StatusCode> {
         | "load_timeout" | "estimate_unavailable" | "pinned_budget_exceeded" => StatusCode::SERVICE_UNAVAILABLE,
         "model_too_large" | "request_too_large_for_model" => StatusCode::UNPROCESSABLE_ENTITY,
         "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
-        "model_not_found" | "previous_response_not_found" | "asset_not_found" | "job_not_found" => StatusCode::NOT_FOUND,
+        "model_not_found" | "response_not_found" | "asset_not_found" | "job_not_found" => StatusCode::NOT_FOUND,
         "websocket_disabled" | "upgrade_required" => StatusCode::UPGRADE_REQUIRED,
         "request_cancelled" | "model_busy" | "pinned_capacity" => StatusCode::CONFLICT,
         "internal_error" | "invalid_asset" | "output_parse_error" | "grammar_violation"
         | "engine_contract" => StatusCode::INTERNAL_SERVER_ERROR,
         "unsupported_realtime" | "unsupported_backend" => StatusCode::NOT_IMPLEMENTED,
-        "invalid_request" | "invalid_config" | "context_length_exceeded" | "client_stalled"
+        "invalid_request" | "invalid_config" | "previous_response_not_found" | "context_length_exceeded" | "client_stalled"
         | "event_credit_exceeded" | "model_kind_mismatch" | "unsupported_capability"
         | "unsupported_background" | "unsupported_event" | "unsupported_interrupt_mode"
         | "unsupported_named_stream" | "unsupported_steer" => StatusCode::BAD_REQUEST,

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{State, rejection::JsonRejection};
+use axum::extract::{Path, State, rejection::JsonRejection};
 use axum::response::{
     IntoResponse, Response, Sse,
     sse::{Event, KeepAlive},
@@ -29,7 +29,7 @@ use vesperforge::text_engine::{self, Device, LaneId, Opened, TextEngine};
 
 #[derive(Deserialize)]
 pub(crate) struct Create {
-    model: String,
+    model: Option<String>,
     #[serde(default = "empty_input")]
     input: Value,
     instructions: Option<String>,
@@ -53,8 +53,155 @@ pub(crate) struct Create {
     top_p: Option<f32>,
     top_k: Option<u32>,
     seed: Option<u64>,
+    n: Option<u64>,
+    stop: Option<StopInput>,
+    #[serde(default)]
+    stop_token_ids: Vec<u32>,
+    logprobs: Option<bool>,
     #[serde(default)]
     reasoning: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StopInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn validate_choices(n: Option<u64>, logprobs: Option<bool>) -> Result<()> {
+    if n.is_some_and(|n| n != 1) {
+        return Err(invalid("Only n=1 is supported"));
+    }
+    if logprobs == Some(true) {
+        return Err(invalid("logprobs are unsupported"));
+    }
+    Ok(())
+}
+
+fn text_model(app: &App, requested: Option<String>) -> Result<String> {
+    if let Some(model) = requested {
+        return Ok(model);
+    }
+    app.registry.as_ref().and_then(|registry| {
+        registry.specs().find(|spec| {
+            spec.kind == crate::registry::ModelKind::Text && spec.default_for.iter().any(|role| role == "text")
+        })
+    }).map(|spec| spec.id.clone()).ok_or_else(|| invalid("Specify model or configure an explicit text default"))
+}
+
+// A prefix table lets each pattern inspect only the newly committed bytes.
+struct StopPattern {
+    bytes: Vec<u8>,
+    fallback: Vec<usize>,
+    matched: usize,
+}
+
+impl StopPattern {
+    fn new(text: String) -> Self {
+        let bytes = text.into_bytes();
+        let mut pattern = Self { fallback: vec![0; bytes.len()], bytes, matched: 0 };
+        for index in 1..pattern.bytes.len() {
+            pattern.advance(pattern.bytes[index]);
+            pattern.fallback[index] = pattern.matched;
+        }
+        pattern.matched = 0;
+        pattern
+    }
+
+    fn advance(&mut self, byte: u8) -> bool {
+        while self.matched != 0 && self.bytes[self.matched] != byte {
+            self.matched = self.fallback[self.matched - 1];
+        }
+        if self.bytes[self.matched] == byte {
+            self.matched += 1;
+        }
+        self.matched == self.bytes.len()
+    }
+}
+
+struct StopSequences {
+    patterns: Vec<StopPattern>,
+    held: Option<(u32, String)>,
+}
+
+impl StopSequences {
+    fn new(input: Option<StopInput>) -> Result<Option<Self>> {
+        let Some(input) = input else { return Ok(None) };
+        let sequences = match input {
+            StopInput::One(text) => vec![text],
+            StopInput::Many(sequences) => sequences,
+        };
+        if !(1..=4).contains(&sequences.len()) || sequences.iter().any(|s| s.is_empty() || s.len() > 4096) {
+            return Err(invalid("stop requires one to four nonempty strings of at most 4096 bytes each"));
+        }
+        Ok(Some(Self { patterns: sequences.into_iter().map(StopPattern::new).collect(), held: None }))
+    }
+
+    fn reset(&mut self) {
+        for pattern in &mut self.patterns {
+            pattern.matched = 0;
+        }
+    }
+
+    fn flush(&mut self, events: &mut Vec<SemanticEvent>) {
+        self.reset();
+        if let Some((item_index, text)) = self.held.take() {
+            events.push(SemanticEvent::OutputTextDelta { item_index, text });
+        }
+    }
+
+    fn filter(&mut self, incoming: Vec<SemanticEvent>) -> (Vec<SemanticEvent>, bool) {
+        let mut events = Vec::new();
+        for event in incoming {
+            let (item_index, text) = match event {
+                SemanticEvent::SentinelRewind { .. } => {
+                    self.held = None;
+                    self.reset();
+                    events.push(event);
+                    continue;
+                }
+                SemanticEvent::OutputTextDelta { item_index, text } => (item_index, text),
+                _ => {
+                    self.flush(&mut events);
+                    events.push(event);
+                    continue;
+                }
+            };
+            if self.held.as_ref().is_some_and(|(index, _)| *index != item_index) {
+                self.flush(&mut events);
+            }
+            let (mut text, offset) = if let Some((_, mut held)) = self.held.take() {
+                let offset = held.len();
+                held.push_str(&text);
+                (held, offset)
+            } else {
+                (text, 0)
+            };
+            for index in offset..text.len() {
+                let byte = text.as_bytes()[index];
+                let matched = self.patterns.iter_mut().filter_map(|pattern| {
+                    pattern.advance(byte).then_some(pattern.bytes.len())
+                }).max();
+                if let Some(len) = matched {
+                    text.truncate(index + 1 - len);
+                    if !text.is_empty() {
+                        events.push(SemanticEvent::OutputTextDelta { item_index, text });
+                    }
+                    self.reset();
+                    return (events, true);
+                }
+            }
+            let held = self.patterns.iter().map(|pattern| pattern.matched).max().unwrap_or(0);
+            if held != 0 {
+                self.held = Some((item_index, text.split_off(text.len() - held)));
+            }
+            if !text.is_empty() {
+                events.push(SemanticEvent::OutputTextDelta { item_index, text });
+            }
+        }
+        (events, false)
+    }
 }
 
 fn empty_input() -> Value {
@@ -84,9 +231,15 @@ fn contract(format: &Value) -> Result<OutputContract> {
             if !format["schema"].is_object() {
                 return Err(invalid("JSON Schema requires a schema object"));
             }
+            let strict = format.get("strict").map(|value| {
+                value.as_bool().ok_or_else(|| invalid("JSON Schema strict must be a boolean"))
+            }).transpose()?.unwrap_or(true);
+            vesperforge::grammar::validate_schema(&format["schema"], strict)
+                .map_err(|error| invalid(error.to_string()))?;
             Ok(OutputContract::JsonSchema {
                 name: name.into(),
                 canonical_schema_json: format["schema"].to_string(),
+                strict,
             })
         }
         _ => Err(invalid("Unsupported text.format")),
@@ -112,6 +265,7 @@ struct Link {
     pending_terminal: Option<SemanticEvent>,
     output_bytes: usize,
     output_cap: usize,
+    stop: Option<StopSequences>,
     _scope: Option<Arc<crate::EphemeralScope>>,
 }
 
@@ -211,6 +365,7 @@ struct Host {
     retained_cohort: Option<u64>,
     retired_state: bool,
     stalled_since: Option<Instant>,
+    generated: u64,
 }
 
 /// Every text lane of the device thread. One step is one engine tick with the boundary work
@@ -285,6 +440,7 @@ impl TextBatch {
                     retained_cohort: None,
                     retired_state: false,
                     stalled_since: None,
+                    generated: 0,
                 };
                 self.hosts.insert(id, host);
             }
@@ -324,12 +480,14 @@ impl TextBatch {
             match event {
                 text_engine::Event::Started { lane, token } => {
                     let Some(host) = self.hosts.get_mut(&lane) else { continue };
+                    host.generated += 1;
                     let step = host.run.start(host.opened, token);
                     self.apply(lane, step);
                 }
                 text_engine::Event::Tokens { lane, tokens } => {
                     for token in tokens {
                         let Some(host) = self.hosts.get_mut(&lane).filter(|host| !host.closed) else { break };
+                        host.generated += 1;
                         let step = host.run.accept(token);
                         self.apply(lane, step);
                     }
@@ -470,7 +628,7 @@ impl TextBatch {
 
     fn apply(&mut self, id: LaneId, step: Result<TextStep>) {
         let host = self.hosts.get_mut(&id).expect("lane host");
-        let (events, terminal) = match step {
+        let (mut events, mut terminal) = match step {
             Ok(TextStep::Decode(events)) => (events, None),
             Ok(TextStep::Finished { events, terminal }) => (events, Some(terminal)),
             Err(fault) => {
@@ -478,6 +636,25 @@ impl TextBatch {
                 return self.end(id, failed(fault));
             }
         };
+        if let Some(stop) = &mut host.link.stop {
+            let matched;
+            (events, matched) = stop.filter(events);
+            if matched {
+                let output_tokens = match &terminal {
+                    Some(SemanticEvent::Completed { output_tokens, .. }) => *output_tokens,
+                    _ => host.generated,
+                };
+                // A stop can cut through a token. Rebuild this turn from its visible content.
+                terminal = Some(SemanticEvent::Completed {
+                    output_tokens,
+                    stop_reason: StopReason::StopSequence,
+                    replay_segments: Vec::new(),
+                    tip_block_key: None,
+                });
+            } else if matches!(terminal, Some(SemanticEvent::Completed { .. })) {
+                stop.flush(&mut events);
+            }
+        }
         if let Err(fault) = host.link.push(events) {
             host.run.interrupt();
             return self.end(id, failed(fault));
@@ -618,12 +795,16 @@ fn validate_reasoning_effort(app: &App, model: &str, effort: &Value) -> Result<(
 
 pub(crate) async fn start(
     app: Arc<App>,
-    request: Create,
+    mut request: Create,
     last: Option<Arc<Ephemeral>>,
     token: CancellationToken,
     socket_scope: Option<Arc<crate::EphemeralScope>>,
 ) -> Result<Execution> {
-    validate_reasoning_effort(&app, &request.model, &request.reasoning["effort"])?;
+    validate_choices(request.n, request.logprobs)?;
+    let stops = StopSequences::new(request.stop.take())?;
+    let model_id = text_model(&app, request.model.take())?;
+    validate_reasoning_effort(&app, &model_id, &request.reasoning["effort"])?;
+    request.model = Some(model_id.clone());
     let guard = CancelOnDrop(token.clone());
     // Phase A: acquire a short-lived preparation permit asynchronously so requests wait
     // instead of failing early, then release it before Phase B model loading/queueing.
@@ -642,17 +823,17 @@ pub(crate) async fn start(
             .try_acquire_owned()
             .map_err(|_| Fault::new("lane_limit", "The preparation queue is full"))?
     };
-    let revision = app.text.checkpoint_revision(&request.model);
+    let revision = app.text.checkpoint_revision(&model_id);
     if revision.is_some() {
         app.device
-            .validate_model_request(request.model.clone(), Memory::default())
+            .validate_model_request(model_id.clone(), Memory::default())
             .await?;
     }
     let model = match app
         .text
         .models()
         .into_iter()
-        .find(|m| m.id == request.model)
+        .find(|m| m.id == model_id)
     {
         Some(model) => model,
         None => {
@@ -660,7 +841,7 @@ pub(crate) async fn start(
                 .device
                 .model_snapshots()
                 .into_iter()
-                .find(|s| s.id == request.model)
+                .find(|s| s.id == model_id)
             {
                 return Err(Fault::new(
                     "model_kind_mismatch",
@@ -690,7 +871,7 @@ pub(crate) async fn start(
     if request.max_output_tokens.is_some_and(|n| n > model.max_position_embeddings) {
         return Err(crate::backend::context_length_exceeded());
     }
-    let sampling = SamplingSpec {
+    let mut sampling = SamplingSpec {
         temperature: request.temperature.unwrap_or(0.0),
         top_p: request.top_p.unwrap_or(1.0),
         top_k: request.top_k,
@@ -702,13 +883,18 @@ pub(crate) async fn start(
                 SamplingSpec::default().seed
             }
         }),
-        contract: contract(&request.text["format"])?,
+        stop_token_ids: std::mem::take(&mut request.stop_token_ids),
+
         ..SamplingSpec::default()
     };
     if !(0.0..=2.0).contains(&sampling.temperature)
-        || !(0.0 < sampling.top_p && sampling.top_p <= 1.0)
+        || !(0.0..=1.0).contains(&sampling.top_p)
     {
         return Err(invalid("temperature or top_p is outside its valid range"));
+    }
+    if sampling.top_p == 0.0 {
+        sampling.temperature = 0.0;
+        sampling.top_p = 1.0;
     }
     let previous_ephemeral =
         last.filter(|e| request.previous_response_id.as_deref() == Some(&e.id));
@@ -783,9 +969,12 @@ pub(crate) async fn start(
     };
     let backend = app.text.clone();
     let tracked = app.tasks.token();
+    let format = request.text["format"].clone();
     let (mut prepared, reprepare) = tokio::task::spawn_blocking(move || {
+        let mut core_request = core_request;
         let _tracked = tracked;
         let _admission = admission;
+        core_request.sampling.contract = contract(&format)?;
         if revision.is_some() {
             let prepared = backend.prepare_retained(&core_request)?;
             Ok((prepared, Some(core_request)))
@@ -923,6 +1112,7 @@ pub(crate) async fn start(
                 pending: VecDeque::new(),
                 pending_terminal: None,
                 output_bytes: 0,
+                stop: stops,
                 output_cap: app.config.max_history_bytes,
                 _scope: scope.clone(),
             },
@@ -946,6 +1136,7 @@ pub(crate) async fn start(
 pub(crate) struct Frame {
     pub wire: Value,
     pub ephemeral: Option<Arc<Ephemeral>>,
+    pub stop_reason: Option<StopReason>,
 }
 
 impl Execution {
@@ -955,12 +1146,12 @@ impl Execution {
             let mut output = Projection::new(id.clone(), &request);
             for kind in ["response.created", "response.in_progress"] {
                 let response = output.response.clone();
-                yield Frame { wire: output.event(kind, json!({"response":response})), ephemeral: None };
+                yield Frame { wire: output.event(kind, json!({"response":response})), ephemeral: None, stop_reason: None };
             }
             while let Some((event, credit)) = events.recv().await {
                 if !cancel.0.is_cancelled() {
                     for wire in output.apply(event) {
-                        yield Frame { wire, ephemeral: None };
+                        yield Frame { wire, ephemeral: None, stop_reason: None };
                     }
                 }
                 drop(credit);
@@ -970,6 +1161,7 @@ impl Execution {
                 reasoning_tokens: 0,
             });
             let mut ephemeral = None;
+            let mut saved_frames = None;
             if let SemanticEvent::Completed { replay_segments, tip_block_key, .. } = &mut terminal {
                 let turn = Turn {
                     input, output: output.completed_items(), replay: std::mem::take(replay_segments),
@@ -981,12 +1173,19 @@ impl Execution {
                 } else if turn_bytes.saturating_add(history_bytes) > app.config.max_history_bytes {
                     Err(history_limit())
                 } else if request.store {
-                    app.store.put_turn(id.clone(), StoredTurn {
-                        model: request.model.clone(),
+                    let mut completed = output.clone();
+                    let frames = completed.finish(terminal.clone(), reasoning_tokens);
+                    let response = frames.last().expect("terminal frame")["response"].clone();
+                    let result = app.store.put_turn(id.clone(), StoredTurn {
+                        model: request.model.clone().expect("resolved text model"),
                         parent: request.previous_response_id.clone(),
                         weights_digest: weights_digest.clone(),
                         turn,
-                    }, app.config.response_ttl()).await
+                    }, response, app.config.response_ttl(), app.config.max_stored_response_bytes).await;
+                    if result.is_ok() {
+                        saved_frames = Some(frames);
+                    }
+                    result
                 } else {
                     if keep_ephemeral {
                         let (stored_parent, mut turns, bytes) = previous_ephemeral.as_ref().map_or_else(
@@ -996,7 +1195,7 @@ impl Execution {
                         turns.push(turn);
                         ephemeral = Some(Arc::new(Ephemeral {
                             id: id.clone(),
-                            model: request.model.clone(),
+                            model: request.model.clone().expect("resolved text model"),
                             weights_digest: weights_digest.clone(),
                             stored_parent,
                             turns,
@@ -1007,20 +1206,30 @@ impl Execution {
                 };
                 if let Err(error) = result { terminal = failed(error); }
             }
-            for wire in output.finish(terminal, reasoning_tokens) {
+            let stop_reason = match &terminal {
+                SemanticEvent::Completed { stop_reason, .. } => Some(*stop_reason),
+                _ => None,
+            };
+            for wire in saved_frames.unwrap_or_else(|| output.finish(terminal, reasoning_tokens)) {
                 let is_terminal = wire.get("response").is_some();
-                yield Frame { wire, ephemeral: if is_terminal { ephemeral.take() } else { None } };
+                yield Frame {
+                    wire,
+                    ephemeral: if is_terminal { ephemeral.take() } else { None },
+                    stop_reason: if is_terminal { stop_reason } else { None },
+                };
             }
         }
     }
 }
 
+#[derive(Clone)]
 struct Item {
     value: Value,
     closed: bool,
     content_started: bool,
 }
 
+#[derive(Clone)]
 struct Projection {
     id: String,
     response: Value,
@@ -1360,6 +1569,15 @@ impl Projection {
     }
 }
 
+pub(crate) async fn retrieve(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(app.store.response(id).await?))
+}
+
+pub(crate) async fn delete(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    app.store.delete_response(id.clone()).await?;
+    Ok(Json(json!({"id":id,"object":"response.deleted","deleted":true})))
+}
+
 pub(crate) async fn responses(
     State(app): State<Arc<App>>,
     request: std::result::Result<Json<Create>, JsonRejection>,
@@ -1403,7 +1621,7 @@ fn responses_sse(execution: Execution) -> Response {
 
 #[derive(Deserialize)]
 pub(crate) struct Chat {
-    model: String,
+    model: Option<String>,
     messages: Vec<Value>,
     #[serde(default)]
     stream: bool,
@@ -1422,6 +1640,11 @@ pub(crate) struct Chat {
     top_p: Option<f32>,
     top_k: Option<u32>,
     seed: Option<u64>,
+    n: Option<u64>,
+    stop: Option<StopInput>,
+    #[serde(default)]
+    stop_token_ids: Vec<u32>,
+    logprobs: Option<bool>,
     reasoning_effort: Option<String>,
     reasoning: Option<Value>,
     thinking: Option<Value>,
@@ -1457,11 +1680,12 @@ pub(crate) async fn chat(
     if chat.messages.is_empty() {
         return Err(invalid("messages must not be empty"));
     }
+    let model = text_model(&app, chat.model.clone())?;
     if let Some(reasoning) = &chat.reasoning {
-        validate_reasoning_effort(&app, &chat.model, &reasoning["effort"])?;
+        validate_reasoning_effort(&app, &model, &reasoning["effort"])?;
     }
     if let Some(effort) = &chat.reasoning_effort {
-        validate_reasoning_effort(&app, &chat.model, &json!(effort))?;
+        validate_reasoning_effort(&app, &model, &json!(effort))?;
     }
     let reasoning = chat.reasoning();
     let mut tools = Vec::with_capacity(chat.tools.len());
@@ -1493,7 +1717,21 @@ pub(crate) async fn chat(
             .ok_or_else(|| invalid("A message is missing its role"))?;
         match role {
             "tool" => {
-                messages.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"],"output":msg["content"]}));
+                let content = &msg["content"];
+                let output = if let Some(text) = content.as_str() {
+                    text.to_owned()
+                } else if let Some(parts) = content.as_array() {
+                    let mut text = String::new();
+                    for part in parts {
+                        let part = part["text"].as_str().filter(|_| part["type"] == "text")
+                            .ok_or_else(|| invalid("Tool content arrays require text parts"))?;
+                        text.push_str(part);
+                    }
+                    text
+                } else {
+                    return Err(invalid("Tool content requires a string or text parts"));
+                };
+                messages.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"],"output":output}));
             }
             "system" | "developer" | "user" | "assistant" => {
                 if role == "assistant" {
@@ -1530,7 +1768,7 @@ pub(crate) async fn chat(
         }
     }
     let request = Create {
-        model: chat.model,
+        model: Some(model.clone()),
         input: json!(messages),
         instructions: None,
         previous_response_id: None,
@@ -1546,9 +1784,12 @@ pub(crate) async fn chat(
         top_p: chat.top_p,
         top_k: chat.top_k,
         seed: chat.seed,
+        n: chat.n,
+        stop: chat.stop,
+        stop_token_ids: chat.stop_token_ids,
+        logprobs: chat.logprobs,
         reasoning,
     };
-    let model = request.model.clone();
     let execution = start(app.clone(), request, None, app.abort_inflight.child_token(), None).await?;
     let id = execution.id.replacen("resp_", "chatcmpl-", 1);
     let created = now();
@@ -1559,7 +1800,7 @@ pub(crate) async fn chat(
             pin_mut!(frames);
             let mut tools = std::collections::BTreeMap::new();
             let mut has_tools = false;
-            while let Some(Frame { wire, .. }) = frames.next().await {
+            while let Some(Frame { wire, stop_reason, .. }) = frames.next().await {
                 let kind = wire["type"].as_str().unwrap_or_default();
                 let oi = wire["output_index"].as_u64().unwrap_or_default();
                 let delta = match kind {
@@ -1586,7 +1827,7 @@ pub(crate) async fn chat(
                         break;
                     }
                     "response.completed" | "response.incomplete" => {
-                        let reason = chat_reason(&wire["response"], has_tools);
+                        let reason = chat_reason(&wire["response"], has_tools, stop_reason);
                         let frame = chat_chunk(&id, &model, created, json!({}), Some(reason));
                         yield Ok(Event::default().data(frame.to_string()));
                         if include_usage {
@@ -1633,7 +1874,7 @@ pub(crate) async fn chat(
             _ => {}
         }
     }
-    let reason = chat_reason(response, !tools.is_empty());
+    let reason = chat_reason(response, !tools.is_empty(), final_frame.stop_reason);
     let mut message = json!({"role":"assistant","content":if text.is_empty() && !tools.is_empty() {
         Value::Null
     } else { json!(text) }});
@@ -1651,10 +1892,10 @@ pub(crate) async fn chat(
     .into_response())
 }
 
-fn chat_reason(response: &Value, tools: bool) -> &'static str {
+fn chat_reason(response: &Value, tools: bool, stop_reason: Option<StopReason>) -> &'static str {
     if matches!(response["incomplete_details"]["reason"].as_str(), Some("max_output_tokens" | "memory_pressure")) {
         "length"
-    } else if tools {
+    } else if tools && stop_reason != Some(StopReason::StopSequence) {
         "tool_calls"
     } else {
         "stop"

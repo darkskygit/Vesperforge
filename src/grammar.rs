@@ -266,6 +266,64 @@ fn json_body(text: &str) -> Vec<u8> {
     quoted.as_bytes()[1..quoted.len() - 1].to_vec()
 }
 
+struct SchemaContext<'a> {
+    root: &'a Value,
+    active: Vec<*const Value>,
+    remaining: usize,
+}
+
+impl<'a> SchemaContext<'a> {
+    fn new(root: &'a Value) -> Self {
+        Self { root, active: Vec::new(), remaining: 65_536 }
+    }
+
+    fn target<'s>(&self, schema: &'s Value) -> Result<Option<(&'s str, &'a Value)>, GrammarError> {
+        let Some(reference) = schema.get("$ref") else { return Ok(None) };
+        let reference = reference.as_str().ok_or_else(|| error("$ref must be a string"))?;
+        let allowed = |key: &str| matches!(key, "$ref" | "$defs" | "definitions" | "description" | "title" | "default");
+        if schema.as_object().is_some_and(|object| object.keys().any(|key| !allowed(key))) {
+            return Err(error("$ref siblings must be schema definitions or metadata"));
+        }
+        Ok(Some((reference, self.resolve(reference)?)))
+    }
+
+    fn resolve(&self, reference: &str) -> Result<&'a Value, GrammarError> {
+        let pointer = reference.strip_prefix('#').filter(|pointer| {
+            pointer.starts_with("/$defs/") || pointer.starts_with("/definitions/")
+        }).ok_or_else(|| error(format!("unsupported schema reference {reference}")))?;
+        for (index, byte) in pointer.bytes().enumerate() {
+            if byte == b'~' && !matches!(pointer.as_bytes().get(index + 1), Some(b'0' | b'1')) {
+                return Err(error(format!("invalid JSON pointer in schema reference {reference}")));
+            }
+        }
+        self.root.pointer(pointer).ok_or_else(|| error(format!("unresolved schema reference {reference}")))
+    }
+}
+
+/// Follow a chain of local aliases for callers that inspect a schema's shape.
+pub(crate) fn resolve_schema_alias<'a>(root: &'a Value, schema: &'a Value) -> Result<&'a Value, GrammarError> {
+    let ctx = SchemaContext::new(root);
+    let mut schema = schema;
+    let mut seen = Vec::new();
+    while let Some((reference, target)) = ctx.target(schema)? {
+        let identity = std::ptr::from_ref(target);
+        if seen.contains(&identity) {
+            return Err(error(format!("recursive schema reference {reference} is unsupported")));
+        }
+        if seen.len() >= MAX_DEPTH {
+            return Err(error("schema reference chain is too deep"));
+        }
+        seen.push(identity);
+        schema = target;
+    }
+    Ok(schema)
+}
+
+/// Validate a response schema before handing it to an inference backend.
+pub fn validate_schema(schema: &Value, strict: bool) -> Result<(), GrammarError> {
+    Schemas::new().compile(schema, strict, 0).map(|_| ())
+}
+
 impl Schemas {
     fn new() -> Self {
         Self {
@@ -289,6 +347,11 @@ impl Schemas {
     /// Compile a schema. `strict` follows the Responses strict contract: every object
     /// property is required and no additional properties are allowed.
     fn compile(&mut self, schema: &Value, strict: bool, depth: usize) -> Result<u32, GrammarError> {
+        self.compile_at(schema, strict, depth, &mut SchemaContext::new(schema))
+    }
+
+    fn compile_at(&mut self, schema: &Value, strict: bool, depth: usize, ctx: &mut SchemaContext<'_>) -> Result<u32, GrammarError> {
+        ctx.remaining = ctx.remaining.checked_sub(1).ok_or_else(|| error("schema expands to too many nodes"))?;
         if depth > MAX_DEPTH {
             return Err(error("schema nests too deeply"));
         }
@@ -298,6 +361,16 @@ impl Schemas {
                 _ => Err(error("schema must be an object")),
             };
         };
+        if let Some((reference, target)) = ctx.target(schema)? {
+            let identity = std::ptr::from_ref(target);
+            if ctx.active.contains(&identity) {
+                return Err(error(format!("recursive schema reference {reference} is unsupported")));
+            }
+            ctx.active.push(identity);
+            let node = self.compile_at(target, strict, depth + 1, ctx);
+            ctx.active.pop();
+            return node;
+        }
         if let Some(value) = object.get("const") {
             return Ok(self.literals(std::slice::from_ref(value)));
         }
@@ -308,8 +381,8 @@ impl Schemas {
             return Ok(self.literals(values));
         }
         if let Some(Value::Array(branches)) = object.get("anyOf").or_else(|| object.get("oneOf")) {
-            let nodes = branches.iter().map(|b| self.compile(b, strict, depth + 1)).collect::<Result<Vec<_>, _>>()?;
-            return self.union(nodes);
+            let nodes = branches.iter().map(|b| self.compile_at(b, strict, depth + 1, ctx)).collect::<Result<Vec<_>, _>>()?;
+            return self.union(nodes, object.get("anyOf").is_some());
         }
         let types: Vec<&str> = match object.get("type") {
             Some(Value::String(t)) => vec![t.as_str()],
@@ -335,7 +408,7 @@ impl Schemas {
                             return Err(error("too many object properties"));
                         }
                         for (i, name) in names.iter().enumerate() {
-                            let node = self.compile(&properties[name.as_str()], strict, depth + 1)?;
+                            let node = self.compile_at(&properties[name.as_str()], strict, depth + 1, ctx)?;
                             if strict || required_names.contains(&name.as_str()) {
                                 required |= 1 << i;
                             }
@@ -345,14 +418,14 @@ impl Schemas {
                     let additional = match object.get("additionalProperties") {
                         _ if strict => None,
                         Some(Value::Bool(false)) => None,
-                        Some(Value::Object(_)) => Some(self.compile(&object["additionalProperties"], strict, depth + 1)?),
+                        Some(Value::Object(_)) => Some(self.compile_at(&object["additionalProperties"], strict, depth + 1, ctx)?),
                         _ => Some(ANY),
                     };
                     self.push(Node::Object { props, required, additional })
                 }
                 "array" => {
                     let items = match object.get("items") {
-                        Some(items) => self.compile(items, strict, depth + 1)?,
+                        Some(items) => self.compile_at(items, strict, depth + 1, ctx)?,
                         None => ANY,
                     };
                     self.push(Node::Array { items })
@@ -365,7 +438,7 @@ impl Schemas {
                 other => return Err(error(format!("unsupported schema type {other}"))),
             });
         }
-        self.union(nodes)
+        self.union(nodes, true)
     }
 
     fn literals(&mut self, values: &[Value]) -> u32 {
@@ -377,7 +450,26 @@ impl Schemas {
         self.push(Node::Lits(lits))
     }
 
-    fn union(&mut self, nodes: Vec<u32>) -> Result<u32, GrammarError> {
+    fn union(&mut self, mut nodes: Vec<u32>, can_merge: bool) -> Result<u32, GrammarError> {
+        if can_merge && nodes.contains(&NUMBER) {
+            nodes.retain(|node| !matches!(self.nodes[*node as usize], Node::Number { integer: true }));
+        }
+        if can_merge && nodes.len() > 1 && nodes.iter().all(|&id| self.is_string(id)) {
+            let mut values = Vec::new();
+            for id in nodes {
+                match &self.nodes[id as usize] {
+                    Node::Str { enums: Some(enums), .. } => values.extend(enums.iter().cloned()),
+                    _ => return Ok(ANY_STRING),
+                }
+            }
+            values.sort_unstable();
+            values.dedup();
+            return Ok(self.push(Node::Str { enums: Some(values), dsml: Vec::new() }));
+        }
+        if can_merge {
+            let mut seen = std::collections::HashSet::new();
+            nodes.retain(|node| seen.insert(*node));
+        }
         match nodes.len() {
             0 => Err(error("empty schema union")),
             1 => Ok(nodes[0]),
@@ -816,6 +908,14 @@ pub enum GrammarSpec {
     ToolCalls { tools: Vec<ToolDef>, parallel: bool, starts_in_reasoning: bool },
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum JsonReasoning {
+    #[default]
+    None,
+    DialectPrefix,
+    ThinkTags { starts_in_reasoning: bool, open: Option<u32>, close: Option<u32> },
+}
+
 #[derive(Clone, Debug)]
 struct WireTool {
     name: Vec<u8>,
@@ -856,6 +956,7 @@ const DSML_THINK_END: &[u8] = b"</think>";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GrammarState {
     Json { stack: Vec<Frame>, trailing: u8 },
+    JsonThinkOpen { pos: u8, ws: u8 },
     Reasoning,
     Before { ws: u8 },
     QHead { pos: u8 },
@@ -910,7 +1011,7 @@ pub enum GrammarState {
     Inkling2Header { name: Vec<u8>, allow_reasoning: bool },
     Inkling2Reasoning,
     Inkling2CallHead { tool: u16, pos: usize },
-    Inkling2Json { stack: Vec<Frame>, call: bool, trailing: u8 },
+    Inkling2CallJson { stack: Vec<Frame>, trailing: u8 },
     Inkling2CallEnd,
     Inkling2After,
     Dead,
@@ -922,6 +1023,9 @@ pub struct Grammar {
     root: u32,
     tool_mode: Option<(Dialect, Vec<WireTool>, bool)>,
     starts_in_reasoning: bool,
+    reasoning_kind: Option<DialectKind>,
+    json_reasoning: JsonReasoning,
+    json_think_close: Option<u32>,
     inkling2: Option<Dialect>,
     vocab: Arc<Vocabulary>,
     stop: Vec<u32>,
@@ -943,12 +1047,26 @@ impl Grammar {
         vocab: Arc<Vocabulary>,
         stop: &[u32],
     ) -> Result<Self, GrammarError> {
+        Self::compile_with_reasoning(spec, dialect, vocab, stop, JsonReasoning::None)
+    }
+
+    /// Compile a JSON response whose prompt may already be inside a reasoning block.
+    pub fn compile_with_reasoning(
+        spec: &GrammarSpec,
+        dialect: Option<&Dialect>,
+        vocab: Arc<Vocabulary>,
+        stop: &[u32],
+        json_reasoning: JsonReasoning,
+    ) -> Result<Self, GrammarError> {
         let mut schemas = Schemas::new();
         let mut grammar = Self {
             schemas: Schemas::new(),
             root: ANY_OBJECT,
             tool_mode: None,
             starts_in_reasoning: false,
+            reasoning_kind: dialect.map(|dialect| dialect.kind),
+            json_reasoning: JsonReasoning::None,
+            json_think_close: None,
             inkling2: dialect.filter(|dialect| dialect.kind == DialectKind::Inkling2).cloned(),
             vocab,
             stop: stop.to_vec(),
@@ -959,6 +1077,15 @@ impl Grammar {
         }
         match spec {
             GrammarSpec::Json { schema, strict } => {
+                grammar.json_reasoning = json_reasoning;
+                grammar.json_think_close = match json_reasoning {
+                    JsonReasoning::ThinkTags { close, .. } => close,
+                    JsonReasoning::DialectPrefix => dialect.map(|dialect| dialect.ids.think_close),
+                    JsonReasoning::None => None,
+                }.filter(|id| *id != u32::MAX);
+                if matches!(json_reasoning, JsonReasoning::DialectPrefix) {
+                    grammar.starts_in_reasoning = true;
+                }
                 grammar.root = match schema {
                     Some(schema) => schemas.compile(schema, *strict, 0)?,
                     None => ANY_OBJECT,
@@ -974,8 +1101,10 @@ impl Grammar {
                 }
                 let mut wire = Vec::new();
                 for tool in tools {
-                    let parameters = tool.canonical.get("parameters").cloned().unwrap_or(Value::Null);
-                    let props = parameters.get("properties").and_then(Value::as_object).cloned().unwrap_or_default();
+                    let root = tool.canonical.get("parameters").unwrap_or(&Value::Null);
+                    let parameters = resolve_schema_alias(root, root)?;
+                    let empty = serde_json::Map::new();
+                    let props = parameters.get("properties").and_then(Value::as_object).unwrap_or(&empty);
                     if props.len() > MAX_TOOL_ARGS {
                         return Err(error(format!("tool {} has too many parameters", tool.name)));
                     }
@@ -986,8 +1115,9 @@ impl Grammar {
                     names.sort();
                     let mut params = Vec::new();
                     let mut mask = 0u64;
+                    let mut ctx = SchemaContext::new(root);
                     for (i, name) in names.iter().enumerate() {
-                        let node = schemas.compile(&props[name.as_str()], true, 1)?;
+                        let node = schemas.compile_at(&props[name.as_str()], true, 1, &mut ctx)?;
                         if matches!(dialect.kind, DialectKind::DeepSeek41 | DialectKind::Ernie55)
                             && let Node::Str { enums: Some(enums), dsml } = &mut schemas.nodes[node as usize]
                         {
@@ -1037,24 +1167,32 @@ impl Grammar {
         if self.inkling2.is_some() {
             return GrammarState::Inkling2Start;
         }
-        match &self.tool_mode {
-            None => GrammarState::Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], trailing: 0 },
-            Some((dialect, _, _)) if self.starts_in_reasoning => {
-                if dialect.kind == DialectKind::DeepSeek41 {
-                    GrammarState::DReason { pos: 0 }
-                } else if dialect.kind == DialectKind::Bailing {
-                    GrammarState::BReason { buf: Vec::new() }
-                } else {
-                    GrammarState::Reasoning
-                }
-            }
-            Some(_) => GrammarState::Before { ws: 0 },
+        match self.json_reasoning {
+            JsonReasoning::ThinkTags { starts_in_reasoning: true, .. } => return GrammarState::DReason { pos: 0 },
+            JsonReasoning::ThinkTags { starts_in_reasoning: false, .. } => return GrammarState::JsonThinkOpen { pos: 0, ws: 0 },
+            _ => {}
+        }
+        if !self.starts_in_reasoning {
+            return self.after_reasoning();
+        }
+        match self.reasoning_kind {
+            Some(DialectKind::DeepSeek41) => GrammarState::DReason { pos: 0 },
+            Some(DialectKind::Bailing) => GrammarState::BReason { buf: Vec::new() },
+            _ => GrammarState::Reasoning,
+        }
+    }
+
+    fn after_reasoning(&self) -> GrammarState {
+        if self.tool_mode.is_some() {
+            GrammarState::Before { ws: 0 }
+        } else {
+            GrammarState::Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], trailing: 0 }
         }
     }
 
     pub fn accepting(&self, state: &GrammarState) -> bool {
         match state {
-            GrammarState::Json { stack, .. } => stack.is_empty(),
+            GrammarState::Json { stack, .. } => self.schemas.can_end(stack),
             GrammarState::After { .. } | GrammarState::Inkling2After => true,
             _ => false,
         }
@@ -1120,7 +1258,17 @@ impl Grammar {
         let is_stop = self.stop.contains(&id);
         let Some((dialect, tools, parallel)) = &self.tool_mode else {
             return match state {
-                GrammarState::Json { stack, .. } if is_stop && stack.is_empty() => Some(GrammarState::Dead),
+                GrammarState::Json { stack, .. } if is_stop && self.schemas.can_end(stack) => Some(GrammarState::Dead),
+                GrammarState::Reasoning | GrammarState::DReason { .. } | GrammarState::BReason { .. }
+                    if Some(id) == self.json_think_close =>
+                {
+                    Some(self.after_reasoning())
+                }
+                GrammarState::JsonThinkOpen { pos: 0, .. }
+                    if matches!(self.json_reasoning, JsonReasoning::ThinkTags { open: Some(open), .. } if id == open) =>
+                {
+                    Some(GrammarState::DReason { pos: 0 })
+                }
                 _ => None,
             };
         };
@@ -1215,14 +1363,14 @@ impl Grammar {
             }
             S::Inkling2Reasoning if id == ids.think_close => Some(S::Inkling2Start),
             S::Inkling2Header { name, .. } if name.is_empty() && id == extra.text && self.tool_mode.is_none() => {
-                Some(S::Inkling2Json { stack: vec![Frame::Value { node: self.root, ws: 0 }], call: false, trailing: 0 })
+                Some(self.after_reasoning())
             }
             S::Inkling2Header { name, .. } if id == ids.tool_open => {
                 let (_, tools, _) = self.tool_mode.as_ref()?;
                 let tool = tools.iter().position(|tool| tool.name == *name)? as u16;
                 Some(S::Inkling2CallHead { tool, pos: 0 })
             }
-            S::Inkling2Json { stack, call: false, .. }
+            S::Json { stack, .. }
                 if id == ids.think_close && self.schemas.can_end(stack) => Some(S::Inkling2After),
             S::Inkling2CallEnd if id == ids.tool_close => Some(S::Inkling2After),
             S::Inkling2After if self.stop.contains(&id) || id == extra.eos => Some(S::Dead),
@@ -1243,6 +1391,22 @@ impl Grammar {
         };
         match state {
             S::Dead | S::Inkling2Start | S::Inkling2CallEnd | S::Inkling2After => None,
+            S::JsonThinkOpen { pos, ws: count } => {
+                let open = crate::stream_parser::THINK_OPEN.as_bytes();
+                if open[*pos as usize] == b {
+                    if *pos as usize + 1 == open.len() {
+                        Some(S::DReason { pos: 0 })
+                    } else {
+                        Some(S::JsonThinkOpen { pos: pos + 1, ws: *count })
+                    }
+                } else if *pos == 0 && ws(b) {
+                    (*count < MAX_WS).then(|| S::JsonThinkOpen { pos: 0, ws: count + 1 })
+                } else if *pos == 0 {
+                    self.step_byte(&self.after_reasoning(), b)
+                } else {
+                    None
+                }
+            }
             S::Json { stack, trailing } => {
                 let mut stack = stack.clone();
                 if stack.is_empty() {
@@ -1268,18 +1432,18 @@ impl Grammar {
                     return None;
                 }
                 if *pos + 1 == head.len() {
-                    Some(S::Inkling2Json { stack: vec![Frame::Value { node: *node, ws: 0 }], call: true, trailing: 0 })
+                    Some(S::Inkling2CallJson { stack: vec![Frame::Value { node: *node, ws: 0 }], trailing: 0 })
                 } else {
                     Some(S::Inkling2CallHead { tool: *tool, pos: pos + 1 })
                 }
             }
-            S::Inkling2Json { stack, call, trailing } => {
+            S::Inkling2CallJson { stack, trailing } => {
                 let mut stack = stack.clone();
                 match self.schemas.feed(&mut stack, b) {
-                    Fed::Ok => Some(S::Inkling2Json { stack, call: *call, trailing: 0 }),
-                    Fed::Replay if *call && b == b'}' => Some(S::Inkling2CallEnd),
+                    Fed::Ok => Some(S::Inkling2CallJson { stack, trailing: 0 }),
+                    Fed::Replay if b == b'}' => Some(S::Inkling2CallEnd),
                     Fed::Replay if ws(b) && *trailing < MAX_WS => {
-                        Some(S::Inkling2Json { stack, call: *call, trailing: trailing + 1 })
+                        Some(S::Inkling2CallJson { stack, trailing: trailing + 1 })
                     }
                     _ => None,
                 }
@@ -1289,7 +1453,7 @@ impl Grammar {
                 let pos = *pos as usize;
                 if DSML_THINK_END[pos] == b {
                     if pos + 1 == DSML_THINK_END.len() {
-                        Some(S::Before { ws: 0 })
+                        Some(self.after_reasoning())
                     } else {
                         Some(S::DReason { pos: pos as u8 + 1 })
                     }
@@ -1611,9 +1775,9 @@ impl Grammar {
                 let mut next = buf.clone();
                 next.push(b);
                 if next == BAILING_THINK_END {
-                    return Some(S::Before { ws: 0 });
+                    return Some(self.after_reasoning());
                 }
-                if next == BAILING_TOOL_OPEN {
+                if self.tool_mode.is_some() && next == BAILING_TOOL_OPEN {
                     return Some(S::BName { buf: Vec::new() });
                 }
                 if BAILING_THINK_END.starts_with(&next) || BAILING_TOOL_OPEN.starts_with(&next) {
@@ -1798,7 +1962,7 @@ impl Grammar {
             GrammarState::DStr { k: 0, utf8: 0, .. }
             | GrammarState::BStr { k: 0, utf8: 0, .. } => Some(FLAG_NO_LT | FLAG_UTF8),
             GrammarState::Json { stack, .. }
-            | GrammarState::Inkling2Json { stack, .. }
+            | GrammarState::Inkling2CallJson { stack, .. }
             | GrammarState::QJson { stack, .. }
             | GrammarState::GJson { stack, .. }
             | GrammarState::DJson { stack, .. }
@@ -1955,6 +2119,89 @@ mod tests {
         assert!(!accepts(&g, r#"{"n":1}"#));
         assert!(!accepts(&g, r#"{"n":1,"kind":"a","extra":1}"#));
         assert!(!accepts(&g, r#"{"n":1,"n":2,"kind":"a"}"#));
+    }
+
+    #[test]
+    fn local_refs_resolve_nested_optional_properties_and_pointer_escapes() {
+        let schema = serde_json::json!({
+            "$defs": {"a/b~c": {"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}},
+            "definitions": {"nested": {"$ref":"#/$defs/a~1b~0c","description":"nested item"}},
+            "type":"object","properties":{"item":{"anyOf":[{"$ref":"#/definitions/nested"},{"type":"null"}]}}
+        });
+        for strict in [false, true] {
+            let grammar = Grammar::compile(
+                &GrammarSpec::Json { schema: Some(schema.clone()), strict },
+                None, byte_vocab(), &[300],
+            ).unwrap();
+            assert!(accepts(&grammar, r#"{"item":{"id":7}}"#));
+            assert!(accepts(&grammar, r#"{"item":null}"#));
+            assert!(!accepts(&grammar, r#"{"item":7}"#));
+            assert!(!accepts(&grammar, r#"{"item":{"id":"7"}}"#));
+            assert_eq!(accepts(&grammar, "{}"), !strict);
+            assert_eq!(accepts(&grammar, r#"{"item":{"id":7,"extra":true}}"#), !strict);
+        }
+    }
+
+    #[test]
+    fn refs_reject_remote_dangling_and_recursive_targets() {
+        use serde_json::json;
+        for (body, message) in [
+            (json!({"$ref":"https://example.com/schema"}), "unsupported"),
+            (json!({"$ref":"#/$defs/missing"}), "unresolved"),
+            (json!({"$ref":"#/$defs/A"}), "recursive"),
+            (json!({"anyOf":[{"$ref":"#/$defs/A"},{"type":"null"}]}), "recursive"),
+            (json!({"type":"array","items":{"$ref":"#/$defs/A"}}), "recursive"),
+        ] {
+            let schema = json!({"$defs":{"A":body},"$ref":"#/$defs/A"});
+            assert!(validate_schema(&schema, false).unwrap_err().0.contains(message));
+        }
+    }
+
+    #[test]
+    fn strict_tool_grammar_compiles_aliases_from_its_parameter_root() {
+        use serde_json::json;
+        let ids = crate::dialect::ControlIds::resolve(DialectKind::Qwen4, |token| match token {
+            "<think>" => Some(301), "</think>" => Some(302),
+            "<tool_call>" => Some(303), "</tool_call>" => Some(304),
+            "<|im_start|>" => Some(305), "<|im_end|>" => Some(300),
+            _ => None,
+        }, &[300]).unwrap();
+        let dialect = Dialect::new(DialectKind::Qwen4, ids).unwrap();
+        let tool = ToolDef::from_value(&json!({"name":"lookup","parameters":{
+            "$ref":"#/$defs/Root","$defs":{
+                "Root":{"type":"object","properties":{"query":{"$ref":"#/$defs/String"}},"required":["query"]},
+                "String":{"enum":["east","west"]}
+            }
+        }})).unwrap();
+        assert_eq!(tool.parameter_schema("query").unwrap()["enum"], json!(["east","west"]));
+        let spec = GrammarSpec::ToolCalls { tools: vec![tool], parallel: true, starts_in_reasoning: false };
+        let grammar = Grammar::compile(&spec, Some(&dialect), byte_vocab(), &[300]).unwrap();
+        let params = &grammar.tools()[0].params;
+        assert_eq!(params.len(), 1);
+        assert!(params[0].2);
+        assert_eq!(grammar.tools()[0].required, 1);
+    }
+
+    #[test]
+    fn json_grammar_activates_after_the_reasoning_close() {
+        let spec = GrammarSpec::Json { schema: None, strict: true };
+        let grammar = Grammar::compile_with_reasoning(&spec, None, byte_vocab(), &[300],
+            JsonReasoning::ThinkTags { starts_in_reasoning: false, open: Some(301), close: None }).unwrap();
+        assert!(accepts(&grammar, r#"<think>reason</think>{"ok":true}"#));
+        assert!(!accepts(&grammar, "<think>reason"));
+        assert!(!accepts(&grammar, "<think>reason</think>[]"));
+        assert!(accepts(&grammar, "{}"));
+        let state = grammar.advance(&grammar.start(), 301).unwrap();
+        assert!(matches!(state, GrammarState::DReason { .. }));
+        let ids = crate::dialect::ControlIds::resolve(
+            DialectKind::Bailing, |token| (token == "<|role_end|>").then_some(300), &[300]
+        ).unwrap();
+        let dialect = Dialect::new(DialectKind::Bailing, ids).unwrap();
+        let grammar = Grammar::compile_with_reasoning(
+            &spec, Some(&dialect), byte_vocab(), &[300], JsonReasoning::DialectPrefix
+        ).unwrap();
+        assert!(accepts(&grammar, "reason</think>{}"));
+        assert!(!accepts(&grammar, "reason</think>[]"));
     }
 
     #[test]

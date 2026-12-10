@@ -4,7 +4,8 @@ Build on Apple silicon with MLX headers and its dynamic library. Use
 `cargo build --release -p vf-serve` and run `vesperforge-serve --config
 vesperforge.toml` (when `--config` is omitted, the daemon reads
 `./vesperforge.toml`). Set `MLX_ROOT` to the MLX distribution. The build adds
-its library directory to the daemon’s loader search path.
+its library directory to the daemon’s loader search path. Use
+`vesperforge-serve --version` or `-V` to print the installed version.
 
 ## Configuration
 
@@ -16,6 +17,7 @@ max_active_lanes = 16
 device_max_wait_ms = 1000
 max_stall_seconds = 60
 response_ttl_seconds = 86400
+max_stored_response_bytes = 268435456
 image_ttl_seconds = 3600
 drain_seconds = 30
 
@@ -30,6 +32,19 @@ Set `bearer_token_env` to the name of an environment variable containing the
 API token. A listener exposed beyond loopback requires a token. For remote
 access, terminate TLS before forwarding to the listener. A deployment shares
 one API namespace and should use one database per trust boundary.
+
+Set `public_base_url`, for example `https://api.example.com/inference`, to
+publish asset links through a proxy. Use HTTP or HTTPS with a host and an
+optional port and path prefix. Without this setting the daemon builds HTTP
+links from the validated request authority, falling back to `listen` when
+the request omits it. Configure proxies to keep asset query tokens out of
+access logs.
+
+`max_stored_response_bytes` limits the combined size of response replay
+data and stored wire objects. Storing a response evicts least recently
+used records as needed. A newly stored response keeps its ancestors for
+its lifetime within this budget. Deleting a response removes its SQLite
+record and leaves the content-addressed cache under its own retention policy.
 
 To serve native greedy text, configure a model table such as `[models.qwen4]`
 with `path` and optional `lane_base_bytes` (default `64 MiB`) and
