@@ -691,17 +691,25 @@ impl Coordinator {
                                     .peak
                                     .saturating_sub(state.resident.wired)
                                     .saturating_sub(state.host_cache_allocated);
-                                budget
-                                    .check_admission(
-                                        state.resident.wired,
-                                        state.resident.peak,
-                                        pending_cache,
-                                        (health.available)(),
-                                    )
-                                    .map_err(|_| memory_fault())
+                                if state.resident.wired > 0
+                                    || state.resident.peak > 0
+                                    || pending_cache > 0
+                                {
+                                    budget
+                                        .check_admission(
+                                            state.resident.wired,
+                                            state.resident.peak,
+                                            pending_cache,
+                                            (health.available)(),
+                                        )
+                                        .map(|_| ())
+                                        .map_err(|_| memory_fault())
+                                } else {
+                                    Ok(())
+                                }
                             };
                             let ready = admission.is_ok();
-                            if started.send(admission.map(|_| ())).is_ok() && ready {
+                            if started.send(admission).is_ok() && ready {
                                 let mut batches = BTreeMap::new();
                                 if let Some(batch) = text {
                                     batches.insert(DEFAULT_MODEL_KEY.to_owned(), batch);
@@ -2635,5 +2643,22 @@ mod tests {
         assert_eq!(arbiter.active_slot_count(), 0);
         assert_eq!(arbiter.current_limits(), (None, None));
         arbiter.restore_initial().unwrap();
+    }
+
+    #[test]
+    fn empty_coordinator_starts_without_os_headroom_and_still_gates_work() {
+        const GIB: u64 = 1_u64 << 30;
+        let budget = DualGateBudget {
+            metal_cap_bytes: 16 * GIB,
+            policy_cap_bytes: 16 * GIB,
+            os_reserve_bytes: 8 * GIB,
+            max_active_lanes: 4,
+        };
+        let coord = Coordinator::new(budget, Duration::from_millis(5), || 0).unwrap();
+        let err = coord
+            .lease(Memory { wired: 1, peak: 1 })
+            .err()
+            .expect("work admission must still enforce OS reserve");
+        assert_eq!(err.code, "memory_pressure");
     }
 }
