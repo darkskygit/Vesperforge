@@ -285,12 +285,40 @@ struct Tokens : std::vector<array> {
     std::optional<array> packed;
 };
 
-inline void remap_lane(Tokens& selected, int first, int count, qsa_paged::Pool& pool, int end) {
-    auto mapped = pool.remap(std::span<const array>(selected.data() + first, static_cast<size_t>(count)), end);
-    std::move(mapped.begin(), mapped.end(), selected.begin() + first);
-    selected.packed.reset();
-}
+inline bool remap_lanes(Tokens& selected, std::span<qsa_paged::Pool::Append> appends, int rows) {
+    std::vector<array> roots;
+    roots.reserve(appends.size() * (rows + 2));
+    for (size_t n = 0; n < appends.size(); ++n) {
+        if (!appends[n].pool) continue;
+        for (int r = 0; r < rows; ++r) {
+            auto& indices = selected[n * rows + r];
+            indices = mx::contiguous(indices);
+            roots.push_back(indices);
+        }
+    }
+    if (roots.empty()) return false;
+    qsa_paged::Pool::evaluate(std::move(roots), appends);
 
+    for (size_t n = 0; n < appends.size(); ++n) {
+        auto& append = appends[n];
+        if (!append.pool) continue;
+        const int first = static_cast<int>(n) * rows;
+        const std::span<array> picks(selected.data() + first, static_cast<size_t>(rows));
+        append.pool->remap_evaluated(picks, append.past + append.keys.shape(1));
+        if (selected.packed) {
+            std::vector<array> padded;
+            padded.reserve(rows);
+            for (const auto& row : picks) {
+                const int width = row.shape(1);
+                padded.push_back(width == token_slots ? row :
+                    mx::concatenate({row, mx::full({1, token_slots - width}, -1, mx::int32)}, 1));
+            }
+            const auto lane = rows == 1 ? padded.front() : mx::concatenate(padded, 0);
+            selected.packed = mx::slice_update(*selected.packed, lane, {first, 0}, {first + rows, token_slots});
+        }
+    }
+    return true;
+}
 
 inline std::optional<Tokens> select_rows(std::span<const array> scores, std::span<const int> blocks,
                                                      std::span<const int> tails, int rpl) {

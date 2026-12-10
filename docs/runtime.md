@@ -148,9 +148,11 @@ of reclaimable memory or 8 GiB. Without a memory sample, paging starts at
 65,536 cached tokens. Set `VESPERFORGE_QSA_PAGED=0` to force resident restore
 or `VESPERFORGE_QSA_PAGED=1` to force paging for snapshots with cold cells.
 Set `VESPERFORGE_QSA_PAGED_SLOTS` to compare initial page counts per QSA layer.
-The default initial pools share one sixteenth of reclaimable memory, capped
-at 8,192 slots per layer, and grow on demand. Without a memory sample, the
-default is 2,048 slots per layer.
+The initial pools share one sixteenth of reclaimable memory by default,
+capped at 8,192 slots per layer and the number of cold pages plus 256 slots.
+Without a memory sample, the memory-based limit is 2,048 slots per layer.
+A pool grows only when the current selection and appended pages cannot fit.
+Two-row speculative verification admits both rows' selections together.
 A failed cold read during prefill restarts the prompt. A failed read after
 generation starts fails the affected inference step.
 

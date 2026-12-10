@@ -77,8 +77,11 @@ from releases that shared `exact` prefill chunks between lanes are never read.
 For Flash-Next and Qwen4, each attention record stores the hot region before
 16 KiB-aligned, 64 KiB trunk K/V cells. Restore chooses between resident
 and paged K/V based on the cold region size and available memory. Paged restore
-reads the hot region and holds leases for the cold cells. Attention fetches and
-verifies only the cells it selects. Both `--prompt` and `--requests` accept `--context-cache`.
+reads the hot region and holds leases for the cold cells. Attention fetches
+and verifies the selected cells. Each reader processes nearby cells in
+segment order and can read directly into the aligned fault buffer. Decode
+evaluates new K/V rows and selected indices together before admitting the
+cold pages. Both `--prompt` and `--requests` accept `--context-cache`.
 
 The loader opens every checkpoint file once and reads the configuration, the
 backbone, the conversion input and the streamed tables through those

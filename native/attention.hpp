@@ -1106,10 +1106,38 @@ inline Array select_blocks(const Array& queries, const Array& keys, const Array&
                                         {queries.shape(0), keys.shape(0)}), mx::int32), -1);
 }
 
+inline std::pair<Array, std::optional<Array>> sparse_selection(
+    const Array& index_queries, const Array& index_keys, int past, int start, int stop) {
+    const int count = stop - start;
+    const int complete = (past + stop) / block_size;
+    auto ends = mx::arange(past + start + 1, past + stop + 1);
+    auto picks = select_blocks(
+        mx::slice(index_queries, {start, 0, 0}, {stop, index_heads, index_head_dim}),
+        mx::slice(index_keys, {0, 0}, {complete, index_head_dim}), ends);
+    auto tokens = mx::reshape(mx::expand_dims(picks, -1) * block_size +
+                              mx::arange(block_size), {count, block_budget * block_size});
+    // Keep the causal tokens in the unfinished block, outside the budget.
+    const int tail_width = count == 1 ? (past + stop) % block_size : block_size - 1;
+    std::optional<Array> mask;
+    if (tail_width != 0) {
+        auto tail = mx::expand_dims(mx::floor_divide(ends, Array(block_size)) * block_size, 1)
+                    + mx::arange(tail_width);
+        if (count > 1) {
+            auto valid = tail < mx::expand_dims(ends, 1);
+            tail = mx::where(valid, tail, Array(0));
+            mask = mx::reshape(
+                mx::concatenate({mx::ones(tokens.shape(), mx::bool_), valid}, 1),
+                {count, 1, 1, block_budget * block_size + tail_width});
+        }
+        tokens = mx::concatenate({tokens, tail}, 1);
+    }
+    return {std::move(tokens), std::move(mask)};
+}
+
 inline Array sparse_rows(const Array& queries, const Array& keys, const Array& values,
                          const Array& index_queries, const Array& index_keys, int past,
                          bool indexed_singleton = false, int indexed_batch_width = 0,
-                         qsa_paged::Pool* pool = nullptr) {
+                         qsa_paged::Pool* pool = nullptr, std::span<qsa_paged::Pool::Append> appends = {}) {
     constexpr float scale = 1.0f / 16.0f;
     constexpr int chunk_size = 8; // Bound the number of gathered KV copies.
     const int rows = queries.shape(0);
@@ -1124,31 +1152,10 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
     for (int start = 0; start < rows; start += chunk_size) {
         const int stop = std::min(rows, start + chunk_size);
         const int count = stop - start;
-        const int complete = (past + stop) / block_size;
-        auto ends = mx::arange(past + start + 1, past + stop + 1);
-        auto picks = select_blocks(
-            mx::slice(index_queries, {start, 0, 0}, {stop, index_heads, index_head_dim}),
-            mx::slice(index_keys, {0, 0}, {complete, index_head_dim}), ends);
-        auto tokens = mx::reshape(mx::expand_dims(picks, -1) * block_size +
-                                  mx::arange(block_size), {count, block_budget * block_size});
-        // Keep the causal tokens in the unfinished block, outside the budget.
-        const int tail_width = count == 1 ? (past + stop) % block_size : block_size - 1;
-        std::optional<Array> mask;
-        if (tail_width != 0) {
-            auto tail = mx::expand_dims(mx::floor_divide(ends, Array(block_size)) * block_size, 1)
-                        + mx::arange(tail_width);
-            if (count > 1) {
-                auto valid = tail < mx::expand_dims(ends, 1);
-                tail = mx::where(valid, tail, Array(0));
-                mask = mx::reshape(
-                    mx::concatenate({mx::ones(tokens.shape(), mx::bool_), valid}, 1),
-                    {count, 1, 1, block_budget * block_size + tail_width});
-            }
-            tokens = mx::concatenate({tokens, tail}, 1);
-        }
+        auto [tokens, mask] = sparse_selection(index_queries, index_keys, past, start, stop);
         if (rows == 1 && (indexed_batch_width != 0 ||
                           (indexed_singleton && qsa_indexed_decode::enabled()))) {
-            if (pool) tokens = pool->remap(tokens, past + stop);
+            if (pool) tokens = pool->remap(tokens, past + stop, appends);
             if (auto out = qsa_indexed_decode::attention(queries, pool ? pool->keys : keys,
                                                          pool ? pool->values : values, tokens,
                                                          indexed_batch_width)) {
@@ -1178,7 +1185,7 @@ inline Array sparse_rows(const Array& queries, const Array& keys, const Array& v
             std::vector<Array> gathered_k, gathered_v;
             for (int r = 0; r < count; ++r) {
                 auto selected = pool->remap(mx::slice(tokens, {r, 0}, {r + 1, tokens.shape(1)}),
-                                            past + start + r + 1);
+                                            past + start + r + 1, appends);
                 gathered_k.push_back(gather(pool->keys, selected));
                 gathered_v.push_back(gather(pool->values, selected));
                 // Materialize this row's gathers before the next row can reuse any slot.
@@ -1216,9 +1223,7 @@ inline Array selected_attention(const Array& q, const Array& k, const Array& v, 
     return mx::squeeze(out, 2);
 }
 
-inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, const Array& v,
-                                              const Array& index_q, const Array& index_k, int end,
-                                              int indexed_batch_width, qsa_paged::Pool* pool = nullptr) {
+inline std::optional<Array> singleton_selection(const Array& index_q, const Array& index_k, int end) {
     std::optional<Array> selected;
     if (index_k.dtype() == mx::bfloat16 && index_q.shape(0) == 1) {
         // Fused keys: the same token list as the head-score selector below.
@@ -1232,11 +1237,17 @@ inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, con
     if (!selected) {
         selected = qsa_singleton::tokens(qsa_singleton::row_head_scores(index_q, index_k), end);
     }
-    if (!selected) {
-        return std::nullopt;
-    }
+    return selected;
+}
+
+inline std::optional<Array> singleton_sparse(const Array& q, const Array& k, const Array& v,
+                                              const Array& index_q, const Array& index_k, int end,
+                                              int indexed_batch_width, qsa_paged::Pool* pool = nullptr,
+                                              std::span<qsa_paged::Pool::Append> appends = {}) {
+    auto selected = singleton_selection(index_q, index_k, end);
+    if (!selected) return std::nullopt;
     if (!pool) return selected_attention(q, k, v, *selected, indexed_batch_width);
-    auto mapped = pool->remap(*selected, end);
+    auto mapped = pool->remap(*selected, end, appends);
     auto out = selected_attention(q, pool->keys, pool->values, mapped, indexed_batch_width);
     mx::async_eval(out);
     return out;
@@ -1285,25 +1296,25 @@ inline Array append_kv(std::optional<Array>& buffer, const Array& block, int pas
     return kv_prefix(*buffer, end);
 }
 
-inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int past, bool reuse_kv) {
-    if (cache.paged) {
-        if (cache.max_capacity && k.shape(1) > cache.max_capacity - past) {
-            throw std::length_error("KV append exceeds session context");
-        }
-        cache.paged->append(k, v, past);
-        k = cache.paged->keys;
-        v = cache.paged->values;
-        return;
+inline qsa_paged::Pool::Append paged_append(const AttentionCache& cache, const Array& k,
+                                          const Array& v, int past) {
+    if (cache.paged && cache.max_capacity && k.shape(1) > cache.max_capacity - past) {
+        throw std::length_error("KV append exceeds session context");
     }
+    return {cache.paged.get(), k, v, past};
+}
+
+inline void append_attention_kv(AttentionCache& cache, Array& k, Array& v, int past, bool reuse_kv) {
     const bool reuse = reuse_kv && can_reuse_kv(cache, k, v);
     if (reuse) ++flash_kv_reuse_calls;
     k = append_kv(cache.keys, k, past, reuse, cache.max_capacity);
     v = append_kv(cache.values, v, past, reuse, cache.max_capacity);
 }
 
-inline std::pair<Array, Array> visible_kv(const Array& k, const Array& v, int end, qsa_paged::Pool* pool) {
+inline std::pair<Array, Array> visible_kv(const Array& k, const Array& v, int end, qsa_paged::Pool* pool,
+                                          std::span<qsa_paged::Pool::Append> appends = {}) {
     if (!pool) return {kv_prefix(k, end), kv_prefix(v, end)};
-    const auto indices = pool->remap(mx::arange(end), end);
+    const auto indices = pool->remap(mx::arange(end), end, appends);
     return {mx::take(pool->keys, indices, 1), mx::take(pool->values, indices, 1)};
 }
 
@@ -1478,7 +1489,9 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
                                positions, rotary), {1, 0, 2});
     }
     v = mx::transpose(v, {1, 0, 2});
-    append_attention_kv(updated, k, v, past, reuse_kv);
+    if (!pool) append_attention_kv(updated, k, v, past, reuse_kv);
+    auto pending = paged_append(updated, k, v, past);
+    const auto appends = std::span(&pending, 1);
     // QSA reads the active prefix and uses the underlying head strides.
 
     auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
@@ -1492,7 +1505,7 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
         qsa_native::counts.dense_rows += dense_rows;
         auto dense_q = mx::transpose(mx::slice(q, {0, 0, 0}, {dense_rows, q_heads, full_head_dim}),
                                      {1, 0, 2});
-        const auto [dense_k, dense_v] = visible_kv(k, v, past + dense_rows, pool);
+        const auto [dense_k, dense_v] = visible_kv(k, v, past + dense_rows, pool, appends);
         auto out = mx::fast::scaled_dot_product_attention(
             mx::expand_dims(dense_q, 0), mx::expand_dims(dense_k, 0),
             mx::expand_dims(dense_v, 0), scale, -1, dense_rows == 1 ? "" : "causal");
@@ -1526,18 +1539,18 @@ inline Array full_attention_state(const Weights& weights, const std::string& pre
         const auto score_bank = decoding && rows == 1 ? index_score_keys(updated) : bank;
         auto singleton = (singleton_selector || indexed_batch_width != 0) &&
                 qsa_singleton::selector_enabled()
-            ? singleton_sparse(sparse_q, k, v, index_q, score_bank, past + rows, indexed_batch_width, pool)
+            ? singleton_sparse(sparse_q, k, v, index_q, score_bank, past + rows, indexed_batch_width, pool, appends)
             : std::nullopt;
         const auto route = qsa_native::route(sparse_q, k, v, index_q, bank);
         if (singleton) {
             outputs.push_back(std::move(*singleton));
         } else if (route != qsa_native::Route::portable) {
             outputs.push_back(qsa_native::rows(sparse_q, k, v, index_q, bank, offset,
-                                               route, pool));
+                                               route, pool, appends));
         } else {
             qsa_native::counts.portable_sparse_rows += sparse_q.shape(0);
             outputs.push_back(sparse_rows(sparse_q, k, v, index_q, score_bank, offset,
-                                          singleton_selector, indexed_batch_width, pool));
+                                          singleton_selector, indexed_batch_width, pool, appends));
         }
     }
     auto out = outputs.size() == 1 ? outputs.front() : mx::concatenate(outputs, 0);

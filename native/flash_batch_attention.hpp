@@ -5,6 +5,7 @@
 #include "flash_batch_qsa.hpp"
 #include "ple.hpp"
 
+#include <algorithm>
 #include <span>
 
 namespace vf::flash_batch_attention {
@@ -72,7 +73,7 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         auto index_proj = mx::reshape(input.index, {1, index_heads + 1, index_head_dim});
         auto q = mx::slice(prep[0], {n, 0, 0}, {n + 1, q_heads, full_head_dim});
         auto k = mx::transpose(mx::slice(prep[1], {n, 0, 0}, {n + 1, kv_heads, full_head_dim}), {1, 0, 2});
-        append_attention_kv(cache, k, v, past, reuse);
+        if (!cache.paged) append_attention_kv(cache, k, v, past, reuse);
         auto raw_keys = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
                                               {1, index_heads + 1, index_head_dim}), 1);
         append_index_keys(weights, index_prefix, raw_keys, positions, cache, rotary,
@@ -86,7 +87,6 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
         queries.push_back(q);
         keys.push_back(k);
         values.push_back(v);
-        cache.kv_length = end;
         caches.push_back(&cache);
     }
     // Score all W lanes in one fused BF16 pass when qualified; otherwise fall back to per-lane
@@ -115,13 +115,20 @@ inline std::optional<Array> sparse_lanes(const Weights& weights, const std::stri
             }
         }
     }
-    bool paged = false;
+    const bool paged = std::any_of(caches.begin(), caches.end(), [](const auto* cache) { return bool(cache->paged); });
+    if (paged) {
+        std::vector<qsa_paged::Pool::Append> appends;
+        appends.reserve(width);
+        for (int n = 0; n < width; ++n) {
+            appends.push_back(paged_append(*caches[n], keys[n], values[n], key_tokens[n] - 1));
+        }
+        flash_batch_qsa::remap_lanes(*selected, appends, 1);
+    }
     for (int n = 0; n < width; ++n) {
+        caches[n]->kv_length = key_tokens[n];
         if (auto& pool = caches[n]->paged) {
-            flash_batch_qsa::remap_lane(*selected, n, 1, *pool, key_tokens[n]);
             keys[n] = pool->keys;
             values[n] = pool->values;
-            paged = true;
         }
     }
     std::vector<Array> outs;

@@ -718,9 +718,8 @@ struct RowStage {
 inline constexpr int pair_dense_limit = (attention_detail::block_budget + 1) * attention_detail::block_size - 1;
 
 // Stage of `full_attention_rows`: takes the cache (returned with `rows_finish` /
-// `rows_gate`), prepares every row's queries, appends all K/V rows and the index rows,
-// and calls `after_row(r, cache)` for r = 0 .. rows - 2 with the cache exactly as r + 1
-// plain decodes leave it.
+// `rows_gate`), prepares every row's queries and K/V projections, appends the index rows,
+// and calls `after_row(r, cache)` at each intermediate logical frontier.
 template<class AfterRow>
 RowStage rows_stage(const Weights& weights, const std::string& prefix,
                     const attention_detail::FullInputs& input, const Array& positions,
@@ -777,7 +776,7 @@ RowStage rows_stage(const Weights& weights, const std::string& prefix,
     }
     auto k = mx::concatenate(std::move(row_keys), 1);
     auto v = mx::transpose(mx::reshape(input.v, {rows, kv_heads, full_head_dim}), {1, 0, 2});
-    append_attention_kv(updated, k, v, past, reuse_kv);
+    if (!updated.paged) append_attention_kv(updated, k, v, past, reuse_kv);
 
     const auto raw = mx::squeeze(mx::slice(index_proj, {0, index_heads, 0},
                                            {rows, index_heads + 1, index_head_dim}), 1);
@@ -816,8 +815,17 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
     const auto& v = stage.v;
     auto& score_bank = stage.score_bank;
     auto* pool = updated.paged.get();
+    auto pending = paged_append(updated, k, v, past);
+    const auto appends = std::span(&pending, 1);
     std::vector<Array> outputs(rows, Array(0.0f));
     std::array<std::optional<Array>, max_verify_rows> selected_rows;
+    const auto attend_dense = [&](const Array& q, const Array& keys, const Array& values) {
+        ++qsa_native::counts.dense_rows;
+        const auto out = mx::fast::scaled_dot_product_attention(
+            mx::expand_dims(mx::transpose(q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
+            mx::expand_dims(values, 0), scale, -1, "");
+        return mx::transpose(mx::squeeze(out, 0), {1, 0, 2});
+    };
     // Row r reads the blocks complete at its own end. The last row reads the whole bank.
     const auto row_blocks = [&](int r) { return r == rows - 1 ? score_bank->shape(0) : stage.blocks[r]; };
     if (past + 1 > pair_dense_limit && qsa_singleton::selector_enabled()) {
@@ -862,18 +870,60 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
                 queries.push_back(stage.prepared[r]->q);
                 indices.push_back(*selected_rows[r]);
             }
-            if (pool) {
-                flash_batch_qsa::remap_lane(indices, 0, rows, *pool, past + rows);
-            } else if (4 * packed_groups.size() == static_cast<size_t>(rows)) {
+            if (4 * packed_groups.size() == static_cast<size_t>(rows)) {
                 indices.packed = packed_groups.size() == 1 ? packed_groups.front() : mx::concatenate(packed_groups, 0);
             }
+            if (pool) flash_batch_qsa::remap_lanes(indices, appends, rows);
             const std::array<Array, 1> keys{pool ? pool->keys : k}, values{pool ? pool->values : v};
             if (auto out = flash_batch_qsa::attention(queries, keys, values, indices, rows,
                                                       indices.packed ? &*indices.packed : nullptr)) {
                 qsa_singleton::selected_rows += rows;
                 return rows_gate(stage, cache, std::move(*out));
             }
+            if (pool) {
+                for (int r = 0; r < rows; ++r) {
+                    outputs[r] = selected_attention(queries[r], pool->keys, pool->values, indices[r]);
+                }
+                return rows_gate(stage, cache, std::move(outputs));
+            }
         }
+    }
+    if (pool && rows == 2) {
+        std::array<Array, 2> indices{Array(0), Array(0)};
+        for (int r = 0; r < 2; ++r) {
+            const int end = past + r + 1;
+            if (end <= pair_dense_limit) {
+                indices[r] = mx::arange(end);
+                continue;
+            }
+            if (!selected_rows[r]) {
+                if (!score_bank) score_bank = index_score_keys(updated);
+                const int blocks = row_blocks(r);
+                const auto bank = blocks == score_bank->shape(0)
+                    ? *score_bank : mx::slice(*score_bank, {0, 0}, {blocks, index_head_dim});
+                const auto& index_q = *stage.prepared[r]->index_q;
+                if (qsa_singleton::selector_enabled()) {
+                    selected_rows[r] = singleton_selection(index_q, bank, end);
+                }
+                if (!selected_rows[r]) {
+                    ++qsa_native::counts.portable_sparse_rows;
+                    indices[r] = sparse_selection(index_q, bank, end - 1, 0, 1).first;
+                    continue;
+                }
+            }
+            indices[r] = *selected_rows[r];
+        }
+        const auto mapped = pool->remap(std::span<const Array>(indices), past + 2, appends);
+        for (int r = 0; r < 2; ++r) {
+            const auto& q = stage.prepared[r]->q;
+            if (past + r + 1 <= pair_dense_limit) {
+                outputs[r] = attend_dense(q, mx::take(pool->keys, mapped[r], 1),
+                                          mx::take(pool->values, mapped[r], 1));
+            } else {
+                outputs[r] = selected_attention(q, pool->keys, pool->values, mapped[r]);
+            }
+        }
+        return rows_gate(stage, cache, std::move(outputs));
     }
     for (int r = 0; r < rows; ++r) {
         const int end = past + r + 1;
@@ -881,18 +931,14 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
         auto keys = pool ? k : kv_prefix(k, end);
         auto values = pool ? v : kv_prefix(v, end);
         if (selected_rows[r]) {
-            auto selected = pool ? pool->remap(*selected_rows[r], end) : *selected_rows[r];
+            auto selected = pool ? pool->remap(*selected_rows[r], end, appends) : *selected_rows[r];
             outputs[r] = selected_attention(row.q, pool ? pool->keys : keys, pool ? pool->values : values, selected);
             if (pool) mx::async_eval(outputs[r]);
             continue;
         }
         if (end <= pair_dense_limit) {
-            if (pool) std::tie(keys, values) = visible_kv(k, v, end, pool);
-            qsa_native::counts.dense_rows += 1;
-            auto out = mx::fast::scaled_dot_product_attention(
-                mx::expand_dims(mx::transpose(row.q, {1, 0, 2}), 0), mx::expand_dims(keys, 0),
-                mx::expand_dims(values, 0), scale, -1, "");
-            outputs[r] = mx::transpose(mx::squeeze(out, 0), {1, 0, 2});
+            if (pool) std::tie(keys, values) = visible_kv(k, v, end, pool, appends);
+            outputs[r] = attend_dense(row.q, keys, values);
             if (pool) mx::async_eval(outputs[r]);
             continue;
         }
@@ -904,13 +950,13 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
         const auto index_keys = blocks == score_bank->shape(0)
             ? *score_bank : mx::slice(*score_bank, {0, 0}, {blocks, index_head_dim});
         auto singleton = qsa_singleton::selector_enabled()
-            ? singleton_sparse(row.q, keys, values, *row.index_q, index_keys, end, 0, pool)
+            ? singleton_sparse(row.q, keys, values, *row.index_q, index_keys, end, 0, pool, appends)
             : std::nullopt;
         if (singleton) {
             outputs[r] = std::move(*singleton);
         } else {
             qsa_native::counts.portable_sparse_rows += 1;
-            outputs[r] = sparse_rows(row.q, keys, values, *row.index_q, index_keys, end - 1, true, 0, pool);
+            outputs[r] = sparse_rows(row.q, keys, values, *row.index_q, index_keys, end - 1, true, 0, pool, appends);
         }
     }
     return rows_gate(stage, cache, std::move(outputs));
@@ -919,9 +965,8 @@ inline Array rows_finish(RowStage& stage, AttentionCache& cache) {
 // Verify 2 to 8 consecutive rows of one sequence (positions p .. p + rows - 1) in one QSA
 // layer. Row r reproduces the one-token decode of `full_attention_state` at K/V length
 // past + r: the same query preparation, the same dense or sparse route and the same index
-// rows (blocks complete at its own end). All K/V rows land with one in-place
-// slice_update. `after_row(r, cache)` sees the cache exactly as r + 1 plain decodes leave
-// it, so a savepoint captured there restores the rejected rows after r in O(1).
+// rows (blocks complete at its own end). `after_row(r, cache)` exposes the logical
+// frontier for a savepoint. Paged K/V materializes when the selection is evaluated.
 template<class AfterRow>
 Array full_attention_rows(const Weights& weights, const std::string& prefix,
                           const attention_detail::FullInputs& input, const Array& positions,
@@ -995,9 +1040,16 @@ std::optional<Array> full_attention_pair_lanes(const Weights& weights, const std
             queries.push_back(stage.prepared[r]->q);
         }
     }
+    if (std::any_of(stages.begin(), stages.end(), [](const auto& stage) { return bool(stage.updated.paged); })) {
+        std::vector<qsa_paged::Pool::Append> appends;
+        appends.reserve(width);
+        for (auto& stage : stages) {
+            appends.push_back(paged_append(stage.updated, stage.k, stage.v, stage.past));
+        }
+        flash_batch_qsa::remap_lanes(*selected, appends, 2);
+    }
     for (int n = 0; n < width; ++n) {
         if (auto& pool = stages[n].updated.paged) {
-            flash_batch_qsa::remap_lane(*selected, 2 * n, 2, *pool, stages[n].past + 2);
             keys[n] = pool->keys;
             values[n] = pool->values;
         }

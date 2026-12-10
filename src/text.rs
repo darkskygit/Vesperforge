@@ -6907,7 +6907,7 @@ pub fn glm_checkpoint_bytes(path: &Path) -> Result<u64, TextError> {
 }
 
 fn qsa_snapshot_slots(restored: usize, layers: u64) -> i32 {
-    // Set VESPERFORGE_QSA_PAGED_SLOTS to compare initial slots per layer. The pools grow on demand.
+    // VESPERFORGE_QSA_PAGED_SLOTS sets the initial per-layer budget for cold and dirty slots.
     let configured = env::var("VESPERFORGE_QSA_PAGED_SLOTS")
         .ok()
         .and_then(|raw| raw.parse::<usize>().ok())
@@ -6915,7 +6915,8 @@ fn qsa_snapshot_slots(restored: usize, layers: u64) -> i32 {
     let default = crate::bench_memory::live_memory_pressure().map_or(2048, |(available, _)| {
         (available / 16 / (layers * CELL_BYTES as u64)).clamp(1, 8192) as usize
     });
-    configured.unwrap_or(default).min(restored / 32).min(i32::MAX as usize / 32) as i32
+    configured.unwrap_or_else(|| default.min(restored / 32 + 256))
+        .min(i32::MAX as usize / 32) as i32
 }
 
 fn recommended_working_set() -> u64 {

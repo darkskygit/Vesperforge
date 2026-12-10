@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::{self, File};
+use std::mem::MaybeUninit;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -222,13 +223,14 @@ impl PagedFaultContext {
         self.cells_per_block / QSA_CELLS_PER_LAYER
     }
 
-    fn read(&self, cells: &[SnapshotCell]) -> Option<Vec<io::Result<Payload>>> {
+    fn read_into(&self, cells: &[SnapshotCell], outputs: Vec<&mut [MaybeUninit<u8>]>) -> bool {
         let requests = cells.iter().map(|cell| {
             let lease = self.leases.get(cell.block_index as usize)?;
             let index = cell.cell_index as usize;
             (index < self.cells_per_block).then_some(CellReadRequest { lease, index })
-        }).collect::<Option<Vec<_>>>()?;
-        Some(self.scope.read_cells_batch(&requests))
+        }).collect::<Option<Vec<_>>>();
+        let Some(requests) = requests else { return false };
+        self.scope.read_cells_into(&requests, outputs)
     }
 }
 
@@ -250,16 +252,14 @@ pub(crate) unsafe extern "C" fn fault_snapshot_cells(
         let provider = unsafe { &*context.cast::<PagedFaultContext>() };
         let requests = unsafe { std::slice::from_raw_parts(cells, count) };
         let outputs = unsafe { std::slice::from_raw_parts(outputs, count) };
-        let Some(results) = provider.read(requests) else { return false };
-        for (result, &output) in results.into_iter().zip(outputs) {
-            let Ok(payload) = result else { return false };
-            let bytes: &[u8] = payload.as_ref();
-            if output.is_null() || bytes.len() != CELL_BYTES {
-                return false;
-            }
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, CELL_BYTES) };
+        if outputs.iter().any(|ptr| ptr.is_null()) {
+            return false;
         }
-        true
+        // SAFETY: each native cell buffer is unique, writable and may be uninitialized.
+        let destinations = outputs.iter().map(|&ptr| unsafe {
+            std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), CELL_BYTES)
+        }).collect();
+        provider.read_into(requests, destinations)
     }).unwrap_or(false)
 }
 
@@ -302,14 +302,18 @@ impl CacheScope {
         self.cache.store.invalidate(lease);
     }
 
-    fn read_cells_batch(&self, requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
-        let cells = BlockLease::read_cells_batch(requests);
+    fn read_cells_into(
+        &self,
+        requests: &[CellReadRequest<'_>],
+        outputs: Vec<&mut [MaybeUninit<u8>]>,
+    ) -> bool {
+        let cells = BlockLease::read_cells_into(requests, outputs);
         for (request, result) in requests.iter().zip(&cells) {
             if result.as_ref().is_err_and(|error| Self::damaged(error)) {
                 self.invalidate(request.lease);
             }
         }
-        cells
+        cells.into_iter().all(|result| result.is_ok())
     }
 
     fn damaged(error: &io::Error) -> bool {
@@ -1205,14 +1209,19 @@ mod tests {
             SnapshotCell { block_index: 0, cell_index: 0 },
             SnapshotCell { block_index: 0, cell_index: 6 },
         ];
-        let mut output = vec![vec![0; CELL_BYTES]; requests.len()];
-        let outputs: Vec<_> = output.iter_mut().map(Vec::as_mut_ptr).collect();
+        let mut output: Vec<_> = requests.iter().map(|_| {
+            vec![MaybeUninit::<u8>::uninit(); CELL_BYTES]
+        }).collect();
+        let outputs: Vec<_> = output.iter_mut().map(|cell| cell.as_mut_ptr().cast::<u8>()).collect();
         let context = (provider as *const PagedFaultContext).cast_mut().cast();
         let fault = || unsafe {
             fault_snapshot_cells(context, requests.as_ptr(), requests.len(), outputs.as_ptr())
         };
         assert!(fault());
-        assert_eq!(output, vec![vec![24; CELL_BYTES], vec![10; CELL_BYTES], vec![16; CELL_BYTES]]);
+        for (cell, expected) in output.iter().zip([24, 10, 16]) {
+            // SAFETY: The successful callback initialized every cell.
+            assert!(cell.iter().all(|byte| unsafe { byte.assume_init() } == expected));
+        }
 
         let segment = fs::read_dir(&dir).unwrap().map(|item| item.unwrap().path())
             .find(|path| path.extension().is_some_and(|ext| ext == "seg")).unwrap();

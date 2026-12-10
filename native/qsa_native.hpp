@@ -439,7 +439,7 @@ inline Array picks(const Array& block_scores, int offset = -1) {
 
 inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
                                const Array& selected, int past, Route selected_route,
-                               qsa_paged::Pool* pool = nullptr) {
+                               qsa_paged::Pool* pool = nullptr, std::span<qsa_paged::Pool::Append> appends = {}) {
     constexpr int topk = 512;
     const int rows = q.shape(2);
     auto indices = mx::contiguous(mx::reshape(
@@ -457,7 +457,7 @@ inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
 
     constexpr int batch_rows = 64;
     constexpr int columns = topk + 1;
-    mx::eval(indices);
+    qsa_paged::Pool::evaluate({indices}, appends);
     const auto* logical = indices.data<int32_t>();
     std::vector<Array> outputs;
     for (int first = 0; first < rows;) {
@@ -504,7 +504,7 @@ inline Array indexed_attention(const Array& q, const Array& k, const Array& v,
 
 inline Array rows(const Array& q, const Array& k, const Array& v,
                   const Array& index_q, const Array& index_k, int past, Route selected_route,
-                  qsa_paged::Pool* pool = nullptr) {
+                  qsa_paged::Pool* pool = nullptr, std::span<qsa_paged::Pool::Append> appends = {}) {
     const int length = q.shape(0);
     const int blocks = index_k.shape(0);
     // Size the FP32 score tiles for this host. Score, selection, and indexed
@@ -535,7 +535,7 @@ inline Array rows(const Array& q, const Array& k, const Array& v,
                     past + start);
         if (tiled) counts.sheet_select_rows += stop - start;
         auto output = mx::squeeze(
-            indexed_attention(query, keys, values, selected, past + start, selected_route, pool), 0);
+            indexed_attention(query, keys, values, selected, past + start, selected_route, pool, appends), 0);
         const int columns = tiled
             ? qsa_block_keys::prefill_score_columns(std::min(blocks, (past + stop) / 4)) : blocks;
         const auto score_bytes = uint64_t{sizeof(float)} * (stop - start) * columns;

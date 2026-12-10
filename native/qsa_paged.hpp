@@ -25,6 +25,10 @@ inline constexpr size_t row_bytes = dim * sizeof(uint16_t);
 inline constexpr size_t plane_bytes = heads * page_rows * row_bytes;
 inline constexpr size_t cell_bytes = 2 * plane_bytes;
 
+struct alignas(16 * 1024) CellBuffer {
+    uint8_t bytes[cell_bytes];
+};
+
 struct CellRequest {
     uint32_t block_index;
     uint32_t cell_index;
@@ -86,6 +90,14 @@ public:
         }
     }
 
+    struct Append {
+        Pool* pool;
+        const array& keys;
+        const array& values;
+        int past;
+        bool written = false;
+    };
+
     array keys;
     array values;
     int saved_capacity = 0;  // Logical capacity recorded by the snapshot.
@@ -123,17 +135,41 @@ public:
         if (end < static_cast<int>(table_.size())) table_.resize(end);
     }
 
+    // The K/V projections and logical selections are independent graph roots.
+    // Evaluate them together before mutating any physical slot.
+    static void evaluate(std::vector<array> roots, std::span<Append> appends) {
+        const auto first_kv = roots.size();
+        for (const auto& append : appends) {
+            if (append.pool && !append.written) {
+                roots.push_back(mx::contiguous(append.keys));
+                roots.push_back(mx::contiguous(append.values));
+            }
+        }
+        mx::eval(roots);
+        size_t next = first_kv;
+        for (auto& append : appends) {
+            if (append.pool && !append.written) {
+                append.pool->append_evaluated(roots[next], roots[next + 1], append.past);
+                append.written = true;
+                next += 2;
+            }
+        }
+    }
+
     void append(const array& k, const array& v, int past) {
-        const int rows = k.shape(1);
-        if (past < cold_pages_ * page_rows || k.shape() != mx::Shape{heads, rows, dim} ||
-            v.shape() != k.shape() || k.dtype() != mx::bfloat16 || v.dtype() != mx::bfloat16 ||
+        Append pending{this, k, v, past};
+        evaluate({}, std::span(&pending, 1));
+    }
+
+    // Both projections must be contiguous and available to the host.
+    void append_evaluated(const array& key, const array& value, int past) {
+        const int rows = key.shape(1);
+        if (past < cold_pages_ * page_rows || key.shape() != mx::Shape{heads, rows, dim} ||
+            value.shape() != key.shape() || key.dtype() != mx::bfloat16 || value.dtype() != mx::bfloat16 ||
             rows <= 0 || past > std::numeric_limits<int>::max() - rows) {
             throw std::invalid_argument("invalid paged QSA append");
         }
         truncate(past);
-        auto key = mx::contiguous(k);
-        auto value = mx::contiguous(v);
-        mx::eval(key, value);
         std::vector<int> pages;
         for (int page = past / page_rows; page <= (past + rows - 1) / page_rows; ++page) {
             pages.push_back(page);
@@ -153,15 +189,20 @@ public:
 
     // Pin the selection during admission. The caller submits its reads before another admission.
     // Slot reuse fences those submitted reads on the default device stream.
-    std::vector<array> remap(std::span<const array> selections, int length) {
+    std::vector<array> remap(std::span<const array> selections, int length, std::span<Append> appends = {}) {
         std::vector<array> ready;
+        ready.reserve(selections.size());
+        for (const auto& selection : selections) ready.push_back(mx::contiguous(selection));
+        evaluate(ready, appends);
+        remap_evaluated(ready, length);
+        return ready;
+    }
+
+    // Selections must be contiguous and available to the host.
+    void remap_evaluated(std::span<array> selections, int length) {
         std::vector<int> pages;
         for (const auto& selection : selections) {
             if (selection.dtype() != mx::int32) throw std::invalid_argument("QSA indices must be signed 32-bit");
-            ready.push_back(mx::contiguous(selection));
-        }
-        mx::eval(ready);
-        for (const auto& selection : ready) {
             const auto* tokens = selection.data<int32_t>();
             for (size_t i = 0; i < selection.size(); ++i) {
                 if (tokens[i] < 0 || tokens[i] >= length) {
@@ -171,18 +212,17 @@ public:
             }
         }
         fault_pages(std::move(pages));
-        for (auto& selection : ready) {
+        for (auto& selection : selections) {
             const auto* tokens = selection.data<int32_t>();
             std::vector<int32_t> mapped(selection.size());
             std::transform(tokens, tokens + selection.size(), mapped.begin(),
                            [this](int t) { return physical_row(t); });
             selection = array(mapped.data(), selection.shape(), mx::int32);
         }
-        return ready;
     }
 
-    array remap(const array& selection, int length) {
-        return remap(std::span(&selection, 1), length).front();
+    array remap(const array& selection, int length, std::span<Append> appends = {}) {
+        return remap(std::span(&selection, 1), length, appends).front();
     }
 
     void fault_pages(std::vector<int> pages) {
@@ -213,11 +253,12 @@ private:
             first_offset = 0;
         }
 
-        std::vector<uint8_t> cells(requests.size() * cell_bytes);
+        std::unique_ptr<CellBuffer[]> cells;
         if (!requests.empty()) {
+            cells = std::make_unique_for_overwrite<CellBuffer[]>(requests.size());
             std::vector<uint8_t*> outputs;
             outputs.reserve(requests.size());
-            for (size_t i = 0; i < requests.size(); ++i) outputs.push_back(cells.data() + i * cell_bytes);
+            for (size_t i = 0; i < requests.size(); ++i) outputs.push_back(cells[i].bytes);
             if (!fault_(context_.get(), requests.data(), requests.size(), outputs.data())) {
                 throw CellReadError();
             }
@@ -248,7 +289,7 @@ private:
         if (extra) {
             constexpr size_t max_pages = std::numeric_limits<int>::max() / page_rows;
             if (extra > max_pages - capacity) throw std::length_error("QSA page pool exceeds array dimensions");
-            const auto target = std::max(capacity + extra, std::min(max_pages, capacity + capacity / 2));
+            const auto target = capacity + extra;
             const int new_rows = capacity_rows(static_cast<int>(target));
             auto grown_keys = storage(new_rows);
             auto grown_values = storage(new_rows);
@@ -273,7 +314,7 @@ private:
             slot = {missing[n], 0, true, false};
             table_[slot.page] = i;
             if (!append) {
-                write_cell(keys, values, i * page_rows, cells.data() + n * cell_bytes);
+                write_cell(keys, values, i * page_rows, cells[n].bytes);
                 slot.written = page_rows;
             }
         }

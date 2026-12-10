@@ -239,13 +239,13 @@ void check_clock_and_rollback(const vf::Model& model, Store& store, const Array&
     const auto turn = cold.savepoint();
     auto k = noise({2, 1, 256}, 81);
     auto v = noise({2, 1, 256}, 82);
-    vf::attention_detail::append_attention_kv(cache, k, v, length, true);
+    cache.paged->append(k, v, length);
     cache.kv_length = length + 1;
     const int dirty = pool.physical_page(length / 32);
     const auto step = cold.savepoint();
     auto appended_k = noise({2, 32, 256}, 83);
     auto appended_v = noise({2, 32, 256}, 84);
-    vf::attention_detail::append_attention_kv(cache, appended_k, appended_v, length + 1, true);
+    pool.append(appended_k, appended_v, length + 1);
     cache.kv_length = length + 33;
     pool.fault_pages({4});
     const int kept = pool.physical_page(4);
@@ -275,6 +275,51 @@ void check_clock_and_rollback(const vf::Model& model, Store& store, const Array&
     cold.rollback(turn);
     expect(cache.kv_length == length && pool.physical_page(length / 32) == -1 &&
            pool.physical_page(4) == history, "turn rollback discarded cold history");
+}
+
+void check_pair_remap(Store& store, const vf::AttentionCache& source) {
+    paged::Pool pool(3, length, 0, Store::fault, std::shared_ptr<void>(std::shared_ptr<void>{}, &store));
+    const auto k = noise({2, 2, 256}, 87);
+    const auto v = noise({2, 2, 256}, 88);
+    paged::Pool::Append append{&pool, k, v, length};
+
+    vf::flash_batch_qsa::Tokens picks;
+    std::vector<Array> packed;
+    for (int r = 0; r < 2; ++r) {
+        const int cold = (4 + r) * paged::page_rows;
+        auto tokens = mx::concatenate({mx::arange(cold, cold + 4), mx::arange(length, length + r + 1)}, 0);
+        picks.push_back(mx::reshape(tokens, {1, 5 + r}));
+        packed.push_back(mx::concatenate(
+            {picks.back(), mx::full({1, vf::flash_batch_qsa::token_slots - 5 - r}, -1, mx::int32)}, 1));
+    }
+    picks.packed = mx::concatenate(packed, 0);
+    const auto calls = store.calls;
+    expect(k.status() == Array::Status::unscheduled && picks.front().status() == Array::Status::unscheduled,
+           "pair fixtures must start unevaluated");
+    expect(vf::flash_batch_qsa::remap_lanes(picks, std::span(&append, 1), 2),
+           "pair remap did not use the page pool");
+    expect(append.written && store.calls == calls + 1 && pool.slot_capacity() == 3,
+           "pair remap did not publish the append and fault both cold pages in one batch");
+    expect(picks.packed.has_value(), "pair remap lost packed indices");
+
+    std::vector<Array> reads;
+    for (int r = 0; r < 2; ++r) {
+        same(mx::slice(*picks.packed, {r, 0}, {r + 1, 5 + r}), picks[r], "packed pair indices differ");
+        const auto indices = mx::reshape(picks[r], {5 + r});
+        reads.push_back(mx::take(pool.keys, indices, 1));
+        reads.push_back(mx::take(pool.values, indices, 1));
+    }
+    mx::async_eval(reads);
+    pool.fault_pages({6, 7});
+    expect(pool.physical_page(4) == -1 && pool.physical_page(5) == -1,
+           "pair read test did not reuse both submitted cold slots");
+    for (int r = 0; r < 2; ++r) {
+        const int cold = (4 + r) * paged::page_rows;
+        same(reads[2 * r], mx::concatenate({rows(*source.keys, cold, cold + 4), rows(k, 0, r + 1)}, 1),
+             "pair key remap 0 ULP across slot reuse");
+        same(reads[2 * r + 1], mx::concatenate({rows(*source.values, cold, cold + 4), rows(v, 0, r + 1)}, 1),
+             "pair value remap 0 ULP across slot reuse");
+    }
 }
 
 void check_growth(Store& store, const vf::AttentionCache& source) {
@@ -345,15 +390,14 @@ void check_decode(const vf::Model& model, Store& store, const vf::Session& sourc
             const auto& resident = source.layers[n % layers].attention;
             k.push_back(mx::concatenate({*resident.keys, key}, 1));
             v.push_back(mx::concatenate({*resident.values, value}, 1));
-            vf::attention_detail::append_attention_kv(cache, key, value, length, true);
             q.push_back(noise({1, 16, 256}, 420 + n));
             const int first = n * 32;
             auto selected = mx::reshape(mx::concatenate({mx::arange(first, first + 2048),
                                                         mx::arange(length, length + tail)}),
                                         {1, 2048 + tail});
             logical.push_back(selected);
-            physical.push_back(selected);
-            vf::flash_batch_qsa::remap_lane(physical, n, 1, pool, length + tail);
+            paged::Pool::Append append{&pool, key, value, length};
+            physical.push_back(pool.remap(selected, length + tail, std::span(&append, 1)));
             physical_k.push_back(pool.keys);
             physical_v.push_back(pool.values);
             sessions.push_back(std::move(session));
@@ -382,15 +426,16 @@ void check_prefill(const vf::Model& model, Store& store, const vf::AttentionCach
     auto v = noise({2, 35, 256}, 71);
     const auto resident_k = mx::concatenate({*source.keys, k}, 1);
     const auto resident_v = mx::concatenate({*source.values, v}, 1);
-    vf::attention_detail::append_attention_kv(cache, k, v, length, true);
+    paged::Pool::Append pending{cache.paged.get(), k, v, length};
     const auto q = noise({35, 16, 256}, 72);
     const auto iq = noise({35, 4, 128}, 73);
     const auto ik = mx::concatenate({*source.index_keys, noise({35 / 4, 128}, 74)}, 0);
     const auto run = [&](const Array& keys, const Array& values, paged::Pool* pool) {
+        const auto appends = pool ? std::span(&pending, 1) : std::span<paged::Pool::Append>{};
         if (route == vf::qsa_native::Route::portable) {
-            return vf::attention_detail::sparse_rows(q, keys, values, iq, ik, length, false, 0, pool);
+            return vf::attention_detail::sparse_rows(q, keys, values, iq, ik, length, false, 0, pool, appends);
         }
-        return vf::qsa_native::rows(q, keys, values, iq, ik, length, route, pool);
+        return vf::qsa_native::rows(q, keys, values, iq, ik, length, route, pool, appends);
     };
     const auto dispatches = vf::qsa_native::counts.paged_dispatches;
     same(run(resident_k, resident_v, nullptr), run(k, v, cache.paged.get()), "append prefill 0 ULP");
@@ -433,22 +478,23 @@ void check_mtp(const vf::Model& model, Store& store) {
         noise({8, 2 * 256}, 93), noise({8, 5 * 128}, 94),
     };
 
-    const auto wide = [&](int pages) {
+    const auto verify_one_lane = [&](int pages, int rows) {
         vf::Session session(model, 4096);
         store.restore(session, pages, pages != 0);
         auto& cache = session.layers[0].attention;
         int marks = 0;
-        auto output = vf::flash_mtp::full_attention_rows(weights, prefix, projected,
-            vf::flash_mtp::position_rows(length, 8), cache, model.rotary, true,
+        auto output = vf::flash_mtp::full_attention_rows(weights, prefix, projected.segment(0, rows),
+            vf::flash_mtp::position_rows(length, rows), cache, model.rotary, true,
             [&](int row, const vf::AttentionCache& partial) {
-                expect(partial.kv_length == length + row + 1, "MTP wide intermediate frontier");
+                expect(partial.kv_length == length + row + 1, "MTP intermediate frontier");
                 ++marks;
             });
-        expect(cache.kv_length == length + 8 && marks == 7, "MTP wide final frontier");
+        expect(cache.kv_length == length + rows && marks == rows - 1, "MTP final frontier");
         mx::eval(output);
         return output;
     };
-    same(wide(0), wide(3), "eight-row MTP verification 0 ULP");
+    same(verify_one_lane(0, 2), verify_one_lane(3, 2), "two-row MTP verification 0 ULP");
+    same(verify_one_lane(0, 8), verify_one_lane(3, 8), "eight-row MTP verification 0 ULP");
 
     const auto pairs = [&](int pages) {
         vf::Session first(model, 4096), second(model, 4096);
@@ -492,6 +538,7 @@ int main(int argc, char** argv) {
         check_snapshot_abi(model, source, store);
         check_clock_and_rollback(model, store, *source.layers[0].attention.keys);
         check_growth(store, source.layers[0].attention);
+        check_pair_remap(store, source.layers[0].attention);
         if (!cpu) {
             check_decode(model, store, source);
             check_mtp(model, store);

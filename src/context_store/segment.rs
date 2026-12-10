@@ -6,9 +6,11 @@
 use super::crypto::{self, EphemeralColdPolicy, SegmentCrypto};
 use super::key::{BlockKey, PayloadKind, RecordId};
 use super::residency::Singleflight;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -163,23 +165,34 @@ fn checked_io(result: isize) -> io::Result<Option<usize>> {
     Ok(Some(result as usize))
 }
 
+// The destination may be uninitialized. A successful read initializes every byte.
+fn read_small_at(file: &File, offset: u64, buffer: &mut [MaybeUninit<u8>]) -> io::Result<()> {
+    exact_at(offset, |offset, consumed| {
+        let remaining = &mut buffer[consumed..];
+        if remaining.is_empty() {
+            return Ok(None);
+        }
+        // SAFETY: the destination is writable and the file stays open during pread.
+        checked_io(unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                remaining.as_mut_ptr().cast(),
+                remaining.len(),
+                offset as i64,
+            )
+        })
+    })
+}
+
 fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+    if buffer.len() <= 4 * 1024 * 1024 {
+        return read_small_at(file, offset, uninit_view(buffer));
+    }
     exact_at(offset, |offset, consumed| {
         if consumed == buffer.len() {
             return Ok(None);
         }
         let remaining = &mut buffer[consumed..];
-        if remaining.len() <= 4 * 1024 * 1024 {
-            // SAFETY: the destination is writable and the file stays open during pread.
-            return checked_io(unsafe {
-                libc::pread(
-                    file.as_raw_fd(),
-                    remaining.as_mut_ptr().cast(),
-                    remaining.len(),
-                    offset as i64,
-                )
-            });
-        }
         // Break large reads into a single vectored transfer with page-aligned lanes.
         let mut buffers: Vec<_> = remaining
             .chunks_mut(4 * 1024 * 1024)
@@ -195,6 +208,12 @@ fn read_at(file: &File, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
             )
         })
     })
+}
+
+fn uninit_view(bytes: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: MaybeUninit<u8> has the same layout as u8. The reader only writes
+    // initialized bytes and leaves all other bytes alone.
+    unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast(), bytes.len()) }
 }
 
 fn write_at(file: &File, offset: u64, mut buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
@@ -285,6 +304,11 @@ impl SegmentFile {
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
         let start = Instant::now();
         read_at(&self.file, offset, bytes)?;
+        self.record_read(start, bytes.len());
+        self.transform(offset, bytes)
+    }
+
+    fn record_read(&self, start: Instant, bytes: usize) {
         self.root
             .io
             .read_nanos
@@ -292,8 +316,7 @@ impl SegmentFile {
         self.root
             .io
             .read_bytes
-            .fetch_add(bytes.len() as u64, Relaxed);
-        self.transform(offset, bytes)
+            .fetch_add(bytes as u64, Relaxed);
     }
 
     fn write(&self, offset: u64, buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
@@ -394,19 +417,51 @@ impl SegmentFile {
     }
 
     fn read_cell(&self, entry: &DirectoryEntry, index: usize) -> io::Result<Payload> {
-        if index >= entry.cell_digests.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "context cell index out of range",
-            ));
-        }
         let mut pages = AlignedPages::new(CELL_BYTES);
-        let offset = entry.offset + PAGE + (entry.hot_length + index * CELL_BYTES) as u64;
-        self.read(offset, pages.bytes_mut())?;
-        self.verify_cell(entry, index, pages.bytes())?;
+        self.read_cell_into(entry, index, uninit_view(pages.bytes_mut()))?;
         Ok(Payload {
             pages,
             length: CELL_BYTES,
+        })
+    }
+
+    fn read_cell_into(
+        &self,
+        entry: &DirectoryEntry,
+        index: usize,
+        dst: &mut [MaybeUninit<u8>],
+    ) -> io::Result<()> {
+        if index >= entry.cell_digests.len() || dst.len() != CELL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid context cell index or destination size",
+            ));
+        }
+        let offset = entry.offset + PAGE + (entry.hot_length + index * CELL_BYTES) as u64;
+        let read = |buffer: &mut [MaybeUninit<u8>]| -> io::Result<()> {
+            let start = Instant::now();
+            read_small_at(&self.file, offset, buffer)?;
+            self.record_read(start, buffer.len());
+            // SAFETY: read_small_at initialized the entire destination.
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<u8>(), buffer.len())
+            };
+            self.transform(offset, bytes)?;
+            self.verify_cell(entry, index, bytes)
+        };
+        if (dst.as_ptr() as usize).is_multiple_of(PAGE_BYTES) {
+            return read(dst);
+        }
+
+        thread_local! {
+            static CELL_SCRATCH: RefCell<AlignedPages> = RefCell::new(AlignedPages::new(CELL_BYTES));
+        }
+        CELL_SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let aligned = uninit_view(scratch.bytes_mut());
+            read(aligned)?;
+            dst.copy_from_slice(aligned);
+            Ok(())
         })
     }
 
@@ -601,23 +656,61 @@ impl BlockLease {
     pub fn read_cells_batch(requests: &[CellReadRequest<'_>]) -> Vec<io::Result<Payload>> {
         use rayon::prelude::*;
 
-        static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-        let read = |request: &CellReadRequest<'_>| {
-            request
-                .lease
-                .with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
-        };
-        if requests.len() <= 1 {
-            return requests.iter().map(read).collect();
-        }
-        let readers = READERS.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new().num_threads(CELL_READ_WORKERS).build().ok()
-        });
-        match readers {
-            Some(pool) => pool.install(|| requests.par_iter().map(read).collect()),
-            None => requests.iter().map(read).collect(),
+        match cell_read_pool(requests.len()) {
+            Some(pool) => pool.install(|| requests.par_iter().map(read_cell).collect()),
+            None => requests.iter().map(read_cell).collect(),
         }
     }
+
+    pub(crate) fn read_cells_into(
+        requests: &[CellReadRequest<'_>],
+        outputs: Vec<&mut [MaybeUninit<u8>]>,
+    ) -> Vec<io::Result<()>> {
+        use rayon::prelude::*;
+
+        assert_eq!(requests.len(), outputs.len());
+        let mut jobs: Vec<_> = requests
+            .iter()
+            .zip(outputs)
+            .enumerate()
+            .map(|(order, (request, output))| {
+                let location = request.lease.with_entry(|entry| {
+                    let index = request.index.min(entry.cell_count());
+                    let offset = entry.entry.offset + PAGE
+                        + (entry.entry.hot_length + index * CELL_BYTES) as u64;
+                    Ok((Arc::as_ptr(&entry.segment) as usize, offset))
+                });
+                (location.ok(), order, request, output)
+            })
+            .collect();
+        jobs.sort_unstable_by_key(|job| (job.0, job.1));
+        let read = |(_, order, request, output): (_, _, &CellReadRequest<'_>, _)| {
+            let result = request.lease.with_entry(|entry| {
+                entry.segment.read_cell_into(&entry.entry, request.index, output)
+            });
+            (order, result)
+        };
+        let mut results: Vec<_> = match cell_read_pool(jobs.len()) {
+            Some(pool) => pool.install(|| jobs.into_par_iter().with_min_len(2).map(read).collect()),
+            None => jobs.into_iter().map(read).collect(),
+        };
+        results.sort_unstable_by_key(|(order, _)| *order);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
+}
+
+fn read_cell(request: &CellReadRequest<'_>) -> io::Result<Payload> {
+    request.lease.with_entry(|entry| entry.segment.read_cell(&entry.entry, request.index))
+}
+
+fn cell_read_pool(count: usize) -> Option<&'static rayon::ThreadPool> {
+    static READERS: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    if count <= 1 {
+        return None;
+    }
+    READERS
+        .get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(CELL_READ_WORKERS).build().ok())
+        .as_ref()
 }
 
 pub(super) struct WriteRecord<'a> {
@@ -1241,6 +1334,26 @@ mod tests {
                 assert_eq!(actual, vec![expected; CELL_BYTES]);
             }
         }
+        let mut buffers = requests.each_ref().map(|_| AlignedPages::new(CELL_BYTES));
+        let outputs = buffers.iter_mut().map(|buffer| uninit_view(buffer.bytes_mut())).collect();
+        let results = BlockLease::read_cells_into(&requests, outputs);
+        assert_eq!(results[1].as_ref().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        for (position, expected) in [(0, 3), (2, 1), (3, 2)] {
+            results[position].as_ref().unwrap();
+            assert!(buffers[position].bytes().iter().all(|&byte| byte == expected));
+        }
+
+        lease.with_entry(|entry| {
+            // The third cell follows the record directory, hot region and two cells.
+            let offset = entry.entry.offset + PAGE + (PAGE_BYTES + 2 * CELL_BYTES) as u64;
+            let file = OpenOptions::new().write(true).open(&entry.segment.path)?;
+            std::os::unix::fs::FileExt::write_all_at(&file, &[0xff], offset)?;
+            Ok(())
+        }).unwrap();
+        let outputs = buffers.iter_mut().map(|buffer| uninit_view(buffer.bytes_mut())).collect();
+        let results = BlockLease::read_cells_into(&requests, outputs);
+        assert_eq!(results[0].as_ref().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(results[2].is_ok() && results[3].is_ok());
         drop(lease);
         drop(store);
         fs::remove_dir_all(path).unwrap();
