@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, Transaction, params};
@@ -12,9 +12,13 @@ use tokio::task::JoinSet;
 use vf_harness_proto::events::{ApprovalDecision, ApprovalId, ContentPart, Envelope, ServerEvent};
 use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 
-use super::model::{Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, project};
+use super::model::{
+    Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, live_images, project,
+};
 use super::tree::{self, NewNode};
-use super::{KernelError, LIVE, SessionKernel, branch_moved, db, fingerprint, lock, run_state};
+use super::{
+    KernelError, LIVE, SessionKernel, blob, branch_moved, db, fingerprint, lock, run_state,
+};
 use crate::ext::{GuardInput, Principal, RegistrySnapshot, ToolCtx, ToolDecision, ToolOutput};
 
 /// How often a streaming draft is written to `run.draft_json` for crash recovery.
@@ -506,9 +510,17 @@ impl SessionKernel {
                     intact.push(g);
                 }
             }
+            let mut images: HashMap<String, Arc<[u8]>> = HashMap::new();
+            for image in live_images(&path) {
+                if !images.contains_key(&image.content_hash) {
+                    let (bytes, _) = blob::get(conn, &image.content_hash)?
+                        .ok_or_else(|| KernelError::Blob(format!("blob {} is missing", image.content_hash)))?;
+                    images.insert(image.content_hash.clone(), Arc::from(bytes));
+                }
+            }
             let sections = snap.sections();
-            let messages = project(&ProjectionInput { path: &path, opaque: &opaque, intact_gens: &intact, sections: &sections });
-            Ok(ModelRequest { messages, tools: snap.tools() })
+            let messages = project(&ProjectionInput { path: &path, opaque: &opaque, intact_gens: &intact, sections: &sections, images: &images });
+            Ok(ModelRequest { messages, tools: snap.tools(), cache_key: Some(addr.session.clone()) })
         })
     }
 
@@ -637,7 +649,10 @@ impl SessionKernel {
                     ServerEvent::UsageUpdated {
                         session_uid: addr.session.clone(),
                         branch_id: addr.branch.clone(),
-                        used: input + output + turn.usage.cache_read.unwrap_or(0),
+                        used: input
+                            .saturating_add(output)
+                            .saturating_add(turn.usage.cache_read.unwrap_or(0))
+                            .saturating_add(turn.usage.cache_write.unwrap_or(0)),
                         size: None,
                     },
                 )?);

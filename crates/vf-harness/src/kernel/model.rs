@@ -1,9 +1,10 @@
 //! Transport independent model contract and the pure context projector.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
-use vf_harness_proto::tree::{Node, NodeKind};
+use vf_harness_proto::tree::{BlobRef, Node, NodeKind};
 
 use crate::ext::{BoxFuture, ToolSpec};
 
@@ -16,6 +17,8 @@ pub enum Message {
     User {
         text: String,
         steered: bool,
+        /// Images attached to this message, in attachment order.
+        images: Vec<ImagePart>,
     },
     Assistant {
         reasoning: String,
@@ -28,6 +31,13 @@ pub enum Message {
         content: String,
         is_error: bool,
     },
+}
+
+/// One image a user attached, with the bytes read from the blob store.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImagePart {
+    pub mime: String,
+    pub data: Arc<[u8]>,
 }
 
 /// A tool call the model asked for.
@@ -45,6 +55,8 @@ pub struct ToolCallReq {
 pub struct ModelRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
+    /// Stable per session key that routes requests sharing a prefix to one provider cache.
+    pub cache_key: Option<String>,
 }
 
 /// Volatile streaming output. It never touches the tree.
@@ -54,13 +66,17 @@ pub enum Delta {
     Reasoning(String),
 }
 
-/// Token accounting of one model call. Unknown counts stay `None`.
+/// Token accounting of one model call. Unknown counts stay `None`. The prompt size is
+/// `input + cache_read + cache_write`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
+    /// Prompt tokens neither read from nor written to the provider prompt cache.
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cache_read: Option<u64>,
     pub cache_write: Option<u64>,
+    /// Reasoning tokens the provider reported, a part of the output it bills.
+    pub reasoning: Option<u64>,
 }
 
 /// Final output of one model call.
@@ -110,6 +126,30 @@ pub struct ProjectionInput<'a> {
     /// Generations whose every node is on this path. Only they replay opaque state.
     pub intact_gens: &'a [i64],
     pub sections: &'a [(String, String)],
+    /// Image bytes by content hash. A user image is sent only when its bytes are here.
+    pub images: &'a HashMap<String, Arc<[u8]>>,
+}
+
+/// Index of the first path node after the last compaction node, or 0 without one. Images
+/// before it stay out of requests, so the prefix cache keeps hitting.
+fn compaction_start(path: &[Node]) -> usize {
+    path.iter()
+        .rposition(|n| n.kind == NodeKind::Compaction)
+        .map_or(0, |i| i + 1)
+}
+
+fn is_image(blob: &BlobRef) -> bool {
+    blob.mime.to_ascii_lowercase().starts_with("image/")
+}
+
+/// Image blobs a request must send: those on user nodes after the last compaction node.
+pub fn live_images(path: &[Node]) -> impl Iterator<Item = &BlobRef> {
+    path.get(compaction_start(path)..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|n| n.kind == NodeKind::User)
+        .flat_map(|n| &n.blobs)
+        .filter(|b| is_image(b))
 }
 
 /// Builds model messages from a root to head path. Pure: same input, same output.
@@ -125,8 +165,9 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
         .filter(|n| n.kind == NodeKind::Override)
         .filter_map(|n| n.meta.as_ref()?.get("target")?.as_i64().map(|t| (t, n)))
         .collect();
+    let live_start = compaction_start(input.path);
     let mut open_gen: Option<i64> = None;
-    for node in input.path {
+    for (index, node) in input.path.iter().enumerate() {
         let same_gen = node.gen_id == open_gen;
         match node.kind {
             NodeKind::Reasoning | NodeKind::Assistant | NodeKind::ToolCall => {
@@ -197,9 +238,22 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
                     .and_then(|m| m.get("steered"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let live = index >= live_start && node.kind == NodeKind::User;
+                let images = node
+                    .blobs
+                    .iter()
+                    .filter(|b| live && is_image(b))
+                    .filter_map(|b| {
+                        Some(ImagePart {
+                            mime: b.mime.clone(),
+                            data: input.images.get(&b.content_hash)?.clone(),
+                        })
+                    })
+                    .collect();
                 out.push(Message::User {
                     text: node.body.clone(),
                     steered,
+                    images,
                 });
             }
             NodeKind::System => {
@@ -289,6 +343,7 @@ mod tests {
             opaque: &opaque,
             intact_gens: &[1],
             sections: &sections,
+            images: &HashMap::new(),
         });
         assert_eq!(
             intact,
@@ -298,7 +353,8 @@ mod tests {
                 },
                 Message::User {
                     text: "hi".to_owned(),
-                    steered: false
+                    steered: false,
+                    images: Vec::new(),
                 },
                 Message::Assistant {
                     reasoning: "think".to_owned(),
@@ -323,10 +379,80 @@ mod tests {
             opaque: &opaque,
             intact_gens: &[],
             sections: &[],
+            images: &HashMap::new(),
         });
         assert!(matches!(
             &truncated[1],
             Message::Assistant { opaque: None, .. }
         ));
+    }
+
+    fn blob(hash: &str, mime: &str) -> BlobRef {
+        BlobRef {
+            slot: "attachment:0".to_owned(),
+            recipe_hash: String::new(),
+            content_hash: hash.to_owned(),
+            mime: mime.to_owned(),
+            byte_len: 1,
+        }
+    }
+
+    #[test]
+    fn images_ride_on_their_user_node_only_after_the_last_compaction() {
+        // The same image before and after the compaction: only the later node carries it.
+        let mut old = node(1, None, NodeKind::User, None, "old", None);
+        old.blobs = vec![blob("a", "image/png")];
+        let compaction = node(2, None, NodeKind::Compaction, None, "summary", None);
+        let mut new = node(3, None, NodeKind::User, None, "new", None);
+        new.blobs = vec![
+            blob("a", "IMAGE/PNG"),
+            blob("b", "image/jpeg"),
+            blob("c", "application/pdf"),
+        ];
+        let path = vec![old, compaction, new];
+        let live: Vec<&str> = live_images(&path)
+            .map(|b| b.content_hash.as_str())
+            .collect();
+        assert_eq!(live, vec!["a", "b"]);
+        let all: Vec<&str> = live_images(&path[..1])
+            .map(|b| b.content_hash.as_str())
+            .collect();
+        assert_eq!(all, vec!["a"]);
+
+        let png: Arc<[u8]> = Arc::from(b"png".as_slice());
+        let jpg: Arc<[u8]> = Arc::from(b"jpg".as_slice());
+        let images = HashMap::from([("a".to_owned(), png.clone()), ("b".to_owned(), jpg.clone())]);
+        let messages = project(&ProjectionInput {
+            path: &path,
+            opaque: &HashMap::new(),
+            intact_gens: &[],
+            sections: &[],
+            images: &images,
+        });
+        let user = |text: &str, images: Vec<ImagePart>| Message::User {
+            text: text.to_owned(),
+            steered: false,
+            images,
+        };
+        assert_eq!(
+            messages,
+            vec![
+                user("old", Vec::new()),
+                user("summary", Vec::new()),
+                user(
+                    "new",
+                    vec![
+                        ImagePart {
+                            mime: "IMAGE/PNG".to_owned(),
+                            data: png,
+                        },
+                        ImagePart {
+                            mime: "image/jpeg".to_owned(),
+                            data: jpg,
+                        },
+                    ]
+                ),
+            ]
+        );
     }
 }

@@ -10,12 +10,12 @@ use llm_adapter::backend::{
     build_http_request,
 };
 use llm_adapter::core::{
-    CoreContent, CoreMessage, CoreRequest, CoreRole, CoreToolDefinition, CoreUsage,
-    ReasoningOrigin, StreamEvent,
+    CoreContent, CoreMessage, CorePromptCache, CoreRequest, CoreRole, CoreToolDefinition,
+    CoreUsage, ReasoningOrigin, StreamEvent,
 };
 use llm_adapter::stream::SseFrameDecoder;
 use llm_adapter::target::EgressPolicy;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::ext::BoxFuture;
 use crate::kernel::Secret;
@@ -54,7 +54,7 @@ impl AdapterModel {
     }
 
     fn core_request(&self, req: &ModelRequest) -> CoreRequest {
-        let messages = req
+        let messages: Vec<CoreMessage> = req
             .messages
             .iter()
             .map(|m| match m {
@@ -62,10 +62,22 @@ impl AdapterModel {
                     role: CoreRole::System,
                     content: vec![CoreContent::Text { text: text.clone() }],
                 },
-                Message::User { text, .. } => CoreMessage {
-                    role: CoreRole::User,
-                    content: vec![CoreContent::Text { text: text.clone() }],
-                },
+                Message::User { text, images, .. } => {
+                    let mut content = Vec::with_capacity(images.len() + 1);
+                    if !text.is_empty() || images.is_empty() {
+                        content.push(CoreContent::Text { text: text.clone() });
+                    }
+                    content.extend(images.iter().map(|image| CoreContent::Image {
+                        source: json!({
+                            "data": base64(&image.data),
+                            "media_type": bare_media_type(&image.mime),
+                        }),
+                    }));
+                    CoreMessage {
+                        role: CoreRole::User,
+                        content,
+                    }
+                }
                 Message::Assistant {
                     reasoning,
                     opaque,
@@ -122,6 +134,11 @@ impl AdapterModel {
                 },
             })
             .collect();
+        // The conversation so far is the prefix of the next step: cache through its last message.
+        let prompt_cache = CorePromptCache {
+            key: req.cache_key.clone(),
+            breakpoints: messages.len().checked_sub(1).into_iter().collect(),
+        };
         CoreRequest {
             model: self.model.clone(),
             messages,
@@ -141,6 +158,7 @@ impl AdapterModel {
             include: None,
             reasoning: None,
             response_schema: None,
+            prompt_cache: Some(prompt_cache),
         }
     }
 
@@ -397,16 +415,61 @@ impl Collector {
 }
 
 /// Merges one usage report. A later report that omits a count keeps the earlier value.
+/// `CoreUsage::prompt_tokens` counts cached tokens, `Usage::input` does not, so the cache
+/// counts merged so far come off the prompt.
 fn merge_usage(into: &mut Usage, usage: &CoreUsage) {
+    if let Some(cached) = usage.cached_tokens {
+        into.cache_read = Some(u64::from(cached));
+    }
+    if let Some(written) = usage.cache_write_tokens {
+        into.cache_write = Some(u64::from(written));
+    }
+    if let Some(reasoning) = usage.reasoning_tokens {
+        into.reasoning = Some(u64::from(reasoning));
+    }
     if usage.prompt_tokens > 0 {
-        into.input = Some(u64::from(usage.prompt_tokens));
+        let cached = into.cache_read.unwrap_or(0);
+        let written = into.cache_write.unwrap_or(0);
+        into.input = Some(
+            u64::from(usage.prompt_tokens)
+                .saturating_sub(cached)
+                .saturating_sub(written),
+        );
     }
     if usage.completion_tokens > 0 {
         into.output = Some(u64::from(usage.completion_tokens));
     }
-    if let Some(cached) = usage.cached_tokens {
-        into.cache_read = Some(u64::from(cached));
+}
+
+/// The `type/subtype` part of a stored MIME type, lower case, without parameters.
+fn bare_media_type(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// Standard base64 with padding, for inline image payloads.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
     }
+    out
 }
 
 impl Model for AdapterModel {
@@ -426,6 +489,7 @@ impl Model for AdapterModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::model::ImagePart;
     use serde_json::json;
 
     #[test]
@@ -503,7 +567,7 @@ mod tests {
         assert_eq!(turn.tool_calls[0].thought.as_deref(), Some("call-sig"));
         assert_eq!(
             (turn.usage.input, turn.usage.output, turn.usage.cache_read),
-            (Some(10), Some(5), Some(4))
+            (Some(6), Some(5), Some(4))
         );
         let blocks: Vec<CoreContent> =
             serde_json::from_slice(turn.opaque.as_deref().unwrap()).unwrap();
@@ -546,10 +610,75 @@ mod tests {
                 tool_calls: turn.tool_calls.clone(),
             }],
             tools: Vec::new(),
+            cache_key: None,
         };
         let replayed = model.core_request(&assistant(turn.opaque.clone()));
         assert_eq!(replayed.messages[0].content, expected);
         let rebuilt = model.core_request(&assistant(None));
         assert_eq!(rebuilt.messages[0].content.last(), Some(&call));
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_with_padding() {
+        let cases: [(&[u8], &str); 6] = [
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"\xff\xfe\xfd", "//79"),
+        ];
+        for (raw, encoded) in cases {
+            assert_eq!(base64(raw), encoded);
+        }
+    }
+
+    #[test]
+    fn core_request_puts_images_on_their_user_message_with_bare_media_types() {
+        let model = AdapterModel {
+            protocol: ChatProtocol::AnthropicMessages,
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "m".to_owned(),
+            api_key: Secret::new(String::new()),
+            client: reqwest::Client::new(),
+        };
+        let image = |mime: &str| ImagePart {
+            mime: mime.to_owned(),
+            data: std::sync::Arc::from(b"foo".as_slice()),
+        };
+        let core = model.core_request(&ModelRequest {
+            messages: vec![
+                Message::User {
+                    text: "look".to_owned(),
+                    steered: false,
+                    images: vec![image("IMAGE/PNG; charset=binary")],
+                },
+                Message::User {
+                    text: String::new(),
+                    steered: false,
+                    images: vec![image("image/jpeg")],
+                },
+            ],
+            tools: Vec::new(),
+            cache_key: Some("s".to_owned()),
+        });
+        let source = |mime: &str| CoreContent::Image {
+            source: json!({ "data": "Zm9v", "media_type": mime }),
+        };
+        assert_eq!(
+            core.messages[0].content,
+            vec![
+                CoreContent::Text {
+                    text: "look".to_owned()
+                },
+                source("image/png"),
+            ]
+        );
+        assert_eq!(core.messages[1].content, vec![source("image/jpeg")]);
+        let cache = core.prompt_cache.unwrap();
+        assert_eq!(
+            (cache.key.as_deref(), cache.breakpoints),
+            (Some("s"), vec![1])
+        );
     }
 }

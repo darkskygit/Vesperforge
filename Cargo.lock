@@ -1009,7 +1009,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "llm_adapter"
 version = "0.4.2"
-source = "git+https://github.com/darkskygit/llm_adapter.git?branch=vf-harness#26ff032fdcfee0e53678290f120d1b5c042d12ee"
+source = "git+https://github.com/darkskygit/llm_adapter.git?branch=vf-harness#d7d7f44edbe16e25bd03c1c7a7eb1be95462636e"
 dependencies = [
  "base64 0.22.1",
  "serde",

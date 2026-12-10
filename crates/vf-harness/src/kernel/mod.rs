@@ -106,9 +106,33 @@ pub struct KernelConfig {
     pub registry: Arc<Registry>,
 }
 
+/// Section key of the system prompt a host injects, and the `node_blob` slot that keeps its
+/// text on the `config` node. The node meta holds only its hash.
+const HOST_PROMPT_KEY: &str = "host.system_prompt";
+const HOST_PROMPT_MIME: &str = "text/plain";
+
+/// A published host overlay: the `config` node meta and the blob that holds the system prompt.
+struct Mounted {
+    meta: Value,
+    prompt_blob: Option<String>,
+}
+
+fn prompt_section(text: String) -> Contribution {
+    Contribution {
+        origin: Origin::Session,
+        plugin_id: "host".to_owned(),
+        order: 0,
+        item: Item::Section {
+            key: HOST_PROMPT_KEY.to_owned(),
+            text,
+        },
+    }
+}
+
 /// What a host injects into one session branch when it opens or attaches it.
 #[derive(Default)]
 pub struct HostInjection {
+    /// `None` on attach keeps the system prompt the branch already has.
     pub system_prompt: Option<String>,
     pub contributions: Vec<Contribution>,
 }
@@ -511,7 +535,7 @@ impl SessionKernel {
                 params![session_id, now],
             )?;
             match config {
-                Some(meta) => self.record_config(tx, session_id, &addr, None, meta),
+                Some(mounted) => self.record_config(tx, session_id, &addr, None, mounted),
                 None => Ok(Vec::new()),
             }
         })?;
@@ -519,20 +543,29 @@ impl SessionKernel {
         Ok(addr)
     }
 
-    /// Re-attaches a host to an existing branch and republishes its overlay. A changed injection
-    /// is recorded as a `config` node when the branch is idle.
-    pub async fn attach(&self, addr: &SessionAddr, host: HostInjection) -> Result<(), KernelError> {
+    /// Re-attaches a host to an existing branch and republishes its overlay. A host without a
+    /// system prompt keeps the one the branch already has. A changed injection is recorded as a
+    /// `config` node when the branch is idle.
+    pub async fn attach(
+        &self,
+        addr: &SessionAddr,
+        mut host: HostInjection,
+    ) -> Result<(), KernelError> {
         self.with_db(|conn| {
             let s = tree::session(conn, &addr.session)?;
             tree::branch(conn, s.id, addr).map(|_| ())
         })?;
+        if host.system_prompt.is_none() {
+            host.system_prompt = self.host_prompt(addr)?;
+        }
         let config = self.mount(addr, host)?;
         let envs = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             let b = tree::branch(tx, s.id, addr)?;
-            let Some(meta) = config else {
+            let Some(mounted) = config else {
                 return Ok(Vec::new());
             };
+            let meta = &mounted.meta;
             if active_run(tx, s.id, &addr.branch)?.is_some() {
                 return Ok(Vec::new());
             }
@@ -547,26 +580,61 @@ impl SessionKernel {
             if same {
                 return Ok(Vec::new());
             }
-            self.record_config(tx, s.id, addr, b.head, meta)
+            self.record_config(tx, s.id, addr, b.head, mounted)
         })?;
         self.emit(envs);
         Ok(())
     }
 
-    fn mount(&self, addr: &SessionAddr, host: HostInjection) -> Result<Option<Value>, KernelError> {
-        let mut contribs = host.contributions;
-        if let Some(text) = host.system_prompt {
-            contribs.push(Contribution {
-                origin: Origin::Session,
-                plugin_id: "host".to_owned(),
-                order: 0,
-                item: Item::Section {
-                    key: "host.system_prompt".to_owned(),
-                    text,
-                },
-            });
+    /// The system prompt a host injected into `addr`: the live overlay first, then the text kept
+    /// on the latest host `config` node of the branch, which survives a restart and a fork.
+    fn host_prompt(&self, addr: &SessionAddr) -> Result<Option<String>, KernelError> {
+        let live = self
+            .inner
+            .registry
+            .pin(addr)
+            .sections()
+            .into_iter()
+            .find_map(|(key, text)| (key == HOST_PROMPT_KEY).then_some(text));
+        if live.is_some() {
+            return Ok(live);
         }
+        self.with_db(|conn| {
+            let s = tree::session(conn, &addr.session)?;
+            let b = tree::branch(conn, s.id, addr)?;
+            let path = tree::path(conn, &addr.session, b.head)?;
+            let Some(stored) = path
+                .iter()
+                .rev()
+                .find(|n| n.kind == NodeKind::Config && model::meta_str(n, "source") == "host")
+                .and_then(|n| n.blobs.iter().find(|b| b.slot == HOST_PROMPT_KEY))
+            else {
+                return Ok(None);
+            };
+            let (bytes, _) = blob::get(conn, &stored.content_hash)?.ok_or_else(|| {
+                KernelError::Blob(format!("blob {} is missing", stored.content_hash))
+            })?;
+            String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|err| KernelError::Blob(err.to_string()))
+        })
+    }
+
+    /// Publishes the host overlay of `addr`. An empty injection clears the overlay a previous
+    /// host left, so its tools do not outlive it.
+    fn mount(
+        &self,
+        addr: &SessionAddr,
+        host: HostInjection,
+    ) -> Result<Option<Mounted>, KernelError> {
+        let prompt = host.system_prompt.clone();
+        let mut contribs = host.contributions;
+        contribs.extend(host.system_prompt.map(prompt_section));
         if contribs.is_empty() {
+            self.inner
+                .registry
+                .publish_overlay(addr, Vec::new())
+                .map_err(|err| KernelError::Invalid(err.to_string()))?;
             return Ok(None);
         }
         let mut tools = Vec::new();
@@ -587,9 +655,13 @@ impl SessionKernel {
             .registry
             .publish_overlay(addr, contribs)
             .map_err(|err| KernelError::Invalid(err.to_string()))?;
-        Ok(Some(
-            json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
-        ))
+        let prompt_blob = prompt
+            .map(|text| self.blobs().put(text.as_bytes(), HOST_PROMPT_MIME))
+            .transpose()?;
+        Ok(Some(Mounted {
+            meta: json!({ "source": "host", "registry_rev": rev, "tools": tools, "sections": sections }),
+            prompt_blob,
+        }))
     }
 
     fn record_config(
@@ -598,7 +670,7 @@ impl SessionKernel {
         session_id: i64,
         addr: &SessionAddr,
         head: Option<i64>,
-        meta: Value,
+        mounted: Mounted,
     ) -> Result<Vec<Envelope>, KernelError> {
         let id = tree::insert_node(
             tx,
@@ -610,9 +682,25 @@ impl SessionKernel {
                 call_node_id: None,
                 call_id: None,
                 body: "host",
-                meta: Some(meta),
+                meta: Some(mounted.meta),
             },
         )?;
+        if let Some(hash) = &mounted.prompt_blob {
+            let content_hash = blob::parse_hash(hash)?;
+            let facts = blob::facts(tx, &content_hash)?
+                .ok_or_else(|| KernelError::Blob(format!("blob {hash} is missing")))?;
+            tx.execute(
+                "INSERT INTO node_blob (node_id, slot, recipe_hash, content_hash, mime, byte_len) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    HOST_PROMPT_KEY,
+                    facts.recipe_hash.as_bytes().as_slice(),
+                    content_hash.as_bytes().as_slice(),
+                    HOST_PROMPT_MIME,
+                    i64::try_from(facts.byte_len).unwrap_or(i64::MAX)
+                ],
+            )?;
+        }
         if !tree::cas_head(tx, session_id, &addr.branch, head, id)? {
             return Err(KernelError::Stale(
                 "branch moved while recording config".to_owned(),
@@ -998,6 +1086,23 @@ impl SessionKernel {
             let ack = Ack { seq: env.seq, node: Some(at), branch: Some(new_addr.branch.clone()), ..Ack::default() };
             Ok((ack, vec![env]))
         })?;
+        // The new branch keeps the host system prompt of the point it forks from.
+        if let Some(branch) = &ack.branch {
+            let new_addr = SessionAddr {
+                session: addr.session.clone(),
+                branch: branch.clone(),
+            };
+            let prompt = match self.host_prompt(&new_addr)? {
+                Some(prompt) => Some(prompt),
+                None => self.host_prompt(addr)?,
+            };
+            if let Some(prompt) = prompt {
+                self.inner
+                    .registry
+                    .publish_overlay(&new_addr, vec![prompt_section(prompt)])
+                    .map_err(|err| KernelError::Invalid(err.to_string()))?;
+            }
+        }
         self.emit(envs);
         Ok(ack)
     }

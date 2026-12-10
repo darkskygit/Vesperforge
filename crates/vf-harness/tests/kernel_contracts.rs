@@ -663,7 +663,8 @@ async fn steer_is_idempotent_consumed_at_step_boundary_and_unapplied_on_cancel()
             seen[1].messages.last(),
             Some(&Message::User {
                 text: "also check".to_owned(),
-                steered: true
+                steered: true,
+                images: Vec::new(),
             })
         );
     }
