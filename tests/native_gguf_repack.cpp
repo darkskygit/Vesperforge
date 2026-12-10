@@ -8,10 +8,12 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -563,7 +565,7 @@ int vf_gguf_load_tensor(void*, int, uint64_t, uint32_t, const int32_t*, size_t,
                         const int32_t*, size_t, const gguf::Transform*, const char*,
                         char*, size_t) noexcept;
 int vf_gguf_cache_save(void*, const char*, char*, size_t) noexcept;
-int vf_gguf_cache_load_open(const char*, void**, char*, size_t) noexcept;
+int vf_gguf_cache_load_open(const char*, bool, void**, char*, size_t) noexcept;
 int vf_gguf_cache_load_step(void*, void*, bool*, uint64_t*, char*, size_t) noexcept;
 void vf_gguf_cache_load_free(void*, bool) noexcept;
 }
@@ -642,7 +644,7 @@ void abi_cache() {
     check(vf_gguf_cache_save(model.get(), cache.path.c_str(), error.data(), error.size()));
     auto second = make_model();
     void* raw_load = nullptr;
-    check(vf_gguf_cache_load_open(cache.path.c_str(), &raw_load, error.data(), error.size()));
+    check(vf_gguf_cache_load_open(cache.path.c_str(), false, &raw_load, error.data(), error.size()));
     bool done = false;
     const auto release = [&done](void* load) { vf_gguf_cache_load_free(load, done); };
     std::unique_ptr<void, decltype(release)> load(raw_load, release);
@@ -905,10 +907,60 @@ void pinned_fd_aligned_nocache_parity() {
     require(true, "PinnedFdReader aligned F_NOCACHE bounce parity");
 }
 
+void skip_ple_rejects_invalid_cache_metadata() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("invalid-gguf-cache-" + std::to_string(getpid()) + ".safetensors");
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() { std::filesystem::remove(path); }
+    } cleanup{path};
+    const std::string shard = "model.layers.0.ple.ple_embedding.ngram_embedding.shards.0";
+    for (const auto* kind : {"affine", "mxfp4", "iq4_nl"}) {
+        std::unordered_map<std::string, std::string> meta{{"vesperforge_affine", ""}};
+        meta[std::string("vesperforge_") + kind] =
+            (std::string_view(kind) == "affine" ? "32 4 " : "") + shard + "\n";
+        mx::save_safetensors(path.string(), {{shard + ".weight", mx::zeros({2, 2})}}, meta);
+        bool rejected = false;
+        try {
+            gguf::CacheLoad cache(path.c_str(), true);
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()).starts_with("invalid GGUF cache ");
+        }
+        require(rejected, std::string("skip PLE validates cache metadata for ") + kind);
+    }
+}
+
+void uncached_writer_crosses_buffer_boundary() {
+    const auto path = std::filesystem::temp_directory_path() /
+        ("uncached-gguf-writer-" + std::to_string(getpid()));
+    struct RemoveFile {
+        std::filesystem::path path;
+        ~RemoveFile() { std::filesystem::remove(path); }
+    } cleanup{path};
+    std::vector<char> expected((5u << 20) + 137);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = static_cast<char>((i ^ (i >> 13)) & 0xff);
+    }
+    gguf::UncachedFileWriter writer(path.c_str());
+    writer.write(expected.data(), 137);
+    require(writer.tell() == 137, "uncached writer counts buffered bytes");
+    writer.write(expected.data() + 137, expected.size() - 137);
+    require(writer.tell() == expected.size(), "uncached writer counts flushed and buffered bytes");
+    writer.finish();
+
+    std::ifstream file(path, std::ios::binary);
+    std::vector<char> actual(expected.size());
+    require(bool(file.read(actual.data(), actual.size())) && actual == expected &&
+                file.peek() == std::char_traits<char>::eof(),
+            "uncached writer preserves bytes across a buffer boundary and through the EOF tail");
+}
+
 int main(int argc, char**) {
     try {
         mx::set_default_device(mx::Device::gpu);
         pinned_fd_aligned_nocache_parity();
+        uncached_writer_crosses_buffer_boundary();
+        skip_ple_rejects_invalid_cache_metadata();
         mxfp4_blocks();
         mxfp4_glm_nextn_alias();
         linear_blocks();

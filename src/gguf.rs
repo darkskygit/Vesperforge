@@ -1528,7 +1528,7 @@ unsafe extern "C" {
         capacity: usize,
     ) -> i32;
     fn vf_gguf_cache_load_open(
-        path: *const c_char, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
+        path: *const c_char, skip_ple: bool, output: *mut *mut c_void, error: *mut c_char, capacity: usize,
     ) -> i32;
     fn vf_gguf_cache_load_step(
         model: *mut c_void, handle: *mut c_void, done: *mut bool, bytes: *mut u64,
@@ -1791,7 +1791,7 @@ impl Checkpoint {
     }
 }
 
-pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path) -> Result<(), TextError> {
+pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path, skip_ple: bool) -> Result<(), TextError> {
     use crate::text::{native_call, record_loaded_bytes, yield_load_step};
 
     struct CacheLoad {
@@ -1808,7 +1808,7 @@ pub(crate) async fn load_cache_steps(model: *mut c_void, path: &Path) -> Result<
     let path = cache_filename(path)?;
     let mut handle = std::ptr::null_mut();
     native_call(|error, cap| unsafe {
-        vf_gguf_cache_load_open(path.as_ptr(), &mut handle, error, cap)
+        vf_gguf_cache_load_open(path.as_ptr(), skip_ple, &mut handle, error, cap)
     })?;
     let mut load = CacheLoad { handle, done: false };
     loop {
@@ -1853,11 +1853,6 @@ pub(crate) fn save_cache(
         .and_then(|path| crate::text::native_call(|error, cap| unsafe {
             vf_gguf_cache_save(model, path.as_ptr(), error, cap)
         }))
-        .and_then(|()| {
-            File::open(&temporary)
-                .and_then(|file| file.sync_all())
-                .map_err(|err| TextError::other(err.to_string()))
-        })
         .and_then(|()| commit())
         .and_then(|()| fs::rename(&temporary, path).map_err(|err| TextError::other(err.to_string())));
     if result.is_err() {
@@ -2269,13 +2264,13 @@ mod tests {
         file.extend([0; 130]);
         fs::write(&staged_path, file).unwrap();
         let staged_model = new_model();
-        let mut load = Box::pin(load_cache_steps(staged_model, &staged_path));
+        let mut load = Box::pin(load_cache_steps(staged_model, &staged_path, false));
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::future::Future::poll(load.as_mut(), &mut context).is_pending());
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
         drop(load);
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 0);
-        crate::text::finish_steps(load_cache_steps(staged_model, &staged_path)).unwrap();
+        crate::text::finish_steps(load_cache_steps(staged_model, &staged_path, false)).unwrap();
         assert_eq!(unsafe { vf_text_model_weight_bytes(staged_model) }, 130);
         unsafe { vf_text_model_free(staged_model) };
 
@@ -2356,7 +2351,7 @@ mod tests {
             unsafe { vf_text_model_free(m) };
 
             let cached_m = new_model();
-            crate::text::finish_steps(load_cache_steps(cached_m, &cache_file)).unwrap();
+            crate::text::finish_steps(load_cache_steps(cached_m, &cache_file, false)).unwrap();
             let cached_nbytes = unsafe { vf_text_model_weight_bytes(cached_m) };
             assert_eq!(cached_nbytes, want, "cached native nbytes mismatch for mtp={mtp}");
             unsafe { vf_text_model_free(cached_m) };

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
@@ -18,6 +19,7 @@
 #include <sstream>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace vf::gguf {
@@ -516,6 +518,84 @@ inline void tie_output(Weights& weights, const std::string& head, const std::str
     }
     insert(weights, head + ".weight", std::move(packed));
 }
+
+// Aggregate the header and tensor writes so macOS can bypass the page cache.
+class UncachedFileWriter final : public mx::io::Writer {
+    static constexpr size_t capacity = 4u << 20;
+    static constexpr size_t page = vf::PinnedFdReader::kPage;
+    std::string path_;
+    std::unique_ptr<void, decltype(&std::free)> buffer_{nullptr, &std::free};
+    int fd_ = -1;
+    size_t written_ = 0, buffered_ = 0;
+
+    void flush() {
+        const auto* data = static_cast<const char*>(buffer_.get());
+        size_t done = 0, furthest = 0;
+        while (done < buffered_) {
+            const auto n = ::write(fd_, data + done, buffered_ - done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) fail("write ", n < 0 ? errno : EIO);
+            done += static_cast<size_t>(n);
+            // Replay a partial page at its aligned offset after a short sequential write.
+            if (const size_t tail = done % page; tail && done < buffered_ && written_ % page == 0) {
+                if (done <= furthest) fail("write ", EIO);
+                furthest = done;
+                if (::lseek(fd_, -static_cast<off_t>(tail), SEEK_CUR) < 0) fail("seek ", errno);
+                done -= tail;
+            }
+        }
+        written_ += buffered_;
+        buffered_ = 0;
+    }
+    [[noreturn]] void fail(const char* action, int error) const {
+        throw std::system_error(error, std::generic_category(), action + path_);
+    }
+public:
+    explicit UncachedFileWriter(const char* path) : path_(path) {
+        void* buffer = nullptr;
+        if (::posix_memalign(&buffer, page, capacity) != 0) throw std::bad_alloc();
+        buffer_.reset(buffer);
+        fd_ = ::open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd_ < 0) fail("open ", errno);
+#ifdef __APPLE__
+        if (::fcntl(fd_, F_NOCACHE, 1) < 0) {
+            const int error = errno;
+            ::close(fd_);
+            fail("disable cache for ", error);
+        }
+#endif
+    }
+    ~UncachedFileWriter() override { if (is_open()) ::close(fd_); }
+    bool is_open() const override { return fd_ >= 0; }
+    bool good() const override { return is_open(); }
+    size_t tell() override { return written_ + buffered_; }
+    std::string label() const override { return path_; }
+    void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg) override {
+        flush();
+        const int origin = way == std::ios_base::beg ? SEEK_SET :
+                           way == std::ios_base::cur ? SEEK_CUR : SEEK_END;
+        const auto pos = ::lseek(fd_, off, origin);
+        if (pos < 0) fail("seek ", errno);
+        written_ = static_cast<size_t>(pos);
+    }
+    void write(const char* data, size_t n) override {
+        if (!is_open()) throw std::runtime_error("write to closed file " + path_);
+        while (n > 0) {
+            const size_t count = std::min(n, capacity - buffered_);
+            std::memcpy(static_cast<char*>(buffer_.get()) + buffered_, data, count);
+            data += count;
+            n -= count;
+            buffered_ += count;
+            if (buffered_ == capacity) flush();
+        }
+    }
+    void finish() {
+        flush();
+        if (::fsync(fd_) != 0) fail("sync ", errno);
+        if (::close(std::exchange(fd_, -1)) != 0) fail("close ", errno);
+    }
+};
+
 inline void save_cache_weights(const Weights& weights, const char* path) {
     std::ostringstream specs, mxfp4;
     for (const auto& [key, q] : weights.overrides) {
@@ -534,7 +614,9 @@ inline void save_cache_weights(const Weights& weights, const char* path) {
         }
         meta.emplace("vesperforge_iq4_nl", iq4.str());
     }
-    mx::save_safetensors(path, weights.tensors, meta);
+    auto writer = std::make_shared<UncachedFileWriter>(path);
+    mx::save_safetensors(writer, weights.tensors, meta);
+    writer->finish();
 }
 
 // Keep the cache separate from the destination until every tensor has loaded.
@@ -546,7 +628,7 @@ class CacheLoad {
     decltype(tensors)::const_iterator next;
 
 public:
-    explicit CacheLoad(const char* path) {
+    explicit CacheLoad(const char* path, bool skip_ple = false) {
         const int cache_fd = ::open(path, O_RDONLY);
         if (cache_fd < 0) {
             throw std::runtime_error(std::string("failed to open GGUF weight cache: ") + path);
@@ -605,6 +687,16 @@ public:
                 }
             }
             if (!iq4_entries.eof()) throw std::runtime_error("invalid GGUF cache IQ4_NL table");
+        }
+        if (skip_ple) {
+            const auto is_ple_shard = [](const std::string& name) {
+                return name.find(".ple.ple_embedding.ngram_embedding.shards.") != std::string::npos;
+            };
+            const auto is_ple_entry = [&](const auto& entry) { return is_ple_shard(entry.first); };
+            std::erase_if(tensors, is_ple_entry);
+            std::erase_if(overrides, is_ple_entry);
+            std::erase_if(modes, is_ple_entry);
+            std::erase_if(iq4_nl, is_ple_shard);
         }
         next = tensors.cbegin();
     }

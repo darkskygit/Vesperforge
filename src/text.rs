@@ -2167,21 +2167,20 @@ impl TextModel {
             Some(dir) => Some(checkpoint.cache_path_steps(dir, self.mtp).await?),
             None => None,
         };
-        let cache = full_cache.as_ref().map(|path| {
-            if stream_at_load {
-                path.with_extension("stream.safetensors")
-            } else {
-                path.clone()
+        let mut loaded = false;
+        if let Some(full_cache) = full_cache.as_deref() {
+            let stream_cache = stream_at_load.then(|| full_cache.with_extension("stream.safetensors"));
+            for path in std::iter::once(full_cache).chain(stream_cache.as_deref()) {
+                if path.is_file() {
+                    yield_load_step().await;
+                    loaded = gguf::load_cache_steps(model, path, stream_at_load).await.is_ok();
+                    yield_load_step().await;
+                    if loaded {
+                        break;
+                    }
+                }
             }
-        });
-        let loaded = if let Some(path) = cache.as_deref().filter(|path| path.is_file()) {
-            yield_load_step().await;
-            let loaded = gguf::load_cache_steps(model, path).await.is_ok();
-            yield_load_step().await;
-            loaded
-        } else {
-            false
-        };
+        }
         if !loaded {
             checkpoint
                 .load_weight_steps(model, self.mtp, stream_at_load)
@@ -2205,11 +2204,16 @@ impl TextModel {
         let actual_resident = unsafe { vf_text_model_weight_bytes(model) };
         self.loaded_weight_bytes = actual_resident.saturating_add(self.streamed_table_bytes);
         if !loaded
-            && let (Some(dir), Some(full_cache), Some(path)) = (dir, full_cache, cache)
+            && let (Some(dir), Some(full_cache)) = (dir, full_cache)
             && checkpoint.cache_path_steps(dir, self.mtp).await? == full_cache
         {
             // A shard written after its header was read must not reach the persistent cache.
-            gguf::save_cache(model, &path, || verify_unchanged(&source))?;
+            let stream_cache = full_cache.with_extension("stream.safetensors");
+            let path = if stream_at_load { &stream_cache } else { &full_cache };
+            gguf::save_cache(model, path, || verify_unchanged(&source))?;
+            if !stream_at_load {
+                let _ = fs::remove_file(&stream_cache);
+            }
         }
         verify_unchanged(&source)?;
         self.source = Some(Arc::new(source));
@@ -8689,7 +8693,7 @@ mod tests {
     }
 
     #[test]
-    fn gguf_streaming_load_ignores_full_cache_avoids_ple_materialization_and_matches_direct_logits() {
+    fn gguf_streaming_cache_reuses_full_cache_without_materializing_ple() {
         // Run inside an isolated child process so process-global MLX peak counters are never
         // perturbed by concurrent GPU tests in the same test binary.
         const CHILD_ENV: &str = "VESPERFORGE_GGUF_STREAM_PEAK_CHILD";
@@ -8698,18 +8702,20 @@ mod tests {
             let output = std::process::Command::new(exe)
                 .args([
                     "--exact",
-                    "text::tests::gguf_streaming_load_ignores_full_cache_avoids_ple_materialization_and_matches_direct_logits",
+                    "text::tests::gguf_streaming_cache_reuses_full_cache_without_materializing_ple",
                     "--nocapture",
                 ])
                 .env(CHILD_ENV, "1")
                 .output()
                 .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                output.status.success(),
+                output.status.success() && stderr.contains("gguf_streaming_peak "),
                 "isolated GGUF streaming peak test failed:\nstdout:\n{}\nstderr:\n{}",
                 String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
+                stderr,
             );
+            eprint!("{stderr}");
             return;
         }
         use crate::bench_memory::Memory;
@@ -9009,68 +9015,59 @@ mod tests {
         let (direct_token, direct_logits) = eval_backbone_logits(&direct_model);
         drop(direct_model);
 
-        // 3. Only the full cache exists with StreamMode::Always. The loader must skip the full
-        // cache, keep peak MLX memory below the PLE table size, write the streaming cache without
-        // PLE shards, and produce bit-identical backbone logits.
-        reset_mlx();
-        let active_before_miss = Memory::sample().mlx_active_bytes;
-        let miss_source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
-        let miss_model = make_shell(StreamMode::Always)
-            .finish_gguf_with_check(miss_source, &cp, Some(&cache_dir), false)
-            .unwrap();
-        let miss_peak_delta = Memory::sample().mlx_peak_bytes.saturating_sub(active_before_miss);
-        let miss_weight_bytes = unsafe { vf_text_model_weight_bytes(miss_model.native.as_ptr()) };
-        assert!(
-            miss_peak_delta < PLE_BYTES / 2,
-            "streaming cache miss materialized PLE during load: peak_delta={miss_peak_delta} vs PLE={PLE_BYTES}"
-        );
-        assert_eq!(miss_weight_bytes, direct_weight_bytes);
-        assert_eq!(miss_model.streamed_table_bytes, PLE_BYTES);
-        assert_eq!(miss_model.loaded_weight_bytes, full_weight_bytes);
-        assert!(stream_cache.is_file(), "streaming cache must be written on miss");
-        assert_eq!(count_ple_shards(&stream_cache), 0, "streaming cache must omit PLE shards");
-        let (miss_token, miss_logits) = eval_backbone_logits(&miss_model);
-        assert_eq!(miss_token, direct_token);
-        assert_eq!(miss_logits, direct_logits);
-        drop(miss_model);
+        use std::os::unix::fs::MetadataExt;
+        let load = |mode| {
+            reset_mlx();
+            let before = Memory::sample().mlx_active_bytes;
+            let source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
+            let model = make_shell(mode)
+                .finish_gguf_with_check(source, &cp, Some(&cache_dir), false)
+                .unwrap();
+            let peak = Memory::sample().mlx_peak_bytes.saturating_sub(before);
+            (model, peak)
+        };
+        let check_streamed = |model: &TextModel, peak| {
+            assert!(peak < PLE_BYTES / 2, "stream load peak {peak} vs PLE {PLE_BYTES}");
+            assert_eq!(unsafe { vf_text_model_weight_bytes(model.native.as_ptr()) }, direct_weight_bytes);
+            assert_eq!(model.streamed_table_bytes, PLE_BYTES);
+            assert_eq!(model.loaded_weight_bytes, full_weight_bytes);
+            let (token, logits) = eval_backbone_logits(model);
+            assert_eq!(token, direct_token);
+            assert_eq!(logits, direct_logits);
+        };
 
-        // 4. Subsequent streaming load hits the streaming cache with the same low peak and logits.
-        reset_mlx();
-        let active_before_hit = Memory::sample().mlx_active_bytes;
-        let hit_source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
-        let hit_model = make_shell(StreamMode::Always)
-            .finish_gguf_with_check(hit_source, &cp, Some(&cache_dir), false)
-            .unwrap();
-        let hit_peak_delta = Memory::sample().mlx_peak_bytes.saturating_sub(active_before_hit);
-        let hit_weight_bytes = unsafe { vf_text_model_weight_bytes(hit_model.native.as_ptr()) };
-        assert!(
-            hit_peak_delta < PLE_BYTES / 2,
-            "streaming cache hit unexpectedly peaked at {hit_peak_delta} vs PLE={PLE_BYTES}"
-        );
-        assert_eq!(hit_weight_bytes, direct_weight_bytes);
-        let (hit_token, hit_logits) = eval_backbone_logits(&hit_model);
-        assert_eq!(hit_token, direct_token);
-        assert_eq!(hit_logits, direct_logits);
-        drop(hit_model);
+        let (full_hit, stream_full_peak) = load(StreamMode::Always);
+        assert!(!stream_cache.exists(), "streaming full cache hit wrote a second cache");
+        check_streamed(&full_hit, stream_full_peak);
+        drop(full_hit);
+        fs::remove_file(&full_cache).unwrap();
 
-        // 5. Negative control confirming a full-cache hit DOES spike peak above PLE_BYTES.
-        reset_mlx();
-        let active_before_ctrl = Memory::sample().mlx_active_bytes;
-        let ctrl_source = PinnedSource::gguf(&gguf_path, Some(&cp)).unwrap();
-        let ctrl_model = make_shell(StreamMode::Never)
-            .finish_gguf_with_check(ctrl_source, &cp, Some(&cache_dir), false)
-            .unwrap();
-        let ctrl_peak_delta = Memory::sample().mlx_peak_bytes.saturating_sub(active_before_ctrl);
-        let ctrl_weight_bytes = unsafe { vf_text_model_weight_bytes(ctrl_model.native.as_ptr()) };
-        assert_eq!(ctrl_weight_bytes, full_weight_bytes);
-        assert!(
-            ctrl_peak_delta >= PLE_BYTES,
-            "full-cache hit control did not materialize PLE: {ctrl_peak_delta} < {PLE_BYTES}"
-        );
+        let (stream_miss, stream_miss_peak) = load(StreamMode::Always);
+        assert!(!full_cache.exists(), "streaming cache miss published a full cache");
+        let stream_inode = fs::metadata(&stream_cache).unwrap().ino();
+        assert_eq!(count_ple_shards(&stream_cache), 0);
+        check_streamed(&stream_miss, stream_miss_peak);
+        drop(stream_miss);
+
+        let (stream_hit, stream_hit_peak) = load(StreamMode::Always);
+        assert_eq!(fs::metadata(&stream_cache).unwrap().ino(), stream_inode);
+        assert!(!full_cache.exists());
+        check_streamed(&stream_hit, stream_hit_peak);
+        drop(stream_hit);
+
+        let (full_rebuild, full_rebuild_peak) = load(StreamMode::Never);
+        assert_eq!(count_ple_shards(&full_cache), 128);
+        assert!(!stream_cache.exists(), "full cache rebuild left the streaming cache");
+        assert_eq!(unsafe { vf_text_model_weight_bytes(full_rebuild.native.as_ptr()) }, full_weight_bytes);
+        assert!(full_rebuild_peak >= PLE_BYTES);
+        drop(full_rebuild);
+
+        let (full_hit, full_hit_peak) = load(StreamMode::Never);
+        assert_eq!(unsafe { vf_text_model_weight_bytes(full_hit.native.as_ptr()) }, full_weight_bytes);
+        assert!(full_hit_peak >= PLE_BYTES);
         eprintln!(
-            "gguf_streaming_peak ple={PLE_BYTES} backbone={direct_weight_bytes} full_build={full_peak_delta} stream_miss={miss_peak_delta} stream_hit={hit_peak_delta} full_hit_ctrl={ctrl_peak_delta} token={direct_token}"
+            "gguf_streaming_peak ple={PLE_BYTES} backbone={direct_weight_bytes} full_build={full_peak_delta} stream_full_hit={stream_full_peak} stream_miss={stream_miss_peak} stream_hit={stream_hit_peak} full_rebuild={full_rebuild_peak} full_hit={full_hit_peak} token={direct_token}"
         );
-        drop(ctrl_model);
     }
 
     #[test]

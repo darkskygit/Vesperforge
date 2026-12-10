@@ -5301,8 +5301,9 @@ int vf_gguf_load_i64(void* handle, const char* name, const int64_t* values,
     });
 }
 
-int vf_gguf_cache_load_open(const char* path, void** output, char* error, size_t capacity) noexcept {
-    return vf::call(error, capacity, [&] { *output = new vf::gguf::CacheLoad(path); });
+int vf_gguf_cache_load_open(const char* path, bool skip_ple, void** output, char* error,
+                            size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] { *output = new vf::gguf::CacheLoad(path, skip_ple); });
 }
 
 int vf_gguf_cache_load_step(void* model, void* handle, bool* done, uint64_t* bytes,
