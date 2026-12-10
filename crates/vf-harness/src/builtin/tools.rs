@@ -9,8 +9,9 @@ use vf_harness_proto::tree::ExecClass;
 
 use crate::ext::{BoxFuture, Tool, ToolCtx, ToolOutput, ToolSpec};
 use crate::sandbox::{
-    DenialEvidence, SandboxBackend, SandboxError, SandboxKind, SandboxMode, SandboxPolicy,
-    default_backend, resolve_existing_or_lexical, with_default_denials, writable_roots,
+    DenialEvidence, FailureKind, FileAccess, SandboxBackend, SandboxError, SandboxKind,
+    SandboxMode, SandboxPolicy, ToolSandbox, default_backend, resolve_existing_or_lexical,
+    with_default_denials, writable_roots,
 };
 
 /// Environment variables that carry harness credentials. `bash` never passes them on.
@@ -165,11 +166,28 @@ fn effective_policy(
     with_default_denials(&SandboxPolicy::workspace_write(root))
 }
 
-fn policy_error(err: SandboxError) -> ToolOutput {
-    ToolOutput::error(err.to_string())
+fn sandbox_failure(
+    backend: SandboxKind,
+    error: FailureKind,
+    reason: impl Into<String>,
+) -> ToolOutput {
+    ToolOutput {
+        sandbox: Some(Box::new(ToolSandbox::Failed { backend, error })),
+        ..ToolOutput::error(reason)
+    }
 }
 
-fn filesystem_denial(policy: &SandboxPolicy, path: &Path, reason: &str) -> ToolOutput {
+fn policy_error(err: SandboxError) -> ToolOutput {
+    let error = err.failure_kind();
+    let backend = if error == FailureKind::Unavailable {
+        SandboxKind::Unavailable
+    } else {
+        default_backend().kind()
+    };
+    sandbox_failure(backend, error, err.to_string())
+}
+
+fn filesystem_denial(policy: &SandboxPolicy, path: &Path, write: bool, reason: &str) -> ToolOutput {
     let evidence = DenialEvidence {
         backend: default_backend().kind(),
         mode: policy.mode,
@@ -178,7 +196,18 @@ fn filesystem_denial(policy: &SandboxPolicy, path: &Path, reason: &str) -> ToolO
         exit_code: None,
         stderr_excerpt: String::new(),
     };
-    ToolOutput::error(format!("{reason}\n[sandbox denial] {}", json!(evidence)))
+    ToolOutput {
+        sandbox: Some(Box::new(ToolSandbox::Denied {
+            policy: policy.clone(),
+            evidence,
+            access: Some(if write {
+                FileAccess::Write
+            } else {
+                FileAccess::Read
+            }),
+        })),
+        ..ToolOutput::error(reason)
+    }
 }
 
 fn resolve_for_tool(
@@ -197,6 +226,7 @@ fn resolve_for_tool(
         return Err(filesystem_denial(
             &policy,
             &target,
+            write,
             "sandbox policy is read-only",
         ));
     }
@@ -216,7 +246,12 @@ fn resolve_for_tool(
         .iter()
         .find_map(|root| resolve(root, target_str).ok())
         .ok_or_else(|| {
-            filesystem_denial(&policy, &target, "target is outside the permitted roots")
+            filesystem_denial(
+                &policy,
+                &target,
+                write,
+                "target is outside the permitted roots",
+            )
         })?;
 
     if !policy.denied_read_paths.is_empty() {
@@ -230,6 +265,7 @@ fn resolve_for_tool(
                 return Err(filesystem_denial(
                     &policy,
                     &path,
+                    write,
                     "target is denied by sandbox policy",
                 ));
             }
@@ -335,6 +371,123 @@ impl Tool for Edit {
     }
 }
 
+/// Run only the built-in file operation under a scoped exception.
+pub(crate) async fn run_file_once(
+    name: &str,
+    args: &Value,
+    workspace: &Path,
+    policy: &SandboxPolicy,
+    target: &Path,
+    exact_read: bool,
+) -> ToolOutput {
+    let result = async {
+        let payload = match name {
+            "read" => return confined_file(workspace, policy, target, None, exact_read).await,
+            "write" => arg(args, "content")?.to_owned(),
+            "edit" => {
+                let old = arg(args, "old")?;
+                let new = arg(args, "new")?;
+                if old.is_empty() {
+                    return Err(ToolOutput::error("`old` is empty"));
+                }
+                let text = confined_file(workspace, policy, target, None, false).await?;
+                let count = text.matches(old).count();
+                if count != 1 {
+                    return Err(ToolOutput::error(format!(
+                        "`old` occurs {count} times, it must be unique"
+                    )));
+                }
+                text.replacen(old, new, 1)
+            }
+            _ => return Err(ToolOutput::error("tool cannot use a file exception")),
+        };
+        confined_file(workspace, policy, target, Some(payload.as_bytes()), false).await?;
+        Ok(if name == "edit" {
+            "edited 1 occurrence".to_owned()
+        } else {
+            format!("wrote {} bytes", payload.len())
+        })
+    }
+    .await;
+    match result {
+        Ok(content) if name == "read" => ToolOutput::ok(content),
+        Ok(content) => with_path(ToolOutput::ok(content), target),
+        Err(out) => out,
+    }
+}
+
+async fn confined_file(
+    workspace: &Path,
+    policy: &SandboxPolicy,
+    target: &Path,
+    input: Option<&[u8]>,
+    exact_read: bool,
+) -> Result<String, ToolOutput> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let target = target
+        .to_str()
+        .ok_or_else(|| ToolOutput::error("target path must be UTF-8"))?;
+    let command = if input.is_some() {
+        r#"exec /bin/cat > "$1""#
+    } else {
+        r#"exec /bin/cat "$1""#
+    };
+    let args = [
+        "-c".to_owned(),
+        command.to_owned(),
+        "vf-file".to_owned(),
+        target.to_owned(),
+    ];
+    let program = Path::new("/bin/sh");
+    let backend = default_backend();
+    let prepared = if exact_read {
+        crate::sandbox::prepare_exact_read(
+            program,
+            &args,
+            workspace,
+            &CREDENTIAL_ENV,
+            policy,
+            Path::new(target),
+        )
+    } else {
+        backend.prepare(program, &args, workspace, &CREDENTIAL_ENV, policy)
+    };
+    let runner_failure =
+        |message: String| sandbox_failure(backend.kind(), FailureKind::RunnerCrashed, message);
+    let mut command = prepared
+        .and_then(|prepared| prepared.into_command())
+        .map_err(policy_error)?;
+    command.env_clear().env("PATH", "/usr/bin:/bin");
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|err| runner_failure(format!("start confined file tool: {err}")))?;
+    drop(command);
+    let stdin = child.stdin.take();
+    let send = async move {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            stdin.write_all(input).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    };
+    let (sent, output) = tokio::join!(send, child.wait_with_output());
+    let output =
+        output.map_err(|err| runner_failure(format!("wait for confined file tool: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if backend.kind() == SandboxKind::Seatbelt && stderr.starts_with("sandbox-exec:") {
+            return Err(runner_failure(stderr.into_owned()));
+        }
+        return Err(ToolOutput::error(stderr.into_owned()));
+    }
+    sent.map_err(|err| runner_failure(format!("send confined file tool input: {err}")))?;
+    String::from_utf8(output.stdout).map_err(|err| ToolOutput::error(err.to_string()))
+}
+
 struct BashTool {
     spec: ToolSpec,
     backend: Box<dyn SandboxBackend>,
@@ -391,13 +544,16 @@ impl Tool for BashTool {
                 .and_then(|prepared| prepared.into_command())
             {
                 Ok(cmd) => cmd,
-                Err(err) => return ToolOutput::error(err.to_string()),
+                Err(err) => return policy_error(err),
             };
             let child = match cmd.spawn() {
                 Ok(child) => child,
                 Err(err) if policy.mode != SandboxMode::DangerFullAccess => {
-                    let error = SandboxError::Unavailable(format!("start confined shell: {err}"));
-                    return ToolOutput::error(error.to_string());
+                    return sandbox_failure(
+                        self.backend.kind(),
+                        FailureKind::RunnerCrashed,
+                        format!("start confined shell: {err}"),
+                    );
                 }
                 Err(err) => return ToolOutput::error(format!("spawn: {err}")),
             };
@@ -432,25 +588,29 @@ impl Tool for BashTool {
                         && stderr.starts_with("sandbox-exec:")
                     {
                         let reason = stderr.lines().next().unwrap_or_default();
-                        return ToolOutput::error(
-                            SandboxError::Unavailable(reason.into()).to_string(),
-                        );
+                        return sandbox_failure(kind, FailureKind::RunnerCrashed, reason);
                     }
-                    if let Some(evidence) =
-                        DenialEvidence::classify(kind, policy.mode, exit_code, &stderr)
-                        && let Ok(json) = serde_json::to_string(&evidence)
-                    {
-                        text.push_str(&format!("\n[sandbox denial] {json}"));
-                    }
+                    let sandbox = DenialEvidence::classify(kind, policy.mode, exit_code, &stderr)
+                        .map(|evidence| ToolSandbox::Denied {
+                            policy,
+                            evidence,
+                            access: None,
+                        })
+                        .map(Box::new);
                     let code = exit_code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
                     text.push_str(&format!("\n[exit {code}]"));
                     ToolOutput {
                         content: text,
                         is_error: !output.status.success(),
                         file_path: None,
+                        sandbox,
                     }
                 }
-                Err(err) => ToolOutput::error(format!("wait: {err}")),
+                Err(err) => sandbox_failure(
+                    self.backend.kind(),
+                    FailureKind::RunnerCrashed,
+                    format!("wait: {err}"),
+                ),
             }
         })
     }

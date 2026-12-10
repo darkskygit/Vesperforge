@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 pub use vf_harness_proto::ext::{SandboxMode, SandboxPolicy};
@@ -46,6 +46,7 @@ pub struct SandboxedCommand {
     pub env_clear_keys: Vec<String>,
     pub pre_exec_policy: Option<SandboxPolicy>,
     temp_dir: Option<PathBuf>,
+    exact_read: Option<PathBuf>,
 }
 
 impl SandboxedCommand {
@@ -57,6 +58,7 @@ impl SandboxedCommand {
             env_clear_keys: env_clear_keys.iter().map(|key| (*key).to_owned()).collect(),
             pre_exec_policy: None,
             temp_dir: None,
+            exact_read: None,
         }
     }
 
@@ -77,7 +79,7 @@ impl SandboxedCommand {
         #[cfg(unix)]
         cmd.process_group(0);
         if let Some(policy) = self.pre_exec_policy {
-            linux::install(&mut cmd, &policy)?;
+            linux::install(&mut cmd, &policy, self.exact_read.as_deref())?;
         }
         Ok(cmd)
     }
@@ -94,6 +96,36 @@ pub trait SandboxBackend: Send + Sync {
         env_clear_keys: &[&str],
         policy: &SandboxPolicy,
     ) -> Result<SandboxedCommand, SandboxError>;
+}
+
+/// Confine a fixed read operation while allowing just one file inside a denied path.
+pub(crate) fn prepare_exact_read(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    credentials: &[&str],
+    policy: &SandboxPolicy,
+    target: &Path,
+) -> Result<SandboxedCommand, SandboxError> {
+    if !target.is_file() || target.canonicalize().ok().as_deref() != Some(target) {
+        return Err(SandboxError::PolicyInvalid(
+            "read exception must name a canonical file".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    return seatbelt::prepare(program, args, cwd, credentials, policy, Some(target));
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut command = default_backend().prepare(program, args, cwd, credentials, policy)?;
+        if command.pre_exec_policy.is_none() {
+            return Err(SandboxError::Unavailable(
+                "exact file reads require confinement".into(),
+            ));
+        }
+        command.exact_read = Some(target.to_owned());
+        Ok(command)
+    }
 }
 
 pub fn default_backend() -> Box<dyn SandboxBackend> {
@@ -262,7 +294,44 @@ pub(crate) fn resolve_existing_or_lexical(raw: &Path) -> Result<(PathBuf, PathBu
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Unavailable,
+    PolicyInvalid,
+    RunnerCrashed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolSandbox {
+    Denied {
+        policy: SandboxPolicy,
+        evidence: DenialEvidence,
+        access: Option<FileAccess>,
+    },
+    Failed {
+        backend: SandboxKind,
+        error: FailureKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileAccess {
+    Read,
+    Write,
+}
+
+impl SandboxError {
+    pub(crate) fn failure_kind(&self) -> FailureKind {
+        match self {
+            Self::Unavailable(_) => FailureKind::Unavailable,
+            Self::PolicyInvalid(_) => FailureKind::PolicyInvalid,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct DenialEvidence {
     pub backend: SandboxKind,
     pub mode: SandboxMode,

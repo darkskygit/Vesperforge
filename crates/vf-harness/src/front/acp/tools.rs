@@ -211,9 +211,10 @@ impl ClientTool {
                     }
                 }
                 let result = call("fs/read_text_file", params, Some(CLIENT_CALL_TIMEOUT)).await?;
-                let content = result.get("content").and_then(Value::as_str).ok_or_else(|| {
-                    ToolOutput::error("fs/read_text_file returned no content")
-                })?;
+                let content = result
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| ToolOutput::error("fs/read_text_file returned no content"))?;
                 Ok(ToolOutput::ok(content))
             }
             Op::Write => {
@@ -225,6 +226,7 @@ impl ClientTool {
                     content: format!("wrote {} bytes to {path}", content.len()),
                     is_error: false,
                     file_path: Some(path),
+                    sandbox: None,
                 })
             }
             Op::Terminal => {
@@ -270,6 +272,7 @@ impl ClientTool {
                     content: body,
                     is_error: code != Some(0),
                     file_path: None,
+                    sandbox: None,
                 })
             }
         }

@@ -618,7 +618,8 @@ async fn process_contract() {
         );
     }
     assert_eq!(
-        host.breaker()
+        host.breaker_for(workspace.path())
+            .unwrap()
             .health("repo.process", &approved.content_hash),
         Health::Quarantined
     );
@@ -626,7 +627,9 @@ async fn process_contract() {
     assert_eq!(snap.sections(), [("core".to_owned(), "Core".to_owned())]);
     assert!(tool.call(json!({}), &ctx).await.is_error);
 
-    host.breaker().reset("repo.process", &approved.content_hash);
+    host.breaker_for(workspace.path())
+        .unwrap()
+        .reset("repo.process", &approved.content_hash);
     let revised = format!("{WORKER}\n# New pinned contents\n");
     process_plugin(workspace.path(), &revised);
     let denied = tool.call(json!({}), &ctx).await;

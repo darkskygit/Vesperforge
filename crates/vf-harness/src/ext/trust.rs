@@ -82,6 +82,8 @@ struct Grant {
     workspace: PathBuf,
     plugin_id: String,
     content_hash: String,
+    #[serde(default)]
+    trusted_at: u64,
 }
 
 /// Trust lives in memory or in a host-owned JSON file shared by harness processes.
@@ -123,6 +125,26 @@ impl TrustStore {
         self.with_grant(workspace, plugin_id, hash, Ok)
     }
 
+    pub(crate) fn previous_version(
+        &self,
+        workspace: &Path,
+        plugin_id: &str,
+        current_hash: &str,
+    ) -> io::Result<Option<(String, u64)>> {
+        let workspace = workspace.canonicalize()?;
+        self.access(false, |grants| {
+            Ok(grants
+                .iter()
+                .rev()
+                .find(|grant| {
+                    grant.workspace == workspace
+                        && grant.plugin_id == plugin_id
+                        && grant.content_hash != current_hash
+                })
+                .map(|grant| (grant.content_hash.clone(), grant.trusted_at)))
+        })
+    }
+
     pub(crate) fn with_grant<T>(
         &self,
         workspace: &Path,
@@ -142,6 +164,16 @@ impl TrustStore {
 
     /// Authorize exactly this version. An older published snapshot keeps its own grant.
     pub fn grant(&self, workspace: &Path, plugin_id: &str, hash: &str) -> io::Result<()> {
+        self.grant_and_publish(workspace, plugin_id, hash, || ())
+    }
+
+    pub(crate) fn grant_and_publish(
+        &self,
+        workspace: &Path,
+        plugin_id: &str,
+        hash: &str,
+        publish: impl FnOnce(),
+    ) -> io::Result<()> {
         if hash.len() != 64
             || !hash
                 .bytes()
@@ -153,19 +185,27 @@ impl TrustStore {
             ));
         }
         let workspace = workspace.canonicalize()?;
-        self.access(true, |grants| {
-            grants.retain(|grant| {
-                grant.workspace != workspace
-                    || grant.plugin_id != plugin_id
-                    || grant.content_hash != hash
-            });
-            grants.push(Grant {
-                workspace,
-                plugin_id: plugin_id.to_owned(),
-                content_hash: hash.to_owned(),
-            });
-            Ok(())
-        })
+        self.access_committed(
+            true,
+            |grants| {
+                grants.retain(|grant| {
+                    grant.workspace != workspace
+                        || grant.plugin_id != plugin_id
+                        || grant.content_hash != hash
+                });
+                grants.push(Grant {
+                    workspace,
+                    plugin_id: plugin_id.to_owned(),
+                    content_hash: hash.to_owned(),
+                    trusted_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs(),
+                });
+                Ok(())
+            },
+            |()| publish(),
+        )
     }
 
     pub fn revoke(&self, workspace: &Path, plugin_id: &str) -> io::Result<()> {
@@ -181,9 +221,18 @@ impl TrustStore {
         write: bool,
         use_grants: impl FnOnce(&mut Vec<Grant>) -> io::Result<T>,
     ) -> io::Result<T> {
+        self.access_committed(write, use_grants, |result| result)
+    }
+
+    fn access_committed<T, U>(
+        &self,
+        write: bool,
+        use_grants: impl FnOnce(&mut Vec<Grant>) -> io::Result<T>,
+        publish: impl FnOnce(T) -> U,
+    ) -> io::Result<U> {
         let mut memory = self.grants.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(path) = &self.path else {
-            return use_grants(&mut memory);
+            return use_grants(&mut memory).map(publish);
         };
         let _lock = file_lock(path)?;
         let mut grants = match File::open(path) {
@@ -199,7 +248,7 @@ impl TrustStore {
             }
             atomic_write(path, &bytes)?;
         }
-        Ok(result)
+        Ok(publish(result))
     }
 }
 
@@ -217,9 +266,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
+        let parent_file = File::open(parent)?;
         fs::rename(&temp, path)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        // The rename is the commit point. A later sync error cannot undo publication.
+        let _ = parent_file.sync_all();
         Ok(())
     })();
     if result.is_err() {

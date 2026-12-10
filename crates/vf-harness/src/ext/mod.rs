@@ -11,7 +11,7 @@ pub mod trust;
 
 mod proc;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -44,6 +44,7 @@ pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
     pub file_path: Option<String>,
+    pub sandbox: Option<Box<crate::sandbox::ToolSandbox>>,
 }
 
 impl ToolOutput {
@@ -52,6 +53,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: false,
             file_path: None,
+            sandbox: None,
         }
     }
 
@@ -60,6 +62,7 @@ impl ToolOutput {
             content: content.into(),
             is_error: true,
             file_path: None,
+            sandbox: None,
         }
     }
 }
@@ -73,6 +76,7 @@ pub struct ToolCtx {
 /// A tool provider. Execution happens after the kernel froze the arguments and wrote `intent`.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> &ToolSpec;
+
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolCtx) -> BoxFuture<'a, ToolOutput>;
 }
 
@@ -165,6 +169,25 @@ pub struct RegistrySnapshot {
 }
 
 impl RegistrySnapshot {
+    pub(crate) fn policy_revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let plugins: Vec<_> = self
+            .plugins
+            .iter()
+            .map(|entry| {
+                let state = match entry.gate.enabled() {
+                    Ok(true) => "enabled",
+                    Ok(false) => "disabled",
+                    Err(_) => "unavailable",
+                };
+                (&entry.manifest.id, &entry.gate.hash, state)
+            })
+            .collect();
+        let payload = serde_json::json!([self.rev, plugins]);
+        format!("{:x}", Sha256::digest(payload.to_string().as_bytes()))
+    }
+
     /// The tool registered under `name` by the highest origin.
     pub fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.visible_items().rev().find_map(|c| match &c.item {
@@ -333,6 +356,7 @@ pub struct Registry {
     counter: AtomicU64,
     global: RwLock<Arc<Layer>>,
     overlays: RwLock<HashMap<SessionAddr, Arc<Layer>>>,
+    disabled_plugins: RwLock<HashMap<String, BTreeSet<String>>>,
 }
 
 impl Registry {
@@ -345,6 +369,7 @@ impl Registry {
                 plugins: BTreeMap::new(),
             })),
             overlays: RwLock::new(HashMap::new()),
+            disabled_plugins: RwLock::new(HashMap::new()),
         }
     }
 
@@ -367,10 +392,32 @@ impl Registry {
             .clone()
     }
 
+    pub(crate) fn remove_workspace_plugin(&self, workspace: &Path, plugin_id: &str) {
+        let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
+        if global
+            .plugins
+            .get(workspace)
+            .is_none_or(|plugins| !plugins.contains_key(plugin_id))
+        {
+            return;
+        }
+        let mut plugins = global.plugins.clone();
+        if let Some(layers) = plugins.get_mut(workspace) {
+            layers.remove(plugin_id);
+        }
+        let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
+        *global = Arc::new(Layer {
+            rev,
+            items: global.items.clone(),
+            plugins,
+        });
+    }
+
     fn compare_publish_plugin(
         &self,
         expected: u64,
         plugin: Arc<PublishedPlugin>,
+        authorize: impl FnOnce(&mut dyn FnMut()) -> Result<(), Diagnostic>,
     ) -> Result<u64, Diagnostic> {
         let mut global = self.global.write().unwrap_or_else(PoisonError::into_inner);
         if global.rev != expected {
@@ -411,11 +458,14 @@ impl Registry {
             .or_default()
             .insert(plugin_id.clone(), plugin);
         let rev = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        *global = Arc::new(Layer {
+        let mut next = Some(Arc::new(Layer {
             rev,
             items: global.items.clone(),
             plugins,
-        });
+        }));
+        authorize(&mut || {
+            *global = next.take().expect("plugin publication runs once");
+        })?;
         Ok(rev)
     }
 
@@ -467,6 +517,29 @@ impl Registry {
         Ok(rev)
     }
 
+    pub(crate) fn set_plugin_disabled(&self, addr: &SessionAddr, id: &str, disabled: bool) {
+        let mut by_session = self
+            .disabled_plugins
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if disabled {
+            by_session
+                .entry(addr.session.clone())
+                .or_default()
+                .insert(id.to_owned());
+        } else if let Some(plugins) = by_session.get_mut(&addr.session) {
+            plugins.remove(id);
+        }
+    }
+
+    pub(crate) fn plugin_disabled(&self, addr: &SessionAddr, id: &str) -> bool {
+        self.disabled_plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&addr.session)
+            .is_some_and(|plugins| plugins.contains(id))
+    }
+
     /// The global snapshot merged with the overlay of `addr`.
     pub fn pin(&self, addr: &SessionAddr) -> RegistrySnapshot {
         self.pin_inner(addr, None)
@@ -503,7 +576,16 @@ impl Registry {
             items: sorted(items),
             plugins: workspace
                 .and_then(|path| global.plugins.get(path))
-                .map(|plugins| plugins.values().cloned().collect())
+                .map(|plugins| {
+                    plugins
+                        .values()
+                        .filter(|plugin| {
+                            !self.plugin_disabled(addr, &plugin.manifest.id)
+                                && plugin.source_is_current()
+                        })
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -711,7 +793,9 @@ reason = "project restriction"
             assert_eq!(decide(json!({})).decision, ToolDecision::Deny);
         }
         assert_eq!(
-            host.breaker().health("example", &preview.content_hash),
+            host.breaker_for(workspace.path())
+                .unwrap()
+                .health("example", &preview.content_hash),
             Health::Quarantined
         );
         assert_eq!(decide(json!({})).decision, ToolDecision::AskHuman);
@@ -786,7 +870,9 @@ esac
         assert_eq!(verdict.decision, ToolDecision::Deny);
         assert!(verdict.reason.contains("frame limit"), "{}", verdict.reason);
         assert_eq!(
-            host.breaker().health("example", &preview.content_hash),
+            host.breaker_for(workspace.path())
+                .unwrap()
+                .health("example", &preview.content_hash),
             Health::Healthy {
                 consecutive_failures: 0
             }

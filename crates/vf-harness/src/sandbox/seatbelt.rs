@@ -18,11 +18,12 @@ pub fn quote_path(path: &Path) -> Result<String, SandboxError> {
 
 /// Builds the profile for a confined command. Full access needs no profile.
 pub fn profile(policy: &SandboxPolicy) -> Result<Option<String>, SandboxError> {
-    Ok(profile_and_temp_dir(policy)?.map(|(profile, _)| profile))
+    Ok(profile_and_temp_dir(policy, None)?.map(|(profile, _)| profile))
 }
 
 fn profile_and_temp_dir(
     policy: &SandboxPolicy,
+    exact_read: Option<&Path>,
 ) -> Result<Option<(String, Option<PathBuf>)>, SandboxError> {
     if unrestricted(policy)? {
         return Ok(None);
@@ -81,6 +82,12 @@ fn profile_and_temp_dir(
             quote_path(&path)?
         ));
     }
+    if let Some(path) = exact_read {
+        profile.push_str(&format!(
+            "(allow file-read-data file-read-metadata (literal {}))\n",
+            quote_path(path)?
+        ));
+    }
     for path in pinned {
         profile.push_str(&format!(
             "(deny file-write-unlink (literal {}))\n",
@@ -107,20 +114,32 @@ impl SandboxBackend for SeatbeltBackend {
         env_clear_keys: &[&str],
         policy: &SandboxPolicy,
     ) -> Result<SandboxedCommand, SandboxError> {
-        let absolute_program = checked_path(program)?;
-        let policy = with_default_denials(policy)?;
-        let mut command = SandboxedCommand::new(program, args, cwd, env_clear_keys);
-        if let Some((profile, temp_dir)) = profile_and_temp_dir(&policy)? {
-            let runner = Path::new("/usr/bin/sandbox-exec");
-            if !runner.is_file() {
-                return Err(SandboxError::Unavailable("sandbox-exec is missing".into()));
-            }
-            let mut wrapped = vec!["-p".into(), profile, "--".into(), absolute_program.into()];
-            wrapped.append(&mut command.args);
-            command.program = runner.to_owned();
-            command.args = wrapped;
-            command.temp_dir = temp_dir;
-        }
-        Ok(command)
+        prepare(program, args, cwd, env_clear_keys, policy, None)
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn prepare(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env_clear_keys: &[&str],
+    policy: &SandboxPolicy,
+    exact_read: Option<&Path>,
+) -> Result<SandboxedCommand, SandboxError> {
+    let absolute_program = checked_path(program)?;
+    let policy = with_default_denials(policy)?;
+    let mut command = SandboxedCommand::new(program, args, cwd, env_clear_keys);
+    if let Some((profile, temp_dir)) = profile_and_temp_dir(&policy, exact_read)? {
+        let runner = Path::new("/usr/bin/sandbox-exec");
+        if !runner.is_file() {
+            return Err(SandboxError::Unavailable("sandbox-exec is missing".into()));
+        }
+        let mut wrapped = vec!["-p".into(), profile, "--".into(), absolute_program.into()];
+        wrapped.append(&mut command.args);
+        command.program = runner.to_owned();
+        command.args = wrapped;
+        command.temp_dir = temp_dir;
+    }
+    Ok(command)
 }

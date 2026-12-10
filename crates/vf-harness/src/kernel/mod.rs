@@ -5,11 +5,13 @@
 //! `subscribe` and `snapshot`. It holds no transport handle: an approval is a durable pending
 //! state plus an `ApprovalRequested` event, and a `Resolve` command settles it.
 
+mod actions;
 pub mod blob;
 pub mod db;
 mod driver;
 pub mod lock;
 pub mod model;
+mod sandbox_action;
 pub mod secret;
 mod tree;
 
@@ -206,6 +208,8 @@ pub struct PathSnapshot {
     pub approvals: Vec<ApprovalView>,
     /// Steer entries of the latest run on this branch.
     pub steer: Vec<SteerView>,
+    /// Latest workspace plugin registrations for this branch.
+    pub plugins: Vec<Value>,
 }
 
 /// Database facts shown on the recovery page.
@@ -222,6 +226,9 @@ struct Inner {
     owner: String,
     _lock: ProcLock,
     registry: Arc<Registry>,
+    plugin_host: Arc<crate::ext::reload::PluginHost>,
+    plugin_reloads: Mutex<HashMap<(PathBuf, String), actions::PendingReload>>,
+    sandbox_offers: Mutex<HashMap<i64, sandbox_action::Offer>>,
     model: Arc<dyn Model>,
     bus: broadcast::Sender<Envelope>,
     live: Mutex<HashMap<i64, watch::Sender<bool>>>,
@@ -232,6 +239,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct SessionKernel {
     inner: Arc<Inner>,
+    sandbox_grants: bool,
 }
 
 pub(crate) struct ActiveRun {
@@ -435,6 +443,24 @@ impl SessionKernel {
     /// Opens the database, takes this process's instance lock and recovers runs of dead processes.
     pub fn start(cfg: KernelConfig) -> Result<Self, KernelError> {
         std::fs::create_dir_all(&cfg.data_dir)?;
+        let trust =
+            crate::ext::trust::TrustStore::json_file(cfg.data_dir.join("plugin-trust.json"))?;
+        let plugin_host = Arc::new(crate::ext::reload::PluginHost::new(
+            Arc::new(trust),
+            crate::sandbox::SandboxPolicy {
+                mode: crate::sandbox::SandboxMode::WorkspaceWrite,
+                ..crate::sandbox::SandboxPolicy::read_only()
+            },
+        ));
+        Self::start_with_plugin_host(cfg, plugin_host)
+    }
+
+    /// Opens the kernel with a host-owned plugin policy and trust store.
+    pub fn start_with_plugin_host(
+        cfg: KernelConfig,
+        plugin_host: Arc<crate::ext::reload::PluginHost>,
+    ) -> Result<Self, KernelError> {
+        std::fs::create_dir_all(&cfg.data_dir)?;
         let locks_dir = cfg.data_dir.join("locks");
         let owner = uuid::Uuid::new_v4().simple().to_string();
         let lock = ProcLock::acquire(&locks_dir, &owner)?;
@@ -442,12 +468,16 @@ impl SessionKernel {
         db::ensure_schema(&mut conn)?;
         let (bus, _) = broadcast::channel(1024);
         let kernel = Self {
+            sandbox_grants: true,
             inner: Arc::new(Inner {
                 db: Mutex::new(conn),
                 locks_dir,
                 owner,
                 _lock: lock,
                 registry: cfg.registry,
+                plugin_host,
+                plugin_reloads: Mutex::new(HashMap::new()),
+                sandbox_offers: Mutex::new(HashMap::new()),
                 model: cfg.model,
                 bus,
                 live: Mutex::new(HashMap::new()),
@@ -458,9 +488,21 @@ impl SessionKernel {
         Ok(kernel)
     }
 
+    /// Configure a host that can report denials but cannot settle sandbox grants.
+    pub fn without_sandbox_grants(mut self) -> Self {
+        self.sandbox_grants = false;
+        self
+    }
+
     /// Instance id of this process, the `owner` of every run it drives.
     pub fn owner(&self) -> &str {
         &self.inner.owner
+    }
+
+    /// Current registry revision for the host view of a branch.
+    pub fn view_revision(&self, addr: &SessionAddr) -> Result<u64, KernelError> {
+        let workspace = self.workspace(addr)?;
+        Ok(self.inner.registry.pin_for_workspace(addr, &workspace).rev)
     }
 
     /// Counts for the recovery page. Reading them proves the database answers.
@@ -540,6 +582,7 @@ impl SessionKernel {
             }
         })?;
         self.emit(envs);
+        self.refresh_plugins(&addr, &cwd).await?;
         Ok(addr)
     }
 
@@ -583,6 +626,7 @@ impl SessionKernel {
             self.record_config(tx, s.id, addr, b.head, mounted)
         })?;
         self.emit(envs);
+        self.refresh_plugins(addr, &self.workspace(addr)?).await?;
         Ok(())
     }
 
@@ -592,7 +636,7 @@ impl SessionKernel {
         let live = self
             .inner
             .registry
-            .pin(addr)
+            .pin_for_workspace(addr, &self.workspace(addr)?)
             .sections()
             .into_iter()
             .find_map(|(key, text)| (key == HOST_PROMPT_KEY).then_some(text));
@@ -762,6 +806,14 @@ impl SessionKernel {
             KernelCommand::Compact { .. } => Err(KernelError::Unsupported(
                 "compact is not available in this build".to_owned(),
             )),
+            KernelCommand::Action {
+                addr,
+                op,
+                instance,
+                action_id,
+                input,
+                ..
+            } if instance == "host" => self.host_action(&addr, &op, &action_id, &input).await,
             KernelCommand::Action { .. } => Err(KernelError::Unsupported(
                 "view actions are not available in this build".to_owned(),
             )),
@@ -1114,10 +1166,10 @@ impl SessionKernel {
         to: i64,
         expected_rev: u64,
     ) -> Result<Ack, KernelError> {
-        let (ack, envs, stopped) = self.write(|tx| {
+        let (ack, envs, stopped, fenced) = self.write(|tx| {
             let s = tree::session(tx, &addr.session)?;
             if let Some(env) = tree::logged(tx, s.id, &op.0)? {
-                return Ok((duplicate_ack(&env), Vec::new(), None));
+                return Ok((duplicate_ack(&env), Vec::new(), None, None));
             }
             tree::node(tx, &addr.session, to)?;
             let changed = tx.execute(
@@ -1130,6 +1182,7 @@ impl SessionKernel {
             let mut envs = vec![tree::log(tx, s.id, Some(op.0.as_str()), addr, None, branch_moved(addr, Some(to), expected_rev + 1))?];
             // A run that owned the old head gives up the branch so a new prompt can start at once.
             let mut stopped = None;
+            let mut fenced = None;
             if let Some(run) = active_run(tx, s.id, &addr.branch)?
                 && run.tail != Some(to)
             {
@@ -1137,13 +1190,17 @@ impl SessionKernel {
                     envs.extend(self.close_run(tx, addr, run.id, run.epoch, "interrupted", Some("forked"))?);
                     stopped = Some(run.id);
                 } else {
+                    fenced = Some(run.id);
                     tx.execute("UPDATE run SET status = 'fenced', updated_ms = ?1 WHERE id = ?2", params![db::now_ms(), run.id])?;
                     envs.push(tree::log(tx, s.id, None, addr, Some(run.id), run_state(addr, run.id, run.epoch, "fenced"))?);
                 }
             }
             let ack = Ack { seq: envs.first().and_then(|e| e.seq), node: Some(to), branch: Some(addr.branch.clone()), ..Ack::default() };
-            Ok((ack, envs, stopped))
+            Ok((ack, envs, stopped, fenced))
         })?;
+        if let Some(run_id) = fenced {
+            lock(&self.inner.sandbox_offers).retain(|_, offer| offer.run.run_id != run_id);
+        }
         self.emit(envs);
         if let Some(run_id) = stopped
             && let Some(cancel) = lock(&self.inner.live).get(&run_id)
@@ -1172,14 +1229,19 @@ impl SessionKernel {
             let mut last = start;
             let mut pending = backlog;
             loop {
-                for env in pending.drain(..) {
+                for mut env in pending.drain(..) {
                     let Some(seq) = env.seq else { continue };
                     if seq <= last {
                         continue;
                     }
                     last = seq;
-                    if env.addr == addr && tx.send(env).await.is_err() {
-                        return;
+                    if env.addr == addr {
+                        if let ServerEvent::NodeCommitted { node, .. } = &mut env.ev {
+                            kernel.clear_expired_grant(node);
+                        }
+                        if tx.send(env).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 let catch_up = match live.recv().await {
@@ -1214,7 +1276,7 @@ impl SessionKernel {
 
     /// Reads the committed state of one branch.
     pub fn snapshot(&self, addr: &SessionAddr) -> Result<PathSnapshot, KernelError> {
-        self.with_db(|conn| {
+        let mut snapshot = self.with_db(|conn| {
             let s = tree::session(conn, &addr.session)?;
             let b = tree::branch(conn, s.id, addr)?;
             let nodes = tree::path(conn, &addr.session, b.head)?;
@@ -1272,8 +1334,13 @@ impl SessionKernel {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer })
-        })
+            let plugins = actions::plugin_registrations(conn, s.id, &addr.branch)?;
+            Ok(PathSnapshot { addr: addr.clone(), head: b.head, rev: b.rev, nodes, run, approvals, steer, plugins })
+        })?;
+        for node in &mut snapshot.nodes {
+            self.clear_expired_grant(node);
+        }
+        Ok(snapshot)
     }
 
     /// Recovers runs whose owner process is gone: only owners whose `proc-<owner>.lock` this

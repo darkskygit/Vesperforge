@@ -15,6 +15,7 @@ use vf_harness_proto::tree::{ExecClass, ExecStatus, NodeKind, SessionAddr};
 use super::model::{
     Delta, ModelRequest, ModelTurn, ProjectionInput, ToolCallReq, live_images, project,
 };
+use super::sandbox_action::{self, Grant, Offer};
 use super::tree::{self, NewNode};
 use super::{
     KernelError, LIVE, SessionKernel, blob, branch_moved, db, fingerprint, lock, run_state,
@@ -111,7 +112,11 @@ async fn step_loop(
         if kernel.consume_steer(addr, start)? {
             return Ok(End::Fenced);
         }
-        let snap = kernel.inner.registry.pin(addr);
+        kernel.refresh_plugins(addr, &start.workspace).await?;
+        let snap = kernel
+            .inner
+            .registry
+            .pin_for_workspace(addr, &start.workspace);
         let req = kernel.build_request(addr, start, &snap)?;
         let draft = Mutex::new(Draft::default());
         let sink = |delta: Delta| kernel.on_delta(addr, start, &draft, delta);
@@ -195,8 +200,11 @@ async fn run_tool(
         );
     };
     let class = tool.spec().class;
-    // Argument rewriting hooks run before this point. From here the arguments are frozen.
+    let ctx = ToolCtx {
+        workspace: start.workspace.clone(),
+    };
     let args = call.args.clone();
+    let policy_revision = snap.policy_revision();
     let verdict = snap.decide(&GuardInput {
         principal: &principal,
         tool: &call.name,
@@ -294,11 +302,127 @@ async fn run_tool(
             )?;
         }
     }
-    let ctx = ToolCtx {
-        workspace: start.workspace.clone(),
+    let out = tool.call(args.clone(), &ctx).await;
+    if !kernel.sandbox_grants {
+        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+    }
+    let sandbox = out.sandbox.as_deref();
+    let Some(exception) = sandbox.and_then(|outcome| {
+        sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
+    }) else {
+        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
     };
-    let out = tool.call(args, &ctx).await;
-    kernel.commit_result(&addr, &start, call_node, &call, out, None)
+    if !kernel.current_run(&addr, &start)? {
+        return kernel.commit_result(&addr, &start, call_node, &call, out, None);
+    }
+    let grant = exception.grant(
+        &principal.label(),
+        call_node,
+        &args,
+        &start,
+        &policy_revision,
+    );
+    let (answer, response) = oneshot::channel();
+    lock(&kernel.inner.sandbox_offers).insert(
+        call_node,
+        Offer {
+            addr: addr.clone(),
+            run: start.clone(),
+            revision: policy_revision.clone(),
+            grant: grant.clone(),
+            answer,
+        },
+    );
+    let _slot = SandboxSlot {
+        kernel: &kernel,
+        call_node,
+    };
+    if kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, Some(&grant), false)? {
+        return Ok(true);
+    }
+    let allow = tokio::select! {
+        biased;
+        () = cancelled(&mut cancel) => return Ok(false),
+        response = response => response.unwrap_or(false),
+    };
+    if !kernel.current_run(&addr, &start)? {
+        return Ok(true);
+    }
+    kernel.doc_patch(
+        &addr,
+        "tool_live",
+        "core",
+        Some(call_node.to_string()),
+        sandbox_action::details(&out, None),
+    )?;
+    kernel.unpark(&addr, &start)?;
+    if !allow {
+        return Ok(false);
+    }
+
+    let current = kernel
+        .inner
+        .registry
+        .pin_for_workspace(&addr, &start.workspace);
+    let refreshed = sandbox.and_then(|outcome| {
+        sandbox_action::file_exception(outcome, &start.workspace, &call.name, &args)
+    });
+    let current_revision = current.policy_revision();
+    let valid = refreshed.filter(|updated| {
+        current_revision == policy_revision
+            && updated.target == exception.target
+            && updated.grant(
+                &principal.label(),
+                call_node,
+                &args,
+                &start,
+                &current_revision,
+            ) == grant
+    });
+    let guard = current.decide(&GuardInput {
+        principal: &principal,
+        tool: &call.name,
+        class,
+        args: &args,
+    });
+    let Some(valid) = valid.filter(|_| {
+        guard.decision == ToolDecision::Allow
+            || guard.decision == ToolDecision::AskHuman
+                && verdict.decision == ToolDecision::AskHuman
+    }) else {
+        return Ok(false);
+    };
+    if current.policy_revision() != current_revision {
+        return Ok(false);
+    }
+    if *cancel.borrow() || !kernel.start_sandbox_rerun(&addr, &start, call_node, &call.name)? {
+        return Ok(true);
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::builtin::tools::run_file_once(
+            &call.name,
+            &args,
+            &start.workspace,
+            &valid.policy,
+            &valid.target,
+            valid.exact_read,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| ToolOutput::error("confined file operation timed out"));
+    kernel.commit_sandbox_result(&addr, &start, call_node, &call, &out, None, true)
+}
+
+struct SandboxSlot<'a> {
+    kernel: &'a SessionKernel,
+    call_node: i64,
+}
+
+impl Drop for SandboxSlot<'_> {
+    fn drop(&mut self) {
+        lock(&self.kernel.inner.sandbox_offers).remove(&self.call_node);
+    }
 }
 
 fn run_tail(tx: &Transaction<'_>, run_id: i64) -> Result<(Option<i64>, bool), KernelError> {
@@ -769,6 +893,13 @@ impl SessionKernel {
     }
 
     fn unpark(&self, addr: &SessionAddr, start: &RunStart) -> Result<(), KernelError> {
+        let offers = lock(&self.inner.sandbox_offers);
+        if offers
+            .values()
+            .any(|offer| offer.run.run_id == start.run_id)
+        {
+            return Ok(());
+        }
         let envs = self.write(|tx| {
             let resumed = tx.execute(
                 "UPDATE run SET status = 'running' WHERE id = ?1 AND status = 'parked'
@@ -787,8 +918,64 @@ impl SessionKernel {
             }
             Ok(Vec::new())
         })?;
+        drop(offers);
         self.emit(envs);
         Ok(())
+    }
+
+    fn start_sandbox_rerun(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        call: i64,
+        tool: &str,
+    ) -> Result<bool, KernelError> {
+        let envs = self.write(|tx| {
+            let sql = format!(
+                "UPDATE exec SET state = 'intent'
+                 WHERE call_node_id = ?1 AND state = 'failed' AND run_id = ?2
+                 AND EXISTS (SELECT 1 FROM run WHERE id = ?2 AND epoch = ?3 AND {})",
+                super::ACTIVE,
+            );
+            if tx.execute(&sql, params![call, start.run_id, start.epoch])? != 1 {
+                return Ok(Vec::new());
+            }
+            Ok(vec![tree::log(
+                tx,
+                start.session_id,
+                None,
+                addr,
+                Some(start.run_id),
+                tool_event(addr, start, call, tool, ExecStatus::Intent),
+            )?])
+        })?;
+        let started = !envs.is_empty();
+        self.emit(envs);
+        Ok(started)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_sandbox_result(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        call_node: i64,
+        call: &ToolCallReq,
+        out: &ToolOutput,
+        grant: Option<&Grant>,
+        allowed: bool,
+    ) -> Result<bool, KernelError> {
+        let details = sandbox_action::result_details(out, grant, &call.name, &call.args, allowed);
+        self.commit_tool_output(
+            addr,
+            start,
+            call_node,
+            call,
+            out,
+            None,
+            details,
+            grant.is_some(),
+        )
     }
 
     /// Commits a tool result after the run tail. A result whose run was fenced still lands in the
@@ -802,6 +989,22 @@ impl SessionKernel {
         out: ToolOutput,
         state: Option<ExecStatus>,
     ) -> Result<bool, KernelError> {
+        let details = sandbox_action::result_details(&out, None, &call.name, &call.args, false);
+        self.commit_tool_output(addr, start, call_node, call, &out, state, details, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_tool_output(
+        &self,
+        addr: &SessionAddr,
+        start: &RunStart,
+        call_node: i64,
+        call: &ToolCallReq,
+        out: &ToolOutput,
+        state: Option<ExecStatus>,
+        details: Value,
+        awaiting_grant: bool,
+    ) -> Result<bool, KernelError> {
         let state = state.unwrap_or(if out.is_error {
             ExecStatus::Failed
         } else {
@@ -809,13 +1012,17 @@ impl SessionKernel {
         });
         let (fenced, envs) = self.write(|tx| {
             let mut envs = Vec::new();
+            let mut meta = json!({ "tool": call.name, "is_error": out.is_error });
+            if details.as_object().is_some_and(|fields| !fields.is_empty()) {
+                meta["ui_details"] = details;
+            }
             let node = (
                 NodeKind::ToolResult,
                 None,
                 Some(call_node),
                 Some(call.call_id.clone()),
                 out.content.clone(),
-                Some(json!({ "tool": call.name, "is_error": out.is_error })),
+                Some(meta),
             );
             let (_, fenced) = append_chain(tx, addr, start, vec![node], &[], &mut envs)?;
             let sql = format!(
@@ -824,6 +1031,18 @@ impl SessionKernel {
             );
             tx.execute(&sql, params![state.as_str(), out.file_path, call_node])?;
             envs.push(tree::log(tx, start.session_id, None, addr, Some(start.run_id), tool_event(addr, start, call_node, &call.name, state))?);
+            if awaiting_grant && !fenced {
+                let parked = tx.execute(
+                    "UPDATE run SET status = 'parked' WHERE id = ?1 AND status = 'running'",
+                    [start.run_id],
+                )?;
+                if parked == 1 {
+                    envs.push(tree::log(
+                        tx, start.session_id, None, addr, Some(start.run_id),
+                        run_state(addr, start.run_id, start.epoch, "parked"),
+                    )?);
+                }
+            }
             Ok((fenced, envs))
         })?;
         self.emit(envs);

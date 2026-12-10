@@ -352,7 +352,11 @@ mod native {
         add_rule(ruleset, path, &parent, access)
     }
 
-    fn build_ruleset(policy: &SandboxPolicy, roots: &[PathBuf]) -> Result<OwnedFd, SandboxError> {
+    fn build_ruleset(
+        policy: &SandboxPolicy,
+        roots: &[PathBuf],
+        exact_read: Option<&Path>,
+    ) -> Result<OwnedFd, SandboxError> {
         let denied = read_exclusions(policy, roots)?;
         let abi = probe_landlock_abi()?;
         // Earlier versions cannot stop truncation of files outside writable roots.
@@ -385,6 +389,9 @@ mod native {
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd as c_int) };
 
         allow_read(&ruleset, Path::new("/"), true, &denied)?;
+        if let Some(path) = exact_read {
+            add_required_rule(&ruleset, path, READ_FILE)?;
+        }
         let null = canonical_path(Path::new("/dev/null"))?;
         add_required_rule(&ruleset, &null, WRITE_FILE | TRUNCATE)?;
         if policy.mode == SandboxMode::WorkspaceWrite {
@@ -396,12 +403,16 @@ mod native {
         Ok(ruleset)
     }
 
-    pub(crate) fn install(cmd: &mut Command, policy: &SandboxPolicy) -> Result<(), SandboxError> {
+    pub(crate) fn install(
+        cmd: &mut Command,
+        policy: &SandboxPolicy,
+        exact_read: Option<&Path>,
+    ) -> Result<(), SandboxError> {
         let mut roots = writable_roots(policy)?;
         if policy.mode != SandboxMode::WorkspaceWrite {
             roots.clear();
         }
-        let ruleset = build_ruleset(policy, &roots)?;
+        let ruleset = build_ruleset(policy, &roots, exact_read)?;
         if let Some(root) = roots.first().filter(|_| policy.workspace_root.is_some()) {
             cmd.env("TMPDIR", root);
         }
@@ -493,6 +504,10 @@ pub fn probe_landlock_abi() -> Result<u32, SandboxError> {
     target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-pub(super) fn install(_cmd: &mut Command, _policy: &SandboxPolicy) -> Result<(), SandboxError> {
+pub(super) fn install(
+    _cmd: &mut Command,
+    _policy: &SandboxPolicy,
+    _exact_read: Option<&std::path::Path>,
+) -> Result<(), SandboxError> {
     probe_landlock_abi().map(|_| ())
 }

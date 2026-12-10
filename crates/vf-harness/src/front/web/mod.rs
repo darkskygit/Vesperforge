@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use serde_json::json;
-use vf_harness_proto::events::KernelCommand;
+use vf_harness_proto::events::{ActionResponse, KernelCommand};
 use vf_harness_proto::tree::SessionAddr;
 
 use crate::kernel::{Cursor, HostInjection, KernelError, SessionKernel};
@@ -114,6 +114,31 @@ async fn open_session(State(state): State<AppState>, Json(body): Json<OpenBody>)
 }
 
 async fn command(State(state): State<AppState>, Json(cmd): Json<KernelCommand>) -> Response {
+    if let KernelCommand::Action {
+        addr,
+        op,
+        view_revision,
+        ..
+    } = &cmd
+    {
+        let addr = addr.clone();
+        let op_id = op.0.clone();
+        let reported_revision = *view_revision;
+        let response = match state.kernel.dispatch(cmd).await {
+            Ok(_) => ActionResponse::Accepted {
+                op_id,
+                rev: state
+                    .kernel
+                    .view_revision(&addr)
+                    .unwrap_or(reported_revision),
+            },
+            Err(err) => ActionResponse::Rejected {
+                code: err.code().to_owned(),
+                message: err.to_string(),
+            },
+        };
+        return Json(response).into_response();
+    }
     match state.kernel.dispatch(cmd).await {
         Ok(ack) => Json(ack).into_response(),
         Err(err) => error(err),
@@ -124,7 +149,11 @@ async fn snapshot(
     State(state): State<AppState>,
     Path((session, branch)): Path<(String, String)>,
 ) -> Response {
-    match state.kernel.snapshot(&SessionAddr { session, branch }) {
+    let addr = SessionAddr { session, branch };
+    if let Err(err) = state.kernel.refresh_workspace_plugins(&addr).await {
+        return error(err);
+    }
+    match state.kernel.snapshot(&addr) {
         Ok(snap) => Json(snap).into_response(),
         Err(err) => error(err),
     }

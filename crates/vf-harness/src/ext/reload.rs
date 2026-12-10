@@ -1,9 +1,10 @@
 //! Validate and publish complete plugin candidates against one registry revision.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -23,7 +24,7 @@ use super::{Contribution, Item, Registry, RegistrySnapshot};
 /// Host-owned trust, health and sandbox policy for plugins.
 pub struct PluginHost {
     trust: Arc<TrustStore>,
-    breaker: Arc<CircuitBreaker>,
+    breakers: Mutex<HashMap<PathBuf, Arc<CircuitBreaker>>>,
     policy: SandboxPolicy,
     timeout: Duration,
 }
@@ -32,7 +33,7 @@ impl PluginHost {
     pub fn new(trust: Arc<TrustStore>, policy: SandboxPolicy) -> Self {
         Self {
             trust,
-            breaker: Arc::new(CircuitBreaker::default()),
+            breakers: Mutex::new(HashMap::new()),
             policy,
             timeout: Duration::from_secs(2),
         }
@@ -43,9 +44,43 @@ impl PluginHost {
         self
     }
 
-    pub fn breaker(&self) -> &CircuitBreaker {
-        &self.breaker
+    pub(crate) fn trusted(&self, workspace: &Path, id: &str, hash: &str) -> io::Result<bool> {
+        self.trust.is_trusted(workspace, id, hash)
     }
+
+    pub(crate) fn previous_version(
+        &self,
+        workspace: &Path,
+        id: &str,
+        hash: &str,
+    ) -> io::Result<Option<(String, u64)>> {
+        self.trust.previous_version(workspace, id, hash)
+    }
+
+    pub(crate) fn policy(&self) -> &SandboxPolicy {
+        &self.policy
+    }
+
+    pub fn breaker_for(&self, workspace: &Path) -> io::Result<Arc<CircuitBreaker>> {
+        let workspace = workspace.canonicalize()?;
+        Ok(self
+            .breakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(workspace)
+            .or_default()
+            .clone())
+    }
+}
+
+pub(crate) enum ReloadAuthorization<'a> {
+    Stored,
+    Workspace,
+    Confirmed {
+        id: &'a str,
+        hash: &'a str,
+        cancelled: tokio::sync::watch::Receiver<bool>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -111,6 +146,8 @@ pub(crate) struct PluginGate {
     pub plugin_id: String,
     pub hash: String,
     directory: PathBuf,
+    staging_trust: AtomicBool,
+    requires_trust: bool,
     trust: Arc<TrustStore>,
     breaker: Arc<CircuitBreaker>,
 }
@@ -124,14 +161,19 @@ impl PluginGate {
         if self.health() == Health::Quarantined {
             return Ok(false);
         }
+        if !self.requires_trust || self.staging_trust.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         self.trust
             .is_trusted(&self.workspace, &self.plugin_id, &self.hash)
     }
 
     fn trusted(&self) -> bool {
-        self.trust
-            .is_trusted(&self.workspace, &self.plugin_id, &self.hash)
-            .unwrap_or(false)
+        !self.requires_trust
+            || self
+                .trust
+                .is_trusted(&self.workspace, &self.plugin_id, &self.hash)
+                .unwrap_or(false)
     }
 
     fn health(&self) -> Health {
@@ -169,7 +211,11 @@ impl PluginGate {
             let launch = self
                 .trust
                 .with_grant(&self.workspace, &self.plugin_id, &self.hash, |trusted| {
-                    Ok((trusted && self.health() != Health::Quarantined).then(|| command.spawn()))
+                    let staged = self.staging_trust.load(Ordering::Acquire);
+                    Ok(
+                        ((trusted || staged) && self.health() != Health::Quarantined)
+                            .then(|| command.spawn()),
+                    )
                 })
                 .map_err(|err| RpcFailure::Unavailable(err.to_string()))?;
             match launch.ok_or(RpcFailure::Inactive)? {
@@ -203,6 +249,14 @@ pub(crate) struct PublishedPlugin {
 }
 
 impl PublishedPlugin {
+    pub(crate) fn source_is_current(&self) -> bool {
+        !matches!(
+            self.manifest.runner,
+            PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
+        ) || PluginContent::read(&self.gate.workspace, &self.gate.directory)
+            .is_ok_and(|source| source.hash == self.gate.hash)
+    }
+
     fn doc(&self) -> PluginDoc {
         PluginDoc {
             manifest: self.manifest.clone(),
@@ -221,6 +275,17 @@ impl Registry {
         workspace: &Path,
         directory: &Path,
     ) -> Result<Reloaded, ReloadRollback> {
+        self.reload_candidate(host, workspace, directory, ReloadAuthorization::Stored)
+            .await
+    }
+
+    pub(crate) async fn reload_candidate(
+        &self,
+        host: &PluginHost,
+        workspace: &Path,
+        directory: &Path,
+        authorization: ReloadAuthorization<'_>,
+    ) -> Result<Reloaded, ReloadRollback> {
         let base = self.global_layer();
         let rollback = |stage, diagnostic| ReloadRollback {
             stage,
@@ -229,15 +294,32 @@ impl Registry {
         };
         let content = PluginContent::read(workspace, directory)
             .map_err(|diagnostic| rollback(ReloadStage::StaticValidation, diagnostic))?;
-        let (candidate, process) = tokio::time::timeout(host.timeout * 3, prepare(host, content))
-            .await
-            .map_err(|_| {
-                rollback(
-                    ReloadStage::Handshake,
-                    Diagnostic::new("", "plugin handshake exceeded its budget"),
-                )
-            })?
-            .map_err(|diagnostic| rollback(ReloadStage::Handshake, diagnostic))?;
+        let confirmed = matches!(authorization, ReloadAuthorization::Confirmed { .. });
+        if let ReloadAuthorization::Confirmed { id, hash, .. } = &authorization
+            && (content.validated.manifest.id != *id || content.hash != *hash)
+        {
+            return Err(rollback(
+                ReloadStage::StaticValidation,
+                Diagnostic::new("", "plugin contents changed before approval"),
+            ));
+        }
+        let (candidate, process) = tokio::time::timeout(
+            host.timeout * 3,
+            prepare(
+                host,
+                content,
+                confirmed,
+                matches!(authorization, ReloadAuthorization::Workspace),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            rollback(
+                ReloadStage::Handshake,
+                Diagnostic::new("", "plugin handshake exceeded its budget"),
+            )
+        })?
+        .map_err(|diagnostic| rollback(ReloadStage::Handshake, diagnostic))?;
         tokio::time::timeout(host.timeout * 3, self_test(&candidate, process.as_deref()))
             .await
             .map_err(|_| {
@@ -250,25 +332,61 @@ impl Registry {
         let gate = candidate.gate.clone();
         gate.check_source()
             .map_err(|err| rollback(ReloadStage::Publication, Diagnostic::new("", err)))?;
-        // Hold the grant across the single publication operation so revocation cannot interleave.
-        let revision = gate
-            .trust
-            .with_grant(&gate.workspace, &gate.plugin_id, &gate.hash, |trusted| {
-                Ok(if trusted && gate.health() != Health::Quarantined {
-                    self.compare_publish_plugin(base.rev, Arc::new(candidate))
+        gate.staging_trust.store(false, Ordering::Release);
+        let revision = self
+            .compare_publish_plugin(base.rev, Arc::new(candidate), |publish| {
+                if gate.health() == Health::Quarantined {
+                    return Err(Diagnostic::new("/capabilities", "plugin is quarantined"));
+                }
+                if !gate.requires_trust {
+                    publish();
+                    return Ok(());
+                }
+                let result = if let ReloadAuthorization::Confirmed { cancelled, .. } =
+                    &authorization
+                {
+                    let cancellation = cancelled.borrow();
+                    if *cancellation {
+                        return Err(Diagnostic::new("", "plugin reload cancelled"));
+                    }
+                    gate.trust.grant_and_publish(
+                        &gate.workspace,
+                        &gate.plugin_id,
+                        &gate.hash,
+                        publish,
+                    )
                 } else {
-                    Err(Diagnostic::new(
-                        "/capabilities",
-                        "plugin grant or health check failed",
-                    ))
-                })
+                    gate.trust
+                        .with_grant(&gate.workspace, &gate.plugin_id, &gate.hash, |trusted| {
+                            if trusted {
+                                publish();
+                                Ok(())
+                            } else {
+                                Err(io::Error::other("plugin trust was revoked"))
+                            }
+                        })
+                };
+                result.map_err(|err| Diagnostic::new("/capabilities", err))
             })
-            .map_err(|err| rollback(ReloadStage::Publication, Diagnostic::new("", err)))?
             .map_err(|diagnostic| rollback(ReloadStage::Publication, diagnostic))?;
         Ok(Reloaded {
             revision,
             content_hash: gate.hash.clone(),
         })
+    }
+
+    pub(crate) fn plugin_directory(&self, workspace: &Path, plugin_id: &str) -> Option<PathBuf> {
+        let path = workspace.canonicalize().ok()?;
+        let layer = self.global_layer();
+        Some(
+            layer
+                .plugins
+                .get(&path)?
+                .get(plugin_id)?
+                .gate
+                .directory
+                .clone(),
+        )
     }
 
     pub fn plugin_doc(&self, workspace: &Path, plugin_id: &str) -> Option<PluginDoc> {
@@ -313,15 +431,26 @@ impl RegistrySnapshot {
 async fn prepare(
     host: &PluginHost,
     content: PluginContent,
+    staging_trust: bool,
+    allow_declarative: bool,
 ) -> Result<(PublishedPlugin, Option<Arc<Process>>), Diagnostic> {
     let manifest = content.validated.manifest;
+    let breaker = host
+        .breaker_for(&content.workspace)
+        .map_err(|err| Diagnostic::new("", err))?;
     let gate = Arc::new(PluginGate {
         workspace: content.workspace,
         plugin_id: manifest.id.clone(),
         hash: content.hash,
         directory: content.directory,
+        staging_trust: AtomicBool::new(staging_trust),
+        requires_trust: !allow_declarative
+            || matches!(
+                manifest.runner,
+                PluginRunner::Command { .. } | PluginRunner::JsWorker { .. }
+            ),
         trust: host.trust.clone(),
-        breaker: host.breaker.clone(),
+        breaker,
     });
     if matches!(manifest.runner, PluginRunner::JsWorker { .. }) {
         return Err(Diagnostic::new(

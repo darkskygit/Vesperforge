@@ -165,6 +165,17 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
         .filter(|n| n.kind == NodeKind::Override)
         .filter_map(|n| n.meta.as_ref()?.get("target")?.as_i64().map(|t| (t, n)))
         .collect();
+    let latest_results: HashMap<i64, i64> = input
+        .path
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                NodeKind::ToolResult | NodeKind::SkippedToolResult
+            )
+        })
+        .filter_map(|node| Some((node.call_node_id?, node.id)))
+        .collect();
     let live_start = compaction_start(input.path);
     let mut open_gen: Option<i64> = None;
     for (index, node) in input.path.iter().enumerate() {
@@ -218,6 +229,12 @@ pub fn project(input: &ProjectionInput<'_>) -> Vec<Message> {
             }
             NodeKind::ToolResult | NodeKind::SkippedToolResult => {
                 open_gen = None;
+                if node
+                    .call_node_id
+                    .is_some_and(|call| latest_results.get(&call) != Some(&node.id))
+                {
+                    continue;
+                }
                 let shown = overrides.get(&node.id).copied().unwrap_or(node);
                 out.push(Message::ToolResult {
                     call_id: node.call_id.clone().unwrap_or_default(),

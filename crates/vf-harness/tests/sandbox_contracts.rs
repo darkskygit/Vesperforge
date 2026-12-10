@@ -192,7 +192,7 @@ fn permission_diagnostics_produce_advisory_denial_evidence() {
 
 #[tokio::test]
 async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use vf_harness::builtin::tools::core_tools_with_sandbox_policy;
     use vf_harness::ext::ToolCtx;
 
@@ -237,14 +237,12 @@ async fn built_in_file_tools_follow_read_only_and_read_exclusions() {
             let out = tool.call(kwargs.clone(), &ctx).await;
             assert_eq!(out.is_error, denied, "{name} {target}: {}", out.content);
             if denied {
-                let serialized = out
-                    .content
-                    .lines()
-                    .last()
-                    .unwrap()
-                    .strip_prefix("[sandbox denial] ")
-                    .unwrap();
-                let evidence: Value = serde_json::from_str(serialized).unwrap();
+                let Some(vf_harness::sandbox::ToolSandbox::Denied { evidence, .. }) =
+                    out.sandbox.as_deref()
+                else {
+                    panic!("missing denial evidence: {}", out.content);
+                };
+                let evidence = serde_json::to_value(evidence).unwrap();
                 assert_eq!(evidence["target_hint"], root.join(target).to_str().unwrap());
                 assert_eq!(evidence["denied_op"], "filesystem");
             }
@@ -318,13 +316,12 @@ mod native {
 
     fn assert_denial(out: &ToolOutput, op: &str) -> Value {
         assert!(out.is_error, "{}", out.content);
-        let line = out
-            .content
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix("[sandbox denial] "))
-            .unwrap_or_else(|| panic!("missing denial evidence: {}", out.content));
-        let evidence: Value = serde_json::from_str(line).unwrap();
+        let Some(vf_harness::sandbox::ToolSandbox::Denied { evidence, .. }) =
+            out.sandbox.as_deref()
+        else {
+            panic!("missing denial evidence: {}", out.content);
+        };
+        let evidence = serde_json::to_value(evidence).unwrap();
         assert_eq!(evidence["denied_op"], op, "{}", out.content);
         evidence
     }

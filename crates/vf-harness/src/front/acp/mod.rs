@@ -43,7 +43,7 @@ where
     let (peer, frames) = transport::channel();
     let output = tokio::spawn(transport::write_frames(frames, writer));
     let conn = Arc::new(Conn {
-        kernel,
+        kernel: kernel.without_sandbox_grants(),
         peer: peer.clone(),
         client: Mutex::new(ClientCaps::default()),
         sessions: Mutex::new(HashMap::new()),
