@@ -748,7 +748,7 @@ const ANIMA_BASE_M5MAX_SCALING = {
 
 const QWEN4_M5PRO_SCALING = {
   stops: STOPS_M5MAX_QWEN4,
-  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge (0.0.26 with 0.0.24 retained on the two per-cell labeled points) and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge 0.0.26 and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
+  note: "Measured on 64 GB Apple M5 Pro with 0.0 MiB host swap growth. SafeTensors rows run a 4-bit quantized checkpoint with a speculative head on Vesperforge (0.0.27 with 0.0.24 retained on the two per-cell labeled points) and oMLX 0.8.6rc1 (default and Lightning). GGUF rows run the three-shard Q4_K_M checkpoint (without a speculative head) on Vesperforge 0.0.27 and llama.cpp b13132 (-kvu unified KV). On a GGUF checkpoint with a native speculative head (Unsloth UD-Q4_K_XL), Vesperforge reaches 68.0 tok/s at one 256K session (41.8 GiB) and 73.7 tok/s across four 128K sessions (47.9 GiB vs 0.9 tok/s on llama.cpp). Both oMLX and oMLX Lightning hit the 52 GiB host memory guard at four 128K sessions. 256K was measured on one session only.",
   1: {
     vf: [
       { ctx: "8K", prefill: 2335.5, decode: 92.8, memory: 34.9, tg_active: 93.2, e2e: 5.6, ttft_min: 4.3, ttft_max: 4.3 },
@@ -1286,7 +1286,7 @@ export const machines = [
           omlx_spec: "SafeTensors",
           llama: "GGUF",
         },
-        seriesVersion: { vf: "0.0.26", vf_gguf: "0.0.26" },
+        seriesVersion: { vf: "0.0.27", vf_gguf: "0.0.27" },
         scaling: QWEN4_M5PRO_SCALING,
         runs: headlineRuns(QWEN4_M5PRO_SCALING),
       },
@@ -1304,7 +1304,7 @@ export const machines = [
           omlx: "SafeTensors",
           llama: "GGUF",
         },
-        seriesVersion: { vf: "0.0.26", vf_gguf: "0.0.20" },
+        seriesVersion: { vf: "0.0.27", vf_gguf: "0.0.20" },
         scaling: Q27_M5PRO_SCALING,
         runs: headlineRuns(Q27_M5PRO_SCALING),
       },
