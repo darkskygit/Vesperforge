@@ -152,7 +152,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | Context | W | Engine | TTFT min (s) | TTFT max (s) | Batch E2E (s) | Steady Decode (TG_active) | TG_union | Peak Memory (GiB) |
 | --- | --: | --- | --: | --: | --: | --: | --: | --: |
 | 8K | 1 | Vesperforge (SafeTensors) | 0.8 | 0.8 | 1.2 | 295.7 | 293.6 | 35.1 |
-| 8K | 1 | Vesperforge (GGUF) | 1.0 | 1.0 | 2.4 | n/a | 89.2 | 34.7 |
+| 8K | 1 | Vesperforge (GGUF) | 0.9 | 0.9 | 2.1 | 105.6 | 105.2 | 35.8 |
 | 8K | 1 | oMLX | 0.9 | 0.9 | 1.6 | 181.8 | 181.8 | 36.2 |
 | 8K | 1 | oMLX Lightning | 0.9 | 0.9 | 2.3 | 93.8 | 93.8 | 37.2 |
 | 8K | 1 | inferd exact | 1.3 | 1.3 | 1.7 | n/a | 337.8 | 186.7 |
@@ -162,7 +162,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | 64K | 1 | Vesperforge (SafeTensors) | 6.7 | 6.7 | 7.3 | 224.2 | 220.1 | 38.1 |
 | 64K | 1 | oMLX | 6.8 | 6.8 | 7.6 | 161.2 | 161.2 | 38.2 |
 | 128K | 1 | Vesperforge (SafeTensors) | 13.9 | 13.9 | 14.5 | 220.2 | 211.8 | 44.0 |
-| 128K | 1 | Vesperforge (GGUF) | 16.6 | 16.6 | 18.1 | n/a | 81.6 | 44.9 |
+| 128K | 1 | Vesperforge (GGUF) | 15.1 | 15.1 | 16.4 | 100.6 | 99.0 | 45.1 |
 | 128K | 1 | oMLX | 13.8 | 13.8 | 14.7 | 141.1 | 141.1 | 40.5 |
 | 128K | 1 | oMLX Lightning | 14.4 | 14.4 | 15.7 | 98.5 | 98.5 | 41.7 |
 | 128K | 1 | inferd exact | 22.8 | 22.8 | 23.6 | n/a | 159.4 | 186.7 |
@@ -173,14 +173,14 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | 512K | 1 | oMLX | 64.6 | 64.6 | 65.7 | 112.0 | 112.0 | 58.6 |
 | 512K | 1 | oMLX Lightning | 68.0 | 68.0 | 69.7 | 75.7 | 75.7 | 55.4 |
 | 1M | 1 | Vesperforge (SafeTensors) | 150.0 | 150.0 | 150.5 | 248.7 | 235.3 | 64.1 |
-| 1M | 1 | Vesperforge (GGUF) | 158.4 | 158.4 | 159.8 | 92.9 | 91.2 | 63.0 |
+| 1M | 1 | Vesperforge (GGUF) | 159.4 | 159.4 | 160.8 | 92.5 | 90.8 | 63.6 |
 | 1M | 1 | oMLX | 159.4 | 159.4 | 160.8 | 90.5 | 90.5 | 96.4 |
 | 1M | 1 | oMLX Lightning | 169.2 | 169.2 | 171.3 | 61.3 | 61.3 | 84.0 |
 | 1M | 1 | inferd exact | 471.0 | 471.0 | 472.1 | n/a | 114.6 | 187.2 |
 | 1M | 1 | inferd fast | 469.6 | 469.6 | 470.7 | n/a | 114.8 | 181.7 |
 | 1M | 1 | llama.cpp (GGUF) | 650.1 | 650.1 | 653.9 | n/a | 33.4 | 57.5 |
 | 8K | 4 | Vesperforge (SafeTensors) | 3.3 | 3.3 | 4.7 | 356.1 | 353.0 | 37.2 |
-| 8K | 4 | Vesperforge (GGUF) | 4.0 | 4.0 | 6.4 | n/a | 207.9 | 37.3 |
+| 8K | 4 | Vesperforge (GGUF) | 3.6 | 3.6 | 5.6 | 247.0 | 246.1 | 36.7 |
 | 8K | 4 | oMLX | 3.4 | 7.7 | 9.0 | 216.9 | 90.5 | 36.5 |
 | 8K | 4 | oMLX Lightning | 1.1 | 5.4 | 6.6 | 198.8 | 92.7 | 38.2 |
 | 8K | 4 | inferd exact | 2.3 | 4.6 | 5.6 | n/a | 153.7 | 186.7 |
@@ -190,7 +190,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | 64K | 4 | Vesperforge (SafeTensors) | 27.0 | 27.0 | 28.4 | 357.2 | 350.5 | 44.2 |
 | 64K | 4 | oMLX | 24.6 | 28.4 | 29.9 | 204.3 | 96.4 | 46.8 |
 | 128K | 4 | Vesperforge (SafeTensors) | 56.0 | 56.0 | 57.5 | 352.1 | 342.9 | 53.4 |
-| 128K | 4 | Vesperforge (GGUF) | 63.4 | 63.4 | 66.2 | n/a | 187.7 | 52.6 |
+| 128K | 4 | Vesperforge (GGUF) | 60.6 | 60.6 | 62.9 | 230.1 | 225.7 | 53.1 |
 | 128K | 4 | oMLX | 52.6 | 56.9 | 59.0 | 154.1 | 79.8 | 55.9 |
 | 128K | 4 | oMLX Lightning | 54.8 | 60.1 | 63.2 | 105.3 | 60.6 | 56.1 |
 | 128K | 4 | inferd exact | 24.2 | 102.2 | 103.3 | n/a | 6.4 | 186.9 |
@@ -201,7 +201,7 @@ The tables below mirror every language-model measurement in `site/src/data/bench
 | 512K | 4 | oMLX | 256.2 | 264.4 | 268.8 | 73.8 | 40.2 | 118.1 |
 | 512K | 4 | oMLX Lightning | 269.0 | 279.6 | 286.8 | 49.4 | 28.6 | 118.2 |
 | 1M | 4 | Vesperforge (SafeTensors) | 684.0 | 684.0 | 685.6 | 320.1 | 314.3 | 131.7 |
-| 1M | 4 | Vesperforge (GGUF) | 728.4 | 728.4 | 730.9 | 200.9 | 198.2 | 124.2 |
+| 1M | 4 | Vesperforge (GGUF) | 679.7 | 679.7 | 682.3 | 198.9 | 196.3 | 125.3 |
 | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | n/a | >218 (aborted) |
 | 1M | 4 | oMLX Lightning | 672.0 | 688.5 | 715.0 | 16.9 | 11.8 | 183.7 |
 | 1M | 4 | llama.cpp (GGUF) | n/a | n/a | n/a | stalled | stalled | 122.7 (0% GPU) |
@@ -687,18 +687,17 @@ and 64-token factual response, bit-exact across reloads).
 
 | Ctx | W | Vesperforge GGUF PP | `llama.cpp` PP | Vesperforge GGUF TG | `llama.cpp` TG | Vesperforge GiB | `llama.cpp` GiB |
 | --- | --: | --: | --: | --: | --: | --: | --: |
-| 8K | 1 | **8,481.6** | 2,658.5 | 89.2 | **97.9** | 34.7 | **21.3** |
-| 128K | 1 | **7,910.9** | 2,412.6 | **81.6** | 77.4 | 44.9 | **29.0** |
-| 1M | 1 | **6,565.2** | 1,599.3 | **91.2** | 33.4 | 63.0 | **57.5** |
-| 8K | 4 | **8,258.5** | 2,617.4 | **207.9** | 55.6 | 37.3 | **23.8** |
-| 128K | 4 | **8,263.4** | 2,269.0 | **187.7** | 2.9 | 52.6 | **44.1** |
-| 1M | 4 | **5,711.3** | stalled | **198.2** (200.9) | stalled | 124.2 | 122.7 (0% GPU) |
+| 8K | 1 | **8,968.9** | 2,658.5 | **105.2** (105.6) | 97.9 | 35.8 | **21.3** |
+| 128K | 1 | **8,698.1** | 2,412.6 | **99.0** (100.6) | 77.4 | 45.1 | **29.0** |
+| 1M | 1 | **6,522.5** | 1,599.3 | **90.8** (92.5) | 33.4 | 63.6 | **57.5** |
+| 8K | 4 | **9,211.1** | 2,617.4 | **246.1** (247.0) | 55.6 | 36.7 | **23.8** |
+| 128K | 4 | **8,648.5** | 2,269.0 | **225.7** (230.1) | 2.9 | 53.1 | **44.1** |
+| 1M | 4 | **6,118.6** | stalled | **196.3** (198.9) | stalled | 125.3 | 122.7 (0% GPU) |
 
-On the same `Q4_K_M` GGUF without MTP, Vesperforge prefills `3.16x` to `4.11x`
-faster, decodes `2.73x` faster at `1M W=1` and `64.7x` faster at `128K W=4`, and
-completes `1M W=4` (`4.19M` total tokens) at `198.2 tok/s` in `124.2 GiB` where
-`llama-server` stalled at `122.7 GiB` with `0%` GPU utilization. At `8K W=1`,
-`llama.cpp` leads decode (`97.9` vs `89.2 tok/s`) and uses lower resident memory
+On the same `Q4_K_M` GGUF without MTP (measured on release `v0.0.29`), Vesperforge prefills `3.37x` to `4.08x`
+faster, leads decode at every depth (`1.07x` at `8K W=1`, `2.72x` at `1M W=1` and `77.8x` at `128K W=4`), and
+completes `1M W=4` (`4.19M` total tokens) at `196.3 tok/s` (`198.9` active) in `125.3 GiB` where
+`llama-server` stalled at `122.7 GiB` with `0%` GPU utilization. `llama.cpp` uses lower resident memory
 when Vesperforge keeps GGUF `IQ4_NL` PLE tables resident on a 256 GiB host.
 Enabling `VESPERFORGE_ENGRAM_STREAM=always` on the same `Q4_K_M` GGUF streams
 packed `IQ4_NL` PLE rows from disk via `F_NOCACHE` at `0 ULP` (`0.0 MiB` swap

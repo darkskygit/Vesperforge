@@ -185,9 +185,9 @@ scaling curves.
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | Vesperforge | 6,082.2 | 314.3 (320.1) | 685.6 | 684.0 / 684.0 | 131.7 |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX | n/a | n/a | n/a | n/a | >218 (aborted) |
 | Qwen4-35B-A3B | SafeTensors | 1M | 4 | oMLX Lightning | 6,041.8 | 11.8 (16.9) | 715.0 | 672.0 / 688.5 | 183.7 |
-| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,565.2 | 91.2 (92.9) | 159.8 | 158.4 | 63.0 |
+| Qwen4-35B-A3B | GGUF | 1M | 1 | Vesperforge | 6,522.5 | 90.8 (92.5) | 160.8 | 159.4 | 63.6 |
 | Qwen4-35B-A3B | GGUF | 1M | 1 | `llama.cpp b13132` (`-kvu`) | 1,599.3 | 33.4 | 653.9 | 650.1 | 57.5 |
-| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 5,711.3 | 198.2 (200.9) | 730.9 | 728.4 / 728.4 | 124.2 |
+| Qwen4-35B-A3B | GGUF | 1M | 4 | Vesperforge | 6,118.6 | 196.3 (198.9) | 682.3 | 679.7 / 679.7 | 125.3 |
 | Qwen4-35B-A3B | GGUF | 1M | 4 | `llama.cpp b13019` | stalled | stalled | n/a | n/a | 122.7 (0% GPU) |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | Vesperforge | 4,115.7 | 146.5 (148.0) | 243.4 | 242.5 | 134.1 |
 | Qwen3.8-Flash-Next | SafeTensors | 1M | 1 | oMLX | 3,951.7 | 65.6 | 254.5 | 252.5 | 163.5 |

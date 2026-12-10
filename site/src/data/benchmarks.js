@@ -107,13 +107,13 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "1M", prefill: 6934.9, decode: 235.3, memory: 64.1, tg_active: 248.7, e2e: 150.5, ttft_min: 150.0, ttft_max: 150.0 },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 8481.6, decode: 89.2, memory: 34.7, tg_active: null, e2e: 2.4, ttft_min: 1.0, ttft_max: 1.0, vfVersion: "0.0.5" },
+      { ctx: "8K", prefill: 8968.9, decode: 105.2, memory: 35.8, tg_active: 105.6, e2e: 2.1, ttft_min: 0.9, ttft_max: 0.9 },
       null,
       null,
-      { ctx: "128K", prefill: 7910.9, decode: 81.6, memory: 44.9, tg_active: null, e2e: 18.1, ttft_min: 16.6, ttft_max: 16.6, vfVersion: "0.0.5" },
+      { ctx: "128K", prefill: 8698.1, decode: 99.0, memory: 45.1, tg_active: 100.6, e2e: 16.4, ttft_min: 15.1, ttft_max: 15.1 },
       null,
       null,
-      { ctx: "1M", prefill: 6565.2, decode: 91.2, memory: 63.0, tg_active: 92.9, e2e: 159.8, ttft_min: 158.4, ttft_max: 158.4 },
+      { ctx: "1M", prefill: 6522.5, decode: 90.8, memory: 63.6, tg_active: 92.5, e2e: 160.8, ttft_min: 159.4, ttft_max: 159.4 },
     ],
     omlx: [
       { ctx: "8K", prefill: 9379.2, decode: 181.8, memory: 36.2, tg_active: 181.8, e2e: 1.6, ttft_min: 0.9, ttft_max: 0.9 },
@@ -163,13 +163,13 @@ const QWEN4_ULTRA_SCALING = {
       { ctx: "1M", prefill: 6082.2, decode: 314.3, memory: 131.7, tg_active: 320.1, e2e: 685.6, ttft_min: 684.0, ttft_max: 684.0 },
     ],
     vf_gguf: [
-      { ctx: "8K", prefill: 8258.5, decode: 207.9, memory: 37.3, tg_active: null, e2e: 6.4, ttft_min: 4.0, ttft_max: 4.0, vfVersion: "0.0.3" },
+      { ctx: "8K", prefill: 9211.1, decode: 246.1, memory: 36.7, tg_active: 247.0, e2e: 5.6, ttft_min: 3.6, ttft_max: 3.6 },
       null,
       null,
-      { ctx: "128K", prefill: 8263.4, decode: 187.7, memory: 52.6, tg_active: null, e2e: 66.2, ttft_min: 63.4, ttft_max: 63.4, vfVersion: "0.0.3" },
+      { ctx: "128K", prefill: 8648.5, decode: 225.7, memory: 53.1, tg_active: 230.1, e2e: 62.9, ttft_min: 60.6, ttft_max: 60.6 },
       null,
       null,
-      { ctx: "1M", prefill: 5711.3, decode: 198.2, memory: 124.2, tg_active: 200.9, e2e: 730.9, ttft_min: 728.4, ttft_max: 728.4 },
+      { ctx: "1M", prefill: 6118.6, decode: 196.3, memory: 125.3, tg_active: 198.9, e2e: 682.3, ttft_min: 679.7, ttft_max: 679.7 },
     ],
     omlx: [
       { ctx: "8K", prefill: 4282.4, decode: 90.5, memory: 36.5, tg_active: 216.9, e2e: 9.0, ttft_min: 3.4, ttft_max: 7.7 },
@@ -1005,7 +1005,7 @@ export const machines = [
           inferd_fast: "SafeTensors",
           llama: "GGUF",
         },
-        seriesVersion: { vf: "0.0.14", vf_gguf: "0.0.20" },
+        seriesVersion: { vf: "0.0.14", vf_gguf: "0.0.29" },
         scaling: QWEN4_ULTRA_SCALING,
         runs: headlineRuns(QWEN4_ULTRA_SCALING, {
           1: { inferd_fast: { prefill: 2214.9, decode: 114.8, memory: 181.7, tg_active: null, e2e: 470.7, ttft_min: 469.6, ttft_max: 469.6 } },
